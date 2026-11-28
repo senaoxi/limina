@@ -233,8 +233,9 @@ export class AnalysisInputs {
     const stamp = this.#sourceStamps.get(file);
     if (stamp === undefined || stamp !== configFileStamp(file))
       return undefined;
+    const input = this.records[JSON.stringify(['physical', 'content', file])];
     const versions =
-      this.records[JSON.stringify(['physical', 'content', file])]?.textVersions;
+      input?.contentStamp === stamp ? input.textVersions : undefined;
     if (versions === undefined) return undefined;
     return kind === 'typescript-content'
       ? (versions.typescript ?? versions.utf8)
@@ -401,7 +402,7 @@ export class AnalysisInputs {
   }
 
   validatePrevious(): void {
-    new PathBindingReplay().run(() => {
+    new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
       for (const input of Object.values(this.previous))
         this.observe(input.path, input.kind);
     });
@@ -411,7 +412,7 @@ export class AnalysisInputs {
     if (this.#drift !== undefined)
       throw new AnalysisInputDriftError(this.#drift);
     this.#assertConsumedVersions();
-    new PathBindingReplay().run(() => {
+    new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
       for (const input of Object.values(this.records))
         if (!managedOutputs?.has(input.path)) this.#assertStoredInput(input);
     });

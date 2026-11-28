@@ -1,6 +1,7 @@
 import {
   observeAnalysisRead,
   readAnalysisInput,
+  readTypeScriptContentInput,
   typeScriptDirectoryDescriptor,
 } from '#utils/analysis-input';
 import { readSourceConfigText } from '#utils/source-config-text';
@@ -33,12 +34,7 @@ export function observedResolutionHost(
     getCurrentDirectory: () => path.dirname(configPath),
     fileExists: (file) =>
       readAnalysisInput(file, () => system.fileExists(file), 'file'),
-    readFile: (file) =>
-      readAnalysisInput(
-        file,
-        () => system.readFile(file),
-        'typescript-content',
-      ),
+    readFile: (file) => readTypeScriptContentInput(file, system),
     directoryExists: (file) =>
       observe('directory', file, () => system.directoryExists(file)),
     getDirectories: (file) =>

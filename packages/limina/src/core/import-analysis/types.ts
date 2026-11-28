@@ -100,6 +100,14 @@ export interface ImportAnalysisContext {
     context: ImportResolveContextFields;
     filePath: string;
   }) => readonly ImportRecord[] | undefined;
+  collectCheckerRuntimeSourceRecords?: (options: {
+    context: ImportResolveContextFields;
+    filePath: string;
+  }) => readonly ImportRecord[] | undefined;
+  prewarmVueRuntimeQueries?: (options: {
+    identity: VueProjectSemanticIdentity;
+    fileNames: readonly string[];
+  }) => void;
   collectCheckerTypeEnvironmentEntries?: (
     context: ImportResolveContextFields,
   ) => readonly DeclarationEntry[];

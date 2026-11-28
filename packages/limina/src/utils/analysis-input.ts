@@ -10,7 +10,7 @@ export type AnalysisReadDescriptor =
   | { kind: 'file-digest'; path: string }
   | { kind: 'source-digest'; path: string }
   | { kind: 'file-size'; path: string }
-  | { kind: 'typescript-content'; path: string }
+  | { kind: 'typescript-content'; path: string; reader?: 'physical' }
   | { kind: 'config-text'; path: string }
   | { kind: 'file-identity'; path: string }
   | { kind: 'file-binding'; path: string }
@@ -48,6 +48,7 @@ export interface AnalysisRead {
   virtual?: true;
   descriptor?: AnalysisReadDescriptor;
   membership?: { mayChangeWith(file: string): boolean };
+  replayReader?: object;
   configStamp?: string;
   path: string;
   key: string;
@@ -180,6 +181,24 @@ export function readTypeScriptConfigInput(
     path,
     descriptor: { kind: 'config-text', path },
     configStamp,
+    value,
+    read,
+  });
+  return value;
+}
+
+export function readTypeScriptContentInput(
+  path: string,
+  system: { readFile(path: string): string | undefined },
+): string | undefined {
+  if (observations.getStore() === undefined) return system.readFile(path);
+  const read = () => system.readFile(path);
+  const value = read();
+  observeAnalysisRead({
+    key: JSON.stringify(['typescript-content', path]),
+    path,
+    descriptor: { kind: 'typescript-content', path },
+    replayReader: system,
     value,
     read,
   });

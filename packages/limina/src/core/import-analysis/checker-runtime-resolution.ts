@@ -1,3 +1,4 @@
+import { vueResolutionRequest } from '../analysis-cache/vue-graph-facts';
 import { createAstroCheckerResolution } from '../astro-semantic/resolution-candidate';
 import type { FrameworkSemanticKind } from '../framework-semantic/contracts';
 import {
@@ -16,27 +17,97 @@ type RuntimeResolver = NonNullable<
 >;
 type RuntimeOptions = Parameters<RuntimeResolver>[0];
 
+function missingContextPair(
+  framework: FrameworkSemanticKind,
+  identityId: string,
+): ModuleResolutionPair {
+  return {
+    oxc: null,
+    semanticFailure: {
+      framework,
+      reason: 'The locked checker has no runtime module resolution context.',
+      scopeIdentity: identityId,
+      stage: 'context-creation',
+    },
+    typescript: null,
+  };
+}
+
+function runtimeFailurePair(
+  framework: FrameworkSemanticKind,
+  identityId: string,
+  error: unknown,
+): ModuleResolutionPair {
+  return {
+    oxc: null,
+    semanticFailure: {
+      framework,
+      reason: error instanceof Error ? error.message : String(error),
+      scopeIdentity: identityId,
+      stage: 'module-resolution',
+    },
+    typescript: null,
+  };
+}
+
+function resolveVueRuntimePair(
+  dependencies: ProviderDependencies,
+  options: RuntimeOptions,
+  identityId: string,
+): ModuleResolutionPair {
+  const identity = options.context.vueSemanticIdentity;
+  const manager = dependencies.vueSemanticContexts;
+  if (identity === undefined || manager === undefined)
+    return missingContextPair('vue', identityId);
+  let failure: ModuleResolutionPair | undefined;
+  const resolved = manager.query({
+    identity,
+    kind: 'runtime-resolution',
+    request: vueResolutionRequest(options.importRecord),
+    collect: () => {
+      let result:
+        | ReturnType<typeof resolveFrameworkRuntimeOccurrence>
+        | undefined;
+      try {
+        const context = manager.acquire(identity);
+        result = resolveFrameworkRuntimeOccurrence({
+          compiler: context.tsModule,
+          compilerRequests: context.compilerRequests,
+          program: context.program,
+          resolve: context.resolveRuntimeModule,
+          target: (resolvedModule) =>
+            createVueCheckerResolution({ context, resolvedModule }),
+          occurrence: options.importRecord,
+        });
+      } catch (error) {
+        failure = runtimeFailurePair('vue', identityId, error);
+      }
+      return result;
+    },
+  });
+  if (resolved === undefined) return failure!;
+  return {
+    oxc: null,
+    semanticEvidence: {
+      framework: 'vue',
+      identityId,
+      provenance: 'direct-source',
+      resolutionMode: resolved.resolutionMode,
+      semanticSpecifier: options.importRecord.specifier,
+      sourceRecord: options.importRecord,
+      target: resolved.target,
+    },
+    typescript: resolved.target,
+  };
+}
+
 function runtimeAdapter(
   dependencies: ProviderDependencies,
   options: RuntimeOptions,
-  framework: FrameworkSemanticKind,
+  framework: Exclude<FrameworkSemanticKind, 'vue'>,
 ):
   | Omit<Parameters<typeof resolveFrameworkRuntimeOccurrence>[0], 'occurrence'>
   | undefined {
-  if (framework === 'vue') {
-    const identity = options.context.vueSemanticIdentity;
-    if (identity === undefined) return undefined;
-    const context = dependencies.vueSemanticContexts?.acquire(identity);
-    if (context === undefined) return undefined;
-    return {
-      compiler: context.tsModule,
-      compilerRequests: context.compilerRequests,
-      program: context.program,
-      resolve: context.resolveRuntimeModule,
-      target: (resolvedModule) =>
-        createVueCheckerResolution({ context, resolvedModule }),
-    };
-  }
   if (framework === 'astro') {
     const project = options.context.astroSemanticProject;
     if (project === undefined) return undefined;
@@ -81,20 +152,11 @@ function resolveRuntimePair(
     context.svelteSemanticProject?.configPath ??
     context.configPath ??
     importRecord.filePath;
+  if (framework === 'vue')
+    return resolveVueRuntimePair(dependencies, options, identityId);
   try {
     const adapter = runtimeAdapter(dependencies, options, framework);
-    if (adapter === undefined)
-      return {
-        oxc: null,
-        semanticFailure: {
-          framework,
-          reason:
-            'The locked checker has no runtime module resolution context.',
-          scopeIdentity: identityId,
-          stage: 'context-creation',
-        },
-        typescript: null,
-      };
+    if (adapter === undefined) return missingContextPair(framework, identityId);
     const { resolutionMode, target } = resolveFrameworkRuntimeOccurrence({
       ...adapter,
       occurrence: importRecord,
@@ -113,16 +175,7 @@ function resolveRuntimePair(
       typescript: target,
     };
   } catch (error) {
-    return {
-      oxc: null,
-      semanticFailure: {
-        framework,
-        reason: error instanceof Error ? error.message : String(error),
-        scopeIdentity: identityId,
-        stage: 'module-resolution',
-      },
-      typescript: null,
-    };
+    return runtimeFailurePair(framework, identityId, error);
   }
 }
 

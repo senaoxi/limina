@@ -5,6 +5,7 @@ const file = z.object({ kind: z.literal('file'), path: text });
 const tsContent = z.object({
   kind: z.literal('typescript-content'),
   path: text,
+  reader: z.literal('physical').optional(),
 });
 const content = z.object({ kind: z.literal('content'), path: text });
 const directoryArguments = z.tuple([

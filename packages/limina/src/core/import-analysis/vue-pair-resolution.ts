@@ -49,6 +49,24 @@ export function resolveVueSemanticPair(options: {
       typescript: null,
     };
   }
+  if (
+    options.importRecord.compilerRequest === undefined &&
+    !options.identity.profilesByFileName.has(
+      normalizeAbsolutePath(options.importRecord.filePath),
+    )
+  ) {
+    const existing = options.manager.readExistingCompilerResolution(
+      options.identity,
+      options.importRecord,
+    );
+    if (existing !== undefined) {
+      return {
+        oxc: options.oxc,
+        semanticEvidence: { ...existing, identityId: options.identity.id },
+        typescript: existing.target,
+      };
+    }
+  }
   let uncached: ModuleResolutionPair | undefined;
   const evidence = options.manager.query({
     identity: options.identity,

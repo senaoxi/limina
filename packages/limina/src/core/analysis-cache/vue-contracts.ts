@@ -4,7 +4,10 @@ import type {
   FrameworkSemanticDependencyPreparation,
   FrameworkSemanticEvidence,
 } from '../framework-semantic/contracts';
-import type { ImportRecord } from '../import-analysis/records';
+import type {
+  ImportRecord,
+  ImportRecordKind,
+} from '../import-analysis/records';
 import type { TypeEvidence } from '../type-evidence/cache';
 import type { DeclarationEntry } from '../typescript-semantic/declaration-closure';
 import type { VueDependencyObservation } from '../vue-semantic/dependency-observation';
@@ -24,6 +27,16 @@ export interface VueQueryResults {
     { kind: 'supported' }
   >;
   'runtime-preparation': VueQueryResults['preparation'];
+  'runtime-source-syntax':
+    | {
+        mode: 'compiler-source';
+        overrides?: [number, ImportRecordKind, number][];
+      }
+    | { mode: 'explicit'; records: ImportRecord[] };
+  'runtime-resolution': {
+    resolutionMode: 'default' | 'import' | 'require';
+    target: Omit<FrameworkSemanticEvidence, 'identityId'>['target'];
+  };
   resolution: Omit<FrameworkSemanticEvidence, 'identityId'>;
   evidence: Exclude<TypeEvidence, { kind: 'unsupported-checker' }>;
 }

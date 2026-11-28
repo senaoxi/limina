@@ -11,13 +11,30 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { setImmediate } from 'node:timers/promises';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createExplicitMutationAuthority,
   createMechanicalExactMutationAuthority,
   preflightMutationBoundary,
   recheckMutationBoundary,
 } from '../utils/mutation-boundary';
+import { toPortablePath } from './helpers/path';
+
+const filesystem = vi.hoisted(() => ({
+  beforeOpen: undefined as ((filePath: string) => Promise<void>) | undefined,
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    open: async (...arguments_: Parameters<typeof actual.open>) => {
+      await filesystem.beforeOpen?.(String(arguments_[0]));
+      return actual.open(...arguments_);
+    },
+  };
+});
 
 async function createFixture(): Promise<{
   cleanup: () => Promise<void>;
@@ -103,6 +120,66 @@ describe('mutation boundary', () => {
         'marker bytes\n',
       );
     } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('waits for an in-flight file read before reporting a sibling error', async () => {
+    const fixture = await createFixture();
+    const directory = fixture.path('out');
+    const readable = fixture.path('out', 'readable.d.ts');
+    const denied = fixture.path('out', 'denied.d.ts');
+    const reading = Promise.withResolvers<void>();
+    const finishReading = Promise.withResolvers<void>();
+    const failed = Promise.withResolvers<void>();
+    const error = Object.assign(new Error('Cannot open output file'), {
+      code: 'EACCES',
+    });
+
+    try {
+      await mkdir(directory);
+      await writeFile(readable, 'export {};');
+      await writeFile(denied, 'export {};');
+      const authority = await createExplicitMutationAuthority({
+        logicalMutationRoot: directory,
+        scope: 'directory',
+        trustedBasePath: fixture.rootDir,
+      });
+      filesystem.beforeOpen = async (filePath) => {
+        const portablePath = toPortablePath(filePath);
+        if (portablePath === toPortablePath(readable)) {
+          reading.resolve();
+          await finishReading.promise;
+          return;
+        }
+        if (portablePath !== toPortablePath(denied)) return;
+        await reading.promise;
+        failed.resolve();
+        throw error;
+      };
+      const settled = (async () => {
+        try {
+          await preflightMutationBoundary([
+            { authority, kind: 'directory', path: directory, recursive: true },
+          ]);
+        } catch (error_) {
+          return error_;
+        }
+        return 'accepted';
+      })();
+
+      try {
+        await failed.promise;
+        await expect(
+          Promise.race([settled, setImmediate('pending')]),
+        ).resolves.toBe('pending');
+      } finally {
+        finishReading.resolve();
+        await settled;
+      }
+      expect(await settled).toBe(error);
+    } finally {
+      filesystem.beforeOpen = undefined;
       await fixture.cleanup();
     }
   });

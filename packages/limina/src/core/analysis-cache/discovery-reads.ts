@@ -4,6 +4,7 @@ import {
   readPhysicalFileBinding,
   readPhysicalFileIdentity,
 } from '#utils/physical-file-identity';
+import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { readFileSync } from 'node:fs';
 import { glob } from 'tinyglobby';
 import ts from 'typescript';
@@ -24,11 +25,6 @@ function readContent(file: string): string | undefined {
 }
 function optional<T>(value: T | null): T | undefined {
   return value ?? undefined;
-}
-function readTypeScriptContent(descriptor: {
-  path: string;
-}): string | undefined {
-  return ts.sys.readFile(descriptor.path);
 }
 function readDirectory(
   descriptor: Extract<AnalysisReadDescriptor, { kind: 'ts-directory' }>,
@@ -71,8 +67,14 @@ const readers = {
     digestFile(descriptor.path).hash,
   'source-digest': (descriptor: { path: string }) =>
     digestFile(descriptor.path).hash,
-  'typescript-content': readTypeScriptContent,
-  'config-text': readTypeScriptContent,
+  'typescript-content': (
+    descriptor: Extract<AnalysisReadDescriptor, { kind: 'typescript-content' }>,
+  ) =>
+    descriptor.reader === 'physical'
+      ? readPhysicalTypeScriptContent(descriptor.path)
+      : ts.sys.readFile(descriptor.path),
+  'config-text': (descriptor: { path: string }) =>
+    ts.sys.readFile(descriptor.path),
   'ts-directory': readDirectory,
   glob: readGlob,
 };

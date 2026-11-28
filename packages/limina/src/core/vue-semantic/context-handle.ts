@@ -222,10 +222,13 @@ export class VueSemanticContext {
       this.tsModule,
       identity.configPath,
     );
-    const sys = createVueOverlaySystem({
-      tsModule: this.tsModule,
-      virtualFiles: identity.virtualFiles,
-    });
+    const sys =
+      identity.virtualFiles.size === 0
+        ? this.tsModule.sys
+        : createVueOverlaySystem({
+            tsModule: this.tsModule,
+            virtualFiles: identity.virtualFiles,
+          });
     this.sys = observeVueExecutionSystem(identity, sys, analysisTrace);
     const plugin = identity.toolchain.languageCore.createVueLanguagePlugin(
       this.tsModule,

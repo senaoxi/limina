@@ -10,6 +10,7 @@ import {
   readPhysicalFileBinding,
   readPhysicalFileIdentity,
 } from '#utils/physical-file-identity';
+import { Hash } from 'node:crypto';
 import fs, {
   mkdirSync,
   mkdtempSync,
@@ -27,12 +28,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createVueOverlaySystem } from '../checker/vue-semantic-overlay';
 import {
   EpochInputReplay,
   EpochInputs,
+  preparePhysicalTypeScriptContentObservation,
 } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
-import { createFixturePathResolver } from './helpers/path';
+import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
+import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -437,4 +441,252 @@ it('retires framework source inputs the current analysis no longer consumes', ()
       .sort(compareCodeUnits),
   ).toEqual(['binding', 'content']);
   expect(retained.some((row) => row.path === retired)).toBe(false);
+});
+
+it('matches exact, descendant-directory, and membership affected outputs without scanning unrelated reads', () => {
+  const f = fixture();
+  const inputs = new EpochInputs();
+  inputs.run(() => {
+    observeAnalysisRead({
+      path: f.file('a/value.ts'),
+      key: JSON.stringify(['content', f.file('a/value.ts')]),
+      descriptor: { kind: 'content', path: f.file('a/value.ts') },
+      value: 'exact',
+      read: () => 'exact',
+    });
+    observeAnalysisRead({
+      path: f.file('a'),
+      key: JSON.stringify(['directory', f.file('a')]),
+      descriptor: { kind: 'directory', path: f.file('a') },
+      value: true,
+      read: () => true,
+    });
+    observeAnalysisRead({
+      path: f.file('b'),
+      key: JSON.stringify(['directories', f.file('b')]),
+      descriptor: { kind: 'directories', path: f.file('b') },
+      value: [],
+      read: () => [],
+    });
+    observeAnalysisRead({
+      path: f.file('custom'),
+      key: 'membership',
+      membership: { mayChangeWith: (file) => file.endsWith('.special.d.ts') },
+      value: [],
+      read: () => [],
+    });
+  });
+
+  const unrelated = f.file('a/unrelated.d.ts');
+  const exact = f.file('a/value.ts');
+  const nested = f.file('b/nested/out.d.ts');
+  const special = f.file('c/foo.special.d.ts');
+  const outputs = new Set([
+    exact,
+    unrelated,
+    nested,
+    special,
+    f.file('c/other.d.ts'),
+  ]);
+  expect(inputs.hasAffectedOutput(new Set())).toBe(false);
+  expect(inputs.hasAffectedOutput(new Set([unrelated]))).toBe(false);
+  expect(inputs.hasAffectedOutput(outputs)).toBe(true);
+  const actualAffected = [...inputs.affectedOutputs(outputs)].sort(
+    compareCodeUnits,
+  );
+  const expectedAffected = [exact, nested, special].sort(compareCodeUnits);
+  expect(actualAffected).toEqual(expectedAffected);
+});
+
+it.each([
+  ['/', '/workspace/out.d.ts', 'relative/out.d.ts'],
+  ['C:/', path.win32.resolve('C:/', 'workspace/out.d.ts'), 'D:/out.d.ts'],
+  [
+    '//server/share/',
+    path.win32.resolve('//server/share/', 'workspace/out.d.ts'),
+    '//server/share-other/out.d.ts',
+  ],
+])(
+  'matches descendants of %s without requiring the host filesystem',
+  (root, descendant, outside) => {
+    const rootScope = new EpochInputs();
+    rootScope.run(() => {
+      observeAnalysisRead({
+        path: root,
+        key: JSON.stringify(['directories', root]),
+        descriptor: { kind: 'directories', path: root },
+        value: [],
+        read: () => [],
+        virtual: true,
+      });
+    });
+    const output = toPortablePath(descendant);
+    expect(rootScope.affectedOutputs(new Set([output, outside]))).toEqual(
+      new Set([output]),
+    );
+    expect(rootScope.hasAffectedOutput(new Set([outside]))).toBe(false);
+  },
+);
+
+it('hashes prepared physical TypeScript text only when a scope requests its version', () => {
+  const { target } = fixture();
+  const text = 'export const value = 1;';
+  const payload = JSON.stringify(text);
+  const first = new EpochInputs();
+  const second = new EpochInputs();
+  const hash = vi.spyOn(Hash.prototype, 'update');
+  const contentHashes = () =>
+    hash.mock.calls.filter(([input]) => input === payload).length;
+  try {
+    const prepared = preparePhysicalTypeScriptContentObservation(
+      target,
+      configFileStamp(target),
+    );
+    expect(prepared.value).toBe(text);
+    first.run(prepared.observe);
+    second.run(prepared.observe);
+    expect(contentHashes()).toBe(0);
+
+    const records = first.snapshot();
+    expect(records).toHaveLength(1);
+    expect(contentHashes()).toBe(1);
+    expect(second.snapshot()).toEqual(records);
+    expect(contentHashes()).toBe(1);
+  } finally {
+    hash.mockRestore();
+  }
+});
+
+it('reuses an owned physical TypeScript text read, with strict, same-mtime, and rebound controls', async () => {
+  const f = fixture();
+  const inputs = new EpochInputs();
+  const seed = (scope: EpochInputs) =>
+    scope.run(() => {
+      const input = preparePhysicalTypeScriptContentObservation(
+        f.target,
+        configFileStamp(f.target),
+      );
+      input.observe();
+      return input.value;
+    });
+  const physical = vi.spyOn(fs, 'readFileSync');
+  syncBuiltinESMExports();
+  const count = () =>
+    physical.mock.calls.filter(([file]) => file === f.target).length;
+  try {
+    expect(seed(inputs)).toBe('export const value = 1;');
+    expect(count()).toBe(1);
+    await inputs.assertStable();
+    expect(count()).toBe(configFileStamp(f.target) === undefined ? 2 : 1);
+    const beforeStrict = count();
+    await inputs.assertStable(
+      undefined,
+      new EpochInputReplay({ strictConfigContents: true }),
+    );
+    expect(count()).toBe(beforeStrict + 1);
+
+    const stat = statSync(f.target);
+    writeFileSync(f.target, 'export const value = 2;');
+    utimesSync(f.target, stat.atime, stat.mtime);
+    const beforeRewrite = count();
+    await expect(inputs.assertStable()).rejects.toThrow(/changed|drift/u);
+    expect(count()).toBe(beforeRewrite + 1);
+
+    const rebound = new EpochInputs();
+    writeFileSync(f.file('b/value.ts'), 'export const value = 2;');
+    seed(rebound);
+    rmSync(f.file('view'));
+    symlinkSync(f.file('b'), f.file('view'), 'junction');
+    await expect(rebound.assertStable()).rejects.toThrow(/changed|drift/u);
+  } finally {
+    physical.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+it.each(['same', 'changed', 'missing'] as const)(
+  'replays TypeScript reader replacements returning %s, including older persisted stamp receipts',
+  async (change) => {
+    const f = fixture();
+    const host = observedResolutionHost(ts, f.file('tsconfig.json'));
+    const inputs = new EpochInputs();
+    const text = inputs.run(() => host.readFile(f.target));
+    const records = inputs.snapshot()!.map((record) => ({
+      ...record,
+      configStamp: configFileStamp(record.path),
+    }));
+    const replacement = {
+      same: text,
+      changed: 'export const value = 2;',
+      missing: undefined,
+    }[change];
+    const original = ts.sys.readFile;
+    const reader = vi
+      .spyOn(ts.sys, 'readFile')
+      .mockImplementation((file) =>
+        file === f.target ? replacement : original(file),
+      );
+    try {
+      expect(host.readFile(f.target)).toBe(replacement);
+      if (change === 'same') await inputs.assertStable();
+      else
+        await expect(inputs.assertStable()).rejects.toThrow(/changed|drift/u);
+      reader.mockClear();
+      const replay = new EpochInputReplay();
+      const async = new EpochInputs().validate(records, replay);
+      expect(new EpochInputs().validateSynchronous(records, replay)).toBe(
+        change === 'same',
+      );
+      expect(await async).toBe(change === 'same');
+      expect(
+        reader.mock.calls.filter(([file]) => file === f.target),
+      ).toHaveLength(1);
+    } finally {
+      reader.mockRestore();
+    }
+  },
+);
+
+it('keeps physical and Vue overlay readers independent in one replay', async () => {
+  const f = fixture();
+  const cache = new NativeAnalysisCache('fixture', undefined, 'config');
+  cache.inputs.sourceDigest(f.target);
+  const system = createVueOverlaySystem({
+    tsModule: ts,
+    virtualFiles: new Map([[f.target, 'export const value = 2;']]),
+  });
+  const overlay = observedResolutionHost(ts, f.file('tsconfig.json'), system);
+  const physical = observedResolutionHost(ts, f.file('tsconfig.json'));
+  const diskScope = new EpochInputs(cache.inputs);
+  expect(cache.epoch.run(() => overlay.readFile(f.target))).toBe(
+    'export const value = 2;',
+  );
+  expect(diskScope.run(() => physical.readFile(f.target))).toBe(
+    'export const value = 1;',
+  );
+  for (const scopes of [
+    [diskScope, cache.epoch],
+    [cache.epoch, diskScope],
+  ]) {
+    const replay = new EpochInputReplay();
+    for (const scope of scopes) await scope.assertStable(undefined, replay);
+  }
+});
+
+it('validates current source text when the physical warm record inherited backdated bytes', async () => {
+  const f = fixture();
+  const cold = new NativeAnalysisCache('fixture', undefined, 'config');
+  cold.inputs.sourceDigest(f.target);
+  const snapshot = cold.snapshot();
+  const initial = statSync(f.target);
+  snapshot.header.baselineTime = initial.mtimeMs + 1;
+  writeFileSync(f.target, 'export const value = 2;');
+  utimesSync(f.target, initial.atime, initial.mtime);
+  const warm = new NativeAnalysisCache('fixture', snapshot, 'config');
+  expect(
+    warm.epoch.run(() =>
+      readAnalysisInput(f.target, () => readFileSync(f.target, 'utf8')),
+    ),
+  ).toBe('export const value = 2;');
+  await expect(warm.epoch.assertStable()).resolves.toBeUndefined();
 });

@@ -4,6 +4,13 @@ import path from 'pathe';
 function isDirectoryObservation(input: AnalysisRead): boolean {
   return input.descriptor?.kind === 'directory' && input.value === true;
 }
+export function isDescendantDirectoryRead(input: AnalysisRead): boolean {
+  return (
+    input.membership === undefined &&
+    !isDirectoryObservation(input) &&
+    hasDirectoryDescriptor(input)
+  );
+}
 export function isAffectedByOutput(input: AnalysisRead, file: string): boolean {
   return (
     input.path === file ||

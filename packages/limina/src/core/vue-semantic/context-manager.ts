@@ -11,6 +11,7 @@ import { retainVueExecutionInputs } from '../analysis-cache/vue-execution-inputs
 import type { VueGraphFactReader } from '../analysis-cache/vue-graph-facts';
 import type { VueInputTrace } from '../analysis-cache/vue-inputs';
 import { observeWork } from '../analysis-profile';
+import type { ImportRecord } from '../import-analysis/records';
 import type { TypeEvidenceMetricsRecorder } from '../type-evidence/cache';
 import { VueSemanticContext } from './context-handle';
 import { vueProfileConfigPath } from './output-identity';
@@ -144,6 +145,47 @@ export class VueSemanticContextManager {
   ): VueGraphFactReader | undefined {
     this.#assertActive();
     return this.analysisCache?.vue.graphFacts(identity, () => !this.#disposed);
+  }
+
+  hasActiveContext(identity: VueProjectSemanticIdentity): boolean {
+    this.#assertActive();
+    const active = processWideVueContextSlot.context;
+    if (active === undefined || active.identity.id !== identity.id)
+      return false;
+    const trace = this.analysisCache?.vue.existingTrace(identity);
+    return active.analysisTrace === trace;
+  }
+
+  hasActiveCachedContext(identity: VueProjectSemanticIdentity): boolean {
+    this.#assertActive();
+    const active = processWideVueContextSlot.context;
+    const cache = this.analysisCache;
+    return (
+      cache !== undefined &&
+      !cache.inputs.toolchainChanged &&
+      active?.analysisTrace !== undefined &&
+      active.identity.id === identity.id &&
+      active.analysisTrace === cache.vue.existingTrace(identity)
+    );
+  }
+
+  readExistingCompilerSource(
+    identity: VueProjectSemanticIdentity,
+    file: string,
+  ): readonly ImportRecord[] | undefined {
+    this.#assertActive();
+    return this.analysisCache?.vue.readExistingCompilerSource(identity, file);
+  }
+
+  readExistingCompilerResolution(
+    identity: VueProjectSemanticIdentity,
+    record: ImportRecord,
+  ): VueQueryResults['resolution'] | undefined {
+    this.#assertActive();
+    return this.analysisCache?.vue.readExistingCompilerResolution(
+      identity,
+      record,
+    );
   }
 
   query<K extends VueQueryKind>(
