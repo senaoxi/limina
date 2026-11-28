@@ -1,11 +1,16 @@
 import { createHash } from 'node:crypto';
+import path from 'pathe';
 import { compareCodeUnits } from '../collections';
 import { normalizeAbsolutePath } from '../path';
 import {
   assertMutationAuthority,
   authorityFingerprint,
 } from './authority-base';
-import { assertLogicalChainSafe } from './authority-chain';
+import {
+  assertLogicalChainSafe,
+  assertLogicalTargetContained,
+  type LogicalChainMemo,
+} from './authority-chain';
 import { stableJson } from './boundary-shared';
 import {
   MutationBoundaryError,
@@ -17,7 +22,23 @@ import { captureNodeIdentity, walkDirectorySubtree } from './identity';
 
 interface SnapshotState {
   authorityFingerprints: Set<string>;
+  chainMemo: LogicalChainMemo;
   entries: Map<string, MutationNodeIdentity>;
+  walkedDirectories: Map<string, string>;
+}
+
+function hasWalkedAncestor(
+  targetPath: string,
+  fingerprint: string,
+  walkedDirectories: ReadonlyMap<string, string>,
+): boolean {
+  let cursor = path.dirname(targetPath);
+  while (true) {
+    if (walkedDirectories.get(cursor) === fingerprint) return true;
+    const parent = path.dirname(cursor);
+    if (parent === cursor) return false;
+    cursor = parent;
+  }
 }
 
 function normalizeTargets(
@@ -82,9 +103,22 @@ async function captureTarget(
   state: SnapshotState,
 ): Promise<void> {
   assertMutationAuthority(target.authority);
-  state.authorityFingerprints.add(authorityFingerprint(target.authority));
+  const fingerprint = authorityFingerprint(target.authority);
+  state.authorityFingerprints.add(fingerprint);
+  if (
+    target.kind === 'file' &&
+    hasWalkedAncestor(target.path, fingerprint, state.walkedDirectories)
+  ) {
+    const existing = state.entries.get(target.path);
+    if (existing !== undefined) {
+      assertLogicalTargetContained(target.authority, target.path);
+      assertTargetIdentityKind(target, existing);
+      return;
+    }
+  }
   await assertLogicalChainSafe({
     authority: target.authority,
+    memo: state.chainMemo,
     targetKind: target.kind,
     targetPath: target.path,
   });
@@ -95,13 +129,14 @@ async function captureTarget(
   assertTargetIdentityKind(target, identity);
   state.entries.set(target.path, identity);
 
-  if (shouldWalkTarget(target, identity)) {
-    await walkDirectorySubtree({
-      authority: target.authority,
-      entries: state.entries,
-      rootPath: target.path,
-    });
-  }
+  if (!shouldWalkTarget(target, identity)) return;
+  await walkDirectorySubtree({
+    authority: target.authority,
+    entries: state.entries,
+    rootPath: target.path,
+    verifiedDirectories: state.chainMemo.verifiedDirectories,
+  });
+  state.walkedDirectories.set(target.path, fingerprint);
 }
 
 function createOrderedEntries(
@@ -156,7 +191,12 @@ async function captureBoundarySnapshot(
   const normalizedTargets = normalizeTargets(targets);
   const state: SnapshotState = {
     authorityFingerprints: new Set(),
+    chainMemo: {
+      verifiedAuthorities: new Set(),
+      verifiedDirectories: new Map(),
+    },
     entries: new Map(),
+    walkedDirectories: new Map(),
   };
 
   for (const target of normalizedTargets) {

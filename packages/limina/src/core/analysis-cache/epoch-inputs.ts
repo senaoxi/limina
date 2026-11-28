@@ -7,6 +7,7 @@ import {
 } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
+import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import ts from 'typescript';
 import { AnalysisInputDriftError, type DiscoveryRecord } from './contracts';
 import { pathBinding, PathBindingReplay } from './directory-fingerprint';
@@ -16,9 +17,10 @@ import {
 } from './discovery-reads';
 import { analysisHash } from './identity';
 import type { AnalysisInputs } from './inputs';
-import { isAffectedByOutput, isManagedChange } from './managed-output-reads';
-
-const systemReadFile = ts.sys.readFile;
+import {
+  isDescendantDirectoryRead,
+  isManagedChange,
+} from './managed-output-reads';
 
 interface Observation {
   sourceReceipt?: true;
@@ -37,10 +39,22 @@ function isSameObservation(
         before.version === after.version))
   );
 }
+function canStampText(
+  descriptor: AnalysisRead['descriptor'],
+): descriptor is
+  | { kind: 'config-text'; path: string }
+  | { kind: 'typescript-content'; path: string; reader: 'physical' } {
+  return (
+    descriptor?.kind === 'config-text' ||
+    (descriptor?.kind === 'typescript-content' &&
+      descriptor.reader === 'physical')
+  );
+}
 function hasSameConfigStamp(left: AnalysisRead, right: AnalysisRead): boolean {
   return (
-    left.descriptor?.kind === 'config-text' &&
-    right.descriptor?.kind === 'config-text' &&
+    left.descriptor?.kind === right.descriptor?.kind &&
+    canStampText(left.descriptor) &&
+    canStampText(right.descriptor) &&
     left.path === right.path &&
     left.configStamp !== undefined &&
     left.configStamp === right.configStamp
@@ -71,7 +85,7 @@ function captureObservation(input: AnalysisRead): Observation {
   const binding = input.virtual
     ? 'virtual'
     : analysisHash(pathBinding(input.path));
-  if (input.descriptor?.kind !== 'config-text')
+  if (!canStampText(input.descriptor))
     return { version: analysisHash(observedValue(input)), binding, input };
   let version: string | undefined;
   return {
@@ -83,31 +97,43 @@ function captureObservation(input: AnalysisRead): Observation {
   };
 }
 
-async function readObservation(input: AnalysisRead): Promise<Observation> {
-  return observation({ ...input, value: await input.read() });
+function physicalTypeScriptContentKey(path: string): string {
+  return JSON.stringify(['typescript-content', path, 'physical']);
 }
 
-export function prepareTypeScriptContentObservation(path: string): {
+export function preparePhysicalTypeScriptContentObservation(
+  path: string,
+  before: string | undefined,
+): {
+  configStamp?: string;
   value: string | undefined;
   observe(): void;
 } {
-  const read = () => ts.sys.readFile(path);
-  const value = read();
+  const read = () => readPhysicalTypeScriptContent(path);
+  const { value, configStamp } = readStampedConfig(path, read, before);
   const input: AnalysisRead = {
     path,
-    key: JSON.stringify(['typescript-content', path]),
-    descriptor: { kind: 'typescript-content', path },
+    key: physicalTypeScriptContentKey(path),
+    descriptor: { kind: 'typescript-content', path, reader: 'physical' },
+    configStamp,
     value,
     read,
   };
-  const version = analysisHash(value);
+  let version: string | undefined;
   return {
+    configStamp,
     value,
     observe() {
       const binding = analysisHash(pathBinding(path));
       observeAnalysisRead(input, {
         derive: captureObservation,
-        value: { input, version, binding },
+        value: {
+          input,
+          binding,
+          get version() {
+            return (version ??= analysisHash(value));
+          },
+        },
       });
     },
   };
@@ -126,7 +152,7 @@ function requireStable(
     throw new AnalysisInputDriftError(prior.input.path);
 }
 
-function readConfigObservation(
+function readStampedObservation(
   record: ReplayRecord,
   read: () => unknown,
   options?: { hasCurrentMtimeProof?: boolean; requireContents?: boolean },
@@ -169,26 +195,80 @@ function readConfigObservation(
 
 type ReplayRecord = Omit<DiscoveryRecord, 'binding'>;
 
+const replayKeys = new WeakMap<AnalysisRead, string>();
+
+function replayKey(input: AnalysisRead): string {
+  let key = replayKeys.get(input);
+  if (key === undefined) {
+    key = replayRecordKey(input);
+    replayKeys.set(input, key);
+  }
+  return key;
+}
+
+function replayRecordKey(
+  input: Pick<AnalysisRead, 'key' | 'path' | 'descriptor'>,
+): string {
+  return JSON.stringify([input.key, input.path, input.descriptor]);
+}
+
+function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as PromiseLike<T>).then === 'function'
+  );
+}
+
 /**
 One read-only validation round; never retain across mutation or launch.
 */
 export class EpochInputReplay {
   readonly #reads = new Map<string, Promise<Observation>>();
   readonly #observed = new Map<string, Observation>();
+  readonly #sources = new Map<string, Observation>();
+  readonly #readerIds = new Map<object, number>();
   readonly #bindings = new PathBindingReplay({ reuseLeafBindings: true });
   readonly #strictConfigContents: boolean;
+  #bindingsDepth = 0;
 
   constructor(options?: { strictConfigContents?: boolean }) {
     this.#strictConfigContents = options?.strictConfigContents ?? false;
   }
 
-  async #read(input: AnalysisRead): Promise<Observation> {
-    const key = JSON.stringify([input.key, input.path, input.descriptor]);
-    const value =
-      this.#observed.get(key) ??
-      (await this.#bindings.run(() => readObservation(input)));
-    this.#observed.set(key, value);
-    return value;
+  #liveKey(input: AnalysisRead): string {
+    const key = replayKey(input);
+    const { replayReader } = input;
+    if (replayReader === undefined) return key;
+    let id = this.#readerIds.get(replayReader);
+    if (id === undefined) {
+      id = this.#readerIds.size;
+      this.#readerIds.set(replayReader, id);
+    }
+    return `${id}:${key}`;
+  }
+
+  async #finishAsyncRead(
+    key: string,
+    input: AnalysisRead,
+    pending: Promise<unknown>,
+  ): Promise<Observation> {
+    const resolved = await pending;
+    const result = this.runBindings(() =>
+      observation({ ...input, configStamp: undefined, value: resolved }),
+    );
+    this.#observed.set(key, result);
+    return result;
+  }
+
+  runBindings<T>(operation: () => T): T {
+    if (this.#bindingsDepth > 0) return operation();
+    this.#bindingsDepth += 1;
+    try {
+      return this.#bindings.run(operation);
+    } finally {
+      this.#bindingsDepth -= 1;
+    }
   }
 
   source(
@@ -196,28 +276,38 @@ export class EpochInputReplay {
     inputs?: AnalysisInputs,
   ): Observation | undefined {
     const { path, key, descriptor } = record;
+    const isPhysicalTypeScript =
+      descriptor?.kind === 'typescript-content' &&
+      descriptor.reader === 'physical';
     if (
       inputs === undefined ||
-      (descriptor?.kind !== 'source-digest' &&
-        descriptor?.kind !== 'content' &&
-        descriptor?.kind !== 'typescript-content') ||
+      (!isPhysicalTypeScript &&
+        descriptor?.kind !== 'source-digest' &&
+        descriptor?.kind !== 'content') ||
       descriptor.path !== path ||
-      key !== JSON.stringify([descriptor.kind, path]) ||
-      (descriptor.kind === 'typescript-content' &&
-        ts.sys.readFile !== systemReadFile)
+      key !==
+        (isPhysicalTypeScript
+          ? physicalTypeScriptContentKey(path)
+          : JSON.stringify([descriptor.kind, path])) ||
+      (this.#strictConfigContents && descriptor.kind !== 'source-digest')
     )
       return undefined;
+    const observedKey = replayRecordKey(record);
+    const existing = this.#sources.get(observedKey);
+    if (existing !== undefined) return existing;
     if (descriptor.kind === 'source-digest') {
       const read = () => inputs.sourceDigest(path);
-      return this.#bindings.run(() =>
+      const result = this.runBindings(() =>
         observation({ path, key, descriptor, read, value: read() }),
       );
+      this.#sources.set(observedKey, result);
+      return result;
     }
     const version = inputs.sourceTextVersion(path, descriptor.kind);
     if (version === undefined) return undefined;
-    const binding = this.#bindings.run(() => analysisHash(pathBinding(path)));
+    const binding = this.runBindings(() => analysisHash(pathBinding(path)));
     const read = () => replaySynchronousDiscoveryRead(descriptor);
-    return {
+    const result: Observation = {
       sourceReceipt: true,
       version,
       binding,
@@ -234,10 +324,12 @@ export class EpochInputReplay {
         },
       },
     };
+    this.#sources.set(observedKey, result);
+    return result;
   }
 
   observe(input: AnalysisRead): Observation {
-    const key = JSON.stringify([input.key, input.path, input.descriptor]);
+    const key = this.#liveKey(input);
     const previous = this.#observed.get(key);
     if (previous !== undefined) {
       if (
@@ -247,18 +339,18 @@ export class EpochInputReplay {
         throw new AnalysisInputDriftError(input.path);
       return previous;
     }
-    const current = this.#bindings.run(() => observation(input));
+    const current = this.runBindings(() => observation(input));
     this.#observed.set(key, current);
     return current;
   }
 
-  read(
+  readDirect(
     input: AnalysisRead,
     receipt: { readonly version: string },
     currentConfigs?: ReadonlySet<string>,
-  ): Promise<Observation> {
+  ): Observation | Promise<Observation> {
     const { descriptor, key: inputKey, path, configStamp } = input;
-    if (descriptor?.kind === 'config-text') {
+    if (canStampText(descriptor)) {
       const record = {
         key: inputKey,
         path,
@@ -268,15 +360,33 @@ export class EpochInputReplay {
           return receipt.version;
         },
       };
-      return Promise.resolve(this.readSynchronous(record, currentConfigs)!);
+      return this.readSynchronous(record, currentConfigs)!;
     }
-    const key = JSON.stringify([input.key, input.path, input.descriptor]);
-    let current = this.#reads.get(key);
-    if (current === undefined) {
-      current = this.#read(input);
-      this.#reads.set(key, current);
+    const key = this.#liveKey(input);
+    const observed = this.#observed.get(key);
+    if (observed !== undefined) return observed;
+    const pending = this.#reads.get(key);
+    if (pending !== undefined) return pending;
+    const raw = this.runBindings(() => input.read());
+    if (isPromiseLike(raw)) {
+      const promise = this.#finishAsyncRead(key, input, raw);
+      this.#reads.set(key, promise);
+      return promise;
     }
-    return current;
+    const result = this.runBindings(() =>
+      observation({ ...input, configStamp: undefined, value: raw }),
+    );
+    this.#observed.set(key, result);
+    return result;
+  }
+
+  read(
+    input: AnalysisRead,
+    receipt: { readonly version: string },
+    currentConfigs?: ReadonlySet<string>,
+  ): Promise<Observation> {
+    const result = this.readDirect(input, receipt, currentConfigs);
+    return isPromiseLike(result) ? result : Promise.resolve(result);
   }
 
   readSynchronous(
@@ -285,33 +395,78 @@ export class EpochInputReplay {
   ): Observation | undefined {
     const descriptor = record.descriptor;
     if (descriptor.kind === 'glob') return undefined;
-    const key = JSON.stringify([record.key, record.path, descriptor]);
+    const key = replayRecordKey(record);
     const previous = this.#observed.get(key);
     if (previous !== undefined) return previous;
     const read = () =>
       this.#strictConfigContents && descriptor.kind === 'file'
         ? ts.sys.fileExists(descriptor.path)
         : replaySynchronousDiscoveryRead(descriptor);
-    const current = this.#bindings.run(() =>
-      descriptor.kind === 'config-text' && descriptor.path === record.path
-        ? readConfigObservation(record, read, {
-            hasCurrentMtimeProof: currentConfigs?.has(record.path),
+    const current = this.runBindings(() =>
+      canStampText(descriptor) && descriptor.path === record.path
+        ? readStampedObservation(record, read, {
+            hasCurrentMtimeProof:
+              descriptor.kind === 'config-text' &&
+              currentConfigs?.has(record.path),
             requireContents: this.#strictConfigContents,
           })
-        : observation({ ...record, value: read(), read }),
+        : observation({
+            ...record,
+            configStamp: undefined,
+            value: read(),
+            read,
+          }),
     );
     this.#observed.set(key, current);
     return current;
   }
 }
+function hasDescendantDirectoryMatch(
+  directories: ReadonlySet<string>,
+  file: string,
+): boolean {
+  if (directories.has('') && file.startsWith('/')) return true;
+  let index = file.lastIndexOf('/');
+  while (index > 0) {
+    if (directories.has(file.slice(0, index))) return true;
+    index = file.lastIndexOf('/', index - 1);
+  }
+  return false;
+}
+
 /**
 Discovery and runtime observations protect this epoch independently of native reuse.
 */
 export class EpochInputs {
   readonly #reads = new Map<string, Observation>();
+  readonly #exactPaths = new Set<string>();
+  readonly #descendantDirs = new Set<string>();
+  readonly #membershipInputs = new Map<string, AnalysisRead>();
   readonly #physicalInputs?: AnalysisInputs;
   constructor(inputs?: AnalysisInputs) {
     this.#physicalInputs = inputs;
+  }
+  #setRead(key: string, next: Observation): void {
+    this.#reads.set(key, next);
+    const { input } = next;
+    this.#exactPaths.add(input.path);
+    if (input.membership !== undefined) {
+      this.#membershipInputs.set(key, input);
+    } else if (isDescendantDirectoryRead(input)) {
+      this.#descendantDirs.add(input.path.replace(/\/$/u, ''));
+    }
+  }
+  #isFileAffected(file: string): boolean {
+    if (this.#exactPaths.has(file)) return true;
+    if (
+      this.#descendantDirs.size > 0 &&
+      hasDescendantDirectoryMatch(this.#descendantDirs, file)
+    )
+      return true;
+    for (const input of this.#membershipInputs.values()) {
+      if (input.membership!.mayChangeWith(file)) return true;
+    }
+    return false;
   }
   #observe(input: AnalysisRead): void {
     this.#recordObservation(observation(input));
@@ -320,7 +475,7 @@ export class EpochInputs {
     const { input } = next;
     if (!isSameObservation(this.#reads.get(input.key), next))
       throw new AnalysisInputDriftError(input.path);
-    this.#reads.set(input.key, next);
+    this.#setRead(input.key, next);
   }
   #validateSynchronousRecord(
     record: DiscoveryRecord,
@@ -362,7 +517,7 @@ export class EpochInputs {
     const selected = new EpochInputs(this.#physicalInputs);
     for (const [key, value] of this.#reads)
       if (value.input.workspaceTopology || paths.has(value.input.path))
-        selected.#reads.set(key, value);
+        selected.#setRead(key, value);
     return selected;
   }
   selectRecords(records: readonly DiscoveryRecord[]): EpochInputs | undefined {
@@ -377,7 +532,7 @@ export class EpochInputs {
         !isSameVersion(record, value)
       )
         return undefined;
-      selected.#reads.set(record.key, value);
+      selected.#setRead(record.key, value);
     }
     return selected;
   }
@@ -385,7 +540,7 @@ export class EpochInputs {
     for (const [key, value] of inputs.#reads) {
       if (!isSameObservation(this.#reads.get(key), value))
         throw new AnalysisInputDriftError(value.input.path);
-      this.#reads.set(key, value);
+      this.#setRead(key, value);
     }
   }
   *governedSourceInputs(): Iterable<{ path: string; version: string }> {
@@ -400,28 +555,37 @@ export class EpochInputs {
     }
   }
   get paths(): ReadonlySet<string> {
-    return new Set(this.#reads.values().map((value) => value.input.path));
+    return this.#exactPaths;
+  }
+  hasAffectedOutput(outputs: ReadonlySet<string>): boolean {
+    if (outputs.size === 0 || this.#reads.size === 0) return false;
+    for (const file of outputs) {
+      if (this.#isFileAffected(file)) return true;
+    }
+    return false;
   }
   affectedOutputs(outputs: ReadonlySet<string>): Set<string> {
-    return new Set(
-      [...outputs].filter((file) =>
-        this.#reads
-          .values()
-          .some((value) => isAffectedByOutput(value.input, file)),
-      ),
-    );
+    const affected = new Set<string>();
+    if (outputs.size === 0 || this.#reads.size === 0) return affected;
+    for (const file of outputs) {
+      if (this.#isFileAffected(file)) affected.add(file);
+    }
+    return affected;
   }
   async assertStable(
     outputs?: ReadonlySet<string>,
     replay: EpochInputReplay = new EpochInputReplay(),
   ): Promise<void> {
-    for (const prior of this.#reads.values()) {
-      const qualified = prior.sourceReceipt
-        ? replay.source(prior.input, this.#physicalInputs)
-        : undefined;
-      const current = qualified ?? (await replay.read(prior.input, prior));
-      requireStable(prior, current, outputs);
-    }
+    await replay.runBindings(async () => {
+      for (const prior of this.#reads.values()) {
+        const qualified = prior.sourceReceipt
+          ? replay.source(prior.input, this.#physicalInputs)
+          : undefined;
+        const next = qualified ?? replay.readDirect(prior.input, prior);
+        const current = isPromiseLike(next) ? await next : next;
+        requireStable(prior, current, outputs);
+      }
+    });
   }
   snapshot(): DiscoveryRecord[] | undefined {
     const result: DiscoveryRecord[] = [];
@@ -433,9 +597,10 @@ export class EpochInputs {
         descriptor: input.descriptor,
         version,
         binding,
-        ...(input.configStamp !== undefined && {
-          configStamp: input.configStamp,
-        }),
+        ...(input.descriptor.kind === 'config-text' &&
+          input.configStamp !== undefined && {
+            configStamp: input.configStamp,
+          }),
       });
     }
     return result;
@@ -469,6 +634,9 @@ export class EpochInputs {
       const read = () => replayDiscoveryRead(record.descriptor);
       const next =
         replay.source(record, this.#physicalInputs) ??
+        (record.descriptor.kind === 'typescript-content'
+          ? replay.readSynchronous(record)
+          : undefined) ??
         (await replay.read(
           { ...record, value: undefined, read },
           record,

@@ -351,6 +351,16 @@ function collectVueDependencies(
         request: graphRequest,
       });
     collectSupportContributions(collection, graphRequest);
+    if (
+      identity !== undefined &&
+      request.runtimeFileNames !== undefined &&
+      request.caches?.subscriptionPlan?.products.includes('runtime-only')
+    ) {
+      request.importAnalysis.prewarmVueRuntimeQueries?.({
+        identity,
+        fileNames: request.runtimeFileNames,
+      });
+    }
     deduplicateFailures(collection);
     return collection;
   });

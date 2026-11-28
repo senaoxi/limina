@@ -3,7 +3,10 @@ import { createVueProjectSemanticIdentity } from '../checker/vue-semantic-identi
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import type { VueQueryResults } from '../core/analysis-cache/vue-contracts';
-import { vueResolutionRequest } from '../core/analysis-cache/vue-graph-facts';
+import {
+  encodeCompilerSourceSyntax,
+  vueResolutionRequest,
+} from '../core/analysis-cache/vue-graph-facts';
 import * as vueIdentity from '../core/analysis-cache/vue-identity';
 import * as vueSchema from '../core/analysis-cache/vue-schema';
 import type { ImportRecord } from '../core/import-analysis/records';
@@ -207,4 +210,135 @@ describe('Vue query reuse within an analysis invocation', () => {
       expect(() => f.cache.snapshot()).toThrow(AnalysisInputDriftError);
     },
   );
+
+  it('reuses compiler-source resolutions and syntax overrides for runtime-source queries across snapshots', () => {
+    const f = fixture();
+    const file = f.path('vue/src/index.ts');
+    const compilerRecord: ImportRecord = {
+      domain: 'typescript',
+      filePath: file,
+      kind: 'static',
+      line: 1,
+      locator: { occurrence: 0, sourceStart: 24, sourceEnd: 36 },
+      specifier: './value.js',
+      compilerRequest: {
+        contextConfig: f.identity.configPath,
+        fileName: file,
+        role: 'import',
+        mode: 99,
+        occurrence: 0,
+        start: 24,
+        end: 36,
+      },
+    };
+    const runtimeTypeImport: ImportRecord = {
+      domain: 'typescript',
+      filePath: file,
+      kind: 'import-type',
+      line: 1,
+      locator: { occurrence: 0, sourceStart: 24, sourceEnd: 36 },
+      specifier: './value.js',
+    };
+    f.cache.vue.query({
+      kind: 'compiler-source',
+      request: [file],
+      identity: f.identity,
+      collect: () => [compilerRecord],
+    });
+    f.cache.vue.query({
+      kind: 'resolution',
+      request: vueResolutionRequest(compilerRecord),
+      identity: f.identity,
+      collect: () => ({
+        framework: 'vue',
+        provenance: 'compiler-request',
+        resolutionMode: '99',
+        semanticSpecifier: './value.js',
+        sourceRecord: compilerRecord,
+        target: {
+          isExternalLibraryImport: false,
+          resolvedBy: 'typescript',
+          resolvedFileName: f.path('vue/src/value.ts'),
+        },
+      }),
+    });
+    const encodedSyntax = encodeCompilerSourceSyntax(
+      [compilerRecord],
+      [runtimeTypeImport],
+    );
+    expect(encodedSyntax).toEqual({
+      mode: 'compiler-source',
+      overrides: [[0, 'import-type', 0]],
+    });
+    f.cache.vue.query({
+      kind: 'runtime-source-syntax',
+      request: [file],
+      identity: f.identity,
+      collect: () => encodedSyntax,
+    });
+    f.cache.vue.query({
+      kind: 'runtime-resolution',
+      request: vueResolutionRequest({
+        domain: 'typescript',
+        filePath: file,
+        kind: 'commonjs',
+        line: 2,
+        locator: { occurrence: 0, sourceStart: 50, sourceEnd: 62 },
+        specifier: './value.js',
+      }),
+      identity: f.identity,
+      collect: () => ({
+        resolutionMode: 'require',
+        target: {
+          isExternalLibraryImport: false,
+          resolvedBy: 'typescript',
+          resolvedFileName: f.path('vue/src/value.ts'),
+        },
+      }),
+    });
+
+    const next = new NativeAnalysisCache('fixture', f.cache.snapshot(), {
+      configVersion: 'fixture-config',
+      liveConfigTimes: f.cache.inputs.configTimes(),
+    });
+    const manager = new VueSemanticContextManager(undefined, next);
+    try {
+      const graph = manager.graphFacts(f.identity)!;
+      expect(graph.runtimeSource(file)).toEqual([runtimeTypeImport]);
+      const projected = graph.runtimeOccurrence(runtimeTypeImport);
+      expect(projected?.resolution.target?.resolvedFileName).toBe(
+        f.path('vue/src/value.ts'),
+      );
+      expect(
+        manager.readExistingCompilerResolution(f.identity, runtimeTypeImport)
+          ?.provenance,
+      ).toBe('direct-source');
+
+      const runtimeCollect = vi.fn(
+        (): VueQueryResults['runtime-resolution'] | undefined => {
+          throw new Error('unexpected runtime-resolution collect');
+        },
+      );
+      const restoredRuntime = manager.query({
+        identity: f.identity,
+        kind: 'runtime-resolution',
+        request: vueResolutionRequest({
+          domain: 'typescript',
+          filePath: file,
+          kind: 'commonjs',
+          line: 2,
+          locator: { occurrence: 0, sourceStart: 50, sourceEnd: 62 },
+          specifier: './value.js',
+        }),
+        collect: runtimeCollect,
+      });
+      expect(runtimeCollect).not.toHaveBeenCalled();
+      expect(restoredRuntime?.resolutionMode).toBe('require');
+      expect(restoredRuntime?.target?.resolvedFileName).toBe(
+        f.path('vue/src/value.ts'),
+      );
+    } finally {
+      manager.dispose();
+    }
+  });
 });

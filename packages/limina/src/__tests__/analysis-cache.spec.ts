@@ -914,6 +914,57 @@ it('compares augmentation membership and environment order before reusing facts'
   }
 });
 
+it('uses the same physical Native roots with or without the cache and honors staged roots', () => {
+  const { file, write } = fixture();
+  write('main.ts', 'import "./physical.js";');
+  write('physical.ts', 'export {};');
+  write('staged.ts', 'export {};');
+  const source = file('main.ts');
+  const input = withCoverage(
+    project(file('tsconfig.json'), [
+      source,
+      file('physical.ts'),
+      file('staged.ts'),
+    ]),
+  );
+  const readFile = ts.sys.readFile;
+  const reader = vi
+    .spyOn(ts.sys, 'readFile')
+    .mockImplementation((path) =>
+      path === source ? 'import "./other-view.js";' : readFile(path),
+    );
+  const target = (
+    project: TypeScriptSemanticProject,
+    analysisCache?: NativeAnalysisCache,
+  ) => {
+    const context = createTypeScriptDependencyContext(project, {
+      analysisCache,
+    });
+    try {
+      expect(context.nativeEvidence?.failures).toEqual([]);
+      const records = context.getImportRecords(source);
+      expect(records).toHaveLength(1);
+      return context.getDependencyFact(records[0]!).resolution.target
+        ?.resolvedFileName;
+    } finally {
+      context.dispose();
+    }
+  };
+  try {
+    expect(target(input)).toBe(file('physical.ts'));
+    const cache = new NativeAnalysisCache('fixture');
+    expect(target(input, cache)).toBe(file('physical.ts'));
+    expect(
+      target({
+        ...input,
+        virtualFiles: new Map([[source, 'import "./staged.js";']]),
+      }),
+    ).toBe(file('staged.ts'));
+  } finally {
+    reader.mockRestore();
+  }
+});
+
 it('replays a native source without opening untouched text and checks edits before publication', async () => {
   const { file, write } = fixture();
   write('a.ts', 'export const a = 1;');

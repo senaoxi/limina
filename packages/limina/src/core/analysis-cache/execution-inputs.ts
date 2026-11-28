@@ -72,6 +72,7 @@ export function retainGraphExecutionInputs(
 
 export interface ExecutionInputScope {
   readonly paths: ReadonlySet<string>;
+  hasAffectedOutput(outputs: ReadonlySet<string>): boolean;
   affectedOutputs(outputs: ReadonlySet<string>): ReadonlySet<string>;
   assertStable(
     except?: ReadonlySet<string>,
@@ -114,6 +115,9 @@ export function graphExecutionInputScope(
   const allPaths = new Set(selected.flatMap((input) => [...input.paths]));
   return {
     paths: allPaths,
+    hasAffectedOutput: (outputs) =>
+      outputs.size > 0 &&
+      selected.some((input) => input.hasAffectedOutput(outputs)),
     affectedOutputs: (outputs) =>
       new Set(selected.flatMap((input) => [...input.affectedOutputs(outputs)])),
     assertStable: (except, replay) =>

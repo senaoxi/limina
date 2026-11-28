@@ -1,6 +1,7 @@
 import { getCheckerAdapter } from '#checkers';
 import type { ResolvedCheckerConfig } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
+import { configFileStamp } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
 import { createHash } from 'node:crypto';
@@ -90,13 +91,31 @@ function getSymlinkTargetKind(
   );
 }
 
+const stampedDigests = new Map<
+  string,
+  { stamp: string; content: ReturnType<typeof digestFile> }
+>();
+
+function stampedDigestFile(logicalPath: string): ReturnType<typeof digestFile> {
+  const before = configFileStamp(logicalPath);
+  if (before !== undefined) {
+    const cached = stampedDigests.get(logicalPath);
+    if (cached !== undefined && cached.stamp === before) return cached.content;
+  }
+  const content = digestFile(logicalPath);
+  if (before !== undefined && before === configFileStamp(logicalPath)) {
+    stampedDigests.set(logicalPath, { stamp: before, content });
+  }
+  return content;
+}
+
 function addSymlinkFileIdentity(options: {
   identity: ConfigDependencyIdentity;
   logicalPath: string;
   targetStats: Stats;
 }): ConfigDependencyIdentity {
   if (!options.targetStats.isFile()) return options.identity;
-  const content = digestFile(options.logicalPath);
+  const content = stampedDigestFile(options.logicalPath);
   return {
     ...options.identity,
     targetHash: content.hash,
@@ -131,7 +150,7 @@ function createFileIdentity(options: {
   logicalPath: string;
   stats: Stats;
 }): ConfigDependencyIdentity {
-  const content = digestFile(options.logicalPath);
+  const content = stampedDigestFile(options.logicalPath);
   return {
     ...options.base,
     hash: content.hash,

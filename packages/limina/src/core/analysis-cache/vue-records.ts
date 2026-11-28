@@ -1,6 +1,7 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeContextRestore } from '../analysis-profile';
+import type { ImportRecord } from '../import-analysis/records';
 import { vueProfileConfigPath } from '../vue-semantic/output-identity';
 import type { NativeAnalysisCache } from './native-cache';
 import { recordCacheHit, recordCacheMiss } from './profile-decisions';
@@ -12,13 +13,17 @@ import type {
   VueQueryResults,
 } from './vue-contracts';
 import {
+  appendVueExecutionInputs,
   bindVueExecutionInputs,
   retainVueExecutionInputs,
 } from './vue-execution-inputs';
 import {
+  hasVueOccurrenceResolution,
+  matchCompilerSourceRecord,
   type VueGraphFactReader,
   VueGraphFacts,
   vueQueryKey,
+  vueResolutionRequest,
 } from './vue-graph-facts';
 import { isVueAnalysisSupported, vueModuleContextId } from './vue-identity';
 import type { VueInputTrace } from './vue-inputs';
@@ -33,6 +38,10 @@ export class VueAnalysisRecords {
   readonly #invalidatedSources = new Set<string>();
   readonly #eligibility = new WeakMap<VueProjectSemanticIdentity, boolean>();
   readonly #executionIdentities = new WeakSet<VueProjectSemanticIdentity>();
+  readonly #boundContexts = new Map<
+    string,
+    { record: VueContextRecord; identity: VueProjectSemanticIdentity }
+  >();
   readonly #previousModuleContexts = new Map<string, VueContextRecord>();
   readonly #graphFacts = new WeakMap<VueContextRecord, VueGraphFacts>();
   readonly #memo = new VueAnalysisMemo();
@@ -120,7 +129,14 @@ export class VueAnalysisRecords {
     record: VueContextRecord | undefined,
   ): void {
     if (record === undefined || this.#executionIdentities.has(identity)) return;
-    bindVueExecutionInputs(identity, this.cache.inputs, record.dependencies);
+    const id = this.#memo.contextId(identity);
+    const bound = this.#boundContexts.get(id);
+    if (bound !== undefined && bound.record === record) {
+      appendVueExecutionInputs(bound.identity, identity);
+    } else {
+      bindVueExecutionInputs(identity, this.cache.inputs, record.dependencies);
+      this.#boundContexts.set(id, { record, identity });
+    }
     this.#executionIdentities.add(identity);
   }
 
@@ -255,10 +271,22 @@ export class VueAnalysisRecords {
       delete this.records[id];
       this.#qualified.delete(id);
     }
+    for (const [id, bound] of this.#boundContexts) {
+      if (recordSourceConfig(bound.record) !== configPath) continue;
+      this.#boundContexts.delete(id);
+    }
   }
 
   trace(identity: VueProjectSemanticIdentity): VueInputTrace | undefined {
     return this.supports(identity) ? this.#state(identity).trace : undefined;
+  }
+
+  existingTrace(
+    identity: VueProjectSemanticIdentity,
+  ): VueInputTrace | undefined {
+    return this.supports(identity)
+      ? this.#existingState(identity)?.trace
+      : undefined;
   }
 
   expect(identity: VueProjectSemanticIdentity | undefined): boolean {
@@ -306,8 +334,73 @@ export class VueAnalysisRecords {
         }
         return result;
       },
+      runtimeOccurrence: (record) => {
+        const result = isCurrent() ? facts.readRuntime(record) : undefined;
+        if (result !== undefined) {
+          this.cache.increment('vueGraphOccurrenceProjections');
+          observer?.metric(
+            'graph.reference-facts.vue.occurrence-projections',
+            scope!,
+            'calls',
+            1,
+          );
+        }
+        return result;
+      },
       source: (file) => (isCurrent() ? facts.source(file) : undefined),
+      runtimeSource: (file) =>
+        isCurrent() ? facts.runtimeSource(file) : undefined,
       support: () => (isCurrent() ? facts.support(isCurrent) : undefined),
+    };
+  }
+
+  readExistingCompilerSource(
+    identity: VueProjectSemanticIdentity,
+    file: string,
+  ): readonly ImportRecord[] | undefined {
+    if (this.cache.inputs.toolchainChanged || !this.supports(identity))
+      return undefined;
+    const context = this.#context(identity);
+    if (context === undefined) return undefined;
+    const key = vueQueryKey('compiler-source', [file]);
+    return this.#memo.read('compiler-source', context.queries[key]);
+  }
+
+  readExistingCompilerResolution(
+    identity: VueProjectSemanticIdentity,
+    record: ImportRecord,
+  ): VueQueryResults['resolution'] | undefined {
+    if (
+      this.cache.inputs.toolchainChanged ||
+      !hasVueOccurrenceResolution(record) ||
+      !this.supports(identity)
+    )
+      return undefined;
+    const context = this.#context(identity);
+    if (context === undefined) return undefined;
+    const sourceKey = vueQueryKey('compiler-source', [record.filePath]);
+    const compilerRecords = this.#memo.read(
+      'compiler-source',
+      context.queries[sourceKey],
+    );
+    if (compilerRecords === undefined) return undefined;
+    const matched = matchCompilerSourceRecord(compilerRecords, record);
+    if (matched === undefined) return undefined;
+    const key = vueQueryKey('resolution', vueResolutionRequest(matched));
+    const entry = context.queries[key];
+    const resolved = this.#memo.read('resolution', entry);
+    if (resolved === undefined) return undefined;
+    const id = this.#memo.contextId(identity);
+    const origin =
+      this.cache.previous?.vueContexts[id]?.queries[key] === entry
+        ? this.cache.previousOrigin
+        : 'invocation-memory';
+    recordCacheHit('vue-query', origin, sourceConfig(identity));
+    this.cache.increment('vueQueryHits');
+    return {
+      ...structuredClone(resolved),
+      provenance: 'direct-source',
+      sourceRecord: structuredClone(record),
     };
   }
 

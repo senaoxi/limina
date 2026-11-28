@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import ts from 'typescript';
 import type { NativeEvidenceContext } from '../../domain/analysis/native-context';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
-import { prepareTypeScriptContentObservation } from '../analysis-cache/epoch-inputs';
+import { preparePhysicalTypeScriptContentObservation } from '../analysis-cache/epoch-inputs';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { BoundedResolutionQueries } from './bounded-resolution-queries';
 import type { TypeScriptSemanticProject } from './contracts';
@@ -17,7 +17,6 @@ import { createNativeObservationContext } from './native-observation-context';
 import { NativeObservationError } from './native-observation-failure';
 
 const require = createRequire(import.meta.url);
-const systemReadFile = ts.sys.readFile;
 
 const compilerImplementations = new WeakMap<
   NativeAnalysisCache,
@@ -70,31 +69,20 @@ export function nativeContextInputs(
 
 function compilerImplementation(cache?: NativeAnalysisCache): string {
   const path = require.resolve('typescript');
-  const stamp =
-    cache !== undefined && ts.sys.readFile === systemReadFile
-      ? configFileStamp(path)
-      : undefined;
-  if (cache === undefined || stamp === undefined)
-    return implementationFingerprint(
-      path,
-      readAnalysisInput(
-        path,
-        () => ts.sys.readFile(path),
-        'typescript-content',
-      ),
-    );
-  const prior = compilerImplementations.get(cache);
-  if (prior?.path === path && prior.stamp === stamp) {
+  const stamp = cache === undefined ? undefined : configFileStamp(path);
+  const prior =
+    cache === undefined ? undefined : compilerImplementations.get(cache);
+  if (stamp !== undefined && prior?.path === path && prior.stamp === stamp) {
     prior.observe();
     return prior.fingerprint;
   }
-  const input = prepareTypeScriptContentObservation(path);
+  const input = preparePhysicalTypeScriptContentObservation(path, stamp);
   input.observe();
   const fingerprint = implementationFingerprint(path, input.value);
-  if (stamp === configFileStamp(path))
+  if (cache !== undefined && input.configStamp !== undefined)
     compilerImplementations.set(cache, {
       path,
-      stamp,
+      stamp: input.configStamp,
       fingerprint,
       observe: input.observe,
     });

@@ -1,6 +1,6 @@
 import { parseCheckerProjectConfigForContext } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { createAnalysisProviders } from '#core';
+import { createAnalysisProviders, planCapabilitySubscriptions } from '#core';
 import {
   mkdir,
   mkdtemp,
@@ -17,12 +17,13 @@ import {
   createUnsupportedVueToolchainCompatibilityError,
   resolveVueSemanticAdapter,
 } from '../checker/vue-semantic-toolchain';
+import { loadConfig } from '../config/loader';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import { collectTypeScriptSourceTextImports } from '../core/import-analysis/typescript-imports';
 import { VueSemanticContextManager } from '../core/vue-semantic/context';
 import { prepareVueSemanticDependencies } from '../core/vue-semantic/preparation';
 import { resolveVueSemanticImport } from '../core/vue-semantic/resolution';
-import { runGraphExportImpl } from '../graph-check/runner';
+import { isRunGraphCheckImpl, runGraphExportImpl } from '../graph-check/runner';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createTestMetricsRecorder } from './helpers/metrics';
@@ -355,6 +356,108 @@ describe('Vue semantic architecture', () => {
     });
     return { ...fixture, config: liminaConfig };
   }
+
+  it.each([
+    { entry: 'index.mts', cache: false },
+    { entry: 'App.vue', cache: true },
+  ])(
+    'resolves a Vue runtime-only request once during Graph Check ($entry, cache $cache)',
+    async ({ entry, cache }) => {
+      const request = 'void require.resolve("#condition");';
+      const fixture = await createFixture({
+        'limina.config.mjs': `export default {scope:{checkers:{'vue-tsc':{include:['tsconfig.json']}}}};`,
+        'pnpm-workspace.yaml': 'packages: []\n',
+        'package.json': JSON.stringify({
+          name: 'fixture',
+          private: true,
+          type: 'module',
+          imports: {
+            '#condition': {
+              import: './src/imported.d.mts',
+              require: './src/required.d.cts',
+            },
+          },
+        }),
+        'src/imported.d.mts': 'export type Mode = "import";',
+        'src/required.d.cts': 'export type Mode = "require";',
+        [`src/${entry}`]:
+          entry === 'App.vue'
+            ? `<script setup lang="ts">${request}</script><template><div/></template>`
+            : `export {}; ${request}`,
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: {
+            module: 'NodeNext',
+            noLib: true,
+            types: [],
+          },
+          files: [`src/${entry}`, 'src/imported.d.mts', 'src/required.d.cts'],
+        }),
+      });
+      const liminaConfig = await loadConfig({
+        configPath: fixture.path('limina.config.mjs'),
+      });
+      const subscriptionPlan = planCapabilitySubscriptions(['graph:check']);
+      const preflight = new LiminaPreflightManager({
+        config: liminaConfig,
+        analysisCache: cache,
+        subscriptionPlan,
+      });
+      const acquire = VueSemanticContextManager.prototype.acquire;
+      const seen = new WeakSet<ReturnType<typeof acquire>>();
+      const resolves = vi.fn();
+      const spy = vi
+        .spyOn(VueSemanticContextManager.prototype, 'acquire')
+        .mockImplementation(function (
+          this: VueSemanticContextManager,
+          identity,
+        ) {
+          const context = acquire.call(this, identity);
+          if (!seen.has(context)) {
+            seen.add(context);
+            const resolve = context.resolveRuntimeModule;
+            vi.spyOn(context, 'resolveRuntimeModule').mockImplementation(
+              (...requestArguments) => {
+                if (requestArguments[1].text === '#condition')
+                  resolves(context.analysisTrace !== undefined);
+                return resolve(...requestArguments);
+              },
+            );
+          }
+          return context;
+        });
+      try {
+        await expect(
+          isRunGraphCheckImpl(liminaConfig, { preflight }),
+        ).resolves.toBe(true);
+        const graph = await preflight.ensureGeneratedGraph();
+        const unit = graph.governedSources
+          .get('vue-tsc')!
+          .get(fixture.path('tsconfig.json'))!;
+        const runtime = preflight.providers.facts
+          .createSubscribedView(subscriptionPlan)
+          .getRuntimeProjectDependencies(unit);
+        const importRecord = expect.objectContaining({
+          filePath: fixture.path('src', entry),
+          kind: 'require-resolve',
+          specifier: '#condition',
+        });
+        expect(runtime.dependencies).toContainEqual(
+          expect.objectContaining({
+            importRecord,
+            referenceRequirement: null,
+            resolutionMode: 'require',
+            resolvedFilePath: fixture.path('src/required.d.cts'),
+          }),
+        );
+        expect(resolves).toHaveBeenCalledOnce();
+        expect(resolves).toHaveBeenCalledWith(cache);
+      } finally {
+        spy.mockRestore();
+        preflight.dispose();
+        await fixture.cleanup();
+      }
+    },
+  );
 
   it.each([false, true])(
     'releases internally owned graph-export contexts after success or failure (%s)',

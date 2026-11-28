@@ -176,13 +176,15 @@ export function bindVueExecutionInputs(
   replay: EpochInputReplay = new EpochInputReplay(),
 ): void {
   const scope = currentScope(identity);
-  for (const dependency of dependencies) {
-    scope.bind(dependencyObservation(inputs, dependency), replay);
-    const input = inputs.records[dependency.inputId];
-    if (input.kind !== 'content') continue;
-    const binding = inputs.observe(input.path, 'binding');
-    scope.bind(dependencyObservation(inputs, binding), replay);
-  }
+  replay.runBindings(() => {
+    for (const dependency of dependencies) {
+      scope.bind(dependencyObservation(inputs, dependency), replay);
+      const input = inputs.records[dependency.inputId];
+      if (input.kind !== 'content') continue;
+      const binding = inputs.observe(input.path, 'binding');
+      scope.bind(dependencyObservation(inputs, binding), replay);
+    }
+  });
 }
 function dependencyObservation(
   inputs: AnalysisInputs,

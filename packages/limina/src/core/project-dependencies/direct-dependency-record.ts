@@ -291,9 +291,10 @@ function isAdmittedDirectTarget(options: {
 export function collectProjectDependencyRecord(
   options: CollectRecordOptions,
 ): void {
-  const projected = options.request.vueGraphFacts?.occurrence(
-    options.importRecord,
-  );
+  const projected =
+    options.request.purpose === 'runtime-source'
+      ? options.request.vueGraphFacts?.runtimeOccurrence(options.importRecord)
+      : options.request.vueGraphFacts?.occurrence(options.importRecord);
   let evidence: CanonicalImportResolutionEvidence;
   try {
     evidence =
@@ -345,12 +346,17 @@ function projectVueEvidence(
   fact: VueGraphOccurrence,
 ) {
   const context = options.request.context;
+  const isRuntimeSource = options.request.purpose === 'runtime-source';
   return lockedCheckerEvidence(
     {
       oxc: null,
       typescript: fact.resolution.target,
       semanticEvidence: {
         ...fact.resolution,
+        ...(isRuntimeSource && {
+          provenance: 'direct-source' as const,
+          sourceRecord: options.importRecord,
+        }),
         identityId: context.vueSemanticIdentity!.id,
       },
     },

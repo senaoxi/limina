@@ -78,16 +78,13 @@ function createOutputProjectionCommandLine(options: {
 }
 
 function projectTypeScriptOutputs(options: {
-  configPath: string;
+  commandLine: ts.ParsedCommandLine;
   fileName: string;
-  fileNames: readonly string[];
-  compilerOptions: ts.CompilerOptions;
-  projectReferences?: readonly ts.ProjectReference[];
 }): string[] {
   try {
     return ts
       .getOutputFileNames(
-        createOutputProjectionCommandLine(options),
+        options.commandLine,
         options.fileName,
         !ts.sys.useCaseSensitiveFileNames,
       )
@@ -154,12 +151,10 @@ function addProjectedOutputs(
 
 function projectInput(options: {
   adapterExtensions: readonly string[];
-  compilerOptions: ts.CompilerOptions;
+  commandLine: ts.ParsedCommandLine;
   configPath: string;
   emitProjection: string | undefined;
   fileNameValue: string;
-  fileNames: readonly string[];
-  projectReferences?: readonly ts.ProjectReference[];
   rootDir: string | undefined;
   state: ManagedOutputProjection;
 }): void {
@@ -182,11 +177,8 @@ function projectInput(options: {
   addProjectedOutputs(
     options.state,
     projectTypeScriptOutputs({
-      compilerOptions: options.compilerOptions,
-      configPath: options.configPath,
+      commandLine: options.commandLine,
       fileName,
-      fileNames: options.fileNames,
-      projectReferences: options.projectReferences,
     }),
   );
 }
@@ -211,9 +203,18 @@ export function collectProjectedOutputs(options: {
     projectedOutputs: new Set(),
     usesBoundedVueDirectory: false,
   };
+  const commandLine = createOutputProjectionCommandLine(options);
   const rootDirectory = getCompilerRootDirectory(options.compilerOptions);
   for (const fileNameValue of options.fileNames) {
-    projectInput({ ...options, fileNameValue, rootDir: rootDirectory, state });
+    projectInput({
+      adapterExtensions: options.adapterExtensions,
+      commandLine,
+      configPath: options.configPath,
+      emitProjection: options.emitProjection,
+      fileNameValue,
+      rootDir: rootDirectory,
+      state,
+    });
   }
   return state;
 }

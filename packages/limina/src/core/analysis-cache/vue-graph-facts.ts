@@ -1,5 +1,9 @@
 import type { ResolvedCheckerModuleName } from '#checkers';
-import type { ImportRecord } from '../import-analysis/records';
+import { isFrameworkRuntimeCandidate } from '../framework-semantic/runtime-dependencies';
+import type {
+  ImportRecord,
+  ImportRecordKind,
+} from '../import-analysis/records';
 import { encodeData } from './data-codec';
 import { analysisHash } from './identity';
 import { occurrenceKey } from './semantic-state';
@@ -18,6 +22,121 @@ export function hasVueOccurrenceResolution(record: ImportRecord): boolean {
   return (
     record.kind !== 'environment-pragma' && record.kind !== 'jsx-import-source'
   );
+}
+
+function compilerRecordMatchKey(record: ImportRecord): string {
+  return `${record.specifier}\0${record.locator.sourceStart}\0${record.locator.sourceEnd}`;
+}
+
+export function indexCompilerSourceRecords(
+  compilerRecords: readonly ImportRecord[],
+): Map<string, ImportRecord | null> {
+  const index = new Map<string, ImportRecord | null>();
+  for (const record of compilerRecords) {
+    if (
+      record.compilerRequest === undefined ||
+      record.locator.sourceStart < 0 ||
+      record.configurationSource !== undefined
+    )
+      continue;
+    const key = compilerRecordMatchKey(record);
+    index.set(key, index.has(key) ? null : record);
+  }
+  return index;
+}
+
+const compilerRecordIndexes = new WeakMap<
+  readonly ImportRecord[],
+  Map<string, ImportRecord | null>
+>();
+
+export function matchCompilerSourceRecord(
+  compilerRecords: readonly ImportRecord[],
+  record: ImportRecord,
+): ImportRecord | undefined {
+  if (
+    record.compilerRequest !== undefined ||
+    record.configurationSource !== undefined ||
+    isFrameworkRuntimeCandidate(record)
+  )
+    return undefined;
+  let index = compilerRecordIndexes.get(compilerRecords);
+  if (index === undefined) {
+    index = indexCompilerSourceRecords(compilerRecords);
+    compilerRecordIndexes.set(compilerRecords, index);
+  }
+  return index.get(compilerRecordMatchKey(record)) ?? undefined;
+}
+
+export function physicalCompilerSourceRecords(
+  compilerRecords: readonly ImportRecord[],
+): ImportRecord[] {
+  return compilerRecords
+    .filter(
+      (record) =>
+        record.locator.sourceStart >= 0 &&
+        record.configurationSource === undefined,
+    )
+    .map((record) => ({
+      domain: record.domain,
+      filePath: record.filePath,
+      kind: record.kind,
+      line: record.line,
+      locator: { ...record.locator },
+      specifier: record.specifier,
+    }));
+}
+
+export function encodeCompilerSourceSyntax(
+  compilerRecords: readonly ImportRecord[],
+  syntaxRecords: ImportRecord[],
+): VueQueryResults['runtime-source-syntax'] {
+  const physical = physicalCompilerSourceRecords(compilerRecords);
+  if (physical.length !== syntaxRecords.length)
+    return { mode: 'explicit', records: syntaxRecords };
+  const overrides: [number, ImportRecordKind, number][] = [];
+  for (const [index, left] of physical.entries()) {
+    const right = syntaxRecords[index]!;
+    if (
+      left.domain !== right.domain ||
+      left.filePath !== right.filePath ||
+      left.line !== right.line ||
+      left.specifier !== right.specifier ||
+      left.locator.sourceStart !== right.locator.sourceStart ||
+      left.locator.sourceEnd !== right.locator.sourceEnd ||
+      right.configurationSource !== undefined
+    ) {
+      return { mode: 'explicit', records: syntaxRecords };
+    }
+    if (
+      left.kind !== right.kind ||
+      left.locator.occurrence !== right.locator.occurrence
+    ) {
+      overrides.push([index, right.kind, right.locator.occurrence]);
+    }
+  }
+  return overrides.length === 0
+    ? { mode: 'compiler-source' }
+    : { mode: 'compiler-source', overrides };
+}
+
+export function applyCompilerSourceSyntax(
+  compilerRecords: readonly ImportRecord[],
+  syntax: Extract<
+    VueQueryResults['runtime-source-syntax'],
+    { mode: 'compiler-source' }
+  >,
+): ImportRecord[] {
+  const records = physicalCompilerSourceRecords(compilerRecords);
+  if (syntax.overrides !== undefined) {
+    for (const [index, kind, occurrence] of syntax.overrides) {
+      const target = records[index];
+      if (target === undefined) continue;
+      target.kind = kind;
+      target.locator.occurrence = occurrence;
+    }
+  }
+  return records;
 }
 
 export function vueResolutionRequest(
@@ -55,7 +174,9 @@ export interface VueSupportFileIndex
 
 export interface VueGraphFactReader {
   occurrence(record: ImportRecord): VueGraphOccurrence | undefined;
+  runtimeOccurrence(record: ImportRecord): VueGraphOccurrence | undefined;
   source(file: string): ImportRecord[] | undefined;
+  runtimeSource(file: string): ImportRecord[] | undefined;
   support(): VueSupportFileIndex | undefined;
 }
 
@@ -69,6 +190,10 @@ interface BoundOccurrence {
  * Each graph collection still classifies the current runtime file and owns its outputs. */
 export class VueGraphFacts {
   readonly #bindings = new Map<string, BoundOccurrence>();
+  readonly #compilerIndexes = new Map<
+    string,
+    Map<string, ImportRecord | null> | null
+  >();
 
   readonly #context: VueContextRecord;
   readonly #memo: VueAnalysisMemo;
@@ -83,9 +208,53 @@ export class VueGraphFacts {
     this.#memo = memo;
   }
 
+  #readCompilerSource(file: string): readonly ImportRecord[] | undefined {
+    const key = vueQueryKey('compiler-source', [file]);
+    return this.#memo.read('compiler-source', this.#context.queries[key]);
+  }
+
+  #compilerIndex(file: string): Map<string, ImportRecord | null> | null {
+    const cached = this.#compilerIndexes.get(file);
+    if (cached !== undefined) return cached;
+    const records = this.#readCompilerSource(file);
+    const indexed =
+      records === undefined ? null : indexCompilerSourceRecords(records);
+    this.#compilerIndexes.set(file, indexed);
+    return indexed;
+  }
+
   source(file: string): ImportRecord[] | undefined {
     const key = vueQueryKey('compiler-source', [file]);
     return this.#memo.decode('compiler-source', this.#context.queries[key]);
+  }
+
+  runtimeSource(file: string): ImportRecord[] | undefined {
+    const key = vueQueryKey('runtime-source-syntax', [file]);
+    const syntax = this.#memo.read(
+      'runtime-source-syntax',
+      this.#context.queries[key],
+    );
+    if (syntax === undefined) return undefined;
+    if (syntax.mode === 'explicit') return structuredClone(syntax.records);
+    const compiler = this.#readCompilerSource(file);
+    return compiler === undefined
+      ? undefined
+      : applyCompilerSourceSyntax(compiler, syntax);
+  }
+
+  readRuntime(record: ImportRecord): VueGraphOccurrence | undefined {
+    if (
+      record.compilerRequest !== undefined ||
+      record.configurationSource !== undefined ||
+      isFrameworkRuntimeCandidate(record) ||
+      !hasVueOccurrenceResolution(record)
+    )
+      return undefined;
+    const matched =
+      this.#compilerIndex(record.filePath)?.get(
+        compilerRecordMatchKey(record),
+      ) ?? undefined;
+    return this.read(matched ?? record);
   }
 
   support(isCurrent: () => boolean): ReturnType<VueGraphFactReader['support']> {

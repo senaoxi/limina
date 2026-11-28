@@ -1,3 +1,4 @@
+import { PathBindingReplay } from '../analysis-cache/directory-fingerprint';
 import type {
   ProjectDependencyCollection,
   ProjectDependencyRequest,
@@ -58,18 +59,33 @@ export function collectRuntimeProjectDependencies(
     const native = resolver?.getNativeContext(sharedNativeContext);
     if (native !== undefined && sharedNativeContext === undefined)
       registerNativeConfigContext(request, native);
-    const semanticRequest = {
-      ...request,
-      typeScriptSemanticContext: native,
-      runtimeSourceResolver: resolver,
-      projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(request),
+    const collectFiles = () => {
+      const vueIdentity =
+        request.context.semanticAuthority.family === 'vue'
+          ? request.context.vueSemanticIdentity
+          : undefined;
+      const semanticRequest = {
+        ...request,
+        typeScriptSemanticContext: native,
+        runtimeSourceResolver: resolver,
+        vueGraphFacts:
+          vueIdentity === undefined
+            ? undefined
+            : request.importAnalysis.restoreVueGraphFacts?.(vueIdentity),
+        projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(request),
+      };
+      for (const fileName of runtimeFileNames)
+        collectProjectDependencyFile({
+          collection,
+          fileName,
+          request: semanticRequest,
+        });
     };
-    for (const fileName of runtimeFileNames)
-      collectProjectDependencyFile({
-        collection,
-        fileName,
-        request: semanticRequest,
-      });
+    if (request.context.semanticAuthority.family === 'vue') {
+      new PathBindingReplay({ reuseLeafBindings: true }).run(collectFiles);
+    } else {
+      collectFiles();
+    }
   } finally {
     resolver?.releaseProgram();
   }

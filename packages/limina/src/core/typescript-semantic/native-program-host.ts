@@ -1,6 +1,8 @@
+import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'node:path';
-import type ts from 'typescript';
+import ts from 'typescript';
+import { preparePhysicalTypeScriptContentObservation } from '../analysis-cache/epoch-inputs';
 import type {
   BoundedResolutionQueries,
   CallbackRequest,
@@ -283,6 +285,27 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
   // are bound to the candidate plan and may materialize during this command.
   observeNativeHostInputs(base);
   applyNativeVirtualInputs(base, input.project.virtualFiles);
+  const readFile = base.readFile;
+  // The stock bounded Program owns its root source bytes. The resolution host
+  // and staged source views keep their independent readers.
+  if (
+    input.compiler === ts &&
+    input.project.admissionMode === 'coverage-bounded'
+  ) {
+    base.readFile = (file) => {
+      if (
+        (input.project.virtualFiles?.size ?? 0) !== 0 ||
+        !input.frontier.isProjectRoot(file)
+      )
+        return readFile(file);
+      const source = preparePhysicalTypeScriptContentObservation(
+        file,
+        configFileStamp(file),
+      );
+      source.observe();
+      return source.value;
+    };
+  }
   const parentBase =
     input.collectSyntaxParents === true
       ? input.compiler.createCompilerHost(input.project.options, true)
@@ -306,6 +329,7 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
       : base;
   const host: NativeProgramHost = {
     ...base,
+    readFile,
     resolveRuntimeModule: (request, resolutionHost) =>
       resolveNativeModule(input.compiler, request, resolutionHost),
     getSourceFile: (...arguments_) =>

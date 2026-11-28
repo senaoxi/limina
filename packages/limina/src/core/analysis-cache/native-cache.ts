@@ -1,3 +1,4 @@
+import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import ts from 'typescript';
 import type { ImportRecord } from '../import-analysis/records';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
@@ -357,7 +358,7 @@ export class NativeAnalysisCache {
         );
         const isWitnessed =
           witnessed === undefined
-            ? ts.sys.readFile(file) === text
+            ? readPhysicalTypeScriptContent(file) === text
             : witnessed === version;
         if (!isWitnessed) throw new AnalysisInputDriftError(file);
       }

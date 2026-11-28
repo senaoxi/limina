@@ -73,6 +73,9 @@ export function createImportAnalysisContext(
       disposeOwnedManager(vue);
     },
     ...resolution,
-    ...createVueDependencyObserver(vue.manager),
+    ...createVueDependencyObserver(
+      vue.manager,
+      resolution.prepareCheckerSemanticDependencies,
+    ),
   };
 }

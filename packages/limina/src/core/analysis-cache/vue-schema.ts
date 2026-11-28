@@ -122,6 +122,18 @@ const preparation = z.object({
     z.object({ generatedFilePath: text, semanticSpecifier: text }),
   ),
 });
+const nonNegativeInteger = z.number().int().nonnegative();
+const syntaxOverride = z.tuple([nonNegativeInteger, text, nonNegativeInteger]);
+const runtimeSourceSyntax = z.discriminatedUnion('mode', [
+  z.strictObject({
+    mode: z.literal('compiler-source'),
+    overrides: z.array(syntaxOverride).optional(),
+  }),
+  z.strictObject({
+    mode: z.literal('explicit'),
+    records: z.array(occurrenceSchema),
+  }),
+]);
 const schemas = {
   'request-inventory': z.object({
     complete: z.boolean(),
@@ -141,6 +153,11 @@ const schemas = {
   preparation,
   'runtime-preparation': preparation.extend({
     facts: z.array(z.union([compilerFact, runtimeFact])),
+  }),
+  'runtime-source-syntax': runtimeSourceSyntax,
+  'runtime-resolution': z.strictObject({
+    resolutionMode: z.enum(['default', 'import', 'require']),
+    target: target.nullable(),
   }),
   resolution: z.object({
     framework: z.literal('vue'),
@@ -214,6 +231,8 @@ const querySchema = z.object({
     'compiler-source',
     'preparation',
     'runtime-preparation',
+    'runtime-source-syntax',
+    'runtime-resolution',
     'resolution',
     'evidence',
     'dependency-observation',

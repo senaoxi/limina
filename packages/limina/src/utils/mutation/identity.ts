@@ -179,38 +179,62 @@ export async function captureNodeIdentity(options: {
     : captureExistingNodeIdentity({ ...options, stats });
 }
 
-async function visitDirectoryEntry(options: {
-  authority: MutationAuthority;
-  entries: Map<string, MutationNodeIdentity>;
-  entryPath: string;
-}): Promise<void> {
-  const identity = await captureNodeIdentity({
-    authority: options.authority,
-    path: options.entryPath,
-  });
-  options.entries.set(options.entryPath, identity);
+const snapshotEntryConcurrency = 16;
 
-  if (identity.kind === 'directory') {
-    await walkDirectorySubtree({
-      authority: options.authority,
-      entries: options.entries,
-      rootPath: options.entryPath,
-    });
+async function readDirectoryEntryPaths(rootPath: string): Promise<string[]> {
+  const entryPaths: string[] = [];
+  const directory = await opendir(rootPath);
+  for await (const entry of directory) {
+    entryPaths.push(path.join(rootPath, entry.name));
   }
+  return entryPaths;
 }
 
 export async function walkDirectorySubtree(options: {
   authority: MutationAuthority;
   entries: Map<string, MutationNodeIdentity>;
   rootPath: string;
+  verifiedDirectories: Map<string, boolean>;
 }): Promise<void> {
-  const directory = await opendir(options.rootPath);
+  const pendingEntries = await readDirectoryEntryPaths(options.rootPath);
+  const completed = Promise.withResolvers<void>();
+  let nextEntry = 0;
+  let active = 0;
+  let failure: { error: unknown } | undefined;
 
-  for await (const entry of directory) {
-    await visitDirectoryEntry({
-      authority: options.authority,
-      entries: options.entries,
-      entryPath: path.join(options.rootPath, entry.name),
-    });
+  async function visit(entryPath: string): Promise<void> {
+    try {
+      const identity = await captureNodeIdentity({
+        authority: options.authority,
+        path: entryPath,
+      });
+      options.entries.set(entryPath, identity);
+      if (failure === undefined && identity.kind === 'directory') {
+        options.verifiedDirectories.set(entryPath, true);
+        const children = await readDirectoryEntryPaths(entryPath);
+        for (const child of children) pendingEntries.push(child);
+      }
+    } catch (error) {
+      failure ??= { error };
+    } finally {
+      active -= 1;
+      schedule();
+    }
   }
+
+  function schedule(): void {
+    while (failure === undefined && active < snapshotEntryConcurrency) {
+      const entryPath = pendingEntries[nextEntry];
+      if (entryPath === undefined) break;
+      nextEntry += 1;
+      active += 1;
+      visit(entryPath);
+    }
+    if (active > 0) return;
+    if (failure === undefined) completed.resolve();
+    else completed.reject(failure.error);
+  }
+
+  schedule();
+  return completed.promise;
 }

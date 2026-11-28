@@ -1,5 +1,5 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
-import { toRelativePath } from '#utils/path';
+import { isInsideNodeModules, toRelativePath } from '#utils/path';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../import-graph/declaration-reference-evidence';
@@ -90,15 +90,20 @@ export function collectLockedProjectFacts(options: {
   declarationContexts: DeclarationContextDecision[];
 } {
   const facts: CheckerDependencyFact[] = [];
+  const context = createAutoProjectSemanticContext({
+    authority: options.state.semanticAuthority,
+    project: options.project,
+    workspaceSourceBoundary: options.workspaceSourceBoundary,
+  });
   const collection = readReferenceGraphFacts({
     compilationObligationScope: 'generated-declaration-project-v1',
     caches: options.caches,
-    context: createAutoProjectSemanticContext({
-      authority: options.state.semanticAuthority,
-      project: options.project,
-      workspaceSourceBoundary: options.workspaceSourceBoundary,
-    }),
+    context,
     importAnalysis: options.importAnalysis,
+    runtimeFileNames:
+      context.semanticAuthority.family === 'vue'
+        ? context.fileNames.filter((file) => !isInsideNodeModules(file))
+        : undefined,
   });
   const nativeFailures = collection.nativeEvidence?.failures ?? [];
   const run = coreCollectionRun(options.caches);

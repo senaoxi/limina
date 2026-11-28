@@ -15,9 +15,9 @@ export function hasConflict(
   active: Reservation,
   pending: Reservation,
 ): boolean {
-  return [
-    pending.reads.affectedOutputs(active.writes).size > 0,
-    active.reads.affectedOutputs(pending.writes).size > 0,
-    !pending.writes.isDisjointFrom(active.writes),
-  ].some(Boolean);
+  return (
+    pending.reads.hasAffectedOutput(active.writes) ||
+    active.reads.hasAffectedOutput(pending.writes) ||
+    !pending.writes.isDisjointFrom(active.writes)
+  );
 }

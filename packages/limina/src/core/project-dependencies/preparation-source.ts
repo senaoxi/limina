@@ -166,11 +166,27 @@ function collectVueSourceEvidence(
 ): SourceEvidence | null {
   const { request, fileName } = options;
   if (
-    request.purpose === 'runtime-source' ||
     request.context.semanticAuthority.family !== 'vue' ||
     !isTypeScriptSemanticSource(fileName)
   )
     return null;
+  if (request.purpose === 'runtime-source') {
+    if (request.context.virtualFiles?.has(fileName)) return null;
+    const records =
+      request.vueGraphFacts?.runtimeSource(fileName) ??
+      request.importAnalysis.collectCheckerRuntimeSourceRecords?.({
+        context: {
+          checkerPresets: [],
+          extensions: [...request.context.extensions],
+          semanticFamily: 'vue',
+          vueSemanticIdentity: request.context.vueSemanticIdentity,
+        },
+        filePath: fileName,
+      });
+    return records === undefined
+      ? null
+      : { filePath: fileName, diagnostics: [], records: [...records] };
+  }
   const records =
     request.vueGraphFacts?.source(fileName) ??
     request.importAnalysis.collectCheckerSourceRecords?.({

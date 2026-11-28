@@ -30,7 +30,11 @@ export function isFrameworkRuntimeCandidate(record: ImportRecord): boolean {
   return ['commonjs', 'require-resolve', 'jsdoc-import'].includes(record.kind);
 }
 
-function formatFrameworkRuntimeMode(mode: ts.ResolutionMode): string {
+export type FrameworkRuntimeResolutionMode = 'default' | 'import' | 'require';
+
+function formatFrameworkRuntimeMode(
+  mode: ts.ResolutionMode,
+): FrameworkRuntimeResolutionMode {
   if (mode === undefined) return 'default';
   return mode === ts.ModuleKind.CommonJS ? 'require' : 'import';
 }
@@ -47,7 +51,10 @@ export function resolveFrameworkRuntimeOccurrence(
   options: RuntimeAdapter & {
     occurrence: ImportRecord;
   },
-): { target: ResolvedCheckerModuleName | null; resolutionMode: string } {
+): {
+  target: ResolvedCheckerModuleName | null;
+  resolutionMode: FrameworkRuntimeResolutionMode;
+} {
   const { occurrence, program } = options;
   const source = program.getSourceFile(occurrence.filePath);
   if (source === undefined)
