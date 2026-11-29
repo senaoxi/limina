@@ -82,6 +82,9 @@
   "[markdown]": {
     "editor.defaultFormatter": "esbenp.prettier-vscode"
   },
+  // Match GitHub's soft line-break behavior in Markdown previews.
+  "markdown.preview.breaks": false,
+  "markdown-preview-enhanced.breakOnSingleNewLine": false,
   "[yaml]": {
     "editor.defaultFormatter": "esbenp.prettier-vscode"
   },

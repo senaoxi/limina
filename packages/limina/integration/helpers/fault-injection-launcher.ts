@@ -738,6 +738,7 @@ async function main(): Promise<void> {
         },
         outro: (message) => flow.outro(message),
       },
+      commandText(arguments_.command),
       async () => {
         const options: RunPipelineOptions = {
           checkIssueReport: {

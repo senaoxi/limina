@@ -747,10 +747,10 @@ describe('runExecutionTasks', () => {
 
       const output = chunks.join('');
 
-      expect(output).toContain('◇      graph check\n');
-      expect(output).toContain('◇      source\n');
+      expect(output).toContain('◇    graph check\n');
+      expect(output).toContain('◇    source\n');
       expect(output).toContain(
-        `${green('◆')}        source graph routes (5ms)\n`,
+        `${green('◆')}      source graph routes (5ms)\n`,
       );
       expect(output).toMatch(/graph check \((?:<?\d+ms|\d+\.\d+s) total\)/u);
       expect(output).not.toContain('stats replay should stay hidden');
@@ -777,9 +777,7 @@ describe('runExecutionTasks', () => {
         ],
       });
 
-      expect(chunks.join('')).toContain(
-        '◇      b (skipped after "a" failed)\n',
-      );
+      expect(chunks.join('')).toContain('◇    b (skipped after "a" failed)\n');
     });
   });
 

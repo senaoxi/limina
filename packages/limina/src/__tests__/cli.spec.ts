@@ -436,7 +436,7 @@ describe('limina CLI', () => {
     const close = vi.fn().mockRejectedValue(closeError);
 
     await expect(
-      runCheckWithCliFlowCleanup({ close, outro }, async () => {
+      runCheckWithCliFlowCleanup({ close, outro }, 'limina check', async () => {
         throw primaryError;
       }),
     ).rejects.toBe(primaryError);
@@ -454,7 +454,11 @@ describe('limina CLI', () => {
     const close = vi.fn().mockRejectedValue(closeError);
 
     await expect(
-      runCheckWithCliFlowCleanup({ close, outro }, async () => true),
+      runCheckWithCliFlowCleanup(
+        { close, outro },
+        'limina check',
+        async () => true,
+      ),
     ).rejects.toBe(closeError);
 
     expect(outro).toHaveBeenCalledWith('limina check passed');
@@ -522,7 +526,9 @@ describe('limina CLI', () => {
       }
 
       const output = stripAnsi(`${stdout}\n${stderr}`);
-      expect(output).toContain('limina check failed');
+      expect(output).toMatch(/^\[start\] limina check demo$/mu);
+      expect(output).not.toContain('pipeline: demo');
+      expect(output).toMatch(/^\[done\] limina check demo failed$/mu);
       expect(output.match(/limina failed:/gu)).toHaveLength(1);
     } finally {
       await rm(rootDirectory, { force: true, recursive: true });
@@ -587,7 +593,7 @@ describe('limina CLI', () => {
       expect(output).toContain(
         'Pipeline "demo" must contain at least one step.',
       );
-      expect(output).not.toContain('limina check failed');
+      expect(output).not.toMatch(/^\[(?:start|done)\] limina check/mu);
       expect(await readFile(snapshotPath, 'utf8')).toBe(previousSnapshot);
     } finally {
       await rm(rootDirectory, { force: true, recursive: true });

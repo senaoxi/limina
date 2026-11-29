@@ -1,9 +1,4 @@
 export { defineConfig } from '#config/define';
-export {
-  CancelledFailure,
-  ConfigError as ConfigurationError,
-  ExecutionFailure,
-} from './domain/validation/errors';
 
 export type {
   GovernanceIssue,

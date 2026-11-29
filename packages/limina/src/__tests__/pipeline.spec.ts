@@ -827,9 +827,8 @@ describe('runPipeline', () => {
         true,
       );
 
-      expect(
-        chunks.some((chunk) => chunk.includes('[start] default check')),
-      ).toBe(true);
+      expect(chunks).toContain('[start] workspace validate\n');
+      expect(chunks.join('')).not.toContain('default check');
       expect(
         chunks.some((chunk) =>
           chunk.includes('build checker execution: (none)'),
@@ -848,9 +847,6 @@ describe('runPipeline', () => {
       ).toBe(true);
       expect(
         chunks.some((chunk) => chunk.includes('[start] graph check')),
-      ).toBe(true);
-      expect(
-        chunks.some((chunk) => chunk.includes('[pass] default check')),
       ).toBe(true);
       expect(
         chunks.some((chunk) => chunk.includes('[start] checker build')),
@@ -892,16 +888,16 @@ describe('runPipeline', () => {
       ]);
 
       const output = chunks.join('');
-      expect(output).toContain('◇      checker build\n');
-      expect(output).toContain('◇      graph check\n');
-      expect(output).toContain('◇      source check\n');
-      expect(output).toContain('◇      proof check\n');
+      expect(output).toContain('◇    checker build\n');
+      expect(output).toContain('◇    graph check\n');
+      expect(output).toContain('◇    source check\n');
+      expect(output).toContain('◇    proof check\n');
       expect(output).toContain('core analyze');
-      expect(output).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {6}prepare reference graph\n/u);
+      expect(output).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {4}prepare reference graph\n/u);
       expect(output).toMatch(
-        /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {8}materialize complete reference graph\n/u,
+        /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {6}materialize complete reference graph\n/u,
       );
-      expect(output).toContain('◇      checker typecheck\n');
+      expect(output).toContain('◇    checker typecheck\n');
       expect(generatedGraphProvider).toHaveBeenCalledTimes(1);
     } finally {
       releaseGeneratedGraph.resolve();
@@ -937,9 +933,6 @@ describe('runPipeline', () => {
         true,
       );
 
-      expect(
-        chunks.some((chunk) => chunk.includes('[pass] pipeline: demo')),
-      ).toBe(true);
       expect(
         chunks.filter((chunk) => chunk.includes('[pass] command:')).length,
       ).toBe(2);
@@ -1304,7 +1297,7 @@ describe('runPipeline', () => {
         true,
       );
 
-      expect(chunks.some((chunk) => chunk.includes('◇      command: '))).toBe(
+      expect(chunks.some((chunk) => chunk.includes('◇    command: '))).toBe(
         true,
       );
       expect(chunks.some((chunk) => chunk.includes('command detail'))).toBe(
@@ -1315,7 +1308,7 @@ describe('runPipeline', () => {
       ).toBe(false);
       expect(chunks.some((chunk) => chunk.includes('\u{1B}[J'))).toBe(true);
       expect(
-        chunks.some((chunk) => chunk.includes(`${green('◆')}      command: `)),
+        chunks.some((chunk) => chunk.includes(`${green('◆')}    command: `)),
       ).toBe(true);
     } finally {
       await fixture.cleanup();
@@ -1385,9 +1378,6 @@ describe('runPipeline', () => {
       expect(chunks.some((chunk) => chunk.includes('[fail] command:'))).toBe(
         true,
       );
-      expect(
-        chunks.some((chunk) => chunk.includes('[fail] pipeline blocked: demo')),
-      ).toBe(true);
       expect(chunks.some((chunk) => chunk.includes('[skip] command:'))).toBe(
         true,
       );
@@ -1473,112 +1463,44 @@ describe('runPipeline', () => {
     }
   });
 
-  it.each([
-    {
-      expected: true,
-      result: 'passed',
-      steps: [
-        {
-          args: ['-e', 'process.exit(0)'],
-          command: process.execPath,
-          type: 'command' as const,
-        },
-      ],
-    },
-    {
-      expected: false,
-      result: 'blocked',
-      steps: [
-        {
-          args: ['-e', 'process.exit(1)'],
-          command: process.execPath,
-          type: 'command' as const,
-        },
-        {
-          args: ['-e', 'process.exit(0)'],
-          command: process.execPath,
-          type: 'command' as const,
-        },
-      ],
-    },
-  ])(
-    'keeps committed $result authoritative when parent projection and warning fail',
-    async ({ expected, result, steps }) => {
-      const fixture = await createConfig();
-      fixture.config.pipelines = { demo: steps };
-      const plan = createExecutionPlan(fixture.config, 'demo');
-      const recorder = createCheckRunRecorder({
-        command: 'limina check demo',
-        plannedTasks: plan.tasks,
-        rootDir: fixture.config.rootDir,
+  it('preserves the completed check when capability reporting and its warning fail', async () => {
+    const fixture = await createConfig();
+    const { flow } = createFlow();
+    const plan = createDefaultExecutionPlan(fixture.config);
+    const recorder = createCheckRunRecorder({
+      command: 'limina check',
+      plannedTasks: plan.tasks,
+      rootDir: fixture.config.rootDir,
+    });
+    vi.spyOn(flow, 'info').mockImplementation((message) => {
+      if (message.startsWith('checker capability summary:'))
+        throw new Error('capability reporter failed');
+    });
+    const warning = vi.spyOn(process.stderr, 'write').mockImplementation(() => {
+      throw new Error('warning reporter failed');
+    });
+    try {
+      await expect(
+        runDefaultCheck(fixture.config, {
+          checkRunRecorder: recorder,
+          executionPlan: plan,
+          flow,
+        }),
+      ).resolves.toBe(true);
+      expect(warning).toHaveBeenCalledWith(
+        expect.stringContaining('capability reporter failed'),
+      );
+      expect(
+        await readCheckIssueSnapshot(fixture.config.rootDir),
+      ).toMatchObject({
+        run: { result: 'passed' },
+        status: 'completed',
       });
-      const finish = vi.spyOn(recorder, 'finish');
-      const taskNode = {
-        block() {},
-        child() {
-          return taskNode;
-        },
-        children() {
-          return [];
-        },
-        fail() {},
-        pass() {},
-        skip() {},
-        start() {},
-      };
-      const parentNode = {
-        fail() {
-          throw new Error('parent projection failed');
-        },
-        pass() {
-          throw new Error('parent projection failed');
-        },
-      };
-      const flow = {
-        start: () => parentNode,
-        tree: () => taskNode,
-      } as unknown as LiminaFlowReporter;
-      const warning = vi
-        .spyOn(process.stderr, 'write')
-        .mockImplementation(() => {
-          throw new Error('warning reporter failed');
-        });
-      const previousExitCode = process.exitCode;
-      process.exitCode = 23;
-
-      try {
-        await writeNotRunCheckIssueSnapshot({
-          artifactNamespace: createLiminaArtifactNamespace({
-            generation: 0,
-            rootDir: fixture.config.rootDir,
-          }),
-          command: 'limina check demo',
-          rootDir: fixture.config.rootDir,
-          run: recorder.getRunSummary(),
-        });
-        await expect(
-          runPipeline(fixture.config, 'demo', {
-            checkRunRecorder: recorder,
-            executionPlan: plan,
-            flow,
-          }),
-        ).resolves.toBe(expected);
-
-        expect(
-          await readCheckIssueSnapshot(fixture.config.rootDir),
-        ).toMatchObject({
-          run: { result },
-          status: 'completed',
-        });
-        expect(finish).toHaveBeenCalledTimes(1);
-        expect(process.exitCode).toBe(23);
-      } finally {
-        process.exitCode = previousExitCode;
-        warning.mockRestore();
-        await fixture.cleanup();
-      }
-    },
-  );
+    } finally {
+      warning.mockRestore();
+      await fixture.cleanup();
+    }
+  });
 });
 
 describe('fixed default tasks', () => {

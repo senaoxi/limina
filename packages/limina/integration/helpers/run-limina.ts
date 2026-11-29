@@ -39,6 +39,7 @@ export interface RunLiminaOptions {
   };
   env?: NodeJS.ProcessEnv;
   fixtureName: string;
+  onOutput?: (chunk: string) => void;
   inheritParentEnv?: boolean;
   timeout?: number;
 }
@@ -272,9 +273,11 @@ function runLiminaWithDependencies(
 
     const onStdout = (chunk: string): void => {
       stdout += chunk;
+      options.onOutput?.(chunk);
     };
     const onStderr = (chunk: string): void => {
       stderr += chunk;
+      options.onOutput?.(chunk);
     };
 
     const settle = (complete: () => void): void => {

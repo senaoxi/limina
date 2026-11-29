@@ -188,7 +188,7 @@ A named pipeline loads the config once with `command: 'check'`. Its `package:che
 
 ## Public API
 
-The public `limina` entry exports `defineConfig`, config and issue types, and validation error classes.
+The `limina` root entry exports `defineConfig` at runtime. Use `import type` to import configuration and governance issue types such as `LiminaConfig` and `GovernanceIssue`.
 
 ## Configuration structure {#configuration-structure}
 

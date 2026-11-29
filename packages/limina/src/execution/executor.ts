@@ -73,10 +73,7 @@ function createFlowNodes(options: {
   const nodes: SchedulerContext['flowNodes'] = new Map();
   if (options.execution.flow === undefined) return nodes;
   for (const task of options.tasks) {
-    nodes.set(
-      task.id,
-      options.execution.flow.tree(formatFlowTaskName(task), { depth: 1 }),
-    );
+    nodes.set(task.id, options.execution.flow.tree(formatFlowTaskName(task)));
   }
   return nodes;
 }
