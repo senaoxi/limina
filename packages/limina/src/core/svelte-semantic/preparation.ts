@@ -224,44 +224,40 @@ function prepareUnchecked(
     generated,
     managedOutputLookup: options.managedOutputLookup,
     project: options.project,
-    resolved: projected.resolved.map((item) => ({
-      ...item,
-      ...(!(
-        !options.project.options.noResolve &&
-        item.candidate.sourceRecord.compilerRequest?.role === 'import' &&
-        item.target?.resolvedBy === 'checker-source' &&
-        item.candidate.provenance === 'strict-source-map'
-      ) && {
-        target: createSvelteModuleTarget(
-          requests.find((request) => request.literal === item.candidate.literal)
-            ?.raw?.resolvedModule,
-          options.toolchain.tsModule,
-        ),
-        resolutionMode: String(
-          requests.find((request) => request.literal === item.candidate.literal)
-            ?.mode,
-        ),
-      }),
+    resolved: projected.resolved.map((item) => {
       // Component schedules retain the adapter's source-consumption contract;
       // a TypeScript declaration surrogate is not a native implementation input.
-      compilationObligation:
+      if (
         !options.project.options.noResolve &&
         item.candidate.sourceRecord.compilerRequest?.role === 'import' &&
         item.target?.resolvedBy === 'checker-source' &&
         item.candidate.provenance === 'strict-source-map'
-          ? undefined
-          : frameworkCompilationObligation(
-              {
-                program,
-                tsModule: options.toolchain.tsModule,
-                compilerRequests: generated.compilerRequests,
-                configPath: options.project.configPath,
-              },
-              requests.filter(
-                (request) => request.literal === item.candidate.literal,
-              ),
-            ),
-    })),
+      )
+        return { ...item, compilationObligation: undefined };
+      const bindings = generated.compilerRequests.matchingLiteral(
+        program,
+        item.candidate.containingSourceFile,
+        item.candidate.literal,
+      );
+      const [request] = bindings;
+      return {
+        ...item,
+        target: createSvelteModuleTarget(
+          request?.raw?.resolvedModule,
+          options.toolchain.tsModule,
+        ),
+        resolutionMode: String(request?.mode),
+        compilationObligation: frameworkCompilationObligation(
+          {
+            program,
+            tsModule: options.toolchain.tsModule,
+            compilerRequests: generated.compilerRequests,
+            configPath: options.project.configPath,
+          },
+          bindings,
+        ),
+      };
+    }),
     toolchain: options.toolchain,
     unmapped,
   });

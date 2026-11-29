@@ -24,12 +24,12 @@ import {
 } from '../commands/graph';
 import { collectDependencyGraph } from '../dependency-graph/runner';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import { createArtifactPlan } from '../domain/artifacts/plan';
 import { createCheckCounter } from '../execution/stats';
 import { addTypecheckParityProblems } from '../graph-check/dts-typecheck-parity';
 import type { GraphFinding } from '../graph-check/findings';
 import { GraphLogger } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
+import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
 import { prepareAndMaterializeGeneratedTsconfigGraph as prepareGeneratedTsconfigGraph } from './helpers/generated-graph';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
@@ -290,7 +290,7 @@ function createManualGeneratedGraph(
   });
   return {
     purpose: 'complete',
-    artifactPlan: createArtifactPlan(artifactNamespace, [], []),
+    artifactPlan: createEmptyFixtureArtifactPlan(artifactNamespace),
     changed: false,
     checkerEntries: new Map([
       [

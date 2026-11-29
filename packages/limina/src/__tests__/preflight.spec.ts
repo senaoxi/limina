@@ -27,14 +27,15 @@ import {
   createLiminaArtifactNamespace,
   type LiminaArtifactNamespace,
 } from '../domain/artifacts/namespace';
-import {
-  type ArtifactChange,
-  createArtifactPlan,
-} from '../domain/artifacts/plan';
+import type { ArtifactPlan } from '../domain/artifacts/plan';
 import { measureGraphMaterialization } from '../execution/graph-materialization-progress';
 import { createTaskProgressReporter } from '../execution/progress';
 import { createLiminaCheckFlowReporter } from '../flow';
 import { LiminaPreflightManager } from '../preflight';
+import {
+  createEmptyFixtureArtifactPlan,
+  createFixtureMaterializationPlan,
+} from './helpers/artifact-plan';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
@@ -72,10 +73,8 @@ function createConfig(rootDirectory: string): ResolvedLiminaConfig {
 
 function createGraph(
   namespace: LiminaArtifactNamespace,
-  changes: readonly ArtifactChange[] = [],
-  ownedPaths: readonly string[] = [],
+  artifactPlan: ArtifactPlan = createEmptyFixtureArtifactPlan(namespace),
 ): GeneratedTsconfigGraphResult {
-  const artifactPlan = createArtifactPlan(namespace, changes, ownedPaths);
   return {
     purpose: 'complete',
     artifactPlan,
@@ -343,7 +342,7 @@ describe('LiminaPreflightManager', () => {
     const generatedPath = fixture.path('.limina', 'generated.json');
     const graph = createGraph(
       namespace,
-      [
+      await createFixtureMaterializationPlan(namespace, [
         {
           artifact: {
             content: '{}\n',
@@ -353,8 +352,7 @@ describe('LiminaPreflightManager', () => {
           },
           status: 'create',
         },
-      ],
-      [generatedPath],
+      ]),
     );
     const graphReady = deferred<GeneratedTsconfigGraphResult>();
     const manager = new LiminaPreflightManager({
@@ -566,7 +564,7 @@ describe('LiminaPreflightManager', () => {
     const file = fixture.path('.limina', 'generated.json');
     const graph = createGraph(
       namespace,
-      [
+      await createFixtureMaterializationPlan(namespace, [
         {
           artifact: {
             content: '{}\n',
@@ -576,13 +574,12 @@ describe('LiminaPreflightManager', () => {
           },
           status: 'create',
         },
-      ],
-      [file],
+      ]),
     );
     graph.auxiliaryArtifacts = [
       {
         namespace: auxiliaryNamespace,
-        plan: createArtifactPlan(otherNamespace, [], []),
+        plan: createEmptyFixtureArtifactPlan(otherNamespace),
         retiring: false,
         replan: async () => {
           throw new Error('Unexpected auxiliary replan');
@@ -975,17 +972,20 @@ describe('LiminaPreflightManager', () => {
     });
     const collisionPath = fixture.path('.limina', 'collision.json');
     await mkdir(collisionPath, { recursive: true });
-    const graph = createGraph(namespace, [
-      {
-        artifact: {
-          content: 'first',
-          kind: 'generated-config',
-          origin: { domain: 'test' },
-          path: collisionPath,
+    const graph = createGraph(
+      namespace,
+      await createFixtureMaterializationPlan(namespace, [
+        {
+          artifact: {
+            content: 'first',
+            kind: 'generated-config',
+            origin: { domain: 'test' },
+            path: collisionPath,
+          },
+          status: 'create',
         },
-        status: 'create',
-      },
-    ]);
+      ]),
+    );
     const manager = new LiminaPreflightManager({
       config: fixture.config,
       generatedGraphProvider: async () => graph,
@@ -1002,21 +1002,17 @@ describe('LiminaPreflightManager', () => {
       const generatedPath = fixture.path('.limina', 'generated.json');
       (
         graph as { artifactPlan: GeneratedTsconfigGraphResult['artifactPlan'] }
-      ).artifactPlan = createArtifactPlan(
-        namespace,
-        [
-          {
-            artifact: {
-              content: 'second',
-              kind: 'generated-config',
-              origin: { domain: 'test' },
-              path: generatedPath,
-            },
-            status: 'create',
+      ).artifactPlan = await createFixtureMaterializationPlan(namespace, [
+        {
+          artifact: {
+            content: 'second',
+            kind: 'generated-config',
+            origin: { domain: 'test' },
+            path: generatedPath,
           },
-        ],
-        [generatedPath],
-      );
+          status: 'create',
+        },
+      ]);
       await expect(
         manager.ensureGeneratedArtifactsMaterialized(),
       ).resolves.toMatchObject({ generation: 0 });

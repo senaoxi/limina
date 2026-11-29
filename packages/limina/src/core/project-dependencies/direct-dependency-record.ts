@@ -6,6 +6,7 @@ import type { CanonicalImportResolutionEvidence } from '../import-analysis/runne
 import { classifyImportRuntimeEvidence } from '../import-analysis/runtime-evidence';
 import { getResolvedTargetKind } from '../import-graph/declaration-classifier';
 import type { TypeEvidence } from '../type-evidence/cache';
+import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
 import {
   nativeObservationFailureKind,
   observationErrorDetail,
@@ -35,55 +36,44 @@ export interface CollectRecordOptions {
   request: ProjectDependencyRequest;
 }
 
+export interface DirectRecordResolution extends CollectRecordOptions {
+  evidence: CanonicalImportResolutionEvidence;
+  nativeFact: NativeDependencyFact | undefined;
+}
+
 type SemanticResolutionTarget = NonNullable<
   CanonicalImportResolutionEvidence['semanticEvidence']
 >['target'];
 
-function getDirectSemanticSpecifier(options: {
-  evidence: CanonicalImportResolutionEvidence;
-  importRecord: DirectSourceDependency['importRecord'];
-}): string {
-  return (
-    options.evidence.semanticEvidence?.semanticSpecifier ??
-    options.importRecord.specifier
-  );
-}
-
-function createDirectDependency(options: {
-  evidence: CanonicalImportResolutionEvidence;
-  importRecord: DirectSourceDependency['importRecord'];
-  request: ProjectDependencyRequest;
-  resolvedFilePath: string;
-  typeEvidence?: TypeEvidence;
-  referenceRequirement: DeclarationReferenceRequirement | null;
-}): DirectSourceDependency {
+function createDirectDependency(
+  options: DirectRecordResolution & {
+    resolutionMode: string;
+    resolvedFilePath: string;
+    typeEvidence?: TypeEvidence;
+    referenceRequirement: DeclarationReferenceRequirement | null;
+  },
+): DirectSourceDependency {
   const resolvedFilePath = normalizeAbsolutePath(options.resolvedFilePath);
-  const nativeFact = getDirectNativeFact(options);
-  const resolutionMode = getDirectResolutionMode(options);
   return {
-    evidence: createDirectDependencyEvidence({
-      ...options,
-      nativeFact,
-      resolutionMode,
-    }),
+    evidence: createDirectDependencyEvidence(options),
     nativeFact:
-      options.request.purpose === 'runtime-source' ? undefined : nativeFact,
+      options.request.purpose === 'runtime-source'
+        ? undefined
+        : options.nativeFact,
     referenceRequirement: options.referenceRequirement,
     importRecord: options.importRecord,
     provenance: 'direct-source',
-    resolutionMode,
+    resolutionMode: options.resolutionMode,
     resolvedFilePath,
-    semanticSpecifier: getDirectSemanticSpecifier(options),
     targetKind: getResolvedTargetKind(resolvedFilePath),
     typeEvidence: options.typeEvidence,
   };
 }
 
 function getDirectResolvedFilePath(
-  options: CollectRecordOptions,
-  evidence: CanonicalImportResolutionEvidence,
+  options: DirectRecordResolution,
 ): string | undefined {
-  const nativeFact = getDirectNativeFact(options);
+  const { evidence, nativeFact } = options;
   if (nativeFact === undefined) return getDirectCheckerTargetPath(evidence);
   const nativeTarget = getNativeTargetPath(nativeFact);
   if (nativeTarget !== undefined) return nativeTarget;
@@ -124,10 +114,13 @@ function nativeRuntimeEvidence(
   };
 }
 
-function resolveDirectCheckerEvidence(options: CollectRecordOptions) {
+function resolveDirectCheckerEvidence(
+  options: CollectRecordOptions,
+  readNativeFact: () => NativeDependencyFact | undefined,
+) {
   const resolver = options.request.runtimeSourceResolver;
   if (resolver !== undefined) {
-    const matchedNative = getDirectNativeFact(options);
+    const matchedNative = readNativeFact();
     if (matchedNative !== undefined) {
       if (options.request.caches?.factCounters !== undefined) {
         options.request.caches.factCounters.nativeResolutionReuses += 1;
@@ -182,59 +175,42 @@ function resolveSemanticCheckerEvidence(options: CollectRecordOptions) {
   );
 }
 
-function isCollectDirectFailure(options: {
-  base: CollectRecordOptions;
-  evidence: CanonicalImportResolutionEvidence;
-}): boolean {
+function isCollectDirectFailure(options: DirectRecordResolution): boolean {
   const failure = options.evidence.semanticFailure;
   if (failure === undefined) return false;
   const evidence = createDirectDependencyEvidence({
-    request: options.base.request,
-    importRecord: options.base.importRecord,
-    evidence: options.evidence,
-    nativeFact: getDirectNativeFact(options.base),
-    resolutionMode: getDirectResolutionMode({
-      ...options.base,
-      evidence: options.evidence,
-    }),
+    ...options,
+    resolutionMode: getDirectResolutionMode(options),
   });
-  options.base.collection.failures.push(
+  options.collection.failures.push(
     createProjectDependencyFailure({
       evidence,
       identity: JSON.stringify(failure),
-      importRecord: options.base.importRecord,
+      importRecord: options.importRecord,
       reason: failure.reason,
-      request: options.base.request,
+      request: options.request,
       stage: 'module-resolution',
     }),
   );
   return true;
 }
 
-function addDirectObservation(options: {
-  base: CollectRecordOptions;
-  evidence: CanonicalImportResolutionEvidence;
-  resolvedFilePath: string | undefined;
-}): void {
+function addDirectObservation(
+  options: DirectRecordResolution & { resolvedFilePath: string | undefined },
+): void {
   const hasResourceEvidence = [
     options.evidence.runtimeEvidence.classification === 'resource',
     options.resolvedFilePath !== undefined,
     // A raw framework lookup can explain runtime presence, never a source edge.
     options.evidence.typeScriptResolution?.resolvedBy === 'checker-source',
   ].some(Boolean);
-  const resolutionMode = getDirectResolutionMode({
-    ...options.base,
-    evidence: options.evidence,
-  });
-  options.base.collection.observations.push({
+  const resolutionMode = getDirectResolutionMode(options);
+  options.collection.observations.push({
     evidence: createDirectDependencyEvidence({
-      request: options.base.request,
-      importRecord: options.base.importRecord,
-      evidence: options.evidence,
-      nativeFact: getDirectNativeFact(options.base),
+      ...options,
       resolutionMode,
     }),
-    importRecord: options.base.importRecord,
+    importRecord: options.importRecord,
     kind: hasResourceEvidence ? 'resource' : 'missing',
     resolutionMode,
   });
@@ -291,6 +267,12 @@ function isAdmittedDirectTarget(options: {
 export function collectProjectDependencyRecord(
   options: CollectRecordOptions,
 ): void {
+  let nativeFact: NativeDependencyFact | null | undefined;
+  const readNativeFact = () => {
+    if (nativeFact === undefined)
+      nativeFact = getDirectNativeFact(options) ?? null;
+    return nativeFact ?? undefined;
+  };
   const projected =
     options.request.purpose === 'runtime-source'
       ? options.request.vueGraphFacts?.runtimeOccurrence(options.importRecord)
@@ -299,7 +281,7 @@ export function collectProjectDependencyRecord(
   try {
     evidence =
       projected === undefined
-        ? resolveDirectCheckerEvidence(options)
+        ? resolveDirectCheckerEvidence(options, readNativeFact)
         : projectVueEvidence(options, projected);
   } catch (error) {
     if (
@@ -317,29 +299,33 @@ export function collectProjectDependencyRecord(
     );
     return;
   }
-  if (isCollectNonDependency(options, evidence)) return;
-  const resolved = {
+  const resolution = {
+    ...options,
     evidence,
-    resolvedFilePath: getDirectResolvedFilePath(options, evidence),
+    nativeFact: readNativeFact(),
+  };
+  if (isCollectDirectFailure(resolution)) return;
+  const resolved = {
+    ...resolution,
+    resolvedFilePath: getDirectResolvedFilePath(resolution),
   };
   // Resource observations cannot create a project reference. Ask for an input
   // proof only after the target qualifies for the existing dependency contract.
   if (!isAdmittedDirectTarget(resolved)) {
-    addDirectObservation({ base: options, ...resolved });
+    addDirectObservation(resolved);
     return;
   }
-  const observed = observeDirectRequirement(
-    options,
-    evidence,
-    projected?.observation,
-  );
-  if (isRecordedObservation(options, evidence, observed)) return;
-  recordResolvedDependency(
-    options,
-    evidence,
-    observed,
-    resolved.resolvedFilePath,
-  );
+  const observed = observeDirectRequirement(resolution, projected?.observation);
+  const row = {
+    ...resolved,
+    resolutionMode: getDirectResolutionMode(resolved),
+  };
+  if (
+    isRecordPendingRequirement(row, observed) ||
+    isRecordAmbientObservation(row, observed)
+  )
+    return;
+  recordResolvedDependency(row, observed);
 }
 function projectVueEvidence(
   options: CollectRecordOptions,
@@ -370,38 +356,19 @@ function projectVueEvidence(
 }
 
 function recordResolvedDependency(
-  options: CollectRecordOptions,
-  evidence: CanonicalImportResolutionEvidence,
+  options: DirectRecordResolution & {
+    resolvedFilePath: string;
+    resolutionMode: string;
+  },
   observed: ReturnType<typeof observeDirectRequirement>,
-  resolvedFilePath: string,
 ): void {
   if (observed.decision.state !== 'decided') return;
   const { typeEvidence, decision } = observed;
   options.collection.dependencies.push(
     createDirectDependency({
       ...options,
-      evidence,
-      resolvedFilePath,
       typeEvidence,
       referenceRequirement: decision.value,
     }),
-  );
-}
-
-function isCollectNonDependency(
-  options: CollectRecordOptions,
-  evidence: CanonicalImportResolutionEvidence,
-): boolean {
-  return isCollectDirectFailure({ base: options, evidence });
-}
-
-function isRecordedObservation(
-  options: CollectRecordOptions,
-  evidence: CanonicalImportResolutionEvidence,
-  observed: ReturnType<typeof observeDirectRequirement>,
-): boolean {
-  return (
-    isRecordPendingRequirement(options, evidence, observed) ||
-    isRecordAmbientObservation(options, evidence, observed)
   );
 }

@@ -34,9 +34,3 @@ export class CancelledFailure extends Error {
     super(message);
   }
 }
-
-export function throwIfCancelled(signal: AbortSignal): void {
-  if (signal.aborted) {
-    throw new CancelledFailure();
-  }
-}

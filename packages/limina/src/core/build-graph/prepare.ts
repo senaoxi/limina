@@ -40,7 +40,7 @@ import {
   registerPreparedChecker,
 } from './prepare-state';
 import { observeProducerOutputMappings } from './producer-receipt';
-import { inferProjectReferences } from './reference-inference';
+import { createReferenceInference } from './reference-inference';
 import {
   createSvelteConsumerView,
   projectSvelteConsumerConfigs,
@@ -177,23 +177,24 @@ async function prepareGraphInScope(
             (edge) => edge.fromChecker === 'svelte-check',
           );
           projectSvelteConsumerConfigs(state, config);
-          const confirmed = inferProjectReferences({
+          const inferCheckerReferences = createReferenceInference({
             activatedRegions,
             config,
             importAnalysisContext,
-            governedSources:
-              state.governedSourcesByChecker.get('svelte-check') ?? [],
             ownerGovernedSources: state.governedSourcesByChecker
               .values()
               .toArray()
               .flat(),
             ownerProjects: state.projectsByChecker.values().toArray().flat(),
+            projectDependencyCaches,
+            svelteConsumerView: state.svelteConsumerView,
+          });
+          const confirmed = inferCheckerReferences({
+            governedSources:
+              state.governedSourcesByChecker.get('svelte-check') ?? [],
             primaryProjects:
               state.primaryProjectsByChecker.get('svelte-check') ?? [],
             projects: state.projectsByChecker.get('svelte-check') ?? [],
-            projectDependencyCaches,
-            sourceToBuildByChecker: state.sourceToBuildByChecker,
-            svelteConsumerView: state.svelteConsumerView,
           });
           const identity = (edges: typeof first) =>
             JSON.stringify(

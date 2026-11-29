@@ -28,9 +28,16 @@ function compilerRecordMatchKey(record: ImportRecord): string {
   return `${record.specifier}\0${record.locator.sourceStart}\0${record.locator.sourceEnd}`;
 }
 
-export function indexCompilerSourceRecords(
+const compilerRecordIndexes = new WeakMap<
+  readonly ImportRecord[],
+  ReadonlyMap<string, ImportRecord | null>
+>();
+
+function indexCompilerSourceRecords(
   compilerRecords: readonly ImportRecord[],
-): Map<string, ImportRecord | null> {
+): ReadonlyMap<string, ImportRecord | null> {
+  const cached = compilerRecordIndexes.get(compilerRecords);
+  if (cached !== undefined) return cached;
   const index = new Map<string, ImportRecord | null>();
   for (const record of compilerRecords) {
     if (
@@ -42,30 +49,21 @@ export function indexCompilerSourceRecords(
     const key = compilerRecordMatchKey(record);
     index.set(key, index.has(key) ? null : record);
   }
+  compilerRecordIndexes.set(compilerRecords, index);
   return index;
 }
-
-const compilerRecordIndexes = new WeakMap<
-  readonly ImportRecord[],
-  Map<string, ImportRecord | null>
->();
 
 export function matchCompilerSourceRecord(
   compilerRecords: readonly ImportRecord[],
   record: ImportRecord,
 ): ImportRecord | undefined {
-  if (
-    record.compilerRequest !== undefined ||
+  return record.compilerRequest !== undefined ||
     record.configurationSource !== undefined ||
     isFrameworkRuntimeCandidate(record)
-  )
-    return undefined;
-  let index = compilerRecordIndexes.get(compilerRecords);
-  if (index === undefined) {
-    index = indexCompilerSourceRecords(compilerRecords);
-    compilerRecordIndexes.set(compilerRecords, index);
-  }
-  return index.get(compilerRecordMatchKey(record)) ?? undefined;
+    ? undefined
+    : (indexCompilerSourceRecords(compilerRecords).get(
+        compilerRecordMatchKey(record),
+      ) ?? undefined);
 }
 
 export function physicalCompilerSourceRecords(
@@ -192,7 +190,7 @@ export class VueGraphFacts {
   readonly #bindings = new Map<string, BoundOccurrence>();
   readonly #compilerIndexes = new Map<
     string,
-    Map<string, ImportRecord | null> | null
+    ReadonlyMap<string, ImportRecord | null> | null
   >();
 
   readonly #context: VueContextRecord;
@@ -213,7 +211,9 @@ export class VueGraphFacts {
     return this.#memo.read('compiler-source', this.#context.queries[key]);
   }
 
-  #compilerIndex(file: string): Map<string, ImportRecord | null> | null {
+  #compilerIndex(
+    file: string,
+  ): ReadonlyMap<string, ImportRecord | null> | null {
     const cached = this.#compilerIndexes.get(file);
     if (cached !== undefined) return cached;
     const records = this.#readCompilerSource(file);

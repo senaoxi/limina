@@ -12,7 +12,6 @@ import { observeGraphRequest } from './build-graph/graph-profile';
 import type { ProducerBuildReceipt } from './build-graph/producer-receipt';
 import { canExcludeSvelteProjects } from './build-graph/svelte-route-precheck';
 import type {
-  GeneratedDependencyEdge,
   GeneratedTsconfigGraphResult,
   ObservedCheckerSelection,
   ProducerBuildPlan,
@@ -240,17 +239,5 @@ export class BuildGraphCore {
     | readonly FrameworkInferenceAmbiguity[]
     | undefined {
     return this.#ownership.getFrameworkInferenceAmbiguities();
-  }
-
-  async getSourceToDts(checkerName: string): Promise<Map<string, string>> {
-    const graph = await this.getGraph();
-
-    return new Map(graph.sourceToDts.get(checkerName));
-  }
-
-  async getDependencyEdges(): Promise<GeneratedDependencyEdge[]> {
-    const graph = await this.getGraph();
-
-    return graph.dependencyEdges.map((edge) => ({ ...edge }));
   }
 }

@@ -27,7 +27,7 @@ import type { GeneratedGraphPreparationState } from './prepare-state';
 import { getCheckerProjects } from './prepare-state';
 import { createSourceProjectsByDtsPath } from './project-indexes';
 import { addOutputBuildOwnerCollisionProblems } from './provider-selection';
-import { inferProjectReferences } from './reference-inference';
+import { createReferenceInference } from './reference-inference';
 import { createEmptySourceConfigCollection } from './source-config-collection';
 import { addActivatedRegionSourceProjectProblems } from './source-projects';
 import type { PrepareGeneratedTsconfigGraphOptions } from './types';
@@ -70,7 +70,6 @@ function addCheckerOwnershipProblems(options: {
 function addProjectValidationProblems(options: {
   activatedRegions: WorkspaceRegionPathIndex;
   allProjects: ReturnType<typeof getAllProjects>;
-  allPrimaryProjects: ReturnType<typeof getAllProjects>;
   config: ResolvedLiminaInputs;
   projectDependencyCaches?: ProjectDependencyCaches;
   projectConfigCache?: PrepareGeneratedTsconfigGraphOptions['projectConfigCache'];
@@ -135,30 +134,31 @@ function addInferredReferences(options: {
   projectConfigCache?: PrepareGeneratedTsconfigGraphOptions['projectConfigCache'];
   state: GeneratedGraphPreparationState;
 }): void {
-  for (const checker of options.checkers) {
-    if (
-      options.state.purpose === 'producer-build' &&
-      !isBuildCapablePreset(checker.name)
-    )
-      continue;
-    const collection = inferProjectReferences({
-      svelteConsumerView: options.state.svelteConsumerView,
-      activatedRegions: options.activatedRegions,
-      config: options.config,
-      importAnalysisContext: options.importAnalysisContext,
+  const checkers =
+    options.state.purpose === 'producer-build'
+      ? options.checkers.filter((checker) => isBuildCapablePreset(checker.name))
+      : options.checkers;
+  if (checkers.length === 0) return;
+  const inferCheckerReferences = createReferenceInference({
+    activatedRegions: options.activatedRegions,
+    config: options.config,
+    importAnalysisContext: options.importAnalysisContext,
+    ownerGovernedSources: options.allGovernedSources,
+    ownerProjects: options.allProjects,
+    projectDependencyCaches: options.projectDependencyCaches,
+    svelteConsumerView: options.state.svelteConsumerView,
+  });
+  for (const checker of checkers) {
+    const collection = inferCheckerReferences({
       governedSources: getCheckerGovernedSources({
         checkerName: checker.name,
         state: options.state,
       }),
-      ownerGovernedSources: options.allGovernedSources,
-      ownerProjects: options.allProjects,
       primaryProjects: getCheckerPrimaryProjects({
         checkerName: checker.name,
         state: options.state,
       }),
-      projectDependencyCaches: options.projectDependencyCaches,
       projects: getCheckerProjects({ checker, state: options.state }),
-      sourceToBuildByChecker: options.state.sourceToBuildByChecker,
     });
     mergeNativeAnalysis(options.state.dependencyAnalysis, collection.analysis);
     options.state.problems.push(...collection.problems);
@@ -245,14 +245,9 @@ export function analyzeAndCompleteGeneratedGraph(options: {
 }): void {
   addCheckerOwnershipProblems(options);
   const allProjects = getAllProjects(options.state);
-  const allPrimaryProjects = options.state.primaryProjectsByChecker
-    .values()
-    .toArray()
-    .flat();
   const allGovernedSources = getAllGovernedSources(options.state);
   addProjectValidationProblems({
     ...options,
-    allPrimaryProjects,
     allProjects,
   });
   addFrameworkOutputProblems({

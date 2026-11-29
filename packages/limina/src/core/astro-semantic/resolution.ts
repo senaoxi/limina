@@ -120,7 +120,8 @@ function resolveCandidates(options: {
         createResolvedAstroCandidate({
           candidate,
           context: options.context,
-          resolvedByLiteral,
+          resolvedModule: resolvedByLiteral.get(candidate.literal)
+            ?.resolvedModule,
         }),
       ),
     );

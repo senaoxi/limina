@@ -102,7 +102,6 @@ function addMappedDependency(
     referenceRequirement: requirement,
     resolutionMode: options.fact.resolutionMode,
     resolvedFilePath,
-    semanticSpecifier: options.fact.semanticSpecifier,
     targetKind: getTargetKind(resolvedFilePath),
     typeEvidence: cloneTypeEvidence(options.fact.typeEvidence),
   };

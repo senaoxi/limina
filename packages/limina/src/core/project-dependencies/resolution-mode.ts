@@ -1,13 +1,13 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import ts from 'typescript';
 import type { CanonicalImportResolutionEvidence } from '../import-analysis/runner';
+import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
 import type { FileDependencyFacts } from '../typescript-semantic/file-dependency-facts';
 import { createImportRecordIdentity } from '../typescript-semantic/import-record';
 import type {
   DirectSourceDependency,
   ProjectDependencyRequest,
 } from './contracts';
-import { getDirectNativeFact } from './native-dependency';
 
 const EMPTY_EXPLICIT_MODES: ReadonlyMap<string, ts.ResolutionMode> = new Map();
 const explicitModesByContext = new WeakMap<
@@ -61,6 +61,7 @@ function getFileExplicitModes(
 export function getDirectResolutionMode(options: {
   evidence: CanonicalImportResolutionEvidence;
   importRecord: DirectSourceDependency['importRecord'];
+  nativeFact: NativeDependencyFact | undefined;
   request: ProjectDependencyRequest;
 }): string {
   const frameworkMode = getFrameworkResolutionMode(options.evidence);
@@ -88,6 +89,7 @@ export function getExplicitResolutionMode(options: {
 
 function getTypeScriptResolutionMode(options: {
   importRecord: DirectSourceDependency['importRecord'];
+  nativeFact: NativeDependencyFact | undefined;
   request: ProjectDependencyRequest;
 }): ts.ResolutionMode | undefined {
   if (options.request.purpose === 'runtime-source') {
@@ -95,10 +97,12 @@ function getTypeScriptResolutionMode(options: {
       options.importRecord,
     );
     return runtime === undefined
-      ? getDirectNativeFact(options)?.resolution.resolutionMode
+      ? options.nativeFact?.resolution.resolutionMode
       : runtime.mode;
   }
-  return semanticResolutionMode(options);
+  return options.nativeFact === undefined
+    ? semanticResolutionMode(options)
+    : options.nativeFact.resolution.resolutionMode;
 }
 
 function semanticResolutionMode(options: {

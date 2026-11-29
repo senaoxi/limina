@@ -48,15 +48,6 @@ export interface ArtifactPlan {
   readonly generationToken: ArtifactNamespaceGenerationToken;
   readonly ownedPaths: readonly string[];
   readonly desiredRevision: MaterializationRevision;
-  /**
-  @internal Whether base revision metadata came from a complete planner snapshot.
-  */
-  readonly revisionValidated: boolean;
-}
-
-export interface ArtifactPlanRevisionOptions {
-  readonly baseOwnedPaths: readonly string[];
-  readonly baseRevision: MaterializationRevision;
 }
 
 function updateHashContent(
@@ -168,70 +159,40 @@ function sortChanges(changes: readonly ArtifactChange[]): ArtifactChange[] {
   );
 }
 
-function createAuthenticatedPlan(options: {
-  baseOwnedPaths: readonly string[];
-  baseRevision: MaterializationRevision;
-  changes: readonly ArtifactChange[];
-  namespace: LiminaArtifactNamespace;
-  ownedPaths: readonly string[];
-  revisionValidated: boolean;
-}): ArtifactPlan {
-  assertLiminaArtifactNamespace(options.namespace);
-  assertChangesContained(options.namespace, options.changes);
-  const deletedPaths = collectDeletedPaths(options.namespace, options.changes);
+export function createRevisionedArtifactPlan(
+  namespace: LiminaArtifactNamespace,
+  changes: readonly ArtifactChange[],
+  options: {
+    readonly baseOwnedPaths: readonly string[];
+    readonly baseRevision: MaterializationRevision;
+    readonly ownedPaths: readonly string[];
+  },
+): ArtifactPlan {
+  assertLiminaArtifactNamespace(namespace);
+  assertChangesContained(namespace, changes);
+  const deletedPaths = collectDeletedPaths(namespace, changes);
   const relativeOwnedPaths = normalizeOwnedPaths({
     deletedPaths,
-    namespace: options.namespace,
+    namespace,
     ownedPaths: options.ownedPaths,
   });
   const plan = Object.freeze({
     [artifactPlanBrand]: true as const,
     baseOwnedPaths: Object.freeze(
-      normalizeBaseOwnedPaths(options.namespace, options.baseOwnedPaths),
+      normalizeBaseOwnedPaths(namespace, options.baseOwnedPaths),
     ),
     baseRevision: options.baseRevision,
-    changes: Object.freeze(sortChanges(options.changes)),
-    generationToken: options.namespace.generationToken,
+    changes: Object.freeze(sortChanges(changes)),
+    generationToken: namespace.generationToken,
     ownedPaths: Object.freeze(relativeOwnedPaths),
     desiredRevision: createDesiredRevision(
-      options.namespace,
-      options.changes,
+      namespace,
+      changes,
       relativeOwnedPaths,
     ),
-    revisionValidated: options.revisionValidated,
   });
   authenticatedArtifactPlans.add(plan);
   return plan;
-}
-
-export function createArtifactPlan(
-  namespace: LiminaArtifactNamespace,
-  changes: readonly ArtifactChange[],
-  ownedPaths: readonly string[],
-): ArtifactPlan {
-  return createAuthenticatedPlan({
-    baseOwnedPaths: [],
-    baseRevision: createMaterializationRevision([]),
-    changes,
-    namespace,
-    ownedPaths,
-    revisionValidated: false,
-  });
-}
-
-export function createRevisionedArtifactPlan(
-  namespace: LiminaArtifactNamespace,
-  changes: readonly ArtifactChange[],
-  options: ArtifactPlanRevisionOptions & {
-    readonly ownedPaths: readonly string[];
-  },
-): ArtifactPlan {
-  return createAuthenticatedPlan({
-    ...options,
-    changes,
-    namespace,
-    revisionValidated: true,
-  });
 }
 
 export function assertArtifactPlan(plan: ArtifactPlan): void {

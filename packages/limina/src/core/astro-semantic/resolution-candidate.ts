@@ -127,10 +127,7 @@ function createCandidateResolution(options: {
 export function createResolvedAstroCandidate(options: {
   candidate: AstroSemanticCandidate;
   context: ReturnType<AstroSemanticContextManager['acquire']>;
-  resolvedByLiteral: ReadonlyMap<
-    ts.StringLiteralLike,
-    ts.ResolvedModuleWithFailedLookupLocations
-  >;
+  resolvedModule: ts.ResolvedModuleFull | undefined;
 }): ResolvedCandidate {
   return {
     candidate: options.candidate,
@@ -142,8 +139,7 @@ export function createResolvedAstroCandidate(options: {
     }),
     resolution: createCandidateResolution({
       project: options.context.project,
-      resolvedModule: options.resolvedByLiteral.get(options.candidate.literal)
-        ?.resolvedModule,
+      resolvedModule: options.resolvedModule,
     }),
   };
 }

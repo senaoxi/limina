@@ -74,12 +74,13 @@ function compilerReason(input: NativeRequestInput, configId: string) {
 }
 
 export function nativeRequest(
+  id: string,
   context: NativeEvidenceContext,
   input: NativeRequestInput,
   identities: NativeIdentityObservations,
 ): NativeRequest {
   return {
-    id: nativeRequestId(context, input),
+    id,
     consumerContextId: context.id,
     origin: { source: 'typescript-observation', family: 'typescript', context },
     channel: input.channel,

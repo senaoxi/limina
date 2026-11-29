@@ -73,33 +73,6 @@ function assertMatchingGeneration(
   }
 }
 
-function isRevisionsMatch(
-  left: ArtifactPlan['baseRevision'],
-  right: ArtifactPlan['baseRevision'],
-): boolean {
-  return left === right;
-}
-
-async function readPlanBaseState(
-  namespace: LiminaArtifactNamespace,
-  plan: ArtifactPlan,
-) {
-  return plan.revisionValidated
-    ? readMaterializationStateSnapshot(namespace)
-    : { ownedPaths: [...plan.baseOwnedPaths], revision: plan.baseRevision };
-}
-
-function requiresReplan(options: {
-  currentRevision: ArtifactPlan['baseRevision'];
-  markerPresent: boolean;
-  plan: ArtifactPlan;
-}): boolean {
-  return (
-    (options.markerPresent && options.plan.revisionValidated) ||
-    !isRevisionsMatch(options.currentRevision, options.plan.baseRevision)
-  );
-}
-
 function requireReplan(
   replan: MaterializeGeneratedArtifactPlanOptions['replan'],
 ): NonNullable<MaterializeGeneratedArtifactPlanOptions['replan']> {
@@ -123,7 +96,7 @@ function assertReplannedRevision(
   plan: ArtifactPlan,
   currentRevision: ArtifactPlan['baseRevision'],
 ): void {
-  if (isRevisionsMatch(currentRevision, plan.baseRevision)) return;
+  if (currentRevision === plan.baseRevision) return;
   throw new Error(
     'Generated-artifact base revision changed after the single allowed replan.',
   );
@@ -135,7 +108,7 @@ async function replanOnce(options: {
 }) {
   const replanned = await options.replan();
   assertSameCanonicalRoot(options.namespace, replanned.namespace);
-  const current = await readPlanBaseState(replanned.namespace, replanned.plan);
+  const current = await readMaterializationStateSnapshot(replanned.namespace);
   assertReplannedRevision(replanned.plan, current.revision);
   return replanned;
 }
@@ -150,17 +123,15 @@ async function selectValidatedPlan(options: {
   plan: ArtifactPlan;
   recovered: boolean;
 }> {
-  const current = await readPlanBaseState(options.namespace, options.plan);
-  const isNeedsReplan = requiresReplan({
-    currentRevision: current.revision,
-    markerPresent: options.markerPresent,
-    plan: options.plan,
-  });
-  if (!isNeedsReplan) {
+  const current = await readMaterializationStateSnapshot(options.namespace);
+  if (
+    !options.markerPresent &&
+    current.revision === options.plan.baseRevision
+  ) {
     return {
       namespace: options.namespace,
       plan: options.plan,
-      recovered: options.markerPresent,
+      recovered: false,
     };
   }
   const replanned = await replanOnce({
@@ -192,12 +163,9 @@ async function materializeUnderWriteLease(options: {
       assertLiminaArtifactNamespace(selected.namespace);
       assertArtifactPlan(selected.plan);
       assertMatchingGeneration(selected.namespace, selected.plan);
-      const current = selected.plan.revisionValidated
-        ? await readMaterializationStateSnapshot(selected.namespace)
-        : {
-            ownedPaths: [...selected.plan.baseOwnedPaths],
-            revision: selected.plan.baseRevision,
-          };
+      const current = await readMaterializationStateSnapshot(
+        selected.namespace,
+      );
       const orderedChanges = orderArtifactChanges(selected.plan);
       await validateArtifactPlanSafety({
         materialization: options.materialization,
@@ -232,7 +200,7 @@ async function materializeUnderWriteLease(options: {
         manifestOnly: false,
         materialization: options.materialization,
         namespace: selected.namespace,
-        plan: selected.plan,
+        orderedChanges,
       });
       await deleteNonTargetOwnedPaths({
         materialization: options.materialization,
@@ -245,7 +213,7 @@ async function materializeUnderWriteLease(options: {
         manifestOnly: true,
         materialization: options.materialization,
         namespace: selected.namespace,
-        plan: selected.plan,
+        orderedChanges,
       });
       await verifyDesiredTree({
         namespace: selected.namespace,

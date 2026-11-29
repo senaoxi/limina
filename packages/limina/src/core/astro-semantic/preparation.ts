@@ -1,7 +1,6 @@
 import type ts from 'typescript';
 import { frameworkCompilationObligation } from '../framework-semantic/compilation-obligation';
 import type {
-  FrameworkSemanticCandidate,
   FrameworkSemanticDependencyPreparation,
   PreparedDependencyFact,
 } from '../framework-semantic/contracts';
@@ -27,11 +26,6 @@ import {
   createAstroCheckerResolution,
   createResolvedAstroCandidate,
 } from './resolution-candidate';
-
-type AstroCandidate = FrameworkSemanticCandidate<
-  ts.SourceFile,
-  ts.StringLiteralLike
->;
 
 function createFailure(
   reason: string,
@@ -87,11 +81,11 @@ function collectServiceCandidates(options: {
 }):
   | PreparationFailure
   | {
-      candidates: AstroCandidate[];
+      candidates: AstroSemanticCandidate[];
       kind: 'supported';
       runtimeFacts: PreparedDependencyFact[];
     } {
-  const candidates: AstroCandidate[] = [];
+  const candidates: AstroSemanticCandidate[] = [];
   const runtimeFacts: PreparedDependencyFact[] = [];
   for (const descriptor of options.services) {
     const sourceFile = options.context.program.getSourceFile(
@@ -140,54 +134,46 @@ function collectServiceCandidates(options: {
   return { candidates, kind: 'supported', runtimeFacts };
 }
 
-function resolveCandidates(
+function resolveCandidate(
   context: AstroSemanticContext,
-  candidates: readonly AstroCandidate[],
+  candidate: AstroSemanticCandidate,
 ) {
-  const requests = [
-    ...new Set(candidates.map((candidate) => candidate.containingSourceFile)),
-  ].flatMap((source) =>
-    context.compilerRequests.collect(context.program, source),
+  const { program, compilerRequests } = context;
+  const requests = compilerRequests.matchingLiteral(
+    program,
+    candidate.containingSourceFile,
+    candidate.literal,
   );
-  const byLiteral = new Map(
-    requests
-      .filter((request) => request.raw !== undefined)
-      .map((request) => [request.literal, request.raw!]),
-  );
-  return candidates.map((candidate) => {
-    const result = createResolvedAstroCandidate({
-      candidate: candidate as AstroSemanticCandidate,
-      context,
-      resolvedByLiteral: byLiteral,
-    });
-    return {
-      candidate,
-      compilationObligation:
-        candidate.sourceRecord.compilerRequest === undefined
-          ? undefined
-          : frameworkCompilationObligation(
-              {
-                program: context.program,
-                tsModule: context.toolchain.tsModule,
-                compilerRequests: context.compilerRequests,
-                configPath: context.project.seed.configPath,
-                getService: (fileName) =>
-                  context.getServiceScriptDescriptors(fileName)[0]
-                    ?.serviceScript,
-              },
-              requests.filter(
-                (request) => request.literal === candidate.literal,
-              ),
-            ),
-      resolutionMode: result.mode,
-      target: result.resolution,
-    };
+  const raw = requests.findLast((request) => request.raw !== undefined)?.raw;
+  const result = createResolvedAstroCandidate({
+    candidate,
+    context,
+    resolvedModule: raw?.resolvedModule,
   });
+  return {
+    candidate,
+    compilationObligation:
+      candidate.sourceRecord.compilerRequest === undefined
+        ? undefined
+        : frameworkCompilationObligation(
+            {
+              program,
+              tsModule: context.toolchain.tsModule,
+              compilerRequests,
+              configPath: context.project.seed.configPath,
+              getService: (fileName) =>
+                context.getServiceScriptDescriptors(fileName)[0]?.serviceScript,
+            },
+            requests,
+          ),
+    resolutionMode: result.mode,
+    target: result.resolution,
+  };
 }
 
 function getStructuralProgram(
   context: AstroSemanticContext,
-  resolved: ReturnType<typeof resolveCandidates>,
+  resolved: readonly ReturnType<typeof resolveCandidate>[],
 ): ts.Program | undefined {
   return resolved.some((item) => requiresReferenceStructure(item.target))
     ? context.program
@@ -215,7 +201,7 @@ function createSupportedPreparation(options: {
 
 function prepareMappedServices(options: {
   supportInputBoundary?: WorkspaceSourceBoundary;
-  candidates: readonly AstroCandidate[];
+  candidates: readonly AstroSemanticCandidate[];
   context: AstroSemanticContext;
   directSourceRecords: ImportRecord[];
   managedOutputLookup?: ManagedOutputDeclarationLookup;
@@ -226,7 +212,9 @@ function prepareMappedServices(options: {
 }): FrameworkSemanticDependencyPreparation {
   const direct = mergePreparedDirectSourceRecords(options.directSourceRecords);
   if (direct.kind === 'unsupported') return direct;
-  const resolved = resolveCandidates(options.context, options.candidates);
+  const resolved = options.candidates.map((candidate) =>
+    resolveCandidate(options.context, candidate),
+  );
   if (
     resolved.some(
       (item) =>
@@ -348,6 +336,6 @@ function supportContributions(
     tsModule: context.toolchain.tsModule,
     resolutionHost: context.languageServiceHost as ts.ModuleResolutionHost,
     resolve: (candidate) =>
-      resolveCandidates(context, [candidate as AstroCandidate])[0]!,
+      resolveCandidate(context, candidate as AstroSemanticCandidate),
   });
 }

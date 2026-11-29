@@ -34,7 +34,7 @@ export interface ReferenceImportContext {
   analysis?: DependencyAnalysisResult;
   activatedRegions: WorkspaceRegionPathIndex;
   config: ResolvedLiminaInputs;
-  dtsProjectsBySourcePath: Map<string, SourceProject[]>;
+  dtsProjectsBySourcePath: ReadonlyMap<string, readonly SourceProject[]>;
   fileOwnerLookup: FileOwnerLookup;
   importAnalysis: ImportAnalysisContext;
   projectDependencyCaches: ProjectDependencyCaches;

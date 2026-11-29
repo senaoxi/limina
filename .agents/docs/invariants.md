@@ -172,7 +172,7 @@ Final serialized Project References must also be acyclic, independently of check
 - **Concrete example**: After `materialization-recovery.spec.ts` injects a write interruption, readers cannot return normal results. The next writer publishes a complete new plan, removes old owned paths, and restores availability after verification.
 - **Protected property**: Detectable publication integrity and bounded recovery scope.
 - **Evidence / Strength / Confidence**: [Recovery tests](../../packages/limina/src/__tests__/materialization-recovery.spec.ts), [preflight](../../packages/limina/src/__tests__/preflight.spec.ts); **Strongly executable / Confirmed**.
-- **Boundaries**: This protocol is not a multi-file atomic transaction. Internal unrevisioned plans and migration do not receive the same revision/lease guarantees; consumers have no second revision handshake.
+- **Boundaries**: The marker identifies an interrupted multi-file publication. Base-revision validation applies to every managed artifact plan. Consumers rely on the published manifest and recovery marker. Migration uses its own transaction.
 
 ## I12 — Latest issue queries cannot impersonate new checks or revive old success
 
