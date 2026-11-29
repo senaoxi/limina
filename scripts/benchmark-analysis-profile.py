@@ -121,20 +121,15 @@ def terminate_tree(proc):
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
 
 
-def process(node, cli, work, case, profile, log):
+def run_cli(node, cli, work, args, log):
     env = {k: v for k, v in os.environ.items() if not k.startswith("LIMINA_PROFILE")}
     env["NODE_OPTIONS"] = ""
     env["NO_COLOR"] = "1"
     env.pop("FORCE_COLOR", None)
-    args = [node, str(cli), "check"]
-    if case != "concurrent":
-        args.append("probe")
-    if profile:
-        args.append("--profile")
     with log.open("wb") as out:
         start = time.monotonic_ns()
         proc = subprocess.Popen(
-            args,
+            [node, str(cli), *args],
             cwd=work,
             stdout=out,
             stderr=subprocess.STDOUT,
@@ -165,6 +160,15 @@ def process(node, cli, work, case, profile, log):
             else None
         ),
     }
+
+
+def process(node, cli, work, case, profile, log):
+    args = ["check"]
+    if case != "concurrent":
+        args.append("probe")
+    if profile:
+        args.append("--profile")
+    return run_cli(node, cli, work, args, log)
 
 
 def checked_work(work, case):
@@ -326,7 +330,7 @@ def has_warm_adoption(data, graph_mode, source):
     return False
 
 
-def checked_profile(data, case):
+def complete_graph_receipt(data):
     if (
         data.get("schemaVersion") != 2
         or data["invocation"]["result"] != "passed"
@@ -357,7 +361,12 @@ def checked_profile(data, case):
     ]
     if len(complete) != 1:
         raise ValueError("expected a complete graph for the first materialization receipt")
-    graph = complete[0]
+    return complete[0]
+
+
+def checked_profile(data, case):
+    graph = complete_graph_receipt(data)
+    summary = data["summary"]
     graph_mode = next(
         (row for row in summary["graphModes"] if row["graph"] == graph["id"]),
         {},
@@ -400,9 +409,9 @@ def checked_profile(data, case):
     return {
         "id": data["invocation"]["id"],
         "mode": summary["mode"],
-        "commandUs": command_us,
-        "firstPrepared": first_prepared,
-        "firstReceiptUs": first_receipt,
+        "commandUs": data["invocation"]["commandInvocationUs"],
+        "firstPrepared": summary["firstCompleteGraphPrepared"],
+        "firstReceiptUs": graph["receipt"]["atUs"],
         "projects": len(data["projects"]),
         "graphs": [
             {"purpose": g.get("purpose"), "source": g.get("source")} for g in data["graphs"]

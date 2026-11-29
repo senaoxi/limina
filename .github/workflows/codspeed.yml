@@ -47,6 +47,8 @@ jobs:
           python3 scripts/benchmark-analysis-profile.py --entry dist \
             --baseline . --candidate . --cases cold warm --pairs 5 \
             --output "$RUNNER_TEMP/cli-benchmark"
+      - name: Measure Vue reference updates from the same warm cache
+        run: pnpm run bench:vue-incremental --output "$RUNNER_TEMP/cli-benchmark"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
