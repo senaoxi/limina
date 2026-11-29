@@ -12,6 +12,7 @@ import { defineConfig } from 'eslint/config';
 
 const liminaTestFilePatterns = [
   ...testFilePatterns,
+  'packages/limina/bench/**/*.ts',
   'packages/limina/integration/**/*.ts',
   'packages/migrate/integration/**/*.ts',
   'smoke/**/*.ts',

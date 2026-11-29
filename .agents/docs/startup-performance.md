@@ -6,6 +6,12 @@ The measurements below describe the 2026-10-29/30 campaign. Current startup inve
 
 The measured implementation improves startup on the repository workload, but neither target is met: cold 67.364 s versus 35 s, hot 30.356 s versus 15 s. This record covers one initial optimization and two additional evaluations. Complete acceptance is not green: the unchanged dependency tooling gate also fails, as detailed below. Do not treat this local acceptance record as a performance guarantee for other workspaces. [Lifecycle](./lifecycle.md) and [semantics](./semantics.md) retain ownership of reuse and authority contracts.
 
+## Benchmark workloads
+
+Run `pnpm run bench` for the [TypeScript import collection and analysis-cache codec benchmarks](../../packages/limina/bench/). Each invocation processes fixed input and the suite checks the result. Local Vitest uses Tinybench. The [CodSpeed workflow](../../.github/workflows/codspeed.yml) measures simulated user-space CPU work. Before choosing a PR alert threshold, repeat an unchanged revision and compare an intentional increase in work that preserves the result.
+
+For CLI measurements, run `python3 scripts/benchmark-analysis-profile.py --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 5` with two built checkouts and an output directory outside both. Both CLIs use the same fixture definition. Cold samples start with an empty Limina cache. Warm samples start a fresh process after a successful seed. Compare the unprofiled processes for launch-to-exit time. The profiled run records graph preparation and the first committed complete materialization receipt relative to the CLI clock. Reused semantic facts can produce a warm run even when the current process computes the complete graph. These small fixtures have a different workload and timing boundary from the historical root-workspace measurements below.
+
 ## Reproduction boundary
 
 Measured on 2026-10-29/30 with Apple M1 (8 CPU cores, 16 GiB), macOS 27.0.1 / 26A434 arm64, Node 26.13.0, pnpm 12.10.1, TypeScript 6.0.3, Vue 3.5.43, vue-tsc 3.2.4 and tsx 4.23.15. Baseline is clean `main` at `830337dfca121ea56155b608e6d9af2f4be09b78`; optimized source is the change containing this record. The source CLI entry is selected by the repository launcher. The baseline pointer follows sanitized history; these measurements predate the rewrite and have not been rerun.
