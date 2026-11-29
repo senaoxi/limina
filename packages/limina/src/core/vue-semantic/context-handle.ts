@@ -359,7 +359,13 @@ export class VueSemanticContext {
     const scope = this.profileScope(observer);
     let pass = 0;
     do {
-      this.#boundedHost.begin();
+      observeWork(
+        observer,
+        'vue-bounded-host-prepare',
+        () => this.#boundedHost.begin(),
+        scope,
+        ++pass,
+      );
       const request = {
         languageService: this.languageService,
         observer: this.#onProgramCreated,
@@ -372,7 +378,7 @@ export class VueSemanticContext {
               'vue-program-create',
               () => createMeasuredProgram(request),
               scope,
-              ++pass,
+              pass,
               'computed',
             );
       if (!this.#boundedHost.needsRebuild()) return program;

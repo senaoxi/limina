@@ -22,11 +22,13 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 ### Vue 增量引用图
 
-执行 `pnpm run build` 后，用工作区固定的 Node 版本运行 `pnpm run bench:vue-incremental`。[TypeScript 基准脚本](../../../packages/limina/bench/vue-incremental/run.ts) 在每个子进程中启动构建后的 CLI。基准生成含 3 个项目、223 个 TypeScript 文件和 16 个 Vue 组件的 pnpm 工作区，离线链接仓库已安装的编译工具。每组先执行一次冷启动的默认检查，再在原路径分别恢复同一份快照和 Checker 输出，启动两个新的 CLI 进程。其中一次保持输入不变，另一次在 app 中增加到 core 的 re-export，同时保留 app 到 shared、shared 到 core 的引用。各组交替两次热运行的顺序。Tinybench 的每个任务只执行一次 CLI，跳过预热，并将耗时记为 `elapsedMs`。准备缓存和校验产物都在计时区间外的任务钩子中完成。
+执行 `pnpm run build` 后，用工作区固定的 Node 版本运行 `pnpm run bench:vue-incremental`。[TypeScript 基准脚本](../../../packages/limina/bench/vue-incremental/run.ts) 在每个子进程中启动构建后的 CLI。基准生成含 3 个项目、223 个 TypeScript 文件和 16 个 Vue 组件的 pnpm 工作区，离线链接仓库已安装的编译工具。每组先用一次冷启动检查生成缓存，再为四个独立的 CLI 进程分别在原路径恢复这份缓存和 Checker 输出。无改动热启动保留原始源码，分别执行默认的 `limina check` 和开启 profile 的同一命令。两次热启动相邻，各组交替先后顺序。同边编辑在 `packages/app/src/index.ts` 追加从 `@bench/shared` 的 re-export，保留已有的 app → shared 引用。新增跨项目引用则在同一个文件追加从 `@bench/core` 的 re-export，新增 app → core。连续六组覆盖三个开启 profile 的场景的全部六种相对顺序。Tinybench 的每个任务只执行一次 CLI，跳过预热，并将耗时记为 `elapsedMs`。准备缓存和校验产物都在计时区间外的任务钩子中完成。
 
-主指标 `firstReceiptUs` 从开启 profile 的 CLI 命令开始计时，直到首次提交完整图凭据。`appDependencyUs` 记录此区间内 app 收集依赖事实的耗时。每份样本核对三个项目生成的引用列表、app 声明，以及上游项目的复用情况。摘要列出冷启动、无改动热启动、编辑后的分布，以及各组编辑减无改动的差值。默认运行五组并写入临时目录，可用 `--pairs` 和 `--output` 调整。手动 CodSpeed 工作流归档样本、日志、摘要与原始 profile。
+主指标 `firstReceiptUs` 从开启 profile 的 CLI 命令开始计时，直到首次提交完整图凭据。`appDependencyUs` 记录此区间内 app 收集依赖事实的耗时。每份样本核对三个项目生成的引用列表和 app 声明中的 re-export。开启 profile 的样本还校验上游项目复用。`warm-unprofiled` 校验本次默认检查发布了新的成功报告，本地摘要记录它的 `elapsedMs`。摘要记录各场景的分布，并逐组计算同边编辑减热启动、新增引用减热启动、新增引用减同边编辑的差值。默认运行五组并写入临时目录。使用 `--pairs 6` 可覆盖完整的顺序周期，使用 `--output` 可指定结果目录。手动 CodSpeed 工作流归档样本、日志、摘要与原始 profile。
 
-PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景只计时一次开启 profile 的 dist CLI 进程，预热为零，采样一轮。冷启动生成两个场景共用的缓存。面板分别展示无改动检查和编辑后检查从进程启动到退出的耗时。每个场景的制品保留 `firstReceiptUs`、已校验的项目引用和原始 profile。如果缓存模式、生成图、声明或 profile 数量不符合预期，驱动会在 CodSpeed 上传前报错。
+细分 `appDependencyUs` 时，在首份完整图凭据之前，选取 app 的 `locked-project-dependencies` 区间内的工作记录。对每个 Vue 上下文的每一轮 Program 构建，`vue-bounded-host-prepare` 记录有界宿主登记初始输入并展开支撑文件的耗时，随后 `vue-program-create` 记录语言服务创建 Program 的耗时。两个区间各计一次。复用已恢复的上下文时可以跳过这两步。
+
+PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景计时一次 dist CLI 进程，预热为零，采样一轮。四个场景共享冷启动生成的缓存，各自上报从启动到退出的耗时。默认检查的趋势名是 `Vue check (unchanged warm cache, unprofiled)`，其归档样本记录 `profiled: false` 和已校验的项目引用。开启 profile 的三个场景另存 `firstReceiptUs`、`appDependencyUs` 和原始 profile。如果缓存模式、生成图、声明或 profile 数量不符合预期，驱动会在 CodSpeed 上传前报错。
 
 ## 复现边界
 

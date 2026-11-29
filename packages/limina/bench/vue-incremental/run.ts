@@ -30,13 +30,27 @@ import {
   pnpm,
   writeJson,
 } from '../cli-benchmark';
-import { createFixture, directExport } from './fixture';
-import { checkReferences, measureProfile, type Scenario } from './observation';
+import { appEdits, createFixture } from './fixture';
+import {
+  checkReferences,
+  measureProfile,
+  observeDefaultWarm,
+  type Scenario,
+} from './observation';
 
 const repo = path.resolve(import.meta.dirname, '../../../..');
 const distribution = path.join(repo, 'packages/limina/dist');
 const cli = path.join(distribution, 'bin/limina.js');
-const scenarios = ['cold', 'warm', 'edited'] as const;
+const restoredScenarios = ['warm', 'same-edge', 'edited'] as const;
+const profiledScenarios = ['cold', ...restoredScenarios] as const;
+const scenarios = [...profiledScenarios, 'warm-unprofiled'] as const;
+type BenchmarkCase = (typeof scenarios)[number];
+const walltimeNames = {
+  warm: 'Vue check (unchanged warm cache)',
+  'warm-unprofiled': 'Vue check (unchanged warm cache, unprofiled)',
+  'same-edge': 'Vue check (existing project dependency edit)',
+  edited: 'Vue check (cross-project dependency edit)',
+};
 const metrics = ['firstReceiptUs', 'appDependencyUs'] as const;
 
 const childEnvironment = Object.fromEntries(
@@ -48,11 +62,11 @@ const childEnvironment = Object.fromEntries(
 async function invoke(
   work: string,
   folder: string,
-  scenario: Scenario,
+  scenario: BenchmarkCase,
   log: number,
   isWalltime: boolean,
 ) {
-  // The cold run supplies the shared seed. Only the two restored runs go to CodSpeed.
+  // The cold run supplies the shared seed for the measured scenarios.
   const entry =
     isWalltime && scenario !== 'cold'
       ? {
@@ -64,9 +78,7 @@ async function invoke(
             '--max-rounds',
             '1',
             '--name',
-            scenario === 'warm'
-              ? 'Vue check (unchanged warm cache)'
-              : 'Vue check (cross-project dependency edit)',
+            walltimeNames[scenario],
             '--',
             process.execPath,
             cli,
@@ -74,12 +86,15 @@ async function invoke(
         }
       : { executable: process.execPath, args: [cli] };
   const child = await runLimina({
-    args: [
-      'check',
-      '--profile',
-      '--profile-output',
-      path.join(folder, 'profiles'),
-    ],
+    args:
+      scenario === 'warm-unprofiled'
+        ? ['check']
+        : [
+            'check',
+            '--profile',
+            '--profile-output',
+            path.join(folder, 'profiles'),
+          ],
     cwd: work,
     entry,
     fixtureName: scenario,
@@ -114,19 +129,23 @@ function observe(work: string, folder: string, scenario: Scenario) {
   const profile = JSON.parse(readFileSync(report, 'utf8')) as AnalysisProfile;
   return {
     ...measureProfile(profile, scenario),
-    references: checkReferences(work, scenario === 'edited'),
+    references: checkReferences(work, scenario),
   };
 }
 
 type Sample = ReturnType<typeof observe> & { elapsedMs: number };
-type Samples = Record<Scenario, Sample[]>;
+type Samples = Record<Scenario, Sample[]> & { 'warm-unprofiled': number[] };
 
-interface Arm {
-  scenario: Scenario;
+type Arm = {
   folder: string;
   log?: number;
-  observation?: ReturnType<typeof observe>;
-}
+} & (
+  | { scenario: Scenario; observation?: ReturnType<typeof observe> }
+  | {
+      scenario: 'warm-unprofiled';
+      observation?: ReturnType<typeof observeDefaultWarm>;
+    }
+);
 
 async function runPairs(
   work: string,
@@ -141,13 +160,32 @@ async function runPairs(
   // An integral second is exactly restorable on the unchanged arm.
   const originalTime = Math.floor(statSync(entry).mtimeMs / 1000);
   utimesSync(entry, originalTime, originalTime);
-  const samples: Samples = { cold: [], warm: [], edited: [] };
+  const samples: Samples = {
+    cold: [],
+    warm: [],
+    'same-edge': [],
+    edited: [],
+    'warm-unprofiled': [],
+  };
 
   for (let pairIndex = 0; pairIndex < count; pairIndex++) {
     // Each async task is one fresh CLI invocation. An automatic warmup would consume its cache seed.
     const suite = new Bench({ time: 0, iterations: 1, throws: true });
-    const order: readonly Scenario[] =
-      pairIndex % 2 === 0 ? scenarios : ['cold', 'edited', 'warm'];
+    // Rotate the three restored arms, then reverse the next cycle to cover all six orders.
+    const width = restoredScenarios.length;
+    const offset = pairIndex % width;
+    const restoredOrder = [
+      ...restoredScenarios.slice(offset),
+      ...restoredScenarios.slice(0, offset),
+    ];
+    if (Math.floor(pairIndex / width) % 2 === 1) restoredOrder.reverse();
+    const order: BenchmarkCase[] = ['cold', ...restoredOrder];
+    // Keep the two warm checks adjacent, alternating which one goes first.
+    order.splice(
+      order.indexOf('warm') + (pairIndex % 2 === 0 ? 1 : 0),
+      0,
+      'warm-unprofiled',
+    );
     const arms = order.map<Arm>((scenario) => ({
       scenario,
       folder: path.join(
@@ -157,6 +195,10 @@ async function runPairs(
     }));
     for (const arm of arms) {
       const { scenario, folder } = arm;
+      const edit =
+        scenario === 'same-edge' || scenario === 'edited'
+          ? appEdits[scenario]
+          : undefined;
       suite.add(
         scenario,
         async () => {
@@ -171,8 +213,7 @@ async function runPairs(
                 preserveTimestamps: true,
                 verbatimSymlinks: true,
               });
-            if (scenario === 'edited')
-              writeFileSync(entry, original + directExport);
+            if (edit !== undefined) writeFileSync(entry, original + edit);
             mkdirSync(folder);
             arm.log = openSync(path.join(folder, 'child.log'), 'w');
           },
@@ -180,10 +221,13 @@ async function runPairs(
             assert.ok(arm.log !== undefined);
             closeSync(arm.log);
             delete arm.log;
-            arm.observation = observe(work, folder, scenario);
+            arm.observation =
+              arm.scenario === 'warm-unprofiled'
+                ? observeDefaultWarm(work, folder, seed)
+                : observe(work, folder, arm.scenario);
             if (scenario === 'cold') renameSync(cache, seed);
             else rmSync(cache, { recursive: true });
-            if (scenario !== 'edited') return;
+            if (edit === undefined) return;
             writeFileSync(entry, original);
             utimesSync(entry, originalTime, originalTime);
           },
@@ -198,17 +242,21 @@ async function runPairs(
         const { scenario, folder } = arm;
         const result = suite.getTask(scenario)?.result;
         if (arm.log !== undefined) closeSync(arm.log);
-        const checked = arm.observation;
-        if (!checked || !result || result.error) continue;
+        if (!result || !arm.observation || result.error) continue;
         assert.equal(
           result.samples.length,
           1,
           'expected exactly one measured CLI invocation',
         );
-        const row = { ...checked, elapsedMs: result.samples[0] };
+        const elapsedMs = result.samples[0];
         // In Walltime mode CodSpeed times the CLI. Tinybench also includes its launcher.
-        writeJson(path.join(folder, 'sample.json'), isWalltime ? checked : row);
-        samples[scenario].push(row);
+        writeJson(
+          path.join(folder, 'sample.json'),
+          isWalltime ? arm.observation : { ...arm.observation, elapsedMs },
+        );
+        if (arm.scenario === 'warm-unprofiled')
+          samples[arm.scenario].push(elapsedMs);
+        else samples[arm.scenario].push({ ...arm.observation, elapsedMs });
       }
     }
     for (const scenario of scenarios) {
@@ -226,7 +274,7 @@ async function runPairs(
 
 function summary(samples: Samples) {
   const cases = Object.fromEntries(
-    scenarios.map((scenario) => [
+    profiledScenarios.map((scenario) => [
       scenario,
       Object.fromEntries(
         [...metrics, 'elapsedMs' as const].map((key) => [
@@ -236,17 +284,26 @@ function summary(samples: Samples) {
       ),
     ]),
   );
-  const editedMinusWarmUs = Object.fromEntries(
-    metrics.map((key) => [
-      key,
-      describe(
-        samples.edited.map(
-          (sample, index) => sample[key] - samples.warm[index][key],
+  type Restored = (typeof restoredScenarios)[number];
+  function pairedDifference(after: Restored, before: Restored) {
+    return Object.fromEntries(
+      metrics.map((key) => [
+        key,
+        describe(
+          samples[after].map(
+            (sample, index) => sample[key] - samples[before][index][key],
+          ),
         ),
-      ),
-    ]),
-  );
-  return { ...cases, editedMinusWarmUs };
+      ]),
+    );
+  }
+  return {
+    ...cases,
+    'warm-unprofiled': { elapsedMs: describe(samples['warm-unprofiled']) },
+    editedMinusWarmUs: pairedDifference('edited', 'warm'),
+    sameEdgeMinusWarmUs: pairedDifference('same-edge', 'warm'),
+    editedMinusSameEdgeUs: pairedDifference('edited', 'same-edge'),
+  };
 }
 
 async function main() {
