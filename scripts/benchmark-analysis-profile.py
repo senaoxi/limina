@@ -169,6 +169,8 @@ def process(node, cli, work, case, profile, log):
 
 def checked_work(work, case):
     check = json.loads((work / ".limina/check/last-run.json").read_bytes())
+    if check["status"] != "completed" or check["run"]["result"] != "passed":
+        raise ValueError("the CLI did not publish a successful check")
     tasks = [
         (t["label"], t["state"], t.get("checksPassed"), t.get("checksTotal"))
         for t in check["run"]["tasks"]
@@ -194,13 +196,34 @@ def checked_work(work, case):
             raise ValueError("scheduler did not overlap the graph and proof tasks")
     output_root = work / ".limina/tsconfig"
     output = sorted(output_root.rglob("*.json"))
-    if (work / "a/tsconfig.json").is_file():
-        project = output_root / "checkers/tsc/projects/a/tsconfig.dts.json"
-        references = json.loads(project.read_bytes()).get("references", [])
-        if not any(ref["path"] == "../b/tsconfig.dts.json" for ref in references):
-            raise ValueError("the generated graph lost the a -> b reference")
-    if not output or not list((work / ".limina").rglob("index.liminainfo")):
-        raise ValueError("missing generated graph or analysis snapshot")
+    if case == "framework":
+        expected = {
+            "checkers/vue-tsc/projects/tsconfig.dts.json": [],
+            "checkers/vue-tsc/tsconfig.build.json": ["./projects/tsconfig.dts.json"],
+        }
+    else:
+        expected = {
+            "checkers/tsc/projects/a/tsconfig.dts.json": ["../b/tsconfig.dts.json"],
+            "checkers/tsc/projects/b/tsconfig.dts.json": [],
+            "checkers/tsc/solutions/tsconfig.build.json": [
+                "../projects/a/tsconfig.dts.json",
+                "../projects/b/tsconfig.dts.json",
+            ],
+            "checkers/tsc/tsconfig.build.json": [
+                "./projects/a/tsconfig.dts.json",
+                "./projects/b/tsconfig.dts.json",
+            ],
+        }
+    references = {
+        p.relative_to(output_root).as_posix(): [
+            ref["path"] for ref in json.loads(p.read_bytes()).get("references", [])
+        ]
+        for p in output
+    }
+    if references != expected:
+        raise ValueError(f"unexpected generated graph references: {references!r}")
+    if not list((work / ".limina").rglob("index.liminainfo")):
+        raise ValueError("missing analysis snapshot")
     return {
         "tasks": tasks,
         "graphFiles": {p.relative_to(work).as_posix(): digest(p) for p in output},
@@ -226,47 +249,184 @@ def prepare_sample(folder, cli, node, case, modules):
             path.write_text(path.read_text().replace("{{ value }}", "{{ value + 1 }}"))
 
 
+def first_complete_preparation(data):
+    parents = {work["id"]: work.get("parent") for work in data["work"]}
+    preflight_requests = {
+        graph["request"]
+        for graph in data["graphs"]
+        if graph.get("requestGate") == "preflight" and graph.get("request")
+    }
+
+    def independent_core(producer):
+        if producer not in parents:
+            return False
+        seen = set()
+        while producer in parents and producer not in seen:
+            if producer in preflight_requests:
+                return False
+            seen.add(producer)
+            producer = parents[producer]
+        return producer not in preflight_requests
+
+    return min(
+        (
+            mark
+            for graph in data["graphs"]
+            if graph.get("purpose") == "complete"
+            for mark in graph.get("prepared", [])
+            if mark["gate"] == "preflight"
+            or (mark["gate"] == "core" and independent_core(graph.get("producer")))
+        ),
+        key=lambda mark: mark["atUs"],
+        default=None,
+    )
+
+
+def has_warm_adoption(data, graph_mode, source):
+    decisions = {decision["id"]: decision for decision in data["decisions"]}
+    layer = "analysis-graph" if source == "restored" else "native-context"
+    basis = [
+        decisions[key]
+        for key in graph_mode.get("basis", [])
+        if key in decisions
+        and decisions[key]["layer"] == layer
+        and decisions[key]["outcome"] == "adopted"
+    ]
+    if source == "restored":
+        return any(decision.get("origin") == "prior-disk" for decision in basis)
+
+    # Match the profile's semantic fact layers. Snapshot admission alone
+    # does not establish that graph analysis used the snapshot's facts.
+    semantic_layers = {
+        "native-context",
+        "vue-context",
+        "importer-facts",
+        "native-resolution",
+        "vue-resolution",
+        "vue-query",
+    }
+    pending = [decision["id"] for decision in basis]
+    seen = set()
+    while pending:
+        key = pending.pop()
+        if key in seen or key not in decisions:
+            continue
+        seen.add(key)
+        decision = decisions[key]
+        if (
+            decision["layer"] in semantic_layers
+            and decision["outcome"] == "adopted"
+            and decision.get("origin") in ("prior-disk", "mixed")
+        ):
+            return True
+        pending.extend(decision.get("basis", []))
+        pending.extend(
+            cause["decision"] for cause in decision.get("causes", []) if "decision" in cause
+        )
+    return False
+
+
+def checked_profile(data, case):
+    if (
+        data.get("schemaVersion") != 2
+        or data["invocation"]["result"] != "passed"
+        or not data.get("projects")
+    ):
+        raise ValueError("expected a successful version 2 analysis profile")
+    summary = data["summary"]
+    command_us = data["invocation"]["commandInvocationUs"]
+    first_prepared = summary["firstCompleteGraphPrepared"]
+    first_receipt = summary["firstCompleteReceiptCommittedUs"]
+    if (
+        first_prepared is None
+        or first_receipt is None
+        or not 0 <= first_prepared["atUs"] <= first_receipt <= command_us
+    ):
+        raise ValueError("missing or invalid complete materialization receipt timing")
+    if first_prepared != first_complete_preparation(data):
+        raise ValueError(
+            "first complete preparation does not match the recorded graph gate and time"
+        )
+
+    complete = [
+        graph
+        for graph in data["graphs"]
+        if graph.get("purpose") == "complete"
+        and graph.get("source") in ("computed", "restored")
+        and graph.get("receipt", {}).get("atUs") == first_receipt
+    ]
+    if len(complete) != 1:
+        raise ValueError("expected a complete graph for the first materialization receipt")
+    graph = complete[0]
+    graph_mode = next(
+        (row for row in summary["graphModes"] if row["graph"] == graph["id"]),
+        {},
+    )
+    mode = graph_mode.get("mode")
+    states = {row["project"]: row["state"] for row in summary["projectRows"]}
+    project_states = {
+        project["path"]: states[project["id"]]
+        for project in data["projects"]
+        if project.get("role") == "source"
+    }
+    source = graph["source"]
+    native_projects = ("a/tsconfig.json", "b/tsconfig.json")
+    if case in ("warm", "concurrent"):
+        # The graph mode classifies this producer's prior-disk adoption. A fresh
+        # graph can be computed using restored semantic contexts.
+        expected_state = "covered-by-graph" if source == "restored" else "restored"
+        if (
+            mode != "warm"
+            or not has_warm_adoption(data, graph_mode, source)
+            or project_states != dict.fromkeys(native_projects, expected_state)
+        ):
+            raise ValueError(
+                f"{case} did not reuse prior-disk analysis: {mode}, {project_states}"
+            )
+    elif source != "computed":
+        raise ValueError(f"{case} did not compute the complete graph")
+    elif case == "cold" and (
+        mode != "cold" or project_states != dict.fromkeys(native_projects, "rebuilt")
+    ):
+        raise ValueError(f"cold did not rebuild the source projects: {mode}, {project_states}")
+    elif case == "changed" and project_states.get("b/tsconfig.json") != "rebuilt":
+        raise ValueError("changed did not rebuild b/tsconfig.json")
+    elif case == "framework" and not any(
+        event["op"] == "vue-program-create" and event["end"] in ("performed", "computed")
+        for event in data["work"]
+    ):
+        raise ValueError("framework revalidation did not perform a Vue Program operation")
+
+    return {
+        "id": data["invocation"]["id"],
+        "mode": summary["mode"],
+        "commandUs": command_us,
+        "firstPrepared": first_prepared,
+        "firstReceiptUs": first_receipt,
+        "projects": len(data["projects"]),
+        "graphs": [
+            {"purpose": g.get("purpose"), "source": g.get("source")} for g in data["graphs"]
+        ],
+    }
+
+
 def measure_sample(folder, cli, node, case, arm):
     work = folder / "workspace"
     profile = arm == "new-on"
     child = process(node, cli, work, case, profile, folder / "child.log")
+    paths = sorted((work / ".limina/profiles").glob("*.json"))
+    if profile and len(paths) == 1:
+        artifact = folder / "profile.json"
+        shutil.copyfile(paths[0], artifact)
+        paths = [artifact]
     if child["exit"] or "[pass] graph check" not in (folder / "child.log").read_text(
         errors="replace"
     ):
         raise ValueError(f"check failed: {child}")
     result = checked_work(work, case)
-    paths = sorted((work / ".limina/profiles").glob("*.json"))
     if len(paths) != int(profile):
         raise ValueError(f"observed {len(paths)} profiles; expected {int(profile)}")
-    profile_evidence = []
-    for path in paths:
-        data = json.loads(path.read_bytes())
-        if data.get("schemaVersion") != 2 or not data.get("projects") or not data.get("graphs"):
-            raise ValueError(f"incomplete profile: {path.name}")
-        expected_source = "restored" if case in ("warm", "concurrent") else "computed"
-        if not any(
-            g.get("purpose") == "complete" and g.get("source") == expected_source
-            for g in data["graphs"]
-        ):
-            raise ValueError(f"{case} did not observe a {expected_source} complete graph")
-        if case == "framework" and not any(
-            event["op"] == "vue-program-create" and event["end"] in ("performed", "computed")
-            for event in data["work"]
-        ):
-            raise ValueError("framework revalidation did not perform a Vue Program operation")
-        profile_evidence.append(
-            {
-                "id": data["invocation"]["id"],
-                "mode": data["summary"]["mode"],
-                "commandUs": data["invocation"]["commandInvocationUs"],
-                "firstPrepared": data["summary"]["firstCompleteGraphPrepared"],
-                "firstReceiptUs": data["summary"]["firstCompleteReceiptCommittedUs"],
-                "projects": len(data["projects"]),
-                "graphs": [
-                    {"purpose": g.get("purpose"), "source": g.get("source")} for g in data["graphs"]
-                ],
-            }
-        )
+    profile_evidence = [checked_profile(json.loads(path.read_bytes()), case) for path in paths]
     return {
         "elapsedMs": child["elapsedMs"],
         "process": child,
@@ -364,6 +524,9 @@ def main():
             },
             "metrics": {
                 "elapsedMs": "parent monotonic immediately before spawn through child exit",
+                "firstReceiptUs": "profiled CLI command start through complete materialization receipt",
+                "oldOffToNewOff": "wall-clock comparison with profiling disabled on both checkouts",
+                "newOffToNewOn": "wall-clock profiling overhead on the candidate checkout",
                 "cpuMs": "wait4 child user + system time (OS accounting)",
                 "maxRssBytes": "wait4 child high-water RSS, not concurrent process-tree sum",
                 "budget": "ratio of medians; 10,000 paired bootstrap replicates; percentile 95% interval",
