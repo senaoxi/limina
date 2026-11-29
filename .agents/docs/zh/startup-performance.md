@@ -26,6 +26,8 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 主指标 `firstReceiptUs` 从开启 profile 的 CLI 命令开始计时，直到首次提交完整图凭据。`appDependencyUs` 记录此区间内 app 收集依赖事实的耗时。每份样本核对三个项目生成的引用列表、app 声明，以及上游项目的复用情况。摘要列出冷启动、无改动热启动、编辑后的分布，以及各组编辑减无改动的差值。默认运行五组并写入临时目录，可用 `--pairs` 和 `--output` 调整。手动 CodSpeed 工作流归档样本、日志、摘要与原始 profile。
 
+PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景只计时一次开启 profile 的 dist CLI 进程，预热为零，采样一轮。冷启动生成两个场景共用的缓存。面板分别展示无改动检查和编辑后检查从进程启动到退出的耗时。每个场景的制品保留 `firstReceiptUs`、已校验的项目引用和原始 profile。如果缓存模式、生成图、声明或 profile 数量不符合预期，驱动会在 CodSpeed 上传前报错。
+
 ## 复现边界
 
 测量环境为 2026-10-29/30 的 Apple M1（8 核、16 GiB）、macOS 27.0.1 / 26A434 arm64、Node 26.13.0、pnpm 12.10.1、TypeScript 6.0.3、Vue 3.5.43、vue-tsc 3.2.4、tsx 4.23.15。基线为干净 `main` 的 `830337dfca121ea56155b608e6d9af2f4be09b78`；优化实现为包含本记录的改动。仓库 launcher 选择源码 CLI 入口。基线引用指向脱敏后的历史；这些测量早于历史重写，本次未重新运行。

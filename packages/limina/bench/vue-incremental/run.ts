@@ -50,7 +50,29 @@ async function invoke(
   folder: string,
   scenario: Scenario,
   log: number,
+  isWalltime: boolean,
 ) {
+  // The cold run supplies the shared seed. Only the two restored runs go to CodSpeed.
+  const entry =
+    isWalltime && scenario !== 'cold'
+      ? {
+          executable: 'codspeed',
+          args: [
+            'exec-harness',
+            '--warmup-time',
+            '0s',
+            '--max-rounds',
+            '1',
+            '--name',
+            scenario === 'warm'
+              ? 'Vue check (unchanged warm cache)'
+              : 'Vue check (cross-project dependency edit)',
+            '--',
+            process.execPath,
+            cli,
+          ],
+        }
+      : { executable: process.execPath, args: [cli] };
   const child = await runLimina({
     args: [
       'check',
@@ -59,7 +81,7 @@ async function invoke(
       path.join(folder, 'profiles'),
     ],
     cwd: work,
-    entry: { executable: process.execPath, args: [cli] },
+    entry,
     fixtureName: scenario,
     env: {
       ...childEnvironment,
@@ -110,6 +132,7 @@ async function runPairs(
   work: string,
   output: string,
   count: number,
+  isWalltime: boolean,
 ): Promise<Samples> {
   const cache = path.join(work, '.limina');
   const seed = path.join(path.dirname(work), 'seed');
@@ -138,7 +161,7 @@ async function runPairs(
         scenario,
         async () => {
           assert.ok(arm.log !== undefined);
-          await invoke(work, folder, scenario, arm.log);
+          await invoke(work, folder, scenario, arm.log, isWalltime);
         },
         {
           beforeAll() {
@@ -183,7 +206,8 @@ async function runPairs(
           'expected exactly one measured CLI invocation',
         );
         const row = { ...checked, elapsedMs: result.samples[0] };
-        writeJson(path.join(folder, 'sample.json'), row);
+        // In Walltime mode CodSpeed times the CLI. Tinybench also includes its launcher.
+        writeJson(path.join(folder, 'sample.json'), isWalltime ? checked : row);
         samples[scenario].push(row);
       }
     }
@@ -228,20 +252,30 @@ function summary(samples: Samples) {
 async function main() {
   const { values } = parseArgs({
     options: {
-      pairs: { type: 'string', default: '5' },
+      pairs: { type: 'string' },
+      walltime: { type: 'boolean', default: false },
       output: { type: 'string', default: os.tmpdir() },
       help: { type: 'boolean', short: 'h' },
     },
   });
   if (values.help) {
     process.stdout.write(
-      'Usage: pnpm run bench:vue-incremental [--pairs N] [--output DIRECTORY]\n',
+      'Usage: pnpm run bench:vue-incremental [--pairs N | --walltime] [--output DIRECTORY]\n',
     );
     return;
   }
-  const count = Number(values.pairs);
+  if (values.walltime) {
+    assert.ok(values.pairs === undefined, '--walltime measures one pair');
+    assert.ok(
+      process.env.CODSPEED_RUNNER_MODE === 'walltime' &&
+        process.env.CODSPEED_PROFILE_FOLDER,
+      '--walltime requires the CodSpeed Walltime runner',
+    );
+  }
+  const pairs = values.pairs ?? (values.walltime ? '1' : '5');
+  const count = Number(pairs);
   assert.ok(
-    /^\+?\d+$/u.test(values.pairs) && Number.isSafeInteger(count) && count > 0,
+    /^\+?\d+$/u.test(pairs) && Number.isSafeInteger(count) && count > 0,
     '--pairs must be a positive integer',
   );
   const output = physicalPath(path.resolve(values.output));
@@ -277,13 +311,15 @@ async function main() {
       tools,
       codeHash: identity,
       pairs: count,
+      ...(values.walltime && { instrument: 'codspeed-walltime' }),
     });
-    const samples = await runPairs(work, run, count);
+    const samples = await runPairs(work, run, count, values.walltime);
     assert.equal(
       codeIdentity(repo, 'dist'),
       identity,
       'built CLI changed during measurement',
     );
+    if (values.walltime) return;
     const result = summary(samples);
     writeJson(path.join(run, 'summary.json'), result);
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

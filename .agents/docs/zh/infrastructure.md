@@ -84,7 +84,9 @@ Limina Unit 与 Validation Job 保留 90 分钟期限，不增加单例测试或
 
 ### CodSpeed 基准
 
-[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)在推送到 main、同仓 PR 以 main 为目标以及手动触发时运行 CPU 仿真。仿真作业复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。配置 CodSpeed GitHub App 和分支保护时，将性能结果保留为参考。手动运行还会构建所选提交，将 CLI 样本和原始 profile 归档 14 天。详见[测量边界](./startup-performance.md#基准工作负载)。
+[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)在推送到 main、同仓 PR 以 main 为目标以及手动触发时运行 CPU 仿真。仿真作业复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。配置 CodSpeed GitHub App 和分支保护时，将性能结果保留为参考。
+
+Vue Walltime 作业在共享的 Ubuntu 24.04 runner 上运行，观察以 main 为目标的同仓 PR。推送到 main 后成功运行的结果提供对照基线。工作流允许该作业失败，未设置回退阈值，样本和 profile 保留 14 天。手动运行还会构建所选提交，将 CLI 样本和原始 profile 归档 14 天。详见[测量边界](./startup-performance.md#基准工作负载)。
 
 **依赖准入（2026-11-29）。** 本地 Tinybench 测量耗时。Limina 使用 `@codspeed/vitest-plugin@6.1.1` 标记 Vitest 回调的 CPU 仿真区间，省去自建适配器的维护。Limina 包通过 test catalog 将插件及其 Tinybench peer 声明为开发依赖。Tinybench 2.9.0 复用 Vitest 4.1.12 已安装的版本。插件及其传递依赖 `@codspeed/core@6.1.1` 的 npm 发布版本声明 Apache-2.0，均列有 [CodSpeed Node 项目](https://github.com/CodSpeedHQ/codspeed-node)的 SLSA v1 来源证明。[Tinybench 2.9.0](https://registry.npmjs.org/tinybench/2.9.0) 声明 MIT，未列出来源证明。核查时三个选定版本均未弃用。两个 CodSpeed 包均为上游当时的最新版，发布于 11 月 6 日。Tinybench 上游维护更新的主版本，因此应随 Vitest 一起复查已锁定的 peer。
 
