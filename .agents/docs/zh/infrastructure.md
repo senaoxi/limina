@@ -82,6 +82,12 @@ Limina Unit 与 Validation Job 保留 90 分钟期限，不增加单例测试或
 
 仓库报告与管理的 .limina namespace 分开。产品不变量 I01–I12 及 guards 不变，不将 I10／I11 推广到任意报告／外部服务。Audit／license／SBOM 报告失败会使 Security 工作流失败。发布和部署分别要求原生依赖审计通过。发布还直接核对 tagged SHA 的完整 CI、Security 和 CodeQL workflows；合并时的 required checks 仍由仓库管理负责。
 
+### CodSpeed 基准
+
+[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)在推送到 main 和同仓 PR 以 main 为目标时运行 CPU 仿真。仿真作业复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。配置 CodSpeed GitHub App 和分支保护时，将性能结果保留为参考。手动运行会归档所选提交的 CLI 冷、热样本，并保留每份已生成的原始 profile，便于排查。详见[测量边界](./startup-performance.md#基准工作负载)。
+
+Vitest 插件标记每个被测回调，CPU 样本排除 Node 启动与模块加载。Limina 包将该插件列为开发依赖，按 Vitest 已锁定的版本提供 Tinybench peer。Linux 仿真使用 CodSpeed core 随包提供的原生绑定。现行 pnpm 构建策略可安装此版本，无需授予安装脚本执行许可。升级插件时检查冻结安装、发布清单和 Vue 矩阵锁文件。停用时删除工作流、包内基准及配置、脚本和开发依赖，然后重新生成锁文件。
+
 ## Vercel CLI 准入
 
 文档工作区固定 Vercel CLI 65.4.0。[部署 workflow](../../../.github/workflows/deploy-docs.yml) 继续通过 `VERCEL_CLI_USE_NATIVE_BINARY=0` 选择 Node 24.22.1 上的 JavaScript CLI，使用 workspace 冻结依赖图。它在 Vercel 命令前用 Bash `unset` 清除 HTTP、HTTPS、ALL 的六个大小写代理变量。GitHub 会在创建 job 前拒绝仅大小写不同的重复 YAML `env` 键。[Workflow 回归](../../../scripts/release/workflow.spec.ts)检查该执行边界，并以无外部操作的 pnpm 替身执行实际 Bash 步骤，验证三次 Vercel 调用均不接收代理变量。发布包代理 chunk 内嵌 Undici 5.29.0；这些变量会绕过 workspace override 激活它。此路径要求 runner 可以直连网络；用于依赖代理的环境前必须重新评估。[Workspace 配置](../../../pnpm-workspace.yaml)已不再排除 `@vercel/vc-native-*` 可选分发包，因此锁文件中包含平台二进制，安装时也可能引入它们。其内嵌依赖无法继承 JavaScript 补丁或依赖 overrides；二进制、运行时、内嵌依赖与平台审查仍独立于 workflow 的 JavaScript 选择。产品 Node 支持范围保持不变。
