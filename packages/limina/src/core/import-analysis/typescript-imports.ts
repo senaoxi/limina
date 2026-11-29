@@ -7,7 +7,7 @@ import {
   finalizeImportRecords,
   type ImportRecord,
 } from './records';
-import { collectRequireImportsFromSourceFile } from './require-bindings';
+import { createRequireCallCollector } from './require-bindings';
 import {
   type AddTypeScriptImport,
   visitTypeScriptImportNodes,
@@ -104,18 +104,25 @@ function collectTypeScriptImportsFromSourceFile(
   },
 ): CollectedImportRecord[] {
   const imports: CollectedImportRecord[] = [];
+  const requires: CollectedImportRecord[] = [];
+  const lineStarts = buildLineStarts(options.sourceText);
   const add = createAddImport({
     collection: options,
     imports,
-    lineStarts: buildLineStarts(options.sourceText),
+    lineStarts,
     sourceFile: options.sourceFile,
   });
   visitTypeScriptImportNodes({
     add,
+    collectRequireCall: createRequireCallCollector(
+      options,
+      lineStarts,
+      requires,
+    ),
     node: options.sourceFile,
     tsModule: options.tsModule,
   });
-  return [...imports, ...collectRequireImportsFromSourceFile(options)];
+  return [...imports, ...requires];
 }
 
 export function collectTypeScriptSourceTextImports(options: {
@@ -150,6 +157,7 @@ export function collectTypeScriptSourceFileImports(options: {
   filePath: string;
   sourceFile: ts.SourceFile;
   tsModule?: typeof ts;
+  includeCommentImports?: boolean;
 }): ImportRecord[] {
   const tsModule = options.tsModule ?? ts;
   if ((options.sourceFile.flags & tsModule.NodeFlags.JsonFile) !== 0) return [];
@@ -162,6 +170,8 @@ export function collectTypeScriptSourceFileImports(options: {
     sourceText,
     tsModule,
   });
+  if (options.includeCommentImports === false)
+    return finalizeImportRecords(syntax);
   return finalizeImportRecords([
     ...syntax,
     ...collectCommentImports({

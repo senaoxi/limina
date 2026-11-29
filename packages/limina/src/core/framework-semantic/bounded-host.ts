@@ -2,7 +2,10 @@ import type ts from 'typescript';
 import { TypeScriptInclusionLedger } from '../typescript-semantic/admission';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
 import { nativeTypeReferenceMode } from '../typescript-semantic/native-program-api';
-import { prepareTypeScriptSupportInputs } from '../typescript-semantic/support-inputs';
+import {
+  type MeasureSupportInput,
+  prepareTypeScriptSupportInputs,
+} from '../typescript-semantic/support-inputs';
 
 type ModuleResolver = NonNullable<
   ts.LanguageServiceHost['resolveModuleNameLiterals']
@@ -32,10 +35,18 @@ interface HostOptions {
     },
   ) => void;
 }
+export type ObserveBoundedInputs = (
+  phase: 'seed-checker-inputs' | 'prepare-inputs' | 'rebuild-prepare-inputs',
+  processFiles: (measure?: MeasureSupportInput) => number,
+) => void;
+
+const runInputs: ObserveBoundedInputs = (_phase, processFiles) =>
+  processFiles();
+
 interface BoundedHost {
   host: ts.LanguageServiceHost;
-  begin(): void;
-  needsRebuild(): boolean;
+  begin(observe?: ObserveBoundedInputs): void;
+  needsRebuild(observe?: ObserveBoundedInputs): boolean;
 }
 function readHostFile(
   host: ts.LanguageServiceHost,
@@ -68,11 +79,13 @@ function createResolutionHost({
 function seedCheckerInputs(
   options: HostOptions,
   admission: TypeScriptInclusionLedger,
-): void {
-  for (const file of options.host.getScriptFileNames()) {
+): number {
+  const files = options.host.getScriptFileNames();
+  for (const file of files) {
     if (!options.project.fileNames.includes(file))
       admission.addTypeReference(file);
   }
+  return files.length;
 }
 function maskModuleResult(options: {
   admission: TypeScriptInclusionLedger;
@@ -175,9 +188,11 @@ function prepareInputs(
   options: HostOptions,
   admission: TypeScriptInclusionLedger,
   resolver: ModuleResolver | undefined,
-): void {
-  prepareTypeScriptSupportInputs({
+  measure?: MeasureSupportInput,
+): number {
+  return prepareTypeScriptSupportInputs({
     admission,
+    measure,
     host: createResolutionHost(options),
     project: options.project,
     tsModule: options.tsModule,
@@ -221,13 +236,19 @@ export function createBoundedLanguageServiceHost(
   );
   return {
     host,
-    begin: () => {
-      seedCheckerInputs(options, admission);
-      prepareInputs(options, admission, resolver);
+    begin: (observe = runInputs) => {
+      observe('seed-checker-inputs', () =>
+        seedCheckerInputs(options, admission),
+      );
+      observe('prepare-inputs', (measure) =>
+        prepareInputs(options, admission, resolver, measure),
+      );
       admission.beginProgram();
     },
-    needsRebuild: () => {
-      prepareInputs(options, admission, resolver);
+    needsRebuild: (observe = runInputs) => {
+      observe('rebuild-prepare-inputs', (measure) =>
+        prepareInputs(options, admission, resolver, measure),
+      );
       return admission.needsProgramRebuild();
     },
   };

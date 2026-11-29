@@ -150,17 +150,15 @@ const NODE_COLLECTORS: readonly NodeCollector[] = [
 
 export function visitTypeScriptImportNodes(options: {
   add: AddTypeScriptImport;
+  collectRequireCall: (node: ts.CallExpression) => void;
   node: ts.Node;
   tsModule: typeof ts;
 }): void {
-  for (const collect of NODE_COLLECTORS) {
-    collect(options.node, options.add, options.tsModule);
-  }
-  options.tsModule.forEachChild(options.node, (child) =>
-    visitTypeScriptImportNodes({
-      add: options.add,
-      node: child,
-      tsModule: options.tsModule,
-    }),
-  );
+  const { add, collectRequireCall, tsModule } = options;
+  const visit = (node: ts.Node): void => {
+    for (const collect of NODE_COLLECTORS) collect(node, add, tsModule);
+    if (tsModule.isCallExpression(node)) collectRequireCall(node);
+    tsModule.forEachChild(node, visit);
+  };
+  visit(options.node);
 }

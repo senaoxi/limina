@@ -24,7 +24,10 @@ import {
   profileContextScope,
 } from '../analysis-profile';
 import { declarationLoadingCeiling } from '../declaration-governance/loading';
-import { createBoundedLanguageServiceHost } from '../framework-semantic/bounded-host';
+import {
+  createBoundedLanguageServiceHost,
+  type ObserveBoundedInputs,
+} from '../framework-semantic/bounded-host';
 import { FrameworkCompilerRequests } from '../framework-semantic/compiler-requests';
 import type { FrameworkRuntimeModuleResolver } from '../framework-semantic/runtime-dependencies';
 import { createVolarRuntimeResolution } from '../framework-semantic/volar-runtime-resolution';
@@ -358,13 +361,31 @@ export class VueSemanticContext {
     const observer = currentProfile();
     const scope = this.profileScope(observer);
     let pass = 0;
+    const observeInputs: ObserveBoundedInputs | undefined =
+      observer && scope
+        ? (phase, processFiles) => {
+            const op = `vue-bounded-host-${phase}`;
+            const files = observeWork(
+              observer,
+              op,
+              () =>
+                processFiles((step, operation) =>
+                  observer.sumElapsed(`${op}.${step}`, scope, operation),
+                ),
+              scope,
+              pass,
+            );
+            observer.metric(`${op}.files`, scope, 'items', files);
+          }
+        : undefined;
     do {
+      pass++;
       observeWork(
         observer,
         'vue-bounded-host-prepare',
-        () => this.#boundedHost.begin(),
+        () => this.#boundedHost.begin(observeInputs),
         scope,
-        ++pass,
+        pass,
       );
       const request = {
         languageService: this.languageService,
@@ -381,7 +402,7 @@ export class VueSemanticContext {
               pass,
               'computed',
             );
-      if (!this.#boundedHost.needsRebuild()) return program;
+      if (!this.#boundedHost.needsRebuild(observeInputs)) return program;
       this.languageService.dispose();
       this.languageService = this.tsModule.createLanguageService(
         this.#boundedHost.host,

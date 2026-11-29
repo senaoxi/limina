@@ -28,6 +28,12 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 细分 `appDependencyUs` 时，在首份完整图凭据之前，选取 app 的 `locked-project-dependencies` 区间内的工作记录。对每个 Vue 上下文的每一轮 Program 构建，`vue-bounded-host-prepare` 记录有界宿主登记初始输入并展开支撑文件的耗时，随后 `vue-program-create` 记录语言服务创建 Program 的耗时。两个区间各计一次。复用已恢复的上下文时可以跳过这两步。
 
+在 `vue-bounded-host-prepare` 内，`vue-bounded-host-seed-checker-inputs` 统计 Checker 宿主枚举的文件名数，`vue-bounded-host-prepare-inputs` 统计本次支撑文件队列实际处理的不同文件名数。Program 创建后，`vue-bounded-host-rebuild-prepare-inputs` 单独测量 `needsRebuild()` 里的同一段支撑文件准备；即使处理了零个文件，仍记录耗时。每个计时区间带有构建轮次，对应的 `.files` 计数器按上下文累加各轮文件数。
+
+两个支撑文件准备阶段都按 Vue 上下文累计文件队列的耗时，单位为微秒。`.read-text` 计量获取源文本的时间，包括虚拟文件和宿主快照；`.source-format` 计量 TypeScript 判定隐式 Node 模块格式的时间；`.create-source-file` 单独计量 `ts.createSourceFile` 调用；`.resolve-references` 计量收集、解析并接纳文件引用和模块目标的时间，含解析期间产生的读取。获取不到文本时，该文件只计读取耗时。将这四项之和与同一上下文、相同构建轮次的外层准备耗时对照，余量包括类型环境初始化和文件队列管理。
+
+展开模块依赖时，普通导入和 CommonJS 调用共用一次 AST 遍历和一份行号索引。JavaScript 输入保留注释扫描以识别 JSDoc 导入请求。路径、类型和标准库指令取自编译器已解析的 `SourceFile`。需要完整词法清单的调用方仍会收到注释记录，包括 TypeScript 文档中的导入。
+
 PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景计时一次 dist CLI 进程，预热为零，采样一轮。四个场景共享冷启动生成的缓存，各自上报从启动到退出的耗时。默认检查的趋势名是 `Vue check (unchanged warm cache, unprofiled)`，其归档样本记录 `profiled: false` 和已校验的项目引用。开启 profile 的三个场景另存 `firstReceiptUs`、`appDependencyUs` 和原始 profile。如果缓存模式、生成图、声明或 profile 数量不符合预期，驱动会在 CodSpeed 上传前报错。
 
 ## 复现边界

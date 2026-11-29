@@ -7,13 +7,28 @@ import {
   findImportRecordLiterals,
   isModuleImportRecord,
 } from './import-record';
-import { requestEligibility } from './request-eligibility';
+import {
+  canExpandJsDocumentImports,
+  requestEligibility,
+} from './request-eligibility';
+
+export type MeasureSupportInput = <T>(
+  phase:
+    | 'read-text'
+    | 'source-format'
+    | 'create-source-file'
+    | 'resolve-references',
+  operation: () => T,
+) => T;
+
+const runOperation: MeasureSupportInput = (_phase, operation) => operation();
 
 interface SupportInputOptions {
   admission: TypeScriptInclusionLedger;
   host: ts.ModuleResolutionHost;
   project: TypeScriptSemanticProject;
   tsModule: typeof ts;
+  measure?: MeasureSupportInput;
   resolveModules?: (
     file: ts.SourceFile,
     literals: ts.StringLiteralLike[],
@@ -46,29 +61,6 @@ function seedTypeEnvironment(options: SupportInputOptions): void {
   }
   if (!project.options.noLib)
     admission.addDefaultLib(tsModule.getDefaultLibFilePath(project.options));
-}
-function readSupportSource(
-  options: SupportInputOptions,
-  fileName: string,
-): ts.SourceFile | undefined {
-  const { project, host, tsModule } = options;
-  const text = supportText(options, fileName);
-  return text === undefined
-    ? undefined
-    : tsModule.createSourceFile(
-        fileName,
-        text,
-        {
-          languageVersion: supportLanguageTarget(options),
-          impliedNodeFormat: tsModule.getImpliedNodeFormatForFile(
-            fileName as ts.Path,
-            undefined,
-            host,
-            project.options,
-          ),
-        },
-        true,
-      );
 }
 function admitPathAndLibraryReferences(
   options: SupportInputOptions,
@@ -112,6 +104,8 @@ function moduleLiterals(
     filePath: file.fileName,
     sourceFile: file,
     tsModule: options.tsModule,
+    // Path, lib and type directives use the compiler's SourceFile lists separately.
+    includeCommentImports: canExpandJsDocumentImports(file.fileName),
   }).filter(
     (record) =>
       isModuleImportRecord(record) &&
@@ -164,8 +158,33 @@ function expandSupportInput(
   options: SupportInputOptions,
   fileName: string,
 ): void {
-  const file = readSupportSource(options, fileName);
-  if (file === undefined) return;
+  const { measure = runOperation, tsModule } = options;
+  const text = measure('read-text', () => supportText(options, fileName));
+  if (text === undefined) return;
+  const languageVersion = supportLanguageTarget(options);
+  const impliedNodeFormat = measure('source-format', () =>
+    tsModule.getImpliedNodeFormatForFile(
+      fileName as ts.Path,
+      undefined,
+      options.host,
+      options.project.options,
+    ),
+  );
+  const file = measure('create-source-file', () =>
+    tsModule.createSourceFile(
+      fileName,
+      text,
+      { languageVersion, impliedNodeFormat },
+      true,
+    ),
+  );
+  measure('resolve-references', () => admitFileReferences(options, file));
+}
+
+function admitFileReferences(
+  options: SupportInputOptions,
+  file: ts.SourceFile,
+): void {
   if (options.project.options.noResolve) {
     admitLibraries(options, file);
   } else {
@@ -200,8 +219,8 @@ function expandPendingInputs(
  */
 export function prepareTypeScriptSupportInputs(
   options: SupportInputOptions,
-): void {
-  if (options.project.admissionMode === 'root-facts') return;
+): number {
+  if (options.project.admissionMode === 'root-facts') return 0;
   seedTypeEnvironment(options);
   const processed = new Map<string, boolean>();
   for (
@@ -211,6 +230,7 @@ export function prepareTypeScriptSupportInputs(
   ) {
     expandPendingInputs(options, pending, processed);
   }
+  return processed.size;
 }
 
 function supportText(
