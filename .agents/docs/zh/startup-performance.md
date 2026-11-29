@@ -34,6 +34,8 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 展开模块依赖时，普通导入和 CommonJS 调用共用一次 AST 遍历和一份行号索引。JavaScript 输入保留注释扫描以识别 JSDoc 导入请求。路径、类型和标准库指令取自编译器已解析的 `SourceFile`。需要完整词法清单的调用方仍会收到注释记录，包括 TypeScript 文档中的导入。
 
+分析本次计算的图时，从首份完整凭据所属图的 `producer` 找到 `graph.prepare.core`，从其最后一个 `vue-declaration-candidate-process` 结束计到该 Core 区间结束。`graph.validate.declaration-contexts` 只计落在窗口内的余段。`graph.finish.analysis-outcome` 包含 `graph.assess.compilation-prerequisites`，统计其余分析收尾工作时要扣除这个子区间。`graph.finalize.artifacts`、`graph.validate.reference-bindings`、`graph.capture.live-contexts` 分别记录产物规划、生成引用绑定校验和缓存上下文捕获。预检和凭据提交发生在 Core 区间之后。没有 Vue 声明候选的图没有对应测量区间。
+
 PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景计时一次 dist CLI 进程，预热为零，采样一轮。四个场景共享冷启动生成的缓存，各自上报从启动到退出的耗时。默认检查的趋势名是 `Vue check (unchanged warm cache, unprofiled)`，其归档样本记录 `profiled: false` 和已校验的项目引用。开启 profile 的三个场景另存 `firstReceiptUs`、`appDependencyUs` 和原始 profile。如果缓存模式、生成图、声明或 profile 数量不符合预期，驱动会在 CodSpeed 上传前报错。
 
 ## 复现边界
