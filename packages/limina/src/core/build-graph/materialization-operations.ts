@@ -138,34 +138,25 @@ export async function validateArtifactPlanSafety(options: {
 
 type TargetArtifact = Exclude<ArtifactChange, { status: 'delete' }>['artifact'];
 
-function addTargetArtifact(options: {
-  artifacts: Map<string, TargetArtifact>;
-  change: Exclude<ArtifactChange, { status: 'delete' }>;
-  namespace: LiminaArtifactNamespace;
-  ownedPaths: readonly string[];
-}): void {
-  const relativePath = options.ownedPaths.find(
-    (ownedPath) =>
-      resolveArtifactNamespaceRelativePath(options.namespace, ownedPath) ===
-      options.change.artifact.path,
-  );
-  if (relativePath === undefined) return;
-  options.artifacts.set(relativePath, options.change.artifact);
-}
-
 export function getTargetArtifacts(
   namespace: LiminaArtifactNamespace,
   plan: ArtifactPlan,
 ): Map<string, TargetArtifact> {
+  const ownedByAbsolutePath = new Map<string, string>();
+  for (const ownedPath of plan.ownedPaths) {
+    const absolutePath = resolveArtifactNamespaceRelativePath(
+      namespace,
+      ownedPath,
+    );
+    if (!ownedByAbsolutePath.has(absolutePath)) {
+      ownedByAbsolutePath.set(absolutePath, ownedPath);
+    }
+  }
   const artifacts = new Map<string, TargetArtifact>();
   for (const change of plan.changes) {
     if (change.status === 'delete') continue;
-    addTargetArtifact({
-      artifacts,
-      change,
-      namespace,
-      ownedPaths: plan.ownedPaths,
-    });
+    const ownedPath = ownedByAbsolutePath.get(change.artifact.path);
+    if (ownedPath !== undefined) artifacts.set(ownedPath, change.artifact);
   }
   return artifacts;
 }
@@ -229,9 +220,9 @@ export async function writeTargetArtifacts(options: {
   manifestOnly: boolean;
   materialization: MaterializeGeneratedArtifactPlanOptions;
   namespace: LiminaArtifactNamespace;
-  plan: ArtifactPlan;
+  orderedChanges: readonly ArtifactChange[];
 }): Promise<void> {
-  const changes = orderArtifactChanges(options.plan).filter(
+  const changes = options.orderedChanges.filter(
     (change): change is Exclude<ArtifactChange, { status: 'delete' }> =>
       shouldWriteChange({ ...options, change }),
   );

@@ -28,7 +28,6 @@ import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import type { GeneratedTsconfigGraphResult } from '../core/build-graph/types';
 import { readJsonFile } from '../core/workspace/package-manifest';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import { createArtifactPlan } from '../domain/artifacts/plan';
 import { runExecutionTasks } from '../execution/executor';
 import type { ExecutionTask } from '../execution/tasks';
 import { taskId } from '../execution/tasks';
@@ -36,6 +35,7 @@ import { LiminaPreflightManager } from '../preflight';
 import { AnalysisCacheController } from '../preflight/analysis-cache';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
 import { readStoredAnalysisSnapshot } from './helpers/analysis-snapshot';
+import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -483,7 +483,9 @@ it('does not replay a completed command or execution task when graph analysis re
       if (analyses === 1) writeFileSync(f.path('a.ts'), 'after');
       return {
         changed: false,
-        artifactPlan: createArtifactPlan(preflight.artifactNamespace, [], []),
+        artifactPlan: createEmptyFixtureArtifactPlan(
+          preflight.artifactNamespace,
+        ),
       } as GeneratedTsconfigGraphResult;
     },
   });

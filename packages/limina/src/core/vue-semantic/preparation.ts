@@ -83,9 +83,11 @@ function resolveCandidates(options: {
   context: VueSemanticContext;
 }): ResolvedVueCandidate[] {
   return options.candidates.map((candidate) => {
-    const requests = options.context.compilerRequests
-      .collect(options.context.program, candidate.containingSourceFile)
-      .filter((request) => request.literal === candidate.literal);
+    const requests = options.context.compilerRequests.matchingLiteral(
+      options.context.program,
+      candidate.containingSourceFile,
+      candidate.literal,
+    );
     return {
       candidate,
       compilationObligation: vueCompilationObligation(

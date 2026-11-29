@@ -22,7 +22,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { createCheckerFailureIssues } from '../commands/checker-failure-issues';
 import { runCheckerTypecheck } from '../commands/typecheck';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import { createArtifactPlan } from '../domain/artifacts/plan';
 import type {
   TaskProgressItem,
   TaskProgressReporter,
@@ -36,6 +35,7 @@ import {
   createFrameworkCheckerTargets,
   type TypecheckTarget,
 } from '../typecheck/targets';
+import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
@@ -154,7 +154,7 @@ function createGraph(options: {
   return {
     purpose: 'complete',
     dependencyEdges: [],
-    artifactPlan: createArtifactPlan(namespace, [], []),
+    artifactPlan: createEmptyFixtureArtifactPlan(namespace),
     changed: false,
     checkerEntries: new Map(),
     checkers: options.checkers ?? [],

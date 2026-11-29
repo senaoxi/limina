@@ -53,7 +53,11 @@ export class FrameworkCompilerRequests {
     ts.SourceFile,
     Map<string, ts.ResolvedModuleWithFailedLookupLocations>
   >();
-  #files = new WeakMap<ts.SourceFile, FrameworkCompilerRequest[]>();
+  #files = new WeakMap<ts.SourceFile, readonly FrameworkCompilerRequest[]>();
+  #byLiteral = new WeakMap<
+    readonly FrameworkCompilerRequest[],
+    ReadonlyMap<ts.StringLiteralLike, readonly FrameworkCompilerRequest[]>
+  >();
   #byOccurrence = new WeakMap<
     ts.SourceFile,
     Map<string, FrameworkCompilerRequest[]>
@@ -85,6 +89,7 @@ export class FrameworkCompilerRequests {
     this.moduleResolutions.length = 0;
     this.#raw = new WeakMap();
     this.#files = new WeakMap();
+    this.#byLiteral = new WeakMap();
     this.#byOccurrence = new WeakMap();
     this.#importsByStart = new WeakMap();
   }
@@ -127,6 +132,20 @@ export class FrameworkCompilerRequests {
     return entries.get(occurrenceId(record.specifier, id)) ?? [];
   }
 
+  matchingLiteral(
+    program: ts.Program,
+    source: ts.SourceFile,
+    literal: ts.StringLiteralLike,
+  ): readonly FrameworkCompilerRequest[] {
+    const requests = this.collect(program, source);
+    let entries = this.#byLiteral.get(requests);
+    if (entries === undefined) {
+      entries = Map.groupBy(requests, (request) => request.literal);
+      this.#byLiteral.set(requests, entries);
+    }
+    return entries.get(literal) ?? [];
+  }
+
   sourceImport(
     program: ts.Program,
     source: ts.SourceFile,
@@ -152,7 +171,7 @@ export class FrameworkCompilerRequests {
   collect(
     program: ts.Program,
     source: ts.SourceFile,
-  ): FrameworkCompilerRequest[] {
+  ): readonly FrameworkCompilerRequest[] {
     const cached = this.#files.get(source);
     if (cached !== undefined) return cached;
     const inventory = nativeProgramSource(source);

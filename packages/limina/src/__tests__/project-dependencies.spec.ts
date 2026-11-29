@@ -413,9 +413,9 @@ describe('project dependency authority', () => {
     expect(collection.failures).toEqual([]);
     expect(collection.dependencies).toMatchObject([
       {
+        importRecord: { specifier: './target' },
         provenance: 'direct-source',
         resolvedFilePath: targetFile,
-        semanticSpecifier: './target',
         targetKind: 'source',
         typeEvidence: undefined,
         referenceRequirement: null,
@@ -777,7 +777,10 @@ describe('project dependency authority', () => {
     const sourceFile = fixturePath('App.vue');
     const targetFile = fixturePath('target.ts');
     const record = createRecord(sourceFile, './target.ts');
-    const fact = createFact({ record, target: createTarget(targetFile) });
+    const fact = {
+      ...createFact({ record, target: createTarget(targetFile) }),
+      importRecord: record,
+    };
     const analysis = withPreparedFact(fact);
 
     const collection = collectProjectDependencies({
@@ -792,10 +795,15 @@ describe('project dependency authority', () => {
     expect(collection.failures).toEqual([]);
     expect(collection.dependencies).toMatchObject([
       {
+        evidence: {
+          checker: {
+            kind: 'framework',
+            fact: { semanticSpecifier: './target.js' },
+          },
+        },
         framework: 'vue',
-        importRecord: { filePath: sourceFile, specifier: './target.js' },
+        importRecord: { filePath: sourceFile, specifier: './target.ts' },
         provenance: 'strict-source-map',
-        semanticSpecifier: './target.js',
         resolvedFilePath: targetFile,
         typeEvidence: { filePath: targetFile, kind: 'checker-source' },
       },

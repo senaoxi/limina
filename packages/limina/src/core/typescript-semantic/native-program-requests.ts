@@ -44,7 +44,7 @@ export class NativeProgramRequests {
       input.redirects ?? previous?.resolution.rawRedirectEvidenceIds;
     const packageId = input.packageId ?? previous?.resolution.packageId;
     this.#entries.set(id, {
-      request: nativeRequest(this.context, input, this.identities),
+      request: nativeRequest(id, this.context, input, this.identities),
       resolution: nativeResolution(
         id,
         { ...input, packageId, redirects },

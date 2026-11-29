@@ -87,7 +87,6 @@ export function collectSupplementalReferenceInputs(input: {
       },
       resolutionMode: String(assessment.premises.mode ?? 'default'),
       resolvedFilePath: target,
-      semanticSpecifier: record.specifier,
       targetKind: 'source',
     });
   }

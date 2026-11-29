@@ -46,7 +46,6 @@ export type AnalysisMetricName =
   | 'provider-cache-miss'
   | 'program-create-duration'
   | 'program-source-file-count'
-  | 'projection'
   | 'source-parse'
   | 'source-read'
   | 'resource-import-count'
@@ -74,8 +73,7 @@ export type AnalysisMetricName =
   | 'workspace-negative-lookup'
   | 'workspace-path-trie-segment-visit'
   | 'workspace-path-classification-hit'
-  | 'workspace-path-classification-miss'
-  | 'validator';
+  | 'workspace-path-classification-miss';
 
 export interface AnalysisMetricMeasurement {
   readonly context?: string;

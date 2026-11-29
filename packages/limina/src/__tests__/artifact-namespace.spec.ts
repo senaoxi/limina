@@ -31,8 +31,12 @@ import {
 import {
   type ArtifactChange,
   type ArtifactPlan,
-  createArtifactPlan,
 } from '../domain/artifacts/plan';
+import {
+  createFixtureArtifactPlan,
+  createFixtureMaterializationPlan,
+  fixtureArtifactLedgerContent,
+} from './helpers/artifact-plan';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -208,17 +212,14 @@ describe('trusted artifact namespace', () => {
       rootDir: fixture.rootDir,
     });
 
+    const outsidePath = fixture.path('outside.json');
     try {
-      expect(() =>
-        createArtifactPlan(
-          namespace,
-          [createChange(fixture.path('outside.json'))],
-          [],
-        ),
-      ).toThrow(ArtifactNamespaceContainmentError);
-      expect(() =>
-        createArtifactPlan(namespace, [], [fixture.path('outside.json')]),
-      ).toThrow(ArtifactNamespaceContainmentError);
+      await expect(
+        createFixtureArtifactPlan(namespace, [createChange(outsidePath)], []),
+      ).rejects.toThrow(ArtifactNamespaceContainmentError);
+      await expect(
+        createFixtureArtifactPlan(namespace, [], [outsidePath]),
+      ).rejects.toThrow(ArtifactNamespaceContainmentError);
     } finally {
       await fixture.cleanup();
     }
@@ -235,7 +236,7 @@ describe('trusted artifact namespace', () => {
       rootDir: fixture.rootDir,
     });
     const targetPath = fixture.path('.limina/generated.json');
-    const plan = createArtifactPlan(
+    const plan = await createFixtureArtifactPlan(
       generationZero,
       [createChange(targetPath)],
       [targetPath],
@@ -263,21 +264,22 @@ describe('trusted artifact namespace', () => {
     });
     const generationZeroPath = fixture.path('.limina/generation-zero.json');
     const generationOnePath = fixture.path('.limina/generation-one.json');
-    const generationZeroPlan = createArtifactPlan(
+    const generationZeroPlan = await createFixtureMaterializationPlan(
       generationZero,
       [createChange(generationZeroPath, 'generation-zero\n')],
-      [generationZeroPath],
-    );
-    const generationOnePlan = createArtifactPlan(
-      generationOne,
-      [createChange(generationOnePath, 'generation-one\n')],
-      [generationOnePath],
     );
 
     try {
       await materializeGeneratedArtifactPlan(
         generationZero,
         generationZeroPlan,
+      );
+      const generationOnePlan = await createFixtureMaterializationPlan(
+        generationOne,
+        [
+          createUnchangedChange(generationZeroPath, 'generation-zero\n'),
+          createChange(generationOnePath, 'generation-one\n'),
+        ],
       );
       await materializeGeneratedArtifactPlan(generationOne, generationOnePlan);
 
@@ -302,7 +304,7 @@ describe('trusted artifact namespace', () => {
       rootDir: fixture.rootDir,
     });
     const targetPath = fixture.path('.limina/generated.json');
-    const authentic = createArtifactPlan(
+    const authentic = await createFixtureArtifactPlan(
       namespace,
       [createChange(targetPath)],
       [targetPath],
@@ -331,7 +333,7 @@ describe('trusted artifact namespace', () => {
     });
     const targetPath = fixture.path('.limina/generated.json');
     await symlink(externalRoot, namespace.rootDir, 'dir');
-    const plan = createArtifactPlan(
+    const plan = await createFixtureArtifactPlan(
       namespace,
       [createChange(targetPath)],
       [targetPath],
@@ -366,7 +368,7 @@ describe('trusted artifact namespace', () => {
     const unsafePath = fixture.path('.limina/z-linked/generated.json');
     await mkdir(namespace.rootDir, { recursive: true });
     await symlink(externalRoot, fixture.path('.limina/z-linked'), 'dir');
-    const plan = createArtifactPlan(
+    const plan = await createFixtureArtifactPlan(
       namespace,
       [createChange(safePath), createChange(unsafePath)],
       [safePath, unsafePath],
@@ -404,7 +406,7 @@ describe('trusted artifact namespace', () => {
 
     try {
       for (const plan of [
-        createArtifactPlan(
+        await createFixtureArtifactPlan(
           namespace,
           [
             {
@@ -417,12 +419,12 @@ describe('trusted artifact namespace', () => {
           ],
           [linkedTarget],
         ),
-        createArtifactPlan(
+        await createFixtureArtifactPlan(
           namespace,
           [{ path: linkedTarget, status: 'delete' }],
           [],
         ),
-        createArtifactPlan(
+        await createFixtureArtifactPlan(
           namespace,
           [createChange(directoryTarget)],
           [directoryTarget],
@@ -451,7 +453,7 @@ describe('trusted artifact namespace', () => {
     const targetPath = fixture.path('.limina/generated.json');
     await writeFile(path.join(externalRoot, 'generated.json'), 'generated\n');
     await symlink(externalRoot, namespace.rootDir, 'dir');
-    const plan = createArtifactPlan(
+    const plan = await createFixtureArtifactPlan(
       namespace,
       [createUnchangedChange(targetPath)],
       [targetPath],
@@ -486,7 +488,7 @@ describe('trusted artifact namespace', () => {
     await mkdir(namespace.rootDir, { recursive: true });
     await writeFile(path.join(externalRoot, 'generated.json'), 'generated\n');
     await symlink(externalRoot, fixture.path('.limina/configs'), 'dir');
-    const plan = createArtifactPlan(
+    const plan = await createFixtureArtifactPlan(
       namespace,
       [createUnchangedChange(targetPath)],
       [targetPath],
@@ -515,7 +517,7 @@ describe('trusted artifact namespace', () => {
     await mkdir(namespace.rootDir, { recursive: true });
     await writeFile(externalPath, 'generated\n');
     await symlink(externalPath, targetPath);
-    const plan = createArtifactPlan(
+    const plan = await createFixtureArtifactPlan(
       namespace,
       [createUnchangedChange(targetPath)],
       [targetPath],
@@ -543,7 +545,7 @@ describe('trusted artifact namespace', () => {
     await mkdir(namespace.rootDir, { recursive: true });
     await writeFile(externalPath, 'generated\n');
     await symlink(externalPath, unsafePath);
-    const plan = createArtifactPlan(
+    const plan = await createFixtureArtifactPlan(
       namespace,
       [createChange(safePath), createUnchangedChange(unsafePath)],
       [safePath, unsafePath],
@@ -570,11 +572,9 @@ describe('trusted artifact namespace', () => {
     await writeFile(targetPath, 'generated\n');
     await utimes(targetPath, 1_700_000_000, 1_700_000_000);
     const before = await stat(targetPath);
-    const plan = createArtifactPlan(
-      namespace,
-      [createUnchangedChange(targetPath)],
-      [targetPath],
-    );
+    const plan = await createFixtureMaterializationPlan(namespace, [
+      createUnchangedChange(targetPath),
+    ]);
 
     try {
       await materializeGeneratedArtifactPlan(namespace, plan);
@@ -606,7 +606,11 @@ describe('trusted artifact namespace', () => {
               artifact: createChange(targetPath).artifact,
               status,
             };
-      const plan = createArtifactPlan(namespace, [change], [targetPath]);
+      const plan = await createFixtureArtifactPlan(
+        namespace,
+        [change],
+        [targetPath],
+      );
 
       try {
         await expect(
@@ -636,11 +640,10 @@ describe('trusted artifact namespace', () => {
     await writeFile(firstPath, 'generated\n');
     await writeFile(secondPath, 'generated\n');
     const metrics = createTestMetricsRecorder();
-    const plan = createArtifactPlan(
-      namespace,
-      [createUnchangedChange(firstPath), createUnchangedChange(secondPath)],
-      [firstPath, secondPath],
-    );
+    const plan = await createFixtureMaterializationPlan(namespace, [
+      createUnchangedChange(firstPath),
+      createUnchangedChange(secondPath),
+    ]);
 
     try {
       await materializeGeneratedArtifactPlan(namespace, plan, { metrics });
@@ -651,7 +654,7 @@ describe('trusted artifact namespace', () => {
       const lstatCalls = snapshot.find(
         (metric) => metric.name === 'artifact-safety-lstat',
       )?.count;
-      expect(uniqueNodes).toBe(5);
+      expect(uniqueNodes).toBe(6);
       expect(lstatCalls).toBeLessThanOrEqual(uniqueNodes ?? 0);
     } finally {
       await fixture.cleanup();
@@ -667,15 +670,29 @@ describe('trusted artifact namespace', () => {
     const stalePath = fixture.path('.limina/stale.json');
     await mkdir(namespace.rootDir, { recursive: true });
     await writeFile(stalePath, 'stale\n');
-    const metrics = createTestMetricsRecorder();
-    const plan = createArtifactPlan(
-      namespace,
-      [{ path: stalePath, status: 'delete' }],
-      [],
+    await writeFile(
+      fixture.path('.limina/manifest.json'),
+      fixtureArtifactLedgerContent(['manifest.json', 'stale.json']),
     );
+    const metrics = createTestMetricsRecorder();
+    const plan = await createFixtureMaterializationPlan(namespace, [
+      { path: stalePath, status: 'delete' },
+    ]);
 
     try {
-      await materializeGeneratedArtifactPlan(namespace, plan, { metrics });
+      await materializeGeneratedArtifactPlan(namespace, plan, {
+        beforeMutation(change) {
+          if (change.status !== 'delete') return;
+          expect(
+            metrics
+              .snapshot()
+              .find(
+                (metric) => metric.name === 'artifact-safety-immediate-recheck',
+              )?.count,
+          ).toBe(1);
+        },
+        metrics,
+      });
       await expect(isFileExists(stalePath)).resolves.toBe(false);
       const snapshot = metrics.snapshot();
       expect(
@@ -684,11 +701,9 @@ describe('trusted artifact namespace', () => {
       ).toBeGreaterThan(0);
       expect(
         snapshot.find(
-          (metric) => metric.name === 'artifact-safety-immediate-recheck',
+          (metric) =>
+            metric.name === 'artifact-mutation' && metric.kind === 'delete',
         )?.count,
-      ).toBe(1);
-      expect(
-        snapshot.find((metric) => metric.name === 'artifact-mutation')?.count,
       ).toBe(1);
     } finally {
       await fixture.cleanup();
@@ -706,25 +721,15 @@ describe('trusted artifact namespace', () => {
     const manifestPath = fixture.path('.limina/manifest.json');
     await mkdir(namespace.rootDir, { recursive: true });
     await writeFile(failingPath, 'old\n');
-    await writeFile(manifestPath, 'old manifest\n');
-    const manifestChange: ArtifactChange = {
-      artifact: {
-        content: 'new manifest\n',
-        kind: 'generated-manifest',
-        origin: { domain: 'test' },
-        path: manifestPath,
-      },
-      status: 'update',
-    };
-    const plan = createArtifactPlan(
-      namespace,
-      [
-        createChange(firstPath),
-        { artifact: createChange(failingPath).artifact, status: 'update' },
-        manifestChange,
-      ],
-      [firstPath, failingPath, manifestPath],
-    );
+    const oldManifest = fixtureArtifactLedgerContent([
+      'manifest.json',
+      'z-failing.json',
+    ]);
+    await writeFile(manifestPath, oldManifest);
+    const plan = await createFixtureMaterializationPlan(namespace, [
+      createChange(firstPath),
+      { artifact: createChange(failingPath).artifact, status: 'update' },
+    ]);
     const pendingMutations: string[] = [];
 
     try {
@@ -740,7 +745,7 @@ describe('trusted artifact namespace', () => {
       ).rejects.toThrow(/injected failure/u);
       expect(pendingMutations).toEqual([firstPath, failingPath]);
       expect(await readFile(firstPath, 'utf8')).toBe('generated\n');
-      expect(await readFile(manifestPath, 'utf8')).toBe('old manifest\n');
+      expect(await readFile(manifestPath, 'utf8')).toBe(oldManifest);
     } finally {
       await fixture.cleanup();
     }

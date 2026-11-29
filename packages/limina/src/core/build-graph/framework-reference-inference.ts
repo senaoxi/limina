@@ -32,21 +32,12 @@ import {
   processDeclarationProviderImport,
   referenceDeclarationScope,
 } from './reference-imports';
-import type {
-  GeneratedBuildModule,
-  GovernedSourceUnit,
-  SourceProject,
-} from './types';
-
-export interface GovernedBuildOwner {
-  buildModule?: GeneratedBuildModule;
-  checkerName: string;
-}
+import type { GovernedSourceUnit, SourceProject } from './types';
 
 type FrameworkImportRecord = Parameters<typeof formatImportRecordLocation>[1];
 
 interface FrameworkImportOptions {
-  buildOwnersByConfigPath: ReadonlyMap<string, GovernedBuildOwner>;
+  buildCheckerByConfigPath: ReadonlyMap<string, string>;
   context: ReferenceImportContext;
   fileName: string;
   importRecord: FrameworkImportRecord;
@@ -141,10 +132,10 @@ function recordFrameworkSchedulingDependency(
   importOptions: FrameworkImportOptions,
   target: FrameworkImportTarget,
 ): void {
-  const targetOwner = importOptions.buildOwnersByConfigPath.get(
+  const targetCheckerName = importOptions.buildCheckerByConfigPath.get(
     target.targetConfigPath,
   );
-  if (targetOwner === undefined) {
+  if (targetCheckerName === undefined) {
     addMissingFrameworkBuildOwnerProblem({
       ...importOptions,
       targetConfigPath: target.targetConfigPath,
@@ -156,7 +147,7 @@ function recordFrameworkSchedulingDependency(
     createFrameworkDependencyEdge({
       ...importOptions,
       resolvedFilePath: target.resolution.filePath,
-      targetCheckerName: targetOwner.checkerName,
+      targetCheckerName,
       targetConfigPath: target.targetConfigPath,
     }),
   );
@@ -187,7 +178,7 @@ function getFrameworkSourceFileNames(
 }
 
 interface FrameworkSourceOptions {
-  buildOwnersByConfigPath: ReadonlyMap<string, GovernedBuildOwner>;
+  buildCheckerByConfigPath: ReadonlyMap<string, string>;
   context: ReferenceImportContext;
   primaryProjectsByConfigPath: ReadonlyMap<string, SourceProject>;
   source: GovernedSourceUnit;
@@ -319,8 +310,8 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
             throw new Error(
               `Svelte Compiler request has no unique owner: ${request.record.specifier}`,
             );
-          const owner = options.buildOwnersByConfigPath.get(owners[0]!)!;
-          if (owners[0] !== options.source.configPath)
+          const targetConfigPath = owners[0]!;
+          if (targetConfigPath !== options.source.configPath)
             recordFrameworkDependencyEdge(
               options.context,
               createFrameworkDependencyEdge({
@@ -328,8 +319,9 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
                 source: options.source,
                 importRecord: request.record,
                 resolvedFilePath: target.resolvedFileName,
-                targetCheckerName: owner.checkerName,
-                targetConfigPath: owners[0]!,
+                targetCheckerName:
+                  options.buildCheckerByConfigPath.get(targetConfigPath)!,
+                targetConfigPath,
               }),
             );
         }
@@ -400,7 +392,7 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
 }
 
 export function processFrameworkSourceReferences(options: {
-  buildOwnersByConfigPath: ReadonlyMap<string, GovernedBuildOwner>;
+  buildCheckerByConfigPath: ReadonlyMap<string, string>;
   context: ReferenceImportContext;
   governedSources: readonly GovernedSourceUnit[];
   primaryProjectsByConfigPath: ReadonlyMap<string, SourceProject>;

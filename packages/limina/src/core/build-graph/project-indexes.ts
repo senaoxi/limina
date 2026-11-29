@@ -12,14 +12,14 @@ export function createSourceProjectsByDtsPath(
 }
 
 export function createDtsProjectsBySourcePath(
-  projects: SourceProject[],
+  projects: readonly SourceProject[],
 ): Map<string, SourceProject[]> {
   return Map.groupBy(projects, (project) => project.configPath);
 }
 
 export function getDtsConfigPathForSourcePath(options: {
   checkerName: string;
-  dtsProjectsBySourcePath: Map<string, SourceProject[]>;
+  dtsProjectsBySourcePath: ReadonlyMap<string, readonly SourceProject[]>;
   sourceConfigPath: string;
 }): string | undefined {
   const candidates =
@@ -30,9 +30,9 @@ export function getDtsConfigPathForSourcePath(options: {
 }
 
 export function getDtsProjectsForSourcePath(options: {
-  dtsProjectsBySourcePath: Map<string, SourceProject[]>;
+  dtsProjectsBySourcePath: ReadonlyMap<string, readonly SourceProject[]>;
   sourceConfigPath: string;
-}): SourceProject[] {
+}): readonly SourceProject[] {
   return options.dtsProjectsBySourcePath.get(options.sourceConfigPath) ?? [];
 }
 

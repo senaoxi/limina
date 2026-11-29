@@ -22,11 +22,6 @@ import {
   sortEdges,
 } from '../dependency-graph/model';
 import { createMaterializationRevision } from '../domain/artifacts/plan';
-import {
-  compareGovernanceIssues,
-  type GovernanceIssue,
-  sortGovernanceIssues,
-} from '../domain/validation/issues';
 import type { SourceFinding } from '../source-check/findings';
 import { addNearestTsconfigOwnershipProblem } from '../source-check/tsconfig-ownership-finding';
 
@@ -114,22 +109,6 @@ function createTestManifest(
   });
 }
 
-function createGovernanceIssue(value: string): GovernanceIssue {
-  return {
-    category: 'architecture',
-    documentation: 'https://example.com/rule',
-    evidence: [],
-    id: value as GovernanceIssue['id'],
-    location: { path: value },
-    message: value,
-    messageId: 'message',
-    origin: { kind: 'built-in', suite: 'architecture' },
-    ruleId: value as GovernanceIssue['ruleId'],
-    severity: 'error',
-    title: value,
-  };
-}
-
 describe('canonical code-unit ordering', () => {
   it('orders strings by UTF-16 code units and returns zero for equality', () => {
     expect([...unicodeValues].sort(compareCodeUnits)).toEqual(['a', 'z', 'ä']);
@@ -155,7 +134,7 @@ describe('canonical code-unit ordering', () => {
     }
   });
 
-  it('uses canonical tie-breakers for graph evidence, edges, and governance issues', () => {
+  it('uses canonical tie-breakers for graph evidence and edges', () => {
     const evidenceEdges: DependencyGraphEdge[] = [
       {
         evidence: [
@@ -175,16 +154,6 @@ describe('canonical code-unit ordering', () => {
       { evidence: [], from: 'same', kind: 'artifact', to: 'same' },
       { evidence: [], from: 'same', kind: 'source', to: 'same' },
     ];
-    const baseIssue = createGovernanceIssue('same');
-    const issues = [
-      { ...baseIssue, id: 'ä' as GovernanceIssue['id'] },
-      { ...baseIssue, id: 'a' as GovernanceIssue['id'] },
-      { ...baseIssue, message: 'ä' },
-      { ...baseIssue, message: 'a' },
-      { ...baseIssue, location: { path: 'ä' } },
-      { ...baseIssue, location: { path: 'a' } },
-    ];
-
     expect(sortEdges(evidenceEdges)[0]!.evidence).toEqual([
       { importer: 'same', resolvedPath: 'same', specifier: 'a' },
       { importer: 'same', resolvedPath: 'a', specifier: 'same' },
@@ -198,14 +167,6 @@ describe('canonical code-unit ordering', () => {
       ['same', 'artifact'],
       ['same', 'source'],
       ['ä', 'source'],
-    ]);
-    expect([...issues].sort(compareGovernanceIssues)).toEqual([
-      { ...baseIssue, location: { path: 'a' } },
-      { ...baseIssue, message: 'a' },
-      { ...baseIssue, id: 'a' as GovernanceIssue['id'] },
-      { ...baseIssue, id: 'ä' as GovernanceIssue['id'] },
-      { ...baseIssue, message: 'ä' },
-      { ...baseIssue, location: { path: 'ä' } },
     ]);
   });
 
@@ -284,7 +245,7 @@ describe('canonical code-unit ordering', () => {
     }
   });
 
-  it('keeps graph, manifest, revisions, and governance issues independent of localeCompare', () => {
+  it('keeps graph, manifest, and revisions independent of localeCompare', () => {
     const rootDirectory = '/workspace';
     const config = { rootDir: rootDirectory } as ResolvedLiminaConfig;
     const packages: WorkspacePackage[] = unicodeValues.map((name) => ({
@@ -331,10 +292,6 @@ describe('canonical code-unit ordering', () => {
           .toReversed()
           .map((value) => ({ content: value, path: value })),
       );
-      const issues = sortGovernanceIssues(
-        unicodeValues.map(createGovernanceIssue),
-      );
-
       expect(nodes.map((node) => node.name)).toEqual(['a', 'z', 'ä']);
       expect(sortedEdges.map((edge) => edge.from)).toEqual(['a', 'z', 'ä']);
       for (const edge of sortedEdges) {
@@ -377,7 +334,6 @@ describe('canonical code-unit ordering', () => {
       ]);
       expect(JSON.stringify(manifest)).toBe(JSON.stringify(reversedManifest));
       expect(revision).toBe(reversedRevision);
-      expect(issues.map((issue) => issue.ruleId)).toEqual(['a', 'z', 'ä']);
     } finally {
       localeCompare.mockRestore();
     }

@@ -562,7 +562,7 @@ describe('Astro semantic toolchain', () => {
         expect.objectContaining({
           framework: 'astro',
           provenance: 'strict-source-map',
-          semanticSpecifier: '#component',
+          importRecord: expect.objectContaining({ specifier: '#component' }),
           resolvedFilePath: fixturePath('src/Component.astro'),
           targetKind: 'source',
           referenceRequirement: {

@@ -129,7 +129,7 @@ export class NativeDependencyContext
   }
 
   resolveImportRecord(record: ImportRecord): TypeScriptSemanticResolution {
-    return this.getDependencyFact(record).resolution;
+    return structuredClone(this.#fact(record).resolution);
   }
 
   getContributionFileNames(): readonly string[] {

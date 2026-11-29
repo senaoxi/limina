@@ -65,7 +65,6 @@ interface ProjectDependencyBase {
   importRecord: ImportRecord;
   resolutionMode: string;
   resolvedFilePath: string;
-  semanticSpecifier: string;
   targetKind: 'declaration' | 'source';
   typeEvidence?: TypeEvidence;
 }

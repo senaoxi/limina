@@ -174,7 +174,7 @@
 - **Concrete example**：`materialization-recovery.spec.ts` 注入写入中断后 reader 不能返回正常结果；下一 writer 写完整新 plan，清掉旧 owned paths 并验证后恢复。
 - **Protected property**：可检测的发布完整性与有限恢复范围。
 - **Evidence / Strength / Confidence**：[recovery tests](../../../packages/limina/src/__tests__/materialization-recovery.spec.ts)、[preflight](../../../packages/limina/src/__tests__/preflight.spec.ts)；**Strongly executable / Confirmed**。
-- **Boundaries**：该协议不是多文件原子事务；内部 unrevisioned plan 和 migration 不获得同一 revision/lease 保证；无 consumer 第二次 revision handshake。
+- **Boundaries**：marker 标识中断的多文件发布。基础修订校验适用于每份受管产物计划。消费者通过已发布的 manifest 和恢复 marker 判断状态。迁移使用独立事务。
 
 ## I12 — 最新 issue 查询不能冒充新检查或复活旧成功
 

@@ -8,7 +8,7 @@
 
 `bin/limina.js` 在 source 存在时用 tsx 启动 CLI，否则启动构建后的 CLI；[factory](../../../packages/limina/src/cli/factory.ts) 注册 commands。commands 调用 pipeline、graph/source/proof/checker/package/release 的各自 runner。preflight 聚合当前 generation 的 workspace、graph 和 route snapshots；executor 安排 task 顺序、资源与 generation。checker 工具链执行类型检查和声明编译，Limina 解释输入、投影配置、验证关系并管理自身产物。
 
-[AnalysisRun](../../../packages/limina/src/application/analysis/analysis-run.ts) 和 [AnalysisProviderSet](../../../packages/limina/src/core/index.ts) 已参与生产 preflight。[ArchitectureValidationWorkflow](../../../packages/limina/src/application/validation/architecture-workflow.ts) 的 typed registry、views 与 validators 有独立实现和测试，但当前生产调用搜索没有找到它的消费者。实际 graph/source/proof 仍由各自 runner 组织阶段。因此不能画成“CLI 统一执行该 registry 的七个 validator”。这是当前接线边界；将来是否统一属于未决设计。
+[Preflight](../../../packages/limina/src/preflight/setup.ts) 创建 [AnalysisRun](../../../packages/limina/src/application/analysis/analysis-run.ts)，通过 [Core providers](../../../packages/limina/src/core/index.ts) 准备事实。[Pipeline](../../../packages/limina/src/pipeline/builtin-runner.ts) 将 graph、source、proof、Checker、package、release 检查分派给各自的 runner。[公开入口](../../../packages/limina/src/index.ts) 独立导出治理 issue 类型与错误类。
 
 Source config 是唯一执行归属单位。嵌套 solution 的 DFS 收集所有终端并在各 source 处剪枝；重复路径去重但保留显式入口来源。自动聚合允许混合 Checker；显式选择 solution 仍约束全部终端。空 solution 保留组织元数据，不具有 final owner，也不生成构建目标。每个 Checker root 直接覆盖其全部 source build modules；用户 solution 的生成投影仅包含该 Checker 的终端。
 
@@ -189,7 +189,7 @@ Svelte 混合构建使用独立的 `ProducerBuildPlan`，不能以部分准入�
 
 生成声明产物保留 artifact 终点边界。受管源码声明 `.d.ts/.d.mts/.d.cts` 则具有独立的配置上下文政策决策；选定上下文可以在没有 Emit 义务时生成 declaration-provider 引用。文件存在不证明政策选择或编译器 requirement。执行依赖计划同时看到声明边与调度边；dependency plan 先过滤相同 target 的自依赖；两个及以上 target 的 SCC 中含 declaration relation 被拒绝，纯 framework SCC 可以执行。准确 guard 见 [graph-validation](../../../packages/limina/src/core/build-graph/graph-validation.ts) 与 [dependency-plan](../../../packages/limina/src/typecheck/build/dependency-plan.ts)。
 
-Occurrence 与关系证据在治理裁定前保留。[引用推导](../../../packages/limina/src/core/build-graph/reference-inference.ts)根据合格事实与当前 owner 建立本轮关系。多个独立 occurrence 可以支持同一关系。原始 references、`implicitRefs`、solution 和 framework schedule 各自保留来源。Deny 规则对推导出的关系作治理裁定，并保留底层证据。
+Occurrence 与关系证据在治理裁定前保留。[引用推导](../../../packages/limina/src/core/build-graph/reference-inference.ts)根据合格事实与当前 owner 建立本轮关系。各 Checker 在同一轮同步推导中共享词法路径的 owner 索引。每个 Checker 在自己的边界内观测物理路径，Svelte 最终消费者投影会启动新一轮推导。多个独立 occurrence 可以支持同一关系。原始 references、`implicitRefs`、solution 和 framework schedule 各自保留来源。Deny 规则对推导出的关系作治理裁定，并保留底层证据。
 
 ## Failure semantics 与投影边界
 

@@ -300,9 +300,11 @@ function resolveCompilerCandidates(
 ): VueSemanticResolution {
   const resolved: ResolvedSemanticCandidate[] = [];
   for (const evidence of candidates) {
-    const request = context.compilerRequests
-      .collect(context.program, evidence.containingSourceFile)
-      .find((entry) => entry.literal === evidence.literal);
+    const [request] = context.compilerRequests.matchingLiteral(
+      context.program,
+      evidence.containingSourceFile,
+      evidence.literal,
+    );
     if (
       request === undefined ||
       (request.raw === undefined && !request.ambient)

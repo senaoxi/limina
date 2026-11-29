@@ -24,7 +24,6 @@ import { isRunProofCheck } from '../commands/proof';
 import { collectExpectedSourceFiles } from '../core/workspace/expected-source-files';
 import { collectValidatedWorkspaceContext } from '../core/workspace/validated-context';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import { createArtifactPlan } from '../domain/artifacts/plan';
 import { createTaskProgressReporter } from '../execution/progress';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
 import { LiminaFlowReporter } from '../flow';
@@ -37,6 +36,7 @@ import {
   type ProofSemanticIssueCode,
 } from '../proof/findings';
 import { isRunProofCheckImpl } from '../proof/runner';
+import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
 import { prepareAndMaterializeGeneratedTsconfigGraph } from './helpers/generated-graph';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
@@ -427,7 +427,7 @@ function createCheckerGraphCoverageProofGeneratedGraph(
 
   return {
     purpose: 'complete',
-    artifactPlan: createArtifactPlan(artifactNamespace, [], []),
+    artifactPlan: createEmptyFixtureArtifactPlan(artifactNamespace),
     changed: false,
     checkerEntries: new Map([['tsc', checkerEntryPath]]),
     checkers: [
