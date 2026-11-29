@@ -10,7 +10,9 @@
 
 运行 `pnpm run bench` 测量 [TypeScript 导入收集与分析缓存编解码](../../../packages/limina/bench/)。每次调用处理固定输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
 
-测量 CLI 时运行 `python3 scripts/benchmark-analysis-profile.py --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 5`，提供两份已构建的 checkout 和位于两者之外的输出目录。两个 CLI 使用相同的夹具定义。冷样本从空的 Limina 缓存启动，热样本在预运行成功后启动新进程。比较关闭 profile 的进程从启动到退出的耗时。开启 profile 的运行记录建图准备和首次完整物化凭据的提交时间，两者均相对于 CLI 时钟。复用语义事实时，即使当前进程计算完整图，也可以是热运行。小型夹具的工作负载和计时边界有别于下文历史整仓测量。
+跨版本比较 CLI 时，先在两份 checkout 中分别执行 `pnpm run build`，再运行 `python3 scripts/benchmark-analysis-profile.py --entry dist --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 10`。输出目录 OUTPUT 应位于两份 checkout 之外。两个 CLI 使用相同的夹具定义。冷样本从空的 Limina 缓存启动，热样本在预运行成功后启动新进程。比较关闭 profile 的进程从启动到退出的耗时。开启 profile 的运行记录建图准备和首次完整物化凭据的提交时间，两者均相对于 CLI 时钟。复用语义事实时，即使当前进程计算完整图，也可以是热运行。
+
+手动工作流构建一个提交，每种场景采五组配对样本。两组关闭 profile 的进程运行同一份可执行文件，差值用于估计运行间的噪声。开启 profile 的一组用于观察凭据提交时间和采集开销。五组样本提供描述性统计，预算判定为 `inconclusive`。预算比较从十组起算。小型夹具的工作负载和计时边界有别于下文历史整仓测量。
 
 ## 复现边界
 

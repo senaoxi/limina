@@ -50,6 +50,8 @@ limina_runtime:
   - "packages/limina/schemas/**"
 limina_unit:
   - "packages/limina/src/**/__tests__/**"
+limina_bench:
+  - "packages/limina/bench/**"
 limina_integration:
   - "packages/limina/integration/**"
 limina_fixtures:

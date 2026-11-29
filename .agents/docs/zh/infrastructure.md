@@ -84,9 +84,13 @@ Limina Unit 与 Validation Job 保留 90 分钟期限，不增加单例测试或
 
 ### CodSpeed 基准
 
-[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)在推送到 main 和同仓 PR 以 main 为目标时运行 CPU 仿真。仿真作业复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。配置 CodSpeed GitHub App 和分支保护时，将性能结果保留为参考。手动运行会归档所选提交的 CLI 冷、热样本，并保留每份已生成的原始 profile，便于排查。详见[测量边界](./startup-performance.md#基准工作负载)。
+[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)在推送到 main、同仓 PR 以 main 为目标以及手动触发时运行 CPU 仿真。仿真作业复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。配置 CodSpeed GitHub App 和分支保护时，将性能结果保留为参考。手动运行还会构建所选提交，将 CLI 样本和原始 profile 归档 14 天。详见[测量边界](./startup-performance.md#基准工作负载)。
 
-Vitest 插件标记每个被测回调，CPU 样本排除 Node 启动与模块加载。Limina 包将该插件列为开发依赖，按 Vitest 已锁定的版本提供 Tinybench peer。Linux 仿真使用 CodSpeed core 随包提供的原生绑定。现行 pnpm 构建策略可安装此版本，无需授予安装脚本执行许可。升级插件时检查冻结安装、发布清单和 Vue 矩阵锁文件。停用时删除工作流、包内基准及配置、脚本和开发依赖，然后重新生成锁文件。
+**依赖准入（2026-11-29）。** 本地 Tinybench 测量耗时。Limina 使用 `@codspeed/vitest-plugin@6.1.1` 标记 Vitest 回调的 CPU 仿真区间，省去自建适配器的维护。Limina 包通过 test catalog 将插件及其 Tinybench peer 声明为开发依赖。Tinybench 2.9.0 复用 Vitest 4.1.12 已安装的版本。插件及其传递依赖 `@codspeed/core@6.1.1` 的 npm 发布版本声明 Apache-2.0，均列有 [CodSpeed Node 项目](https://github.com/CodSpeedHQ/codspeed-node)的 SLSA v1 来源证明。[Tinybench 2.9.0](https://registry.npmjs.org/tinybench/2.9.0) 声明 MIT，未列出来源证明。核查时三个选定版本均未弃用。两个 CodSpeed 包均为上游当时的最新版，发布于 11 月 6 日。Tinybench 上游维护更新的主版本，因此应随 Vitest 一起复查已锁定的 peer。
+
+工作区锁文件新增 23 个包版本条目，其中 21 个声明 MIT。Core 引入 axios 1.21.1、form-data 4.0.6 和 stack-trace 1.0.0-pre2。VitePress 1.6.4 通过 @vueuse/integrations 12.8.2 新绑定了可选的 axios peer。`pnpm run docs:build` 通过。基线与候选的 `pnpm audit` 报告列出相同的安全公告编号。[Dependency Review](https://github.com/senaoxi/limina/actions/runs/46231067952/job/141246747617) 通过漏洞和许可证策略。Limina 未压缩构建产物从 4,428,115 增至 4,428,181 字节（+66 字节，0.0015%），增量全部来自清单中的开发依赖。发布的 JavaScript、声明和许可证文件逐字节一致。
+
+Core 随包提供 linux-x64、linux-arm64、darwin-arm64 的原生预编译产物。缺少兼容绑定时返回 `isBound: false`。现有 pnpm 策略无需授予安装脚本执行许可。Linux、macOS 和 Windows 冻结安装均通过。Linux ARM64 仿真及 [GitHub 托管 x64 上的 OIDC 上传](https://github.com/senaoxi/limina/actions/runs/46226602516/job/141232959539)均已成功。Windows 只验证了安装。维护者升级 Vitest、其 Tinybench peer 或任一 CodSpeed 包时，应复查 peer 锁定版本、原生二进制、许可、冻结安装、发布清单、文档构建和 Vue 矩阵锁文件。停用时删除工作流、基准及配置、脚本和开发依赖，然后重新生成锁文件。
 
 ## Vercel CLI 准入
 

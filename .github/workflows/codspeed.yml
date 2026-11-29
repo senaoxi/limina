@@ -40,15 +40,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-env
+      - name: Build the CLI
+        run: pnpm run build
       - name: Sample cold and warm CLI runs at the selected revision
         run: |
-          python3 scripts/benchmark-analysis-profile.py --entry source \
+          python3 scripts/benchmark-analysis-profile.py --entry dist \
             --baseline . --candidate . --cases cold warm --pairs 5 \
             --output "$RUNNER_TEMP/cli-benchmark"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: cli-benchmark
+          retention-days: 14
           path: |
             ${{ runner.temp }}/cli-benchmark/*/*.json
             ${{ runner.temp }}/cli-benchmark/*/*/sample.json
