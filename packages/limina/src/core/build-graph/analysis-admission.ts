@@ -1,3 +1,7 @@
+import {
+  currentProfile,
+  observeWork,
+} from '../../application/analysis/observability';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import type { NativeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
@@ -59,10 +63,10 @@ function assessCandidate(
 ): Admission {
   const configs = new Set(candidate.configPaths);
   const unknown = workGaps(configs, outcome);
-  const compilation = assessCompilationPrerequisites(
-    analysis,
-    candidate,
-    configs,
+  const compilation = observeWork(
+    currentProfile(),
+    'graph.assess.compilation-prerequisites',
+    () => assessCompilationPrerequisites(analysis, candidate, configs),
   );
   const declaration = assessDeclarationContexts(analysis, candidate, configs);
   const denied = [...compilation.denied, ...declaration.denied];

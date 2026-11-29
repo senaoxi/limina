@@ -1,5 +1,7 @@
 import { isSourceKnipEnabled, type ResolvedLiminaInputs } from '#config/runner';
+import { currentProfile } from '../../application/analysis/observability';
 import { completeFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
+import { observeAsyncWork, observeWork } from '../analysis-profile';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import type { ValidatedWorkspaceContext } from '../workspace/validated-context';
 import { finishAnalysisOutcome } from './analysis-outcome';
@@ -54,25 +56,37 @@ export async function finishPreparedGraph(input: {
   });
   validateStagedReferences(state);
   observeOutputProjections(state, projectDependencyCaches);
-  validateStagedDeclarationContexts(state, projectDependencyCaches.metrics);
+  const observer = currentProfile();
+  observeWork(observer, 'graph.validate.declaration-contexts', () =>
+    validateStagedDeclarationContexts(state, projectDependencyCaches.metrics),
+  );
   const run = coreCollectionRun(projectDependencyCaches);
   if (run.transaction !== 'failed') run.transaction = 'completed';
-  finishAnalysisOutcome(
-    state.dependencyAnalysis,
-    projectDependencyCaches,
-    state.dependencyAnalysis.outcome!.governance,
+  observeWork(observer, 'graph.finish.analysis-outcome', () =>
+    finishAnalysisOutcome(
+      state.dependencyAnalysis,
+      projectDependencyCaches,
+      state.dependencyAnalysis.outcome!.governance,
+    ),
   );
   assertGeneratedGraphAdmission({ config, state });
-  const result = await finalizeGeneratedGraph({
-    artifactNamespace: options.artifactNamespace,
-    checkers,
-    config,
-    generatedKnip,
-    state,
-  });
+  const result = await observeAsyncWork(
+    observer,
+    'graph.finalize.artifacts',
+    () =>
+      finalizeGeneratedGraph({
+        artifactNamespace: options.artifactNamespace,
+        checkers,
+        config,
+        generatedKnip,
+        state,
+      }),
+  );
   result.dependencyAnalysis = state.dependencyAnalysis;
   result.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
-  assertReferenceBinding(result, config);
+  observeWork(observer, 'graph.validate.reference-bindings', () =>
+    assertGeneratedReferenceBinding(result, config),
+  );
   if (options.producerBuildReceipt !== undefined) {
     assertProducerBuildReceipt(options.producerBuildReceipt, result);
     result.producerBuildReceipt = options.producerBuildReceipt;
@@ -99,11 +113,4 @@ function prepareGeneratedKnip(options: {
     workspacePackages: options.workspaceContext.packages,
     workspaceContext: options.workspaceContext,
   });
-}
-
-function assertReferenceBinding(
-  graph: PreparedTsconfigGraph,
-  config: ResolvedLiminaInputs,
-): void {
-  assertGeneratedReferenceBinding(graph, config);
 }

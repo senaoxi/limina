@@ -1,7 +1,10 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
-import { currentProfile } from '../../application/analysis/observability';
+import {
+  currentProfile,
+  observeWork,
+} from '../../application/analysis/observability';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { retainGraphExecutionInputs } from '../analysis-cache/execution-inputs';
@@ -232,7 +235,11 @@ async function prepareGraphInScope(
       options,
       projectDependencyCaches,
     });
-    projectDependencyCaches.analysisCache?.captureLiveContexts();
+    const cache = projectDependencyCaches.analysisCache;
+    if (cache !== undefined)
+      observeWork(currentProfile(), 'graph.capture.live-contexts', () =>
+        cache.captureLiveContexts(),
+      );
     return result;
   } catch (error) {
     if (error instanceof AnalysisInputDriftError) throw error;
