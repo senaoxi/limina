@@ -131,9 +131,8 @@
   "counterexamples": "Mutants model stale admission or wrong effects. The implementation replay checks that a missing on-disk reference is repaired before admission. Cover profiles intentionally negate observable legal states.",
   "empiricalVerification": "Run evidence/managed-cache/replay.mjs; execution-admission, execution-input-handoff and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner.",
   "driftReview": {
-    "committedSourceHash": "1e8f6ce9a4a602ae89b5cefe703659fa222279958c939012fac629208abba253",
-    "baseline": "4e01f53ed00a3885de94dcf37013eb39d8932882",
-    "sourceHash": "246f8dfdbe1623fbb30253c31ccb252baf3ea3898f55d7c2c0e65c30ab0706c9",
+    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
+    "sourceHash": "4c0e3a31cb779fad971b815abf71c7e9e863a2a39ef173545a1dfde27fe88718",
     "modelHash": "76409b5ce9974557d1c0a75e675640f8042afa4a6181bbbc8e316c8e9c40cca0"
   }
 }
