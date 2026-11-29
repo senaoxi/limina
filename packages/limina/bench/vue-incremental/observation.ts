@@ -1,11 +1,57 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { AnalysisProfile } from '../../src/application/analysis/observability';
+import type { CheckIssueSnapshot } from '../../src/check-reporting/snapshot/types';
 import { firstPreparation } from '../cli-benchmark';
-import { directExport } from './fixture';
+import { appEdits } from './fixture';
 
-export type Scenario = 'cold' | 'warm' | 'edited';
+export type Scenario = 'cold' | 'warm' | keyof typeof appEdits;
+
+function appDeclaration(cache: string) {
+  return readFileSync(
+    path.join(
+      cache,
+      'dts/checkers/vue-tsc/packages/app/tsconfig.json/index.d.ts',
+    ),
+    'utf8',
+  );
+}
+
+export function observeDefaultWarm(work: string, folder: string, seed: string) {
+  const cache = path.join(work, '.limina');
+  for (const root of [cache, folder]) {
+    const profiles = path.join(root, 'profiles');
+    assert.ok(
+      !existsSync(profiles) ||
+        readdirSync(profiles).every((file) => !file.endsWith('.json')),
+      'default warm check unexpectedly produced a profile',
+    );
+  }
+  const readReport = (root: string) =>
+    JSON.parse(
+      readFileSync(path.join(root, 'check/last-run.json'), 'utf8'),
+    ) as CheckIssueSnapshot;
+  const snapshot = readReport(cache);
+  assert.ok(
+    snapshot.status === 'completed' &&
+      snapshot.run?.result === 'passed' &&
+      snapshot.run.command === 'limina check' &&
+      snapshot.run.pipeline === 'default',
+    'expected a successful default check',
+  );
+  assert.ok(
+    snapshot.run.startedAt &&
+      snapshot.run.startedAt !== readReport(seed).run?.startedAt,
+    'default warm check retained the seed report',
+  );
+  assert.equal(
+    appDeclaration(cache),
+    appDeclaration(seed),
+    'default warm check changed the app declaration',
+  );
+  return { profiled: false, references: checkReferences(work, 'warm') };
+}
 
 export function measureProfile(profile: AnalysisProfile, scenario: Scenario) {
   assert.equal(profile.schemaVersion, 2);
@@ -50,7 +96,7 @@ export function measureProfile(profile: AnalysisProfile, scenario: Scenario) {
   )?.mode;
   assert.equal(
     mode,
-    scenario === 'edited' ? 'incremental' : scenario,
+    scenario === 'warm' || scenario === 'cold' ? scenario : 'incremental',
     'unexpected cache mode',
   );
   const sources = profile.projects.filter(
@@ -109,7 +155,7 @@ export function measureProfile(profile: AnalysisProfile, scenario: Scenario) {
   return { firstReceiptUs, appDependencyUs, projectStates };
 }
 
-export function checkReferences(work: string, isEdited: boolean) {
+export function checkReferences(work: string, scenario: Scenario) {
   const root = path.join(work, '.limina');
   const directory = path.join(root, 'tsconfig');
   const configs = readdirSync(directory, { recursive: true, encoding: 'utf8' })
@@ -144,24 +190,21 @@ export function checkReferences(work: string, isEdited: boolean) {
   assert.deepEqual(
     references,
     {
-      app: isEdited ? ['core', 'shared'] : ['shared'],
+      app: scenario === 'edited' ? ['core', 'shared'] : ['shared'],
       core: [],
       shared: ['core'],
     },
     'unexpected generated references',
   );
-  const declaration = readFileSync(
-    path.join(
-      root,
-      'dts/checkers/vue-tsc/packages/app/tsconfig.json/index.d.ts',
-    ),
-    'utf8',
-  );
-  assert.equal(
-    declaration.includes('directCore'),
-    isEdited,
+  const observedExports = appDeclaration(root)
+    .split(/\r?\n/u)
+    .filter((line) => /\b(?:directShared|directCore)\b/u.test(line));
+  assert.deepEqual(
+    observedExports,
+    scenario === 'cold' || scenario === 'warm'
+      ? []
+      : [appEdits[scenario].trimEnd()],
     'unexpected generated app declaration',
   );
-  if (isEdited) assert.ok(declaration.includes(directExport.trim()));
   return references;
 }

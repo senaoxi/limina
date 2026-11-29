@@ -10,8 +10,10 @@ const projects = [
   { name: 'app', count: 60, dependencies: ['core', 'shared'] },
 ] as const;
 
-export const directExport =
-  'export { value as directCore } from "@bench/core";\n';
+export const appEdits = {
+  'same-edge': 'export { value as directShared } from "@bench/shared";\n',
+  edited: 'export { value as directCore } from "@bench/core";\n',
+} as const;
 
 function writeSources(
   source: string,
