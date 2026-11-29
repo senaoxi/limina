@@ -14,6 +14,12 @@ For a cross-revision CLI comparison, build both checkouts with `pnpm run build`,
 
 The manual workflow builds one revision and samples five pairs for each case. Both unprofiled arms run the same executable, so their difference estimates run-to-run noise. The profiled arm exposes receipt timing and profiling overhead. At five pairs the script reports descriptive statistics and an `inconclusive` budget verdict. Budget comparisons start at ten pairs. These small fixtures have a different workload and timing boundary from the historical root-workspace measurements below.
 
+### Incremental Vue reference graph
+
+After `pnpm run build`, run `pnpm run bench:vue-incremental` with the Node version pinned in the workspace. The benchmark generates a three-project pnpm workspace with 223 TypeScript files and 16 Vue components and links the repository's installed compiler tools offline. Each pair runs a cold default check, then restores its snapshot and checker outputs at the same path for two fresh CLI processes. One sees unchanged inputs. The other adds an app-to-core re-export while preserving app-to-shared and shared-to-core. The two warm runs alternate order across pairs.
+
+The primary metric, `firstReceiptUs`, runs from the profiled CLI command start to the first committed complete graph. `appDependencyUs` measures the app's dependency collection during that interval. Samples check the three generated project reference lists, the app declaration, and upstream project reuse. The summary includes cold, warm and edited distributions and paired edited-minus-warm differences. Defaults are five pairs and a temporary output directory. Use `--pairs` or `--output` to override them. The manual CodSpeed workflow archives the samples, logs, summaries and raw profiles.
+
 ## Reproduction boundary
 
 Measured on 2026-10-29/30 with Apple M1 (8 CPU cores, 16 GiB), macOS 27.0.1 / 26A434 arm64, Node 26.13.0, pnpm 12.10.1, TypeScript 6.0.3, Vue 3.5.43, vue-tsc 3.2.4 and tsx 4.23.15. Baseline is clean `main` at `830337dfca121ea56155b608e6d9af2f4be09b78`; optimized source is the change containing this record. The source CLI entry is selected by the repository launcher. The baseline pointer follows sanitized history; these measurements predate the rewrite and have not been rerun.
