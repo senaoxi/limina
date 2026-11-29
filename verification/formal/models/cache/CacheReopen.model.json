@@ -182,9 +182,8 @@
   "counterexamples": "Mutants discard one independent qualification. Physical faults outside cooperative lease and process crashes are not covered.",
   "empiricalVerification": "Run evidence/managed-cache/replay.mjs, analysis-cache-{lifecycle,shards}, full-analysis-cache, and source-config-projection for current parser observation and fallback behavior. Run the Vue cases in analysis-observation.spec.ts for fresh-process source parse adoption, separate Vue output observation, and fallback when equal-size, equal-mtime inputs change. Run vue-analysis-cache.spec.ts for independent semantic context qualification after a lower-priority sibling appears, and for newly present preferred candidates that change resolution. Run the selective block read, runtime-only invalidation and expired active versus expired unreachable block cases in core-facts-and-subscriptions.spec.ts, and the scoped reopen in the managed-cache replay.",
   "driftReview": {
-    "committedSourceHash": "28d42d457503bd55035fc9c62c446f7bdc16af0f1db809e27c2f363da13c7188",
-    "baseline": "4e01f53ed00a3885de94dcf37013eb39d8932882",
-    "sourceHash": "ded1cc8ab3938dd3119637150ae169fdf9926de04309277b8f69239f720a41fb",
+    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
+    "sourceHash": "4f48018c8246c3236ad4cdac416af1ef6cf2f7dc5139ad4210e5e7f0c01ebd90",
     "modelHash": "98029cbb223ff0fd72f4a096c86ef6b7b8170ca5a2595563c669676e81804763"
   }
 }

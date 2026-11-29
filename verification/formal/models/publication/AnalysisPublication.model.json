@@ -82,9 +82,8 @@
   "counterexamples": "Snapshots distinguish old physical bytes from semantic equivalence.",
   "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts retry, final validation and physical baseline cases.",
   "driftReview": {
-    "committedSourceHash": "4fcef4a46b95e81b04950944e1335118750329a2ad0bdc6705deb15c57b9aa4a",
-    "baseline": "4e01f53ed00a3885de94dcf37013eb39d8932882",
-    "sourceHash": "d37ae3209febb2a3a6230602651255d35b5a3ecca53b662440b8c0fe0dbdf8f3",
+    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
+    "sourceHash": "07266adad9ca7362fe57c83dd8e91750978ae7fa17ee7c79c9c8d88b51e16b3a",
     "modelHash": "5bb449e81e33e6b7e168c5c56e376010d190fa90b9286b54223d6b0c638e1ab1"
   }
 }
