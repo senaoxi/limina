@@ -6,6 +6,14 @@
 
 本次实现改善了仓库工作负载的启动耗时，但两个目标均未达成：冷启动 67.364 秒，目标 35 秒；热启动 30.356 秒，目标 15 秒。本记录覆盖一次全量优化和两轮追加评估。完整验收尚未通过：未修改的依赖 tooling 门禁也有失败，详见下文。本地验收记录不构成对其他 workspace 的性能保证。复用与权威合同仍由 [lifecycle](./lifecycle.md) 和 [semantics](./semantics.md) 持有。
 
+## 基准工作负载
+
+运行 `pnpm run bench` 测量 [TypeScript 导入收集与分析缓存编解码](../../../packages/limina/bench/)。每次调用处理固定输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
+
+跨版本比较 CLI 时，先在两份 checkout 中分别执行 `pnpm run build`，再运行 `python3 scripts/benchmark-analysis-profile.py --entry dist --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 10`。输出目录 OUTPUT 应位于两份 checkout 之外。两个 CLI 使用相同的夹具定义。冷样本从空的 Limina 缓存启动，热样本在预运行成功后启动新进程。比较关闭 profile 的进程从启动到退出的耗时。开启 profile 的运行记录建图准备和首次完整物化凭据的提交时间，两者均相对于 CLI 时钟。复用语义事实时，即使当前进程计算完整图，也可以是热运行。
+
+手动工作流构建一个提交，每种场景采五组配对样本。两组关闭 profile 的进程运行同一份可执行文件，差值用于估计运行间的噪声。开启 profile 的一组用于观察凭据提交时间和采集开销。五组样本提供描述性统计，预算判定为 `inconclusive`。预算比较从十组起算。小型夹具的工作负载和计时边界有别于下文历史整仓测量。
+
 ## 复现边界
 
 测量环境为 2026-10-29/30 的 Apple M1（8 核、16 GiB）、macOS 27.0.1 / 26A434 arm64、Node 26.13.0、pnpm 12.10.1、TypeScript 6.0.3、Vue 3.5.43、vue-tsc 3.2.4、tsx 4.23.15。基线为干净 `main` 的 `830337dfca121ea56155b608e6d9af2f4be09b78`；优化实现为包含本记录的改动。仓库 launcher 选择源码 CLI 入口。基线引用指向脱敏后的历史；这些测量早于历史重写，本次未重新运行。

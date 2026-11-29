@@ -53,6 +53,7 @@
     "dev": "rolldown --config rolldown.config.ts --watch",
     "test:unit": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
+    "bench": "vitest bench --run --config vitest.bench.config.ts",
     "clean": "del-cli dist .tsbuild .smoke coverage"
   },
   "dependencies": {
@@ -101,6 +102,8 @@
     "typescript": "catalog:dev",
     "vite": "catalog:dev",
     "vitest": "catalog:test",
+    "@codspeed/vitest-plugin": "catalog:test",
+    "tinybench": "catalog:test",
     "@limina/build-tools": "workspace:*",
     "vue": "catalog:prod",
     "vue-tsc": "catalog:dev",

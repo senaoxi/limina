@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parse } from 'yaml';
 import { selectArtifact } from './artifacts.ts';
 import { classification, classificationBudget } from './classification.ts';
 import {
@@ -510,6 +511,23 @@ function actionOutputs(
   }
   return result;
 }
+it('routes benchmark-only changes to repository gates and core validation', () => {
+  const paths = ['packages/limina/bench/analysis-cache-codec.bench.ts'];
+  const filters = parse(
+    readFileSync(
+      new URL('../../../../.github/ci/filters.yml', import.meta.url),
+      'utf8',
+    ),
+  ) as Record<string, string[]>;
+  const matched = paths.filter((file) =>
+    filters.limina_bench?.some((glob) => path.posix.matchesGlob(file, glob)),
+  );
+  const output = actionOutputs(paths, { limina_bench: matched });
+  assert.deepEqual(classification(paths, output).affected, [
+    'repository_gates',
+    'core',
+  ]);
+});
 it('audits actual paths independently of known filters and preserves unusual path bytes', () => {
   const paths = ['docs/a b.md', 'docs/tab\tline\n中文.md', '.agents/hidden.md'];
   const output = actionOutputs(paths, {

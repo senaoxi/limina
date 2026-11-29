@@ -1,0 +1,60 @@
+name: CodSpeed benchmarks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codspeed-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  simulation:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
+        with:
+          mode: simulation
+          run: pnpm run bench
+
+  cli-baseline:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+      - name: Build the CLI
+        run: pnpm run build
+      - name: Sample cold and warm CLI runs at the selected revision
+        run: |
+          python3 scripts/benchmark-analysis-profile.py --entry dist \
+            --baseline . --candidate . --cases cold warm --pairs 5 \
+            --output "$RUNNER_TEMP/cli-benchmark"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: cli-benchmark
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/cli-benchmark/*/*.json
+            ${{ runner.temp }}/cli-benchmark/*/*/sample.json
+            ${{ runner.temp }}/cli-benchmark/*/*/profile.json
+            ${{ runner.temp }}/cli-benchmark/*/*/*.log
+          if-no-files-found: error

@@ -3,7 +3,8 @@
   "sourceMapping": {
     "packages/limina/src/core/build-graph/reference-validation.ts": "validateStagedReferences",
     "packages/limina/src/core/build-graph/finish-prepared-graph.ts": "finishPreparedGraph",
-    "packages/limina/src/core/build-graph/reference-inference.ts": "inferProjectReferences",
+    "packages/limina/src/core/build-graph/reference-inference.ts": "createReferenceInference",
+    "packages/limina/src/core/build-graph/graph-validation.ts": "inferCheckerReferences({",
     "packages/limina/src/core/build-graph/generated-reference-binding.ts": "assertGeneratedReferenceBinding",
     "packages/limina/src/__tests__/reference-validation.spec.ts": "omitted independent targets",
     ".agents/docs/semantics.md": "TypeScript",
@@ -65,9 +66,8 @@
   "counterexamples": "A self-consistent omission is still missing if required by source; scheduling can conceal the loss only in a mutant.",
   "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files.",
   "driftReview": {
-    "committedSourceHash": "ca76b86f7141e3fc1ab694341023aab82808f21998ad7ca9cbd16713761e0774",
-    "baseline": "4e01f53ed00a3885de94dcf37013eb39d8932882",
-    "sourceHash": "d23f5020655eed3534d4ba3117c42abec52e46d215655c0c3857989a56f25f4f",
+    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
+    "sourceHash": "4aff43a947b28d9217c0fd1e060a9e73bdbe8ed096750fd5bf958d1b052b87d0",
     "modelHash": "fb529d0545c965a5ed9c82ae9df4ec8695e076430625fe99fab18e3f5e7c6283"
   }
 }
