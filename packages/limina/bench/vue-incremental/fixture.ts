@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -130,6 +131,16 @@ export function createFixture(
         name === 'app' ? ['src/**/*.ts', 'src/**/*.vue'] : ['src/**/*.ts'],
     });
   }
-  pnpm(work, ['install', '--offline', '--ignore-scripts']);
+  // Check the running binary directly: an empty offline cache has no pnpm registry metadata.
+  assert.equal(
+    `pnpm@${pnpm(work, ['--pm-on-fail=ignore', '--version'])}`,
+    packageManager,
+  );
+  pnpm(work, [
+    'install',
+    '--offline',
+    '--ignore-scripts',
+    '--pm-on-fail=ignore',
+  ]);
   return versions;
 }
