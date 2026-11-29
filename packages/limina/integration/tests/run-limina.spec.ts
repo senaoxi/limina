@@ -200,11 +200,17 @@ describe('runLimina settlement races', () => {
       spawnChild: () => fakeChild.child,
       terminateProcessTree: () => termination,
     });
-    fakeChild.stdout.write('partial stdout');
+    const output: string[] = [];
+    const resultPromise = run({
+      ...runOptions,
+      onOutput: (chunk) => {
+        output.push(chunk);
+      },
+    });
     fakeChild.stderr.write('partial stderr');
-
-    const resultPromise = run(runOptions);
+    fakeChild.stdout.write('partial stdout');
     await vi.advanceTimersByTimeAsync(commandTimeout);
+    expect(output).toEqual(['partial stderr', 'partial stdout']);
     fakeChild.emitClose(143, 'SIGTERM');
     const result = await resultPromise;
 

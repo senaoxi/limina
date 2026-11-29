@@ -192,7 +192,7 @@ export default defineConfig(({ command }) => ({
 
 ## 公开 API
 
-公开 `limina` 入口导出 `defineConfig`、配置与问题类型，以及验证错误类。
+`limina` 根入口在运行时导出 `defineConfig`。配置类型和治理问题类型（如 `LiminaConfig` 和 `GovernanceIssue`）可通过 `import type` 导入。
 
 ## 配置结构 {#configuration-structure}
 

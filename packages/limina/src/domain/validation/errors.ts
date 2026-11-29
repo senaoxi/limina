@@ -2,7 +2,7 @@ import type { RuleOptionProblem } from './contracts';
 
 export class ConfigError extends Error {
   static {
-    // Retain the public constructor name while the internal identifier follows lint policy.
+    // Keep the constructor name consistent with the name on thrown errors.
     Object.defineProperty(this, 'name', { value: 'ConfigurationError' });
   }
 
@@ -12,25 +12,5 @@ export class ConfigError extends Error {
   constructor(message: string, problems: readonly RuleOptionProblem[] = []) {
     super(message);
     this.problems = problems;
-  }
-}
-
-export class ExecutionFailure extends Error {
-  override readonly name = 'ExecutionFailure';
-  override readonly cause: unknown;
-  readonly stage?: string;
-
-  constructor(message: string, options: { cause: unknown; stage?: string }) {
-    super(message);
-    this.cause = options.cause;
-    this.stage = options.stage;
-  }
-}
-
-export class CancelledFailure extends Error {
-  override readonly name = 'CancelledFailure';
-
-  constructor(message = 'Analysis was cancelled.') {
-    super(message);
   }
 }

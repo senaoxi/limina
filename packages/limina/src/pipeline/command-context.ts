@@ -49,10 +49,9 @@ function startCommandFlow(options: {
   label: string;
   pipelineOptions: RunPipelineOptions;
 }): LiminaFlowTask | undefined {
-  if (options.pipelineOptions.progress !== undefined) return undefined;
-  return options.pipelineOptions.flow?.start(`command: ${options.label}`, {
-    depth: 1,
-  });
+  return options.pipelineOptions.progress === undefined
+    ? options.pipelineOptions.flow?.start(`command: ${options.label}`)
+    : undefined;
 }
 
 export function createCommandExecutionContext(options: {

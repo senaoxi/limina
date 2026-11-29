@@ -1,34 +1,26 @@
-# limina
+# Limina
 
-<p align="center">
-  <a href="https://senao.me/repos/limina/" target="_blank" rel="noopener noreferrer">
-    <img width="180" src="https://senao.me/repos/limina/logo.svg" alt="limina logo">
-  </a>
-</p>
+> Keep TypeScript projects in order
 
-<p align="center">
-  <a href="https://npmjs.com/package/limina"><img src="https://img.shields.io/npm/v/limina.svg" alt="npm package"></a>
-  <a href="https://nodejs.org/en/about/previous-releases"><img src="https://img.shields.io/node/v/limina.svg" alt="node compatibility"></a>
-  <a href="https://github.com/senaoxi/limina/blob/main/LICENSE.md"><img src="https://img.shields.io/npm/l/limina.svg" alt="license"></a>
-</p>
+Limina respects the nearest `package.json`, adapts naturally to both single-package projects and workspaces, and builds on the `tsconfig` configurations you already maintain to turn structural boundaries into clear, auditable checks as your project evolves.
 
-> TypeScript project graph and architecture governance
+## Capabilities
 
-Start with incremental type builds, then progressively enable architecture governance.
+- Manage the TypeScript reference graph, automatically deriving and maintaining project references while respecting the semantics of each project's type checker.
+- Govern the project dependency graph, verifying consistency across project references, access boundaries, and declared dependencies.
+- Guard source boundaries, detecting cross-package relative imports, unauthorized imports, undeclared dependencies, and source ownership issues.
+- Verify check coverage, identifying source files that are uncovered, redundantly covered, or assigned inconsistent check scopes.
+- Orchestrate check workflows, integrating build, dependency graph, source boundary, and check coverage checks into local development, CI, or release pipelines.
+- Supplement pre-publish checks, validating package metadata, type entry points, published artifacts, and packed contents.
+- Support incremental governance, reusing analysis results across runs via a persistent analysis cache.
 
-Limina supports single-package projects and pnpm, npm, Yarn, and Bun workspaces where project references, source boundaries, check coverage, and release artifacts can drift over time. It builds on existing TypeScript configuration and source dependency relationships to generate reusable type-build configuration, then adds checks for dependency graphs, source boundaries, coverage, and release readiness.
+## What Limina Is Not
 
-## What Limina does
+Limina is not a package manager, bundler, test framework, or release tool, nor does it replace TypeScript or framework type checkers. It operates alongside your existing toolchain, delegating type checking to the checkers already configured in your project while verifying that the project structure those tools rely on remains clear, consistent, and auditable.
 
-- Adopts incremental type builds by generating reusable build configuration and deriving a build order from source dependencies.
-- Governs the dependency graph by checking project references, access boundaries, and dependency declarations.
-- Protects source boundaries by detecting cross-package relative imports, unauthorized imports, missing dependency declarations, and source ownership issues.
-- Verifies check coverage by finding source files that are uncovered, covered more than once, or covered by a scope that does not match the source boundary.
-- Composes check pipelines for local development, CI, and release workflows, with independent tasks running concurrently when dependencies allow.
-- Adds release checks for package metadata, type entry points, build output, and packed package contents.
+[Read the documentation to learn more](https://senao.me/repos/limina)
 
-## Non-goals
-
-Limina is not a bundler, a test framework, or a publishing tool. It does not replace TypeScript or framework-specific checkers. Instead, it runs alongside existing tools and verifies that the project structure they depend on remains consistent and reviewable.
-
-[Read the Docs to Learn More](https://senao.me/repos/limina/)
+[badge-license]: https://img.shields.io/badge/license-MIT-blue.svg
+[url-license]: https://github.com/senaoxi/limina/blob/main/LICENSE
+[badge-npm-version]: https://img.shields.io/npm/v/limina/latest?color=brightgreen
+[url-npm]: https://npmx.dev/package/limina/v/latest

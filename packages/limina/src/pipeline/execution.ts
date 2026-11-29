@@ -3,8 +3,7 @@ import {
   runExecutionPlan,
   type RunExecutionResult,
 } from '../execution/executor';
-import type { CompletedRunOutcome, ExecutionPlan } from '../execution/tasks';
-import type { LiminaFlowTask } from '../flow';
+import type { ExecutionPlan } from '../execution/tasks';
 import { LiminaPreflightManager } from '../preflight';
 import {
   isUsesAutoCheckers,
@@ -14,72 +13,14 @@ import {
 import { createDefaultExecutionPlan, createExecutionPlan } from './plan';
 import type { RunPipelineOptions } from './types';
 
-function reportPostCommitProjectionWarning(error: unknown): void {
+function reportCapabilityWarning(error: unknown): void {
   try {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(
-      `limina warning: parent flow completion projection failed: ${message}\n`,
+      `limina warning: checker capability reporting failed: ${message}\n`,
     );
   } catch {
     // Post-commit diagnostics must never alter committed execution.
-  }
-}
-
-function getBlockedMessage(options: {
-  base: string;
-  outcome: CompletedRunOutcome;
-}): string {
-  const blocker = options.outcome.blocker;
-  return blocker === undefined
-    ? options.base
-    : `${options.base} at ${blocker.label}`;
-}
-
-interface ParentFlowProjectionOptions {
-  blockedMessage: string;
-  failedMessage: string;
-  outcome: CompletedRunOutcome;
-  passedMessage?: string;
-  task: LiminaFlowTask | undefined;
-}
-
-function projectPassedOutcome(options: ParentFlowProjectionOptions): void {
-  options.task?.pass(options.passedMessage);
-}
-
-function projectBlockedOutcome(options: ParentFlowProjectionOptions): void {
-  options.task?.fail(
-    getBlockedMessage({
-      base: options.blockedMessage,
-      outcome: options.outcome,
-    }),
-  );
-}
-
-function projectFailedOutcome(options: ParentFlowProjectionOptions): void {
-  options.task?.fail(options.failedMessage);
-}
-
-const outcomeProjectors: Record<
-  CompletedRunOutcome['state'],
-  (options: ParentFlowProjectionOptions) => void
-> = {
-  blocked: projectBlockedOutcome,
-  failed: projectFailedOutcome,
-  passed: projectPassedOutcome,
-};
-
-function projectOutcome(options: ParentFlowProjectionOptions): void {
-  outcomeProjectors[options.outcome.state](options);
-}
-
-function projectParentFlowCompletion(
-  options: ParentFlowProjectionOptions,
-): void {
-  try {
-    projectOutcome(options);
-  } catch (error) {
-    reportPostCommitProjectionWarning(error);
   }
 }
 
@@ -139,16 +80,6 @@ function resolvePipelinePlan(options: {
     : options.pipelineOptions.executionPlan;
 }
 
-function startPipelineTask(options: {
-  label: string;
-  pipelineOptions: RunPipelineOptions;
-}): LiminaFlowTask | undefined {
-  if (options.pipelineOptions.flow === undefined) return undefined;
-  return options.pipelineOptions.flow.start(options.label, {
-    collapseOnSuccess: false,
-  });
-}
-
 export async function runPipelineWithResult(
   config: ResolvedLiminaConfig,
   pipelineName: string,
@@ -159,24 +90,13 @@ export async function runPipelineWithResult(
     pipelineName,
     pipelineOptions: options,
   });
-  const pipelineTask = startPipelineTask({
-    label: `pipeline: ${pipelineName}`,
-    pipelineOptions: options,
-  });
-  const execution = await executePipelinePlan({
+  return executePipelinePlan({
     command: getPipelineCommand(options, pipelineName),
     config,
     pipelineOptions: options,
     plan,
     preflight: createPreflight(config, options),
   });
-  projectParentFlowCompletion({
-    blockedMessage: `pipeline blocked: ${pipelineName}`,
-    failedMessage: `pipeline finished with failures: ${pipelineName}`,
-    outcome: execution.outcome,
-    task: pipelineTask,
-  });
-  return execution;
 }
 
 export async function isRunPipeline(
@@ -210,7 +130,7 @@ function reportGeneratedCheckerCapabilities(options: {
       options.preflight,
     );
   } catch (error) {
-    reportPostCommitProjectionWarning(error);
+    reportCapabilityWarning(error);
   }
 }
 
@@ -232,10 +152,6 @@ export async function runDefaultCheckWithResult(
   options: RunPipelineOptions = {},
 ): Promise<RunExecutionResult> {
   const plan = resolveDefaultPlan(config, options);
-  const pipelineTask = startPipelineTask({
-    label: 'default check',
-    pipelineOptions: options,
-  });
   const preflight = createPreflight(config, options);
   const isAuto = isReportConfiguredCheckerCapabilities(config, options);
   const execution = await executePipelinePlan({
@@ -250,12 +166,6 @@ export async function runDefaultCheckWithResult(
     config,
     pipelineOptions: options,
     preflight,
-  });
-  projectParentFlowCompletion({
-    blockedMessage: 'default check blocked',
-    failedMessage: 'default check finished with failures',
-    outcome: execution.outcome,
-    task: pipelineTask,
   });
   return execution;
 }

@@ -4,7 +4,7 @@
   "type": "module",
   "license": "MIT",
   "author": "Senao Xi",
-  "description": "TypeScript project graph and architecture governance",
+  "description": "TypeScript project governance, built around tsconfig",
   "files": [
     "bin",
     "LICENSE.md",

@@ -118,11 +118,12 @@ async function runCloseBoundary(
 
 export function runCheckWithCliFlowCleanup(
   flow: CliFlowBoundary,
+  command: string,
   isExecute: () => Promise<boolean>,
 ): Promise<boolean> {
   return isRunCliFlowWithCleanup(
     flow,
-    { failed: 'limina check failed', passed: 'limina check passed' },
+    { failed: `${command} failed`, passed: `${command} passed` },
     isExecute,
   );
 }

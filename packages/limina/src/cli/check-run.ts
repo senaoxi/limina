@@ -203,7 +203,7 @@ async function isExecuteCheckFlow(
   context: CheckExecutionContext,
   state: CheckRunState,
 ): Promise<boolean> {
-  context.flow.intro('limina check');
+  context.flow.intro(context.command);
   state.recorder = createRecorder(context);
   state.executionResult = await executePlannedCheck({
     context,
@@ -306,8 +306,10 @@ export async function runConfiguredCheck(options: {
   const state: CheckRunState = { passed: false };
   try {
     try {
-      state.passed = await runCheckWithCliFlowCleanup(context.flow, () =>
-        isExecuteCheckFlow(context, state),
+      state.passed = await runCheckWithCliFlowCleanup(
+        context.flow,
+        context.command,
+        () => isExecuteCheckFlow(context, state),
       );
     } finally {
       finalizeCheckRun(context, state);

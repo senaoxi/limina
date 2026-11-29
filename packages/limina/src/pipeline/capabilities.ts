@@ -116,9 +116,7 @@ export function reportCheckerCapabilities(
   checkers: readonly ResolvedCheckerConfig[] = getActiveCheckers(config),
 ): void {
   if (flow === undefined) return;
-  flow.info(formatCapabilitySummary(collectCheckerCapabilities(checkers)), {
-    depth: 1,
-  });
+  flow.info(formatCapabilitySummary(collectCheckerCapabilities(checkers)));
 }
 
 export function isUsesAutoCheckers(): boolean {

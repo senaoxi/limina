@@ -8,7 +8,7 @@
 
 `bin/limina.js` 在 source 存在时用 tsx 启动 CLI，否则启动构建后的 CLI；[factory](../../../packages/limina/src/cli/factory.ts) 注册 commands。commands 调用 pipeline、graph/source/proof/checker/package/release 的各自 runner。preflight 聚合当前 generation 的 workspace、graph 和 route snapshots；executor 安排 task 顺序、资源与 generation。checker 工具链执行类型检查和声明编译，Limina 解释输入、投影配置、验证关系并管理自身产物。
 
-[Preflight](../../../packages/limina/src/preflight/setup.ts) 创建 [AnalysisRun](../../../packages/limina/src/application/analysis/analysis-run.ts)，通过 [Core providers](../../../packages/limina/src/core/index.ts) 准备事实。[Pipeline](../../../packages/limina/src/pipeline/builtin-runner.ts) 将 graph、source、proof、Checker、package、release 检查分派给各自的 runner。[公开入口](../../../packages/limina/src/index.ts) 独立导出治理 issue 类型与错误类。
+[Preflight](../../../packages/limina/src/preflight/setup.ts) 创建 [AnalysisRun](../../../packages/limina/src/application/analysis/analysis-run.ts)，通过 [Core providers](../../../packages/limina/src/core/index.ts) 准备事实。[Pipeline](../../../packages/limina/src/pipeline/builtin-runner.ts) 将 graph、source、proof、Checker、package、release 检查分派给各自的 runner。[公开入口](../../../packages/limina/src/index.ts) 独立导出治理问题类型。
 
 Source config 是唯一执行归属单位。嵌套 solution 的 DFS 收集所有终端并在各 source 处剪枝；重复路径去重但保留显式入口来源。自动聚合允许混合 Checker；显式选择 solution 仍约束全部终端。空 solution 保留组织元数据，不具有 final owner，也不生成构建目标。每个 Checker root 直接覆盖其全部 source build modules；用户 solution 的生成投影仅包含该 Checker 的终端。
 
