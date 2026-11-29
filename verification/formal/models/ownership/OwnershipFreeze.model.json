@@ -124,9 +124,8 @@
   "counterexamples": "Last-wins makes implicit authority depend on order. Inherited intent changes a leaf's authority. A failed role probe drops an unenumerated scope. Generic pending collection duplicates locked collection. Detached companion analysis loses its owning framework. A shared solution can consume multiple exact checkers.",
   "empiricalVerification": "Run generated-graph.spec.ts (direct and ambiguous intent, solution discovery, Vue promotion and shared solutions), typecheck.spec.ts (inherited named ownership), analysis-observation.spec.ts (source and companion purposes), independent-core-governance.spec.ts (scoped failure), and analysis-completion.spec.ts (Core outcome and admission boundaries). Exercise standalone Stage B1 ownership in core-facts-and-subscriptions.spec.ts.",
   "driftReview": {
-    "committedSourceHash": "7024af14ba7c4cd3c56915d3f2bf161f65850a57616cae07fa30fe5e9ba199d6",
-    "baseline": "4e01f53ed00a3885de94dcf37013eb39d8932882",
-    "sourceHash": "577a5005d0ac56de87258fcbd628aeb60c9a7b7ccdfa11d035c66a1954551254",
+    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
+    "sourceHash": "db83afa9e7c383758b937f80decff5eaaf900f7b16f0571671a8c617b642fa3a",
     "modelHash": "128bde3c7fbe24f8a9200770035ca17bbd90a5d11998707eb195c52a8cd045f2"
   }
 }

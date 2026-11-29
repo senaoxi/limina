@@ -64,9 +64,8 @@
   "counterexamples": "Late-receipt removes three guards together; never infer that each is necessary.",
   "empiricalVerification": "Run preflight.spec.ts (in-flight materialization and replacement cases).",
   "driftReview": {
-    "committedSourceHash": "76d0f5513af16c4734837d8bfe9f2590f2620ace921c0e7f805f1f7b343f2613",
-    "baseline": "4e01f53ed00a3885de94dcf37013eb39d8932882",
-    "sourceHash": "2585cb56191a59c99f3ae8ab77de8567af321904262f21fd2c96bf272177a6ce",
+    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
+    "sourceHash": "077b839bde92faac51c777eb441db9bf22b86f8eb796d7d824082462feba295e",
     "modelHash": "81edc03fc10a69ab23efac09c3764e20433751922417dc811d33af6ebbb583f9"
   }
 }
