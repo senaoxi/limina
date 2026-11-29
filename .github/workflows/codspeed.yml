@@ -42,9 +42,21 @@ jobs:
       - uses: ./.github/actions/setup-env
       - name: Build the CLI
         run: pnpm run build
+      - name: Install Hyperfine 2.0.0
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          archive=hyperfine-v2.0.0-x86_64-unknown-linux-musl
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+            "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/$archive.tar.gz" -o "$archive.tar.gz"
+          echo "38e59087bd65520930a13cf513d8a493b7043741e8ad62349a8a9929eb61bc5c  $archive.tar.gz" | sha256sum --check
+          tar -xzf "$archive.tar.gz" "$archive/hyperfine"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - name: Check process accounting and paired statistics
+        run: node --import tsx --test packages/limina/bench/analysis-profile/measurement.spec.ts
       - name: Sample cold and warm CLI runs at the selected revision
         run: |
-          python3 scripts/benchmark-analysis-profile.py --entry dist \
+          pnpm run bench:analysis-profile --entry dist \
             --baseline . --candidate . --cases cold warm --pairs 5 \
             --output "$RUNNER_TEMP/cli-benchmark"
       - name: Measure Vue reference updates from the same warm cache

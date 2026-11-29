@@ -10,13 +10,19 @@
 
 运行 `pnpm run bench` 测量 [TypeScript 导入收集与分析缓存编解码](../../../packages/limina/bench/)。每次调用处理固定输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
 
-跨版本比较 CLI 时，先在两份 checkout 中分别执行 `pnpm run build`，再运行 `python3 scripts/benchmark-analysis-profile.py --entry dist --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 10`。输出目录 OUTPUT 应位于两份 checkout 之外。两个 CLI 使用相同的夹具定义。冷样本从空的 Limina 缓存启动，热样本在预运行成功后启动新进程。比较关闭 profile 的进程从启动到退出的耗时。开启 profile 的运行记录建图准备和首次完整物化凭据的提交时间，两者均相对于 CLI 时钟。复用语义事实时，即使当前进程计算完整图，也可以是热运行。
+跨版本比较 CLI 时，先在两份 checkout 中分别执行 `pnpm run build`，再运行 `pnpm run bench:analysis-profile --entry dist --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 10`。输出目录 OUTPUT 应位于两份 checkout 之外。两个 CLI 使用相同的夹具定义。冷样本从空的 Limina 缓存启动，热样本在预运行成功后启动新进程。比较关闭 profile 的进程从启动到退出的耗时。开启 profile 的运行记录建图准备和首次完整物化凭据的提交时间，两者均相对于 CLI 时钟。复用语义事实时，即使当前进程计算完整图，也可以是热运行。
+
+TypeScript 驱动用 Tinybench 调度三个对照组。在 macOS 和 Linux 上，运行前把 [Hyperfine 2.0.0](https://github.com/sharkdp/hyperfine/releases/tag/v2.0.0) 放入 `PATH`。可使用对应平台的上游发行二进制，也可用 Rust 1.97 或更高版本执行 `cargo install hyperfine --version '=2.0.0' --locked`。驱动会核对精确版本。每组直接启动一次仓库固定的 Node，不经过 shell，也不做 Hyperfine 预热。所有准备进程结束后才开始测量。环境记录保存种子以及打乱顺序和 bootstrap 使用的生成器。TypeScript 和历史 Python 版本使用相同种子时会生成不同的抽样序列。
+
+在 `environment.json` 中通过 `processSampleVersion` 和 `collector` 识别进程样本格式 2。每次运行的 `elapsedMs` 把 Hyperfine 的实际耗时换算为毫秒，`cpuMs` 把子进程用户态与内核态 CPU 秒数之和换算为毫秒，`maxRssBytes` 直接读取峰值驻留字节数。后两项遵循内核对被测 PID 及其已回收子代的记账规则。RSS 表示高水位。格式 2 在所有平台移除原有的 `startNs` 和 `endNs`。在 POSIX 上，Hyperfine 将信号 N 编码为退出码 128 + N，因此 SIGTERM 和主动以 143 退出都会得到 143。驱动拒绝任何非零 CLI 退出码。Windows 使用 Node 的单调时钟耗时和原生退出状态，两项资源指标均为 null。
+
+Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0，审查于 2026-11-29）。审查时 OSV 未列出该 crate 精确版本的安全公告。Linux 手动任务会核对固定版本 x86_64 发行归档的 SHA-256。npm 依赖图和发布的 CLI 均不包含 Hyperfine 二进制。Node 内建的资源 API 测量调用进程，轮询 RSS 可能漏掉短时峰值。Hyperfine 在同一次子进程退出时提供两项指标。升级时需审查[导出字段](https://github.com/sharkdp/hyperfine/blob/v2.0.0/src/benchmark/measurement.rs)与 [Unix 记账](https://github.com/sharkdp/hyperfine/blob/v2.0.0/src/timer/unix_timer.rs)，同步更新版本和归档摘要，并重新运行[进程测量测试](../../../packages/limina/bench/analysis-profile/measurement.spec.ts)。
 
 手动工作流构建一个提交，每种场景采五组配对样本。两组关闭 profile 的进程运行同一份可执行文件，差值用于估计运行间的噪声。开启 profile 的一组用于观察凭据提交时间和采集开销。五组样本提供描述性统计，预算判定为 `inconclusive`。预算比较从十组起算。小型夹具的工作负载和计时边界有别于下文历史整仓测量。
 
 ### Vue 增量引用图
 
-执行 `pnpm run build` 后，用工作区固定的 Node 版本运行 `pnpm run bench:vue-incremental`。基准生成含 3 个项目、223 个 TypeScript 文件和 16 个 Vue 组件的 pnpm 工作区，离线链接仓库已安装的编译工具。每组先执行一次冷启动的默认检查，再在原路径分别恢复同一份快照和 Checker 输出，启动两个新的 CLI 进程。其中一次保持输入不变，另一次在 app 中增加到 core 的 re-export，同时保留 app 到 shared、shared 到 core 的引用。各组交替两次热运行的顺序。
+执行 `pnpm run build` 后，用工作区固定的 Node 版本运行 `pnpm run bench:vue-incremental`。[TypeScript 基准脚本](../../../packages/limina/bench/vue-incremental/run.ts) 在每个子进程中启动构建后的 CLI。基准生成含 3 个项目、223 个 TypeScript 文件和 16 个 Vue 组件的 pnpm 工作区，离线链接仓库已安装的编译工具。每组先执行一次冷启动的默认检查，再在原路径分别恢复同一份快照和 Checker 输出，启动两个新的 CLI 进程。其中一次保持输入不变，另一次在 app 中增加到 core 的 re-export，同时保留 app 到 shared、shared 到 core 的引用。各组交替两次热运行的顺序。Tinybench 的每个任务只执行一次 CLI，跳过预热，并将耗时记为 `elapsedMs`。准备缓存和校验产物都在计时区间外的任务钩子中完成。
 
 主指标 `firstReceiptUs` 从开启 profile 的 CLI 命令开始计时，直到首次提交完整图凭据。`appDependencyUs` 记录此区间内 app 收集依赖事实的耗时。每份样本核对三个项目生成的引用列表、app 声明，以及上游项目的复用情况。摘要列出冷启动、无改动热启动、编辑后的分布，以及各组编辑减无改动的差值。默认运行五组并写入临时目录，可用 `--pairs` 和 `--output` 调整。手动 CodSpeed 工作流归档样本、日志、摘要与原始 profile。
 
