@@ -25,13 +25,15 @@ export function requestEligibility(
     expansion: !isIgnored && record.kind !== 'module-augmentation',
   };
 }
+export function canExpandJsDocumentImports(filePath: string): boolean {
+  return /\.[cm]?jsx?$/.test(filePath);
+}
+
 function isDocumentationOnly(filePath: string, record: ImportRecord): boolean {
   return (
     (record.kind === 'environment-pragma' &&
       record.compilerRequest === undefined) ||
-    [record.kind === 'jsdoc-import', !/\.[cm]?jsx?$/.test(filePath)].every(
-      Boolean,
-    )
+    (record.kind === 'jsdoc-import' && !canExpandJsDocumentImports(filePath))
   );
 }
 function isRelativeAmbientCandidate(

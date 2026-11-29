@@ -155,23 +155,26 @@ function createRequireImportRecord(
   });
 }
 
-function collectRequireRecords(options: {
-  bindings: () => PreparedRequireBindings;
-  collection: RequireImportCollectionOptions;
-  sourceFile: ts.SourceFile;
-  tsModule: typeof ts;
-}): CollectedImportRecord[] {
-  const records: CollectedImportRecord[] = [];
-  const lineStarts = buildLineStarts(options.collection.sourceText);
-  const visit = (node: ts.Node): void => {
-    const record = options.tsModule.isCallExpression(node)
-      ? collectCallRecord({ ...options, lineStarts, node })
-      : null;
+export function createRequireCallCollector(
+  collection: RequireImportCollectionOptions & { sourceFile: ts.SourceFile },
+  lineStarts: readonly number[],
+  records: CollectedImportRecord[],
+): (node: ts.CallExpression) => void {
+  const { sourceFile, tsModule = ts } = collection;
+  let prepared: PreparedRequireBindings | undefined;
+  const bindings = () =>
+    (prepared ??= prepareRequireBindings(sourceFile, tsModule));
+  return (node) => {
+    const record = collectCallRecord({
+      bindings,
+      collection,
+      lineStarts,
+      node,
+      sourceFile,
+      tsModule,
+    });
     if (record !== null) records.push(record);
-    options.tsModule.forEachChild(node, visit);
   };
-  visit(options.sourceFile);
-  return records;
 }
 
 export function collectRequireImports(
@@ -196,12 +199,16 @@ export function collectRequireImportsFromSourceFile(
   options: RequireImportCollectionOptions & { sourceFile: ts.SourceFile },
 ): CollectedImportRecord[] {
   const tsModule = options.tsModule ?? ts;
-  let bindings: PreparedRequireBindings | undefined;
-  return collectRequireRecords({
-    bindings: () =>
-      (bindings ??= prepareRequireBindings(options.sourceFile, tsModule)),
-    collection: options,
-    sourceFile: options.sourceFile,
-    tsModule,
-  });
+  const records: CollectedImportRecord[] = [];
+  const collectCall = createRequireCallCollector(
+    options,
+    buildLineStarts(options.sourceText),
+    records,
+  );
+  const visit = (node: ts.Node): void => {
+    if (tsModule.isCallExpression(node)) collectCall(node);
+    tsModule.forEachChild(node, visit);
+  };
+  visit(options.sourceFile);
+  return records;
 }
