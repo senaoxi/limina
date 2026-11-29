@@ -44,6 +44,7 @@ export const policy: Record<string, Domain[]> = {
     'windows',
   ],
   limina_unit: ['core', 'limina_unit', 'integration', 'windows'],
+  limina_bench: ['core'],
   migrate_unit: ['core', 'migrate_unit', 'integration', 'windows'],
   limina_integration: ['core', 'integration'],
   migrate_integration: ['core', 'integration'],
