@@ -102,6 +102,14 @@ it('published CLI rejects hiding outputs, persists isolation, prepares the real 
     await commit();
     const migration = await cli(['migration']);
     expect(migration.code, migration.stdout + migration.stderr).toBe(0);
+    expect(migration.stdout).toContain(
+      [
+        'Write Plan Summary (planned)',
+        '  create: 0; update: 6; total planned files: 6',
+        '  unchanged: 0; blocked: 0; isolated unchanged: 1',
+        '  auxiliary audit (Applied only):',
+      ].join('\n'),
+    );
     expect(migration.stdout).toContain('isolated configs: 1');
     expect(migration.stdout).toContain('audit:');
     const client = JSON.parse(

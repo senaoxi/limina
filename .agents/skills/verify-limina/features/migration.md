@@ -5,7 +5,7 @@ an explicitly authorized apply with fresh-process input verification.
 
 ## Sub-features
 
-- `migration-preview`: inspect the complete proposed file plan without applying it.
+- `migration-preview`: inspect the proposed write counts without applying the plan.
 - `migration-apply`: persist authorized edits and inspect the resulting project.
 - `migration-interactive`: confirm scope through the prompt.
 
@@ -21,15 +21,15 @@ Preconditions: fresh configured seed, trusted neutral config, built migration
 CLI and TypeScript bridge. The preview needs no Git repository.
 
 - **Preview:** `python3 "$CONTROL" drive "$RUN" preview migrate --dry-run --yes`.
-  Require exit 0 and a complete Preview file-operation plan. Compare
+  Require exit 0 and check the planned change counts. Compare
   `$RUN/preview/before/inventory.json` and `after/inventory.json` byte-for-byte;
   inspect the copied source config and absence of new `.limina/migration` audit
   files. This proves filesystem behavior only for the trusted seed.
 - **Apply entry:** the seed is not an independently initialized clean Git
   repository. Report that precondition as unmet. If apply is requested, prepare
   an isolated clean repository using the existing migration fixture workflow,
-  preserve its initial ref and status, then drive `migrate --yes`. Check each
-  planned file against actual changes, retained audit records and a subsequent
+  preserve its initial ref and status, then drive `migrate --yes`. Compare the
+  planned and actual write counts, inspect the audit records and run a subsequent
   ordinary `limina check`; preview success does not substitute for these steps.
 - **Interactive/forwarder entries:** report untested unless separately driven
   with prompt input or a known local matching forwarder target. Do not use the
