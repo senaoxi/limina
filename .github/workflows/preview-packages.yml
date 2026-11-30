@@ -1,0 +1,31 @@
+name: Preview packages
+on:
+  workflow_call: null
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish package previews (advisory)
+    if: github.repository == 'senaoxi/limina'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+      - name: Build packages
+        run: pnpm run build
+      - name: Publish package previews
+        run: |
+          for directory in ./packages/limina/dist ./packages/migrate/dist; do
+            if [ ! -f "$directory/package.json" ]; then
+              echo "Missing built package manifest at $directory/package.json" >&2
+              exit 1
+            fi
+          done
+          pnpm exec pkg-pr-new publish --pnpm --no-template --no-compact --commentWithSha ./packages/limina/dist ./packages/migrate/dist

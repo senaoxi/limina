@@ -74,6 +74,7 @@
     "prettier": "catalog:format",
     "prettier-plugin-organize-imports": "catalog:format",
     "del-cli": "catalog:dev",
+    "pkg-pr-new": "catalog:dev",
     "limina": "workspace:*",
     "limina-migrate": "workspace:*",
     "@limina/gates": "workspace:*"
