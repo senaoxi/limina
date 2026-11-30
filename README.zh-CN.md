@@ -14,6 +14,7 @@
 [![MIT licensed][badge-license]][url-license]
 [![NPM version][badge-npm-version]][url-npm]
 [![CodSpeed Badge](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/senaoxi/limina)
+[![pkg.pr.new](https://pkg.pr.new/badge/senaoxi/limina?style=flat&color=000&logoSize=auto)](https://pkg.pr.new/~/senaoxi/limina)
 
 </div>
 
@@ -45,6 +46,8 @@ Limina 不是包管理器、打包器、测试框架或发布工具，也不会�
 | ---------------------------------- | :------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
 | [limina](packages/limina)          | [![limina version](https://img.shields.io/npm/v/limina.svg?label=%20)](packages/limina/CHANGELOG.md)                 | TypeScript 项目治理核心 CLI 与配置 API   |
 | [limina-migrate](packages/migrate) | [![limina-migrate version](https://img.shields.io/npm/v/limina-migrate.svg?label=%20)](packages/limina/CHANGELOG.md) | 迁移现有 `tsconfig` 配置的独立命令行工具 |
+
+要试用尚未正式发布的改动，请使用对应 PR 或[包预览页面](https://pkg.pr.new/~/senaoxi/limina)提供的安装命令。
 
 ## 开发
 

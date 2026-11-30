@@ -94,6 +94,16 @@ Vue Walltime 作业在共享的 Ubuntu 24.04 runner 上运行，观察以 main �
 
 Core 随包提供 linux-x64、linux-arm64、darwin-arm64 的原生预编译产物。缺少兼容绑定时返回 `isBound: false`。现有 pnpm 策略无需授予安装脚本执行许可。Linux、macOS 和 Windows 冻结安装均通过。Linux ARM64 仿真及 [GitHub 托管 x64 上的 OIDC 上传](https://github.com/senaoxi/limina/actions/runs/46226602516/job/141232959539)均已成功。Windows 只验证了安装。维护者升级 Vitest、其 Tinybench peer 或任一 CodSpeed 包时，应复查 peer 锁定版本、原生二进制、许可、冻结安装、发布清单、文档构建和 Vue 矩阵锁文件。停用时删除工作流、基准及配置、脚本和开发依赖，然后重新生成锁文件。
 
+### 包预览发布
+
+在 `senaoxi/limina`，CI 每次运行都会调用预览工作流，覆盖 `main` 推送、面向 `main` 的 PR、定时运行和手动运行。预览与校验并行启动。`CI Status` 等预览和校验作业结束后再汇总。预览失败只作提示。[CI 工作流](../../../.github/workflows/ci.yml)
+
+预览作业检出 PR 的 head 或触发运行的提交，执行工作区构建，从 `packages/limina/dist` 和 `packages/migrate/dist` 一次上传两个公开发布产物。上传前要求两份清单都存在。压缩包保留构建内嵌的版本。pkg.pr.new 在 PR 评论中提供按提交定位的安装链接。[预览工作流](../../../.github/workflows/preview-packages.yml)
+
+作业具有仓库内容的只读权限。托管发布需要 pkg.pr.new GitHub App 获得仓库访问权限。托管运行成功且安装链接可用后，才能验收服务。[GitHub App 安装说明](https://github.com/stackblitz-labs/pkg.pr.new#install-the-github-app)
+
+**依赖准入（2026-11-30）。** 根工作区的 dev catalog 锁定 `pkg-pr-new` 0.0.95。上游 CLI 负责打包并向应用上传，仓库无需维护发布器。该 npm 发布版本声明 MIT，无需安装传递依赖，也没有安装钩子，审查时未被弃用。其 CLI 源码与注册表记录的上游修订一致。注册表签名通过验证，独立的 npm 审计未报告安全公告。升级 CLI 时，重新检查冻结安装、两份上传压缩包及工作区外的安装。[注册表元数据](https://registry.npmjs.org/pkg-pr-new/0.0.95)
+
 ## Vercel CLI 准入
 
 文档工作区固定 Vercel CLI 65.4.0。[部署 workflow](../../../.github/workflows/deploy-docs.yml) 继续通过 `VERCEL_CLI_USE_NATIVE_BINARY=0` 选择 Node 24.22.1 上的 JavaScript CLI，使用 workspace 冻结依赖图。它在 Vercel 命令前用 Bash `unset` 清除 HTTP、HTTPS、ALL 的六个大小写代理变量。GitHub 会在创建 job 前拒绝仅大小写不同的重复 YAML `env` 键。[Workflow 回归](../../../scripts/release/workflow.spec.ts)检查该执行边界，并以无外部操作的 pnpm 替身执行实际 Bash 步骤，验证三次 Vercel 调用均不接收代理变量。发布包代理 chunk 内嵌 Undici 5.29.0；这些变量会绕过 workspace override 激活它。此路径要求 runner 可以直连网络；用于依赖代理的环境前必须重新评估。[Workspace 配置](../../../pnpm-workspace.yaml)已不再排除 `@vercel/vc-native-*` 可选分发包，因此锁文件中包含平台二进制，安装时也可能引入它们。其内嵌依赖无法继承 JavaScript 补丁或依赖 overrides；二进制、运行时、内嵌依赖与平台审查仍独立于 workflow 的 JavaScript 选择。产品 Node 支持范围保持不变。
