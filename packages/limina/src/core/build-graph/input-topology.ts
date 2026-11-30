@@ -23,6 +23,7 @@ import {
   collectValidatedWorkspaceContextFromSnapshot,
   collectWorkspaceInputSnapshot,
 } from '../workspace/validated/create';
+import { outsideOutputs } from '../workspace/validated/descriptors/stability';
 import { parseScopeProjectInputs } from './auto-checker-project';
 import { readImplicitReferences } from './generated/config-readers';
 import {
@@ -220,6 +221,16 @@ export async function readInputTopology(
   );
 }
 
+export interface InputTopologyReader {
+  read(
+    virtualFiles: ResolvedLiminaInputs['virtualFiles'],
+  ): Promise<InputTopologyResult>;
+  preservesDescriptors(
+    workspace: ValidatedWorkspaceContext,
+    producers: readonly string[],
+  ): boolean;
+}
+
 /**
 One read-only discovery generation for output trials. Only config file overlays
 may vary; config/root/regions/package selection remain closed over this reader.
@@ -227,25 +238,38 @@ No snapshot is reused by post-write or ordinary core consumption.
 */
 export async function createInputTopologyReader(
   config: ResolvedLiminaInputs,
-): Promise<
-  (
-    virtualFiles: ResolvedLiminaInputs['virtualFiles'],
-  ) => Promise<InputTopologyResult>
-> {
+): Promise<InputTopologyReader> {
   const rawPackages = await collectRawWorkspacePackages(config);
   const inputSnapshot = await collectWorkspaceInputSnapshot({
     config,
     rawPackages,
   });
-  return async (virtualFiles: ResolvedLiminaInputs['virtualFiles']) => {
-    const view = { ...config, virtualFiles };
-    return readTopology(view, () =>
-      collectValidatedWorkspaceContextFromSnapshot({
-        config: view,
-        rawPackages,
-        inputSnapshot,
-      }),
-    );
+  return {
+    read(virtualFiles: ResolvedLiminaInputs['virtualFiles']) {
+      const view = { ...config, virtualFiles };
+      return readTopology(view, () =>
+        collectValidatedWorkspaceContextFromSnapshot({
+          config: view,
+          rawPackages,
+          inputSnapshot,
+        }),
+      );
+    },
+    // With no discovered descriptor under any new root, every prefix of an
+    // outputs-only overlay has the same visibility at every fixed-point step.
+    preservesDescriptors(
+      workspace: ValidatedWorkspaceContext,
+      producers: readonly string[],
+    ) {
+      const roots = new Set<string>();
+      for (const producer of producers) {
+        const authority = workspace.outputMutationAuthorities?.get(producer);
+        if (!authority) return false;
+        roots.add(authority.outputRoot);
+      }
+      const descriptors = inputSnapshot.islands.universe;
+      return outsideOutputs(descriptors, roots).length === descriptors.length;
+    },
   };
 }
 

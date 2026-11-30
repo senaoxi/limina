@@ -442,8 +442,39 @@ return {};};`,
     }
   });
 
+  it.runIf(process.platform !== 'win32')(
+    'retains preceding output decisions when a later output parent is a regular file',
+    async () => {
+      const f = await fixture({
+        'packages/app/a/tsconfig.json': source({ outDir: './dist' }),
+        'packages/app/a/src/index.ts': 'export const first = 1;',
+        'packages/app/b/tsconfig.json': source({ outDir: './block/dist' }),
+        'packages/app/b/src/index.ts': 'export const next = 1;',
+        'packages/app/b/block': 'regular file',
+      });
+      try {
+        await expect(f.run()).rejects.toThrow('ENOTDIR');
+        const report = await f.report();
+        expect(
+          report.records
+            .filter((record) => record.kind === 'output-adopted')
+            .map((record) => record.configPath),
+        ).toEqual([f.path('packages/app/a/tsconfig.json')]);
+        expect(
+          (await f.read('packages/app/a/tsconfig.json')).liminaOptions,
+        ).toBeUndefined();
+      } finally {
+        await f.cleanup();
+      }
+    },
+  );
+
   it('rejects mutually hiding proposals once in stable path order without isolating either source', async () => {
     const f = await fixture({
+      'packages/app/a-independent/tsconfig.json': source({ outDir: './dist' }),
+      'packages/app/a-independent/src/index.ts': 'export const first = 1;',
+      'packages/app/c/tsconfig.json': source({ outDir: './dist' }),
+      'packages/app/c/src/index.ts': 'export const last = 1;',
       'packages/app/b/tsconfig.json': source({ outDir: '../a' }),
       'packages/app/b/src/index.ts': 'export const b = 1;',
       'packages/app/a/tsconfig.json': source({ outDir: '../b' }),
@@ -454,11 +485,15 @@ return {};};`,
       const report = await f.report();
       expect(
         report.records
-          .filter((record) => record.kind === 'output-rejected')
-          .map((record) => record.configPath),
+          .filter((record) =>
+            ['output-adopted', 'output-rejected'].includes(record.kind),
+          )
+          .map((record) => [record.configPath, record.kind]),
       ).toEqual([
-        f.path('packages/app/a/tsconfig.json'),
-        f.path('packages/app/b/tsconfig.json'),
+        [f.path('packages/app/a-independent/tsconfig.json'), 'output-adopted'],
+        [f.path('packages/app/a/tsconfig.json'), 'output-rejected'],
+        [f.path('packages/app/b/tsconfig.json'), 'output-rejected'],
+        [f.path('packages/app/c/tsconfig.json'), 'output-adopted'],
       ]);
       expect(
         report.records.filter((record) => record.kind === 'isolated'),

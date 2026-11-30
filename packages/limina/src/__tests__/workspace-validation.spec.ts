@@ -641,6 +641,38 @@ describe('validated workspace context', () => {
     }
   });
 
+  it('excludes package descriptors when their link or target is inside an output', async () => {
+    const fixture = await createFixture({
+      'packages/app/package.json': json({ name: '@fixture/app' }),
+      'packages/app/tsconfig.json': json({
+        liminaOptions: { outputs: { outDir: './dist' } },
+      }),
+      'packages/app/dist/..artifacts/manifest': json({ name: 'generated' }),
+      'packages/app/dist-next/manifest': json({ name: 'source' }),
+      'packages/app/dist-other/package.json': json({ name: 'sibling' }),
+    });
+    try {
+      const generated = fixture.path('packages/app/dist/..artifacts/manifest');
+      const source = fixture.path('packages/app/dist-next/manifest');
+      await symlink(source, fixture.path('packages/app/dist/package.json'));
+      await symlink(
+        generated,
+        fixture.path('packages/app/dist-next/package.json'),
+      );
+      const context = await collectValidatedWorkspaceContext({
+        config: fixture.config,
+        rawPackages: [
+          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
+        ],
+      });
+      expect(context.boundaries.map((boundary) => boundary.rootDir)).toEqual([
+        fixture.path('packages/app/dist-other'),
+      ]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('rejects a mechanically discovered output parent symlink', async () => {
     const fixture = await createFixture();
     const physicalRootTemporaryPath = await mkdtemp(
