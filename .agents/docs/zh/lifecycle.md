@@ -335,7 +335,7 @@ CLI 与 verifier 将两份内嵌源码版本同已安装 migrate 的 self manife
 
 [迁移范围](../../../packages/migrate/src/migration/scope.ts)依次选择显式配置、祖先默认配置，仅在完全无配置时采用最近 manifest。Flow 在用户模块求值前确认原始 cwd、根绑定与来源；只有该提示默认 Yes，`--yes` 仅替代它。确认后复查文件身份／内容与根绑定。defaults 使用核心[输入 factory](../../../packages/limina/src/config/default-inputs.ts)，没有 configPath，也不伪造模块加载证据。内部输入类型供 reader 共享；正常 loaded-config 类型与 check CLI 仍要求真实配置。迁移直接创建供只读分析与报告归属使用的 namespace capability，不启动另一套 preflight 生命周期或持久缓存。
 
-[写入计划预览](../../../packages/migrate/src/migration/write-plan.ts)从有效冻结补丁派生完整、稳定的文件清单，不使用发现路径、checker entries 或重复分析记录。正常写入检查只能缩小该集合。`--dry-run` 在此边界结束，不执行 Git／身份写入检查、专项确认、事务、graph/cache 输出、任何审计发布或写后验证。完整预览要求存在受治理源码；结构性不完整失败，dependency comparison 不可用则保守保留原生意图。用户配置与既有第三方入口仍可执行，不构成副作用沙箱；每次调用重新规划。
+[写入计划预览](../../../packages/migrate/src/migration/write-plan.ts)统计有效的冻结创建与更新补丁，并报告未修改、被阻止与隔离目标的数量。正常写入检查只能缩小计划写入集合。`--dry-run` 在此边界结束，不执行 Git／身份写入检查、专项确认、事务、graph/cache 输出、任何审计发布或写后验证。完整预览要求存在受治理源码；结构性不完整失败，dependency comparison 不可用则保守保留原生意图。用户配置与既有第三方入口仍可执行，不构成副作用沙箱；每次调用重新规划。
 
 defaults 保留在内存中，只有精确隔离 exclusions 需要持久化时，最小静态 `limina.config.mjs` 创建操作才与依赖改写加入既有组。[创建执行](../../../packages/migrate/src/migration/transaction/create.ts)验证物理父目录，以 create-only 方式发布准备好的字节，不覆盖后来出现的目录项。创建与已有空文件明确区分。组失败只回滚归属可证明且未漂移的创建；发生漂移或更新恢复不确定时保留目标，并报告恢复不完整。不增加全工作区事务或写租约。[工作流测试](../../../packages/migrate/src/__tests__/migration-workflow.spec.ts)与[事务测试](../../../packages/migrate/src/__tests__/migration-transaction.spec.ts)持有新增反例。
 

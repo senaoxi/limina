@@ -21,7 +21,6 @@ import {
   discoverMigrationScope,
   loadMigrationScope,
 } from '../migration/scope';
-import { createWritePlanPreview } from '../migration/write-plan';
 import { createFixturePathResolver } from './helpers/path';
 
 const roots: string[] = [];
@@ -166,14 +165,15 @@ it('previews final patches, normalizes checker-excluded sources and performs no 
     config,
     createLiminaArtifactNamespace({ rootDir: f.rootDir, generation: 0 }),
   );
-  const preview = createWritePlanPreview(plan, f.rootDir);
-  expect(preview.operations.map((item) => item.path)).toEqual([
-    f.path('excluded/tsconfig.json'),
-    f.path('limina.config.mjs'),
-    f.path('tsconfig.json'),
-  ]);
-  expect(preview.isolated.map((item) => item.path)).toEqual([
-    f.path('bad/tsconfig.json'),
+  expect(new Set(plan.groups.flat().map((item) => item.configPath))).toEqual(
+    new Set([
+      f.path('excluded/tsconfig.json'),
+      f.path('limina.config.mjs'),
+      f.path('tsconfig.json'),
+    ]),
+  );
+  expect(plan.records.filter((record) => record.kind === 'isolated')).toEqual([
+    expect.objectContaining({ configPath: f.path('bad/tsconfig.json') }),
   ]);
   const result = await runMigration(config, { dryRun: true });
   expect(result).toMatchObject({
@@ -248,40 +248,3 @@ it.each([false, true])(
       });
   },
 );
-
-it('counts reused relationships from final patches even when analysis records are repeated', async () => {
-  const f = await fixture({
-    'tsconfig.json': json({
-      files: ['index.ts'],
-      references: [{ path: './dep' }],
-      liminaOptions: {
-        implicitRefs: [
-          { path: './dep/tsconfig.json', reason: 'Keep the user reason' },
-        ],
-      },
-    }),
-    'dep/tsconfig.json': json({ files: ['index.ts'] }),
-    'dep/index.ts': 'export {};',
-  });
-  const config = await loadMigrationScope(
-    discoverMigrationScope({ cwd: f.rootDir }),
-  );
-  const plan = await createFrozenMigrationPlan(
-    config,
-    createLiminaArtifactNamespace({ rootDir: f.rootDir, generation: 0 }),
-  );
-  const preview = createWritePlanPreview(plan, f.rootDir);
-  const actions = preview.operations.find(
-    (operation) => operation.path === f.path('tsconfig.json'),
-  )!.actions;
-  expect(actions).toContain(
-    'implicitRefs reused: 1; existing reasons preserved',
-  );
-  expect(
-    actions.some((action) => action.startsWith('implicitRefs added:')),
-  ).toBe(false);
-  plan.records.push(...plan.records);
-  expect(createWritePlanPreview(plan, f.rootDir).operations).toEqual(
-    preview.operations,
-  );
-});
