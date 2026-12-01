@@ -195,15 +195,22 @@ export async function proveManagedCheckerMutationContext(options: {
       workspaceContext: options.workspaceContext,
     });
   }
-  const incrementalInputs = collectIncrementalInputs(options.generatedGraph);
+  const leaves = closure.leafPaths.map((configPath) => {
+    const classification = classifications.get(configPath);
+    if (classification === undefined)
+      throw new ManagedCheckerEmitBoundaryError(
+        `Managed checker leaf classification disappeared: ${configPath}.`,
+      );
+    return { configPath, classification };
+  });
+  const incrementalInputs = collectIncrementalInputs(
+    options.generatedGraph,
+    new Set(
+      leaves.map(({ classification }) => classification.sourceConfigPath),
+    ),
+  );
   const leafProofs = await Promise.all(
-    closure.leafPaths.map(async (configPath) => {
-      const classification = classifications.get(configPath);
-      if (classification === undefined) {
-        throw new ManagedCheckerEmitBoundaryError(
-          `Managed checker leaf classification disappeared: ${configPath}.`,
-        );
-      }
+    leaves.map(({ configPath, classification }) => {
       return proveLeafMutation({
         artifactNamespace: options.artifactNamespace,
         checker,

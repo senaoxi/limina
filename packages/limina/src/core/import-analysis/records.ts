@@ -59,6 +59,13 @@ export interface CollectedImportRecord extends ImportRecord {
   pos: number;
 }
 
+export function freezeOwnedImportRecord(record: ImportRecord): ImportRecord {
+  Object.freeze(record.compilerRequest);
+  Object.freeze(record.configurationSource);
+  Object.freeze(record.locator);
+  return Object.freeze(record);
+}
+
 export function finalizeImportRecords(
   records: CollectedImportRecord[],
 ): ImportRecord[] {

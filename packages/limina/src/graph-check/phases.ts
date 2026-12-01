@@ -1,9 +1,9 @@
 import type { ProjectInfo } from '#core/import-graph/context';
+import { appendRecords } from '#utils/collections';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { addDeniedReferenceProblems } from './access-denied';
 import { addDtsOptionProblems } from './dts-declaration-options';
 import { addTypecheckParityProblems } from './dts-typecheck-parity';
-import { collectExpectedReferences } from './expected-reference-collection';
 import { getProjectCheckerName } from './finding-utilities';
 import type { GraphConfigInvalidFinding, GraphFinding } from './findings';
 import { addReferenceCompletenessProblems } from './reference-completeness';
@@ -152,21 +152,10 @@ export function runProjectReferencePhase(state: GraphCheckState): void {
 
 export function runReferenceCompletenessPhase(state: GraphCheckState): void {
   state.checkItems.start('reference completeness');
-  const expectedReferencesByProjectPath = collectExpectedReferences({
-    config: state.config,
-    fileOwnerLookup: state.fileOwnerLookup,
-    generatedGraph: state.generatedGraph,
-    graphRules: state.graphRules,
-    managedOutputLookup: state.managedOutputLookup,
-    packages: state.packages,
-    preparedProjectDependencies: state.preparedProjectDependencies,
-    projectCheckerNamesByPath: state.projectCheckerNamesByPath,
-    findings: state.findings,
-    projectPaths: state.projectPaths,
-    projects: state.projects,
-    projectsByPath: state.projectsByPath,
-    workspaceLookup: state.workspaceLookup,
-  });
+  const { findings, result } = state.referenceExpectations;
+  appendRecords(state.findings, findings);
+  if ('error' in result) throw result.error;
+  const expectedReferencesByProjectPath = result.expected;
 
   const packageTargets = referencePackageTargets(
     state.generatedGraph.dependencyAnalysis?.packageRequests ?? [],

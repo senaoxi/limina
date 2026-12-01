@@ -1,4 +1,4 @@
-import { renameSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -10,6 +10,7 @@ import { ANALYSIS_SCHEMA } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { nativeEvidenceSchema } from '../core/analysis-cache/native-evidence-schema';
+import { occurrenceKey } from '../core/analysis-cache/semantic-state';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
 import { collectSourceConfigCoverage } from '../core/build-graph/source-config-coverage';
@@ -617,6 +618,119 @@ describe('compiler-owned Native Program observations', () => {
     ).toBe(true);
   });
 
+  it('loads a transitive declaration chain with references in at most two Programs', async () => {
+    const observer = new AnalysisObserver('Native closure', performance.now());
+    const { adapter, fixture } = await runWithProfile(observer, () =>
+      setup({
+        'tsconfig.json': config(['main.ts'], {
+          compilerOptions: {
+            ...compilerOptions,
+            noLib: true,
+            types: ['./env'],
+          },
+          references: [{ path: './provider.json' }],
+        }),
+        'main.ts': 'export {};',
+        'env.d.ts': '/// <reference path="./first.d.ts" />\nexport {};',
+        'first.d.ts': 'import "./second.js"; export {};',
+        'second.d.ts': '/// <reference path="./last.d.ts" />\nexport {};',
+        'last.d.ts': 'export {};',
+        'provider.json': config(['provider.ts'], {
+          compilerOptions: { ...compilerOptions, composite: true, noLib: true },
+        }),
+        'provider.ts': 'export {};',
+      }),
+    );
+    observer.stop(true);
+
+    expect(
+      adapter.program.getResolvedProjectReferences()?.[0]?.commandLine
+        .fileNames,
+    ).toEqual([fixture.path('provider.ts')]);
+    expect(
+      new Set(adapter.program.getSourceFiles().map((file) => file.fileName)),
+    ).toEqual(
+      new Set(
+        ['main.ts', 'env.d.ts', 'first.d.ts', 'second.d.ts', 'last.d.ts'].map(
+          (file) => fixture.path(file),
+        ),
+      ),
+    );
+    expect(adapter.snapshot.failures).toEqual([]);
+    expect(
+      new Set(
+        adapter.snapshot.resolutions.map((item) => item.target?.lexicalPath),
+      ),
+    ).toEqual(
+      new Set(
+        ['env.d.ts', 'first.d.ts', 'second.d.ts', 'last.d.ts'].map((file) =>
+          fixture.path(file),
+        ),
+      ),
+    );
+    const passes = observer
+      .snapshot()
+      .work.filter(
+        ({ op, end }) => op === 'native-program-create' && end === 'computed',
+      );
+    expect(passes.length).toBeGreaterThan(0);
+    expect(passes.length).toBeLessThanOrEqual(2);
+  });
+
+  it('rejects a changed compiler mapping before publishing the next bounded pass', async () => {
+    const referenceOptions = {
+      ...compilerOptions,
+      composite: true,
+      noLib: true,
+      outDir: './out',
+    };
+    const parsedMembers: (readonly string[])[] = [];
+    const createProgram: typeof ts.createProgram = (
+      ...arguments_: unknown[]
+    ) => {
+      const program = Reflect.apply(
+        ts.createProgram,
+        ts,
+        arguments_,
+      ) as ts.Program;
+      const reference = program.getResolvedProjectReferences()?.[0];
+      if (reference !== undefined) {
+        parsedMembers.push(reference.commandLine.fileNames);
+        if (parsedMembers.length === 1)
+          writeFileSync(
+            reference.sourceFile.fileName,
+            config(['value.ts'], { compilerOptions: referenceOptions }),
+          );
+      }
+      return program;
+    };
+
+    await expect(
+      setup(
+        {
+          'tsconfig.json': config(['main.ts'], {
+            compilerOptions: { ...compilerOptions, noLib: true, types: [] },
+            references: [{ path: './provider.json' }],
+          }),
+          'main.ts': '/// <reference path="./value.ts" />\nexport {};',
+          'provider.json': config(['provider.ts'], {
+            compilerOptions: referenceOptions,
+          }),
+          'provider.ts': 'export {};',
+          'value.ts': 'export {};',
+          'out/value.d.ts': 'export {};',
+        },
+        ['tsconfig.json'],
+        'closed',
+        { ...ts, createProgram },
+      ),
+    ).rejects.toMatchObject({ kind: 'input-drift' });
+    expect(parsedMembers).toEqual([
+      [expect.stringMatching(/\/provider\.ts$/)],
+      [expect.stringMatching(/\/value\.ts$/)],
+    ]);
+  });
+
   it('retains implicit JSX and helper compiler requests with explicit synthetic provenance', async () => {
     const { adapter } = await setup({
       'tsconfig.json': config(['main.tsx'], {
@@ -1022,8 +1136,12 @@ describe('compiler-owned Native Program observations', () => {
     expect(warm.metrics.semanticPrograms).toBe(0);
     expect(warm.metrics.restoredContexts).toBe(1);
     const foreignFacts = structuredClone(snapshot!);
-    const importer = Object.values(foreignFacts.importers)[0]!;
-    const factId = Object.keys(importer.facts)[0]!;
+    const [importerId, importer] = Object.entries(foreignFacts.importers).find(
+      ([, row]) => row.filePath === fixture.path('main.ts'),
+    )!;
+    const factId = occurrenceKey(
+      importer.occurrences.find((row) => row.specifier === './late.js')!,
+    );
     importer.facts[factId] = {
       ...importer.facts[factId]!,
       nativeEvidence: {
@@ -1035,7 +1153,7 @@ describe('compiler-owned Native Program observations', () => {
       parseAnalysisSnapshot(foreignFacts, 'bounded-fixture', 'config-1'),
     ).toBeUndefined();
     const forgedRequirement = structuredClone(snapshot!);
-    const forgedImporter = Object.values(forgedRequirement.importers)[0]!;
+    const forgedImporter = forgedRequirement.importers[importerId]!;
     forgedImporter.facts[factId]!.referenceRequirement = {
       kind: 'compiler-membership',
       targetFileName: fixture.path('late.ts'),

@@ -1,0 +1,120 @@
+import { readAnalysisRecord } from './analysis-record-origin';
+import type { AnalysisSnapshot } from './contracts';
+import {
+  type AnalysisPageKeys,
+  PagedAnalysisRecords,
+} from './paged-analysis-records';
+import {
+  freezeStoredAnalysisRecords,
+  markStoredSnapshot,
+  parseAnalysisSnapshotRoot,
+  parseStoredSnapshotRecords,
+} from './snapshot-schema';
+import {
+  analysisBlockReader,
+  type AnalysisBlockReadFilter,
+  type AnalysisBlockReference,
+  emptyRecords,
+  snapshotGroups,
+  type SnapshotRecordGroups,
+} from './snapshot-shards';
+import { hasValidSnapshotRecords } from './snapshot-validation';
+
+type Group = keyof SnapshotRecordGroups;
+type Scope = string | null;
+type Row = SnapshotRecordGroups[Group][string];
+
+function lookup(
+  read: (group: Group, id: string) => Row | undefined,
+): SnapshotRecordGroups {
+  const records = emptyRecords();
+  for (const group of snapshotGroups) {
+    Object.defineProperty(records, group, {
+      value: new Proxy(
+        {},
+        {
+          get: (_target, id) =>
+            typeof id === 'string' ? read(group, id) : undefined,
+        },
+      ),
+    });
+  }
+  return records;
+}
+
+function pageKeys(rows: SnapshotRecordGroups): AnalysisPageKeys {
+  return Object.fromEntries(
+    snapshotGroups.map((group) => [group, Object.keys(rows[group])]),
+  );
+}
+
+function hasValidPages(
+  scopes: Iterable<Scope>,
+  read: (scope: Scope) => SnapshotRecordGroups,
+  pages: PagedAnalysisRecords,
+): boolean {
+  const ledger = pages.readScope(null);
+  const outside: Scope[] = [];
+  for (const scope of scopes) {
+    const rows = scope === null ? ledger : read(scope);
+    pages.register(scope, pageKeys(rows));
+    let hasOutsideLookup = false;
+    const available = lookup((group, id) => {
+      const row = Object.hasOwn(rows[group], id)
+        ? rows[group][id]
+        : Object.hasOwn(ledger[group], id)
+          ? ledger[group][id]
+          : undefined;
+      if (row === undefined) hasOutsideLookup = true;
+      return row;
+    });
+    if (hasValidSnapshotRecords(rows, available)) continue;
+    if (!hasOutsideLookup) return false;
+    // A scope describes storage placement. Validate cross-scope joins after
+    // all keys are known, without turning the stored model into one large table.
+    outside.push(scope);
+  }
+  const all = lookup((group, id) =>
+    readAnalysisRecord(pages.rows[group] as Record<string, Row>, id),
+  );
+  return outside.every((scope) =>
+    hasValidSnapshotRecords(pages.readScope(scope), all),
+  );
+}
+
+export function openStoredAnalysisSnapshot(
+  value: unknown,
+  read: (reference: AnalysisBlockReference) => Buffer,
+  identity: string,
+  version: string,
+  options?: { readonly filter?: AnalysisBlockReadFilter },
+): AnalysisSnapshot | undefined {
+  const root = parseAnalysisSnapshotRoot(value, identity);
+  if (!root?.configModules.complete || root.header.configVersion !== version)
+    return undefined;
+
+  // A concurrent publisher can delete the previous generation after opening.
+  // Keep owned compressed bytes for later decoding and release the disk reader.
+  const captured = new Map<string, Buffer>();
+  let readStorage: typeof read | undefined = read;
+  const source = analysisBlockReader(
+    value,
+    (reference) => {
+      if (reference.kind === 'pool' || reference.scope === null)
+        return readStorage!(reference);
+      const prior = captured.get(reference.digest);
+      if (prior !== undefined) return prior;
+      const bytes = Buffer.from(readStorage!(reference));
+      captured.set(reference.digest, bytes);
+      return bytes;
+    },
+    options,
+  );
+  const blocks = new Map(source.facts.map((block) => [block.scope, block]));
+  const load = (scope: Scope): SnapshotRecordGroups =>
+    parseStoredSnapshotRecords(source.read(blocks.get(scope)!));
+  const pages = new PagedAnalysisRecords(load);
+  if (!hasValidPages(blocks.keys(), load, pages)) return undefined;
+  readStorage = undefined;
+  return markStoredSnapshot(pages.snapshot(root, freezeStoredAnalysisRecords));
+}

@@ -1,4 +1,5 @@
 import { isPlainRecord } from '#utils/values';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type { BoundedObservationPlan } from './bounded-observation-plan';
 import type { ResolutionRecord } from './contracts';
 import type { NativeAnalysisCache } from './native-cache';
@@ -45,7 +46,7 @@ export function restoreBoundedObservationQueries(
   const previous = cache.previous?.queries;
   for (const id of plan.cleanQueryIds) {
     if (ids.has(id)) continue;
-    const query = previous?.[id];
+    const query = readAnalysisRecord(previous, id);
     if (
       query === undefined ||
       !isRestoredOrigin(query, restoredFiles, restoredLibraryNames)

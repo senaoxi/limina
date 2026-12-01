@@ -16,6 +16,7 @@ import { discoveryRecordSchema } from './discovery-schema';
 import { nativeContextSchema } from './environment-schema';
 import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { occurrenceSchema } from './occurrence-schema';
+import type { SnapshotRecordGroups } from './snapshot-shards';
 import { validatedSnapshot } from './snapshot-validation';
 import { vueContextSchema } from './vue-schema';
 
@@ -241,6 +242,10 @@ const snapshot = z.strictObject({
 });
 
 const storedBindings = new WeakSet<AnalysisSnapshot>();
+const snapshotRecordsSchema = snapshot.omit({
+  header: true,
+  configModules: true,
+});
 
 export function hasStoredNativeBindings(snapshot: AnalysisSnapshot): boolean {
   return storedBindings.has(snapshot);
@@ -253,11 +258,31 @@ export function parseStoredAnalysisSnapshot(
 ): AnalysisSnapshot | undefined {
   const parsed = parseAnalysisSnapshot(value, identity, configVersion);
   if (parsed === undefined) return undefined;
+  freezeStoredAnalysisRecords(parsed);
+  return markStoredSnapshot(parsed);
+}
+
+export function parseStoredSnapshotRecords(
+  value: unknown,
+): SnapshotRecordGroups {
+  const parsed = snapshotRecordsSchema.parse(
+    value,
+  ) as unknown as SnapshotRecordGroups;
+  freezeStoredAnalysisRecords(parsed);
+  return parsed;
+}
+
+export function freezeStoredAnalysisRecords(
+  parsed: SnapshotRecordGroups,
+): void {
   freezeStoredBinding(parsed.contexts);
   freezeStoredBinding(parsed.projects);
   freezeStoredBinding(parsed.importers);
   freezeStoredBinding(parsed.queries);
   freezeStoredBinding(parsed.runtimeQueries);
+}
+
+export function markStoredSnapshot(parsed: AnalysisSnapshot): AnalysisSnapshot {
   Object.freeze(parsed.header);
   Object.freeze(parsed);
   storedBindings.add(parsed);

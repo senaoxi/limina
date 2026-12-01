@@ -5,11 +5,12 @@ import type { AnalysisSnapshot, InputDependency } from './contracts';
 import { analysisHash } from './identity';
 import { hasResolutionReceipt } from './resolution-queries';
 import { occurrenceKey } from './semantic-state';
+import type { SnapshotRecordGroups } from './snapshot-shards';
 import { hasVueModuleContextId } from './vue-identity';
 import { hasValidVueQuery } from './vue-schema';
 
 function hasBrokenInputs(
-  snapshot: AnalysisSnapshot,
+  snapshot: SnapshotRecordGroups,
   records: { dependencies: InputDependency[] }[],
 ): boolean {
   return records.some((record) =>
@@ -20,20 +21,24 @@ function hasBrokenInputs(
     ),
   );
 }
-function hasBrokenQueries(snapshot: AnalysisSnapshot): boolean {
+function hasBrokenQueries(
+  snapshot: SnapshotRecordGroups,
+  rows: SnapshotRecordGroups,
+): boolean {
   const consumers = [
-    ...Object.values(snapshot.importers),
-    ...Object.values(snapshot.contexts),
-    ...Object.values(snapshot.contexts).map(
-      (context) => context.sharedEnvironment,
-    ),
+    ...Object.values(rows.importers),
+    ...Object.values(rows.contexts),
+    ...Object.values(rows.contexts).map((context) => context.sharedEnvironment),
   ];
   return consumers.some((record) =>
     record.queryIds.some((id) => snapshot.queries[id] === undefined),
   );
 }
-function hasBrokenSources(snapshot: AnalysisSnapshot): boolean {
-  return Object.entries(snapshot.contexts).some(([id, context]) =>
+function hasBrokenSources(
+  snapshot: SnapshotRecordGroups,
+  rows: SnapshotRecordGroups,
+): boolean {
+  return Object.entries(rows.contexts).some(([id, context]) =>
     [
       snapshot.projects[id] === undefined,
       Object.values(context.sources).some(
@@ -43,7 +48,7 @@ function hasBrokenSources(snapshot: AnalysisSnapshot): boolean {
     ].some(Boolean),
   );
 }
-function hasBrokenFacts(snapshot: AnalysisSnapshot): boolean {
+function hasBrokenFacts(snapshot: SnapshotRecordGroups): boolean {
   return Object.values(snapshot.importers).some(
     (importer) =>
       importer.coverage === 'complete' &&
@@ -53,7 +58,7 @@ function hasBrokenFacts(snapshot: AnalysisSnapshot): boolean {
   );
 }
 
-function hasBrokenFile(snapshot: AnalysisSnapshot, file: string): boolean {
+function hasBrokenFile(snapshot: SnapshotRecordGroups, file: string): boolean {
   const facts = snapshot.files[file];
   const input = snapshot.inputs[JSON.stringify(['physical', 'content', file])];
   const text = input?.textVersions;
@@ -66,14 +71,14 @@ function hasBrokenFile(snapshot: AnalysisSnapshot, file: string): boolean {
   ].some(Boolean);
 }
 function hasBrokenSourceVersion(
-  snapshot: AnalysisSnapshot,
+  snapshot: SnapshotRecordGroups,
   file: string,
   id: string | null,
 ): boolean {
   return id === null || hasDifferentSourceVersion(snapshot, file, id);
 }
 function hasBrokenContextSyntax(
-  snapshot: AnalysisSnapshot,
+  snapshot: SnapshotRecordGroups,
   context: AnalysisSnapshot['contexts'][string],
 ): boolean {
   if (context.native !== undefined) {
@@ -110,10 +115,13 @@ function hasBrokenContextSyntax(
     )
   );
 }
-function hasBrokenSyntax(snapshot: AnalysisSnapshot): boolean {
+function hasBrokenSyntax(
+  snapshot: SnapshotRecordGroups,
+  rows: SnapshotRecordGroups,
+): boolean {
   return (
-    Object.keys(snapshot.files).some((file) => hasBrokenFile(snapshot, file)) ||
-    Object.values(snapshot.contexts).some((context) =>
+    Object.keys(rows.files).some((file) => hasBrokenFile(snapshot, file)) ||
+    Object.values(rows.contexts).some((context) =>
       hasBrokenContextSyntax(snapshot, context),
     )
   );
@@ -121,22 +129,25 @@ function hasBrokenSyntax(snapshot: AnalysisSnapshot): boolean {
 export function validatedSnapshot(
   snapshot: AnalysisSnapshot,
 ): AnalysisSnapshot | undefined {
+  return hasValidSnapshotRecords(snapshot, snapshot) ? snapshot : undefined;
+}
+
+export function hasValidSnapshotRecords(
+  rows: SnapshotRecordGroups,
+  snapshot: SnapshotRecordGroups,
+): boolean {
   const records = [
-    ...Object.values(snapshot.queries),
-    ...Object.values(snapshot.runtimeQueries),
-    ...Object.values(snapshot.importers),
-    ...Object.values(snapshot.contexts),
-    ...Object.values(snapshot.vueContexts),
-    ...Object.values(snapshot.vueContexts).map(
-      (context) => context.environment,
-    ),
-    ...Object.values(snapshot.contexts).map((context) => context.environment),
-    ...Object.values(snapshot.contexts).map(
-      (context) => context.sharedEnvironment,
-    ),
+    ...Object.values(rows.queries),
+    ...Object.values(rows.runtimeQueries),
+    ...Object.values(rows.importers),
+    ...Object.values(rows.contexts),
+    ...Object.values(rows.vueContexts),
+    ...Object.values(rows.vueContexts).map((context) => context.environment),
+    ...Object.values(rows.contexts).map((context) => context.environment),
+    ...Object.values(rows.contexts).map((context) => context.sharedEnvironment),
   ];
   const broken = [
-    Object.entries(snapshot.contexts).some(
+    Object.entries(rows.contexts).some(
       ([id, context]) =>
         !hasValidBoundedContext(context, snapshot.importers, {
           project: snapshot.projects[id],
@@ -144,22 +155,20 @@ export function validatedSnapshot(
           queries: snapshot.queries,
         }),
     ),
-    Object.values(snapshot.queries).some(
-      (query) => !hasResolutionReceipt(query),
-    ),
-    Object.values(snapshot.runtimeQueries).some(
+    Object.values(rows.queries).some((query) => !hasResolutionReceipt(query)),
+    Object.values(rows.runtimeQueries).some(
       (query) => !hasResolutionReceipt(query),
     ),
     hasBrokenInputs(snapshot, records),
-    hasBrokenQueries(snapshot),
-    hasBrokenSources(snapshot),
-    hasBrokenFacts(snapshot),
-    hasBrokenSyntax(snapshot),
-    Object.entries(snapshot.vueContexts).some(
+    hasBrokenQueries(snapshot, rows),
+    hasBrokenSources(snapshot, rows),
+    hasBrokenFacts(rows),
+    hasBrokenSyntax(snapshot, rows),
+    Object.entries(rows.vueContexts).some(
       ([id, context]) => !isVueRecordValid(id, context),
     ),
   ];
-  return broken.some(Boolean) ? undefined : snapshot;
+  return !broken.some(Boolean);
 }
 
 function isVueRecordValid(
@@ -193,7 +202,7 @@ function isVueRecordValid(
 }
 
 function hasDifferentSourceVersion(
-  snapshot: AnalysisSnapshot,
+  snapshot: SnapshotRecordGroups,
   file: string,
   id: string,
 ): boolean {

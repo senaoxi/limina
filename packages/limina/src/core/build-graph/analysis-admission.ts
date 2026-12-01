@@ -15,6 +15,10 @@ import {
   hasProjectedPrerequisiteReference,
 } from './compilation-reference';
 import { assessDeclarationContexts } from './declaration-context-admission';
+import {
+  readNativeAnalysisSnapshot,
+  requiresNativeObligationCheck,
+} from './native-analysis-payload';
 import { pendingReferenceValidation } from './reference-validation';
 import type { DependencyAnalysisResult } from './types';
 
@@ -289,7 +293,8 @@ export function assessCompilationPrerequisites(
     inactive: new Set(analysis.inactiveDeclarationRequests),
   };
   for (const evidence of nativeEntries(analysis))
-    assessRelations(evidence.snapshot, candidate, result);
+    if (requiresNativeObligationCheck(evidence, configs))
+      assessRelations(readNativeAnalysisSnapshot(evidence), candidate, result);
   const assessments = analysis.supplementalAssessments ?? [];
   for (const assessment of assessments) {
     if (!configs.has(assessment.obligation.consumerConfigId)) continue;

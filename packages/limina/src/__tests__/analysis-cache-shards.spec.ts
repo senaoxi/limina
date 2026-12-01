@@ -18,6 +18,7 @@ import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
+import { readAnalysisRecord } from '../core/analysis-cache/analysis-record-origin';
 import type { AnalysisSnapshot } from '../core/analysis-cache/contracts';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import {
@@ -28,15 +29,20 @@ import {
   packRecordTable,
   unpackRecordTable,
 } from '../core/analysis-cache/record-table';
-import { emptySnapshot } from '../core/analysis-cache/snapshot-records';
+import {
+  emptySnapshot,
+  snapshotPublication,
+} from '../core/analysis-cache/snapshot-records';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import {
   ANALYSIS_STORAGE,
   analysisBlockDigest,
   type AnalysisSnapshotIndex,
   encodeAnalysisBlocks,
+  encodeScopedAnalysisBlocks,
   readAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
+import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
 import {
@@ -141,6 +147,25 @@ it('packs repeated scope references within a bounded heap', () => {
     repeated: ['common', 'common'],
     width: 2049,
   });
+});
+
+it('keeps distinct packed entries whose fingerprints collide', () => {
+  const first = { 'key-0dygmkt': true };
+  const second = { 'key-07dj4c6': true };
+  const values = [first, second, { ...first }, { ...second }];
+  expect(unpackRecordTable(packRecordTable(values))).toEqual(values);
+});
+
+it('preserves the JSON representation of sparse reference slots', () => {
+  const sparse: null[] = [];
+  sparse.length = 2;
+  const dense = [
+    [null, null],
+    [null, null],
+    [true, null],
+  ];
+  const text = JSON.stringify(packRecordTable([sparse, ...dense.slice(1)]));
+  expect(text).toBe(JSON.stringify(packRecordTable(dense)));
 });
 
 function runWithBoundedHeap(script: string, megabytes: number): unknown {
@@ -440,6 +465,260 @@ it('keeps scope payloads independent and losslessly shares long receipt sequence
       expect(block.reference.digest).not.toBe(prior.reference.digest);
     else expect(block.reference.digest).toBe(prior.reference.digest);
   }
+});
+
+it('publishes current rows without constructing an explicit whole-cache snapshot', async () => {
+  const f = fixture();
+  const cache = f.cache();
+  const previous = records(f.file);
+  const project = previous.projects.source!;
+  cache.projects.source = project;
+  cache.snapshotRecords = () => {
+    throw new Error('Whole-cache materialization during durable publication.');
+  };
+  const store = new AnalysisCacheStore(f.options);
+  store.read();
+  await store.publish(cache);
+  const snapshot = parseAnalysisSnapshot(
+    readStoredAnalysisSnapshot(store.path),
+    'fixture',
+  );
+  expect(snapshot?.projects.source).toEqual(project);
+});
+
+it('publishes reachable rows across paged scopes using the existing v5 blocks', () => {
+  const f = fixture();
+  const expected = records(f.file);
+  const cache = f.cache();
+  const source = expected.contexts.source!;
+  const importer = {
+    contextId: 'source',
+    filePath: f.file('a.ts'),
+    sourceVersion: 's',
+    environmentVersion: 'e',
+    membershipVersion: 'm',
+    dependencies: [],
+    queryIds: ['foreign'],
+    occurrences: [],
+    facts: {},
+    coverage: 'complete' as const,
+  };
+  source.sources[importer.filePath] = 'member';
+  expected.importers.member = importer;
+  expected.queries.foreign = {
+    ...expected.queries['source-0']!,
+    contextId: 'declaration',
+  };
+  source.sharedEnvironment.queryIds = ['orphan'];
+  expected.queries.orphan = {
+    ...expected.queries.foreign,
+    contextId: 'missing',
+    dependencies: [{ inputId: 'orphan-input', expectedVersion: 'v' }],
+  };
+  expected.inputs['orphan-input'] = {
+    path: f.file('orphan.ts'),
+    kind: 'content',
+    version: 'v',
+  };
+  expected.inputs.binding = {
+    path: f.file('orphan.ts'),
+    kind: 'binding',
+    version: 'b',
+  };
+  expected.inputs['member-input'] = {
+    path: f.file('member.ts'),
+    kind: 'content',
+    version: 'v',
+  };
+  expected.projects.unbound = {
+    roots: [],
+    members: [f.file('member.ts')],
+    environment: [],
+    references: [],
+  };
+  expected.runtimeQueries.runtime = {
+    ...expected.queries.orphan,
+    contextId: f.file('runtime', 'tsconfig.json'),
+  };
+  Object.assign(cache.inputs.records, expected.inputs, {
+    unused: { path: f.file('unused'), kind: 'content', version: 'z' },
+  });
+  Object.assign(cache.contexts, expected.contexts);
+  Object.assign(cache.importers, expected.importers, {
+    stale: { ...importer, queryIds: ['stale-query'] },
+  });
+  Object.assign(cache.queries, expected.queries, {
+    'stale-query': expected.queries.foreign,
+  });
+  Object.assign(cache.runtimeQueries, expected.runtimeQueries);
+  Object.assign(cache.projects, expected.projects);
+  cache.finishProjectRecords(source.project.configPath);
+  cache.finishProjectRecords(expected.contexts.declaration!.project.configPath);
+  const expectedBlocks = [...encodeAnalysisBlocks(expected)];
+  const actual = [...encodeScopedAnalysisBlocks(snapshotPublication(cache))];
+  expect(actual).toEqual(expectedBlocks);
+  const index = {
+    header: expected.header,
+    configModules: expected.configModules,
+    storage: { version: 5, blocks: actual.map((block) => block.reference) },
+  };
+  const bytes = new Map(
+    actual.map((block) => [block.reference.digest, Buffer.from(block.text)]),
+  );
+  expect(
+    readAnalysisBlocks(index, (block) => bytes.get(block.digest)!),
+  ).toEqual(expected);
+  const previous = emptySnapshot('fixture', 'fixture-config');
+  previous.contexts.source = {
+    ...source,
+    queryIds: [],
+    sharedEnvironment: { ...source.sharedEnvironment, queryIds: [] },
+    sources: {},
+  };
+  previous.projects.source = expected.projects.source!;
+  const clean = new NativeAnalysisCache('fixture', previous, {
+    configVersion: 'fixture-config',
+  });
+  Object.assign(clean.contexts, previous.contexts);
+  Object.assign(clean.projects, previous.projects);
+  clean.finishProjectRecords(source.project.configPath);
+  expect(clean.snapshot()).toBe(previous);
+  delete cache.inputs.records['orphan-input'];
+  expect(() => [
+    ...encodeScopedAnalysisBlocks(snapshotPublication(cache)),
+  ]).toThrow();
+});
+
+it('detaches an unpublished producer generation before consumers read its pages', () => {
+  const f = fixture();
+  const seed = records(f.file);
+  const cache = f.cache();
+  for (const query of Object.values(seed.queries)) query.dependencies = [];
+  Object.assign(cache.contexts, seed.contexts);
+  const item = { version: 'before' };
+  const proof = freezeNativeData({ evidence: 'original' });
+  const data = {
+    item,
+    mapping: new Map([['first', item]]),
+    choices: new Set([item, undefined]),
+    proof,
+  };
+  const query = seed.queries['source-0']!;
+  query.request = { z: 1, a: 2 };
+  query.result = { data };
+  Object.assign(cache.queries, seed.queries);
+  cache.snapshotRecords = () => {
+    throw new Error('Unexpected eager producer handoff');
+  };
+  const store = new AnalysisCacheStore(f.options);
+  const candidate = store.refresh(cache, 'producer-handoff')!;
+  expect(store.candidateOrigin).toBe('invocation-memory');
+  item.version = 'after';
+  data.choices.clear();
+  query.request = {};
+  const row = candidate.queries['source-0']!;
+  const copied = (row.result as { data: typeof data }).data;
+  expect(Object.keys(row.request as object)).toEqual(['z', 'a']);
+  expect(copied.proof).toBe(proof);
+  expect(copied.item.version).toBe('before');
+  expect(copied.item).not.toBe(item);
+  expect(copied.mapping.get('first')).toBe(copied.item);
+  expect([...copied.choices]).toEqual([copied.item, undefined]);
+  expect(candidate.queries['declaration-0']).toBeDefined();
+  expect(candidate.queries['source-0']).toBe(row);
+  Object.freeze(candidate);
+  const consumer = new NativeAnalysisCache(
+    'fixture',
+    candidate,
+    'fixture-config',
+  );
+  Object.assign(consumer.contexts, candidate.contexts);
+  Object.assign(consumer.inputs.records, candidate.inputs);
+  for (const id of Object.keys(candidate.queries))
+    consumer.queries[id] = readAnalysisRecord(candidate.queries, id)!;
+  expect(consumer.isUnchanged()).toBe(true);
+  const materialized = consumer.snapshot();
+  expect(materialized === candidate).toBe(true);
+  expect(materialized.queries['source-0']).toBe(row);
+  expect(structuredClone(materialized).queries['source-0']).toEqual(row);
+  expect(consumer.snapshot()).toBe(materialized);
+  query.dependencies = [{ inputId: 'missing', expectedVersion: '1' }];
+  expect(() => store.refresh(cache)).toThrow();
+});
+
+it('captures later project pairs and shares the evidence they introduce', () => {
+  const f = fixture();
+  const snapshot = records(f.file);
+  const scope = (id: string) => f.file(id, 'tsconfig.json');
+  const marker = f.file('shared', 'late.d.ts');
+  for (const id of ['late-a', 'late-b', 'late-c', 'late-d']) {
+    const context = structuredClone(snapshot.contexts.source!);
+    context.project.configPath = scope(id);
+    context.project.fileNames = [marker];
+    context.queryIds = [];
+    snapshot.contexts[id] = context;
+  }
+  const expected = structuredClone(snapshot);
+  const generator = encodeAnalysisBlocks(snapshot);
+  const pool = generator.next().value!;
+  const common = unpackRecordTable(
+    unpackAnalysisRecord(JSON.parse(pool.text).payload),
+  );
+  expect(common).toContain(marker);
+  snapshot.contexts['late-d']!.project.fileNames = ['changed-after-capture'];
+  const blocks = [pool, ...generator];
+  const index = {
+    ...snapshot,
+    storage: {
+      version: ANALYSIS_STORAGE,
+      blocks: blocks.map((block) => block.reference),
+    },
+  };
+  const bytes = new Map(
+    blocks.map((block) => [block.reference.digest, Buffer.from(block.text)]),
+  );
+  const restored = readAnalysisBlocks(
+    index,
+    (block) => bytes.get(block.digest)!,
+  );
+  expect(restored).toEqual(expected);
+  const opened: (string | null)[] = [];
+  const subset = readAnalysisBlocks(
+    index,
+    (block) => {
+      opened.push(block.scope);
+      return bytes.get(block.digest)!;
+    },
+    { filter: { scopes: new Set([scope('late-d')]) } },
+  );
+  expect(opened).toEqual([pool.reference.scope, null, scope('late-d')]);
+  expect(subset).toHaveProperty('contexts.late-d', expected.contexts['late-d']);
+});
+
+it('isolates later blocks from mutation after the first block is encoded', () => {
+  const f = fixture();
+  const snapshot = records(f.file);
+  const expected = structuredClone(snapshot);
+  const blocks = encodeAnalysisBlocks(snapshot);
+  const first = blocks.next();
+  expect(first.done).toBe(false);
+  snapshot.queries['source-0']!.request = ['module', 'mutated'];
+  snapshot.contexts.source!.queryIds.length = 0;
+  const encoded = [first.value!, ...blocks];
+  const index = {
+    header: snapshot.header,
+    configModules: snapshot.configModules,
+    storage: {
+      version: ANALYSIS_STORAGE,
+      blocks: encoded.map((block) => block.reference),
+    },
+  };
+  const bytes = new Map(
+    encoded.map((block) => [block.reference.digest, Buffer.from(block.text)]),
+  );
+  expect(
+    readAnalysisBlocks(index, (block) => bytes.get(block.digest)!),
+  ).toEqual(expected);
 });
 
 it.each(['missing', 'corrupt', 'traversal'] as const)(

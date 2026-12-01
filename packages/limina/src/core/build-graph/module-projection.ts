@@ -8,10 +8,17 @@ import {
   jsonMembershipInputs,
   validateJsonInputMembership,
 } from './json-input-membership';
+import {
+  nativeAnalysisContexts,
+  readNativeAnalysisSnapshot,
+} from './native-analysis-payload';
 import type { DependencyAnalysisResult } from './types';
 
 interface ModuleProjectionInput {
-  request: NativeRequest;
+  file: string;
+  channel: NativeRequest['channel'];
+  specifier: string;
+  resolutionMode: string | null;
   target: string | null;
   external: boolean | null;
   compilerVersion: string;
@@ -26,14 +33,15 @@ export function moduleProjectionInputs(
   const inputs = new Map<string, ModuleProjectionInput[]>();
   const evidence = analysis.nativeEvidence ?? [];
   const inactive = new Set(analysis.inactiveDeclarationRequests);
-  for (const { snapshot } of evidence) {
-    for (const context of snapshot.contexts) {
+  for (const entry of evidence) {
+    for (const context of nativeAnalysisContexts(entry)) {
       if (
         context.authority.phase !== 'locked' ||
         context.authority.family !== 'typescript' ||
         context.inputs.config !== context.inputs.sourceConfig
       )
         continue;
+      const snapshot = readNativeAnalysisSnapshot(entry);
       const entries = inputs.get(context.inputs.config) ?? [];
       const jsonInputs = jsonMembershipInputs(snapshot, context.id);
       const resolutionByRequestId = new Map(
@@ -57,7 +65,10 @@ export function moduleProjectionInputs(
         if (!requiresJsonMembership && request.channel === 'path-directive')
           continue;
         entries.push({
-          request,
+          file: request.sourceFile.lexicalPath,
+          channel: request.channel,
+          specifier: request.specifier,
+          resolutionMode: request.resolutionMode,
           target: resolution.target?.lexicalPath ?? null,
           external: resolution.externalLibrary,
           compilerVersion: context.inputs.typescriptVersion,
@@ -95,9 +106,8 @@ export function validateModuleProjection(
   );
   const resolutions = new Map<string, ts.ResolvedModuleFull | null>();
   for (const entry of input.requests) {
-    if (entry.request.channel !== 'module') continue;
-    const file = entry.request.sourceFile!.lexicalPath;
-    const { specifier } = entry.request;
+    if (entry.channel !== 'module') continue;
+    const { file, specifier } = entry;
     const mode = resolutionMode(entry);
     // The locked inventory already enforces the declaration frontier. A
     // consumer-retained declaration need not be a parsed root; do not drop its
@@ -137,7 +147,7 @@ function resolutionMode(entry: ModuleProjectionInput): ts.ResolutionMode {
     throw new DeclarationObservationUnavailable(
       'Compiler request projection identity changed.',
     );
-  const mode = entry.request.resolutionMode;
+  const mode = entry.resolutionMode;
   if (mode === null) return undefined;
   if (mode === String(ts.ModuleKind.CommonJS)) return ts.ModuleKind.CommonJS;
   if (mode === String(ts.ModuleKind.ESNext)) return ts.ModuleKind.ESNext;

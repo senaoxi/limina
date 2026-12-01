@@ -4,6 +4,7 @@ import type {
   NativeEvidenceSnapshot,
   NativeResolution,
 } from '../../domain/analysis/native-evidence';
+import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type { DeclarationReferenceRequirement } from '../dependency-semantics';
 import type {
@@ -90,19 +91,22 @@ function nativeProgramFact(input: {
     observed,
     projection.origin(entry.request.id),
   );
-  return {
-    nativeEvidence: {
+  const requirement = referenceRequirement(obligation, target);
+  const redirect = targetRedirect(projection, target);
+  return Object.freeze({
+    nativeEvidence: freezeNativeData({
       requestId: entry.request.id,
       origin: entry.request.origin,
       obligation,
       coverage,
-    },
+    }),
     resolution,
-    referenceRequirement: referenceRequirement(obligation, target),
+    referenceRequirement: Object.freeze(requirement),
     admission:
       observed.state === 'resolved' ? loadedAdmission(observed) : 'unresolved',
-    redirect: targetRedirect(projection, target),
-  };
+    redirect:
+      redirect === undefined ? undefined : Object.freeze({ ...redirect }),
+  });
 }
 
 function targetCoverage(
@@ -153,7 +157,7 @@ function nativeSemanticResolution(
   observed: NativeResolution,
   origin: ResolutionOrigin | undefined,
 ): TypeScriptSemanticResolution {
-  return {
+  return Object.freeze({
     channel: semanticChannel(entry),
     identity: nativeFingerprint([entry.request.id, observed]),
     redirectedReferenceIdentity:
@@ -162,7 +166,7 @@ function nativeSemanticResolution(
         : nativeFingerprint(observed.rawRedirectEvidenceIds),
     resolutionMode: resolutionMode(entry.request.resolutionMode),
     target: checkerTarget(observed, origin),
-  };
+  });
 }
 
 function semanticChannel(
@@ -189,10 +193,12 @@ function checkerTarget(
   origin: ResolutionOrigin | undefined,
 ): ResolvedCheckerModuleName | null {
   if (observed.target === null) return null;
-  return {
+  return Object.freeze({
     resolvedBy: 'typescript',
     resolvedFileName: observed.target.lexicalPath,
     isExternalLibraryImport: observed.externalLibrary === true,
-    ...(origin !== undefined && { resolutionOrigin: origin }),
-  };
+    ...(origin !== undefined && {
+      resolutionOrigin: Object.freeze({ ...origin }),
+    }),
+  });
 }

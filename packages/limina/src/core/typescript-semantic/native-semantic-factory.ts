@@ -32,7 +32,7 @@ export function createNativeSemanticContext(
         cache === undefined
           ? undefined
           : (file, text, sourceFile) =>
-              cache.readFileSyntax(
+              cache.captureFileSyntax(
                 file,
                 text,
                 input.queries && input.project,

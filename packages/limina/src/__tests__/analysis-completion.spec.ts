@@ -15,7 +15,10 @@ import {
   coreCollectionRun,
   recordCoreWork,
 } from '../core/build-graph/core-collection-run';
-import { retainNativeAnalysis } from '../core/build-graph/native-analysis-evidence';
+import {
+  mergeNativeAnalysis,
+  retainNativeAnalysis,
+} from '../core/build-graph/native-analysis-evidence';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
 import type { DependencyAnalysisResult } from '../core/build-graph/types';
 import { createProjectDependencyCaches } from '../core/project-dependencies/cache';
@@ -50,6 +53,63 @@ const analysis = (): DependencyAnalysisResult => ({
   facts: [],
   referenceValidation: { state: 'admitted', diagnostics: [] },
   candidate: { configPaths: ['A'], references: [], schedules: [] },
+});
+
+it('retains the ordered diagnostics and unresolved requests from a large checker', () => {
+  const target = analysis();
+  const source = analysis();
+  const requests = ['one', 'two'].map((specifier, index) => ({
+    sourceConfig: 'tsconfig.json',
+    file: 'index.ts',
+    line: index + 1,
+    specifier,
+  }));
+  target.diagnostics.push('previous');
+  target.unresolvedDependencies = [requests[1]!];
+  source.unresolvedDependencies = Array.from(
+    { length: 200_000 },
+    (_, index) => requests[index % requests.length]!,
+  );
+  source.diagnostics = source.unresolvedDependencies.map(
+    (request) => request.specifier,
+  );
+
+  mergeNativeAnalysis(target, source);
+
+  expect(target.unresolvedDependencies).toHaveLength(200_001);
+  expect(target.unresolvedDependencies[0]).toBe(requests[1]);
+  expect(target.diagnostics).toHaveLength(200_001);
+  expect(target.diagnostics[0]).toBe('previous');
+  expect(
+    source.unresolvedDependencies.every(
+      (request, index) =>
+        target.unresolvedDependencies![index + 1] === request &&
+        target.diagnostics[index + 1] === request.specifier,
+    ),
+  ).toBe(true);
+});
+
+it('retains large batches of Core facts and skips previously retained relations', () => {
+  const caches = createProjectDependencyCaches();
+  const result = analysis();
+  const prior = {
+    fromConfigPath: 'A',
+    toConfigPath: 'B',
+    file: 'a.ts',
+    specifier: './b',
+  };
+  const added = { ...prior, file: 'a2.ts' };
+  const run = coreCollectionRun(caches);
+  result.facts.push(prior);
+  for (let index = 0; index < 150_000; index++) run.facts.push(added);
+  run.facts.push({ ...prior });
+
+  finishAnalysisOutcome(result, caches, governance);
+  finishAnalysisOutcome(result, caches, governance);
+
+  expect(result.facts).toHaveLength(150_001);
+  expect(result.facts[0]).toBe(prior);
+  expect(result.facts.slice(1).every((fact) => fact === added)).toBe(true);
 });
 
 describe('Core scheduling and candidate admission', () => {

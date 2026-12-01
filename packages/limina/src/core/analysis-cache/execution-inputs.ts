@@ -1,4 +1,9 @@
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
+import type { NativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
+import {
+  nativeAnalysisContexts,
+  nativeAnalysisInputReceipt,
+} from '../build-graph/native-analysis-payload';
 import type {
   DependencyAnalysisResult,
   PreparedTsconfigGraph,
@@ -7,13 +12,9 @@ import type { InputDependency } from './contracts';
 import type { EpochInputs } from './epoch-inputs';
 import { EpochInputReplay } from './epoch-inputs';
 import type { NativeAnalysisCache } from './native-cache';
+import { recordNativeContextInputReceipt } from './native-context-input-receipt';
 import { bindResolutionExecutionInputs } from './resolution-execution-inputs';
 
-interface ContextReads {
-  configPath: string;
-  inputs: EpochInputs;
-}
-const contexts = new WeakMap<NativeEvidenceSnapshot, ContextReads>();
 const graphs = new WeakMap<PreparedTsconfigGraph, EpochInputs>();
 type DeclarationValidation = NonNullable<
   DependencyAnalysisResult['declarationValidation']
@@ -61,7 +62,8 @@ export function retainContextExecutionInputs(
       queries.ids,
       queries.environment,
     );
-  contexts.set(snapshot, { configPath, inputs });
+  inputs.compact();
+  recordNativeContextInputReceipt(snapshot, { configPath, inputs });
 }
 export function retainGraphExecutionInputs(
   graph: PreparedTsconfigGraph,
@@ -112,7 +114,8 @@ export function graphExecutionInputScope(
     ...selectedContextInputs(graph, configs),
     ...(observations === undefined ? [] : [observations]),
   ];
-  const allPaths = new Set(selected.flatMap((input) => [...input.paths]));
+  const allPaths = new Set<string>();
+  for (const input of selected) input.appendPathsTo(allPaths);
   return {
     paths: allPaths,
     hasAffectedOutput: (outputs) =>
@@ -148,16 +151,19 @@ function selectedContextInputs(
   configs: ReadonlySet<string>,
 ): EpochInputs[] {
   const evidence = nativeEntries(graph).filter((entry) =>
-    hasLockedContext(entry.snapshot),
+    nativeAnalysisContexts(entry).some(
+      (context) => context.authority.phase === 'locked',
+    ),
   );
-  return evidence.flatMap((entry) => selectedContext(entry.snapshot, configs));
+  return evidence.flatMap((entry) => selectedContext(entry, configs));
 }
 function selectedContext(
-  snapshot: NativeEvidenceSnapshot,
+  entry: NativeAnalysisEvidence,
   configs: ReadonlySet<string>,
 ): EpochInputs[] {
-  const context = contexts.get(snapshot);
-  if (context === undefined) return requireUnrelatedSnapshot(snapshot, configs);
+  const context = nativeAnalysisInputReceipt(entry);
+  if (context === undefined)
+    return requireUnrelatedSnapshot(entry.snapshot, configs);
   return configs.has(context.configPath) ? [context.inputs] : [];
 }
 async function validateSelected(
@@ -180,10 +186,4 @@ function requireUnrelatedSnapshot(
       'Necessary Native context input observations are unavailable.',
     );
   return [];
-}
-
-function hasLockedContext(snapshot: NativeEvidenceSnapshot): boolean {
-  return snapshot.contexts.some(
-    (context) => context.authority.phase === 'locked',
-  );
 }

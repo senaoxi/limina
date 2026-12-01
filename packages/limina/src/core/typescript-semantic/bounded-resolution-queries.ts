@@ -4,7 +4,9 @@ import { analysisHash, nativeContextId } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { effectiveCompilerOptions } from './compiler-options';
 import type { TypeScriptSemanticProject } from './contracts';
+import { nativeSourceTextVersion } from './native-file-identity';
 import type { NativeProgramFrontier } from './native-program-frontier';
+import { retainSourceSpecifier } from './source-file-literals';
 export type CallbackRequest = {
   name: string;
   file: string;
@@ -52,7 +54,7 @@ export class BoundedResolutionQueries {
     if (version === undefined) {
       const inputs = this.#cache.inputs;
       version = analysisHash([
-        analysisHash(source.text),
+        nativeSourceTextVersion(source.text, source),
         inputs.observe(source.fileName, 'content').expectedVersion,
         inputs.observe(source.fileName, 'binding').expectedVersion,
       ]);
@@ -110,7 +112,7 @@ export class BoundedResolutionQueries {
     const configPaths = this.#configPaths(request);
     const identity = [
       request.channel,
-      request.name,
+      retainSourceSpecifier(request.name, request.source),
       {
         mode: request.mode ?? null,
         effectiveOptions: this.#optionsId(request.effective),

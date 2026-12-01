@@ -1,5 +1,7 @@
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import ts from 'typescript';
+import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
+import type { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
 import type { ImportRecord } from '../import-analysis/records';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
 import type {
@@ -11,16 +13,23 @@ import type { NativeDependencyFact } from '../typescript-semantic/dependency-fac
 import {
   extractFileDependencyFacts,
   type FileDependencyFacts,
+  freezeOwnedFileDependencyFacts,
 } from '../typescript-semantic/file-dependency-facts';
-import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import {
+  nativeFingerprint,
+  nativeSourceTextVersion,
+} from '../typescript-semantic/native-file-identity';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
+import { isAnalysisRecord, readAnalysisRecord } from './analysis-record-origin';
 import { emptyMetrics } from './cache-metrics';
-import { NativeContextRecords } from './context-records';
+import {
+  type NativeContextArchiveLocator,
+  NativeContextRecords,
+} from './context-records';
 import type {
   AnalysisCacheMetrics,
   AnalysisSnapshot,
   ConfigModuleSnapshot,
-  ImporterRecord,
   InputDependency,
   NativeContextRecord,
   ProjectRecord,
@@ -29,7 +38,7 @@ import type {
 } from './contracts';
 import { AnalysisInputDriftError } from './contracts';
 import { type EpochInputReplay, EpochInputs } from './epoch-inputs';
-import { analysisHash, nativeContextId } from './identity';
+import { nativeContextId } from './identity';
 import { type FactRequest, ImporterFacts } from './importer-facts';
 import { AnalysisInputs } from './inputs';
 import { AnalysisInvalidation } from './invalidation';
@@ -38,6 +47,7 @@ import {
   capturePackageScopes,
   invalidatedPackageConfigs,
 } from './package-scopes';
+import { materializePagedAnalysisSnapshot } from './paged-analysis-records';
 import {
   activeCacheDecision,
   type CacheDecisionReference,
@@ -46,7 +56,10 @@ import {
   recordCacheHit,
   recordCacheMiss,
 } from './profile-decisions';
+import type { ProjectRows } from './project-row-page';
+import { effectiveAnalysisRecords } from './record-iteration';
 import { ResolutionQueries, type ResolutionQuery } from './resolution-queries';
+import { ScopedAnalysisRecords } from './scoped-records';
 import { SemanticState } from './semantic-state';
 import { measuredSnapshot } from './snapshot-measurement';
 import {
@@ -66,6 +79,7 @@ export class NativeAnalysisCache {
   readonly #rebuiltSyntax = new Map<string, Map<string, FileDependencyFacts>>();
   readonly #syntaxWitnesses = new Map<string, Map<string, string>>();
   readonly #syntaxProofs = new Map<string, string>();
+  readonly #records: ScopedAnalysisRecords;
   readonly #resolutions: ResolutionQueries;
   readonly #runtimeResolutions: ResolutionQueries;
   readonly #runtimeMetrics: AnalysisCacheMetrics;
@@ -90,13 +104,9 @@ export class NativeAnalysisCache {
     configs: {},
   };
   readonly invalidation: AnalysisInvalidation;
-  readonly queries: Record<string, ResolutionRecord>;
   readonly runtimeQueries: Record<string, ResolutionRecord>;
   readonly retainedQueryIds: ReadonlySet<string>;
-  readonly importers: Record<string, ImporterRecord>;
   readonly files: AnalysisSnapshot['files'] = {};
-  readonly projects: AnalysisSnapshot['projects'] = {};
-  readonly contexts: Record<string, NativeContextRecord> = {};
   readonly vue: VueAnalysisRecords;
   readonly configClosures: Map<string, readonly string[]> = new Map();
   readonly identity: string;
@@ -115,6 +125,7 @@ export class NativeAnalysisCache {
     this.configVersion = config.configVersion;
     this.configModules = config.configModules;
     this.previous = config.previous;
+    this.#records = new ScopedAnalysisRecords(this.previous);
     this.previousOrigin = config.previousOrigin ?? 'unknown';
     this.sourceConfigProjections = new SourceConfigProjectionCache({
       previous: this.previous,
@@ -141,11 +152,14 @@ export class NativeAnalysisCache {
     this.inputs.validatePrevious();
     this.invalidation = new AnalysisInvalidation(this.previous, this.inputs);
     this.#resolutions = new ResolutionQueries({
+      records: this.#records.borrowed.queries,
+      write: (id, value, isBorrowed) =>
+        this.#records.write('queries', id, value, isBorrowed),
       inputs: this.inputs,
       metrics: this.metrics,
       previous: state.queries,
       previousReceipt: (id, key) =>
-        state.contexts[id]?.native?.queryReceipts?.[key],
+        readAnalysisRecord(state.contexts, id)?.native?.queryReceipts?.[key],
       dirty: this.invalidation.resolutionDirty,
       origin: this.previousOrigin,
     });
@@ -158,22 +172,25 @@ export class NativeAnalysisCache {
       origin: this.previousOrigin,
     });
     this.#facts = new ImporterFacts({
+      records: this.#records.borrowed.importers,
       inputs: this.inputs,
       metrics: this.metrics,
       previous: state.importers,
       dirty: this.invalidation.semanticDirty,
       origin: this.previousOrigin,
     });
-    this.queries = this.#resolutions.records;
     this.runtimeQueries = this.#runtimeResolutions.records;
     this.retainedQueryIds = this.#resolutions.retained;
-    this.importers = this.#facts.records;
     this.#contexts = new NativeContextRecords(this);
     this.vue = new VueAnalysisRecords(this);
   }
 
   #recordProject(id: string, record: ProjectRecord): void {
-    this.projects[id] = retainData(this.previous?.projects[id], record);
+    this.#records.write(
+      'projects',
+      id,
+      retainData(readAnalysisRecord(this.previous?.projects, id), record),
+    );
   }
   #physicalProject(project: TypeScriptSemanticProject): boolean {
     return (project.virtualFiles?.size ?? 0) === 0;
@@ -195,6 +212,56 @@ export class NativeAnalysisCache {
       this.#rebuiltSyntax.set(owner, fresh);
     }
     return fresh;
+  }
+
+  get queries(): AnalysisSnapshot['queries'] {
+    return this.#records.rows.queries;
+  }
+  get importers(): AnalysisSnapshot['importers'] {
+    return this.#records.rows.importers;
+  }
+  get projects(): AnalysisSnapshot['projects'] {
+    return this.#records.rows.projects;
+  }
+  get contexts(): AnalysisSnapshot['contexts'] {
+    return this.#records.rows.contexts;
+  }
+  get borrowedProjectRecords(): ProjectRows {
+    return this.#records.borrowed;
+  }
+  writeProjectRecord<G extends 'contexts' | 'projects' | 'importers'>(
+    group: G,
+    id: string,
+    row: AnalysisSnapshot[G][string],
+  ): void {
+    this.#records.write(group, id, row);
+  }
+  finishProjectRecords(configPath: string): void {
+    const archived = this.#records.complete(configPath);
+    for (const id of archived) this.#contexts.releaseRestored(id);
+  }
+  hasCurrentContextRecord(id: string, record: NativeContextRecord): boolean {
+    return this.#records.matches('contexts', id, record);
+  }
+  hasArchivedContext(id: string, evidenceContextId: string): boolean {
+    return this.#records.hasArchivedContext(id, evidenceContextId);
+  }
+  archiveNativeSnapshot(
+    locator: NativeContextArchiveLocator,
+    snapshot: NativeEvidenceSnapshot,
+    additionalAliases?: readonly unknown[],
+  ): ArchivedNativeSnapshot | undefined {
+    return this.#records.archiveNativeSnapshot(
+      locator,
+      snapshot,
+      additionalAliases,
+    );
+  }
+  currentRecordScopes(): Iterable<string | null> {
+    return this.#records.scopes();
+  }
+  currentScopeRecords(scope: string | null): ProjectRows {
+    return this.#records.scopeRecords(scope, true);
   }
 
   get snapshotDecision(): string | undefined {
@@ -255,26 +322,33 @@ export class NativeAnalysisCache {
     this.#invalidatedSources.add(configPath);
     this.#rebuiltSyntax.delete(configPath);
     this.vue.invalidateSource(configPath);
-    const contexts = { ...this.previous?.contexts, ...this.contexts };
-    const owners = new Set(
-      Object.entries(contexts)
-        .filter(
-          ([, { project }]) =>
-            project.configPath === configPath ||
-            project.sourceConfigPath === configPath,
-        )
-        .map(([id]) => id),
-    );
+    const contexts = () =>
+      effectiveAnalysisRecords(
+        this.#records.borrowed.contexts,
+        this.previous?.contexts,
+      );
+    const owners = new Set<string>();
+    for (const [id, { project }] of contexts()) {
+      if (
+        project.configPath === configPath ||
+        project.sourceConfigPath === configPath
+      )
+        owners.add(id);
+    }
+    if (owners.size === 0) return;
     for (const id of owners) this.invalidation.invalidateContext(id);
-    const queries = { ...this.previous?.queries, ...this.queries };
     const stale = new Set<string>();
-    for (const [id, query] of Object.entries(queries)) {
+    const queries = effectiveAnalysisRecords(
+      this.#records.borrowed.queries,
+      this.previous?.queries,
+    );
+    for (const [id, query] of queries) {
       if (!owners.has(query.contextId)) continue;
       this.invalidation.resolutionDirty.add(id);
       this.#resolutions.evict(id);
       stale.add(id);
     }
-    for (const [id, record] of Object.entries(contexts)) {
+    for (const [id, record] of contexts()) {
       if (!owners.has(id) && record.queryIds.every((key) => !stale.has(key)))
         continue;
       this.#contexts.evict(id);
@@ -287,10 +361,11 @@ export class NativeAnalysisCache {
           this.#syntaxProofs.delete(file);
       }
       for (const importer of Object.values(record.sources)) {
-        if (importer !== null) delete this.importers[importer];
+        if (importer !== null)
+          delete this.#records.borrowed.importers[importer];
       }
-      delete this.projects[id];
-      delete this.contexts[id];
+      delete this.#records.borrowed.projects[id];
+      delete this.#records.borrowed.contexts[id];
     }
   }
 
@@ -300,12 +375,15 @@ export class NativeAnalysisCache {
   ): FileDependencyFacts | undefined {
     const id = nativeContextId(project);
     if (this.invalidation.contextDirty.has(id)) return undefined;
-    const facts = this.previous?.files[file];
+    const facts = readAnalysisRecord(this.previous?.files, file);
     if (facts === undefined) return undefined;
     let witnesses = this.#syntaxWitnesses.get(id);
     if (witnesses === undefined) {
       witnesses = new Map(
-        this.previous?.contexts[id]?.native?.inventory.syntax.map((witness) => [
+        readAnalysisRecord(
+          this.previous?.contexts,
+          id,
+        )?.native?.inventory.syntax.map((witness) => [
           witness.file,
           witness.fingerprint,
         ]),
@@ -321,7 +399,18 @@ export class NativeAnalysisCache {
     project?: TypeScriptSemanticProject,
     sourceFile?: ts.SourceFile,
   ): FileDependencyFacts {
-    const version = analysisHash(text);
+    return structuredClone(
+      this.captureFileSyntax(file, text, project, sourceFile),
+    );
+  }
+
+  captureFileSyntax(
+    file: string,
+    text: string,
+    project?: TypeScriptSemanticProject,
+    sourceFile?: ts.SourceFile,
+  ): FileDependencyFacts {
+    const version = nativeSourceTextVersion(text, sourceFile);
     const physicalVersion =
       project === undefined
         ? undefined
@@ -365,8 +454,11 @@ export class NativeAnalysisCache {
       facts = extractFileDependencyFacts(file, text, version, sourceFile);
       if (physicalVersion !== undefined)
         facts.physicalVersion = physicalVersion;
+      freezeOwnedFileDependencyFacts(facts);
       this.increment('syntaxFactBuilds');
     } else {
+      if (!isInMemory)
+        facts = freezeOwnedFileDependencyFacts(structuredClone(facts));
       this.increment('syntaxFactHits');
       recordCacheHit(
         'native-syntax',
@@ -376,8 +468,8 @@ export class NativeAnalysisCache {
     }
     memo.set(file, facts);
     // Only neutral text facts cross contexts. Current Programs still own their
-    // requests, resolutions and proof; no caller can mutate this private memo.
-    return structuredClone(facts);
+    // requests, resolutions and proof.
+    return facts;
   }
 
   retainSyntax(facts: FileDependencyFacts, fingerprint: string): void {
@@ -428,7 +520,7 @@ export class NativeAnalysisCache {
     this.increment('sourceSyntaxHits');
     recordCacheHit(
       'native-source-syntax',
-      this.previous?.files[file] === facts
+      isAnalysisRecord(this.previous?.files, file, facts)
         ? this.previousOrigin
         : 'invocation-memory',
       file,
@@ -535,6 +627,16 @@ export class NativeAnalysisCache {
       onMiss,
     );
   }
+  borrowCurrentContext(
+    project: TypeScriptSemanticProject,
+    locator: NativeContextArchiveLocator,
+  ): TypeScriptSemanticDependencyContext | undefined {
+    return this.#contexts.borrowCurrent(
+      project,
+      locator,
+      this.configReads.replay(),
+    );
+  }
   restoreQuery(id: string, record: ResolutionRecord): void {
     this.#resolutions.restore(id, record);
   }
@@ -580,7 +682,7 @@ export class NativeAnalysisCache {
       program,
       tsModule,
       inputs: this.inputs,
-      queries: this.queries,
+      queries: this.#records.borrowed.queries,
       queriesByFile: this.#resolutions.byFile(id),
       environmentDependencies:
         this.#contexts.environment(id)?.dependencies ?? [],
@@ -608,7 +710,7 @@ export class NativeAnalysisCache {
   }
 
   snapshotRecords(): Omit<AnalysisSnapshot, 'header'> {
-    this.vue.capture();
+    this.#records.publishCurrentScopes();
     return currentSnapshotRecords(this);
   }
 
@@ -617,7 +719,8 @@ export class NativeAnalysisCache {
   }
 
   snapshot(): AnalysisSnapshot {
-    if (this.isUnchanged()) return this.previous!;
+    if (this.isUnchanged())
+      return materializePagedAnalysisSnapshot(this.previous!);
     this.metrics.snapshotClones = (this.metrics.snapshotClones ?? 0) + 1;
     return measuredSnapshot(this);
   }

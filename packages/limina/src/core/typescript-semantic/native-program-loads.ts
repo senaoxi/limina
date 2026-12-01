@@ -11,6 +11,7 @@ import {
 } from './native-library-api';
 import {
   nativeFailure,
+  NativeObservationError,
   nativeObservationFailureKind,
   observationErrorDetail,
 } from './native-observation-failure';
@@ -32,6 +33,7 @@ export class NativeProgramLoads {
   readonly #grants = new Map<string, string>();
   readonly #candidates = new Set<string>();
   readonly #redirects = new Map<string, NativeReferenceObservation>();
+  #referenceProgram: ts.Program | undefined;
   #revision = 0;
   readonly paths: Map<string, NativePathReceipt> = new Map();
   readonly project: TypeScriptSemanticProject;
@@ -90,7 +92,11 @@ export class NativeProgramLoads {
     const candidate = normalizeAbsolutePath(file);
     this.#candidates.add(candidate);
     const observation = this.#redirects.get(candidate);
-    return selectionRedirect(observation);
+    if (observation !== undefined || this.#referenceProgram === undefined)
+      return selectionRedirect(observation);
+    const observed = this.observeRedirect(this.#referenceProgram, candidate);
+    this.#redirects.set(candidate, observed);
+    return selectionRedirect(observed);
   }
 
   private hasLateGrant(program: ts.Program, previousRevision: number): boolean {
@@ -102,16 +108,23 @@ export class NativeProgramLoads {
     );
   }
   private completeRedirects(program: ts.Program): boolean {
-    let hasChange = false;
+    let hasPendingReferences = false;
     // Rebind to the current pass, including already known candidates. The map
     // used to grant a load must agree with the Program we eventually publish.
     for (const candidate of this.#candidates) {
       const previous = this.#redirects.get(candidate);
       const current = this.observeRedirect(program, candidate);
-      if (hasChangedReference(previous, current)) hasChange = true;
+      if (previous === undefined) {
+        hasPendingReferences = true;
+      } else if (nativeFingerprint(previous) !== nativeFingerprint(current)) {
+        throw new NativeObservationError(
+          'input-drift',
+          `Compiler reference observation changed during bounded collection: ${candidate}`,
+        );
+      }
       this.#redirects.set(candidate, current);
     }
-    return hasChange;
+    return hasPendingReferences;
   }
 
   private observeRedirect(
@@ -234,9 +247,16 @@ export class NativeProgramLoads {
   }
 
   finishPass(program: ts.Program, previousRevision: number): boolean {
-    const hasMapChange = this.completeRedirects(program);
+    this.#referenceProgram = undefined;
+    const hasPendingReferences = this.completeRedirects(program);
     this.frontier.identities.assertStable();
-    return hasMapChange || this.hasLateGrant(program, previousRevision);
+    const shouldRepeat =
+      hasPendingReferences || this.hasLateGrant(program, previousRevision);
+    // The completed Program has the full reference map, even for targets this
+    // pass could not load. The next pass can query it while granting inputs.
+    if (shouldRepeat && hasProjectReferences(this.project))
+      this.#referenceProgram = program;
+    return shouldRepeat;
   }
 }
 
@@ -256,13 +276,4 @@ function selectionRedirect(
   observation: NativeReferenceObservation | undefined,
 ): ProjectReferenceRedirect | undefined | null {
   return observation?.state === 'observed' ? observation.redirect : null;
-}
-function hasChangedReference(
-  previous: NativeReferenceObservation | undefined,
-  current: NativeReferenceObservation,
-): boolean {
-  return (
-    previous === undefined ||
-    nativeFingerprint(previous) !== nativeFingerprint(current)
-  );
 }

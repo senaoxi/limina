@@ -32,7 +32,6 @@ function createCacheKey(options: {
     domain: options.importRecord.domain,
     kind: options.importRecord.kind,
     locator: options.importRecord.locator,
-    resolverIdentity: options.request.resolverIdentity,
     semanticFamily: options.request.context.semanticFamily ?? 'typescript',
     specifier: options.importRecord.specifier,
   });
@@ -231,18 +230,6 @@ function resolveCheckerPair(options: CheckerPairOptions): ModuleResolutionPair {
   return CHECKER_PAIR_RESOLVERS[family](options);
 }
 
-function createEvidence(options: {
-  dependencies: ProviderDependencies;
-  importRecord: ImportRecord;
-  request: NormalizedModuleResolutionRequest;
-}): CanonicalImportResolutionEvidence {
-  return lockedCheckerEvidence(
-    resolveCheckerPair(options),
-    options.request,
-    options.importRecord,
-  );
-}
-
 export function lockedCheckerEvidence(
   pair: ModuleResolutionPair,
   request: {
@@ -284,29 +271,20 @@ export function createCheckerSemanticResolver(
       context,
     );
     const cacheKey = createCacheKey({ importRecord, request });
-    const cached = dependencies.caches.checkerResolutionIndex.get(cacheKey);
-    if (cached !== undefined)
-      return refreshRuntimeEvidence(cached, request, importRecord);
-    const evidence = createEvidence({ dependencies, importRecord, request });
-    dependencies.caches.checkerResolutionIndex.set(cacheKey, evidence);
-    return cloneCheckerResolutionEvidence(evidence);
-  };
-}
-
-function refreshRuntimeEvidence(
-  evidence: CanonicalImportResolutionEvidence,
-  request: NormalizedModuleResolutionRequest,
-  importRecord: ImportRecord,
-): CanonicalImportResolutionEvidence {
-  return {
-    ...cloneCheckerResolutionEvidence(evidence),
-    runtimeEvidence: classifyImportRuntimeEvidence({
-      compilerOptions: request.compilerOptions,
-      containingFile: request.containingFile,
-      extensions: request.context.extensions,
-      specifier: importRecord.specifier,
-      oxcResolvedFilePath: null,
-      typeScriptResolution: evidence.typeScriptResolution,
-    }),
+    const index = dependencies.caches.checkerResolutionIndex;
+    let occurrences = index.get(request.resolverIdentity);
+    if (occurrences === undefined) {
+      occurrences = Object.create(null) as Record<string, ModuleResolutionPair>;
+      index.set(request.resolverIdentity, occurrences);
+    }
+    let pair = occurrences[cacheKey];
+    if (pair === undefined) {
+      pair = resolveCheckerPair({ dependencies, importRecord, request });
+      occurrences[cacheKey] = pair;
+    }
+    // Runtime evidence observes the current filesystem on every read.
+    return cloneCheckerResolutionEvidence(
+      lockedCheckerEvidence(pair, request, importRecord),
+    );
   };
 }

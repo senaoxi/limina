@@ -3,14 +3,11 @@ import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-r
 import { currentProfile } from '../application/analysis/observability';
 import type { AnalysisSnapshot } from '../core/analysis-cache/contracts';
 import { cacheCause } from '../core/analysis-cache/profile-decisions';
-import {
-  parseStoredAnalysisSnapshot,
-  qualifyAnalysisSnapshotRoot,
-} from '../core/analysis-cache/snapshot-schema';
-import {
-  type AnalysisBlockReadFilter,
-  type AnalysisBlockReference,
-  readAnalysisBlocks,
+import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
+import { qualifyAnalysisSnapshotRoot } from '../core/analysis-cache/snapshot-schema';
+import type {
+  AnalysisBlockReadFilter,
+  AnalysisBlockReference,
 } from '../core/analysis-cache/snapshot-shards';
 import { compareConfigModules } from './config-module-comparison';
 import type { ConfigObservation } from './config-observation';
@@ -96,12 +93,12 @@ export class AnalysisSnapshotDecoder {
     if (this.#options.configVersion === undefined) return undefined;
     const start = this.#startMeasurement();
     try {
-      return parseStoredAnalysisSnapshot(
-        readAnalysisBlocks(value, this.#options.readBlock, {
-          filter: this.#options.blockReadFilter,
-        }),
+      return openStoredAnalysisSnapshot(
+        value,
+        this.#options.readBlock,
         this.#options.identity,
         this.#options.configVersion,
+        { filter: this.#options.blockReadFilter },
       );
     } catch {
       return undefined;

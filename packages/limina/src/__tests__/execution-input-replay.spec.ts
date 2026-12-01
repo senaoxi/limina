@@ -3,9 +3,11 @@ import {
   readAnalysisFileDigest,
   readAnalysisInput,
   readTypeScriptConfigInput,
+  withAnalysisReads,
 } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { configFileStamp } from '#utils/config-file-stamp';
+import { digestFile } from '#utils/file-digest';
 import {
   readPhysicalFileBinding,
   readPhysicalFileIdentity,
@@ -29,12 +31,14 @@ import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createVueOverlaySystem } from '../checker/vue-semantic-overlay';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
   EpochInputReplay,
   EpochInputs,
   preparePhysicalTypeScriptContentObservation,
 } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
@@ -88,6 +92,45 @@ it.each(['content', 'binding'] as const)(
   },
 );
 
+it('keeps paths and descriptor order distinct when the read key matches', async () => {
+  const fixturePaths = fixture();
+  const capture = (path: string, isReversed = false) => {
+    const scope = new EpochInputs();
+    const read = vi.fn(() => readFileSync(path, 'utf8'));
+    const descriptor = isReversed
+      ? { path, kind: 'content' as const }
+      : { kind: 'content' as const, path };
+    scope.run(() =>
+      observeAnalysisRead({
+        key: 'same-read-key',
+        path,
+        descriptor,
+        read,
+        value: read(),
+      }),
+    );
+    read.mockClear();
+    return { scope, read };
+  };
+  const original = capture(fixturePaths.target);
+  const otherPath = capture(fixturePaths.file('b', 'value.ts'));
+  const otherDescriptor = capture(fixturePaths.target, true);
+  const duplicate = capture(fixturePaths.target);
+
+  writeFileSync(fixturePaths.file('b', 'value.ts'), 'export const value = 2;');
+  const replay = new EpochInputReplay();
+  await original.scope.assertStable(undefined, replay);
+  await expect(otherPath.scope.assertStable(undefined, replay)).rejects.toThrow(
+    AnalysisInputDriftError,
+  );
+  await otherDescriptor.scope.assertStable(undefined, replay);
+  await duplicate.scope.assertStable(undefined, replay);
+  expect(original.read).toHaveBeenCalledTimes(1);
+  expect(otherPath.read).toHaveBeenCalledTimes(1);
+  expect(otherDescriptor.read).toHaveBeenCalledTimes(1);
+  expect(duplicate.read).not.toHaveBeenCalled();
+});
+
 it('does not transfer a managed-write exception to a strict scope in the same round', async () => {
   const f = fixture();
   writeFileSync(f.target, 'export const value = 2;');
@@ -98,6 +141,126 @@ it('does not transfer a managed-write exception to a strict scope in the same ro
     /changed|drift/u,
   );
   expect(f.reads() - before).toBe(1);
+});
+
+it('rechecks shared negative resolution lookups against each scope’s managed outputs', async () => {
+  const f = fixture();
+  const cache = new NativeAnalysisCache('fixture', undefined, 'config');
+  const candidate = f.file('a', 'candidate.d.ts');
+  const other = f.file('a', 'other.d.ts');
+  const missing = cache.inputs.observe(candidate, 'file');
+  const scopes = [
+    [missing, cache.inputs.observe(other, 'file')],
+    [missing],
+  ].map((dependencies) => {
+    const scope = new EpochInputs(cache.inputs);
+    bindResolutionExecutionInputs(scope, cache, [], dependencies);
+    scope.compact();
+    return scope;
+  });
+  const [managed, strict] = scopes;
+  const outputs = new Set([candidate, other]);
+  expect(managed!.affectedOutputs(outputs)).toEqual(outputs);
+  expect(strict!.affectedOutputs(outputs)).toEqual(new Set([candidate]));
+  await strict!.assertStable();
+
+  writeFileSync(candidate, 'export {};');
+  const replay = new EpochInputReplay();
+  await managed!.assertStable(new Set([candidate]), replay);
+  await expect(strict!.assertStable(undefined, replay)).rejects.toThrow(
+    AnalysisInputDriftError,
+  );
+});
+
+it('captures new resolution path bindings when a symlink is retargeted between scopes', async () => {
+  const f = fixture();
+  const cache = new NativeAnalysisCache('fixture', undefined, 'config');
+  const existing = cache.inputs.observe(f.target, 'file');
+  const previousBinding = cache.inputs.observe(f.target, 'binding');
+  const capture = () => {
+    const scope = new EpochInputs(cache.inputs);
+    bindResolutionExecutionInputs(scope, cache, [], [existing]);
+    scope.compact();
+    return scope;
+  };
+  const before = capture();
+  await before.assertStable();
+
+  rmSync(f.file('view'));
+  symlinkSync(f.file('b'), f.file('view'), 'junction');
+  const current = new NativeAnalysisCache('fixture', undefined, 'config');
+  const actualBinding = current.inputs.observe(f.target, 'binding');
+  expect(actualBinding.inputId).toBe(previousBinding.inputId);
+  expect(actualBinding.expectedVersion).not.toBe(
+    previousBinding.expectedVersion,
+  );
+  expect(current.inputs.valid(previousBinding)).toBe(false);
+  const after = capture();
+  const published = new EpochInputs();
+  published.run(() => after.publish());
+  const replay = new EpochInputReplay();
+  await published.assertStable(undefined, replay);
+  await expect(before.assertStable(undefined, replay)).rejects.toThrow(
+    AnalysisInputDriftError,
+  );
+});
+
+it('preserves each observed dependency version for a single input ID', () => {
+  const f = fixture();
+  const cache = new NativeAnalysisCache('fixture', undefined, 'config');
+  const adopt = (text: string) => {
+    writeFileSync(f.target, text);
+    const time = 1_700_000_000;
+    utimesSync(f.target, time, time);
+    return cache.inputs.adoptBytes(
+      f.target,
+      digestFile(f.target).hash,
+      statSync(f.target).mtimeMs,
+    );
+  };
+  const first = adopt('first');
+  const second = adopt('second');
+  const third = adopt('third');
+
+  expect(first.inputId).toBe(second.inputId);
+  expect(first.inputId).toBe(third.inputId);
+  expect(new Set([first, second, third]).size).toBe(3);
+  expect(cache.inputs.valid(first)).toBe(false);
+  expect(cache.inputs.valid(third)).toBe(true);
+  expect(adopt('first')).toBe(first);
+  expect(cache.inputs.valid(third)).toBe(false);
+  expect(adopt('second')).toBe(second);
+  expect(adopt('third')).toBe(third);
+});
+
+it('rejects changed directory membership when a later context binds an old resolution version', async () => {
+  const f = fixture();
+  const cache = new NativeAnalysisCache('fixture', undefined, 'config');
+  const directory = f.file('a');
+  const previous = cache.inputs.observe(directory, 'directories');
+  const scope = new EpochInputs(cache.inputs);
+  bindResolutionExecutionInputs(scope, cache, [], [previous]);
+  scope.compact();
+  await scope.assertStable();
+
+  mkdirSync(f.file('a', 'new'));
+  expect(() =>
+    bindResolutionExecutionInputs(
+      new EpochInputs(cache.inputs),
+      cache,
+      [],
+      [previous],
+    ),
+  ).toThrow(AnalysisInputDriftError);
+  const generated = f.file('a', 'new', 'output.d.ts');
+  const unrelated = f.file('b', 'output.d.ts');
+  expect(scope.affectedOutputs(new Set([generated, unrelated]))).toEqual(
+    new Set([generated]),
+  );
+  await scope.assertStable(new Set([generated]));
+  await expect(scope.assertStable(new Set([unrelated]))).rejects.toThrow(
+    AnalysisInputDriftError,
+  );
 });
 
 it('shares restoration observations while retaining each context receipt and later drift checks', async () => {
@@ -498,6 +661,92 @@ it('matches exact, descendant-directory, and membership affected outputs without
   expect(actualAffected).toEqual(expectedAffected);
 });
 
+it('appends compact observed paths in first-seen order to a shared set', () => {
+  const f = fixture();
+  const inputs = new EpochInputs();
+  const first = f.file('first');
+  const second = f.file('second');
+  const prior = f.file('prior');
+  inputs.run(() => {
+    for (const [index, path] of [first, second, first].entries())
+      observeAnalysisRead({
+        key: String(index),
+        path,
+        value: true,
+        read: () => true,
+        virtual: true,
+      });
+  });
+  inputs.compact();
+
+  const union = new Set([prior]);
+  inputs.appendPathsTo(union);
+  expect([...union]).toEqual([prior, first, second]);
+  expect([...inputs.paths]).toEqual([first, second]);
+});
+
+it('retains earlier output matches and keeps exposed paths current after an overwrite', () => {
+  const f = fixture();
+  const inputs = new EpochInputs();
+  const before = f.file('previous');
+  const other = f.file('other');
+  const after = f.file('current');
+  const member = f.file('member', 'out.d.ts');
+  const order: string[] = [];
+  const probe = {
+    key: 'overwrite',
+    value: false,
+    read: () => false,
+    virtual: true as const,
+  };
+  inputs.run(() => {
+    observeAnalysisRead({
+      ...probe,
+      path: before,
+      descriptor: { kind: 'directory', path: before },
+    });
+    observeAnalysisRead({
+      ...probe,
+      key: 'first-membership',
+      path: other,
+      membership: {
+        mayChangeWith() {
+          order.push(other);
+          return false;
+        },
+      },
+    });
+    observeAnalysisRead({
+      ...probe,
+      path: after,
+      membership: {
+        mayChangeWith(file) {
+          order.push(after);
+          return file === member;
+        },
+      },
+    });
+  });
+  inputs.compact();
+  const union = new Set([other]);
+  inputs.appendPathsTo(union);
+  expect([...union]).toEqual([other, before, after]);
+  const paths = inputs.paths;
+  expect([...paths]).toEqual([before, other, after]);
+  expect(inputs.hasAffectedOutput(new Set([member]))).toBe(true);
+  expect(order).toEqual([other, after]);
+  const descendant = f.file('previous', 'out.d.ts');
+  expect(inputs.hasAffectedOutput(new Set([descendant]))).toBe(true);
+
+  const appended = f.file('appended');
+  const additional = new EpochInputs();
+  additional.run(() =>
+    observeAnalysisRead({ ...probe, key: 'appended', path: appended }),
+  );
+  inputs.append(additional);
+  expect([...paths]).toEqual([before, other, after, appended]);
+});
+
 it.each([
   ['/', '/workspace/out.d.ts', 'relative/out.d.ts'],
   ['C:/', path.win32.resolve('C:/', 'workspace/out.d.ts'), 'D:/out.d.ts'],
@@ -671,6 +920,43 @@ it('keeps physical and Vue overlay readers independent in one replay', async () 
     const replay = new EpochInputReplay();
     for (const scope of scopes) await scope.assertStable(undefined, replay);
   }
+});
+
+it('publishes equal compiler text and still replays each context through its own reader', async () => {
+  const f = fixture();
+  const cache = new NativeAnalysisCache('fixture', undefined, 'config');
+  const original = 'export const value = 1;';
+  let overlay = original;
+  const scopeFor = (read: () => string) => {
+    const host = observedResolutionHost(ts, f.file('tsconfig.json'), {
+      ...ts.sys,
+      readFile: (file) => (file === f.target ? read() : ts.sys.readFile(file)),
+    });
+    const scope = new EpochInputs(cache.inputs);
+    expect(scope.run(() => host.readFile(f.target))).toBe(original);
+    scope.compact();
+    return scope;
+  };
+  const first = scopeFor(() => readFileSync(f.target, 'utf8'));
+  const second = scopeFor(() => overlay);
+  const published: unknown[] = [];
+  withAnalysisReads(
+    (input) => {
+      if (input.path === f.target) published.push(input.value);
+    },
+    () => {
+      first.publish();
+      second.publish();
+    },
+  );
+  expect(published).toEqual([original, original]);
+
+  overlay = 'export const value = 2;';
+  const replay = new EpochInputReplay();
+  await first.assertStable(undefined, replay);
+  await expect(second.assertStable(undefined, replay)).rejects.toThrow(
+    AnalysisInputDriftError,
+  );
 });
 
 it('validates current source text when the physical warm record inherited backdated bytes', async () => {

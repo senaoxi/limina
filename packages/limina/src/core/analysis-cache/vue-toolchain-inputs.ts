@@ -1,10 +1,12 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type { AnalysisSnapshot } from './contracts';
 import { inputStat } from './input-state';
 import type { AnalysisInputs } from './inputs';
 import { QueryTrace } from './query-trace';
+import { analysisRecordEntries } from './record-iteration';
 export function observeVueToolFile(file: string, trace: QueryTrace): void {
   const dependency = trace.inputs.memoizeObservation(`vue-tool:${file}`, () => {
     const before = inputStat(file);
@@ -64,12 +66,11 @@ export function observePreviousVueBytes(
   inputs: AnalysisInputs,
 ): void {
   const trace = new QueryTrace(inputs);
-  const ids = new Set(
-    Object.values(state.vueContexts).flatMap((record) =>
-      record.dependencies.map((input) => input.inputId),
-    ),
-  );
-  for (const id of ids) observePreviousInput(state.inputs[id], trace);
+  const ids = new Set<string>();
+  for (const [, record] of analysisRecordEntries(state.vueContexts))
+    for (const input of record.dependencies) ids.add(input.inputId);
+  for (const id of ids)
+    observePreviousInput(readAnalysisRecord(state.inputs, id), trace);
 }
 function observePreviousInput(
   input: AnalysisSnapshot['inputs'][string] | undefined,

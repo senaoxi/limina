@@ -1,72 +1,165 @@
-import type {
-  ImporterRecord,
-  InputDependency,
-  ResolutionRecord,
-} from './contracts';
+import { compareCodeUnits } from '#utils/collections';
+import type { InputDependency } from './contracts';
 import { analysisHash } from './identity';
 import type { NativeAnalysisCache } from './native-cache';
+import { analysisRecordEntries } from './record-iteration';
+import {
+  emptyRecords,
+  snapshotGroups,
+  type SnapshotRecordGroups,
+  type SnapshotScopes,
+} from './snapshot-shards';
 
-export function usedSnapshotQueries(
-  cache: NativeAnalysisCache,
-  importers: Record<string, ImporterRecord>,
-): Set<string> {
-  const used = new Set(cache.retainedQueryIds);
-  const consumers = [
-    ...Object.values(importers),
-    ...Object.values(cache.contexts),
-    ...Object.values(cache.contexts).map(
-      (context) => context.sharedEnvironment,
-    ),
-  ];
-  for (const record of consumers) addQueries(used, record.queryIds);
-  return used;
-}
+type Scope = string | null;
+type Group = keyof SnapshotRecordGroups;
+type Keys = Partial<Record<Group, string[]>>;
 
-function addQueries(used: Set<string>, queries: string[]): void {
-  for (const id of queries) used.add(id);
-}
-
-function addDependencies(
+function addInputs(
   referenced: Set<string>,
-  records: { dependencies: InputDependency[] }[],
+  inputs: readonly InputDependency[],
 ): void {
-  for (const record of records) addInputs(referenced, record.dependencies);
-}
-
-function addInputs(referenced: Set<string>, inputs: InputDependency[]): void {
   for (const input of inputs) referenced.add(input.inputId);
 }
 
-export function referencedSnapshotInputs(
+function addIds(target: Set<string>, ids: readonly string[]): void {
+  for (const id of ids) target.add(id);
+}
+
+function select<T>(
+  rows: Record<string, T>,
+  ids: readonly string[] = [],
+): Record<string, T> {
+  return Object.fromEntries(ids.values().map((id) => [id, rows[id]!]));
+}
+
+function scopeKeys(scopes: Map<Scope, Keys>, scope: Scope): Keys {
+  let keys = scopes.get(scope);
+  if (keys === undefined) {
+    keys = {};
+    scopes.set(scope, keys);
+  }
+  return keys;
+}
+
+/** Match the insertion order of v5 partitioning: first group and first ordered
+ * surviving ID. Only row keys, membership and receipt IDs span scopes. */
+function orderedProjects(scopes: Map<Scope, Keys>): string[] {
+  const projects = new Set<string>();
+  for (const group of snapshotGroups) {
+    const byFirstKey: [string, string][] = [];
+    for (const [scope, keys] of scopes) {
+      const first = keys[group]?.sort(compareCodeUnits)[0];
+      if (scope !== null && first !== undefined)
+        byFirstKey.push([scope, first]);
+    }
+    byFirstKey.sort((a, b) => compareCodeUnits(a[1], b[1]));
+    for (const [scope] of byFirstKey) projects.add(scope);
+  }
+  return [...projects];
+}
+
+export function currentSnapshotScopes(
   cache: NativeAnalysisCache,
-  records: {
-    importers: Record<string, ImporterRecord>;
-    queries: Record<string, ResolutionRecord>;
-    runtimeQueries: Record<string, ResolutionRecord>;
-  },
-): Set<string> {
-  // Stream every forward receipt without allocating an expanded copy of the
-  // transitive dependency lists. Pruning uses the same complete reachability.
+): SnapshotScopes {
+  cache.vue.capture();
+  const scopes = new Map<Scope, Keys>();
+  const members = new Set<string>();
   const referenced = new Set(cache.inputs.configInputs);
-  // A governed file can be observed before a reusable semantic context exists.
+  const used = new Set(cache.retainedQueryIds);
   for (const { path, version } of cache.epoch.governedSourceInputs()) {
     const id = JSON.stringify(['physical', 'content', path]);
     const source = cache.inputs.records[id];
     if (source !== undefined && analysisHash(source.version) === version)
       referenced.add(id);
   }
-  const contexts = [
-    ...Object.values(cache.contexts),
-    ...Object.values(cache.vue.records),
-  ];
-  for (const context of contexts) {
-    addInputs(referenced, context.dependencies);
-    addInputs(referenced, context.environment.dependencies);
-    if ('sharedEnvironment' in context)
+
+  for (const scope of cache.currentRecordScopes()) {
+    const current = cache.currentScopeRecords(scope);
+    const keys = scopeKeys(scopes, scope);
+    const contexts = current.contexts;
+    keys.contexts = Object.keys(contexts);
+    const sources = new Map<string, Set<string | null>>();
+    for (const [id, context] of Object.entries(contexts)) {
+      sources.set(id, new Set(Object.values(context.sources)));
+      addIds(used, context.queryIds);
+      addIds(used, context.sharedEnvironment.queryIds);
+      addIds(members, context.native?.inventory.members ?? []);
+      addInputs(referenced, context.dependencies);
+      addInputs(referenced, context.environment.dependencies);
       addInputs(referenced, context.sharedEnvironment.dependencies);
+    }
+    const importers = current.importers;
+    keys.importers = [];
+    for (const [id, row] of Object.entries(importers)) {
+      if (!sources.get(row.contextId)?.has(id)) continue;
+      keys.importers.push(id);
+      addIds(used, row.queryIds);
+      addInputs(referenced, row.dependencies);
+    }
+    const projects = current.projects;
+    keys.projects = Object.keys(projects);
+    for (const project of Object.values(projects))
+      addIds(members, project.members);
+    keys.queries = Object.keys(current.queries);
   }
-  addDependencies(referenced, Object.values(records.queries));
-  addDependencies(referenced, Object.values(records.runtimeQueries));
-  addDependencies(referenced, Object.values(records.importers));
-  return referenced;
+  for (const keys of scopes.values())
+    keys.queries = keys.queries?.filter((id) => used.has(id));
+  const sourceConfigs = cache.sourceConfigProjections.snapshotRecords();
+  for (const id of Object.keys(sourceConfigs))
+    scopeKeys(scopes, id).sourceConfigs = [id];
+  for (const [id, row] of analysisRecordEntries(cache.runtimeQueries)) {
+    (scopeKeys(scopes, row.contextId).runtimeQueries ??= []).push(id);
+    addInputs(referenced, row.dependencies);
+  }
+  for (const [id, row] of analysisRecordEntries(cache.vue.records)) {
+    (scopeKeys(scopes, row.project.configPath).vueContexts ??= []).push(id);
+    addInputs(referenced, row.dependencies);
+    addInputs(referenced, row.environment.dependencies);
+  }
+  return {
+    projectScopes: orderedProjects(scopes),
+    readScope(scope) {
+      const keys = scopes.get(scope) ?? {};
+      const native = cache.currentScopeRecords(scope);
+      const records = emptyRecords();
+      records.queries = select(native.queries, keys.queries);
+      for (const query of Object.values(records.queries))
+        addInputs(referenced, query.dependencies);
+      records.importers = select(native.importers, keys.importers);
+      records.projects = select(native.projects, keys.projects);
+      records.contexts = select(native.contexts, keys.contexts);
+      records.runtimeQueries = select(
+        cache.runtimeQueries,
+        keys.runtimeQueries,
+      );
+      records.vueContexts = select(cache.vue.records, keys.vueContexts);
+      records.sourceConfigs = select(sourceConfigs, keys.sourceConfigs);
+      if (scope === null) {
+        // The ledger follows the project reads, which contributed query receipts.
+        const paths = new Set(
+          referenced.values().map((id) => cache.inputs.records[id].path),
+        );
+        records.inputs = select(
+          cache.inputs.records,
+          Object.keys(cache.inputs.records)
+            .filter((id) => {
+              const input = cache.inputs.records[id]!;
+              return (
+                referenced.has(id) ||
+                members.has(input.path) ||
+                (input.kind === 'binding' && paths.has(input.path))
+              );
+            })
+            .sort(compareCodeUnits),
+        );
+        records.files = select(
+          cache.files,
+          Object.keys(cache.files)
+            .filter((file) => members.has(file))
+            .sort(compareCodeUnits),
+        );
+      }
+      return records;
+    },
+  };
 }

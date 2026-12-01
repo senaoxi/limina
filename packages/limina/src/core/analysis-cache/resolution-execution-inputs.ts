@@ -11,8 +11,9 @@ import {
   directoryFingerprint,
   packageManifestState,
   pathBinding,
+  PathBindingReplay,
 } from './directory-fingerprint';
-import { EpochInputReplay, type EpochInputs } from './epoch-inputs';
+import type { EpochInputs } from './epoch-inputs';
 import { analysisHash } from './identity';
 import { inputStat, isRegularFile } from './input-state';
 import type { NativeAnalysisCache } from './native-cache';
@@ -25,7 +26,8 @@ function* contextDependencies(
   environment: readonly InputDependency[],
 ): Iterable<InputDependency> {
   yield* environment;
-  for (const id of queryIds) yield* cache.queries[id].dependencies;
+  for (const id of queryIds)
+    yield* cache.borrowedProjectRecords.queries[id].dependencies;
 }
 
 export function bindResolutionExecutionInputs(
@@ -34,8 +36,8 @@ export function bindResolutionExecutionInputs(
   queryIds: Iterable<string>,
   environment: readonly InputDependency[] = [],
 ): void {
-  const replay = new EpochInputReplay();
   const seen = new Set<string>();
+  const bindings = new PathBindingReplay({ reuseLeafBindings: true });
   for (const dependency of contextDependencies(cache, queryIds, environment)) {
     if (seen.has(dependency.inputId)) continue;
     seen.add(dependency.inputId);
@@ -46,15 +48,13 @@ export function bindResolutionExecutionInputs(
       dependency.expectedVersion,
       cache,
     );
-    if (receipt !== null)
-      scope.bind(
-        {
-          key: JSON.stringify(['resolution-execution', kind, path]),
-          path,
-          ...receipt,
-        },
-        replay,
-      );
+    if (receipt === null) continue;
+    const input = {
+      key: JSON.stringify(['resolution-execution', kind, path]),
+      path,
+      ...receipt,
+    };
+    bindings.run(() => scope.bindResolution(input, cache.inputs));
   }
 }
 

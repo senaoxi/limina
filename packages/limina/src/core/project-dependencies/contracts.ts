@@ -10,6 +10,7 @@ import type ts from 'typescript';
 import type { DeclarationCompilationEvidence } from '../../domain/analysis/declaration-governance';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
+import type { NativeContextArchiveLocator } from '../analysis-cache/context-records';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import type { VueGraphFactReader } from '../analysis-cache/vue-graph-facts';
 import type { LockedSemanticAuthority } from '../build-graph/checker-ownership-types';
@@ -35,6 +36,8 @@ import type {
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import type { SubscriptionPlan } from '../facts/subscription';
 import type { ProjectDependencyEvidence } from './evidence';
+import type { NativeObservations } from './native-evidence-retention';
+import type { NativeRuntimeReceiptMemo } from './native-runtime-receipts';
 import type { ReferenceGraphFacts } from './reference-facts';
 import type { RuntimeSourceResolver } from './runtime-source-resolution';
 
@@ -180,6 +183,23 @@ export interface ProjectDependencyRequest {
   typeScriptSemanticContext?: TypeScriptSemanticDependencyContext;
 }
 
+export interface NativeContextArchiveBinding
+  extends NativeContextArchiveLocator {
+  readonly compilationObligationScope: ProjectDependencyRequest['compilationObligationScope'];
+}
+
+type NativeConfigContext =
+  | {
+      readonly kind: 'live';
+      readonly context: TypeScriptSemanticDependencyContext;
+      readonly binding?: NativeContextArchiveBinding;
+    }
+  | {
+      readonly kind: 'archived';
+      readonly binding: NativeContextArchiveBinding;
+      readonly runtimeReceipts?: NativeRuntimeReceiptMemo;
+    };
+
 export interface ProjectDependencyCaches {
   referenceFacts?: Map<
     string,
@@ -188,7 +208,7 @@ export interface ProjectDependencyCaches {
   supplementalAssessments?: SupplementalAssessment[];
   coreCollectionRun?: CoreCollectionRun;
   readonly metrics?: AnalysisMetricsRecorder;
-  nativeObservations?: Map<string, NativeEvidenceSnapshot>;
+  nativeObservations?: NativeObservations;
   lockedWorkspaceSourceBoundary?: WorkspaceSourceBoundary;
   sourceConfigCoverage?: SourceConfigCoverageIndex;
   declarationContextPolicy?: DeclarationContextPolicy;
@@ -205,7 +225,7 @@ export interface ProjectDependencyCaches {
     string,
     TypeScriptSemanticDependencyContext
   >;
-  nativeContextsByConfig?: Map<string, TypeScriptSemanticDependencyContext>;
+  nativeContextsByConfig?: Map<string, NativeConfigContext>;
   runtimeSourceResolvers?: Map<string, RuntimeSourceResolver>;
   factCounters?: {
     nativeResolutionReuses: number;

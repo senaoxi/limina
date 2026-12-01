@@ -52,7 +52,10 @@ function file(
   };
 }
 
-function config(configId: string, members = [file()]): SourceConfigEnumeration {
+function config(
+  configId: string,
+  members = [file()],
+): Extract<SourceConfigEnumeration, { state: 'enumerated' }> {
   return {
     configId,
     members,
@@ -385,6 +388,36 @@ describe.each(['mutable', 'published'] as const)(
       );
     });
 
+    it('keeps gap order and only counts current records for selected ids', () => {
+      const current = index([
+        config('A'),
+        { ...config('B'), inputVersion: 'v0' },
+        config('outside'),
+        { ...config('B'), complete: false },
+        config('A'),
+      ]);
+      const coverage = observe(
+        {
+          ...current,
+          universe: {
+            ...current.universe,
+            sourceConfigIds: ['B', 'A', 'B', 'missing'],
+            discovery: 'open',
+          },
+        },
+        file(),
+      );
+      expect(coverage.members.map((member) => member.configId)).toEqual(['B']);
+      expect(coverage.gaps).toEqual([
+        'discovery-open',
+        'duplicate-universe-member',
+        'member-enumeration-open',
+        'config-unavailable:A',
+        'config-unavailable:missing',
+      ]);
+      expect(coverage.state).toBe('unavailable');
+    });
+
     it('does not use a closed universe from an earlier input version', () => {
       const current = index([config('A'), config('B', [])]);
       const result = observe(
@@ -437,16 +470,43 @@ describe.each(['mutable', 'published'] as const)(
 
 it('does not retain caller-owned memberships behind a shallow frozen index', () => {
   const members = [file()];
-  const coverage = Object.freeze(
-    index([config('A', members), config('B', [])]),
-  );
+  const configurations = [config('A', members), config('B', [])];
+  const coverage = Object.freeze(index(configurations));
   const before = deriveNativeCoverage(coverage, file(), compilerFileKey);
   expect(before.state).toBe('unique');
   members[0] = file('elsewhere', 'different-file');
   expect(deriveNativeCoverage(coverage, file(), compilerFileKey).state).toBe(
     'uncovered',
   );
+  configurations[1] = config('A');
+  const duplicate = deriveNativeCoverage(coverage, file(), compilerFileKey);
+  expect(duplicate.state).toBe('unavailable');
+  expect(duplicate.gaps).toEqual([
+    'config-unavailable:A',
+    'config-unavailable:B',
+  ]);
   expect(before.state).toBe('unique');
+});
+
+it('keeps compiler key policies independent for one published coverage index', () => {
+  const target = file('/workspace/source.ts');
+  const other = file('/workspace/SOURCE.ts', 'other-identity');
+  const current = freezeNativeData(
+    index([config('A', [target]), config('B', [other])]),
+  );
+  const exact = compilerPathPolicy(ts, {
+    getCurrentDirectory: () => '/workspace',
+    getCanonicalFileName: (name) => name,
+  }).key;
+  const folded = compilerPathPolicy(ts, {
+    getCurrentDirectory: () => '/workspace',
+    getCanonicalFileName: (name) => name.toLowerCase(),
+  }).key;
+  expect(deriveNativeCoverage(current, target, exact).state).toBe('unique');
+  const conflict = deriveNativeCoverage(current, target, folded);
+  expect(conflict.state).toBe('unavailable');
+  expect(conflict.gaps).toEqual(['lexical-identity-conflict']);
+  expect(deriveNativeCoverage(current, target, exact).state).toBe('unique');
 });
 
 describe('coverage-driven frontier contract', () => {

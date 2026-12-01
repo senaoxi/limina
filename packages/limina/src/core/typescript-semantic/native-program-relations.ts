@@ -5,6 +5,11 @@ import type {
   NativeProjectRelation,
   NativeTraversalLink,
 } from '../../domain/analysis/native-evidence';
+import {
+  emptyNativeList,
+  freezeNativeData,
+  isPublishedNativeData,
+} from '../../domain/analysis/native-evidence-freeze';
 import type { NativeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { compilerFileKey } from './compiler-coverage';
@@ -28,7 +33,7 @@ export function nativeTraversalLinks(options: {
 function incomingRequests(
   entries: readonly NativeRequestResult[],
   fileKey: (file: string) => string,
-) {
+): Map<string, readonly string[]> {
   const incoming = new Map<string, string[]>();
   for (const entry of entries) addIncomingRequest(incoming, entry, fileKey);
   return incoming;
@@ -56,7 +61,7 @@ function appendIncoming(
 
 function traversalLink(
   request: NativeRequestResult['request'],
-  incoming: ReadonlyMap<string, string[]>,
+  incoming: Map<string, readonly string[]>,
   roots: ReadonlySet<string>,
   fileKey: (file: string) => string,
 ): NativeTraversalLink {
@@ -64,13 +69,22 @@ function traversalLink(
   return {
     requestId: request.id,
     parentRequestIds:
-      file === null ? [] : parentRequests(incoming, fileKey(file.lexicalPath)),
+      file === null
+        ? emptyNativeList
+        : parentRequests(incoming, fileKey(file.lexicalPath)),
     rootFileNames: rootEntries(roots, file, fileKey),
   };
 }
 
-function parentRequests(incoming: ReadonlyMap<string, string[]>, file: string) {
-  return incoming.get(file) ?? [];
+function parentRequests(
+  incoming: Map<string, readonly string[]>,
+  file: string,
+): readonly string[] {
+  const ids = incoming.get(file) ?? emptyNativeList;
+  if (isPublishedNativeData(ids)) return ids;
+  const frozen = freezeNativeData(ids);
+  incoming.set(file, frozen);
+  return frozen;
 }
 
 function rootEntries(
@@ -78,8 +92,10 @@ function rootEntries(
   file: NativeRequestResult['request']['sourceFile'],
   fileKey: (file: string) => string,
 ) {
-  if (file === null) return [];
-  return roots.has(fileKey(file.lexicalPath)) ? [file.lexicalPath] : [];
+  if (file === null) return emptyNativeList;
+  return roots.has(fileKey(file.lexicalPath))
+    ? [file.lexicalPath]
+    : emptyNativeList;
 }
 
 export function nativeProjectRelations(options: {

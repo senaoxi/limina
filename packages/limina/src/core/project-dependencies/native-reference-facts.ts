@@ -7,7 +7,11 @@ import { classifyImportRuntimeEvidence } from '../import-analysis/runtime-eviden
 import { isTypeScriptJsonSourcePath } from '../import-analysis/typescript-imports';
 import { getResolvedTargetKind } from '../import-graph/declaration-classifier';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
-import type { NativeFileRequest } from '../typescript-semantic/native-file-requests';
+import { NativeDependencyContext } from '../typescript-semantic/native-dependency-context';
+import {
+  nativeFileRequest,
+  type NativeFileRequest,
+} from '../typescript-semantic/native-file-requests';
 import type { ProjectSemanticContext } from './contracts';
 import type {
   ReferenceDependency,
@@ -105,7 +109,14 @@ function reachableRequests(
     while (pending.length > 0) {
       const file = pending.pop()!;
       if (importers.has(file)) continue;
-      const occurrences = context.getNativeFileRequests!(file);
+      const occurrences =
+        context instanceof NativeDependencyContext
+          ? Array.from(
+              context.getCapturedDependencyFacts(file),
+              ([record, fact]) =>
+                nativeFileRequest(record, fact, 'borrow-owned'),
+            )
+          : context.getNativeFileRequests!(file);
       importers.set(file, occurrences);
       for (const row of occurrences) {
         const source = loads.get(row.evidence.requestId);

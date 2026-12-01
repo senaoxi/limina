@@ -5,7 +5,10 @@ import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-cov
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import type { BoundedResolutionQueries } from './bounded-resolution-queries';
-import { compilerPathPolicy } from './compiler-path-key';
+import {
+  compilerPathPolicy,
+  nativeCompilerPathPolicy,
+} from './compiler-path-key';
 import type { TypeScriptSemanticProject } from './contracts';
 import { collectNativeObligations } from './native-obligation-inventory';
 import { NativeObservationError } from './native-observation-failure';
@@ -58,15 +61,19 @@ export class NativeObservationAdapter {
     assertNativeObservationInputs(options, compiler);
     this.options = options;
     const { project, context, coverage } = options;
+    const fileKey =
+      compiler === ts
+        ? nativeCompilerPathPolicy().key
+        : compilerPathPolicy(
+            compiler,
+            compiler.createCompilerHost(project.options),
+          ).key;
     this.frontier = new NativeProgramFrontier(
       project.sourceConfigPath ?? project.configPath,
       project.fileNames,
       coverage,
       project.declarationContextValidation,
-      compilerPathPolicy(
-        compiler,
-        compiler.createCompilerHost(project.options),
-      ).key,
+      fileKey,
     );
     const observationRootNames = [
       ...(options.observationRootNames ?? project.fileNames),

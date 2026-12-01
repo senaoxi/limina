@@ -5,6 +5,7 @@ import type {
   TypeScriptSemanticResolution,
 } from '../typescript-semantic/contracts';
 import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type { AnalysisCacheMetrics, ImporterRecord } from './contracts';
 import { analysisHash, nativeContextId } from './identity';
 import type { AnalysisInputs } from './inputs';
@@ -30,6 +31,7 @@ interface FactContext {
   origin: CacheOrigin;
 }
 interface FactCacheOptions {
+  records?: Record<string, ImporterRecord>;
   inputs: AnalysisInputs;
   metrics: AnalysisCacheMetrics;
   previous: Record<string, ImporterRecord>;
@@ -78,10 +80,11 @@ export class ImporterFacts {
   readonly #firstQuery = new Set<string>();
   readonly #hit = new Set<string>();
   readonly #contexts = new Map<string, FactContext>();
-  readonly records: Record<string, ImporterRecord> = {};
+  readonly records: Record<string, ImporterRecord>;
 
   constructor(options: FactCacheOptions) {
     this.#options = options;
+    this.records = options.records ?? {};
   }
 
   #create(request: FactRequest, state: SemanticState): ImporterRecord {
@@ -160,7 +163,7 @@ export class ImporterFacts {
     }
     const importer = this.#create(request, state);
     const current = this.records[id];
-    const old = current ?? this.#options.previous[id];
+    const old = current ?? readAnalysisRecord(this.#options.previous, id);
     const previous = this.#selectPrevious(old, importer);
     this.#options.inputs.consumeNative();
     this.records[id] = importer;
@@ -246,7 +249,7 @@ export class ImporterFacts {
   finish(contextId: string): void {
     for (const [id, context] of this.#contexts) {
       if (context.importer.contextId !== contextId) continue;
-      const previous = this.#options.previous[id];
+      const previous = readAnalysisRecord(this.#options.previous, id);
       this.records[id] = retainData(previous, context.importer);
     }
   }

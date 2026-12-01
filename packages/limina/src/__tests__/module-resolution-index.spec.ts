@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { collectTypeScriptSourceTextImports } from '../core/import-analysis/typescript-imports';
 import {
   type AnalysisMetricAggregate,
   createTestMetricsRecorder,
@@ -77,6 +78,51 @@ describe('generation-scoped module resolution index', () => {
 
   afterEach(async () => {
     await rm(rootDirectory, { force: true, recursive: true });
+  });
+
+  it('keeps checker targets isolated across resolver identities for the same occurrence', () => {
+    const metrics = createTestMetricsRecorder();
+    const imports = createImportAnalysisContext({ metrics });
+    const record = collectTypeScriptSourceTextImports({
+      filePath: containingFile,
+      sourceText: "import './target';",
+    })[0]!;
+    const read = (identity: string) =>
+      imports.resolveCheckerImportEvidence(
+        record,
+        containingFile,
+        {},
+        resolverContext({
+          typeScriptSemanticContext: {
+            identity,
+            resolveImportRecord: () => ({
+              channel: 'module',
+              identity,
+              redirectedReferenceIdentity: null,
+              resolutionMode: undefined,
+              target: {
+                isExternalLibraryImport: false,
+                resolvedBy: 'typescript',
+                resolvedFileName: identity,
+              },
+            }),
+          },
+        }),
+      );
+    const first = read(targetPath);
+    first.typeScriptResolution!.resolvedFileName = 'changed';
+    const other = path.join(rootDirectory, 'other.ts');
+    expect(read(other).typeScriptResolution?.resolvedFileName).toBe(other);
+    expect(read(targetPath).typeScriptResolution?.resolvedFileName).toBe(
+      targetPath,
+    );
+    expect(
+      metricCount(
+        metrics.snapshot(),
+        'module-resolution-request',
+        'typescript',
+      ),
+    ).toBe(2);
   });
 
   it('caches successful and null TypeScript results and Oxc results by cell', () => {

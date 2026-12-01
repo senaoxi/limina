@@ -9,6 +9,7 @@ import type {
 } from './contracts';
 import { analysisHash } from './identity';
 import type { NativeAnalysisCache } from './native-cache';
+import { analysisRecordEntries } from './record-iteration';
 import type { SemanticState } from './semantic-state';
 import { occurrenceKey } from './semantic-state';
 import { observeTypeEnvironment } from './type-environment';
@@ -33,7 +34,10 @@ function sources(options: CaptureOptions): Record<string, string | null> {
 }
 function sourceId(options: CaptureOptions, file: string): string | null {
   const importerId = analysisHash([options.state.contextId, file]);
-  return options.cache.importers[importerId] === undefined ? null : importerId;
+  return options.cache.borrowedProjectRecords.importers[importerId] ===
+    undefined
+    ? null
+    : importerId;
 }
 export function isCompleteImporter(importer: ImporterRecord): boolean {
   return (
@@ -59,18 +63,26 @@ export function createContextRecord(
 ): NativeContextRecord {
   const { project, state, cache } = options;
   const environment = observeTypeEnvironment(project, cache.inputs);
-  const importers = Object.values(cache.importers).filter(
-    (importer) => importer.contextId === state.contextId,
-  );
-  const queryIds = Object.entries(cache.queries)
+  const importers = Iterator.from(
+    analysisRecordEntries(cache.borrowedProjectRecords.importers),
+  )
+    .map(([, importer]) => importer)
+    .filter((importer) => importer.contextId === state.contextId)
+    .toArray();
+  const queryIds = Iterator.from(
+    analysisRecordEntries(cache.borrowedProjectRecords.queries),
+  )
     .filter(([, query]) => query.contextId === state.contextId)
-    .map(([id]) => id);
+    .map(([id]) => id)
+    .toArray();
   const dependencies = new Map(
     [
       ...environment.dependencies,
       ...options.compilerInputs,
       ...importers.flatMap((item) => item.dependencies),
-      ...queryIds.flatMap((id) => cache.queries[id].dependencies),
+      ...queryIds.flatMap(
+        (id) => cache.borrowedProjectRecords.queries[id].dependencies,
+      ),
       ...state.projectRecord.members.map((file) =>
         cache.inputs.observe(file, 'content'),
       ),
@@ -106,7 +118,10 @@ export function createContextRecord(
         Object.hasOwn(sourceRecords, file),
       ),
       importers.every(isCompleteImporter),
-      queryIds.every((id) => cache.queries[id].coverage === 'complete'),
+      queryIds.every(
+        (id) =>
+          cache.borrowedProjectRecords.queries[id].coverage === 'complete',
+      ),
     ].every(Boolean),
   };
 }

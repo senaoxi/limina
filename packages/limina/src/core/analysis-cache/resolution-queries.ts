@@ -1,7 +1,9 @@
 import { withoutAnalysisReads } from '#utils/analysis-input';
+import { isPlainRecord } from '#utils/values';
 import type ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type {
   AnalysisCacheMetrics,
   InputDependency,
@@ -35,6 +37,8 @@ export type ResolutionQuery<T> = {
   observeSource?: boolean;
 } & (ResolutionQueryBinding<T> | { prepare(): ResolutionQueryBinding<T> });
 interface QueryOptions {
+  records?: Record<string, ResolutionRecord>;
+  write?(id: string, value: ResolutionRecord, isBorrowed?: true): void;
   inputs: AnalysisInputs;
   previous: Record<string, ResolutionRecord>;
   metrics: AnalysisCacheMetrics;
@@ -45,13 +49,36 @@ interface QueryOptions {
 
 type ResolutionRejection = string | { dependency: InputDependency };
 
-function plainResolution(raw: unknown): { value: unknown; complete: boolean } {
+function plainResolution(
+  raw: unknown,
+  paths: Map<string, string>,
+): { value: unknown; complete: boolean } {
   let isComplete = true;
   const encoded = JSON.stringify(raw, (key, value) => {
     if (key === 'file') isComplete = false;
     return key === 'file' ? undefined : value;
   });
-  return { value: JSON.parse(encoded), complete: isComplete };
+  const value: unknown = JSON.parse(encoded);
+  if (isPlainRecord(value)) {
+    shareLookupPaths(value.failedLookupLocations, paths);
+    shareLookupPaths(value.affectingLocations, paths);
+  }
+  return { value, complete: isComplete };
+}
+
+// Each query owns its result and its ordered lookup lists. The path text in
+// those lists can repeat thousands of times across independent resolutions.
+function shareLookupPaths(
+  locations: unknown,
+  paths: Map<string, string>,
+): void {
+  if (!Array.isArray(locations)) return;
+  for (const [index, path] of locations.entries()) {
+    if (typeof path !== 'string') continue;
+    const known = paths.get(path);
+    if (known === undefined) paths.set(path, path);
+    else locations[index] = known;
+  }
 }
 
 function resolutionOwners(
@@ -68,11 +95,13 @@ function resolutionOwners(
 
 export class ResolutionQueries {
   readonly #options: QueryOptions;
+  readonly #lookupPaths = new Map<string, string>();
   readonly #byContext = new Map<string, Map<string, Set<string>>>();
-  readonly records: Record<string, ResolutionRecord> = {};
+  readonly records: Record<string, ResolutionRecord>;
   readonly retained: Set<string> = new Set<string>();
   constructor(options: QueryOptions) {
     this.#options = options;
+    this.records = options.records ?? {};
   }
 
   #subscribe(contextId: string, file: string, id: string): void {
@@ -143,9 +172,9 @@ export class ResolutionQueries {
     const raw =
       query.receipts === undefined ? resolve() : withoutAnalysisReads(resolve);
     trace.raw(raw);
-    const plain = plainResolution(raw);
+    const plain = plainResolution(raw, this.#lookupPaths);
     const targetOwners = query.owners && resolutionOwners(raw, query.owners);
-    this.records[id] = {
+    const record: ResolutionRecord = {
       contextId: query.contextId,
       file: query.file,
       request: query.identity,
@@ -154,7 +183,9 @@ export class ResolutionQueries {
       dependencies: trace.dependencies.values().toArray(),
       coverage: trace.complete && plain.complete ? 'complete' : 'unknown',
     };
-    this.#options.inputs.consume(this.records[id].dependencies);
+    if (this.#options.write) this.#options.write(id, record);
+    else this.records[id] = record;
+    this.#options.inputs.consume(record.dependencies);
     return raw;
   }
 
@@ -173,7 +204,7 @@ export class ResolutionQueries {
   }
 
   #previous<T>(query: ResolutionQuery<T>, id: string): T {
-    const old = this.#options.previous[id];
+    const old = readAnalysisRecord(this.#options.previous, id);
     if (this.#options.dirty.has(id) || this.#options.inputs.toolchainChanged) {
       recordCacheMiss(
         'native-resolution',
@@ -254,7 +285,8 @@ export class ResolutionQueries {
   restore(id: string, record: ResolutionRecord): void {
     this.#subscribe(record.contextId, record.file, id);
     this.#options.inputs.consume(record.dependencies);
-    this.records[id] = record;
+    if (this.#options.write) this.#options.write(id, record, true);
+    else this.records[id] = record;
   }
 
   query<T>(query: ResolutionQuery<T>): T {

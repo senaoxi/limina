@@ -2,6 +2,11 @@ export function uniqueValues<T>(values: Iterable<T>): T[] {
   return [...new Set(values)];
 }
 
+export function appendRecords<T>(target: T[], source: readonly T[]): void {
+  const length = source.length;
+  for (let index = 0; index < length; index++) target.push(source[index]!);
+}
+
 export function compareCodeUnits(left: string, right: string): number {
   if (left === right) return 0;
   return left < right ? -1 : 1;

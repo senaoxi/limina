@@ -27,6 +27,9 @@ import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { createCheckCounter } from '../execution/stats';
 import { addTypecheckParityProblems } from '../graph-check/dts-typecheck-parity';
 import type { GraphFinding } from '../graph-check/findings';
+import * as graphPhases from '../graph-check/phases';
+import { isRunGraphCheckImpl } from '../graph-check/runner';
+import * as runtimeGovernance from '../graph-check/runtime-dependency-governance';
 import { GraphLogger } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
@@ -2770,6 +2773,52 @@ describe('runGraphCheck graph rules', () => {
       try {
         await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(field);
       } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'reports reference reduction errors in phase order (late preparation failure: %s)',
+    async (failSecondProject) => {
+      const fixture = await createFixture(createLocalBoundaryFiles({}));
+      const preflight = new LiminaPreflightManager({ config: fixture.config });
+      try {
+        await preflight.ensureGeneratedGraph();
+        const facts = preflight.providers.facts;
+        const collect = facts.prepareSemanticProjectDependencies.bind(facts);
+        const preparationError = new Error('second project unavailable');
+        const referenceError = new Error('reference governance failed');
+        const prepared = vi.spyOn(facts, 'prepareSemanticProjectDependencies');
+        prepared.mockImplementation((request) => {
+          if (failSecondProject && prepared.mock.calls.length === 2)
+            throw preparationError;
+          return collect(request);
+        });
+        vi.spyOn(
+          runtimeGovernance,
+          'recordRuntimeDependencyGovernance',
+        ).mockImplementation(() => {
+          throw referenceError;
+        });
+        const route = vi.spyOn(graphPhases, 'runGraphRoutePhase');
+        const projectReferences = vi.spyOn(
+          graphPhases,
+          'runProjectReferencePhase',
+        );
+        const completeness = vi.spyOn(
+          graphPhases,
+          'runReferenceCompletenessPhase',
+        );
+
+        await expect(
+          isRunGraphCheckImpl(fixture.config, { preflight }),
+        ).rejects.toBe(failSecondProject ? preparationError : referenceError);
+        expect(prepared).toHaveBeenCalledTimes(2);
+        for (const phase of [route, projectReferences, completeness])
+          expect(phase).toHaveBeenCalledTimes(failSecondProject ? 0 : 1);
+      } finally {
+        preflight.dispose();
         await fixture.cleanup();
       }
     },

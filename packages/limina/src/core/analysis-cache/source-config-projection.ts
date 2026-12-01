@@ -5,6 +5,7 @@ import {
   type ResolvedConfigProjection,
   restoreResolvedConfig,
 } from '../../checker/resolved-config';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type {
   AnalysisSnapshot,
   DiscoveryRecord,
@@ -194,7 +195,7 @@ export class SourceConfigProjectionCache {
   }
 
   recordAuthority(file: string, authority: SourceConfigAuthority): boolean {
-    const prior = this.#previous?.sourceConfigs[file];
+    const prior = readAnalysisRecord(this.#previous?.sourceConfigs, file);
     const current = this.#records[file];
     this.#records[file] = {
       authority,
@@ -227,7 +228,7 @@ export class SourceConfigProjectionCache {
   ): { value: ResolvedConfigProjection; reads: EpochInputs } | undefined {
     const file = request.configPath;
     const target = this.#records[file];
-    const prior = this.#previous?.sourceConfigs[file];
+    const prior = readAnalysisRecord(this.#previous?.sourceConfigs, file);
     if (
       target === undefined ||
       prior === undefined ||
@@ -290,7 +291,7 @@ export class SourceConfigProjectionCache {
       observations,
     );
     target.projections[key] = retainData(
-      this.#previous?.sourceConfigs[file]?.projections[key],
+      readAnalysisRecord(this.#previous?.sourceConfigs, file)?.projections[key],
       { data, reads: observations, integrity },
     );
     return true;
@@ -300,7 +301,10 @@ export class SourceConfigProjectionCache {
     return Object.fromEntries(
       Object.entries(this.#records).map(([file, record]) => [
         file,
-        retainData(this.#previous?.sourceConfigs[file], record),
+        retainData(
+          readAnalysisRecord(this.#previous?.sourceConfigs, file),
+          record,
+        ),
       ]),
     );
   }

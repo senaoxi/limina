@@ -116,4 +116,11 @@ export class RuntimeSourceResolver {
     this.#bounded?.dispose();
     this.#bounded = undefined;
   }
+
+  releaseNativeContext(
+    isReleased: (context: TypeScriptSemanticDependencyContext) => boolean,
+  ): void {
+    if (this.#native !== undefined && isReleased(this.#native))
+      this.#native = undefined;
+  }
 }

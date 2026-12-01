@@ -1,3 +1,4 @@
+import { appendRecords } from '#utils/collections';
 import {
   nativeCollectionStatus,
   type NativeCollectionStatus,
@@ -7,6 +8,13 @@ import {
   type NativeReferenceProjection,
   projectNativeReferences,
 } from '../../domain/analysis/native-reference-projection';
+import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
+import {
+  archivedNativeAnalysisEntry,
+  type ArchivedNativeSnapshot,
+  isSameNativeAnalysisSnapshot,
+  packUnpublishedOutputEvidence,
+} from './native-analysis-payload';
 import type { DependencyAnalysisResult } from './types';
 
 export interface NativeAnalysisEvidence {
@@ -15,32 +23,100 @@ export interface NativeAnalysisEvidence {
   readonly referenceProjection: NativeReferenceProjection;
 }
 
+const archivedEntries = new WeakMap<
+  NativeAnalysisEvidence,
+  ArchivedNativeSnapshot
+>();
+
+export function archiveNativeAnalysisEntry(
+  snapshot: NativeEvidenceSnapshot,
+  archive: ArchivedNativeSnapshot,
+  collection: NativeCollectionStatus,
+): NativeAnalysisEvidence {
+  const entry = archivedNativeAnalysisEntry(archive, collection, snapshot);
+  archivedEntries.set(entry, archive);
+  return entry;
+}
+
+export function retainArchivedNativeAnalysis(
+  analysis: DependencyAnalysisResult,
+  archive: ArchivedNativeSnapshot,
+): void {
+  if (
+    analysis.nativeEvidence?.some(
+      (entry) => archivedEntries.get(entry) === archive,
+    )
+  )
+    return;
+  const snapshot = archive.readTransient();
+  if (
+    analysis.nativeEvidence?.some((entry) =>
+      isSameNativeAnalysisSnapshot(entry, snapshot),
+    )
+  )
+    return;
+  const collection = nativeCollectionStatus(snapshot);
+  (analysis.nativeEvidence ??= []).push(
+    archiveNativeAnalysisEntry(snapshot, archive, collection),
+  );
+  analysis.complete &&=
+    effectiveNativeCollection(analysis, () => snapshot, collection)
+      .compilationRelations === 'determined';
+}
+
+/**
+These graph paths leave the current preparation and expose raw proof roots.
+*/
+export function markPublishedNativeAnalysis(
+  analysis: DependencyAnalysisResult,
+  caches: ProjectDependencyCaches,
+): void {
+  const { nativeObservations } = caches;
+  if (nativeObservations === undefined) return;
+  const evidence = analysis.nativeEvidence ?? [];
+  for (const entry of evidence) {
+    const property = Object.getOwnPropertyDescriptor(entry, 'snapshot');
+    if (property !== undefined && 'value' in property)
+      nativeObservations.markPublished(
+        property.value as NativeEvidenceSnapshot,
+      );
+  }
+}
+
 /**
 Keep original records independently of filtering/decisions in legacy views.
 */
 export function retainNativeAnalysis(
   analysis: DependencyAnalysisResult | undefined,
   snapshot: NativeEvidenceSnapshot | undefined,
+  unpublishedOutputConfig?: string,
 ): void {
   if (analysis === undefined || snapshot === undefined) return;
-  appendNativeAnalysis(analysis, snapshot);
-}
-
-function appendNativeAnalysis(
-  analysis: DependencyAnalysisResult,
-  snapshot: NativeEvidenceSnapshot,
-): void {
   const collected = nativeCollectionStatus(snapshot);
   analysis.nativeEvidence ??= [];
-  if (analysis.nativeEvidence.some((entry) => entry.snapshot === snapshot))
+  if (
+    analysis.nativeEvidence.some((entry) =>
+      isSameNativeAnalysisSnapshot(entry, snapshot),
+    )
+  )
     return;
-  analysis.nativeEvidence.push({
-    snapshot,
-    collection: collected,
-    referenceProjection: projectNativeReferences(snapshot),
-  });
+  const packed =
+    unpublishedOutputConfig === undefined
+      ? undefined
+      : packUnpublishedOutputEvidence(
+          snapshot,
+          collected,
+          unpublishedOutputConfig,
+        );
+  analysis.nativeEvidence.push(
+    packed ?? {
+      snapshot,
+      collection: collected,
+      referenceProjection: projectNativeReferences(snapshot),
+    },
+  );
   analysis.complete &&=
-    effectiveNativeCollection(analysis, snapshot, collected)
+    effectiveNativeCollection(analysis, () => snapshot, collected)
       .compilationRelations === 'determined';
 }
 
@@ -49,34 +125,30 @@ export function mergeNativeAnalysis(
   source: DependencyAnalysisResult,
 ): void {
   if (source.unresolvedDependencies?.length)
-    (target.unresolvedDependencies ??= []).push(
-      ...source.unresolvedDependencies,
+    appendRecords(
+      (target.unresolvedDependencies ??= []),
+      source.unresolvedDependencies,
     );
-  (target.declarationEvidence ??= []).push(
-    ...(source.declarationEvidence ?? []),
+  appendRecords(
+    (target.declarationEvidence ??= []),
+    source.declarationEvidence ?? [],
   );
   if (source.inactiveDeclarationRequests?.length)
-    (target.inactiveDeclarationRequests ??= []).push(
-      ...source.inactiveDeclarationRequests,
+    appendRecords(
+      (target.inactiveDeclarationRequests ??= []),
+      source.inactiveDeclarationRequests,
     );
-  (target.declarationContexts ??= []).push(
-    ...(source.declarationContexts ?? []),
+  appendRecords(
+    (target.declarationContexts ??= []),
+    source.declarationContexts ?? [],
   );
   if (source.packageRequests?.length)
-    (target.packageRequests ??= []).push(...source.packageRequests);
-  target.facts.push(...source.facts);
-  target.diagnostics.push(...source.diagnostics);
+    appendRecords((target.packageRequests ??= []), source.packageRequests);
+  appendRecords(target.facts, source.facts);
+  appendRecords(target.diagnostics, source.diagnostics);
   target.complete &&= source.complete;
-  appendNativeAssessments(target, source);
-}
-
-function appendNativeAssessments(
-  target: DependencyAnalysisResult,
-  source: DependencyAnalysisResult,
-) {
-  if (source.nativeEvidence === undefined) return;
-  target.nativeEvidence ??= [];
-  target.nativeEvidence.push(...source.nativeEvidence);
+  if (source.nativeEvidence !== undefined)
+    appendRecords((target.nativeEvidence ??= []), source.nativeEvidence);
 }
 
 /** Raw observation completeness remains available on each snapshot. A proved
@@ -84,7 +156,7 @@ function appendNativeAssessments(
  * Program only. Failures and unbound gaps retain their original meaning. */
 export function effectiveNativeCollection(
   analysis: DependencyAnalysisResult,
-  snapshot: NativeEvidenceSnapshot,
+  readSnapshot: () => NativeEvidenceSnapshot,
   collected: NativeCollectionStatus,
 ): NativeCollectionStatus {
   if (
@@ -95,7 +167,7 @@ export function effectiveNativeCollection(
     return collected;
   const inactive = new Set(analysis.inactiveDeclarationRequests);
   const unknown = new Set(collected.undeterminedObligationIds);
-  for (const obligation of snapshot.obligations)
+  for (const obligation of readSnapshot().obligations)
     if (
       obligation.requestIds.length > 0 &&
       obligation.requestIds.every((id) => inactive.has(id))

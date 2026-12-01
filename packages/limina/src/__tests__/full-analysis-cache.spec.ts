@@ -2104,7 +2104,33 @@ try {
       identity: 'fixture',
       configVersion: 'fixture-config',
     });
-    await store.publish(analyze(project).cache);
+    const cache = new NativeAnalysisCache(
+      'fixture',
+      undefined,
+      'fixture-config',
+    );
+    const live = createBoundedTypeScriptSemanticContext(project, {
+      analysisCache: cache,
+    });
+    const projection = {
+      fileNames: project.fileNames,
+      compilerOptions: project.options,
+      extensions: [],
+    };
+    const source = f.file('src/a.ts');
+    const liveFacts = projectNativeReferenceFacts(live, projection)!;
+    const liveRequest = live.getNativeFileRequests!(source)[0]!;
+    liveRequest.record.specifier = './changed.js';
+    liveRequest.record.locator.occurrence = -1;
+    expect(liveFacts.dependencies[0]?.importRecord).toMatchObject({
+      specifier: '../support/first.js',
+      locator: { occurrence: 0 },
+    });
+    expect(live.getNativeFileRequests!(source)[0]?.record).toEqual(
+      liveFacts.dependencies[0]?.importRecord,
+    );
+    live.dispose();
+    await store.publish(cache);
     const persisted = parseAnalysisSnapshot(
       readStoredAnalysisSnapshot(store.path),
       'fixture',
@@ -2117,11 +2143,8 @@ try {
     const importers = vi.spyOn(restored, 'getNativeFileRequests');
     const legacyRecords = vi.spyOn(restored, 'getImportRecords');
     const legacyFacts = vi.spyOn(restored, 'getDependencyFact');
-    const facts = projectNativeReferenceFacts(restored, {
-      fileNames: project.fileNames,
-      compilerOptions: project.options,
-      extensions: [],
-    })!;
+    const facts = projectNativeReferenceFacts(restored, projection)!;
+    expect(facts).toEqual(liveFacts);
     expect(facts.dependencies.map((row) => row.importRecord.specifier)).toEqual(
       ['../support/first.js', './second.js', './first.js'],
     );
@@ -2136,6 +2159,12 @@ try {
       facts.ownershipInputs.map((row) => row.importRecord.filePath),
     ).toEqual([f.file('src/a.ts')]);
     expect(facts.referenceInputs).toEqual([]);
+
+    const replayed = restored.getNativeFileRequests!(source)[0]!;
+    replayed.record.locator.occurrence = -1;
+    expect(restored.getNativeFileRequests!(source)[0]?.record).toEqual(
+      facts.dependencies[0]?.importRecord,
+    );
   });
 
   it('recomputes graph and materializes deleted artifacts from a clean facts snapshot', () => {

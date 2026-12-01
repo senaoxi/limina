@@ -1,6 +1,7 @@
 import { configFileStamp } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type {
   AnalysisCacheMetrics,
   AnalysisInput,
@@ -17,6 +18,7 @@ import {
   observedFile,
   readInput,
 } from './input-state';
+import { analysisRecordEntries } from './record-iteration';
 
 export class AnalysisInputs {
   #nativeConsumed = false;
@@ -26,7 +28,10 @@ export class AnalysisInputs {
   readonly #mtimes = new Map<string, number | undefined>();
   #drift: string | undefined;
   readonly #observations = new Map<string, unknown>();
-  readonly #dependencies = new Map<string, InputDependency>();
+  readonly #dependencies = new Map<
+    string,
+    InputDependency | Map<string, InputDependency>
+  >();
   readonly #consumed = new Map<string, string>();
   readonly records: Record<string, AnalysisInput> = {};
   toolchainChanged = false;
@@ -54,7 +59,8 @@ export class AnalysisInputs {
     if (!['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(kind))
       return previous;
     const binding = this.observe(path, 'binding');
-    return this.previous[binding.inputId]?.version === binding.expectedVersion
+    return readAnalysisRecord(this.previous, binding.inputId)?.version ===
+      binding.expectedVersion
       ? previous
       : undefined;
   }
@@ -207,11 +213,26 @@ export class AnalysisInputs {
   }
 
   #dependency(inputId: string, expectedVersion: string): InputDependency {
-    const key = `${inputId}:${expectedVersion}`;
-    const prior = this.#dependencies.get(key);
+    const versions = this.#dependencies.get(inputId);
+    const prior =
+      versions instanceof Map
+        ? versions.get(expectedVersion)
+        : versions?.expectedVersion === expectedVersion
+          ? versions
+          : undefined;
     if (prior !== undefined) return prior;
     const value = Object.freeze({ inputId, expectedVersion });
-    this.#dependencies.set(key, value);
+    if (versions instanceof Map) versions.set(expectedVersion, value);
+    else
+      this.#dependencies.set(
+        inputId,
+        versions === undefined
+          ? value
+          : new Map([
+              [versions.expectedVersion, versions],
+              [expectedVersion, value],
+            ]),
+      );
     return value;
   }
   sourceDigest(filePath: string): string {
@@ -272,8 +293,9 @@ export class AnalysisInputs {
         mtime !== undefined &&
         (this.#baseline !== undefined ||
           this.#liveConfigTimes?.get(normalized) === mtime) &&
-        this.previous[binding.inputId]?.version === binding.expectedVersion &&
-        this.previous[dependency.inputId]?.version ===
+        readAnalysisRecord(this.previous, binding.inputId)?.version ===
+          binding.expectedVersion &&
+        readAnalysisRecord(this.previous, dependency.inputId)?.version ===
           dependency.expectedVersion
       );
     });
@@ -282,7 +304,11 @@ export class AnalysisInputs {
   observe(filePath: string, kind: InputKind): InputDependency {
     const path = normalizeAbsolutePath(filePath);
     const inputId = JSON.stringify(['physical', kind, path]);
-    this.records[inputId] ??= this.#read(path, kind, this.previous[inputId]);
+    this.records[inputId] ??= this.#read(
+      path,
+      kind,
+      readAnalysisRecord(this.previous, inputId),
+    );
     return this.#dependency(inputId, this.records[inputId].version);
   }
 
@@ -303,7 +329,8 @@ export class AnalysisInputs {
     }
     this.#observeMtime(path, options.beforeMtime);
     this.#assertConsumed(path, inputId, next.version);
-    const prior = this.records[inputId] ?? this.previous[inputId];
+    const prior =
+      this.records[inputId] ?? readAnalysisRecord(this.previous, inputId);
     this.records[inputId] = retainedInput(prior, next);
     return this.#dependency(inputId, next.version);
   }
@@ -336,9 +363,9 @@ export class AnalysisInputs {
       const stamp = source.#sourceStamps.get(path);
       if (stamp !== undefined) this.#recordSourceStamp(path, stamp);
     }
-    this.#checkBytes(this.previous[inputId], observed);
+    this.#checkBytes(readAnalysisRecord(this.previous, inputId), observed);
     this.records[inputId] = retainedInput(
-      current ?? this.previous[inputId],
+      current ?? readAnalysisRecord(this.previous, inputId),
       observed,
     );
   }
@@ -353,8 +380,9 @@ export class AnalysisInputs {
       kind: 'bytes',
       version,
     };
-    this.#checkBytes(this.previous[inputId], next);
-    const prior = this.records[inputId] ?? this.previous[inputId];
+    this.#checkBytes(readAnalysisRecord(this.previous, inputId), next);
+    const prior =
+      this.records[inputId] ?? readAnalysisRecord(this.previous, inputId);
     this.records[inputId] = retainedInput(prior, next);
     return this.#dependency(inputId, version);
   }
@@ -393,7 +421,7 @@ export class AnalysisInputs {
     const current = this.records[dependency.inputId];
     if (current !== undefined)
       return current.version === dependency.expectedVersion;
-    const input = this.previous[dependency.inputId];
+    const input = readAnalysisRecord(this.previous, dependency.inputId);
     return (
       input !== undefined &&
       this.observe(input.path, input.kind).expectedVersion ===
@@ -403,7 +431,7 @@ export class AnalysisInputs {
 
   validatePrevious(): void {
     new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
-      for (const input of Object.values(this.previous))
+      for (const [, input] of analysisRecordEntries(this.previous))
         this.observe(input.path, input.kind);
     });
   }

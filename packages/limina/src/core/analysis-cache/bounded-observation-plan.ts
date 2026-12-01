@@ -5,6 +5,7 @@ import { effectiveCompilerOptions } from '../typescript-semantic/compiler-option
 import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import { readAnalysisRecord } from './analysis-record-origin';
 import { hasValidBoundedContext } from './bounded-context-validity';
 import { isCompleteImporter } from './context-capture';
 import { hasCurrentTypeEnvironment } from './context-environment';
@@ -99,8 +100,8 @@ function qualifiedPrevious(
     return undefined;
   const previous = cache.previous;
   const contextId = nativeContextId(project);
-  const record = previous.contexts[contextId];
-  const state = previous.projects[contextId];
+  const record = readAnalysisRecord(previous.contexts, contextId);
+  const state = readAnalysisRecord(previous.projects, contextId);
   if (
     state === undefined ||
     !hasCompleteBoundedRecord(record) ||
@@ -285,7 +286,8 @@ function currentQueries(
 ): Set<string> | undefined {
   const clean = new Set<string>();
   for (const id of candidate.record.queryIds) {
-    const query = candidate.previous.queries[id];
+    const query = readAnalysisRecord(candidate.previous.queries, id);
+    if (query === undefined) return undefined;
     if (
       query.coverage === 'complete' &&
       hasResolutionReceipt(query) &&
@@ -317,8 +319,10 @@ export function planBoundedObservation(
   const cleanQueryIds = currentQueries(cache, candidate, sources);
   if (cleanQueryIds === undefined) return undefined;
   for (const [file, id] of Object.entries(record.sources)) {
-    const importer = previous.importers[id!];
+    const importer =
+      id === null ? undefined : readAnalysisRecord(previous.importers, id);
     if (
+      importer === undefined ||
       cache.invalidation.syntaxDirty.has(id!) ||
       cache.invalidation.semanticDirty.has(id!) ||
       !isCompleteImporter(importer) ||

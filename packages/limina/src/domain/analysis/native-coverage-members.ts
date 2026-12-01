@@ -1,94 +1,217 @@
 import type {
   NativeFileIdentity,
+  SourceConfigCoverageIndex,
   SourceConfigEnumeration,
 } from './native-coverage';
 import { isPublishedNativeData } from './native-evidence-freeze';
 
-type Enumeration = Extract<SourceConfigEnumeration, { state: 'enumerated' }>;
-const members = new WeakMap<Enumeration, CoverageMembers>();
+type FileKey = (file: string) => string;
+
+interface SelectedConfig {
+  readonly position: number;
+  readonly enumeration: SourceConfigEnumeration | undefined;
+  readonly gaps: readonly string[];
+}
+
+interface Candidate {
+  readonly config: SelectedConfig;
+  readonly matches: NativeFileIdentity[];
+}
+
+interface ConfigSelection {
+  readonly configurations: readonly SelectedConfig[];
+  readonly universeGaps: readonly string[];
+}
+
+interface CoverageCandidates {
+  readonly universeGaps: readonly string[];
+  readonly candidates: Iterable<Candidate>;
+}
+
+const publishedMembers = new WeakMap<
+  SourceConfigCoverageIndex,
+  CoverageMembers
+>();
+
+export function hasVerifiedIdentity(
+  file: NativeFileIdentity,
+  version: string,
+): boolean {
+  return (
+    file.physical.state === 'verified' && file.physical.inputVersion === version
+  );
+}
 
 /**
-A derived view of one privately published enumeration, never file authority.
+A derived view of privately published coverage, never file authority.
 */
-export function publishedCoverageMembers(
-  config: SourceConfigEnumeration,
-): CoverageMembers | undefined {
-  if (config.state !== 'enumerated' || !isPublishedNativeData(config))
-    return undefined;
-  let view = members.get(config);
-  if (view === undefined) {
-    view = new CoverageMembers(config);
-    members.set(config, view);
+export function coverageCandidates(
+  index: SourceConfigCoverageIndex,
+  target: NativeFileIdentity,
+  fileKey: FileKey,
+): CoverageCandidates {
+  if (!isPublishedNativeData(index)) {
+    const { configurations, universeGaps } = selectConfigurations(index);
+    return {
+      universeGaps,
+      candidates: scanCandidates(configurations, target, fileKey),
+    };
   }
-  return view;
+  let view = publishedMembers.get(index);
+  if (view === undefined) {
+    view = new CoverageMembers(index);
+    publishedMembers.set(index, view);
+  }
+  return {
+    universeGaps: view.universeGaps,
+    candidates: view.candidates(target, fileKey),
+  };
 }
 
 class CoverageMembers {
-  readonly #compilerMembers = new Map<
-    (file: string) => string,
-    Map<string, NativeFileIdentity[]>
-  >();
-  readonly #members: readonly NativeFileIdentity[];
-  readonly #version: string;
-  readonly hasCurrentIdentities: boolean;
+  readonly #compilerMembers = new WeakMap<FileKey, Map<string, Candidate[]>>();
+  readonly #configurations: readonly SelectedConfig[];
+  readonly #gapCandidates: readonly Candidate[];
+  readonly universeGaps: readonly string[];
 
-  constructor(config: Enumeration) {
-    this.#version = config.inputVersion;
-    this.#members = config.members;
-    this.hasCurrentIdentities = config.members.every(
-      (file) =>
-        file.physical.state === 'verified' &&
-        file.physical.inputVersion === this.#version,
-    );
+  constructor(index: SourceConfigCoverageIndex) {
+    const { universeGaps, configurations } = selectConfigurations(index);
+    this.universeGaps = universeGaps;
+    this.#configurations = configurations;
+    this.#gapCandidates = configurations
+      .filter(
+        ({ enumeration, gaps }) =>
+          gaps.length > 0 || enumeration?.state === 'failed',
+      )
+      .map((config) => ({ config, matches: [] }));
   }
 
-  #entries(
+  candidates(
     target: NativeFileIdentity,
-    fileKey: (file: string) => string,
-  ): readonly NativeFileIdentity[] {
-    let index = this.#compilerMembers.get(fileKey);
-    if (index === undefined) {
-      index = new Map();
-      for (const member of this.#members) {
-        const key = fileKey(member.lexicalPath);
-        const entries = index.get(key) ?? [];
-        entries.push(member);
-        index.set(key, entries);
-      }
-      this.#compilerMembers.set(fileKey, index);
+    fileKey: FileKey,
+  ): Iterable<Candidate> {
+    if (target.physical.state !== 'verified') return this.#gapCandidates;
+    let members = this.#compilerMembers.get(fileKey);
+    if (members === undefined) {
+      members = indexCompilerMembers(this.#configurations, fileKey);
+      this.#compilerMembers.set(fileKey, members);
     }
-    return index.get(fileKey(target.lexicalPath)) ?? [];
+    const matches = members.get(fileKey(target.lexicalPath));
+    if (matches === undefined) return this.#gapCandidates;
+    return this.#gapCandidates.length === 0
+      ? matches
+      : mergeCandidates(this.#gapCandidates, matches);
   }
+}
 
-  compilerMatch(
-    target: NativeFileIdentity,
-    fileKey: (file: string) => string,
-  ): NativeFileIdentity | undefined {
-    if (
-      target.physical.state !== 'verified' ||
-      target.physical.inputVersion !== this.#version
+function selectConfigurations(
+  index: SourceConfigCoverageIndex,
+): ConfigSelection {
+  const isCurrent = index.universe.inputVersion === index.inputVersion;
+  const ids = new Set(index.universe.sourceConfigIds);
+  const observed = new Map<string, SourceConfigEnumeration | null>();
+  if (isCurrent && ids.size > 0) {
+    for (const config of index.configurations) {
+      if (config === undefined || config.inputVersion !== index.inputVersion)
+        continue;
+      const id = config.configId;
+      if (ids.has(id)) observed.set(id, observed.has(id) ? null : config);
+    }
+  }
+  const universeGaps: string[] = [];
+  if (!isCurrent) universeGaps.push('universe-input-drift');
+  else if (index.universe.discovery !== 'closed')
+    universeGaps.push('discovery-open');
+  if (ids.size !== index.universe.sourceConfigIds.length)
+    universeGaps.push('duplicate-universe-member');
+  const configurations = ids
+    .values()
+    .map((id, position) => {
+      const enumeration = observed.get(id) ?? undefined;
+      return {
+        position,
+        enumeration,
+        gaps: configGaps(id, enumeration, index.inputVersion),
+      };
+    })
+    .toArray();
+  return { universeGaps, configurations };
+}
+
+function configGaps(
+  id: string,
+  enumeration: SourceConfigEnumeration | undefined,
+  version: string,
+): string[] {
+  if (enumeration === undefined) return [`config-unavailable:${id}`];
+  if (enumeration.state === 'failed') return [];
+  const gaps: string[] = [];
+  if (
+    enumeration.members.some((member) => !hasVerifiedIdentity(member, version))
+  )
+    gaps.push('member-identity-unavailable');
+  if (!enumeration.complete) gaps.push('member-enumeration-open');
+  return gaps;
+}
+
+function indexCompilerMembers(
+  configurations: readonly SelectedConfig[],
+  fileKey: FileKey,
+) {
+  const index = new Map<string, Candidate[]>();
+  for (const config of configurations) {
+    if (config.enumeration?.state !== 'enumerated') continue;
+    for (const member of config.enumeration.members) {
+      if (member.physical.state !== 'verified') continue;
+      const key = fileKey(member.lexicalPath);
+      const candidates = index.get(key);
+      const prior = candidates?.at(-1);
+      if (prior?.config === config) prior.matches.push(member);
+      else if (candidates === undefined)
+        index.set(key, [{ config, matches: [member] }]);
+      else candidates.push({ config, matches: [member] });
+    }
+  }
+  return index;
+}
+
+function* scanCandidates(
+  configurations: readonly SelectedConfig[],
+  target: NativeFileIdentity,
+  fileKey: FileKey,
+): Iterable<Candidate> {
+  const targetKey =
+    target.physical.state === 'verified'
+      ? fileKey(target.lexicalPath)
+      : undefined;
+  for (const config of configurations) {
+    const matches =
+      targetKey !== undefined && config.enumeration?.state === 'enumerated'
+        ? config.enumeration.members.filter(
+            (member) =>
+              member.physical.state === 'verified' &&
+              fileKey(member.lexicalPath) === targetKey,
+          )
+        : [];
+    yield { config, matches };
+  }
+}
+
+function* mergeCandidates(
+  gaps: readonly Candidate[],
+  matches: readonly Candidate[],
+): Iterable<Candidate> {
+  let matchIndex = 0;
+  for (const gap of gaps) {
+    const position = gap.config.position;
+    while (
+      matchIndex < matches.length &&
+      matches[matchIndex]!.config.position < position
     )
-      return undefined;
-    const physical = target.physical;
-    return this.#entries(target, fileKey).find(
-      (member) =>
-        member.physical.state === 'verified' &&
-        member.physical.inputVersion === this.#version &&
-        member.physical.canonicalId === physical.canonicalId,
-    );
+      yield matches[matchIndex++]!;
+    if (matches[matchIndex]?.config.position === position)
+      yield matches[matchIndex++]!;
+    else yield gap;
   }
-
-  hasConflict(
-    target: NativeFileIdentity,
-    fileKey: (file: string) => string,
-  ): boolean {
-    const physical = target.physical;
-    if (physical.state !== 'verified') return false;
-    // Stale bindings still conflict, although they cannot grant membership.
-    return this.#entries(target, fileKey).some(
-      (member) =>
-        member.physical.state === 'verified' &&
-        member.physical.canonicalId !== physical.canonicalId,
-    );
-  }
+  while (matchIndex < matches.length) yield matches[matchIndex++]!;
 }
