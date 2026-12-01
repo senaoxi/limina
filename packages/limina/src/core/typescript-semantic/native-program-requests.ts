@@ -21,7 +21,8 @@ export interface NativeModuleObservation {
 
 export class NativeProgramRequests {
   readonly #entries = new Map<string, NativeRequestResult>();
-  readonly optionsBySource: Map<ts.SourceFile, ts.CompilerOptions> = new Map();
+  readonly optionsBySource: WeakMap<ts.SourceFile, ts.CompilerOptions> =
+    new WeakMap();
   readonly context: NativeEvidenceContext;
   readonly identities: NativeIdentityObservations;
 

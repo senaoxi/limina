@@ -238,6 +238,16 @@ export function cloneAnalysisSnapshot(
   shouldPreserveSharing = false,
 ): AnalysisSnapshot {
   const { header, configModules, ...records } = snapshot;
+  return {
+    ...structuredClone({ header, configModules }),
+    ...cloneAnalysisRecords(records, shouldPreserveSharing),
+  };
+}
+
+export function cloneAnalysisRecords(
+  records: Omit<AnalysisSnapshot, 'header' | 'configModules'>,
+  shouldPreserveSharing: boolean,
+): Omit<AnalysisSnapshot, 'header' | 'configModules'> {
   // Copy compact tagged values without serializing or compressing them. Receipt
   // parsing owns the tuples; opaque values and runtime identity order survive.
   const copies = shouldPreserveSharing
@@ -249,10 +259,10 @@ export function cloneAnalysisSnapshot(
     false,
     shouldPreserveSharing,
   );
-  return {
-    ...structuredClone({ header, configModules }),
-    ...decodeAnalysisRecords(encoded, false, shouldPreserveSharing),
-  } as AnalysisSnapshot;
+  return decodeAnalysisRecords(encoded, false, shouldPreserveSharing) as Omit<
+    AnalysisSnapshot,
+    'header' | 'configModules'
+  >;
 }
 function receiptList(
   value: unknown,

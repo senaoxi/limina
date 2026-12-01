@@ -5,8 +5,10 @@ import type {
   NativeRequest,
   NativeResolution,
 } from '../../domain/analysis/native-evidence';
+import { emptyNativeList } from '../../domain/analysis/native-evidence-freeze';
 import { nativeFingerprint } from './native-file-identity';
 import type { NativeIdentityObservations } from './native-identity-observations';
+import { retainSourceSpecifier } from './source-file-literals';
 
 export interface NativeRequestInput {
   pathSelection?: NativeResolution['pathSelection'];
@@ -88,7 +90,7 @@ export function nativeRequest(
     entry:
       sourceEntry(input, identities) ??
       compilerEntry(input, context.inputs.config),
-    specifier: input.name,
+    specifier: retainSourceSpecifier(input.name, input.source),
     resolutionMode: input.mode === undefined ? null : String(input.mode),
     predecessorId: null,
   };
@@ -140,6 +142,6 @@ function resolutionMetadata(input: NativeRequestInput) {
   return {
     externalLibrary: input.external ?? null,
     ...(input.packageId !== undefined && { packageId: input.packageId }),
-    rawRedirectEvidenceIds: input.redirects ?? [],
+    rawRedirectEvidenceIds: input.redirects ?? emptyNativeList,
   };
 }

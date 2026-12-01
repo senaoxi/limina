@@ -179,8 +179,9 @@ function nativeReceipt(
   output: TypeScriptSemanticProject,
   owners: Map<string, SourceProject>,
 ): OutputProjectionReceipt {
+  const restored = input.cache?.restoreContext(output);
   const context =
-    input.cache?.restoreContext(output) ??
+    restored ??
     createTypeScriptDependencyContext(output, {
       analysisCache: input.cache,
       metrics: input.metrics,
@@ -189,6 +190,7 @@ function nativeReceipt(
     retainNativeAnalysis(
       input.state.dependencyAnalysis,
       context.nativeEvidence,
+      restored === undefined ? output.configPath : undefined,
     );
     return {
       ...baseReceipt(input.project, output),

@@ -3,6 +3,7 @@ import { compareCodeUnits } from '#utils/collections';
 import type { CoreWorkItem } from '../../domain/analysis/core-collection';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
+import { NativeObservations } from '../project-dependencies/native-evidence-retention';
 import type { SemanticSourceRelation } from './types';
 
 export interface FrameworkInferenceAmbiguity {
@@ -74,7 +75,7 @@ export function beginCoreCollection(caches: ProjectDependencyCaches): void {
   caches.coreCollectionRun = undefined;
   caches.declarationContextPolicy = undefined;
   caches.referenceFacts?.clear();
-  caches.nativeObservations = new Map();
+  caches.nativeObservations = new NativeObservations();
   caches.sourceConfigCoverage = undefined;
   caches.supplementalAssessments = undefined;
   coreCollectionRun(caches);

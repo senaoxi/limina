@@ -1,6 +1,9 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
-import type { ImportRecord } from '../import-analysis/records';
+import {
+  freezeOwnedImportRecord,
+  type ImportRecord,
+} from '../import-analysis/records';
 import type {
   TypeScriptSemanticDependencyContext,
   TypeScriptSemanticResolution,
@@ -50,7 +53,10 @@ export class NativeDependencyContext
 {
   readonly #records = new Map<string, ImportRecord[]>();
   readonly #facts: Map<string, NativeDependencyFact>;
-  readonly #factsBySpan = new Map<string, NativeDependencyFact>();
+  readonly #fileSpanFacts = new Map<
+    string,
+    Map<string, NativeDependencyFact>
+  >();
   readonly #files: Set<string>;
   readonly #typeEntries: DeclarationEntry[];
   readonly #syntax: ReadonlyMap<string, FileDependencyFacts>;
@@ -76,18 +82,10 @@ export class NativeDependencyContext
 
   #registerRecords(entries: readonly NativeRequestRecord[]): void {
     for (const entry of entries) {
-      const { record } = entry;
+      const record = freezeOwnedImportRecord(entry.record);
       const records = this.#records.get(record.filePath) ?? [];
       records.push(record);
       this.#records.set(record.filePath, records);
-      const fact = this.#facts.get(createImportRecordIdentity(record));
-      if (fact !== undefined) {
-        for (const spanKey of nativeOccurrenceSpanKeys(record)) {
-          if (!this.#factsBySpan.has(spanKey)) {
-            this.#factsBySpan.set(spanKey, fact);
-          }
-        }
-      }
     }
   }
 
@@ -96,6 +94,25 @@ export class NativeDependencyContext
     if (fact === undefined)
       throw new Error('Occurrence was not observed in this Native context.');
     return fact;
+  }
+
+  #spanFactsForFile(
+    file: string,
+  ): ReadonlyMap<string, NativeDependencyFact> | undefined {
+    const prior = this.#fileSpanFacts.get(file);
+    if (prior !== undefined) return prior;
+    const records = this.#records.get(file);
+    if (records === undefined) return undefined;
+    const index = new Map<string, NativeDependencyFact>();
+    for (const record of records) {
+      const fact = this.#facts.get(createImportRecordIdentity(record));
+      if (fact === undefined) continue;
+      for (const key of nativeOccurrenceSpanKeys(record)) {
+        if (!index.has(key)) index.set(key, fact);
+      }
+    }
+    this.#fileSpanFacts.set(file, index);
+    return index;
   }
 
   getNativeFileRequests(file: string): readonly NativeFileRequest[] {
@@ -118,11 +135,26 @@ export class NativeDependencyContext
     return structuredClone(this.#fact(record));
   }
 
+  /**
+   * Bounded cache capture shares the context's immutable occurrence data.
+   */
+  *getCapturedDependencyFacts(
+    file: string,
+  ): Iterable<readonly [ImportRecord, NativeDependencyFact]> {
+    const records = this.#records.get(normalizeAbsolutePath(file)) ?? [];
+    for (const record of records) yield [record, this.#fact(record)];
+  }
+
   findDependencyFact(record: ImportRecord): NativeDependencyFact | undefined {
     const exact = this.#facts.get(createImportRecordIdentity(record));
     if (exact !== undefined) return structuredClone(exact);
-    for (const spanKey of nativeOccurrenceSpanKeys(record)) {
-      const matched = this.#factsBySpan.get(spanKey);
+    const keys = nativeOccurrenceSpanKeys(record);
+    if (keys.length === 0) return undefined;
+    const index = this.#spanFactsForFile(
+      normalizeAbsolutePath(record.filePath),
+    );
+    for (const spanKey of keys) {
+      const matched = index?.get(spanKey);
       if (matched !== undefined) return structuredClone(matched);
     }
     return undefined;

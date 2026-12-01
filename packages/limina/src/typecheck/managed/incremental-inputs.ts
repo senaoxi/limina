@@ -1,4 +1,5 @@
 import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
+import { readNativeAnalysisForConfigs } from '../../core/build-graph/native-analysis-payload';
 import { isDeclarationFile } from '../../core/import-graph/declaration-classifier';
 import { compilerFileKey } from '../../core/typescript-semantic/compiler-coverage';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
@@ -61,12 +62,19 @@ function collectContextInputs(
 
 export function collectIncrementalInputs(
   graph: PreparedTsconfigGraph,
+  configs: ReadonlySet<string>,
 ): Map<string, IncrementalInputs> {
   const consumers = new Map<string, IncrementalInputs>();
   const evidence = graph.dependencyAnalysis?.nativeEvidence ?? [];
-  for (const { snapshot } of evidence) {
+  for (const entry of evidence) {
+    const snapshot = readNativeAnalysisForConfigs(entry, configs);
+    if (snapshot === undefined) continue;
     for (const context of snapshot.contexts) {
-      if (context.authority.phase !== 'locked') continue;
+      if (
+        context.authority.phase !== 'locked' ||
+        !configs.has(context.inputs.config)
+      )
+        continue;
       const inputs = consumers.get(context.inputs.config) ?? {
         requiresFullCheck: false,
         declarations: new Set<string>(),

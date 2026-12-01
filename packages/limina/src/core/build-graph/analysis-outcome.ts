@@ -11,8 +11,14 @@ import { bindSupplementalCompilationContexts } from './compilation-projection';
 import {
   effectiveNativeCollection,
   type NativeAnalysisEvidence,
+  retainArchivedNativeAnalysis,
   retainNativeAnalysis,
 } from './native-analysis-evidence';
+import {
+  ArchivedNativeSnapshot,
+  nativeAnalysisContexts,
+  readNativeAnalysisSnapshot,
+} from './native-analysis-payload';
 import type { DependencyAnalysisResult } from './types';
 
 export interface AnalysisOutcome {
@@ -54,7 +60,7 @@ export function finishAnalysisOutcome(
     bindCurrentCompilationContexts(
       analysis.candidate,
       caches.nativeObservations
-        .values()
+        .retainedValues()
         .flatMap((snapshot) => snapshot.contexts)
         .toArray(),
     );
@@ -62,7 +68,11 @@ export function finishAnalysisOutcome(
   const graphTransaction = transactionSummary(analysis, caches, governance);
   const observations = coreObservations(analysis, core);
   const statuses = observations.map((item) =>
-    effectiveNativeCollection(analysis, item.snapshot, item.collection),
+    effectiveNativeCollection(
+      analysis,
+      () => readNativeAnalysisSnapshot(item),
+      item.collection,
+    ),
   );
   const compilationRelations = relationSummary(analysis, core, statuses);
   const facts = { core, governance, graphTransaction };
@@ -80,8 +90,12 @@ function retainCollectedEvidence(
   analysis: DependencyAnalysisResult,
   caches: ProjectDependencyCaches,
 ): void {
-  const snapshots = new Set(caches.nativeObservations?.values());
-  for (const snapshot of snapshots) retainNativeAnalysis(analysis, snapshot);
+  const snapshots = caches.nativeObservations?.retainedValues() ?? [];
+  for (const snapshot of snapshots) {
+    if (snapshot instanceof ArchivedNativeSnapshot)
+      retainArchivedNativeAnalysis(analysis, snapshot);
+    else retainNativeAnalysis(analysis, snapshot);
+  }
   retainCoreFacts(analysis, caches);
 }
 function retainCoreFacts(
@@ -90,7 +104,9 @@ function retainCoreFacts(
 ): void {
   const facts = caches.coreCollectionRun?.facts ?? [];
   const keys = new Set(analysis.facts.map(relationKey));
-  analysis.facts.push(...facts.filter((fact) => !keys.has(relationKey(fact))));
+  for (const fact of facts) {
+    if (!keys.has(relationKey(fact))) analysis.facts.push(fact);
+  }
 }
 function relationKey(fact: DependencyAnalysisResult['facts'][number]): string {
   return JSON.stringify([
@@ -161,7 +177,9 @@ function coreObservations(
 ): NativeAnalysisEvidence[] {
   const ids = new Set(core.entries.map((entry) => entry.configPath));
   return (analysis.nativeEvidence ?? []).filter((item) =>
-    item.snapshot.contexts.some((context) => ids.has(context.inputs.config)),
+    nativeAnalysisContexts(item).some((context) =>
+      ids.has(context.inputs.config),
+    ),
   );
 }
 function executionSummary(
@@ -172,8 +190,10 @@ function executionSummary(
   const hasCompletedProject = core.entries.some(
     (entry) => entry.execution === 'completed',
   );
-  const hasObservedPartition = observations.some(({ snapshot }) =>
-    snapshot.completeness.some((partition) => partition.state !== 'gap'),
+  const hasObservedPartition = observations.some((entry) =>
+    readNativeAnalysisSnapshot(entry).completeness.some(
+      (partition) => partition.state !== 'gap',
+    ),
   );
   return hasCompletedProject || hasObservedPartition ? 'partial' : 'failed';
 }

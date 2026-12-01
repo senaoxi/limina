@@ -1,4 +1,5 @@
 import type { ImportRecord, ProjectInfo } from '#core/import-graph/context';
+import type { PreparedGraphProjectDependencies } from '../core/facts/graph-projects';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../core/import-graph/declaration-reference-evidence';
 import type {
   ProjectDependency,
@@ -17,8 +18,8 @@ import {
 import type {
   ExpectedReferenceCollectionContext,
   ExpectedReferenceCollectionOptions,
-  ExpectedReferencesByProjectPath,
   GraphImportResolution,
+  PreparedReferenceExpectations,
 } from './reference-types';
 import { recordRuntimeDependencyGovernance } from './runtime-dependency-governance';
 
@@ -185,19 +186,27 @@ function collectExpectedDependencies(
   }
 }
 
-export function collectExpectedReferences(
-  options: ExpectedReferenceCollectionOptions,
-): ExpectedReferencesByProjectPath {
-  const context = createExpectedReferenceCollectionContext(options);
-
-  for (const {
-    declaration,
-    project,
-    runtime,
-  } of context.preparedProjectDependencies) {
-    recordRuntimeDependencyGovernance(context, project, runtime);
-    collectExpectedDependencies(context, project, declaration);
+export async function collectExpectedReferences(
+  options: Omit<ExpectedReferenceCollectionOptions, 'findings'>,
+  projectDependencies: AsyncIterable<PreparedGraphProjectDependencies>,
+): Promise<PreparedReferenceExpectations> {
+  const context = createExpectedReferenceCollectionContext({
+    ...options,
+    findings: [],
+  });
+  let failure: { error: unknown } | undefined;
+  for await (const { declaration, project, runtime } of projectDependencies) {
+    if (failure !== undefined) continue;
+    try {
+      recordRuntimeDependencyGovernance(context, project, runtime);
+      collectExpectedDependencies(context, project, declaration);
+    } catch (error) {
+      // Semantic preparation must finish before reporting a reference-check failure.
+      failure = { error };
+    }
   }
-
-  return context.expectedReferencesByProjectPath;
+  return {
+    findings: context.findings,
+    result: failure ?? { expected: context.expectedReferencesByProjectPath },
+  };
 }

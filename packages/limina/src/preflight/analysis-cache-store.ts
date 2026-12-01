@@ -5,6 +5,7 @@ import path from 'pathe';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
 import { currentProfile } from '../application/analysis/observability';
 import { writeJsonAtomically } from '../check-reporting/atomic-writer';
+import { isAnalysisRecord } from '../core/analysis-cache/analysis-record-origin';
 import {
   AnalysisInputDriftError,
   type AnalysisSnapshot,
@@ -12,8 +13,12 @@ import {
 import { analysisHash } from '../core/analysis-cache/identity';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import type { CacheOrigin } from '../core/analysis-cache/profile-decisions';
-import { cloneAnalysisSnapshot } from '../core/analysis-cache/snapshot-receipts';
-import { snapshotModel } from '../core/analysis-cache/snapshot-records';
+import { analysisRecordEntries } from '../core/analysis-cache/record-iteration';
+import {
+  invocationSnapshot,
+  snapshotPublication,
+  type SnapshotPublication,
+} from '../core/analysis-cache/snapshot-records';
 import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathOperationSafe,
@@ -99,7 +104,7 @@ export class AnalysisCacheStore {
   }
 
   async #write(
-    snapshot: AnalysisSnapshot,
+    snapshot: SnapshotPublication,
     assertCurrent: () => void | Promise<void>,
   ): Promise<void> {
     const profile = currentProfile();
@@ -231,7 +236,7 @@ export class AnalysisCacheStore {
         );
         return;
       }
-      const snapshot = snapshotModel(cache);
+      const snapshot = snapshotPublication(cache);
       snapshot.header.baselineTime = Date.now();
       await this.#write(snapshot, async () => {
         await assertCurrent();
@@ -293,12 +298,12 @@ export class AnalysisCacheStore {
     );
   }
   #isStoredModelUnchanged(cache: NativeAnalysisCache): boolean {
-    return [
-      this.#storedRevision !== undefined,
-      cache.previous?.header.revision === this.#storedRevision,
-      !cache.inputs.needsCheckpoint,
-      cache.isUnchanged(),
-    ].every(Boolean);
+    return (
+      this.#storedRevision !== undefined &&
+      cache.previous?.header.revision === this.#storedRevision &&
+      !cache.inputs.needsCheckpoint &&
+      cache.isUnchanged()
+    );
   }
   #readMeasuredBytes(): Buffer | undefined {
     const start =
@@ -388,16 +393,19 @@ export class AnalysisCacheStore {
       !cache.inputs.toolchainChanged &&
       analysisHash(prior.header.packageScopes) ===
         analysisHash(cache.packageScopes) &&
-      Object.entries(cache.contexts).every(
-        ([id, context]) => prior.contexts[id] === context,
+      Iterator.from(cache.currentRecordScopes()).every((scope) =>
+        Object.entries(cache.currentScopeRecords(scope).contexts).every(
+          ([id, context]) => isAnalysisRecord(prior.contexts, id, context),
+        ),
       ) &&
-      Object.entries(prior.inputs).every(([inputId, input]) =>
-        cache.inputs.valid({ inputId, expectedVersion: input.version }),
+      Iterator.from(analysisRecordEntries(prior.inputs)).every(
+        ([inputId, input]) =>
+          cache.inputs.valid({ inputId, expectedVersion: input.version }),
       );
     const previous =
       canReuseBaseline || cache.isUnchanged()
         ? cache.previous!
-        : cloneAnalysisSnapshot(snapshotModel(cache), true);
+        : invocationSnapshot(cache);
     this.candidateOrigin =
       previous === cache.previous ? cache.previousOrigin : 'invocation-memory';
     return previous;

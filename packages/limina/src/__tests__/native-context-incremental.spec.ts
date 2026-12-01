@@ -18,6 +18,7 @@ import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { registerAnalysisRecordScan } from '../core/analysis-cache/record-iteration';
 import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
 import { occurrenceKey } from '../core/analysis-cache/semantic-state';
 import {
@@ -33,7 +34,10 @@ import type { TypeScriptSemanticProject } from '../core/typescript-semantic/cont
 import { composeNativeContext } from '../core/typescript-semantic/native-context-composition';
 import { nativeContextInputs } from '../core/typescript-semantic/native-context-inputs';
 import { NativeDependencyContext } from '../core/typescript-semantic/native-dependency-context';
-import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
+import {
+  nativeFingerprint,
+  nativeSourceTextVersion,
+} from '../core/typescript-semantic/native-file-identity';
 import { NativeObservationAdapter } from '../core/typescript-semantic/native-observation-adapter';
 import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
@@ -45,6 +49,37 @@ const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0))
     rmSync(root, { recursive: true, force: true });
+});
+
+it('preserves the JSON source fingerprint for large declarations with escaped text and surrogate pairs', () => {
+  const prefix = 'a'.repeat(65_535);
+  const suffix = '"\\\n漢字'.repeat(20_000);
+  const source = `${prefix}🚀\u{D800}\0\u{DC00}${suffix}`;
+  const expected = createHash('sha256')
+    .update(JSON.stringify(source))
+    .digest('hex');
+  expect(nativeFingerprint(source)).toBe(expected);
+});
+
+it('rechecks source text on an updated compiler node and on a separate syntax input', () => {
+  const source = ts.createSourceFile(
+    'main.ts',
+    'export {}',
+    ts.ScriptTarget.Latest,
+  );
+  const digest = (text: string) =>
+    createHash('sha256').update(JSON.stringify(text)).digest('hex');
+  expect(nativeSourceTextVersion(source.text, source)).toBe(
+    digest('export {}'),
+  );
+  source.text = 'export const value = 1';
+  expect(nativeSourceTextVersion(source.text, source)).toBe(
+    digest('export const value = 1'),
+  );
+  expect(nativeSourceTextVersion('overlay', source)).toBe(digest('overlay'));
+  expect(nativeSourceTextVersion(source.text, source)).toBe(
+    digest('export const value = 1'),
+  );
 });
 
 it('keeps canonical proof identities across shared wrappers and mutable replacements', () => {
@@ -250,6 +285,29 @@ function collect(
 }
 
 describe('bounded compiler context replacement and incremental inputs', () => {
+  it('preserves module specifier code units in stored and restored compiler facts', () => {
+    const f = fixture();
+    const names = [
+      './missing-漢字🚀',
+      './missing-\u{D800}',
+      './missing-\u{DC00}',
+    ];
+    f.write(
+      'a.ts',
+      names.map((name) => `import ${JSON.stringify(name)};`).join('\n'),
+    );
+    const project = f.project(['a.ts']);
+    const cold = collect(project);
+    const restored = collect(project, cold.cache);
+    for (const { records, cache } of [cold, restored]) {
+      expect(records.map((record) => record.specifier)).toEqual(names);
+      const requests = Object.values(cache.contexts).flatMap(
+        (entry) => entry.native?.snapshot.requests ?? [],
+      );
+      expect(requests.map((request) => request.specifier)).toEqual(names);
+    }
+  });
+
   function observe(
     project: TypeScriptSemanticProject,
     observationRootNames?: readonly string[],
@@ -370,6 +428,48 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     const replay = collect(project, warm.cache);
     expect(replay.cache.metrics.semanticPrograms).toBe(0);
     expect(replay.facts).toEqual(warm.facts);
+  });
+
+  it('invalidates a stored project through transient scans without pinning its rows', () => {
+    const f = fixture();
+    f.write('a.ts', 'import "./value";');
+    f.write('value.ts', 'export {};');
+    const project = f.project(['a.ts', 'value.ts']);
+    const first = collect(project);
+    const snapshot = parseAnalysisSnapshot(
+      serializedSnapshot(first.cache),
+      'test',
+      'config',
+    )!;
+    function scanned<T>(records: Record<string, T>) {
+      const table = new Proxy(records, {
+        get() {
+          throw new Error('Invalidation requested a resident row');
+        },
+      });
+      registerAnalysisRecordScan(table, () => Object.entries(records));
+      return table;
+    }
+    const cache = new NativeAnalysisCache(
+      'test',
+      {
+        ...snapshot,
+        contexts: scanned(snapshot.contexts),
+        queries: scanned(snapshot.queries),
+        importers: scanned(snapshot.importers),
+      },
+      'config',
+    );
+    cache.invalidateSourceConfig(project.configPath);
+    expect(cache.invalidation.contextDirty).toEqual(
+      new Set(Object.keys(snapshot.contexts)),
+    );
+    expect(cache.invalidation.resolutionDirty).toEqual(
+      new Set(Object.keys(snapshot.queries)),
+    );
+    expect(cache.invalidation.semanticDirty).toEqual(
+      new Set(Object.keys(snapshot.importers)),
+    );
   });
 
   it('reparses every source and reissues every callback for an invalidated config closure', () => {
@@ -685,6 +785,50 @@ describe('bounded compiler context replacement and incremental inputs', () => {
       changed,
     );
     expect(next.metrics.syntaxFactBuilds).toBe(1);
+    changed.requests[0]!.occurrence.specifier = './another';
+    expect(cache.readFileSyntax(f.file('a.ts'), 'import "./new";')).toEqual(
+      next.readFileSyntax(f.file('a.ts'), 'import "./new";'),
+    );
+  });
+
+  it('isolates caller modifications from live and restored occurrence facts', () => {
+    const f = fixture();
+    f.write('a.ts', 'import "./value";');
+    f.write('value.ts', 'export {};');
+    const project = f.project(['a.ts', 'value.ts']);
+    const cache = new NativeAnalysisCache('test', undefined, 'config');
+    const context = createTypeScriptDependencyContext(project, {
+      analysisCache: cache,
+    });
+    const file = f.file('a.ts');
+    const [occurrence] = context.getImportRecords(file);
+    const original = structuredClone(occurrence!);
+    const exact = context.getDependencyFact(original);
+    const alternate = { ...original, kind: 'import-type' as const };
+    const matched = context.findDependencyFact!(alternate)!;
+    expect(matched).toEqual(exact);
+    expect(exact.resolution.target?.resolvedFileName).toBe(f.file('value.ts'));
+
+    occurrence!.locator.occurrence = 10;
+    matched.resolution.target!.resolvedFileName = f.file('elsewhere.ts');
+    Object.assign(matched.nativeEvidence!.origin.context.inputs, {
+      config: f.file('elsewhere.json'),
+    });
+    expect(context.getImportRecords(file)).toEqual([original]);
+    expect(context.getDependencyFact(original)).toEqual(exact);
+    expect(context.findDependencyFact!(alternate)).toEqual(exact);
+
+    const snapshot = parseAnalysisSnapshot(
+      serializedSnapshot(cache),
+      'test',
+      'config',
+    );
+    expect(snapshot).toBeDefined();
+    const restored = new NativeAnalysisCache('test', snapshot, 'config');
+    const replay = restored.restoreContext(project);
+    expect(replay?.getImportRecords(file)).toEqual([original]);
+    expect(replay?.findDependencyFact!(alternate)).toEqual(exact);
+    expect(restored.metrics.semanticPrograms).toBe(0);
   });
 
   it('rebuilds only subscribers of a changed type package manifest', () => {

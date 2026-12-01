@@ -1,7 +1,10 @@
 import { normalizeAbsolutePath } from '#utils/path';
+import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { PathBindingReplay } from '../analysis-cache/directory-fingerprint';
-import { analysisHash } from '../analysis-cache/identity';
+import { analysisHash, nativeContextId } from '../analysis-cache/identity';
+import { hasQualifiedNativeContext } from '../analysis-cache/restored-context';
 import { appendVueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
+import type { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
 import { collectDeclarationCompilationEvidence } from '../declaration-governance/evidence';
 import { managedOutputLookupIdentity } from '../import-graph/managed-output-provider';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
@@ -11,6 +14,7 @@ import {
   getProjectSemanticCacheIdentity,
 } from './cache';
 import type {
+  NativeContextArchiveBinding,
   ProjectDependency,
   ProjectDependencyCaches,
   ProjectDependencyCollection,
@@ -20,8 +24,13 @@ import type {
 import { collectionReferenceInputs } from './declaration-projection';
 import { getWorkspaceSourceBoundarySnapshotIdentity } from './identity';
 import { retainNativeObservation } from './native-evidence-retention';
+import {
+  bindNativeRuntimeReceiptMemo,
+  nativeRuntimeReceiptMemo,
+} from './native-runtime-receipts';
 import { collectProjectDependencyFile } from './preparation';
 import {
+  collectionProject,
   createCollectionContext,
   projectDependencyFactsKey,
   restoreCollectionContext,
@@ -153,14 +162,32 @@ export function nativeConfigContextKey(
   ]);
 }
 
-export function lookupSharedNativeContext(
-  request: Pick<ProjectDependencyRequest, 'caches' | 'context'>,
-): NonNullable<ProjectDependencyRequest['typeScriptSemanticContext']> | null {
-  const contexts = request.caches?.nativeContextsByConfig;
-  return contexts === undefined ||
-    request.context.semanticAuthority.family !== 'typescript'
-    ? null
-    : (contexts.get(nativeConfigContextKey(request.context)) ?? null);
+export function lookupSharedNativeContext(request: ProjectDependencyRequest):
+  | {
+      context: NonNullable<
+        ProjectDependencyRequest['typeScriptSemanticContext']
+      >;
+      isArchived: boolean;
+    }
+  | undefined {
+  if (request.context.semanticAuthority.family !== 'typescript')
+    return undefined;
+  const memo = request.caches?.nativeContextsByConfig?.get(
+    nativeConfigContextKey(request.context),
+  );
+  if (memo === undefined) return undefined;
+  if (memo.kind === 'live') return { context: memo.context, isArchived: false };
+  // Borrow the proof under the compilation scope that produced it.
+  const context = request.caches?.analysisCache?.borrowCurrentContext(
+    collectionProject({
+      ...request,
+      compilationObligationScope: memo.binding.compilationObligationScope,
+    }),
+    memo.binding,
+  );
+  if (context === undefined) return undefined;
+  bindNativeRuntimeReceiptMemo(context, memo.runtimeReceipts);
+  return { context, isArchived: true };
 }
 
 export function registerNativeConfigContext(
@@ -170,7 +197,93 @@ export function registerNativeConfigContext(
   if (request.context.semanticAuthority.family !== 'typescript') return;
   const contexts = request.caches?.nativeContextsByConfig;
   if (contexts === undefined) return;
-  contexts.set(nativeConfigContextKey(request.context), context);
+  const key = nativeConfigContextKey(request.context);
+  const previous = contexts.get(key);
+  if (previous?.kind === 'live' && previous.context === context) return;
+  contexts.set(key, {
+    kind: 'live',
+    context,
+    binding: sourceArchiveBinding(request, context),
+  });
+}
+
+function sourceArchiveBinding(
+  request: ProjectDependencyRequest,
+  context: NonNullable<ProjectDependencyRequest['typeScriptSemanticContext']>,
+): NativeContextArchiveBinding | undefined {
+  const { configPath, resolverConfigPath } = request.context;
+  return configPath === resolverConfigPath
+    ? qualifiedArchiveBinding(request, context)
+    : undefined;
+}
+
+function qualifiedArchiveBinding(
+  request: ProjectDependencyRequest,
+  context: NonNullable<ProjectDependencyRequest['typeScriptSemanticContext']>,
+): NativeContextArchiveBinding | undefined {
+  const snapshot = context.nativeEvidence;
+  const evidence = snapshot?.contexts[0];
+  if (
+    request.caches?.analysisCache === undefined ||
+    (request.context.virtualFiles?.size ?? 0) !== 0 ||
+    snapshot?.run !== 'completed' ||
+    snapshot.contexts.length !== 1 ||
+    evidence?.authority.phase !== 'locked' ||
+    evidence.authority.family !== 'typescript' ||
+    !hasQualifiedNativeContext(context)
+  )
+    return undefined;
+  return {
+    recordId: nativeContextId(collectionProject(request)),
+    evidenceContextId: evidence.id,
+    compilationObligationScope: request.compilationObligationScope,
+  };
+}
+
+export function archivePhysicalDeclarationContext(
+  request: ProjectDependencyRequest,
+  snapshot: NativeEvidenceSnapshot | undefined,
+): ArchivedNativeSnapshot | undefined {
+  const caches = request.caches;
+  const contexts = caches?.nativeContextsByConfig;
+  const { configPath, resolverConfigPath, semanticAuthority } = request.context;
+  const proof = snapshot?.contexts[0];
+  if (
+    configPath === resolverConfigPath ||
+    contexts === undefined ||
+    snapshot === undefined ||
+    caches?.analysisCache === undefined ||
+    semanticAuthority.family !== 'typescript' ||
+    request.compilationObligationScope !== 'generated-declaration-project-v1' ||
+    proof?.inputs.config !== configPath ||
+    proof.inputs.sourceConfig !== resolverConfigPath
+  )
+    return undefined;
+  const key = nativeConfigContextKey(request.context);
+  const memo = contexts.get(key);
+  if (memo?.kind !== 'live' || memo.context.nativeEvidence !== snapshot)
+    return undefined;
+  const binding = qualifiedArchiveBinding(request, memo.context);
+  if (
+    binding === undefined ||
+    !caches.analysisCache.hasArchivedContext(
+      binding.recordId,
+      binding.evidenceContextId,
+    )
+  )
+    return undefined;
+  const factsKey = projectDependencyFactsKey(request);
+  if (caches.typeScriptSemanticFactsCache.get(factsKey) === memo.context)
+    caches.typeScriptSemanticFactsCache.delete(factsKey);
+  contexts.set(key, {
+    kind: 'archived',
+    binding,
+    runtimeReceipts: nativeRuntimeReceiptMemo(memo.context),
+  });
+  const analysisCache = caches.analysisCache;
+  return caches.nativeObservations?.archive(snapshot, () =>
+    analysisCache.archiveNativeSnapshot(binding, snapshot),
+  );
 }
 
 function collectProjectDependenciesWithNewContext(options: {
@@ -288,6 +401,9 @@ export function collectProjectDependencies(
     collection,
     request: semanticRequest,
   });
+  request.caches?.analysisCache?.finishProjectRecords(
+    request.context.configPath,
+  );
   return collection;
 }
 

@@ -4,6 +4,7 @@ import type {
   ImportRecord,
   ImportRecordKind,
 } from '../import-analysis/records';
+import { retainSourceSpecifier } from './source-file-literals';
 
 /**
 Decorate a compiler-inventoried literal; this does not discover requests.
@@ -24,7 +25,7 @@ export function compilerModuleRecord(
         : literalKind(literal, compiler),
     line: start < 0 ? 1 : source.getLineAndCharacterOfPosition(start).line + 1,
     locator: { sourceStart: start, sourceEnd: literal.end, occurrence: 0 },
-    specifier: literal.text,
+    specifier: retainSourceSpecifier(literal.text, source),
   };
 }
 function literalKind(

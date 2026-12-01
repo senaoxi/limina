@@ -1,16 +1,25 @@
 import { isSourceKnipEnabled, type ResolvedLiminaInputs } from '#config/runner';
+import { setImmediate } from 'node:timers/promises';
 import { currentProfile } from '../../application/analysis/observability';
+import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { completeFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
 import { observeAsyncWork, observeWork } from '../analysis-profile';
-import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
+import type {
+  NativeContextArchiveBinding,
+  ProjectDependencyCaches,
+} from '../project-dependencies/contracts';
+import { nativeRuntimeReceiptMemo } from '../project-dependencies/native-runtime-receipts';
+import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
 import type { ValidatedWorkspaceContext } from '../workspace/validated-context';
 import { finishAnalysisOutcome } from './analysis-outcome';
+import { archiveSourceAnalysis } from './archive-source-analysis';
 import { assertGeneratedGraphAdmission } from './candidate-build-plan';
 import { coreCollectionRun } from './core-collection-run';
 import { validateStagedDeclarationContexts } from './declaration-context-candidate';
 import { finalizeGeneratedGraph } from './finalize-generated-graph';
 import { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { assertGeneratedReferenceBinding } from './generated-reference-binding';
+import { markPublishedNativeAnalysis } from './native-analysis-evidence';
 import { observeOutputProjections } from './observe-output-projections';
 import type { createGeneratedGraphPreparationState } from './prepare-state';
 import { assertProducerBuildReceipt } from './producer-receipt';
@@ -39,7 +48,15 @@ export async function finishPreparedGraph(input: {
     workspaceContext,
     projectDependencyCaches,
   } = input;
-  if (input.isAnalysisOnly) return state.dependencyAnalysis;
+  if (input.isAnalysisOnly) {
+    markPublishedNativeAnalysis(
+      state.dependencyAnalysis,
+      projectDependencyCaches,
+    );
+    return state.dependencyAnalysis;
+  }
+  if (releaseReferenceInferenceMemos(projectDependencyCaches, state) > 0)
+    await setImmediate();
   state.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
   const generatedKnip = prepareGeneratedKnip({
     checkers,
@@ -95,6 +112,51 @@ export async function finishPreparedGraph(input: {
     await completeFrameworkExecutionInputs(result, config);
   return result;
 }
+
+/** Reference inference has consumed these views. An archived source context
+ * keeps its exact runtime lookup binding and can be borrowed later. */
+function releaseReferenceInferenceMemos(
+  caches: ProjectDependencyCaches,
+  state: ReturnType<typeof createGeneratedGraphPreparationState>,
+): number {
+  caches.referenceFacts?.clear();
+  const { analysisCache, nativeContextsByConfig } = caches;
+  if (analysisCache === undefined || nativeContextsByConfig === undefined)
+    return 0;
+  const released = new Set<TypeScriptSemanticDependencyContext>();
+  const matched = new Map<
+    NativeEvidenceSnapshot,
+    NativeContextArchiveBinding
+  >();
+  for (const [key, memo] of nativeContextsByConfig) {
+    if (memo.kind !== 'live' || memo.binding === undefined) continue;
+    const { binding } = memo;
+    if (
+      !analysisCache.hasArchivedContext(
+        binding.recordId,
+        binding.evidenceContextId,
+      )
+    )
+      continue;
+    nativeContextsByConfig.set(key, {
+      kind: 'archived',
+      binding,
+      runtimeReceipts: nativeRuntimeReceiptMemo(memo.context),
+    });
+    released.add(memo.context);
+    const snapshot = memo.context.nativeEvidence;
+    if (snapshot !== undefined) matched.set(snapshot, binding);
+  }
+  if (released.size === 0) return 0;
+  for (const [key, context] of caches.typeScriptSemanticFactsCache)
+    if (released.has(context)) caches.typeScriptSemanticFactsCache.delete(key);
+  const isReleased = (context: TypeScriptSemanticDependencyContext) =>
+    released.has(context);
+  const resolvers = caches.runtimeSourceResolvers?.values() ?? [];
+  for (const resolver of resolvers) resolver.releaseNativeContext(isReleased);
+  return archiveSourceAnalysis(state, caches, matched);
+}
+
 function prepareGeneratedKnip(options: {
   checkers: Parameters<
     typeof prepareGeneratedKnipPackageConfigs

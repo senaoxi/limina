@@ -3,7 +3,10 @@ import ts from 'typescript';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { effectiveCompilerOptions } from './compiler-options';
 import type { FileDependencyFacts } from './file-dependency-facts';
-import { nativeFingerprint } from './native-file-identity';
+import {
+  nativeFingerprint,
+  nativeSourceTextVersion,
+} from './native-file-identity';
 import { unqualifiedNativeLoads } from './native-load-qualification';
 import type { NativeObservationAdapter } from './native-observation-adapter';
 import {
@@ -98,16 +101,7 @@ export function captureNativeContextInventory(
     ts,
   );
   const inventory = freezeNativeData({
-    modules: adapter.modules.map((observation) => ({
-      ...captureModulePremises(
-        observation,
-        adapter.program as NativeObservedProgram,
-        ts,
-      ),
-      ...(unqualified.has(observation.source.fileName) && {
-        sourceLoadGap: 'path-fallback-source-classification-unavailable',
-      }),
-    })),
+    modules: captureModules(adapter, unqualified),
     paths: adapter.snapshot.requests
       .filter((request) => request.channel === 'path-directive')
       .map((request) =>
@@ -185,24 +179,45 @@ function loadedSources(adapter: NativeObservationAdapter) {
     });
 }
 
-export function captureModulePremises(
-  observation: NativeModuleObservation,
-  program: NativeObservedProgram,
-  compiler: typeof ts,
-): NativeModulePremises {
-  const target = observation.raw?.resolvedModule;
-  return {
-    requestId: observation.requestId,
-    sourceFingerprint: nativeFingerprint(observation.source.text),
-    ...observeModulePremises(observation, program, compiler),
-    ...(target !== undefined && { targetExtension: target.extension }),
-  };
+function captureModules(
+  adapter: NativeObservationAdapter,
+  unqualified: ReadonlySet<string>,
+): NativeModulePremises[] {
+  const options = new Map<ts.CompilerOptions, ts.CompilerOptions>();
+  function captureOptions(raw: ts.CompilerOptions): ts.CompilerOptions {
+    let retained = options.get(raw);
+    if (retained === undefined) {
+      retained = freezeNativeData(effectiveCompilerOptions(raw));
+      options.set(raw, retained);
+    }
+    return retained;
+  }
+  return adapter.modules.map((observation) => {
+    const { source, requestId } = observation;
+    const sourceFingerprint = nativeSourceTextVersion(source.text, source);
+    const target = observation.raw?.resolvedModule;
+    return {
+      requestId,
+      sourceFingerprint,
+      ...observeModulePremises(
+        observation,
+        adapter.program as NativeObservedProgram,
+        ts,
+        captureOptions,
+      ),
+      ...(target !== undefined && { targetExtension: target.extension }),
+      ...(unqualified.has(source.fileName) && {
+        sourceLoadGap: 'path-fallback-source-classification-unavailable',
+      }),
+    };
+  });
 }
 
 export function observeModulePremises(
   observation: NativeModuleObservation,
   program: NativeObservedProgram,
   compiler: typeof ts,
+  captureOptions: typeof effectiveCompilerOptions = effectiveCompilerOptions,
 ): Omit<
   NativeModulePremises,
   'requestId' | 'sourceFingerprint' | 'targetExtension'
@@ -212,7 +227,7 @@ export function observeModulePremises(
     role: observation.role,
     ...(observation.mode !== undefined && { mode: observation.mode }),
     ...(options !== undefined && {
-      options: effectiveCompilerOptions(options),
+      options: captureOptions(options),
     }),
     sourceIsDeclaration: observation.source.isDeclarationFile,
     sourceIsExternal: program.isSourceFileFromExternalLibrary(

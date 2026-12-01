@@ -5,7 +5,6 @@ import { captureBoundedContext } from '../analysis-cache/bounded-context-capture
 import type { BoundedObservationPlan } from '../analysis-cache/bounded-observation-plan';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { retainContextExecutionInputs } from '../analysis-cache/execution-inputs';
-import { analysisHash } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { recordCacheHit } from '../analysis-cache/profile-decisions';
 import {
@@ -25,6 +24,10 @@ import { composeNativeContext } from './native-context-composition';
 import { failedNativeDependencyContext } from './native-context-failure';
 import { nativeContextInputs } from './native-context-inputs';
 import { NativeDependencyContext } from './native-dependency-context';
+import {
+  nativeSourceTextVersion,
+  withNativeFingerprintRecords,
+} from './native-file-identity';
 import {
   NativeObservationAdapter,
   type NativeProgramObservationOptions,
@@ -128,7 +131,7 @@ function createProgramSyntaxReader(
 ): FileDependencyFactsReader | undefined {
   if (cache !== undefined) {
     return (file: string, text: string, sourceFile?: ts.SourceFile) =>
-      cache.readFileSyntax(
+      cache.captureFileSyntax(
         file,
         text,
         input.queries && input.project,
@@ -137,7 +140,12 @@ function createProgramSyntaxReader(
   }
   return shouldCollectFileDependencyFacts
     ? (file: string, text: string, sourceFile?: ts.SourceFile) =>
-        extractFileDependencyFacts(file, text, analysisHash(text), sourceFile)
+        extractFileDependencyFacts(
+          file,
+          text,
+          nativeSourceTextVersion(text, sourceFile),
+          sourceFile,
+        )
     : undefined;
 }
 
@@ -156,17 +164,19 @@ function observeProgram(
     });
     cache.recordProgram();
   }
-  const adapter = new NativeObservationAdapter({
-    ...input,
-    collectSyntaxParents:
-      cache !== undefined || shouldCollectFileDependencyFacts,
+  return withNativeFingerprintRecords(() => {
+    const adapter = new NativeObservationAdapter({
+      ...input,
+      collectSyntaxParents:
+        cache !== undefined || shouldCollectFileDependencyFacts,
+    });
+    const context = new NativeDependencyContext(
+      input,
+      adapter,
+      createProgramSyntaxReader(input, cache, shouldCollectFileDependencyFacts),
+    );
+    return { adapter, context };
   });
-  const context = new NativeDependencyContext(
-    input,
-    adapter,
-    createProgramSyntaxReader(input, cache, shouldCollectFileDependencyFacts),
-  );
-  return { adapter, context };
 }
 
 function observeChangedImporters(

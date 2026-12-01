@@ -4,14 +4,14 @@ import { performance } from 'node:perf_hooks';
 import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
 import { writeJsonAtomically } from '../check-reporting/atomic-writer';
-import type { AnalysisSnapshot } from '../core/analysis-cache/contracts';
 import { analysisHash } from '../core/analysis-cache/identity';
+import type { SnapshotPublication } from '../core/analysis-cache/snapshot-records';
 import {
   ANALYSIS_STORAGE,
   analysisBlockDigest,
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
-  encodeAnalysisBlocks,
+  encodeScopedAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathLexicallyContained,
@@ -100,14 +100,14 @@ export class AnalysisCacheBlocks {
     return readAnalysisCacheFile(this.#namespace, this.#path(block), operation);
   }
   async write(
-    snapshot: AnalysisSnapshot,
+    snapshot: SnapshotPublication,
   ): Promise<{ index: AnalysisSnapshotIndex; writtenBytes: number }> {
     const header = structuredClone(snapshot.header);
     const configModules = structuredClone(snapshot.configModules);
     const blocks: AnalysisBlockReference[] = [];
     const observePayloadWrite = snapshotWriteObserver('write-block');
     let writtenBytes = 0;
-    for (const block of encodeAnalysisBlocks(snapshot)) {
+    for (const block of encodeScopedAnalysisBlocks(snapshot)) {
       if (!this.#hasContent(block.reference)) {
         await writeJsonAtomically(
           this.#namespace,

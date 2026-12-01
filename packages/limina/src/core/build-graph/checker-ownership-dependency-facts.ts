@@ -91,6 +91,7 @@ function collectAllProjectFacts(options: FactCollectionOptions): ProjectFacts {
       caches,
       configPath,
     });
+    caches.analysisCache?.finishProjectRecords(configPath);
     declarationContexts.push(...(collected.declarationContexts ?? []));
     failures.push(...(collected.failures ?? []));
     facts.push(...collected.facts);

@@ -6,7 +6,9 @@ import type {
 } from '../typescript-semantic/contracts';
 import { getEffectiveImporterRoots } from '../typescript-semantic/effective-roots';
 import type { FileDependencyFacts } from '../typescript-semantic/file-dependency-facts';
+import { NativeDependencyContext } from '../typescript-semantic/native-dependency-context';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import { readAnalysisRecord } from './analysis-record-origin';
 import { hasValidBoundedContext } from './bounded-context-validity';
 import { boundedQueryReceipts } from './bounded-query-receipts';
 import {
@@ -73,7 +75,7 @@ export function captureBoundedContext(
     return undefined;
   }
   adoptCandidate(input, candidate);
-  return input.cache.contexts[candidate.id];
+  return input.cache.borrowedProjectRecords.contexts[candidate.id];
 }
 
 function captureCandidate(input: Capture): BoundedCandidate | undefined {
@@ -88,12 +90,17 @@ function captureCandidate(input: Capture): BoundedCandidate | undefined {
     discovery === undefined ||
     members === undefined ||
     typeEntries === undefined ||
-    queryIds.some((key) => cache.queries[key] === undefined)
+    queryIds.some(
+      (key) => cache.borrowedProjectRecords.queries[key] === undefined,
+    )
   )
     return undefined;
 
   const id = nativeContextId(project);
-  const queriesByFile = Map.groupBy(queryIds, (key) => cache.queries[key].file);
+  const queriesByFile = Map.groupBy(
+    queryIds,
+    (key) => cache.borrowedProjectRecords.queries[key].file,
+  );
   const options = effectiveCompilerOptions(project.options);
   const environmentVersion = analysisHash(options);
   const membershipVersion = analysisHash(project.fileNames);
@@ -115,7 +122,10 @@ function captureCandidate(input: Capture): BoundedCandidate | undefined {
     native: {
       snapshot,
       inventory,
-      queryReceipts: boundedQueryReceipts(cache.queries, queryIds),
+      queryReceipts: boundedQueryReceipts(
+        cache.borrowedProjectRecords.queries,
+        queryIds,
+      ),
       discovery,
       boundaryIdentity: project.workspaceSourceBoundary.identity,
     },
@@ -141,7 +151,10 @@ function captureCandidate(input: Capture): BoundedCandidate | undefined {
     complete:
       status.execution === 'completed' &&
       status.traversal === 'complete-within-boundary' &&
-      queryIds.every((key) => cache.queries[key].coverage === 'complete'),
+      queryIds.every(
+        (key) =>
+          cache.borrowedProjectRecords.queries[key].coverage === 'complete',
+      ),
   };
   return {
     id,
@@ -161,7 +174,7 @@ function captureCandidate(input: Capture): BoundedCandidate | undefined {
 }
 
 function captureBoundedImporter(
-  input: Capture,
+  { cache, context }: Capture,
   importer: Pick<
     ImporterRecord,
     | 'contextId'
@@ -171,19 +184,28 @@ function captureBoundedImporter(
     | 'membershipVersion'
   >,
 ): ImporterRecord {
-  const occurrences = [...input.context.getImportRecords(importer.filePath)];
-  const source = input.cache.inputs.observe(importer.filePath, 'content');
+  const occurrences: ImporterRecord['occurrences'] = [];
+  const facts: ImporterRecord['facts'] = {};
+  const { filePath } = importer;
+  const rows =
+    context instanceof NativeDependencyContext
+      ? context.getCapturedDependencyFacts(filePath)
+      : context
+          .getImportRecords(filePath)
+          .map(
+            (record) => [record, context.getDependencyFact(record)] as const,
+          );
+  for (const [occurrence, fact] of rows) {
+    occurrences.push(occurrence);
+    facts[occurrenceKey(occurrence)] = fact;
+  }
+  const source = cache.inputs.observe(filePath, 'content');
   return {
     ...importer,
     sourceVersion: source.expectedVersion,
     dependencies: [source],
     occurrences,
-    facts: Object.fromEntries(
-      occurrences.map((occurrence) => [
-        occurrenceKey(occurrence),
-        input.context.getDependencyFact(occurrence),
-      ]),
-    ),
+    facts,
     coverage: 'complete',
   };
 }
@@ -194,7 +216,9 @@ function isCompleteCandidate(
 ): boolean {
   const { id, record, project, importers } = candidate;
   const { snapshot, inventory } = record.native;
-  const previous = cache.contexts[id] ?? cache.previous?.contexts[id];
+  const previous =
+    cache.borrowedProjectRecords.contexts[id] ??
+    readAnalysisRecord(cache.previous?.contexts, id);
   const roots = Map.groupBy(
     snapshot.completeness.filter(
       (entry) =>
@@ -216,7 +240,7 @@ function isCompleteCandidate(
         dependencies: previous.dependencies,
       },
       importers,
-      { project, contextId: id, queries: cache.queries },
+      { project, contextId: id, queries: cache.borrowedProjectRecords.queries },
     ) &&
     hasConsistentSyntax(cache, candidate)
   );
@@ -278,16 +302,28 @@ function adoptCandidate(input: Capture, candidate: BoundedCandidate): void {
   const environment = observeTypeEnvironment(input.project, cache.inputs);
   cache.inputs.consume(environment.dependencies);
   for (const [importer, facts] of Object.entries(importers))
-    cache.importers[importer] = retainData(
-      cache.previous?.importers[importer],
-      facts,
+    cache.writeProjectRecord(
+      'importers',
+      importer,
+      retainData(
+        readAnalysisRecord(cache.previous?.importers, importer),
+        facts,
+      ),
     );
-  cache.contexts[id] = retainData(cache.previous?.contexts[id], {
-    ...record,
-    environment,
-    dependencies: environment.dependencies,
-  });
-  cache.projects[id] = retainData(cache.previous?.projects[id], project);
+  cache.writeProjectRecord(
+    'contexts',
+    id,
+    retainData(readAnalysisRecord(cache.previous?.contexts, id), {
+      ...record,
+      environment,
+      dependencies: environment.dependencies,
+    }),
+  );
+  cache.writeProjectRecord(
+    'projects',
+    id,
+    retainData(readAnalysisRecord(cache.previous?.projects, id), project),
+  );
   for (const { facts, fingerprint } of syntax)
     cache.retainSyntax(facts, fingerprint);
   cache.noteNativeCollection(input.project, record.complete);

@@ -27,6 +27,16 @@ function visitScope(
   }
 }
 
+function recordOwners(
+  entries: RecordEntry[],
+  roots: RecordReference[],
+): Int32Array {
+  const owners = new Int32Array(entries.length).fill(-2);
+  for (const [scope, root] of roots.entries())
+    visitScope(root, scope, entries, owners);
+  return owners;
+}
+
 interface Partition {
   owners: Int32Array;
   ids: Int32Array;
@@ -37,9 +47,7 @@ function partition(
   entries: RecordEntry[],
   roots: RecordReference[],
 ): Partition {
-  const owners = new Int32Array(entries.length).fill(-2);
-  for (const [scope, root] of roots.entries())
-    visitScope(root, scope, entries, owners);
+  const owners = recordOwners(entries, roots);
   const ids = new Int32Array(entries.length).fill(-1);
   const common: RecordEntry[] = [];
   const locals: RecordEntry[][] = roots.map(() => []);
@@ -101,4 +109,71 @@ export function packSharedRecordTables(values: Iterable<unknown>): {
       root: remap(roots[scope]!, scope, index),
     })),
   };
+}
+
+/** Local block IDs are assigned independently. Published shared IDs only grow,
+ * so captured blocks remain valid as later scopes discover new common nodes. */
+export class PublicationRecordPool {
+  readonly #ids = new Map<string, number>();
+  readonly #entries: RecordEntry[] = [];
+  #bytes = 0;
+
+  #pooled(value: RecordEntry, shared: Int32Array, budget: number): number {
+    let entry = value;
+    if (Array.isArray(entry)) {
+      if (entry.some((item) => typeof item === 'number' && shared[item] === 0))
+        return 0;
+      entry = entry.map((item) =>
+        typeof item === 'number' ? -shared[item]! - 1 : item,
+      );
+    }
+    const key = JSON.stringify(entry);
+    const prior = this.#ids.get(key);
+    if (prior !== undefined) return prior;
+    if (this.#bytes >= budget) return 0;
+    const bytes = Buffer.byteLength(key);
+    if (this.#bytes + bytes > budget) return 0;
+    this.#entries.push(entry);
+    const id = -this.#entries.length;
+    this.#ids.set(key, id);
+    this.#bytes += bytes;
+    return id;
+  }
+
+  pack(values: Iterable<unknown>, budget: number): RecordTable[] {
+    const { entries, roots } = packRecordRoots(values);
+    const owners = recordOwners(entries, roots);
+    const shared = new Int32Array(entries.length);
+    for (const [id, entry] of entries.entries()) {
+      shared[id] = this.#pooled(entry, shared, owners[id] === -1 ? budget : 0);
+    }
+    return roots.map((root, scope) => {
+      const local: RecordEntry[] = [];
+      const references = new Int32Array(shared);
+      for (const [id, entry] of entries.entries()) {
+        if (shared[id] !== 0 || (owners[id] !== scope && owners[id] !== -1))
+          continue;
+        references[id] = local.length;
+        local.push(
+          Array.isArray(entry)
+            ? entry.map((item) =>
+                typeof item === 'number' ? references[item]! : item,
+              )
+            : entry,
+        );
+      }
+      return {
+        version: 4,
+        entries: local,
+        root: typeof root === 'number' ? references[root]! : root,
+      };
+    });
+  }
+
+  finish(): RecordTable {
+    this.#ids.clear();
+    const root = this.#entries.length;
+    this.#entries.push(Array.from({ length: root }, (_, index) => index));
+    return { version: 4, entries: this.#entries, root };
+  }
 }

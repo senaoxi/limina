@@ -5,15 +5,8 @@ import {
   createFileOwnerLookup,
   type ProjectInfo,
 } from '#core/import-graph/context';
-import type { WorkspacePackage } from '#core/workspace/actions';
-import {
-  type PreparedGraphProjectDependencies,
-  prepareGraphProjectDependencies,
-} from '../core/facts/graph-projects';
-import {
-  createManagedOutputDeclarationLookup,
-  type ManagedOutputDeclarationLookup,
-} from '../core/import-graph/managed-output-provider';
+import { prepareGraphProjectDependencies } from '../core/facts/graph-projects';
+import { createManagedOutputDeclarationLookup } from '../core/import-graph/managed-output-provider';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import {
   type CheckCounter,
@@ -27,8 +20,10 @@ import {
   createGraphCheckManagedOutputProjectContexts,
   filterProjectInfoToActivatedRegion,
 } from './check-context';
+import { collectExpectedReferences } from './expected-reference-collection';
 import type { GraphFinding } from './findings';
 import { createGeneratedProjectCheckerNamesByPath } from './generated-project-paths';
+import type { PreparedReferenceExpectations } from './reference-types';
 import { type NormalizedGraphRules, normalizeGraphRules } from './rules';
 import {
   GRAPH_CHECK_ITEM_NAMES,
@@ -39,17 +34,14 @@ export interface GraphCheckState {
   checks: CheckCounter;
   checkItems: ReturnType<typeof createCheckItemAccumulator>;
   config: ResolvedLiminaConfig;
-  fileOwnerLookup: Map<string, string[]>;
   findings: GraphFinding[];
   generatedGraph: GeneratedTsconfigGraphResult;
   graphRoute: Awaited<
     ReturnType<LiminaPreflightManager['ensureSourceGraphProjectExtensions']>
   >;
   graphRules: NormalizedGraphRules;
-  managedOutputLookup: ManagedOutputDeclarationLookup;
   options: RunGraphCheckImplOptions;
-  packages: WorkspacePackage[];
-  preparedProjectDependencies: readonly PreparedGraphProjectDependencies[];
+  referenceExpectations: PreparedReferenceExpectations;
   projectCheckerNamesByPath: Map<string, string>;
   projectConfigCache: CheckerProjectConfigCache;
   projectPaths: string[];
@@ -128,7 +120,7 @@ export async function createGraphCheckState(
       projects,
     }),
   );
-  const preparedProjectDependencies = await prepareGraphProjectDependencies({
+  const projectDependencies = prepareGraphProjectDependencies({
     generatedGraph,
     managedOutputLookup,
     projects,
@@ -136,20 +128,33 @@ export async function createGraphCheckState(
     rootDir: config.rootDir,
     workspaceLookup,
   });
+  const referenceExpectations = await collectExpectedReferences(
+    {
+      config,
+      fileOwnerLookup: createFileOwnerLookup(projects),
+      generatedGraph,
+      graphRules,
+      managedOutputLookup,
+      packages,
+      projectCheckerNamesByPath,
+      projectPaths,
+      projects,
+      projectsByPath,
+      workspaceLookup,
+    },
+    projectDependencies,
+  );
 
   return {
     checks,
     checkItems,
     config,
-    fileOwnerLookup: createFileOwnerLookup(projects),
     findings,
     generatedGraph,
     graphRoute,
     graphRules,
-    managedOutputLookup,
     options,
-    packages,
-    preparedProjectDependencies,
+    referenceExpectations,
     projectCheckerNamesByPath,
     projectConfigCache: preflight.providers.projectConfigs,
     projectPaths,

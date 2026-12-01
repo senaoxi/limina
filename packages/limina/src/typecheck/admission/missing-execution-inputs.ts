@@ -1,8 +1,11 @@
 import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
 import ts from 'typescript';
-import type { CandidateBuildPlan } from '../../core/build-graph/analysis-admission';
 import { projections } from '../../core/build-graph/compilation-projection';
 import { governedSourceConfig } from '../../core/build-graph/governed-sources';
+import {
+  canContainNativeRequests,
+  readNativeAnalysisSnapshot,
+} from '../../core/build-graph/native-analysis-payload';
 import type { GovernedSourceUnit } from '../../core/build-graph/types';
 import { qualifyNativeEvidence } from '../../domain/analysis/native-context';
 import type {
@@ -65,104 +68,89 @@ function failedModuleCandidates(
       .failedLookupLocations ?? [];
   return failed.filter((file) => !ts.sys.fileExists(file));
 }
-function missingRequest(
-  input: MissingInput,
-  snapshot: NativeEvidenceSnapshot,
-  request: NativeRequest,
-  resolution: NativeEvidenceSnapshot['resolutions'][number],
-  configs: ReadonlySet<string>,
-): Set<string>[] {
-  return bindMissingContext(input, { request, snapshot, resolution }, configs);
-}
-function bindMissingContext(
-  input: MissingInput,
-  evidence: Pick<RequestContext, 'request' | 'snapshot' | 'resolution'>,
-  configs: ReadonlySet<string>,
-): Set<string>[] {
-  const { request } = evidence;
-  const context = currentContext(input.graph, request.consumerContextId);
-  return context === undefined
-    ? []
-    : qualifiedMissingRequest(input, { ...evidence, context }, configs);
-}
 interface RequestContext {
   request: NativeRequest;
-  snapshot: NativeEvidenceSnapshot;
   resolution: NativeEvidenceSnapshot['resolutions'][number];
   context: NonNullable<ReturnType<typeof projections.get>>['contexts'][number];
 }
 function qualifiedMissingRequest(
   input: MissingInput,
   evidence: RequestContext,
-  configs: ReadonlySet<string>,
-): Set<string>[] {
+): Set<string> | undefined {
   const { request, context } = evidence;
-  if (
-    !configs.has(context.inputs.config) ||
-    !qualifyNativeEvidence(request.origin, context, 'locked-fact').eligible
-  )
-    return [];
+  if (!qualifyNativeEvidence(request.origin, context, 'locked-fact').eligible)
+    return undefined;
   const paths = missingPathCandidates(evidence);
-  return [
-    new Set([
-      ...paths,
-      ...moduleCandidates(input, request, context.inputs.config),
-    ]),
-  ];
+  return new Set([
+    ...paths,
+    ...moduleCandidates(input, request, context.inputs.config),
+  ]);
 }
 /**
 Missing alternatives stay grouped by request; two possible producers never become two mandatory producers.
 */
-export function missingExecutionInputs(
+export function* missingExecutionInputs(
   admission: ExecutionAdmission,
   target: TypecheckTarget,
-): Set<string>[] {
-  const config = admission.preflight.config;
+): Generator<ReadonlySet<string>> {
   const graph = admission.graph;
   const configs = collectExecutionReferenceClosure(
     graph,
     target,
-    config,
+    admission.preflight.config,
   ).configs;
-  const input = { graph, target };
-  return (graph.dependencyAnalysis?.nativeEvidence ?? []).flatMap(
-    ({ snapshot }) => {
-      const unresolved = snapshot.resolutions.filter(
-        (resolution) => resolution.state === 'unresolved',
-      );
-      if (unresolved.length === 0) return [];
-      const requests = new Map<string, NativeRequest>();
-      for (const request of snapshot.requests)
-        if (!requests.has(request.id)) requests.set(request.id, request);
-      const resolutions = new Map<
-        string,
-        NativeEvidenceSnapshot['resolutions'][number]
-      >();
-      for (const resolution of snapshot.resolutions)
-        if (!resolutions.has(resolution.requestId))
-          resolutions.set(resolution.requestId, resolution);
-      return unresolved.flatMap((resolution) => {
-        const request = requests.get(resolution.requestId);
-        const firstResolution = resolutions.get(resolution.requestId);
-        return request === undefined || firstResolution === undefined
-          ? []
-          : missingRequest(input, snapshot, request, firstResolution, configs);
-      });
-    },
-  );
+  const candidate = graph.dependencyAnalysis?.candidate;
+  if (candidate === undefined) return;
+  const contexts = new Map<string, RequestContext['context']>();
+  const current = projections.get(candidate)?.contexts ?? [];
+  for (const context of current)
+    if (!contexts.has(context.id)) contexts.set(context.id, context);
+  for (const [id, context] of contexts)
+    if (!configs.has(context.inputs.config)) contexts.delete(id);
+  const evidence = graph.dependencyAnalysis?.nativeEvidence ?? [];
+  for (const entry of evidence) {
+    if (!canContainNativeRequests(entry, (id) => contexts.has(id))) continue;
+    yield* missingSnapshotInputs(
+      { graph, target },
+      readNativeAnalysisSnapshot(entry),
+      contexts,
+    );
+  }
 }
 
-function currentContext(graph: PreparedTsconfigGraph, contextId: string) {
-  const candidate = graph.dependencyAnalysis?.candidate;
-  return candidate === undefined
-    ? undefined
-    : registeredContext(candidate, contextId);
+function* missingSnapshotInputs(
+  input: MissingInput,
+  snapshot: NativeEvidenceSnapshot,
+  contexts: ReadonlyMap<string, RequestContext['context']>,
+): Generator<ReadonlySet<string>> {
+  if (
+    snapshot.resolutions.every(
+      (resolution) => resolution.state !== 'unresolved',
+    )
+  )
+    return;
+  const requests = new Map<string, NativeRequest>();
+  for (const request of snapshot.requests)
+    if (!requests.has(request.id)) requests.set(request.id, request);
+  const resolutions = new Map<string, RequestContext['resolution']>();
+  for (const resolution of snapshot.resolutions)
+    if (!resolutions.has(resolution.requestId))
+      resolutions.set(resolution.requestId, resolution);
+  for (const resolution of snapshot.resolutions) {
+    if (resolution.state !== 'unresolved') continue;
+    const request = requests.get(resolution.requestId);
+    if (request === undefined) continue;
+    const context = contexts.get(request.consumerContextId);
+    if (context === undefined) continue;
+    const missing = qualifiedMissingRequest(input, {
+      request,
+      context,
+      resolution: resolutions.get(resolution.requestId)!,
+    });
+    if (missing !== undefined) yield missing;
+  }
 }
-function registeredContext(candidate: CandidateBuildPlan, contextId: string) {
-  return projections
-    .get(candidate)
-    ?.contexts.find((item) => item.id === contextId);
-}
+
 function missingPathCandidates(evidence: RequestContext): string[] {
   const { resolution } = evidence;
   const candidates =

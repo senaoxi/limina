@@ -1,4 +1,5 @@
 import type { AnalysisProviderSet } from '#core';
+import { setImmediate } from 'node:timers/promises';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import type { GeneratedTsconfigGraphResult } from '../build-graph/types';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
@@ -6,6 +7,7 @@ import type { ProjectInfo } from '../import-graph/project-types';
 import { createParsedProjectSemanticContext } from '../project-dependencies/context';
 import type { ProjectDependencyCollection } from '../project-dependencies/contracts';
 import { createUnitByProjectPath } from '../project-dependencies/project-alignment';
+import { archivePhysicalDeclarationContext } from '../project-dependencies/provider';
 import { createWorkspaceSourceBoundaryFromProjects } from '../typescript-semantic';
 import type { WorkspaceLookupIndex } from '../workspace/lookup';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
@@ -13,7 +15,7 @@ import { prepareRuntimeProjectFacts } from './governance';
 import { planRuleSubscriptions } from './subscription';
 
 export interface PreparedGraphProjectDependencies {
-  readonly declaration: ProjectDependencyCollection;
+  readonly declaration: Omit<ProjectDependencyCollection, 'nativeEvidence'>;
   readonly project: ProjectInfo;
   readonly runtime: ProjectDependencyCollection;
 }
@@ -38,14 +40,14 @@ function assertGraphCollection(collection: ProjectDependencyCollection): void {
   );
 }
 
-export async function prepareGraphProjectDependencies(options: {
+export async function* prepareGraphProjectDependencies(options: {
   generatedGraph: GeneratedTsconfigGraphResult;
   managedOutputLookup: ManagedOutputDeclarationLookup;
   projects: readonly ProjectInfo[];
   providers: AnalysisProviderSet;
   rootDir: string;
   workspaceLookup: WorkspaceLookupIndex;
-}): Promise<readonly PreparedGraphProjectDependencies[]> {
+}): AsyncGenerator<PreparedGraphProjectDependencies, void> {
   const { generatedGraph, projects, providers, workspaceLookup } = options;
   const view = providers.facts.createSubscribedView(
     planRuleSubscriptions(['graph:reference-completeness']),
@@ -60,12 +62,12 @@ export async function prepareGraphProjectDependencies(options: {
     },
     generatedGraph.sourceConfigCoverage,
   );
-  const prepared: PreparedGraphProjectDependencies[] = [];
   for (const project of projects) {
     const owner = workspaceLookup.findOwnerForFile(project.configPath);
     const packageRootDirectory = owner?.directory ?? options.rootDir;
-    const declaration = providers.facts.prepareSemanticProjectDependencies({
-      compilationObligationScope: 'generated-declaration-project-v1',
+    const unit = unitByProjectPath.get(project.configPath);
+    const declarationRequest = {
+      compilationObligationScope: 'generated-declaration-project-v1' as const,
       context: createParsedProjectSemanticContext({
         authority: requireGraphAuthority(project),
         packageRootDir: packageRootDirectory,
@@ -74,20 +76,38 @@ export async function prepareGraphProjectDependencies(options: {
       }),
       importAnalysis: providers.imports.context,
       managedOutputLookup: options.managedOutputLookup,
-    });
+    };
+    const declaration =
+      providers.facts.prepareSemanticProjectDependencies(declarationRequest);
     assertGraphCollection(declaration);
     const runtime = await prepareRuntimeProjectFacts({
       view,
       packageRootDir: packageRootDirectory,
       project,
       providers,
-      unit: unitByProjectPath.get(project.configPath),
+      unit,
       workspaceSourceBoundary,
     });
     assertGraphCollection(runtime);
-    prepared.push({ declaration, project, runtime });
+    const { nativeEvidence, ...declarationFacts } = declaration;
+    try {
+      yield { declaration: declarationFacts, project, runtime };
+    } finally {
+      if (
+        unit !== undefined &&
+        'dtsConfigPath' in unit.buildProjection &&
+        unit.buildProjection.dtsConfigPath === project.configPath &&
+        unit.configPath === project.resolverConfigPath &&
+        archivePhysicalDeclarationContext(
+          { ...declarationRequest, caches: providers.projectDependencies },
+          nativeEvidence,
+        ) !== undefined
+      ) {
+        // WeakRefs keep new targets alive until the current event-loop turn ends.
+        await setImmediate();
+      }
+    }
   }
-  return prepared;
 }
 
 export async function prepareDependencyGraphProjects(options: {

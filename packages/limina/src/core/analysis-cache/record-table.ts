@@ -5,7 +5,8 @@ import type { DataNode } from './data-codec';
 // Arrays contain references directly. Objects start with a tag followed by
 // alternating property names and references; literal numbers are table entries.
 export type RecordReference = number | boolean | null;
-export type RecordEntry = string | number | (string | RecordReference)[];
+type RecordFields = (string | RecordReference)[];
+export type RecordEntry = string | number | RecordFields;
 export interface RecordTable {
   version: 4;
   entries: RecordEntry[];
@@ -34,15 +35,20 @@ export function isRecordTableData(value: unknown): value is object {
 }
 
 class RecordTableWriter {
-  readonly #ids = new Map<string, number>();
+  readonly #ids = new Map<string | number, number | Map<string, number>>();
   readonly #decoded = new WeakMap<object, number>();
   readonly #active = new Set<object>();
   readonly #scalars = new Map<string | number, number>();
   #nextId = 0;
   readonly #store: (entry: RecordEntry) => void;
+  readonly #packedEntries: readonly RecordEntry[] | undefined;
 
-  constructor(store: (entry: RecordEntry) => void) {
+  constructor(
+    store: (entry: RecordEntry) => void,
+    packedEntries?: readonly RecordEntry[],
+  ) {
     this.#store = store;
+    this.#packedEntries = packedEntries;
   }
 
   #object(value: object): number {
@@ -52,33 +58,60 @@ class RecordTableWriter {
     this.#active.add(value);
     const entry = this.#entry(value);
     this.#active.delete(value);
-    const key = JSON.stringify(entry);
-    const id = this.#ids.get(key) ?? this.#append(key, entry);
+    const id = this.#intern(entry);
     if (isDecodedRecord(value)) this.#decoded.set(value, id);
     // Snapshot copies contain independent mutable objects. Content interning
     // already owns deduplication; retaining every input object's identity here
     // adds an unbounded second index over the much larger expanded snapshot.
     return id;
   }
-  #append(key: string, entry: RecordEntry): number {
+  #append(entry: RecordEntry): number {
     const id = this.#nextId++;
     this.#store(entry);
-    this.#ids.set(key, id);
+    return id;
+  }
+  #intern(entry: RecordFields): number {
+    const packed = this.#packedEntries;
+    const key =
+      packed === undefined ? JSON.stringify(entry) : recordHash(entry);
+    const prior = this.#ids.get(key);
+    if (prior === undefined) {
+      const id = this.#append(entry);
+      this.#ids.set(key, id);
+      return id;
+    }
+    if (typeof prior === 'number') {
+      if (packed === undefined || hasSameRecordFields(packed[prior], entry))
+        return prior;
+      const id = this.#append(entry);
+      this.#ids.set(
+        key,
+        new Map([
+          [JSON.stringify(packed[prior]), prior],
+          [JSON.stringify(entry), id],
+        ]),
+      );
+      return id;
+    }
+    const text = JSON.stringify(entry);
+    const matched = prior.get(text);
+    if (matched !== undefined) return matched;
+    const id = this.#append(entry);
+    prior.set(text, id);
     return id;
   }
   #scalar(value: string | number): number {
     const previous = this.#scalars.get(value);
     if (previous !== undefined) return previous;
-    const id = this.#nextId++;
-    this.#store(value);
+    const id = this.#append(value);
     this.#scalars.set(value, id);
     return id;
   }
-  #entry(value: object): RecordEntry {
+  #entry(value: object): RecordFields {
     if (Array.isArray(value)) return value.map((item) => this.value(item));
     if (!isPlainRecord(value)) throw new Error('Non-JSON cache record.');
     // Keep property order: condition maps and raw references are ordered inputs.
-    const fields: (string | RecordReference)[] = ['object'];
+    const fields: RecordFields = ['object'];
     for (const [key, item] of Object.entries(value)) {
       if (item !== undefined) fields.push(key, this.value(item));
     }
@@ -95,6 +128,38 @@ class RecordTableWriter {
   }
 }
 
+function recordHash(entry: RecordFields): number {
+  const prime = 16_777_619;
+  let hash = entry.length;
+  for (const item of entry) {
+    const field = item ?? null;
+    if (typeof field === 'string') {
+      hash = Math.imul(hash ^ field.length, prime);
+      for (let index = 0; index < field.length; index++)
+        hash = Math.imul(hash ^ field.codePointAt(index)!, prime);
+    } else if (typeof field === 'number') {
+      hash = Math.imul(hash ^ field, prime);
+    } else {
+      const token = field === null ? -1 : -2 - Number(field);
+      hash = Math.imul(hash ^ token, prime);
+    }
+  }
+  return hash;
+}
+
+function hasSameRecordFields(
+  prior: RecordEntry,
+  current: RecordFields,
+): boolean {
+  return (
+    Array.isArray(prior) &&
+    prior.length === current.length &&
+    prior
+      .keys()
+      .every((index) => (prior[index] ?? null) === (current[index] ?? null))
+  );
+}
+
 export function packRecordRoots(values: Iterable<unknown>): {
   roots: RecordReference[];
   entries: RecordEntry[];
@@ -102,7 +167,7 @@ export function packRecordRoots(values: Iterable<unknown>): {
   const entries: RecordEntry[] = [];
   const writer = new RecordTableWriter((entry) => {
     entries.push(entry);
-  });
+  }, entries);
   const roots = Array.from(values, (value) => writer.value(value));
   return { roots, entries };
 }

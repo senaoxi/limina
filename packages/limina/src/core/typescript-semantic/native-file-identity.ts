@@ -1,15 +1,27 @@
+import { analysisHash } from '#utils/analysis-hash';
 import { readAnalysisInput } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import { readPhysicalFileBinding } from '#utils/physical-file-identity';
 import { createHash } from 'node:crypto';
+import type ts from 'typescript';
 import type { NativeFileIdentity } from '../../domain/analysis/native-coverage';
 import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
 
 const fingerprints = new WeakMap<object, string>();
-const canonicalRecords = new WeakMap<object, Record<string, unknown>>();
+const recordScopes: WeakMap<object, Record<string, unknown>>[] = [];
+
+export function withNativeFingerprintRecords<T>(collect: () => T): T {
+  recordScopes.push(new WeakMap());
+  try {
+    return collect();
+  } finally {
+    recordScopes.pop();
+  }
+}
 
 export function nativeFingerprint(value: unknown): string {
+  if (typeof value === 'string') return analysisHash(value);
   // Schema decoding may change object insertion order; ordered roots/references
   // still retain array order. A proof identity must survive a JSON round trip.
   const isImmutable = isPublishedNativeData(value);
@@ -22,10 +34,29 @@ export function nativeFingerprint(value: unknown): string {
   return fingerprint;
 }
 
+const sourceVersions = new WeakMap<
+  ts.SourceFile,
+  { text: string; version: string }
+>();
+
+// Callback resolution, syntax capture and inventory inspect the same Program source.
+export function nativeSourceTextVersion(
+  text: string,
+  source?: ts.SourceFile,
+): string {
+  if (source === undefined || source.text !== text) return analysisHash(text);
+  const cached = sourceVersions.get(source);
+  if (cached?.text === text) return cached.version;
+  const version = analysisHash(text);
+  sourceVersions.set(source, { text, version });
+  return version;
+}
+
 function canonicalFields(_key: string, value: unknown): unknown {
   if (!isRecord(value)) return value;
-  const isImmutable = isPublishedNativeData(value);
-  const previous = isImmutable ? canonicalRecords.get(value) : undefined;
+  const records = recordScopes.at(-1);
+  const canReuse = records !== undefined && isPublishedNativeData(value);
+  const previous = canReuse ? records.get(value) : undefined;
   if (previous !== undefined) return previous;
   const ordered = Object.fromEntries(
     Object.entries(value).sort(([left], [right]) =>
@@ -33,7 +64,7 @@ function canonicalFields(_key: string, value: unknown): unknown {
     ),
   );
   // Shared nested proofs can occur beneath different (uncached) wrapper arrays.
-  if (isImmutable) canonicalRecords.set(value, ordered);
+  if (canReuse) records.set(value, ordered);
   return ordered;
 }
 

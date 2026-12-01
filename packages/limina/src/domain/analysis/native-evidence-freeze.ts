@@ -4,6 +4,8 @@ import type { NativeEvidenceSnapshot } from './native-evidence';
 // Object.freeze on a caller-owned compiler object is not a DTO proof.
 const published = new WeakSet<object>();
 
+export const emptyNativeList: readonly never[] = freezeNativeData([]);
+
 export function isPublishedNativeData(value: unknown): value is object {
   return value !== null && typeof value === 'object' && published.has(value);
 }

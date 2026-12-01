@@ -237,7 +237,7 @@ export interface ImportAnalysisCaches {
   importsCache: Map<string, ImportRecord[]>;
   importsPromiseCache: Map<string, Promise<ImportRecord[]>>;
   canonicalResolutionIndex: Map<string, CanonicalImportResolutionEvidence>;
-  checkerResolutionIndex: Map<string, CanonicalImportResolutionEvidence>;
+  checkerResolutionIndex: Map<number, Record<string, ModuleResolutionPair>>;
   moduleResolutionIndex: Map<string, LazyModuleResolutionRecord>;
   moduleResolverIdentityCache: Map<string, number>;
   nextModuleResolverIdentity: number;

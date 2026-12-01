@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'pathe';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   CoreSubscriptionViolationError,
   createAnalysisProviders,
@@ -21,6 +21,8 @@ import {
 } from '../core';
 import { ANALYSIS_SCHEMA } from '../core/analysis-cache/contracts';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
+import { snapshotPublication } from '../core/analysis-cache/snapshot-records';
 import { parseStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import {
   ANALYSIS_STORAGE,
@@ -279,6 +281,162 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         expect(isolatedCaches.nativeContextsByConfig?.size).toBe(1);
       } finally {
         providers.dispose();
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('re-adopts the archived source proof for subscribed runtime work after graph preparation', async () => {
+    const tsconfig = JSON.stringify({
+      compilerOptions: {
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        noLib: true,
+        types: [],
+      },
+      include: ['src/*.ts'],
+      liminaOptions: { outputs: { rootDir: './src' } },
+    });
+    const fixture = createWorkspaceFixture({
+      'packages/a/package.json': JSON.stringify({
+        name: '@example/a',
+        type: 'module',
+        dependencies: { '@example/b': 'workspace:*' },
+      }),
+      'packages/a/src/index.ts':
+        'export type { Value } from "../../b/src/index"; export const resolved = require.resolve("@example/b");',
+      'packages/a/tsconfig.json': tsconfig,
+      'packages/b/package.json': JSON.stringify({
+        name: '@example/b',
+        type: 'module',
+        exports: { '.': './src/index.ts' },
+      }),
+      'packages/b/src/index.ts': 'export interface Value { value: number }',
+      'packages/b/tsconfig.json': tsconfig,
+    });
+    const sourceConfig = fixture.path('packages/a/tsconfig.json');
+    const subscriptionPlan = planCapabilitySubscriptions([
+      'graph:prepare',
+      'source:check',
+    ]);
+    const run = async (cache?: NativeAnalysisCache, isPaged = false) => {
+      const providers = createAnalysisProviders(
+        fixture.config,
+        undefined,
+        undefined,
+        {
+          analysisCache: cache,
+          subscriptionPlan,
+        },
+      );
+      const memos = providers.projectDependencies.nativeContextsByConfig!;
+      let queriesBeforeBorrow: number | undefined;
+      const query = cache && vi.spyOn(cache, 'queryRuntime');
+      const borrowContext = cache?.borrowCurrentContext.bind(cache);
+      const borrow =
+        cache &&
+        vi
+          .spyOn(cache, 'borrowCurrentContext')
+          .mockImplementation((project, locator) => {
+            const context = borrowContext!(project, locator);
+            const id = context?.nativeEvidence?.contexts[0]?.id;
+            if (
+              id !== undefined &&
+              project.configPath === sourceConfig &&
+              project.compilationObligationScope ===
+                'generated-declaration-project-v1' &&
+              memos
+                .values()
+                .some(
+                  (memo) =>
+                    memo.kind === 'archived' &&
+                    memo.binding.evidenceContextId === id,
+                )
+            )
+              queriesBeforeBorrow ??= query!.mock.calls.length;
+            return context;
+          });
+      try {
+        const graph = await providers.buildGraph.getGraph();
+        const unit = graph.governedSources
+          .values()
+          .flatMap((units) => units.values())
+          .find((source) => source.configPath === sourceConfig)!;
+        const runtime = providers.facts
+          .createSubscribedView(subscriptionPlan)
+          .getRuntimeProjectDependencies(unit);
+        expect(runtime.failures).toEqual([]);
+        expect(queriesBeforeBorrow !== undefined).toBe(isPaged);
+        if (isPaged && cache?.previous === undefined) {
+          expect(queriesBeforeBorrow).toBeGreaterThan(0);
+          expect(query?.mock.calls).toHaveLength(queriesBeforeBorrow!);
+        }
+        expect(memos.values().some((memo) => memo.kind === 'archived')).toBe(
+          isPaged,
+        );
+        return {
+          edges: graph.dependencyEdges,
+          configs: [...graph.generatedFiles].filter(([file]) =>
+            /tsconfig.*\.json$/.test(file),
+          ),
+          outputs: graph.outputProjections,
+          runtime: runtime.dependencies.map((dependency) => [
+            dependency.importRecord.kind,
+            dependency.resolutionMode,
+            dependency.resolvedFilePath,
+            dependency.nativeFact?.nativeEvidence,
+          ]),
+        };
+      } finally {
+        borrow?.mockRestore();
+        query?.mockRestore();
+        providers.dispose();
+      }
+    };
+    try {
+      await linkSemanticWorkspacePackages(fixture.rootDir, ['b']);
+      const baseline = await run();
+      expect(baseline.runtime).toHaveLength(2);
+      expect(baseline.configs.length).toBeGreaterThan(0);
+      expect(baseline.edges.length).toBeGreaterThan(0);
+      expect(baseline.outputs).toHaveLength(2);
+      const cold = new NativeAnalysisCache('source-archive', undefined, 'cfg');
+      expect(await run(cold, true)).toEqual(baseline);
+      expect(cold.metrics.restoredContexts ?? 0).toBe(0);
+      const namespace = createLiminaArtifactNamespace({
+        rootDir: fixture.rootDir,
+        generation: 0,
+      });
+      const blocks = new AnalysisCacheBlocks(
+        namespace,
+        path.join(namespace.rootDir, 'cache', 'source-archive'),
+      );
+      const snapshot = snapshotPublication(cold);
+      snapshot.header.baselineTime = Date.now();
+      const { index } = await blocks.write(snapshot);
+      const previous = openStoredAnalysisSnapshot(
+        index,
+        (reference) => blocks.read(reference, 'read-block'),
+        'source-archive',
+        'cfg',
+      );
+      expect(previous).toBeDefined();
+      const warm = new NativeAnalysisCache('source-archive', previous, 'cfg');
+      expect(await run(warm, true)).toEqual(baseline);
+      expect(warm.metrics.restoredContexts).toBeGreaterThan(0);
+      const unsealed = new NativeAnalysisCache(
+        'source-archive',
+        undefined,
+        'cfg',
+      );
+      const finish = vi
+        .spyOn(unsealed, 'finishProjectRecords')
+        .mockImplementation(() => {});
+      try {
+        expect(await run(unsealed)).toEqual(baseline);
+      } finally {
+        finish.mockRestore();
       }
     } finally {
       fixture.cleanup();

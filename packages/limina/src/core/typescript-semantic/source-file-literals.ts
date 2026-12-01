@@ -1,5 +1,29 @@
 import type ts from 'typescript';
 
+const retainedSpecifiers = new WeakMap<ts.SourceFile, Map<string, string>>();
+
+/**
+ * A compiler literal can be a substring backed by an entire declaration file.
+ * Long-lived facts own the specifier's UTF-16 units, including lone surrogates.
+ */
+export function retainSourceSpecifier(
+  text: string,
+  source?: ts.SourceFile,
+): string {
+  let names = source && retainedSpecifiers.get(source);
+  const previous = names?.get(text);
+  if (previous !== undefined) return previous;
+  const owned = Buffer.from(text, 'utf16le').toString('utf16le');
+  if (source !== undefined) {
+    if (names === undefined) {
+      names = new Map();
+      retainedSpecifiers.set(source, names);
+    }
+    names.set(owned, owned);
+  }
+  return owned;
+}
+
 /**
  * Locate parsed nodes, including JSDoc omitted by forEachChild. This decorates
  * an existing occurrence; it never discovers compiler requests or resolves it.

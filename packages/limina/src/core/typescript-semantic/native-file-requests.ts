@@ -13,14 +13,19 @@ export interface NativeFileRequest {
   expansion: boolean;
 }
 
+/**
+ * Internal graph projections can retain a context-owned, frozen occurrence.
+ */
 export function nativeFileRequest(
   record: ImportRecord,
   fact: NativeDependencyFact,
+  occurrenceAccess: 'copy' | 'borrow-owned' = 'copy',
 ): NativeFileRequest {
   if (!fact.nativeEvidence)
     throw new Error('Native occurrence lacks bound compiler evidence.');
   return {
-    record: structuredClone(record),
+    record:
+      occurrenceAccess === 'borrow-owned' ? record : structuredClone(record),
     evidence: freezeNativeData(fact.nativeEvidence),
     target: fact.resolution.target?.resolvedFileName,
     referenceRequirement: fact.referenceRequirement && {

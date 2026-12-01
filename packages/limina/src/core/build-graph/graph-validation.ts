@@ -3,6 +3,7 @@ import type {
   ResolvedCheckerConfig,
   ResolvedLiminaInputs,
 } from '#config/runner';
+import { appendRecords } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { createProjectDependencyCaches } from '../project-dependencies/cache';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
@@ -161,8 +162,8 @@ function addInferredReferences(options: {
       projects: getCheckerProjects({ checker, state: options.state }),
     });
     mergeNativeAnalysis(options.state.dependencyAnalysis, collection.analysis);
-    options.state.problems.push(...collection.problems);
-    options.state.dependencyEdges.push(...collection.dependencyEdges);
+    appendRecords(options.state.problems, collection.problems);
+    appendRecords(options.state.dependencyEdges, collection.dependencyEdges);
   }
 }
 
@@ -299,7 +300,7 @@ export function analyzeAndCompleteGeneratedGraph(options: {
         `Selected source config is missing from the build candidate: ${configPath}`,
       );
   }
-  analysis.diagnostics.push(...options.state.problems);
+  appendRecords(analysis.diagnostics, options.state.problems);
   analysis.diagnostics = [...new Set(analysis.diagnostics)];
   finishAnalysisOutcome(
     analysis,

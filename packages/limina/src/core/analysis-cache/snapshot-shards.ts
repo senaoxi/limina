@@ -5,15 +5,27 @@ import { z } from 'zod';
 import type { AnalysisSnapshot } from './contracts';
 import { packAnalysisRecord, unpackAnalysisRecord } from './record-payload';
 import { unpackRecordTable } from './record-table';
-import { packSharedRecordTables } from './shared-record-table';
+import {
+  packSharedRecordTables,
+  PublicationRecordPool,
+} from './shared-record-table';
 import {
   decodeAnalysisRecords,
   encodeAnalysisRecords,
 } from './snapshot-receipts';
 
-type Records = Omit<AnalysisSnapshot, 'header' | 'configModules'>;
+export type SnapshotRecordGroups = Omit<
+  AnalysisSnapshot,
+  'header' | 'configModules'
+>;
+type Records = SnapshotRecordGroups;
+// One synchronous capture. Read each project before the shared input ledger.
+export interface SnapshotScopes {
+  readonly projectScopes: readonly string[];
+  readScope(scope: string | null): Records;
+}
 type Group = keyof Records;
-const groups = Object.keys(emptyRecords()) as Group[];
+export const snapshotGroups = Object.keys(emptyRecords()) as Group[];
 export const ANALYSIS_STORAGE = 5;
 export interface AnalysisBlockReference {
   scope: string | null;
@@ -44,7 +56,7 @@ export interface AnalysisSnapshotIndex {
 export function analysisBlockDigest(bytes: string | Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
-function emptyRecords(): Records {
+export function emptyRecords(): Records {
   return {
     inputs: {},
     files: {},
@@ -91,7 +103,7 @@ function blockRecords(
 function partition(snapshot: AnalysisSnapshot): Map<string | null, Records> {
   const blocks = new Map<string | null, Records>([[null, emptyRecords()]]);
   const readers = scopeReaders(snapshot);
-  for (const group of groups) {
+  for (const group of snapshotGroups) {
     const ids = Object.keys(snapshot[group]).sort(compareCodeUnits);
     for (const id of ids) {
       const target: Record<string, unknown> = blockRecords(
@@ -107,14 +119,71 @@ function partition(snapshot: AnalysisSnapshot): Map<string | null, Records> {
 export function* encodeAnalysisBlocks(
   snapshot: AnalysisSnapshot,
 ): Generator<{ reference: AnalysisBlockReference; text: string }> {
-  const entries = [...partition(snapshot)];
-  const packed = packSharedRecordTables(
-    entries.values().map(([, records]) => encodeAnalysisRecords(records)),
+  const recordsByScope = partition(snapshot);
+  yield* encodeScopedAnalysisBlocks({
+    projectScopes: recordsByScope
+      .keys()
+      .filter((scope) => scope !== null)
+      .toArray(),
+    readScope(scope) {
+      const records = recordsByScope.get(scope)!;
+      recordsByScope.delete(scope);
+      return records;
+    },
+  });
+}
+
+export function* encodeScopedAnalysisBlocks(
+  source: SnapshotScopes,
+): Generator<{ reference: AnalysisBlockReference; text: string }> {
+  const { projectScopes } = source;
+  if (projectScopes.length <= 2) {
+    // Reading the ledger last includes the receipts of every selected query.
+    // Keep the established ledger-first ordering of the small v5 wire format.
+    const projects = projectScopes.map((scope) => source.readScope(scope));
+    const records = [source.readScope(null), ...projects];
+    const { shared, tables } = packSharedRecordTables(
+      records.values().map((group) => encodeAnalysisRecords(group)),
+    );
+    tables.reverse();
+    yield encodeBlock('pool:context-facts-v1', 'pool', shared);
+    for (const scope of [null, ...projectScopes])
+      yield encodeBlock(scope, 'facts', tables.pop());
+    return;
+  }
+  // Keep project-sized tables on the JS heap. Capture compressed bytes before
+  // yielding control so asynchronous writes see one synchronous snapshot.
+  const pool = new PublicationRecordPool();
+  const captured: { reference: AnalysisBlockReference; bytes: Buffer }[] = [];
+  const byteLimit = 4 * 1024 * 1024;
+  for (let offset = 0; offset < projectScopes.length; offset += 2) {
+    const pair = projectScopes.slice(offset, offset + 2);
+    const end = Math.min(offset + 2, projectScopes.length);
+    // Reserve half the dictionary for common data first observed in later pairs.
+    const budget = (byteLimit * (1 + end / projectScopes.length)) / 2;
+    const tables = pool.pack(
+      pair
+        .values()
+        .map((scope) => encodeAnalysisRecords(source.readScope(scope))),
+      budget,
+    );
+    for (const [index, scope] of pair.entries()) {
+      const { reference, text } = encodeBlock(scope, 'facts', tables[index]);
+      captured.push({ reference, bytes: Buffer.from(text) });
+    }
+  }
+  const [ledger] = pool.pack(
+    [encodeAnalysisRecords(source.readScope(null))],
+    0,
   );
-  // Capture every scope before yielding control to asynchronous block storage.
-  yield encodeBlock('pool:context-facts-v1', 'pool', packed.shared);
-  for (const [index, [scope]] of entries.entries())
-    yield encodeBlock(scope, 'facts', packed.tables[index]);
+  const block = encodeBlock(null, 'facts', ledger);
+  captured.reverse();
+  yield encodeBlock('pool:context-facts-v1', 'pool', pool.finish());
+  yield block;
+  while (captured.length > 0) {
+    const { reference, bytes } = captured.pop()!;
+    yield { reference, text: bytes.toString('utf8') };
+  }
 }
 
 function encodeBlock(
@@ -156,9 +225,9 @@ function addRecord(
   });
 }
 function mergeRecords(target: Records, source: Record<string, unknown>): void {
-  if (Object.keys(source).length !== groups.length)
+  if (Object.keys(source).length !== snapshotGroups.length)
     throw new Error('Unexpected analysis record groups.');
-  for (const group of groups) {
+  for (const group of snapshotGroups) {
     const entries = Object.entries(requireRecord(source[group]));
     for (const [id, value] of entries) addRecord(target[group], id, value);
   }
@@ -200,6 +269,27 @@ export function readAnalysisBlocks(
   read: (reference: AnalysisBlockReference) => Buffer,
   options?: { readonly filter?: AnalysisBlockReadFilter },
 ): unknown {
+  const source = analysisBlockReader(value, read, options);
+  const records = emptyRecords();
+  for (const block of source.facts) mergeRecords(records, source.read(block));
+  return {
+    header: source.root.header,
+    configModules: source.root.configModules,
+    ...records,
+  };
+}
+
+export interface AnalysisBlockReader {
+  readonly root: Record<string, unknown>;
+  readonly facts: readonly AnalysisBlockReference[];
+  read(reference: AnalysisBlockReference): Record<string, unknown>;
+}
+
+export function analysisBlockReader(
+  value: unknown,
+  read: (reference: AnalysisBlockReference) => Buffer,
+  options?: { readonly filter?: AnalysisBlockReadFilter },
+): AnalysisBlockReader {
   const root = requireRecord(value);
   const { blocks } = storage.parse(root.storage);
   const scopes = new Set<string | null>();
@@ -214,16 +304,14 @@ export function readAnalysisBlocks(
   const shared = unpackRecordTable(readPayload(pool, read(pool)));
   if (!Array.isArray(shared)) throw new Error('Invalid shared record pool.');
   const allowedScopes = options?.filter?.scopes;
-  const records = emptyRecords();
-  for (const block of facts) {
-    if (
-      allowedScopes !== undefined &&
-      block.scope !== null &&
-      !allowedScopes.has(block.scope)
-    ) {
-      continue;
-    }
-    mergeRecords(records, readBlock(block, read(block), shared));
-  }
-  return { header: root.header, configModules: root.configModules, ...records };
+  return {
+    root,
+    facts: facts.filter(
+      ({ scope }) =>
+        allowedScopes === undefined ||
+        scope === null ||
+        allowedScopes.has(scope),
+    ),
+    read: (block) => readBlock(block, read(block), shared),
+  };
 }

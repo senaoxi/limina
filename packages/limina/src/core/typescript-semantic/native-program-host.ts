@@ -1,8 +1,6 @@
-import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'node:path';
 import ts from 'typescript';
-import { preparePhysicalTypeScriptContentObservation } from '../analysis-cache/epoch-inputs';
 import type {
   BoundedResolutionQueries,
   CallbackRequest,
@@ -13,7 +11,10 @@ import {
   readNativeSource,
   recordNativeConfigFailure,
 } from './native-host-failures';
-import { observeNativeHostInputs } from './native-host-inputs';
+import {
+  observeNativeHostInputs,
+  observeNativeRootSourceReads,
+} from './native-host-inputs';
 import {
   nativeCompilerApi,
   type NativeLibraryHost,
@@ -283,7 +284,7 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
   const base = input.compiler.createCompilerHost(input.project.options);
   // Only physical fallbacks belong to the filesystem epoch. Staged answers
   // are bound to the candidate plan and may materialize during this command.
-  observeNativeHostInputs(base);
+  observeNativeHostInputs(base, input.compiler === ts);
   applyNativeVirtualInputs(base, input.project.virtualFiles);
   const readFile = base.readFile;
   // The stock bounded Program owns its root source bytes. The resolution host
@@ -291,21 +292,12 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
   if (
     input.compiler === ts &&
     input.project.admissionMode === 'coverage-bounded'
-  ) {
-    base.readFile = (file) => {
-      if (
-        (input.project.virtualFiles?.size ?? 0) !== 0 ||
-        !input.frontier.isProjectRoot(file)
-      )
-        return readFile(file);
-      const source = preparePhysicalTypeScriptContentObservation(
-        file,
-        configFileStamp(file),
-      );
-      source.observe();
-      return source.value;
-    };
-  }
+  )
+    observeNativeRootSourceReads(
+      base,
+      input.frontier.isProjectRoot,
+      input.project.virtualFiles,
+    );
   const parentBase =
     input.collectSyntaxParents === true
       ? input.compiler.createCompilerHost(input.project.options, true)

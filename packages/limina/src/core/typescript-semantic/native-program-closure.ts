@@ -136,7 +136,7 @@ export function createBoundedProgramClosure(
     for (const { request, resolution } of requests.entries)
       if (request.channel === 'library')
         loads.grant(resolution.target?.lexicalPath);
-    isRepeat = loads.finishPass(program, revision);
+    isRepeat = loads.finishPass(rawProgram, revision);
     assertNativeObservationInputs(options, compiler);
   } while (isRepeat);
   loads.observeTargets(

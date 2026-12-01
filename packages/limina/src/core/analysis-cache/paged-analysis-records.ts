@@ -1,0 +1,168 @@
+import {
+  markRestoredAnalysisRow,
+  registerAnalysisRecordReader,
+} from './analysis-record-origin';
+import type { AnalysisSnapshot } from './contracts';
+import { registerAnalysisRecordScan } from './record-iteration';
+import {
+  emptyRecords,
+  snapshotGroups,
+  type SnapshotRecordGroups,
+} from './snapshot-shards';
+
+type Group = keyof SnapshotRecordGroups;
+type Scope = string | null;
+type StoredRow = SnapshotRecordGroups[Group][string];
+type SnapshotRoot = Pick<AnalysisSnapshot, 'header' | 'configModules'>;
+export type AnalysisPageKeys = Partial<Record<Group, readonly string[]>>;
+
+const materialize = new WeakMap<AnalysisSnapshot, () => void>();
+
+export class PagedAnalysisRecords {
+  readonly #load: (scope: Scope) => SnapshotRecordGroups;
+  readonly #scopes = new Set<Scope>();
+  readonly #addresses = Object.fromEntries(
+    snapshotGroups.map((group) => [group, new Map<string, Scope>()]),
+  ) as Record<Group, Map<string, Scope>>;
+  readonly #exposed = new Map<Group, Map<string, StoredRow>>();
+  readonly #loaded = new Map<string, SnapshotRecordGroups>();
+  #ledger: SnapshotRecordGroups | undefined;
+  readonly rows: SnapshotRecordGroups;
+
+  constructor(load: (scope: Scope) => SnapshotRecordGroups) {
+    this.#load = load;
+    this.rows = Object.fromEntries(
+      snapshotGroups.map((group) => [group, this.#table(group)]),
+    ) as SnapshotRecordGroups;
+  }
+
+  #table(group: Group): Record<string, unknown> {
+    const addresses = this.#addresses[group];
+    const exposed = new Map<string, StoredRow>();
+    this.#exposed.set(group, exposed);
+    const read = (id: string): StoredRow | undefined => {
+      const owned = exposed.get(id);
+      if (owned !== undefined) return owned;
+      const scope = addresses.get(id);
+      if (scope === undefined) return undefined;
+      const value = this.readScope(scope)[group][id]!;
+      markRestoredAnalysisRow(table, id, value);
+      return value;
+    };
+    const table: Record<string, unknown> = new Proxy(
+      {},
+      {
+        get: (target, id) => {
+          if (typeof id !== 'string') return Reflect.get(target, id);
+          const value = read(id);
+          if (value !== undefined) exposed.set(id, value);
+          return value;
+        },
+        has: (_target, id) => typeof id === 'string' && addresses.has(id),
+        ownKeys: () => addresses.keys().toArray(),
+        getOwnPropertyDescriptor: (_target, id) =>
+          typeof id === 'string' && addresses.has(id)
+            ? { enumerable: true, configurable: true }
+            : undefined,
+        set: () => false,
+        defineProperty: () => false,
+        deleteProperty: () => false,
+        preventExtensions: () => false,
+        setPrototypeOf: () => false,
+      },
+    );
+    registerAnalysisRecordReader(table, read);
+    registerAnalysisRecordScan(table, () => this.#scan(group));
+    return table;
+  }
+
+  *#scan(group: Group): IterableIterator<readonly [string, unknown]> {
+    const exposed = this.#exposed.get(group)!;
+    let scope: Scope | undefined;
+    let rows: SnapshotRecordGroups | undefined;
+    const addresses = this.#addresses[group];
+    for (const [id, location] of addresses) {
+      const value = exposed.get(id);
+      if (value !== undefined) {
+        yield [id, value];
+        continue;
+      }
+      if (location !== scope) {
+        rows = this.readScope(location);
+        scope = location;
+      }
+      yield [id, rows![group][id]];
+    }
+  }
+
+  #materializedRecords(): SnapshotRecordGroups {
+    const records = emptyRecords();
+    for (const scope of this.#scopes) {
+      const page = this.readScope(scope);
+      for (const group of snapshotGroups) {
+        const exposed = this.#exposed.get(group)!;
+        const entries = Object.entries(page[group]);
+        for (const [id, value] of entries)
+          Object.defineProperty(records[group], id, {
+            enumerable: true,
+            configurable: true,
+            writable: true,
+            value: exposed.get(id) ?? value,
+          });
+      }
+    }
+    return records;
+  }
+
+  register(scope: Scope, keys: AnalysisPageKeys): void {
+    if (this.#scopes.has(scope)) throw new Error('Duplicate analysis scope.');
+    this.#scopes.add(scope);
+    for (const group of snapshotGroups) {
+      const addresses = this.#addresses[group];
+      const ids = keys[group] ?? [];
+      for (const id of ids) {
+        if (addresses.has(id)) throw new Error('Duplicate analysis record.');
+        addresses.set(id, scope);
+      }
+    }
+  }
+
+  readScope(scope: Scope): SnapshotRecordGroups {
+    if (scope === null) return (this.#ledger ??= this.#load(scope));
+    const prior = this.#loaded.get(scope);
+    this.#loaded.delete(scope);
+    const rows = prior ?? this.#load(scope);
+    this.#loaded.set(scope, rows);
+    if (this.#loaded.size > 2)
+      this.#loaded.delete(this.#loaded.keys().next().value!);
+    return rows;
+  }
+
+  snapshot(
+    root: SnapshotRoot,
+    finalize?: (records: SnapshotRecordGroups) => void,
+  ): AnalysisSnapshot {
+    this.#loaded.clear();
+    const backing = { records: this.rows };
+    const snapshot = { ...root } as AnalysisSnapshot;
+    for (const group of snapshotGroups)
+      Object.defineProperty(snapshot, group, {
+        enumerable: true,
+        get: () => backing.records[group],
+      });
+    materialize.set(snapshot, () => {
+      const all = this.#materializedRecords();
+      finalize?.(all);
+      backing.records = all;
+      materialize.delete(snapshot);
+    });
+    return snapshot;
+  }
+}
+
+export function materializePagedAnalysisSnapshot(
+  snapshot: AnalysisSnapshot,
+): AnalysisSnapshot {
+  materialize.get(snapshot)?.();
+  return snapshot;
+}
