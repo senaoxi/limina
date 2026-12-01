@@ -19,7 +19,7 @@
     "gates:check": "node packages/gates/src/commit/staged.ts",
     "gates:staged": "node packages/gates/src/commit/staged.ts --staged",
     "# Scripts for repository and type checks #": "_",
-    "check": "limina check",
+    "check": "pnpm --filter @limina/example-astro run sync && limina check",
     "typecheck": "limina check typecheck",
     "# Scripts for building packages #": "_",
     "build": "pnpm run build:tools && pnpm --filter limina run build && pnpm --filter limina-migrate run build",

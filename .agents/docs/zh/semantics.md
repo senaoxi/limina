@@ -215,6 +215,8 @@ Svelte `.check` 配置继承原配置，显式投影 references 和解析结果�
 
 真实生产者输出映射决定声明镜像文件名和内容。增加的 `rootDirs` 支持相对路径解析，但不授予归属或构建权限。Svelte 源码重定向保持开启，普通 TypeScript 依赖也可能重定向到源码。Vue 组件请求必须选中 receipt 绑定的声明；通配 ambient 垫片和生产者构建成功均不能证明消费者实际绑定。最终消费者重采集核对最终 references，原始 roots 与 Source/Proof 身份仍与生成文件分离。
 
+在每个 Svelte 执行视图中，普通 TypeScript 和 JavaScript 根文件共享一个有界 Program。每处导入使用其所在的 SourceFile 和编译器为该处选定的解析模式，包括 NodeNext 的条件导出。如果暂存文本覆盖了同路径的物理根文件，Core 会用该根文件的物理内容单独观测。候选投影和最终投影各自取得编译器证据。
+
 Svelte 执行投影在 `rootDirs` 中保留 Windows 盘符的两种大小写：其 URI 层将盘符转为小写，但 TypeScript 即使使用大小写不敏感的 Host，也按大小写匹配这些前缀。别名保持目录拼写并指向同一盘符，不改变 canonical source key、归属或声明权限。映射回归使用真实 TypeScript resolver，覆盖两种盘符拼写、无关 root 拒绝和大小写敏感的 POSIX 对照。这些与宿主无关的检查不替代原生 Windows Svelte 执行。
 
 输出 target 的继承保留 TypeScript 数组顺序，即使同级分支共享祖先也一样。TypeScript 配置解析器负责继承解析、环诊断和有效选项，并处理包的 `tsconfig` 入口、带点文件名和无后缀文件。解析失败时目标不可用。[Compiler target 回归测试](../../../packages/limina/src/__tests__/compiler-target.spec.ts) 将菱形、深层、重复、反向顺序和自身覆盖情形与 TypeScript parser 对照。

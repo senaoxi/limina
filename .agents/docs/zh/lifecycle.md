@@ -391,6 +391,8 @@ Resolution、preparation、显式 TypeEvidence、依赖观察及支持输入枚�
 
 普通 Astro 或 Svelte 图为每个框架目标保留[消费收据](../../../packages/limina/src/core/analysis-cache/framework-execution-inputs.ts)。每次收集按本轮配置解析、组件与配套源码的根集合、工具链文件和文件系统查找观测绑定目标。框架配套的物理 TypeScript 源码还按本次收集使用的工作区源码边界绑定 Native 上下文。框架收集器在各自的阶段复核锁定的所有权事实和出向关系。带预处理逻辑的可执行 Svelte 配置，以及使用无法观测的嵌入式编辑器集成的 Astro 组件，仍需现场收集。托管 Svelte 检查还会先取得本轮生产者收据，再生成声明镜像和消费端检查配置。[跨进程回归](../../../packages/limina/src/__tests__/framework-analysis-cache.spec.ts)覆盖跨调用的源码配置和执行前输入校验。
 
+在一次框架执行输入收集中，直接导入和传递导入共享当前视图的解析 host。每次查找仍将文件系统观测记录到该目标的输入作用域。下次收集按自己的虚拟文件和编译器选项构造 host。
+
 生成的 Svelte 检查配置显式列出源文件。启动检查器时，Limina 还会复核原始源码 tsconfig 选中的根文件。新增匹配组件会使该目标已物化的图失效，新增被源码配置排除的文件则保留原有根集合。即使所有源文件都没有改变，上一代 provider 签发的消费收据也会在启动前被拒绝。[Svelte 启动测试](../../../packages/limina/src/__tests__/typecheck.spec.ts)
 
 ## 声明上下文 receipt 与撤销
