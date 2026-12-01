@@ -29,6 +29,8 @@ export default defineConfig({
         '**/*.cjs',
         '**/*.json',
         '**/*.vue',
+        'examples/**/*.astro',
+        'examples/**/*.svelte',
         '**/.vitepress/**/*.ts',
         '**/.vitepress/**/*.vue',
       ],
@@ -79,7 +81,7 @@ export default defineConfig({
   },
   release: { contentHash: { baselineTag: 'latest', builtinIgnore: true } },
   pipelines: {
-    // Current TypeScript and Vue scopes both execute through checker:build.
+    // Framework typecheck runs in the default check after Astro sync.
     typecheck: ['checker:build'],
     format: [checkCommand('prettier', ['--check', '.'])],
     lint: [checkCommand('eslint', ['.', '--config', './eslint.config.mjs'])],

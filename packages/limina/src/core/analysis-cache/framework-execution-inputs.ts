@@ -14,6 +14,7 @@ import type {
   PreparedTsconfigGraph,
   SourceProject,
 } from '../build-graph/types';
+import type { ImportRecord } from '../import-analysis/records';
 import type { ImportAnalysisContext } from '../import-analysis/types';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
 import { observeNativeHostInputs } from '../typescript-semantic/native-host-inputs';
@@ -59,24 +60,6 @@ interface FrameworkInput {
 function readContent(file: string): void {
   readAnalysisInput(file, () => ts.sys.readFile(file), 'typescript-content');
 }
-function resolveRecord(
-  input: FrameworkInput,
-  record: { specifier: string; filePath: string },
-): void {
-  const execution = input.project.executionConfig;
-  ts.resolveModuleName(
-    record.specifier,
-    record.filePath,
-    execution?.options ?? input.project.options,
-    withVirtualResolutionFiles(
-      observedResolutionHost(
-        ts,
-        execution?.configPath ?? input.project.configPath,
-      ),
-      execution?.virtualFiles ?? input.project.virtualFiles,
-    ),
-  );
-}
 function isFrameworkComponent(file: string): boolean {
   return /\.(?:svelte|astro)$/u.test(file);
 }
@@ -85,6 +68,7 @@ function collectFrameworkImports(
   input: FrameworkInput,
   file: string,
   ownedFiles: ReadonlySet<string>,
+  observeImport: (record: ImportRecord) => void,
 ): string[] {
   const execution = input.project.executionConfig;
   const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
@@ -114,13 +98,14 @@ function collectFrameworkImports(
   });
   if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
   return preparation.facts.flatMap((fact) => {
-    resolveRecord(input, fact.importRecord);
+    observeImport(fact.importRecord);
     return fact.target === null ? [] : [fact.target.resolvedFileName];
   });
 }
 function collectFrameworkClosure(
   input: FrameworkInput,
   roots: Set<string>,
+  observeImport: (record: ImportRecord) => void,
 ): void {
   const pending = [...roots];
   const ownedFiles = new Set(input.source.ownedFileNames);
@@ -129,7 +114,12 @@ function collectFrameworkClosure(
     const file = pending.shift()!;
     if (visited.has(file)) continue;
     visited.add(file);
-    const targets = collectFrameworkImports(input, file, ownedFiles);
+    const targets = collectFrameworkImports(
+      input,
+      file,
+      ownedFiles,
+      observeImport,
+    );
     addRoots(roots, targets);
     pending.push(...targets);
   }
@@ -138,16 +128,32 @@ function collectConsumption(
   input: FrameworkInput,
   result: Pick<ReferenceGraphFacts, 'dependencies' | 'observations'>,
 ): void {
+  const execution = input.project.executionConfig;
+  const options = execution?.options ?? input.project.options;
+  const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
+  let resolutionHost: ts.ModuleResolutionHost | undefined;
+  const observeImport = (record: ImportRecord) => {
+    resolutionHost ??= withVirtualResolutionFiles(
+      observedResolutionHost(
+        ts,
+        execution?.configPath ?? input.project.configPath,
+      ),
+      virtualFiles,
+    );
+    ts.resolveModuleName(
+      record.specifier,
+      record.filePath,
+      options,
+      resolutionHost,
+    );
+  };
   const roots = new Set([
     ...input.project.fileNames,
     ...result.dependencies.map((dependency) => dependency.resolvedFilePath),
   ]);
   for (const entry of [...result.dependencies, ...result.observations])
-    if ('importRecord' in entry) resolveRecord(input, entry.importRecord);
-  collectFrameworkClosure(input, roots);
-  const execution = input.project.executionConfig;
-  const options = execution?.options ?? input.project.options;
-  const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
+    if ('importRecord' in entry) observeImport(entry.importRecord);
+  collectFrameworkClosure(input, roots, observeImport);
   const physicalHost = ts.createCompilerHost(options, true);
   observeNativeHostInputs(physicalHost);
   const host = withVirtualResolutionFiles(physicalHost, virtualFiles);

@@ -20,7 +20,11 @@
 
 [安全 CI](../../../.github/workflows/security.yml)沿用 docs-islands 的 workflow 组织方式，在 PR／main／每周／手动事件集成依赖审计、许可证报告、目录级 SBOM 和可达历史 secret scan。Bash／jq 步骤直接解析 pnpm advisory JSON，进程／registry／schema 异常时失败；high／critical 按既有排除之后返回的 advisory 明细判断。报告作为 workflow artifacts 保留，Security Summary 拒绝失败／取消／skipped 状态。Gitleaks CLI 8.30.1 保留官方 Linux archive 校验值与脱敏报告。不增加自动 issue／PR 消息或 audit／trust 排除。
 
-安全维护使用[workspace 配置](../../../pnpm-workspace.yaml)中的 `security-patches` catalog。保留 undici 和 minimatch 10 brace-expansion overrides 的既有范围，新增 fast-uri 和 moment overrides 分别限定于 Ajv 8 和 rollup-plugin-license。2026-09-30 的本地全类别审计在未变更的 18 项 GHSA 排除下未返回 advisory 明细。Release-age、trust 和 peer 策略继续生效；未新增 audit、trust、release-age 或 deprecation 例外。
+首次采用 `security-patches` catalog 时，保留了 undici 和 minimatch 10 brace-expansion 的覆盖范围。fast-uri 覆盖限定于 Ajv 8，moment 覆盖限定于 rollup-plugin-license。2026-09-30 的本地全类别审计在当时生效的 18 项 GHSA 排除下未返回告警。[Workspace 配置](../../../pnpm-workspace.yaml)
+
+Workspace 为请求 glob 13 的 `@vercel/nft` 固定 `glob` 14.0.6。Lockfile 通过 glob 14 解析到 `minimatch` 11.0.9，`brace-expansion` 5.0.12 的覆盖适用于 minimatch 11。请求 minimatch 10 的依赖使用 `^10.2.6` 覆盖，目前解析到 10.2.6。当受影响的依赖能在无需覆盖时解析到已修复版本，移除对应的覆盖。Workspace 审计排除 `GHSA-g3hv-75wg-m249`。Workspace 只解析到已修复版本后，移除该排除项，再运行冻结安装和 `pnpm audit --json`。[Glob 公告](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) · [Minimatch 公告](https://github.com/advisories/GHSA-g3hv-75wg-m249)
+
+Workspace 审计排除两条 Astro 公告。Checker 兼容性测试使用 Astro 7.0.0 和 7.3.3，私有 Astro 示例也使用 7.3.3。两条公告分别涉及动态标签渲染和 Node adapter 的图片端点。Limina 运行 Checker 时从消费者项目解析 Astro。Workspace 中 Astro 的使用方式或解析版本变化时，由依赖维护者复审这些排除项。Workspace 只解析到包含相应修复的版本后，移除对应条目。[动态标签公告](https://github.com/advisories/GHSA-mh32-jxcr-mh9f) · [图片端点公告](https://github.com/advisories/GHSA-r3h5-4585-7x3w)
 
 2026-10-01，registry 审计针对 Astro 宿主依赖返回了六项 devalue advisory。`astro@^7.0.0>devalue` override 从该 catalog 选择 [5.9.3 安全补丁](https://github.com/sveltejs/devalue/releases/tag/v5.9.3)，满足两个已安装 Astro 版本声明的 `^5.8.1` 范围。Astro 7.0.0、7.3.2 和独立兼容性夹具工作区保留各自版本与边界。所选补丁使用 MIT 许可证，未被 deprecated，发布于 2026-09-18。冻结安装和本地全类别审计通过，在相同 18 个排除项下返回零项 advisory；未增加策略例外。
 
@@ -84,7 +88,7 @@ Limina Unit 与 Validation Job 保留 90 分钟期限，不增加单例测试或
 
 ### CodSpeed 基准
 
-[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)在推送到 main、同仓 PR 以 main 为目标以及手动触发时运行 CPU 仿真。仿真作业复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。配置 CodSpeed GitHub App 和分支保护时，将性能结果保留为参考。
+[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)在推送到 main、同仓 PR 以 main 为目标以及手动触发时运行 CPU 仿真。仿真作业复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。在 CodSpeed 仓库的 General 设置中启用 [Informational Checks on Failure](https://codspeed.io/docs/features/customization#informational-status-check-on-failure)。超过阈值的回退仍会出现在报告中，Walltime 和 CPU Simulation 的趋势都会保留。CodSpeed GitHub App 独立于 Actions 作业发布性能检查，该检查在分支保护中仅作参考。
 
 Vue Walltime 作业在共享的 Ubuntu 24.04 runner 上运行，观察以 main 为目标的同仓 PR。推送到 main 后成功运行的结果提供对照基线。工作流允许该作业失败，未设置回退阈值，样本和 profile 保留 14 天。手动运行还会构建所选提交，将 CLI 样本和原始 profile 归档 14 天。详见[测量边界](./startup-performance.md#基准工作负载)。
 

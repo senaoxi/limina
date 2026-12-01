@@ -1,4 +1,3 @@
-import { readAnalysisInput } from '#utils/analysis-input';
 import { normalizeAbsolutePath } from '#utils/path';
 import { TraceMap } from '@jridgewell/trace-mapping';
 import path from 'node:path';
@@ -13,6 +12,7 @@ import type { FrameworkRuntimeModuleResolver } from '../framework-semantic/runti
 import { buildLineStarts } from '../import-analysis/records';
 import { TypeScriptInclusionLedger } from '../typescript-semantic/admission';
 import { observeNativeHostInputs } from '../typescript-semantic/native-host-inputs';
+import { NativeObservationError } from '../typescript-semantic/native-observation-failure';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { getCompilerReferenceForModuleQuery } from '../typescript-semantic/reference-redirect';
 import { resolveModuleWithOrigin } from '../typescript-semantic/resolution-origin';
@@ -92,6 +92,7 @@ export function createGeneratedSemanticScript(options: {
 
 function createOverlayHost(options: {
   generated?: GeneratedSemanticScript;
+  physicalRequestRoots?: ReadonlySet<string>;
   project: SvelteSemanticProject;
   toolchain: SvelteSemanticToolchain;
 }): ts.CompilerHost {
@@ -126,9 +127,15 @@ function createOverlayHost(options: {
     const name = normalizeAbsolutePath(arguments_[0]);
     if (name === generatedPath && options.generated !== undefined)
       return options.generated.sourceFile;
-    const text = options.project.virtualFiles?.get(name);
+    let text = options.project.virtualFiles?.get(name);
+    if (text === undefined) {
+      if (!options.physicalRequestRoots?.has(name))
+        return getSourceFile(...arguments_);
+      // TypeScript's default getSourceFile turns read failures into empty source.
+      text = readFile(name);
+    }
     return text === undefined
-      ? getSourceFile(...arguments_)
+      ? undefined
       : tsModule.createSourceFile(name, text, arguments_[1], true);
   };
   return host;
@@ -142,60 +149,55 @@ export function observeSvelteNativeComponentRequests(
   toolchain: SvelteSemanticToolchain,
 ): FrameworkCompilerRequest[] {
   if (project.options.noResolve) return [];
-  return project.fileNames
-    .filter(
-      (file) => /\.[cm]?[jt]sx?$/iu.test(file) && !/\.d\.[cm]?ts$/iu.test(file),
-    )
-    .flatMap((file) => {
-      const sourceFile = toolchain.tsModule.createSourceFile(
-        file,
-        readAnalysisInput(
-          file,
-          () => toolchain.tsModule.sys.readFile(file),
-          'typescript-content',
-        )!,
-        toolchain.tsModule.ScriptTarget.Latest,
-        true,
-      );
-      const generated: GeneratedSemanticScript = {
-        compilerRequests: new FrameworkCompilerRequests(
-          toolchain.tsModule,
-          project.configPath,
-        ),
-        filePath: file,
-        sourceFile,
-        lineStarts: buildLineStarts(sourceFile.text),
-        resolutionHost: withVirtualResolutionFiles(
-          createSvelteResolutionHost(toolchain.tsModule),
-          project.virtualFiles,
-        ),
-        resolutionCache: toolchain.tsModule.createModuleResolutionCache(
-          path.dirname(project.resolverConfigPath),
-          (name) => name,
-          project.options,
-        ),
-        trace: new TraceMap({
-          version: 3,
-          sources: [],
-          names: [],
-          mappings: '',
-        }),
-      };
-      const { program } = createBoundedProgram({
-        generated,
+  const roots = project.fileNames.filter(
+    (file) => /\.[cm]?[jt]sx?$/iu.test(file) && !/\.d\.[cm]?ts$/iu.test(file),
+  );
+  const physicalRequestRoots = new Set(roots);
+  let shared: SvelteBoundedProgram | undefined;
+  const requests: FrameworkCompilerRequest[] = [];
+  for (const file of roots) {
+    let bounded: SvelteBoundedProgram;
+    if (project.virtualFiles?.has(file)) {
+      // This importer uses physical source. Its peers still see their overlays.
+      const virtualFiles = new Map(project.virtualFiles);
+      virtualFiles.delete(file);
+      bounded = createBoundedProgram({
+        project: { ...project, virtualFiles },
+        toolchain,
+        physicalRequestRoots,
+      });
+    } else {
+      shared ??= createBoundedProgram({
         project,
         toolchain,
+        physicalRequestRoots,
       });
-      return generated.compilerRequests
-        .collect(program, sourceFile)
-        .filter(
-          (request) => request.role === 'import' && request.raw !== undefined,
-        );
-    });
+      bounded = shared;
+    }
+    const source = bounded.program.getSourceFile(file);
+    // Package-ID redirects can expose another root's AST under this filename.
+    if (
+      source === undefined ||
+      normalizeAbsolutePath(source.fileName) !== file ||
+      ('redirectInfo' in source && source.redirectInfo !== undefined)
+    )
+      throw new NativeObservationError(
+        'unsupported',
+        `Svelte execution Program lacks the physical root: ${file}`,
+      );
+    for (const request of bounded.compilerRequests.collect(
+      bounded.program,
+      source,
+    ))
+      if (request.role === 'import' && request.raw !== undefined)
+        requests.push(request);
+  }
+  return requests;
 }
 
 export function createBoundedProgram(options: {
   generated?: GeneratedSemanticScript;
+  physicalRequestRoots?: ReadonlySet<string>;
   project: SvelteSemanticProject;
   toolchain: SvelteSemanticToolchain;
 }): SvelteBoundedProgram {

@@ -12,7 +12,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import type { ImportRecord } from '../core/import-analysis/runner';
 import { SvelteSemanticContextManager } from '../core/svelte-semantic/context';
-import { createGeneratedSemanticScript } from '../core/svelte-semantic/generated-script';
+import {
+  createGeneratedSemanticScript,
+  observeSvelteNativeComponentRequests,
+} from '../core/svelte-semantic/generated-script';
+import { createSvelteModuleTarget } from '../core/svelte-semantic/module-resolution';
 import { prepareSvelteSemanticDependencies } from '../core/svelte-semantic/preparation';
 import { mapGeneratedRange } from '../core/svelte-semantic/source-mapping';
 import { isSvelteTypeScriptSource } from '../core/svelte-semantic/source-records';
@@ -21,6 +25,8 @@ import {
   SVELTE_SEMANTIC_ADAPTER_VERSION,
   type SvelteSemanticProject,
 } from '../core/svelte-semantic/types';
+import { withAnalysisReads } from '../utils/analysis-input';
+import { AnalysisInputDriftError } from '../utils/analysis-input-drift';
 import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -446,6 +452,115 @@ describe('Svelte public bounded semantic adapter', () => {
 });
 
 describe('Svelte occurrence-specific conditional exports', () => {
+  it('binds physical TSX and CommonJS root occurrences to their Svelte component branches', async () => {
+    const { project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    const app = file('entry.tsx');
+    const commonjs = file('other.cjs');
+    await writeFile(
+      file('package.json'),
+      JSON.stringify({
+        name: 'components',
+        type: 'module',
+        exports: { import: './App.svelte', require: './Child.svelte' },
+      }),
+    );
+    await writeFile(
+      app,
+      [
+        'import type A from "components";',
+        'import type B from "components" with { "resolution-mode": "require" };',
+        'export const element = <p />;',
+      ].join('\n'),
+    );
+    await writeFile(commonjs, 'module.exports = require("components");');
+    const toolchain = createToolchain();
+    const view = {
+      ...project,
+      fileNames: [...project.fileNames, app, commonjs],
+      options: {
+        ...project.options,
+        allowArbitraryExtensions: true,
+        jsx: ts.JsxEmit.Preserve,
+        noLib: true,
+        types: [],
+      },
+    };
+    const collect = (virtualFiles?: ReadonlyMap<string, string>) =>
+      observeSvelteNativeComponentRequests(
+        { ...view, virtualFiles },
+        toolchain,
+      ).map(({ record, mode, raw }) => [
+        record.filePath,
+        record.line,
+        mode,
+        createSvelteModuleTarget(raw?.resolvedModule, toolchain.tsModule)
+          ?.resolvedFileName,
+      ]);
+    const expected = [
+      [app, 1, ts.ModuleKind.ESNext, file('App.svelte')],
+      [app, 2, ts.ModuleKind.CommonJS, file('Child.svelte')],
+      [commonjs, 1, ts.ModuleKind.CommonJS, file('Child.svelte')],
+    ];
+    expect(collect()).toEqual(expected);
+    expect(collect(new Map([[app, 'import "staged-only";']]))).toEqual(
+      expected,
+    );
+  });
+
+  it('rejects a missing physical root even when the execution view has staged text', async () => {
+    const { project } = await createProject();
+    const missing = createFixturePathResolver(project.packageRootDir)(
+      'missing.ts',
+    );
+    expect(() =>
+      observeSvelteNativeComponentRequests(
+        {
+          ...project,
+          fileNames: [missing],
+          options: { ...project.options, noLib: true, types: [] },
+          virtualFiles: new Map([[missing, 'export {};']]),
+        },
+        createToolchain(),
+      ),
+    ).toThrow();
+  });
+
+  it('propagates a rejected physical root read instead of collecting empty source', async () => {
+    const { project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir)('entry.ts');
+    await writeFile(file, 'import "./Child.svelte";');
+    const view = {
+      ...project,
+      fileNames: [file],
+      options: { ...project.options, noLib: true, types: [] },
+    };
+    const toolchain = createToolchain();
+    const drift = new AnalysisInputDriftError(file);
+    const collect = (rejectRead?: number) => {
+      let reads = 0;
+      const requests = withAnalysisReads(
+        (input) => {
+          if (
+            input.path === file &&
+            input.descriptor?.kind === 'typescript-content'
+          ) {
+            if (++reads === rejectRead) throw drift;
+          }
+        },
+        () => observeSvelteNativeComponentRequests(view, toolchain),
+      );
+      return { reads, requests };
+    };
+    const control = collect();
+    expect(control.requests.map(({ record }) => record.specifier)).toEqual([
+      './Child.svelte',
+    ]);
+    expect(control.reads).toBeGreaterThan(0);
+    for (let read = 1; read <= control.reads; read++)
+      expect(() => collect(read)).toThrow(drift);
+  });
+
   it.each(['nodenext-static', 'node16-dynamic', 'bundler-require'])(
     'agrees with the generated TypeScript Program: %s',
     async (variant) => {
