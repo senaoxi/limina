@@ -106,7 +106,7 @@ export function createNativeCandidateReferenceMap(
     if (version === 'ordered') return;
     const registration = registrations.get(key(file));
     if (registration === undefined) return;
-    const isDeclaration = isDeclarationFile(file);
+    const isDeclaration = isDeclarationFile(registration.member);
     if (
       (version === 'unique-only' && registration.count > 1) ||
       (version === 'implementation-only' && isDeclaration)
@@ -141,12 +141,12 @@ export function createNativeCandidateReferenceMap(
     compilerVersion: compiler.version,
     assertOrderingQualified,
     lookup(file): Mapping | undefined {
-      if (!/\.(?:tsx?|[cm]ts|jsx?|[cm]js|json)$/.test(file)) return undefined;
+      if (!/\.(?:tsx?|[cm]ts|jsx?|[cm]js|json)$/i.test(file)) return undefined;
       assertOrderingQualified(file);
-      const isDeclaration = isDeclarationFile(file);
-      if (vue !== undefined && !isDeclaration) return undefined;
       const registration = registrations.get(key(file));
-      if (registration === undefined || isDeclaration || file.endsWith('.json'))
+      const isDeclaration = isDeclarationFile(registration?.member ?? file);
+      if (vue !== undefined && !isDeclaration) return undefined;
+      if (registration === undefined || isDeclaration || /\.json$/i.test(file))
         return {
           file,
           referenceConfig: registration?.project.generatedConfig ?? null,

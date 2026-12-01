@@ -84,6 +84,95 @@ export function observeNativeDeclarationCandidate(
         obligation.requestIds.map((id) => [id, obligation] as const),
       ),
     );
+    const mappingsByFile = new Map<
+      string,
+      ReturnType<typeof observeNativeReferenceMapping>
+    >();
+    const lookupMapping = (file: string) => {
+      const existing = mappingsByFile.get(file);
+      if (existing !== undefined) return existing;
+      const mapping = observeNativeReferenceMapping(context.program, file, ts);
+      mappingsByFile.set(file, mapping);
+      return mapping;
+    };
+    const requestInventory =
+      snapshot.requests.flatMap<DeclarationCandidateRequest>((request) => {
+        const file = request.sourceFile?.lexicalPath;
+        if (file === undefined || !declarations.has(compilerFileKey(file)))
+          return [];
+        if (
+          snapshot.contexts.length !== 1 ||
+          request.consumerContextId !== snapshot.contexts[0]!.id
+        )
+          throw new DeclarationObservationUnavailable(
+            `Unbound declaration request: ${request.specifier}`,
+          );
+        const resolution = resolutions.get(request.id);
+        if (resolution === undefined)
+          throw new DeclarationObservationUnavailable(
+            `Unavailable declaration request: ${request.specifier}`,
+          );
+        const program = context.program as NativeObservedProgram;
+        const source = program.getSourceFile(file)!;
+        const environment = ['library', 'path-directive'].includes(
+          request.channel,
+        )
+          ? context.program.getCompilerOptions()
+          : program.getCompilerOptionsForFile(source);
+        if (environment === undefined)
+          throw new DeclarationObservationUnavailable(
+            `Effective declaration environment is unavailable: ${file}`,
+          );
+        const pathInput = referencedPathInput(lookupMapping, resolution);
+        const suppressed =
+          (['path-directive', 'type-directive'].includes(request.channel) &&
+            program.getCompilerOptions().noResolve) ||
+          (request.channel === 'library' && program.getCompilerOptions().noLib);
+        if (!suppressed && resolution.state === 'unavailable')
+          throw new DeclarationObservationUnavailable(
+            `Unavailable declaration request: ${request.specifier}`,
+          );
+        return [
+          {
+            file,
+            position:
+              request.entry.kind === 'source' ? request.entry.position : -1,
+            channel: request.channel,
+            specifier: request.specifier,
+            mode: request.resolutionMode,
+            target: resolution.target?.lexicalPath ?? null,
+            resolutionState: suppressed ? 'suppressed' : resolution.state,
+            ...pathInput,
+            redirects: resolution.rawRedirectEvidenceIds,
+            environment: effectiveCompilerOptions(environment),
+            externalLibrary: resolution.externalLibrary,
+            inputEffect: suppressed
+              ? 'none'
+              : nativeCandidateInputEffect({
+                  program,
+                  source,
+                  request,
+                  resolution,
+                  target:
+                    pathInput.referencedPathInput ??
+                    resolution.target?.lexicalPath,
+                  obligation: obligations.get(request.id),
+                  environment,
+                }),
+          },
+        ];
+      });
+    const mappingFiles = new Set([
+      ...input.declarations,
+      ...(input.referenceInputs ?? []),
+      ...snapshot.resolutions.flatMap((resolution) =>
+        resolution.target === null ? [] : [resolution.target.lexicalPath],
+      ),
+    ]);
+    for (const request of requestInventory) {
+      const target = request.referencedPathInput ?? request.target;
+      if (target !== null) mappingFiles.add(target);
+    }
     return {
       authority: nativeCandidateAuthority(
         input.checker,
@@ -95,20 +184,8 @@ export function observeNativeDeclarationCandidate(
         file: normalizeAbsolutePath(source.fileName),
         defaultLibrary: source.hasNoDefaultLib,
       })),
-      mappings: [
-        ...new Set([
-          ...input.declarations,
-          ...(input.referenceInputs ?? []),
-          ...snapshot.resolutions.flatMap((resolution) =>
-            resolution.target === null ? [] : [resolution.target.lexicalPath],
-          ),
-        ]),
-      ].map((file) => {
-        const mapping = observeNativeReferenceMapping(
-          context.program,
-          file,
-          ts,
-        );
+      mappings: [...mappingFiles].map((file) => {
+        const mapping = lookupMapping(file);
         return {
           file,
           referenceConfig: mapping.referenceConfig ?? null,
@@ -118,73 +195,7 @@ export function observeNativeDeclarationCandidate(
       }),
       requests: declarationCandidateRequests(
         input.declarations,
-        snapshot.requests.flatMap((request) => {
-          const file = request.sourceFile?.lexicalPath;
-          if (file === undefined || !declarations.has(compilerFileKey(file)))
-            return [];
-          if (
-            snapshot.contexts.length !== 1 ||
-            request.consumerContextId !== snapshot.contexts[0]!.id
-          )
-            throw new DeclarationObservationUnavailable(
-              `Unbound declaration request: ${request.specifier}`,
-            );
-          const resolution = resolutions.get(request.id);
-          if (resolution === undefined)
-            throw new DeclarationObservationUnavailable(
-              `Unavailable declaration request: ${request.specifier}`,
-            );
-          const program = context.program as NativeObservedProgram;
-          const source = program.getSourceFile(file)!;
-          const environment = ['library', 'path-directive'].includes(
-            request.channel,
-          )
-            ? context.program.getCompilerOptions()
-            : program.getCompilerOptionsForFile(source);
-          if (environment === undefined)
-            throw new DeclarationObservationUnavailable(
-              `Effective declaration environment is unavailable: ${file}`,
-            );
-          const pathInput = referencedPathInput(program, resolution);
-          const suppressed =
-            (['path-directive', 'type-directive'].includes(request.channel) &&
-              program.getCompilerOptions().noResolve) ||
-            (request.channel === 'library' &&
-              program.getCompilerOptions().noLib);
-          if (!suppressed && resolution.state === 'unavailable')
-            throw new DeclarationObservationUnavailable(
-              `Unavailable declaration request: ${request.specifier}`,
-            );
-          return [
-            {
-              file,
-              position:
-                request.entry.kind === 'source' ? request.entry.position : -1,
-              channel: request.channel,
-              specifier: request.specifier,
-              mode: request.resolutionMode,
-              target: resolution.target?.lexicalPath ?? null,
-              resolutionState: suppressed ? 'suppressed' : resolution.state,
-              ...pathInput,
-              redirects: resolution.rawRedirectEvidenceIds,
-              environment: effectiveCompilerOptions(environment),
-              externalLibrary: resolution.externalLibrary,
-              inputEffect: suppressed
-                ? 'none'
-                : nativeCandidateInputEffect({
-                    program,
-                    source,
-                    request,
-                    resolution,
-                    target:
-                      pathInput.referencedPathInput ??
-                      resolution.target?.lexicalPath,
-                    obligation: obligations.get(request.id),
-                    environment,
-                  }),
-            },
-          ];
-        }),
+        requestInventory,
         compilerFileKey,
       ),
     };
@@ -268,7 +279,9 @@ function nativeCandidateInputEffect(input: {
 /** Qualify this occurrence against the generated Program's own redirect.
  * Preserve the raw lookup in the receipt for output and execution checks. */
 function referencedPathInput(
-  program: ts.Program,
+  lookupMapping: (
+    file: string,
+  ) => ReturnType<typeof observeNativeReferenceMapping>,
   resolution: NativeResolution,
 ): Pick<DeclarationCandidateRequest, 'referencedPathInput'> {
   const selection = resolution.pathSelection;
@@ -279,7 +292,7 @@ function referencedPathInput(
     resolution.rawRedirectEvidenceIds.length !== 1
   )
     return {};
-  const mapping = observeNativeReferenceMapping(program, source, ts);
+  const mapping = lookupMapping(source);
   if (
     !mapping.qualified ||
     !mapping.declarationOutput ||

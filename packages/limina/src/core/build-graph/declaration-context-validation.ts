@@ -390,11 +390,15 @@ function validateProject(
       `Declaration context consumption is not qualified for ${project.checker}: ${project.sourceConfig}`,
     );
   const selected = new Map(expected);
+  const selectedKeys = new Set(expected.keys().map(key));
   for (const owner of closure) {
     const roots = selectedRoots.get(owner.sourceConfig) ?? [];
-    for (const { file } of roots)
-      if (!selected.has(file.lexicalPath))
-        selected.set(file.lexicalPath, owner);
+    for (const { file } of roots) {
+      const identity = key(file.lexicalPath);
+      if (selectedKeys.has(identity)) continue;
+      selectedKeys.add(identity);
+      selected.set(file.lexicalPath, owner);
+    }
   }
   const candidate: DeclarationCandidateInput = {
     ...project,
