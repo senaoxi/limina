@@ -11,7 +11,6 @@ import type {
   DeclarationCandidateObservation,
 } from './candidate';
 import { DeclarationObservationUnavailable } from './candidate';
-import { proveNativeImplementationMappings } from './native-implementation-proof';
 
 const require = createRequire(import.meta.url);
 
@@ -21,22 +20,7 @@ const require = createRequire(import.meta.url);
 export function observeNativeImplementationCandidate(
   input: DeclarationCandidateInput,
 ): DeclarationCandidateObservation {
-  const proof = proveNativeImplementationMappings(input);
   const observer = currentProfile();
-  if (proof !== undefined) {
-    input.metrics?.record({
-      name: 'declaration-candidate',
-      kind: 'compiler-membership',
-      count: 1,
-    });
-    if (observer !== undefined)
-      observer.notRun(
-        'native-program-create',
-        ['project', observer.project(input.sourceConfig)],
-        'compiler-membership-proof',
-      );
-    return observation(input, proof);
-  }
   const system = observedConfigSystem(ts, input.generatedConfig);
   const host = ts.createCompilerHost(input.parsed.options);
   host.readFile = (file) =>

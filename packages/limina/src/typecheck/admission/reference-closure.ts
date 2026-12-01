@@ -2,8 +2,8 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { EpochInputs } from '../../core/analysis-cache/epoch-inputs';
-import { declarationCandidateExecutionInputs } from '../../core/analysis-cache/execution-inputs';
 import { frameworkExecutionInputs } from '../../core/analysis-cache/framework-execution-inputs';
+import { generatedExecutionInputs } from '../../core/analysis-cache/generated-execution-inputs';
 import { vueExecutionInputs } from '../../core/analysis-cache/vue-execution-inputs';
 import { readGraphRules } from '../../core/build-graph/generated/config-readers';
 import { governedSourceConfig } from '../../core/build-graph/governed-sources';
@@ -12,6 +12,7 @@ import type {
   GovernedSourceUnit,
   PreparedTsconfigGraph,
 } from '../../core/build-graph/types';
+import { generatedVueExecutionInputs } from '../../core/build-graph/vue-execution-receipt';
 import type { GovernedReference } from '../../graph-check/reference-governance';
 import {
   collectLeafClassifications,
@@ -158,10 +159,10 @@ function svelteCheckClosure(
     if (result.executedConfigs.has(file)) continue;
     result.executedConfigs.add(file);
     result.inputs.add(file);
-    appendCandidateInputs(graph, result, file);
     const identity = identities.get(file);
     if (identity === undefined)
       throw new Error(`Unbound Svelte check reference: ${file}`);
+    appendGeneratedLeafInputs(graph, result, file, identity);
     const unit = governedSource(graph, identity)!;
     result.projects!.push(identity);
     result.configs.add(unit.configPath);
@@ -262,22 +263,31 @@ function nativeClosure(options: {
   return result;
 }
 function addConfigInputs(context: ClosureContext, file: string): void {
-  appendCandidateInputs(context.graph, context.result, file);
   const identity = context.identities.get(file);
   if (identity !== undefined) {
+    appendGeneratedLeafInputs(context.graph, context.result, file, identity);
     addSourceInputs(context, identity);
     return;
   }
   if (!context.graph.generatedFiles.has(file))
     throw new Error(`Unmapped executed configuration: ${file}`);
 }
-function appendCandidateInputs(
+function appendGeneratedLeafInputs(
   graph: PreparedTsconfigGraph,
   closure: ExecutionReferenceClosure,
-  configPath: string,
+  config: string,
+  identity: MappedProject,
 ): void {
-  const inputs = declarationCandidateExecutionInputs(graph, configPath);
-  if (inputs !== undefined) closure.observations!.append(inputs);
+  const receipt = generatedExecutionInputs(graph.dependencyAnalysis, config);
+  if (receipt !== undefined) {
+    closure.observations!.append(receipt.inputs);
+    for (const file of receipt.stagedFiles) closure.inputs.add(file);
+  }
+  if (
+    identity.checkerName === 'vue-tsc' &&
+    (identity.role === 'declaration' || identity.role === 'output')
+  )
+    closure.observations!.append(generatedVueExecutionInputs(graph, config));
 }
 function addSourceInputs(context: ClosureContext, identity: ProjectKey): void {
   const source = governedSource(context.graph, identity);

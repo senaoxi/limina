@@ -187,7 +187,7 @@ Svelte 混合构建使用独立的 `ProducerBuildPlan`，不能以部分准入�
 
 生成引用的包依赖与 deny-dependency 检查通过两端项目原始的 `resolverConfigPath` 查找包。生成的 `.limina` 路径保留图与诊断身份，但不提供 package/importer 身份。此规则也覆盖没有源码 import 的 `implicitRefs`，并保留无名包检查。[Graph 回归测试](../../../packages/limina/src/__tests__/graph.spec.ts)覆盖已声明、未声明、禁止依赖与无名端点，并包含激活根包的控制组。
 
-生成声明产物保留 artifact 终点边界。受管源码声明 `.d.ts/.d.mts/.d.cts` 则具有独立的配置上下文政策决策；选定上下文可以在没有 Emit 义务时生成 declaration-provider 引用。文件存在不证明政策选择或编译器 requirement。执行依赖计划同时看到声明边与调度边；dependency plan 先过滤相同 target 的自依赖；两个及以上 target 的 SCC 中含 declaration relation 被拒绝，纯 framework SCC 可以执行。准确 guard 见 [graph-validation](../../../packages/limina/src/core/build-graph/graph-validation.ts) 与 [dependency-plan](../../../packages/limina/src/typecheck/build/dependency-plan.ts)。
+生成声明产物保留 artifact 终点边界。受管源码声明 `.d.ts/.d.mts/.d.cts` 则具有独立的配置上下文政策决策；选定上下文可以在没有 Emit 义务时生成 declaration-provider 引用。文件存在不证明政策选择或编译器 requirement。完整 Coverage 未找到受管成员时，声明使用消费方上下文。候选验证沿已加载的请求，使用既有暂存图核对必要实现映射和 JSON 成员资格。已选受管归属提供独立的请求证据，完整可达引用映射则证明生成消费方是否确实使用该归属。执行依赖计划同时看到声明边与调度边；dependency plan 先过滤相同 target 的自依赖；两个及以上 target 的 SCC 中含 declaration relation 被拒绝，纯 framework SCC 可以执行。准确 guard 见 [graph-validation](../../../packages/limina/src/core/build-graph/graph-validation.ts) 与 [dependency-plan](../../../packages/limina/src/typecheck/build/dependency-plan.ts)。
 
 Occurrence 与关系证据在治理裁定前保留。[引用推导](../../../packages/limina/src/core/build-graph/reference-inference.ts)根据合格事实与当前 owner 建立本轮关系。各 Checker 在同一轮同步推导中共享词法路径的 owner 索引。每个 Checker 在自己的边界内观测物理路径，Svelte 最终消费者投影会启动新一轮推导。多个独立 occurrence 可以支持同一关系。原始 references、`implicitRefs`、solution 和 framework schedule 各自保留来源。Deny 规则对推导出的关系作治理裁定，并保留底层证据。
 

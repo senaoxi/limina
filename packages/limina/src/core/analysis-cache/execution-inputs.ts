@@ -4,10 +4,8 @@ import {
   nativeAnalysisContexts,
   nativeAnalysisInputReceipt,
 } from '../build-graph/native-analysis-payload';
-import type {
-  DependencyAnalysisResult,
-  PreparedTsconfigGraph,
-} from '../build-graph/types';
+import type { OutputProjectionReceipt } from '../build-graph/output-projection';
+import type { PreparedTsconfigGraph } from '../build-graph/types';
 import type { InputDependency } from './contracts';
 import type { EpochInputs } from './epoch-inputs';
 import { EpochInputReplay } from './epoch-inputs';
@@ -16,32 +14,16 @@ import { recordNativeContextInputReceipt } from './native-context-input-receipt'
 import { bindResolutionExecutionInputs } from './resolution-execution-inputs';
 
 const graphs = new WeakMap<PreparedTsconfigGraph, EpochInputs>();
-type DeclarationValidation = NonNullable<
-  DependencyAnalysisResult['declarationValidation']
->;
-const declarationCandidates = new WeakMap<
-  DeclarationValidation,
-  Map<string, EpochInputs>
+const equivalentOutputs = new WeakMap<
+  OutputProjectionReceipt,
+  readonly EpochInputs[]
 >();
 
-export function retainDeclarationCandidateExecutionInputs(
-  validation: DeclarationValidation,
-  generatedConfig: string,
-  inputs: EpochInputs,
+export function retainEquivalentOutputExecutionInputs(
+  receipt: OutputProjectionReceipt,
+  inputs: readonly EpochInputs[],
 ): void {
-  const candidates = declarationCandidates.get(validation) ?? new Map();
-  candidates.set(generatedConfig, inputs);
-  declarationCandidates.set(validation, candidates);
-}
-
-export function declarationCandidateExecutionInputs(
-  graph: Pick<PreparedTsconfigGraph, 'dependencyAnalysis'>,
-  generatedConfig: string,
-): EpochInputs | undefined {
-  const validation = graph.dependencyAnalysis?.declarationValidation;
-  return validation === undefined
-    ? undefined
-    : declarationCandidates.get(validation)?.get(generatedConfig);
+  equivalentOutputs.set(receipt, inputs);
 }
 
 export function retainContextExecutionInputs(
@@ -53,6 +35,7 @@ export function retainContextExecutionInputs(
     ids: Iterable<string>;
     environment?: readonly InputDependency[];
   },
+  stagedFiles?: readonly string[],
 ): void {
   if (snapshot === undefined) return;
   if (queries !== undefined)
@@ -63,7 +46,11 @@ export function retainContextExecutionInputs(
       queries.environment,
     );
   inputs.compact();
-  recordNativeContextInputReceipt(snapshot, { configPath, inputs });
+  recordNativeContextInputReceipt(snapshot, {
+    configPath,
+    inputs,
+    stagedFiles,
+  });
 }
 export function retainGraphExecutionInputs(
   graph: PreparedTsconfigGraph,
@@ -102,16 +89,24 @@ export function graphExecutionInputScope(
   configs: ReadonlySet<string>,
   selection:
     | ReadonlySet<string>
-    | { paths: ReadonlySet<string>; observations?: EpochInputs },
+    | {
+        paths: ReadonlySet<string>;
+        observations?: EpochInputs;
+        executedConfigs?: ReadonlySet<string>;
+      },
 ): ExecutionInputScope {
-  const { paths, observations } =
-    'paths' in selection
-      ? selection
-      : { paths: selection, observations: undefined };
+  const {
+    paths,
+    observations,
+    executedConfigs = configs,
+  } = 'paths' in selection
+    ? selection
+    : { paths: selection, observations: undefined };
   const inputs = requireGraphInputs(graph, configs);
   const selected = [
     inputs.select(paths),
     ...selectedContextInputs(graph, configs),
+    ...selectedEquivalentOutputInputs(graph, executedConfigs),
     ...(observations === undefined ? [] : [observations]),
   ];
   const allPaths = new Set<string>();
@@ -126,6 +121,24 @@ export function graphExecutionInputScope(
     assertStable: (except, replay) =>
       validateSelected(selected, except, replay),
   };
+}
+function selectedEquivalentOutputInputs(
+  graph: PreparedTsconfigGraph,
+  configs: ReadonlySet<string>,
+): EpochInputs[] {
+  return (graph.outputProjections ?? []).flatMap((receipt) => {
+    if (
+      receipt.equivalence === undefined ||
+      !configs.has(receipt.generatedConfig)
+    )
+      return [];
+    const inputs = equivalentOutputs.get(receipt);
+    if (inputs === undefined)
+      throw new Error(
+        `Unobserved equivalent output inputs: ${receipt.generatedConfig}`,
+      );
+    return inputs;
+  });
 }
 function requireGraphInputs(
   graph: PreparedTsconfigGraph,

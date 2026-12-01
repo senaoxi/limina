@@ -7,6 +7,7 @@ import {
 } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
+import { pathLinkBindings } from '#utils/path-binding';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import ts from 'typescript';
 import { AnalysisInputDriftError, type DiscoveryRecord } from './contracts';
@@ -121,7 +122,11 @@ function observation(input: AnalysisRead): Observation {
 function captureObservation(input: AnalysisRead): Observation {
   const binding = input.virtual
     ? 'virtual'
-    : analysisHash(pathBinding(input.path));
+    : analysisHash(
+        input.descriptor?.kind === 'staged-realpath'
+          ? pathLinkBindings(input.path)
+          : pathBinding(input.path),
+      );
   if (!canStampText(input.descriptor))
     return { version: analysisHash(observedValue(input)), binding, input };
   let version: string | undefined;
@@ -768,9 +773,18 @@ export class EpochInputs {
       }
     });
   }
-  snapshot(): DiscoveryRecord[] | undefined {
+  stagedFiles(): string[] {
+    const files = new Set<string>();
+    for (const { input } of this.#reads.values())
+      if (input.stagedFile) files.add(input.path);
+    return [...files].sort(compareCodeUnits);
+  }
+  snapshot(options?: {
+    physicalOnly?: boolean;
+  }): DiscoveryRecord[] | undefined {
     const result: DiscoveryRecord[] = [];
     for (const { input, version, binding } of this.#reads.values()) {
+      if (options?.physicalOnly && input.virtual) continue;
       if (input.descriptor === undefined) return undefined;
       result.push({
         key: input.key,

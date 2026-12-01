@@ -72,6 +72,7 @@ export function projectLibraryInputs(input: {
   const base = {
     compiler,
     libReplacement: project.options.libReplacement,
+    preparationCatalog: true as const,
     profile: {
       sourceConfigPath: project.configPath,
       checker: project.checkerName,

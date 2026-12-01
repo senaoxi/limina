@@ -31,6 +31,7 @@ interface Capture {
   discovery: DiscoveryRecord[] | undefined;
   queryIds: Set<string>;
   requireComplete?: boolean;
+  stagedFiles?: string[];
 }
 
 interface SyntaxRecord {
@@ -69,6 +70,8 @@ export function captureBoundedContext(
       return undefined;
     throw error;
   }
+  if (input.stagedFiles !== undefined && !candidate?.record.complete)
+    return undefined;
   if (candidate === undefined) {
     input.cache.noteNativeCollection(input.project, false);
     input.cache.qualifyFacts(input.project, false);
@@ -90,6 +93,8 @@ function captureCandidate(input: Capture): BoundedCandidate | undefined {
     discovery === undefined ||
     members === undefined ||
     typeEntries === undefined ||
+    (input.stagedFiles !== undefined &&
+      members.some((file) => project.virtualFiles?.has(file))) ||
     queryIds.some(
       (key) => cache.borrowedProjectRecords.queries[key] === undefined,
     )
@@ -128,6 +133,13 @@ function captureCandidate(input: Capture): BoundedCandidate | undefined {
       ),
       discovery,
       boundaryIdentity: project.workspaceSourceBoundary.identity,
+      ...(input.stagedFiles !== undefined &&
+        project.stagedOutputIdentity !== undefined && {
+          stagedOutput: {
+            identity: project.stagedOutputIdentity,
+            files: input.stagedFiles,
+          },
+        }),
     },
     typeEntries: [...typeEntries],
     project: {

@@ -113,7 +113,7 @@ Vue 声明闭包投影仅在一次[支撑贡献收集](../../../packages/limina/
 
 ## 原生持久化分析缓存
 
-[分析事实适配器](../../../packages/limina/src/core/analysis-cache/contracts.ts)使用 snapshot schema 19，[存储](../../../packages/limina/src/core/analysis-cache/snapshot-shards.ts)使用 `analysis-v2` 目录和 storage version 5。Runtime-only 的 TypeScript 模块解析持久化在按 `configPath` 作用域分片的独立 `runtimeQueries` 表中，其失效集合（`runtimeResolutionDirty`）与 Native `semanticDirty`、`importers` 和 `contexts` 严格隔离；查询通过 `resolveModuleWithOrigin` 附带声明 `resolutionOrigin` 回执，确保 `.d.ts`/`.d.cts` 目标具备暖命中资格，同时 Checker 专属扩展回退（`.vue`/`.svelte`/`.astro`）在缓存的 TypeScript 未命中结果之外执行，保证新增或删除框架文件即时可见。遇到不兼容的 header 或存储版本时执行冷分析。Native 与 Vue context 绑定 Compiler Host 的目录、大小写策略与 `toPath` 身份。恢复事实由当前 Coverage、物理绑定及输入校验取得资格。当前生成候选由适用的 Checker 校验。
+[分析事实适配器](../../../packages/limina/src/core/analysis-cache/contracts.ts)使用 snapshot schema 20，[存储](../../../packages/limina/src/core/analysis-cache/snapshot-shards.ts)使用 `analysis-v2` 目录和 storage version 5。Runtime-only 的 TypeScript 模块解析持久化在按 `configPath` 作用域分片的独立 `runtimeQueries` 表中，其失效集合（`runtimeResolutionDirty`）与 Native `semanticDirty`、`importers` 和 `contexts` 严格隔离；查询通过 `resolveModuleWithOrigin` 附带声明 `resolutionOrigin` 回执，确保 `.d.ts`/`.d.cts` 目标具备暖命中资格，同时 Checker 专属扩展回退（`.vue`/`.svelte`/`.astro`）在缓存的 TypeScript 未命中结果之外执行，保证新增或删除框架文件即时可见。遇到不兼容的 header 或存储版本时执行冷分析。Native 与 Vue context 绑定 Compiler Host 的目录、大小写策略与 `toPath` 身份。恢复事实由当前 Coverage、物理绑定及输入校验取得资格。当前生成候选由适用的 Checker 校验。
 
 Native／Vue snapshot 将声明解析 receipt、结果与类型环境入口一起保存。Adapter identity 使旧解释失效，缺失或不兼容的必要 receipt 触发重新分析。每次收集按当前根 membership 与入口可达性决定治理投影，包括无 membership 的负向判断。Manifest 内容、symlink 绑定、有效 types／typeRoots、声明内容和失败候选仍属于观察输入。引用推导在每次建图时根据当前请求与声明归属生成边。
 
@@ -317,6 +317,10 @@ Holder 发布的 rename 返回 `EEXIST` 或 `ENOTEMPTY` 时已经证明发生争
 
 [执行输入作用域](../../../packages/limina/src/core/analysis-cache/execution-inputs.ts) 选择既有 `EpochInputs` 观察和 locked context receipt，不通过采集新基线接受漂移。pending 聚合证据继续保留，但不是 locked 资格。冷分析、经过验证的恢复和 `cache: false` 都保留运行期观察。[ConfigObservation](../../../packages/limina/src/preflight/config-observation.ts) 冻结本次调用的治理数据、已观察配置模块与根绑定。必要的配置、标签、引用、extends、源码内容、解析探测、Coverage 和 Checker 实现身份仍受 live 检查。全局缓存发布仍验证完整观察集合，该并集不作为每个 target 的执行范围。缓存事实必须重新取得资格；执行 permit 或可复用的 execution-admitted 结果均不持久化。[生成引用绑定](../../../packages/limina/src/core/build-graph/generated-reference-binding.ts)在交付产物计划前，根据当前 source／implicit references 和 Checker 映射核对暂存 JSON。[框架观察](../../../packages/limina/src/core/analysis-cache/framework-execution-inputs.ts) 按 source 保留传递源码／声明消费及解析探测，独立于 schedule 边。Svelte 配置发现与已观察的可执行模块导入加入消费它的作用域。实时配置证明在受管刷新间保留原始内容和解析绑定，包括缺少可序列化格式／源码收据的 CommonJS 加载；缺少这些持久缓存元数据本身不会使实时证明失效。加载证据存在 unknown 时仍阻止执行。Astro target 使用 `--noSync`，不冻结无关的 Astro sync 配置。不能恢复框架 context 来源时重新收集。Vue 编译器读取在禁用缓存时也保留 source context 作用域。恢复的 Vue 依赖收据重新绑定实时内容、物理身份与解析回放；缓存的 memoized validity 不授予执行许可，无关 context 的观察也不合并到该作用域。每个等价的运行期身份都取得这份绑定。
 
+使用原版 TypeScript 6.0.3 时，当前生成配置、生效选项、有序引用、根、Coverage、工具链及完整暂存文件视图均匹配的完整 Native 输出上下文可以恢复，编译器成员必须有物理文件。恢复会重放实际回退到文件系统的观测，并针对本次候选重新核查输出义务、JSON 成员与 owner。暂存文件的回答来自本次计划。暂存 realpath 回执在正常物化前后核对编译器选中的路径和词法链接。见[上下文标识与恢复](../../../packages/limina/src/core/analysis-cache/identity.ts)和[暂存 Native Host](../../../packages/limina/src/core/typescript-semantic/virtual-resolution-host.ts)。
+
+受管 Checker 实际到达的生成配置决定采用哪些 Native 输出及模块投影观测。启动前重放这些文件系统读取，并核对实际观察到的生成文件字节。调用方提供的虚拟文件若由计划之外的路径提供，执行要求磁盘上有与观测一致的内容。[生成输入回执](../../../packages/limina/src/core/analysis-cache/generated-execution-inputs.ts) · [执行引用闭包](../../../packages/limina/src/typecheck/admission/reference-closure.ts)
+
 标准 Native Host 先执行每次文件和目录的物理探测，再发布观测。同一分析世代、词法键、观测版本和物理绑定完全相同时，可以共用保留的收据。每个作用域独立保留成员关系并应用自身的受管产物例外。自定义 Host 读取和暂存答案各自保留原有行为。[Native Host 输入观测](../../../packages/limina/src/core/typescript-semantic/native-host-inputs.ts)
 
 [输入协调](../../../packages/limina/src/typecheck/admission/input-coordinator.ts) 比较已证明的受管写入集合与活动 target 的观察。普通 emit、build info 更新和复制目的文件不会仅因是文件就成为冻结语义输入。同时提供证据的已映射声明仍保留输入用途。完成的写入建立独立输出 receipt；只有与待执行 target 的内容、存在性或目录成员观察相交的 receipt 参与该 target 的交接。复制源仍是受保护输入。同一次 invocation 在图刷新期间保留同一协调器，撤销旧 permit，并在相关任务和旧 lease 结束后允许每个写入批次刷新一次。新预约等待刷新屏障；preflight 提前发布的新图不能创建第二个协调器。普通源码和治理输入仍必须匹配原始基线。刷新在私有 provider 生命周期中重新收集／验证事实、物化新计划，然后一起发布 graph、snapshot token、providers 与 artifact revision；不增加未选命令，也不重跑已经完成的 Checker。无法证明交接或输入发生漂移时，拒绝受影响的剩余工作。复制使用既有认证 copy plan。独立作用域可并发运行。watch 授权覆盖启动，其 reservation 在进程启动时释放，不承诺持续授权内部 watch 重建或提供原子文件系统快照。
@@ -403,7 +407,9 @@ Manifest 将各源配置的 owner 与 solution 的 sources/checkers 分开。每
 
 冻结的源输入属于本次分析 generation。治理成员和生成配置的 `files`／`include` 使用所选语义权威下的这份源输入。
 
-Vue 候选验证单独保留实际生成配置的输入观测，不与源语义输入混用。执行准入只重放所选生成配置实际到达的候选，producer 回执也保留候选读取。对使用自定义插件的 Vue 生成项目，即使没有需要验证的声明映射，隔离编译器也会观察插件输入。准入检查实际观察到的模块内容，并在新进程中重放对应的 Node 模块解析请求。内容变化或解析目标改变，都会在编译器启动前使准入失效。该规则同样适用于源权威为 TypeScript、仅通过 `implicitRefs` 获得 Vue 构建归属的项目。[执行准入回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)覆盖这一区别。
+准备后的图为 vue-tsc 执行的每个生成声明叶和用户输出叶保留 [Vue 执行输入收据](../../../packages/limina/src/core/build-graph/vue-execution-receipt.ts)。Checker 执行时重放实际到达的生成叶收据。Svelte 的生产者构建在启动前采集这些收据的输入路径。源语义输入和声明上下文校验各有自己的生命周期。
+
+即使生成叶没有声明映射义务，隔离编译器也会观察已配置的插件。两项证明都需要 Program 时，同一次观察按现有加载权限触发组件的惰性回调并收集引用映射。准入检查实际观察到的模块内容，并在新进程中重放对应的 Node 模块解析请求。内容变化或解析目标改变，都会在编译器启动前使准入失效。该规则同样适用于源权威为 TypeScript、仅通过 `implicitRefs` 获得 Vue 构建归属的项目。[执行准入回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)覆盖两类生成叶，以及同时需要引用映射的项目中的惰性插件。
 
 最终序列化校验独立从完整 ownership 与 build projections 求 Required，并检查生成 root 的实际可达覆盖、精确 Checker 身份、绑定及环。结构失败不交付可执行产物计划；deny.refs 仍对选中闭包执行准入，不删除事实。旧 manifest 仅保留受限产物清理用途。
 

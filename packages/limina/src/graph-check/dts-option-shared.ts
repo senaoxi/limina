@@ -14,7 +14,7 @@ export const requiredDtsCompilerOptions: readonly (readonly [
 
 export const requiredDtsPathOptions: readonly (keyof ts.CompilerOptions)[] = [
   'rootDir',
-  'outDir',
+  'declarationDir',
   'tsBuildInfoFile',
 ];
 

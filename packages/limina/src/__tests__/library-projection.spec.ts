@@ -14,6 +14,11 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import ts from 'typescript';
 import { afterEach, expect, it } from 'vitest';
+import {
+  AnalysisObserver,
+  runWithProfile,
+} from '../application/analysis/observability';
+import { collectLibrarySelections } from '../core/typescript-semantic/library-selection';
 import { LiminaPreflightManager } from '../preflight';
 import { runCheckerBuildImpl } from '../typecheck/checker/build-runner';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
@@ -152,10 +157,8 @@ async function build(input: Fixture, manager: LiminaPreflightManager) {
     .get(input.file('packages/a/tsconfig.json'))!;
   const compiled = program(generated);
   expect(ts.getPreEmitDiagnostics(compiled)).toEqual([]);
-  const declaration = path.join(
-    compiled.getCompilerOptions().outDir!,
-    'a.d.ts',
-  );
+  const { declarationDir, outDir } = compiled.getCompilerOptions();
+  const declaration = path.join(declarationDir ?? outDir!, 'a.d.ts');
   return { graph, compiled, declaration: readFileSync(declaration, 'utf8') };
 }
 
@@ -229,9 +232,51 @@ it('preserves an explicit libReplacement=false without introducing replacement t
 
 interface CachedResult {
   restored: boolean;
+  libraryPrograms: number;
   generated: string;
   seedRestored?: boolean;
 }
+
+it('selects the same staged catalog as the Program for a distinct compiler instance', () => {
+  const input = fixture();
+  const target = replacement(input, 'packages/a', 'local');
+  replacement(input, '.', 'workspace');
+  const configPath = input.file('generated/tsconfig.json');
+  const files = new Map([
+    [
+      input.file('generated/node_modules/@typescript/lib-dom/package.json'),
+      JSON.stringify({ types: target }),
+    ],
+  ]);
+  const select = (compiler: typeof ts) => {
+    const observer = new AnalysisObserver('graph prepare', performance.now());
+    const selections = runWithProfile(observer, () =>
+      collectLibrarySelections({
+        kind: 'projection',
+        compiler,
+        configPath,
+        libReplacement: true,
+        preparationCatalog: true,
+        files,
+      }),
+    );
+    const programs = observer
+      .snapshot()
+      .work.filter(({ op }) => op === 'library-selection-program-create');
+    return { selections, programs };
+  };
+  const catalog = select(ts);
+  const fallback = select({ ...ts });
+  expect(catalog.selections).toEqual(fallback.selections);
+  expect(catalog.selections).toContainEqual({
+    fileName: 'lib.dom.d.ts',
+    libraryName: '@typescript/lib-dom',
+    replacement: true,
+    target,
+  });
+  expect(catalog.programs).toHaveLength(0);
+  expect(fallback.programs).toHaveLength(1);
+});
 
 it('preserves replacement identity when an output target activates a different default library', async () => {
   const input = fixture({ lib: undefined });
@@ -281,17 +326,27 @@ async function cached(
     'cache-runner.mjs',
     `
 import {renameSync} from 'node:fs';
+import {AnalysisObserver,runWithProfile} from ${JSON.stringify(url('application/analysis/observability'))};
 import {loadConfig} from ${JSON.stringify(url('config/loader'))};
 import {LiminaPreflightManager} from ${JSON.stringify(url('preflight/manager'))};
 async function collect() {
 const events=[];
+const observer=new AnalysisObserver('graph prepare',performance.now());
 const config=await loadConfig({configPath:${JSON.stringify(input.file('limina.config.mjs'))}});
 const manager=new LiminaPreflightManager({config,analysisCache:true,metrics:{record:e=>events.push(e)}});
 try {
-  await manager.ensureGeneratedArtifactsMaterialized();
+  await runWithProfile(observer,()=>manager.ensureGeneratedArtifactsMaterialized());
   const graph=await manager.ensureGeneratedGraph();
   await manager.publishAnalysisCache();
-  return {restored:events.some(e=>e.name==='analysis-cache'&&e.kind==='restoredContexts'&&e.count>0),generated:graph.sourceToDts.get('tsc').get(${JSON.stringify(input.file('packages/a/tsconfig.json'))})};
+  const libraryPrograms = observer.snapshot().work.filter(
+    (work) => work.op === 'library-selection-program-create',
+  ).length;
+  return {
+    restored: events.some((event) =>
+      event.name === 'analysis-cache' && event.kind === 'restoredContexts' && event.count > 0),
+    libraryPrograms,
+    generated: graph.sourceToDts.get('tsc').get(${JSON.stringify(input.file('packages/a/tsconfig.json'))}),
+  };
 }finally{manager.dispose();}
 }
 if (process.argv[2] === 'publish-replacement') {
@@ -320,9 +375,11 @@ it('restores library bindings across processes', async () => {
   const input = fixture();
   const first = replacement(input, '.', 'workspace');
   const cold = await cached(input);
+  expect(cold.libraryPrograms).toBe(0);
   expect(program(cold.generated).getSourceFile(first)).toBeDefined();
   const warm = await cached(input);
   expect(warm.restored).toBe(true);
+  expect(warm.libraryPrograms).toBe(0);
   expect(program(warm.generated).getSourceFile(first)).toBeDefined();
 }, 60_000);
 

@@ -5,6 +5,7 @@ import { digestFile } from './file-digest';
 
 export type AnalysisReadDescriptor =
   | { kind: 'directory' | 'directories' | 'realpath'; path: string }
+  | { kind: 'staged-realpath'; path: string }
   | { kind: 'file'; path: string }
   | { kind: 'content'; path: string }
   | { kind: 'file-digest'; path: string }
@@ -46,6 +47,7 @@ export interface AnalysisRead {
   */
   workspaceTopology?: boolean;
   virtual?: true;
+  stagedFile?: true;
   descriptor?: AnalysisReadDescriptor;
   membership?: { mayChangeWith(file: string): boolean };
   replayReader?: object;
@@ -134,6 +136,7 @@ export function readAnalysisInput<T>(
     | 'directory'
     | 'directories'
     | 'realpath'
+    | 'staged-realpath'
     | 'typescript-content'
     | 'file-binding'
     | 'file-identity' = 'content',

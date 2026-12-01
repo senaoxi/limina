@@ -662,6 +662,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       projects: {},
       contexts: {},
       vueContexts: {},
+      moduleProjections: {},
       sourceConfigs: {
         '/repo/packages/a/tsconfig.json': {
           configPath: '/repo/packages/a/tsconfig.json',

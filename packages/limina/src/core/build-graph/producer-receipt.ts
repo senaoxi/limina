@@ -12,19 +12,17 @@ import {
   pathBinding,
   PathBindingReplay,
 } from '../analysis-cache/directory-fingerprint';
-import {
-  declarationCandidateExecutionInputs,
-  graphExecutionInputScope,
-} from '../analysis-cache/execution-inputs';
+import { graphExecutionInputScope } from '../analysis-cache/execution-inputs';
 import { vueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
 import { observeWork } from '../analysis-profile';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { parseTypeScriptProjectConfig } from '../typescript-semantic/project-references';
 import { observeNativeReferenceMapping } from '../typescript-semantic/reference-redirect';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
-import { observeVueDeclarationCandidate } from '../vue-semantic/declaration-candidate';
+import { observeVueProducerOutputMappings } from '../vue-semantic/declaration-candidate';
 import { governedSourceConfig } from './governed-sources';
 import type { PreparedTsconfigGraph, ProducerBuildPlan } from './types';
+import { generatedVueExecutionInputs } from './vue-execution-receipt';
 
 export interface ProducerDeclaration {
   checker: string;
@@ -164,12 +162,8 @@ export function captureProducerBuildInputs(
     const generated = plan.sourceToDts
       .get(unit.primaryCheckerName)
       ?.get(unit.configPath);
-    const candidateInputs =
-      generated === undefined
-        ? undefined
-        : declarationCandidateExecutionInputs(plan, generated);
-    const candidatePaths = candidateInputs?.paths ?? [];
-    for (const file of candidatePaths) observed.add(file);
+    if (generated !== undefined && unit.primaryCheckerName === 'vue-tsc')
+      generatedVueExecutionInputs(plan, generated).appendPathsTo(observed);
     if (unit.semanticAuthority.family !== 'vue') continue;
     const vueInputs = vueExecutionInputs(unit.context.vueSemanticIdentity);
     for (const file of vueInputs.paths) observed.add(file);
@@ -294,26 +288,20 @@ export function observeProducerOutputMappings(
     };
     const mappings =
       checker === 'vue-tsc'
-        ? observeVueDeclarationCandidate(
-            {
-              checker,
-              sourceConfig: configs.keys().toArray()[0]!,
-              generatedConfig: probe,
-              executionRoot: projectRootDirectory,
-              parsed,
-              files,
-              coverage: plan.sourceConfigCoverage!,
-              roots: [],
-              configs: files
-                .keys()
-                .filter((file) => file.endsWith('.json'))
-                .toArray(),
-              declarations: [],
-              referenceInputs: sourceInputs,
-              requiresDelegationProof: false,
-            },
-            'aggregate',
-          ).mappings
+        ? observeVueProducerOutputMappings({
+            checker,
+            sourceConfig: configs.keys().toArray()[0]!,
+            generatedConfig: probe,
+            executionRoot: projectRootDirectory,
+            parsed,
+            files,
+            coverage: plan.sourceConfigCoverage!,
+            configs: files
+              .keys()
+              .filter((file) => file.endsWith('.json'))
+              .toArray(),
+            referenceInputs: sourceInputs,
+          })
         : (() => {
             const program = observeWork(
               currentProfile(),

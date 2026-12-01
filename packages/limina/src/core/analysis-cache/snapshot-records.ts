@@ -65,6 +65,7 @@ export function emptySnapshot(
     contexts: {},
     vueContexts: {},
     sourceConfigs: {},
+    moduleProjections: {},
   };
 }
 

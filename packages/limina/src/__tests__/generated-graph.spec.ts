@@ -39,7 +39,6 @@ import type { DependencyAnalysisResult } from '../core/build-graph/types';
 import type { SupplementalResolutionRequest } from '../core/import-analysis/supplemental-resolution';
 import { createManagedOutputDeclarationLookup } from '../core/import-graph/managed-output-provider';
 import { createProjectDependencyCaches } from '../core/project-dependencies/runner';
-import * as nativeFactory from '../core/typescript-semantic/native-semantic-factory';
 import { VueSemanticContextManager } from '../core/vue-semantic/context';
 import { collectVueRequestInventory } from '../core/vue-semantic/request-inventory';
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
@@ -5434,7 +5433,7 @@ export default component;
     }
   });
 
-  it('overrides direct and inherited declarationDir in generated declaration projects', async () => {
+  it('keeps the direct outDir and overrides declarationDir in generated declaration projects', async () => {
     const fixture = await createFixture({
       'packages/pkg/src/index.ts': 'export const value = 1;\n',
       'packages/pkg/tsconfig.base.json': json({
@@ -5487,18 +5486,10 @@ export default component;
         ),
       );
 
-      expect(parsed.options.outDir).toBe(generatedRoot);
+      expect(parsed.options.outDir).toBe(
+        fixture.path('packages/pkg/leaf-output'),
+      );
       expect(parsed.options.declarationDir).toBe(generatedRoot);
-      expect(parsed.options.outDir).not.toBe(
-        normalizeAbsolutePath(
-          path.join(fixture.rootDir, 'packages/pkg/leaf-output'),
-        ),
-      );
-      expect(parsed.options.declarationDir).not.toBe(
-        normalizeAbsolutePath(
-          path.join(fixture.rootDir, 'packages/pkg/leaf-declarations'),
-        ),
-      );
     } finally {
       await fixture.cleanup();
     }
@@ -5534,25 +5525,27 @@ export default component;
           '.limina/dts/checkers/tsc/packages/pkg/tsconfig.json',
         ),
       );
-      expect(parsed.options.outDir).toBe(generatedRoot);
+      expect(parsed.options.outDir).toBe(
+        fixture.path('packages/pkg/legacy-output'),
+      );
       expect(parsed.options.declarationDir).toBe(generatedRoot);
     } finally {
       await fixture.cleanup();
     }
   });
 
-  it('emits the managed declaration root for a leaf inheriting declarationDir from its base', async () => {
+  it('keeps the source expansion of inherited outDir while replacing declarationDir', async () => {
     const fixture = await createFixture({
       'packages/pkg/src/index.ts': 'export const value = 1;\n',
       'packages/pkg/tsconfig.base.json': json({
-        compilerOptions: { declarationDir: './legacy-declarations' },
+        compilerOptions: {
+          declarationDir: './legacy-declarations',
+          outDir: '${configDir}/legacy-output',
+        },
       }),
       'packages/pkg/tsconfig.json': json({
         extends: './tsconfig.base.json',
-        compilerOptions: {
-          outDir: './legacy-output',
-          ...managedOutputCompilerOptions(),
-        },
+        compilerOptions: managedOutputCompilerOptions(),
         include: ['src/**/*.ts'],
       }),
     });
@@ -5568,9 +5561,11 @@ export default component;
         );
       expect(generatedConfigPath).toBeDefined();
       const parsed = parseProject(fixture.config, generatedConfigPath!);
-      expect(parsed.options.outDir).toBe(parsed.options.declarationDir);
-      expect(parsed.options.declarationDir).toContain(
-        normalizeAbsolutePath(path.join(fixture.rootDir, '.limina/dts')),
+      expect(parsed.options.outDir).toBe(
+        fixture.path('packages/pkg/legacy-output'),
+      );
+      expect(parsed.options.declarationDir).toBe(
+        fixture.path('.limina/dts/checkers/tsc/packages/pkg/tsconfig.json'),
       );
     } finally {
       await fixture.cleanup();
@@ -5604,9 +5599,9 @@ export default component;
         );
       expect(generatedConfigPath).toBeDefined();
       const parsed = parseProject(fixture.config, generatedConfigPath!);
-      expect(parsed.options.outDir).toBe(parsed.options.declarationDir);
-      expect(parsed.options.declarationDir).toContain(
-        normalizeAbsolutePath(path.join(fixture.rootDir, '.limina/dts')),
+      expect(parsed.options.outDir).toBeUndefined();
+      expect(parsed.options.declarationDir).toBe(
+        fixture.path('.limina/dts/checkers/tsc/packages/pkg/tsconfig.json'),
       );
     } finally {
       await fixture.cleanup();
@@ -10392,16 +10387,16 @@ describe('ambient references and compiler membership', () => {
         ),
       );
       expect(
-        new Set(projects.map((project) => project.options.outDir)).size,
+        new Set(projects.map((project) => project.options.declarationDir)).size,
       ).toBe(2);
       expect(
         new Set(projects.map((project) => project.options.tsBuildInfoFile))
           .size,
       ).toBe(2);
-      expect(projects[0]!.options.outDir).toBe(
+      expect(projects[0]!.options.declarationDir).toBe(
         fixture.path('.limina/dts/checkers/tsc/packages/pkg/tsconfig.json'),
       );
-      expect(projects[1]!.options.outDir).toBe(
+      expect(projects[1]!.options.declarationDir).toBe(
         fixture.path(
           '.limina/dts/checkers/tsc/packages/pkg/tsconfig.tsconfig.json',
         ),
@@ -10441,7 +10436,9 @@ describe('ambient references and compiler membership', () => {
       const generated = graph.sourceToDts
         .get('tsc')!
         .get(fixture.path('packages/pkg/tsconfig.lib.json'))!;
-      expect(parseProject(fixture.config, generated).options.outDir).toBe(
+      expect(
+        parseProject(fixture.config, generated).options.declarationDir,
+      ).toBe(
         fixture.path('.limina/dts/checkers/tsc/packages/pkg/tsconfig.lib.json'),
       );
       expect(
@@ -11195,14 +11192,25 @@ describe('ambient references and compiler membership', () => {
     'transitive-exports',
     'transitive-bundler',
     'transitive-source',
+    'wide-source-root',
   ] as const)(
     'validates package output remapping after relocation: %s',
     async (variant) => {
+      const isWideSourceRoot = variant === 'wide-source-root';
+      const hasCompetingOutput = !variant.endsWith('missing');
+      const isSelfExport = variant.endsWith('exports');
+      const specifier = isSelfExport ? 'fixture' : '#b';
+      const packageOutput = isWideSourceRoot
+        ? './dist/src/b.js'
+        : './dist/b.js';
+      const competingSource = packageOutput.slice(2).replace(/\.js$/u, '.ts');
       const compilerOptions = {
         composite: true,
+        lib: ['ES5'],
+        newLine: 'lf',
         target: 'ES2020',
         types: [],
-        rootDir: './src',
+        rootDir: isWideSourceRoot ? '.' : './src',
         outDir: './dist',
         module: variant.endsWith('bundler') ? 'ESNext' : 'NodeNext',
         moduleResolution: variant.endsWith('bundler') ? 'Bundler' : 'NodeNext',
@@ -11212,23 +11220,21 @@ describe('ambient references and compiler membership', () => {
           name: 'fixture',
           private: true,
           type: 'module',
-          ...(variant.endsWith('exports')
-            ? { exports: { '.': './dist/b.js' } }
+          ...(isSelfExport
+            ? { exports: { '.': packageOutput } }
             : {
                 imports: {
                   '#b': variant.endsWith('source')
                     ? './src/b.ts'
-                    : './dist/b.js',
+                    : packageOutput,
                 },
               }),
         }),
         'tsconfig.json': json({
           files: [],
-          references: [
-            'a',
-            'b',
-            ...(variant.endsWith('missing') ? [] : ['c']),
-          ].map((name) => ({ path: `./tsconfig.${name}.json` })),
+          references: ['a', 'b', ...(hasCompetingOutput ? ['c'] : [])].map(
+            (name) => ({ path: `./tsconfig.${name}.json` }),
+          ),
         }),
         ...Object.fromEntries(
           ['a', 'b'].map((name) => [
@@ -11236,46 +11242,61 @@ describe('ambient references and compiler membership', () => {
             json({ compilerOptions, files: [`src/${name}.ts`] }),
           ]),
         ),
-        'tsconfig.c.json': json({
-          compilerOptions: {
-            ...compilerOptions,
-            rootDir: './dist',
-            outDir: './out/c',
-          },
-          files: ['dist/b.ts'],
+        ...(hasCompetingOutput && {
+          'tsconfig.c.json': json({
+            compilerOptions: {
+              ...compilerOptions,
+              rootDir: isWideSourceRoot ? './dist/src' : './dist',
+              outDir: './out/c',
+            },
+            files: [competingSource],
+          }),
+          [competingSource]: 'export const value = 2;',
         }),
         'src/a.ts': variant.startsWith('transitive')
-          ? 'export type { Value } from "./bridge.js";'
-          : `import { value } from '${variant === 'exports' ? 'fixture' : '#b'}'; export const result: number = value;`,
-        'src/bridge.d.ts': `export type Value = typeof import('${variant.endsWith('exports') ? 'fixture' : '#b'}').value;`,
-        'src/b.ts': 'export const value: number = 1;',
-        ...(!variant.endsWith('missing') && {
-          'dist/b.ts': 'export const value: number = 2;',
-        }),
+          ? 'import { read } from "./bridge.js"; export const result = read();'
+          : `import { value } from '${specifier}'; export const result = value;`,
+        'src/bridge.d.ts': `export declare function read(): typeof import('${specifier}').value;`,
+        'src/b.ts': 'export const value = 1;',
       });
       fixture.config.scope!.checkers = { tsc: { include: ['tsconfig.json'] } };
       try {
         const preparation = prepareGeneratedTsconfigGraph(fixture.config);
-        if (variant.endsWith('source')) {
-          const graph = await preparation;
-          expect(
-            graph.dependencyEdges.map((edge) => edge.toConfigPath),
-          ).toEqual([fixture.path('tsconfig.b.json')]);
-          const entry = graph.sourceToDts
-            .get('tsc')!
-            .get(fixture.path('tsconfig.a.json'))!;
-          expect(
-            ts
-              .createSolutionBuilder(
-                ts.createSolutionBuilderHost(ts.sys),
-                [entry],
-                { force: true },
-              )
-              .build(),
-          ).toBe(0);
-        } else
+        if (isWideSourceRoot) {
           await expect(preparation).rejects.toThrow(
             'Generated module resolution changes a compiler request',
+          );
+          expect(existsSync(fixture.path('.limina/tsconfig'))).toBe(false);
+          return;
+        }
+        const graph = await preparation;
+        expect(graph.dependencyEdges.map((edge) => edge.toConfigPath)).toEqual([
+          fixture.path('tsconfig.b.json'),
+        ]);
+        const entry = graph.sourceToDts
+          .get('tsc')!
+          .get(fixture.path('tsconfig.a.json'))!;
+        expect(parseProject(fixture.config, entry).options.outDir).toBe(
+          fixture.path('dist'),
+        );
+        expect(
+          ts
+            .createSolutionBuilder(
+              ts.createSolutionBuilderHost(ts.sys),
+              [entry],
+              { force: true },
+            )
+            .build(),
+        ).toBe(0);
+        const declaration = fixture.path(
+          '.limina/dts/checkers/tsc/tsconfig.a.json/a.d.ts',
+        );
+        expect(await readFile(declaration, 'utf8')).toBe(
+          'export declare const result = 1;\n',
+        );
+        if (hasCompetingOutput)
+          expect(await readFile(fixture.path(competingSource), 'utf8')).toBe(
+            'export const value = 2;',
           );
       } finally {
         await fixture.cleanup();
@@ -12467,11 +12488,33 @@ describe('declaration configuration governance', () => {
     ['consumer', 'a', 'b2'],
     ['owner', 'b2', 'b'],
   ])(
-    'checks the actual reference mapping after an implicit reference on the %s',
+    'keeps selected providers after implicit references on the %s',
     async (_label, source, target) => {
       const files = sharedDeclarationPolicyFiles();
+      files['packages/b/b.d.ts'] = 'export { value } from "model";';
+      files['packages/a/a.ts'] =
+        'import { value } from "../b/b"; export const result = value;';
+      for (const name of ['a', 'b', 'b2']) {
+        const key = `packages/${name}/tsconfig.json`;
+        const config = JSON.parse(files[key]!);
+        config.compilerOptions = {
+          ...managedOutputCompilerOptions(),
+          paths: { model: [`../../node_modules/model-${name}/index.d.ts`] },
+        };
+        config.liminaOptions = {
+          outputs: { rootDir: name === 'b2' ? '..' : '.' },
+        };
+        files[key] = json(config);
+        files[`node_modules/model-${name}/package.json`] = json({
+          name: `model-${name}`,
+          types: 'index.d.ts',
+        });
+        files[`node_modules/model-${name}/index.d.ts`] =
+          `export declare const value: "${name}";`;
+      }
       const a = JSON.parse(files['packages/a/tsconfig.json']!);
       a.liminaOptions = {
+        ...a.liminaOptions,
         declarationContexts: [
           { file: '../b/b.d.ts', config: '../b/tsconfig.json' },
         ],
@@ -12495,15 +12538,36 @@ describe('declaration configuration governance', () => {
           ],
         };
         await writeText(fixture.path(key), json(competing));
-        const candidate = prepareGeneratedTsconfigGraph(fixture.config);
+        const candidate = await prepareGeneratedTsconfigGraph(fixture.config);
+        expect(candidate.dependencyAnalysis?.declarationValidation?.state).toBe(
+          'admitted',
+        );
         if (source === 'a') {
-          await expect(candidate).rejects.toThrow(
-            'Declaration context mismatch',
-          );
-        } else {
-          expect(
-            (await candidate).dependencyAnalysis?.declarationValidation?.state,
-          ).toBe('admitted');
+          const config = (name: string) =>
+            fixture.path(`packages/${name}/tsconfig.json`);
+          const dts = (name: string) =>
+            candidate.sourceToDts.get('tsc')!.get(config(name))!;
+          const output = (name: string) =>
+            candidate.configToOutputBuild.get('tsc')!.get(config(name))!.path;
+          const compiler = requireFromTest.resolve('typescript/bin/tsc');
+          for (const project of [dts, output]) {
+            const generated = project('a');
+            const parsed = parseProject(fixture.config, generated);
+            expect([...parsed.references]).toEqual([
+              project('b2'),
+              project('b'),
+            ]);
+            await execFileAsync(
+              process.execPath,
+              [compiler, '-b', generated, '--pretty', 'false'],
+              { cwd: fixture.rootDir },
+            );
+            const emitted = await readFile(
+              path.join(parsed.options.declarationDir!, 'a.d.ts'),
+              'utf8',
+            );
+            expect(emitted).toContain('const result: "b"');
+          }
         }
       } finally {
         await fixture.cleanup();
@@ -12766,9 +12830,10 @@ describe('declaration consumption responsibilities', () => {
           ],
         };
         await writeText(fixture.path('packages/b/tsconfig.json'), json(b));
-        await expect(
-          prepareGeneratedTsconfigGraph(fixture.config),
-        ).rejects.toThrow('Declaration context mismatch');
+        const ordered = await prepareGeneratedTsconfigGraph(fixture.config);
+        expect(ordered.dependencyAnalysis?.declarationValidation?.state).toBe(
+          'admitted',
+        );
       } finally {
         await fixture.cleanup();
       }
@@ -13011,100 +13076,74 @@ describe('declaration consumption responsibilities', () => {
   );
 });
 
-describe('declaration candidate evidence failures', () => {
-  it.each([
-    ['not-loaded', 'Selected declaration was not loaded'],
-    ['target', 'Declaration request context differs'],
-    ['redirect', 'did not use the selected reference'],
-    ['normalized-redirect', 'did not use the selected reference'],
-    ['unavailable', 'Unavailable declaration request'],
-    ['context', 'Unbound declaration request'],
-  ] as const)(
-    'refuses %s drift for a declaration actually consumed by A',
-    async (kind, diagnostic) => {
-      const files = declarationPolicyFiles(
-        'export type { Value } from "./part";',
+it.each([
+  { covered: false, expected: 'a' },
+  { covered: true, expected: 'b' },
+])(
+  'emits the actual nested declaration type when its provider coverage is $covered',
+  async ({ covered, expected }) => {
+    const files = declarationPolicyFiles('export { get } from "./internal";');
+    for (const name of ['a', 'b']) {
+      const configPath = `packages/${name}/tsconfig.json`;
+      const config = JSON.parse(files[configPath]!);
+      config.compilerOptions.lib = ['ES5'];
+      config.compilerOptions.paths = {
+        model: [`../../node_modules/${name}-model/index.d.ts`],
+      };
+      if (name === 'b' && covered) config.files.push('internal.d.ts');
+      files[configPath] = json(config);
+      files[`node_modules/${name}-model/package.json`] = json({
+        name: `${name}-model`,
+        version: '1.0.0',
+        types: 'index.d.ts',
+      });
+      files[`node_modules/${name}-model/index.d.ts`] =
+        `export declare function get(): "${name}";`;
+    }
+    files['packages/a/a.ts'] =
+      'import { get } from "../b/b"; export const answer = get();';
+    files['packages/b/internal.d.ts'] = 'export { get } from "model";';
+
+    const fixture = await createFixture(files);
+    try {
+      const graph = await prepareGeneratedTsconfigGraph(fixture.config);
+      const consumer = fixture.path('packages/a/tsconfig.json');
+      const provider = fixture.path('packages/b/tsconfig.json');
+      const declaration = fixture.path('packages/b/b.d.ts');
+      expect(graph.dependencyAnalysis?.declarationContexts).toContainEqual(
+        expect.objectContaining({
+          consumerConfig: consumer,
+          file: expect.objectContaining({
+            lexicalPath: declaration,
+          }),
+          selection: expect.objectContaining({
+            state: 'selected',
+            config: provider,
+          }),
+        }),
       );
-      const b = JSON.parse(files['packages/b/tsconfig.json']!);
-      b.files.push('part.d.ts');
-      files['packages/b/tsconfig.json'] = json(b);
-      files['packages/b/part.d.ts'] =
-        'export interface Value { value: string }';
-      const fixture = await createFixture(files);
-      const original = nativeFactory.createNativeSemanticContext;
-      const create = vi
-        .spyOn(nativeFactory, 'createNativeSemanticContext')
-        .mockImplementation((project, cache, metrics) => {
-          const context = original(project, cache, metrics);
-          if (
-            project.declarationContextValidation?.sourceConfig ===
-            fixture.path('packages/a/tsconfig.json')
-          ) {
-            if (kind === 'not-loaded') {
-              const sources = context.program.getSourceFiles();
-              Object.defineProperty(context.program, 'getSourceFiles', {
-                value: () =>
-                  sources.filter(
-                    (source) =>
-                      normalizeAbsolutePath(source.fileName) !==
-                      fixture.path('packages/b/b.d.ts'),
-                  ),
-              });
-              return context;
-            }
-            const snapshot = context.nativeEvidence!;
-            const request = snapshot.requests.find(
-              (item) => item.specifier === './part',
-            )!;
-            Object.defineProperty(context, 'nativeEvidence', {
-              value: {
-                ...snapshot,
-                requests: snapshot.requests.map((item) => {
-                  if (item.id !== request.id) return item;
-                  if (kind === 'context')
-                    return { ...item, consumerContextId: 'unrelated-context' };
-                  if (kind === 'normalized-redirect')
-                    return {
-                      ...item,
-                      sourceFile: {
-                        ...item.sourceFile!,
-                        lexicalPath: `${fixture.path('packages/b')}/./b.d.ts`,
-                      },
-                    };
-                  return item;
-                }),
-                resolutions: snapshot.resolutions.map((resolution) => {
-                  if (resolution.requestId !== request.id) return resolution;
-                  if (kind === 'unavailable')
-                    return { ...resolution, state: 'unavailable' };
-                  if (kind === 'redirect' || kind === 'normalized-redirect')
-                    return { ...resolution, rawRedirectEvidenceIds: [] };
-                  if (kind === 'target')
-                    return {
-                      ...resolution,
-                      target: {
-                        ...resolution.target!,
-                        lexicalPath: fixture.path('packages/b/wrong.d.ts'),
-                      },
-                    };
-                  return resolution;
-                }),
-              },
-            });
-          }
-          return context;
-        });
-      try {
-        await expect(
-          prepareGeneratedTsconfigGraph(fixture.config),
-        ).rejects.toThrow(diagnostic);
-      } finally {
-        create.mockRestore();
-        await fixture.cleanup();
-      }
-    },
-  );
-});
+      await execFileAsync(
+        process.execPath,
+        [
+          requireFromTest.resolve('typescript/bin/tsc'),
+          '-b',
+          graph.checkerEntries.get('tsc')!,
+          '--pretty',
+          'false',
+        ],
+        { cwd: fixture.rootDir },
+      );
+      const output = fixture.path(
+        '.limina/dts/checkers/tsc/packages/a/tsconfig.json/a.d.ts',
+      );
+      expect(await readFile(output, 'utf8')).toBe(
+        `export declare const answer: "${expected}";\n`,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);
 
 it('preserves a declaration path reference before and after its provider emits', async () => {
   const files = declarationPolicyFiles();
@@ -13620,7 +13659,7 @@ describe('checker-neutral declaration governance', () => {
       [false, true].map((differs) => ({ checker, differs })),
     ),
   )(
-    'compares nested declaration requests across explicitly mapped boundaries ($checker, differs=$differs)',
+    'uses the selected provider for nested declaration requests ($checker, differs=$differs)',
     async ({ checker, differs }) => {
       const compilerOptions = {
         composite: true,
@@ -13683,8 +13722,8 @@ describe('checker-neutral declaration governance', () => {
         const bin = requireFromTest.resolve(
           checker === 'tsc' ? 'typescript/bin/tsc' : 'vue-tsc/bin/vue-tsc.js',
         );
-        // Both environments typecheck: a successful build alone does not prove
-        // that B's delegated declaration requests retained their context.
+        // Both spellings typecheck. The generated consumer must still retain
+        // the actual selected provider's lexical target.
         await execFileAsync(
           process.execPath,
           [bin, '-b', a, '--pretty', 'false'],
@@ -13773,7 +13812,7 @@ describe('checker-neutral declaration governance', () => {
             },
           }),
         }),
-        'packages/a/App.vue': `<script setup lang="ts">import { b } from "../b/model"; import { d } from "../d/model"; ${isSelected ? 'import type { Api } from "../shared/api"; let api: Api;' : ''} let value = b + d;</script>`,
+        'packages/a/App.vue': `<script setup lang="ts">import { b } from "../b/model"; import { d } from "../d/model"; ${isSelected ? 'import type { Api } from "../shared/api"; let api: Api;' : ''} ${variant === 'conflicting' ? 'import type { Side } from "../d/side"; let side: Side;' : ''} let value = b + d;</script>`,
         'packages/a/local.d.ts': 'export interface Local {}',
         'packages/b/tsconfig.json': json({
           compilerOptions,
@@ -13781,8 +13820,13 @@ describe('checker-neutral declaration governance', () => {
         }),
         'packages/d/tsconfig.json': json({
           compilerOptions,
-          files: ['model.ts', '../shared/api.d.ts'],
+          files: [
+            'model.ts',
+            '../shared/api.d.ts',
+            ...(variant === 'conflicting' ? ['side.d.ts'] : []),
+          ],
         }),
+        'packages/d/side.d.ts': 'export interface Side {}',
         'packages/b/model.ts': `${variant === 'private-consumption' ? 'import type { Api } from "../shared/api";' : ''} export const b = 1;`,
         'packages/d/model.ts': `${variant === 'private-consumption' ? 'import type { Api } from "../shared/api";' : ''} export const d = 2;`,
         'packages/shared/api.d.ts': 'export interface Api { value: number }',
@@ -13902,21 +13946,32 @@ describe('checker-neutral declaration governance', () => {
           graph.dependencyAnalysis!.declarationValidation!.receipts.find(
             (receipt) => receipt.sourceConfig === source,
           )!;
-        for (const requests of [
-          collectVueRequestInventory(context).requests,
-          candidate.requests,
-        ])
-          expect(
-            requests.filter((request) => request.channel === channel),
-          ).toEqual([
-            expect.objectContaining({
-              specifier,
-              resolutionState: noResolve ? 'suppressed' : 'resolved',
-              target: noResolve
-                ? null
-                : fixture.path(`packages/c/${targetName}`),
+        const sourceTarget = fixture.path(`packages/c/${targetName}`);
+        const sourceRequests = collectVueRequestInventory(context).requests;
+        const sourceState = noResolve ? 'suppressed' : 'resolved';
+        expect(
+          sourceRequests.filter((request) => request.channel === channel),
+        ).toEqual([
+          expect.objectContaining({
+            specifier,
+            resolutionState: sourceState,
+            target: noResolve ? null : sourceTarget,
+          }),
+        ]);
+        const hasRedirectedPath = !noResolve && kind === 'path';
+        expect(
+          candidate.requests.filter((request) => request.channel === channel),
+        ).toEqual([
+          expect.objectContaining({
+            specifier,
+            resolutionState: hasRedirectedPath ? 'unresolved' : sourceState,
+            target: noResolve || hasRedirectedPath ? null : sourceTarget,
+            ...(hasRedirectedPath && {
+              referencedPathInput: sourceTarget,
+              inputEffect: 'implementation-reference',
             }),
-          ]);
+          }),
+        ]);
         const bin = requireFromTest.resolve('vue-tsc/bin/vue-tsc.js');
         const listed = await execFileAsync(
           process.execPath,
@@ -14067,12 +14122,6 @@ describe('checker-neutral declaration governance', () => {
         ).toBe(!isButton);
         const validation = graph.dependencyAnalysis!.declarationValidation!;
         expect(validation.state).toBe('admitted');
-        expect(
-          validation.receipts.every(
-            (receipt) =>
-              receipt.authority.adapter === 'vue-cli-declaration-candidate-v1',
-          ),
-        ).toBe(true);
         const target = graph.sourceToDts.get('vue-tsc')!.get(a)!;
         const built = await execFileAsync(
           process.execPath,
@@ -14117,7 +14166,8 @@ describe('checker-neutral declaration governance', () => {
             receipt.requests.some(
               (item) =>
                 item.file === fixture.path(child) &&
-                item.target === fixture.path('packages/c/model.ts'),
+                (item.referencedPathInput ?? item.target) ===
+                  fixture.path('packages/c/model.ts'),
             ),
           ).toBe(true);
       } finally {
@@ -14126,7 +14176,7 @@ describe('checker-neutral declaration governance', () => {
     },
     60_000,
   );
-  it('rejects delegated retained declarations with different actual resolution environments', async () => {
+  it('rejects an implementation reached through a retained Vue declaration without a reference', async () => {
     const compilerOptions = {
       composite: true,
       target: 'ES2022',
@@ -14171,12 +14221,156 @@ describe('checker-neutral declaration governance', () => {
       await expect(
         prepareGeneratedTsconfigGraph(fixture.config),
       ).rejects.toThrow(
-        'Declaration request context differs from its selected owner',
+        'Unproved necessary compilation relation from declaration consumer',
       );
     } finally {
       await fixture.cleanup();
     }
   }, 60_000);
+});
+
+describe('declaration consumer frontier', () => {
+  it('emits different conditional exports from one uncovered declaration in two consumers', async () => {
+    const common = {
+      module: 'ESNext',
+      moduleResolution: 'Bundler',
+      target: 'ES2022',
+      types: [],
+      lib: ['es5'],
+    };
+    const source =
+      'import { get } from "../b/public.mjs"; export const result = get();';
+    const fixture = await createFixture({
+      'packages/a/tsconfig.json': json({
+        compilerOptions: {
+          ...common,
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+        },
+        files: ['main.mts'],
+      }),
+      'packages/c/tsconfig.json': json({
+        compilerOptions: common,
+        files: ['main.mts'],
+      }),
+      'packages/b/tsconfig.json': json({
+        compilerOptions: common,
+        files: ['public.d.mts'],
+      }),
+      'packages/b/package.json': json({ name: 'provider', type: 'commonjs' }),
+      'packages/b/public.d.mts': 'export { get } from "./helper.js";',
+      'packages/b/helper.d.ts': 'export { get } from "conditions";',
+      'packages/a/main.mts': source,
+      'packages/c/main.mts': source,
+      'node_modules/conditions/package.json': json({
+        name: 'conditions',
+        exports: {
+          import: { types: './import.d.mts' },
+          require: { types: './require.d.cts' },
+        },
+      }),
+      'node_modules/conditions/import.d.mts':
+        'export declare function get(): "imported";',
+      'node_modules/conditions/require.d.cts':
+        'export declare function get(): "required";',
+    });
+    try {
+      const graph = await prepareGeneratedTsconfigGraph(fixture.config);
+      expect(
+        ts
+          .createSolutionBuilder(
+            ts.createSolutionBuilderHost(ts.sys),
+            graph.checkerEntries.values().toArray(),
+            {},
+          )
+          .build(),
+      ).toBe(0);
+      for (const [relative, expected] of [
+        ['a', 'required'],
+        ['c', 'imported'],
+      ] as const) {
+        const sourceConfig = fixture.path(`packages/${relative}/tsconfig.json`);
+        const config = graph.sourceToDts.get('tsc')!.get(sourceConfig)!;
+        const parsed = parseProject(fixture.config, config);
+        const declaration = ts
+          .getOutputFileNames(
+            { ...parsed, errors: [] },
+            fixture.path(`packages/${relative}/main.mts`),
+            !ts.sys.useCaseSensitiveFileNames,
+          )
+          .find((file) => file.endsWith('.d.mts'))!;
+        expect(await readFile(declaration, 'utf8')).toContain(
+          `result: "${expected}"`,
+        );
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 60_000);
+
+  it.each(['module', 'library'] as const)(
+    'rejects an unbound implementation reached through a new uncovered %s request with skipLibCheck',
+    async (channel) => {
+      const common = {
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        target: 'ES2022',
+        types: [],
+        lib: ['es5'],
+      };
+      const fixture = await createFixture({
+        'packages/a/tsconfig.json': json({
+          compilerOptions: {
+            ...common,
+            skipLibCheck: true,
+            libReplacement: channel === 'library',
+            paths: {
+              route: [`../b/${channel === 'library' ? 'leaf' : 'next'}.d.ts`],
+              terminal: ['../x/input.ts'],
+            },
+          },
+          files: ['main.ts'],
+        }),
+        'packages/a/main.ts':
+          'import { get } from "../b/public"; export const result = get();',
+        'packages/b/tsconfig.json': json({
+          compilerOptions: { ...common, paths: { route: ['../b/leaf.d.ts'] } },
+          files: ['public.d.ts'],
+        }),
+        'packages/b/public.d.ts': 'export { get } from "./middle";',
+        'packages/b/middle.d.ts': `${channel === 'library' ? '/// <reference lib="es2020" />\n' : ''}export { get } from "route";`,
+        'packages/b/leaf.d.ts': 'export declare function get(): "leaf";',
+        ...(channel === 'library'
+          ? {
+              'node_modules/@typescript/lib-es2020/package.json': json({
+                name: '@typescript/lib-es2020',
+                version: '1.0.0',
+                types: 'index.d.ts',
+              }),
+              'node_modules/@typescript/lib-es2020/index.d.ts':
+                'export { get } from "terminal";',
+            }
+          : { 'packages/b/next.d.ts': 'export { get } from "terminal";' }),
+        'packages/x/tsconfig.json': json({
+          compilerOptions: common,
+          files: ['input.ts'],
+        }),
+        'packages/x/input.ts':
+          'export function get(): "implementation" { return "implementation"; }',
+      });
+      try {
+        await expect(
+          prepareGeneratedTsconfigGraph(fixture.config),
+        ).rejects.toThrow(
+          'Unproved necessary compilation relation from declaration consumer',
+        );
+        expect(existsSync(fixture.path('packages/x/input.d.ts'))).toBe(false);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    60_000,
+  );
 });
 
 it.each(['missing', 'listed', 'declaration', 'noResolve'])(
@@ -14401,11 +14595,6 @@ describe('declaration compiler path identity', () => {
         const owner = validation.receipts.find(
           (item) => item.sourceConfig === b,
         )!;
-        expect(consumer.authority.adapter).toBe(
-          checker === 'tsc'
-            ? 'typescript-declaration-candidate-v1'
-            : 'vue-cli-declaration-candidate-v1',
-        );
         expect(consumer.mappings).toContainEqual(
           expect.objectContaining({
             file: fixture.path('packages/b/DECLARATIONS/API.d.ts'),

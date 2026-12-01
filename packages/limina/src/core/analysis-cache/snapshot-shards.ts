@@ -67,6 +67,7 @@ export function emptyRecords(): Records {
     contexts: {},
     vueContexts: {},
     sourceConfigs: {},
+    moduleProjections: {},
   };
 }
 function contextScope(snapshot: AnalysisSnapshot, id: string): string | null {
@@ -83,6 +84,7 @@ function scopeReaders(
     projects: (id) => contextScope(snapshot, id),
     vueContexts: (id) => snapshot.vueContexts[id]!.project.configPath,
     sourceConfigs: (id) => id,
+    moduleProjections: (id) => snapshot.moduleProjections[id]!.sourceConfig,
     queries: (id) => contextScope(snapshot, snapshot.queries[id]!.contextId),
     runtimeQueries: (id) => snapshot.runtimeQueries[id]!.contextId,
     importers: (id) =>

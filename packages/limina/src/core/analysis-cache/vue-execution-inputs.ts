@@ -81,13 +81,6 @@ export function appendVueExecutionInputs(
   else if (existing !== observed) existing.append(observed);
 }
 
-export function retainVueExecutionInputScope(
-  identity: VueProjectSemanticIdentity,
-  inputs: EpochInputs,
-): void {
-  scopes.set(identity, inputs);
-}
-
 /** Purposes keep separate semantic identities but execution must watch all
  * reads made on behalf of the same source configuration. */
 export function shareVueExecutionInputs(

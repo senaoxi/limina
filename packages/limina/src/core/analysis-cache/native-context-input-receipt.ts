@@ -4,6 +4,7 @@ import type { EpochInputs } from './epoch-inputs';
 export interface NativeContextInputReceipt {
   readonly configPath: string;
   readonly inputs: EpochInputs;
+  readonly stagedFiles?: readonly string[];
 }
 
 const receipts = new WeakMap<

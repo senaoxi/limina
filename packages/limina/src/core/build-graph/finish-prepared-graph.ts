@@ -19,6 +19,7 @@ import { validateStagedDeclarationContexts } from './declaration-context-candida
 import { finalizeGeneratedGraph } from './finalize-generated-graph';
 import { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { assertGeneratedReferenceBinding } from './generated-reference-binding';
+import { createModuleProjectionCache } from './module-projection';
 import { markPublishedNativeAnalysis } from './native-analysis-evidence';
 import { observeOutputProjections } from './observe-output-projections';
 import type { createGeneratedGraphPreparationState } from './prepare-state';
@@ -29,6 +30,7 @@ import type {
   PreparedTsconfigGraph,
   PrepareGeneratedTsconfigGraphOptions,
 } from './types';
+import { retainVueExecutionReceipts } from './vue-execution-receipt';
 import { writeGeneratedGraphConfigs } from './write-generated-graph';
 
 export async function finishPreparedGraph(input: {
@@ -72,10 +74,25 @@ export async function finishPreparedGraph(input: {
     state,
   });
   validateStagedReferences(state);
-  observeOutputProjections(state, projectDependencyCaches);
+  const moduleProjectionCache = createModuleProjectionCache(
+    projectDependencyCaches.analysisCache,
+    state.writeContext.files,
+  );
+  await observeOutputProjections(
+    state,
+    projectDependencyCaches,
+    moduleProjectionCache,
+  );
   const observer = currentProfile();
-  observeWork(observer, 'graph.validate.declaration-contexts', () =>
-    validateStagedDeclarationContexts(state, projectDependencyCaches.metrics),
+  const vueExecutionReceipts = observeWork(
+    observer,
+    'graph.validate.declaration-contexts',
+    () =>
+      validateStagedDeclarationContexts(
+        state,
+        projectDependencyCaches.metrics,
+        moduleProjectionCache,
+      ),
   );
   const run = coreCollectionRun(projectDependencyCaches);
   if (run.transaction !== 'failed') run.transaction = 'completed';
@@ -101,6 +118,7 @@ export async function finishPreparedGraph(input: {
   );
   result.dependencyAnalysis = state.dependencyAnalysis;
   result.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
+  retainVueExecutionReceipts(result, vueExecutionReceipts);
   observeWork(observer, 'graph.validate.reference-bindings', () =>
     assertGeneratedReferenceBinding(result, config),
   );

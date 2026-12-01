@@ -190,6 +190,7 @@ export interface SourceProject {
   packageRootDir: string;
   options: ts.CompilerOptions;
   references: Set<string>;
+  selectedDeclarationReferences?: Set<string>;
   sourceConfigReferences: readonly ts.ProjectReference[];
   readSvelteSourceConfig?: SvelteSemanticProject['readSourceConfig'];
   semanticAuthority: LockedSemanticAuthority;

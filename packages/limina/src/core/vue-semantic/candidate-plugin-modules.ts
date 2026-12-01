@@ -1,9 +1,10 @@
-import type { VueProjectSemanticIdentity } from '#checkers';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { z } from 'zod';
-import { EpochInputReplay } from '../analysis-cache/epoch-inputs';
-import { vueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
+import {
+  EpochInputReplay,
+  type EpochInputs,
+} from '../analysis-cache/epoch-inputs';
 import { DeclarationObservationUnavailable } from '../declaration-governance/candidate';
 
 interface PluginResolution {
@@ -170,7 +171,8 @@ process.stdout.write(JSON.stringify(results));
 `;
 
 export function retainVuePluginResolutions(
-  identity: VueProjectSemanticIdentity,
+  inputs: EpochInputs,
+  generatedConfig: string,
   sourceConfig: string,
   requests: PluginResolution[],
 ): void {
@@ -196,9 +198,9 @@ export function retainVuePluginResolutions(
       );
     return JSON.parse(result.stdout) as string[];
   };
-  vueExecutionInputs(identity).bind(
+  inputs.bind(
     {
-      key: JSON.stringify(['vue-plugin-resolutions', identity.configPath]),
+      key: JSON.stringify(['vue-plugin-resolutions', generatedConfig]),
       path: sourceConfig,
       read,
       value: requests.map((request) => request.resolved),

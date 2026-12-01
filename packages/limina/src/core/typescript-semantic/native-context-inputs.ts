@@ -34,7 +34,7 @@ Actual loaded baseline and input identity, independent of final Checker startup.
 export function nativeContextInputs(
   input: TypeScriptSemanticProject,
   cache?: NativeAnalysisCache,
-): NativeProgramObservationOptions {
+): NativeProgramObservationOptions & { captureStagedOutput: boolean } {
   const project = {
     ...input,
     fileNames: input.fileNames.filter(isNativeTypeScriptProjectInput),
@@ -47,12 +47,18 @@ export function nativeContextInputs(
     project.fileNames.map((file) => [file, rootVersion(file, project, cache)]),
   );
   const authority = nativeAuthority(project);
+  const canReuse = cache !== undefined && cache.supports(project, ts);
+  const isStagedOutput = project.stagedOutputIdentity !== undefined;
   return {
     project,
     coverage,
-    queries: cache?.supports(project, ts)
-      ? new BoundedResolutionQueries(cache, project)
-      : undefined,
+    captureStagedOutput: canReuse && isStagedOutput,
+    // The output context retains its actual Host reads. Source queries use
+    // the independent physical resolver cache and its per-request traces.
+    queries:
+      canReuse && !isStagedOutput
+        ? new BoundedResolutionQueries(cache, project)
+        : undefined,
     context: createNativeObservationContext({
       project,
       coverage,
