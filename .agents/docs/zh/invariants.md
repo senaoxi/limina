@@ -47,7 +47,7 @@
 - **Evidence / Strength / Confidence**：[编译器观察](../../../packages/limina/src/__tests__/native-program-observation.spec.ts)、[声明边界](../../../packages/limina/src/__tests__/declaration-policy.spec.ts)、[Native 增量](../../../packages/limina/src/__tests__/native-context-incremental.spec.ts)和[缓存](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)分别保护观察、Coverage、可达性和恢复。
 - **Boundaries**：真实 types/lib/raw references 不删除；stdlib、第三方、Bundler 和 reference 输出不自动豁免。共享声明 roots 是合法独立输入；外部多 Coverage 需要选择，不完整 Coverage 不能证明唯一选择。完整 Program 只用于 Oracle，实际诊断由最终 Checker 给出。
 
-输出投影核对暂存生成配置的实际选项、根文件和引用。满足限定条件且仅载入本地 TypeScript 根文件的 Native 叶子，经过模块解析重放和输入复核后可以复用锁定的源码证据。其他叶子需要独立的输出观测。它不更改源码 context 的冻结事实；未满足投影能力不能获得成功发布资格。
+输出投影核对暂存生成配置的实际选项、根文件和引用。Native 叶子只有在源码配置和输出配置均匹配[已验证的 TypeScript 选项组合](../../../packages/limina/src/core/build-graph/native-output-equivalence.ts)时，才能复用锁定的源码证据。该组合包括严格模式、ES2020、ESNext 模块和 Bundler 解析。叶子必须没有项目引用。所有根文件都必须是本地 `.ts` 实现文件，每个模块请求都必须使用相对的 `.js` 路径，并解析到这些根文件之一。复用前仍须重放模块解析并复核输入。其他叶子需要独立的输出观测。它不更改源码 context 的冻结事实；未满足投影能力不能获得成功发布资格。
 
 生成输出映射也要求受支持的源选项：有效 `outFile` 在构造具有声明／产物投影的项目之前被拒绝。不输出的框架检查保留 `outFile`。[语义边界](./semantics.md)与[准入回归](../../../packages/limina/src/__tests__/generated-outfile.spec.ts)保护源选项，不能静默将合并声明转换为逐文件输出。
 

@@ -14230,6 +14230,132 @@ describe('checker-neutral declaration governance', () => {
 });
 
 describe('declaration consumer frontier', () => {
+  it.each([
+    'cold implicitRefs',
+    'warm implicitRefs',
+    'sibling import',
+    'no provider reference',
+  ] as const)(
+    'admits an uncovered declaration path only with a reachable provider (%s)',
+    async (reference) => {
+      const compilerOptions = {
+        composite: true,
+        lib: ['es5'],
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        strict: true,
+        target: 'ES2022',
+        types: [],
+      };
+      const isWarm = reference === 'warm implicitRefs';
+      const main = `${reference === 'sibling import' ? 'import "../x/other.js";\n' : ''}import { get } from "../b/public.js";\n`;
+      const source = `${main}export const result = get();`;
+      const fixture = await createFixture({
+        'packages/a/package.json': json({
+          name: 'a',
+          private: true,
+          type: 'module',
+        }),
+        'packages/a/tsconfig.json': json({
+          compilerOptions: {
+            ...compilerOptions,
+            paths: { route: ['../b/path.d.ts'] },
+          },
+          files: ['main.ts'],
+          ...((reference === 'cold implicitRefs' || isWarm) && {
+            liminaOptions: {
+              implicitRefs: [
+                {
+                  path: '../x/tsconfig.json',
+                  reason: 'Require X declarations',
+                },
+              ],
+            },
+          }),
+        }),
+        'packages/a/main.ts': isWarm
+          ? `import "../x/input.js";\n${main}export const seed = get();`
+          : source,
+        'packages/b/package.json': json({
+          name: 'b',
+          private: true,
+          type: 'module',
+        }),
+        'packages/b/tsconfig.json': json({
+          compilerOptions: {
+            ...compilerOptions,
+            paths: { route: ['./leaf.d.ts'] },
+          },
+          files: ['public.d.ts'],
+        }),
+        'packages/b/public.d.ts': 'export { get } from "./middle.js";',
+        'packages/b/middle.d.ts': 'export { get } from "route";',
+        'packages/b/leaf.d.ts': 'export declare function get(): "leaf";',
+        'packages/b/path.d.ts':
+          '/// <reference path="../x/input.ts" />\nexport declare function get(): FromX;',
+        'packages/x/package.json': json({
+          name: 'x',
+          private: true,
+          type: 'module',
+        }),
+        'packages/x/tsconfig.json': json({
+          compilerOptions,
+          files: ['input.ts', 'other.ts'],
+        }),
+        'packages/x/input.ts':
+          'declare global { type FromX = "path-provider"; }\nexport {};',
+        'packages/x/other.ts': 'export const other = 1;',
+      });
+      const consumerOutput = fixture.path(
+        '.limina/dts/checkers/tsc/packages/a/tsconfig.json/main.d.ts',
+      );
+      const buildConsumer = async () => {
+        const graph = await prepareGeneratedTsconfigGraph(fixture.config);
+        const consumer = graph.sourceToDts
+          .get('tsc')!
+          .get(fixture.path('packages/a/tsconfig.json'))!;
+        await execFileAsync(
+          process.execPath,
+          [requireFromTest.resolve('typescript/bin/tsc'), '-b', consumer],
+          { cwd: fixture.rootDir },
+        );
+      };
+      try {
+        if (reference === 'no provider reference') {
+          const target = fixture.path('packages/x/input.ts');
+          const consumer = fixture.path(
+            '.limina/tsconfig/checkers/tsc/projects/packages/a/tsconfig.dts.json',
+          );
+          await expect(
+            prepareGeneratedTsconfigGraph(fixture.config),
+          ).rejects.toThrow(
+            `Unproved necessary compilation relation from declaration consumer: ${target}; consumer: ${consumer}.`,
+          );
+          return;
+        }
+        if (isWarm) {
+          await buildConsumer();
+          const providerOutput = fixture.path(
+            '.limina/dts/checkers/tsc/packages/x/tsconfig.json/input.d.ts',
+          );
+          expect(await readFile(providerOutput, 'utf8')).toContain(
+            'type FromX = "path-provider";',
+          );
+          expect(await readFile(consumerOutput, 'utf8')).toContain(
+            'export declare const seed: "path-provider";',
+          );
+          await writeText(fixture.path('packages/a/main.ts'), source);
+        }
+        await buildConsumer();
+        expect(await readFile(consumerOutput, 'utf8')).toContain(
+          'export declare const result: "path-provider";',
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+
   it('emits different conditional exports from one uncovered declaration in two consumers', async () => {
     const common = {
       module: 'ESNext',
