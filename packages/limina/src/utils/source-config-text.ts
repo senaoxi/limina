@@ -54,6 +54,7 @@ function readOverlayText(
     value,
     read,
     virtual: true,
+    ...(value !== undefined && { stagedFile: true }),
   });
   if (view.observed.has(file) && view.observed.get(file) !== value)
     throw new Error(`Source config overlay changed during analysis: ${file}`);

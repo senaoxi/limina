@@ -60,6 +60,7 @@ export class ExecutionInputCoordinator {
       inputs: graphExecutionInputScope(graph, closure.configs, {
         paths: closure.inputs,
         observations: closure.observations,
+        executedConfigs: closure.executedConfigs,
       }),
     };
   }

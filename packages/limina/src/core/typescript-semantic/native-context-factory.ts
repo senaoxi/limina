@@ -103,7 +103,13 @@ export function createNativeDependencyContext(
       return failedNativeDependencyContext(input, error);
     }
   });
-  const ids = input.queries?.ids;
+  const ids =
+    input.queries?.ids ??
+    (input.captureStagedOutput ? new Set<string>() : undefined);
+  const stagedFiles =
+    input.project.stagedOutputIdentity === undefined
+      ? undefined
+      : reads.stagedFiles();
   const record =
     ids &&
     cache &&
@@ -112,7 +118,8 @@ export function createNativeDependencyContext(
       context,
       cache,
       queryIds: ids,
-      discovery: reads.snapshot(),
+      discovery: reads.snapshot({ physicalOnly: input.captureStagedOutput }),
+      stagedFiles,
     });
   retainContextExecutionInputs(
     context.nativeEvidence,
@@ -120,6 +127,7 @@ export function createNativeDependencyContext(
     reads,
     ids &&
       cache && { cache, ids, environment: record?.environment.dependencies },
+    stagedFiles,
   );
   return context;
 }
@@ -130,13 +138,19 @@ function createProgramSyntaxReader(
   shouldCollectFileDependencyFacts: boolean,
 ): FileDependencyFactsReader | undefined {
   if (cache !== undefined) {
-    return (file: string, text: string, sourceFile?: ts.SourceFile) =>
-      cache.captureFileSyntax(
+    return (file: string, text: string, sourceFile?: ts.SourceFile) => {
+      const project = input.project;
+      const hasPhysicalWitness =
+        input.queries !== undefined ||
+        (project.stagedOutputIdentity !== undefined &&
+          !project.virtualFiles?.has(file));
+      return cache.captureFileSyntax(
         file,
         text,
-        input.queries && input.project,
+        hasPhysicalWitness ? project : undefined,
         sourceFile,
       );
+    };
   }
   return shouldCollectFileDependencyFacts
     ? (file: string, text: string, sourceFile?: ts.SourceFile) =>

@@ -285,7 +285,19 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
   // Only physical fallbacks belong to the filesystem epoch. Staged answers
   // are bound to the candidate plan and may materialize during this command.
   observeNativeHostInputs(base, input.compiler === ts);
-  applyNativeVirtualInputs(base, input.project.virtualFiles);
+  if (input.project.virtualFiles !== undefined)
+    Object.assign(
+      base,
+      withVirtualResolutionFiles(
+        base,
+        input.project.virtualFiles,
+        [],
+        input.compiler === ts &&
+          input.project.stagedOutputIdentity !== undefined
+          ? { observeStaged: true }
+          : undefined,
+      ),
+    );
   const readFile = base.readFile;
   // The stock bounded Program owns its root source bytes. The resolution host
   // and staged source views keep their independent readers.
@@ -359,14 +371,6 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
   attachTypeResolver(host, input);
   attachLibraryResolver(host, input, cache);
   return host;
-}
-
-function applyNativeVirtualInputs(
-  host: ts.CompilerHost,
-  files: ReadonlyMap<string, string> | undefined,
-): void {
-  if (files === undefined) return;
-  Object.assign(host, withVirtualResolutionFiles(host, files));
 }
 
 function observeSource(

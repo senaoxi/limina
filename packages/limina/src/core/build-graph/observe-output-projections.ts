@@ -1,31 +1,47 @@
 import { currentProfile } from '../../application/analysis/observability';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
-import { observeWork } from '../analysis-profile';
+import { observeAsyncWork } from '../analysis-profile';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import { observationErrorDetail } from '../typescript-semantic/native-observation-failure';
 import { retainAnalysisFailure } from './analysis-failure';
+import type { ModuleProjectionCache } from './module-projection';
 import { proveOutputProjection } from './output-projection';
+import {
+  createStagedOutputView,
+  type StagedOutputView,
+} from './output-projection-context';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import type { SourceProject } from './types';
 
-export function observeOutputProjections(
+export async function observeOutputProjections(
   state: GeneratedGraphPreparationState,
   caches: ProjectDependencyCaches,
-): void {
+  moduleProjectionCache?: ModuleProjectionCache,
+): Promise<void> {
+  const staged = createStagedOutputView(state.writeContext.files);
   for (const projects of state.outputProjectsByChecker.values()) {
-    for (const project of projects) observeOutput({ state, caches, project });
+    for (const project of projects)
+      await observeOutput({
+        state,
+        caches,
+        project,
+        staged,
+        moduleProjectionCache,
+      });
   }
 }
 
-function observeOutput(input: {
+async function observeOutput(input: {
   state: GeneratedGraphPreparationState;
   caches: ProjectDependencyCaches;
   project: SourceProject;
-}): void {
+  staged: StagedOutputView;
+  moduleProjectionCache?: ModuleProjectionCache;
+}): Promise<void> {
   try {
     const observer = currentProfile();
     const project = observer?.project(input.project.configPath);
-    const receipt = observeWork(
+    const receipt = await observeAsyncWork(
       observer,
       'graph-projection',
       () =>
@@ -34,6 +50,7 @@ function observeOutput(input: {
           cache: input.caches.analysisCache,
           metrics: input.caches.metrics,
         }),
+      undefined,
       project === undefined ? undefined : ['project', project],
     );
     (input.project.outputProjections ??= []).push(receipt);

@@ -31,6 +31,12 @@ export interface DeclarationContextDecision {
  * even when its physical declaration output has not been built yet. */
 export interface DeclarationCandidateRequest extends DeclarationRequestReceipt {
   readonly referencedPathInput?: string;
+  readonly inputEffect?:
+    | 'none'
+    | 'declaration'
+    | 'implementation-reference'
+    | 'json-membership'
+    | 'unavailable';
 }
 
 export interface DeclarationContextReceipt {

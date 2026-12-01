@@ -885,6 +885,169 @@ function expectRestoredFacts(result: GraphRunResult): void {
   expect(cacheCount(result, 'graphBuilds')).toBeGreaterThan(0);
 }
 
+function moduleProjectionResolverCalls(profile: AnalysisProfile): number {
+  return profile.metrics
+    .filter(
+      ({ key }) => key === 'cache.generated-module-projection.resolve.calls',
+    )
+    .reduce((sum, { value }) => sum + value, 0);
+}
+
+const moduleProjectionDiskHit = expect.objectContaining({
+  layer: 'generated-module-projection',
+  stage: 'adoption',
+  outcome: 'adopted',
+  origin: 'prior-disk',
+});
+
+it('restores generated module resolutions from disk until a resolver input changes', () => {
+  const manifest = 'node_modules/dep/package.json';
+  const f = fixture({
+    ...defaultFixtureFiles,
+    'src/a.ts': "export { value } from 'dep';",
+    [manifest]: '{"name":"dep","types":"index.d.ts","version":"1.0.0"}',
+    'node_modules/dep/index.d.ts': 'export declare const value: 1;',
+  });
+  const profiledRun =
+    'console.log(JSON.stringify(await profileGraph({materialize:true})));';
+  const cold = f.execute<ProfiledGraphRunResult>(profiledRun);
+  expect(moduleProjectionResolverCalls(cold.profile)).toBeGreaterThan(0);
+  expect(cold.profile.decisions).not.toContainEqual(moduleProjectionDiskHit);
+  const warm = f.execute<ProfiledGraphRunResult>(profiledRun);
+  expect(warm.graph.manifest).toEqual(cold.graph.manifest);
+  expect(moduleProjectionResolverCalls(warm.profile)).toBe(0);
+  expect(warm.profile.decisions).toContainEqual(moduleProjectionDiskHit);
+
+  const stamp = statSync(f.file(manifest));
+  f.write(manifest, '{"name":"dep","types":"index.d.ts","version":"1.0.1"}');
+  utimesSync(f.file(manifest), stamp.atime, stamp.mtime);
+
+  const changed = f.execute<ProfiledGraphRunResult>(profiledRun);
+  expect(changed.graph.manifest).toEqual(cold.graph.manifest);
+  expect(moduleProjectionResolverCalls(changed.profile)).toBeGreaterThan(0);
+  expect(changed.profile.decisions).not.toContainEqual(moduleProjectionDiskHit);
+  expect(changed.profile.decisions).toContainEqual(
+    expect.objectContaining({
+      layer: 'generated-module-projection',
+      stage: 'admission',
+      outcome: 'rejected',
+      causes: [{ code: 'module-projection-input-changed' }],
+    }),
+  );
+});
+
+it('restores source and both generated outputs after a managed artifact build', () => {
+  const compilerOptions = {
+    target: 'ES2020',
+    module: 'NodeNext',
+    moduleResolution: 'NodeNext',
+    lib: ['es5'],
+    types: [],
+    strict: true,
+  };
+  const project = (file: string, outputDirectory: string) =>
+    JSON.stringify({
+      compilerOptions,
+      files: [file],
+      liminaOptions: {
+        outputs: { target: 'ES2020', rootDir: 'src', outDir: outputDirectory },
+      },
+    });
+  const f = fixture({
+    'package.json': JSON.stringify({
+      name: 'fixture',
+      private: true,
+      type: 'module',
+      packageManager: 'pnpm@12.10.1',
+    }),
+    'pnpm-workspace.yaml': 'packages: ["."]',
+    'limina.config.mjs': defaultFixtureFiles['limina.config.mjs'],
+    'tsconfig.json': JSON.stringify({
+      files: [],
+      references: [
+        { path: './tsconfig.app.json' },
+        { path: './tsconfig.provider.json' },
+      ],
+    }),
+    'tsconfig.app.json': project('src/app.ts', 'out/app'),
+    'tsconfig.provider.json': project('src/model.d.ts', 'out/provider'),
+    'src/app.ts':
+      'import type { Managed } from "./model.js";\nimport type { Outside } from "outside-model";\nexport type Answer = [Managed, Outside];\n',
+    'src/model.d.ts': 'export type Managed = 1;\n',
+    'node_modules/outside-model/package.json':
+      '{"name":"outside-model","type":"module","types":"./index.d.ts"}',
+    'node_modules/outside-model/index.d.ts': 'export type Outside = 1;\n',
+  });
+  const resolver = createRequire(import.meta.url);
+  symlinkSync(
+    path.dirname(resolver.resolve('typescript/package.json')),
+    f.file('node_modules/typescript'),
+    'junction',
+  );
+  const profiledRun =
+    'console.log(JSON.stringify(await profileGraph({materialize:true})));';
+  const cold = f.execute<ProfiledGraphRunResult>(profiledRun);
+  expect(moduleProjectionResolverCalls(cold.profile)).toBeGreaterThan(0);
+
+  execFileSync(
+    process.execPath,
+    [
+      '--import',
+      pathToFileURL(resolver.resolve('tsx')).href,
+      fileURLToPath(new URL('../cli.ts', import.meta.url)),
+      'build',
+      'tsconfig.app.json',
+    ],
+    { cwd: f.root, encoding: 'utf8' },
+  );
+  const declaration = f.file('out/app/app.d.ts');
+  const emitted = readFileSync(declaration, 'utf8');
+  expect(emitted).toContain('export type Answer = [Managed, Outside];');
+  expect(readFileSync(f.file('out/provider/model.d.ts'), 'utf8')).toBe(
+    'export type Managed = 1;\n',
+  );
+
+  const { profile } = f.execute<ProfiledGraphRunResult>(profiledRun);
+  const contextRoles = new Map(
+    profile.contexts.map(({ id, role }) => [id, role]),
+  );
+  const work = new Map(profile.work.map((row) => [row.id, row]));
+  const roleOf = (scope: (typeof profile.work)[number]['scope']) =>
+    scope[0] === 'context' ? contextRoles.get(scope[1]) : undefined;
+  const programs = profile.work.filter(
+    ({ end }) => end === 'computed' || end === 'performed',
+  );
+  const nativePrograms = (role: string) =>
+    programs.filter(
+      ({ op, scope }) =>
+        op === 'native-program-create' && roleOf(scope) === role,
+    ).length;
+  expect([
+    nativePrograms('locked'),
+    nativePrograms('declaration-candidate'),
+    nativePrograms('output-projection'),
+    programs.filter(({ op }) => op === 'library-selection-program-create')
+      .length,
+  ]).toEqual([0, 0, 0, 0]);
+  const restoredRoles = profile.decisions.flatMap((decision) => {
+    if (decision.layer !== 'native-context' || decision.origin !== 'prior-disk')
+      return [];
+    const scope = work.get(decision.work)?.scope;
+    return scope === undefined ? [] : [[roleOf(scope), decision.subject]];
+  });
+  expect(restoredRoles).toEqual(
+    expect.arrayContaining([
+      ['locked', 'tsconfig.app.json'],
+      ['locked', 'tsconfig.provider.json'],
+      ['output-projection', 'tsconfig.app.json'],
+      ['output-projection', 'tsconfig.provider.json'],
+    ]),
+  );
+  expect(profile.decisions).toContainEqual(moduleProjectionDiskHit);
+  expect(moduleProjectionResolverCalls(profile)).toBe(0);
+  expect(readFileSync(declaration, 'utf8')).toBe(emitted);
+});
+
 describe('persistent Native conditional self-references', () => {
   const profiledRun =
     'console.log(JSON.stringify(await profileGraph({materialize:true})));';

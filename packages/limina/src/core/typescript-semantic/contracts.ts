@@ -39,6 +39,10 @@ export interface TypeScriptSemanticProject {
     workspaceSourceBoundaryIdentity?: string;
   };
   virtualFiles?: ReadonlyMap<string, string>;
+  /**
+   * Identity of a generated output candidate's complete staged input view.
+   */
+  stagedOutputIdentity?: string;
   admissionMode?: TypeScriptSemanticAdmissionMode;
   configPath: string;
   fileNames: readonly string[];

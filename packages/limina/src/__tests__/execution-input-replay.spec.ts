@@ -40,6 +40,7 @@ import {
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
+import { withVirtualResolutionFiles } from '../core/typescript-semantic/virtual-resolution-host';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const roots: string[] = [];
@@ -975,4 +976,47 @@ it('validates current source text when the physical warm record inherited backda
     ),
   ).toBe('export const value = 2;');
   await expect(warm.epoch.assertStable()).resolves.toBeUndefined();
+});
+
+it('replays a staged package through materialization and rejects a later link', async () => {
+  const f = fixture();
+  const importer = f.file('a/value.ts');
+  const directory = f.file('a/node_modules/dep');
+  const manifest = f.file('a/node_modules/dep/package.json');
+  const target = f.file('a/node_modules/dep/index.d.ts');
+  const placed = f.file('b/dep');
+  const staged = new Map([
+    [manifest, '{"name":"dep","types":"index.d.ts"}'],
+    [target, 'export declare const value: 1;'],
+  ]);
+  const host = withVirtualResolutionFiles(
+    observedResolutionHost(ts, f.file('a/tsconfig.json')),
+    staged,
+    [],
+    { observeStaged: true },
+  );
+  const inputs = new EpochInputs();
+  const result = inputs.run(() =>
+    ts.resolveModuleName(
+      'dep',
+      importer,
+      { moduleResolution: ts.ModuleResolutionKind.NodeNext },
+      host,
+    ),
+  );
+  expect(result.resolvedModule?.resolvedFileName).toBe(target);
+  expect(inputs.stagedFiles()).toEqual([target, manifest]);
+  expect(fs.existsSync(directory)).toBe(false);
+  const receipt = inputs.snapshot({ physicalOnly: true })!;
+  mkdirSync(directory, { recursive: true });
+  for (const [file, text] of staged) writeFileSync(file, text);
+  const restored = new EpochInputs();
+  expect(restored.validateSynchronous(receipt)).toBe(true);
+  await restored.assertStable();
+
+  renameSync(directory, placed);
+  symlinkSync(placed, directory, 'junction');
+  await expect(restored.assertStable()).rejects.toThrow(
+    AnalysisInputDriftError,
+  );
 });

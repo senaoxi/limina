@@ -74,6 +74,27 @@ function getBuildInfoFile(parsed: ParsedProject): string | undefined {
     : normalizeAbsolutePath(parsed.options.tsBuildInfoFile);
 }
 
+function getMutationOutputDirectory(
+  classification: ManagedLeafClassification,
+  configPath: string,
+  compilerOptions: ParsedProject['options'],
+): string {
+  if (classification.kind === 'user-output') {
+    return getEffectiveOutDirectory(configPath, compilerOptions);
+  }
+  const { composite, declarationDir, emitDeclarationOnly } = compilerOptions;
+  if (
+    composite === true &&
+    emitDeclarationOnly === true &&
+    declarationDir !== undefined
+  ) {
+    return normalizeAbsolutePath(declarationDir);
+  }
+  throw new ManagedCheckerEmitBoundaryError(
+    `Managed declaration project requires effective composite, emitDeclarationOnly, and declarationDir: ${configPath}.`,
+  );
+}
+
 function removeBuildInfoFromProjection(
   projection: ManagedOutputProjection,
   tsBuildInfoFile: string | undefined,
@@ -153,14 +174,15 @@ export async function proveLeafMutation(options: {
   workspaceContext: ValidatedWorkspaceContext;
 }): Promise<ManagedLeafMutationProof> {
   const preparation = prepareLeafProject(options);
-  const outDirectory = getEffectiveOutDirectory(
+  const outputDirectory = getMutationOutputDirectory(
+    options.classification,
     options.configPath,
     preparation.parsed.options,
   );
   const outputAuthority = await getOutputAuthority({
     artifactNamespace: options.artifactNamespace,
     classification: options.classification,
-    outDir: outDirectory,
+    outDir: outputDirectory,
     workspaceContext: options.workspaceContext,
   });
   const projection = collectProjectedOutputs({
@@ -178,7 +200,7 @@ export async function proveLeafMutation(options: {
   removeBuildInfoFromProjection(projection, tsBuildInfoFile);
   assertProjectionInside({
     configPath: options.configPath,
-    outDir: outDirectory,
+    outDir: outputDirectory,
     projection,
   });
   const outputPaths = [...projection.projectedOutputs].sort(
@@ -187,7 +209,7 @@ export async function proveLeafMutation(options: {
   const mutationTargets: MutationBoundaryTarget[] = [];
   addOutputMutationTargets({
     authority: outputAuthority,
-    outDir: outDirectory,
+    outDir: outputDirectory,
     outputPaths,
     targets: mutationTargets,
     usesBoundedVueDirectory: projection.usesBoundedVueDirectory,

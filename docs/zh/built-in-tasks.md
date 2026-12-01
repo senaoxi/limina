@@ -104,7 +104,7 @@ Limina 的治理建立在生成图之上。生成图来自普通源码 `tsconfig
 - 生成清单；
 - 供源码使用分析使用的生成配置。
 
-生成的声明构建配置会继承对应源码配置，并写入适合声明构建的选项，例如 `composite`、`incremental`、`declaration`、`emitDeclarationOnly`、`noEmit: false`、`rootDir`、`outDir`、`declarationDir` 和 `tsBuildInfoFile`。生成配置中的 `outDir` 与 `declarationDir` 始终是同一个 Limina 受管根目录。
+生成的声明构建配置会继承对应源码配置，并写入适合声明构建的选项，例如 `composite`、`incremental`、`declaration`、`emitDeclarationOnly`、`noEmit: false`、`rootDir`、`outDir`、`declarationDir` 和 `tsBuildInfoFile`。内部构建保留源码配置的有效 `outDir` 供模块解析使用，将声明和构建信息分别写入 `.limina` 下的受管路径。执行 `limina build <config>` 可以构建 `liminaOptions.outputs` 配置的用户产物。
 
 Limina 根据源码编译关系、受管声明的配置上下文和显式配置推导符合条件的 `references`，再通过检查任务验证生成图。
 

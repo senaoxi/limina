@@ -243,12 +243,19 @@ it('builds independent producers before resolving all Svelte consumers and repai
       (entry) => entry.sourceFile === 'b/b.vue',
     )!;
     expect(declaration).toBeDefined();
+    expect(await readFile(fixture.path(declaration.mirrorFile))).toEqual(
+      await readFile(fixture.path(declaration.outputFile)),
+    );
     await rm(fixture.path(declaration.outputFile));
     const warm = await check(['checker', 'typecheck']);
     expect(warm).toContain('Checked 5 checker typecheck entry(s)');
-    expect(
-      await readFile(fixture.path(declaration.outputFile), 'utf8'),
-    ).toContain('DefineComponent');
+    const rebuiltDeclaration = await readFile(
+      fixture.path(declaration.outputFile),
+    );
+    expect(rebuiltDeclaration.toString('utf8')).toContain('DefineComponent');
+    expect(await readFile(fixture.path(declaration.mirrorFile))).toEqual(
+      rebuiltDeclaration,
+    );
   } finally {
     await fixture.cleanup();
   }

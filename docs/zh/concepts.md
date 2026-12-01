@@ -147,7 +147,7 @@ Limina 管理的聚合配置使用文件名 `tsconfig.json`。源码配置直接
 }
 ```
 
-声明文件会写到 `.limina/dts/checkers/<checker>/...`，构建缓存会写到 `.limina/tsbuildinfo/checkers/<checker>/...`。生成的声明配置会把 `outDir` 和 `declarationDir` 同时设为这个受管根目录，因此源码配置继承的 `declarationDir` 不会把检查器输出重定向到用户目录。这些路径属于 Limina 的内部输出，不应该手工编辑，也不应该写进用户维护的源码配置。
+声明文件会写到 `.limina/dts/checkers/<checker>/...`，构建缓存会写到 `.limina/tsbuildinfo/checkers/<checker>/...`。生成配置保留源码配置解析后的 `outDir`，供 TypeScript 解析包内引用。源码配置未设置或继承 `outDir` 时，生成配置省略该项。内部构建将声明写入受管的 `declarationDir`。这些路径属于 Limina 的内部输出，不应该手工编辑，也不应该写进用户维护的源码配置。
 
 生成声明或用户产物的 Checker 当前不支持有效的 `compilerOptions.outFile`，包括继承得到的值：合并声明输出与这种逐文件投影不兼容。Limina 会在写入生成配置前停止图准备，保留源选项不变。不进行这种输出投影的框架检查保留 `outFile`。
 

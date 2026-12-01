@@ -722,6 +722,85 @@ export default {scope: {checkers: {
     });
   });
 
+  it('resolves NodeNext package imports through source outDir and emits only managed declarations', async () => {
+    const temporaryDirectory = await mkdtemp(
+      path.join(tmpdir(), 'limina-cli-declaration-emit-'),
+    );
+    const rootDirectory = await realpath(temporaryDirectory);
+    try {
+      const cliPath = await createIsolatedLiminaCli(rootDirectory);
+      const staleDeclaration = 'export declare function get(): "stale";\n';
+      await writeText(
+        path.join(rootDirectory, 'package.json'),
+        stringifyConfig({
+          name: 'root',
+          private: true,
+          type: 'module',
+          imports: { '#dep': './dist/b.js' },
+        }),
+      );
+      await writeText(
+        path.join(rootDirectory, 'pnpm-workspace.yaml'),
+        'packages:\n  - packages/*\n',
+      );
+      await writeText(
+        path.join(rootDirectory, 'limina.config.mjs'),
+        'export default { scope: { checkers: { tsc: { include: ["tsconfig.json"] } } } };\n',
+      );
+      await writeText(
+        path.join(rootDirectory, 'tsconfig.json'),
+        stringifyConfig({
+          compilerOptions: {
+            composite: true,
+            lib: ['ES5'],
+            module: 'NodeNext',
+            outDir: './dist',
+            rootDir: './src',
+            types: [],
+          },
+          files: ['src/a.ts', 'src/b.ts'],
+        }),
+      );
+      await writeText(
+        path.join(rootDirectory, 'src/a.ts'),
+        'import { get } from "#dep";\nexport const answer = get();\n',
+      );
+      await writeText(
+        path.join(rootDirectory, 'src/b.ts'),
+        'export function get(): "current" { return "current"; }\n',
+      );
+      const sourceOutputDirectory = path.join(rootDirectory, 'dist');
+      await writeText(
+        path.join(sourceOutputDirectory, 'b.d.ts'),
+        staleDeclaration,
+      );
+
+      const result = await execFileAsync(
+        process.execPath,
+        [cliPath, 'checker', 'build'],
+        { cwd: rootDirectory, env: { ...process.env, CI: 'true' } },
+      );
+
+      expect(result.stdout).toContain('limina checker passed');
+      const managed = path.join(
+        rootDirectory,
+        '.limina/dts/checkers/tsc/tsconfig.json',
+      );
+      expect(new Set(await readdir(managed))).toEqual(
+        new Set(['a.d.ts', 'b.d.ts', 'package.json']),
+      );
+      expect(await readFile(path.join(managed, 'a.d.ts'), 'utf8')).toBe(
+        'export declare const answer: "current";\n',
+      );
+      expect(await readdir(sourceOutputDirectory)).toEqual(['b.d.ts']);
+      expect(
+        await readFile(path.join(sourceOutputDirectory, 'b.d.ts'), 'utf8'),
+      ).toBe(staleDeclaration);
+    } finally {
+      await rm(rootDirectory, { force: true, recursive: true });
+    }
+  }, 60_000);
+
   it.each([
     {
       name: 'checker build',

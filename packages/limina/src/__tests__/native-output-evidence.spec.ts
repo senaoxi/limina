@@ -1,7 +1,20 @@
 import { readAnalysisInput } from '#utils/analysis-input';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import ts from 'typescript';
 import { expect, it, vi } from 'vitest';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
@@ -53,6 +66,10 @@ import {
   isPublishedNativeData,
 } from '../domain/analysis/native-evidence-freeze';
 import { collectIncrementalInputs } from '../typecheck/managed/incremental-inputs';
+import { prepareAndMaterializeGeneratedTsconfigGraph } from './helpers/generated-graph';
+import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { createFixturePathResolver } from './helpers/path';
+import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 function outputObservation(
   config: string,
@@ -326,6 +343,62 @@ it('validates the original output host reads before any proof is exposed', async
   }
 });
 
+it('retains physical input observations for an equivalent output leaf', async () => {
+  const fixture = await createSemanticRepairFixture({
+    'package.json': JSON.stringify({
+      name: 'output-proof',
+      private: true,
+      type: 'module',
+    }),
+    'pnpm-workspace.yaml': 'packages:\n  - .\n',
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        composite: true,
+        incremental: true,
+        declaration: true,
+        strict: true,
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        target: 'ES2020',
+        rootDir: './src',
+        lib: ['ES2020'],
+        libReplacement: false,
+        types: [],
+        typeRoots: [],
+      },
+      files: ['src/a.ts', 'src/b.ts'],
+      liminaOptions: {
+        outputs: { target: 'ES2020', rootDir: './src', outDir: './dist' },
+      },
+    }),
+    'src/a.ts': 'export { value } from "./b.js";',
+    'src/b.ts': 'export const value = 1;',
+  });
+  try {
+    const graph = await prepareAndMaterializeGeneratedTsconfigGraph(
+      withFixtureGovernanceRoot({
+        rootDir: fixture.path(),
+        configPath: fixture.path('limina.config.mjs'),
+        scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+      }),
+    );
+    const receipt = graph.outputProjections?.[0];
+    expect(receipt?.equivalence).toBeDefined();
+    expect(receipt?.contextId).toBeNull();
+    const source = fixture.path('src/b.ts');
+    const scope = graphExecutionInputScope(graph, new Set(), {
+      paths: new Set(),
+      executedConfigs: new Set([receipt!.generatedConfig]),
+    });
+    expect(scope.paths.has(source)).toBe(true);
+    await scope.assertStable();
+    writeFileSync(source, 'export const value = 200;');
+    await expect(scope.assertStable()).rejects.toThrow(AnalysisInputDriftError);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 it('restores a sealed Native proof with aliases borrowed by another immutable row', () => {
   const output = '/workspace/generated/declaration.json';
   const snapshot = outputObservation(output);
@@ -511,3 +584,147 @@ it.each([true, false])(
     }
   },
 );
+
+it('restores physical inputs for the generated output before a real build', async () => {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'native-output-cache-'));
+  const root = realpathSync.native(temporary);
+  const file = createFixturePathResolver(root);
+  const write = (name: string, value: unknown) => {
+    const target = file(name);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(
+      target,
+      typeof value === 'string' ? value : JSON.stringify(value),
+    );
+  };
+  const resolve = createRequire(import.meta.url);
+  const execute = promisify(execFile);
+  const source = file('packages/a/tsconfig.json');
+  const library = file('node_modules/@typescript/lib-es2020/index.d.ts');
+  const emitted = file('packages/a/dist/index.d.ts');
+  const url = (name: string) =>
+    JSON.stringify(new URL(`../${name}.ts`, import.meta.url).href);
+  try {
+    write('package.json', {
+      name: 'output-cache',
+      private: true,
+      type: 'module',
+      packageManager: 'pnpm@12.10.1',
+    });
+    write('pnpm-workspace.yaml', 'packages:\n  - packages/*\n');
+    write(
+      'pnpm-lock.yaml',
+      "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  packages/a: {}\n",
+    );
+    write('node_modules/.modules.yaml', 'packageManager: pnpm@12.10.1\n');
+    symlinkSync(
+      path.dirname(resolve.resolve('typescript/package.json')),
+      file('node_modules/typescript'),
+      'junction',
+    );
+    write(
+      'limina.config.mjs',
+      'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
+    );
+    write('tsconfig.json', {
+      files: [],
+      references: [{ path: './packages/a' }],
+    });
+    write('packages/a/package.json', {
+      name: '@fixture/a',
+      private: true,
+      type: 'module',
+    });
+    write('packages/a/tsconfig.json', {
+      files: ['src/index.ts'],
+      compilerOptions: {
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        target: 'ES5',
+        strict: true,
+        types: [],
+        libReplacement: true,
+      },
+      liminaOptions: {
+        outputs: { target: 'ES2020', rootDir: 'src', outDir: 'dist' },
+      },
+    });
+    write('packages/a/src/index.ts', 'export const value = outputOnlyValue;');
+    write('node_modules/@typescript/lib-es2020/package.json', {
+      name: '@typescript/lib-es2020',
+      version: '1.0.0',
+      types: 'index.d.ts',
+    });
+    write(
+      'node_modules/@typescript/lib-es2020/index.d.ts',
+      '/// <reference lib="es2019" />\ndeclare const outputOnlyValue: "initial";',
+    );
+    write(
+      'runner.mjs',
+      `
+import { writeFileSync } from 'node:fs';
+import { loadConfig } from ${url('config/loader')};
+import { LiminaPreflightManager } from ${url('preflight/manager')};
+import { runBuildImpl } from ${url('typecheck/build/runner')};
+import { ExecutionAdmission } from ${url('typecheck/admission/execution-admission')};
+const config = await loadConfig({configPath: ${JSON.stringify(file('limina.config.mjs'))}});
+const preflight = new LiminaPreflightManager({config, analysisCache: true});
+const source = ${JSON.stringify(source)};
+try {
+  await preflight.ensureGeneratedArtifactsMaterialized();
+  const graph = await preflight.ensureGeneratedGraph();
+  const target = graph.configToOutputBuild.get('tsc').get(source).path;
+  const context = graph.dependencyAnalysis.nativeEvidence
+    .flatMap(entry => entry.snapshot.contexts)
+    .find(entry => entry.inputs.config === target);
+  let build;
+  if (process.argv[2] === 'drift') {
+    let changed = false;
+    const assertPermit = ExecutionAdmission.prototype.assertPermit;
+    ExecutionAdmission.prototype.assertPermit = function(permit, target, stage) {
+      if (!changed && stage === 'launch') {
+        changed = true;
+        writeFileSync(${JSON.stringify(library)},
+          '/// <reference lib="es2019" />\\ndeclare const outputOnlyValue: "changed";');
+      }
+      return assertPermit.call(this, permit, target, stage);
+    };
+    const {passed, failureKind, targetResults} = await runBuildImpl({
+      config, preflight, configPath: source, cwd: process.cwd(), clearScreen: false,
+      report: {defer: true},
+    });
+    build = {changed, passed, failureKind, compiled: targetResults?.length ?? 0};
+  } else {
+    await preflight.publishAnalysisCache();
+  }
+  console.log(JSON.stringify({contextId: context?.id, build}));
+} finally { preflight.dispose(); }`,
+    );
+    const run = async (mode: string) => {
+      const result = await execute(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(resolve.resolve('tsx')).href,
+          file('runner.mjs'),
+          mode,
+        ],
+        { cwd: root, timeout: 30_000 },
+      );
+      return JSON.parse(result.stdout.trim().split('\n').at(-1)!);
+    };
+    const cold = await run('cold');
+    expect(cold.contextId).toEqual(expect.any(String));
+    const warm = await run('drift');
+    expect(warm.contextId).toBe(cold.contextId);
+    expect(warm.build).toEqual({
+      changed: true,
+      passed: false,
+      failureKind: 'execution-admission',
+      compiled: 0,
+    });
+    expect(existsSync(emitted)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);

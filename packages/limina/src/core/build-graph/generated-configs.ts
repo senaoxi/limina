@@ -13,6 +13,7 @@ import {
   getGeneratedTsBuildInfoPath,
 } from './generated/paths';
 import { getCommonSourceRootDirectory } from './generated/source-root';
+import { orderedProjectReferences } from './reference-order';
 import { proveTypeInputProjection } from './type-input-projection';
 import type {
   OutputSolutionProject,
@@ -82,16 +83,12 @@ export function createGeneratedDtsConfig(options: {
 }): Record<string, unknown> {
   const { config, project } = options;
   assertDeclarationInputFiles(project);
-  const managedOutDirectory = getGeneratedOutDirectory({
+  const managedDeclarationDirectory = getGeneratedOutDirectory({
     checkerName: project.checkerName,
     packageRootDir: project.packageRootDir,
     rootDir: config.rootDir,
     sourceConfigPath: project.configPath,
   });
-  const relativeManagedOutDirectory = createRelativePath(
-    project.dtsConfigPath,
-    managedOutDirectory,
-  );
   const result = {
     $schema: createLiminaTsconfigSchemaPath(
       config.rootDir,
@@ -123,8 +120,16 @@ export function createGeneratedDtsConfig(options: {
         project.dtsConfigPath,
         getCommonSourceRootDirectory(project),
       ),
-      outDir: relativeManagedOutDirectory,
-      declarationDir: relativeManagedOutDirectory,
+      ...(project.options.outDir !== undefined && {
+        outDir: createRelativePath(
+          project.dtsConfigPath,
+          project.options.outDir,
+        ),
+      }),
+      declarationDir: createRelativePath(
+        project.dtsConfigPath,
+        managedDeclarationDirectory,
+      ),
       tsBuildInfoFile: createRelativePath(
         project.dtsConfigPath,
         getGeneratedTsBuildInfoPath({
@@ -135,11 +140,12 @@ export function createGeneratedDtsConfig(options: {
         }),
       ),
     },
-    references: [...project.references]
-      .sort(compareCodeUnits)
-      .map((referencePath) => ({
-        path: createRelativePath(project.dtsConfigPath, referencePath),
-      })),
+    references: orderedProjectReferences(
+      project.references,
+      project.selectedDeclarationReferences,
+    ).map((referencePath) => ({
+      path: createRelativePath(project.dtsConfigPath, referencePath),
+    })),
     liminaOptions: createDtsLiminaOptions(project),
   };
   (project.typeInputProjections ??= []).push(
@@ -218,11 +224,9 @@ export function createGeneratedOutputProjectConfig(options: {
         }),
       ),
     },
-    references: [...project.outputReferences]
-      .sort(compareCodeUnits)
-      .map((referencePath) => ({
-        path: createRelativePath(project.outputConfigPath, referencePath),
-      })),
+    references: [...project.outputReferences].map((referencePath) => ({
+      path: createRelativePath(project.outputConfigPath, referencePath),
+    })),
     liminaOptions: {
       generated: true,
       checker: project.checkerName,

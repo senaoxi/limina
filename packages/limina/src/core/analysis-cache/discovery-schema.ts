@@ -41,6 +41,7 @@ const descriptor = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('directory'), path: text }),
   z.object({ kind: z.literal('directories'), path: text }),
   z.object({ kind: z.literal('realpath'), path: text }),
+  z.object({ kind: z.literal('staged-realpath'), path: text }),
   file,
   content,
   z.object({ kind: z.literal('file-digest'), path: text }),

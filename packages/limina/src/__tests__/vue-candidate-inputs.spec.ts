@@ -117,8 +117,11 @@ it('observes a staged Vue library forwarding manifest and rejects a late replace
       },
       files: ['entry.d.ts'],
     }),
-    'entry.d.ts': '/// <reference lib="dom" />\nexport {};',
-    'dom.d.ts': 'declare const selectedLibrary: "staged";',
+    'entry.d.ts':
+      '/// <reference lib="dom" />\n/// <reference lib="es2022" />\nexport {};',
+    'dom.d.ts':
+      '/// <reference path="./library-helper.d.ts" />\ndeclare const selectedLibrary: "staged";',
+    'library-helper.d.ts': 'declare const libraryHelper: "reachable";',
   });
   try {
     await linkCandidateToolchain(f);
@@ -151,6 +154,25 @@ it('observes a staged Vue library forwarding manifest and rejects a late replace
         specifier: 'dom',
         resolutionState: 'resolved',
         target: f.path('dom.d.ts'),
+        inputEffect: 'declaration',
+      }),
+    );
+    expect(observed.requests).toContainEqual(
+      expect.objectContaining({
+        file: declaration,
+        channel: 'library',
+        specifier: 'es2022',
+        inputEffect: 'none',
+      }),
+    );
+    const libraryTarget = f.path('dom.d.ts');
+    const helperTarget = f.path('library-helper.d.ts');
+    expect(observed.requests).toContainEqual(
+      expect.objectContaining({
+        file: libraryTarget,
+        channel: 'path-directive',
+        target: helperTarget,
+        inputEffect: 'declaration',
       }),
     );
 
@@ -181,6 +203,74 @@ it('observes a staged Vue library forwarding manifest and rejects a late replace
       introduceReplacement.mockRestore();
       syncBuiltinESMExports();
     }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+it('observes local and external declaration request effects in the Vue compiler', async () => {
+  const f = await createSemanticRepairFixture({
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        noLib: true,
+        resolveJsonModule: true,
+        types: [],
+      },
+      files: ['entry.d.ts'],
+    }),
+    'entry.d.ts': [
+      'export type { Model } from "./model";',
+      'export { value } from "./implementation";',
+      'export { default as data } from "./payload.json";',
+      'export { External } from "external-hop";',
+      'declare module "./augmentation" { interface Added {} }',
+    ].join('\n'),
+    'model.d.ts': 'export interface Model {}',
+    'implementation.ts': 'export const value = 1;',
+    'payload.json': '{"value":1}',
+    'augmentation.ts': 'export interface Added {}',
+    'node_modules/external-hop/package.json': JSON.stringify({
+      types: 'index.d.ts',
+    }),
+    'node_modules/external-hop/index.d.ts':
+      'export { value as External } from "../../implementation";',
+  });
+  try {
+    await linkCandidateToolchain(f);
+    const config = f.path('tsconfig.json');
+    const entry = f.path('entry.d.ts');
+    const observed = observeVueDeclarationCandidate({
+      checker: 'vue-tsc',
+      sourceConfig: config,
+      generatedConfig: config,
+      parsed: f.parse(),
+      files: new Map(),
+      coverage: readFixtureSourceCoverage([config]),
+      configs: [config],
+      roots: [entry],
+      declarations: [entry],
+      requiresDelegationProof: false,
+    });
+    const effects = observed.requests.map(({ file, target, inputEffect }) => [
+      file,
+      target,
+      inputEffect,
+    ]);
+    expect(effects).toEqual(
+      expect.arrayContaining([
+        [entry, f.path('model.d.ts'), 'declaration'],
+        [entry, f.path('implementation.ts'), 'implementation-reference'],
+        [entry, f.path('payload.json'), 'json-membership'],
+        [entry, f.path('augmentation.ts'), 'none'],
+        [
+          f.path('node_modules/external-hop/index.d.ts'),
+          f.path('implementation.ts'),
+          'none',
+        ],
+      ]),
+    );
   } finally {
     await f.cleanup();
   }

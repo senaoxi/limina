@@ -3,6 +3,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { assertGeneratedManifestBinding } from './generated-manifest-binding';
 import { readImplicitReferences } from './generated/config-readers';
+import { orderedProjectReferences } from './reference-order';
 import type {
   GeneratedBuildModule,
   GeneratedTsconfigGraphResult,
@@ -19,23 +20,22 @@ type ReferenceGraph = Pick<
   | 'configToOutputBuild'
   | 'checkerEntries'
   | 'dependencyEdges'
+  | 'dependencyAnalysis'
   | 'ownershipPlan'
   | 'manifest'
 >;
 
-function references(graph: ReferenceGraph, file: string): Set<string> {
+function references(graph: ReferenceGraph, file: string): string[] {
   const text = graph.generatedFiles.get(file);
   if (text === undefined) throw new Error(`Missing generated config: ${file}`);
   const value = JSON.parse(text) as { references?: { path: string }[] };
-  return new Set(
-    (value.references ?? []).map((reference) => {
-      if (typeof reference.path !== 'string')
-        throw new Error('Invalid generated reference.');
-      return normalizeAbsolutePath(
-        path.resolve(path.dirname(file), reference.path),
-      );
-    }),
-  );
+  return (value.references ?? []).map((reference) => {
+    if (typeof reference.path !== 'string')
+      throw new Error('Invalid generated reference.');
+    return normalizeAbsolutePath(
+      path.resolve(path.dirname(file), reference.path),
+    );
+  });
 }
 interface ProjectIdentity {
   checker: string;
@@ -44,9 +44,14 @@ interface ProjectIdentity {
 class GeneratedReferenceBinding {
   readonly #graph: ReferenceGraph;
   readonly #config: ResolvedLiminaInputs;
+  readonly #decisions;
   constructor(graph: ReferenceGraph, config: ResolvedLiminaInputs) {
     this.#graph = graph;
     this.#config = config;
+    this.#decisions = Map.groupBy(
+      graph.dependencyAnalysis?.declarationContexts ?? [],
+      (decision) => decision.consumerConfig,
+    );
   }
   #declaration(identity: ProjectIdentity): string | undefined {
     return this.#graph.sourceToDts.get(identity.checker)?.get(identity.source);
@@ -61,10 +66,20 @@ class GeneratedReferenceBinding {
       .get(identity.checker)
       ?.get(identity.source);
   }
-  #assertReferences(file: string, expected: Iterable<string>): void {
+  #assertReferences(
+    file: string,
+    expected: Iterable<string>,
+    requiresOrder = false,
+  ): void {
     const actual = references(this.#graph, file);
     const wanted = new Set(expected);
-    if (actual.size !== wanted.size || !actual.isSubsetOf(wanted))
+    if (
+      actual.length !== wanted.size ||
+      (requiresOrder
+        ? [...wanted].some((reference, index) => reference !== actual[index])
+        : new Set(actual).size !== actual.length ||
+          actual.some((reference) => !wanted.has(reference)))
+    )
       throw new Error(
         `Generated references differ from their source projection: ${file}`,
       );
@@ -159,18 +174,31 @@ class GeneratedReferenceBinding {
         );
       return;
     }
-    this.#assertReferences(declaration, unit.declarationReferences);
+    const selected = new Set<string>();
+    const decisions = this.#decisions.get(identity.source) ?? [];
+    for (const { selection } of decisions) {
+      if (selection.state !== 'selected') continue;
+      const target = this.#declaration({
+        checker: identity.checker,
+        source: selection.config,
+      });
+      if (target !== undefined) selected.add(target);
+    }
+    const orderedReferences = orderedProjectReferences(
+      unit.declarationReferences,
+      selected,
+    );
+    this.#assertReferences(declaration, orderedReferences, true);
     this.#assertImplicitReferences(identity, unit);
-    this.#assertLeafOutput(identity, unit);
+    this.#assertLeafOutput(identity, orderedReferences);
   }
-  #assertLeafOutput(identity: ProjectIdentity, unit: GovernedSourceUnit): void {
+  #assertLeafOutput(identity: ProjectIdentity, references: string[]): void {
     const output = this.#output(identity);
     if (output?.kind !== 'project') return;
     this.#assertReferences(
       output.path,
-      [...unit.declarationReferences].map((reference) =>
-        this.#outputForDeclaration(reference),
-      ),
+      references.map((reference) => this.#outputForDeclaration(reference)),
+      true,
     );
   }
   #assertSolution(

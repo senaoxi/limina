@@ -1,3 +1,4 @@
+import nativePath from 'node:path';
 import path from 'pathe';
 
 import {
@@ -24,6 +25,9 @@ const generatedTsbuildinfoDirectory = path.join(
 );
 
 export function createRelativePath(fromFile: string, toPath: string): string {
+  const fromRoot = nativePath.win32.parse(toPosixPath(fromFile)).root;
+  const toRoot = nativePath.win32.parse(toPosixPath(toPath)).root;
+  if (toRoot !== '' && toRoot !== fromRoot) return toPosixPath(toPath);
   const relativePath = toPosixPath(
     path.relative(path.dirname(fromFile), toPath),
   );

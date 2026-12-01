@@ -1,8 +1,16 @@
+import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
+import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
+import { retainEquivalentOutputExecutionInputs } from '../analysis-cache/execution-inputs';
+import { retainGeneratedExecutionInputs } from '../analysis-cache/generated-execution-inputs';
 import { analysisHash, nativeContextId } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import {
+  type NativeContextInputReceipt,
+  nativeContextInputReceipt,
+} from '../analysis-cache/native-context-input-receipt';
 import { createTypeScriptDependencyContext } from '../typescript-semantic';
 import { compilerFileKey } from '../typescript-semantic/compiler-coverage';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
@@ -16,8 +24,13 @@ import {
   jsonMembershipInputs,
   validateJsonInputMembership,
 } from './json-input-membership';
+import type { ModuleProjectionCache } from './module-projection';
 import { retainNativeAnalysis } from './native-analysis-evidence';
-import { outputSemanticProject } from './output-projection-context';
+import { proveNativeOutputEquivalence } from './native-output-equivalence';
+import {
+  outputSemanticProject,
+  type StagedOutputView,
+} from './output-projection-context';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import type { SourceProject } from './types';
 import { collectVueOutputDependencies } from './vue-output-projection';
@@ -30,6 +43,7 @@ export interface OutputProjectionReceipt {
   sourceTarget: number | null;
   outputTarget: number | null;
   contextId: string | null;
+  equivalence?: { sourceContextId: string; outputContextId: string };
   vueContextId?: string;
   optionsVersion: string;
   roots: string[];
@@ -38,6 +52,8 @@ export interface OutputProjectionReceipt {
 interface ProjectionInput {
   project: SourceProject;
   state: GeneratedGraphPreparationState;
+  staged: StagedOutputView;
+  moduleProjectionCache?: ModuleProjectionCache;
   cache?: NativeAnalysisCache;
   metrics?: AnalysisMetricsRecorder;
 }
@@ -178,6 +194,7 @@ function nativeReceipt(
   input: ProjectionInput,
   output: TypeScriptSemanticProject,
   owners: Map<string, SourceProject>,
+  outputInputs: EpochInputs,
 ): OutputProjectionReceipt {
   const restored = input.cache?.restoreContext(output);
   const context =
@@ -187,11 +204,15 @@ function nativeReceipt(
       metrics: input.metrics,
     });
   try {
-    retainNativeAnalysis(
-      input.state.dependencyAnalysis,
-      context.nativeEvidence,
-      restored === undefined ? output.configPath : undefined,
-    );
+    const { dependencyAnalysis } = input.state;
+    const evidence = context.nativeEvidence;
+    if (evidence !== undefined) {
+      const receipt = nativeContextInputReceipt(evidence);
+      if (receipt === undefined)
+        throw new Error(`Unobserved output inputs: ${output.configPath}`);
+      retainNativeOutputInputs(input, output, outputInputs, receipt);
+    }
+    retainNativeAnalysis(dependencyAnalysis, evidence, output.configPath);
     return {
       ...baseReceipt(input.project, output),
       contextId: nativeContextId(output),
@@ -206,9 +227,52 @@ function nativeReceipt(
     disposeContext(context);
   }
 }
-export function proveOutputProjection(
+function retainNativeOutputInputs(
   input: ProjectionInput,
-): OutputProjectionReceipt {
+  output: TypeScriptSemanticProject,
+  parsed: EpochInputs,
+  receipt: NativeContextInputReceipt,
+): void {
+  const files = new Set([
+    ...parsed.stagedFiles(),
+    ...(receipt.stagedFiles ?? []),
+  ]);
+  const replay = new EpochInputReplay();
+  for (const file of files) {
+    if (input.staged.files.has(file)) continue;
+    // Caller overlays are not graph artifacts. Their observed text needs its
+    // own physical backing before the checker can execute the generated view.
+    const value = output.virtualFiles?.get(file);
+    if (value === undefined)
+      throw new Error(`Unobserved staged input: ${file}`);
+    parsed.bind(
+      {
+        key: JSON.stringify(['staged-physical-backing', file]),
+        path: file,
+        value,
+        read: () => readPhysicalTypeScriptContent(file),
+      },
+      replay,
+    );
+  }
+  const { dependencyAnalysis } = input.state;
+  retainGeneratedExecutionInputs(
+    dependencyAnalysis,
+    output.configPath,
+    parsed,
+    [...files],
+  );
+  retainGeneratedExecutionInputs(
+    dependencyAnalysis,
+    output.configPath,
+    receipt.inputs,
+    [],
+  );
+}
+
+export async function proveOutputProjection(
+  input: ProjectionInput,
+): Promise<OutputProjectionReceipt> {
   const projects = input.state.projectsByChecker.values().toArray().flat();
   const fileKey = outputFileKey(input.project);
   const owners = new Map(
@@ -216,10 +280,41 @@ export function proveOutputProjection(
       owner.ownedFileNames.map((file) => [fileKey(file), owner] as const),
     ),
   );
-  const output = outputSemanticProject(input.project, input.state, owners);
-  if (input.project.semanticAuthority.family === 'vue')
-    return vueReceipt(input, output, owners);
-  return input.project.semanticAuthority.family === 'typescript'
-    ? nativeReceipt(input, output, owners)
-    : frameworkReceipt(input.project, baseReceipt(input.project, output));
+  const { project, state } = input;
+  const parse = () =>
+    outputSemanticProject(project, state, owners, input.staged);
+  if (project.semanticAuthority.family === 'vue')
+    return vueReceipt(input, parse(), owners);
+  if (project.semanticAuthority.family !== 'typescript')
+    return frameworkReceipt(project, baseReceipt(project, parse()));
+
+  const outputInputs = new EpochInputs();
+  const output = outputInputs.collect(parse);
+  const proof = await proveNativeOutputEquivalence({
+    project,
+    state,
+    output,
+    owners,
+    outputInputs,
+    moduleProjectionCache: input.moduleProjectionCache,
+  });
+  if (proof === undefined)
+    return nativeReceipt(input, output, owners, outputInputs);
+
+  const receipt: OutputProjectionReceipt = {
+    ...baseReceipt(project, output),
+    equivalence: {
+      sourceContextId: proof.sourceContextId,
+      outputContextId: nativeContextId(output),
+    },
+  };
+  outputInputs.compact();
+  retainEquivalentOutputExecutionInputs(receipt, [proof.sourceInputs]);
+  retainGeneratedExecutionInputs(
+    state.dependencyAnalysis,
+    output.configPath,
+    outputInputs,
+    [...outputInputs.stagedFiles(), ...proof.stagedFiles],
+  );
+  return receipt;
 }

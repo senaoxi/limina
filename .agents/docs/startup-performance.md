@@ -6,6 +6,12 @@ The measurements below describe the 2026-10-29/30 campaign. Current startup inve
 
 The measured implementation improves startup on the repository workload, but neither target is met: cold 67.364 s versus 35 s, hot 30.356 s versus 15 s. This record covers one initial optimization and two additional evaluations. Complete acceptance is not green: the unchanged dependency tooling gate also fails, as detailed below. Do not treat this local acceptance record as a performance guarantee for other workspaces. [Lifecycle](./lifecycle.md) and [semantics](./semantics.md) retain ownership of reuse and authority contracts.
 
+## Managed declaration and output projections
+
+On the two-project TypeScript 6.0.3 fixture with managed declarations and both output leaves, profile a cold `limina graph prepare` and then a fresh process in the same workspace. Count source, declaration-candidate, output-projection and library-selection Programs separately. The warm baseline was `0 / 6 / 3 / 8`. Retiring the bilateral declaration checks brought it to `0 / 0 / 3 / 8`. Restoring the qualified output and module observations and resolving the supported library catalog before Program construction brought it to `0 / 0 / 0 / 0`. A disk hit must identify the leaves that were restored. The generated module resolver also made zero calls on that warm run.
+
+Run the [cache regressions](../../packages/limina/src/__tests__/full-analysis-cache.spec.ts) when changing these paths. Check both the internal declaration emitted by `limina checker build` and the JS and declarations emitted by `limina build <source-config>` in their respective output directories. The four counts measure graph preparation only. Other compiler versions, framework adapters and incomplete request inventories can require fresh observation.
+
 ## Benchmark workloads
 
 Run `pnpm run bench` for the [TypeScript import collection and analysis-cache codec benchmarks](../../packages/limina/bench/). Each invocation processes fixed input and the suite checks the result. Local Vitest uses Tinybench. The [CodSpeed workflow](../../.github/workflows/codspeed.yml) measures simulated user-space CPU work. Before choosing a PR alert threshold, repeat an unchanged revision and compare an intentional increase in work that preserves the result.

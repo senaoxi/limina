@@ -6,6 +6,12 @@
 
 本次实现改善了仓库工作负载的启动耗时，但两个目标均未达成：冷启动 67.364 秒，目标 35 秒；热启动 30.356 秒，目标 15 秒。本记录覆盖一次全量优化和两轮追加评估。完整验收尚未通过：未修改的依赖 tooling 门禁也有失败，详见下文。本地验收记录不构成对其他 workspace 的性能保证。复用与权威合同仍由 [lifecycle](./lifecycle.md) 和 [semantics](./semantics.md) 持有。
 
+## 受管声明与输出投影
+
+在 TypeScript 6.0.3 的双项目夹具中启用受管声明和两个输出叶子。先运行冷启动 `limina graph prepare`，再用新进程在同一工作区运行一次。依次统计源码、声明候选、输出投影和标准库选择的 Program。热启动基线为 `0 / 6 / 3 / 8`。移除双边声明校验后为 `0 / 0 / 3 / 8`。从磁盘恢复合格的输出和模块观测，并在创建 Program 前解析受支持的标准库目录后，为 `0 / 0 / 0 / 0`。磁盘命中须能对应到恢复的叶子。这次热启动中，生成配置的模块解析器调用次数也为零。
+
+修改这些路径时，运行[缓存回归测试](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)。分别检查 `limina checker build` 发射的内部声明，以及 `limina build <source-config>` 在各自输出目录发射的 JS 和声明。四项计数只衡量图准备。其他编译器版本、框架适配器和请求清单不完整的情况可能需要重新观测。
+
 ## 基准工作负载
 
 运行 `pnpm run bench` 测量 [TypeScript 导入收集与分析缓存编解码](../../../packages/limina/bench/)。每次调用处理固定输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。

@@ -11,7 +11,7 @@ import type { TypeEnvironmentRecord } from './type-environment';
 import type { VueContextRecord } from './vue-contracts';
 
 export const ANALYSIS_ADAPTER = 'analysis-facts-v1';
-export const ANALYSIS_SCHEMA = 19;
+export const ANALYSIS_SCHEMA = 20;
 
 export interface InputDependency {
   inputId: string;
@@ -79,6 +79,7 @@ export interface NativeContextRecord {
     queryReceipts: Record<string, string>;
     discovery: DiscoveryRecord[];
     boundaryIdentity: string;
+    stagedOutput?: { identity: string; files: string[] };
   };
   typeEntries: DeclarationEntry[];
   collection?: {
@@ -117,6 +118,19 @@ export interface DiscoveryRecord {
   version: string;
   binding: string;
   configStamp?: string;
+}
+
+export type ModuleProjectionResolution = {
+  target: string;
+  external: boolean;
+} | null;
+
+export interface ModuleProjectionRecord {
+  sourceConfig: string;
+  identity: string;
+  resolutions: ModuleProjectionResolution[];
+  reads: DiscoveryRecord[];
+  stagedFiles: string[];
 }
 
 export interface SourceConfigAuthority
@@ -215,6 +229,7 @@ export interface AnalysisSnapshot {
   contexts: Record<string, NativeContextRecord>;
   vueContexts: Record<string, VueContextRecord>;
   sourceConfigs: Record<string, SourceConfigRecord>;
+  moduleProjections: Record<string, ModuleProjectionRecord>;
 }
 
 export interface AnalysisCacheMetrics extends Record<string, number> {

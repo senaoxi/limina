@@ -106,6 +106,7 @@ export class NativeAnalysisCache {
   readonly invalidation: AnalysisInvalidation;
   readonly runtimeQueries: Record<string, ResolutionRecord>;
   readonly retainedQueryIds: ReadonlySet<string>;
+  readonly moduleProjections: AnalysisSnapshot['moduleProjections'] = {};
   readonly files: AnalysisSnapshot['files'] = {};
   readonly vue: VueAnalysisRecords;
   readonly configClosures: Map<string, readonly string[]> = new Map();
@@ -535,7 +536,8 @@ export class NativeAnalysisCache {
     const isSupported = [
       tsModule === ts,
       tsModule.version === '6.0.3',
-      this.#physicalProject(project),
+      this.#physicalProject(project) ||
+        project.stagedOutputIdentity !== undefined,
       project.declarationContextValidation === undefined,
       project.analysisBinding !== undefined,
     ].every(Boolean);

@@ -47,7 +47,7 @@
 - **Evidence / Strength / Confidence**：[编译器观察](../../../packages/limina/src/__tests__/native-program-observation.spec.ts)、[声明边界](../../../packages/limina/src/__tests__/declaration-policy.spec.ts)、[Native 增量](../../../packages/limina/src/__tests__/native-context-incremental.spec.ts)和[缓存](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)分别保护观察、Coverage、可达性和恢复。
 - **Boundaries**：真实 types/lib/raw references 不删除；stdlib、第三方、Bundler 和 reference 输出不自动豁免。共享声明 roots 是合法独立输入；外部多 Coverage 需要选择，不完整 Coverage 不能证明唯一选择。完整 Program 只用于 Oracle，实际诊断由最终 Checker 给出。
 
-输出投影使用实际生成 options、roots、references 和独立 context，在全部生成配置暂存后观察。它不更改源码 context 的冻结事实；未满足投影能力不能获得成功发布资格。
+输出投影核对暂存生成配置的实际选项、根文件和引用。满足限定条件且仅载入本地 TypeScript 根文件的 Native 叶子，经过模块解析重放和输入复核后可以复用锁定的源码证据。其他叶子需要独立的输出观测。它不更改源码 context 的冻结事实；未满足投影能力不能获得成功发布资格。
 
 生成输出映射也要求受支持的源选项：有效 `outFile` 在构造具有声明／产物投影的项目之前被拒绝。不输出的框架检查保留 `outFile`。[语义边界](./semantics.md)与[准入回归](../../../packages/limina/src/__tests__/generated-outfile.spec.ts)保护源选项，不能静默将合并声明转换为逐文件输出。
 
@@ -99,7 +99,7 @@
 
 **Native 与 runtime**：TS require/createRequire/require.resolve 可继续贡献 runtime/source/package 治理，但不自动形成 Native references 或 Checker coloring 关系。Deny 是独立裁定，不从原始关系或候选投影删除边；unknown relation 保留完整性缺口。原始显式 references 和 implicitRefs 不依赖伪造 import。
 
-声明映射检查保留完整可达引用闭包，请求一致性仅约束候选实际加载的声明。无论是本地 roots 还是外部选定的声明 provider，都不会因 `skipLibCheck`、`skipDefaultLibCheck` 或 `noCheck` 被取消资格；类型检查策略与声明上下文准入及映射校验保持分离。Own ambient 证明与 resolved、unresolved、unavailable 请求保持区别。[声明治理回归](../../../packages/limina/src/__tests__/generated-graph.spec.ts)覆盖这些独立责任。
+声明映射检查保留完整可达引用闭包。请求一致性约束生成消费方实际加载的声明，并使用独立观察到的提供者清单。完整 Coverage 未找到任何成员时，声明请求仍由消费方负责。准入前必须使用既有暂存图证明必要实现映射和 JSON 根文件成员资格。无论是本地 roots 还是外部选定的声明 provider，都不会因 `skipLibCheck`、`skipDefaultLibCheck` 或 `noCheck` 被取消资格；类型检查策略与声明上下文准入及映射校验保持分离。Own ambient 证明与 resolved、unresolved、unavailable 请求保持区别。[声明治理回归](../../../packages/limina/src/__tests__/generated-graph.spec.ts)覆盖这些独立责任。
 
 实现输入必须按编译器文件键属于所选 provider，并证明生成引用投影保留该成员关系及声明输出。物理身份和配置边本身不足以证明覆盖。冷生成和恢复共享证明边界；已限定的 Native 结构证明无需新建 Program，其他情况保留实际 Checker 观察。参见[语义投影](./semantics.md#配置投影的边界)和[映射回归](../../../packages/limina/src/__tests__/implementation-reference-mapping.spec.ts)。
 

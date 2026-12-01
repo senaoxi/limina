@@ -62,7 +62,7 @@ function recordLink(file: string, links: [string, string][]): void {
   if (optionalLstat(file)?.isSymbolicLink())
     links.push([file, readlinkSync(file)]);
 }
-function linkBindings(file: string): [string, string][] {
+export function pathLinkBindings(file: string): LinkBindings {
   const cursor = normalizeAbsolutePath(file);
   const links: LinkBindings = [];
   recordLink(cursor, links);
@@ -109,7 +109,7 @@ export function pathBinding(file: string): unknown {
   const previous = leaves?.get(file);
   if (previous !== undefined) return previous;
   const physical = physicalBinding(file);
-  const links = linkBindings(file);
+  const links = pathLinkBindings(file);
   const value = [file, ...physical, links];
   if (leaves !== undefined) {
     for (const link of links) Object.freeze(link);

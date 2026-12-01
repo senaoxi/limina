@@ -57,6 +57,8 @@ const readers = {
   directories: (descriptor: { path: string }) =>
     ts.sys.getDirectories(descriptor.path),
   realpath: (descriptor: { path: string }) => ts.sys.realpath!(descriptor.path),
+  'staged-realpath': (descriptor: { path: string }) =>
+    ts.sys.realpath!(descriptor.path),
   file: (descriptor: Extract<AnalysisReadDescriptor, { kind: 'file' }>) =>
     inputStat(descriptor.path)?.isFile() ?? false,
   content: (descriptor: Extract<AnalysisReadDescriptor, { kind: 'content' }>) =>

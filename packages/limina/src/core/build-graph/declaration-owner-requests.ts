@@ -1,31 +1,31 @@
 import { compareCodeUnits } from '#utils/collections';
-import type { DeclarationContextReceipt } from '../../domain/analysis/declaration-context';
+import type { DeclarationCandidateRequest } from '../../domain/analysis/declaration-context';
 import type { DeclarationCompilationEvidence } from '../../domain/analysis/declaration-governance';
 import { DeclarationObservationUnavailable } from '../declaration-governance/candidate';
 
 type Origin = DeclarationCompilationEvidence['requestOrigins'][number];
 
-/** Compare the selected source Checker with its own generated config. The
- * consumer-to-owner comparison additionally proves actual delegation. */
-export function validateOwnerDeclarationRequests(
-  receipt: DeclarationContextReceipt,
+/**
+ * Compare direct requests issued under the selected compilation context.
+ */
+export function validateSelectedDeclarationRequests(
+  selection: {
+    sourceConfig: string;
+    checker: string;
+    requests: readonly DeclarationCandidateRequest[];
+  },
+  files: ReadonlySet<string>,
   evidence: readonly DeclarationCompilationEvidence[],
   fileKey: (file: string) => string,
 ): void {
-  const files = new Set(
-    receipt.mappings
-      .filter((mapping) => mapping.referenceConfig === receipt.generatedConfig)
-      .map((mapping) => fileKey(mapping.file)),
-  );
-  if (files.size === 0) return;
   const source = evidence.find(
     (item) =>
-      item.sourceConfig === receipt.sourceConfig &&
-      item.authority.checker === receipt.checker,
+      item.sourceConfig === selection.sourceConfig &&
+      item.authority.checker === selection.checker,
   );
   if (!source || source.completeness !== 'complete')
     throw new DeclarationObservationUnavailable(
-      `Missing selected declaration request inventory: ${receipt.sourceConfig}`,
+      `Missing selected declaration request inventory: ${selection.sourceConfig}`,
     );
   const signature = (
     file: string,
@@ -48,7 +48,7 @@ export function validateOwnerDeclarationRequests(
         : [],
     )
     .sort(compareCodeUnits);
-  const observed = receipt.requests
+  const observed = selection.requests
     .filter((item) => item.channel !== 'root' && files.has(fileKey(item.file)))
     .map((item) =>
       signature(
@@ -69,6 +69,6 @@ export function validateOwnerDeclarationRequests(
     expected.some((item, index) => item !== observed[index])
   )
     throw new DeclarationObservationUnavailable(
-      `Generated declaration requests differ from their selected source context: ${receipt.sourceConfig}`,
+      `Generated declaration requests differ from their selected source context: ${selection.sourceConfig}`,
     );
 }

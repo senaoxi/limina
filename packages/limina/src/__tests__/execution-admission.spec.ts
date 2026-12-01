@@ -288,13 +288,20 @@ it.each([
 
 const pluginManifest = 'node_modules/options/package.json';
 it.each([
-  { relation: 'import', changed: 'plugin.cjs' },
-  { relation: 'implicit', changed: 'plugin.cjs' },
-  { relation: 'implicit', changed: 'plugin-options.cjs' },
-  { relation: 'implicit', changed: pluginManifest },
+  { relation: 'import', changed: 'plugin.cjs', leaf: 'declaration' },
+  { relation: 'implicit', changed: 'plugin.cjs', leaf: 'declaration' },
+  { relation: 'implicit', changed: 'plugin-options.cjs', leaf: 'declaration' },
+  { relation: 'implicit', changed: pluginManifest, leaf: 'declaration' },
+  { relation: 'implicit', changed: 'plugin-options.cjs', leaf: 'output' },
+  {
+    relation: 'sfc-import',
+    changed: 'plugin-options.cjs',
+    leaf: 'declaration',
+  },
 ])(
-  'revokes Vue execution after $changed changes with $relation coloring',
-  async ({ relation, changed }) => {
+  'revokes Vue $leaf execution after $changed changes with $relation coloring',
+  async ({ relation, changed, leaf }) => {
+    const hasLazyPlugin = relation === 'sfc-import';
     const f = await createSemanticRepairFixture({
       'package.json':
         '{"name":"candidate-inputs","private":true,"type":"module"}',
@@ -307,20 +314,27 @@ it.each([
           noLib: true,
           types: [],
         },
-        include: ['*.ts', '*.astro'],
+        include: ['*.ts', hasLazyPlugin ? '*.vue' : '*.astro'],
         vueCompilerOptions: { plugins: ['./plugin.cjs'] },
-        ...(relation === 'implicit' && {
-          liminaOptions: {
+        liminaOptions: {
+          ...(relation === 'implicit' && {
             implicitRefs: [{ path: '../b', reason: 'build prerequisite' }],
-          },
-        }),
+          }),
+          ...(leaf === 'output' && {
+            outputs: { rootDir: '.', outDir: './dist' },
+          }),
+        },
       }),
       'a/index.ts':
-        relation === 'import'
-          ? 'export { value } from "../b/value.js";'
-          : 'export const value = 1;',
-      'a/plugin.cjs':
-        "const options = require('./plugin-options.cjs'); module.exports = () => options;",
+        relation === 'implicit'
+          ? 'export const value = 1;'
+          : 'export { value } from "../b/value.js";',
+      'a/plugin.cjs': hasLazyPlugin
+        ? "module.exports = () => ({version: 2.2, order: -100, parseSFC() { require('./plugin-options.cjs'); }});"
+        : "const options = require('./plugin-options.cjs'); module.exports = () => options;",
+      ...(hasLazyPlugin && {
+        'a/App.vue': '<template>Consumer</template>',
+      }),
       'a/plugin-options.cjs':
         changed === pluginManifest
           ? "module.exports = require('./load.mjs').default;"
@@ -341,6 +355,9 @@ it.each([
           types: [],
         },
         include: ['*.ts', '*.vue'],
+        ...(leaf === 'output' && {
+          liminaOptions: { outputs: { rootDir: '.', outDir: './dist' } },
+        }),
       }),
       'b/value.ts': 'export const value = 1;',
       'b/Widget.vue': '<template>Provider</template>',
@@ -366,14 +383,23 @@ it.each([
       expect(
         graph.ownershipPlan.typeConfigs.get(f.path('a/tsconfig.json')),
       ).toMatchObject({
-        frozenSemanticAuthority: { family: 'typescript' },
+        frozenSemanticAuthority: {
+          family: hasLazyPlugin ? 'vue' : 'typescript',
+        },
         finalOwner: 'vue-tsc',
       });
+      const sourceConfigPath = f.path('a/tsconfig.json');
+      const configPath =
+        leaf === 'output'
+          ? graph.configToOutputBuild.get('vue-tsc')!.get(sourceConfigPath)!
+              .path
+          : graph.checkerEntries.get('vue-tsc')!;
       const target = createCheckerTarget({
         checker: graph.checkers.find((checker) => checker.name === 'vue-tsc')!,
-        configPath: graph.checkerEntries.get('vue-tsc')!,
+        configPath,
         executionKind: 'build',
         projectRootDir: f.root,
+        ...(leaf === 'output' && { sourceConfigPath }),
       });
       const admission = new ExecutionAdmission(preflight, graph, [target]);
       let starts = 0;

@@ -244,6 +244,7 @@ function buildConfig(options: {
     }),
     compilerOptions: {
       ...buildCompilerOptions,
+      declarationDir: './.tsbuild',
       rootDir: '.',
       tsBuildInfoFile: options.tsBuildInfoFile,
       ...options.compilerOptions,
@@ -267,6 +268,7 @@ function generatedDtsConfig(options: {
   return stringifyConfig({
     compilerOptions: {
       ...buildCompilerOptions,
+      declarationDir: './.tsbuild',
       rootDir: '.',
       tsBuildInfoFile: options.tsBuildInfoFile,
       ...options.compilerOptions,
@@ -805,6 +807,49 @@ describe('runGraphExport workspace validation', () => {
 });
 
 describe('runGraphCheck checker entry', () => {
+  it.each([
+    { declarationDir: './.tsbuild', outDir: undefined, passed: true },
+    { declarationDir: undefined, outDir: './.tsbuild', passed: false },
+  ])(
+    'checks the declaration write directory with outDir=$outDir',
+    async (options) => {
+      const fixture = await createFixture({
+        'app/src/index.ts': 'export const answer = 1;\n',
+        'app/tsconfig.lib.dts.json': generatedDtsConfig({
+          compilerOptions: {
+            declarationDir: options.declarationDir,
+            outDir: options.outDir,
+          },
+          include: ['src/**/*.ts'],
+          sourceConfig: './tsconfig.lib.json',
+          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+        }),
+        'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
+        'tsconfig.build.json': stringifyConfig({
+          files: [],
+          references: [{ path: './app/tsconfig.lib.dts.json' }],
+        }),
+      });
+      try {
+        const result = await runGraphCheckWithIssues(fixture.config, {
+          generatedGraphProvider: async () =>
+            createManualGeneratedGraph(fixture.rootDir),
+        });
+        expect(result.passed).toBe(options.passed);
+        if (!options.passed) {
+          expect(result.issues).toMatchObject([
+            {
+              code: 'LIMINA_GRAPH_CONFIG_INVALID',
+              evidence: [{ value: 'compilerOptions.declarationDir' }],
+            },
+          ]);
+        }
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+
   it.each(['data.json', 'index.ts'] as const)(
     'only follows TypeScript reference directives when the comment is in %s',
     async (fileName) => {

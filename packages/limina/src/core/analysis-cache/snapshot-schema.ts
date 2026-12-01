@@ -227,6 +227,16 @@ const sourceConfig = z.strictObject({
   authority: sourceAuthority,
   projections: z.record(text, configProjection),
 });
+const moduleProjectionResolution = z
+  .strictObject({ target: text, external: z.boolean() })
+  .nullable();
+const moduleProjection = z.strictObject({
+  sourceConfig: text,
+  identity: text,
+  resolutions: z.array(moduleProjectionResolution),
+  reads: z.array(discoveryRecordSchema),
+  stagedFiles: texts,
+});
 const snapshot = z.strictObject({
   header,
   configModules: configModuleSnapshotSchema,
@@ -239,6 +249,7 @@ const snapshot = z.strictObject({
   contexts: z.record(text, nativeContextSchema),
   vueContexts: z.record(text, vueContextSchema),
   sourceConfigs: z.record(text, sourceConfig),
+  moduleProjections: z.record(text, moduleProjection),
 });
 
 const storedBindings = new WeakSet<AnalysisSnapshot>();
@@ -280,6 +291,7 @@ export function freezeStoredAnalysisRecords(
   freezeStoredBinding(parsed.importers);
   freezeStoredBinding(parsed.queries);
   freezeStoredBinding(parsed.runtimeQueries);
+  freezeStoredBinding(parsed.moduleProjections);
 }
 
 export function markStoredSnapshot(parsed: AnalysisSnapshot): AnalysisSnapshot {

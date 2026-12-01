@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  createRelativePath,
   getGeneratedDtsConfigPath,
   getGeneratedOutDir as getGeneratedOutDirectory,
   getGeneratedOutputProjectConfigPath,
@@ -39,6 +40,23 @@ import {
 } from './helpers/artifact-plan';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import { createFixturePathResolver } from './helpers/path';
+
+describe('generated config paths', () => {
+  it.each([
+    ['C:/workspace/.limina/project.json', 'C:/workspace/dist', '../dist'],
+    ['C:/workspace/.limina/project.json', 'D:/dist', 'D:/dist'],
+    [
+      '//server/project/.limina/project.json',
+      '//server/output/dist',
+      '//server/output/dist',
+    ],
+  ])(
+    'serializes an absolute option from %s to %s',
+    (config, target, expected) => {
+      expect(createRelativePath(config, target)).toBe(expected);
+    },
+  );
+});
 
 async function createFixture(): Promise<{
   cleanup: () => Promise<void>;

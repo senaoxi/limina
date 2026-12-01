@@ -13,6 +13,7 @@ export function isCurrentContextShape(
   return [
     analysisHash(roots) === analysisHash(candidate.state.roots),
     hasCurrentCoverage(project, candidate.record),
+    hasCurrentStagedOutput(project, candidate.record),
     candidate.record.boundary.every(
       ([file, allowed]) =>
         project.workspaceSourceBoundary.has(file) === allowed,
@@ -27,4 +28,15 @@ function hasCurrentCoverage(
     ? record.native?.boundaryIdentity ===
         project.workspaceSourceBoundary.identity
     : record.native === undefined;
+}
+
+function hasCurrentStagedOutput(
+  project: TypeScriptSemanticProject,
+  record: NativeContextRecord,
+): boolean {
+  const staged = record.native?.stagedOutput;
+  return project.stagedOutputIdentity === undefined
+    ? staged === undefined
+    : staged?.identity === project.stagedOutputIdentity &&
+        staged.files.every((file) => project.virtualFiles?.has(file));
 }

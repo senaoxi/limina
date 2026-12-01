@@ -107,6 +107,8 @@ export function currentSnapshotScopes(
   const sourceConfigs = cache.sourceConfigProjections.snapshotRecords();
   for (const id of Object.keys(sourceConfigs))
     scopeKeys(scopes, id).sourceConfigs = [id];
+  for (const [id, record] of Object.entries(cache.moduleProjections))
+    (scopeKeys(scopes, record.sourceConfig).moduleProjections ??= []).push(id);
   for (const [id, row] of analysisRecordEntries(cache.runtimeQueries)) {
     (scopeKeys(scopes, row.contextId).runtimeQueries ??= []).push(id);
     addInputs(referenced, row.dependencies);
@@ -134,6 +136,10 @@ export function currentSnapshotScopes(
       );
       records.vueContexts = select(cache.vue.records, keys.vueContexts);
       records.sourceConfigs = select(sourceConfigs, keys.sourceConfigs);
+      records.moduleProjections = select(
+        cache.moduleProjections,
+        keys.moduleProjections,
+      );
       if (scope === null) {
         // The ledger follows the project reads, which contributed query receipts.
         const paths = new Set(

@@ -147,7 +147,7 @@ Project-level declaration build configs extend the corresponding source config a
 }
 ```
 
-Declaration files are written under `.limina/dts/checkers/<checker>/...`, and build cache files are written under `.limina/tsbuildinfo/checkers/<checker>/...`. Generated declaration configs set both `outDir` and `declarationDir` to that same managed root, so an inherited source `declarationDir` cannot redirect the checker output. These paths are Limina internal outputs. Do not edit them by hand, and do not write them into user-maintained source configs.
+Declaration files are written under `.limina/dts/checkers/<checker>/...`, and build cache files are written under `.limina/tsbuildinfo/checkers/<checker>/...`. The generated config preserves the source project’s effective `outDir` for TypeScript package resolution. If the source has no effective `outDir`, the generated config omits it. The internal build writes declarations to the managed `declarationDir`. These paths are Limina internal outputs. Do not edit them by hand, and do not write them into user-maintained source configs.
 
 For Checkers that generate declarations or user artifacts, an effective `compilerOptions.outFile`, including an inherited value, is unsupported: bundled declaration output is incompatible with this per-file projection. Limina stops graph preparation before writing generated configs and leaves the source option unchanged. Framework checks without this output projection retain `outFile`.
 

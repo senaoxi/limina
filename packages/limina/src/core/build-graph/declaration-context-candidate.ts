@@ -3,12 +3,15 @@ import {
   type DeclarationValidationTarget,
   validateDeclarationContexts,
 } from './declaration-context-validation';
+import type { ModuleProjectionCache } from './module-projection';
 import type { GeneratedGraphPreparationState } from './prepare-state';
+import type { VueExecutionReceipts } from './vue-execution-receipt';
 
 export function validateStagedDeclarationContexts(
   state: GeneratedGraphPreparationState,
   metrics?: AnalysisMetricsRecorder,
-): void {
+  moduleProjectionCache?: ModuleProjectionCache,
+): VueExecutionReceipts {
   const targets: DeclarationValidationTarget[] = [];
   for (const projects of state.projectsByChecker.values())
     for (const project of projects)
@@ -32,10 +35,11 @@ export function validateStagedDeclarationContexts(
           state.writeContext.rootDir,
         preset: project.checkerName,
       });
-  validateDeclarationContexts({
+  return validateDeclarationContexts({
     analysis: state.dependencyAnalysis,
     dependencyEdges: state.dependencyEdges,
     files: state.writeContext.files,
+    moduleProjectionCache,
     coverage: state.sourceConfigCoverage,
     targets,
     metrics,

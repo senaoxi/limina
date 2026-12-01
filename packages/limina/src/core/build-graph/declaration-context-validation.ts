@@ -1,40 +1,35 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
-import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
-import path from 'node:path';
 import ts from 'typescript';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
-import {
-  createVueProjectSemanticIdentity,
-  vueCompilerPathPolicy,
-} from '../../checker/vue-semantic-identity';
+import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
 import type {
   DeclarationContextDecision,
   DeclarationContextReceipt,
 } from '../../domain/analysis/declaration-context';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
-import { retainDeclarationCandidateExecutionInputs } from '../analysis-cache/execution-inputs';
-import { retainVueExecutionInputScope } from '../analysis-cache/vue-execution-inputs';
+import { retainGeneratedExecutionInputs } from '../analysis-cache/generated-execution-inputs';
 import {
-  declarationCandidateRequests,
+  type DeclarationCandidateInput,
+  type DeclarationCandidateObservation,
   DeclarationObservationUnavailable,
 } from '../declaration-governance/candidate';
 import { observeNativeDeclarationCandidate } from '../declaration-governance/native-candidate';
+import { createNativeCandidateReferenceMap } from '../declaration-governance/native-reference-map';
 import { createDeclarationValidationScope } from '../declaration-governance/validation-scope';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { compilerFileKey } from '../typescript-semantic/compiler-coverage';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import { observedConfigSystem } from '../typescript-semantic/observed-resolution-host';
 import {
-  observedCompilerSystem,
-  observedConfigSystem,
-} from '../typescript-semantic/observed-resolution-host';
-import {
+  assertVueDeclarationDelegationQualified,
   hasVueCandidatePlugins,
   observeVueDeclarationCandidate,
+  observeVueGeneratedExecutionInputs,
 } from '../vue-semantic/declaration-candidate';
-import { validateOwnerDeclarationRequests } from './declaration-owner-requests';
+import { validateConsumerDeclarationRequests } from './declaration-consumer-requests';
 import {
   declarationPackageFiles,
   validateDeclarationPackageFormat,
@@ -44,13 +39,19 @@ import {
   validateImplementationMappings,
 } from './implementation-reference-mapping';
 import {
+  type ModuleProjectionCache,
   moduleProjectionInputs,
   validateModuleProjection,
 } from './module-projection';
+import { replayNativeDeclarationRequests } from './native-declaration-replay';
 import type {
   DependencyAnalysisResult,
   GeneratedDependencyEdge,
 } from './types';
+import {
+  readVueExecutionLeaf,
+  type VueExecutionReceipts,
+} from './vue-execution-receipt';
 
 export interface DeclarationValidationTarget {
   sourceConfig: string;
@@ -64,21 +65,23 @@ export interface DeclarationValidationInput {
   analysis: DependencyAnalysisResult;
   dependencyEdges?: readonly GeneratedDependencyEdge[];
   files: ReadonlyMap<string, string>;
+  moduleProjectionCache?: ModuleProjectionCache;
   coverage?: SourceConfigCoverageIndex;
   targets: readonly DeclarationValidationTarget[];
   metrics?: AnalysisMetricsRecorder;
 }
 interface CandidateProject extends DeclarationValidationTarget {
   parsed: ts.ParsedCommandLine;
+  executionInputs?: EpochInputs;
 }
-class UnavailableDeclarationContext extends DeclarationObservationUnavailable {}
 class DeclarationContextConflict extends Error {}
 
-/** One candidate pass, with unchanged roots. Its observations never become
- * source-analysis facts or new consumer edges. */
+/**
+ * Check the staged graph without changing its roots or reference edges.
+ */
 export function validateDeclarationContexts(
   input: DeclarationValidationInput,
-): void {
+): VueExecutionReceipts {
   const decisions = input.analysis.declarationContexts ?? [];
   // Structural rejection already owns the diagnostic; a cyclic or unbound
   // candidate cannot yet support implementation mapping proof.
@@ -88,6 +91,15 @@ export function validateDeclarationContexts(
   const referenceInputs = implementationReferenceInputs(
     canObserveImplementations ? (input.dependencyEdges ?? []) : [],
   );
+  const selectedRoots = Map.groupBy(
+    decisions.filter(
+      (decision) =>
+        decision.kind === 'root-input' &&
+        decision.selection.state === 'local' &&
+        decision.coverage.completeness === 'complete',
+    ),
+    (decision) => decision.consumerConfig,
+  );
   const moduleInputs = moduleProjectionInputs(input.analysis);
   const result: NonNullable<DependencyAnalysisResult['declarationValidation']> =
     {
@@ -96,12 +108,13 @@ export function validateDeclarationContexts(
       receipts: [],
     };
   input.analysis.declarationValidation = result;
+  const executionReceipts = new Map<string, EpochInputs>();
   try {
     if (input.coverage === undefined)
-      throw new UnavailableDeclarationContext(
+      throw new DeclarationObservationUnavailable(
         'Declaration Coverage is unavailable.',
       );
-    const projects = readProjects(input);
+    const projects = readProjects(input, executionReceipts);
     const scope = createDeclarationValidationScope({
       decisions,
       evidence: input.analysis.declarationEvidence ?? [],
@@ -116,34 +129,65 @@ export function validateDeclarationContexts(
       });
       for (const [file, content] of packageFiles)
         if (input.files.get(file) !== content)
-          throw new UnavailableDeclarationContext(
+          throw new DeclarationObservationUnavailable(
             `Declaration package format projection changed: ${file}`,
           );
-      validateModuleProjection({
+      const moduleProjection = validateModuleProjection({
         ...project,
         files: input.files,
         requests: moduleInputs.get(project.sourceConfig) ?? [],
+        cache: input.moduleProjectionCache,
       });
+      if (moduleProjection !== undefined)
+        retainGeneratedExecutionInputs(
+          input.analysis,
+          project.generatedConfig,
+          moduleProjection.reads,
+          moduleProjection.stagedFiles,
+        );
       const applicable = scope(project.sourceConfig);
       const implementations = referenceInputs.get(project.sourceConfig) ?? [];
       const requiresMappingReceipt =
         applicable.length > 0 || implementations.length > 0;
-      if (
-        !requiresMappingReceipt &&
-        !hasVueCandidatePlugins(project.executionIdentity)
-      )
+      if (!requiresMappingReceipt) {
+        if (
+          project.executionInputs !== undefined &&
+          hasVueCandidatePlugins(project.executionIdentity)
+        )
+          observeVueGeneratedExecutionInputs(
+            {
+              ...project,
+              files: input.files,
+              coverage: input.coverage,
+              configs: referenceClosure(project, projects).map(
+                (member) => member.generatedConfig,
+              ),
+              metrics: input.metrics,
+            },
+            project.executionInputs,
+          );
         continue;
+      }
       const closure = referenceClosure(project, projects);
       const start = performance.now();
       try {
-        const receipt = validateProject(
-          input,
-          project,
-          closure,
-          applicable,
-          implementations,
+        const reads = new EpochInputs();
+        const receipt = reads.collect(() =>
+          validateProject(
+            input,
+            project,
+            closure,
+            applicable,
+            implementations,
+            selectedRoots,
+          ),
         );
-        if (requiresMappingReceipt) result.receipts.push(receipt);
+        retainGeneratedExecutionInputs(
+          input.analysis,
+          project.generatedConfig,
+          reads,
+        );
+        result.receipts.push(receipt);
       } finally {
         input.metrics?.record({
           name: 'declaration-candidate',
@@ -153,13 +197,6 @@ export function validateDeclarationContexts(
         });
       }
     }
-    compareDelegatedRequests(input, result.receipts);
-    for (const receipt of result.receipts)
-      validateOwnerDeclarationRequests(
-        receipt,
-        input.analysis.declarationEvidence ?? [],
-        (file) => fileKey(input, file, receipt.sourceConfig),
-      );
   } catch (error) {
     if (
       !(error instanceof DeclarationObservationUnavailable) &&
@@ -174,42 +211,30 @@ export function validateDeclarationContexts(
       error instanceof Error ? error.message : String(error),
     );
   }
+  return executionReceipts;
 }
 
 function readProjects(
   input: DeclarationValidationInput,
+  executionReceipts: Map<string, EpochInputs>,
 ): Map<string, CandidateProject> {
   return new Map(
     input.targets.map((target) => {
       if ((target.preset ?? target.checker) === 'vue-tsc') {
-        const executionInputs = new EpochInputs();
-        const { parsed, identity } = executionInputs.collect(() =>
-          createVueProjectSemanticIdentity({
-            configPath: target.generatedConfig,
-            projectRootDir:
-              target.executionRoot ?? path.dirname(target.sourceConfig),
-            virtualFiles: input.files,
-            wrapSystem: (system, toolchain) =>
-              observedCandidateSystem(
-                toolchain.tsModule,
-                target.generatedConfig,
-                system,
-                input.files,
-              ),
-          }),
+        const { parsed, identity, inputs } = readVueExecutionLeaf(
+          target,
+          input.files,
         );
         if (parsed.errors.length > 0)
           throw new DeclarationContextConflict(
             `Cannot parse Vue declaration context candidate: ${target.generatedConfig}`,
           );
         target.executionIdentity = identity;
-        retainVueExecutionInputScope(identity, executionInputs);
-        retainDeclarationCandidateExecutionInputs(
-          input.analysis.declarationValidation!,
+        executionReceipts.set(target.generatedConfig, inputs);
+        return [
           target.generatedConfig,
-          executionInputs,
-        );
-        return [target.generatedConfig, { ...target, parsed }];
+          { ...target, parsed, executionInputs: inputs },
+        ];
       }
       const system = observedConfigSystem(ts, target.generatedConfig);
       const parsed = ts.getParsedCommandLineOfConfigFile(
@@ -239,24 +264,6 @@ function readProjects(
   );
 }
 
-function observedCandidateSystem(
-  compiler: typeof ts,
-  configPath: string,
-  overlay: ts.System,
-  files: ReadonlyMap<string, string>,
-): ts.System {
-  const observed = observedCompilerSystem(compiler, configPath, overlay);
-  return {
-    ...observed,
-    readFile: (file, encoding) =>
-      files.has(normalizeAbsolutePath(file))
-        ? overlay.readFile(file, encoding)
-        : observed.readFile(file, encoding),
-    fileExists: (file) =>
-      files.has(normalizeAbsolutePath(file)) || observed.fileExists(file),
-  };
-}
-
 function referenceClosure(
   root: CandidateProject,
   projects: ReadonlyMap<string, CandidateProject>,
@@ -278,7 +285,7 @@ function referenceClosure(
         normalizeAbsolutePath(ts.resolveProjectReferencePath(reference)),
       );
       if (target === undefined)
-        throw new UnavailableDeclarationContext(
+        throw new DeclarationObservationUnavailable(
           `Unbound declaration context reference: ${reference.path}`,
         );
       visit(target);
@@ -304,16 +311,16 @@ function fileKey(
 }
 
 function expectedContexts(
-  input: DeclarationValidationInput,
-  project: CandidateProject,
+  key: (file: string) => string,
   closure: readonly CandidateProject[],
   decisions: readonly DeclarationContextDecision[],
 ): Map<string, CandidateProject> {
   const expected = new Map<string, CandidateProject>();
+  const spellings = new Map<string, string>();
   for (const decision of decisions) {
     const selection = decision.selection;
     if (selection.state !== 'selected' && selection.state !== 'local')
-      throw new UnavailableDeclarationContext(
+      throw new DeclarationObservationUnavailable(
         `${decision.consumerConfig}: ${decision.file.lexicalPath}: ${selection.reason}`,
       );
     const owner = closure.find(
@@ -323,12 +330,10 @@ function expectedContexts(
       throw new DeclarationContextConflict(
         `Missing declaration context provider: ${selection.config}`,
       );
-    const previousEntry = [...expected].find(
-      ([file]) =>
-        fileKey(input, file, project.sourceConfig) ===
-        fileKey(input, decision.file.lexicalPath, project.sourceConfig),
-    );
-    const previous = previousEntry?.[1];
+    const identity = key(decision.file.lexicalPath);
+    const previousFile = spellings.get(identity);
+    const previous =
+      previousFile === undefined ? undefined : expected.get(previousFile);
     if (
       previous !== undefined &&
       previous.generatedConfig !== owner.generatedConfig
@@ -336,17 +341,14 @@ function expectedContexts(
       throw new DeclarationContextConflict(
         `Conflicting declaration contexts: ${decision.file.lexicalPath}`,
       );
-    if (previousEntry !== undefined) expected.delete(previousEntry[0]);
+    if (previousFile !== undefined) expected.delete(previousFile);
+    spellings.set(identity, decision.file.lexicalPath);
     expected.set(decision.file.lexicalPath, owner);
     checkOwner(owner);
   }
   for (const [file, owner] of expected) {
-    const key = fileKey(input, file, project.sourceConfig);
-    if (
-      owner.parsed.fileNames.every(
-        (member) => fileKey(input, member, project.sourceConfig) !== key,
-      )
-    )
+    const identity = key(file);
+    if (owner.parsed.fileNames.every((member) => key(member) !== identity))
       throw new DeclarationContextConflict(
         `Declaration is no longer an input of ${owner.sourceConfig}: ${file}`,
       );
@@ -356,7 +358,7 @@ function expectedContexts(
 
 function checkOwner(owner: CandidateProject): void {
   if (!['tsc', 'vue-tsc'].includes(owner.preset ?? owner.checker))
-    throw new UnavailableDeclarationContext(
+    throw new DeclarationObservationUnavailable(
       `Declaration context checking is not qualified for ${owner.checker}: ${owner.sourceConfig}`,
     );
   const options = owner.parsed.options;
@@ -372,36 +374,29 @@ function validateProject(
   closure: readonly CandidateProject[],
   decisions: readonly DeclarationContextDecision[],
   implementations: readonly { file: string; provider: string }[],
+  selectedRoots: ReadonlyMap<string, readonly DeclarationContextDecision[]>,
 ): DeclarationContextReceipt {
-  const expected = expectedContexts(input, project, closure, decisions);
-  const observe =
-    (project.preset ?? project.checker) === 'tsc' ||
-    ((project.preset ?? project.checker) === 'tsgo' && expected.size === 0)
-      ? observeNativeDeclarationCandidate
-      : (project.preset ?? project.checker) === 'vue-tsc'
-        ? observeVueDeclarationCandidate
-        : undefined;
-  if (observe === undefined)
-    throw new UnavailableDeclarationContext(
+  const key = project.executionIdentity
+    ? vueCompilerPathPolicy(project.executionIdentity).key
+    : compilerFileKey;
+  const expected = expectedContexts(key, closure, decisions);
+  const preset = project.preset ?? project.checker;
+  if (
+    preset !== 'tsc' &&
+    preset !== 'vue-tsc' &&
+    !(preset === 'tsgo' && expected.size === 0)
+  )
+    throw new DeclarationObservationUnavailable(
       `Declaration context consumption is not qualified for ${project.checker}: ${project.sourceConfig}`,
     );
-  const localSource = (input.analysis.declarationEvidence ?? []).find(
-    (evidence) =>
-      evidence.sourceConfig === project.sourceConfig &&
-      evidence.authority.checker === project.checker,
-  );
-  const hasOnlyLocalRoots =
-    decisions.length > 0 &&
-    closure.length === 1 &&
-    decisions.every(
-      (item) =>
-        item.kind === 'root-input' &&
-        item.selection.state === 'local' &&
-        item.coverage.state === 'unique' &&
-        item.coverage.completeness === 'complete',
-    );
-  const localKeys = new Set(expected.keys().map(compilerFileKey));
-  const observation = observe({
+  const selected = new Map(expected);
+  for (const owner of closure) {
+    const roots = selectedRoots.get(owner.sourceConfig) ?? [];
+    for (const { file } of roots)
+      if (!selected.has(file.lexicalPath))
+        selected.set(file.lexicalPath, owner);
+  }
+  const candidate: DeclarationCandidateInput = {
     ...project,
     files: input.files,
     coverage: input.coverage!,
@@ -410,19 +405,66 @@ function validateProject(
     declarations: expected.keys().toArray(),
     referenceInputs: implementations.map((item) => item.file),
     referenceProjects: closure,
-    emptyLocalRootInventory:
-      hasOnlyLocalRoots &&
-      localSource?.completeness === 'complete' &&
-      localSource.requestOrigins.every(
-        (origin) => !localKeys.has(compilerFileKey(origin.file)),
-      )
-        ? localSource.contextId
-        : undefined,
+    admissibleDeclarations: selected.keys().toArray(),
     requiresDelegationProof: decisions.some(
       (decision) => decision.selection.state === 'selected',
     ),
     metrics: input.metrics,
-  });
+  };
+  const seeds = decisions.filter(
+    (decision) => decision.consumerConfig === project.sourceConfig,
+  );
+  const evidence = input.analysis.declarationEvidence ?? [];
+  if (project.executionIdentity && candidate.requiresDelegationProof)
+    assertVueDeclarationDelegationQualified(project.executionIdentity);
+  const referenceMap = createNativeCandidateReferenceMap(candidate);
+  const requiredFiles = [
+    ...candidate.declarations,
+    ...(candidate.referenceInputs ?? []),
+  ];
+  const mapped = new Map(
+    requiredFiles.map((file) => [file, referenceMap?.lookup(file)]),
+  );
+  let observation: DeclarationCandidateObservation | undefined;
+  if (
+    referenceMap &&
+    mapped.values().every((mapping) => mapping?.qualified) &&
+    !hasVueCandidatePlugins(project.executionIdentity)
+  ) {
+    const replay =
+      candidate.declarations.length === 0
+        ? { sources: [], requests: [], mappings: [] }
+        : replayNativeDeclarationRequests({
+            candidate,
+            seeds,
+            selected,
+            nativeEvidence: input.analysis.nativeEvidence ?? [],
+            lookupMapping: referenceMap.lookup,
+            fileKey: key,
+          });
+    if (replay) {
+      for (const mapping of replay.mappings) mapped.set(mapping.file, mapping);
+      observation = {
+        ...replay,
+        mappings: mapped
+          .values()
+          .filter((mapping) => mapping !== undefined)
+          .toArray(),
+        authority: referenceMap.authority,
+        compilerVersion: referenceMap.compilerVersion,
+        contextId: nativeFingerprint([
+          referenceMap.authority,
+          project.generatedConfig,
+          replay.requests,
+          [...mapped],
+        ]),
+      };
+    }
+  }
+  observation ??=
+    preset === 'vue-tsc'
+      ? observeVueDeclarationCandidate(candidate, project.executionInputs)
+      : observeNativeDeclarationCandidate(candidate);
   validateImplementationMappings(implementations, closure, observation);
   for (const mapping of observation.mappings) {
     if (
@@ -446,48 +488,57 @@ function validateProject(
     });
   }
   const sources = new Set(
-    observation.sources.map((source) =>
-      fileKey(input, source.file, project.sourceConfig),
-    ),
+    observation.sources.map((source) => key(source.file)),
   );
   for (const decision of decisions) {
     if (
       decision.consumerConfig === project.sourceConfig &&
-      !sources.has(
-        fileKey(input, decision.file.lexicalPath, project.sourceConfig),
-      )
+      !sources.has(key(decision.file.lexicalPath))
     )
-      throw new UnavailableDeclarationContext(
+      throw new DeclarationObservationUnavailable(
         `Selected declaration was not loaded: ${decision.file.lexicalPath}`,
       );
   }
   const mappings = [...expected].map(([file, owner]) => {
     const mapping = observation.mappings.find(
-      (item) =>
-        fileKey(input, item.file, project.sourceConfig) ===
-        fileKey(input, file, project.sourceConfig),
+      (item) => key(item.file) === key(file),
     );
     if (!mapping?.qualified)
-      throw new UnavailableDeclarationContext(
+      throw new DeclarationObservationUnavailable(
         `Checker cannot qualify declaration input mapping: ${file}`,
       );
     const actual = mapping.referenceConfig ?? project.generatedConfig;
     if (actual !== owner.generatedConfig)
       throw new DeclarationContextConflict(
-        `Declaration context mismatch: ${file}; selected ${owner.generatedConfig}, actual ${actual}.`,
+        `Declaration context mismatch: ${file}; ${project.generatedConfig} selects ${owner.generatedConfig}, but the generated reference order maps it to ${actual}.`,
       );
     return {
       file,
       sourceConfig: owner.sourceConfig,
       referenceConfig: actual,
-      loaded: sources.has(fileKey(input, file, project.sourceConfig)),
+      loaded: sources.has(key(file)),
     };
   });
+  const reached = validateConsumerDeclarationRequests({
+    candidate,
+    seeds,
+    selected,
+    closure,
+    observation,
+    fileKey: key,
+    evidence,
+    referenceMap,
+  });
+  const seen = new Set(mappings.map((mapping) => key(mapping.file)));
+  for (const mapping of reached)
+    if (!seen.has(key(mapping.file))) mappings.push(mapping);
   return {
     version: 3,
     authority: observation.authority,
     contextId: observation.contextId,
-    ...projectIdentity(project),
+    generatedConfig: project.generatedConfig,
+    sourceConfig: project.sourceConfig,
+    checker: project.checker,
     compilerVersion: observation.compilerVersion,
     inputFingerprint: nativeFingerprint(
       closure.map((member) => [
@@ -502,115 +553,4 @@ function validateProject(
     referenceMappings: observation.mappings,
     requests: observation.requests,
   };
-}
-function projectIdentity(
-  project: CandidateProject,
-): DeclarationValidationTarget {
-  return {
-    sourceConfig: project.sourceConfig,
-    generatedConfig: project.generatedConfig,
-    checker: project.checker,
-  };
-}
-
-function compareDelegatedRequests(
-  input: DeclarationValidationInput,
-  receipts: readonly DeclarationContextReceipt[],
-): void {
-  for (const receipt of receipts)
-    for (const mapping of receipt.mappings) {
-      if (
-        !mapping.loaded ||
-        mapping.referenceConfig === receipt.generatedConfig
-      )
-        continue;
-      const owner = receipts.find(
-        (candidate) => candidate.generatedConfig === mapping.referenceConfig,
-      );
-      if (owner === undefined)
-        throw new UnavailableDeclarationContext(
-          `Missing owner observation: ${mapping.referenceConfig}`,
-        );
-      // Compare each observation under its own Checker/Host policy. Keep
-      // original spellings in the receipts, including transitive requests.
-      const consumerKey = (file: string) =>
-        fileKey(input, file, receipt.sourceConfig);
-      const ownerKey = (file: string) =>
-        fileKey(input, file, owner.sourceConfig);
-      const consumer = declarationCandidateRequests(
-        [mapping.file],
-        receipt.requests,
-        consumerKey,
-      );
-      const expected = declarationCandidateRequests(
-        [mapping.file],
-        owner.requests,
-        ownerKey,
-      );
-      const key =
-        (pathKey: (file: string) => string) =>
-        (request: DeclarationContextReceipt['requests'][number]) =>
-          nativeFingerprint([
-            pathKey(request.file),
-            request.position,
-            request.channel,
-            request.specifier,
-            request.mode,
-            request.resolutionState,
-            request.target === null ? null : pathKey(request.target),
-            declarationInputPermissions(request.environment),
-            request.externalLibrary,
-          ]);
-      if (
-        nativeFingerprint(
-          consumer.map(key(consumerKey)).sort(compareCodeUnits),
-        ) !==
-        nativeFingerprint(expected.map(key(ownerKey)).sort(compareCodeUnits))
-      )
-        throw new DeclarationContextConflict(
-          `Declaration request context differs from its selected owner: ${mapping.file}`,
-        );
-      for (const request of consumer) {
-        // The inventory's own-ambient proof is independent of a resolver
-        // callback. A null target or an empty redirect alone proves nothing.
-        if (
-          request.resolutionState === 'ambient' &&
-          request.channel === 'module'
-        ) {
-          if (
-            request.target !== null ||
-            request.redirects.some(
-              (redirect) => redirect !== mapping.referenceConfig,
-            )
-          )
-            throw new DeclarationContextConflict(
-              `Conflicting ambient declaration context: ${mapping.file}`,
-            );
-          continue;
-        }
-        if (
-          consumerKey(request.file) === consumerKey(mapping.file) &&
-          ['module', 'type-directive'].includes(request.channel) &&
-          !request.redirects.includes(mapping.referenceConfig)
-        )
-          throw new DeclarationContextConflict(
-            `Declaration request did not use the selected reference: ${mapping.file} -> ${request.specifier}`,
-          );
-      }
-    }
-}
-
-/** Compare independently observed outcomes, not the spelling of configuration
- * addresses. paths/conditions and mode are exercised by each real resolver;
- * rootDir/outDir/configFilePath need not be equal across consumers. Retain raw
- * environments in the receipt and bind them to candidate/input fingerprints.
- * Input suppression is independent of a successful resolution. */
-function declarationInputPermissions(
-  options: Readonly<Record<string, unknown>>,
-) {
-  return [
-    Boolean(options.noResolve),
-    Boolean(options.allowJs ?? options.checkJs),
-    Boolean(options.noEmitForJsFiles),
-  ];
 }

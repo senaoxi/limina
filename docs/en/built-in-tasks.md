@@ -104,7 +104,7 @@ Each named checker `include` selects ordinary source-level `tsconfig.json` entri
 - the generated manifest;
 - generated configs used by source usage analysis.
 
-Generated declaration build configs inherit from their corresponding source configs and write options suitable for declaration builds, such as `composite`, `incremental`, `declaration`, `emitDeclarationOnly`, `noEmit: false`, `rootDir`, `outDir`, `declarationDir`, and `tsBuildInfoFile`. The generated `outDir` and `declarationDir` are always the same Limina-managed root.
+Generated declaration build configs inherit from their corresponding source configs and write options suitable for declaration builds, such as `composite`, `incremental`, `declaration`, `emitDeclarationOnly`, `noEmit: false`, `rootDir`, `outDir`, `declarationDir`, and `tsBuildInfoFile`. The internal build preserves the effective source `outDir` for module resolution and writes declarations and build information to separate managed paths under `.limina`. Run `limina build <config>` to produce the artifacts configured in `liminaOptions.outputs`.
 
 Limina derives eligible `references` from source compiler relationships, managed declaration contexts, and explicit configuration, then validates the generated graph through check tasks.
 

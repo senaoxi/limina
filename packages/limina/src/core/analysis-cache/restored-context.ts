@@ -185,9 +185,15 @@ function restoreExecutionInputs(
   const inputs = cache.epoch.selectRecords(context.native.discovery);
   if (inputs === undefined)
     throw new Error('Restored execution evidence is no longer current.');
-  retainContextExecutionInputs(evidence, context.project.configPath, inputs, {
-    cache,
-    ids: context.queryIds,
-    environment: context.environment.dependencies,
-  });
+  retainContextExecutionInputs(
+    evidence,
+    context.project.configPath,
+    inputs,
+    {
+      cache,
+      ids: context.queryIds,
+      environment: context.environment.dependencies,
+    },
+    context.native.stagedOutput?.files,
+  );
 }

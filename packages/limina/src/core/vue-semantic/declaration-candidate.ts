@@ -16,7 +16,7 @@ import {
 } from '../../application/analysis/observability';
 import { resolveVueSemanticToolchain } from '../../checker/vue-semantic-toolchain';
 import { PathBindingReplay } from '../analysis-cache/directory-fingerprint';
-import { vueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
+import type { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import {
   type DeclarationCandidateInput,
@@ -24,7 +24,7 @@ import {
   declarationCandidateRequests,
   DeclarationObservationUnavailable,
 } from '../declaration-governance/candidate';
-import { declarationRequestSchema } from '../declaration-governance/schema';
+import { declarationCandidateRequestSchema } from '../declaration-governance/schema';
 import { compilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import {
   hasSameNativeFileBinding,
@@ -66,7 +66,7 @@ const observationSchema = z.object({
   contextId: text,
   sources: z.array(sourceSchema),
   mappings: z.array(mappingSchema),
-  requests: z.array(declarationRequestSchema),
+  requests: z.array(declarationCandidateRequestSchema),
 });
 const programWorkSchema = z
   .object({
@@ -127,39 +127,125 @@ function recordCandidateProgramWork(
 
 export function observeVueDeclarationCandidate(
   input: DeclarationCandidateInput,
-  attribution: 'project' | 'aggregate' = 'project',
+  executionInputs?: EpochInputs,
 ): DeclarationCandidateObservation {
+  const { data, executionEntry, toolchain } = observeVueCompiler(
+    input,
+    'declaration-candidate',
+    executionInputs,
+  );
+  const fileKey = compilerPathPolicy(toolchain.tsModule, {
+    getCurrentDirectory: () => path.dirname(input.sourceConfig),
+    getCanonicalFileName: toolchain.tsModule.createCompilerHost(
+      input.parsed.options,
+    ).getCanonicalFileName,
+  }).key;
+  const requests = declarationCandidateRequests(
+    input.declarations,
+    data.requests,
+    fileKey,
+  );
+  if (requests.some((request) => request.resolutionState === 'unavailable'))
+    throw new DeclarationObservationUnavailable(
+      'Vue declaration candidate has an unavailable compiler request.',
+    );
+  return {
+    ...data,
+    authority: {
+      checker: input.checker,
+      adapter: 'vue-cli-declaration-candidate-v1',
+      executionEntry,
+      toolchain: nativeFingerprint([toolchain.paths, toolchain.versions]),
+    },
+    requests,
+  };
+}
+
+type VueCompilerInput = Pick<
+  DeclarationCandidateInput,
+  | 'checker'
+  | 'sourceConfig'
+  | 'generatedConfig'
+  | 'executionRoot'
+  | 'executionIdentity'
+  | 'parsed'
+  | 'files'
+  | 'coverage'
+  | 'configs'
+  | 'metrics'
+>;
+
+export function observeVueGeneratedExecutionInputs(
+  input: VueCompilerInput,
+  inputs: EpochInputs,
+): void {
+  observeVueCompiler(
+    { ...input, declarations: [], requiresDelegationProof: false },
+    'generated-execution-input',
+    inputs,
+  );
+}
+
+export function observeVueProducerOutputMappings(
+  input: Omit<VueCompilerInput, 'executionIdentity' | 'metrics'> & {
+    referenceInputs: readonly string[];
+  },
+): DeclarationCandidateObservation['mappings'] {
+  return observeVueCompiler(
+    { ...input, declarations: [], requiresDelegationProof: false },
+    'producer-output-mapping',
+  ).data.mappings;
+}
+
+function observeVueCompiler(
+  input: VueCompilerInput &
+    Pick<
+      DeclarationCandidateInput,
+      | 'declarations'
+      | 'admissibleDeclarations'
+      | 'referenceInputs'
+      | 'requiresDelegationProof'
+    >,
+  purpose:
+    | 'declaration-candidate'
+    | 'generated-execution-input'
+    | 'producer-output-mapping',
+  executionInputs?: EpochInputs,
+) {
   const toolchain = resolveVueSemanticToolchain(
     input.executionRoot ?? path.dirname(input.sourceConfig),
   );
   if (toolchain.adapter.kind !== 'supported')
     throw new DeclarationObservationUnavailable(toolchain.adapter.reason);
-  qualifyDelegationInputs(input);
+  if (input.requiresDelegationProof)
+    assertVueDeclarationDelegationQualified(input.executionIdentity);
   const plugins =
     input.executionIdentity === undefined
       ? []
       : configuredPluginRequests(input.executionIdentity);
   const referenceInputs = input.referenceInputs ?? [];
   const isMappingOnly =
-    input.declarations.length === 0 && referenceInputs.length > 0;
+    input.declarations.length === 0 &&
+    referenceInputs.length > 0 &&
+    (executionInputs === undefined || plugins.length === 0);
   const executionEntry = createRequire(toolchain.paths.vueTsc).resolve(
     'vue-tsc/bin/vue-tsc.js',
   );
   const start = performance.now();
   const observer = currentProfile();
   const scope =
-    attribution === 'aggregate'
+    purpose === 'producer-output-mapping'
       ? undefined
       : profileContextScope(observer, {
           instance: input,
           configPath: input.sourceConfig,
           checker: input.checker,
           provider: 'vue',
-          role: 'declaration-candidate',
+          role: purpose,
         });
   const result = observeWork(
     observer,
-    'vue-declaration-candidate-process',
+    `vue-${purpose}-process`,
     () => {
       const result = spawnSync(process.execPath, ['-e', vueCandidateWorker], {
         cwd: path.dirname(input.sourceConfig),
@@ -176,6 +262,7 @@ export function observeVueDeclarationCandidate(
           buildInfoFile: input.parsed.options.tsBuildInfoFile,
           files: [...input.files],
           declarations: input.declarations,
+          admissibleDeclarations: input.admissibleDeclarations,
           referenceInputs,
           configs: input.configs,
           // The mapping-only Program reads configurations. The parent still
@@ -218,9 +305,14 @@ export function observeVueDeclarationCandidate(
     throw new DeclarationObservationUnavailable(
       'Invalid Vue declaration candidate observation.',
     );
-  if (input.executionIdentity !== undefined) {
+  if (parsed.data.compilerVersion !== toolchain.tsModule.version)
+    throw new DeclarationObservationUnavailable(
+      `Vue compiler version changed during observation: expected ${toolchain.tsModule.version}, observed ${parsed.data.compilerVersion}.`,
+    );
+  if (executionInputs !== undefined) {
     retainVuePluginResolutions(
-      input.executionIdentity,
+      executionInputs,
+      input.generatedConfig,
       input.sourceConfig,
       parsed.data.pluginResolutions,
     );
@@ -228,9 +320,7 @@ export function observeVueDeclarationCandidate(
   for (const [file, expected] of parsed.data.reads) {
     const read = () => readAnalysisFileDigest(file);
     const digest =
-      input.executionIdentity === undefined
-        ? read()
-        : vueExecutionInputs(input.executionIdentity).collect(read);
+      executionInputs === undefined ? read() : executionInputs.collect(read);
     if (digest !== expected)
       throw new DeclarationObservationUnavailable(
         `Vue candidate input changed during observation: ${file}`,
@@ -263,40 +353,16 @@ export function observeVueDeclarationCandidate(
       }
     };
     const actual =
-      input.executionIdentity === undefined
+      executionInputs === undefined
         ? readLookup()
-        : vueExecutionInputs(input.executionIdentity).collect(readLookup);
+        : executionInputs.collect(readLookup);
     if (JSON.stringify(actual) !== JSON.stringify(check.value))
       throw new DeclarationObservationUnavailable(
         `Vue candidate lookup changed: ${check.file}`,
       );
   }
   assertCurrentMemberBindings(input.coverage);
-  const fileKey = compilerPathPolicy(toolchain.tsModule, {
-    getCurrentDirectory: () => path.dirname(input.sourceConfig),
-    getCanonicalFileName: toolchain.tsModule.createCompilerHost(
-      input.parsed.options,
-    ).getCanonicalFileName,
-  }).key;
-  const requests = declarationCandidateRequests(
-    input.declarations,
-    parsed.data.requests,
-    fileKey,
-  );
-  if (requests.some((request) => request.resolutionState === 'unavailable'))
-    throw new DeclarationObservationUnavailable(
-      'Vue declaration candidate has an unavailable compiler request.',
-    );
-  return {
-    ...parsed.data,
-    authority: {
-      checker: input.checker,
-      adapter: 'vue-cli-declaration-candidate-v1',
-      executionEntry,
-      toolchain: nativeFingerprint([toolchain.paths, toolchain.versions]),
-    },
-    requests,
-  };
+  return { data: parsed.data, executionEntry, toolchain };
 }
 
 function assertCurrentMemberBindings(
@@ -370,12 +436,10 @@ export function hasVueCandidatePlugins(
   );
 }
 
-function qualifyDelegationInputs(input: DeclarationCandidateInput): void {
-  if (!input.requiresDelegationProof) return;
-  if (
-    input.executionIdentity === undefined ||
-    hasVueCandidatePlugins(input.executionIdentity)
-  )
+export function assertVueDeclarationDelegationQualified(
+  identity: VueProjectSemanticIdentity | undefined,
+): void {
+  if (identity === undefined || hasVueCandidatePlugins(identity))
     // Arbitrary plugin filesystem/environment reads have no qualified input
     // receipt yet. Preserve local plugin analysis, but do not delegate its
     // checking responsibility using only the CompilerHost observation fence.
