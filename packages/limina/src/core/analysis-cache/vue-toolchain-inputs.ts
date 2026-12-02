@@ -61,15 +61,19 @@ export function observeVueTools(
   }
 }
 
-export function observePreviousVueBytes(
-  state: AnalysisSnapshot,
-  inputs: AnalysisInputs,
-): void {
-  const trace = new QueryTrace(inputs);
+function previousVueDependencies(state: AnalysisSnapshot): Set<string> {
   const ids = new Set<string>();
   for (const [, record] of analysisRecordEntries(state.vueContexts))
     for (const input of record.dependencies) ids.add(input.inputId);
-  for (const id of ids)
+  return ids;
+}
+export function observePreviousVueBytes(
+  state: AnalysisSnapshot,
+  inputs: AnalysisInputs,
+  candidates: ReadonlySet<string> = previousVueDependencies(state),
+): void {
+  const trace = new QueryTrace(inputs);
+  for (const id of candidates)
     observePreviousInput(readAnalysisRecord(state.inputs, id), trace);
 }
 function observePreviousInput(

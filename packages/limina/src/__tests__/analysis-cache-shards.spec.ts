@@ -156,6 +156,25 @@ it('keeps distinct packed entries whose fingerprints collide', () => {
   expect(unpackRecordTable(packRecordTable(values))).toEqual(values);
 });
 
+it('decodes inherited field names without changing prototypes or aliases', () => {
+  const decoded = unpackRecordTable({
+    version: 4,
+    entries: [
+      ['object', 'flag', true],
+      ['object', 'child', 0, '__proto__', 0, 'constructor', false],
+    ],
+    root: 1,
+  }) as Record<string, unknown>;
+  expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
+  expect(Object.keys(decoded)).toEqual(['child', '__proto__', 'constructor']);
+  expect(decoded.child).toEqual({ flag: true });
+  expect(Object.getOwnPropertyDescriptor(decoded, '__proto__')?.value).toBe(
+    decoded.child,
+  );
+  expect(Object.isFrozen(decoded)).toBe(true);
+  expect(Object.isFrozen(decoded.child)).toBe(true);
+});
+
 it('preserves the JSON representation of sparse reference slots', () => {
   const sparse: null[] = [];
   sparse.length = 2;

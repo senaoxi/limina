@@ -44,16 +44,25 @@ export class VueAnalysisRecords {
     string,
     { record: VueContextRecord; identity: VueProjectSemanticIdentity }
   >();
-  readonly #previousModuleContexts = new Map<string, string>();
+  readonly #previousModuleContexts: ReadonlyMap<string, string>;
   readonly #graphFacts = new WeakMap<VueContextRecord, VueGraphFacts>();
   readonly #memo = new VueAnalysisMemo();
   readonly records: Record<string, VueContextRecord> = {};
   readonly cache: NativeAnalysisCache;
-  constructor(cache: NativeAnalysisCache) {
+  constructor(
+    cache: NativeAnalysisCache,
+    previousModuleContexts?: ReadonlyMap<string, string>,
+  ) {
     this.cache = cache;
     const previous = cache.previous?.vueContexts ?? {};
-    for (const [id, record] of analysisRecordEntries(previous))
-      this.#previousModuleContexts.set(record.moduleContextId, id);
+    this.#previousModuleContexts =
+      previousModuleContexts ??
+      new Map(
+        analysisRecordEntries(previous).map(([id, record]) => [
+          record.moduleContextId,
+          id,
+        ]),
+      );
   }
 
   #qualify(identity: VueProjectSemanticIdentity): boolean {

@@ -126,6 +126,8 @@ export class NativeAnalysisCache {
     this.configVersion = config.configVersion;
     this.configModules = config.configModules;
     this.previous = config.previous;
+    const startup =
+      config.startup?.snapshot === this.previous ? config.startup : undefined;
     this.#records = new ScopedAnalysisRecords(this.previous);
     this.previousOrigin = config.previousOrigin ?? 'unknown';
     this.sourceConfigProjections = new SourceConfigProjectionCache({
@@ -149,9 +151,13 @@ export class NativeAnalysisCache {
       config.liveConfigTimes,
     );
     this.epoch = new EpochInputs(this.inputs);
-    observePreviousVueBytes(state, this.inputs);
+    observePreviousVueBytes(state, this.inputs, startup?.vueToolCandidates);
     this.inputs.validatePrevious();
-    this.invalidation = new AnalysisInvalidation(this.previous, this.inputs);
+    this.invalidation = new AnalysisInvalidation(
+      this.previous,
+      this.inputs,
+      startup?.importerVersions,
+    );
     this.#resolutions = new ResolutionQueries({
       records: this.#records.borrowed.queries,
       write: (id, value, isBorrowed) =>
@@ -183,7 +189,7 @@ export class NativeAnalysisCache {
     this.runtimeQueries = this.#runtimeResolutions.records;
     this.retainedQueryIds = this.#resolutions.retained;
     this.#contexts = new NativeContextRecords(this);
-    this.vue = new VueAnalysisRecords(this);
+    this.vue = new VueAnalysisRecords(this, startup?.vueModuleContexts);
   }
 
   #recordProject(id: string, record: ProjectRecord): void {

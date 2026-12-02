@@ -232,6 +232,20 @@ export interface AnalysisSnapshot {
   moduleProjections: Record<string, ModuleProjectionRecord>;
 }
 
+export type ImporterSourceVersion = readonly [
+  id: string,
+  importer: Pick<ImporterRecord, 'filePath' | 'sourceVersion'>,
+];
+
+export interface StoredSnapshotStartup {
+  readonly snapshot: AnalysisSnapshot;
+  readonly vueToolCandidates: ReadonlySet<string>;
+  readonly importerVersions: readonly ImporterSourceVersion[];
+  readonly vueModuleContexts: ReadonlyMap<string, string>;
+}
+
+export type CaptureStoredStartup = (startup: StoredSnapshotStartup) => void;
+
 export interface AnalysisCacheMetrics extends Record<string, number> {
   probes: number;
   probeMs: number;

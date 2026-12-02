@@ -5,12 +5,12 @@ import {
   type ResolvedConfigProjection,
   restoreResolvedConfig,
 } from '../../checker/resolved-config';
-import { readAnalysisRecord } from './analysis-record-origin';
 import type {
   AnalysisSnapshot,
   DiscoveryRecord,
   SourceConfigAuthority,
   SourceConfigProjectionRecord,
+  SourceConfigRecord,
 } from './contracts';
 import { decodeData, encodeData } from './data-codec';
 import { EpochInputReplay, EpochInputs } from './epoch-inputs';
@@ -194,8 +194,12 @@ export class SourceConfigProjectionCache {
     }
   }
 
+  #retainPreviousConfig(file: string): SourceConfigRecord | undefined {
+    return this.#previous?.sourceConfigs?.[file];
+  }
+
   recordAuthority(file: string, authority: SourceConfigAuthority): boolean {
-    const prior = readAnalysisRecord(this.#previous?.sourceConfigs, file);
+    const prior = this.#retainPreviousConfig(file);
     const current = this.#records[file];
     this.#records[file] = {
       authority,
@@ -228,7 +232,7 @@ export class SourceConfigProjectionCache {
   ): { value: ResolvedConfigProjection; reads: EpochInputs } | undefined {
     const file = request.configPath;
     const target = this.#records[file];
-    const prior = readAnalysisRecord(this.#previous?.sourceConfigs, file);
+    const prior = this.#retainPreviousConfig(file);
     if (
       target === undefined ||
       prior === undefined ||
@@ -291,7 +295,7 @@ export class SourceConfigProjectionCache {
       observations,
     );
     target.projections[key] = retainData(
-      readAnalysisRecord(this.#previous?.sourceConfigs, file)?.projections[key],
+      this.#retainPreviousConfig(file)?.projections[key],
       { data, reads: observations, integrity },
     );
     return true;
@@ -301,10 +305,7 @@ export class SourceConfigProjectionCache {
     return Object.fromEntries(
       Object.entries(this.#records).map(([file, record]) => [
         file,
-        retainData(
-          readAnalysisRecord(this.#previous?.sourceConfigs, file),
-          record,
-        ),
+        retainData(this.#retainPreviousConfig(file), record),
       ]),
     );
   }
