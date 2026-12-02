@@ -1,9 +1,18 @@
 import { compareCodeUnits } from '#utils/collections';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { StoredSnapshotStartup } from '../core/analysis-cache/contracts';
 import { decodeData } from '../core/analysis-cache/data-codec';
+import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
+import { emptyRecords } from '../core/analysis-cache/snapshot-shards';
 import { decodeVueQuery } from '../core/analysis-cache/vue-schema';
+import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
 import { graphMeaning } from './helpers/native-meaning';
 import { toPortablePath, toPortableRelativePath } from './helpers/path';
 import {
@@ -106,6 +115,167 @@ function crossProjectFixture(options: { noLib?: boolean } = {}) {
 // Each case starts multiple real compiler processes. Keep room for Windows
 // startup and cold analysis while retaining the warm/forced-cold controls.
 describe('persistent Vue and mixed graph analysis', () => {
+  it('rechecks Vue tool bytes from another stored page and dirties changed Native importers', async () => {
+    const f = fixture({ noLib: true });
+    f.run();
+    const { header, configModules, ...rows } = f.snapshot();
+    const version = header.configVersion!;
+    const tool = f.path('tool.cjs');
+    const oldTime = 1_700_000_000;
+    f.write('tool.cjs', 'v1');
+    utimesSync(tool, oldTime, oldTime);
+    const seed = new NativeAnalysisCache(header.identity, undefined, version);
+    const dependency = seed.inputs.observe(tool, 'bytes');
+    const vue = Object.values(rows.vueContexts)[0]!;
+    vue.dependencies.push(dependency);
+    const ledger = emptyRecords();
+    ledger.inputs = { ...rows.inputs, ...seed.inputs.records };
+    const toolPage = emptyRecords();
+    toolPage.inputs[dependency.inputId] = ledger.inputs[dependency.inputId]!;
+    delete ledger.inputs[dependency.inputId];
+    rows.inputs = {};
+    const namespace = createLiminaArtifactNamespace({
+      rootDir: f.rootDir,
+      generation: 0,
+    });
+    const blocks = new AnalysisCacheBlocks(
+      namespace,
+      path.join(namespace.rootDir, 'cache', 'off-ledger'),
+    );
+    const { index } = await blocks.write({
+      header,
+      configModules,
+      projectScopes: ['graph', 'tool'],
+      readScope: (scope) =>
+        scope === null ? ledger : scope === 'graph' ? rows : toolPage,
+    });
+    function open(scopes?: ReadonlySet<string>) {
+      let startup: StoredSnapshotStartup | undefined;
+      const previous = openStoredAnalysisSnapshot(
+        index,
+        (reference) => blocks.read(reference, 'read-block'),
+        header.identity,
+        version,
+        {
+          filter: { scopes },
+          captureStartup: (value) => {
+            startup = value;
+          },
+        },
+      );
+      return { previous, startup };
+    }
+    expect(open(new Set(['graph']))).toEqual({
+      previous: undefined,
+      startup: undefined,
+    });
+    f.write('tool.cjs', 'v2');
+    utimesSync(tool, oldTime, oldTime);
+    const source = f.path('native/src/index.ts');
+    f.write('native/src/index.ts', 'export const native = 2;');
+    const changedTime = (header.baselineTime! + 2000) / 1000;
+    utimesSync(source, changedTime, changedTime);
+    const { previous, startup } = open();
+    const optimized = new NativeAnalysisCache(header.identity, previous, {
+      configVersion: version,
+      startup,
+    });
+    const ordinary = new NativeAnalysisCache(
+      header.identity,
+      open().previous,
+      version,
+    );
+    expect(startup?.vueToolCandidates.has(dependency.inputId)).toBe(true);
+    expect(optimized.inputs.toolchainChanged).toBe(true);
+    expect(optimized.inputs.records).toEqual(ordinary.inputs.records);
+    const importer = Object.entries(rows.importers).find(
+      ([, row]) => row.filePath === source,
+    )!;
+    expect(optimized.invalidation.syntaxDirty.has(importer[0])).toBe(true);
+    expect(optimized.invalidation.syntaxDirty).toEqual(
+      ordinary.invalidation.syntaxDirty,
+    );
+    const reopened = open().previous!;
+    const exposed = Object.values(reopened.vueContexts).find((row) =>
+      row.dependencies.some(({ inputId }) => inputId === dependency.inputId),
+    )!;
+    exposed.dependencies = exposed.dependencies.filter(
+      ({ inputId }) => inputId !== dependency.inputId,
+    );
+    const separate = new NativeAnalysisCache(header.identity, reopened, {
+      configVersion: version,
+      startup,
+    });
+    expect(separate.inputs.toolchainChanged).toBe(false);
+    expect(separate.inputs.records[dependency.inputId]?.version).toBe(
+      dependency.expectedVersion,
+    );
+  });
+
+  it('observes a Vue tool dependency added to the same admitted snapshot before handoff', () => {
+    const f = fixture({ noLib: true });
+    const tool = f.path('additional-tool.cjs');
+    const oldTime = 1_700_000_000;
+    f.write('additional-tool.cjs', 'v1');
+    utimesSync(tool, oldTime, oldTime);
+    const seed = new NativeAnalysisCache('handoff');
+    const dependency = seed.inputs.observe(tool, 'bytes');
+    const source = (name: string) =>
+      JSON.stringify(new URL(`../${name}.ts`, import.meta.url).href);
+    f.write(
+      'handoff.mjs',
+      `
+      import { loadConfig } from ${source('config/loader')};
+      import { createLiminaArtifactNamespace } from ${source('domain/artifacts/namespace')};
+      import { AnalysisCacheController } from ${source('preflight/analysis-cache')};
+      import { utimesSync, writeFileSync } from 'node:fs';
+      const config = await loadConfig({ configPath: ${JSON.stringify(f.path('limina.config.mjs'))} });
+      const namespace = createLiminaArtifactNamespace({ rootDir: config.rootDir, generation: 0 });
+      const controller = new AnalysisCacheController(config, namespace);
+      const previous = controller.cache.previous;
+      const dependency = ${JSON.stringify(dependency)};
+      const tool = ${JSON.stringify(tool)};
+      controller.cache.packageScopes = previous.header.packageScopes;
+      await controller.analyze({ analyze: async () => {}, refresh: () => controller.refresh() });
+      const vue = Object.values(previous.vueContexts)[0];
+      const wasDependency = vue.dependencies.some(input => input.inputId === dependency.inputId);
+      const before = controller.cache.inputs.toolchainChanged;
+      vue.dependencies.push(dependency);
+      writeFileSync(tool, 'v2');
+      utimesSync(tool, ${oldTime}, ${oldTime});
+      controller.refresh('producer-handoff');
+      const version = controller.cache.inputs.records[dependency.inputId]?.version;
+      console.log(JSON.stringify({
+        before,
+        wasDependency,
+        same: controller.cache.previous === previous,
+        changed: controller.cache.inputs.toolchainChanged,
+        newVersion: version !== undefined && version !== dependency.expectedVersion,
+      }));
+    `,
+    );
+    f.run();
+    const snapshot = f.snapshot();
+    Object.assign(snapshot.inputs, seed.inputs.records);
+    f.writeSnapshot(snapshot);
+    const output = execFileSync(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
+        f.path('handoff.mjs'),
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(JSON.parse(output.trim())).toEqual({
+      before: false,
+      wasDependency: false,
+      same: true,
+      changed: true,
+      newVersion: true,
+    });
+  });
+
   it('reuses qualified Vue module requests after a source edit but expires them on a config touch', () => {
     const f = fixture();
     const cold = f.run();

@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isAnalysisRecord } from './analysis-record-origin';
-import type { AnalysisSnapshot, ConfigModuleSnapshot } from './contracts';
+import type {
+  AnalysisSnapshot,
+  CaptureStoredStartup,
+  ConfigModuleSnapshot,
+  StoredSnapshotStartup,
+} from './contracts';
 import { ANALYSIS_ADAPTER, ANALYSIS_SCHEMA } from './contracts';
 import type { NativeAnalysisCache } from './native-cache';
 import { PagedAnalysisRecords } from './paged-analysis-records';
@@ -21,6 +26,7 @@ import {
   snapshotGroups,
   type SnapshotScopes,
 } from './snapshot-shards';
+import { SnapshotStartupRecords } from './snapshot-startup';
 
 export function currentSnapshotRecords(
   cache: NativeAnalysisCache,
@@ -118,14 +124,17 @@ export function snapshotPublication(
 // The consumer epoch owns a detached candidate even before a durable publish.
 export function invocationSnapshot(
   cache: NativeAnalysisCache,
+  captureStartup?: CaptureStoredStartup,
 ): AnalysisSnapshot {
   const source = snapshotPublication(cache);
+  const startup = captureStartup && new SnapshotStartupRecords();
   const pages = new Map<string | null, PackedInvocationData>();
   const records = new PagedAnalysisRecords((scope) =>
     unpackInvocationData(pages.get(scope)!),
   );
   for (const scope of [...source.projectScopes, null]) {
     const rows = cloneAnalysisRecords(source.readScope(scope), true);
+    startup?.collect(rows);
     pages.set(scope, packInvocationData(rows));
     records.register(
       scope,
@@ -134,12 +143,14 @@ export function invocationSnapshot(
       ),
     );
   }
-  return records.snapshot(
+  const snapshot = records.snapshot(
     structuredClone({
       header: source.header,
       configModules: source.configModules,
     }),
   );
+  if (startup !== undefined) captureStartup?.({ snapshot, ...startup });
+  return snapshot;
 }
 
 export function snapshotModel(cache: NativeAnalysisCache): AnalysisSnapshot {
@@ -185,6 +196,7 @@ function hasCompleteConfigModules(snapshot: AnalysisSnapshot): boolean {
   return snapshot.configModules?.complete ?? false;
 }
 export interface ConfigCacheOptions {
+  startup?: StoredSnapshotStartup;
   previousOrigin?: CacheOrigin;
   liveConfigTimes?: ReadonlyMap<string, number>;
   configVersion?: string;

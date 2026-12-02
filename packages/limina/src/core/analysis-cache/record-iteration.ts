@@ -12,7 +12,7 @@ export function registerAnalysisRecordScan<T>(
 
 export function* analysisRecordEntries<T>(
   table: Record<string, T>,
-): IterableIterator<readonly [string, T]> {
+): Generator<readonly [string, T], void> {
   const scan = scans.get(table) as Scan<T> | undefined;
   if (scan !== undefined) {
     yield* scan();

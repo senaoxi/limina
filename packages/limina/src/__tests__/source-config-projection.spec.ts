@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { stat, utimes, writeFile } from 'node:fs/promises';
 import ts from 'typescript';
 import { afterEach, expect, test } from 'vitest';
@@ -7,12 +8,20 @@ import type {
   SourceConfigAuthority,
 } from '../core/analysis-cache/contracts';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { PagedAnalysisRecords } from '../core/analysis-cache/paged-analysis-records';
+import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
+import { emptySnapshot } from '../core/analysis-cache/snapshot-records';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
+import { emptyRecords } from '../core/analysis-cache/snapshot-shards';
 import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
-import { roundTripAnalysisSnapshot } from './helpers/analysis-snapshot';
+import {
+  analysisBlockPath,
+  roundTripAnalysisSnapshot,
+  writeStoredAnalysisSnapshot,
+} from './helpers/analysis-snapshot';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { toPortableRelativePaths } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
@@ -44,6 +53,7 @@ async function fixture(input: Record<string, string> = {}) {
   const configPath = files.path('tsconfig.json');
   async function invoke(input?: {
     previous?: AnalysisSnapshot;
+    sourceConfigs?: readonly string[];
     authority?: SourceConfigAuthority;
     extraFileExtensions?: readonly ts.FileExtensionInfo[];
     virtualFiles?: ReadonlyMap<string, string>;
@@ -60,18 +70,24 @@ async function fixture(input: Record<string, string> = {}) {
             { directory: files.root, name: manifest.name, manifest },
           ],
         });
+        const sourceConfigs = input?.sourceConfigs ?? [configPath];
         cache.observePackageScopes(
           new WorkspaceRegionPathIndex(context),
-          [configPath],
+          sourceConfigs,
           [],
         );
-        if (input?.authority === undefined)
-          cache.recordBundledSourceConfigAuthority({
-            configPath,
-            ...nativeAuthority,
-          });
-        else
-          cache.recordSourceConfigAuthority({ configPath, ...input.authority });
+        for (const sourceConfig of sourceConfigs) {
+          if (input?.authority === undefined)
+            cache.recordBundledSourceConfigAuthority({
+              configPath: sourceConfig,
+              ...nativeAuthority,
+            });
+          else
+            cache.recordSourceConfigAuthority({
+              configPath: sourceConfig,
+              ...input.authority,
+            });
+        }
         return parseTypeScriptCommandLine({
           extraFileExtensions: input?.extraFileExtensions,
           parseOptions: {
@@ -140,18 +156,69 @@ test('adopts an unchanged projection with a fresh compiler AST and current autho
   expect(ts.isExpressionStatement(warmAst.statements[0])).toBe(true);
 });
 
-test('rejects an inherited config change when its mtime is restored', async () => {
-  const f = await fixture();
-  const cold = await f.seed();
+test('reuses visited config rows after their project pages have been evicted', () => {
+  const configs = ['app', 'web', 'node'];
+  const authority: SourceConfigAuthority = {
+    family: 'typescript',
+    source: 'baseline',
+    provider: 'native',
+    toolchain: 'fixture',
+  };
+  const decoded: string[] = [];
+  const pages = new PagedAnalysisRecords((scope) => {
+    const rows = emptyRecords();
+    if (scope !== null) {
+      decoded.push(scope);
+      rows.sourceConfigs[scope] = { authority, projections: {} };
+    }
+    return rows;
+  });
+  for (const file of configs) pages.register(file, { sourceConfigs: [file] });
+  const previous = pages.snapshot(emptySnapshot('source-config', 'fixture'));
+  const cache = new NativeAnalysisCache('source-config', previous, 'fixture');
+  const visit = () =>
+    configs.map((file) =>
+      cache.sourceConfigProjections.recordAuthority(file, authority),
+    );
+  expect(visit()).toEqual([true, true, true]);
+  expect(decoded).toEqual(configs);
+  decoded.length = 0;
+  expect(visit()).toEqual([true, true, true]);
+  expect(decoded).toEqual([]);
+});
+
+test('rechecks inherited config bytes after visiting other persisted config pages', async () => {
+  const f = await fixture({
+    'base.json': '{"compilerOptions":{"strict":true }}',
+    'tsconfig.web.json': '{}',
+    'tsconfig.node.json': '{}',
+  });
+  const sourceConfigs = [
+    f.configPath,
+    f.path('tsconfig.web.json'),
+    f.path('tsconfig.node.json'),
+  ];
   const base = f.path('base.json');
   await utimes(base, 1_700_000_000, 1_700_000_000);
-  const baseline = await f.invoke({ previous: cold.persisted });
+  const cold = await f.invoke({ sourceConfigs });
+  const index = f.path('index.liminainfo');
+  writeStoredAnalysisSnapshot(index, cold.cache.snapshot());
+  const previous = openStoredAnalysisSnapshot(
+    JSON.parse(readFileSync(index, 'utf8')),
+    (block) => readFileSync(analysisBlockPath(index, block)),
+    'source-config',
+    'fixture',
+  );
+  const baseline = await f.invoke({ previous, sourceConfigs });
   expect(baseline.cache.metrics.resolvedConfigProjectionHits).toBe(1);
-  const previous = await stat(base);
-  await writeFile(base, JSON.stringify({ compilerOptions: { strict: false } }));
-  await utimes(base, previous.atime, previous.mtime);
-  expect((await stat(base)).mtimeMs).toBe(previous.mtimeMs);
-  const changed = await f.invoke({ previous: cold.persisted });
+  expect(baseline.project.parsed.options.strict).toBe(true);
+  const before = await stat(base);
+  await writeFile(base, '{"compilerOptions":{"strict":false}}');
+  await utimes(base, before.atime, before.mtime);
+  const after = await stat(base);
+  expect(after.size).toBe(before.size);
+  expect(after.mtimeMs).toBe(before.mtimeMs);
+  const changed = await f.invoke({ previous, sourceConfigs });
   expect(changed.cache.metrics.resolvedConfigProjectionHits).toBe(0);
   expect(changed.cache.metrics.resolvedConfigParses).toBe(1);
   expect(changed.project.parsed.options.strict).toBe(false);

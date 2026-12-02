@@ -9,6 +9,7 @@ import { isAnalysisRecord } from '../core/analysis-cache/analysis-record-origin'
 import {
   AnalysisInputDriftError,
   type AnalysisSnapshot,
+  type CaptureStoredStartup,
 } from '../core/analysis-cache/contracts';
 import { analysisHash } from '../core/analysis-cache/identity';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
@@ -321,10 +322,15 @@ export class AnalysisCacheStore {
   #decodeSnapshot(
     bytes: Buffer | undefined,
     shouldRestore: boolean,
-    options?: { physicalLookup?: string; skipCode?: string },
+    options?: {
+      physicalLookup?: string;
+      skipCode?: string;
+      captureStartup?: CaptureStoredStartup;
+    },
   ): AnalysisSnapshot | undefined {
     const decoder = new AnalysisSnapshotDecoder({
       ...this.#options,
+      captureStartup: options?.captureStartup,
       metrics: this.#diagnosticMetrics,
       readBlock: (reference) => {
         const start =
@@ -374,10 +380,13 @@ export class AnalysisCacheStore {
   refresh(
     cache: NativeAnalysisCache,
     reason?: 'producer-handoff',
+    captureStartup?: CaptureStoredStartup,
   ): AnalysisSnapshot | undefined {
     this.admissionDecision = undefined;
     if (this.#publishedIndex !== undefined) {
-      const committed = this.#decodeSnapshot(this.#publishedIndex, true);
+      const committed = this.#decodeSnapshot(this.#publishedIndex, true, {
+        captureStartup,
+      });
       this.#publishedIndex = undefined;
       this.candidateOrigin = 'invocation-memory';
       return committed;
@@ -405,12 +414,14 @@ export class AnalysisCacheStore {
     const previous =
       canReuseBaseline || cache.isUnchanged()
         ? cache.previous!
-        : invocationSnapshot(cache);
+        : invocationSnapshot(cache, captureStartup);
     this.candidateOrigin =
       previous === cache.previous ? cache.previousOrigin : 'invocation-memory';
     return previous;
   }
-  read(options: { restore?: boolean } = {}): AnalysisSnapshot | undefined {
+  read(
+    options: { restore?: boolean; captureStartup?: CaptureStoredStartup } = {},
+  ): AnalysisSnapshot | undefined {
     const start =
       this.#diagnosticMetrics === undefined ? undefined : performance.now();
     this.#hasBaseline = true;
@@ -437,6 +448,7 @@ export class AnalysisCacheStore {
     // A forced cold start still needs the physical publication baseline.
     const shouldRestore = options.restore !== false;
     const snapshot = this.#decodeSnapshot(bytes, shouldRestore, {
+      captureStartup: options.captureStartup,
       physicalLookup,
       skipCode: shouldRestore ? undefined : 'force-skip-restore',
     });

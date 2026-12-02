@@ -5,12 +5,14 @@ import { currentProfile } from '../application/analysis/observability';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import {
   AnalysisInputDriftError,
-  type AnalysisSnapshot,
+  type StoredSnapshotStartup,
 } from '../core/analysis-cache/contracts';
 import type { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { cacheCause } from '../core/analysis-cache/profile-decisions';
+import { hasStoredNativeBindings } from '../core/analysis-cache/snapshot-schema';
 import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-shards';
+import { refreshStoredStartup } from '../core/analysis-cache/snapshot-startup';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { analysisCacheIdentity } from './analysis-cache-identity';
 import { AnalysisCacheStore } from './analysis-cache-store';
@@ -30,6 +32,10 @@ export class AnalysisCacheController {
   readonly #force: boolean;
   readonly #configVersion: string | undefined;
   readonly #completedMetrics: Record<string, number> = {};
+  #storedImporters?: Pick<
+    StoredSnapshotStartup,
+    'snapshot' | 'importerVersions'
+  >;
   cache: NativeAnalysisCache;
 
   constructor(
@@ -68,29 +74,51 @@ export class AnalysisCacheController {
       metrics: options.metrics,
       configuration: this.#configuration,
     });
-    this.cache = this.#createCache();
-  }
-
-  #createCache(): NativeAnalysisCache {
-    const cache = this.#cacheFromCandidate(
-      this.#store.read({ restore: !this.#force }),
-    );
+    this.cache = this.#openCache();
     if (this.#configVersion === undefined)
-      cache.fallback('configuration-version-unknown');
-    return cache;
+      this.cache.fallback('configuration-version-unknown');
   }
 
-  #cacheFromCandidate(
-    candidate: AnalysisSnapshot | undefined,
-    liveConfigTimes?: ReadonlyMap<string, number>,
-  ) {
+  #openCache(
+    previous?: NativeAnalysisCache,
+    reason?: 'producer-handoff',
+  ): NativeAnalysisCache {
+    let startup: StoredSnapshotStartup | undefined;
+    const captureStartup = (value: StoredSnapshotStartup) => {
+      startup = value;
+    };
+    // A refresh after analysis must preserve the original writer's physical baseline.
+    const candidate =
+      previous !== undefined && this.#analyzed
+        ? this.#store.refresh(previous, reason, captureStartup)
+        : this.#store.read({ restore: !this.#force, captureStartup });
+    const stored = this.#storedImporters;
+    if (
+      startup === undefined &&
+      stored !== undefined &&
+      stored.snapshot === candidate
+    )
+      startup = refreshStoredStartup(candidate, stored.importerVersions);
     const admission = this.#store.admissionDecision;
     const cache = new NativeAnalysisCache(this.#store.identity, candidate, {
       configVersion: this.#configVersion,
       configModules: this.#configuration.snapshot(),
       previousOrigin: this.#store.candidateOrigin,
-      liveConfigTimes,
+      startup,
+      liveConfigTimes:
+        candidate !== undefined && candidate.header.baselineTime === undefined
+          ? previous?.inputs.configTimes()
+          : undefined,
     });
+    this.#storedImporters =
+      startup !== undefined &&
+      cache.previous === startup.snapshot &&
+      hasStoredNativeBindings(startup.snapshot)
+        ? {
+            snapshot: startup.snapshot,
+            importerVersions: startup.importerVersions,
+          }
+        : undefined;
     const profile = currentProfile();
     const basis = admission === undefined ? undefined : [admission];
     cache.snapshotDecision = profile?.decision(
@@ -169,19 +197,6 @@ export class AnalysisCacheController {
     for (const [kind, value] of Object.entries(this.cache.metrics))
       this.#completedMetrics[kind] = this.#totalMetric(kind, value);
   }
-  #refreshedCache(reason?: 'producer-handoff'): NativeAnalysisCache {
-    // A provider refresh may reuse validated in-memory data, but cannot renew
-    // the physical publication baseline of a writer that already analyzed.
-    const candidate = this.#analyzed
-      ? this.#store.refresh(this.cache, reason)
-      : this.#store.read({ restore: !this.#force });
-    return this.#cacheFromCandidate(
-      candidate,
-      candidate !== undefined && candidate.header.baselineTime === undefined
-        ? this.cache.inputs.configTimes()
-        : undefined,
-    );
-  }
   #reportConfigMetrics(metrics: AnalysisMetricsRecorder): void {
     for (const [kind, value] of Object.entries(this.#configuration.metrics))
       recordCacheMetric(metrics, `config-modules-${kind}`, value);
@@ -215,7 +230,7 @@ export class AnalysisCacheController {
   refresh(reason?: 'producer-handoff'): void {
     this.assertConfigurationStable();
     if (this.#metrics !== undefined) this.#completeMetrics();
-    this.cache = this.#refreshedCache(reason);
+    this.cache = this.#openCache(this.cache, reason);
     this.#managedOutputs.clear();
     this.#analyzed = false;
   }

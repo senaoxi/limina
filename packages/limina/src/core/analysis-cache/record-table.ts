@@ -196,17 +196,28 @@ function readObject(
   entries: readonly unknown[],
   shared: readonly unknown[],
 ): object {
-  const keys = new Set<string>();
-  const properties: [string, unknown][] = [];
+  const record: Record<string, unknown> = {};
   for (let index = 1; index < fields.length; index += 2) {
     const key = fields[index];
     if (typeof key !== 'string')
       throw new Error('Invalid cache record property.');
-    if (keys.has(key)) throw new Error('Duplicate cache record property.');
-    keys.add(key);
-    properties.push([key, readReference(fields[index + 1], entries, shared)]);
+    if (Object.hasOwn(record, key))
+      throw new Error('Duplicate cache record property.');
+    const value = readReference(fields[index + 1], entries, shared);
+    if (Object.hasOwn(Object.prototype, key)) {
+      const descriptor = {
+        __proto__: null,
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      };
+      Object.defineProperty(record, key, descriptor);
+    } else {
+      record[key] = value;
+    }
   }
-  return Object.fromEntries(properties);
+  return record;
 }
 function readOwnedEntry(
   value: unknown,

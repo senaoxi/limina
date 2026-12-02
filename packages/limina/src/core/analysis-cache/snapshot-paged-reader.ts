@@ -1,5 +1,5 @@
 import { readAnalysisRecord } from './analysis-record-origin';
-import type { AnalysisSnapshot } from './contracts';
+import type { AnalysisSnapshot, CaptureStoredStartup } from './contracts';
 import {
   type AnalysisPageKeys,
   PagedAnalysisRecords,
@@ -18,6 +18,7 @@ import {
   snapshotGroups,
   type SnapshotRecordGroups,
 } from './snapshot-shards';
+import { SnapshotStartupRecords } from './snapshot-startup';
 import { hasValidSnapshotRecords } from './snapshot-validation';
 
 type Group = keyof SnapshotRecordGroups;
@@ -52,12 +53,14 @@ function hasValidPages(
   scopes: Iterable<Scope>,
   read: (scope: Scope) => SnapshotRecordGroups,
   pages: PagedAnalysisRecords,
+  startup?: SnapshotStartupRecords,
 ): boolean {
   const ledger = pages.readScope(null);
   const outside: Scope[] = [];
   for (const scope of scopes) {
     const rows = scope === null ? ledger : read(scope);
     pages.register(scope, pageKeys(rows));
+    startup?.collect(rows, ledger.inputs);
     let hasOutsideLookup = false;
     const available = lookup((group, id) => {
       const row = Object.hasOwn(rows[group], id)
@@ -87,7 +90,10 @@ export function openStoredAnalysisSnapshot(
   read: (reference: AnalysisBlockReference) => Buffer,
   identity: string,
   version: string,
-  options?: { readonly filter?: AnalysisBlockReadFilter },
+  options?: {
+    readonly filter?: AnalysisBlockReadFilter;
+    captureStartup?: CaptureStoredStartup;
+  },
 ): AnalysisSnapshot | undefined {
   const root = parseAnalysisSnapshotRoot(value, identity);
   if (!root?.configModules.complete || root.header.configVersion !== version)
@@ -114,7 +120,13 @@ export function openStoredAnalysisSnapshot(
   const load = (scope: Scope): SnapshotRecordGroups =>
     parseStoredSnapshotRecords(source.read(blocks.get(scope)!));
   const pages = new PagedAnalysisRecords(load);
-  if (!hasValidPages(blocks.keys(), load, pages)) return undefined;
+  const startup = options?.captureStartup && new SnapshotStartupRecords();
+  if (!hasValidPages(blocks.keys(), load, pages, startup)) return undefined;
   readStorage = undefined;
-  return markStoredSnapshot(pages.snapshot(root, freezeStoredAnalysisRecords));
+  const snapshot = markStoredSnapshot(
+    pages.snapshot(root, freezeStoredAnalysisRecords),
+  );
+  if (startup !== undefined)
+    options?.captureStartup?.({ snapshot, ...startup });
+  return snapshot;
 }
