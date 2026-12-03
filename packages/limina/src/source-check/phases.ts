@@ -61,6 +61,7 @@ type TsconfigGovernancePhaseInput = Readonly<
     | 'core'
     | 'findings'
     | 'generatedGraph'
+    | 'readView'
     | 'workspaceLookup'
   >
 >;
@@ -80,7 +81,10 @@ async function runTsconfigGovernancePhase(
     ],
     findings: state.findings,
     generatedGraph: state.generatedGraph,
-    projectConfigCache: state.core.projectConfigs,
+    projectConfigCache:
+      state.readView?.queries === undefined
+        ? state.core.projectConfigs
+        : state.readView.projectConfigs,
     workspaceLookup: state.workspaceLookup,
   });
   state.checkItems.record('tsconfig governance');
@@ -121,7 +125,7 @@ type SourceImportAuthorityPhaseInput = Readonly<
     | 'findings'
     | 'packageOwners'
     | 'packages'
-    | 'projectFacts'
+    | 'collectProjectFacts'
     | 'rootPackage'
     | 'sourceProjectEntries'
     | 'workspaceLookup'
@@ -158,7 +162,7 @@ async function runSourceImportAuthorityPhase(
   addSourceImportProblems({
     checks: state.checks,
     config: state.config,
-    projectFacts: state.projectFacts,
+    projectFacts: await state.collectProjectFacts(),
     importAuthorityAllowRules,
     packages: state.packages,
     pathIndex: state.workspacePathIndex,
@@ -207,15 +211,9 @@ export async function prepareSourceCheck(
       graphRoute: state.graphRoute,
       projectPaths: state.projectPaths,
     });
-    await runTsconfigGovernancePhase({
-      checkItems: state.checkItems,
-      checks: state.checks,
-      config: state.config,
-      core: state.core,
-      findings: state.findings,
-      generatedGraph: state.generatedGraph,
-      workspaceLookup: state.workspaceLookup,
-    });
+    await (state.readView === undefined
+      ? runTsconfigGovernancePhase(state)
+      : state.readView.runWithInputs(() => runTsconfigGovernancePhase(state)));
   } catch (error) {
     return state.checkItems.failActive(error);
   }
@@ -238,7 +236,7 @@ export async function isFinishSourceCheckAnalysis(
       checkItems: state.checkItems,
       checks: state.checks,
       config: state.config,
-      projectFacts: state.projectFacts,
+      collectProjectFacts: state.collectProjectFacts,
       findings: state.findings,
       packageOwners: state.packageOwners,
       packages: state.packages,
@@ -250,6 +248,7 @@ export async function isFinishSourceCheckAnalysis(
   } catch (error) {
     return state.checkItems.failActive(error);
   }
+  await state.readView?.commitInputs();
   state.readView?.compare();
   return isFinishSourceCheck({
     checkItems: state.checkItems,
@@ -258,6 +257,7 @@ export async function isFinishSourceCheckAnalysis(
     findings: state.findings,
     options: state.options,
     preflight: state.preflight,
+    readView: state.readView,
     sourceIssues: state.sourceIssues,
     sourceProjectEntries: state.sourceProjectEntries,
   });

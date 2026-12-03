@@ -51,6 +51,7 @@ const analysis = (): DependencyAnalysisResult => ({
   complete: true,
   diagnostics: [],
   facts: [],
+  nativeEvidence: [],
   referenceValidation: { state: 'admitted', diagnostics: [] },
   candidate: { configPaths: ['A'], references: [], schedules: [] },
 });
@@ -99,10 +100,11 @@ it('retains large batches of Core facts and skips previously retained relations'
     specifier: './b',
   };
   const added = { ...prior, file: 'a2.ts' };
-  const run = coreCollectionRun(caches);
+  beginCoreCollection(caches, true);
+  const facts = coreCollectionRun(caches).facts!;
   result.facts.push(prior);
-  for (let index = 0; index < 150_000; index++) run.facts.push(added);
-  run.facts.push({ ...prior });
+  for (let index = 0; index < 150_000; index++) facts.push(added);
+  facts.push({ ...prior });
 
   finishAnalysisOutcome(result, caches, governance);
   finishAnalysisOutcome(result, caches, governance);

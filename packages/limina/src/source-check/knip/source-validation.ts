@@ -20,6 +20,8 @@ import {
 import { collectSourceKnipWorkspaceConfigs } from './workspace-config';
 
 interface KnipValidationOptions {
+  beforeAnalysis?: () => Promise<void>;
+  afterAnalysis?: () => Promise<void>;
   checks: CheckCounter;
   config: ResolvedLiminaConfig;
   generatedGraph: GeneratedTsconfigGraphResult;
@@ -77,6 +79,7 @@ async function runPreparedKnipAnalysis(options: {
   base: KnipValidationOptions;
   prepared: PreparedKnipAnalysis;
 }): Promise<void> {
+  await options.base.beforeAnalysis?.();
   const knipIssues = await collectKnipSourceIssues({
     analysisGroups: options.prepared.plan.analysisGroups,
     config: options.base.config,
@@ -87,6 +90,7 @@ async function runPreparedKnipAnalysis(options: {
     workspacePackages: options.base.workspacePackages,
     workspaceContext: options.base.workspaceContext,
   });
+  await options.base.afterAnalysis?.();
 
   addUnusedDependencyProblems({
     config: options.base.config,

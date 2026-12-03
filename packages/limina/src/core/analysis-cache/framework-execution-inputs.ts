@@ -10,6 +10,7 @@ import { currentProfile } from '../../application/analysis/observability';
 import { svelteSourceMembership } from '../../checker/svelte-source-membership';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import type {
+  FrameworkCapabilityDescriptor,
   GovernedSourceUnit,
   PreparedTsconfigGraph,
   SourceProject,
@@ -187,14 +188,25 @@ function collectConsumption(
     scope,
   );
 }
-function frameworkCapability(source: GovernedSourceUnit) {
+function frameworkCapability(
+  source: GovernedSourceUnit,
+): FrameworkCapabilityDescriptor | undefined {
   const [capability] = source.frameworkCapabilities;
+  if (capability === undefined || source.frameworkCapabilities.length !== 1)
+    return undefined;
+  const promotedChecker = source.frameworkPromotion?.checker;
+  if (
+    (promotedChecker === 'svelte-check' && capability.family === 'svelte') ||
+    (promotedChecker === 'astro' && capability.family === 'astro')
+  )
+    return capability.packageRootDir === source.packageRootDir
+      ? capability
+      : undefined;
   const projectRoot =
     source.astroSemanticProject?.seed.packageRootDir ??
     source.svelteSemanticProject?.packageRootDir;
-  return source.frameworkCapabilities.length === 1 &&
-    capability?.packageRootDir === projectRoot &&
-    capability?.family === source.semanticAuthority.family
+  return capability.packageRootDir === projectRoot &&
+    capability.family === source.semanticAuthority.family
     ? capability
     : undefined;
 }

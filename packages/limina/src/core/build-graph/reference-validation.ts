@@ -160,7 +160,7 @@ function validateReferences(
             `Incomplete checker build root: ${checker}: missing ${target}`,
           );
     }
-    if (workflowMode() === 'shadow' && diagnostics.length === 0)
+    if (workflowMode() !== 'legacy' && diagnostics.length === 0)
       retainStagedTopology(state, sources, files, graph);
     return {
       state: diagnostics.length > 0 ? 'denied' : 'admitted',

@@ -1,10 +1,11 @@
+import { workflowMode } from '#utils/workflow-mode';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { serialize } from 'node:v8';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { nativeContextInputReceipt } from '../analysis-cache/native-context-input-receipt';
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
-import { nativeAnalysisInputReceipt } from './native-analysis-payload';
 
 interface PageIdentity {
   readonly endpoint: string;
@@ -18,10 +19,14 @@ export interface EvidencePage extends PageIdentity {
   readonly workId: string;
 }
 
-type Purpose = 'source' | 'candidate' | 'execution' | 'projection';
+export type EvidencePurpose =
+  | 'source'
+  | 'candidate'
+  | 'execution'
+  | 'projection';
 
 export interface ReservedEvidenceLease {
-  readonly purpose: Purpose;
+  readonly purpose: EvidencePurpose;
   release(): void;
 }
 
@@ -51,6 +56,7 @@ export function bindEvidenceEntry(
   entry: NativeAnalysisEvidence,
   snapshot: NativeEvidenceSnapshot,
 ): void {
+  if (bindings.has(entry)) return;
   bindings.set(entry, {
     token: identity(snapshot),
     getter: Object.getOwnPropertyDescriptor(entry, 'snapshot')?.get,
@@ -66,7 +72,86 @@ function currentBinding(
   const property = Object.getOwnPropertyDescriptor(entry, 'snapshot');
   if (binding.getter !== undefined)
     return property?.get === binding.getter ? binding : undefined;
-  return tokens.get(property?.value) === binding.token ? binding : undefined;
+  const snapshot = property?.value as NativeEvidenceSnapshot | undefined;
+  return snapshot !== undefined && tokens.get(snapshot) === binding.token
+    ? binding
+    : undefined;
+}
+
+export function issuedInputReceipt(
+  entry: NativeAnalysisEvidence,
+): ReturnType<typeof nativeContextInputReceipt> {
+  const binding = currentBinding(entry);
+  if (binding === undefined) throw new Error('Unbound Native input receipt.');
+  return binding.receipt;
+}
+
+interface LocalRead {
+  readonly purpose: EvidencePurpose;
+  readonly tokens: ReadonlySet<object>;
+  readonly isCurrent: () => boolean;
+}
+
+const local = new AsyncLocalStorage<LocalRead>();
+
+function assertSynchronousResult(value: unknown): void {
+  if (value !== true) throw new Error('Invalid evidence result.');
+}
+
+export function withEntryEvidence(
+  entry: NativeAnalysisEvidence,
+  purpose: EvidencePurpose,
+  isValid: () => boolean,
+): void {
+  if (workflowMode() !== 'active' || local.getStore() !== undefined) {
+    assertSynchronousResult(isValid());
+    return;
+  }
+  const binding = currentBinding(entry);
+  if (binding === undefined) throw new Error('Unbound Native analysis entry.');
+  let isCurrent = true;
+  const scope: LocalRead = {
+    tokens: new Set([binding.token]),
+    purpose,
+    isCurrent: () => isCurrent,
+  };
+  try {
+    assertSynchronousResult(local.run(scope, isValid));
+    if (currentBinding(entry) !== binding)
+      throw new Error('Invalid evidence result.');
+  } finally {
+    isCurrent = false;
+  }
+}
+
+export function guardEvidenceQuery(
+  entry: NativeAnalysisEvidence,
+): (current: NativeAnalysisEvidence, purpose: EvidencePurpose) => void {
+  const scope = local.getStore();
+  const issued = bindings.get(entry);
+  if (
+    workflowMode() === 'active' &&
+    (issued === undefined || scope === undefined)
+  )
+    throw new Error(
+      'Unbound Native evidence query outside the reserved scope.',
+    );
+  let isUsed = false;
+  return (current: NativeAnalysisEvidence, purpose: EvidencePurpose): void => {
+    if (isUsed) throw new Error('Expired evidence query.');
+    isUsed = true;
+    if (
+      scope !== local.getStore() ||
+      (scope !== undefined &&
+        (issued === undefined ||
+          scope.purpose !== purpose ||
+          !scope.isCurrent() ||
+          !scope.tokens.has(issued.token)))
+    )
+      throw new Error('Evidence outside the reserved scope.');
+    if (currentBinding(current) !== issued)
+      throw new Error('Evidence entry changed after binding.');
+  };
 }
 
 function describe(snapshot: NativeEvidenceSnapshot): PageIdentity {
@@ -101,7 +186,7 @@ function describe(snapshot: NativeEvidenceSnapshot): PageIdentity {
 
 interface EvidenceRequest {
   readonly pages: readonly EvidencePage[];
-  readonly purpose: Purpose;
+  readonly purpose: EvidencePurpose;
   readonly signal?: AbortSignal;
 }
 
@@ -126,11 +211,12 @@ export class EvidenceReader {
 
   isBound(page: EvidencePage, entry: NativeAnalysisEvidence): boolean {
     const binding = currentBinding(entry);
-    return (
-      binding !== undefined &&
-      this.#pages.get(page) === binding.token &&
-      binding.receipt === nativeAnalysisInputReceipt(entry)
-    );
+    return binding !== undefined && this.#pages.get(page) === binding.token;
+  }
+
+  identifies(page: EvidencePage, snapshot: NativeEvidenceSnapshot): boolean {
+    const token = this.#pages.get(page);
+    return token !== undefined && token === tokens.get(snapshot);
   }
 
   register(workId: string, snapshot: NativeEvidenceSnapshot): EvidencePage {
@@ -190,9 +276,22 @@ export class EvidenceReader {
     const current = this.#reservation;
     if (current?.lease !== lease || current.borrowed)
       throw new Error('Invalid or nested evidence lease.');
+    if (local.getStore() !== undefined) {
+      this.#release(lease);
+      throw new Error('Nested synchronous evidence consumption.');
+    }
     current.borrowed = true;
+    const scope: LocalRead = {
+      purpose: lease.purpose,
+      tokens: new Set(
+        current.pages.values().map((page) => this.#pages.get(page)!),
+      ),
+      isCurrent: () => this.#reservation === current,
+    };
     try {
-      const isAccepted = isValid(
+      const isAccepted = local.run(
+        scope,
+        isValid,
         Object.freeze({
           matches: (page: EvidencePage, entry: NativeAnalysisEvidence) => {
             if (this.#reservation?.lease !== lease)

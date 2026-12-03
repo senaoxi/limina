@@ -26,17 +26,21 @@ export interface SourceGovernanceFacts {
   readonly projectFacts: ReadonlyMap<string, SourceProjectFacts>;
 }
 
-export async function prepareSourceProjectFacts(options: {
+interface SourceFactInputs {
   providers: AnalysisProviderSet;
   generatedGraph: GeneratedTsconfigGraphResult;
   graphRoute: CollectSourceGraphProjectExtensionsResult;
   workspaceLookup: WorkspaceLookupIndex;
   pathIndex: WorkspaceRegionPathIndex;
   rootDir: string;
-}): Promise<SourceGovernanceFacts> {
+}
+
+export function prepareSourceProjectEntries(
+  options: SourceFactInputs,
+): Promise<SourceProjectEntry[]> {
   const { providers, graphRoute, workspaceLookup } = options;
   providers.facts.requireProduct('resource');
-  const entries = await createSourceProjectEntries({
+  return createSourceProjectEntries({
     generatedGraph: options.generatedGraph,
     providers,
     workspaceLookup,
@@ -46,6 +50,13 @@ export async function prepareSourceProjectFacts(options: {
       .sort(compareCodeUnits),
     projectContextsByPath: graphRoute.projectContextsByPath,
   });
+}
+
+export async function collectSourceProjectFacts(
+  options: SourceFactInputs,
+  entries: readonly SourceProjectEntry[],
+): Promise<ReadonlyMap<string, SourceProjectFacts>> {
+  const { providers, workspaceLookup } = options;
   const workspaceSourceBoundary = providers.facts.hasWorkspaceSourceBoundary()
     ? providers.facts.getWorkspaceSourceBoundary()
     : createWorkspaceSourceBoundaryFromProjects(entries, {
@@ -102,5 +113,15 @@ export async function prepareSourceProjectFacts(options: {
   } finally {
     resourceCollector.dispose();
   }
-  return { entries, projectFacts: result };
+  return result;
+}
+
+export async function prepareSourceProjectFacts(
+  options: SourceFactInputs,
+): Promise<SourceGovernanceFacts> {
+  const entries = await prepareSourceProjectEntries(options);
+  return {
+    entries,
+    projectFacts: await collectSourceProjectFacts(options, entries),
+  };
 }

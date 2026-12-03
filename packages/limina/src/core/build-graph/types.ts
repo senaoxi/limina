@@ -29,6 +29,7 @@ import type { SourceConfigCandidate } from './auto-checker-types';
 import type {
   CheckerOwnershipPlan,
   LockedSemanticAuthority,
+  TypeConfigOwnershipState,
 } from './checker-ownership-types';
 import type {
   GeneratedKnipPackageConfig,
@@ -153,6 +154,7 @@ export type PreparedTsconfigGraph =
 
 export interface PrepareGeneratedTsconfigGraphOptions {
   coreAnalysisWork?: string;
+  retainCoreRelations?: boolean;
   precomputedCheckerSelection?: ObservedCheckerSelection;
   producerBuildReceipt?: ProducerBuildReceipt;
   artifactNamespace: LiminaArtifactNamespace;
@@ -182,6 +184,7 @@ export interface SourceProject {
   context: CheckerProjectParseContext;
   dtsConfigPath: string;
   fileNames: string[];
+  frameworkPromotion?: TypeConfigOwnershipState['frameworkPromotion'];
   graphRules: string[];
   ownedFileNames: string[];
   outputConfigPath: string;
@@ -232,6 +235,7 @@ export interface GovernedSourceUnit {
   declarationFileNames: string[];
   declarationReferences: Set<string>;
   frameworkCapabilities: FrameworkCapabilityDescriptor[];
+  frameworkPromotion?: TypeConfigOwnershipState['frameworkPromotion'];
   ownedFileNames: string[];
   packageRootDir: string;
   primaryCheckerName: ResolvedCheckerConfig['name'];

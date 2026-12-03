@@ -1,4 +1,8 @@
 import { isSourceKnipEnabled } from '#config/runner';
+import { observeAnalysisRead } from '#utils/analysis-input';
+import { digestFile } from '#utils/file-digest';
+import path from 'pathe';
+import { assertObservedGraphInputsStable } from '../../core/analysis-cache/execution-inputs';
 import type { SourceCheckState } from '../run-state';
 import { addKnipBackedSourceProblems } from './source-validation';
 
@@ -13,12 +17,70 @@ type KnipSourcePhaseInput = Readonly<
     | 'options'
     | 'ownerModuleSets'
     | 'packages'
+    | 'readView'
+    | 'sourceProjectEntries'
     | 'workspacePathIndex'
     | 'sourceIssues'
     | 'workspaceContext'
     | 'workspaceDependencyDeclarations'
   >
 >;
+
+function knipInputDigest(file: string): string | undefined {
+  try {
+    return digestFile(file).hash;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'code' in error &&
+      ['ENOENT', 'ENOTDIR'].includes(String(error.code))
+    )
+      return undefined;
+    throw error;
+  }
+}
+
+function observeKnipInputs(state: KnipSourcePhaseInput): void {
+  const root = state.workspaceContext.workspaceRootDir;
+  const paths = new Set([
+    ...state.sourceProjectEntries.flatMap((entry) => [
+      entry.project.configPath,
+      ...entry.fileNames,
+    ]),
+    ...state.workspaceContext.descriptorCandidates.map((entry) => entry.path),
+    ...state.packages.flatMap((owner) => [
+      path.join(owner.directory, 'package.json'),
+      path.join(owner.directory, '.gitignore'),
+    ]),
+    ...[
+      '.gitignore',
+      'pnpm-lock.yaml',
+      'package-lock.json',
+      'yarn.lock',
+      'bun.lock',
+      'bun.lockb',
+    ].map((file) => path.join(root, file)),
+  ]);
+  for (const file of paths) {
+    const read = () => knipInputDigest(file);
+    observeAnalysisRead({
+      path: file,
+      key: JSON.stringify(['knip-input', file]),
+      value: read(),
+      read,
+    });
+  }
+}
+
+async function assertKnipInputsStable(
+  state: KnipSourcePhaseInput,
+): Promise<void> {
+  const view = state.readView;
+  if (view?.queries === undefined) return;
+  view.assertCurrent();
+  await assertObservedGraphInputsStable(state.generatedGraph);
+  await view.assertInputsStable();
+}
 
 export async function runKnipSourcePhase(
   state: KnipSourcePhaseInput,
@@ -29,7 +91,15 @@ export async function runKnipSourcePhase(
   }
   state.checkItems.start('knip source usage');
   try {
+    const view = state.readView;
     await addKnipBackedSourceProblems({
+      ...(view?.queries !== undefined && {
+        beforeAnalysis: async () => {
+          view.runWithInputs(() => observeKnipInputs(state));
+          await assertKnipInputsStable(state);
+        },
+        afterAnalysis: () => assertKnipInputsStable(state),
+      }),
       checks: state.checks,
       config: state.config,
       findings: state.findings,

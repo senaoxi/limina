@@ -15,8 +15,10 @@ import {
   archivedNativeAnalysisEntry,
   type ArchivedNativeSnapshot,
   isSameNativeAnalysisSnapshot,
+  nativeQueries,
   packUnpublishedOutputEvidence,
 } from './native-analysis-payload';
+import { inactiveObligationIds } from './native-evidence-queries';
 import type { DependencyAnalysisResult } from './types';
 
 export interface NativeAnalysisEvidence {
@@ -36,7 +38,6 @@ export function archiveNativeAnalysisEntry(
   collection: NativeCollectionStatus,
 ): NativeAnalysisEvidence {
   const entry = archivedNativeAnalysisEntry(archive, collection, snapshot);
-  if (workflowMode() === 'shadow') bindEvidenceEntry(entry, snapshot);
   archivedEntries.set(entry, archive);
   return entry;
 }
@@ -116,7 +117,8 @@ export function retainNativeAnalysis(
     collection: collected,
     referenceProjection: projectNativeReferences(snapshot),
   };
-  if (workflowMode() === 'shadow') bindEvidenceEntry(entry, snapshot);
+  if (packed === undefined && workflowMode() !== 'legacy')
+    bindEvidenceEntry(entry, snapshot);
   analysis.nativeEvidence.push(entry);
   analysis.complete &&=
     effectiveNativeCollection(analysis, () => snapshot, collected)
@@ -159,7 +161,7 @@ export function mergeNativeAnalysis(
  * Program only. Failures and unbound gaps retain their original meaning. */
 export function effectiveNativeCollection(
   analysis: DependencyAnalysisResult,
-  readSnapshot: () => NativeEvidenceSnapshot,
+  evidence: (() => NativeEvidenceSnapshot) | NativeAnalysisEvidence,
   collected: NativeCollectionStatus,
 ): NativeCollectionStatus {
   if (
@@ -170,12 +172,11 @@ export function effectiveNativeCollection(
     return collected;
   const inactive = new Set(analysis.inactiveDeclarationRequests);
   const unknown = new Set(collected.undeterminedObligationIds);
-  for (const obligation of readSnapshot().obligations)
-    if (
-      obligation.requestIds.length > 0 &&
-      obligation.requestIds.every((id) => inactive.has(id))
-    )
-      unknown.delete(obligation.id);
+  const withdrawn =
+    typeof evidence === 'function'
+      ? inactiveObligationIds(evidence(), inactive)
+      : nativeQueries.inactiveObligations(evidence, inactive);
+  for (const id of withdrawn) unknown.delete(id);
   const boundaries = collected.relationBoundaryIds.filter(
     (id) => !inactive.has(id),
   );

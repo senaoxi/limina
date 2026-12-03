@@ -34,6 +34,7 @@ import {
   declarationPackageFiles,
   validateDeclarationPackageFormat,
 } from './declaration-package-format';
+import { recordDeclarationEndpointWork } from './endpoint-work';
 import {
   implementationReferenceInputs,
   validateImplementationMappings,
@@ -43,8 +44,8 @@ import {
   moduleProjectionInputs,
   validateModuleProjection,
 } from './module-projection';
+import { nativeEvidenceEntries } from './native-analysis-payload';
 import { replayNativeDeclarationRequests } from './native-declaration-replay';
-import { recordDeclarationEndpointWork } from './shadow-endpoint-work';
 import type {
   DependencyAnalysisResult,
   GeneratedDependencyEdge,
@@ -445,7 +446,7 @@ function validateProject(
             candidate,
             seeds,
             selected,
-            nativeEvidence: input.analysis.nativeEvidence ?? [],
+            nativeEvidence: nativeEvidenceEntries(input.analysis),
             lookupMapping: referenceMap.lookup,
             fileKey: key,
           });

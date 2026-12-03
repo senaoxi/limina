@@ -3,7 +3,11 @@ import { isBuildGraphConfigPath } from '#core/tsconfig/actions';
 import path from 'pathe';
 import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
 import { measureTaskProgress } from '../execution/progress';
-import { withShadowTaskReadView } from '../preflight/task-read-view';
+import { withPreflight } from '../preflight/resolve';
+import {
+  type CaptureTaskReadView,
+  withTaskReadView,
+} from '../preflight/task-read-view';
 import {
   addAllowlistCoverage,
   addAllowlistFindings,
@@ -42,7 +46,10 @@ import { addDuplicateTypecheckOwnershipFindings } from './typecheck-ownership';
 export type { RunProofCheckOptions } from './runner-types';
 
 function proofProjectConfigs(state: ProofRunState) {
-  const cache = state.preflight.providers.projectConfigs;
+  const cache =
+    state.readView?.queries === undefined
+      ? state.preflight.providers.projectConfigs
+      : state.readView.projectConfigs;
   state.readView?.observeProjectConfigs(cache);
   return cache;
 }
@@ -210,7 +217,7 @@ function addCoverageFindings(options: {
 async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
   const sourceFiles = await state.checkItems.observe(
     'expected source files',
-    () => state.preflight.ensureExpectedSourceFiles(),
+    state.ensureExpectedSourceFiles,
   );
   state.readView?.observe('expectedSourceFiles', sourceFiles);
 
@@ -253,6 +260,8 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
     return false;
   }
 
+  await state.readView?.commitInputs();
+  state.readView?.assertCurrent();
   state.readView?.compare();
   logProofSuccess({ coverageByFile, sourceFiles, state });
   state.options.onStats?.({
@@ -260,6 +269,7 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
     passed: state.checks.value,
     total: state.checks.value,
   });
+  state.readView?.assertCurrent();
   return true;
 }
 
@@ -272,7 +282,11 @@ const proofPhases: ProofPhase[] = [
 async function isExecuteProofPhases(state: ProofRunState): Promise<boolean> {
   try {
     for (const phase of proofPhases) {
-      if (!(await phase(state))) {
+      if (
+        !(await (state.readView === undefined
+          ? phase(state)
+          : state.readView.runWithInputs(() => phase(state))))
+      ) {
         return false;
       }
     }
@@ -286,14 +300,20 @@ async function isExecuteProofPhases(state: ProofRunState): Promise<boolean> {
 export async function isRunProofCheckImpl(
   config: ResolvedLiminaConfig,
   options: RunProofCheckImplOptions = {},
+  capture?: CaptureTaskReadView,
 ): Promise<boolean> {
-  return withShadowTaskReadView('proof', async (capture) => {
-    const state = await measureTaskProgress(
-      options.progress,
-      'prepare proof inputs',
-      () => createProofRunState(config, options, capture),
-      (prepared) => prepared.findings.length === 0,
-    );
-    return isExecuteProofPhases(state);
+  return withPreflight(config, options, undefined, (preflight) => {
+    const isRunProof = async (borrow?: CaptureTaskReadView) => {
+      const state = await measureTaskProgress(
+        options.progress,
+        'prepare proof inputs',
+        () => createProofRunState(config, { ...options, preflight }, borrow),
+        (prepared) => prepared.findings.length === 0,
+      );
+      return isExecuteProofPhases(state);
+    };
+    return capture === undefined
+      ? withTaskReadView('proof', isRunProof)
+      : isRunProof(capture);
   });
 }

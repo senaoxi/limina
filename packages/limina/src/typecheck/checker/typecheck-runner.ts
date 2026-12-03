@@ -265,14 +265,12 @@ export async function runCheckerTypecheckImpl(
   options: RunCheckerTypecheckOptions,
 ): Promise<RunCheckerTypecheckResult> {
   const preflight = resolvePreflight(options.config, options);
-  const hasSvelteCheckProjects = await (async () => {
-    await preflight.ensureWorkspaceValidated();
-    return preflight.hasSvelteCheckProjects();
-  })();
-  if (!hasSvelteCheckProjects)
+  await preflight.ensureWorkspaceValidated();
+  const requiresDeclarationHandoff = await preflight.hasSvelteCheckProjects();
+  if (!requiresDeclarationHandoff)
     return runConfiguredTypecheck(options, preflight);
   const producers = await ensureBuilt({ ...options, preflight });
-  if (!producers.result.passed) {
+  if (!producers.hasValidReceipt) {
     const targets = await measureTaskProgress(
       options.progress,
       'discover typecheck targets',
@@ -322,11 +320,10 @@ export async function runCheckerTypecheckImpl(
       targetOutcomes: [...(producers.result.targetOutcomes ?? []), ...blocked],
     };
   }
-  const { receipt } = producers;
   await measureTaskProgress(
     options.progress,
     'ensure Svelte consumer inputs',
-    () => preflight.prepareConsumerPhase(receipt!),
+    () => preflight.prepareConsumerPhase(producers.receipt),
   );
   const result = await runConfiguredTypecheck(options, preflight);
   if (producers.reused)

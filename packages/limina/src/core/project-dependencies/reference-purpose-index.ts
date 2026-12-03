@@ -55,7 +55,7 @@ type IndexSource =
       readonly closure: ProjectDependencyCollection['declarationClosure'];
     };
 
-const shadowIndexes = new WeakMap<
+const purposeIndexes = new WeakMap<
   ReferenceGraphFacts,
   ReferencePurposeIndexes
 >();
@@ -254,10 +254,26 @@ export function retainReferencePurposeIndexes(
 ): void {
   try {
     const indexes = projectReferencePurposeIndexes(facts, configPath, source);
-    shadowIndexes.set(facts, indexes);
+    purposeIndexes.set(facts, indexes);
   } catch {
+    if (workflowMode() === 'active')
+      throw new Error(
+        `Reference purpose indexes could not be built for ${configPath}.`,
+      );
     shadowComparison('reference-purpose-index', false);
   }
+}
+
+export function activeReferencePurposeIndexes(
+  facts: ReferenceGraphFacts,
+): ReferencePurposeIndexes | undefined {
+  if (workflowMode() !== 'active') return undefined;
+  const indexes = purposeIndexes.get(facts);
+  if (indexes === undefined)
+    throw new Error(
+      'Reference purpose indexes are unavailable for the current graph facts.',
+    );
+  return indexes;
 }
 
 export function observeReferencePurposeParity(
@@ -265,7 +281,7 @@ export function observeReferencePurposeParity(
   observe: (indexes: ReferencePurposeIndexes) => void,
 ): void {
   if (workflowMode() !== 'shadow') return;
-  const indexes = shadowIndexes.get(facts);
+  const indexes = purposeIndexes.get(facts);
   if (indexes === undefined) {
     shadowComparison('reference-purpose-index', false);
     return;

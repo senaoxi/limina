@@ -225,6 +225,7 @@ export function createGovernedSourceUnit(options: {
     declarationFileNames,
     declarationReferences: options.project.references,
     frameworkCapabilities,
+    frameworkPromotion: options.project.frameworkPromotion,
     ownedFileNames,
     packageRootDir: options.project.packageRootDir,
     primaryCheckerName: options.project

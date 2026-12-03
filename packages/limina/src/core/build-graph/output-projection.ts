@@ -19,20 +19,23 @@ import type {
   TypeScriptSemanticProject,
 } from '../typescript-semantic/contracts';
 import { projectNativeDeclarationClosure } from '../typescript-semantic/native-closure';
-import { hasCandidateImpact } from './analysis-admission';
+import {
+  recordNativeOutputPage,
+  recordVueOutputReceipt,
+} from './endpoint-work';
 import {
   jsonMembershipInputs,
   validateJsonInputMembership,
 } from './json-input-membership';
 import type { ModuleProjectionCache } from './module-projection';
 import { retainNativeAnalysis } from './native-analysis-evidence';
+import { hasCandidateImpact } from './native-compilation-assessment';
 import { proveNativeOutputEquivalence } from './native-output-equivalence';
 import {
   outputSemanticProject,
   type StagedOutputView,
 } from './output-projection-context';
 import type { GeneratedGraphPreparationState } from './prepare-state';
-import { recordNativeOutputPage } from './shadow-endpoint-work';
 import type { SourceProject } from './types';
 import { collectVueOutputDependencies } from './vue-output-projection';
 // Independent of config-type-directives receipts: covers output governance.
@@ -181,11 +184,13 @@ function vueReceipt(
     cache: input.cache,
     metrics: input.metrics,
   });
-  return {
+  const receipt = {
     ...baseReceipt(input.project, output),
     vueContextId: projection.contextId,
     covered: coverTargets(input.project, owners, projection.dependencies),
   };
+  recordVueOutputReceipt(input.state.dependencyAnalysis, receipt);
+  return receipt;
 }
 function disposeContext(context: TypeScriptSemanticDependencyContext): void {
   if ('dispose' in context && typeof context.dispose === 'function')

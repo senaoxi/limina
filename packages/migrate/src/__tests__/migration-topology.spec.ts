@@ -876,6 +876,53 @@ return {};};`,
     },
   );
 
+  it('reports independent relations when conflicting checker authority blocks comparison', async () => {
+    const f = await fixture({
+      'limina.config.mjs': `export default ${json({
+        scope: {
+          checkers: {
+            tsc: {
+              include: [
+                'packages/app/a/tsconfig.json',
+                'packages/app/b/tsconfig.json',
+                'packages/app/good/tsconfig.json',
+              ],
+            },
+            'vue-tsc': { include: ['packages/app/good/tsconfig.json'] },
+          },
+        },
+      })};`,
+      'packages/app/a/tsconfig.json': json({
+        compilerOptions: { types: [] },
+        files: ['index.ts'],
+      }),
+      'packages/app/a/index.ts':
+        'import type { B } from "../b/index"; export type A = B;',
+      'packages/app/b/tsconfig.json': json({
+        compilerOptions: { types: [] },
+        files: ['index.ts'],
+      }),
+      'packages/app/b/index.ts': 'export interface B {}',
+    });
+    try {
+      await f.run();
+      const { records } = await f.report();
+      const analysis = records.find(
+        (record) => record.kind === 'dependency-analysis',
+      )!.details;
+      expect(analysis.complete).toBe(false);
+      expect(analysis.outcome.governance.state).toBe('violations');
+      expect(analysis.facts).toContainEqual({
+        fromConfigPath: f.path('packages/app/a/tsconfig.json'),
+        toConfigPath: f.path('packages/app/b/tsconfig.json'),
+        file: f.path('packages/app/a/index.ts'),
+        specifier: '../b/index',
+      });
+    } finally {
+      await f.cleanup();
+    }
+  });
+
   it('reports incomplete comparison for illegal named checker entries without fabricating an empty graph', async () => {
     const f = await fixture({
       'limina.config.mjs':

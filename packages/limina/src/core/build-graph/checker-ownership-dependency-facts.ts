@@ -1,5 +1,6 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
+import { workflowMode } from '#utils/workflow-mode';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
@@ -14,6 +15,7 @@ import { collectLockedProjectFacts } from './checker-ownership-locked-facts';
 import { createActualMembershipIndex } from './checker-ownership-membership';
 import type {
   CheckerDependencyFact,
+  PromotionInput,
   TypeConfigOwnershipState,
 } from './checker-ownership-types';
 import { coreCollectionRun } from './core-collection-run';
@@ -36,6 +38,7 @@ interface ProjectFacts {
   failures?: string[];
   facts: CheckerDependencyFact[];
   problems: string[];
+  promotionInputs?: PromotionInput[];
 }
 
 function collectProjectFacts(options: {
@@ -81,6 +84,8 @@ function collectAllProjectFacts(options: FactCollectionOptions): ProjectFacts {
   const failures: string[] = [];
   const facts: CheckerDependencyFact[] = [];
   const problems: string[] = [];
+  const promotionInputs =
+    workflowMode() === 'active' ? ([] as PromotionInput[]) : undefined;
   const configs = options.discovery.plan.typeConfigs
     .keys()
     .toArray()
@@ -96,6 +101,8 @@ function collectAllProjectFacts(options: FactCollectionOptions): ProjectFacts {
     declarationContexts.push(...(collected.declarationContexts ?? []));
     failures.push(...(collected.failures ?? []));
     facts.push(...collected.facts);
+    if (collected.promotionInputs)
+      promotionInputs?.push(...collected.promotionInputs);
     problems.push(...collected.problems);
   }
   problems.push(
@@ -105,7 +112,7 @@ function collectAllProjectFacts(options: FactCollectionOptions): ProjectFacts {
       rootDir: options.config.rootDir,
     }),
   );
-  return { facts, problems, failures, declarationContexts };
+  return { facts, problems, failures, declarationContexts, promotionInputs };
 }
 
 function collectIndependentProjectFacts(
@@ -160,6 +167,8 @@ export function collectCheckerDependencyFacts(options: {
     workspaceSourceBoundary,
   });
   options.discovery.plan.dependencyFacts = collected.facts;
+  if (collected.promotionInputs)
+    options.discovery.plan.promotionInputs = collected.promotionInputs;
   options.discovery.plan.dependencyFactPhase = 'locked';
   options.discovery.plan.declarationContexts = collected.declarationContexts;
   coreCollectionRun(caches).declarationContexts = collected.declarationContexts;

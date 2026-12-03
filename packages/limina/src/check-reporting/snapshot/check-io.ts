@@ -122,6 +122,7 @@ export async function writeNotRunCheckIssueSnapshot(options: {
 
 export async function writeCompletedCheckIssueSnapshot(options: {
   artifactNamespace: LiminaArtifactNamespace;
+  assertCurrent?: () => void;
   command: string;
   issues?: readonly LiminaCheckIssue[];
   rootDir: string;
@@ -135,6 +136,7 @@ export async function writeCompletedCheckIssueSnapshot(options: {
       run: options.run,
       status: 'completed',
     }),
+    { assertCurrent: options.assertCurrent },
   );
 }
 
@@ -147,6 +149,7 @@ function resolveCurrentCommand(
 
 export async function completeCheckIssueSnapshot(options: {
   artifactNamespace: LiminaArtifactNamespace;
+  assertCurrent?: () => void;
   command?: string;
   rootDir: string;
   run?: LiminaCheckRunSummary;
@@ -155,6 +158,7 @@ export async function completeCheckIssueSnapshot(options: {
   if (current === null) return;
   await writeCompletedCheckIssueSnapshot({
     artifactNamespace: options.artifactNamespace,
+    assertCurrent: options.assertCurrent,
     command: resolveCurrentCommand(current, options.command),
     issues: current.issues,
     rootDir: options.rootDir,
@@ -205,6 +209,7 @@ function createAppendedSnapshot(options: {
 
 export async function appendCheckIssues(options: {
   artifactNamespace: LiminaArtifactNamespace;
+  assertCurrent?: () => void;
   command?: string;
   issues: readonly LiminaCheckIssue[];
   rootDir: string;
@@ -218,11 +223,13 @@ export async function appendCheckIssues(options: {
       current,
       issues: options.issues,
     }),
+    { assertCurrent: options.assertCurrent },
   );
 }
 
 export async function appendTaskFailureIssueIfMissing(options: {
   artifactNamespace: LiminaArtifactNamespace;
+  assertCurrent?: () => void;
   command?: string;
   issue: LiminaCheckIssue;
   rootDir: string;
@@ -234,6 +241,7 @@ export async function appendTaskFailureIssueIfMissing(options: {
   if (alreadyPresent === true) return;
   await appendCheckIssues({
     artifactNamespace: options.artifactNamespace,
+    assertCurrent: options.assertCurrent,
     command: options.command,
     issues: [options.issue],
     rootDir: options.rootDir,

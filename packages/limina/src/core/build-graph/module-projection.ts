@@ -1,7 +1,6 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
-import type { NativeRequest } from '../../domain/analysis/native-evidence';
 import { readAnalysisRecord } from '../analysis-cache/analysis-record-origin';
 import type {
   ModuleProjectionRecord,
@@ -20,28 +19,14 @@ import { configInputIdentity } from '../tsconfig/input-identity';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
-import {
-  jsonMembershipInputs,
-  validateJsonInputMembership,
-} from './json-input-membership';
+import { validateJsonInputMembership } from './json-input-membership';
 import {
   nativeAnalysisContexts,
-  readNativeAnalysisSnapshot,
+  nativeEvidenceEntries,
+  nativeQueries,
 } from './native-analysis-payload';
+import type { ModuleProjectionInput } from './native-module-requests';
 import type { DependencyAnalysisResult } from './types';
-
-interface ModuleProjectionInput {
-  file: string;
-  channel: NativeRequest['channel'];
-  specifier: string;
-  resolutionMode: string | null;
-  target: string | null;
-  external: boolean | null;
-  compilerVersion: string;
-  compilerImplementation: string;
-  toolchain: string;
-  requiresJsonMembership: boolean;
-}
 
 /** Only actual locked requests supply the expected selection. These probes
  * validate configuration relocation; they create no source facts or edges. */
@@ -49,7 +34,7 @@ export function moduleProjectionInputs(
   analysis: DependencyAnalysisResult,
 ): Map<string, ModuleProjectionInput[]> {
   const inputs = new Map<string, ModuleProjectionInput[]>();
-  const evidence = analysis.nativeEvidence ?? [];
+  const evidence = nativeEvidenceEntries(analysis);
   const inactive = new Set(analysis.inactiveDeclarationRequests);
   for (const entry of evidence) {
     for (const context of nativeAnalysisContexts(entry)) {
@@ -59,42 +44,13 @@ export function moduleProjectionInputs(
         context.inputs.config !== context.inputs.sourceConfig
       )
         continue;
-      const snapshot = readNativeAnalysisSnapshot(entry);
       const entries = inputs.get(context.inputs.config) ?? [];
-      const jsonInputs = jsonMembershipInputs(snapshot, context.id);
-      const resolutionByRequestId = new Map(
-        snapshot.resolutions.map((item) => [item.requestId, item]),
-      );
-      for (const request of snapshot.requests) {
-        if (
-          inactive.has(request.id) ||
-          request.consumerContextId !== context.id ||
-          !['module', 'path-directive'].includes(request.channel) ||
-          request.sourceFile === null
-        )
-          continue;
-        const resolution = resolutionByRequestId.get(request.id);
-        if (
-          resolution?.state !== 'unresolved' &&
-          (resolution?.state !== 'resolved' || resolution.target === null)
-        )
-          continue;
-        const requiresJsonMembership = jsonInputs.has(request.id);
-        if (!requiresJsonMembership && request.channel === 'path-directive')
-          continue;
-        entries.push({
-          file: request.sourceFile.lexicalPath,
-          channel: request.channel,
-          specifier: request.specifier,
-          resolutionMode: request.resolutionMode,
-          target: resolution.target?.lexicalPath ?? null,
-          external: resolution.externalLibrary,
-          compilerVersion: context.inputs.typescriptVersion,
-          compilerImplementation: context.inputs.typescriptImplementation,
-          toolchain: context.inputs.toolchain,
-          requiresJsonMembership,
-        });
-      }
+      for (const request of nativeQueries.moduleRequests(
+        entry,
+        context.id,
+        inactive,
+      ))
+        entries.push(request);
       if (entries.length > 0) inputs.set(context.inputs.config, entries);
     }
   }

@@ -8,6 +8,7 @@ import {
   issueProducerBuildReceipt,
 } from '../core/build-graph/producer-receipt';
 import { createSvelteDeclarationBindings } from '../core/build-graph/svelte-consumer-view';
+import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
 import { LiminaPreflightManager } from '../preflight';
 import { ensureBuilt } from '../typecheck/checker/build-runner';
 import { createDefaultRunner } from '../typecheck/targets';
@@ -123,6 +124,16 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
     const units = receipt.plan.governedSources.get('tsc')!;
     const configPath = fixture.path('tsconfig.json');
     const unit = units.get(configPath)!;
+    const originalOwnership = nativeFingerprint([
+      [
+        configPath,
+        'tsc',
+        unit.semanticAuthority,
+        unit.packageRootDir,
+        [fixture.path('src/index.ts')],
+      ],
+    ]);
+    expect(receipt.ownership).toBe(originalOwnership);
     const { kind, family, source } = unit.semanticAuthority;
     const unchangedUnit = {
       ...unit,
@@ -138,6 +149,13 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
       ),
     };
     expect(() => assertProducerBuildReceipt(receipt, finalGraph)).not.toThrow();
+    projected.set(configPath, {
+      ...unit,
+      frameworkPromotion: { checker: 'svelte-check' },
+    });
+    expect(() => assertProducerBuildReceipt(receipt, finalGraph)).toThrow(
+      /frozen checker ownership or semantic authority/u,
+    );
     projected.set(configPath, {
       ...unit,
       semanticAuthority: { kind, family, source: 'baseline' },

@@ -1,6 +1,7 @@
 import type { CheckerPackageResolver } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { readAstroTestToolchain } from '@limina/gates/test-support/astro-toolchain';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import {
   mkdir,
@@ -14,8 +15,11 @@ import {
 import { createRequire } from 'node:module';
 import { availableParallelism, tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
+import { isRunProofCheck } from '../commands/proof';
 import {
   runBuild as runBuildCommand,
   type RunBuildOptions,
@@ -266,6 +270,34 @@ function failingRunner(calls: TypecheckTarget[] = []) {
       status: 1,
     };
   };
+}
+
+async function runFrameworkBin(
+  target: TypecheckTarget,
+  binary: string,
+): Promise<TypecheckRunnerResult> {
+  expect(target.command).toBe(binary.split('/', 1)[0]);
+  const packageRoot = target.dependencyRootDir ?? target.cwd;
+  try {
+    await promisify(execFile)(
+      process.execPath,
+      [path.join(packageRoot, 'node_modules', binary), ...target.args],
+      { cwd: target.executionRootDir ?? target.cwd },
+    );
+    return { configPath: target.configPath, status: 0 };
+  } catch (error) {
+    const failure = error as Error & {
+      code?: number;
+      stderr: string;
+      stdout: string;
+    };
+    if (typeof failure.code !== 'number') throw error;
+    return {
+      configPath: target.configPath,
+      error: new Error(failure.stdout + failure.stderr, { cause: failure }),
+      status: failure.code,
+    };
+  }
 }
 
 function getExpectedDefaultBuildConcurrency(targetCount: number): number {
@@ -3523,6 +3555,200 @@ describe('runBuild', () => {
 });
 
 describe('runCheckerTypecheck', () => {
+  const frameworkCompilerOptions = {
+    lib: ['ES2022', 'DOM'],
+    module: 'ESNext',
+    moduleResolution: 'bundler',
+    strict: true,
+    target: 'ES2022',
+    types: [],
+  };
+  const promotedSources = {
+    'packages/consumer/src/index.ts':
+      'import { value } from "../../provider/src/value"; export const answer: number = value;\n',
+    'packages/consumer/tsconfig.json': tsconfig({
+      compilerOptions: frameworkCompilerOptions,
+      include: ['src/**/*.ts'],
+    }),
+    'packages/provider/src/value.ts': 'export const value = 1;\n',
+    'packages/provider/tsconfig.json': tsconfig({
+      compilerOptions: frameworkCompilerOptions,
+      include: ['src/**/*'],
+    }),
+  };
+  const promotedManifests = (dependencies: Record<string, string>) => ({
+    'packages/consumer/package.json': tsconfig({
+      name: 'consumer',
+      private: true,
+      dependencies,
+    }),
+    'packages/provider/package.json': tsconfig({
+      name: 'provider',
+      private: true,
+      dependencies,
+    }),
+  });
+
+  it('proves promoted Astro roots and checks their types with the leaf compiler', async () => {
+    const fixture = await createFixture({
+      ...promotedSources,
+      ...promotedManifests(
+        readAstroTestToolchain(requireFromTest).dependencies,
+      ),
+      'packages/consumer/.astro/types.d.ts': 'export {};\n',
+      'packages/provider/.astro/types.d.ts': 'export {};\n',
+      'packages/provider/src/Widget.astro': '<p>provider</p>\n',
+    });
+    const config = withFixtureGovernanceRoot({
+      configPath: fixture.path('limina.config.mjs'),
+      rootDir: fixture.rootDir,
+      scope: {
+        checkers: {
+          astro: { include: ['packages/provider/tsconfig.json'] },
+          auto: {},
+        },
+        source: { include: ['...', '**/*.astro'], exclude: ['**/.astro/**'] },
+      },
+    });
+    const consumer = fixture.path('packages/consumer/tsconfig.json');
+    const check = () =>
+      runCheckerTypecheckCommand({
+        config,
+        report: { defer: true },
+        runner: (target) => runFrameworkBin(target, 'astro/bin/astro.mjs'),
+      });
+    try {
+      await Promise.all([
+        linkAstroToolchain(fixture.path('packages/consumer')),
+        linkAstroToolchain(fixture.path('packages/provider')),
+      ]);
+      await expect(isRunProofCheck(config)).resolves.toBe(true);
+      const valid = await check();
+      expect(valid.passed).toBe(true);
+      expect(valid.targetResults).toContainEqual(
+        expect.objectContaining({ configPath: consumer, status: 0 }),
+      );
+      await writeFile(
+        fixture.path('packages/consumer/src/index.ts'),
+        promotedSources['packages/consumer/src/index.ts'].replace(
+          ': number',
+          ': string',
+        ),
+      );
+      const invalid = await check();
+      expect(invalid.passed).toBe(false);
+      const failedConsumer = invalid.targetResults.find(
+        (result) => result.configPath === consumer,
+      );
+      expect(failedConsumer?.status).toBe(1);
+      expect(failedConsumer?.error?.message).toContain('2322');
+      await writeFile(
+        fixture.path('packages/consumer/uncovered.ts'),
+        'export const uncovered = 1;\n',
+      );
+      const issues: LiminaCheckIssue[] = [];
+      await expect(
+        isRunProofCheck(config, {
+          deferSnapshot: true,
+          issues,
+          report: { defer: true },
+        }),
+      ).resolves.toBe(false);
+      expect(issues).toContainEqual(
+        expect.objectContaining({
+          code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
+          filePath: 'packages/consumer/uncovered.ts',
+        }),
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it('runs promoted Svelte on the raw tsconfig while handing off genuine Svelte projects', async () => {
+    const fixture = await createFixture({
+      ...promotedSources,
+      ...promotedManifests({
+        '@types/estree': '1.0.9',
+        svelte: '4.0.0',
+        'svelte-check': '4.0.0',
+        svelte2tsx: '0.7.61',
+        typescript: '6.0.3',
+      }),
+      'packages/provider/src/Widget.svelte': '<p>provider</p>\n',
+      'packages/provider/tsconfig.json': tsconfig({
+        compilerOptions: {
+          ...frameworkCompilerOptions,
+          typeRoots: ['./node_modules/@types'],
+        },
+        include: ['src/**/*'],
+      }),
+    });
+    const config = withFixtureGovernanceRoot({
+      configPath: fixture.path('limina.config.mjs'),
+      rootDir: fixture.rootDir,
+      scope: {
+        checkers: {
+          auto: {},
+          'svelte-check': { include: ['packages/provider/tsconfig.json'] },
+        },
+      },
+    });
+    try {
+      const svelteManifest = requireFromTest.resolve(
+        'svelte-v4-min/package.json',
+      );
+      const walker = import.meta.resolve(
+        'estree-walker',
+        pathToFileURL(svelteManifest).href,
+      );
+      const estree = createRequire(walker).resolve(
+        '@types/estree/package.json',
+      );
+      await Promise.all(
+        ['packages/consumer', 'packages/provider'].flatMap((leaf) =>
+          (
+            [
+              ['svelte', 'svelte-v4-min'],
+              ['svelte-check', 'svelte-check-v4-min'],
+              ['svelte2tsx', 'svelte2tsx'],
+              ['typescript', 'typescript'],
+              ['@types/estree', estree],
+            ] as const
+          ).map(([packageName, installedName]) =>
+            linkInstalledPackage({
+              installedName,
+              packageName,
+              rootDir: fixture.path(leaf),
+            }),
+          ),
+        ),
+      );
+      const result = await runCheckerTypecheckCommand({
+        config,
+        report: { defer: true },
+        runner: (target) =>
+          runFrameworkBin(target, 'svelte-check/bin/svelte-check'),
+      });
+      expect(result.passed).toBe(false);
+      const consumer = fixture.path('packages/consumer/tsconfig.json');
+      const provider = fixture.path('packages/provider/tsconfig.json');
+      const failedConsumer = result.targetResults.find(
+        (item) => item.configPath === consumer,
+      );
+      const checkedProvider = result.targetResults.find(
+        (item) => item.sourceConfigPath === provider,
+      );
+      expect(failedConsumer?.status).toBe(1);
+      expect(failedConsumer?.error?.message).toContain('No svelte input files');
+      expect(checkedProvider?.status, checkedProvider?.error?.message).toBe(0);
+      expect(checkedProvider?.configPath).toContain('.limina');
+      expect(existsSync(fixture.path('packages/consumer/.limina'))).toBe(false);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
   it('recovers an interrupted scoped Svelte check configuration in fresh preflight', async () => {
     const fixture = await createFixture({
       'svelte/src/App.svelte': '<p>ok</p>',

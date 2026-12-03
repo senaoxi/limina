@@ -182,6 +182,10 @@ function cloneGovernedSource(unit: GovernedSourceUnit): GovernedSourceUnit {
     frameworkCapabilities: unit.frameworkCapabilities.map((capability) => ({
       ...capability,
     })),
+    frameworkPromotion:
+      unit.frameworkPromotion === undefined
+        ? undefined
+        : { ...unit.frameworkPromotion },
     ownedFileNames: [...unit.ownedFileNames],
   };
   retainFrameworkExecutionInputs(unit, published);

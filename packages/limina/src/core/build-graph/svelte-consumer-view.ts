@@ -26,6 +26,7 @@ import {
   createSvelteCheckConfig,
   svelteCheckConfigPath,
 } from './svelte-check-config';
+import type { SourceProject } from './types';
 
 export interface SvelteDeclarationBinding extends ProducerDeclaration {
   mirrorFile: string;
@@ -128,7 +129,10 @@ function checkReferences(
       const unit = units.find((candidate) => candidate.configPath === target);
       if (unit === undefined)
         throw new Error(`Unowned check reference: ${source} -> ${target}`);
-      if (unit.primaryCheckerName === 'svelte-check')
+      if (
+        unit.primaryCheckerName === 'svelte-check' &&
+        requiresLocalProjection(unit)
+      )
         return svelteCheckConfigPath(target);
       if ('dtsConfigPath' in unit.buildProjection)
         return unit.buildProjection.dtsConfigPath;
@@ -164,6 +168,12 @@ function validateProjectionToolchain(input: {
     );
 }
 
+function requiresLocalProjection(
+  project: Pick<SourceProject, 'frameworkPromotion'>,
+): boolean {
+  return project.frameworkPromotion?.checker !== 'svelte-check';
+}
+
 /**
 Install a staged execution view without changing source ownership or roots.
 */
@@ -173,7 +183,9 @@ export function projectSvelteConsumerConfigs(
 ): void {
   const view = state.svelteConsumerView;
   if (view === undefined) return;
-  const projects = state.primaryProjectsByChecker.get('svelte-check') ?? [];
+  const projects = (
+    state.primaryProjectsByChecker.get('svelte-check') ?? []
+  ).filter(requiresLocalProjection);
   const units = state.governedSourcesByChecker.get('svelte-check') ?? [];
   const checks = projects.map((project) => {
     const source = units.find(

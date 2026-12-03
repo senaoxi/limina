@@ -226,6 +226,9 @@ export function prepareCheckerGraph(options: {
           configPath: sourceConfigPath,
           frozenProjectsByConfigPath: options.frozenProjectsByConfigPath,
         }),
+        frameworkPromotion:
+          options.ownershipPlan.typeConfigs.get(sourceConfigPath)
+            ?.frameworkPromotion,
       }),
     );
   const governedSources = primaryProjects.map((project) =>

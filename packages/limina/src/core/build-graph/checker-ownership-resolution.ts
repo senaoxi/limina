@@ -2,6 +2,7 @@ import type { CheckerProjectConfigCache } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
 import type { ImportAnalysisContext } from '#core/import-analysis/runner';
 import { toRelativePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../../application/analysis/observability';
 import { LiminaStructuredError } from '../../check-reporting/errors';
 import { observeAsyncWork, observeWork } from '../analysis-profile';
@@ -28,6 +29,8 @@ import {
   finalizeOwnership,
   validateOwnershipConstraints,
 } from './checker-ownership-finalization';
+import { promoteFrameworkOwners } from './checker-ownership-promotion';
+import { validateFrameworkPromotionReferences } from './checker-ownership-promotion-constraints';
 import type { TypeConfigOwnershipState } from './checker-ownership-types';
 import { validateFrozenSemanticAuthorities } from './checker-semantic-authority';
 import {
@@ -240,7 +243,15 @@ export function finalizeLockedOwnership(options: {
     version: 1,
     seeds: structuredClone(discovery.plan.typeConfigs),
   };
-  runVuePromotion({ config: options.config, discovery });
+  if (workflowMode() === 'active') {
+    promoteFrameworkOwners(options);
+    assertOwnershipPhase({
+      config: options.config,
+      fallback:
+        'Failed to retain references after framework checker promotion.',
+      problems: validateFrameworkPromotionReferences(options),
+    });
+  } else runVuePromotion({ config: options.config, discovery });
   assertOwnershipPhase({
     config: options.config,
     fallback: 'Failed to color build checker declaration components.',

@@ -1,3 +1,4 @@
+import { workflowMode } from '#utils/workflow-mode';
 import { deserialize, serialize } from 'node:v8';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { NativeCollectionStatus } from '../../domain/analysis/native-collection';
@@ -20,8 +21,30 @@ import {
   recordNativeContextInputReceipt,
 } from '../analysis-cache/native-context-input-receipt';
 import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
+import {
+  bindEvidenceEntry,
+  type EvidencePurpose,
+  guardEvidenceQuery,
+  issuedInputReceipt,
+  withEntryEvidence,
+} from './evidence-reader';
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
 import { restoreArchivedFact } from './native-archive-facts';
+import { nativePageQueries } from './native-evidence-queries';
+import type { DependencyAnalysisResult } from './types';
+
+export function nativeEvidenceEntries(
+  analysis: DependencyAnalysisResult | undefined,
+): readonly NativeAnalysisEvidence[] {
+  const entries = analysis?.nativeEvidence;
+  if (entries !== undefined) return entries;
+  if (
+    workflowMode() === 'active' &&
+    (analysis === undefined || analysis.candidate !== undefined)
+  )
+    throw new Error('The compiler evidence inventory is missing.');
+  return [];
+}
 
 interface NativeSnapshotBindings {
   readonly contexts: NativeEvidenceSnapshot['contexts'];
@@ -92,6 +115,7 @@ export function packUnpublishedOutputEvidence(
   };
   const entry = createEntry(payload, collection);
   entries.set(snapshot, entry);
+  if (workflowMode() !== 'legacy') bindEvidenceEntry(entry, snapshot);
   return entry;
 }
 
@@ -237,6 +261,7 @@ export function archivedNativeAnalysisEntry(
     collection,
   );
   entries.set(snapshot, entry);
+  if (workflowMode() !== 'legacy') bindEvidenceEntry(entry, snapshot);
   return entry;
 }
 
@@ -422,9 +447,10 @@ export function nativeAnalysisContexts(
 export function nativeAnalysisInputReceipt(
   entry: NativeAnalysisEvidence,
 ): NativeContextInputReceipt | undefined {
-  return (
-    payloads.get(entry)?.receipt ?? nativeContextInputReceipt(entry.snapshot)
-  );
+  return workflowMode() === 'active'
+    ? issuedInputReceipt(entry)
+    : (payloads.get(entry)?.receipt ??
+        nativeContextInputReceipt(entry.snapshot));
 }
 
 export function requiresNativeObligationCheck(
@@ -450,20 +476,75 @@ export function canContainNativeRequests(
   );
 }
 
-export function readNativeAnalysisForConfigs(
-  entry: NativeAnalysisEvidence,
-  configs: ReadonlySet<string>,
-): NativeEvidenceSnapshot | undefined {
-  const contexts = payloads.get(entry)?.contexts;
-  return contexts === undefined ||
-    contexts.some((context) => configs.has(context.inputs.config))
-    ? readNativeAnalysisSnapshot(entry)
-    : undefined;
+type PageQueries = ReturnType<typeof nativePageQueries>;
+type Projection = ReturnType<PageQueries[keyof PageQueries]>;
+
+function singlePage<Arguments extends unknown[], Result extends Projection>(
+  purpose: EvidencePurpose,
+  select: (queries: PageQueries) => (...parameters: Arguments) => Result,
+) {
+  return (entry: NativeAnalysisEvidence, ...parameters: Arguments): Result => {
+    let result!: Result;
+    withEntryEvidence(entry, purpose, () => {
+      result = select(queryNativeEvidence(entry))(...parameters);
+      return true;
+    });
+    return result;
+  };
 }
 
-/** For local calculations that expose derived values only. Callers retaining a
- * snapshot or one of its records use the identity-preserving graph property. */
-export function readNativeAnalysisSnapshot(
+type NativeQueries = {
+  readonly [Key in keyof PageQueries]: (
+    entry: NativeAnalysisEvidence,
+    ...parameters: Parameters<PageQueries[Key]>
+  ) => ReturnType<PageQueries[Key]>;
+};
+
+export const nativeQueries: NativeQueries = Object.freeze({
+  assess: singlePage('candidate', (queries) => queries.assess),
+  hasObligations: singlePage('execution', (queries) => queries.hasObligations),
+  hasObservedPartition: singlePage(
+    'source',
+    (queries) => queries.hasObservedPartition,
+  ),
+  inactiveRequests: singlePage(
+    'candidate',
+    (queries) => queries.inactiveRequests,
+  ),
+  inactiveObligations: singlePage(
+    'source',
+    (queries) => queries.inactiveObligations,
+  ),
+  moduleRequests: singlePage('projection', (queries) => queries.moduleRequests),
+  plainModules: singlePage('projection', (queries) => queries.plainModules),
+  declarationInputs: singlePage(
+    'projection',
+    (queries) => queries.declarationInputs,
+  ),
+  incrementalInputs: singlePage(
+    'execution',
+    (queries) => queries.incrementalInputs,
+  ),
+  unresolvedRequests: singlePage(
+    'execution',
+    (queries) => queries.unresolvedRequests,
+  ),
+});
+
+export function queryNativeEvidence(
+  entry: NativeAnalysisEvidence,
+): PageQueries {
+  const check = guardEvidenceQuery(entry);
+  const reference = new WeakRef(entry);
+  return nativePageQueries((purpose) => {
+    const current = reference.deref();
+    if (current === undefined) throw new Error('Expired evidence entry.');
+    check(current, purpose);
+    return readNativeAnalysisSnapshot(current);
+  });
+}
+
+function readNativeAnalysisSnapshot(
   entry: NativeAnalysisEvidence,
 ): NativeEvidenceSnapshot {
   const payload = payloads.get(entry);

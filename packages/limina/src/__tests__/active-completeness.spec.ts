@@ -1,0 +1,193 @@
+import { existsSync } from 'node:fs';
+import { expect, it, vi } from 'vitest';
+import { assessCompilationPrerequisites } from '../core/build-graph/analysis-admission';
+import { isExecutionComplete } from '../core/build-graph/candidate-completeness-seal';
+import * as nativeAnalysis from '../core/build-graph/native-analysis-evidence';
+import { nativeAnalysisContexts } from '../core/build-graph/native-analysis-payload';
+import { LiminaPreflightManager } from '../preflight/manager';
+import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
+import { collectExecutionReferenceClosure } from '../typecheck/admission/reference-closure';
+import { createCheckerTarget } from '../typecheck/targets';
+import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+vi.hoisted(() => vi.stubEnv('LIMINA_WORKFLOW', 'active'));
+
+async function createWorkspace(isEmpty = false) {
+  const fixture = await createSemanticRepairFixture({
+    'package.json':
+      '{"name":"active-completeness","private":true,"type":"module"}',
+    'pnpm-workspace.yaml': 'packages:\n  - .\n',
+    'tsconfig.json': JSON.stringify(
+      isEmpty
+        ? { files: [], references: [] }
+        : {
+            compilerOptions: {
+              strict: true,
+              module: 'ESNext',
+              moduleResolution: 'Bundler',
+              target: 'ES2020',
+              types: [],
+            },
+            files: ['index.ts'],
+            liminaOptions: {
+              outputs: { target: 'ES2019', rootDir: '.', outDir: './dist' },
+            },
+          },
+    ),
+    ...(!isEmpty && { 'index.ts': 'export const value = 1;' }),
+  });
+  const config = withFixtureGovernanceRoot({
+    rootDir: fixture.root,
+    configPath: fixture.path('limina.config.mjs'),
+    cache: false,
+    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+  });
+  return { fixture, preflight: new LiminaPreflightManager({ config }) };
+}
+
+it('requires the issued candidate and complete scope for direct compilation admission', async () => {
+  const { fixture, preflight } = await createWorkspace();
+  try {
+    const graph = await preflight.ensureGeneratedGraph();
+    const analysis = graph.dependencyAnalysis!;
+    const candidate = analysis.candidate!;
+    const configs = new Set(candidate.configPaths);
+    expect(configs.size).toBe(1);
+    expect(
+      assessCompilationPrerequisites(analysis, candidate, configs),
+    ).toMatchObject({ unknown: [], denied: [] });
+    expect(
+      assessCompilationPrerequisites(analysis, { ...candidate }, configs)
+        .unknown,
+    ).not.toEqual([]);
+    expect(
+      assessCompilationPrerequisites({ ...analysis }, candidate, configs)
+        .unknown,
+    ).not.toEqual([]);
+    expect(
+      assessCompilationPrerequisites(analysis, candidate, new Set()).unknown,
+    ).not.toEqual([]);
+    analysis.nativeEvidence = [];
+    expect(
+      assessCompilationPrerequisites(analysis, candidate, configs).unknown,
+    ).not.toEqual([]);
+  } finally {
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});
+
+it('admits a discovered empty workspace with its issued empty candidate', async () => {
+  const { fixture, preflight } = await createWorkspace(true);
+  try {
+    const graph = await preflight.ensureGeneratedGraph();
+    const analysis = graph.dependencyAnalysis!;
+    const candidate = analysis.candidate!;
+    expect(candidate.configPaths).toEqual([]);
+    expect(
+      assessCompilationPrerequisites(analysis, candidate, new Set()),
+    ).toMatchObject({ unknown: [], denied: [] });
+    delete analysis.nativeEvidence;
+    expect(
+      assessCompilationPrerequisites(analysis, candidate, new Set()).unknown,
+    ).not.toEqual([]);
+  } finally {
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});
+
+it('refuses graph materialization if a Native output observation is lost before admission', async () => {
+  const { fixture, preflight } = await createWorkspace();
+  const retain = nativeAnalysis.retainNativeAnalysis;
+  const dropOutput = vi
+    .spyOn(nativeAnalysis, 'retainNativeAnalysis')
+    .mockImplementation((analysis, snapshot, output) => {
+      if (output === undefined) retain(analysis, snapshot);
+    });
+  try {
+    await expect(
+      preflight.ensureGeneratedArtifactsMaterialized(),
+    ).rejects.toThrow(/evidence (pages|is incomplete)|unavailable/iu);
+    expect(existsSync(fixture.path('.limina/manifest.json'))).toBe(false);
+  } finally {
+    dropOutput.mockRestore();
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});
+
+it('rechecks output compilation evidence before issuing a new execution permit', async () => {
+  const { fixture, preflight } = await createWorkspace();
+  try {
+    const { graph } = await preflight.ensureGeneratedArtifactsMaterialized();
+    const source = fixture.path('tsconfig.json');
+    const output = graph.configToOutputBuild.get('tsc')!.get(source)!.path;
+    const checker = graph.checkers.find((item) => item.name === 'tsc')!;
+    const target = createCheckerTarget({
+      checker,
+      configPath: output,
+      executionKind: 'build',
+      projectRootDir: fixture.root,
+    });
+    const declaration = createCheckerTarget({
+      checker,
+      configPath: graph.sourceToDts.get('tsc')!.get(source)!,
+      executionKind: 'build',
+      projectRootDir: fixture.root,
+    });
+    const admission = new ExecutionAdmission(preflight, graph, [
+      target,
+      declaration,
+    ]);
+    const closure = collectExecutionReferenceClosure(
+      graph,
+      target,
+      preflight.config,
+    );
+    const pending = isExecutionComplete(graph, closure, target);
+    target.args.push('--help');
+    await expect(pending).resolves.toBe(false);
+    target.args.pop();
+    const launch = vi.fn(() => Promise.resolve('started'));
+    await expect(
+      admission.withAuthorizedTarget(target, 'launch', launch),
+    ).resolves.toEqual({ state: 'executed', value: 'started' });
+    const analysis = graph.dependencyAnalysis!;
+    const original = analysis.nativeEvidence!;
+    const isOutputPage = (entry: (typeof original)[number]) =>
+      nativeAnalysisContexts(entry).some(
+        (context) => context.inputs.config === output,
+      );
+    analysis.nativeEvidence = original.map((entry) =>
+      isOutputPage(entry) ? { ...entry } : entry,
+    );
+    await expect(
+      admission.withAuthorizedTarget(declaration, 'launch', launch),
+    ).resolves.toEqual({ state: 'executed', value: 'started' });
+    analysis.nativeEvidence = original.filter((entry) =>
+      nativeAnalysisContexts(entry).every(
+        (context) => context.inputs.config !== output,
+      ),
+    );
+    expect(analysis.nativeEvidence).toHaveLength(original.length - 1);
+    await expect(
+      admission.withAuthorizedTarget(target, 'launch', launch),
+    ).resolves.toMatchObject({
+      state: 'refused',
+      rejection: {
+        decision: 'unavailable',
+        diagnostics: [
+          expect.objectContaining({
+            code: 'LIMINA_EXECUTION_COMPILATION_UNAVAILABLE',
+          }),
+        ],
+      },
+    });
+    expect(launch).toHaveBeenCalledTimes(2);
+  } finally {
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});

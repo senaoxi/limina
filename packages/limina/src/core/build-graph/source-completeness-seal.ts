@@ -1,6 +1,7 @@
 import { analysisHash } from '#utils/analysis-hash';
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import type { CoreWorkItem } from '../../domain/analysis/core-collection';
+import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import type {
   ProjectDependencyCaches,
   ProjectSemanticContext,
@@ -15,7 +16,8 @@ import {
 import { type EvidencePage, EvidenceReader } from './evidence-reader';
 import {
   nativeAnalysisContexts,
-  readNativeAnalysisSnapshot,
+  nativeEvidenceEntries,
+  nativeQueries,
 } from './native-analysis-payload';
 import {
   freezeSourceTopology,
@@ -31,10 +33,11 @@ interface SourceWorkInventory {
   readonly required: ReadonlyMap<string, string | undefined>;
   readonly reader: EvidenceReader;
   readonly observed: Map<string, SourceWork | null>;
+  readonly references: Map<string, EvidencePage | undefined | null>;
 }
 
 export interface SourceCompletenessSeal
-  extends Omit<SourceWorkInventory, 'observed' | 'required'> {
+  extends Omit<SourceWorkInventory, 'observed' | 'required' | 'references'> {
   readonly coverageVersion: string | undefined;
   readonly roleByConfig: ReadonlyMap<string, string>;
   readonly work: readonly CoreWorkItem[];
@@ -62,7 +65,7 @@ export function recordSourceWork(
   context: ProjectSemanticContext,
   collection: ReferenceGraphFacts,
 ): void {
-  if (workflowMode() !== 'shadow') return;
+  if (workflowMode() === 'legacy') return;
   const inventory = inventories.get(coreCollectionRun(caches));
   if (inventory === undefined) return;
   const id = coreWorkId(context.configPath, 'locked');
@@ -81,6 +84,61 @@ export function recordSourceWork(
     inventory.observed.set(id, Object.freeze({ page, framework }));
   } catch {
     inventory.observed.set(id, null);
+  }
+}
+
+export function recordReferenceSourceWork(
+  caches: ProjectDependencyCaches,
+  source: string,
+  snapshot: NativeEvidenceSnapshot | undefined,
+): void {
+  if (workflowMode() === 'legacy') return;
+  const inventory = inventories.get(coreCollectionRun(caches));
+  if (inventory === undefined) return;
+  const id = coreWorkId(source, 'locked');
+  const work = inventory.observed.get(id);
+  if (work === undefined || work === null) return;
+  try {
+    const context = snapshot?.contexts[0];
+    if (
+      snapshot !== undefined &&
+      (context?.inputs.config !== source ||
+        (context.inputs.sourceConfig ?? source) !== source)
+    )
+      throw new Error(`Unbound reference source work: ${source}`);
+    const locked = work.page;
+    const isReplay = locked !== undefined && locked.contextId === context?.id;
+    let page: EvidencePage | undefined;
+    if (snapshot !== undefined) {
+      const prior = inventory.references.get(source) ?? locked;
+      page =
+        prior !== undefined && inventory.reader.identifies(prior, snapshot)
+          ? prior
+          : inventory.reader.register(
+              isReplay ? id : JSON.stringify(['reference-source', source]),
+              snapshot,
+            );
+    }
+    if (
+      isReplay &&
+      page !== undefined &&
+      (locked.digest !== page.digest ||
+        locked.endpoint !== page.endpoint ||
+        locked.requestCount !== page.requestCount ||
+        locked.obligationCount !== page.obligationCount)
+    )
+      throw new Error(`Reference replay changes locked source work: ${source}`);
+    const prior = inventory.references.get(source);
+    if (
+      prior === null ||
+      (inventory.references.has(source) &&
+        (prior?.contextId !== page?.contextId ||
+          prior?.digest !== page?.digest))
+    )
+      throw new Error(`Conflicting reference source work: ${source}`);
+    inventory.references.set(source, page);
+  } catch {
+    inventory.references.set(source, null);
   }
 }
 
@@ -132,7 +190,7 @@ export function captureSourceWorkRequirements(
   caches: ProjectDependencyCaches,
   plan: CheckerOwnershipPlan,
 ): void {
-  if (workflowMode() !== 'shadow') return;
+  if (workflowMode() === 'legacy') return;
   const run = coreCollectionRun(caches);
   let topology: SourceWorkInventory['topology'];
   try {
@@ -155,6 +213,7 @@ export function captureSourceWorkRequirements(
     required,
     reader: new EvidenceReader(),
     observed: new Map(),
+    references: new Map(),
   });
 }
 
@@ -162,7 +221,7 @@ export function sealSourceCompleteness(
   analysis: DependencyAnalysisResult,
   caches: ProjectDependencyCaches | undefined,
 ): void {
-  if (caches === undefined || workflowMode() !== 'shadow') return;
+  if (caches === undefined || workflowMode() === 'legacy') return;
   const run = coreCollectionRun(caches);
   const inventory = inventories.get(run);
   const outcome = analysis.outcome!;
@@ -192,6 +251,12 @@ export function sourceCompletenessSeal(
   return seals.get(analysis);
 }
 
+export function sourceWorkReader(
+  caches: ProjectDependencyCaches,
+): EvidenceReader | undefined {
+  return inventories.get(coreCollectionRun(caches))?.reader;
+}
+
 function isCompleteWork(work: CoreWorkItem): boolean {
   return work.eligibility === 'eligible' && work.execution === 'completed';
 }
@@ -213,7 +278,7 @@ function collectSourceSeal(
     return Object.freeze({ ...item });
   });
   const { reader } = inventory;
-  const pages = [] as EvidencePage[];
+  const expected = new Map<string, EvidencePage>();
   const framework = new Map<string, FrameworkSourceWork>();
   for (const item of work) {
     if (item.phase !== 'locked') continue;
@@ -222,18 +287,26 @@ function collectSourceSeal(
     const { page, framework: adapter } = receipt;
     if (page === undefined && item.family === 'typescript') return undefined;
     if (adapter === undefined && item.family !== 'typescript') return undefined;
-    if (page !== undefined) pages.push(page);
+    if (page !== undefined) expected.set(page.contextId, page);
     if (adapter !== undefined) framework.set(item.configPath, adapter);
   }
-  const expected = new Map(pages.map((page) => [page.contextId, page]));
+  for (const page of inventory.references.values()) {
+    if (page === null) return undefined;
+    if (page !== undefined) expected.set(page.contextId, page);
+  }
   const observed = new Set<string>();
   const roleByConfig = new Map(
     work.map((item) => [item.configPath, item.family]),
   );
-  const entries = analysis.nativeEvidence ?? [];
+  const entries = nativeEvidenceEntries(analysis);
   for (const entry of entries) {
     const [context] = nativeAnalysisContexts(entry);
-    if (context === undefined || !roleByConfig.has(context.inputs.config))
+    if (
+      context === undefined ||
+      !roleByConfig.has(context.inputs.config) ||
+      (context.inputs.sourceConfig !== undefined &&
+        context.inputs.sourceConfig !== context.inputs.config)
+    )
       continue;
     const page = expected.get(context.id);
     if (
@@ -244,31 +317,33 @@ function collectSourceSeal(
       return undefined;
     observed.add(context.id);
   }
-  if (observed.size !== pages.length) return undefined;
+  if (observed.size !== expected.size) return undefined;
   return Object.freeze({
     topology: inventory.topology,
     reader,
     coverageVersion,
     roleByConfig,
     work: Object.freeze(work),
-    pages: Object.freeze(pages),
+    pages: Object.freeze(expected.values().toArray()),
     framework,
   });
 }
 
 export function compilationRequestOwners(
   analysis: DependencyAnalysisResult,
+  checkOwners: ReadonlyMap<string, string>,
 ): ReadonlyMap<string, string> {
   const owners = new Map<string, string>();
   const inactive = new Set(analysis.inactiveDeclarationRequests);
   if (inactive.size === 0) return owners;
-  const entries = analysis.nativeEvidence ?? [];
+  const entries = nativeEvidenceEntries(analysis);
   for (const entry of entries) {
     const [context] = nativeAnalysisContexts(entry);
     if (context === undefined) continue;
-    const source = context.inputs.sourceConfig ?? context.inputs.config;
-    for (const request of readNativeAnalysisSnapshot(entry).requests)
-      if (inactive.has(request.id)) owners.set(request.id, source);
+    const sourceConfig = context.inputs.sourceConfig ?? context.inputs.config;
+    const source = checkOwners.get(sourceConfig) ?? sourceConfig;
+    for (const id of nativeQueries.inactiveRequests(entry, inactive))
+      owners.set(id, source);
   }
   return owners;
 }

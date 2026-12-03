@@ -11,6 +11,7 @@ import {
   type ReferenceGraphFacts,
 } from '../project-dependencies/reference-facts';
 import {
+  activeReferencePurposeIndexes,
   compareIndexedOccurrences,
   observeReferencePurposeParity,
 } from '../project-dependencies/reference-purpose-index';
@@ -25,6 +26,7 @@ import type { AutoScopeProject } from './auto-checker-types';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import type {
   CheckerDependencyFact,
+  PromotionInput,
   TypeConfigOwnershipState,
 } from './checker-ownership-types';
 import { coreCollectionRun } from './core-collection-run';
@@ -96,6 +98,7 @@ export function collectLockedProjectFacts(options: {
   problems: string[];
   failures: string[];
   declarationContexts: DeclarationContextDecision[];
+  promotionInputs?: PromotionInput[];
 } {
   const facts: CheckerDependencyFact[] = [];
   const context = createAutoProjectSemanticContext({
@@ -129,6 +132,7 @@ export function collectLockedProjectFacts(options: {
     isWorkspaceFile:
       options.workspaceSourceBoundary.governance?.isWorkspaceFile,
   });
+  const indexes = activeReferencePurposeIndexes(collection);
   const failures = collection.failures
     .filter(
       (failure) =>
@@ -143,14 +147,20 @@ export function collectLockedProjectFacts(options: {
       retainDependencyFailure(options.caches, failure, detail);
       return detail;
     });
-  for (const dependency of collection.ownershipInputs) {
-    if (
-      !declaration.isActiveSource(dependency.importRecord.filePath) ||
-      !shouldInferDeclarationReferenceFromImportRecord(dependency.importRecord)
-    ) {
-      continue;
-    }
-    facts.push(createLockedDependencyFact(options.project, dependency));
+  const isEligible = (dependency: ReferenceDependency) =>
+    declaration.isActiveSource(dependency.importRecord.filePath) &&
+    shouldInferDeclarationReferenceFromImportRecord(dependency.importRecord);
+  const ownershipInputs = indexes
+    ? indexes.buildColoring.map((row) => row.value)
+    : collection.ownershipInputs;
+  const accepted = indexes
+    ? new Map<ReferenceDependency, CheckerDependencyFact>()
+    : undefined;
+  for (const dependency of ownershipInputs) {
+    if (!isEligible(dependency)) continue;
+    const fact = createLockedDependencyFact(options.project, dependency);
+    facts.push(fact);
+    accepted?.set(dependency, fact);
   }
   const isActiveNativeRequest = ({
     record,
@@ -161,12 +171,12 @@ export function collectLockedProjectFacts(options: {
       ? collection.nativeEvidence
       : undefined;
   const unresolvedNativeRecords = snapshot
-    ? collection.unresolvedNativeRecords.filter(isActiveNativeRequest)
+    ? (
+        indexes?.audit.unresolved.map((row) => row.value) ??
+        collection.unresolvedNativeRecords
+      ).filter(isActiveNativeRequest)
     : undefined;
   observeReferencePurposeParity(collection, (indexes) => {
-    const isEligible = (dependency: ReferenceDependency) =>
-      declaration.isActiveSource(dependency.importRecord.filePath) &&
-      shouldInferDeclarationReferenceFromImportRecord(dependency.importRecord);
     const projectFacts = (rows: typeof indexes.buildColoring) =>
       rows
         .map(({ value }) => value)
@@ -204,10 +214,45 @@ export function collectLockedProjectFacts(options: {
       : [];
   return {
     facts,
+    promotionInputs:
+      indexes && accepted && promotionInputs(indexes, accepted, facts),
     problems: [...declaration.problems, ...supplementalProblems],
     failures: [...nativeFailures.map((failure) => failure.detail), ...failures],
     declarationContexts: declaration.decisions,
   };
+}
+
+function promotionInputs(
+  indexes: NonNullable<ReturnType<typeof activeReferencePurposeIndexes>>,
+  accepted: ReadonlyMap<ReferenceDependency, CheckerDependencyFact>,
+  facts: readonly CheckerDependencyFact[],
+): PromotionInput[] {
+  const candidates = indexes.promotion.flatMap(({ key, value }) => {
+    const fact = accepted.get(value);
+    return fact === undefined ? [] : [{ key, fact }];
+  });
+  const supplementalByRecord = new Map(
+    facts.flatMap((fact) =>
+      fact.supplementalAssessment === undefined
+        ? []
+        : [[fact.importRecord, fact] as const],
+    ),
+  );
+  for (const { key, value } of indexes.audit.unresolved) {
+    const fact = supplementalByRecord.get(value.record);
+    const assessment = fact?.supplementalAssessment;
+    if (fact === undefined || assessment === undefined) continue;
+    candidates.push({
+      key: {
+        ...key,
+        contextId: assessment.baselineContextId,
+        requestId: assessment.requestId,
+        provenance: assessment.source,
+      },
+      fact,
+    });
+  }
+  return candidates;
 }
 
 function getSupportedEvidenceKind(

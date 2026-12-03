@@ -5,6 +5,7 @@ import {
 } from '../execution/executor';
 import type { ExecutionPlan } from '../execution/tasks';
 import { LiminaPreflightManager } from '../preflight';
+import { disposeOwnedPreflight } from '../preflight/resolve';
 import {
   isUsesAutoCheckers,
   reportAutoCheckerCapabilities,
@@ -90,13 +91,18 @@ export async function runPipelineWithResult(
     pipelineName,
     pipelineOptions: options,
   });
-  return executePipelinePlan({
-    command: getPipelineCommand(options, pipelineName),
-    config,
-    pipelineOptions: options,
-    plan,
-    preflight: createPreflight(config, options),
-  });
+  const preflight = createPreflight(config, options);
+  try {
+    return await executePipelinePlan({
+      command: getPipelineCommand(options, pipelineName),
+      config,
+      pipelineOptions: options,
+      plan,
+      preflight,
+    });
+  } finally {
+    disposeOwnedPreflight(preflight, options);
+  }
 }
 
 export async function isRunPipeline(
@@ -153,21 +159,25 @@ export async function runDefaultCheckWithResult(
 ): Promise<RunExecutionResult> {
   const plan = resolveDefaultPlan(config, options);
   const preflight = createPreflight(config, options);
-  const isAuto = isReportConfiguredCheckerCapabilities(config, options);
-  const execution = await executePipelinePlan({
-    command: getDefaultCheckCommand(options),
-    config,
-    pipelineOptions: options,
-    plan,
-    preflight,
-  });
-  reportGeneratedCheckerCapabilities({
-    auto: isAuto,
-    config,
-    pipelineOptions: options,
-    preflight,
-  });
-  return execution;
+  try {
+    const isAuto = isReportConfiguredCheckerCapabilities(config, options);
+    const execution = await executePipelinePlan({
+      command: getDefaultCheckCommand(options),
+      config,
+      pipelineOptions: options,
+      plan,
+      preflight,
+    });
+    reportGeneratedCheckerCapabilities({
+      auto: isAuto,
+      config,
+      pipelineOptions: options,
+      preflight,
+    });
+    return execution;
+  } finally {
+    disposeOwnedPreflight(preflight, options);
+  }
 }
 
 export async function isRunDefaultCheck(

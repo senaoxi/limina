@@ -1,22 +1,20 @@
+import { workflowMode } from '#utils/workflow-mode';
 import {
   currentProfile,
   observeWork,
 } from '../../application/analysis/observability';
-import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
-import type { NativeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type { AnalysisOutcome } from './analysis-outcome';
 import {
-  compilationRelationFor,
-  projectSupplementalPrerequisite,
-} from './compilation-prerequisite';
-import {
-  hasProjectedCompilationReference,
-  hasProjectedPrerequisiteReference,
-} from './compilation-reference';
+  isCompilationComplete,
+  qualifiedCompilationFacts,
+} from './candidate-completeness-seal';
+import { projectSupplementalPrerequisite } from './compilation-prerequisite';
+import { hasProjectedPrerequisiteReference } from './compilation-reference';
 import { assessDeclarationContexts } from './declaration-context-admission';
 import {
-  readNativeAnalysisSnapshot,
+  nativeEvidenceEntries,
+  nativeQueries,
   requiresNativeObligationCheck,
 } from './native-analysis-payload';
 import { pendingReferenceValidation } from './reference-validation';
@@ -70,7 +68,7 @@ function assessCandidate(
   const compilation = observeWork(
     currentProfile(),
     'graph.assess.compilation-prerequisites',
-    () => assessCompilationPrerequisites(analysis, candidate, configs),
+    () => assessObservedPrerequisites(analysis, candidate, configs),
   );
   const declaration = assessDeclarationContexts(analysis, candidate, configs);
   const denied = [...compilation.denied, ...declaration.denied];
@@ -117,161 +115,12 @@ function isCompleted(entry: Prerequisites['core']['entries'][number]): boolean {
   return entry.eligibility === 'eligible' && entry.execution === 'completed';
 }
 
-function assessRelations(
-  snapshot: NativeEvidenceSnapshot,
-  candidate: CandidateBuildPlan,
-  result: {
-    unknown: string[];
-    denied: string[];
-    configs: ReadonlySet<string>;
-    inactive: ReadonlySet<string>;
-  },
-): void {
-  const configs = result.configs;
-  const applicable = snapshot.obligations.filter(
-    (obligation) =>
-      isCandidateObligation(snapshot, obligation, configs) &&
-      !(
-        obligation.requestIds.length > 0 &&
-        obligation.requestIds.every((id) => result.inactive.has(id))
-      ),
-  );
-  for (const obligation of applicable)
-    assessObligation({ snapshot, candidate, result }, obligation);
-}
-function assessObligation(
-  input: {
-    snapshot: NativeEvidenceSnapshot;
-    candidate: CandidateBuildPlan;
-    result: { unknown: string[]; denied: string[] };
-  },
-  obligation: NativeCompilationObligation,
-): void {
-  const { snapshot, candidate, result } = input;
-  const state = summarizeCompilationObligation(obligation);
-  if (['required', 'already-satisfied'].includes(state))
-    assessRequired({ snapshot, candidate }, obligation, result.denied);
-  else if (state === 'unknown')
-    assessUnknown({ snapshot, candidate }, obligation, result.unknown);
-}
-function assessRequired(
-  input: { snapshot: NativeEvidenceSnapshot; candidate: CandidateBuildPlan },
-  obligation: NativeCompilationObligation,
-  denied: string[],
-): void {
-  if (!hasReference(input.snapshot, input.candidate, obligation))
-    denied.push(`Unsatisfied compilation obligation: ${obligation.id}`);
-}
-function assessUnknown(
-  input: { snapshot: NativeEvidenceSnapshot; candidate: CandidateBuildPlan },
-  obligation: NativeCompilationObligation,
-  unknown: string[],
-): void {
-  const { snapshot, candidate } = input;
-  if (
-    hasReference(snapshot, candidate, obligation) ||
-    !hasCandidateImpact(snapshot, obligation)
-  )
-    return;
-  const targets = snapshot.resolutions
-    .filter((resolution) =>
-      obligation.requestIds.includes(resolution.requestId),
-    )
-    .flatMap((resolution) =>
-      resolution.target === null ? [] : [resolution.target.lexicalPath],
-    );
-  const membership =
-    obligation.existence.state === 'present' &&
-    obligation.existence.proof.ruleOrObservation ===
-      'local-type-implementation-input-requires-membership'
-      ? `\nLocal types implementation input requires declared source membership or a qualified provider reference: ${targets.join(', ')}. Declare the input in source files/include or provide a supported project mapping.`
-      : '';
-  unknown.push(
-    `Unproved necessary compilation relation: ${obligation.id}${membership}`,
-  );
-}
-
-function isCandidateObligation(
-  snapshot: NativeEvidenceSnapshot,
-  obligation: NativeCompilationObligation,
-  configs: ReadonlySet<string>,
-): boolean {
-  const context = snapshot.contexts.find(
-    (item) => item.id === obligation.consumerContextId,
-  );
-  return (
-    context?.authority.phase === 'locked' &&
-    configs.has(obligation.consumerConfigId)
-  );
-}
-
-function hasReference(
-  snapshot: NativeEvidenceSnapshot,
-  candidate: CandidateBuildPlan,
-  obligation: NativeCompilationObligation,
-): boolean {
-  const relation = compilationRelationFor(snapshot, obligation, candidate);
-  if (relation === undefined) return false;
-  const pairs =
-    relation === 'declaration-reference'
-      ? candidate.references
-      : candidate.schedules;
-  return [
-    hasProjectedCompilationReference(snapshot, obligation, candidate),
-    obligation.targetConfigId !== null,
-    candidate.configPaths.includes(obligation.targetConfigId!),
-    pairs.some(
-      (pair) =>
-        pair.from === obligation.consumerConfigId &&
-        pair.to === obligation.targetConfigId,
-    ),
-  ].every(Boolean);
-}
-
-export function hasCandidateImpact(
-  snapshot: NativeEvidenceSnapshot,
-  obligation: NativeCompilationObligation,
-): boolean {
-  return (
-    obligation.existence.state === 'present' ||
-    obligation.targetConfigId !== null ||
-    hasUnknownTargetImpact(snapshot, obligation)
-  );
-}
-function hasUnknownTargetImpact(
-  snapshot: NativeEvidenceSnapshot,
-  obligation: NativeCompilationObligation,
-): boolean {
-  const resolutions = snapshot.resolutions.filter((resolution) =>
-    obligation.requestIds.includes(resolution.requestId),
-  );
-  // The consumer has already been matched to the candidate. An unavailable
-  // path selection cannot prove that this required source input is irrelevant.
-  return (
-    resolutions.some(
-      (resolution) => resolution.pathSelection?.state === 'unavailable',
-    ) || hasCoveredCandidate(snapshot, resolutions)
-  );
-}
-function hasCoveredCandidate(
-  snapshot: NativeEvidenceSnapshot,
-  resolutions: NativeEvidenceSnapshot['resolutions'],
-): boolean {
-  return resolutions.some((resolution) =>
-    snapshot.coverage.some(
-      (coverage) =>
-        coverage.target.lexicalPath === resolution.target?.lexicalPath &&
-        coverage.members.length > 0,
-    ),
-  );
-}
-
 function uncertainAdmission(reasons: string[]): Admission {
   return admission(reasons.length > 0 ? 'unavailable' : 'admitted', reasons);
 }
 
 function nativeEntries(analysis: DependencyAnalysisResult) {
-  return analysis.nativeEvidence ?? [];
+  return nativeEvidenceEntries(analysis);
 }
 
 export class CandidateAdmissionUnavailable extends Error {
@@ -286,15 +135,54 @@ export function assessCompilationPrerequisites(
   candidate: CandidateBuildPlan,
   configs: ReadonlySet<string>,
 ): { unknown: string[]; denied: string[] } {
+  if (workflowMode() === 'active') {
+    try {
+      const facts = qualifiedCompilationFacts(analysis, candidate);
+      if (facts?.hasCurrentActivity) {
+        const isComplete = isCompilationComplete(analysis, candidate, configs);
+        const assessment = assessObservedPrerequisites(
+          analysis,
+          facts.candidate,
+          configs,
+          facts.entries,
+        );
+        return isComplete
+          ? assessment
+          : missingCompilationEvidence(assessment.denied);
+      }
+    } catch {
+      return missingCompilationEvidence();
+    }
+    return missingCompilationEvidence();
+  }
+  return assessObservedPrerequisites(analysis, candidate, configs);
+}
+
+function missingCompilationEvidence(denied: string[] = []): {
+  unknown: string[];
+  denied: string[];
+} {
+  return {
+    unknown: ['Compilation evidence is incomplete for the selected scope.'],
+    denied,
+  };
+}
+
+function assessObservedPrerequisites(
+  analysis: DependencyAnalysisResult,
+  candidate: CandidateBuildPlan,
+  configs: ReadonlySet<string>,
+  evidenceEntries = nativeEntries(analysis),
+): { unknown: string[]; denied: string[] } {
   const result = {
     unknown: [] as string[],
     denied: [] as string[],
     configs,
     inactive: new Set(analysis.inactiveDeclarationRequests),
   };
-  for (const evidence of nativeEntries(analysis))
+  for (const evidence of evidenceEntries)
     if (requiresNativeObligationCheck(evidence, configs))
-      assessRelations(readNativeAnalysisSnapshot(evidence), candidate, result);
+      nativeQueries.assess(evidence, candidate, result);
   const assessments = analysis.supplementalAssessments ?? [];
   for (const assessment of assessments) {
     if (!configs.has(assessment.obligation.consumerConfigId)) continue;

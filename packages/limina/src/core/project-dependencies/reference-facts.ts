@@ -174,7 +174,7 @@ function adapterReferenceFacts(
         }))
       : [],
   };
-  if (workflowMode() === 'shadow')
+  if (workflowMode() !== 'legacy')
     retainReferencePurposeIndexes(facts, request.context.configPath, {
       kind: 'adapter',
       contextId:

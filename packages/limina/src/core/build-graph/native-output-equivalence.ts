@@ -5,8 +5,6 @@ import { readSourceConfigText } from '#utils/source-config-text';
 import { createHash } from 'node:crypto';
 import path from 'pathe';
 import ts from 'typescript';
-import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
-import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import {
   EpochInputReplay,
@@ -19,13 +17,12 @@ import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import {
   type ModuleProjectionCache,
-  moduleProjectionInputs,
   validateModuleProjection,
 } from './module-projection';
 import {
   nativeAnalysisContexts,
   nativeAnalysisInputReceipt,
-  readNativeAnalysisSnapshot,
+  nativeQueries,
 } from './native-analysis-payload';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import type { SourceProject } from './types';
@@ -119,47 +116,6 @@ function isCanonicalInput(file: string): boolean {
   return binding.state === 'verified' && binding.canonicalPath === file;
 }
 
-function isPlainRequestClosure(
-  proof: NativeEvidenceSnapshot,
-  roots: ReadonlySet<string>,
-  options: ts.CompilerOptions,
-): boolean {
-  if (
-    proof.obligations.some(
-      (item) => summarizeCompilationObligation(item) !== 'not-required',
-    )
-  )
-    return false;
-  const libraryDirectory = path.dirname(ts.getDefaultLibFilePath(options));
-  const resolutions = new Map(
-    proof.resolutions.map((item) => [item.requestId, item]),
-  );
-  return proof.requests.every((request) => {
-    const result = resolutions.get(request.id);
-    if (
-      result?.state !== 'resolved' ||
-      result.target?.physical.state !== 'verified' ||
-      result.externalLibrary === true ||
-      result.packageId !== undefined ||
-      result.rawRedirectEvidenceIds.length > 0
-    )
-      return false;
-    const target = result.target.lexicalPath;
-    const from = request.sourceFile?.lexicalPath;
-    return request.channel === 'library'
-      ? (from === undefined || path.dirname(from) === libraryDirectory) &&
-          path.dirname(target) === libraryDirectory &&
-          /^lib\.[^/]+\.d\.ts$/u.test(path.basename(target))
-      : request.channel === 'module' &&
-          request.entry.kind === 'source' &&
-          from !== undefined &&
-          roots.has(from) &&
-          roots.has(target) &&
-          /^\.\.?\/.*\.js$/u.test(request.specifier) &&
-          result.externalLibrary === false;
-  });
-}
-
 export async function proveNativeOutputEquivalence(
   input: EquivalenceInput,
 ): Promise<
@@ -234,22 +190,14 @@ export async function proveNativeOutputEquivalence(
     receipt.inputs.hasAffectedOutput(new Set(overlay.keys()))
   )
     return undefined;
-  const proof = readNativeAnalysisSnapshot(entry);
-  if (
-    proof.contexts.length !== 1 ||
-    !isPlainRequestClosure(proof, roots, project.options)
-  )
-    return undefined;
-  const requests =
-    moduleProjectionInputs({
-      ...state.dependencyAnalysis,
-      nativeEvidence: [entry],
-    }).get(project.configPath) ?? [];
-  if (
-    requests.length !==
-    proof.requests.filter((request) => request.channel === 'module').length
-  )
-    return undefined;
+  const selection = nativeQueries.plainModules(
+    entry,
+    roots,
+    project.options,
+    new Set(state.dependencyAnalysis.inactiveDeclarationRequests),
+  );
+  if (selection === undefined) return undefined;
+  const { requests, sourceContextId } = selection;
   let stagedFiles: readonly string[];
   try {
     const receipt = outputInputs.collect(() =>
@@ -276,7 +224,7 @@ export async function proveNativeOutputEquivalence(
   await receipt.inputs.assertStable(undefined, replay);
   await outputInputs.assertStable(undefined, replay);
   return {
-    sourceContextId: proof.contexts[0]!.id,
+    sourceContextId,
     sourceInputs: receipt.inputs,
     stagedFiles,
   };

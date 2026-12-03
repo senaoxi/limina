@@ -305,9 +305,10 @@ export async function runCheckerBuildImpl(
 ): Promise<RunCheckerBuildResult> {
   if (options.watch) return runBuild(options);
   const preflight = resolvePreflight(options.config, options);
-  const hasSvelteCheckProjects = await preflight.hasSvelteCheckProjects();
-  if (!hasSvelteCheckProjects) return runBuild({ ...options, preflight });
-  if (options.configPath !== undefined)
+  const requiresDeclarationHandoff = await preflight.hasSvelteCheckProjects();
+  if (!requiresDeclarationHandoff) return runBuild({ ...options, preflight });
+  const canBuildAllProducers = options.configPath === undefined;
+  if (!canBuildAllProducers)
     return runSelectedCheckerBuild(
       await createCheckerBuildContext(
         { ...options, preflight },
@@ -315,15 +316,14 @@ export async function runCheckerBuildImpl(
       ),
     );
   const built = await ensureBuilt({ ...options, preflight });
-  const { receipt } = built;
   if (
-    receipt !== undefined &&
-    (receipt.plan.governedSources.get('svelte-check')?.size ?? 0) > 0
+    built.hasValidReceipt &&
+    (built.receipt.plan.governedSources.get('svelte-check')?.size ?? 0) > 0
   ) {
     await measureTaskProgress(
       options.progress,
       'prepare Svelte consumer inputs',
-      () => preflight.prepareConsumerPhase(receipt),
+      () => preflight.prepareConsumerPhase(built.receipt),
     );
     await measureGraphMaterialization({
       materialize: (onAccess) =>
@@ -351,11 +351,13 @@ async function runBuild(
     : runSelectedCheckerBuild(context);
 }
 
-interface BuiltProducers {
+type BuiltProducers = {
   reused: boolean;
   result: RunCheckerBuildResult;
-  receipt?: ProducerBuildReceipt;
-}
+} & (
+  | { hasValidReceipt: true; receipt: ProducerBuildReceipt }
+  | { hasValidReceipt: false; receipt?: undefined }
+);
 interface ProducerBuildAttempt {
   promise: Promise<BuiltProducers>;
   settled: boolean;
@@ -394,8 +396,7 @@ export async function ensureBuilt(
         : 'wait for Svelte producer build',
       async () => {
         const built = await existing.promise;
-        if (built.receipt !== undefined)
-          assertProducerBuildReceipt(built.receipt);
+        if (built.hasValidReceipt) assertProducerBuildReceipt(built.receipt);
         return { ...built, reused: true };
       },
       (built) => built.result.passed,
@@ -408,7 +409,7 @@ export async function ensureBuilt(
         'Producer build generation changed before receipt publication.',
       );
   };
-  const pending = (async () => {
+  const pending = (async (): Promise<BuiltProducers> => {
     const context = await createCheckerBuildContext(
       { ...options, preflight },
       'producer-build',
@@ -424,9 +425,10 @@ export async function ensureBuilt(
     const result = await runGeneratedCheckerBuild(context);
     if (!result.passed) {
       assertBuildGeneration();
-      return { result, reused: false };
+      return { hasValidReceipt: false, result, reused: false };
     }
     return {
+      hasValidReceipt: true,
       result,
       reused: false,
       receipt: await measureTaskProgress(

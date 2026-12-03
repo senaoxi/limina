@@ -27,12 +27,13 @@ function expectedFrameworkFamilies(
   unit: GovernedSourceUnit,
 ): FrameworkFamily[] {
   if (unit.primaryCheckerName === 'svelte-check') return ['svelte'];
-  return uniqueCodeUnitSortedStrings(
-    unit.ownedFileNames.flatMap((filePath) => {
+  return uniqueCodeUnitSortedStrings([
+    ...(unit.frameworkPromotion?.checker === 'astro' ? ['astro'] : []),
+    ...unit.ownedFileNames.flatMap((filePath) => {
       const family = getFrameworkFamily(filePath);
       return family === undefined ? [] : [family];
     }),
-  ) as FrameworkFamily[];
+  ]) as FrameworkFamily[];
 }
 
 function isCapabilityMatchesUnit(

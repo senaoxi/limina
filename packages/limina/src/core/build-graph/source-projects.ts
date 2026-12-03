@@ -30,6 +30,7 @@ export function createSourceProject(options: {
   checkerName: SourceProject['checkerName'];
   config: ResolvedLiminaInputs;
   frozen: FrozenSemanticProject;
+  frameworkPromotion?: SourceProject['frameworkPromotion'];
   packageRootDir: string;
 }): SourceProject {
   const parsed = options.frozen.project;
@@ -73,6 +74,7 @@ export function createSourceProject(options: {
       fileNames: ownedFileNames,
       options: parsed.options,
     }),
+    frameworkPromotion: options.frameworkPromotion,
     graphRules: readGraphRules(options.config, sourceConfigPath),
     ownedFileNames,
     outputConfigPath: getGeneratedOutputProjectConfigPath({
