@@ -14,6 +14,7 @@ import type {
 import type { ImportAnalysisContext } from '#core/import-analysis/runner';
 import type * as CheckerRoutes from '#core/tsconfig/actions';
 import type * as Workspace from '#core/workspace/actions';
+import { workflowMode } from '#utils/workflow-mode';
 import { randomUUID } from 'node:crypto';
 import type {
   AnalysisMetricsRecorder,
@@ -61,6 +62,7 @@ import type { PackageEntrySelectionPlan } from './package-entry-selection';
 import { withAnalysisProfileMetrics } from './profile-metrics';
 import * as queries from './queries';
 import * as setup from './setup';
+import { TaskReadView, type TaskReadViewKind } from './task-read-view';
 import type {
   LiminaPreflightManagerOptions,
   MaterializationReceipt,
@@ -424,6 +426,36 @@ export class LiminaPreflightManager {
       this.providers.releaseDependencyMemos();
     await this.#analysisCache?.publish();
   }
+  captureTaskReadView(task: TaskReadViewKind): TaskReadView | undefined {
+    if (this.#disposed) return undefined;
+    const cache = this.#cache;
+    const providers = this.providers;
+    const snapshot = Object.freeze({
+      managerId: this.#instanceId,
+      snapshotToken: this.run.snapshotToken,
+      generation: this.run.generation,
+      providerGeneration: this.#providerGeneration,
+      namespace: this.artifactNamespace,
+      producerReceipt: this.#producerReceipt,
+      materializationReceipt: cache.materializationSlot.receipt,
+    });
+    return new TaskReadView({
+      snapshot,
+      task,
+      providers,
+      peekCachedQuery: (query) => cache[query],
+      isCurrent: () =>
+        !this.#disposed &&
+        this.run.snapshotToken === snapshot.snapshotToken &&
+        this.#cache === cache &&
+        this.providers === providers &&
+        this.artifactNamespace === snapshot.namespace &&
+        this.#producerReceipt === snapshot.producerReceipt &&
+        cache.materializationSlot.receipt === snapshot.materializationReceipt,
+      release: this.retainActiveProviders(),
+    });
+  }
+
   retainActiveProviders(): () => void {
     const providerSet = this.providers;
     this.#retainedProviders.set(
@@ -450,6 +482,10 @@ export class LiminaPreflightManager {
       return;
     }
     this.#disposed = true;
+    if (workflowMode() === 'shadow') {
+      this.#disposeProviders();
+      return;
+    }
     for (const providerSet of this.#deferredDisposals) {
       providerSet.dispose?.();
     }

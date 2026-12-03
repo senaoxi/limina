@@ -7,6 +7,7 @@ import {
 } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { toPosixPath, toRelativePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../../application/analysis/observability';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
@@ -29,6 +30,7 @@ import type { FrozenSemanticProject } from './locked-semantic-project';
 import { collectUnavailableSourceDiagnostics } from './native-source-baseline';
 import { resolveSourceConfigAuthorities } from './source-config-authorities';
 import { prepareSourceConfigProjects } from './source-config-projects';
+import { retainSourceTopology } from './topology-manifest';
 import type {
   AutoScope,
   PrepareGeneratedTsconfigGraphOptions,
@@ -163,8 +165,9 @@ export async function discoverCheckerOwnership(options: {
   );
   const candidates = createCandidateByConfigPath(scopes);
   const cache = options.cache ?? options.projectDependencyCaches?.analysisCache;
+  const directReferences = createDirectSolutionReferences(scopes);
   const plan = createOwnershipPlan({
-    directReferences: createDirectSolutionReferences(scopes),
+    directReferences,
     candidates,
   });
   if (cache !== undefined)
@@ -206,6 +209,8 @@ export async function discoverCheckerOwnership(options: {
     projectDependencyCaches: options.projectDependencyCaches,
     unavailableProjects,
   });
+  if (workflowMode() === 'shadow')
+    retainSourceTopology(plan, activeEntryPaths, directReferences);
   const managedEntryPaths = activeEntryPaths.filter(
     (entryPath) =>
       plan.typeConfigs.has(entryPath) || plan.solutions.has(entryPath),

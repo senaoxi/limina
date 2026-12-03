@@ -2,9 +2,14 @@ import { isBuildCapablePreset } from '#checkers';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import { collectStronglyConnectedComponents } from '#utils/strongly-connected-components';
+import { workflowMode } from '#utils/workflow-mode';
 import path from 'pathe';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import type { GeneratedGraphPreparationState } from './prepare-state';
+import {
+  type EndpointIdentity,
+  retainStagedTopology,
+} from './topology-manifest';
 import type {
   GeneratedTsconfigGraphResult,
   GovernedSourceUnit,
@@ -37,15 +42,9 @@ function captureValidation(
   }
 }
 
-interface ReferenceProject {
-  kind: 'declaration' | 'solution' | 'output' | 'root' | 'check';
-  checkerName: string;
-  sourceConfig: string;
-}
-
 function formatReferenceCycle(
   cycle: ReferenceCycle,
-  sources: ReadonlyMap<string, ReferenceProject>,
+  sources: ReadonlyMap<string, EndpointIdentity>,
 ): string {
   const checkers = new Set(
     cycle.members.map((member) => sources.get(member)!.checkerName),
@@ -98,11 +97,14 @@ export function collectReferenceCycles(
 /** Read the serialized candidate, including solution, entry and output configs.
  * Scheduling edges are deliberately absent from this graph. */
 function validateReferences(
-  files: ReadonlyMap<string, string>,
-  sources: ReadonlyMap<string, ReferenceProject>,
+  state: StagedReferenceGraph,
+  sources: ReadonlyMap<string, EndpointIdentity>,
   required: ReadonlyMap<string, ReadonlySet<string>>,
-  entries: ReadonlyMap<string, string>,
 ): ReferenceValidation {
+  const {
+    checkerEntries: entries,
+    writeContext: { files },
+  } = state;
   try {
     const graph = new Map<string, Set<string>>();
     for (const file of sources.keys()) {
@@ -158,6 +160,8 @@ function validateReferences(
             `Incomplete checker build root: ${checker}: missing ${target}`,
           );
     }
+    if (workflowMode() === 'shadow' && diagnostics.length === 0)
+      retainStagedTopology(state, sources, files, graph);
     return {
       state: diagnostics.length > 0 ? 'denied' : 'admitted',
       diagnostics,
@@ -168,7 +172,7 @@ function validateReferences(
 }
 
 function addBuildConfigs(
-  sources: Map<string, ReferenceProject>,
+  sources: Map<string, EndpointIdentity>,
   checkers: GeneratedTsconfigGraphResult['sourceToBuild'],
   generatedCheckers: ReadonlyMap<string, string>,
   purpose: 'build' | 'output',
@@ -192,9 +196,9 @@ function addBuildConfigs(
 }
 
 function addIdentity(
-  sources: Map<string, ReferenceProject>,
+  sources: Map<string, EndpointIdentity>,
   path: string,
-  identity: ReferenceProject,
+  identity: EndpointIdentity,
 ): void {
   const previous = sources.get(path);
   if (
@@ -279,7 +283,7 @@ export function validateStagedReferences(state: StagedReferenceGraph): void {
 }
 
 function validateStagedGraph(state: StagedReferenceGraph): ReferenceValidation {
-  const sources = new Map<string, ReferenceProject>();
+  const sources = new Map<string, EndpointIdentity>();
   for (const units of state.governedSourcesByChecker.values())
     for (const unit of units)
       if (unit.checkConfigPath !== undefined)
@@ -314,12 +318,11 @@ function validateStagedGraph(state: StagedReferenceGraph): ReferenceValidation {
       sourceConfig: `${checker} entry`,
     });
   return validateReferences(
-    state.writeContext.files,
+    state,
     sources,
     requiredTargets(
       state.checkerOwnershipPlan,
       state.governedSourcesByChecker.values(),
     ),
-    state.checkerEntries,
   );
 }

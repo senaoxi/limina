@@ -13,6 +13,10 @@ import { measureGraphMaterialization } from '../execution/graph-materialization-
 import { measureTaskProgress } from '../execution/progress';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
 import {
+  type CaptureTaskReadView,
+  withShadowTaskReadView,
+} from '../preflight/task-read-view';
+import {
   runGraphRoutePhase,
   runProjectReferencePhase,
   runReferenceCompletenessPhase,
@@ -34,16 +38,17 @@ export type {
   RunGraphPrepareOptions,
 } from './runner-types';
 
-export async function isRunGraphCheckImpl(
+async function isRunGraphCheck(
   config: ResolvedLiminaConfig,
-  options: RunGraphCheckImplOptions = {},
+  options: RunGraphCheckImplOptions,
+  capture?: CaptureTaskReadView,
 ): Promise<boolean> {
   let state;
   try {
     state = await measureTaskProgress(
       options.progress,
       'prepare graph check inputs',
-      () => createGraphCheckState(config, options),
+      () => createGraphCheckState(config, options, capture),
     );
   } catch (error) {
     if (
@@ -63,7 +68,17 @@ export async function isRunGraphCheckImpl(
   } catch (error) {
     return state.checkItems.failActive(error);
   }
+  state.readView?.compare();
   return isFinishGraphCheck(state);
+}
+
+export async function isRunGraphCheckImpl(
+  config: ResolvedLiminaConfig,
+  options: RunGraphCheckImplOptions = {},
+): Promise<boolean> {
+  return withShadowTaskReadView('graph', (capture) =>
+    isRunGraphCheck(config, options, capture),
+  );
 }
 
 export async function runGraphPrepareImpl(

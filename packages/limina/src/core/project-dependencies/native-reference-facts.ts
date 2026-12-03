@@ -1,4 +1,5 @@
 import { resolveCheckerSourceModuleName } from '#checkers';
+import { workflowMode } from '#utils/workflow-mode';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { hasQualifiedNativeContext } from '../analysis-cache/restored-context';
 import { nativeDeclarationEvidence } from '../declaration-governance/evidence';
@@ -17,6 +18,7 @@ import type {
   ReferenceDependency,
   ReferenceGraphFacts,
 } from './reference-facts';
+import { retainReferencePurposeIndexes } from './reference-purpose-index';
 import {
   isNativeProjectDependencyTarget,
   isTypeScriptSemanticSource,
@@ -219,7 +221,7 @@ export function projectNativeReferenceFacts(
   const unresolvedNativeRecords = [...direct, ...support]
     .filter((row) => row.target === undefined)
     .map(({ record, evidence }) => ({ record, evidence }));
-  return {
+  const facts: ReferenceGraphFacts = {
     dependencies: [...rootDependencies, ...supportDependencies],
     referenceInputs: [
       ...rootDependencies.filter(isRequired),
@@ -237,4 +239,13 @@ export function projectNativeReferenceFacts(
       project.analysisChecker,
     ),
   };
+  if (workflowMode() === 'shadow') {
+    const { id, inputs } = snapshot.contexts[0]!;
+    retainReferencePurposeIndexes(facts, inputs.config, {
+      kind: 'native',
+      contextId: id,
+      rootDependencyCount: rootDependencies.length,
+    });
+  }
+  return facts;
 }

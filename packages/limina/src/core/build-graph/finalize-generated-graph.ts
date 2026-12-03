@@ -4,6 +4,7 @@ import type {
 } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { readFile } from 'node:fs/promises';
 import path from 'pathe';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
@@ -16,6 +17,7 @@ import { writeGeneratedContent, writeGeneratedJson } from './artifact-writer';
 import type { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { generatedManifestPath } from './generated/paths';
 import { createManifest } from './manifest';
+import { projectShadowManifestBytes } from './manifest-shadow';
 import { generatedGraphManifestVersion } from './manifest-version';
 import {
   materializationLedgerRelativePath,
@@ -56,7 +58,7 @@ export async function finalizeGeneratedGraph(options: {
           ),
         )
       : getManifestPath(options.config);
-  const manifest = createManifest({
+  const manifestInput = {
     purpose: options.state.purpose,
     checkerEntries: options.state.checkerEntries,
     checkers: options.checkers,
@@ -76,7 +78,8 @@ export async function finalizeGeneratedGraph(options: {
     dependencyEdges: options.state.dependencyEdges,
     rootDir: options.config.rootDir,
     sourceToBuildByChecker: options.state.sourceToBuildByChecker,
-  });
+  };
+  const manifest = createManifest(manifestInput);
   if (options.state.svelteConsumerView !== undefined)
     manifest.declarationBindings = options.state.svelteConsumerView.bindings
       .values()
@@ -105,6 +108,24 @@ export async function finalizeGeneratedGraph(options: {
     filePath: manifestPath,
     value: manifest,
   });
+  if (workflowMode() === 'shadow') {
+    let hasMatchingBytes: boolean;
+    try {
+      const bytes = projectShadowManifestBytes({
+        input: manifestInput,
+        edges: manifestInput.dependencyEdges.map((edge, originalSeq) => ({
+          edge,
+          originalSeq,
+        })),
+        consumerView: options.state.svelteConsumerView,
+      });
+      hasMatchingBytes =
+        bytes === options.state.writeContext.files.get(manifestPath);
+    } catch {
+      hasMatchingBytes = false;
+    }
+    shadowComparison('manifest', hasMatchingBytes);
+  }
   const ledgerPath = normalizeAbsolutePath(
     path.join(
       options.artifactNamespace.rootDir,

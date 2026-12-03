@@ -1,12 +1,19 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { isInsideNodeModules, toRelativePath } from '#utils/path';
+import { shadowComparison } from '#utils/workflow-mode';
+import { isDeepStrictEqual } from 'node:util';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../import-graph/declaration-reference-evidence';
 import {
   readReferenceGraphFacts,
   type ReferenceDependency,
+  type ReferenceGraphFacts,
 } from '../project-dependencies/reference-facts';
+import {
+  compareIndexedOccurrences,
+  observeReferencePurposeParity,
+} from '../project-dependencies/reference-purpose-index';
 import {
   createAutoProjectSemanticContext,
   type createProjectDependencyCaches,
@@ -23,6 +30,7 @@ import type {
 import { coreCollectionRun } from './core-collection-run';
 import { collectDeclarationContextDecisions } from './declaration-context-decisions';
 import { assessMissingNativeImports } from './locked-supplemental-assessment';
+import { recordSourceWork } from './source-completeness-seal';
 
 function formatProjectDependencyFailure(options: {
   config: ResolvedLiminaInputs;
@@ -105,6 +113,7 @@ export function collectLockedProjectFacts(options: {
         ? context.fileNames.filter((file) => !isInsideNodeModules(file))
         : undefined,
   });
+  recordSourceWork(options.caches, context, collection);
   const nativeFailures = collection.nativeEvidence?.failures ?? [];
   const run = coreCollectionRun(options.caches);
   for (const failure of nativeFailures) run.failureIds.add(failure.id);
@@ -143,16 +152,54 @@ export function collectLockedProjectFacts(options: {
     }
     facts.push(createLockedDependencyFact(options.project, dependency));
   }
+  const isActiveNativeRequest = ({
+    record,
+  }: ReferenceGraphFacts['unresolvedNativeRecords'][number]) =>
+    declaration.isActiveSource(record.filePath);
+  const snapshot =
+    options.state.semanticAuthority.source === 'baseline'
+      ? collection.nativeEvidence
+      : undefined;
+  const unresolvedNativeRecords = snapshot
+    ? collection.unresolvedNativeRecords.filter(isActiveNativeRequest)
+    : undefined;
+  observeReferencePurposeParity(collection, (indexes) => {
+    const isEligible = (dependency: ReferenceDependency) =>
+      declaration.isActiveSource(dependency.importRecord.filePath) &&
+      shouldInferDeclarationReferenceFromImportRecord(dependency.importRecord);
+    const projectFacts = (rows: typeof indexes.buildColoring) =>
+      rows
+        .map(({ value }) => value)
+        .filter(isEligible)
+        .map((dependency) =>
+          createLockedDependencyFact(options.project, dependency),
+        );
+    shadowComparison(
+      'ownership-build-coloring',
+      isDeepStrictEqual(facts, projectFacts(indexes.buildColoring)),
+    );
+    shadowComparison(
+      'ownership-promotion',
+      isDeepStrictEqual(
+        facts.filter((fact) => fact.referenceRequirement !== null),
+        projectFacts(indexes.promotion),
+      ),
+    );
+    if (unresolvedNativeRecords)
+      compareIndexedOccurrences(
+        'ownership-unresolved-requests',
+        unresolvedNativeRecords,
+        indexes.audit.unresolved,
+        isActiveNativeRequest,
+      );
+  });
   const supplementalProblems =
-    options.state.semanticAuthority.source === 'baseline' &&
-    collection.nativeEvidence
+    snapshot && unresolvedNativeRecords
       ? assessMissingNativeImports({
           ...options,
           facts,
-          records: collection.unresolvedNativeRecords.filter(({ record }) =>
-            declaration.isActiveSource(record.filePath),
-          ),
-          snapshot: collection.nativeEvidence,
+          records: unresolvedNativeRecords,
+          snapshot,
         })
       : [];
   return {

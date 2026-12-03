@@ -17,6 +17,10 @@ import {
 } from '../execution/stats';
 import { ProofLogger } from '../logger';
 import { resolvePreflight } from '../preflight';
+import type {
+  CaptureTaskReadView,
+  TaskReadView,
+} from '../preflight/task-read-view';
 import { createProofCheckerRouteFinding } from './checker-targets';
 import {
   collectProofReportIssues,
@@ -43,6 +47,7 @@ export interface ProofRunState {
   options: RunProofCheckImplOptions;
   ordinaryConfigPaths: string[];
   preflight: ReturnType<typeof resolvePreflight>;
+  readView: TaskReadView | undefined;
   workspaceLookup: WorkspaceLookupIndex;
 }
 
@@ -95,6 +100,7 @@ export async function isFinishProofPhase(
     return true;
   }
 
+  state.readView?.compare();
   state.options.onStats?.({
     items: state.checkItems.getItems(),
     passed: 0,
@@ -107,6 +113,7 @@ export async function isFinishProofPhase(
 export async function createProofRunState(
   config: ResolvedLiminaConfig,
   options: RunProofCheckImplOptions,
+  capture?: CaptureTaskReadView,
 ): Promise<ProofRunState> {
   const findings: ProofFinding[] = [];
   const checks = createCheckCounter();
@@ -116,6 +123,7 @@ export async function createProofRunState(
     { plannedItems: PROOF_PROGRESS_ITEM_NAMES, progress: options.progress },
   );
   const preflight = resolvePreflight(config, options);
+  const readView = capture?.(preflight);
   const generatedGraph = await preflight.ensureGeneratedGraph();
   const graphCollection = await preflight.ensureGraphProjectRoutes();
   const entryCollection = await preflight.ensureCheckerEntryProjectRoutes();
@@ -125,6 +133,10 @@ export async function createProofRunState(
   );
   const ordinaryConfigPaths = collectGeneratedSourceConfigPaths(generatedGraph);
   const workspaceLookup = await preflight.ensureWorkspaceLookupIndex();
+  readView?.observe('generatedGraph', generatedGraph);
+  readView?.observe('graphProjectRoutes', graphCollection);
+  readView?.observe('checkerEntryProjectRoutes', entryCollection);
+  readView?.observe('workspaceLookup', workspaceLookup);
 
   findings.push(
     ...graphCollection.diagnostics.map((diagnostic) =>
@@ -159,6 +171,7 @@ export async function createProofRunState(
     options,
     ordinaryConfigPaths,
     preflight,
+    readView,
     workspaceLookup,
   };
 }

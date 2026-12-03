@@ -6,6 +6,11 @@ import {
   readReferenceGraphFacts,
   type ReferenceGraphFacts,
 } from '../project-dependencies/reference-facts';
+import {
+  compareIndexedDependencies,
+  compareIndexedOccurrences,
+  observeReferencePurposeParity,
+} from '../project-dependencies/reference-purpose-index';
 import { createSourceProjectSemanticContext } from '../project-dependencies/runner';
 import { retainDependencyFailure } from './analysis-failure';
 import {
@@ -102,10 +107,23 @@ function addProjectDependencyFailures(options: {
   );
   const isActiveSource = (entry: { importRecord: { filePath: string } }) =>
     declaration.isActiveSource(entry.importRecord.filePath);
-  recordCollectionGovernance(
-    options,
-    collection.dependencies.filter(isActiveSource),
-  );
+  const governance = collection.dependencies.filter(isActiveSource);
+  const dependencies = collection.referenceInputs.filter(isActiveSource);
+  observeReferencePurposeParity(collection, (indexes) => {
+    compareIndexedDependencies(
+      'reference-governance',
+      governance,
+      indexes.audit.dependencies,
+      isActiveSource,
+    );
+    compareIndexedDependencies(
+      'declaration-reference',
+      dependencies,
+      indexes.declarationReference,
+      isActiveSource,
+    );
+  });
+  recordCollectionGovernance(options, governance);
   addDependencyCollectionFailures(
     options.context,
     collection.failures.filter(
@@ -134,7 +152,6 @@ function addProjectDependencyFailures(options: {
       ...declaration.decisions,
     );
   retainNativeAnalysis(options.context.analysis, collection.nativeEvidence);
-  const dependencies = collection.referenceInputs.filter(isActiveSource);
   processReferenceDependencies(options, dependencies);
   processReferenceDependencies(
     options,
@@ -226,10 +243,20 @@ function processMissingReferenceObservations(
   isActiveSource: (file: string) => boolean,
 ): void {
   const missing = collection.observations.filter(
-    (entry) => entry.kind === 'missing',
+    (entry) =>
+      entry.kind === 'missing' && isActiveSource(entry.importRecord.filePath),
+  );
+  observeReferencePurposeParity(collection, (indexes) =>
+    compareIndexedOccurrences(
+      'reference-unresolved-observations',
+      missing,
+      indexes.audit.observations,
+      (entry) =>
+        entry.kind === 'missing' && isActiveSource(entry.importRecord.filePath),
+    ),
   );
   for (const observation of missing) {
-    if (!isActiveSource(observation.importRecord.filePath)) continue;
+    if (observation.kind !== 'missing') continue;
     recordMissingObservation(options, observation);
     if (collection.nativeEvidence !== undefined) continue;
     markAnalysisIncomplete(options.context);

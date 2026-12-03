@@ -1,4 +1,6 @@
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { readFileSync } from 'node:fs';
+import { isExecutionComplete } from '../../core/build-graph/candidate-completeness-seal';
 import { assertExecutionLibraryProjections } from '../../core/build-graph/library-projection';
 import { withMaterializedPlanReadLease } from '../../core/build-graph/materialization-read-lease';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
@@ -155,6 +157,12 @@ export class ExecutionAdmission {
     const refusal =
       this.#govern(closure.governed) ??
       executionCompilationDiagnostics(this.graph, closure, target);
+    if (workflowMode() === 'shadow') {
+      const isMatch =
+        refusal !== undefined ||
+        (await isExecutionComplete(this.graph, closure, target));
+      shadowComparison('execution-seal', isMatch);
+    }
     return { closure, refusal };
   }
 
