@@ -134,23 +134,25 @@ async function runExecutionPlanWithController(
       const context = createSchedulerContext(plan, options, controller);
       await runScheduler(context);
       await options.preflight.publishAnalysisCache();
-      const completedOutcome = createCompletedRunOutcome(
-        context.orderedTasks,
-        context.outcomes,
-      );
-      context.state.finish(completedOutcome);
-      finishCheckRecording(options.checkRunRecorder, completedOutcome);
       const publicationInputs = {
         diagnostics: collectFrameworkInferenceIssues(options.preflight),
         orderedTasks: context.orderedTasks,
         outcomes: context.outcomes,
         rootDir: options.rootDir,
       };
-      const issues = collectExecutionIssues(publicationInputs);
-      const source = selectSourceOutcome({
-        orderedTasks: context.orderedTasks,
-        outcomes: context.outcomes,
-      });
+      const { completedOutcome, issues, source } =
+        workflowMode() === 'active'
+          ? projectPublication(publicationInputs)
+          : {
+              completedOutcome: createCompletedRunOutcome(
+                context.orderedTasks,
+                context.outcomes,
+              ),
+              issues: collectExecutionIssues(publicationInputs),
+              source: selectSourceOutcome(publicationInputs),
+            };
+      context.state.finish(completedOutcome);
+      finishCheckRecording(options.checkRunRecorder, completedOutcome);
       if (workflowMode() === 'shadow') {
         shadowComparison(
           'check-publication',

@@ -1,22 +1,29 @@
+import { isBuildCapablePreset } from '#checkers';
 import { analysisHash } from '#utils/analysis-hash';
-import { shadowComparison } from '#utils/workflow-mode';
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { createHash } from 'node:crypto';
 import { frameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
 import type { CandidateBuildPlan } from './analysis-admission';
+import {
+  checkCandidateEndpoints,
+  type SvelteHandoffSeal,
+} from './candidate-endpoints';
+import { sealCompilationProjection } from './compilation-projection';
+import { endpointCompletions, isIssuedVueOutputReceipt } from './endpoint-work';
 import type { EvidencePage } from './evidence-reader';
-import { implementationReferenceInputs } from './implementation-reference-mapping';
-import { nativeAnalysisContexts } from './native-analysis-payload';
+import type { NativeAnalysisEvidence } from './native-analysis-evidence';
+import {
+  nativeAnalysisContexts,
+  nativeEvidenceEntries,
+} from './native-analysis-payload';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import type { ProducerBuildReceipt } from './producer-receipt';
-import { shadowEndpointCompletions } from './shadow-endpoint-work';
 import {
   compilationActivityDigest,
   compilationRequestOwners,
   type SourceCompletenessSeal,
   sourceCompletenessSeal,
 } from './source-completeness-seal';
-import { svelteCheckConfigPath } from './svelte-check-config';
-import { createSvelteDeclarationBindings } from './svelte-consumer-view';
 import {
   readTopologyManifest,
   type TopologyManifest,
@@ -24,29 +31,31 @@ import {
 import type { DependencyAnalysisResult, PreparedTsconfigGraph } from './types';
 
 type Endpoint = TopologyManifest['endpoints'][number];
-type Admission = 'admitted' | 'denied' | 'unavailable';
-
 interface CandidateCompletenessSeal {
+  readonly analysis: DependencyAnalysisResult;
   readonly source: SourceCompletenessSeal;
+  readonly configs: ReadonlySet<string>;
+  readonly scope: ReadonlySet<string>;
   readonly candidateDigest: string;
   readonly endpoints: ReadonlyMap<string, Endpoint>;
   readonly pages: readonly EvidencePage[];
+  readonly checkOwners: ReadonlyMap<string, string>;
+  readonly checkPages: ReadonlyMap<string, string>;
   readonly outputReceipts: ReadonlyMap<string, string>;
   readonly mappingReceipts: ReadonlyMap<string, string | undefined>;
   readonly activity: ReadonlyMap<string, string>;
   readonly requestOwners: ReadonlyMap<string, string>;
-  readonly handoff?: {
-    readonly receipt: ProducerBuildReceipt;
-    readonly mirrors: readonly {
-      path: string;
-      source: string;
-      digest: string;
-    }[];
-  };
+  readonly handoff?: SvelteHandoffSeal;
 }
 
 const candidates = new WeakMap<CandidateBuildPlan, CandidateCompletenessSeal>();
 const graphs = new WeakMap<PreparedTsconfigGraph, DependencyAnalysisResult>();
+const preparations = new WeakMap<
+  GeneratedGraphPreparationState,
+  CandidateBuildPlan
+>();
+const executionProofs = new WeakMap<ExecutionClosure, ExecutionProof>();
+const executionCandidates = new WeakMap<CandidateBuildPlan, ExecutionBinding>();
 
 const bytesDigest = (text: string) =>
   createHash('sha256').update(text).digest('hex');
@@ -54,33 +63,33 @@ const bytesDigest = (text: string) =>
 export async function sealCandidateCompleteness(
   state: GeneratedGraphPreparationState,
   receipt: ProducerBuildReceipt | undefined,
-): Promise<void> {
+): Promise<string | undefined> {
   const analysis = state.dependencyAnalysis;
   const legacy = analysis.outcome!.buildAdmission.state;
-  let shadow: Admission = legacy;
+  let reason: string | undefined;
   if (legacy === 'admitted') {
     try {
       const candidate = analysis.candidate!;
       candidates.delete(candidate);
+      preparations.delete(state);
       const seal = collectCandidateSeal(state, receipt, candidate);
-      if (
-        await areVerifiedPages(
-          analysis,
-          seal.source,
-          seal.pages,
-          new Set([
-            ...seal.source.topology.sources.map((source) => source.configPath),
-            ...seal.outputReceipts.keys(),
-          ]),
+      if (await areVerifiedPages(analysis, seal, seal.scope)) {
+        if (
+          workflowMode() === 'active' &&
+          sealCompilationProjection(candidate) === undefined
         )
-      )
+          throw new Error('The candidate compilation projection is missing.');
         candidates.set(candidate, seal);
-      else shadow = 'unavailable';
-    } catch {
-      shadow = 'unavailable';
+        preparations.set(state, candidate);
+      } else
+        reason =
+          'Evidence pages do not match the required source and output work.';
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
     }
   }
-  shadowComparison('candidate-seal', shadow === legacy);
+  shadowComparison('candidate-seal', reason === undefined);
+  return reason;
 }
 
 function collectCandidateSeal(
@@ -96,27 +105,45 @@ function collectCandidateSeal(
   )
     throw new Error('Source completeness is unavailable.');
   const manifest = readTopologyManifest(state);
+  const configs = new Set(
+    manifest.sources
+      .filter(
+        (item) =>
+          state.purpose === 'complete' ||
+          (item.finalOwner !== undefined &&
+            isBuildCapablePreset(item.finalOwner)),
+      )
+      .map((item) => item.configPath),
+  );
+  const picked = new Set(candidate.configPaths);
+  if (
+    picked.size !== candidate.configPaths.length ||
+    picked.size !== configs.size ||
+    !picked.isSubsetOf(configs)
+  )
+    throw new Error('The build candidate omits or adds source configurations.');
   const endpoints = new Map(
     manifest.endpoints.map((endpoint) => [endpoint.path, endpoint]),
   );
   const files = state.writeContext.files;
-  const outputProjects = state.projectsByChecker
-    .values()
-    .flatMap((projects) => projects.values())
-    .toArray();
-  const outputProjections = outputProjects.flatMap(
-    (project) => project.outputProjections ?? [],
-  );
-  const outputs = requiredOutputs(outputProjects, endpoints);
-  const outputReceipts = checkedOutputs(
-    outputs,
-    outputProjections,
+  const { outputReceipts, mappingReceipts, handoff } = checkCandidateEndpoints(
+    manifest,
+    state,
+    endpoints,
     source,
-    analysis,
+    receipt,
   );
-  const mappingReceipts = checkedMappings(manifest, state);
-  const handoff = checkedHandoff(state, receipt, endpoints);
-  const { outputs: outputPages } = shadowEndpointCompletions(analysis);
+  const checkOwners = new Map(
+    manifest.endpoints
+      .filter((endpoint) => endpoint.kind === 'check')
+      .map((endpoint) => [endpoint.path, endpoint.sourceConfig]),
+  );
+  const checkPages = new Map<string, string>();
+  const observedChecks =
+    handoff?.checks ?? new Map<string, readonly EvidencePage[]>();
+  for (const [path, pages] of observedChecks)
+    for (const page of pages) checkPages.set(page.contextId, path);
+  const { outputs: outputPages } = endpointCompletions(analysis);
   for (const endpoint of manifest.endpoints) {
     const text = files.get(endpoint.path);
     if (text === undefined || bytesDigest(text) !== endpoint.digest)
@@ -127,8 +154,9 @@ function collectCandidateSeal(
     ...outputPages
       .values()
       .flatMap((work) => (work === null ? [] : [work.page])),
+    ...observedChecks.values().toArray().flat(),
   ];
-  const requestOwners = compilationRequestOwners(analysis);
+  const requestOwners = compilationRequestOwners(analysis, checkOwners);
   if (
     (analysis.inactiveDeclarationRequests ?? []).some(
       (id) => !requestOwners.has(id),
@@ -136,9 +164,18 @@ function collectCandidateSeal(
   )
     throw new Error('Inactive request ownership is unavailable.');
   return {
+    analysis,
     source,
+    configs,
+    scope: new Set([
+      ...source.topology.sources.map((item) => item.configPath),
+      ...outputReceipts.keys(),
+      ...checkOwners.keys(),
+    ]),
     endpoints,
     pages: Object.freeze(pages),
+    checkOwners,
+    checkPages,
     candidateDigest: analysisHash(candidate),
     outputReceipts,
     mappingReceipts,
@@ -153,234 +190,87 @@ function collectCandidateSeal(
   };
 }
 
-function requiredOutputs(
-  projects: Iterable<{
-    outputOptions?: unknown;
-    configPath: string;
-    outputConfigPath: string;
-  }>,
-  endpoints: ReadonlyMap<string, Endpoint>,
-): Endpoint[] {
-  const required = [] as Endpoint[];
-  for (const project of projects) {
-    if (!project.outputOptions) continue;
-    const endpoint = endpoints.get(project.outputConfigPath);
-    if (
-      endpoint?.kind !== 'output' ||
-      endpoint.sourceConfig !== project.configPath
-    )
-      throw new Error(
-        `Missing configured output endpoint ${project.outputConfigPath}`,
-      );
-    required.push(endpoint);
-  }
-  if (
-    required.length !==
-    endpoints
-      .values()
-      .filter((endpoint) => endpoint.kind === 'output')
-      .toArray().length
-  )
-    throw new Error('Output endpoints do not match configured outputs.');
-  return required;
-}
-
-function checkedOutputs(
-  required: readonly Endpoint[],
-  receipts: NonNullable<PreparedTsconfigGraph['outputProjections']>,
-  source: SourceCompletenessSeal,
-  analysis: DependencyAnalysisResult,
-): ReadonlyMap<string, string> {
-  const accepted = new Map<string, string>();
-  const { outputs } = shadowEndpointCompletions(analysis);
-  const byEndpoint = Map.groupBy(
-    receipts,
-    (receipt) => receipt.generatedConfig,
-  );
-  for (const endpoint of required) {
-    const found = byEndpoint.get(endpoint.path);
-    const receipt = found?.[0];
-    if (found?.length !== 1 || receipt?.sourceConfig !== endpoint.sourceConfig)
-      throw new Error(`Missing or duplicate output receipt ${endpoint.path}`);
-    const work = outputs.get(endpoint.path);
-    const family = source.roleByConfig.get(endpoint.sourceConfig);
-    if (family === 'typescript') {
-      if (receipt.contextId !== null) {
-        if (
-          work?.semanticId !== receipt.contextId ||
-          work.page.endpoint !== endpoint.path
-        )
-          throw new Error(`Missing Native output page ${endpoint.path}`);
-      } else if (
-        work !== undefined ||
-        receipt.equivalence === undefined ||
-        source.pages.every(
-          (page) =>
-            page.contextId !== receipt.equivalence!.sourceContextId ||
-            page.endpoint !== endpoint.sourceConfig,
-        )
-      ) {
-        throw new Error(`Missing output equivalence ${endpoint.path}`);
-      }
-    } else if (
-      work !== undefined ||
-      (family === 'vue' && receipt.vueContextId === undefined)
-    ) {
-      throw new Error(`Unqualified output adapter receipt ${endpoint.path}`);
-    }
-    accepted.set(endpoint.path, analysisHash(receipt));
-  }
-  if (
-    accepted.size !== required.length ||
-    accepted.size !== receipts.length ||
-    outputs.keys().some((path) => !accepted.has(path))
-  )
-    throw new Error(
-      'Output work does not match the configured output endpoints.',
-    );
-  return accepted;
-}
-
-function checkedMappings(
-  manifest: TopologyManifest,
-  state: GeneratedGraphPreparationState,
-): ReadonlyMap<string, string | undefined> {
-  const analysis = state.dependencyAnalysis;
-  const { declarations } = shadowEndpointCompletions(analysis);
-  const validation = analysis.declarationValidation;
-  if (validation?.state !== 'admitted')
-    throw new Error('Declaration observation is incomplete.');
-  const requiredMappings = new Set(
-    implementationReferenceInputs(state.dependencyEdges).keys(),
-  );
-  const decisions = analysis.declarationContexts ?? [];
-  for (const decision of decisions) {
-    requiredMappings.add(decision.consumerConfig);
-    if (decision.selection.state === 'selected')
-      requiredMappings.add(decision.selection.config);
-  }
-  const byEndpoint = Map.groupBy(
-    validation.receipts,
-    (receipt) => receipt.generatedConfig,
-  );
-  const accepted = new Map<string, string | undefined>();
-  for (const endpoint of manifest.endpoints) {
-    if (!['declaration', 'output'].includes(endpoint.kind)) continue;
-    const completion = declarations.get(endpoint.path);
-    const receipts = byEndpoint.get(endpoint.path) ?? [];
-    const [receipt] = receipts;
-    const mapping = receipt === undefined ? undefined : analysisHash(receipt);
-    const bytes = state.writeContext.files.get(endpoint.path);
-    if (
-      bytes === undefined ||
-      receipts.length > 1 ||
-      completion?.sourceConfig !== endpoint.sourceConfig ||
-      completion.staged !== analysisHash(bytes) ||
-      completion.mapping !== mapping ||
-      (receipt !== undefined &&
-        (receipt.sourceConfig !== endpoint.sourceConfig ||
-          receipt.checker !== endpoint.checkerName ||
-          receipt.contextId.length === 0)) ||
-      (mapping === undefined && requiredMappings.has(endpoint.sourceConfig))
-    )
-      throw new Error(`Incomplete declaration validation ${endpoint.path}`);
-    accepted.set(endpoint.path, mapping);
-  }
-  if (
-    accepted.size !== declarations.size ||
-    byEndpoint.keys().some((path) => !accepted.has(path))
-  )
-    throw new Error('Declaration work does not match the staged endpoints.');
-  return accepted;
-}
-
-function checkedHandoff(
-  state: GeneratedGraphPreparationState,
-  receipt: ProducerBuildReceipt | undefined,
-  endpoints: ReadonlyMap<string, Endpoint>,
-): CandidateCompletenessSeal['handoff'] {
-  const view = state.svelteConsumerView;
-  const checks = endpoints
-    .values()
-    .filter((endpoint) => endpoint.kind === 'check')
-    .toArray();
-  if (receipt === undefined) {
-    if (view !== undefined || checks.length > 0)
-      throw new Error('Unbound Svelte handoff.');
-    return undefined;
-  }
-  const expected = state.primaryProjectsByChecker.get('svelte-check') ?? [];
-  if (
-    view?.receipt !== receipt ||
-    checks.length !== expected.length ||
-    checks.length !== view.checkFiles.size ||
-    expected.some((project) => {
-      const path = svelteCheckConfigPath(project.configPath);
-      return (
-        endpoints.get(path)?.kind !== 'check' ||
-        !view.checkFiles.has(path) ||
-        view.files.get(path) !== state.writeContext.files.get(path)
-      );
-    })
-  )
-    throw new Error('Incomplete Svelte check projection.');
-  const bindings = createSvelteDeclarationBindings(
-    receipt,
-    state.writeContext.rootDir,
-  );
-  if (bindings.size !== view.bindings.size)
-    throw new Error('Incomplete Svelte declaration handoff.');
-  const mirrors = Array.from(bindings, ([path, binding]) => {
-    const bytes = state.writeContext.files.get(path);
-    if (
-      bytes === undefined ||
-      bytes !== binding.content ||
-      view.files.get(path) !== bytes ||
-      analysisHash(view.bindings.get(path)) !== analysisHash(binding)
-    )
-      throw new Error(`Incomplete Svelte declaration handoff ${path}`);
-    return Object.freeze({
-      path,
-      source: binding.sourceConfig,
-      digest: bytesDigest(bytes),
-    });
-  });
-  return Object.freeze({ receipt, mirrors: Object.freeze(mirrors) });
-}
-
 async function areVerifiedPages(
   analysis: DependencyAnalysisResult,
-  source: SourceCompletenessSeal,
-  pages: readonly EvidencePage[],
+  seal: CandidateCompletenessSeal,
   scope: ReadonlySet<string>,
   purpose: 'candidate' | 'execution' = 'candidate',
 ): Promise<boolean> {
-  const expected = new Map(pages.map((page) => [page.contextId, page]));
-  if (expected.size !== pages.length) return false;
-  return source.reader.verify({ pages, purpose }, (view) => {
-    const observed = new Set<string>();
-    const entries = analysis.nativeEvidence ?? [];
-    for (const entry of entries) {
-      for (const context of nativeAnalysisContexts(entry)) {
-        if (!scope.has(context.inputs.config)) continue;
-        const page = expected.get(context.id);
-        if (
-          page === undefined ||
-          observed.has(context.id) ||
-          !view.matches(page, entry)
-        )
-          return false;
-        observed.add(context.id);
-      }
-    }
-    return observed.size === expected.size;
-  });
+  const pages = pagesInScope(seal, scope);
+  return seal.source.reader.verify({ pages, purpose }, (view) =>
+    areRequiredPagesPresent(analysis, seal, pages, scope, (page, entry) =>
+      view.matches(page, entry),
+    ),
+  );
 }
 
-export function bindCandidateCompleteness(graph: PreparedTsconfigGraph): void {
+function evidenceEndpoint(
+  seal: CandidateCompletenessSeal,
+  input: { config: string; sourceConfig?: string },
+): string {
+  return input.sourceConfig !== undefined &&
+    seal.checkOwners.has(input.sourceConfig)
+    ? input.sourceConfig
+    : input.config;
+}
+
+function pagesInScope(
+  seal: CandidateCompletenessSeal,
+  scope: ReadonlySet<string>,
+): EvidencePage[] {
+  return seal.pages.filter((page) =>
+    scope.has(seal.checkPages.get(page.contextId) ?? page.endpoint),
+  );
+}
+
+function areRequiredPagesPresent(
+  analysis: DependencyAnalysisResult,
+  seal: CandidateCompletenessSeal,
+  pages: readonly EvidencePage[],
+  scope: ReadonlySet<string>,
+  isBound: (page: EvidencePage, entry: NativeAnalysisEvidence) => boolean,
+): boolean {
+  const expected = new Map(pages.map((page) => [page.contextId, page]));
+  if (expected.size !== pages.length) return false;
+  const entries = nativeEvidenceEntries(analysis);
+  for (const entry of entries) {
+    for (const context of nativeAnalysisContexts(entry)) {
+      if (!scope.has(evidenceEndpoint(seal, context.inputs))) continue;
+      const page = expected.get(context.id);
+      if (page === undefined || !isBound(page, entry)) return false;
+      expected.delete(context.id);
+    }
+  }
+  return expected.size === 0;
+}
+
+export function bindCandidateCompleteness(
+  graph: PreparedTsconfigGraph,
+  state: GeneratedGraphPreparationState,
+): void {
   const analysis = graph.dependencyAnalysis;
-  if (analysis?.candidate !== undefined && candidates.has(analysis.candidate))
+  if (
+    analysis?.candidate !== undefined &&
+    analysis === state.dependencyAnalysis &&
+    preparations.get(state) === analysis.candidate
+  )
     graphs.set(graph, analysis);
+}
+
+export function hasSealedCandidate(
+  state: GeneratedGraphPreparationState,
+): boolean {
+  const analysis = state.dependencyAnalysis;
+  const candidate = preparations.get(state);
+  try {
+    return (
+      candidate !== undefined &&
+      analysis.candidate === candidate &&
+      isCompilationComplete(analysis, candidate, new Set(candidate.configPaths))
+    );
+  } catch {
+    return false;
+  }
 }
 
 interface Invocation {
@@ -394,6 +284,23 @@ interface ExecutionClosure {
   readonly executedConfigs: ReadonlySet<string>;
   readonly configs: ReadonlySet<string>;
   readonly inputs: ReadonlySet<string>;
+  readonly references: readonly object[];
+  readonly projects?: readonly object[];
+}
+
+interface ExecutionProof {
+  readonly graph: PreparedTsconfigGraph;
+  readonly invocation: Invocation;
+  readonly analysis: DependencyAnalysisResult;
+  readonly original: CandidateBuildPlan;
+  readonly invocationDigest: string;
+  readonly closureDigest: string;
+  readonly scope: ReadonlySet<string>;
+  readonly configs: ReadonlySet<string>;
+}
+
+interface ExecutionBinding extends ExecutionProof {
+  readonly digest: string;
 }
 
 export async function isExecutionComplete(
@@ -401,6 +308,7 @@ export async function isExecutionComplete(
   closure: ExecutionClosure,
   invocation: Invocation,
 ): Promise<boolean> {
+  executionProofs.delete(closure);
   const analysis = graphs.get(graph);
   if (
     analysis === undefined ||
@@ -408,7 +316,8 @@ export async function isExecutionComplete(
     analysis.candidate === undefined
   )
     return false;
-  const seal = candidates.get(analysis.candidate);
+  const candidate = analysis.candidate;
+  const seal = candidates.get(candidate);
   if (
     seal === undefined ||
     seal.candidateDigest !== analysisHash(analysis.candidate) ||
@@ -422,17 +331,188 @@ export async function isExecutionComplete(
       !areExecutionReceiptsCurrent(graph, analysis, seal, scope, closure)
     )
       return false;
-    const pages = seal.pages.filter((page) => scope.has(page.endpoint));
-    return await areVerifiedPages(
+    const closureFingerprint = executionClosureDigest(closure);
+    const invocationDigest = analysisHash(invocation);
+    const isComplete = await areVerifiedPages(
       analysis,
-      seal.source,
-      pages,
+      seal,
       scope,
       'execution',
     );
+    if (
+      !isComplete ||
+      graph.dependencyAnalysis !== analysis ||
+      analysis.candidate !== candidate ||
+      closureFingerprint !== executionClosureDigest(closure) ||
+      invocationDigest !== analysisHash(invocation)
+    )
+      return false;
+    if (workflowMode() === 'active') {
+      executionProofs.set(
+        closure,
+        Object.freeze({
+          graph,
+          invocation,
+          analysis,
+          original: candidate,
+          invocationDigest,
+          scope,
+          configs: new Set(closure.configs),
+          closureDigest: closureFingerprint,
+        }),
+      );
+    }
+    return true;
   } catch {
     return false;
   }
+}
+
+function executionClosureDigest(closure: ExecutionClosure): string {
+  return analysisHash([
+    [...closure.executedConfigs],
+    [...closure.configs],
+    [...closure.inputs],
+    closure.references,
+    closure.projects,
+  ]);
+}
+
+export function inheritExecutionCompleteness(
+  graph: PreparedTsconfigGraph,
+  closure: ExecutionClosure,
+  invocation: Invocation | undefined,
+  candidate: CandidateBuildPlan,
+): void {
+  const proof = executionProofs.get(closure);
+  executionProofs.delete(closure);
+  if (
+    proof?.graph === graph &&
+    proof.invocation === invocation &&
+    graph.dependencyAnalysis === proof.analysis &&
+    proof.analysis.candidate === proof.original &&
+    proof.invocationDigest === analysisHash(invocation) &&
+    proof.closureDigest === executionClosureDigest(closure) &&
+    sealCompilationProjection(candidate) !== undefined
+  )
+    executionCandidates.set(candidate, {
+      ...proof,
+      digest: analysisHash(candidate),
+    });
+}
+
+function isCompilationBound(
+  analysis: DependencyAnalysisResult,
+  candidate: CandidateBuildPlan,
+): boolean {
+  const original = candidates.get(candidate);
+  const execution = executionCandidates.get(candidate);
+  return (
+    (original?.analysis === analysis && analysis.candidate === candidate) ||
+    (execution?.analysis === analysis &&
+      analysis.candidate === execution.original)
+  );
+}
+
+export function isCompilationComplete(
+  analysis: DependencyAnalysisResult,
+  candidate: CandidateBuildPlan,
+  configs: ReadonlySet<string>,
+): boolean {
+  if (!isCompilationBound(analysis, candidate)) return false;
+  const execution = executionCandidates.get(candidate);
+  const original = execution?.original ?? candidate;
+  const seal = candidates.get(original);
+  if (seal === undefined) return false;
+  const expectedConfigs = execution?.configs ?? seal.configs;
+  const scope = execution?.scope ?? seal.scope;
+  return (
+    sourceCompletenessSeal(analysis) === seal.source &&
+    seal.candidateDigest === analysisHash(original) &&
+    (execution === undefined || execution.digest === analysisHash(candidate)) &&
+    expectedConfigs.size === configs.size &&
+    configs.isSubsetOf(expectedConfigs) &&
+    areActivitiesCurrent(analysis, seal, scope) &&
+    areRequiredPagesPresent(
+      analysis,
+      seal,
+      pagesInScope(seal, scope),
+      scope,
+      (page, entry) => seal.source.reader.isBound(page, entry),
+    )
+  );
+}
+
+export function qualifiedCompilationFacts(
+  analysis: DependencyAnalysisResult,
+  candidate: CandidateBuildPlan,
+):
+  | {
+      candidate: CandidateBuildPlan;
+      entries: NativeAnalysisEvidence[];
+      hasCurrentActivity: boolean;
+    }
+  | undefined {
+  const original = analysis.candidate;
+  if (original === undefined) return undefined;
+  const seal = candidates.get(original);
+  if (
+    seal?.analysis !== analysis ||
+    sourceCompletenessSeal(analysis) !== seal.source
+  )
+    return undefined;
+  const execution = executionCandidates.get(candidate);
+  const qualifiedCandidate =
+    candidate === original || execution?.original === original
+      ? candidate
+      : original;
+  if (
+    qualifiedCandidate !== candidate &&
+    analysisHash(candidate) !== seal.candidateDigest
+  )
+    return undefined;
+  const scope = execution?.scope ?? seal.scope;
+  const pages = new Map(seal.pages.map((page) => [page.contextId, page]));
+  const qualified = new Map<string, NativeAnalysisEvidence | null>();
+  const entries = nativeEvidenceEntries(analysis);
+  for (const entry of entries) {
+    const [context] = nativeAnalysisContexts(entry);
+    if (
+      context === undefined ||
+      !scope.has(evidenceEndpoint(seal, context.inputs))
+    )
+      continue;
+    const page = pages.get(context.id);
+    if (qualified.has(context.id)) qualified.set(context.id, null);
+    else if (page !== undefined && seal.source.reader.isBound(page, entry))
+      qualified.set(context.id, entry);
+  }
+  return {
+    candidate: qualifiedCandidate,
+    entries: qualified
+      .values()
+      .filter((entry) => entry !== null)
+      .toArray(),
+    hasCurrentActivity: areActivitiesCurrent(analysis, seal, scope),
+  };
+}
+
+function areActivitiesCurrent(
+  analysis: DependencyAnalysisResult,
+  seal: CandidateCompletenessSeal,
+  scope: ReadonlySet<string>,
+): boolean {
+  const inactive = analysis.inactiveDeclarationRequests ?? [];
+  if (inactive.some((id) => !seal.requestOwners.has(id))) return false;
+  for (const path of scope) {
+    const activity = seal.activity.get(path);
+    if (
+      activity !== undefined &&
+      activity !== compilationActivityDigest(analysis, seal.requestOwners, path)
+    )
+      return false;
+  }
+  return true;
 }
 
 function executionScope(
@@ -522,21 +602,21 @@ function areExecutionReceiptsCurrent(
   );
   if (
     analysis.declarationValidation?.state !== 'admitted' ||
-    (analysis.inactiveDeclarationRequests ?? []).some(
-      (id) => !seal.requestOwners.has(id),
-    )
+    !areActivitiesCurrent(analysis, seal, scope)
   )
     return false;
   for (const path of scope) {
-    const activity = seal.activity.get(path);
+    const outputReceipts = output.get(path);
     if (
-      activity !== undefined &&
-      activity !== compilationActivityDigest(analysis, seal.requestOwners, path)
+      !isCurrentReceipt(seal.outputReceipts.get(path), outputReceipts) ||
+      !isCurrentReceipt(seal.mappingReceipts.get(path), mapping.get(path))
     )
       return false;
+    const receipt = outputReceipts?.[0];
     if (
-      !isCurrentReceipt(seal.outputReceipts.get(path), output.get(path)) ||
-      !isCurrentReceipt(seal.mappingReceipts.get(path), mapping.get(path))
+      receipt !== undefined &&
+      seal.source.roleByConfig.get(receipt.sourceConfig) === 'vue' &&
+      !isIssuedVueOutputReceipt(analysis, receipt)
     )
       return false;
   }

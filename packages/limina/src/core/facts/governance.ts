@@ -20,8 +20,6 @@ export function prepareGovernedRuntime(options: {
   unit: GovernedSourceUnit;
 }): ProjectDependencyCollection {
   const { facts, unit } = options;
-  const existing = facts.getGovernedRuntime(unit);
-  if (existing !== undefined) return existing;
   const frozen = options.ownership.frozenProjectsByConfigPath.get(
     unit.configPath,
   );

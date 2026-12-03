@@ -110,6 +110,7 @@ function retainRelations(
   facts: readonly CheckerDependencyFact[],
 ): void {
   const retained = coreCollectionRun(input.caches).facts;
+  if (retained === undefined) return;
   for (const relation of projectCoreRelations(facts, input.membership))
     retained.push(relation);
 }

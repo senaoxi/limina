@@ -78,11 +78,8 @@ export function createReferenceInference(options: {
     })),
   );
   const dtsProjectsBySourcePath = createDtsProjectsBySourcePath(ownerProjects);
-  const buildCheckerByConfigPath = new Map(
-    ownerGovernedSources.map((unit) => [
-      unit.configPath,
-      unit.primaryCheckerName,
-    ]),
+  const ownerSourceByConfigPath = new Map(
+    ownerGovernedSources.map((unit) => [unit.configPath, unit]),
   );
   const workspaceFileNames = [
     ...ownerProjects.flatMap((project) => project.fileNames),
@@ -166,7 +163,7 @@ export function createReferenceInference(options: {
       processReferenceImports({ context, governedSources, projects });
       context.analysis = undefined;
       processFrameworkSourceReferences({
-        buildCheckerByConfigPath,
+        ownerSourceByConfigPath,
         context,
         governedSources,
         primaryProjectsByConfigPath: new Map(

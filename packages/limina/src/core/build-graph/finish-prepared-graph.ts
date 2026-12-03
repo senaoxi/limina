@@ -12,6 +12,7 @@ import type {
 import { nativeRuntimeReceiptMemo } from '../project-dependencies/native-runtime-receipts';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
 import type { ValidatedWorkspaceContext } from '../workspace/validated-context';
+import { CandidateAdmissionUnavailable } from './analysis-admission';
 import { finishAnalysisOutcome } from './analysis-outcome';
 import { archiveSourceAnalysis } from './archive-source-analysis';
 import { assertGeneratedGraphAdmission } from './candidate-build-plan';
@@ -20,7 +21,10 @@ import {
   sealCandidateCompleteness,
 } from './candidate-completeness-seal';
 import { coreCollectionRun } from './core-collection-run';
-import { validateStagedDeclarationContexts } from './declaration-context-candidate';
+import {
+  validateStagedDeclarationContexts,
+  withDeclarationEvidence,
+} from './declaration-context-candidate';
 import { finalizeGeneratedGraph } from './finalize-generated-graph';
 import { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { assertGeneratedReferenceBinding } from './generated-reference-binding';
@@ -30,6 +34,7 @@ import { observeOutputProjections } from './observe-output-projections';
 import type { createGeneratedGraphPreparationState } from './prepare-state';
 import { assertProducerBuildReceipt } from './producer-receipt';
 import { validateStagedReferences } from './reference-validation';
+import { sourceCompletenessSeal } from './source-completeness-seal';
 import type {
   DependencyAnalysisResult,
   PreparedTsconfigGraph,
@@ -56,6 +61,14 @@ export async function finishPreparedGraph(input: {
     projectDependencyCaches,
   } = input;
   if (input.isAnalysisOnly) {
+    if (
+      workflowMode() === 'active' &&
+      state.dependencyAnalysis.complete &&
+      sourceCompletenessSeal(state.dependencyAnalysis) === undefined
+    )
+      throw new CandidateAdmissionUnavailable([
+        'Source compilation evidence is incomplete.',
+      ]);
     markPublishedNativeAnalysis(
       state.dependencyAnalysis,
       projectDependencyCaches,
@@ -89,16 +102,21 @@ export async function finishPreparedGraph(input: {
     moduleProjectionCache,
   );
   const observer = currentProfile();
-  const vueExecutionReceipts = observeWork(
-    observer,
-    'graph.validate.declaration-contexts',
-    () =>
+  const validateDeclarations = () =>
+    observeWork(observer, 'graph.validate.declaration-contexts', () =>
       validateStagedDeclarationContexts(
         state,
         projectDependencyCaches.metrics,
         moduleProjectionCache,
       ),
-  );
+    );
+  const vueExecutionReceipts =
+    workflowMode() === 'active'
+      ? await withDeclarationEvidence(
+          state.dependencyAnalysis,
+          validateDeclarations,
+        )
+      : validateDeclarations();
   const run = coreCollectionRun(projectDependencyCaches);
   if (run.transaction !== 'failed') run.transaction = 'completed';
   observeWork(observer, 'graph.finish.analysis-outcome', () =>
@@ -108,9 +126,13 @@ export async function finishPreparedGraph(input: {
       state.dependencyAnalysis.outcome!.governance,
     ),
   );
-  if (workflowMode() === 'shadow')
-    await sealCandidateCompleteness(state, options.producerBuildReceipt);
-  assertGeneratedGraphAdmission({ config, state });
+  const completenessGap =
+    workflowMode() === 'legacy'
+      ? undefined
+      : await sealCandidateCompleteness(state, options.producerBuildReceipt);
+  if (completenessGap !== undefined && workflowMode() === 'active')
+    run.transactionFailures.push(completenessGap);
+  assertGeneratedGraphAdmission({ config, state, completenessGap });
   const result = await observeAsyncWork(
     observer,
     'graph.finalize.artifacts',
@@ -135,7 +157,7 @@ export async function finishPreparedGraph(input: {
   }
   if (result.purpose === 'complete')
     await completeFrameworkExecutionInputs(result, config);
-  if (workflowMode() === 'shadow') bindCandidateCompleteness(result);
+  if (workflowMode() !== 'legacy') bindCandidateCompleteness(result, state);
   return result;
 }
 

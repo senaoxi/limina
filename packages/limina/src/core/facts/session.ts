@@ -32,6 +32,10 @@ export interface SubscribedCoreFactView {
   getWorkspaceSourceBoundary(): WorkspaceSourceBoundary;
 }
 
+type GovernedRuntimeLoader = (
+  unit: GovernedSourceUnit,
+) => ProjectDependencyCollection | undefined;
+
 /**
  * Provider-generation-scoped Core fact session.
  * Owns Stage A/B1 WorkspaceSourceBoundary publication, WorkIdentity-deduplicated
@@ -49,6 +53,7 @@ export class CoreFactSession {
     GovernedSourceUnit,
     ProjectDependencyCollection
   >();
+  #loadGovernedRuntime: GovernedRuntimeLoader | undefined;
   #runtimeCollectionReuses = 0;
 
   getWorkspaceSourceBoundary = (): WorkspaceSourceBoundary => {
@@ -103,7 +108,11 @@ export class CoreFactSession {
     unit: GovernedSourceUnit,
   ): ProjectDependencyCollection | undefined {
     this.requireProduct('runtime-only');
-    return this.#governedRuntime.get(unit);
+    return this.#governedRuntime.get(unit) ?? this.#loadGovernedRuntime?.(unit);
+  }
+
+  registerGovernedRuntimeLoader(load: GovernedRuntimeLoader): void {
+    this.#loadGovernedRuntime = load;
   }
 
   publishGovernedRuntime(
@@ -188,6 +197,7 @@ export class CoreFactSession {
   }
 
   dispose(): void {
+    this.#loadGovernedRuntime = undefined;
     this.#governedRuntime.clear();
     this.#runtimeDependenciesByWorkId.clear();
   }

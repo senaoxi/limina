@@ -1,12 +1,16 @@
 import { loadConfig } from '#config/loader';
 import type { ResolvedLiminaConfig, SourceCheckConfig } from '#config/runner';
-import { resolveGeneratedGraphCheckers } from '#core/build-graph/runner';
+import {
+  prepareProducerBuildPlan,
+  resolveGeneratedGraphCheckers,
+} from '#core/build-graph/runner';
 import {
   createImportAnalysisContext,
   parseProject,
 } from '#core/import-graph/context';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { readAstroTestToolchain } from '@limina/gates/test-support/astro-toolchain';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -42,6 +46,7 @@ import { createProjectDependencyCaches } from '../core/project-dependencies/runn
 import { VueSemanticContextManager } from '../core/vue-semantic/context';
 import { collectVueRequestInventory } from '../core/vue-semantic/request-inventory';
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
+import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import {
   conditionalProviders,
   conditionalReferenceFiles,
@@ -256,6 +261,368 @@ async function createFixture(
 function json(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
+
+const promotionCompilerOptions = {
+  module: 'ESNext',
+  moduleResolution: 'Bundler',
+  noLib: true,
+  strict: true,
+  types: [],
+};
+
+const astroPromotionProvider = {
+  'packages/astro/package.json': json({
+    name: '@fixture/astro',
+    private: true,
+    types: './src/theme.ts',
+    dependencies: readAstroTestToolchain(requireFromTest).dependencies,
+  }),
+  'packages/astro/src/theme.ts': 'export const theme = 1;',
+  'packages/astro/src/Page.astro': '<p>Astro</p>',
+  'packages/astro/tsconfig.json': json({
+    compilerOptions: promotionCompilerOptions,
+    include: ['src/**/*.ts', 'src/**/*.astro'],
+  }),
+};
+
+async function createAstroPromotionFixture(
+  source: string,
+  compilerOptions: Record<string, unknown> = {},
+): ReturnType<typeof createFixture> {
+  const fixture = await createFixture({
+    ...astroPromotionProvider,
+    'packages/app/src/index.ts': source,
+    'packages/app/tsconfig.json': json({
+      compilerOptions: { ...promotionCompilerOptions, ...compilerOptions },
+      include: ['src/**/*.ts'],
+    }),
+  });
+  fixture.config.scope!.checkers = { auto: {} };
+  return fixture;
+}
+
+describe('framework promotion in graph preparation', () => {
+  it('schedules a qualified Astro input with frozen TypeScript semantics', async () => {
+    const fixture = await createAstroPromotionFixture(
+      "import { theme } from '../../astro/src/theme'; export const value = theme;",
+    );
+    try {
+      const graph = await prepareGeneratedTsconfigGraph(fixture.config);
+      expect(
+        graph.ownershipPlan.typeConfigs.get(
+          fixture.path('packages/app/tsconfig.json'),
+        ),
+      ).toMatchObject({
+        finalOwner: 'astro',
+        frozenSemanticAuthority: { family: 'typescript', source: 'baseline' },
+      });
+      expect(graph.manifest.dependencyEdges).toEqual([
+        expect.objectContaining({
+          kind: 'framework-schedule',
+          fromChecker: 'astro',
+          fromConfig: 'packages/app/tsconfig.json',
+          toChecker: 'astro',
+          toConfig: 'packages/astro/tsconfig.json',
+          resolvedFile: 'packages/astro/src/theme.ts',
+        }),
+      ]);
+      expect(graph.sourceToDts.get('astro')?.size ?? 0).toBe(0);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 60_000);
+
+  it('does not suppress a configured type input with noResolve or invent its provider mapping', async () => {
+    const fixture = await createAstroPromotionFixture('export {};', {
+      noResolve: true,
+      types: ['../astro'],
+    });
+    try {
+      let failure: unknown;
+      try {
+        await prepareGeneratedTsconfigGraph(fixture.config);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toHaveProperty(
+        'message',
+        expect.stringContaining(
+          'Local types implementation input requires declared source membership or a qualified provider reference',
+        ),
+      );
+      const { analysis } = failure as { analysis: DependencyAnalysisResult };
+      const config = fixture.path('packages/app/tsconfig.json');
+      const snapshot = analysis.nativeEvidence?.find(({ snapshot }) =>
+        snapshot.contexts.some((context) => context.inputs.config === config),
+      )?.snapshot;
+      const request = snapshot?.requests.find(
+        (entry) => entry.specifier === '../astro',
+      );
+      expect(request).toMatchObject({
+        channel: 'type-directive',
+        sourceFile: null,
+        entry: { kind: 'config', field: 'types[0]' },
+      });
+      const target = fixture.path('packages/astro/src/theme.ts');
+      expect(snapshot?.resolutions).toContainEqual(
+        expect.objectContaining({
+          requestId: request?.id,
+          state: 'resolved',
+          target: expect.objectContaining({
+            lexicalPath: target,
+          }),
+        }),
+      );
+      expect(snapshot?.obligations).toContainEqual(
+        expect.objectContaining({
+          requestIds: [request?.id],
+          existence: { state: 'present', proof: expect.anything() },
+          targetConfigId: null,
+        }),
+      );
+      expect(analysis.candidate?.schedules).toEqual([]);
+      expect(existsSync(fixture.path('.limina/tsconfig'))).toBe(false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('keeps a same-provider component request unavailable after a qualified TS import colors its consumer', async () => {
+    const fixture = await createAstroPromotionFixture(
+      "export { theme } from '../../astro/src/theme';\nexport { default as Page } from '../../astro/src/Page.astro';",
+    );
+    try {
+      const preparation = prepareGeneratedTsconfigGraph(fixture.config);
+      await expect(preparation).rejects.toThrow(
+        'framework-semantic-authority-required',
+      );
+      const obligation = expect.objectContaining({
+        existence: expect.objectContaining({ state: 'unknown' }),
+      });
+      await expect(preparation).rejects.toMatchObject({
+        analysis: {
+          candidate: {
+            references: [],
+            schedules: [
+              {
+                from: fixture.path('packages/app/tsconfig.json'),
+                to: fixture.path('packages/astro/tsconfig.json'),
+              },
+            ],
+          },
+          supplementalAssessments: [
+            expect.objectContaining({
+              occurrence: expect.objectContaining({
+                line: 2,
+                specifier: '../../astro/src/Page.astro',
+              }),
+              obligation,
+            }),
+          ],
+          outcome: { buildAdmission: { state: 'unavailable' } },
+        },
+      });
+      expect(existsSync(fixture.path('.limina/tsconfig'))).toBe(false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('reports both qualified source requests and their exact framework anchors', async () => {
+    const fixture = await createFixture({
+      ...astroPromotionProvider,
+      'packages/app/src/index.ts': [
+        "export { token } from '../../svelte/src/token';",
+        "export { theme } from '../../astro/src/theme';",
+      ].join('\n'),
+      'packages/app/tsconfig.json': json({
+        compilerOptions: promotionCompilerOptions,
+        include: ['src/**/*.ts'],
+      }),
+      'packages/svelte/src/token.ts': 'export const token = 2;',
+      'packages/svelte/src/Page.svelte': '<p>Svelte</p>',
+      'packages/svelte/tsconfig.json': json({
+        compilerOptions: promotionCompilerOptions,
+        include: ['src/**/*.ts', 'src/**/*.svelte'],
+      }),
+    });
+    fixture.config.scope!.checkers = { auto: {} };
+    try {
+      await expect(
+        prepareGeneratedTsconfigGraph(fixture.config),
+      ).rejects.toThrow(
+        /Framework checker promotion conflict:[\s\S]+checker: astro[\s\S]+packages\/app\/src\/index\.ts:2 imports \.\.\/\.\.\/astro\/src\/theme[\s\S]+checker: svelte-check[\s\S]+packages\/app\/src\/index\.ts:1 imports \.\.\/\.\.\/svelte\/src\/token/u,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it.each([
+    {
+      name: 'compiler import',
+      source: "export { value } from '../../app/src/index';",
+      liminaOptions: {},
+      obligation: 'packages/build/src/index.ts:1 imports ../../app/src/index',
+    },
+    {
+      name: 'implicit reference',
+      source: 'export const unrelated = 0;',
+      liminaOptions: {
+        implicitRefs: [
+          { path: '../app/tsconfig.json', reason: 'needs app declarations' },
+        ],
+      },
+      obligation: 'liminaOptions.implicitRefs ../app/tsconfig.json',
+    },
+    {
+      name: 'selected declaration context',
+      source: "export type { ThemeSchema } from '../../app/src/schema';",
+      liminaOptions: {},
+      obligation:
+        'selected declaration context for packages/app/src/schema.d.ts',
+    },
+    {
+      name: 'compiler import while the promoted provider has an unavailable component',
+      source: "export { value } from '../../app/src/index';",
+      liminaOptions: {},
+      obligation: 'packages/build/src/index.ts:1 imports ../../app/src/index',
+      component:
+        "export { default as Page } from '../../astro/src/Page.astro';",
+    },
+  ])(
+    'rejects a build checker $name in the producer plan before filtering Astro projects',
+    async ({ source, liminaOptions, obligation, component }) => {
+      const fixture = await createFixture({
+        ...astroPromotionProvider,
+        'packages/app/src/schema.d.ts':
+          'export interface ThemeSchema { value: number }',
+        'packages/app/src/index.ts': [
+          "export { theme as value } from '../../astro/src/theme';",
+          component ?? '',
+        ].join('\n'),
+        'packages/app/tsconfig.json': json({
+          compilerOptions: promotionCompilerOptions,
+          include: ['src/**/*.ts'],
+        }),
+        'packages/build/src/index.ts': source,
+        'packages/build/tsconfig.json': json({
+          compilerOptions: promotionCompilerOptions,
+          include: ['src/**/*.ts'],
+          liminaOptions,
+        }),
+      });
+      fixture.config.scope!.checkers = {
+        auto: {},
+        tsc: { include: ['packages/build/tsconfig.json'] },
+      };
+      try {
+        const artifactNamespace = createLiminaArtifactNamespace({
+          generation: 0,
+          rootDir: fixture.rootDir,
+        });
+        const plan = prepareProducerBuildPlan(fixture.config, {
+          artifactNamespace,
+        });
+        await expect(plan).rejects.toThrow(
+          'Build checker cannot reference a project promoted to a non-build checker',
+        );
+        await expect(plan).rejects.toThrow(obligation);
+        const unavailable = expect.objectContaining({
+          occurrence: expect.objectContaining({
+            specifier: '../../astro/src/Page.astro',
+          }),
+          obligation: expect.objectContaining({
+            existence: expect.objectContaining({ state: 'unknown' }),
+          }),
+        });
+        await expect(plan).rejects.toMatchObject({
+          analysis: {
+            outcome: { buildAdmission: { state: 'denied' } },
+            supplementalAssessments:
+              component === undefined ? [] : [unavailable],
+          },
+        });
+        expect(existsSync(fixture.path('.limina/tsconfig'))).toBe(false);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+
+  it('preserves the build boundary of an auto solution with a newly promoted member', async () => {
+    const fixture = await createFixture({
+      ...astroPromotionProvider,
+      'packages/app/tsconfig.json': json({
+        files: [],
+        references: [
+          { path: './tsconfig.primary.json' },
+          { path: './tsconfig.secondary.json' },
+        ],
+      }),
+      'packages/app/tsconfig.primary.json': json({
+        compilerOptions: promotionCompilerOptions,
+        files: ['src/primary.ts'],
+      }),
+      'packages/app/tsconfig.secondary.json': json({
+        compilerOptions: promotionCompilerOptions,
+        files: ['src/secondary.ts'],
+      }),
+      'packages/app/src/primary.ts':
+        "export { theme } from '../../astro/src/theme';",
+      'packages/app/src/secondary.ts': 'export const value = 0;',
+    });
+    fixture.config.scope!.checkers = { auto: {} };
+    try {
+      await expect(
+        prepareGeneratedTsconfigGraph(fixture.config),
+      ).rejects.toThrow(
+        /Build checker cannot reference a project promoted to a non-build checker:[\s\S]+packages\/app\/tsconfig\.json[\s\S]+packages\/app\/tsconfig\.primary\.json[\s\S]+obligation: solution reference/u,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it.each([
+    {
+      field: 'outputs',
+      liminaOptions: { outputs: {} },
+    },
+    {
+      field: 'implicitRefs',
+      liminaOptions: {
+        implicitRefs: [
+          { path: '../astro/tsconfig.json', reason: 'requires theme' },
+        ],
+      },
+    },
+  ])(
+    'rejects liminaOptions.$field on a project promoted to a non-build checker',
+    async ({ field, liminaOptions }) => {
+      const fixture = await createFixture({
+        ...astroPromotionProvider,
+        'packages/app/src/index.ts':
+          "export { theme } from '../../astro/src/theme';",
+        'packages/app/tsconfig.json': json({
+          compilerOptions: promotionCompilerOptions,
+          files: ['src/index.ts'],
+          liminaOptions,
+        }),
+      });
+      fixture.config.scope!.checkers = { auto: {} };
+      try {
+        await expect(
+          prepareGeneratedTsconfigGraph(fixture.config),
+        ).rejects.toThrow(
+          `Promoted framework checker cannot retain liminaOptions.${field}`,
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+});
 
 async function readGeneratedIndexDeclaration(
   rootDirectory: string,
@@ -1125,22 +1492,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         },
       };
       try {
-        if (family === 'vue') {
-          const result = await prepareGeneratedTsconfigGraph(config, {
-            importAnalysisContext: analysis.context,
-          });
-          expect(
-            result.ownershipPlan.typeConfigs.get(
-              fixture.path('packages/a/tsconfig.json'),
-            ),
-          ).toMatchObject({
-            semanticAuthority: { kind: 'locked', family: 'typescript' },
-            finalOwner: 'vue-tsc',
-          });
-          expect(result.dependencyEdges).toMatchObject([
-            { kind: 'declaration-provider' },
-          ]);
-        } else {
+        if (family !== 'vue' && workflowMode() !== 'active') {
           const checkers = await resolveGeneratedGraphCheckers(config, {
             importAnalysisContext: analysis.context,
           });
@@ -1157,6 +1509,53 @@ describe('prepareGeneratedTsconfigGraph', () => {
           ).rejects.toThrow(
             'Unable to map generated graph import to a declaration project',
           );
+        } else {
+          const result = await prepareGeneratedTsconfigGraph(config, {
+            importAnalysisContext: analysis.context,
+          });
+          const checker =
+            family === 'vue'
+              ? 'vue-tsc'
+              : family === 'svelte'
+                ? 'svelte-check'
+                : 'astro';
+          const fromConfig = fixture.path('packages/a/tsconfig.json');
+          const toConfig = fixture.path('packages/b/tsconfig.json');
+          const valueFile = fixture.path('packages/b/src/value.ts');
+          expect(
+            result.ownershipPlan.typeConfigs.get(fromConfig),
+          ).toMatchObject({
+            semanticAuthority: { kind: 'locked', family: 'typescript' },
+            frozenSemanticAuthority: { kind: 'locked', family: 'typescript' },
+            finalOwner: checker,
+          });
+          const dependency = result.ownershipPlan.dependencyFacts.find(
+            (fact) =>
+              fact.consumerConfigPath === fromConfig &&
+              fact.physicalTargetPath === valueFile,
+          );
+          expect(dependency).toMatchObject({
+            referenceRequirement: {
+              kind: 'compiler-membership',
+              targetFileName: valueFile,
+            },
+            nativeEvidence: {
+              origin: { source: 'typescript-observation' },
+            },
+          });
+          expect(result.dependencyEdges).toMatchObject([
+            {
+              kind:
+                family === 'vue'
+                  ? 'declaration-provider'
+                  : 'framework-schedule',
+              fromConfigPath: fromConfig,
+              fromChecker: checker,
+              toConfigPath: toConfig,
+              toChecker: checker,
+              resolvedFilePath: valueFile,
+            },
+          ]);
         }
         expect(analysis.resolveSupplementalImport).not.toHaveBeenCalled();
       } finally {

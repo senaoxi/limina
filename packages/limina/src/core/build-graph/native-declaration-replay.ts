@@ -5,10 +5,6 @@ import type {
   DeclarationContextDecision,
 } from '../../domain/analysis/declaration-context';
 import type {
-  NativeEvidenceSnapshot,
-  NativeRequest,
-} from '../../domain/analysis/native-evidence';
-import type {
   DeclarationCandidateInput,
   DeclarationCandidateObservation,
 } from '../declaration-governance/candidate';
@@ -24,8 +20,9 @@ import type { ConsumerDeclarationProject } from './declaration-consumer-requests
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
 import {
   nativeAnalysisContexts,
-  readNativeAnalysisSnapshot,
+  nativeQueries,
 } from './native-analysis-payload';
+import type { ReplayRequest } from './native-request-selection';
 
 type Mapping = DeclarationCandidateObservation['mappings'][number];
 type Replay = Pick<
@@ -61,12 +58,8 @@ interface SourceFormatApi {
 interface SourceInventory {
   contextId: string;
   loaded: ReadonlySet<string>;
-  requestsByFile: ReadonlyMap<string, NativeRequest[]>;
-  requestsById: ReadonlyMap<string, NativeRequest>;
-  resolutions: ReadonlyMap<
-    string,
-    NativeEvidenceSnapshot['resolutions'][number]
-  >;
+  requestsByFile: ReadonlyMap<string, ReplayRequest[]>;
+  requestsById: ReadonlyMap<string, ReplayRequest>;
 }
 interface ReplayScope {
   input: ReplayInput;
@@ -198,46 +191,18 @@ function sourceInventory(
     ),
   );
   if (!entry) return undefined;
-  const snapshot = readNativeAnalysisSnapshot(entry);
-  const [context] = snapshot.contexts;
-  if (
-    !context ||
-    snapshot.contexts.length !== 1 ||
-    snapshot.run !== 'completed' ||
-    snapshot.failures.length > 0
-  )
-    return undefined;
-  const requests = snapshot.requests.filter(
-    (request) => request.consumerContextId === context.id,
+  const observed = nativeQueries.declarationInputs(
+    entry,
+    new Set(input.seeds.flatMap((seed) => seed.requestIds)),
   );
-  const requestsById = new Map(
-    requests.map((request) => [request.id, request]),
-  );
-  const resolutions = new Map(
-    snapshot.resolutions
-      .filter((resolution) => requestsById.has(resolution.requestId))
-      .map((resolution) => [resolution.requestId, resolution]),
-  );
-  const loaded = new Set(
-    snapshot.completeness.flatMap((partition) =>
-      partition.contextId === context.id &&
-      partition.state === 'observed' &&
-      !requestsById.has(partition.entryId)
-        ? [input.fileKey(partition.entryId)]
-        : [],
-    ),
-  );
-  for (const resolution of resolutions.values())
-    if (resolution.compilerLoad === 'loaded' && resolution.target !== null)
-      loaded.add(input.fileKey(resolution.target.lexicalPath));
+  if (observed === undefined) return undefined;
   return {
-    contextId: context.id,
-    loaded,
-    requestsById,
-    resolutions,
+    contextId: observed.contextId,
+    loaded: new Set(observed.loaded.map(input.fileKey)),
+    requestsById: new Map(observed.requests.map((row) => [row.id, row])),
     requestsByFile: Map.groupBy(
-      requests.filter(({ sourceFile }) => sourceFile !== null),
-      ({ sourceFile }) => input.fileKey(sourceFile!.lexicalPath),
+      observed.requests.filter((row) => row.file !== undefined),
+      (row) => input.fileKey(row.file!),
     ),
   };
 }
@@ -255,17 +220,15 @@ function hasQualifiedSeed(
     return roots.has(declaration) && observed.loaded.has(declaration);
   return decision.requestIds.some((id) => {
     const occurrence = observed.requestsById.get(id);
-    const sourceFile = occurrence?.sourceFile?.lexicalPath;
-    const prior = observed.resolutions.get(id);
+    const sourceFile = occurrence?.file;
     if (
       sourceFile === undefined ||
       occurrence?.channel !== 'module' ||
       isDeclarationFile(sourceFile) ||
       !roots.has(fileKey(sourceFile)) ||
-      prior?.target === null ||
-      prior?.target === undefined ||
-      fileKey(prior.target.lexicalPath) !== declaration ||
-      !['loaded', 'attempted'].includes(prior.compilerLoad)
+      occurrence.target === undefined ||
+      fileKey(occurrence.target) !== declaration ||
+      !occurrence.isInput
     )
       return false;
     const mapping = input.lookupMapping(sourceFile);
@@ -332,12 +295,12 @@ function replayOccurrence(
   replay: ReplayScope,
   entry: PendingDeclaration,
   source: ts.SourceFile,
-  request: NativeRequest,
+  request: ReplayRequest,
   options: ts.CompilerOptions,
   redirect: string | null,
 ): DeclarationCandidateRequest | undefined {
-  if (request.entry.kind !== 'source') return undefined;
-  const { position } = request.entry;
+  const { position } = request;
+  if (position === undefined) return undefined;
   const receipt = {
     file: entry.file,
     position,

@@ -108,7 +108,7 @@ async function prepareGraphInScope(
   });
   const projectDependencyCaches = dependencyCaches(options);
   if (options.precomputedCheckerSelection === undefined) {
-    beginCoreCollection(projectDependencyCaches);
+    beginCoreCollection(projectDependencyCaches, options.retainCoreRelations);
   }
   let analysis: DependencyAnalysisResult = {
     complete: true,

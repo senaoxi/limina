@@ -3,9 +3,31 @@ import {
   type DeclarationValidationTarget,
   validateDeclarationContexts,
 } from './declaration-context-validation';
+import { endpointCompletions } from './endpoint-work';
 import type { ModuleProjectionCache } from './module-projection';
 import type { GeneratedGraphPreparationState } from './prepare-state';
+import { sourceCompletenessSeal } from './source-completeness-seal';
+import type { DependencyAnalysisResult } from './types';
 import type { VueExecutionReceipts } from './vue-execution-receipt';
+
+export async function withDeclarationEvidence(
+  analysis: DependencyAnalysisResult,
+  validate: () => VueExecutionReceipts,
+): Promise<VueExecutionReceipts> {
+  const source = sourceCompletenessSeal(analysis);
+  if (source === undefined) return validate();
+  const pages = [...source.pages];
+  for (const work of endpointCompletions(analysis).outputs.values())
+    if (work !== null) pages.push(work.page);
+  let receipts: VueExecutionReceipts | undefined;
+  await source.reader.verify({ pages, purpose: 'projection' }, () => {
+    receipts = validate();
+    return true;
+  });
+  if (receipts === undefined)
+    throw new Error('Declaration validation did not complete.');
+  return receipts;
+}
 
 export function validateStagedDeclarationContexts(
   state: GeneratedGraphPreparationState,

@@ -8,6 +8,7 @@ import type {
 } from '../build-graph/types';
 import type { ProjectInfo } from '../import-graph/project-types';
 import { createUnitByProjectPath } from '../project-dependencies/project-alignment';
+import { joinTaskReads } from '../promise';
 import type { WorkspaceLookupIndex } from '../workspace/lookup';
 
 export interface SourceProjectEntry {
@@ -183,7 +184,7 @@ export async function createSourceProjectEntries(options: {
   const checkerNames = createGeneratedProjectCheckerNamesByPath(
     options.generatedGraph,
   );
-  return Promise.all(
+  return joinTaskReads(
     options.projectPaths.map((projectPath) =>
       createSourceProjectEntry({
         ...options,

@@ -84,6 +84,7 @@ function appendDeferredIssues(
 
 export async function persistGraphIssues(options: {
   artifactNamespace: LiminaArtifactNamespace;
+  assertCurrent?: () => void;
   commandOptions: GraphCommandOptionsBase;
   issues: readonly LiminaCheckIssue[];
   rootDir: string;
@@ -95,6 +96,7 @@ export async function persistGraphIssues(options: {
 
   await appendCheckIssues({
     artifactNamespace: options.artifactNamespace,
+    assertCurrent: options.assertCurrent,
     issues: options.issues,
     rootDir: options.rootDir,
   });

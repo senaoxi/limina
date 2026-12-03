@@ -61,6 +61,7 @@ function isReportGraphFailure(state: GraphCheckState): false {
     passed: 0,
     total: state.checks.value,
   });
+  state.readView?.assertCurrent();
   pushIssues(state.options.issues, issues);
   logFailure(issues, state.options.report);
   return false;
@@ -78,10 +79,12 @@ function isReportGraphSuccess(state: GraphCheckState): true {
     passed: state.checks.value,
     total: state.checks.value,
   });
+  state.readView?.assertCurrent();
   return true;
 }
 
 export function isFinishGraphCheck(state: GraphCheckState): boolean {
+  state.readView?.assertCurrent();
   return state.findings.length > 0
     ? isReportGraphFailure(state)
     : isReportGraphSuccess(state);

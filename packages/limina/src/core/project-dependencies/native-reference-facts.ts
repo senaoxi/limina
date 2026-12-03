@@ -239,7 +239,7 @@ export function projectNativeReferenceFacts(
       project.analysisChecker,
     ),
   };
-  if (workflowMode() === 'shadow') {
+  if (workflowMode() !== 'legacy') {
     const { id, inputs } = snapshot.contexts[0]!;
     retainReferencePurposeIndexes(facts, inputs.config, {
       kind: 'native',

@@ -5,6 +5,7 @@ import type {
 } from '#config/runner';
 import { type AnalysisProviderSet, createAnalysisProviders } from '#core';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import { workflowMode } from '#utils/workflow-mode';
 import {
   mkdir,
   mkdtemp,
@@ -1078,7 +1079,12 @@ describe('LiminaPreflightManager', () => {
         await expect(generationThree).resolves.toMatchObject({ generation: 3 });
         const staleGraph = createGraph(generationTwoNamespace);
         lateOld.resolve(staleGraph);
-        await expect(generationTwo).resolves.toMatchObject({ generation: 2 });
+        if (workflowMode() === 'active')
+          await expect(generationTwo).rejects.toThrow(
+            'Graph inputs changed before preparation completed',
+          );
+        else
+          await expect(generationTwo).resolves.toMatchObject({ generation: 2 });
         await expect(
           manager.ensureGeneratedArtifactsMaterialized(),
         ).resolves.toMatchObject({ generation: 3 });
@@ -1091,16 +1097,49 @@ describe('LiminaPreflightManager', () => {
         const stale = snapshot.graphs.find(
           (row) => row.id === profile.identity(staleGraph, 'graph'),
         );
-        expect(stale?.applied).toBeDefined();
         expect(stale?.prepared).toBeUndefined();
-        expect(
-          snapshot.work.find(({ id }) => id === stale?.applied?.work)?.end,
-        ).toBe('superseded');
+        if (workflowMode() === 'active') {
+          expect(stale?.applied).toBeUndefined();
+        } else {
+          expect(stale?.applied).toBeDefined();
+          expect(
+            snapshot.work.find(({ id }) => id === stale?.applied?.work)?.end,
+          ).toBe('superseded');
+        }
       });
     } finally {
       await fixture.cleanup();
     }
   });
+
+  it.runIf(workflowMode() === 'active')(
+    'preserves the original input drift error from a superseded graph',
+    async () => {
+      const fixture = await createFixture();
+      const oldGraph = deferred<GeneratedTsconfigGraphResult>();
+      const provider = vi.fn(() => oldGraph.promise);
+      const manager = new LiminaPreflightManager({
+        analysisCache: 'read-only',
+        config: fixture.config,
+        generatedGraphProvider: provider,
+      });
+      try {
+        const oldReceipt = manager.ensureGeneratedArtifactsMaterialized();
+        await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(1));
+        createPreflightGenerationController(manager).startNextGeneration();
+        const currentToken = manager.run.snapshotToken;
+        const failure = new AnalysisInputDriftError(fixture.rootDir);
+        oldGraph.reject(failure);
+
+        await expect(oldReceipt).rejects.toBe(failure);
+        expect(provider).toHaveBeenCalledTimes(1);
+        expect(manager.run.snapshotToken).toBe(currentToken);
+      } finally {
+        manager.dispose();
+        await fixture.cleanup();
+      }
+    },
+  );
 
   it('creates package entry plans without reading the generated graph', async () => {
     const fixture = await createFixture();

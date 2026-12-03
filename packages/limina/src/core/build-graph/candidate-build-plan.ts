@@ -1,6 +1,8 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
+import { workflowMode } from '#utils/workflow-mode';
 import type { CandidateBuildPlan } from './analysis-admission';
 import { CandidateAdmissionUnavailable } from './analysis-admission';
+import { hasSealedCandidate } from './candidate-completeness-seal';
 import { bindCompilationProjection } from './compilation-prerequisite';
 import { pendingDeclarationValidation } from './declaration-context-admission';
 import type { GeneratedGraphPreparationState } from './prepare-state';
@@ -24,6 +26,7 @@ export function assertGeneratedGraphAdmission(options: {
   config: ResolvedLiminaInputs;
   state: GeneratedGraphPreparationState;
   allowPendingFinalValidation?: boolean;
+  completenessGap?: string | undefined;
 }): void {
   const admission = options.state.dependencyAnalysis.outcome!.buildAdmission;
   if (
@@ -45,6 +48,10 @@ export function assertGeneratedGraphAdmission(options: {
       problems: [...admission.reasons],
     });
   }
+  if (workflowMode() === 'active' && !hasSealedCandidate(options.state))
+    throw new CandidateAdmissionUnavailable([
+      options.completenessGap ?? 'Compilation evidence is incomplete.',
+    ]);
 }
 
 export function projectedSchedules(

@@ -61,6 +61,7 @@ import {
 import type { PackageEntrySelectionPlan } from './package-entry-selection';
 import { withAnalysisProfileMetrics } from './profile-metrics';
 import * as queries from './queries';
+import { createPreflightReadQueries } from './read-queries';
 import * as setup from './setup';
 import { TaskReadView, type TaskReadViewKind } from './task-read-view';
 import type {
@@ -272,8 +273,10 @@ export class LiminaPreflightManager {
   async #validateSvelteRoute<T extends PreparedTsconfigGraph>(
     pending: Promise<T>,
     isCurrent: () => boolean,
+    assertCurrent?: () => void,
   ): Promise<T> {
     const graph = await pending;
+    assertCurrent?.();
     const profile = currentProfile();
     const work = profile?.start('graph.prepare.preflight');
     if (
@@ -430,28 +433,57 @@ export class LiminaPreflightManager {
     if (this.#disposed) return undefined;
     const cache = this.#cache;
     const providers = this.providers;
+    const run = this.run;
     const snapshot = Object.freeze({
       managerId: this.#instanceId,
-      snapshotToken: this.run.snapshotToken,
-      generation: this.run.generation,
+      snapshotToken: run.snapshotToken,
+      generation: run.generation,
       providerGeneration: this.#providerGeneration,
       namespace: this.artifactNamespace,
       producerReceipt: this.#producerReceipt,
       materializationReceipt: cache.materializationSlot.receipt,
     });
+    const isCurrent = () =>
+      !this.#disposed &&
+      this.run.snapshotToken === snapshot.snapshotToken &&
+      this.#cache === cache &&
+      this.providers === providers &&
+      this.artifactNamespace === snapshot.namespace &&
+      this.#producerReceipt === snapshot.producerReceipt &&
+      cache.materializationSlot.receipt === snapshot.materializationReceipt;
     return new TaskReadView({
       snapshot,
       task,
       providers,
+      queries:
+        workflowMode() === 'active'
+          ? createPreflightReadQueries({
+              cache,
+              config: this.config,
+              providers,
+              run,
+              ensureGeneratedGraph: () => {
+                const graph = cache.generatedGraph;
+                if (graph !== undefined)
+                  return observeGraphRequest(
+                    'complete',
+                    graph,
+                    () => graph,
+                    'preflight',
+                  );
+                if (!isCurrent())
+                  throw new Error(
+                    'Task input view changed. Rerun the command.',
+                  );
+                return this.ensureGeneratedGraph();
+              },
+            })
+          : undefined,
+      analysisCache: this.#analysisCache?.cache,
+      assertConfigurationStable: () =>
+        this.assertExecutionConfigurationStable(),
       peekCachedQuery: (query) => cache[query],
-      isCurrent: () =>
-        !this.#disposed &&
-        this.run.snapshotToken === snapshot.snapshotToken &&
-        this.#cache === cache &&
-        this.providers === providers &&
-        this.artifactNamespace === snapshot.namespace &&
-        this.#producerReceipt === snapshot.producerReceipt &&
-        cache.materializationSlot.receipt === snapshot.materializationReceipt,
+      isCurrent,
       release: this.retainActiveProviders(),
     });
   }
@@ -482,7 +514,7 @@ export class LiminaPreflightManager {
       return;
     }
     this.#disposed = true;
-    if (workflowMode() === 'shadow') {
+    if (workflowMode() !== 'legacy') {
       this.#disposeProviders();
       return;
     }
@@ -496,6 +528,28 @@ export class LiminaPreflightManager {
   ensureGeneratedGraph(
     willObserveJoin?: true,
   ): Promise<GeneratedTsconfigGraphResult> {
+    const captureAttempt = () => ({
+      cache: this.#cache,
+      providerGeneration: this.#providerGeneration,
+      providerReason: this.#providerReason,
+      providers: this.providers,
+      run: this.run,
+    });
+    let attempt = workflowMode() === 'active' ? captureAttempt() : undefined;
+    const isAttemptCurrent = () =>
+      attempt === undefined ||
+      (!this.#disposed &&
+        attempt.run.snapshotToken === this.run.snapshotToken &&
+        attempt.cache === this.#cache &&
+        attempt.providers === this.providers);
+    const assertCurrent = () => {
+      if (attempt === undefined) return;
+      this.#assertActive();
+      if (!isAttemptCurrent())
+        throw new Error(
+          'Graph inputs changed before preparation completed. Rerun the command.',
+        );
+    };
     const request: Promise<GeneratedTsconfigGraphResult> = observeGraphRequest(
       'complete',
       this.#cache.generatedGraph,
@@ -504,15 +558,42 @@ export class LiminaPreflightManager {
           this.#validateSvelteRoute(
             queries.loadAnalyzedGraph({
               cache: this.#analysisCache,
+              canRetry: isAttemptCurrent,
               configObservation: this.#configuration,
-              source: this,
-              getGraph: () =>
-                this.#generatedGraphProvider?.() ??
-                this.providers.buildGraph.getGraph(),
-              providerRun: (profile) => this.#observeProviderRun(profile),
-              refresh: () => this.#retryAnalysis('complete'),
+              source: {
+                ensureWorkspaceValidated: () => {
+                  if (attempt === undefined)
+                    return this.ensureWorkspaceValidated();
+                  assertCurrent();
+                  return (attempt.cache.validatedWorkspaceContext ??=
+                    attempt.providers.workspace.getValidatedContext());
+                },
+              },
+              getGraph: () => {
+                assertCurrent();
+                return (
+                  this.#generatedGraphProvider?.() ??
+                  (attempt?.providers ?? this.providers).buildGraph.getGraph()
+                );
+              },
+              providerRun: (profile) =>
+                attempt === undefined
+                  ? this.#observeProviderRun(profile)
+                  : profile.provider(
+                      attempt.providers.buildGraph,
+                      Number(attempt.run.generation),
+                      attempt.providerGeneration,
+                      attempt.providerReason,
+                      attempt.run,
+                    ),
+              refresh: () => {
+                assertCurrent();
+                this.#retryAnalysis('complete');
+                if (attempt !== undefined) attempt = captureAttempt();
+              },
             }),
             () => this.#cache.generatedGraph === request,
+            assertCurrent,
           ),
         ),
       'preflight',

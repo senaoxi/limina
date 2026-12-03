@@ -1,5 +1,6 @@
 import type { CheckerName } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
+import { workflowMode } from '#utils/workflow-mode';
 import type { CoreWorkItem } from '../../domain/analysis/core-collection';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
@@ -17,7 +18,7 @@ export interface CoreCollectionRun {
   closed: boolean;
   readonly work: Map<string, CoreWorkItem>;
   readonly failureIds: Set<string>;
-  readonly facts: SemanticSourceRelation[];
+  readonly facts?: SemanticSourceRelation[];
   transaction: 'not-requested' | 'blocked' | 'completed' | 'failed';
   readonly transactionFailures: string[];
 }
@@ -50,14 +51,21 @@ export function readFrameworkInferenceAmbiguities(
 export function coreCollectionRun(
   caches: ProjectDependencyCaches,
 ): CoreCollectionRun {
-  return (caches.coreCollectionRun ??= {
+  return (caches.coreCollectionRun ??= createCoreCollectionRun());
+}
+
+function createCoreCollectionRun(
+  shouldRetainCoreRelations = false,
+): CoreCollectionRun {
+  return {
     closed: false,
     work: new Map(),
     failureIds: new Set(),
-    facts: [],
+    facts:
+      shouldRetainCoreRelations || workflowMode() !== 'active' ? [] : undefined,
     transaction: 'not-requested',
     transactionFailures: [],
-  });
+  };
 }
 
 export function recordCoreWork(
@@ -78,12 +86,14 @@ export function coreWorkId(
 /**
 Begin a new attempt without inheriting a previous transaction's completion.
 */
-export function beginCoreCollection(caches: ProjectDependencyCaches): void {
-  caches.coreCollectionRun = undefined;
+export function beginCoreCollection(
+  caches: ProjectDependencyCaches,
+  shouldRetainCoreRelations?: boolean,
+): void {
+  caches.coreCollectionRun = createCoreCollectionRun(shouldRetainCoreRelations);
   caches.declarationContextPolicy = undefined;
   caches.referenceFacts?.clear();
   caches.nativeObservations = new NativeObservations();
   caches.sourceConfigCoverage = undefined;
   caches.supplementalAssessments = undefined;
-  coreCollectionRun(caches);
 }

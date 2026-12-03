@@ -17,7 +17,8 @@ import {
 import {
   ArchivedNativeSnapshot,
   nativeAnalysisContexts,
-  readNativeAnalysisSnapshot,
+  nativeEvidenceEntries,
+  nativeQueries,
 } from './native-analysis-payload';
 import type { DependencyAnalysisResult } from './types';
 
@@ -68,11 +69,7 @@ export function finishAnalysisOutcome(
   const graphTransaction = transactionSummary(analysis, caches, governance);
   const observations = coreObservations(analysis, core);
   const statuses = observations.map((item) =>
-    effectiveNativeCollection(
-      analysis,
-      () => readNativeAnalysisSnapshot(item),
-      item.collection,
-    ),
+    effectiveNativeCollection(analysis, item, item.collection),
   );
   const compilationRelations = relationSummary(analysis, core, statuses);
   const facts = { core, governance, graphTransaction };
@@ -102,7 +99,8 @@ function retainCoreFacts(
   analysis: DependencyAnalysisResult,
   caches: ProjectDependencyCaches,
 ): void {
-  const facts = caches.coreCollectionRun?.facts ?? [];
+  const facts = caches.coreCollectionRun?.facts;
+  if (!facts?.length) return;
   const keys = new Set(analysis.facts.map(relationKey));
   for (const fact of facts) {
     if (!keys.has(relationKey(fact))) analysis.facts.push(fact);
@@ -176,7 +174,7 @@ function coreObservations(
   core: CoreCollection,
 ): NativeAnalysisEvidence[] {
   const ids = new Set(core.entries.map((entry) => entry.configPath));
-  return (analysis.nativeEvidence ?? []).filter((item) =>
+  return nativeEvidenceEntries(analysis).filter((item) =>
     nativeAnalysisContexts(item).some((context) =>
       ids.has(context.inputs.config),
     ),
@@ -191,9 +189,7 @@ function executionSummary(
     (entry) => entry.execution === 'completed',
   );
   const hasObservedPartition = observations.some((entry) =>
-    readNativeAnalysisSnapshot(entry).completeness.some(
-      (partition) => partition.state !== 'gap',
-    ),
+    nativeQueries.hasObservedPartition(entry),
   );
   return hasCompletedProject || hasObservedPartition ? 'partial' : 'failed';
 }

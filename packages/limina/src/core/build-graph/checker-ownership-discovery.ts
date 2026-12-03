@@ -209,7 +209,7 @@ export async function discoverCheckerOwnership(options: {
     projectDependencyCaches: options.projectDependencyCaches,
     unavailableProjects,
   });
-  if (workflowMode() === 'shadow')
+  if (workflowMode() !== 'legacy')
     retainSourceTopology(plan, activeEntryPaths, directReferences);
   const managedEntryPaths = activeEntryPaths.filter(
     (entryPath) =>

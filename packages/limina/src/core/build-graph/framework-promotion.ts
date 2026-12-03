@@ -1,26 +1,34 @@
 import type { CheckerName } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import type { ReferenceOccurrenceKey } from '../project-dependencies/reference-purpose-index';
-import type { CheckerOwner } from './checker-ownership-types';
+import type {
+  CheckerDependencyFact,
+  CheckerOwner,
+  FrameworkCheckerName,
+} from './checker-ownership-types';
 
-const frameworks = ['astro', 'svelte-check', 'vue-tsc'] as const;
-type Framework = (typeof frameworks)[number];
+const frameworks = [
+  'astro',
+  'svelte-check',
+  'vue-tsc',
+] as const satisfies readonly FrameworkCheckerName[];
 
-interface PromotionRequest {
+export interface PromotionRequest {
   readonly from: string;
   readonly to: string;
   readonly key: ReferenceOccurrenceKey;
   readonly eligibility: 'qualified' | 'not-required' | 'unavailable';
+  readonly occurrence?: CheckerDependencyFact['importRecord'];
 }
 
 interface Witness {
-  readonly checker: Framework;
+  readonly checker: FrameworkCheckerName;
   readonly path: readonly PromotionRequest[];
 }
 
 type PromotionDecision = { readonly configPath: string } & (
   | { readonly state: 'pending' }
-  | { readonly state: 'promoted'; readonly checker: Framework }
+  | { readonly state: 'promoted'; readonly checker: FrameworkCheckerName }
   | { readonly state: 'conflict'; readonly witnesses: readonly Witness[] }
 );
 
@@ -108,7 +116,7 @@ function distancesToFramework(
 
 function shortestWitness(
   consumer: string,
-  checker: Framework,
+  checker: FrameworkCheckerName,
   distances: ReadonlyMap<string, number>,
   requestsByConsumer: ReadonlyMap<string, readonly PromotionRequest[]>,
 ): Witness {

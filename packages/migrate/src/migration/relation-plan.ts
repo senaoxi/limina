@@ -32,6 +32,7 @@ async function collectAnalysis(
     analysis = topology.complete
       ? await analyzeProjectDependencies(view, {
           artifactNamespace,
+          retainCoreRelations: true,
           workspaceContext: topology.workspace,
         })
       : {

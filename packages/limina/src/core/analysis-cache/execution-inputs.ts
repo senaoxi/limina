@@ -1,8 +1,11 @@
+import { workflowMode } from '#utils/workflow-mode';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import type { NativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
 import {
   nativeAnalysisContexts,
   nativeAnalysisInputReceipt,
+  nativeEvidenceEntries,
+  nativeQueries,
 } from '../build-graph/native-analysis-payload';
 import type { OutputProjectionReceipt } from '../build-graph/output-projection';
 import type { PreparedTsconfigGraph } from '../build-graph/types';
@@ -57,6 +60,12 @@ export function retainGraphExecutionInputs(
   inputs: EpochInputs,
 ): void {
   if (!graphs.has(graph)) graphs.set(graph, inputs);
+}
+
+export async function assertObservedGraphInputsStable(
+  graph: PreparedTsconfigGraph,
+): Promise<void> {
+  await graphs.get(graph)?.assertStable();
 }
 
 export interface ExecutionInputScope {
@@ -165,7 +174,9 @@ function selectedContextInputs(
 ): EpochInputs[] {
   const evidence = nativeEntries(graph).filter((entry) =>
     nativeAnalysisContexts(entry).some(
-      (context) => context.authority.phase === 'locked',
+      (context) =>
+        context.authority.phase === 'locked' &&
+        (workflowMode() !== 'active' || configs.has(context.inputs.config)),
     ),
   );
   return evidence.flatMap((entry) => selectedContext(entry, configs));
@@ -175,8 +186,7 @@ function selectedContext(
   configs: ReadonlySet<string>,
 ): EpochInputs[] {
   const context = nativeAnalysisInputReceipt(entry);
-  if (context === undefined)
-    return requireUnrelatedSnapshot(entry.snapshot, configs);
+  if (context === undefined) return requireUnrelatedEntry(entry, configs);
   return configs.has(context.configPath) ? [context.inputs] : [];
 }
 async function validateSelected(
@@ -187,14 +197,14 @@ async function validateSelected(
   for (const input of inputs) await input.assertStable(except, replay);
 }
 function nativeEntries(graph: PreparedTsconfigGraph) {
-  return graph.dependencyAnalysis?.nativeEvidence ?? [];
+  return nativeEvidenceEntries(graph.dependencyAnalysis);
 }
 
-function requireUnrelatedSnapshot(
-  snapshot: NativeEvidenceSnapshot,
+function requireUnrelatedEntry(
+  entry: NativeAnalysisEvidence,
   configs: ReadonlySet<string>,
 ): EpochInputs[] {
-  if (snapshot.obligations.some((item) => configs.has(item.consumerConfigId)))
+  if (nativeQueries.hasObligations(entry, configs))
     throw new Error(
       'Necessary Native context input observations are unavailable.',
     );

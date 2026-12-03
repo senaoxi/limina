@@ -242,12 +242,17 @@ export class AnalysisCacheController {
 
   async analyze<T>(operations: {
     analyze(): Promise<T>;
+    canRetry?: () => boolean;
     refresh(): void;
   }): Promise<T> {
     try {
       return await this.#attempt(operations.analyze);
     } catch (error) {
-      if (!(error instanceof AnalysisInputDriftError)) throw error;
+      if (
+        !(error instanceof AnalysisInputDriftError) ||
+        operations.canRetry?.() === false
+      )
+        throw error;
       this.assertConfigurationStable();
       this.#recordRetry();
       operations.refresh();

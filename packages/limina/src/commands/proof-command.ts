@@ -8,6 +8,7 @@ import {
 } from '../check-reporting/snapshot';
 import { clearCliScreen, ProofLogger } from '../logger';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import { withTaskReadView } from '../preflight/task-read-view';
 import {
   isRunProofCheckImpl,
   type RunProofCheckOptions,
@@ -139,6 +140,7 @@ function appendIssue(
 async function recordFailedResult(
   context: ProofCommandContext,
   issues: readonly LiminaCheckIssue[],
+  assertCurrent?: () => void,
 ): Promise<void> {
   const issue = createResultFailureIssue(context.config);
 
@@ -151,6 +153,7 @@ async function recordFailedResult(
 
   await appendTaskFailureIssueIfMissing({
     artifactNamespace: context.preflight.artifactNamespace,
+    assertCurrent,
     issue,
     rootDir: context.config.rootDir,
   });
@@ -164,6 +167,7 @@ function shouldLogFailedResult(options: RunProofCheckOptions): boolean {
 
 async function completeProofSnapshot(
   context: ProofCommandContext,
+  assertCurrent?: () => void,
 ): Promise<void> {
   if (isSnapshotDeferred(context.options)) {
     return;
@@ -171,14 +175,16 @@ async function completeProofSnapshot(
 
   await completeCheckIssueSnapshot({
     artifactNamespace: context.preflight.artifactNamespace,
+    assertCurrent,
     rootDir: context.config.rootDir,
   });
 }
 
 async function isHandlePassedProofCheck(
   context: ProofCommandContext,
+  assertCurrent?: () => void,
 ): Promise<true> {
-  await completeProofSnapshot(context);
+  await completeProofSnapshot(context, assertCurrent);
 
   if (shouldLogSuccess(context.options)) {
     ProofLogger.success('proof check finished', context.elapsed());
@@ -191,8 +197,9 @@ async function isHandlePassedProofCheck(
 async function isHandleFailedProofCheck(
   context: ProofCommandContext,
   issues: readonly LiminaCheckIssue[],
+  assertCurrent?: () => void,
 ): Promise<false> {
-  await recordFailedResult(context, issues);
+  await recordFailedResult(context, issues, assertCurrent);
 
   if (shouldLogFailedResult(context.options)) {
     ProofLogger.error('proof check finished with failures', context.elapsed());
@@ -205,20 +212,28 @@ async function isHandleFailedProofCheck(
 export async function isExecuteProofCommand(
   context: ProofCommandContext,
 ): Promise<boolean> {
-  const issues = context.options.issues ?? [];
-  const isPassed = await isRunProofCheckImpl(context.config, {
-    deferSnapshot: context.options.deferSnapshot,
-    generatedGraphProvider: context.options.generatedGraphProvider,
-    issues,
-    logSuccess: shouldLogSuccess(context.options),
-    onStats: context.options.onStats,
-    preflight: context.preflight,
-    progress: context.options.progress,
-    providers: context.options.providers,
-    report: context.options.report,
-  });
+  return withTaskReadView('proof', async (capture) => {
+    const readView = capture?.(context.preflight);
+    const issues = context.options.issues ?? [];
+    const isPassed = await isRunProofCheckImpl(
+      context.config,
+      {
+        deferSnapshot: context.options.deferSnapshot,
+        generatedGraphProvider: context.options.generatedGraphProvider,
+        issues,
+        logSuccess: shouldLogSuccess(context.options),
+        onStats: context.options.onStats,
+        preflight: context.preflight,
+        progress: context.options.progress,
+        providers: context.options.providers,
+        report: context.options.report,
+      },
+      capture,
+    );
 
-  return isPassed
-    ? isHandlePassedProofCheck(context)
-    : isHandleFailedProofCheck(context, issues);
+    readView?.assertCurrent();
+    return isPassed
+      ? isHandlePassedProofCheck(context, readView?.publicationGuard)
+      : isHandleFailedProofCheck(context, issues, readView?.publicationGuard);
+  });
 }

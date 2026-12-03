@@ -40,6 +40,7 @@ import {
 import {
   archivedNativeAnalysisEntry,
   ArchivedNativeSnapshot,
+  nativeAnalysisInputReceipt,
   requiresNativeObligationCheck,
 } from '../core/build-graph/native-analysis-payload';
 import { createGeneratedGraphPreparationState } from '../core/build-graph/prepare-state';
@@ -307,6 +308,37 @@ it('keeps an exposed snapshot and an output with no receipt resident', () => {
   retainNativeAnalysis(result, snapshot, output);
   expect(result.nativeEvidence).toEqual([exposed]);
   expect(exposed.snapshot.requests[0]).toBe(request);
+});
+
+it('keeps each issued receipt when a cache replay reuses the same proof', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'native-receipt-'));
+  try {
+    const config = path.join(directory, 'tsconfig.json');
+    const missing = path.join(directory, 'missing.ts');
+    const proof = outputObservation(config);
+    const inputs = new EpochInputs();
+    const host = observedResolutionHost(ts, config);
+    expect(inputs.run(() => host.fileExists(missing))).toBe(false);
+    const first = analysis();
+    retainContextExecutionInputs(proof, config, inputs);
+    retainNativeAnalysis(first, proof);
+    const replay = analysis();
+    const fresh = new EpochInputs();
+    retainContextExecutionInputs(proof, config, fresh);
+    retainNativeAnalysis(replay, proof);
+    expect(nativeAnalysisInputReceipt(replay.nativeEvidence![0]!)?.inputs).toBe(
+      fresh,
+    );
+    const issued = nativeAnalysisInputReceipt(first.nativeEvidence![0]!)!;
+    expect(issued.inputs).toBe(inputs);
+    await issued.inputs.assertStable();
+    writeFileSync(missing, 'export {};');
+    await expect(issued.inputs.assertStable()).rejects.toThrow(
+      AnalysisInputDriftError,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 it('validates the original output host reads before any proof is exposed', async () => {

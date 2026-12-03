@@ -49,6 +49,7 @@ export interface ProofRunState {
   preflight: ReturnType<typeof resolvePreflight>;
   readView: TaskReadView | undefined;
   workspaceLookup: WorkspaceLookupIndex;
+  ensureExpectedSourceFiles: () => Promise<Set<string>>;
 }
 
 export type ProofPhase = (state: ProofRunState) => Promise<boolean>;
@@ -60,6 +61,7 @@ function pushOptional<T>(target: T[] | undefined, values: readonly T[]): void {
 async function collectFindings(
   state: ProofRunState,
 ): Promise<LiminaCheckIssue[]> {
+  state.readView?.assertCurrent();
   pushOptional(state.options.findingSink, state.findings);
   const issues = collectProofReportIssues({
     config: state.config,
@@ -68,8 +70,14 @@ async function collectFindings(
 
   pushOptional(state.options.issues, issues);
   if (state.options.deferSnapshot !== true) {
+    state.readView?.assertCurrent();
     await appendCheckIssues({
-      artifactNamespace: state.preflight.artifactNamespace,
+      assertCurrent: state.readView?.publicationGuard,
+      artifactNamespace:
+        (state.readView?.queries === undefined
+          ? undefined
+          : state.readView.snapshot.namespace) ??
+        state.preflight.artifactNamespace,
       issues,
       rootDir: state.config.rootDir,
     });
@@ -100,6 +108,8 @@ export async function isFinishProofPhase(
     return true;
   }
 
+  await state.readView?.commitInputs();
+  state.readView?.assertCurrent();
   state.readView?.compare();
   state.options.onStats?.({
     items: state.checkItems.getItems(),
@@ -124,15 +134,18 @@ export async function createProofRunState(
   );
   const preflight = resolvePreflight(config, options);
   const readView = capture?.(preflight);
-  const generatedGraph = await preflight.ensureGeneratedGraph();
-  const graphCollection = await preflight.ensureGraphProjectRoutes();
-  const entryCollection = await preflight.ensureCheckerEntryProjectRoutes();
+  const reads = readView?.queries ?? preflight;
+  const generatedGraph = await reads.ensureGeneratedGraph();
+  readView?.assertCurrent();
+  const graphCollection = await reads.ensureGraphProjectRoutes();
+  const entryCollection = await reads.ensureCheckerEntryProjectRoutes();
   const entryRoutes = entryCollection.routes;
   const entryProjectPaths = uniqueSortedStrings(
     entryRoutes.flatMap((route) => route.projectPaths),
   );
   const ordinaryConfigPaths = collectGeneratedSourceConfigPaths(generatedGraph);
-  const workspaceLookup = await preflight.ensureWorkspaceLookupIndex();
+  const workspaceLookup = await reads.ensureWorkspaceLookupIndex();
+  readView?.assertCurrent();
   readView?.observe('generatedGraph', generatedGraph);
   readView?.observe('graphProjectRoutes', graphCollection);
   readView?.observe('checkerEntryProjectRoutes', entryCollection);
@@ -173,5 +186,6 @@ export async function createProofRunState(
     preflight,
     readView,
     workspaceLookup,
+    ensureExpectedSourceFiles: () => reads.ensureExpectedSourceFiles(),
   };
 }

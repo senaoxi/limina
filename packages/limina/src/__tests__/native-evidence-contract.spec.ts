@@ -1,11 +1,18 @@
 import ts from 'typescript';
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import { EvidenceReader } from '../core/build-graph/evidence-reader';
+import {
+  bindEvidenceEntry,
+  EvidenceReader,
+} from '../core/build-graph/evidence-reader';
 import {
   jsonMembershipInputs,
   validateJsonInputMembership,
 } from '../core/build-graph/json-input-membership';
 import { retainNativeAnalysis } from '../core/build-graph/native-analysis-evidence';
+import {
+  nativeQueries,
+  queryNativeEvidence,
+} from '../core/build-graph/native-analysis-payload';
 import type { DependencyAnalysisResult } from '../core/build-graph/types';
 import { compilerFileKey } from '../core/typescript-semantic/compiler-coverage';
 import { observeCompilerMembership } from '../core/typescript-semantic/compiler-membership';
@@ -1029,6 +1036,48 @@ function snapshot(): NativeEvidenceSnapshot {
 }
 
 describe('immutable, non-executable native evidence publication', () => {
+  it('limits synchronous reads to the reserved page and semantic purpose', async () => {
+    const reader = new EvidenceReader();
+    const data = freezeNativeEvidence(snapshot());
+    const page = reader.register('work', data);
+    const analysis: DependencyAnalysisResult = {
+      complete: true,
+      facts: [],
+      diagnostics: [],
+    };
+    retainNativeAnalysis(analysis, data);
+    const entry = analysis.nativeEvidence![0]!;
+    bindEvidenceEntry(entry, data);
+    let later: ReturnType<typeof queryNativeEvidence> | undefined;
+    const ids = new Set(data.requests.map((request) => request.id));
+    if (!['legacy', 'shadow'].includes(process.env.LIMINA_WORKFLOW ?? '')) {
+      expect(() => queryNativeEvidence(entry)).toThrow(/scope/);
+      expect(() => nativeQueries.inactiveRequests({ ...entry }, ids)).toThrow(
+        /Unbound/,
+      );
+    }
+    expect(nativeQueries.inactiveRequests(entry, ids)).toEqual([...ids]);
+    expect(
+      await reader.verify({ pages: [page], purpose: 'candidate' }, () => {
+        const selected = queryNativeEvidence(entry).inactiveRequests(ids);
+        expect(selected).toEqual([...ids]);
+        expect(Object.isFrozen(selected)).toBe(true);
+        expect(() => queryNativeEvidence(entry).hasObservedPartition()).toThrow(
+          /scope/,
+        );
+        later = queryNativeEvidence(entry);
+        return true;
+      }),
+    ).toBe(true);
+    expect(() => later!.inactiveRequests(ids)).toThrow(/scope/);
+    await expect(
+      reader.verify({ pages: [], purpose: 'candidate' }, () => {
+        queryNativeEvidence(entry).inactiveRequests(ids);
+        return true;
+      }),
+    ).rejects.toThrow(/scope/);
+  });
+
   it('revokes borrowed queries on failure and cancellation and rejects copied or foreign pages', async () => {
     const reader = new EvidenceReader();
     const data = freezeNativeEvidence(snapshot());

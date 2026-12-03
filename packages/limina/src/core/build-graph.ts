@@ -5,6 +5,7 @@ import {
   prepareProducerBuildPlan,
 } from '#core/build-graph/runner';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
+import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../application/analysis/observability';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { FrameworkInferenceAmbiguity } from './build-graph/core-collection-run';
@@ -13,6 +14,7 @@ import type { ProducerBuildReceipt } from './build-graph/producer-receipt';
 import { canExcludeSvelteProjects } from './build-graph/svelte-route-precheck';
 import type {
   GeneratedTsconfigGraphResult,
+  GovernedSourceUnit,
   ObservedCheckerSelection,
   ProducerBuildPlan,
 } from './build-graph/types';
@@ -76,9 +78,13 @@ export class BuildGraphCore {
     ]);
     const graphPromise = mapPromise(
       workspacePromise,
-      ([workspaceContext, workspacePathIndex, precomputedCheckerSelection]) => {
+      async ([
+        workspaceContext,
+        workspacePathIndex,
+        precomputedCheckerSelection,
+      ]) => {
         const profile = currentProfile();
-        return prepareGeneratedTsconfigGraph(this.#config, {
+        const graph = await prepareGeneratedTsconfigGraph(this.#config, {
           coreAnalysisWork:
             profile === undefined
               ? undefined
@@ -92,11 +98,12 @@ export class BuildGraphCore {
           workspaceContext,
           workspacePathIndex,
         });
+        return { graph, ownership: precomputedCheckerSelection };
       },
     );
     return (async () => {
       try {
-        const graph = await graphPromise;
+        const { graph, ownership } = await graphPromise;
         this.#facts.publishWorkspaceSourceBoundary(
           createWorkspaceSourceBoundaryFromProjects(
             graph.governedSources
@@ -111,18 +118,31 @@ export class BuildGraphCore {
             graph.sourceConfigCoverage,
           ),
         );
-        if (
-          this.#facts.getSubscriptionPlan()?.products.includes('runtime-only')
-        ) {
-          const ownership = await this.getOwnershipProjection();
+        const subscription = this.#facts.getSubscriptionPlan();
+        const prepareRuntime = (unit: GovernedSourceUnit) =>
+          prepareGovernedRuntime({
+            facts: this.#facts,
+            ownership,
+            importAnalysis: this.#imports.context,
+            unit,
+          });
+        if (workflowMode() === 'active') {
+          if (
+            subscription === undefined ||
+            subscription.products.includes('runtime-only')
+          ) {
+            this.#facts.registerGovernedRuntimeLoader((unit) =>
+              graph.governedSources
+                .get(unit.primaryCheckerName)
+                ?.get(unit.configPath) === unit
+                ? prepareRuntime(unit)
+                : undefined,
+            );
+          }
+        } else if (subscription?.products.includes('runtime-only')) {
           for (const units of graph.governedSources.values()) {
             for (const unit of units.values()) {
-              prepareGovernedRuntime({
-                facts: this.#facts,
-                ownership,
-                importAnalysis: this.#imports.context,
-                unit,
-              });
+              prepareRuntime(unit);
             }
           }
         }

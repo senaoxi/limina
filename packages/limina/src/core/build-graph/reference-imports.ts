@@ -1,4 +1,5 @@
 import { toRelativePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeWork } from '../analysis-profile';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../import-graph/declaration-reference-evidence';
@@ -7,6 +8,7 @@ import {
   type ReferenceGraphFacts,
 } from '../project-dependencies/reference-facts';
 import {
+  activeReferencePurposeIndexes,
   compareIndexedDependencies,
   compareIndexedOccurrences,
   observeReferencePurposeParity,
@@ -31,6 +33,7 @@ import {
   isValidReferenceTarget,
   resolveUsableProvider,
 } from './reference-target-resolution';
+import { recordReferenceSourceWork } from './source-completeness-seal';
 import { collectSupplementalReferenceInputs } from './supplemental-reference-inputs';
 import type { GovernedSourceUnit, SourceProject } from './types';
 
@@ -96,6 +99,11 @@ function addProjectDependencyFailures(options: {
     }),
     importAnalysis: options.context.importAnalysis,
   });
+  recordReferenceSourceWork(
+    options.context.projectDependencyCaches,
+    options.project.configPath,
+    collection.nativeEvidence,
+  );
   if (options.context.analysis && collection.declarationEvidence)
     (options.context.analysis.declarationEvidence ??= []).push(
       collection.declarationEvidence,
@@ -107,8 +115,15 @@ function addProjectDependencyFailures(options: {
   );
   const isActiveSource = (entry: { importRecord: { filePath: string } }) =>
     declaration.isActiveSource(entry.importRecord.filePath);
-  const governance = collection.dependencies.filter(isActiveSource);
-  const dependencies = collection.referenceInputs.filter(isActiveSource);
+  const indexes = activeReferencePurposeIndexes(collection);
+  const governance = (
+    indexes?.audit.dependencies.map((row) => row.value) ??
+    collection.dependencies
+  ).filter(isActiveSource);
+  const dependencies = (
+    indexes?.declarationReference.map((row) => row.value) ??
+    collection.referenceInputs
+  ).filter(isActiveSource);
   observeReferencePurposeParity(collection, (indexes) => {
     compareIndexedDependencies(
       'reference-governance',
@@ -142,7 +157,12 @@ function addProjectDependencyFailures(options: {
       )
     )
       analysis.complete = false;
-    if (declaration.inactiveRequests.size > 0)
+    if (
+      declaration.inactiveRequests.size > 0 &&
+      (workflowMode() !== 'active' ||
+        collection.declarationEvidence?.authority.adapter ===
+          'typescript-declarations-v1')
+    )
       (analysis.inactiveDeclarationRequests ??= []).push(
         ...declaration.inactiveRequests,
       );
@@ -242,7 +262,11 @@ function processMissingReferenceObservations(
   collection: ReferenceGraphFacts,
   isActiveSource: (file: string) => boolean,
 ): void {
-  const missing = collection.observations.filter(
+  const observations =
+    activeReferencePurposeIndexes(collection)?.audit.observations.map(
+      (row) => row.value,
+    ) ?? collection.observations;
+  const missing = observations.filter(
     (entry) =>
       entry.kind === 'missing' && isActiveSource(entry.importRecord.filePath),
   );

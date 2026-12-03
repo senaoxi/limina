@@ -112,6 +112,9 @@ function ownershipIdentity(graph: PreparedTsconfigGraph): string {
         unit.semanticAuthority,
         unit.packageRootDir,
         unit.ownedFileNames,
+        ...(unit.frameworkPromotion === undefined
+          ? []
+          : [unit.frameworkPromotion.checker]),
       ])
       .toArray()
       .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
