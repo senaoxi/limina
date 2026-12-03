@@ -1,9 +1,11 @@
+import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../../application/analysis/observability';
 import type { ImportRecord } from '../import-analysis/records';
 import type { NativeFileRequest } from '../typescript-semantic/native-file-requests';
 import type {
   ProjectDependency,
   ProjectDependencyCollection,
+  ProjectDependencyObservation,
   ProjectDependencyRequest,
 } from './contracts';
 import { effectiveReferenceInputs } from './declaration-projection';
@@ -14,6 +16,7 @@ import {
   collectProjectDependencies,
   registerNativeConfigContext,
 } from './provider';
+import { retainReferencePurposeIndexes } from './reference-purpose-index';
 import {
   createCollectionContext,
   projectDependencyFactsKey,
@@ -37,20 +40,19 @@ type NativeReferenceDependency = Pick<
 export type ReferenceDependency = NativeReferenceDependency | ProjectDependency;
 
 export interface ReferenceGraphFacts {
-  declarationEvidence?: ProjectDependencyCollection['declarationEvidence'];
-  nativeEvidence?: ProjectDependencyCollection['nativeEvidence'];
-  dependencies: readonly ReferenceDependency[];
-  referenceInputs: readonly ReferenceDependency[];
-  ownershipInputs: readonly ReferenceDependency[];
-  unresolvedNativeRecords: readonly {
-    record: ImportRecord;
-    evidence?: NativeFileRequest['evidence'];
+  readonly declarationEvidence?: ProjectDependencyCollection['declarationEvidence'];
+  readonly nativeEvidence?: ProjectDependencyCollection['nativeEvidence'];
+  readonly dependencies: readonly ReferenceDependency[];
+  readonly referenceInputs: readonly ReferenceDependency[];
+  readonly ownershipInputs: readonly ReferenceDependency[];
+  readonly unresolvedNativeRecords: readonly {
+    readonly record: ImportRecord;
+    readonly evidence?: NativeFileRequest['evidence'];
   }[];
-  failures: ProjectDependencyCollection['failures'];
-  observations: readonly (
+  readonly failures: ProjectDependencyCollection['failures'];
+  readonly observations: readonly (
+    | ProjectDependencyObservation
     | { kind: 'missing'; importRecord: ImportRecord }
-    | { kind: 'resource' | 'semantic-only'; importRecord: ImportRecord }
-    | { kind: 'unmapped-generated' }
   )[];
 }
 
@@ -151,7 +153,7 @@ function adapterReferenceFacts(
   }
   const references = effectiveReferenceInputs(collection);
   const roots = new Set(request.context.fileNames);
-  return {
+  const facts: ReferenceGraphFacts = {
     declarationEvidence: collection.declarationEvidence,
     nativeEvidence: collection.nativeEvidence,
     dependencies: collection.dependencies,
@@ -172,4 +174,19 @@ function adapterReferenceFacts(
         }))
       : [],
   };
+  if (workflowMode() === 'shadow')
+    retainReferencePurposeIndexes(facts, request.context.configPath, {
+      kind: 'adapter',
+      contextId:
+        collection.declarationEvidence?.contextId ??
+        JSON.stringify([
+          request.context.configPath,
+          request.context.resolverConfigPath,
+          request.context.generation,
+          request.context.semanticAuthority,
+        ]),
+      roots,
+      closure: collection.declarationClosure,
+    });
+  return facts;
 }

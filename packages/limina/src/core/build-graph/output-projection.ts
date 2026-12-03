@@ -32,6 +32,7 @@ import {
   type StagedOutputView,
 } from './output-projection-context';
 import type { GeneratedGraphPreparationState } from './prepare-state';
+import { recordNativeOutputPage } from './shadow-endpoint-work';
 import type { SourceProject } from './types';
 import { collectVueOutputDependencies } from './vue-output-projection';
 // Independent of config-type-directives receipts: covers output governance.
@@ -206,16 +207,23 @@ function nativeReceipt(
   try {
     const { dependencyAnalysis } = input.state;
     const evidence = context.nativeEvidence;
+    const contextId = nativeContextId(output);
     if (evidence !== undefined) {
       const receipt = nativeContextInputReceipt(evidence);
       if (receipt === undefined)
         throw new Error(`Unobserved output inputs: ${output.configPath}`);
       retainNativeOutputInputs(input, output, outputInputs, receipt);
+      recordNativeOutputPage(
+        dependencyAnalysis,
+        output.configPath,
+        contextId,
+        evidence,
+      );
     }
     retainNativeAnalysis(dependencyAnalysis, evidence, output.configPath);
     return {
       ...baseReceipt(input.project, output),
-      contextId: nativeContextId(output),
+      contextId,
       covered: coverDependencies({
         project: input.project,
         owners,

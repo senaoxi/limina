@@ -14,6 +14,10 @@ import {
   createCheckItemAccumulator,
 } from '../execution/stats';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import type {
+  CaptureTaskReadView,
+  TaskReadView,
+} from '../preflight/task-read-view';
 import {
   alignProjectOwnedFilesWithGeneratedGraph,
   createGeneratedGraphPathAliases,
@@ -41,6 +45,7 @@ export interface GraphCheckState {
   >;
   graphRules: NormalizedGraphRules;
   options: RunGraphCheckImplOptions;
+  readView: TaskReadView | undefined;
   referenceExpectations: PreparedReferenceExpectations;
   projectCheckerNamesByPath: Map<string, string>;
   projectConfigCache: CheckerProjectConfigCache;
@@ -73,6 +78,7 @@ async function collectProjects(options: {
 export async function createGraphCheckState(
   config: ResolvedLiminaConfig,
   options: RunGraphCheckImplOptions,
+  capture?: CaptureTaskReadView,
 ): Promise<GraphCheckState> {
   const findings: GraphFinding[] = [];
   const checks = createCheckCounter();
@@ -82,6 +88,7 @@ export async function createGraphCheckState(
     { plannedItems: GRAPH_CHECK_ITEM_NAMES, progress: options.progress },
   );
   const preflight = resolvePreflight(config, options, 'graph:check');
+  const readView = capture?.(preflight);
   const generatedGraph = await preflight.ensureGeneratedGraph();
   const graphRoute = await preflight.ensureSourceGraphProjectExtensions();
   const projectPaths = graphRoute.projectExtensionsByPath
@@ -120,11 +127,12 @@ export async function createGraphCheckState(
       projects,
     }),
   );
+  const providers = preflight.providers;
   const projectDependencies = prepareGraphProjectDependencies({
     generatedGraph,
     managedOutputLookup,
     projects,
-    providers: preflight.providers,
+    providers,
     rootDir: config.rootDir,
     workspaceLookup,
   });
@@ -144,6 +152,13 @@ export async function createGraphCheckState(
     },
     projectDependencies,
   );
+  const projectConfigCache = preflight.providers.projectConfigs;
+  readView?.observe('generatedGraph', generatedGraph);
+  readView?.observe('sourceGraphProjectExtensions', graphRoute);
+  readView?.observe('workspaceLookup', workspaceLookup);
+  readView?.observe('workspacePackages', packages);
+  readView?.observeProviders(providers);
+  readView?.observeProjectConfigs(projectConfigCache);
 
   return {
     checks,
@@ -154,9 +169,10 @@ export async function createGraphCheckState(
     graphRoute,
     graphRules,
     options,
+    readView,
     referenceExpectations,
     projectCheckerNamesByPath,
-    projectConfigCache: preflight.providers.projectConfigs,
+    projectConfigCache,
     projectPaths,
     projects,
     projectsByPath,

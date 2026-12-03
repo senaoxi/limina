@@ -10,6 +10,10 @@ import {
   type ReferenceDependency,
   type ReferenceGraphFacts,
 } from '../project-dependencies/reference-facts';
+import {
+  compareIndexedDependencies,
+  observeReferencePurposeParity,
+} from '../project-dependencies/reference-purpose-index';
 import { createSourceProjectSemanticContext } from '../project-dependencies/runner';
 import { observeSvelteNativeComponentRequests } from '../svelte-semantic/generated-script';
 import { createSvelteModuleTarget } from '../svelte-semantic/module-resolution';
@@ -372,12 +376,23 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
       options.context.dependencyEdgesByKey.set(JSON.stringify(edge), edge);
     }
   }
+  const hasConsumerView = options.context.svelteConsumerView !== undefined;
+  const dependencies = (
+    hasConsumerView ? collection.dependencies : collection.referenceInputs
+  ).filter(isActiveSource);
+  observeReferencePurposeParity(collection, (indexes) =>
+    compareIndexedDependencies(
+      'framework-schedule-candidates',
+      dependencies,
+      hasConsumerView
+        ? indexes.scheduleCandidate.consumerView
+        : indexes.scheduleCandidate.sourceProjection,
+      isActiveSource,
+    ),
+  );
   processFrameworkDependencies({
     base: options,
-    dependencies: (options.context.svelteConsumerView === undefined
-      ? collection.referenceInputs
-      : collection.dependencies
-    ).filter(isActiveSource),
+    dependencies,
     frameworkFiles,
     project,
   });

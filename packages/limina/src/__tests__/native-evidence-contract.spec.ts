@@ -1,9 +1,12 @@
 import ts from 'typescript';
 import { describe, expect, expectTypeOf, it } from 'vitest';
+import { EvidenceReader } from '../core/build-graph/evidence-reader';
 import {
   jsonMembershipInputs,
   validateJsonInputMembership,
 } from '../core/build-graph/json-input-membership';
+import { retainNativeAnalysis } from '../core/build-graph/native-analysis-evidence';
+import type { DependencyAnalysisResult } from '../core/build-graph/types';
 import { compilerFileKey } from '../core/typescript-semantic/compiler-coverage';
 import { observeCompilerMembership } from '../core/typescript-semantic/compiler-membership';
 import { compilerPathPolicy } from '../core/typescript-semantic/compiler-path-key';
@@ -1026,6 +1029,56 @@ function snapshot(): NativeEvidenceSnapshot {
 }
 
 describe('immutable, non-executable native evidence publication', () => {
+  it('revokes borrowed queries on failure and cancellation and rejects copied or foreign pages', async () => {
+    const reader = new EvidenceReader();
+    const data = freezeNativeEvidence(snapshot());
+    const page = reader.register('work', data);
+    const analysis: DependencyAnalysisResult = {
+      complete: true,
+      facts: [],
+      diagnostics: [],
+    };
+    retainNativeAnalysis(analysis, data);
+    const entry = analysis.nativeEvidence![0]!;
+    const request = { purpose: 'candidate', pages: [page] } as const;
+    await expect(
+      new EvidenceReader().reserveAndVerifyPages(request),
+    ).rejects.toThrow(/unbound/);
+    await expect(
+      reader.reserveAndVerifyPages({ ...request, pages: [{ ...page }] }),
+    ).rejects.toThrow(/unbound/);
+    const lease = await reader.reserveAndVerifyPages(request);
+    let query: (() => boolean) | undefined;
+    expect(() =>
+      reader.withSyncEvidence(lease, (view) => {
+        query = () => view.matches(page, entry);
+        expect(() => reader.withSyncEvidence(lease, () => true)).toThrow(
+          /nested/,
+        );
+        throw new Error('consumer interrupted');
+      }),
+    ).toThrow('consumer interrupted');
+    expect(query!).toThrow(/Expired/);
+    const controller = new AbortController();
+    const cancelled = await reader.reserveAndVerifyPages({
+      ...request,
+      signal: controller.signal,
+    });
+    controller.abort();
+    const next = await reader.reserveAndVerifyPages(request);
+    cancelled.release();
+    expect(() => reader.withSyncEvidence(cancelled, () => true)).toThrow(
+      /Invalid/,
+    );
+    expect(reader.withSyncEvidence(next, () => true)).toBe(true);
+    const first = reader.verify(request, () => {
+      throw new Error('invalid projection');
+    });
+    const second = reader.verify(request, () => true);
+    await expect(first).rejects.toThrow('invalid projection');
+    await expect(second).resolves.toBe(true);
+  });
+
   it('requires gaps to identify a failure and excludes input drift from normal stops', () => {
     type Stop = Extract<NativeCompletenessPartition, { state: 'proven-stop' }>;
     type Gap = Extract<NativeCompletenessPartition, { state: 'gap' }>;

@@ -1,4 +1,5 @@
 import { isSourceKnipEnabled, type ResolvedLiminaInputs } from '#config/runner';
+import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
 import { currentProfile } from '../../application/analysis/observability';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
@@ -14,6 +15,10 @@ import type { ValidatedWorkspaceContext } from '../workspace/validated-context';
 import { finishAnalysisOutcome } from './analysis-outcome';
 import { archiveSourceAnalysis } from './archive-source-analysis';
 import { assertGeneratedGraphAdmission } from './candidate-build-plan';
+import {
+  bindCandidateCompleteness,
+  sealCandidateCompleteness,
+} from './candidate-completeness-seal';
 import { coreCollectionRun } from './core-collection-run';
 import { validateStagedDeclarationContexts } from './declaration-context-candidate';
 import { finalizeGeneratedGraph } from './finalize-generated-graph';
@@ -103,6 +108,8 @@ export async function finishPreparedGraph(input: {
       state.dependencyAnalysis.outcome!.governance,
     ),
   );
+  if (workflowMode() === 'shadow')
+    await sealCandidateCompleteness(state, options.producerBuildReceipt);
   assertGeneratedGraphAdmission({ config, state });
   const result = await observeAsyncWork(
     observer,
@@ -128,6 +135,7 @@ export async function finishPreparedGraph(input: {
   }
   if (result.purpose === 'complete')
     await completeFrameworkExecutionInputs(result, config);
+  if (workflowMode() === 'shadow') bindCandidateCompleteness(result);
   return result;
 }
 

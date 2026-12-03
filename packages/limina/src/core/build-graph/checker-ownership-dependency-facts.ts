@@ -20,6 +20,7 @@ import { coreCollectionRun } from './core-collection-run';
 import { createDeclarationContextPolicy } from './declaration-context-policy';
 import type { FileOwnerLookup } from './file-owner-lookup';
 import { collectIndependentCoreWork } from './independent-core-work';
+import { captureSourceWorkRequirements } from './source-completeness-seal';
 
 interface FactCollectionOptions {
   config: ResolvedLiminaInputs;
@@ -151,6 +152,7 @@ export function collectCheckerDependencyFacts(options: {
       inRegion: (path) => regions.isInsideActivatedRegion(path),
     });
   caches.supplementalAssessments = [];
+  captureSourceWorkRequirements(caches, options.discovery.plan);
   const collected = collectAllProjectFacts({
     ...options,
     membership: workspaceSourceBoundary.governance!.membership,

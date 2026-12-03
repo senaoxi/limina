@@ -5,6 +5,7 @@ import {
 } from '#core/build-graph/runner';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { measureTaskProgress } from '../execution/progress';
+import type { CaptureTaskReadView } from '../preflight/task-read-view';
 import { createSourceDiagnosticFinding } from './finding-utilities';
 import { addImportAuthorityOwnerConfigProblems } from './import-authority-config-findings';
 import {
@@ -187,13 +188,14 @@ function precheckKnipDependency(
 export async function prepareSourceCheck(
   config: ResolvedLiminaConfig,
   options: RunSourceCheckImplOptions = {},
+  capture?: CaptureTaskReadView,
 ): Promise<SourceCheckState> {
   const state = await measureTaskProgress(
     options.progress,
     'prepare source check inputs',
     () => {
       precheckKnipDependency(config, options);
-      return createSourceCheckState(config, options);
+      return createSourceCheckState(config, options, capture);
     },
   );
 
@@ -248,6 +250,7 @@ export async function isFinishSourceCheckAnalysis(
   } catch (error) {
     return state.checkItems.failActive(error);
   }
+  state.readView?.compare();
   return isFinishSourceCheck({
     checkItems: state.checkItems,
     checks: state.checks,

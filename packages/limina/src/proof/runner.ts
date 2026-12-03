@@ -3,6 +3,7 @@ import { isBuildGraphConfigPath } from '#core/tsconfig/actions';
 import path from 'pathe';
 import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
 import { measureTaskProgress } from '../execution/progress';
+import { withShadowTaskReadView } from '../preflight/task-read-view';
 import {
   addAllowlistCoverage,
   addAllowlistFindings,
@@ -40,6 +41,12 @@ import { addDuplicateTypecheckOwnershipFindings } from './typecheck-ownership';
 
 export type { RunProofCheckOptions } from './runner-types';
 
+function proofProjectConfigs(state: ProofRunState) {
+  const cache = state.preflight.providers.projectConfigs;
+  state.readView?.observeProjectConfigs(cache);
+  return cache;
+}
+
 function collectSolutionConfigPaths(
   generatedGraph: ProofRunState['generatedGraph'],
 ): ReadonlySet<string> {
@@ -70,7 +77,7 @@ function addProjectConfigFindings(state: ProofRunState): void {
     governedSources,
     graphProjectPaths: new Set(state.entryProjectPaths),
     projectContextsByPath: projectContexts,
-    projectConfigCache: state.preflight.providers.projectConfigs,
+    projectConfigCache: proofProjectConfigs(state),
     typeInputProjections: new Map(
       state.generatedGraph.typeInputProjections?.map((receipt) => [
         receipt.generatedConfig,
@@ -115,7 +122,7 @@ function addProjectConfigFindings(state: ProofRunState): void {
     generatedGraph: state.generatedGraph,
     governedSources,
     ordinaryConfigPaths: state.ordinaryConfigPaths,
-    projectConfigCache: state.preflight.providers.projectConfigs,
+    projectConfigCache: proofProjectConfigs(state),
     workspaceLookup: state.workspaceLookup,
   });
   state.checks.add(
@@ -179,7 +186,7 @@ function addCoverageFindings(options: {
       config: options.state.config,
       generatedGraph: options.state.generatedGraph,
       graphRoutes: options.state.graphRoutes,
-      projectConfigCache: options.state.preflight.providers.projectConfigs,
+      projectConfigCache: proofProjectConfigs(options.state),
       sourceFiles: options.sourceFiles,
       virtualFiles: options.state.generatedGraph.generatedFiles,
     }),
@@ -205,6 +212,7 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
     'expected source files',
     () => state.preflight.ensureExpectedSourceFiles(),
   );
+  state.readView?.observe('expectedSourceFiles', sourceFiles);
 
   state.checkItems.start('proof allowlist');
   const allowlist = collectConfiguredAllowlistEntries(state.config);
@@ -219,7 +227,7 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
     generatedGraph: state.generatedGraph,
     graphRoutes: state.graphRoutes,
     outsideSourceCoverageByFile: outsideCoverage,
-    projectConfigCache: state.preflight.providers.projectConfigs,
+    projectConfigCache: proofProjectConfigs(state),
     sourceFiles,
     virtualFiles: state.generatedGraph.generatedFiles,
   });
@@ -245,6 +253,7 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
     return false;
   }
 
+  state.readView?.compare();
   logProofSuccess({ coverageByFile, sourceFiles, state });
   state.options.onStats?.({
     items: state.checkItems.getItems(),
@@ -278,11 +287,13 @@ export async function isRunProofCheckImpl(
   config: ResolvedLiminaConfig,
   options: RunProofCheckImplOptions = {},
 ): Promise<boolean> {
-  const state = await measureTaskProgress(
-    options.progress,
-    'prepare proof inputs',
-    () => createProofRunState(config, options),
-    (prepared) => prepared.findings.length === 0,
-  );
-  return isExecuteProofPhases(state);
+  return withShadowTaskReadView('proof', async (capture) => {
+    const state = await measureTaskProgress(
+      options.progress,
+      'prepare proof inputs',
+      () => createProofRunState(config, options, capture),
+      (prepared) => prepared.findings.length === 0,
+    );
+    return isExecuteProofPhases(state);
+  });
 }

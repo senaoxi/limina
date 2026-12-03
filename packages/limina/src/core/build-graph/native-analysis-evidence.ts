@@ -1,4 +1,5 @@
 import { appendRecords } from '#utils/collections';
+import { workflowMode } from '#utils/workflow-mode';
 import {
   nativeCollectionStatus,
   type NativeCollectionStatus,
@@ -9,6 +10,7 @@ import {
   projectNativeReferences,
 } from '../../domain/analysis/native-reference-projection';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
+import { bindEvidenceEntry } from './evidence-reader';
 import {
   archivedNativeAnalysisEntry,
   type ArchivedNativeSnapshot,
@@ -34,6 +36,7 @@ export function archiveNativeAnalysisEntry(
   collection: NativeCollectionStatus,
 ): NativeAnalysisEvidence {
   const entry = archivedNativeAnalysisEntry(archive, collection, snapshot);
+  if (workflowMode() === 'shadow') bindEvidenceEntry(entry, snapshot);
   archivedEntries.set(entry, archive);
   return entry;
 }
@@ -108,13 +111,13 @@ export function retainNativeAnalysis(
           collected,
           unpublishedOutputConfig,
         );
-  analysis.nativeEvidence.push(
-    packed ?? {
-      snapshot,
-      collection: collected,
-      referenceProjection: projectNativeReferences(snapshot),
-    },
-  );
+  const entry = packed ?? {
+    snapshot,
+    collection: collected,
+    referenceProjection: projectNativeReferences(snapshot),
+  };
+  if (workflowMode() === 'shadow') bindEvidenceEntry(entry, snapshot);
+  analysis.nativeEvidence.push(entry);
   analysis.complete &&=
     effectiveNativeCollection(analysis, () => snapshot, collected)
       .compilationRelations === 'determined';

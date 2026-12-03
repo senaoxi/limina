@@ -169,7 +169,7 @@ function createManifestCheckers(options: {
   return manifestCheckers;
 }
 
-function createDependencyEdgeManifest(
+export function createDependencyEdgeManifest(
   edge: GeneratedDependencyEdge,
   rootDirectory: string,
 ): GeneratedTsconfigGraphManifest['dependencyEdges'][number] {
@@ -268,7 +268,7 @@ function compareKnipDiagnostics(
   ]);
 }
 
-export function createManifest(options: {
+interface ManifestInput {
   purpose?: GeneratedTsconfigGraphManifest['purpose'];
   checkerEntries: Map<string, string>;
   checkers: ResolvedCheckerConfig[];
@@ -282,7 +282,14 @@ export function createManifest(options: {
   dependencyEdges: GeneratedDependencyEdge[];
   rootDir: string;
   sourceToBuildByChecker: Map<string, Map<string, GeneratedBuildModule>>;
-}): GeneratedTsconfigGraphManifest {
+}
+
+export function createManifestSections(
+  options: Omit<ManifestInput, 'dependencyEdges'>,
+): Omit<
+  GeneratedTsconfigGraphManifest,
+  'dependencyEdges' | 'declarationBindings'
+> {
   const checkers = createManifestCheckers(options);
   return {
     version: generatedGraphManifestVersion,
@@ -304,6 +311,14 @@ export function createManifest(options: {
       governedSourcesByChecker: options.governedSourcesByChecker,
       rootDir: options.rootDir,
     }),
+  };
+}
+
+export function createManifest(
+  options: ManifestInput,
+): GeneratedTsconfigGraphManifest {
+  return {
+    ...createManifestSections(options),
     dependencyEdges: createManifestDependencyEdges(
       options.dependencyEdges,
       options.rootDir,

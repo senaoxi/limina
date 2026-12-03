@@ -1,3 +1,5 @@
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
+import { isDeepStrictEqual } from 'node:util';
 import { collectFrameworkInferenceIssues } from '../check-reporting/framework-inference';
 import {
   abortCheckAttempt,
@@ -18,6 +20,7 @@ import type {
   RunExecutionTasksOptions,
 } from './executor-types';
 import { validateExecutionPlan } from './plan-validation';
+import { projectPublication } from './publication';
 import { ResourceLockSet } from './resources';
 import { runScheduler } from './scheduler-loop';
 import type { SchedulerContext } from './scheduler-types';
@@ -137,16 +140,27 @@ async function runExecutionPlanWithController(
       );
       context.state.finish(completedOutcome);
       finishCheckRecording(options.checkRunRecorder, completedOutcome);
-      const issues = collectExecutionIssues({
+      const publicationInputs = {
         diagnostics: collectFrameworkInferenceIssues(options.preflight),
         orderedTasks: context.orderedTasks,
         outcomes: context.outcomes,
         rootDir: options.rootDir,
-      });
+      };
+      const issues = collectExecutionIssues(publicationInputs);
       const source = selectSourceOutcome({
         orderedTasks: context.orderedTasks,
         outcomes: context.outcomes,
       });
+      if (workflowMode() === 'shadow') {
+        shadowComparison(
+          'check-publication',
+          isDeepStrictEqual(projectPublication(publicationInputs), {
+            completedOutcome,
+            issues,
+            source,
+          }),
+        );
+      }
       return { completedOutcome, context, issues, source };
     } catch (error) {
       try {

@@ -64,8 +64,15 @@ export function recordCoreWork(
   caches: ProjectDependencyCaches,
   item: Omit<CoreWorkItem, 'id'>,
 ): void {
-  const id = JSON.stringify([item.configPath, item.phase]);
+  const id = coreWorkId(item.configPath, item.phase);
   coreCollectionRun(caches).work.set(id, { ...item, id });
+}
+
+export function coreWorkId(
+  configPath: string,
+  phase: CoreWorkItem['phase'],
+): string {
+  return JSON.stringify([configPath, phase]);
 }
 
 /**

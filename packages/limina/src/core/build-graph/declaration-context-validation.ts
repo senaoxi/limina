@@ -44,6 +44,7 @@ import {
   validateModuleProjection,
 } from './module-projection';
 import { replayNativeDeclarationRequests } from './native-declaration-replay';
+import { recordDeclarationEndpointWork } from './shadow-endpoint-work';
 import type {
   DependencyAnalysisResult,
   GeneratedDependencyEdge,
@@ -166,6 +167,7 @@ export function validateDeclarationContexts(
             },
             project.executionInputs,
           );
+        recordDeclarationEndpointWork(input, project);
         continue;
       }
       const closure = referenceClosure(project, projects);
@@ -188,6 +190,7 @@ export function validateDeclarationContexts(
           reads,
         );
         result.receipts.push(receipt);
+        recordDeclarationEndpointWork(input, project, receipt);
       } finally {
         input.metrics?.record({
           name: 'declaration-candidate',

@@ -1,3 +1,4 @@
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { lstatSync, readFileSync } from 'node:fs';
 import { readdir, rmdir, unlink } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
@@ -105,9 +106,34 @@ export class AnalysisCacheBlocks {
     const header = structuredClone(snapshot.header);
     const configModules = structuredClone(snapshot.configModules);
     const blocks: AnalysisBlockReference[] = [];
+    const proposal =
+      workflowMode() === 'shadow'
+        ? {
+            header: structuredClone(header),
+            configModules: structuredClone(configModules),
+            storage: {
+              version: ANALYSIS_STORAGE,
+              blocks: [] as AnalysisBlockReference[],
+            },
+          }
+        : undefined;
     const observePayloadWrite = snapshotWriteObserver('write-block');
     let writtenBytes = 0;
     for (const block of encodeScopedAnalysisBlocks(snapshot)) {
+      if (proposal !== undefined) {
+        const seq = blocks.length;
+        proposal.storage.blocks.push({
+          scope:
+            seq === 0
+              ? 'pool:context-facts-v1'
+              : seq === 1
+                ? null
+                : snapshot.projectScopes[seq - 2]!,
+          kind: seq === 0 ? 'pool' : 'facts',
+          digest: analysisBlockDigest(block.text),
+          bytes: Buffer.byteLength(block.text),
+        });
+      }
       if (!this.#hasContent(block.reference)) {
         await writeJsonAtomically(
           this.#namespace,
@@ -122,14 +148,18 @@ export class AnalysisCacheBlocks {
       }
       blocks.push(block.reference);
     }
-    return {
-      index: {
-        header,
-        configModules,
-        storage: { version: ANALYSIS_STORAGE, blocks },
-      },
-      writtenBytes,
+    const index: AnalysisSnapshotIndex = {
+      header,
+      configModules,
+      storage: { version: ANALYSIS_STORAGE, blocks },
     };
+    if (proposal !== undefined)
+      shadowComparison(
+        'generation-index',
+        blocks.length === snapshot.projectScopes.length + 2 &&
+          JSON.stringify(index) === JSON.stringify(proposal),
+      );
+    return { index, writtenBytes };
   }
 
   async sweepUnreachable(

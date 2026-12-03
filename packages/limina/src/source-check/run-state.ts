@@ -15,6 +15,10 @@ import {
   createCheckItemAccumulator,
 } from '../execution/stats';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import type {
+  CaptureTaskReadView,
+  TaskReadView,
+} from '../preflight/task-read-view';
 import type { SourceFinding } from './findings';
 import { findWorkspaceRootPackage } from './import-authorization-resolution';
 import {
@@ -43,6 +47,7 @@ export interface SourceCheckState {
   readonly packageOwners: PackageOwner[];
   readonly packages: WorkspacePackage[];
   readonly preflight: LiminaPreflightManager;
+  readonly readView: TaskReadView | undefined;
   readonly projectPaths: string[];
   readonly rootPackage: WorkspacePackage | null;
   readonly sourceIssues: SourceCheckIssue[];
@@ -57,6 +62,7 @@ export interface SourceCheckState {
 export async function createSourceCheckState(
   config: ResolvedLiminaConfig,
   options: RunSourceCheckImplOptions,
+  capture?: CaptureTaskReadView,
 ): Promise<SourceCheckState> {
   const findings: SourceFinding[] = [];
   const sourceIssues: SourceCheckIssue[] = [];
@@ -67,6 +73,7 @@ export async function createSourceCheckState(
     { plannedItems: SOURCE_CHECK_ITEM_NAMES, progress: options.progress },
   );
   const preflight = resolvePreflight(config, options, 'source:check');
+  const readView = capture?.(preflight);
   const generatedGraph = await preflight.ensureGeneratedGraph();
   const graphRoute = await preflight.ensureSourceGraphProjectExtensions();
   const core = preflight.providers;
@@ -75,14 +82,24 @@ export async function createSourceCheckState(
     .toArray()
     .sort((left, right) => Number(left > right) - Number(left < right));
   const workspaceLookup = await preflight.ensureWorkspaceLookupIndex();
-  const { entries: sourceProjectEntries, projectFacts } =
+  const sourceGovernance =
     await preflight.ensureSourceGovernanceFacts(graphRoute);
+  const { entries: sourceProjectEntries, projectFacts } = sourceGovernance;
   const packages = await preflight.ensureWorkspacePackages();
   const workspaceContext = await preflight.ensureWorkspaceValidated();
   const workspacePathIndex = await preflight.ensureWorkspacePathIndex();
   const packageOwners = await preflight.ensurePackageOwners();
   const workspaceDependencyDeclarations =
     await preflight.ensureWorkspaceDependencyDeclarations();
+  readView?.observe('generatedGraph', generatedGraph);
+  readView?.observe('sourceGraphProjectExtensions', graphRoute);
+  readView?.observeProviders(core);
+  readView?.observe('workspaceLookup', workspaceLookup);
+  readView?.observe('sourceGovernance', sourceGovernance);
+  readView?.observe('workspacePackages', packages);
+  readView?.observe('validatedWorkspaceContext', workspaceContext);
+  readView?.observe('packageOwners', packageOwners);
+  readView?.observe('workspaceDependencies', workspaceDependencyDeclarations);
   return {
     checks,
     checkItems,
@@ -101,6 +118,7 @@ export async function createSourceCheckState(
     packageOwners,
     packages,
     preflight,
+    readView,
     projectPaths,
     projectFacts,
     rootPackage: findWorkspaceRootPackage({ config, packages }),
