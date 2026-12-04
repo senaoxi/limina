@@ -1,3 +1,6 @@
+import * as sourceSeals from '../core/build-graph/source-completeness-seal';
+import { createPreflightGenerationController } from '../preflight/generation';
+
 import { existsSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { assessCompilationPrerequisites } from '../core/build-graph/analysis-admission';
@@ -192,6 +195,54 @@ it('rechecks output compilation evidence before issuing a new execution permit',
     });
     expect(launch).toHaveBeenCalledTimes(2);
   } finally {
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});
+
+it('requires locked source receipts before ownership can finish', async () => {
+  const { fixture, preflight } = await createWorkspace();
+  const drop = vi
+    .spyOn(sourceSeals, 'recordSourceWork')
+    .mockImplementation(() => {});
+  try {
+    await expect(preflight.ensureOwnershipProjection()).rejects.toThrow(
+      /source completeness/iu,
+    );
+    expect(drop).toHaveBeenCalled();
+  } finally {
+    drop.mockRestore();
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});
+
+it('retires candidate authority while the previous provider is still borrowed', async () => {
+  const { fixture, preflight } = await createWorkspace();
+  const release = preflight.retainActiveProviders();
+  try {
+    const old = (await preflight.ensureGeneratedGraph()).dependencyAnalysis!;
+    const candidate = old.candidate!;
+    const configs = new Set(candidate.configPaths);
+    const before = sourceSeals.sourceCompletenessSeal(old)!;
+    createPreflightGenerationController(preflight).startNextGeneration();
+    expect(
+      assessCompilationPrerequisites(old, candidate, configs).unknown,
+    ).not.toEqual([]);
+    const fresh = (await preflight.ensureGeneratedGraph()).dependencyAnalysis!;
+    const after = sourceSeals.sourceCompletenessSeal(fresh)!;
+    expect(before).toMatchObject({ generation: 0, providerGeneration: 0 });
+    expect(after).toMatchObject({
+      generation: 1,
+      providerGeneration: 1,
+      toolchain: before.toolchain,
+    });
+    expect(after.runToken).not.toBe(before.runToken);
+    expect(
+      assessCompilationPrerequisites(fresh, fresh.candidate!, configs).unknown,
+    ).toEqual([]);
+  } finally {
+    release();
     preflight.dispose();
     await fixture.cleanup();
   }

@@ -32,6 +32,7 @@ import type {
 } from './checker-ownership-types';
 import { coreCollectionRun } from './core-collection-run';
 import { collectDeclarationContextDecisions } from './declaration-context-decisions';
+import { sourceProjectToolchain } from './framework-source-authority';
 import { assessMissingNativeImports } from './locked-supplemental-assessment';
 import { recordSourceWork } from './source-completeness-seal';
 
@@ -119,7 +120,12 @@ export function collectLockedProjectFacts(options: {
         : undefined,
   };
   const collection = readReferenceGraphFacts(request);
-  recordSourceWork(options.caches, context, collection);
+  recordSourceWork(
+    options.caches,
+    context,
+    collection,
+    sourceProjectToolchain(options.project),
+  );
   const nativeFailures = collection.nativeEvidence?.failures ?? [];
   const run = coreCollectionRun(options.caches);
   for (const failure of nativeFailures) run.failureIds.add(failure.id);
