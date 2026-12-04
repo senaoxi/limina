@@ -168,7 +168,11 @@ export function openStoredAnalysisSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),
     );
     if (startup !== undefined)
-      options?.captureStartup?.({ snapshot, ...startup });
+      options?.captureStartup?.({
+        snapshot,
+        ...startup,
+        importerVersions: startup.orderedImporters(snapshot.importers),
+      });
     if (credit !== undefined) retainSnapshotPages(credit, captured);
     isOpen = true;
     return snapshot;

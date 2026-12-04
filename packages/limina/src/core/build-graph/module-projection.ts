@@ -52,7 +52,10 @@ export function createModuleProjectionCache(
     analysis,
     files,
     overlayIdentity: configInputIdentity(files),
-    replay: new EpochInputReplay({ strictConfigContents: true }),
+    replay: new EpochInputReplay({
+      strictConfigContents: true,
+      physicalInputs: analysis.inputs,
+    }),
   };
 }
 

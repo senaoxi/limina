@@ -11,6 +11,7 @@ import {
   snapshotGroups,
   type SnapshotRecordGroups,
 } from './snapshot-shards';
+import { StoredHashIndex } from './stored-key-index';
 
 type Group = keyof SnapshotRecordGroups;
 type Scope = string | null;
@@ -26,7 +27,7 @@ export class PagedAnalysisRecords {
   readonly #scopes = new Set<Scope>();
   readonly #addresses = Object.fromEntries(
     snapshotGroups.map((group) => [group, new Map<string, Scope>()]),
-  ) as Record<Group, Map<string, Scope>>;
+  ) as Record<Group, Map<string, Scope> | StoredHashIndex>;
   readonly #exposed = new Map<Group, Map<string, StoredRow>>();
   readonly #loaded = new Map<string, SnapshotRecordGroups>();
   #ledger: SnapshotRecordGroups | undefined;
@@ -45,13 +46,12 @@ export class PagedAnalysisRecords {
   }
 
   #table(group: Group): Record<string, unknown> {
-    const addresses = this.#addresses[group];
     const exposed = new Map<string, StoredRow>();
     this.#exposed.set(group, exposed);
     const read = (id: string, shouldPublish?: true): StoredRow | undefined => {
       const owned = exposed.get(id);
       if (owned !== undefined) return owned;
-      const scope = addresses.get(id);
+      const scope = this.#addresses[group].get(id);
       if (scope === undefined) {
         const ledger = this.#leadingLedger?.[group];
         return ledger && Object.hasOwn(ledger, id) ? ledger[id] : undefined;
@@ -72,6 +72,7 @@ export class PagedAnalysisRecords {
           typeof id === 'string' && this.#hasRecord(group, id),
         ownKeys: () => {
           const ids = this.#ledgerKeys(group);
+          const addresses = this.#addresses[group];
           for (const id of addresses.keys()) ids.push(id);
           return ids;
         },
@@ -144,6 +145,17 @@ export class PagedAnalysisRecords {
     return records;
   }
 
+  #sealStoredAddresses(): void {
+    if (this.#leadingLedger === undefined) return;
+    for (const group of ['queries', 'importers'] as const) {
+      const addresses = this.#addresses[group];
+      if (!(addresses instanceof Map)) continue;
+      const index = StoredHashIndex.capture(this.rows[group], addresses);
+      if (index === undefined) continue;
+      this.#addresses[group] = index;
+    }
+  }
+
   registerStored(scope: Scope, rows: SnapshotRecordGroups): void {
     if (
       scope === null &&
@@ -170,7 +182,11 @@ export class PagedAnalysisRecords {
     if (this.#scopes.has(scope)) throw new Error('Duplicate analysis scope.');
     this.#scopes.add(scope);
     for (const group of snapshotGroups) {
-      const addresses = this.#addresses[group];
+      let addresses = this.#addresses[group];
+      if (addresses instanceof StoredHashIndex) {
+        addresses = new Map(addresses);
+        this.#addresses[group] = addresses;
+      }
       const ids = keys[group] ?? [];
       for (const id of ids) {
         if (this.#hasRecord(group, id))
@@ -202,6 +218,7 @@ export class PagedAnalysisRecords {
     finalize?: (records: SnapshotRecordGroups) => void,
   ): AnalysisSnapshot {
     this.#loaded.clear();
+    this.#sealStoredAddresses();
     const backing = { records: this.rows };
     const snapshot = { ...root } as AnalysisSnapshot;
     for (const group of snapshotGroups)

@@ -8,6 +8,8 @@ import {
 } from './analysis-record-origin';
 import type { NativeContextArchiveLocator } from './context-records';
 import type { AnalysisSnapshot } from './contracts';
+import { currentEvidenceSpool } from './evidence-scope';
+import { PriorRowBindings } from './prior-row-bindings';
 import {
   archiveProjectRowProof,
   type InvocationAnchors,
@@ -21,6 +23,7 @@ import {
   unpackProjectRows,
 } from './project-row-page';
 import { registerAnalysisRecordScan } from './record-iteration';
+import { storedHashIndex } from './stored-key-index';
 
 const groups = ['queries', 'importers', 'contexts', 'projects'] as const;
 abstract class RowBinding {
@@ -95,7 +98,8 @@ interface PublicBinding {
   id: string;
   binding: Binding;
 }
-type ScopeIndex = Map<string | null, Map<ProjectGroup, string[]>>;
+type ScopeKey = string | number;
+type ScopeIndex = Map<string | null, Map<ProjectGroup, ScopeKey[]>>;
 
 function setRow(
   table: Record<string, ProjectRow>,
@@ -114,6 +118,7 @@ function setRow(
  * Internal collectors borrow finalized rows; scans consume a scope at a time. */
 export class ScopedAnalysisRecords {
   readonly #previous?: AnalysisSnapshot;
+  readonly #compact = new Map<ProjectGroup, PriorRowBindings<PreviousScope>>();
   readonly #priorProofs = new WeakMap<NativeEvidenceSnapshot, PreviousScope>();
   readonly #origins = new WeakMap<
     ProjectRow,
@@ -145,6 +150,12 @@ export class ScopedAnalysisRecords {
   readonly borrowed: ProjectRows;
   constructor(previous?: AnalysisSnapshot) {
     this.#previous = previous;
+    if (previous !== undefined && currentEvidenceSpool() !== undefined)
+      for (const group of ['queries', 'importers'] as const) {
+        const index = storedHashIndex(previous[group]);
+        if (index !== undefined)
+          this.#compact.set(group, new PriorRowBindings(index));
+      }
     const rows = {} as ProjectRows;
     for (const group of groups)
       Object.defineProperty(rows, group, {
@@ -157,10 +168,15 @@ export class ScopedAnalysisRecords {
         const table = this.#tables[group] as Record<string, ProjectRow>;
         registerAnalysisRecordScan(table, () => this.#entries(group));
         const view = new Proxy(table, {
-          get: (target, key) =>
-            typeof key === 'string' && Object.hasOwn(target, key)
-              ? this.#peek(group, key)
-              : Reflect.get(target, key),
+          ...this.#compactView(group),
+          get: (target, key) => {
+            if (typeof key === 'string') {
+              const slot = this.#compact.get(group)?.get(key);
+              if (slot !== undefined) return this.#read(slot, key, true);
+              if (Object.hasOwn(target, key)) return this.#peek(group, key);
+            }
+            return Reflect.get(target, key);
+          },
         });
         registerAnalysisRecordScan(view, () => this.#entries(group));
         return [group, view];
@@ -168,7 +184,74 @@ export class ScopedAnalysisRecords {
     ) as ProjectRows;
   }
 
+  #writeKey(group: ProjectGroup, id: string): void {
+    if (this.#compact.get(group)?.write(id) === false) this.#expand(group);
+    this.#scopeIndex = undefined;
+  }
+
+  #expand(group: ProjectGroup): void {
+    this.#compact.get(group)?.expand(this.#tables[group]);
+    if (this.#compact.delete(group)) this.#scopeIndex = undefined;
+  }
+
+  #compactView(
+    group: ProjectGroup,
+  ): ProxyHandler<Record<string, ProjectRow>> | undefined {
+    if (!this.#compact.has(group)) return undefined;
+    return {
+      has: (target, id) =>
+        this.#compact.get(group)?.get(id) !== undefined ||
+        Reflect.has(target, id),
+      ownKeys: (target) =>
+        this.#compact.get(group)?.keys() ?? Reflect.ownKeys(target),
+      getOwnPropertyDescriptor: (target, id) => {
+        const value = this.#compact.get(group)?.get(id);
+        return value === undefined
+          ? Reflect.getOwnPropertyDescriptor(target, id)
+          : { value, enumerable: true, writable: true, configurable: true };
+      },
+      set: (target, id, value, receiver) => {
+        if (
+          typeof id === 'string' &&
+          this.#compact.has(group) &&
+          receiver === this.borrowed[group]
+        ) {
+          this.#writeKey(group, id);
+          if (this.#compact.has(group)) {
+            setRow(target, id, value);
+            return true;
+          }
+        }
+        return Reflect.set(target, id, value, receiver);
+      },
+      defineProperty: (target, id, descriptor) => {
+        this.#expand(group);
+        return Reflect.defineProperty(target, id, descriptor);
+      },
+      deleteProperty: (target, id) => {
+        if (typeof id === 'string') this.#compact.get(group)?.delete(id);
+        this.#scopeIndex = undefined;
+        return Reflect.deleteProperty(target, id);
+      },
+      setPrototypeOf: (target, prototype) => {
+        this.#expand(group);
+        return Reflect.setPrototypeOf(target, prototype);
+      },
+      preventExtensions: (target) => {
+        this.#expand(group);
+        return Reflect.preventExtensions(target);
+      },
+    };
+  }
+
+  #keys(group: ProjectGroup): string[] {
+    return this.#compact.get(group)?.keys() ?? Object.keys(this.#tables[group]);
+  }
+
   #slot(group: ProjectGroup, id: string): Binding | undefined {
+    const compact = this.#compact.get(group);
+    const prior = compact?.get(id);
+    if (prior !== undefined) return prior;
     const descriptor = Object.getOwnPropertyDescriptor(this.#tables[group], id);
     if (descriptor?.value instanceof RowBinding)
       return descriptor.value as Binding;
@@ -221,7 +304,7 @@ export class ScopedAnalysisRecords {
       : this.#read(slot, id, shouldTrack);
   }
   *#entries(group: ProjectGroup): Iterable<readonly [string, ProjectRow]> {
-    const ids = Object.keys(this.#tables[group]);
+    const ids = this.#keys(group);
     for (const id of ids) yield [id, this.#peek(group, id, false)];
   }
 
@@ -323,6 +406,7 @@ export class ScopedAnalysisRecords {
   #publicTable(group: ProjectGroup): Record<string, ProjectRow> {
     const table = this.#tables[group] as Record<string, ProjectRow>;
     if (!this.#exposed.has(group)) {
+      this.#expand(group);
       this.#exposed.add(group);
       for (const id of Object.keys(table)) {
         const slot = this.#slot(group, id);
@@ -330,6 +414,13 @@ export class ScopedAnalysisRecords {
       }
     }
     return table;
+  }
+
+  #contextFor(group: ProjectGroup, id: string): string {
+    const slot = this.#slot(group, id);
+    if (slot !== undefined) return slot.contextId;
+    const row = this.#peek(group, id);
+    return row && 'contextId' in row ? row.contextId : id;
   }
 
   matches(group: ProjectGroup, id: string, row: ProjectRow): boolean {
@@ -363,6 +454,7 @@ export class ScopedAnalysisRecords {
       | undefined;
     const isPrior = isAnalysisRecord(prior, id, row);
     if (isBorrowed && !isPrior) {
+      this.#writeKey(group, id);
       setRow(table, id, row);
       return;
     }
@@ -381,7 +473,11 @@ export class ScopedAnalysisRecords {
       isPrior && prior !== undefined && isPagedAnalysisTable(prior)
         ? this.#priorScope(prior, contextId)
         : new ResidentRow(contextId, row, !isPrior);
-    if (slot instanceof PreviousScope) this.#trackPriorProof(slot, row);
+    if (slot instanceof PreviousScope) {
+      this.#trackPriorProof(slot, row);
+      if (this.#compact.get(group)?.set(id, slot)) return;
+    }
+    this.#writeKey(group, id);
     if (this.#exposed.has(group)) this.#accessor(table, group, id, slot);
     else
       Object.defineProperty(table, id, {
@@ -470,12 +566,13 @@ export class ScopedAnalysisRecords {
   scopes(): Iterable<string | null> {
     const index: ScopeIndex = new Map();
     for (const group of groups) {
-      const ids = Object.keys(this.#tables[group]);
+      const compact = this.#compact.get(group);
+      const ids = compact?.order() ?? Object.keys(this.#tables[group]);
       for (const id of ids) {
-        const slot = this.#slot(group, id);
-        const row = slot === undefined ? this.#peek(group, id) : undefined;
         const contextId =
-          slot?.contextId ?? (row && 'contextId' in row ? row.contextId : id);
+          typeof id === 'string'
+            ? this.#contextFor(group, id)
+            : compact!.get(id)!.contextId;
         const scope =
           this.#slot('contexts', contextId) === undefined
             ? ((
@@ -484,7 +581,7 @@ export class ScopedAnalysisRecords {
                   | undefined
               )?.project.configPath ?? null)
             : (this.#contexts.get(contextId)?.scope ?? null);
-        const bucket = index.get(scope) ?? new Map<ProjectGroup, string[]>();
+        const bucket = index.get(scope) ?? new Map<ProjectGroup, ScopeKey[]>();
         const keys = bucket.get(group) ?? [];
         keys.push(id);
         bucket.set(group, keys);
@@ -508,7 +605,9 @@ export class ScopedAnalysisRecords {
     for (const group of groups) {
       const table = {};
       const ids = bucket?.get(group) ?? [];
-      for (const id of ids)
+      const compact = this.#compact.get(group);
+      for (const key of ids) {
+        const id = typeof key === 'string' ? key : compact!.index.key(key);
         Object.defineProperty(table, id, {
           enumerable: true,
           get: () => {
@@ -524,6 +623,7 @@ export class ScopedAnalysisRecords {
             return packedRow(slot, rows, id);
           },
         });
+      }
       Object.defineProperty(result, group, { enumerable: true, value: table });
     }
     return result;

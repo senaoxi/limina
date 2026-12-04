@@ -18,6 +18,7 @@ import {
   recordCacheMiss,
 } from './profile-decisions';
 import { QueryTrace } from './query-trace';
+import { type StoredHashIndex, storedHashIndex } from './stored-key-index';
 
 export interface ResolutionQueryBinding<T> {
   configPaths?: readonly string[];
@@ -50,7 +51,7 @@ interface QueryOptions {
 type ResolutionRejection = string | { dependency: InputDependency };
 type FileQueries = Map<string, Set<string>>;
 interface StoredFileQueries {
-  keys: string[];
+  keys: (string | number)[];
   ends: number[];
 }
 
@@ -100,6 +101,7 @@ function resolutionOwners(
 
 export class ResolutionQueries {
   readonly #options: QueryOptions;
+  readonly #index?: StoredHashIndex;
   readonly #lookupPaths = new Map<string, string>();
   readonly #byContext = new Map<string, FileQueries | StoredFileQueries>();
   readonly #exposed = new WeakSet<FileQueries>();
@@ -107,6 +109,7 @@ export class ResolutionQueries {
   readonly retained: Set<string> = new Set<string>();
   constructor(options: QueryOptions) {
     this.#options = options;
+    this.#index = storedHashIndex(options.previous);
     this.records = options.records ?? {};
   }
 
@@ -114,11 +117,13 @@ export class ResolutionQueries {
     const stored = this.#byContext.get(contextId);
     if (stored === undefined || stored instanceof Map) return stored;
     const files: FileQueries = new Map();
+    const key = (id: number | string): string =>
+      typeof id === 'string' ? id : this.#index!.key(id);
     let start = 0;
     for (const end of stored.ends) {
       files.set(
-        stored.keys[start]!,
-        new Set(stored.keys.slice(start + 1, end)),
+        key(stored.keys[start]!),
+        new Set(stored.keys.slice(start + 1, end).map(key)),
       );
       start = end;
     }
@@ -296,11 +301,11 @@ export class ResolutionQueries {
     for (const contextId of contextIds) {
       const files = this.#byContext.get(contextId);
       if (!(files instanceof Map) || this.#exposed.has(files)) continue;
-      const keys: string[] = [];
+      const keys: (string | number)[] = [];
       const ends: number[] = [];
       for (const [file, ids] of files) {
         keys.push(file);
-        for (const id of ids) keys.push(id);
+        for (const id of ids) keys.push(this.#index?.position(id) ?? id);
         ends.push(keys.length);
       }
       this.#byContext.set(contextId, { keys, ends });
