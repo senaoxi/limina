@@ -6,17 +6,19 @@ import type {
 } from './contracts';
 import { analysisRecordEntries } from './record-iteration';
 import type { SnapshotRecordGroups } from './snapshot-shards';
+import { storedHashIndex, type StoredHashIndex } from './stored-key-index';
 import type { VueContextRecord } from './vue-contracts';
 
 type Version = ImporterSourceVersion[1];
 
 function orderedVersions(
-  ids: readonly string[],
+  ids: string[] | StoredHashIndex,
   versions: readonly Version[],
 ): Iterable<ImporterSourceVersion> {
   return Object.freeze({
     *[Symbol.iterator](): IterableIterator<ImporterSourceVersion> {
-      for (const [offset, id] of ids.entries()) yield [id, versions[offset]!];
+      for (const [offset, version] of versions.entries())
+        yield [Array.isArray(ids) ? ids[offset]! : ids.key(offset), version];
     },
   });
 }
@@ -57,6 +59,14 @@ export class SnapshotStartupRecords {
       this.#versions.push(version);
     }
     this.collectVue(Object.entries(rows.vueContexts), ledger);
+  }
+
+  orderedImporters(table: object): Iterable<ImporterSourceVersion> {
+    const index = storedHashIndex(table);
+    return index?.size === this.#ids.length &&
+      this.#ids.every((id, offset) => index.key(offset) === id)
+      ? orderedVersions(index, this.#versions)
+      : this.importerVersions;
   }
 
   collectVue(

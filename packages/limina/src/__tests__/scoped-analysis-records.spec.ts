@@ -6,6 +6,7 @@ import type {
   NativeContextRecord,
   ResolutionRecord,
 } from '../core/analysis-cache/contracts';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { analysisHash } from '../core/analysis-cache/identity';
 import {
   moduleProjectionScope,
@@ -361,4 +362,54 @@ it('groups restored module projections without opening pages and preserves publi
   materializePagedAnalysisSnapshot(previous);
   expect(rows.a).toBe(first);
   expect(readModuleProjection(rows, 'd')).toEqual(previous.moduleProjections.d);
+});
+
+it('keeps complete stored query IDs distinct in both storage and adoption order', () => {
+  const scope = new EvidenceScope();
+  try {
+    scope.run(() => {
+      const ids = Array.from({ length: 300 }, (_, index) =>
+        analysisHash(index),
+      );
+      const first = ids[0]!;
+      const last = first.slice(0, -1) + (first.endsWith('a') ? 'b' : 'a');
+      ids.push(last);
+      const pages = new PagedAnalysisRecords((key) => {
+        const rows = emptyRecords();
+        if (key !== null)
+          for (const id of ids)
+            rows.queries[id] = { ...query('a'), result: id };
+        return rows;
+      });
+      for (const key of [null, 'a'])
+        pages.registerStored(key, pages.readScope(key));
+      const prior = pages.snapshot(emptySnapshot('native', 'version'));
+      const store = new ScopedAnalysisRecords(prior);
+      const { inputs, metrics } = new NativeAnalysisCache('subscriptions');
+      const routes = new ResolutionQueries({
+        inputs,
+        metrics,
+        dirty: new Set(),
+        previous: prior.queries,
+        write: (id, value) => store.write('queries', id, value, true),
+      });
+      const adopted = ids.toReversed();
+      for (const id of adopted)
+        routes.restore(id, readAnalysisRecord(prior.queries, id)!);
+      routes.complete(['a']);
+      expect([...routes.byFile('a').get('index.ts')!]).toEqual(adopted);
+      expect(Object.keys(prior.queries)).toEqual(ids);
+      const borrowed = store.borrowed.queries;
+      expect(Object.keys(borrowed)).toEqual(adopted);
+      expect(borrowed[first]!.result).toBe(first);
+      expect(borrowed[last]!.result).toBe(last);
+      delete borrowed[first];
+      const replacement = query('new');
+      store.rows.queries[first] = replacement;
+      expect(borrowed[first]).toBe(replacement);
+      expect(borrowed[last]!.result).toBe(last);
+    });
+  } finally {
+    scope.dispose();
+  }
 });

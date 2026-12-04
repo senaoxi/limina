@@ -1,6 +1,7 @@
 import { configFileStamp } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { readAnalysisRecord } from './analysis-record-origin';
 import type {
   AnalysisCacheMetrics,
@@ -235,6 +236,17 @@ export class AnalysisInputs {
       );
     return value;
   }
+  #observeInput(filePath: string, kind: InputKind): string {
+    const path = normalizeAbsolutePath(filePath);
+    const inputId = JSON.stringify(['physical', kind, path]);
+    this.records[inputId] ??= this.#read(
+      path,
+      kind,
+      readAnalysisRecord(this.previous, inputId),
+    );
+    return inputId;
+  }
+
   sourceDigest(filePath: string): string {
     const file = normalizeAbsolutePath(filePath);
     const dependency = this.observe(file, 'content');
@@ -302,13 +314,7 @@ export class AnalysisInputs {
   }
 
   observe(filePath: string, kind: InputKind): InputDependency {
-    const path = normalizeAbsolutePath(filePath);
-    const inputId = JSON.stringify(['physical', kind, path]);
-    this.records[inputId] ??= this.#read(
-      path,
-      kind,
-      readAnalysisRecord(this.previous, inputId),
-    );
+    const inputId = this.#observeInput(filePath, kind);
     return this.#dependency(inputId, this.records[inputId].version);
   }
 
@@ -437,7 +443,9 @@ export class AnalysisInputs {
   validatePrevious(): void {
     new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
       for (const [, input] of analysisRecordEntries(this.previous))
-        this.observe(input.path, input.kind);
+        if (workflowMode() === 'active')
+          this.#observeInput(input.path, input.kind);
+        else this.observe(input.path, input.kind);
     });
   }
 

@@ -98,6 +98,70 @@ it('shares equal stock receipts after each physical read and applies output exce
   await expect(b.scope.assertStable(undefined, replay)).rejects.toThrow(target);
 });
 
+it.runIf(workflowMode() === 'active')(
+  'keeps restored stat and compiler file reads independent during the same validation round',
+  async () => {
+    const { path, generation } = await setup();
+    const target = path('missing.ts');
+    const seed = scoped(generation, () => standardHost().fileExists(target));
+    const records = seed.scope.snapshot()!;
+    const stat = new EpochInputs();
+    const compiler = new EpochInputs();
+    expect(stat.validateSynchronous(records)).toBe(true);
+    expect(
+      compiler.validateSynchronous(
+        records,
+        new EpochInputReplay({ strictConfigContents: true }),
+      ),
+    ).toBe(true);
+    const fileExists = ts.sys.fileExists;
+    vi.spyOn(ts.sys, 'fileExists').mockImplementation(
+      (file) => file === target || fileExists(file),
+    );
+    const replay = new EpochInputReplay();
+    await stat.assertStable(undefined, replay);
+    await expect(compiler.assertStable(undefined, replay)).rejects.toThrow(
+      target,
+    );
+  },
+);
+
+it.runIf(workflowMode() === 'active')(
+  'shares a restored declaration across projects only after each project reads it',
+  async () => {
+    const { path, generation } = await setup();
+    const target = path('shared.d.ts');
+    await writeFile(target, 'export type Shared = string;');
+    const records = scoped(generation, () =>
+      standardHost().readFile(target),
+    ).scope.snapshot()!;
+    const read = vi.spyOn(ts.sys, 'readFile');
+    const epoch = new EpochInputs(generation);
+    const published: AnalysisRead[] = [];
+    const restore = () => {
+      const project = new EpochInputs(generation);
+      expect(project.validateSynchronous(records)).toBe(true);
+      epoch.append(project);
+      const selected = epoch.selectRecords(records)!;
+      withAnalysisReads(
+        (input) => {
+          published.push(input);
+        },
+        () => selected.publish(),
+      );
+      return selected;
+    };
+    const first = restore();
+    const second = restore();
+    expect(read.mock.calls.filter(([file]) => file === target)).toHaveLength(2);
+    expect(published).toHaveLength(2);
+    expect(published[1]).toBe(published[0]);
+    await writeFile(target, 'export type Shared = number;');
+    await expect(first.assertStable()).rejects.toThrow(target);
+    await expect(second.assertStable()).rejects.toThrow(target);
+  },
+);
+
 it('keeps a copied observation bound to its own reader', async () => {
   const { path, generation } = await setup();
   const target = path('missing.ts');
