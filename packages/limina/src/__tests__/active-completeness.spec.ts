@@ -8,7 +8,10 @@ import { assessCompilationPrerequisites } from '../core/build-graph/analysis-adm
 import { isExecutionComplete } from '../core/build-graph/candidate-completeness-seal';
 import { materializeGeneratedArtifactPlan } from '../core/build-graph/materializer';
 import * as nativeAnalysis from '../core/build-graph/native-analysis-evidence';
-import { nativeAnalysisContexts } from '../core/build-graph/native-analysis-payload';
+import {
+  nativeAnalysisContexts,
+  nativeQueries,
+} from '../core/build-graph/native-analysis-payload';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
 import { collectExecutionReferenceClosure } from '../typecheck/admission/reference-closure';
@@ -276,7 +279,27 @@ it('retires candidate authority while the previous provider is still borrowed', 
     const candidate = old.candidate!;
     const configs = new Set(candidate.configPaths);
     const before = sourceSeals.sourceCompletenessSeal(old)!;
+    const page = before.pages[0]!;
+    const request = { pages: [page], purpose: 'source' } as const;
+    const entry = old.nativeEvidence!.find((item) =>
+      before.reader.isBound(page, item),
+    )!;
+    const lease = await before.reader.reserveAndVerifyPages(request);
     createPreflightGenerationController(preflight).startNextGeneration();
+    expect(
+      before.reader.withSyncEvidence(
+        lease,
+        (view) =>
+          view.matches(page, entry) &&
+          nativeQueries.hasObservedPartition(entry),
+      ),
+    ).toBe(true);
+    await expect(before.reader.verify(request, () => true)).rejects.toThrow(
+      /retired/iu,
+    );
+    expect(() => nativeQueries.hasObservedPartition(entry)).toThrow(
+      /retired/iu,
+    );
     expect(
       assessCompilationPrerequisites(old, candidate, configs).unknown,
     ).not.toEqual([]);

@@ -22,6 +22,8 @@ import {
   partitionOwnership,
 } from './checker-ownership-pages';
 import type { CheckerDependencyFact } from './checker-ownership-types';
+import { collectionGeneration } from './collection-generation';
+import { bindEvidenceOwner } from './evidence-reader';
 import { archiveNativeAnalysisEntry } from './native-analysis-evidence';
 import { nativeQueries, residentSourceSlots } from './native-analysis-payload';
 import type { GeneratedGraphPreparationState } from './prepare-state';
@@ -68,6 +70,7 @@ export function archiveLockedSource(
     nativeCollectionStatus(snapshot),
   );
   const facts = { ...projection, archivedEvidence };
+  bindEvidenceOwner(archivedEvidence, collectionGeneration(request.caches!));
   const page = archiveReferenceIndexes(
     collection,
     facts,

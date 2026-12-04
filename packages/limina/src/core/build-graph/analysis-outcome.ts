@@ -1,3 +1,4 @@
+import { workflowMode } from '#utils/workflow-mode';
 import {
   type CoreCollection,
   summarizeCoreCollection,
@@ -6,8 +7,10 @@ import type { NativeCollectionStatus } from '../../domain/analysis/native-collec
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import { candidateAdmission } from './analysis-admission';
+import { collectionGeneration } from './collection-generation';
 import { bindCurrentCompilationContexts } from './compilation-prerequisite';
 import { bindSupplementalCompilationContexts } from './compilation-projection';
+import { bindEvidenceOwner } from './evidence-reader';
 import {
   effectiveNativeCollection,
   type NativeAnalysisEvidence,
@@ -82,6 +85,11 @@ function retainCollectedEvidence(
   caches: ProjectDependencyCaches,
 ): void {
   caches.nativeObservations?.retainIn(analysis);
+  if (workflowMode() === 'active' && analysis.nativeEvidence) {
+    const owner = collectionGeneration(caches);
+    for (const entry of analysis.nativeEvidence)
+      bindEvidenceOwner(entry, owner);
+  }
   retainCoreFacts(analysis, caches);
 }
 function retainCoreFacts(
