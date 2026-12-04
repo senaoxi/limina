@@ -85,6 +85,8 @@ Native 建图通过有界 Program 取得编译器的完整请求清单。每份�
 
 [流式声明检查](../../../packages/limina/src/core/facts/graph-projects.ts)在消费物理声明作用域后释放 Native 视图。生成配置、解析配置、语义缓存身份及归档证据共同确定该作用域。已完成的锁定 TypeScript 源码证明与声明证明各自可和所属缓存页及观测登记表共用一份单次调用内的[归档](../../../packages/limina/src/core/build-graph/native-analysis-payload.ts)。主路径的图只提供冻结的上下文和采集状态句柄。[局部查询](../../../packages/limina/src/core/build-graph/native-evidence-queries.ts)在借页期间提取归属、声明和诊断事实。完整快照仅供编译器、归档和缓存内部处理。旧路径保留快照对象身份。共用的冻结证据值与原始执行收据继续绑定到归档。发布时按作用域读取原有 v5 块格式。[证明归档回归](../../../packages/limina/src/__tests__/native-output-evidence.spec.ts)覆盖嵌套别名、快照公开及拒绝不匹配的权限。
 
+主路径通过[内部通知](../../../packages/limina/src/utils/workflow-notifications.ts)发送冻结的标量元数据。输入绑定后发出 `configResolved`。`buildStart` 和 `analysisStart` 分别标识实际建图和归属采集请求及其代际。`projectCacheResolved` 标识从持久存储恢复并采纳的 Native 上下文。语法命中和进程内复用不触发该通知。候选绑定和引用校验完成后发出 `buildEnd`，不授予文件写入或 Checker 启动权限。[冷暖回归](../../../packages/limina/src/__tests__/native-output-evidence.spec.ts)
+
 [源码完整性检查](../../../packages/limina/src/core/build-graph/source-completeness-seal.ts)在确定最终归属之前封存已调度工作。每份源码的上下文、计数、有序页摘要和收据绑定到[私有采集登记](../../../packages/limina/src/core/build-graph/collection-generation.ts)，其中包括新的运行令牌、输入代际 G、提供者代际 P、覆盖版本和工具链指纹。引用重放可以追加上下文或重签等价证据，不能补签缺失的锁定工作。生产者和完整图各有独立的采集令牌，共用提供者生命周期。提供者退役即撤销准入，已有读者可完成借读。[候选完整性检查](../../../packages/limina/src/core/build-graph/candidate-completeness-seal.ts)依据暂存端点核对必要工作，包括源码采集后新增的声明交接和输出观测。执行前，准入流程复核本次调用的引用闭包及必要输入证据。发现工作区确实为空时可以签发空计划。缺失的清单、复制的计划或未绑定的页都不能授予权限。[准入回归](../../../packages/limina/src/__tests__/active-completeness.spec.ts)
 
 框架源码收据用冻结对象的身份绑定上下文、计数和摘要。候选准入核对全部已签发收据。执行准入核对本次调用闭包中的源码，包括只读取输入而无需启动另一个 Checker 的项目。缺失或替换必要收据都会阻止授权。[启动回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)

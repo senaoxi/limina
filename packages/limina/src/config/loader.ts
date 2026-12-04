@@ -1,3 +1,4 @@
+import { configResolved } from '#utils/workflow-notifications';
 import { resolveGovernanceRoot } from '#utils/workspace-root';
 import { randomUUID } from 'node:crypto';
 import path from 'pathe';
@@ -78,5 +79,10 @@ export async function loadConfig(
     ...Object.getOwnPropertyDescriptors(loaded.value),
     ...Object.getOwnPropertyDescriptors(metadata),
   });
-  return bindConfigInputs(captureInvocationData(config), loaded.inputs);
+  const resolved = bindConfigInputs(
+    captureInvocationData(config),
+    loaded.inputs,
+  );
+  configResolved(location.configPath, governanceRoot.rootDir);
+  return resolved;
 }

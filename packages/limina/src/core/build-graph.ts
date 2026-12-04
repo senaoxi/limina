@@ -6,10 +6,14 @@ import {
 } from '#core/build-graph/runner';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
 import { workflowMode } from '#utils/workflow-mode';
+import { notifyGraph } from '#utils/workflow-notifications';
 import { currentProfile } from '../application/analysis/observability';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withProjectEvidence } from './analysis-cache/evidence-scope';
-import { forkCollectionGeneration } from './build-graph/collection-generation';
+import {
+  collectionGeneration,
+  forkCollectionGeneration,
+} from './build-graph/collection-generation';
 import type { FrameworkInferenceAmbiguity } from './build-graph/core-collection-run';
 import { observeGraphRequest } from './build-graph/graph-profile';
 import type { ProducerBuildReceipt } from './build-graph/producer-receipt';
@@ -73,6 +77,11 @@ export class BuildGraphCore {
   }
 
   #prepareGraph(): Promise<GeneratedTsconfigGraphResult> {
+    notifyGraph(
+      'buildStart',
+      'complete',
+      collectionGeneration(this.#projectDependencies),
+    );
     const workspacePromise = Promise.all([
       this.#workspace.getValidatedContext(),
       this.#workspace.getPathIndex(),

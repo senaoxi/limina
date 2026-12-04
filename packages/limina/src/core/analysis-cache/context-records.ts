@@ -1,3 +1,4 @@
+import { projectCacheResolved } from '#utils/workflow-notifications';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeContextRestore } from '../analysis-profile';
@@ -314,6 +315,12 @@ export class NativeContextRecords {
     const evidence = candidate.record.native?.snapshot.contexts[0]?.id;
     if (evidence === undefined || !cache.hasArchivedContext(id, evidence))
       this.#restored.set(identity, { id, context, adoption });
+    if (
+      !isInMemory &&
+      evidence !== undefined &&
+      cache.previousOrigin === 'prior-disk'
+    )
+      projectCacheResolved(project.configPath, evidence);
     return context;
   }
   #restore(

@@ -3,12 +3,14 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import type { ImportAnalysisContext } from '#core/import-analysis/runner';
 import { toRelativePath } from '#utils/path';
 import { workflowMode } from '#utils/workflow-mode';
+import { analysisStart } from '#utils/workflow-notifications';
 import { currentProfile } from '../../application/analysis/observability';
 import { LiminaStructuredError } from '../../check-reporting/errors';
 import { observeAsyncWork, observeWork } from '../analysis-profile';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import { createProjectDependencyCaches } from '../project-dependencies/runner';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
+import { CandidateAdmissionUnavailable } from './analysis-admission';
 import { assertCollectedExecution } from './analysis-failure';
 import { promoteDirectedCheckerDependencies } from './auto-checker-promotion';
 import { colorBuildCheckerComponents } from './checker-build-coloring';
@@ -33,12 +35,13 @@ import { promoteFrameworkOwners } from './checker-ownership-promotion';
 import { validateFrameworkPromotionReferences } from './checker-ownership-promotion-constraints';
 import type { TypeConfigOwnershipState } from './checker-ownership-types';
 import { validateFrozenSemanticAuthorities } from './checker-semantic-authority';
+import { collectionGeneration } from './collection-generation';
 import {
   coreCollectionRun,
   recordFrameworkInferenceAmbiguities,
 } from './core-collection-run';
 import { createGeneratedGraphStructuredError } from './problems';
-import { closeSourceWork } from './source-completeness-seal';
+import { hasSealedSourceWork } from './source-completeness-seal';
 import type {
   CheckerSelectionResolution,
   CoreAnalysisPhase,
@@ -178,6 +181,7 @@ export async function prepareCheckerOwnership(
     projectDependencyCaches:
       options.projectDependencyCaches ?? createProjectDependencyCaches(),
   };
+  analysisStart(collectionGeneration(scoped.projectDependencyCaches));
   const discovery = await withAsyncPhase(
     options.onPhase,
     'ownership-discovery',
@@ -220,8 +224,13 @@ async function resolveCheckerOwnership(
   assertCollectedExecution(options.projectDependencyCaches);
   if (discovery.collectionInputFailure !== undefined)
     throw discovery.collectionInputFailure;
-  if (options.projectDependencyCaches)
-    closeSourceWork(options.projectDependencyCaches, discovery.plan);
+  if (
+    !options.projectDependencyCaches ||
+    !hasSealedSourceWork(options.projectDependencyCaches, discovery.plan)
+  )
+    throw new CandidateAdmissionUnavailable([
+      'Source completeness is unavailable before ownership finalization.',
+    ]);
   withSyncPhase(options.onPhase, 'ownership-finalization', () =>
     observeWork(observer, 'checker-ownership-finalization', () =>
       finalizeLockedOwnership({ config: options.config, discovery }),

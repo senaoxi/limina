@@ -1,6 +1,7 @@
 import { isBuildCapablePreset } from '#checkers';
 import { analysisHash } from '#utils/analysis-hash';
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
+import { notifyGraph } from '#utils/workflow-notifications';
 import { createHash } from 'node:crypto';
 import { frameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
 import type { CandidateBuildPlan } from './analysis-admission';
@@ -256,11 +257,14 @@ export function bindCandidateCompleteness(
 ): void {
   const analysis = graph.dependencyAnalysis;
   if (
-    analysis?.candidate !== undefined &&
-    analysis === state.dependencyAnalysis &&
-    preparations.get(state) === analysis.candidate
+    analysis?.candidate === undefined ||
+    analysis !== state.dependencyAnalysis ||
+    preparations.get(state) !== analysis.candidate
   )
-    graphs.set(graph, analysis);
+    return;
+  graphs.set(graph, analysis);
+  const source = sourceCompletenessSeal(analysis);
+  if (source) notifyGraph('buildEnd', graph.purpose, source);
 }
 
 export function hasSealedCandidate(
