@@ -1,7 +1,10 @@
 import type ts from 'typescript';
 import type { NativeEvidenceContext } from '../../domain/analysis/native-context';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
+import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
+import { nativeDeclarationObservations } from '../declaration-governance/evidence';
 import type { CandidateBuildPlan } from './analysis-admission';
+import { expandOwnership } from './checker-ownership-pages';
 import type { EvidencePurpose } from './evidence-reader';
 import { assessRelations } from './native-compilation-assessment';
 import { moduleRequests, plainModules } from './native-module-requests';
@@ -19,6 +22,9 @@ type Bound<Operation> = Operation extends (
   : never;
 
 interface NativePageQueries {
+  failureDetails(): readonly string[];
+  readonly ownership: Bound<typeof expandOwnership>;
+  readonly declarations: Bound<typeof nativeDeclarationObservations>;
   readonly assess: Bound<typeof assessRelations>;
   hasObligations(configs: ReadonlySet<string>): boolean;
   hasObservedPartition(): boolean;
@@ -35,6 +41,19 @@ export function nativePageQueries(
   read: (purpose: EvidencePurpose) => NativeEvidenceSnapshot,
 ): NativePageQueries {
   return Object.freeze({
+    failureDetails() {
+      return Object.freeze(
+        read('source').failures.map((failure) => failure.detail),
+      );
+    },
+    ownership(...arguments_: Parameters<NativePageQueries['ownership']>) {
+      const rows = expandOwnership(read('source'), ...arguments_);
+      Object.freeze(rows);
+      return rows;
+    },
+    declarations() {
+      return freezeNativeData(nativeDeclarationObservations(read('source')));
+    },
     assess(
       candidate: CandidateBuildPlan,
       result: Parameters<typeof assessRelations>[2],

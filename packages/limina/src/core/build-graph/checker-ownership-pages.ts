@@ -5,7 +5,6 @@ import type {
   CheckerDependencyFact,
   CheckerOwnershipPlan,
 } from './checker-ownership-types';
-import type { NativeAnalysisEvidence } from './native-analysis-evidence';
 import { restoreArchivedFact } from './native-archive-facts';
 
 export interface ArchivedOwnershipFact {
@@ -68,13 +67,12 @@ export function partitionOwnership(
 }
 
 export function expandOwnership(
+  snapshot: NativeEvidenceSnapshot,
   active: readonly CheckerDependencyFact[],
   archived: readonly ArchivedOwnershipFact[],
-  evidence: NativeAnalysisEvidence,
 ): CheckerDependencyFact[] {
   const ordered: CheckerDependencyFact[] = [];
   let next = 0;
-  const snapshot = evidence.snapshot;
   const shared = new WeakMap<object, object>();
   for (const row of archived) {
     while (ordered.length < row.position) ordered.push(active[next++]!);

@@ -35,7 +35,10 @@ import { summarizeCompilationObligation } from '../domain/analysis/native-obliga
 import { projectNativeReferences } from '../domain/analysis/native-reference-projection';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+const observed = observeNativeIssuance();
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -236,7 +239,9 @@ describe('compiler-owned Native Program observations', () => {
       }),
       workspaceContext: workspace,
     });
-    const snapshots = analysis.nativeEvidence!.map((item) => item.snapshot);
+    const snapshots = analysis
+      .nativeEvidence!.map(observed)
+      .map((item) => item.snapshot);
     const independent = snapshots.find((item) =>
       item.requests.some((request) => request.specifier === './missing.js'),
     );
@@ -328,7 +333,8 @@ describe('compiler-owned Native Program observations', () => {
     });
     expect(
       analysis.nativeEvidence
-        ?.flatMap((item) => item.snapshot.failures)
+        ?.map(observed)
+        .flatMap((item) => item.snapshot.failures)
         .filter(
           (failure) =>
             failure.kind === 'config-parse' &&
@@ -340,7 +346,8 @@ describe('compiler-owned Native Program observations', () => {
       'Checker ownership conflict',
     );
     const observation = analysis.nativeEvidence
-      ?.map(({ snapshot }) => snapshot)
+      ?.map(observed)
+      .map(({ snapshot }) => snapshot)
       .find((snapshot) =>
         snapshot.requests.some(
           (request) => request.specifier === './missing.js',
@@ -396,7 +403,8 @@ describe('compiler-owned Native Program observations', () => {
       workspaceContext: workspace,
     });
     const evidence = analysis
-      .nativeEvidence!.map((item) => item.snapshot)
+      .nativeEvidence!.map(observed)
+      .map((item) => item.snapshot)
       .find((snapshot) =>
         snapshot.contexts.some(
           (context) =>

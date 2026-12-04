@@ -7,7 +7,7 @@ import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-eviden
 import { NATIVE_EVIDENCE_VERSION } from '../../domain/analysis/native-evidence';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { projectNativeReferences } from '../../domain/analysis/native-reference-projection';
-import type { NativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
+import type { LegacyNativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { immutableNativeSchema } from './immutable-schema';
 import { nativeObligationSchema } from './native-obligation-schema';
@@ -198,16 +198,19 @@ const referenceProjection = z.object({
   collectionFailureIds: texts,
   relationBoundaryIds: texts,
 });
-export const nativeAnalysisEvidenceSchema: z.ZodType<NativeAnalysisEvidence> = z
-  .object({
-    snapshot: nativeEvidenceSchema,
-    collection: nativeCollectionStatusSchema,
-    referenceProjection,
-  })
-  .refine(hasConsistentNativeAssessment)
-  .transform(freezeNativeData);
+export const nativeAnalysisEvidenceSchema: z.ZodType<LegacyNativeAnalysisEvidence> =
+  z
+    .object({
+      snapshot: nativeEvidenceSchema,
+      collection: nativeCollectionStatusSchema,
+      referenceProjection,
+    })
+    .refine(hasConsistentNativeAssessment)
+    .transform(freezeNativeData);
 
-function hasConsistentNativeAssessment(value: NativeAnalysisEvidence): boolean {
+function hasConsistentNativeAssessment(
+  value: LegacyNativeAnalysisEvidence,
+): boolean {
   return [
     nativeFingerprint(value.collection) ===
       nativeFingerprint(nativeCollectionStatus(value.snapshot)),

@@ -17,16 +17,13 @@ import {
 import { projectDependencyFactsKey } from '../project-dependencies/semantic-facts';
 import { isNodeModulesPath } from '../workspace/lookup/shared';
 import {
-  expandOwnership,
   lockedOwnershipFacts,
   type OwnershipFacts,
   partitionOwnership,
 } from './checker-ownership-pages';
 import type { CheckerDependencyFact } from './checker-ownership-types';
-import {
-  archiveNativeAnalysisEntry,
-  type NativeAnalysisEvidence,
-} from './native-analysis-evidence';
+import { archiveNativeAnalysisEntry } from './native-analysis-evidence';
+import { nativeQueries, residentSourceSlots } from './native-analysis-payload';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 
 export function archiveLockedSource(
@@ -83,24 +80,9 @@ export function archiveLockedSource(
     return {
       facts: active,
       readFacts: () =>
-        expandOwnership(active, readOwnership(), archivedEvidence),
+        nativeQueries.ownership(archivedEvidence, active, readOwnership()),
     };
   return undefined;
-}
-
-function graphSourceEntries(
-  entries: readonly NativeAnalysisEvidence[],
-): Map<NativeEvidenceSnapshot, number[]> {
-  const result = new Map<NativeEvidenceSnapshot, number[]>();
-  for (const [index, entry] of entries.entries()) {
-    const property = Object.getOwnPropertyDescriptor(entry, 'snapshot');
-    if (property === undefined || !('value' in property)) continue;
-    const snapshot = property.value as NativeEvidenceSnapshot;
-    const positions = result.get(snapshot) ?? [];
-    positions.push(index);
-    result.set(snapshot, positions);
-  }
-  return result;
 }
 
 function exposedSourceAliases(
@@ -170,7 +152,7 @@ export function archiveSourceAnalysis(
     sources.size === 0
   )
     return 0;
-  const positions = graphSourceEntries(entries);
+  const positions = residentSourceSlots(entries);
   const aliases = exposedSourceAliases(state, caches);
   let archiveCount = 0;
   for (const [snapshot, binding] of sources) {

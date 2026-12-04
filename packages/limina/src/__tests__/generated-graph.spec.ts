@@ -55,12 +55,15 @@ import {
 } from './helpers/conditional-reference-fixture';
 import { prepareAndMaterializeGeneratedTsconfigGraph as prepareGeneratedTsconfigGraph } from './helpers/generated-graph';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import {
   createFixturePathResolver,
   toPortablePath,
   toPortableRelativePaths,
 } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+const observed = observeNativeIssuance();
 
 const execFileAsync = promisify(execFile);
 const requireFromTest = createRequire(import.meta.url);
@@ -352,9 +355,11 @@ describe('framework promotion in graph preparation', () => {
       );
       const { analysis } = failure as { analysis: DependencyAnalysisResult };
       const config = fixture.path('packages/app/tsconfig.json');
-      const snapshot = analysis.nativeEvidence?.find(({ snapshot }) =>
-        snapshot.contexts.some((context) => context.inputs.config === config),
-      )?.snapshot;
+      const snapshot = analysis.nativeEvidence
+        ?.map(observed)
+        .find(({ snapshot }) =>
+          snapshot.contexts.some((context) => context.inputs.config === config),
+        )?.snapshot;
       const request = snapshot?.requests.find(
         (entry) => entry.specifier === '../astro',
       );
@@ -1245,9 +1250,9 @@ describe('prepareGeneratedTsconfigGraph', () => {
             frozenSemanticAuthority: { family: 'typescript' },
           });
           const leaf = fixture.path('packages/app/tsconfig.lib.json');
-          const contexts = Array.from(caches.nativeObservations?.values() ?? [])
-            .flatMap((snapshot) => snapshot.contexts)
-            .filter((context) => context.inputs.config === leaf);
+          const contexts = Array.from(
+            caches.nativeObservations?.contexts() ?? [],
+          ).filter((context) => context.inputs.config === leaf);
           expect(contexts.map((context) => context.authority)).toContainEqual(
             expect.objectContaining({ phase: 'locked', family: 'typescript' }),
           );
@@ -3972,9 +3977,9 @@ export default component;
           },
           { importAnalysisContext: analysis.context },
         );
-        const requests = result.dependencyAnalysis?.nativeEvidence?.flatMap(
-          ({ snapshot }) => snapshot.requests,
-        );
+        const requests = result.dependencyAnalysis?.nativeEvidence
+          ?.map(observed)
+          .flatMap(({ snapshot }) => snapshot.requests);
         expect(requests).toContainEqual(
           expect.objectContaining({
             specifier,
@@ -4027,9 +4032,9 @@ export default component;
             fixture.path('packages/consumer/tsconfig.json'),
           )?.finalOwner,
         ).toBe('tsc');
-        const requests = result.dependencyAnalysis?.nativeEvidence?.flatMap(
-          ({ snapshot }) => snapshot.requests,
-        );
+        const requests = result.dependencyAnalysis?.nativeEvidence
+          ?.map(observed)
+          .flatMap(({ snapshot }) => snapshot.requests);
         expect(requests).toContainEqual(
           expect.objectContaining({
             specifier: `../../provider/src/Widget.${extension}${suffix}`,
@@ -5335,14 +5340,16 @@ export default component;
         governance: { state: 'unavailable', diagnostics: [] },
         buildAdmission: { state: 'unavailable' },
       });
-      const nativeCompanion = analysis.nativeEvidence?.find(({ snapshot }) =>
-        snapshot.contexts.some(
-          (context) =>
-            context.inputs.config ===
-              fixture.path('packages/app/tsconfig.json') &&
-            context.authority.phase === 'locked',
-        ),
-      );
+      const nativeCompanion = analysis.nativeEvidence
+        ?.map(observed)
+        .find(({ snapshot }) =>
+          snapshot.contexts.some(
+            (context) =>
+              context.inputs.config ===
+                fixture.path('packages/app/tsconfig.json') &&
+              context.authority.phase === 'locked',
+          ),
+        );
       expect(nativeCompanion?.snapshot.completeness).toContainEqual(
         expect.objectContaining({
           entryId: fixture.path('packages/app/src/target.ts'),
@@ -5351,7 +5358,8 @@ export default component;
       );
       expect(
         analysis.nativeEvidence
-          ?.flatMap((entry) => entry.snapshot.failures)
+          ?.map(observed)
+          .flatMap((entry) => entry.snapshot.failures)
           .filter((failure) =>
             failure.detail.includes(
               'Missing Astro semantic toolchain dependency',
@@ -5561,10 +5569,14 @@ export default component;
           buildAdmission: { state: 'unavailable' },
         });
         expect(
-          analysis.nativeEvidence?.flatMap((entry) => entry.snapshot.requests),
+          analysis.nativeEvidence
+            ?.map(observed)
+            .flatMap((entry) => entry.snapshot.requests),
         ).toContainEqual(expect.objectContaining({ specifier: './value' }));
         expect(
-          analysis.nativeEvidence?.flatMap((entry) => entry.snapshot.failures),
+          analysis.nativeEvidence
+            ?.map(observed)
+            .flatMap((entry) => entry.snapshot.failures),
         ).toContainEqual(
           expect.objectContaining({
             detail: expect.stringContaining(expected),
@@ -5685,7 +5697,8 @@ export default component;
           state: 'absent',
         });
         const snapshot = result.dependencyAnalysis?.nativeEvidence
-          ?.map((item) => item.snapshot)
+          ?.map(observed)
+          .map((item) => item.snapshot)
           .find((value) =>
             value.contexts.some(
               (context) =>
@@ -10880,10 +10893,11 @@ describe('ambient references and compiler membership', () => {
       const output = result.configToOutputBuild
         .get('tsc')!
         .get(fixture.path('packages/pkg/tsconfig.json'))!.path;
-      const evidence = result.dependencyAnalysis!.nativeEvidence!.find(
-        ({ snapshot }) =>
+      const evidence = result
+        .dependencyAnalysis!.nativeEvidence!.map(observed)
+        .find(({ snapshot }) =>
           snapshot.contexts.some((context) => context.inputs.config === output),
-      )!.snapshot;
+        )!.snapshot;
       const target = (specifier: string) => {
         const request = evidence.requests.find(
           (entry) => entry.specifier === specifier,
@@ -12667,10 +12681,11 @@ describe('declaration configuration governance', () => {
           config: fixture.path('packages/b/tsconfig.json'),
           basis: 'unique-coverage',
         });
-        const snapshot = graph.dependencyAnalysis!.nativeEvidence!.find(
-          ({ snapshot }) =>
+        const snapshot = graph
+          .dependencyAnalysis!.nativeEvidence!.map(observed)
+          .find(({ snapshot }) =>
             snapshot.contexts.some((context) => context.id === a!.contextId),
-        )!.snapshot;
+          )!.snapshot;
         expect(
           snapshot.resolutions.some(
             (resolution) =>
@@ -13436,12 +13451,13 @@ describe('declaration consumption responsibilities', () => {
           ).toBe(true);
         } else expect(consumer).toHaveLength(1);
         if (source.startsWith('types')) {
-          const snapshot = graph.dependencyAnalysis!.nativeEvidence!.find(
-            ({ snapshot }) =>
+          const snapshot = graph
+            .dependencyAnalysis!.nativeEvidence!.map(observed)
+            .find(({ snapshot }) =>
               snapshot.contexts.some(
                 (context) => context.id === consumer[0]!.contextId,
               ),
-          )!.snapshot;
+            )!.snapshot;
           expect(
             consumer[0]!.requestIds.map(
               (id) =>
@@ -15267,13 +15283,15 @@ describe('declaration compiler path identity', () => {
       const analysis = graph.dependencyAnalysis!;
       const a = fixture.path('packages/a/tsconfig.json');
       const b = fixture.path('packages/b/tsconfig.json');
-      const snapshot = analysis.nativeEvidence!.find((entry) =>
-        entry.snapshot.contexts.some(
-          (context) =>
-            context.inputs.sourceConfig === a &&
-            context.authority.phase === 'locked',
-        ),
-      )!.snapshot;
+      const snapshot = analysis
+        .nativeEvidence!.map(observed)
+        .find((entry) =>
+          entry.snapshot.contexts.some(
+            (context) =>
+              context.inputs.sourceConfig === a &&
+              context.authority.phase === 'locked',
+          ),
+        )!.snapshot;
       const obligations = snapshot.obligations.filter(
         (item) => item.targetConfigId === b,
       );
@@ -15368,14 +15386,15 @@ describe('declaration compiler path identity', () => {
         const graph = await prepareGeneratedTsconfigGraph(fixture.config);
         expect(graph.dependencyEdges).toEqual([]);
         const sourceConfig = fixture.path('packages/a/tsconfig.json');
-        const snapshot = graph.dependencyAnalysis!.nativeEvidence!.find(
-          (entry) =>
+        const snapshot = graph
+          .dependencyAnalysis!.nativeEvidence!.map(observed)
+          .find((entry) =>
             entry.snapshot.contexts.some(
               (context) =>
                 context.inputs.sourceConfig === sourceConfig &&
                 context.authority.phase === 'locked',
             ),
-        )!.snapshot;
+          )!.snapshot;
         expect(
           snapshot.obligations.some(
             (obligation) =>

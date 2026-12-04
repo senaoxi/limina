@@ -123,6 +123,7 @@ function currentBinding(
 ): EntryBinding | undefined {
   const binding = bindings.get(entry);
   if (binding === undefined) return undefined;
+  if ('contexts' in entry) return Object.isFrozen(entry) ? binding : undefined;
   const property = Object.getOwnPropertyDescriptor(entry, 'snapshot');
   if (binding.getter !== undefined)
     return property?.get === binding.getter ? binding : undefined;
@@ -136,7 +137,11 @@ export function issuedInputReceipt(
   entry: NativeAnalysisEvidence,
 ): ReturnType<typeof nativeContextInputReceipt> {
   const binding = currentBinding(entry);
-  if (binding === undefined) throw new Error('Unbound Native input receipt.');
+  if (binding === undefined) {
+    if (workflowMode() !== 'active' && 'snapshot' in entry)
+      return nativeContextInputReceipt(entry.snapshot);
+    throw new Error('Unbound Native input receipt.');
+  }
   return binding.receipt;
 }
 

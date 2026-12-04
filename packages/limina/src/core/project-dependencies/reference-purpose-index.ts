@@ -11,8 +11,8 @@ import { currentEvidenceSpool } from '../analysis-cache/evidence-scope';
 import type { ArchivedOwnershipFact } from '../build-graph/checker-ownership-pages';
 import { coreWorkId } from '../build-graph/core-collection-run';
 import type { NativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
+import { nativeQueries } from '../build-graph/native-analysis-payload';
 import { restoreArchivedFact } from '../build-graph/native-archive-facts';
-import { nativeDeclarationObservations } from '../declaration-governance/evidence';
 import { createImportRecordIdentity } from '../typescript-semantic/import-record';
 import type { ProjectDependencyCollection } from './contracts';
 import type {
@@ -300,9 +300,7 @@ function deferredInventory(
   const archived = Object.freeze({
     ...evidence,
     get declarations() {
-      return (declarations ??= freezeNativeData(
-        nativeDeclarationObservations(entry.snapshot),
-      ));
+      return (declarations ??= nativeQueries.declarations(entry));
     },
     get requestOrigins() {
       if (origins === undefined) {

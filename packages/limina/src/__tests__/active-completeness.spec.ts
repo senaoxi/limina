@@ -54,6 +54,11 @@ it('requires the issued candidate and complete scope for direct compilation admi
     const candidate = analysis.candidate!;
     const configs = new Set(candidate.configPaths);
     expect(configs.size).toBe(1);
+    for (const entry of analysis.nativeEvidence!) {
+      expect(entry).not.toHaveProperty('snapshot');
+      expect(entry).not.toHaveProperty('referenceProjection');
+      expect(Reflect.get({ ...entry }, 'snapshot')).toBeUndefined();
+    }
     expect(
       assessCompilationPrerequisites(analysis, candidate, configs),
     ).toMatchObject({ unknown: [], denied: [] });

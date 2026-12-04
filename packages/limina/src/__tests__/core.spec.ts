@@ -14,6 +14,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { nativeAnalysisContexts } from '../core/build-graph/native-analysis-payload';
 import { runPipeline } from '../pipeline/runner';
 import { LiminaPreflightManager } from '../preflight';
 import { collectCoverage } from '../proof/coverage-collection';
@@ -244,8 +245,7 @@ describe('AnalysisProviderSet', () => {
       ).resolves.toBe(false);
       expect(
         fixture.core.projectDependencies.nativeObservations
-          ?.values()
-          .flatMap((snapshot) => snapshot.contexts)
+          ?.contexts()
           .map((context) => context.authority.phase)
           .toArray(),
       ).toEqual(['locked']);
@@ -253,9 +253,9 @@ describe('AnalysisProviderSet', () => {
       const graph = await fixture.core.buildGraph.getGraph();
       expect(graph.checkers.map((checker) => checker.name)).toEqual(['tsc']);
       expect(
-        graph.dependencyAnalysis?.nativeEvidence?.flatMap(({ snapshot }) =>
-          snapshot.contexts.map((context) => context.authority.phase),
-        ),
+        graph.dependencyAnalysis?.nativeEvidence
+          ?.flatMap(nativeAnalysisContexts)
+          .map((context) => context.authority.phase),
       ).toEqual(['locked']);
     } finally {
       await fixture.cleanup();

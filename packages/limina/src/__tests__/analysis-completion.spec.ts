@@ -31,7 +31,10 @@ import {
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+const observed = observeNativeIssuance();
 
 const item: CoreWorkItem = {
   id: 'a',
@@ -326,15 +329,17 @@ it.each([
           : hasRawReference
             ? 'already-satisfied'
             : 'required';
-      const locked = evidence.nativeEvidence!.flatMap(({ snapshot }) =>
-        snapshot.obligations.filter((obligation) =>
-          snapshot.contexts.some(
-            (context) =>
-              context.id === obligation.consumerContextId &&
-              context.authority.phase === 'locked',
+      const locked = evidence
+        .nativeEvidence!.map(observed)
+        .flatMap(({ snapshot }) =>
+          snapshot.obligations.filter((obligation) =>
+            snapshot.contexts.some(
+              (context) =>
+                context.id === obligation.consumerContextId &&
+                context.authority.phase === 'locked',
+            ),
           ),
-        ),
-      );
+        );
       expect(
         locked.some(
           (obligation) =>
@@ -375,9 +380,9 @@ function bindSatisfiedNativeContext(
   // the internal admission contract with a real referenced Native Program.
   const configPath = fixture.path('tsconfig.a.json');
   const parsed = fixture.parse('tsconfig.a.json');
-  const coverage = evidence.nativeEvidence!.flatMap(
-    ({ snapshot }) => snapshot.coverageIndexes,
-  )[0]!;
+  const coverage = evidence
+    .nativeEvidence!.map(observed)
+    .flatMap(({ snapshot }) => snapshot.coverageIndexes)[0]!;
   const context = createNativeDependencyContext({
     configPath,
     fileNames: parsed.fileNames,
@@ -400,9 +405,10 @@ function bindSatisfiedNativeContext(
           summarizeCompilationObligation(obligation) === 'already-satisfied',
       ),
     ).toBe(true);
-    evidence.nativeEvidence = evidence.nativeEvidence!.filter(
-      ({ snapshot: original }) =>
-        original.contexts.every((item) => item.inputs.config !== configPath),
+    evidence.nativeEvidence = evidence.nativeEvidence!.filter((entry) =>
+      observed(entry).snapshot.contexts.every(
+        (item) => item.inputs.config !== configPath,
+      ),
     );
     retainNativeAnalysis(evidence, snapshot);
     bindCurrentCompilationContexts(evidence.candidate, [

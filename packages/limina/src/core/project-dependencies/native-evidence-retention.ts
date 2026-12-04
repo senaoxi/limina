@@ -1,5 +1,15 @@
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
-import { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
+import {
+  archiveNativeAnalysisEntry,
+  issuedArchiveEntry,
+  retainArchivedNativeAnalysis,
+  retainNativeAnalysis,
+} from '../build-graph/native-analysis-evidence';
+import {
+  ArchivedNativeSnapshot,
+  nativeQueries,
+} from '../build-graph/native-analysis-payload';
+import type { DependencyAnalysisResult } from '../build-graph/types';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import type { ProjectDependencyCaches } from './contracts';
 
@@ -49,24 +59,30 @@ export class NativeObservations {
     if (this.#published.has(snapshot) || this.#entries.get(id) !== snapshot)
       return undefined;
     const archived = capture();
-    if (archived !== undefined) this.#entries.set(id, archived);
+    if (archived !== undefined) {
+      archiveNativeAnalysisEntry(snapshot, archived);
+      this.#entries.set(id, archived);
+    }
     return archived;
   }
 
-  retainedValues(): IteratorObject<
-    NativeEvidenceSnapshot | ArchivedNativeSnapshot,
-    undefined
-  > {
-    return this.#entries.values();
+  contexts() {
+    return this.#entries.values().flatMap((value) => value.contexts);
   }
 
-  values(): IteratorObject<NativeEvidenceSnapshot, undefined> {
-    return this.#entries.entries().map(([id, value]) => {
-      const snapshot =
-        value instanceof ArchivedNativeSnapshot ? value.read() : value;
-      this.#entries.set(id, snapshot);
-      this.#published.add(snapshot);
-      return snapshot;
-    });
+  retainIn(analysis: DependencyAnalysisResult): void {
+    for (const value of this.#entries.values()) {
+      if (value instanceof ArchivedNativeSnapshot)
+        retainArchivedNativeAnalysis(analysis, value);
+      else retainNativeAnalysis(analysis, value);
+    }
+  }
+
+  *failureDetails() {
+    for (const value of this.#entries.values()) {
+      if (value instanceof ArchivedNativeSnapshot)
+        yield* nativeQueries.failureDetails(issuedArchiveEntry(value));
+      else for (const failure of value.failures) yield failure.detail;
+    }
   }
 }
