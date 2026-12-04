@@ -818,6 +818,13 @@ import {nativeAnalysisContexts} from ${url('core/build-graph/native-analysis-pay
 import { LiminaPreflightManager } from ${url('preflight/manager')};
 import { runBuildImpl } from ${url('typecheck/build/runner')};
 import { ExecutionAdmission } from ${url('typecheck/admission/execution-admission')};
+import {channel} from 'node:diagnostics_channel';
+const events = [];
+const workflow = channel('limina.workflow.lifecycle');
+const observe = event => events.push({
+  ...event, immutable: Object.isFrozen(event) && !Reflect.set(event,'stage','changed'),
+});
+workflow.subscribe(observe);
 const config = await loadConfig({configPath: ${JSON.stringify(file('limina.config.mjs'))}});
 const preflight = new LiminaPreflightManager({config, analysisCache: true});
 const source = ${JSON.stringify(source)};
@@ -828,6 +835,7 @@ try {
   const context = graph.dependencyAnalysis.nativeEvidence
     .flatMap(nativeAnalysisContexts)
     .find(entry => entry.inputs.config === target);
+  workflow.unsubscribe(observe);
   let build;
   if (process.argv[2] === 'drift') {
     let changed = false;
@@ -848,7 +856,7 @@ try {
   } else {
     await preflight.publishAnalysisCache();
   }
-  console.log(JSON.stringify({contextId: context?.id, build}));
+  console.log(JSON.stringify({contextId: context?.id, build, events}));
 } finally { preflight.dispose(); }`,
     );
     const run = async (mode: string) => {
@@ -868,6 +876,31 @@ try {
     expect(cold.contextId).toEqual(expect.any(String));
     const warm = await run('drift');
     expect(warm.contextId).toBe(cold.contextId);
+    if (workflowMode() === 'active') {
+      for (const run of [cold, warm]) {
+        const events: { stage: string; immutable: boolean }[] = run.events;
+        expect(events.every((event) => event.immutable)).toBe(true);
+        expect(
+          events
+            .filter((event) => event.stage !== 'projectCacheResolved')
+            .map((event) => event.stage),
+        ).toEqual([
+          'configResolved',
+          'buildStart',
+          'analysisStart',
+          'buildEnd',
+        ]);
+      }
+      expect(cold.events).not.toContainEqual(
+        expect.objectContaining({ stage: 'projectCacheResolved' }),
+      );
+      expect(warm.events).toContainEqual(
+        expect.objectContaining({
+          stage: 'projectCacheResolved',
+          configPath: source,
+        }),
+      );
+    }
     expect(warm.build).toEqual({
       changed: true,
       passed: false,

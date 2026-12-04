@@ -2,6 +2,7 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
 import { workflowMode } from '#utils/workflow-mode';
+import { notifyGraph } from '#utils/workflow-notifications';
 import {
   currentProfile,
   observeWork,
@@ -19,6 +20,7 @@ import {
   failedGraphAnalysis,
 } from './analysis-failure';
 import { prepareCheckerOwnership } from './checker-ownership-resolution';
+import { collectionGeneration } from './collection-generation';
 import { beginCoreCollection } from './core-collection-run';
 import { finishPreparedGraph } from './finish-prepared-graph';
 import { recordGraphPreparation } from './graph-profile';
@@ -114,6 +116,12 @@ async function prepareGraphInScope(
     diagnostics: [],
   };
   try {
+    if (!isAnalysisOnly && options.precomputedCheckerSelection === undefined)
+      notifyGraph(
+        'buildStart',
+        purpose,
+        collectionGeneration(projectDependencyCaches),
+      );
     // Shared ownership can finish before this graph starts collecting inputs.
     options.precomputedCheckerSelection?.inputs.publish();
     const coloringStart = performance.now();

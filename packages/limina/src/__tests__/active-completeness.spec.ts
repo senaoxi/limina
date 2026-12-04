@@ -1,3 +1,4 @@
+import { channel } from 'node:diagnostics_channel';
 import * as sourceSeals from '../core/build-graph/source-completeness-seal';
 import { createPreflightGenerationController } from '../preflight/generation';
 
@@ -108,6 +109,12 @@ it('admits a discovered empty workspace with its issued empty candidate', async 
 
 it('refuses graph materialization if a Native output observation is lost before admission', async () => {
   const { fixture, preflight } = await createWorkspace();
+  const events: unknown[] = [];
+  const observe = (event: unknown) => {
+    events.push(event);
+  };
+  const workflow = channel('limina.workflow.lifecycle');
+  workflow.subscribe(observe);
   const retain = nativeAnalysis.retainNativeAnalysis;
   const dropOutput = vi
     .spyOn(nativeAnalysis, 'retainNativeAnalysis')
@@ -118,8 +125,18 @@ it('refuses graph materialization if a Native output observation is lost before 
     await expect(
       preflight.ensureGeneratedArtifactsMaterialized(),
     ).rejects.toThrow(/evidence (pages|is incomplete)|unavailable/iu);
+    expect(events).toContainEqual(
+      expect.objectContaining({ stage: 'analysisStart' }),
+    );
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ stage: 'buildEnd' }),
+    );
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ stage: 'projectCacheResolved' }),
+    );
     expect(existsSync(fixture.path('.limina/manifest.json'))).toBe(false);
   } finally {
+    workflow.unsubscribe(observe);
     dropOutput.mockRestore();
     preflight.dispose();
     await fixture.cleanup();

@@ -7,7 +7,6 @@ import type {
   ProjectSemanticContext,
 } from '../project-dependencies/contracts';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
-import { CandidateAdmissionUnavailable } from './analysis-admission';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import {
   collectionGeneration,
@@ -287,11 +286,11 @@ export function captureSourceWorkRequirements(
 }
 
 // Close the independently scheduled source set before final owners exist.
-export function closeSourceWork(
+export function hasSealedSourceWork(
   caches: ProjectDependencyCaches,
   plan: CheckerOwnershipPlan,
-): void {
-  if (workflowMode() === 'legacy') return;
+): boolean {
+  if (workflowMode() === 'legacy') return true;
   const run = coreCollectionRun(caches);
   const inventory = inventories.get(run);
   if (
@@ -302,12 +301,9 @@ export function closeSourceWork(
     inventory.topology === freezeSourceTopology(plan)
   ) {
     inventory.locked ??= collectSourceSeal(run, inventory);
-    if (inventory.locked !== undefined) return;
+    if (inventory.locked !== undefined) return true;
   }
-  if (workflowMode() === 'active')
-    throw new CandidateAdmissionUnavailable([
-      'Source completeness is unavailable before ownership finalization.',
-    ]);
+  return workflowMode() !== 'active';
 }
 
 export function bindSourceCompleteness(
