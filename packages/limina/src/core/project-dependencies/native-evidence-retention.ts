@@ -66,7 +66,10 @@ export class NativeObservations {
     return archived;
   }
 
-  contexts() {
+  contexts(): IteratorObject<
+    NativeEvidenceSnapshot['contexts'][number],
+    undefined
+  > {
     return this.#entries.values().flatMap((value) => value.contexts);
   }
 
@@ -78,7 +81,7 @@ export class NativeObservations {
     }
   }
 
-  *failureDetails() {
+  *failureDetails(): Generator<string, void> {
     for (const value of this.#entries.values()) {
       if (value instanceof ArchivedNativeSnapshot)
         yield* nativeQueries.failureDetails(issuedArchiveEntry(value));
