@@ -158,7 +158,12 @@ async function runCache(options={}) {
       graph=await manager.ensureGeneratedGraph();
       await manager.publishAnalysisCache();
     }
-    return {graph:{manifest:graph.manifest,ownershipPlan:graph.ownershipPlan,edges:graph.dependencyEdges},events,isPassed,ambiguities:manager.getFrameworkInferenceAmbiguities()};
+    const graphSnapshot=JSON.parse(JSON.stringify({
+      manifest:graph.manifest,
+      ownershipPlan:graph.ownershipPlan,
+      edges:graph.dependencyEdges,
+    }));
+    return {graph:graphSnapshot,events,isPassed,ambiguities:manager.getFrameworkInferenceAmbiguities()};
   }finally{manager.dispose();}
 }
 async function profileGraph(options) {

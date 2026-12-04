@@ -386,6 +386,11 @@ export class AnalysisInputs {
     this.records[inputId] = retainedInput(prior, next);
     return this.#dependency(inputId, version);
   }
+  releaseMemos(): void {
+    this.#dependencies.clear();
+    this.#observations.clear();
+  }
+
   memoizeObservation<T>(key: string, observe: () => T): T {
     if (this.#observations.has(key)) return this.#observations.get(key) as T;
     const value = observe();

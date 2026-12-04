@@ -1,4 +1,5 @@
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
+import { workflowMode } from '#utils/workflow-mode';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
@@ -28,7 +29,10 @@ import {
   validateJsonInputMembership,
 } from './json-input-membership';
 import type { ModuleProjectionCache } from './module-projection';
-import { retainNativeAnalysis } from './native-analysis-evidence';
+import {
+  retainArchivedNativeAnalysis,
+  retainNativeAnalysis,
+} from './native-analysis-evidence';
 import { hasCandidateImpact } from './native-compilation-assessment';
 import { proveNativeOutputEquivalence } from './native-output-equivalence';
 import {
@@ -224,8 +228,22 @@ function nativeReceipt(
         contextId,
         evidence,
       );
+      const cache = workflowMode() === 'active' ? input.cache : undefined;
+      cache?.finishProjectRecords(output.configPath);
+      const proof = evidence.contexts[0];
+      const archive =
+        proof?.inputs.config === output.configPath &&
+        proof.inputs.sourceConfig === input.project.configPath &&
+        proof.inputs.config !== proof.inputs.sourceConfig
+          ? cache?.archiveNativeSnapshot(
+              { recordId: contextId, evidenceContextId: proof.id },
+              evidence,
+            )
+          : undefined;
+      if (archive === undefined)
+        retainNativeAnalysis(dependencyAnalysis, evidence, output.configPath);
+      else retainArchivedNativeAnalysis(dependencyAnalysis, archive);
     }
-    retainNativeAnalysis(dependencyAnalysis, evidence, output.configPath);
     return {
       ...baseReceipt(input.project, output),
       contextId,

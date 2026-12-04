@@ -38,6 +38,7 @@ import type { SubscriptionPlan } from '../facts/subscription';
 import type { ProjectDependencyEvidence } from './evidence';
 import type { NativeObservations } from './native-evidence-retention';
 import type { NativeRuntimeReceiptMemo } from './native-runtime-receipts';
+import type { PrivateNativeContext } from './private-native-context';
 import type { ReferenceGraphFacts } from './reference-facts';
 import type { RuntimeSourceResolver } from './runtime-source-resolution';
 
@@ -190,6 +191,11 @@ export interface NativeContextArchiveBinding
 
 type NativeConfigContext =
   | {
+      readonly kind: 'private';
+      readonly reader: PrivateNativeContext;
+      readonly runtimeReceipts?: NativeRuntimeReceiptMemo;
+    }
+  | {
       readonly kind: 'live';
       readonly context: TypeScriptSemanticDependencyContext;
       readonly binding?: NativeContextArchiveBinding;
@@ -203,7 +209,11 @@ type NativeConfigContext =
 export interface ProjectDependencyCaches {
   referenceFacts?: Map<
     string,
-    { context: TypeScriptSemanticDependencyContext; facts: ReferenceGraphFacts }
+    {
+      context?: TypeScriptSemanticDependencyContext;
+      facts: ReferenceGraphFacts;
+      vueIdentity?: VueProjectSemanticIdentity;
+    }
   >;
   supplementalAssessments?: SupplementalAssessment[];
   coreCollectionRun?: CoreCollectionRun;

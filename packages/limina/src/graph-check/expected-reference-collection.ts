@@ -1,5 +1,6 @@
+import type { AnalysisProviderSet } from '#core';
 import type { ImportRecord, ProjectInfo } from '#core/import-graph/context';
-import type { PreparedGraphProjectDependencies } from '../core/facts/graph-projects';
+import { visitGraphProjectDependencies } from '../core/facts/graph-projects';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../core/import-graph/declaration-reference-evidence';
 import type {
   ProjectDependency,
@@ -188,23 +189,26 @@ function collectExpectedDependencies(
 
 export async function collectExpectedReferences(
   options: Omit<ExpectedReferenceCollectionOptions, 'findings'>,
-  projectDependencies: AsyncIterable<PreparedGraphProjectDependencies>,
+  providers: AnalysisProviderSet,
 ): Promise<PreparedReferenceExpectations> {
   const context = createExpectedReferenceCollectionContext({
     ...options,
     findings: [],
   });
   let failure: { error: unknown } | undefined;
-  for await (const { declaration, project, runtime } of projectDependencies) {
-    if (failure !== undefined) continue;
-    try {
-      recordRuntimeDependencyGovernance(context, project, runtime);
-      collectExpectedDependencies(context, project, declaration);
-    } catch (error) {
-      // Semantic preparation must finish before reporting a reference-check failure.
-      failure = { error };
-    }
-  }
+  await visitGraphProjectDependencies(
+    { ...options, providers, rootDir: options.config.rootDir },
+    ({ declaration, project, runtime }) => {
+      if (failure !== undefined) return;
+      try {
+        recordRuntimeDependencyGovernance(context, project, runtime);
+        collectExpectedDependencies(context, project, declaration);
+      } catch (error) {
+        // Semantic preparation must finish before reporting a reference-check failure.
+        failure = { error };
+      }
+    },
+  );
   return {
     findings: context.findings,
     result: failure ?? { expected: context.expectedReferencesByProjectPath },

@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { workflowMode } from '#utils/workflow-mode';
 import {
   existsSync,
   mkdirSync,
@@ -20,9 +21,13 @@ import {
   planRuleSubscriptions,
 } from '../core';
 import { ANALYSIS_SCHEMA } from '../core/analysis-cache/contracts';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
-import { snapshotPublication } from '../core/analysis-cache/snapshot-records';
+import {
+  invocationSnapshot,
+  snapshotPublication,
+} from '../core/analysis-cache/snapshot-records';
 import { parseStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import {
   ANALYSIS_STORAGE,
@@ -40,6 +45,7 @@ import {
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic';
 import { extractFileDependencyFacts } from '../core/typescript-semantic/file-dependency-facts';
 import { nativeContextInputs } from '../core/typescript-semantic/native-context-inputs';
+import { isLiveNativeInventory } from '../core/typescript-semantic/native-context-inventory';
 import { NativeObservationAdapter } from '../core/typescript-semantic/native-observation-adapter';
 import { parseTypeScriptProjectConfig } from '../core/typescript-semantic/project-references';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
@@ -287,6 +293,160 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     }
   });
 
+  it('keeps ordered external declaration bindings when no workspace declaration is selected', async () => {
+    const fixture = createWorkspaceFixture({
+      'packages/a/package.json': JSON.stringify({
+        name: '@example/a',
+        dependencies: { dep: '1.0.0' },
+      }),
+      'packages/a/tsconfig.json': createTsconfig(['src/*.ts']),
+      'packages/a/src/index.ts': 'export type { T } from "dep";',
+      'node_modules/dep/package.json': '{"name":"dep","types":"index.d.ts"}',
+      'node_modules/dep/index.d.ts': 'export type { T } from "./detail";',
+      'node_modules/dep/detail.d.ts': 'export type T = number;',
+    });
+    const providers = createAnalysisProviders(fixture.config);
+    try {
+      const graph = await providers.buildGraph.getGraph();
+      const analysis = graph.dependencyAnalysis!;
+      expect(analysis.declarationContexts).toEqual([]);
+      const evidence = analysis.declarationEvidence![0]!;
+      const rows = evidence.declarations;
+      const proof = analysis.nativeEvidence!.find(
+        ({ snapshot }) => snapshot.contexts[0]?.id === evidence.contextId,
+      )!.snapshot;
+      const relations = proof.relations.filter(
+        (row) => row.kind === 'declaration-consumption',
+      );
+      expect(rows.map((row) => row.file.lexicalPath)).toEqual(
+        expect.arrayContaining([
+          fixture.path('node_modules/dep/index.d.ts'),
+          fixture.path('node_modules/dep/detail.d.ts'),
+        ]),
+      );
+      expect(rows).toHaveLength(relations.length);
+      for (const [index, row] of rows.entries()) {
+        expect(row.file).toBe(relations[index]!.file);
+        expect(row.requestIds).toBe(relations[index]!.requestIds);
+      }
+      expect(Object.isFrozen(rows)).toBe(true);
+      expect(evidence.declarations).toBe(rows);
+    } finally {
+      providers.dispose();
+      fixture.cleanup();
+    }
+  });
+
+  it('preserves the selected declaration and its external request inventory after ownership release', async () => {
+    const tsconfig = JSON.stringify({
+      compilerOptions: {
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        noLib: true,
+        types: [],
+      },
+      include: ['src/*.ts'],
+      liminaOptions: { outputs: { rootDir: './src' } },
+    });
+    const fixture = createWorkspaceFixture({
+      'packages/a/package.json': JSON.stringify({
+        name: '@example/a',
+        type: 'module',
+        dependencies: { '@example/b': 'workspace:*' },
+      }),
+      'packages/a/tsconfig.json': tsconfig,
+      'packages/a/src/index.ts':
+        'export type { Value } from "../../b/src/api";',
+      'packages/b/package.json': JSON.stringify({
+        name: '@example/b',
+        type: 'module',
+        dependencies: { 'external-value': '1.0.0' },
+      }),
+      'packages/b/tsconfig.json': tsconfig,
+      'packages/b/src/index.ts': 'export {};',
+      'packages/b/src/api.d.ts': 'export type { Value } from "external-value";',
+      'node_modules/external-value/package.json': JSON.stringify({
+        name: 'external-value',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/external-value/index.d.ts':
+        'export type { Value } from "./detail";',
+      'node_modules/external-value/detail.d.ts':
+        'import type { Some } from "ambient-name"; export type Value = Some;',
+      'packages/b/src/ambient.d.ts':
+        'declare module "ambient-name" { export type Some = number; }',
+    });
+    const providers = createAnalysisProviders(
+      {
+        ...fixture.config,
+        scope: {
+          regions: fixture.config.scope?.regions,
+          checkers: { auto: {} },
+        },
+      },
+      undefined,
+      undefined,
+      {
+        subscriptionPlan: planCapabilitySubscriptions(['graph:prepare']),
+      },
+    );
+    try {
+      const owner = fixture.path('packages/b/tsconfig.json');
+      const graph = await providers.buildGraph.getGraph();
+      const analysis = graph.dependencyAnalysis!;
+      expect(analysis.declarationValidation?.state).toBe('admitted');
+      expect(analysis.declarationContexts).toContainEqual(
+        expect.objectContaining({
+          consumerConfig: fixture.path('packages/a/tsconfig.json'),
+          selection: expect.objectContaining({
+            state: 'selected',
+            config: owner,
+          }),
+        }),
+      );
+      const evidence = analysis.declarationEvidence!.find(
+        (row) => row.sourceConfig === owner,
+      )!;
+      const origins = evidence.requestOrigins;
+      const target = fixture.path('node_modules/external-value/detail.d.ts');
+      expect(origins).toContainEqual(
+        expect.objectContaining({
+          file: fixture.path('node_modules/external-value/index.d.ts'),
+          specifier: './detail',
+          binding: expect.objectContaining({ target }),
+        }),
+      );
+      expect(Object.isFrozen(evidence)).toBe(true);
+      expect(Object.isFrozen(origins)).toBe(true);
+      expect(evidence.requestOrigins).toBe(origins);
+      const facts = graph.ownershipPlan.dependencyFacts;
+      expect(facts.map(({ importRecord }) => importRecord.specifier)).toEqual([
+        '../../b/src/api',
+        'external-value',
+        'ambient-name',
+      ]);
+      expect(facts[2]!.supplementalDiscovery?.state).toBe('unresolved');
+      expect(facts[2]).toHaveProperty('supplementalCoverage', undefined);
+      expect(facts[2]!.nativeEvidence?.obligation?.existence.state).toBe(
+        'absent',
+      );
+      const binding = facts[1]!.nativeEvidence!;
+      const proof = analysis.nativeEvidence!.find(
+        ({ snapshot }) =>
+          snapshot.contexts[0]?.id === binding.origin.context.id,
+      )!.snapshot;
+      expect(
+        proof.requests.find(({ id }) => id === binding.requestId)?.origin,
+      ).toBe(binding.origin);
+      expect(proof.obligations).toContain(binding.obligation);
+      expect(graph.ownershipPlan.dependencyFacts).toBe(facts);
+    } finally {
+      providers.dispose();
+      fixture.cleanup();
+    }
+  });
+
   it('re-adopts the archived source proof for subscribed runtime work after graph preparation', async () => {
     const tsconfig = JSON.stringify({
       compilerOptions: {
@@ -358,6 +518,12 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
             return context;
           });
       try {
+        if (workflowMode() === 'active') {
+          await providers.buildGraph.getOwnershipProjection();
+          expect(memos.values().some((memo) => memo.kind !== 'live')).toBe(
+            isPaged || cache === undefined,
+          );
+        }
         const graph = await providers.buildGraph.getGraph();
         const unit = graph.governedSources
           .values()
@@ -367,6 +533,22 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
           .createSubscribedView(subscriptionPlan)
           .getRuntimeProjectDependencies(unit);
         expect(runtime.failures).toEqual([]);
+        if (cache === undefined && workflowMode() === 'active') {
+          const deref = vi
+            .spyOn(WeakRef.prototype, 'deref')
+            .mockReturnValueOnce(undefined);
+          try {
+            const replay = providers.facts.getGovernedRuntime(unit)!;
+            expect(replay).not.toBe(runtime);
+            expect(replay).toEqual(runtime);
+            expect(
+              Object.isFrozen(replay.dependencies[0]!.evidence.checker),
+            ).toBe(true);
+            expect(providers.facts.getGovernedRuntime(unit)).toBe(replay);
+          } finally {
+            deref.mockRestore();
+          }
+        }
         expect(queriesBeforeBorrow !== undefined).toBe(isPaged);
         if (isPaged && cache?.previous === undefined) {
           expect(queriesBeforeBorrow).toBeGreaterThan(0);
@@ -375,6 +557,25 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         expect(memos.values().some((memo) => memo.kind === 'archived')).toBe(
           isPaged,
         );
+        if (cache !== undefined && workflowMode() === 'active') {
+          const output = graph.outputProjections!.find(
+            (receipt) => receipt.sourceConfig === sourceConfig,
+          )!;
+          const id = output.contextId!;
+          const snapshot = graph.dependencyAnalysis!.nativeEvidence!.find(
+            (entry) =>
+              entry.snapshot.contexts[0]?.inputs.config ===
+              output.generatedConfig,
+          )!.snapshot;
+          const proof = snapshot.contexts[0]!;
+          expect(proof.inputs.sourceConfig).toBe(sourceConfig);
+          expect(cache.hasArchivedContext(id, proof.id)).toBe(isPaged);
+          expect(cache.hasArchivedContext(id, 'other-proof')).toBe(false);
+          if (isPaged && cache.previous === undefined) {
+            const rows = cache.currentScopeRecords(output.generatedConfig);
+            expect(rows.contexts[id]!.native!.snapshot).toBe(snapshot);
+          }
+        }
         return {
           edges: graph.dependencyEdges,
           configs: [...graph.generatedFiles].filter(([file]) =>
@@ -425,6 +626,55 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       const warm = new NativeAnalysisCache('source-archive', previous, 'cfg');
       expect(await run(warm, true)).toEqual(baseline);
       expect(warm.metrics.restoredContexts).toBeGreaterThan(0);
+      const invocation = new EvidenceScope();
+      try {
+        const consumer = invocation.run(() => invocationSnapshot(cold));
+        const facts = Object.values(consumer.importers).flatMap((row) =>
+          Object.values(row.facts),
+        );
+        const source = Object.values(consumer.contexts).find(
+          (row) => row.project.configPath === sourceConfig,
+        );
+        const request = source!.native!.snapshot.requests[0]!;
+        const fact = facts.find(
+          (item) => item.nativeEvidence?.requestId === request.id,
+        );
+        expect(fact?.nativeEvidence?.origin).toBe(request.origin);
+        if (workflowMode() === 'active') {
+          const { inventory, snapshot: proof } = source!.native!;
+          const deref = WeakRef.prototype.deref;
+          const evict = vi
+            .spyOn(WeakRef.prototype, 'deref')
+            .mockImplementation(function (this: WeakRef<object>) {
+              const item = deref.call(this);
+              return item === inventory || item === proof ? undefined : item;
+            });
+          try {
+            const rows = cold.currentScopeRecords(sourceConfig);
+            const native = Object.values(rows.contexts)[0]!.native!;
+            expect(native.snapshot).not.toBe(proof);
+            expect(native.snapshot).toEqual(proof);
+            const importers = Object.values(rows.importers);
+            const replayed = importers
+              .flatMap((row) => Object.values(row.facts))
+              .find((item) => item.nativeEvidence?.requestId === request.id);
+            expect(replayed?.nativeEvidence?.origin).toBe(
+              native.snapshot.requests[0]!.origin,
+            );
+            const restored = native.inventory;
+            expect(restored).not.toBe(inventory);
+            expect(restored).toEqual(inventory);
+            expect(isLiveNativeInventory(restored)).toBe(false);
+            expect(Object.isFrozen(restored.modules[0])).toBe(true);
+            const occurrence = importers.flatMap((row) => row.occurrences)[0]!;
+            expect(Object.isFrozen(occurrence.locator)).toBe(true);
+          } finally {
+            evict.mockRestore();
+          }
+        }
+      } finally {
+        invocation.dispose();
+      }
       const unsealed = new NativeAnalysisCache(
         'source-archive',
         undefined,

@@ -20,6 +20,12 @@ export interface ModuleProjectionInput {
   requiresJsonMembership: boolean;
 }
 
+export function isModuleProjectionChannel(
+  channel: NativeRequest['channel'],
+): channel is 'module' | 'path-directive' {
+  return channel === 'module' || channel === 'path-directive';
+}
+
 export function moduleRequests(
   snapshot: NativeEvidenceSnapshot,
   id: string,
@@ -37,7 +43,7 @@ export function moduleRequests(
     if (
       inactive.has(request.id) ||
       request.consumerContextId !== context.id ||
-      !['module', 'path-directive'].includes(request.channel) ||
+      !isModuleProjectionChannel(request.channel) ||
       request.sourceFile === null
     )
       continue;

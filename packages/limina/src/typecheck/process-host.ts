@@ -1,3 +1,4 @@
+import { reserveProcessTree } from '#utils/process-budget';
 import { type ChildProcess, spawn } from 'node:child_process';
 import {
   type InternalProcessEntry,
@@ -37,6 +38,7 @@ async function runSupervisor(options: {
   entry: InternalProcessEntry;
   spec: CheckerHostSpawnSpec;
   startedAt: number;
+  onChild?: (child: ChildProcess) => void;
   onDegraded?: CheckerHostDegradationListener;
   onProtocolMessage?: (message: unknown) => void;
   signal?: AbortSignal;
@@ -55,10 +57,15 @@ async function runSupervisor(options: {
     );
     const result = await spawnAndMeasure(options.spec, {
       signal: options.signal,
+      onChild: options.onChild,
     });
     return { ...result, durationMs: performance.now() - options.startedAt };
   }
-  const host = new CheckerProcessHost(child, options.onProtocolMessage);
+  const host = new CheckerProcessHost(
+    child,
+    options.onProtocolMessage,
+    options.onChild,
+  );
   activeHosts.add(host);
   try {
     return await host.spawnMeasured(
@@ -85,16 +92,31 @@ export async function runCheckerSpawnMeasured(
   const isDisabled =
     process.env.LIMINA_CHECKER_HOST === 'off' || process.platform === 'win32';
   const entry = isDisabled ? undefined : resolveCheckerHostEntry();
-  if (entry !== undefined)
-    return runSupervisor({ ...options, entry, spec, startedAt });
-  notifyCheckerHostDegraded(
-    isDisabled
-      ? 'checker supervisor disabled or unavailable on this platform — executing directly'
-      : 'checker supervisor entry could not be resolved — executing directly',
-    options.onDegraded,
-  );
-  const result = await spawnAndMeasure(spec, { signal: options.signal });
-  return { ...result, durationMs: performance.now() - startedAt };
+  const budget = reserveProcessTree(options.signal);
+  try {
+    const launch = {
+      signal: budget?.signal ?? options.signal,
+      onChild: budget?.onChild,
+    };
+    if (entry !== undefined)
+      return await runSupervisor({
+        ...options,
+        ...launch,
+        entry,
+        spec,
+        startedAt,
+      });
+    notifyCheckerHostDegraded(
+      isDisabled
+        ? 'checker supervisor disabled or unavailable on this platform — executing directly'
+        : 'checker supervisor entry could not be resolved — executing directly',
+      options.onDegraded,
+    );
+    const result = await spawnAndMeasure(spec, launch);
+    return { ...result, durationMs: performance.now() - startedAt };
+  } finally {
+    budget?.release();
+  }
 }
 
 export async function runCheckerHostProtocolProbeForTesting(options: {

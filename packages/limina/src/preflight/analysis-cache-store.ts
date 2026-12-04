@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { rename } from 'node:fs/promises';
+import { renameSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import path from 'pathe';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
@@ -107,6 +107,7 @@ export class AnalysisCacheStore {
   async #write(
     snapshot: SnapshotPublication,
     assertCurrent: () => void | Promise<void>,
+    assertEpoch?: () => void,
   ): Promise<void> {
     const profile = currentProfile();
     const start =
@@ -140,7 +141,8 @@ export class AnalysisCacheStore {
               'Analysis snapshot revision changed before publication.',
             );
           }
-          await rename(from, to);
+          assertEpoch?.();
+          renameSync(from, to);
           isCommitted = true;
           if (profile !== undefined && start !== undefined)
             recordSnapshotPublication(
@@ -216,6 +218,7 @@ export class AnalysisCacheStore {
   async #publishChanged(
     cache: NativeAnalysisCache,
     assertCurrent: () => void | Promise<void>,
+    assertEpoch?: () => void,
   ): Promise<void> {
     const { namespace, configPath } = this.#options;
     const lease = await this.#publicationLease(namespace, configPath);
@@ -239,10 +242,14 @@ export class AnalysisCacheStore {
       }
       const snapshot = snapshotPublication(cache);
       snapshot.header.baselineTime = Date.now();
-      await this.#write(snapshot, async () => {
-        await assertCurrent();
-        cache.inputs.assertStable();
-      });
+      await this.#write(
+        snapshot,
+        async () => {
+          await assertCurrent();
+          cache.inputs.assertStable();
+        },
+        assertEpoch,
+      );
     } finally {
       await this.#releaseLease(lease);
     }
@@ -367,6 +374,7 @@ export class AnalysisCacheStore {
   async #publishQualified(
     cache: NativeAnalysisCache,
     assertCurrent: () => void | Promise<void>,
+    assertEpoch?: () => void,
   ): Promise<void> {
     if (this.#isStoredModelUnchanged(cache)) {
       await assertCurrent();
@@ -375,7 +383,7 @@ export class AnalysisCacheStore {
       this.#recordPublication('not-published', 'snapshot-unchanged');
       return;
     }
-    await this.#publishChanged(cache, assertCurrent);
+    await this.#publishChanged(cache, assertCurrent, assertEpoch);
   }
   refresh(
     cache: NativeAnalysisCache,
@@ -469,6 +477,7 @@ export class AnalysisCacheStore {
     assertCurrent: () => void | Promise<void> = () => {
       // Direct callers have no additional invocation observations.
     },
+    assertEpoch?: () => void,
   ): Promise<void> {
     const blocker = this.#publicationBlocker(cache);
     if (blocker !== undefined) {
@@ -477,7 +486,7 @@ export class AnalysisCacheStore {
       this.#recordPublication('not-published', blocker);
       return;
     }
-    await this.#publishQualified(cache, assertCurrent);
+    await this.#publishQualified(cache, assertCurrent, assertEpoch);
   }
 }
 

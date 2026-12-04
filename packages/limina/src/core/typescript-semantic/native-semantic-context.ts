@@ -11,6 +11,7 @@ import {
   type NativeProgramObservationOptions,
 } from './native-observation-adapter';
 import { nativeProgramRecords } from './native-program-records';
+import type { ProgramBudget } from './program-budget';
 
 /**
 Explicit symbol queries use the same physical frontier. No diagnostic from this
@@ -20,6 +21,7 @@ export class NativeSemanticContext
   extends NativeDependencyContext
   implements TypeScriptSemanticContext
 {
+  readonly #budget: ProgramBudget;
   #program: ts.Program | undefined;
   readonly #locations = new Map<string, ts.StringLiteralLike>();
   readonly #checker: TypeCheckerObservation;
@@ -27,9 +29,11 @@ export class NativeSemanticContext
   constructor(
     options: NativeProgramObservationOptions,
     readSyntax?: FileDependencyFactsReader,
+    budget?: ProgramBudget,
   ) {
-    const adapter = new NativeObservationAdapter(options);
+    const adapter = new NativeObservationAdapter(options, undefined, budget);
     super(options, adapter, readSyntax);
+    this.#budget = budget;
     this.#program = adapter.program;
     this.#checker = new TypeCheckerObservation({
       metrics: options.metrics,
@@ -69,5 +73,6 @@ export class NativeSemanticContext
   override dispose(): void {
     this.#locations.clear();
     this.#program = undefined;
+    this.#budget?.release();
   }
 }

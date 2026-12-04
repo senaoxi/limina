@@ -26,6 +26,7 @@ import {
   createSvelteModuleTarget,
   resolveSvelteModuleOccurrence,
 } from './module-resolution';
+import { svelteVirtualFilesIdentity } from './project';
 import {
   collectSvelteMappedCandidates,
   createSvelteMappedSourceRecord,
@@ -51,10 +52,7 @@ function createIdentity(options: {
     packageIdentity: options.project.packageIdentity,
     compilerOptions: options.project.options,
     executionConfig: options.project.resolverConfigPath,
-    executionFiles:
-      options.project.virtualFiles === undefined
-        ? undefined
-        : [...options.project.virtualFiles],
+    executionFiles: svelteVirtualFilesIdentity(options.project.virtualFiles),
     references: options.project.references,
     svelteOptions: options.project.svelteOptions,
     generation: options.project.generation,
@@ -100,6 +98,7 @@ function prepareProjectedCandidates(options: {
   generated: GeneratedSemanticScript;
   managedOutputLookup?: ManagedOutputDeclarationLookup;
   project: SvelteSemanticProject;
+  identity: string;
   resolved: Extract<
     ReturnType<typeof collectSvelteMappedCandidates>,
     { kind: 'supported' }
@@ -193,11 +192,12 @@ function prepareUnchecked(
     FrameworkSemanticDependencyPreparation,
     { kind: 'supported' }
   >['unmapped'] = [];
+  const identity = createIdentity(options);
   const projected = collectSvelteMappedCandidates({
     dependencies,
     directSourceRecords,
     generated,
-    identity: createIdentity(options),
+    identity,
     project: options.project,
     sourceFilePath: filePath,
     sourceText: options.sourceText,
@@ -222,6 +222,7 @@ function prepareUnchecked(
     supportInputBoundary: options.supportInputBoundary,
     directSourceRecords,
     generated,
+    identity,
     managedOutputLookup: options.managedOutputLookup,
     project: options.project,
     resolved: projected.resolved.map((item) => {
@@ -331,7 +332,7 @@ function supportContributions(
     boundary,
     checkerName: 'svelte-check',
     framework: 'svelte',
-    identity: createIdentity(options),
+    identity: options.identity,
     managedOutputLookup: options.managedOutputLookup,
     program: getProgram()!,
     rootNames: [...options.project.fileNames, options.generated.filePath],

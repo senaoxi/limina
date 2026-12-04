@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import path from 'pathe';
 import ts from 'typescript';
 import { parseFrameworkProjectConfig } from '../../checker/framework-project-config';
+import { copyVirtualFiles } from '../../domain/artifacts/virtual-files';
 import {
   createSvelteSemanticProject,
   parseSvelteConfig,
@@ -15,6 +16,7 @@ import {
   resolveSvelteSemanticToolchain,
   type SvelteSemanticToolchain,
 } from '../svelte-semantic/toolchain';
+import { copyGeneratedFiles } from './artifact-writer';
 import { readImplicitReferences } from './generated/config-readers';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import {
@@ -49,7 +51,7 @@ export function createSvelteConsumerView(
     path.join(root, '.limina', 'declarations', 'svelte'),
   );
   const bindings = createSvelteDeclarationBindings(receipt, root);
-  const files = new Map(receipt.plan.generatedFiles);
+  const files = copyGeneratedFiles(receipt.plan.generatedFiles);
   for (const [file, binding] of bindings) files.set(file, binding.content);
   state.svelteConsumerView = {
     receipt,
@@ -254,7 +256,7 @@ export function projectSvelteConsumerConfigs(
     });
     const content = `${JSON.stringify(projected, null, 2)}\n`;
     if (view.files.get(check) !== content) {
-      nextFiles ??= new Map(view.files);
+      nextFiles ??= copyVirtualFiles(view.files);
       nextFiles.set(check, content);
     }
     view.checkFiles.add(check);
@@ -268,7 +270,7 @@ export function projectSvelteConsumerConfigs(
   // Both provisional and final checker views retain their independently observed bytes.
   view.files = nextFiles;
   const virtualFiles = config.virtualFiles?.size
-    ? new Map([...config.virtualFiles, ...view.files])
+    ? copyVirtualFiles(config.virtualFiles, view.files)
     : view.files;
   for (const { project, source, check, tsModule } of checks) {
     const { parsed, configClosure } = parseSvelteConfig({

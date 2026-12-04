@@ -8,6 +8,7 @@ import type {
 } from './contracts';
 import { nativeContextInputs } from './native-context-inputs';
 import { NativeSemanticContext } from './native-semantic-context';
+import { type ProgramBudget, reserveProgram } from './program-budget';
 
 export function createNativeSemanticContext(
   project: TypeScriptSemanticProject,
@@ -15,39 +16,50 @@ export function createNativeSemanticContext(
   metrics?: AnalysisMetricsRecorder,
 ): TypeScriptSemanticContext {
   const reads = new EpochInputs();
-  const result = reads.collect(() => {
-    const input = {
-      ...nativeContextInputs(
-        { ...project, admissionMode: 'coverage-bounded' },
-        cache,
-      ),
-      metrics,
-      profileRole: 'type-evidence' as const,
-    };
-    cache?.recordProgram();
-    return {
-      input,
-      context: new NativeSemanticContext(
+  let budget: ProgramBudget;
+  try {
+    const result = reads.collect(() => {
+      const input = {
+        ...nativeContextInputs(
+          { ...project, admissionMode: 'coverage-bounded' },
+          cache,
+        ),
+        metrics,
+        profileRole: 'type-evidence' as const,
+      };
+      budget = reserveProgram(
+        input.project.fileNames,
+        input.project.virtualFiles,
+      );
+      cache?.recordProgram();
+      return {
         input,
-        cache === undefined
-          ? undefined
-          : (file, text, sourceFile) =>
-              cache.captureFileSyntax(
-                file,
-                text,
-                input.queries && input.project,
-                sourceFile,
-              ),
-      ),
-    };
-  });
-  if (cache && result.input.queries)
-    captureBoundedContext({
-      context: result.context,
-      project: result.input.project,
-      cache,
-      queryIds: result.input.queries.ids,
-      discovery: reads.snapshot(),
+        context: new NativeSemanticContext(
+          input,
+          cache === undefined
+            ? undefined
+            : (file, text, sourceFile) =>
+                cache.captureFileSyntax(
+                  file,
+                  text,
+                  input.queries && input.project,
+                  sourceFile,
+                ),
+          budget,
+        ),
+      };
     });
-  return result.context;
+    if (cache && result.input.queries)
+      captureBoundedContext({
+        context: result.context,
+        project: result.input.project,
+        cache,
+        queryIds: result.input.queries.ids,
+        discovery: reads.snapshot(),
+      });
+    return result.context;
+  } catch (error) {
+    budget?.release();
+    throw error;
+  }
 }

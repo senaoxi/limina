@@ -1,8 +1,17 @@
+import { workflowMode } from '#utils/workflow-mode';
 import { expect, it, vi } from 'vitest';
+import { readAnalysisRecord } from '../core/analysis-cache/analysis-record-origin';
 import type {
+  ModuleProjectionRecord,
   NativeContextRecord,
   ResolutionRecord,
 } from '../core/analysis-cache/contracts';
+import { analysisHash } from '../core/analysis-cache/identity';
+import {
+  moduleProjectionScope,
+  readModuleProjection,
+  retainModuleProjection,
+} from '../core/analysis-cache/module-projection-records';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import {
   materializePagedAnalysisSnapshot,
@@ -12,8 +21,10 @@ import {
   packInvocationData,
   unpackInvocationData,
 } from '../core/analysis-cache/project-row-page';
+import { ResolutionQueries } from '../core/analysis-cache/resolution-queries';
 import { ScopedAnalysisRecords } from '../core/analysis-cache/scoped-records';
 import { emptySnapshot } from '../core/analysis-cache/snapshot-records';
+import { markStoredSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { emptyRecords } from '../core/analysis-cache/snapshot-shards';
 
 function context(configPath: string): NativeContextRecord {
@@ -45,6 +56,49 @@ function query(contextId: string): ResolutionRecord {
     dependencies: [],
   };
 }
+
+it('reopens completed subscriptions in order and keeps live file sets attached', () => {
+  const { inputs, metrics } = new NativeAnalysisCache('subscriptions');
+  const routes = new ResolutionQueries({
+    inputs,
+    metrics,
+    dirty: new Set(),
+    previous: {},
+  });
+  const record = query('a');
+  const id = analysisHash([record.contextId, record.file, record.request]);
+  routes.restore(id, record);
+  routes.restore('other', { ...record, file: 'other.ts' });
+  routes.restore('second', record);
+  routes.complete(['a']);
+  routes.evict('other');
+  routes.complete(['a']);
+  expect(
+    routes.query({
+      contextId: record.contextId,
+      file: record.file,
+      identity: record.request,
+      prepare() {
+        throw new Error('The current receipt was lost.');
+      },
+    }),
+  ).toEqual(record.result);
+  routes.restore('late', record);
+  routes.complete(['a']);
+  const files = routes.byFile('a');
+  const keys = files.get(record.file)!;
+  expect([...files]).toEqual([
+    [record.file, new Set([id, 'second', 'late'])],
+    ['other.ts', new Set()],
+  ]);
+  routes.complete(['a']);
+  routes.evict(id);
+  routes.restore(id, record);
+  expect(routes.byFile('a')).toBe(files);
+  expect(files.get(record.file)).toBe(keys);
+  expect([...keys]).toEqual(['second', 'late', id]);
+});
+
 it('preserves mutable aliases acquired before or after project completion', () => {
   const store = new ScopedAnalysisRecords();
   store.write('contexts', 'a', context('a'));
@@ -229,4 +283,82 @@ it('keeps separate query identities when warm rows share a prior table and proje
   store.rows.queries.first = replacement;
   expect(store.rows.queries.second).toBe(second);
   expect(store.borrowed.queries.first).toBe(replacement);
+});
+
+it('binds each sealed query to its own key through substitution and reopening', () => {
+  const store = new ScopedAnalysisRecords();
+  store.write('contexts', 'a', context('a'));
+  for (const key of ['z', '7', 'q'])
+    store.write('queries', key, { ...query('a'), file: key });
+  store.complete('a');
+  const borrowed = store.borrowed.queries.z!;
+  expect(store.matches('queries', 'z', borrowed)).toBe(true);
+  expect(store.matches('queries', '7', borrowed)).toBe(false);
+  store.write('queries', '7', borrowed, true);
+  store.write('queries', 'late', query('a'));
+  store.complete('a');
+  expect(store.borrowed.queries['7']).toBe(borrowed);
+  expect(store.matches('queries', 'z', borrowed)).toBe(true);
+  const scope = store.scopeRecords('a', true);
+  expect(scope.queries.q?.file).toBe('q');
+  expect(scope.queries.z?.file).toBe('z');
+  const exposed = store.rows.queries;
+  const replacement = query('other');
+  exposed.z = replacement;
+  expect(store.matches('queries', 'z', borrowed)).toBe(false);
+  expect(store.borrowed.queries.z).toBe(replacement);
+  expect(exposed['7']).toBe(borrowed);
+  expect(exposed.q?.file).toBe('q');
+  expect(Object.keys(exposed)).toEqual(['7', 'z', 'q', 'late']);
+});
+
+it('groups restored module projections without opening pages and preserves public replacements', () => {
+  const load = vi.fn((scope: string | null) => {
+    const records = emptyRecords();
+    if (scope !== null)
+      records.moduleProjections[scope] = Object.freeze({
+        sourceConfig: scope,
+        identity: scope,
+        resolutions: [],
+        reads: [],
+        stagedFiles: [],
+      });
+    return records;
+  });
+  const publish = vi.fn();
+  const pages = new PagedAnalysisRecords(load, publish);
+  const ids = ['a', 'b', 'c', 'd'];
+  for (const id of ids) pages.register(id, { moduleProjections: [id] });
+  const previous = markStoredSnapshot(
+    pages.snapshot(emptySnapshot('native', 'version')),
+  );
+  const rows: Record<string, ModuleProjectionRecord> = {};
+  for (const id of ids)
+    retainModuleProjection(
+      rows,
+      previous,
+      id,
+      readAnalysisRecord(previous.moduleProjections, id)!,
+    );
+  expect(
+    Object.keys(rows).map((id) => moduleProjectionScope(rows, id)),
+  ).toEqual(ids);
+  expect(load).toHaveBeenCalledTimes(ids.length);
+  const first = readModuleProjection(rows, 'a')!;
+  expect(load).toHaveBeenCalledTimes(
+    ids.length + (workflowMode() === 'active' ? 1 : 0),
+  );
+  expect(publish).not.toHaveBeenCalled();
+  expect(rows.a).toBe(first);
+  expect(Object.isFrozen(first)).toBe(true);
+  const replacement = { ...first, sourceConfig: 'changed' };
+  rows.b = replacement;
+  delete rows.c;
+  expect(Object.keys(rows)).toEqual(['a', 'b', 'd']);
+  expect(moduleProjectionScope(rows, 'b')).toBe('changed');
+  expect(readModuleProjection(rows, 'b')).toBe(replacement);
+  expect(readModuleProjection(rows, 'c')).toBeUndefined();
+  materializePagedAnalysisSnapshot(previous);
+  expect(rows.a).toBe(first);
+  expect(readModuleProjection(rows, 'd')).toEqual(previous.moduleProjections.d);
 });

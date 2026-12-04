@@ -1,12 +1,9 @@
 import { workflowMode } from '#utils/workflow-mode';
-import { deserialize, serialize } from 'node:v8';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { NativeCollectionStatus } from '../../domain/analysis/native-collection';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { NATIVE_EVIDENCE_VERSION } from '../../domain/analysis/native-evidence';
 import {
   emptyNativeList,
-  freezeNativeData,
   isPublishedNativeData,
 } from '../../domain/analysis/native-evidence-freeze';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
@@ -14,6 +11,11 @@ import {
   type NativeReferenceProjection,
   projectNativeReferences,
 } from '../../domain/analysis/native-reference-projection';
+import {
+  compressedEvidencePage,
+  type CompressedEvidencePage,
+  decodeEvidencePage,
+} from '../analysis-cache/compressed-evidence-page';
 import {
   type NativeContextInputReceipt,
   nativeContextInputReceipt,
@@ -23,14 +25,16 @@ import {
 import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
 import {
   bindEvidenceEntry,
+  bindEvidenceStorage,
   type EvidencePurpose,
   guardEvidenceQuery,
   issuedInputReceipt,
   withEntryEvidence,
 } from './evidence-reader';
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
-import { restoreArchivedFact } from './native-archive-facts';
+import { publishDecoded, restoreArchivedFact } from './native-archive-facts';
 import { nativePageQueries } from './native-evidence-queries';
+import { isModuleProjectionChannel } from './native-module-requests';
 import type { DependencyAnalysisResult } from './types';
 
 export function nativeEvidenceEntries(
@@ -48,16 +52,20 @@ export function nativeEvidenceEntries(
 
 interface NativeSnapshotBindings {
   readonly contexts: NativeEvidenceSnapshot['contexts'];
-  readonly coverage: NativeEvidenceSnapshot['coverage'];
+  readonly coverage: WeakRef<NativeEvidenceSnapshot['coverage']>;
   readonly coverageIndexes: NativeEvidenceSnapshot['coverageIndexes'];
-  readonly aliases?: readonly object[];
+  readonly aliases?: readonly WeakRef<object>[];
 }
 
 interface NativeAnalysisPayload extends NativeSnapshotBindings {
-  data: Buffer | NativeEvidenceSnapshot | ArchivedNativeSnapshot;
+  data:
+    | CompressedEvidencePage
+    | NativeEvidenceSnapshot
+    | ArchivedNativeSnapshot;
   readonly receipt: NativeContextInputReceipt;
   readonly compilationCheckConfigs: ReadonlySet<string>;
   readonly requestContexts: ReadonlySet<string>;
+  readonly moduleProjectionContexts: ReadonlySet<string>;
 }
 
 const payloads = new WeakMap<NativeAnalysisEvidence, NativeAnalysisPayload>();
@@ -71,6 +79,22 @@ function compilationCheckConfigs(
     if (summarizeCompilationObligation(obligation) !== 'not-required')
       configs.add(obligation.consumerConfigId);
   return configs;
+}
+
+function requestContextMetadata(
+  snapshot: NativeEvidenceSnapshot,
+): Pick<NativeAnalysisPayload, 'requestContexts' | 'moduleProjectionContexts'> {
+  const requestContexts = new Set<string>();
+  const moduleProjectionContexts = new Set<string>();
+  for (const request of snapshot.requests) {
+    requestContexts.add(request.consumerContextId);
+    if (
+      request.sourceFile !== null &&
+      isModuleProjectionChannel(request.channel)
+    )
+      moduleProjectionContexts.add(request.consumerContextId);
+  }
+  return { requestContexts, moduleProjectionContexts };
 }
 
 /** A freshly created output observation is private until the graph publishes
@@ -102,16 +126,15 @@ export function packUnpublishedOutputEvidence(
   if (existing !== undefined) return existing;
   const bytes = packSnapshot(snapshot);
   if (bytes === undefined) return undefined;
+  bindEvidenceStorage(snapshot, bytes);
   const payload: NativeAnalysisPayload = {
     data: bytes,
     contexts: snapshot.contexts,
-    coverage: snapshot.coverage,
+    coverage: new WeakRef(snapshot.coverage),
     coverageIndexes: snapshot.coverageIndexes,
     receipt,
     compilationCheckConfigs: compilationCheckConfigs(snapshot),
-    requestContexts: new Set(
-      snapshot.requests.map((request) => request.consumerContextId),
-    ),
+    ...requestContextMetadata(snapshot),
   };
   const entry = createEntry(payload, collection);
   entries.set(snapshot, entry);
@@ -123,21 +146,29 @@ function packSnapshot(
   snapshot: NativeEvidenceSnapshot,
   aliases?: readonly object[],
   facts?: readonly NativeDependencyFact[],
-): Buffer | undefined {
+): CompressedEvidencePage | undefined {
   try {
-    return deflateRawSync(
-      serialize({
-        snapshot: { ...snapshot, coverageIndexes: null },
-        emptyNativeList,
-        facts,
-        ...(aliases !== undefined && { aliases }),
-      }),
-      { level: 1 },
-    );
-  } catch {
-    // A serialization limit must not prevent retaining the original evidence.
+    return compressedEvidencePage({
+      snapshot: { ...snapshot, coverageIndexes: null },
+      emptyNativeList,
+      facts,
+      ...(aliases !== undefined && { aliases }),
+    });
+  } catch (error) {
+    if (workflowMode() === 'active') throw error;
     return undefined;
   }
+}
+
+const weakAliases = new WeakMap<object, WeakRef<object>>();
+
+function weakAlias(value: object): WeakRef<object> {
+  let reference = weakAliases.get(value);
+  if (reference === undefined) {
+    reference = new WeakRef(value);
+    weakAliases.set(value, reference);
+  }
+  return reference;
 }
 
 export class ArchivedNativeSnapshot {
@@ -175,30 +206,32 @@ export class ArchivedNativeSnapshot {
   >;
   readonly #bindings: NativeSnapshotBindings;
   readonly #receipt: NativeContextInputReceipt;
-  readonly #compressed: Buffer;
+  readonly #compressed: CompressedEvidencePage;
 
   private constructor(
     snapshot: NativeEvidenceSnapshot,
     aliases: readonly object[],
     receipt: NativeContextInputReceipt,
-    compressed: Buffer,
+    compressed: CompressedEvidencePage,
     facts?: readonly NativeDependencyFact[],
   ) {
     if (facts !== undefined) this.#facts = new WeakMap([[snapshot, facts]]);
     this.#current = new WeakRef(snapshot);
     this.#bindings = {
       contexts: snapshot.contexts,
-      coverage: snapshot.coverage,
+      coverage: new WeakRef(snapshot.coverage),
       coverageIndexes: snapshot.coverageIndexes,
-      aliases,
+      aliases: aliases.map(weakAlias),
     };
     this.#receipt = receipt;
     this.#compressed = compressed;
+    bindEvidenceStorage(snapshot, compressed);
   }
 
   #decode(facts?: NativeDependencyFact[]): NativeEvidenceSnapshot {
     const snapshot = unpackSnapshot(this.#bindings, this.#compressed, facts);
     preserveNativeContextInputReceipt(snapshot, this.#receipt);
+    bindEvidenceStorage(snapshot, this.#compressed);
     return snapshot;
   }
 
@@ -250,13 +283,11 @@ export function archivedNativeAnalysisEntry(
     {
       data: archive,
       contexts: archive.contexts,
-      coverage: snapshot.coverage,
+      coverage: new WeakRef(snapshot.coverage),
       coverageIndexes: snapshot.coverageIndexes,
       receipt: archive.inputReceipt,
       compilationCheckConfigs: compilationCheckConfigs(snapshot),
-      requestContexts: new Set(
-        snapshot.requests.map((request) => request.consumerContextId),
-      ),
+      ...requestContextMetadata(snapshot),
     },
     collection,
   );
@@ -323,7 +354,7 @@ function createEntry(
   const entry: NativeAnalysisEvidence = {
     get snapshot() {
       if (
-        Buffer.isBuffer(payload.data) ||
+        'bytes' in payload.data ||
         payload.data instanceof ArchivedNativeSnapshot
       ) {
         const snapshot = readPackedSnapshot(payload, payload.data);
@@ -343,7 +374,7 @@ function createEntry(
 
 function readPackedSnapshot(
   payload: NativeAnalysisPayload,
-  data: Buffer | ArchivedNativeSnapshot,
+  data: CompressedEvidencePage | ArchivedNativeSnapshot,
 ): NativeEvidenceSnapshot {
   if (data instanceof ArchivedNativeSnapshot) return data.read();
   const snapshot = unpackSnapshot(payload, data);
@@ -353,7 +384,7 @@ function readPackedSnapshot(
 
 function unpackSnapshot(
   payload: NativeSnapshotBindings,
-  bytes: Buffer,
+  page: CompressedEvidencePage,
   restoredFacts?: NativeDependencyFact[],
 ): NativeEvidenceSnapshot {
   const {
@@ -361,18 +392,18 @@ function unpackSnapshot(
     emptyNativeList: decodedEmpty,
     aliases,
     facts,
-  } = deserialize(inflateRawSync(bytes)) as {
+  } = decodeEvidencePage<{
     snapshot: NativeEvidenceSnapshot;
     emptyNativeList: object;
     aliases?: object[];
     facts?: NativeDependencyFact[];
-  };
+  }>(page);
   const shared = new WeakMap<object, object>([[decodedEmpty, emptyNativeList]]);
   retainDecodedAliases(snapshot.contexts, payload.contexts, shared);
-  retainDecodedAliases(snapshot.coverage, payload.coverage, shared);
+  retainDecodedAliases(snapshot.coverage, payload.coverage.deref(), shared);
   const decodedAliases = aliases?.entries() ?? [];
   for (const [index, alias] of decodedAliases)
-    retainDecodedAliases(alias, payload.aliases?.[index], shared);
+    retainDecodedAliases(alias, payload.aliases?.[index]?.deref(), shared);
   const published = publishDecoded(
     { ...snapshot, coverageIndexes: payload.coverageIndexes },
     shared,
@@ -404,26 +435,6 @@ function retainDecodedAliases(
   const fields = original as Readonly<Record<string, unknown>>;
   for (const [key, value] of Object.entries(decoded))
     retainDecodedAliases(value, fields[key], shared);
-}
-
-/**
- * Publish decoded leaves once so aliases inside the proof keep their identity.
- */
-function publishDecoded<T>(value: T, shared: WeakMap<object, object>): T {
-  if (
-    value === null ||
-    typeof value !== 'object' ||
-    isPublishedNativeData(value)
-  )
-    return value;
-  const prior = shared.get(value);
-  if (prior !== undefined) return prior as T;
-  const fields = value as Record<string, unknown>;
-  for (const key of Object.keys(fields))
-    fields[key] = publishDecoded(fields[key], shared);
-  const published = freezeNativeData(value);
-  shared.set(value, published);
-  return published;
 }
 
 export function isSameNativeAnalysisSnapshot(
@@ -474,6 +485,13 @@ export function canContainNativeRequests(
   return (
     payload === undefined || payload.requestContexts.values().some(hasContext)
   );
+}
+
+export function canContainModuleProjectionInputs(
+  entry: NativeAnalysisEvidence,
+  contextId: string,
+): boolean {
+  return payloads.get(entry)?.moduleProjectionContexts.has(contextId) ?? true;
 }
 
 type PageQueries = ReturnType<typeof nativePageQueries>;
@@ -531,6 +549,11 @@ export const nativeQueries: NativeQueries = Object.freeze({
   ),
 });
 
+const decoded = new WeakMap<
+  object,
+  { entry: NativeAnalysisEvidence; snapshot: NativeEvidenceSnapshot }
+>();
+
 export function queryNativeEvidence(
   entry: NativeAnalysisEvidence,
 ): PageQueries {
@@ -539,8 +562,12 @@ export function queryNativeEvidence(
   return nativePageQueries((purpose) => {
     const current = reference.deref();
     if (current === undefined) throw new Error('Expired evidence entry.');
-    check(current, purpose);
-    return readNativeAnalysisSnapshot(current);
+    const lease = check(current, purpose);
+    const previous = lease === undefined ? undefined : decoded.get(lease);
+    if (previous?.entry === current) return previous.snapshot;
+    const snapshot = readNativeAnalysisSnapshot(current);
+    if (lease !== undefined) decoded.set(lease, { entry: current, snapshot });
+    return snapshot;
   });
 }
 
@@ -551,5 +578,5 @@ function readNativeAnalysisSnapshot(
   if (payload === undefined) return entry.snapshot;
   const data = payload.data;
   if (data instanceof ArchivedNativeSnapshot) return data.readTransient();
-  return Buffer.isBuffer(data) ? unpackSnapshot(payload, data) : data;
+  return 'bytes' in data ? unpackSnapshot(payload, data) : data;
 }

@@ -5,6 +5,10 @@ import {
   createLiminaArtifactNamespace,
   type LiminaArtifactNamespace,
 } from '../domain/artifacts/namespace';
+import {
+  attachProjectEvidence,
+  closeProjectEvidence,
+} from './analysis-cache/evidence-scope';
 import type { NativeAnalysisCache } from './analysis-cache/native-cache';
 import { AstroSemanticContextManager } from './astro-semantic/context';
 import { BuildGraphCore } from './build-graph';
@@ -200,6 +204,10 @@ export class AnalysisProviderSet {
       buildGraph: this.buildGraph,
       workspace: this.workspace,
     });
+    attachProjectEvidence(
+      this.projectDependencies,
+      options.dependencies.analysisCache !== undefined,
+    );
   }
 
   releaseDependencyMemos(): void {
@@ -209,6 +217,7 @@ export class AnalysisProviderSet {
   }
 
   dispose(): void {
+    closeProjectEvidence(this.projectDependencies);
     this.facts.dispose();
     this.packageArtifacts.dispose();
     this.typeEvidence.dispose();

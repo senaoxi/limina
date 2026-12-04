@@ -3,6 +3,10 @@ import {
   readAnalysisFileDigest,
   readAnalysisInput,
 } from '#utils/analysis-input';
+import {
+  type EvidenceReservation,
+  reserveEvidenceBytes,
+} from '#utils/evidence-budget';
 import { isPlainRecord } from '#utils/values';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -32,6 +36,7 @@ import {
   observeNativeFileIdentity,
 } from '../typescript-semantic/native-file-identity';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
+import { reserveProgram } from '../typescript-semantic/program-budget';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import {
   pluginResolutionsSchema,
@@ -243,126 +248,145 @@ function observeVueCompiler(
           provider: 'vue',
           role: purpose,
         });
-  const result = observeWork(
-    observer,
-    `vue-${purpose}-process`,
-    () => {
-      const result = spawnSync(process.execPath, ['-e', vueCandidateWorker], {
-        cwd: path.dirname(input.sourceConfig),
-        input: JSON.stringify({
-          vueTsc: toolchain.paths.vueTsc,
-          profile: observer !== undefined,
-          pluginRequests: plugins,
-          expectPlugin:
-            isPlainRecord(input.executionIdentity?.vueOptions) &&
-            Array.isArray(input.executionIdentity.vueOptions.plugins) &&
-            input.executionIdentity.vueOptions.plugins.length > 0,
-          generatedConfig: input.generatedConfig,
-          sourceConfig: input.sourceConfig,
-          buildInfoFile: input.parsed.options.tsBuildInfoFile,
-          files: [...input.files],
-          declarations: input.declarations,
-          admissibleDeclarations: input.admissibleDeclarations,
-          referenceInputs,
-          configs: input.configs,
-          // The mapping-only Program reads configurations. The parent still
-          // rechecks member bindings at the observation handoff.
-          coverage: isMappingOnly ? undefined : input.coverage,
-        }),
-        encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 32 * 1024 * 1024,
-      });
-      if (observer !== undefined)
-        recordCandidateProgramWork(
-          observer,
-          scope ?? observer.currentScope,
-          result.stderr,
-        );
-      input.metrics?.record({
-        name: 'bounded-program-create',
-        count: 1,
-        durationMs: performance.now() - start,
-      });
-      if (result.error || result.status !== 0)
-        throw new DeclarationObservationUnavailable(
-          `Vue declaration candidate failed: ${result.error?.message ?? result.stdout ?? result.stderr}`,
-        );
-      return result;
-    },
-    scope,
-  );
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(result.stdout);
-  } catch {
-    throw new DeclarationObservationUnavailable(
-      'Vue candidate returned invalid JSON.',
-    );
-  }
-  const parsed = observationSchema.safeParse(decoded);
-  if (!parsed.success)
-    throw new DeclarationObservationUnavailable(
-      'Invalid Vue declaration candidate observation.',
-    );
-  if (parsed.data.compilerVersion !== toolchain.tsModule.version)
-    throw new DeclarationObservationUnavailable(
-      `Vue compiler version changed during observation: expected ${toolchain.tsModule.version}, observed ${parsed.data.compilerVersion}.`,
-    );
-  if (executionInputs !== undefined) {
-    retainVuePluginResolutions(
-      executionInputs,
-      input.generatedConfig,
-      input.sourceConfig,
-      parsed.data.pluginResolutions,
-    );
-  }
-  for (const [file, expected] of parsed.data.reads) {
-    const read = () => readAnalysisFileDigest(file);
-    const digest =
-      executionInputs === undefined ? read() : executionInputs.collect(read);
-    if (digest !== expected)
-      throw new DeclarationObservationUnavailable(
-        `Vue candidate input changed during observation: ${file}`,
-      );
-  }
-  const host = withVirtualResolutionFiles(
-    observedResolutionHost(toolchain.tsModule, input.generatedConfig),
+  const program = reserveProgram(
+    input.parsed.fileNames,
     input.files,
+    isMappingOnly,
   );
-  for (const check of parsed.data.checks) {
-    const readLookup = () => {
-      switch (check.kind) {
-        case 'file': {
-          return host.fileExists(check.file);
-        }
-        case 'directory': {
-          return host.directoryExists!(check.file);
-        }
-        case 'realpath': {
-          return host.realpath!(check.file);
-        }
-        case 'directories': {
-          return host.getDirectories!(check.file);
-        }
-        default: {
-          throw new DeclarationObservationUnavailable(
-            'Unknown candidate lookup.',
+  const maxBuffer = 32 * 1024 * 1024;
+  let worker: EvidenceReservation | undefined;
+  let output: EvidenceReservation | undefined;
+  try {
+    if (program !== undefined) {
+      worker = reserveEvidenceBytes('process', 512 * 1024 ** 2);
+      output = reserveEvidenceBytes('buffer', 4 * maxBuffer);
+    }
+    const result = observeWork(
+      observer,
+      `vue-${purpose}-process`,
+      () => {
+        const result = spawnSync(process.execPath, ['-e', vueCandidateWorker], {
+          cwd: path.dirname(input.sourceConfig),
+          input: JSON.stringify({
+            vueTsc: toolchain.paths.vueTsc,
+            profile: observer !== undefined,
+            pluginRequests: plugins,
+            expectPlugin:
+              isPlainRecord(input.executionIdentity?.vueOptions) &&
+              Array.isArray(input.executionIdentity.vueOptions.plugins) &&
+              input.executionIdentity.vueOptions.plugins.length > 0,
+            generatedConfig: input.generatedConfig,
+            sourceConfig: input.sourceConfig,
+            buildInfoFile: input.parsed.options.tsBuildInfoFile,
+            files: [...input.files],
+            declarations: input.declarations,
+            admissibleDeclarations: input.admissibleDeclarations,
+            referenceInputs,
+            configs: input.configs,
+            // The mapping-only Program reads configurations. The parent still
+            // rechecks member bindings at the observation handoff.
+            coverage: isMappingOnly ? undefined : input.coverage,
+          }),
+          encoding: 'utf8',
+          timeout: 120_000,
+          maxBuffer,
+        });
+        if (observer !== undefined)
+          recordCandidateProgramWork(
+            observer,
+            scope ?? observer.currentScope,
+            result.stderr,
           );
-        }
-      }
-    };
-    const actual =
-      executionInputs === undefined
-        ? readLookup()
-        : executionInputs.collect(readLookup);
-    if (JSON.stringify(actual) !== JSON.stringify(check.value))
+        input.metrics?.record({
+          name: 'bounded-program-create',
+          count: 1,
+          durationMs: performance.now() - start,
+        });
+        if (result.error || result.status !== 0)
+          throw new DeclarationObservationUnavailable(
+            `Vue declaration candidate failed: ${result.error?.message ?? result.stdout ?? result.stderr}`,
+          );
+        return result;
+      },
+      scope,
+    );
+    output?.resize(12 * result.stdout.length + 2 * result.stderr.length);
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(result.stdout);
+    } catch {
       throw new DeclarationObservationUnavailable(
-        `Vue candidate lookup changed: ${check.file}`,
+        'Vue candidate returned invalid JSON.',
       );
+    }
+    const parsed = observationSchema.safeParse(decoded);
+    if (!parsed.success)
+      throw new DeclarationObservationUnavailable(
+        'Invalid Vue declaration candidate observation.',
+      );
+    if (parsed.data.compilerVersion !== toolchain.tsModule.version)
+      throw new DeclarationObservationUnavailable(
+        `Vue compiler version changed during observation: expected ${toolchain.tsModule.version}, observed ${parsed.data.compilerVersion}.`,
+      );
+    if (executionInputs !== undefined) {
+      retainVuePluginResolutions(
+        executionInputs,
+        input.generatedConfig,
+        input.sourceConfig,
+        parsed.data.pluginResolutions,
+      );
+    }
+    for (const [file, expected] of parsed.data.reads) {
+      const read = () => readAnalysisFileDigest(file);
+      const digest =
+        executionInputs === undefined ? read() : executionInputs.collect(read);
+      if (digest !== expected)
+        throw new DeclarationObservationUnavailable(
+          `Vue candidate input changed during observation: ${file}`,
+        );
+    }
+    const host = withVirtualResolutionFiles(
+      observedResolutionHost(toolchain.tsModule, input.generatedConfig),
+      input.files,
+    );
+    for (const check of parsed.data.checks) {
+      const readLookup = () => {
+        switch (check.kind) {
+          case 'file': {
+            return host.fileExists(check.file);
+          }
+          case 'directory': {
+            return host.directoryExists!(check.file);
+          }
+          case 'realpath': {
+            return host.realpath!(check.file);
+          }
+          case 'directories': {
+            return host.getDirectories!(check.file);
+          }
+          default: {
+            throw new DeclarationObservationUnavailable(
+              'Unknown candidate lookup.',
+            );
+          }
+        }
+      };
+      const actual =
+        executionInputs === undefined
+          ? readLookup()
+          : executionInputs.collect(readLookup);
+      if (JSON.stringify(actual) !== JSON.stringify(check.value))
+        throw new DeclarationObservationUnavailable(
+          `Vue candidate lookup changed: ${check.file}`,
+        );
+    }
+    assertCurrentMemberBindings(input.coverage);
+    return { data: parsed.data, executionEntry, toolchain };
+  } finally {
+    output?.release();
+    worker?.release();
+    program?.release();
   }
-  assertCurrentMemberBindings(input.coverage);
-  return { data: parsed.data, executionEntry, toolchain };
 }
 
 function assertCurrentMemberBindings(

@@ -1,6 +1,9 @@
 import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../../application/analysis/observability';
+import { appendVueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
+import type { NativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
 import type { ImportRecord } from '../import-analysis/records';
+import { managedOutputLookupIdentity } from '../import-graph/managed-output-provider';
 import type { NativeFileRequest } from '../typescript-semantic/native-file-requests';
 import type {
   ProjectDependency,
@@ -15,6 +18,7 @@ import { projectNativeReferenceFacts } from './native-reference-facts';
 import {
   collectProjectDependencies,
   registerNativeConfigContext,
+  withDeclarationLoading,
 } from './provider';
 import { retainReferencePurposeIndexes } from './reference-purpose-index';
 import {
@@ -40,6 +44,7 @@ type NativeReferenceDependency = Pick<
 export type ReferenceDependency = NativeReferenceDependency | ProjectDependency;
 
 export interface ReferenceGraphFacts {
+  readonly archivedEvidence?: NativeAnalysisEvidence;
   readonly declarationEvidence?: ProjectDependencyCollection['declarationEvidence'];
   readonly nativeEvidence?: ProjectDependencyCollection['nativeEvidence'];
   readonly dependencies: readonly ReferenceDependency[];
@@ -62,13 +67,30 @@ export function readReferenceGraphFacts(
   input: ProjectDependencyRequest,
 ): ReferenceGraphFacts {
   if (input.context.semanticAuthority.family !== 'typescript')
-    return adapterReferenceFacts(input);
+    return readAdapterReferenceFacts(input);
   const request = {
     ...input,
     projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(input),
   };
   const key = projectDependencyFactsKey(request);
   const memo = request.caches?.referenceFacts;
+  const previous = memo?.get(key);
+  const observer = currentProfile();
+  const replay = previous?.facts;
+  if (
+    replay &&
+    (replay.archivedEvidence ||
+      previous?.context ===
+        request.caches?.typeScriptSemanticFactsCache.get(key))
+  ) {
+    observer?.metric(
+      'graph.reference-facts.native.memo-hits',
+      ['project', observer.project(input.context.configPath)],
+      'calls',
+      1,
+    );
+    return replay;
+  }
   const retained =
     request.caches?.typeScriptSemanticFactsCache.get(key) ??
     restoreCollectionContext(request);
@@ -76,17 +98,6 @@ export function readReferenceGraphFacts(
     retained === undefined ? createCollectionContext(request) : undefined;
   const context = retained ?? fresh!;
   try {
-    const previous = memo?.get(key);
-    const observer = currentProfile();
-    if (previous?.context === context) {
-      observer?.metric(
-        'graph.reference-facts.native.memo-hits',
-        ['project', observer.project(input.context.configPath)],
-        'calls',
-        1,
-      );
-      return previous.facts;
-    }
     // The dependency-only context owns detached compiler data after collection.
     request.caches?.typeScriptSemanticFactsCache.set(key, context);
     registerNativeConfigContext(request, context);
@@ -124,6 +135,33 @@ export function readReferenceGraphFacts(
   } finally {
     fresh?.dispose();
   }
+}
+
+function readAdapterReferenceFacts(
+  input: ProjectDependencyRequest,
+): ReferenceGraphFacts {
+  const request = withDeclarationLoading(input);
+  const memo = request.caches?.referenceFacts;
+  if (
+    memo === undefined ||
+    managedOutputLookupIdentity(request.managedOutputLookup) === undefined
+  )
+    return adapterReferenceFacts(request);
+  const key = JSON.stringify([
+    getProjectSemanticCacheIdentity(request),
+    request.compilationObligationScope,
+  ]);
+  const vueIdentity = request.context.vueSemanticIdentity;
+  const previous = memo.get(key);
+  if (previous !== undefined) {
+    if (vueIdentity && previous.vueIdentity)
+      appendVueExecutionInputs(previous.vueIdentity, vueIdentity);
+    request.caches?.analysisCache?.increment('collectionReplayHits');
+    return previous.facts;
+  }
+  const facts = adapterReferenceFacts(request);
+  memo.set(key, { facts, vueIdentity });
+  return facts;
 }
 
 function adapterReferenceFacts(

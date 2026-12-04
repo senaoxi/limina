@@ -9,6 +9,7 @@ import {
   type ProjectInfo,
 } from '#core/import-graph/context';
 import type { WorkspacePackage } from '#core/workspace/actions';
+import { workflowMode } from '#utils/workflow-mode';
 import {
   type PreparedDependencyGraphProject,
   prepareDependencyGraphProjects,
@@ -19,6 +20,7 @@ import {
 } from '../core/workspace/lookup';
 import { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import { collectDependencyGraphEdges } from './edges';
+import { DependencyGraphEvidenceBinding } from './evidence-binding';
 import {
   type CollectDependencyGraphOptions,
   createNodes,
@@ -35,7 +37,7 @@ export interface DependencyGraphCollectionContext {
   outputRoots: readonly string[];
   pathIndex: WorkspaceRegionPathIndex;
   problems: string[];
-  projectDependencies: readonly PreparedDependencyGraphProject[];
+  projectDependencies: AsyncIterable<PreparedDependencyGraphProject>;
   view: DependencyGraphView;
   workspaceLookup: WorkspaceLookupIndex;
   workspacePackages: WorkspacePackage[];
@@ -136,7 +138,7 @@ async function createDependencyGraphCollectionContext(options: {
     outputRoots,
     pathIndex,
     problems: [],
-    projectDependencies: await prepareDependencyGraphProjects({
+    projectDependencies: prepareDependencyGraphProjects({
       generatedGraph: await core.buildGraph.getGraph(),
       pathIndex,
       projects,
@@ -164,15 +166,25 @@ export async function collectDependencyGraph(
       core,
       view: normalizeDependencyGraphView(options.view),
     });
-    collectDependencyGraphEdges(context);
-    throwGraphProblems(context.problems);
-    return {
-      edges: sortEdges(context.edgesByKey.values().toArray()),
-      nodes: createNodes(config, context.workspacePackages),
-      rootDir: '.',
-      schemaVersion: 1,
-      view: context.view,
-    };
+    const binding =
+      workflowMode() === 'active'
+        ? new DependencyGraphEvidenceBinding(context)
+        : undefined;
+    try {
+      await collectDependencyGraphEdges(context, binding);
+      throwGraphProblems(context.problems);
+      const graph: DependencyGraphDocument = {
+        edges: sortEdges(context.edgesByKey.values().toArray()),
+        nodes: createNodes(config, context.workspacePackages),
+        rootDir: '.',
+        schemaVersion: 1,
+        view: context.view,
+      };
+      binding?.assertBound(graph);
+      return graph;
+    } finally {
+      binding?.dispose();
+    }
   } finally {
     if (ownsCore) core.dispose();
   }

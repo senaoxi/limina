@@ -7,6 +7,7 @@ import {
   nativeDependencyTarget,
 } from './checker-ownership-fact-qualification';
 import { createActualMembershipIndex } from './checker-ownership-membership';
+import { lockedOwnershipFacts } from './checker-ownership-pages';
 import type { TypeConfigOwnershipState } from './checker-ownership-types';
 import {
   readImplicitReferences,
@@ -43,7 +44,8 @@ function formatRejectedReference(
 function compilerReferenceProblems(options: PromotionConstraints): string[] {
   const { config, discovery, nonBuild } = options;
   const membership = createActualMembershipIndex(discovery.projectByConfigPath);
-  const { dependencyFacts, typeConfigs } = discovery.plan;
+  const { typeConfigs } = discovery.plan;
+  const dependencyFacts = lockedOwnershipFacts(discovery.plan);
   return dependencyFacts.flatMap((fact) => {
     const from = fact.consumerConfigPath;
     if (!isBuildOwner(typeConfigs.get(from))) return [];

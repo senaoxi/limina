@@ -111,10 +111,18 @@ class RecordTableWriter {
     if (Array.isArray(value)) return value.map((item) => this.value(item));
     if (!isPlainRecord(value)) throw new Error('Non-JSON cache record.');
     // Keep property order: condition maps and raw references are ordered inputs.
-    const fields: RecordFields = ['object'];
-    for (const [key, item] of Object.entries(value)) {
-      if (item !== undefined) fields.push(key, this.value(item));
+    const properties = Object.entries(value);
+    const fields: RecordFields = Array.from({
+      length: 1 + 2 * properties.length,
+    });
+    fields[0] = 'object';
+    let length = 1;
+    for (const [key, item] of properties) {
+      if (item === undefined) continue;
+      fields[length++] = key;
+      fields[length++] = this.value(item);
     }
+    fields.length = length;
     return fields;
   }
   value(value: unknown): RecordReference {

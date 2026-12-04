@@ -3,6 +3,15 @@ interface AnalysisRecordOrigin {
   id: string;
 }
 
+const ledgers = new WeakMap<object, Record<string, unknown>>();
+
+export function bindAnalysisLedger(
+  table: object,
+  rows: Record<string, unknown>,
+): void {
+  ledgers.set(table, rows);
+}
+
 const origins = new WeakMap<object, AnalysisRecordOrigin>();
 const tables = new WeakMap<object, symbol>();
 const readers = new WeakMap<object, (id: string) => unknown>();
@@ -37,6 +46,8 @@ export function isAnalysisRecord<T>(
   value: T,
 ): boolean {
   if (table === undefined || value === undefined) return false;
+  const ledger = ledgers.get(table);
+  if (ledger && Object.hasOwn(ledger, id)) return ledger[id] === value;
   if (value !== null && typeof value === 'object') {
     const origin = origins.get(value);
     if (

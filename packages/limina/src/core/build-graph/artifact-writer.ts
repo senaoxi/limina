@@ -1,9 +1,19 @@
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import type { BoundArtifactByteSource } from '../../domain/artifacts/content';
 import type {
   ArtifactKind,
+  ArtifactPlan,
   GeneratedArtifact,
 } from '../../domain/artifacts/plan';
+import {
+  bindVirtualFileSources,
+  copyVirtualFiles,
+  hasVirtualFileOverlay,
+  type VirtualFileSource,
+} from '../../domain/artifacts/virtual-files';
+import { reserveEvidenceBytes } from '../../utils/evidence-budget';
+import { artifactDigest, readArtifactBytes } from './artifact-file-bytes';
 import { generatedManifestPath } from './generated/paths';
 import { stringifyJson } from './problems';
 import type { GeneratedGraphWriteContext } from './types';
@@ -74,4 +84,99 @@ export async function writeGeneratedContent(options: {
   if (status !== 'unchanged') {
     options.context.changed = true;
   }
+}
+
+function readGeneratedByteSource(source: BoundArtifactByteSource): string {
+  const reservation = reserveEvidenceBytes('decode', 0);
+  try {
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+    let content = '';
+    const read = function* () {
+      for (const chunk of source.chunks()) {
+        const units =
+          typeof chunk === 'string' ? chunk.length : chunk.byteLength;
+        reservation.resize((content.length + units + 3) * 4);
+        content +=
+          typeof chunk === 'string'
+            ? chunk
+            : decoder.decode(chunk, { stream: true });
+        yield chunk;
+      }
+    };
+    source.verify(read());
+    return content + decoder.decode();
+  } finally {
+    reservation.release();
+  }
+}
+
+interface GeneratedFileSource extends VirtualFileSource {
+  readonly bytes: BoundArtifactByteSource;
+}
+
+const stagedFileSources = new WeakMap<GeneratedArtifact, GeneratedFileSource>();
+
+export function stageGeneratedByteSource(options: {
+  context: GeneratedGraphWriteContext;
+  filePath: string;
+  source: BoundArtifactByteSource;
+  digest: string;
+}): void {
+  const { context, filePath, source, digest } = options;
+  let status: 'create' | 'unchanged' | 'update';
+  if (existsSync(filePath)) {
+    status =
+      artifactDigest(readArtifactBytes(filePath)) === digest
+        ? 'unchanged'
+        : 'update';
+  } else {
+    status = 'create';
+  }
+  context.expectedFiles.add(filePath);
+  context.files.set(filePath, '');
+  const artifact: GeneratedArtifact = {
+    byteSource: source,
+    get content() {
+      return readGeneratedByteSource(source);
+    },
+    kind: getGeneratedArtifactKind(filePath),
+    origin: { domain: 'declaration-build' },
+    path: filePath,
+  };
+  stagedFileSources.set(artifact, {
+    bytes: source,
+    digest,
+    read: () => readGeneratedByteSource(source),
+  });
+  context.changes.push({ artifact, status });
+  context.changed ||= status !== 'unchanged';
+}
+
+export function copyGeneratedFiles(
+  files: ReadonlyMap<string, string>,
+  plan?: ArtifactPlan,
+): Map<string, string> {
+  const values = copyVirtualFiles(files);
+  if (plan === undefined || hasVirtualFileOverlay(files)) return values;
+  const sources = new Map<string, VirtualFileSource>();
+  for (const change of plan.changes) {
+    if (change.status === 'delete') {
+      sources.delete(change.path);
+      continue;
+    }
+    const artifact = change.artifact;
+    const bytes = artifact.byteSource;
+    if (bytes === undefined || !values.has(artifact.path)) {
+      sources.delete(artifact.path);
+      continue;
+    }
+    const staged = stagedFileSources.get(artifact);
+    sources.set(
+      artifact.path,
+      staged?.bytes === bytes
+        ? staged
+        : { read: () => readGeneratedByteSource(bytes) },
+    );
+  }
+  return sources.size === 0 ? values : bindVirtualFileSources(values, sources);
 }

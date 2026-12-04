@@ -170,7 +170,7 @@ function withSyncPhase<T>(
 
 export async function prepareCheckerOwnership(
   options: CheckerOwnershipOptions,
-): Promise<() => CheckerSelectionResolution> {
+): Promise<CheckerSelectionResolution> {
   const observer = currentProfile();
   const scoped = {
     ...options,
@@ -185,13 +185,13 @@ export async function prepareCheckerOwnership(
         discoverCheckerOwnership(scoped),
       ),
   );
-  return () => resolveCheckerOwnership(scoped, discovery);
+  return resolveCheckerOwnership(scoped, discovery);
 }
 
-function resolveCheckerOwnership(
+async function resolveCheckerOwnership(
   options: CheckerOwnershipOptions,
   discovery: CheckerOwnershipDiscovery,
-): CheckerSelectionResolution {
+): Promise<CheckerSelectionResolution> {
   const observer = currentProfile();
   discovery.collectionProblems ??= [];
   deferOwnershipProblems(discovery, () =>
@@ -206,7 +206,7 @@ function resolveCheckerOwnership(
       options.projectDependencyCaches,
       discovery.ambiguities ?? [],
     );
-  withSyncPhase(options.onPhase, 'dependency-analysis', () =>
+  await withAsyncPhase(options.onPhase, 'dependency-analysis', () =>
     collectFrozenDependencyFacts(options, discovery),
   );
   if (options.projectDependencyCaches)
@@ -284,10 +284,10 @@ export function finalizeLockedOwnership(options: {
   });
 }
 
-function collectFrozenDependencyFacts(
+async function collectFrozenDependencyFacts(
   options: CheckerOwnershipOptions,
   discovery: CheckerOwnershipDiscovery,
-): void {
+): Promise<void> {
   const collect = () =>
     collectCheckerDependencyFacts({
       config: options.config,
@@ -297,12 +297,12 @@ function collectFrozenDependencyFacts(
     });
   const observer = currentProfile();
   if (observer === undefined) {
-    discovery.collectionProblems!.push(...collect());
+    discovery.collectionProblems!.push(...(await collect()));
     return;
   }
   const work = observer.start('locked-dependency-analysis');
   try {
-    const problems = observer.inWork(work, collect);
+    const problems = await observer.inWork(work, collect);
     observer.finish(work);
     discovery.collectionProblems!.push(...problems);
   } catch (error) {

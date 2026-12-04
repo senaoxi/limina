@@ -10,6 +10,7 @@ import type {
   SourceConfigCoverageIndex,
 } from '../../domain/analysis/native-coverage';
 import type { ReferenceDependency } from '../project-dependencies/reference-facts';
+import { declarationDecisionInputs } from '../project-dependencies/reference-purpose-index';
 import { deriveCompilerCoverage } from '../typescript-semantic/compiler-coverage';
 import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import {
@@ -65,7 +66,7 @@ export function collectDeclarationContextDecisions(options: {
         observeNativeFileIdentity(file, index?.inputVersion ?? 'unavailable'),
       );
   const observations: DeclarationObservation[] = (
-    evidence?.declarations ?? []
+    evidence ? declarationDecisionInputs(evidence) : []
   ).filter(
     (item) =>
       item.contextId === contextId &&

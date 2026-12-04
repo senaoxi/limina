@@ -1,9 +1,20 @@
+import {
+  type EvidenceReservation,
+  reserveEvidenceBytes,
+  residentSnapshotRoom,
+} from '#utils/evidence-budget';
 import { readAnalysisRecord } from './analysis-record-origin';
+import {
+  type CompressedEvidencePage,
+  compressEvidenceBytes,
+  expandEvidenceBytes,
+} from './compressed-evidence-page';
 import type { AnalysisSnapshot, CaptureStoredStartup } from './contracts';
 import {
-  type AnalysisPageKeys,
-  PagedAnalysisRecords,
-} from './paged-analysis-records';
+  currentEvidenceSpool,
+  retainEvidenceReservation,
+} from './evidence-scope';
+import { PagedAnalysisRecords } from './paged-analysis-records';
 import {
   freezeStoredAnalysisRecords,
   markStoredSnapshot,
@@ -43,12 +54,6 @@ function lookup(
   return records;
 }
 
-function pageKeys(rows: SnapshotRecordGroups): AnalysisPageKeys {
-  return Object.fromEntries(
-    snapshotGroups.map((group) => [group, Object.keys(rows[group])]),
-  );
-}
-
 function hasValidPages(
   scopes: Iterable<Scope>,
   read: (scope: Scope) => SnapshotRecordGroups,
@@ -59,7 +64,7 @@ function hasValidPages(
   const outside: Scope[] = [];
   for (const scope of scopes) {
     const rows = scope === null ? ledger : read(scope);
-    pages.register(scope, pageKeys(rows));
+    pages.registerStored(scope, rows);
     startup?.collect(rows, ledger.inputs);
     let hasOutsideLookup = false;
     const available = lookup((group, id) => {
@@ -101,7 +106,10 @@ export function openStoredAnalysisSnapshot(
 
   // A concurrent publisher can delete the previous generation after opening.
   // Keep owned compressed bytes for later decoding and release the disk reader.
-  const captured = new Map<string, Buffer>();
+  const captured = new Map<string, Buffer | CompressedEvidencePage>();
+  let envelopeBytes = 0;
+  let residentBytes = 0;
+  let credit: EvidenceReservation | undefined;
   let readStorage: typeof read | undefined = read;
   const source = analysisBlockReader(
     value,
@@ -109,9 +117,40 @@ export function openStoredAnalysisSnapshot(
       if (reference.kind === 'pool' || reference.scope === null)
         return readStorage!(reference);
       const prior = captured.get(reference.digest);
-      if (prior !== undefined) return prior;
-      const bytes = Buffer.from(readStorage!(reference));
-      captured.set(reference.digest, bytes);
+      if (prior !== undefined)
+        return Buffer.isBuffer(prior)
+          ? prior
+          : expandEvidenceBytes(prior, (raw) => raw);
+      if (readStorage === undefined)
+        throw new Error('Stored analysis pages are closed.');
+      const bytes = readStorage(reference);
+      if (bytes.length !== reference.bytes)
+        throw new Error('Analysis block content changed.');
+      const spool = currentEvidenceSpool();
+      envelopeBytes += bytes.length;
+      if (spool === undefined)
+        captured.set(reference.digest, Buffer.from(bytes));
+      else {
+        const room = residentSnapshotRoom(envelopeBytes);
+        const page = compressEvidenceBytes(
+          bytes,
+          bytes.length <= room ? undefined : spool,
+        );
+        if (Buffer.isBuffer(page.bytes)) {
+          const capacity = page.bytes.buffer.byteLength;
+          if (capacity > room) {
+            captured.set(reference.digest, {
+              ...page,
+              bytes: spool.write(page.bytes),
+            });
+            return bytes;
+          }
+          credit ??= reserveEvidenceBytes('buffer', 0);
+          residentBytes += capacity;
+          credit.resize(residentBytes);
+        }
+        captured.set(reference.digest, page);
+      }
       return bytes;
     },
     options,
@@ -121,12 +160,36 @@ export function openStoredAnalysisSnapshot(
     parseStoredSnapshotRecords(source.read(blocks.get(scope)!));
   const pages = new PagedAnalysisRecords(load);
   const startup = options?.captureStartup && new SnapshotStartupRecords();
-  if (!hasValidPages(blocks.keys(), load, pages, startup)) return undefined;
-  readStorage = undefined;
-  const snapshot = markStoredSnapshot(
-    pages.snapshot(root, freezeStoredAnalysisRecords),
-  );
-  if (startup !== undefined)
-    options?.captureStartup?.({ snapshot, ...startup });
-  return snapshot;
+  let isOpen = false;
+  try {
+    if (!hasValidPages(blocks.keys(), load, pages, startup)) return undefined;
+    readStorage = undefined;
+    const snapshot = markStoredSnapshot(
+      pages.snapshot(root, freezeStoredAnalysisRecords),
+    );
+    if (startup !== undefined)
+      options?.captureStartup?.({ snapshot, ...startup });
+    if (credit !== undefined) retainSnapshotPages(credit, captured);
+    isOpen = true;
+    return snapshot;
+  } finally {
+    readStorage = undefined;
+    if (!isOpen) {
+      captured.clear();
+      credit?.release();
+    }
+  }
+}
+
+function retainSnapshotPages(
+  credit: EvidenceReservation,
+  pages: Map<string, Buffer | CompressedEvidencePage>,
+): void {
+  retainEvidenceReservation({
+    resize: (bytes) => credit.resize(bytes),
+    release() {
+      pages.clear();
+      credit.release();
+    },
+  });
 }

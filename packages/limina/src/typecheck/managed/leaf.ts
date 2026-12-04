@@ -32,7 +32,8 @@ type ParsedProject = ReturnType<BuildAdapter['parseProjectConfig']>;
 interface LeafPreparation {
   adapter: BuildAdapter;
   parsed: ParsedProject;
-  parsedProof: ParsedConfigProof;
+  configDependencies: ParsedConfigProof['configDependencies'];
+  projectReferences: ParsedConfigProof['parsed']['projectReferences'];
 }
 
 function requireBuildAdapter(checker: ResolvedCheckerConfig): BuildAdapter {
@@ -65,7 +66,12 @@ function prepareLeafProject(options: {
     projectRootDir: options.projectRootDir,
   });
   assertNoOutFile(parsed);
-  return { adapter, parsed, parsedProof };
+  return {
+    adapter,
+    parsed,
+    configDependencies: parsedProof.configDependencies,
+    projectReferences: parsedProof.parsed.projectReferences,
+  };
 }
 
 function getBuildInfoFile(parsed: ParsedProject): string | undefined {
@@ -107,11 +113,10 @@ function removeBuildInfoFromProjection(
 function createEffectiveOptionsFingerprint(
   preparation: LeafPreparation,
 ): string {
-  const references = preparation.parsedProof.parsed.projectReferences;
   return hashValue({
     adapterExtensions: preparation.parsed.extensions,
     compilerOptions: preparation.parsed.options,
-    projectReferences: references?.map((reference) =>
+    projectReferences: preparation.projectReferences?.map((reference) =>
       normalizeAbsolutePath(reference.path),
     ),
   });
@@ -149,7 +154,7 @@ function createLeafResult(options: {
       requiresFullCheck: options.requiresFullCheck,
       tsBuildInfoFile: options.tsBuildInfoFile,
     }),
-    configDependencies: [...options.preparation.parsedProof.configDependencies],
+    configDependencies: [...options.preparation.configDependencies],
     effectiveOptionsFingerprint: createEffectiveOptionsFingerprint(
       options.preparation,
     ),
@@ -191,7 +196,7 @@ export async function proveLeafMutation(options: {
     configPath: options.configPath,
     emitProjection: preparation.adapter.emitProjection,
     fileNames: preparation.parsed.fileNames,
-    projectReferences: preparation.parsedProof.parsed.projectReferences,
+    projectReferences: preparation.projectReferences,
   });
   const expectedDeclarations = options.expectedDeclarationOutputs ?? [];
   for (const output of expectedDeclarations)

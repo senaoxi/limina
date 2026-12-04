@@ -68,6 +68,13 @@ function freezeSnapshot<T>(value: T): T {
 
 const publishedEvidence = new WeakSet<ProjectDependencyEvidence>();
 
+export function restoreDependencyEvidence(
+  evidence: ProjectDependencyEvidence,
+): void {
+  freezeSnapshot(evidence);
+  publishedEvidence.add(evidence);
+}
+
 export function cloneDependencyEvidence(
   evidence: ProjectDependencyEvidence,
 ): ProjectDependencyEvidence {

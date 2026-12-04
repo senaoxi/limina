@@ -1,7 +1,18 @@
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
-import type { NativeRequest } from '../../domain/analysis/native-evidence';
+import type { DeclarationCompilationEvidence } from '../../domain/analysis/declaration-governance';
+import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
+import {
+  compressedEvidencePage,
+  type CompressedEvidencePage,
+  decodeEvidencePage,
+} from '../analysis-cache/compressed-evidence-page';
+import { currentEvidenceSpool } from '../analysis-cache/evidence-scope';
+import type { ArchivedOwnershipFact } from '../build-graph/checker-ownership-pages';
 import { coreWorkId } from '../build-graph/core-collection-run';
+import type { NativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
+import { restoreArchivedFact } from '../build-graph/native-archive-facts';
+import { nativeDeclarationObservations } from '../declaration-governance/evidence';
 import { createImportRecordIdentity } from '../typescript-semantic/import-record';
 import type { ProjectDependencyCollection } from './contracts';
 import type {
@@ -38,7 +49,6 @@ interface ReferencePurposeIndexes {
     readonly dependencies: readonly DependencyRow[];
     readonly observations: readonly IndexedOccurrence<Observation>[];
     readonly unresolved: readonly IndexedOccurrence<Unresolved>[];
-    readonly nativeRequests: readonly IndexedOccurrence<NativeRequest>[];
   };
 }
 
@@ -192,18 +202,10 @@ function buildAuditIndex(
         : nativeBinding(native),
     );
   });
-  const nativeRequests = (facts.nativeEvidence?.requests ?? []).map((request) =>
-    occurrence(request, workId, originalSeq++, {
-      contextId: request.consumerContextId,
-      requestId: request.id,
-      provenance: request.origin.source,
-    }),
-  );
   return Object.freeze({
     dependencies,
     observations: Object.freeze(observations),
     unresolved: Object.freeze(unresolved),
-    nativeRequests: Object.freeze(nativeRequests),
   });
 }
 
@@ -262,6 +264,175 @@ export function retainReferencePurposeIndexes(
       );
     shadowComparison('reference-purpose-index', false);
   }
+}
+
+type SupportRows = Pick<
+  ReferencePurposeIndexes['audit'],
+  'dependencies' | 'unresolved'
+>;
+
+interface StoredSupport extends SupportRows {
+  readonly coloring: readonly number[];
+  readonly ownership: readonly ArchivedOwnershipFact[];
+  readonly origins?: DeclarationCompilationEvidence['requestOrigins'];
+}
+
+type Declarations = DeclarationCompilationEvidence['declarations'];
+const decisionInputs = new WeakMap<
+  DeclarationCompilationEvidence,
+  Declarations
+>();
+
+export function declarationDecisionInputs(
+  evidence: DeclarationCompilationEvidence,
+): Declarations {
+  return decisionInputs.get(evidence) ?? evidence.declarations;
+}
+
+function deferredInventory(
+  evidence: DeclarationCompilationEvidence,
+  page: CompressedEvidencePage,
+  entry: NativeAnalysisEvidence,
+  eligible?: Declarations,
+): DeclarationCompilationEvidence {
+  let origins: DeclarationCompilationEvidence['requestOrigins'] | undefined;
+  let declarations = eligible ? undefined : evidence.declarations;
+  const archived = Object.freeze({
+    ...evidence,
+    get declarations() {
+      return (declarations ??= freezeNativeData(
+        nativeDeclarationObservations(entry.snapshot),
+      ));
+    },
+    get requestOrigins() {
+      if (origins === undefined) {
+        const data = decodeEvidencePage<StoredSupport>(page);
+        if (data.origins === undefined)
+          throw new Error('Missing archived declaration request inventory.');
+        origins = freezeNativeData(data.origins);
+      }
+      return origins;
+    },
+  });
+  if (eligible) decisionInputs.set(archived, eligible);
+  return archived;
+}
+
+export function archiveReferenceIndexes(
+  source: ReferenceGraphFacts,
+  target: ReferenceGraphFacts,
+  ownership: readonly ArchivedOwnershipFact[],
+  eligible?: Declarations,
+): {
+  readonly facts: ReferenceGraphFacts;
+  readOwnership?: () => readonly ArchivedOwnershipFact[];
+} {
+  const indexes = activeReferencePurposeIndexes(source)!;
+  const { promotion, buildColoring, declarationReference, audit } = indexes;
+  if (
+    currentEvidenceSpool() === undefined ||
+    (eligible === undefined &&
+      audit.dependencies.length === promotion.length &&
+      ownership.length === 0 &&
+      audit.unresolved.length === 0)
+  ) {
+    purposeIndexes.set(target, indexes);
+    return { facts: target };
+  }
+  const owned = new Set(promotion);
+  const support: StoredSupport = {
+    coloring: buildColoring.map((row) => row.key.originalSeq),
+    ownership,
+    origins: target.declarationEvidence?.requestOrigins,
+    dependencies: audit.dependencies.filter((row) => !owned.has(row)),
+    unresolved: audit.unresolved,
+  };
+  const page = compressedEvidencePage(support);
+  const observations = audit.observations;
+  const retained = {
+    archivedEvidence: target.archivedEvidence,
+    declarationEvidence:
+      target.declarationEvidence &&
+      deferredInventory(
+        target.declarationEvidence,
+        page,
+        target.archivedEvidence!,
+        eligible,
+      ),
+    failures: target.failures,
+    referenceInputs: target.referenceInputs,
+    observations: target.observations,
+  };
+  return {
+    readOwnership: ownership.length === 0 ? undefined : ownershipReader(page),
+    get facts() {
+      let complete: ReturnType<typeof readSupportRows> | undefined;
+      const read = () => (complete ??= readSupportRows(page, promotion));
+      const facts: ReferenceGraphFacts = {
+        ...retained,
+        get ownershipInputs() {
+          return read().buildColoring.map((row) => row.value);
+        },
+        get dependencies() {
+          return read().dependencies.map((row) => row.value);
+        },
+        get unresolvedNativeRecords() {
+          return read().unresolved.map((row) => row.value);
+        },
+      };
+      purposeIndexes.set(
+        facts,
+        Object.freeze({
+          promotion,
+          get buildColoring() {
+            return read().buildColoring;
+          },
+          declarationReference,
+          scheduleCandidate: Object.freeze({
+            sourceProjection: declarationReference,
+            get consumerView() {
+              return read().dependencies;
+            },
+          }),
+          audit: Object.freeze({
+            observations,
+            get unresolved() {
+              return read().unresolved;
+            },
+            get dependencies() {
+              return read().dependencies;
+            },
+          }),
+        }),
+      );
+      return facts;
+    },
+  };
+}
+
+function ownershipReader(page: CompressedEvidencePage) {
+  return () => decodeEvidencePage<StoredSupport>(page).ownership;
+}
+
+function readSupportRows(
+  page: CompressedEvidencePage,
+  owned: readonly DependencyRow[],
+) {
+  const data = decodeEvidencePage<StoredSupport>(page);
+  const support = restoreArchivedFact(
+    { dependencies: data.dependencies, unresolved: data.unresolved },
+    new WeakMap(),
+  );
+  const dependencies: DependencyRow[] = [];
+  for (const rows of [owned, support.dependencies])
+    for (const row of rows) dependencies[row.key.originalSeq] = row;
+  return {
+    dependencies: Object.freeze(dependencies),
+    unresolved: support.unresolved,
+    buildColoring: Object.freeze(
+      data.coloring.map((position) => dependencies[position]!),
+    ),
+  };
 }
 
 export function activeReferencePurposeIndexes(

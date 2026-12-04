@@ -71,30 +71,26 @@ function processCollectedImport(options: {
 
 export function addSourceImportProblems(
   options: SourceImportOptions & {
-    projectFacts: ReadonlyMap<string, SourceProjectFacts>;
-    sourceProjectEntries: SourceProjectEntry[];
+    facts: SourceProjectFacts;
+    entry: SourceProjectEntry;
   },
 ): void {
-  for (const { project } of options.sourceProjectEntries) {
-    const facts = options.projectFacts.get(project.configPath);
-    if (facts === undefined) {
-      throw new Error(
-        `Missing prepared import facts for source-check project ${project.configPath}.`,
-      );
-    }
-    for (const imports of [
-      facts.runtime.dependencies,
-      facts.runtime.observations,
-    ]) {
-      for (const collected of imports) {
-        if (!('importRecord' in collected)) continue;
-        processCollectedImport({
-          base: options,
-          collected,
-          project,
-          resourceFacts: facts.resources,
-        });
-      }
+  const {
+    entry: { project },
+    facts,
+  } = options;
+  for (const imports of [
+    facts.runtime.dependencies,
+    facts.runtime.observations,
+  ]) {
+    for (const collected of imports) {
+      if (!('importRecord' in collected)) continue;
+      processCollectedImport({
+        base: options,
+        collected,
+        project,
+        resourceFacts: facts.resources,
+      });
     }
   }
 }

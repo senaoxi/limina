@@ -48,6 +48,11 @@ interface QueryOptions {
 }
 
 type ResolutionRejection = string | { dependency: InputDependency };
+type FileQueries = Map<string, Set<string>>;
+interface StoredFileQueries {
+  keys: string[];
+  ends: number[];
+}
 
 function plainResolution(
   raw: unknown,
@@ -96,7 +101,8 @@ function resolutionOwners(
 export class ResolutionQueries {
   readonly #options: QueryOptions;
   readonly #lookupPaths = new Map<string, string>();
-  readonly #byContext = new Map<string, Map<string, Set<string>>>();
+  readonly #byContext = new Map<string, FileQueries | StoredFileQueries>();
+  readonly #exposed = new WeakSet<FileQueries>();
   readonly records: Record<string, ResolutionRecord>;
   readonly retained: Set<string> = new Set<string>();
   constructor(options: QueryOptions) {
@@ -104,9 +110,24 @@ export class ResolutionQueries {
     this.records = options.records ?? {};
   }
 
+  #files(contextId: string): FileQueries | undefined {
+    const stored = this.#byContext.get(contextId);
+    if (stored === undefined || stored instanceof Map) return stored;
+    const files: FileQueries = new Map();
+    let start = 0;
+    for (const end of stored.ends) {
+      files.set(
+        stored.keys[start]!,
+        new Set(stored.keys.slice(start + 1, end)),
+      );
+      start = end;
+    }
+    this.#byContext.set(contextId, files);
+    return files;
+  }
+
   #subscribe(contextId: string, file: string, id: string): void {
-    const files =
-      this.#byContext.get(contextId) ?? new Map<string, Set<string>>();
+    const files = this.#files(contextId) ?? new Map<string, Set<string>>();
     const queries = files.get(file) ?? new Set<string>();
     queries.add(id);
     files.set(file, queries);
@@ -270,16 +291,35 @@ export class ResolutionQueries {
     });
   }
 
+  complete(contextIds: readonly string[]): void {
+    this.#lookupPaths.clear();
+    for (const contextId of contextIds) {
+      const files = this.#byContext.get(contextId);
+      if (!(files instanceof Map) || this.#exposed.has(files)) continue;
+      const keys: string[] = [];
+      const ends: number[] = [];
+      for (const [file, ids] of files) {
+        keys.push(file);
+        for (const id of ids) keys.push(id);
+        ends.push(keys.length);
+      }
+      this.#byContext.set(contextId, { keys, ends });
+    }
+  }
+
   evict(id: string): void {
     const record = this.records[id];
     if (record !== undefined)
-      this.#byContext.get(record.contextId)?.get(record.file)?.delete(id);
+      this.#files(record.contextId)?.get(record.file)?.delete(id);
     delete this.records[id];
     this.retained.delete(id);
   }
 
   byFile(contextId: string): Map<string, Set<string>> {
-    return this.#byContext.get(contextId) ?? new Map();
+    const files = this.#files(contextId);
+    if (files === undefined) return new Map();
+    this.#exposed.add(files);
+    return files;
   }
 
   restore(id: string, record: ResolutionRecord): void {

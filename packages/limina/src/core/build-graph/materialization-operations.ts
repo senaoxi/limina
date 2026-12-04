@@ -1,5 +1,5 @@
 import { compareCodeUnits } from '#utils/collections';
-import { readFile, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { performAtomicJsonWrite } from '../../check-reporting/atomic-write-operation';
 import {
   assertArtifactPathLexicallyContained,
@@ -14,6 +14,8 @@ import {
   type ArtifactPlan,
   createMaterializationRevision,
 } from '../../domain/artifacts/plan';
+import { reserveEvidenceBytes } from '../../utils/evidence-budget';
+import { readArtifactBytes } from './artifact-file-bytes';
 import type { MaterializeGeneratedArtifactPlanOptions } from './materializer';
 
 function isGeneratedManifestChange(change: ArtifactChange): boolean {
@@ -107,17 +109,47 @@ async function applyWriteChange(
   });
   await options.beforeMutation?.(change);
   recordMutation(options, change.status);
+  const { artifact } = change;
+  const source = artifact.byteSource;
+  if (source !== undefined) {
+    source.assertCurrent?.();
+    const reservation = reserveEvidenceBytes('disk', 0);
+    try {
+      await performAtomicJsonWrite({
+        namespace,
+        options: {
+          writePayload: async (handle) => {
+            let bytes = 0;
+            for (const chunk of source.chunks()) {
+              bytes +=
+                typeof chunk === 'string'
+                  ? Buffer.byteLength(chunk)
+                  : chunk.byteLength;
+              reservation.resize(bytes);
+              await handle.writeFile(chunk);
+            }
+          },
+          verifyTemporary: (path) => source.verify(readArtifactBytes(path)),
+        },
+        targetPath: artifact.path,
+        value: undefined,
+      });
+    } finally {
+      reservation.release();
+    }
+    return;
+  }
   await performAtomicJsonWrite({
     namespace,
     options: {
       appendNewline: false,
       serialize: () =>
-        typeof change.artifact.content === 'string'
-          ? change.artifact.content
-          : Buffer.from(change.artifact.content).toString(),
+        typeof artifact.content === 'string'
+          ? artifact.content
+          : Buffer.from(artifact.content).toString(),
     },
-    targetPath: change.artifact.path,
-    value: change.artifact.content,
+    targetPath: artifact.path,
+    value: artifact.content,
   });
 }
 
@@ -235,7 +267,7 @@ export async function writeTargetArtifacts(options: {
   }
 }
 
-async function readDesiredEntries(options: {
+function readDesiredEntries(options: {
   namespace: LiminaArtifactNamespace;
   plan: ArtifactPlan;
   targetArtifacts: Map<string, TargetArtifact>;
@@ -248,9 +280,11 @@ async function readDesiredEntries(options: {
         `Generated-artifact plan is missing desired content for ${relativePath}.`,
       );
     }
-    const content = await readFile(
-      resolveArtifactNamespaceRelativePath(options.namespace, relativePath),
+    const path = resolveArtifactNamespaceRelativePath(
+      options.namespace,
+      relativePath,
     );
+    const content = { chunks: () => readArtifactBytes(path) };
     entries.push({ content, path: relativePath });
   }
   return entries;
@@ -261,7 +295,7 @@ export async function verifyDesiredTree(options: {
   plan: ArtifactPlan;
   targetArtifacts: Map<string, TargetArtifact>;
 }): Promise<void> {
-  const entries = await readDesiredEntries(options);
+  const entries = readDesiredEntries(options);
   if (createMaterializationRevision(entries) === options.plan.desiredRevision) {
     return;
   }

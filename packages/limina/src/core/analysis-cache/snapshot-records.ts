@@ -8,14 +8,11 @@ import type {
   StoredSnapshotStartup,
 } from './contracts';
 import { ANALYSIS_ADAPTER, ANALYSIS_SCHEMA } from './contracts';
+import { currentEvidenceSpool } from './evidence-scope';
 import type { NativeAnalysisCache } from './native-cache';
 import { PagedAnalysisRecords } from './paged-analysis-records';
 import type { CacheOrigin } from './profile-decisions';
-import {
-  type PackedInvocationData,
-  packInvocationData,
-  unpackInvocationData,
-} from './project-row-page';
+import { type InvocationAnchors, InvocationPage } from './project-row-page';
 import { currentSnapshotScopes } from './snapshot-reachability';
 import {
   cloneAnalysisRecords,
@@ -113,11 +110,12 @@ export type SnapshotPublication = Pick<
 
 export function snapshotPublication(
   cache: NativeAnalysisCache,
+  borrowed?: InvocationAnchors,
 ): SnapshotPublication {
   return {
     header: snapshotHeader(cache),
     configModules: cache.configModules,
-    ...currentSnapshotScopes(cache),
+    ...currentSnapshotScopes(cache, borrowed),
   };
 }
 
@@ -126,16 +124,20 @@ export function invocationSnapshot(
   cache: NativeAnalysisCache,
   captureStartup?: CaptureStoredStartup,
 ): AnalysisSnapshot {
-  const source = snapshotPublication(cache);
+  const borrowed: InvocationAnchors | undefined =
+    currentEvidenceSpool() && new Map();
+  const source = snapshotPublication(cache, borrowed);
   const startup = captureStartup && new SnapshotStartupRecords();
-  const pages = new Map<string | null, PackedInvocationData>();
-  const records = new PagedAnalysisRecords((scope) =>
-    unpackInvocationData(pages.get(scope)!),
+  const pages = new Map<string | null, InvocationPage>();
+  const records = new PagedAnalysisRecords(
+    (scope) => pages.get(scope)!.read(),
+    (scope, rows) => pages.get(scope)!.publish(rows),
   );
   for (const scope of [...source.projectScopes, null]) {
     const rows = cloneAnalysisRecords(source.readScope(scope), true);
     startup?.collect(rows);
-    pages.set(scope, packInvocationData(rows));
+    pages.set(scope, new InvocationPage(rows, borrowed));
+    borrowed?.clear();
     records.register(
       scope,
       Object.fromEntries(

@@ -20,7 +20,10 @@ import {
   type DeclarationContextProjection,
 } from './declaration-context-decisions';
 import { addDeclarationContextReferences } from './declaration-context-references';
-import { retainNativeAnalysis } from './native-analysis-evidence';
+import {
+  retainNativeAnalysis,
+  retainNativeEntry,
+} from './native-analysis-evidence';
 import { recordRequestGovernanceProblems } from './native-governance';
 import type {
   ReferenceImportContext,
@@ -103,6 +106,7 @@ function addProjectDependencyFailures(options: {
     options.context.projectDependencyCaches,
     options.project.configPath,
     collection.nativeEvidence,
+    collection.archivedEvidence,
   );
   if (options.context.analysis && collection.declarationEvidence)
     (options.context.analysis.declarationEvidence ??= []).push(
@@ -171,7 +175,9 @@ function addProjectDependencyFailures(options: {
     (options.context.analysis.declarationContexts ??= []).push(
       ...declaration.decisions,
     );
-  retainNativeAnalysis(options.context.analysis, collection.nativeEvidence);
+  const entry = collection.archivedEvidence;
+  if (entry && analysis) retainNativeEntry(analysis, entry);
+  else retainNativeAnalysis(analysis, collection.nativeEvidence);
   processReferenceDependencies(options, dependencies);
   processReferenceDependencies(
     options,
@@ -282,7 +288,7 @@ function processMissingReferenceObservations(
   for (const observation of missing) {
     if (observation.kind !== 'missing') continue;
     recordMissingObservation(options, observation);
-    if (collection.nativeEvidence !== undefined) continue;
+    if (collection.nativeEvidence || collection.archivedEvidence) continue;
     markAnalysisIncomplete(options.context);
     addMissingOwnedDeclarationProviderProblem({
       context: options.context,

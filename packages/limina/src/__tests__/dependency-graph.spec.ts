@@ -1,8 +1,10 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { workflowMode } from '#utils/workflow-mode';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as graphModel from '../dependency-graph/model';
 import {
   collectDependencyGraph,
   type DependencyGraphDocument,
@@ -265,6 +267,29 @@ describe('collectDependencyGraph', () => {
                 ]
               : [],
           );
+        }
+        if (
+          entry.label === 'owned dist source' &&
+          workflowMode() === 'active'
+        ) {
+          const sort = graphModel.sortEdges;
+          const projection = vi
+            .spyOn(graphModel, 'sortEdges')
+            .mockImplementation((edges) =>
+              sort(edges).map((edge) => ({
+                ...edge,
+                kind: 'artifact',
+              })),
+            );
+          try {
+            await expect(
+              collectDependencyGraph(fixture.config),
+            ).rejects.toThrow(
+              /v1 output differs from its source and artifact evidence/,
+            );
+          } finally {
+            projection.mockRestore();
+          }
         }
       } finally {
         await fixture.cleanup();

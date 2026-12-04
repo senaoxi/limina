@@ -1,5 +1,3 @@
-import { readAnalysisInput } from '#utils/analysis-input';
-import ts from 'typescript';
 import { EpochInputs } from '../../core/analysis-cache/epoch-inputs';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
 import { isDeclarationInputFile } from '../output/plan';
@@ -8,11 +6,7 @@ import { isDeclarationInputFile } from '../output/plan';
 A completed managed write has a new output receipt, never a rebased input proof.
 */
 export function observeManagedOutput(file: string): EpochInputs {
-  const observation = new EpochInputs();
-  observation.run(() =>
-    readAnalysisInput(file, () => ts.sys.readFile(file), 'typescript-content'),
-  );
-  return observation;
+  return EpochInputs.managedOutput(file);
 }
 
 export function protectedInputPaths(graph: PreparedTsconfigGraph): Set<string> {

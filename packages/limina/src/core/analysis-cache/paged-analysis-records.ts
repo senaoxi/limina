@@ -1,4 +1,6 @@
+import { workflowMode } from '#utils/workflow-mode';
 import {
+  bindAnalysisLedger,
   markRestoredAnalysisRow,
   registerAnalysisRecordReader,
 } from './analysis-record-origin';
@@ -20,6 +22,7 @@ const materialize = new WeakMap<AnalysisSnapshot, () => void>();
 
 export class PagedAnalysisRecords {
   readonly #load: (scope: Scope) => SnapshotRecordGroups;
+  readonly #publish?: (scope: Scope, rows: SnapshotRecordGroups) => void;
   readonly #scopes = new Set<Scope>();
   readonly #addresses = Object.fromEntries(
     snapshotGroups.map((group) => [group, new Map<string, Scope>()]),
@@ -27,9 +30,14 @@ export class PagedAnalysisRecords {
   readonly #exposed = new Map<Group, Map<string, StoredRow>>();
   readonly #loaded = new Map<string, SnapshotRecordGroups>();
   #ledger: SnapshotRecordGroups | undefined;
+  #leadingLedger?: SnapshotRecordGroups;
   readonly rows: SnapshotRecordGroups;
 
-  constructor(load: (scope: Scope) => SnapshotRecordGroups) {
+  constructor(
+    load: (scope: Scope) => SnapshotRecordGroups,
+    publish?: (scope: Scope, rows: SnapshotRecordGroups) => void,
+  ) {
+    this.#publish = publish;
     this.#load = load;
     this.rows = Object.fromEntries(
       snapshotGroups.map((group) => [group, this.#table(group)]),
@@ -40,28 +48,35 @@ export class PagedAnalysisRecords {
     const addresses = this.#addresses[group];
     const exposed = new Map<string, StoredRow>();
     this.#exposed.set(group, exposed);
-    const read = (id: string): StoredRow | undefined => {
+    const read = (id: string, shouldPublish?: true): StoredRow | undefined => {
       const owned = exposed.get(id);
       if (owned !== undefined) return owned;
       const scope = addresses.get(id);
-      if (scope === undefined) return undefined;
-      const value = this.readScope(scope)[group][id]!;
+      if (scope === undefined) {
+        const ledger = this.#leadingLedger?.[group];
+        return ledger && Object.hasOwn(ledger, id) ? ledger[id] : undefined;
+      }
+      const rows = this.readScope(scope);
+      if (shouldPublish) this.#publish?.(scope, rows);
+      const value = rows[group][id]!;
       markRestoredAnalysisRow(table, id, value);
+      if (shouldPublish && value !== undefined) exposed.set(id, value);
       return value;
     };
     const table: Record<string, unknown> = new Proxy(
       {},
       {
-        get: (target, id) => {
-          if (typeof id !== 'string') return Reflect.get(target, id);
-          const value = read(id);
-          if (value !== undefined) exposed.set(id, value);
-          return value;
+        get: (target, id) =>
+          typeof id === 'string' ? read(id, true) : Reflect.get(target, id),
+        has: (_target, id) =>
+          typeof id === 'string' && this.#hasRecord(group, id),
+        ownKeys: () => {
+          const ids = this.#ledgerKeys(group);
+          for (const id of addresses.keys()) ids.push(id);
+          return ids;
         },
-        has: (_target, id) => typeof id === 'string' && addresses.has(id),
-        ownKeys: () => addresses.keys().toArray(),
         getOwnPropertyDescriptor: (_target, id) =>
-          typeof id === 'string' && addresses.has(id)
+          typeof id === 'string' && this.#hasRecord(group, id)
             ? { enumerable: true, configurable: true }
             : undefined,
         set: () => false,
@@ -76,11 +91,25 @@ export class PagedAnalysisRecords {
     return table;
   }
 
+  #hasRecord(group: Group, id: string): boolean {
+    return (
+      this.#addresses[group].has(id) ||
+      (this.#leadingLedger !== undefined &&
+        Object.hasOwn(this.#leadingLedger[group], id))
+    );
+  }
+
+  #ledgerKeys(group: Group): string[] {
+    return this.#leadingLedger ? Object.keys(this.#leadingLedger[group]) : [];
+  }
+
   *#scan(group: Group): IterableIterator<readonly [string, unknown]> {
     const exposed = this.#exposed.get(group)!;
     let scope: Scope | undefined;
     let rows: SnapshotRecordGroups | undefined;
     const addresses = this.#addresses[group];
+    for (const id of this.#ledgerKeys(group))
+      yield [id, this.#leadingLedger![group][id]];
     for (const [id, location] of addresses) {
       const value = exposed.get(id);
       if (value !== undefined) {
@@ -99,6 +128,7 @@ export class PagedAnalysisRecords {
     const records = emptyRecords();
     for (const scope of this.#scopes) {
       const page = this.readScope(scope);
+      this.#publish?.(scope, page);
       for (const group of snapshotGroups) {
         const exposed = this.#exposed.get(group)!;
         const entries = Object.entries(page[group]);
@@ -114,6 +144,28 @@ export class PagedAnalysisRecords {
     return records;
   }
 
+  registerStored(scope: Scope, rows: SnapshotRecordGroups): void {
+    if (
+      scope === null &&
+      this.#scopes.size === 0 &&
+      rows === this.#ledger &&
+      !this.#publish &&
+      workflowMode() === 'active'
+    ) {
+      this.#scopes.add(null);
+      this.#leadingLedger = rows;
+      for (const group of snapshotGroups)
+        bindAnalysisLedger(this.rows[group], rows[group]);
+      return;
+    }
+    this.register(
+      scope,
+      Object.fromEntries(
+        snapshotGroups.map((group) => [group, Object.keys(rows[group])]),
+      ),
+    );
+  }
+
   register(scope: Scope, keys: AnalysisPageKeys): void {
     if (this.#scopes.has(scope)) throw new Error('Duplicate analysis scope.');
     this.#scopes.add(scope);
@@ -121,7 +173,8 @@ export class PagedAnalysisRecords {
       const addresses = this.#addresses[group];
       const ids = keys[group] ?? [];
       for (const id of ids) {
-        if (addresses.has(id)) throw new Error('Duplicate analysis record.');
+        if (this.#hasRecord(group, id))
+          throw new Error('Duplicate analysis record.');
         addresses.set(id, scope);
       }
     }
@@ -131,6 +184,12 @@ export class PagedAnalysisRecords {
     if (scope === null) return (this.#ledger ??= this.#load(scope));
     const prior = this.#loaded.get(scope);
     this.#loaded.delete(scope);
+    if (
+      this.#loaded.size === 2 &&
+      this.#publish === undefined &&
+      workflowMode() === 'active'
+    )
+      this.#loaded.delete(this.#loaded.keys().next().value!);
     const rows = prior ?? this.#load(scope);
     this.#loaded.set(scope, rows);
     if (this.#loaded.size > 2)

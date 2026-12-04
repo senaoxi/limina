@@ -3,6 +3,7 @@ import { TraceMap } from '@jridgewell/trace-mapping';
 import path from 'node:path';
 import type ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
+import { copyVirtualFiles } from '../../domain/artifacts/virtual-files';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import {
   type FrameworkCompilerRequest,
@@ -159,7 +160,7 @@ export function observeSvelteNativeComponentRequests(
     let bounded: SvelteBoundedProgram;
     if (project.virtualFiles?.has(file)) {
       // This importer uses physical source. Its peers still see their overlays.
-      const virtualFiles = new Map(project.virtualFiles);
+      const virtualFiles = copyVirtualFiles(project.virtualFiles);
       virtualFiles.delete(file);
       bounded = createBoundedProgram({
         project: { ...project, virtualFiles },

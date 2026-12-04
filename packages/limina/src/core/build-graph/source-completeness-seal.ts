@@ -42,6 +42,7 @@ export interface SourceCompletenessSeal
   readonly roleByConfig: ReadonlyMap<string, string>;
   readonly work: readonly CoreWorkItem[];
   readonly pages: readonly EvidencePage[];
+  readonly pageByContext: ReadonlyMap<string, EvidencePage>;
   readonly framework: ReadonlyMap<string, FrameworkSourceWork>;
 }
 
@@ -91,6 +92,7 @@ export function recordReferenceSourceWork(
   caches: ProjectDependencyCaches,
   source: string,
   snapshot: NativeEvidenceSnapshot | undefined,
+  archived?: ReferenceGraphFacts['archivedEvidence'],
 ): void {
   if (workflowMode() === 'legacy') return;
   const inventory = inventories.get(coreCollectionRun(caches));
@@ -109,7 +111,15 @@ export function recordReferenceSourceWork(
     const locked = work.page;
     const isReplay = locked !== undefined && locked.contextId === context?.id;
     let page: EvidencePage | undefined;
-    if (snapshot !== undefined) {
+    if (archived !== undefined) {
+      if (
+        snapshot !== undefined ||
+        locked?.endpoint !== source ||
+        !inventory.reader.isBound(locked, archived)
+      )
+        throw new Error(`Unbound archived reference source work: ${source}`);
+      page = locked;
+    } else if (snapshot !== undefined) {
       const prior = inventory.references.get(source) ?? locked;
       page =
         prior !== undefined && inventory.reader.identifies(prior, snapshot)
@@ -325,6 +335,7 @@ function collectSourceSeal(
     roleByConfig,
     work: Object.freeze(work),
     pages: Object.freeze(expected.values().toArray()),
+    pageByContext: expected,
     framework,
   });
 }

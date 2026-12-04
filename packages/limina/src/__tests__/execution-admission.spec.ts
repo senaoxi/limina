@@ -1,3 +1,4 @@
+import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
 import {
   appendFile,
@@ -22,9 +23,11 @@ import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
 import type { ExecutionPermit } from '../typecheck/admission/types';
 import { executeCheckerBuildTargets } from '../typecheck/checker/build-execution';
+import { ensureBuilt } from '../typecheck/checker/build-runner';
 import { executeAuthorizedTypecheck } from '../typecheck/checker/typecheck-execution';
 import {
   createCheckerTarget,
+  createDefaultRunner,
   createFrameworkCheckerTargets,
 } from '../typecheck/targets';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
@@ -208,6 +211,50 @@ console.log(JSON.stringify({statuses: [afterRefresh.status, changed.status], sta
     await f.cleanup();
   }
 }, 60_000);
+
+it.runIf(workflowMode() === 'active')(
+  'retains frozen Svelte producer manifest bytes across repeated managed refresh without caching',
+  async () => {
+    const { f, preflight: seed } = await frameworkInputFixture(false);
+    const config = withFixtureGovernanceRoot({
+      ...seed.config,
+      scope: { checkers: { 'svelte-check': { include: ['a/tsconfig.json'] } } },
+    });
+    const initial = new LiminaPreflightManager({ config });
+    const preflight = new LiminaPreflightManager({ config });
+    try {
+      await initial.ensureGeneratedArtifactsMaterialized();
+      initial.dispose();
+      const manifest = f.path('.limina/manifest.json');
+      const saved = `${await readFile(manifest, 'utf8')}\n`;
+      await writeFile(manifest, saved);
+      const built = await ensureBuilt({
+        config,
+        cwd: f.root,
+        preflight,
+        runner: createDefaultRunner({ stdio: 'ignore' }),
+      });
+      expect(built.hasValidReceipt).toBe(true);
+      if (!built.hasValidReceipt) throw new Error('Producer did not build.');
+      await preflight.prepareConsumerPhase(built.receipt);
+      await preflight.ensureGeneratedArtifactsMaterialized();
+      expect(await readFile(manifest, 'utf8')).not.toBe(saved);
+      for (let refresh = 0; refresh < 2; refresh++) {
+        const { graph } = await preflight.refreshAfterManagedOutputs();
+        const view = graph.governedSources
+          .get('svelte-check')
+          ?.get(f.path('a/tsconfig.json'))?.svelteSemanticProject?.virtualFiles;
+        expect(view?.get(manifest)).toBe(saved);
+      }
+    } finally {
+      initial.dispose();
+      preflight.dispose();
+      seed.dispose();
+      await f.cleanup();
+    }
+  },
+  120_000,
+);
 
 it.each([
   { cacheMode: 'disabled', change: 'content' },

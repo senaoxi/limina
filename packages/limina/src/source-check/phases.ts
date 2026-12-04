@@ -159,18 +159,20 @@ async function runSourceImportAuthorityPhase(
     findings: state.findings,
     ownerIdentities: collectOwnerIdentities(state),
   });
-  addSourceImportProblems({
-    checks: state.checks,
-    config: state.config,
-    projectFacts: await state.collectProjectFacts(),
-    importAuthorityAllowRules,
-    packages: state.packages,
-    pathIndex: state.workspacePathIndex,
-    findings: state.findings,
-    rootPackage: state.rootPackage,
-    sourceProjectEntries: state.sourceProjectEntries,
-    workspaceLookup: state.workspaceLookup,
-  });
+  await state.collectProjectFacts((entry, facts) =>
+    addSourceImportProblems({
+      checks: state.checks,
+      config: state.config,
+      entry,
+      facts,
+      importAuthorityAllowRules,
+      packages: state.packages,
+      pathIndex: state.workspacePathIndex,
+      findings: state.findings,
+      rootPackage: state.rootPackage,
+      workspaceLookup: state.workspaceLookup,
+    }),
+  );
   state.checkItems.record('source import authority');
 }
 

@@ -1,22 +1,23 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { PathBindingReplay } from '../analysis-cache/directory-fingerprint';
+import { currentEvidenceSpool } from '../analysis-cache/evidence-scope';
 import { analysisHash, nativeContextId } from '../analysis-cache/identity';
 import { hasQualifiedNativeContext } from '../analysis-cache/restored-context';
-import { appendVueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
-import type { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
+import { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
 import { collectDeclarationCompilationEvidence } from '../declaration-governance/evidence';
 import { managedOutputLookupIdentity } from '../import-graph/managed-output-provider';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
+import { NativeDependencyContext } from '../typescript-semantic/native-dependency-context';
 import { withVueDeclarationLoading } from '../vue-semantic/loading-identity';
 import {
   cloneProjectDependencyCollection,
   getProjectSemanticCacheIdentity,
+  isProjectedNativeRequest,
 } from './cache';
 import type {
   NativeContextArchiveBinding,
   ProjectDependency,
-  ProjectDependencyCaches,
   ProjectDependencyCollection,
   ProjectDependencyObservation,
   ProjectDependencyRequest,
@@ -29,6 +30,7 @@ import {
   nativeRuntimeReceiptMemo,
 } from './native-runtime-receipts';
 import { collectProjectDependencyFile } from './preparation';
+import { PrivateNativeContext } from './private-native-context';
 import {
   collectionProject,
   createCollectionContext,
@@ -36,32 +38,6 @@ import {
   restoreCollectionContext,
 } from './semantic-facts';
 import { collectSupportContributions } from './support-contributions';
-
-interface CollectionReplay {
-  collection: ProjectDependencyCollection;
-  vueIdentity: ProjectDependencyRequest['context']['vueSemanticIdentity'];
-}
-
-const collectionReplays = new WeakMap<
-  ProjectDependencyCaches,
-  Map<string, CollectionReplay>
->();
-
-/**
-Reuse owned collections only within one synchronous, read-only projection.
-*/
-export function withProjectDependencyReplay<T>(
-  caches: ProjectDependencyCaches,
-  collect: () => T,
-): T {
-  const isActive = collectionReplays.has(caches);
-  if (!isActive) collectionReplays.set(caches, new Map());
-  try {
-    return collect();
-  } finally {
-    if (!isActive) collectionReplays.delete(caches);
-  }
-}
 
 function createEmptyCollection(): ProjectDependencyCollection {
   return { dependencies: [], failures: [], observations: [] };
@@ -76,30 +52,11 @@ function getCachedCollection(options: {
   )
     return undefined;
   const caches = options.request.caches;
-  return caches === undefined
+  if (caches?.analysisCache !== undefined) return undefined;
+  const cached = caches?.projectDependencyCache.get(options.cacheKey);
+  return cached === undefined
     ? undefined
-    : readCachedCollection(caches, options.cacheKey, options.request.context);
-}
-function readCachedCollection(
-  caches: ProjectDependencyCaches,
-  key: string,
-  context: ProjectDependencyRequest['context'],
-): ProjectDependencyCollection | undefined {
-  if (caches.analysisCache === undefined) {
-    const cached = caches.projectDependencyCache.get(key);
-    return cached === undefined
-      ? undefined
-      : cloneProjectDependencyCollection(cached);
-  }
-  const replay = collectionReplays.get(caches)?.get(key);
-  if (replay === undefined) return undefined;
-  if (
-    replay.vueIdentity !== undefined &&
-    context.vueSemanticIdentity !== undefined
-  )
-    appendVueExecutionInputs(replay.vueIdentity, context.vueSemanticIdentity);
-  caches.analysisCache.increment('collectionReplayHits');
-  return cloneProjectDependencyCollection(replay.collection);
+    : cloneProjectDependencyCollection(cached);
 }
 
 function cacheCollection(options: {
@@ -118,18 +75,16 @@ function cacheCollection(options: {
   )
     return;
   const caches = options.request.caches;
-  if (caches === undefined) return;
-  if (caches.analysisCache === undefined) {
-    caches.projectDependencyCache.set(
-      options.cacheKey,
-      cloneProjectDependencyCollection(options.collection),
-    );
+  if (
+    caches === undefined ||
+    caches.analysisCache !== undefined ||
+    isProjectedNativeRequest(options.request)
+  )
     return;
-  }
-  collectionReplays.get(caches)?.set(options.cacheKey, {
-    collection: cloneProjectDependencyCollection(options.collection),
-    vueIdentity: options.request.context.vueSemanticIdentity,
-  });
+  caches.projectDependencyCache.set(
+    options.cacheKey,
+    cloneProjectDependencyCollection(options.collection),
+  );
 }
 
 function deduplicateFailures(collection: ProjectDependencyCollection): void {
@@ -178,13 +133,16 @@ export function lookupSharedNativeContext(request: ProjectDependencyRequest):
   if (memo === undefined) return undefined;
   if (memo.kind === 'live') return { context: memo.context, isArchived: false };
   // Borrow the proof under the compilation scope that produced it.
-  const context = request.caches?.analysisCache?.borrowCurrentContext(
-    collectionProject({
-      ...request,
-      compilationObligationScope: memo.binding.compilationObligationScope,
-    }),
-    memo.binding,
-  );
+  const context =
+    memo.kind === 'private'
+      ? memo.reader.borrow()
+      : request.caches?.analysisCache?.borrowCurrentContext(
+          collectionProject({
+            ...request,
+            compilationObligationScope: memo.binding.compilationObligationScope,
+          }),
+          memo.binding,
+        );
   if (context === undefined) return undefined;
   bindNativeRuntimeReceiptMemo(context, memo.runtimeReceipts);
   return { context, isArchived: true };
@@ -240,21 +198,22 @@ function qualifiedArchiveBinding(
   };
 }
 
-export function archivePhysicalDeclarationContext(
+export function archiveNativeProjectContext(
   request: ProjectDependencyRequest,
   snapshot: NativeEvidenceSnapshot | undefined,
+  sourceAliases?: readonly unknown[],
 ): ArchivedNativeSnapshot | undefined {
   const caches = request.caches;
   const contexts = caches?.nativeContextsByConfig;
   const { configPath, resolverConfigPath, semanticAuthority } = request.context;
   const proof = snapshot?.contexts[0];
   if (
-    configPath === resolverConfigPath ||
     contexts === undefined ||
     snapshot === undefined ||
-    caches?.analysisCache === undefined ||
+    caches === undefined ||
     semanticAuthority.family !== 'typescript' ||
     request.compilationObligationScope !== 'generated-declaration-project-v1' ||
+    (configPath === resolverConfigPath) !== (sourceAliases !== undefined) ||
     proof?.inputs.config !== configPath ||
     proof.inputs.sourceConfig !== resolverConfigPath
   )
@@ -263,6 +222,37 @@ export function archivePhysicalDeclarationContext(
   const memo = contexts.get(key);
   if (memo?.kind !== 'live' || memo.context.nativeEvidence !== snapshot)
     return undefined;
+  if (caches.analysisCache === undefined) {
+    const context = memo.context;
+    if (
+      currentEvidenceSpool() === undefined ||
+      !(context instanceof NativeDependencyContext) ||
+      !hasQualifiedNativeContext(context)
+    )
+      return undefined;
+    let reader: PrivateNativeContext | undefined;
+    const archive = caches.nativeObservations?.archive(snapshot, () => {
+      if (
+        sourceAliases === undefined ||
+        caches.subscriptionPlan?.products.includes('runtime-only') === false
+      )
+        return ArchivedNativeSnapshot.capture(snapshot, sourceAliases ?? []);
+      reader = PrivateNativeContext.capture(context, sourceAliases);
+      return reader?.archive;
+    });
+    if (!archive) return undefined;
+    caches.typeScriptSemanticFactsCache.delete(
+      projectDependencyFactsKey(request),
+    );
+    if (reader)
+      contexts.set(key, {
+        kind: 'private',
+        reader,
+        runtimeReceipts: nativeRuntimeReceiptMemo(context),
+      });
+    else contexts.delete(key);
+    return archive;
+  }
   const binding = qualifiedArchiveBinding(request, memo.context);
   if (
     binding === undefined ||
@@ -272,6 +262,11 @@ export function archivePhysicalDeclarationContext(
     )
   )
     return undefined;
+  const analysisCache = caches.analysisCache;
+  const archive = caches.nativeObservations?.archive(snapshot, () =>
+    analysisCache.archiveNativeSnapshot(binding, snapshot, sourceAliases),
+  );
+  if (sourceAliases !== undefined && archive === undefined) return undefined;
   const factsKey = projectDependencyFactsKey(request);
   if (caches.typeScriptSemanticFactsCache.get(factsKey) === memo.context)
     caches.typeScriptSemanticFactsCache.delete(factsKey);
@@ -280,10 +275,7 @@ export function archivePhysicalDeclarationContext(
     binding,
     runtimeReceipts: nativeRuntimeReceiptMemo(memo.context),
   });
-  const analysisCache = caches.analysisCache;
-  return caches.nativeObservations?.archive(snapshot, () =>
-    analysisCache.archiveNativeSnapshot(binding, snapshot),
-  );
+  return archive;
 }
 
 function collectProjectDependenciesWithNewContext(options: {

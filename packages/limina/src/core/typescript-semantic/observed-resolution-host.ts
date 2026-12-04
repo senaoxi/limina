@@ -6,40 +6,37 @@ import {
 } from '#utils/analysis-input';
 import { readSourceConfigText } from '#utils/source-config-text';
 import path from 'node:path';
-import type ts from 'typescript';
-
-function observe<T>(
-  kind: 'directory' | 'directories' | 'realpath',
-  file: string,
-  read: () => T,
-): T {
-  const value = read();
-  observeAnalysisRead({
-    path: file,
-    key: JSON.stringify([kind, file]),
-    descriptor: { kind, path: file },
-    value,
-    read,
-  });
-  return value;
-}
+import ts from 'typescript';
+import { observePathRead } from '../analysis-cache/physical-probe';
 
 export function observedResolutionHost(
   compiler: typeof ts,
   configPath: string,
   system: ts.System = compiler.sys,
 ): ts.ModuleResolutionHost {
+  const reader = system === ts.sys ? undefined : system;
   return {
     ...system,
     getCurrentDirectory: () => path.dirname(configPath),
     fileExists: (file) =>
-      readAnalysisInput(file, () => system.fileExists(file), 'file'),
+      observePathRead(file, 'file', () => system.fileExists(file), reader),
     readFile: (file) => readTypeScriptContentInput(file, system),
     directoryExists: (file) =>
-      observe('directory', file, () => system.directoryExists(file)),
+      observePathRead(
+        file,
+        'directory',
+        () => system.directoryExists(file),
+        reader,
+      ),
     getDirectories: (file) =>
-      observe('directories', file, () => system.getDirectories(file)),
-    realpath: (file) => observe('realpath', file, () => system.realpath!(file)),
+      observePathRead(
+        file,
+        'directories',
+        () => system.getDirectories(file),
+        reader,
+      ),
+    realpath: (file) =>
+      observePathRead(file, 'realpath', () => system.realpath!(file), reader),
   };
 }
 

@@ -22,6 +22,7 @@ import {
 } from '../project-dependencies/runner';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import { retainDependencyFailure } from './analysis-failure';
+import { archiveLockedSource } from './archive-source-analysis';
 import type { AutoScopeProject } from './auto-checker-types';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import type {
@@ -95,6 +96,7 @@ export function collectLockedProjectFacts(options: {
   workspaceSourceBoundary: WorkspaceSourceBoundary;
 }): {
   facts: CheckerDependencyFact[];
+  readFacts?: () => CheckerDependencyFact[];
   problems: string[];
   failures: string[];
   declarationContexts: DeclarationContextDecision[];
@@ -106,8 +108,8 @@ export function collectLockedProjectFacts(options: {
     project: options.project,
     workspaceSourceBoundary: options.workspaceSourceBoundary,
   });
-  const collection = readReferenceGraphFacts({
-    compilationObligationScope: 'generated-declaration-project-v1',
+  const request = {
+    compilationObligationScope: 'generated-declaration-project-v1' as const,
     caches: options.caches,
     context,
     importAnalysis: options.importAnalysis,
@@ -115,7 +117,8 @@ export function collectLockedProjectFacts(options: {
       context.semanticAuthority.family === 'vue'
         ? context.fileNames.filter((file) => !isInsideNodeModules(file))
         : undefined,
-  });
+  };
+  const collection = readReferenceGraphFacts(request);
   recordSourceWork(options.caches, context, collection);
   const nativeFailures = collection.nativeEvidence?.failures ?? [];
   const run = coreCollectionRun(options.caches);
@@ -212,8 +215,15 @@ export function collectLockedProjectFacts(options: {
           snapshot,
         })
       : [];
-  return {
+  options.caches.analysisCache?.finishProjectRecords(context.configPath);
+  const ownership = archiveLockedSource(
+    request,
+    collection,
     facts,
+    declaration.decisions,
+  );
+  return {
+    ...(ownership ?? { facts }),
     promotionInputs:
       indexes && accepted && promotionInputs(indexes, accepted, facts),
     problems: [...declaration.problems, ...supplementalProblems],

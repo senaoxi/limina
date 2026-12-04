@@ -1,13 +1,21 @@
+import { BrandTarget } from '#utils/brand-target';
 import type { NativeEvidenceSnapshot } from './native-evidence';
 
-// Only objects validated and recursively copied here qualify for sharing.
-// Object.freeze on a caller-owned compiler object is not a DTO proof.
-const published = new WeakSet<object>();
+// Keep publication on the validated copy. A process-wide weak table can
+// grow with every reopened page even when few decoded objects survive.
+class PublishedData extends BrandTarget {
+  static has(value: object): boolean {
+    return #published in value;
+  }
+  readonly #published = true;
+}
 
 export const emptyNativeList: readonly never[] = freezeNativeData([]);
 
 export function isPublishedNativeData(value: unknown): value is object {
-  return value !== null && typeof value === 'object' && published.has(value);
+  return (
+    value !== null && typeof value === 'object' && PublishedData.has(value)
+  );
 }
 
 function clonePrimitive(value: unknown): unknown {
@@ -57,12 +65,10 @@ function cloneData(value: unknown, ancestors: ReadonlySet<object>): unknown {
 }
 
 function cloneObject(value: object, ancestors: ReadonlySet<object>): object {
-  if (published.has(value)) return value;
+  if (PublishedData.has(value)) return value;
   if (ancestors.has(value)) throw new TypeError('Cyclic evidence');
   const next = new Set(ancestors).add(value);
-  const result = Object.freeze(cloneEntries(value, next));
-  published.add(result);
-  return result;
+  return Object.freeze(new PublishedData(cloneEntries(value, next)));
 }
 
 /**

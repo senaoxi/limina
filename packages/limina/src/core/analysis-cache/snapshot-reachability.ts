@@ -1,7 +1,12 @@
 import { compareCodeUnits } from '#utils/collections';
 import type { InputDependency } from './contracts';
 import { analysisHash } from './identity';
+import {
+  moduleProjectionScope,
+  readModuleProjection,
+} from './module-projection-records';
 import type { NativeAnalysisCache } from './native-cache';
+import type { InvocationAnchors } from './project-row-page';
 import { analysisRecordEntries } from './record-iteration';
 import {
   emptyRecords,
@@ -60,6 +65,7 @@ function orderedProjects(scopes: Map<Scope, Keys>): string[] {
 
 export function currentSnapshotScopes(
   cache: NativeAnalysisCache,
+  borrowed?: InvocationAnchors,
 ): SnapshotScopes {
   cache.vue.capture();
   const scopes = new Map<Scope, Keys>();
@@ -104,11 +110,16 @@ export function currentSnapshotScopes(
   }
   for (const keys of scopes.values())
     keys.queries = keys.queries?.filter((id) => used.has(id));
+  // The readScope closure can keep the filter's lexical environment alive.
+  // Surviving IDs are now owned by the ordered scope keys.
+  used.clear();
   const sourceConfigs = cache.sourceConfigProjections.snapshotRecords();
   for (const id of Object.keys(sourceConfigs))
     scopeKeys(scopes, id).sourceConfigs = [id];
-  for (const [id, record] of Object.entries(cache.moduleProjections))
-    (scopeKeys(scopes, record.sourceConfig).moduleProjections ??= []).push(id);
+  for (const id of Object.keys(cache.moduleProjections)) {
+    const scope = moduleProjectionScope(cache.moduleProjections, id);
+    (scopeKeys(scopes, scope).moduleProjections ??= []).push(id);
+  }
   for (const [id, row] of analysisRecordEntries(cache.runtimeQueries)) {
     (scopeKeys(scopes, row.contextId).runtimeQueries ??= []).push(id);
     addInputs(referenced, row.dependencies);
@@ -122,7 +133,7 @@ export function currentSnapshotScopes(
     projectScopes: orderedProjects(scopes),
     readScope(scope) {
       const keys = scopes.get(scope) ?? {};
-      const native = cache.currentScopeRecords(scope);
+      const native = cache.currentScopeRecords(scope, borrowed);
       const records = emptyRecords();
       records.queries = select(native.queries, keys.queries);
       for (const query of Object.values(records.queries))
@@ -136,9 +147,11 @@ export function currentSnapshotScopes(
       );
       records.vueContexts = select(cache.vue.records, keys.vueContexts);
       records.sourceConfigs = select(sourceConfigs, keys.sourceConfigs);
-      records.moduleProjections = select(
-        cache.moduleProjections,
-        keys.moduleProjections,
+      records.moduleProjections = Object.fromEntries(
+        (keys.moduleProjections ?? []).map((id) => [
+          id,
+          readModuleProjection(cache.moduleProjections, id)!,
+        ]),
       );
       if (scope === null) {
         // The ledger follows the project reads, which contributed query receipts.

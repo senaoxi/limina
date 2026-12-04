@@ -1,4 +1,5 @@
 import { readAnalysisInput } from '#utils/analysis-input';
+import { workflowMode } from '#utils/workflow-mode';
 import { execFile } from 'node:child_process';
 import {
   existsSync,
@@ -15,10 +16,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { deserialize, serialize } from 'node:v8';
 import ts from 'typescript';
 import { expect, it, vi } from 'vitest';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import {
   graphExecutionInputScope,
   retainContextExecutionInputs,
@@ -31,8 +34,10 @@ import {
   archiveProjectRowProof,
   packInvocationData,
   publishProjectRowPage,
+  unpackProjectRows,
 } from '../core/analysis-cache/project-row-page';
 import { archiveSourceAnalysis } from '../core/build-graph/archive-source-analysis';
+import { EvidenceReader } from '../core/build-graph/evidence-reader';
 import {
   effectiveNativeCollection,
   retainNativeAnalysis,
@@ -41,6 +46,7 @@ import {
   archivedNativeAnalysisEntry,
   ArchivedNativeSnapshot,
   nativeAnalysisInputReceipt,
+  nativeQueries,
   requiresNativeObligationCheck,
 } from '../core/build-graph/native-analysis-payload';
 import { createGeneratedGraphPreparationState } from '../core/build-graph/prepare-state';
@@ -50,6 +56,7 @@ import type {
 } from '../core/build-graph/types';
 import { createProjectDependencyCaches } from '../core/project-dependencies/cache';
 import { NativeObservations } from '../core/project-dependencies/native-evidence-retention';
+import { compilerFileKey } from '../core/typescript-semantic/compiler-coverage';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
 import type { NativeEvidenceContext } from '../domain/analysis/native-context';
 import type {
@@ -227,6 +234,70 @@ it.each([true, false])(
     expect(read).toHaveBeenCalledTimes(bound ? 0 : 1);
   },
 );
+
+it.runIf(workflowMode() === 'active')(
+  'drains a reserved output query after disposal and refuses later reads',
+  async () => {
+    const config = compilerFileKey('output.json');
+    const snapshot = outputObservation(config);
+    const result = analysis();
+    const scope = new EvidenceScope();
+    const reader = new EvidenceReader();
+    try {
+      const page = reader.register('output', snapshot);
+      retainContextExecutionInputs(snapshot, config, new EpochInputs());
+      scope.run(() => retainNativeAnalysis(result, snapshot, config));
+      const entry = result.nativeEvidence![0]!;
+      const request = { purpose: 'execution' as const, pages: [page] };
+      const controller = new AbortController();
+      const cancelled = await reader.reserveAndVerifyPages({
+        ...request,
+        signal: controller.signal,
+      });
+      controller.abort();
+      expect(() => reader.withSyncEvidence(cancelled, () => true)).toThrow();
+      const held = await reader.reserveAndVerifyPages(request);
+      scope.dispose();
+      const isAccepted = reader.withSyncEvidence(held, (view) => {
+        const inputs = nativeQueries.incrementalInputs(entry, page.contextId);
+        expect(inputs.declarations).toEqual([`${config}.d.ts`]);
+        return view.matches(page, entry);
+      });
+      expect(isAccepted).toBe(true);
+      await expect(reader.reserveAndVerifyPages(request)).rejects.toThrow(
+        /closed/iu,
+      );
+      expect(() =>
+        nativeQueries.incrementalInputs(entry, page.contextId),
+      ).toThrow(/closed/iu);
+    } finally {
+      scope.dispose();
+    }
+  },
+);
+
+it('keeps publication local to the validated objects without changing their data', () => {
+  const data = { roots: ['a.ts'] };
+  const published = freezeNativeData(data);
+  for (const value of [published, published.roots]) {
+    expect(isPublishedNativeData(value)).toBe(true);
+    expect(freezeNativeData(value)).toBe(value);
+    expect(Object.isFrozen(value)).toBe(true);
+    expect(isPublishedNativeData(new Proxy(value, {}))).toBe(false);
+    expect(isPublishedNativeData(Object.create(value))).toBe(false);
+    const copy = Object.defineProperties(
+      {},
+      Object.getOwnPropertyDescriptors<object>(value),
+    );
+    expect(isPublishedNativeData(Object.freeze(copy))).toBe(false);
+    const reopened = deserialize(serialize(value));
+    expect(isPublishedNativeData(reopened)).toBe(false);
+  }
+  expect(Object.getPrototypeOf(published)).toBe(Object.prototype);
+  expect(Object.getPrototypeOf(published.roots)).toBe(Array.prototype);
+  const plain = Object.freeze({ roots: Object.freeze(data.roots) });
+  expect(serialize(published)).toEqual(serialize(plain));
+});
 
 it('publishes a stable immutable output proof with its original bindings', () => {
   const output = '/workspace/generated/output.json';
@@ -507,6 +578,38 @@ it('keeps foreign and unbound observations in their original representation', ()
   });
   retainContextExecutionInputs(foreign, config, new EpochInputs());
   expect(ArchivedNativeSnapshot.capture(foreign, [])).toBeUndefined();
+});
+
+it('replays shifted and changed dependency identities through sealed proof publication', () => {
+  const dependencies = Array.from({ length: 257 }, (_, n) =>
+    Object.freeze({ inputId: String(n), expectedVersion: 'v1' }),
+  );
+  const changed = [...dependencies];
+  changed[137] = Object.freeze({ ...changed[137]! });
+  const views = [dependencies, dependencies.slice(1), changed];
+  const pages = views.map((view, index) => {
+    const config = compilerFileKey(`output-${index}.json`);
+    const snapshot = outputObservation(config);
+    retainContextExecutionInputs(snapshot, config, new EpochInputs());
+    const page = packInvocationData([snapshot, ...view]);
+    expect(
+      archiveProjectRowProof(page, snapshot, { privateImporters: true }),
+    ).toBeDefined();
+    return { page, snapshot, view };
+  });
+  for (const { page, snapshot, view } of pages) {
+    for (const isPublic of [false, true]) {
+      if (isPublic) publishProjectRowPage(page);
+      expect(
+        archiveProjectRowProof(page, snapshot, { privateImporters: true }),
+      ).toBeUndefined();
+      const [restored, ...records] = unpackProjectRows(page, true);
+      expect(restored).toBe(snapshot);
+      expect(records).toHaveLength(view.length);
+      for (const [index, dependency] of view.entries())
+        expect(records[index]).toBe(dependency);
+    }
+  }
 });
 
 it.each([true, false])(

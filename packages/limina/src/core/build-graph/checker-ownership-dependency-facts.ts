@@ -1,6 +1,7 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { workflowMode } from '#utils/workflow-mode';
+import { setImmediate } from 'node:timers/promises';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
@@ -13,6 +14,10 @@ import { collectCanonicalOwnerProblems } from './canonical-owner-problems';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import { collectLockedProjectFacts } from './checker-ownership-locked-facts';
 import { createActualMembershipIndex } from './checker-ownership-membership';
+import {
+  type OwnershipFacts,
+  publishOwnershipFacts,
+} from './checker-ownership-pages';
 import type {
   CheckerDependencyFact,
   PromotionInput,
@@ -33,10 +38,9 @@ interface FactCollectionOptions {
   workspaceSourceBoundary: WorkspaceSourceBoundary;
 }
 
-interface ProjectFacts {
+interface ProjectFacts extends OwnershipFacts {
   declarationContexts?: DeclarationContextDecision[];
   failures?: string[];
-  facts: CheckerDependencyFact[];
   problems: string[];
   promotionInputs?: PromotionInput[];
 }
@@ -78,11 +82,14 @@ function frozenProjectForCollection(
   return frozen;
 }
 
-function collectAllProjectFacts(options: FactCollectionOptions): ProjectFacts {
+async function collectAllProjectFacts(
+  options: FactCollectionOptions,
+): Promise<ProjectFacts> {
   const declarationContexts: NonNullable<ProjectFacts['declarationContexts']> =
     [];
   const failures: string[] = [];
   const facts: CheckerDependencyFact[] = [];
+  const pages: OwnershipFacts[] = [];
   const problems: string[] = [];
   const promotionInputs =
     workflowMode() === 'active' ? ([] as PromotionInput[]) : undefined;
@@ -97,10 +104,11 @@ function collectAllProjectFacts(options: FactCollectionOptions): ProjectFacts {
       caches,
       configPath,
     });
-    caches.analysisCache?.finishProjectRecords(configPath);
+    if (workflowMode() === 'active') await setImmediate();
     declarationContexts.push(...(collected.declarationContexts ?? []));
     failures.push(...(collected.failures ?? []));
     facts.push(...collected.facts);
+    pages.push({ facts: collected.facts, readFacts: collected.readFacts });
     if (collected.promotionInputs)
       promotionInputs?.push(...collected.promotionInputs);
     problems.push(...collected.problems);
@@ -112,7 +120,17 @@ function collectAllProjectFacts(options: FactCollectionOptions): ProjectFacts {
       rootDir: options.config.rootDir,
     }),
   );
-  return { facts, problems, failures, declarationContexts, promotionInputs };
+  const readFacts = pages.some((page) => page.readFacts !== undefined)
+    ? () => pages.flatMap((page) => page.readFacts?.() ?? page.facts)
+    : undefined;
+  return {
+    facts,
+    readFacts,
+    problems,
+    failures,
+    declarationContexts,
+    promotionInputs,
+  };
 }
 
 function collectIndependentProjectFacts(
@@ -126,12 +144,12 @@ function collectIndependentProjectFacts(
   });
 }
 
-export function collectCheckerDependencyFacts(options: {
+export async function collectCheckerDependencyFacts(options: {
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
   importAnalysis: ImportAnalysisContext;
   projectDependencyCaches?: ProjectDependencyCaches;
-}): string[] {
+}): Promise<string[]> {
   const projects = options.discovery.projectByConfigPath;
   const membership = createActualMembershipIndex(projects);
   const workspaceSourceBoundary = createWorkspaceSourceBoundaryFromProjects(
@@ -160,13 +178,13 @@ export function collectCheckerDependencyFacts(options: {
     });
   caches.supplementalAssessments = [];
   captureSourceWorkRequirements(caches, options.discovery.plan);
-  const collected = collectAllProjectFacts({
+  const collected = await collectAllProjectFacts({
     ...options,
     membership: workspaceSourceBoundary.governance!.membership,
     projectDependencyCaches: caches,
     workspaceSourceBoundary,
   });
-  options.discovery.plan.dependencyFacts = collected.facts;
+  publishOwnershipFacts(options.discovery.plan, collected);
   if (collected.promotionInputs)
     options.discovery.plan.promotionInputs = collected.promotionInputs;
   options.discovery.plan.dependencyFactPhase = 'locked';

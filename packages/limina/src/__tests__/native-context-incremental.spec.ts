@@ -26,6 +26,7 @@ import {
   parseStoredAnalysisSnapshot,
 } from '../core/analysis-cache/snapshot-schema';
 import { validatedSnapshot } from '../core/analysis-cache/snapshot-validation';
+import { createImportAnalysisContext } from '../core/import-analysis/runner';
 import {
   createTypeScriptDependencyContext,
   createWorkspaceSourceBoundary,
@@ -251,6 +252,69 @@ function fixture() {
   };
   return { file, write, project };
 }
+
+it('keeps generated checker targets mutable without sharing origin edits or merging different requests', () => {
+  const f = fixture();
+  f.write(
+    'a.ts',
+    '/// <reference path="./item.d.ts" />\nexport type { Item } from "./item";\nimport "./view.vue";',
+  );
+  f.write('item.d.ts', 'export type Item = string;');
+  const project = f.project(['a.ts', 'item.d.ts']);
+  const imports = createImportAnalysisContext();
+  function read(name: string) {
+    f.write(name, '{"extends":"./tsconfig.json"}');
+    const configPath = f.file(name);
+    const context = createTypeScriptDependencyContext({
+      ...project,
+      configPath,
+      sourceConfigPath: project.configPath,
+    });
+    try {
+      const targets = new Map(
+        context.getImportRecords(f.file('a.ts')).map((record) => {
+          const evidence = imports.resolveCheckerImportEvidence(
+            record,
+            record.filePath,
+            project.options,
+            {
+              configPath,
+              resolverConfigPath: project.configPath,
+              extensions: ['.ts', '.vue'],
+              checkerPresets: ['tsc'],
+              semanticFamily: 'typescript',
+              typeScriptSemanticContext: context,
+            },
+          );
+          return [record.specifier, evidence.typeScriptResolution];
+        }),
+      );
+      expect(targets.get('./item.d.ts')!.resolvedFileName).toBe(
+        f.file('item.d.ts'),
+      );
+      expect(targets.get('./item.d.ts')!.resolutionOrigin).toBeUndefined();
+      return targets;
+    } finally {
+      context.dispose();
+    }
+  }
+  try {
+    const first = read('tsconfig.first.json');
+    expect(first.get('./view.vue')).toBeNull();
+    expect(first.get('./item')?.resolutionOrigin?.target).toBe(
+      f.file('item.d.ts'),
+    );
+    f.write('view.vue', '<template />');
+    const second = read('tsconfig.second.json');
+    expect(second.get('./view.vue')?.resolvedBy).toBe('checker-source');
+    first.get('./item')!.resolutionOrigin!.target = 'changed';
+    expect(second.get('./item')!.resolutionOrigin!.target).toBe(
+      f.file('item.d.ts'),
+    );
+  } finally {
+    imports.dispose?.();
+  }
+});
 
 function collect(
   project: TypeScriptSemanticProject,

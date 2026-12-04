@@ -2,7 +2,6 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import {
   createProjectDependencyCaches,
   type ProjectDependencyCaches,
-  withProjectDependencyReplay,
 } from '../project-dependencies/runner';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic';
 import { withVueDeclarationLoading } from '../vue-semantic/loading-identity';
@@ -159,17 +158,15 @@ export function createReferenceInference(options: {
         caches.sourceConfigCoverage,
       ),
     };
-    withProjectDependencyReplay(caches, () => {
-      processReferenceImports({ context, governedSources, projects });
-      context.analysis = undefined;
-      processFrameworkSourceReferences({
-        ownerSourceByConfigPath,
-        context,
-        governedSources,
-        primaryProjectsByConfigPath: new Map(
-          primaryProjects.map((project) => [project.configPath, project]),
-        ),
-      });
+    processReferenceImports({ context, governedSources, projects });
+    context.analysis = undefined;
+    processFrameworkSourceReferences({
+      ownerSourceByConfigPath,
+      context,
+      governedSources,
+      primaryProjectsByConfigPath: new Map(
+        primaryProjects.map((project) => [project.configPath, project]),
+      ),
     });
     return {
       analysis,

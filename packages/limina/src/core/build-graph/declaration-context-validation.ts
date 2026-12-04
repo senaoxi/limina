@@ -1,5 +1,7 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
+import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
@@ -9,7 +11,9 @@ import type {
 } from '../../domain/analysis/declaration-context';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
+import { hasEquivalentOutputExecutionInputs } from '../analysis-cache/execution-inputs';
 import { retainGeneratedExecutionInputs } from '../analysis-cache/generated-execution-inputs';
+import { analysisHash } from '../analysis-cache/identity';
 import {
   type DeclarationCandidateInput,
   type DeclarationCandidateObservation,
@@ -41,11 +45,22 @@ import {
 } from './implementation-reference-mapping';
 import {
   type ModuleProjectionCache,
-  moduleProjectionInputs,
   validateModuleProjection,
 } from './module-projection';
-import { nativeEvidenceEntries } from './native-analysis-payload';
-import { replayNativeDeclarationRequests } from './native-declaration-replay';
+import {
+  canContainModuleProjectionInputs,
+  nativeQueries,
+} from './native-analysis-payload';
+import {
+  canReplayNativeDeclarations,
+  replayNativeDeclarationRequests,
+} from './native-declaration-replay';
+import type { OutputProjectionReceipt } from './output-projection';
+import {
+  type ProjectionSource,
+  projectionSources,
+  withProjectionEvidence,
+} from './projection-evidence';
 import type {
   DependencyAnalysisResult,
   GeneratedDependencyEdge,
@@ -62,6 +77,7 @@ export interface DeclarationValidationTarget {
   executionRoot?: string;
   executionIdentity?: VueProjectSemanticIdentity;
   preset?: string;
+  outputProjection?: OutputProjectionReceipt;
 }
 export interface DeclarationValidationInput {
   analysis: DependencyAnalysisResult;
@@ -81,9 +97,9 @@ class DeclarationContextConflict extends Error {}
 /**
  * Check the staged graph without changing its roots or reference edges.
  */
-export function validateDeclarationContexts(
+export async function validateDeclarationContexts(
   input: DeclarationValidationInput,
-): VueExecutionReceipts {
+): Promise<VueExecutionReceipts> {
   const decisions = input.analysis.declarationContexts ?? [];
   // Structural rejection already owns the diagnostic; a cyclic or unbound
   // candidate cannot yet support implementation mapping proof.
@@ -102,7 +118,6 @@ export function validateDeclarationContexts(
     ),
     (decision) => decision.consumerConfig,
   );
-  const moduleInputs = moduleProjectionInputs(input.analysis);
   const result: NonNullable<DependencyAnalysisResult['declarationValidation']> =
     {
       state: 'admitted',
@@ -116,7 +131,10 @@ export function validateDeclarationContexts(
       throw new DeclarationObservationUnavailable(
         'Declaration Coverage is unavailable.',
       );
+    const coverage = input.coverage;
     const projects = readProjects(input, executionReceipts);
+    const sources = projectionSources(input.analysis);
+    const inactive = new Set(input.analysis.inactiveDeclarationRequests);
     const scope = createDeclarationValidationScope({
       decisions,
       evidence: input.analysis.declarationEvidence ?? [],
@@ -134,72 +152,107 @@ export function validateDeclarationContexts(
           throw new DeclarationObservationUnavailable(
             `Declaration package format projection changed: ${file}`,
           );
-      const moduleProjection = validateModuleProjection({
-        ...project,
-        files: input.files,
-        requests: moduleInputs.get(project.sourceConfig) ?? [],
-        cache: input.moduleProjectionCache,
-      });
-      if (moduleProjection !== undefined)
-        retainGeneratedExecutionInputs(
-          input.analysis,
-          project.generatedConfig,
-          moduleProjection.reads,
-          moduleProjection.stagedFiles,
-        );
       const applicable = scope(project.sourceConfig);
       const implementations = referenceInputs.get(project.sourceConfig) ?? [];
       const requiresMappingReceipt =
         applicable.length > 0 || implementations.length > 0;
-      if (!requiresMappingReceipt) {
-        if (
-          project.executionInputs !== undefined &&
-          hasVueCandidatePlugins(project.executionIdentity)
-        )
-          observeVueGeneratedExecutionInputs(
-            {
-              ...project,
-              files: input.files,
-              coverage: input.coverage,
-              configs: referenceClosure(project, projects).map(
-                (member) => member.generatedConfig,
+      const executionInputs = project.executionInputs;
+      const requiresPluginObservation =
+        executionInputs !== undefined &&
+        hasVueCandidatePlugins(project.executionIdentity);
+      const closure =
+        requiresMappingReceipt || requiresPluginObservation
+          ? referenceClosure(project, projects)
+          : { members: [project] };
+      const moduleSources = moduleSourcesForProject(
+        project,
+        sources.get(project.sourceConfig) ?? [],
+      );
+      const replaySources =
+        applicable.length > 0 &&
+        'members' in closure &&
+        canReplayNativeDeclarations(project)
+          ? declarationReplaySources(
+              sources,
+              project,
+              closure.members,
+              applicable,
+              selectedRoots,
+            )
+          : new Map<string, ProjectionSource>();
+      const projection = await withProjectionEvidence(
+        input.analysis,
+        [...moduleSources, ...replaySources.values()],
+        () => {
+          const moduleProjection = validateModuleProjection({
+            ...project,
+            files: input.files,
+            requests: moduleSources.flatMap(({ entry, context }) =>
+              nativeQueries.moduleRequests(entry, context.id, inactive),
+            ),
+            cache: input.moduleProjectionCache,
+          });
+          if (moduleProjection !== undefined)
+            retainGeneratedExecutionInputs(
+              input.analysis,
+              project.generatedConfig,
+              moduleProjection.reads,
+              moduleProjection.stagedFiles,
+            );
+          if ('error' in closure) throw closure.error;
+          if (!requiresMappingReceipt) {
+            if (requiresPluginObservation)
+              observeVueGeneratedExecutionInputs(
+                {
+                  ...project,
+                  files: input.files,
+                  coverage,
+                  configs: closure.members.map(
+                    (member) => member.generatedConfig,
+                  ),
+                  metrics: input.metrics,
+                },
+                executionInputs,
+              );
+            recordDeclarationEndpointWork(input, project);
+            return;
+          }
+          const start = performance.now();
+          try {
+            const reads = new EpochInputs();
+            const receipt = reads.collect(() =>
+              validateProject(
+                input,
+                project,
+                closure.members,
+                applicable,
+                implementations,
+                selectedRoots,
+                replaySources,
               ),
-              metrics: input.metrics,
-            },
-            project.executionInputs,
-          );
-        recordDeclarationEndpointWork(input, project);
-        continue;
-      }
-      const closure = referenceClosure(project, projects);
-      const start = performance.now();
-      try {
-        const reads = new EpochInputs();
-        const receipt = reads.collect(() =>
-          validateProject(
-            input,
-            project,
-            closure,
-            applicable,
-            implementations,
-            selectedRoots,
-          ),
+            );
+            retainGeneratedExecutionInputs(
+              input.analysis,
+              project.generatedConfig,
+              reads,
+            );
+            result.receipts.push(receipt);
+            recordDeclarationEndpointWork(input, project, receipt);
+          } finally {
+            input.metrics?.record({
+              name: 'declaration-candidate',
+              kind: 'generation',
+              count: 1,
+              durationMs: performance.now() - start,
+            });
+          }
+        },
+      );
+      if (projection === 'unavailable')
+        throw new DeclarationObservationUnavailable(
+          `Unbound declaration projection evidence: ${project.generatedConfig}`,
         );
-        retainGeneratedExecutionInputs(
-          input.analysis,
-          project.generatedConfig,
-          reads,
-        );
-        result.receipts.push(receipt);
-        recordDeclarationEndpointWork(input, project, receipt);
-      } finally {
-        input.metrics?.record({
-          name: 'declaration-candidate',
-          kind: 'generation',
-          count: 1,
-          durationMs: performance.now() - start,
-        });
-      }
+      if (workflowMode() === 'active') await setImmediate();
     }
   } catch (error) {
     if (
@@ -271,16 +324,16 @@ function readProjects(
 function referenceClosure(
   root: CandidateProject,
   projects: ReadonlyMap<string, CandidateProject>,
-): CandidateProject[] {
+): { members: CandidateProject[] } | { error: Error } {
   const visited = new Set<string>();
   const active = new Set<string>();
   const result: CandidateProject[] = [];
-  const visit = (project: CandidateProject): void => {
+  const visit = (project: CandidateProject): Error | undefined => {
     if (active.has(project.generatedConfig))
-      throw new DeclarationContextConflict(
+      return new DeclarationContextConflict(
         `Declaration context reference cycle: ${project.generatedConfig}`,
       );
-    if (visited.has(project.generatedConfig)) return;
+    if (visited.has(project.generatedConfig)) return undefined;
     active.add(project.generatedConfig);
     result.push(project);
     const references = project.parsed.projectReferences ?? [];
@@ -289,16 +342,66 @@ function referenceClosure(
         normalizeAbsolutePath(ts.resolveProjectReferencePath(reference)),
       );
       if (target === undefined)
-        throw new DeclarationObservationUnavailable(
+        return new DeclarationObservationUnavailable(
           `Unbound declaration context reference: ${reference.path}`,
         );
-      visit(target);
+      const error = visit(target);
+      if (error !== undefined) return error;
     }
     active.delete(project.generatedConfig);
     visited.add(project.generatedConfig);
+    return undefined;
   };
-  visit(root);
+  const error = visit(root);
+  return error === undefined ? { members: result } : { error };
+}
+
+function declarationReplaySources(
+  sources: ReadonlyMap<string, readonly ProjectionSource[]>,
+  project: CandidateProject,
+  closure: readonly CandidateProject[],
+  decisions: readonly DeclarationContextDecision[],
+  selectedRoots: ReadonlyMap<string, readonly DeclarationContextDecision[]>,
+): Map<string, ProjectionSource> {
+  const selected = new Set([project.sourceConfig]);
+  for (const { selection } of decisions)
+    if (selection.state === 'local' || selection.state === 'selected')
+      selected.add(selection.config);
+  const result = new Map<string, ProjectionSource>();
+  for (const { sourceConfig } of closure) {
+    if (!selected.has(sourceConfig) && !selectedRoots.has(sourceConfig))
+      continue;
+    const source = sources
+      .get(sourceConfig)
+      ?.find(({ context }) => context.inputs.typescriptVersion === ts.version);
+    if (source !== undefined) result.set(sourceConfig, source);
+  }
   return result;
+}
+
+function moduleSourcesForProject(
+  project: CandidateProject,
+  sources: readonly ProjectionSource[],
+): readonly ProjectionSource[] {
+  const relevant = sources.filter(({ entry, context }) =>
+    canContainModuleProjectionInputs(entry, context.id),
+  );
+  const prior = project.outputProjection;
+  const hasEquivalentOutput =
+    workflowMode() === 'active' &&
+    relevant.length === 1 &&
+    prior?.equivalence?.sourceContextId === relevant[0]!.context.id &&
+    hasEquivalentOutputExecutionInputs(prior) &&
+    prior.sourceConfig === project.sourceConfig &&
+    prior.generatedConfig === project.generatedConfig &&
+    !project.parsed.projectReferences?.length &&
+    prior.roots.length === project.parsed.fileNames.length &&
+    prior.roots.every(
+      (file, index) => file === project.parsed.fileNames[index],
+    ) &&
+    prior.optionsVersion ===
+      analysisHash(effectiveCompilerOptions(project.parsed.options));
+  return hasEquivalentOutput ? [] : relevant;
 }
 
 function fileKey(
@@ -379,6 +482,7 @@ function validateProject(
   decisions: readonly DeclarationContextDecision[],
   implementations: readonly { file: string; provider: string }[],
   selectedRoots: ReadonlyMap<string, readonly DeclarationContextDecision[]>,
+  replaySources: ReadonlyMap<string, ProjectionSource>,
 ): DeclarationContextReceipt {
   const key = project.executionIdentity
     ? vueCompilerPathPolicy(project.executionIdentity).key
@@ -446,7 +550,7 @@ function validateProject(
             candidate,
             seeds,
             selected,
-            nativeEvidence: nativeEvidenceEntries(input.analysis),
+            nativeEvidence: replaySources,
             lookupMapping: referenceMap.lookup,
             fileKey: key,
           });

@@ -12,6 +12,7 @@ import {
 import { projectSupplementalPrerequisite } from './compilation-prerequisite';
 import { hasProjectedPrerequisiteReference } from './compilation-reference';
 import { assessDeclarationContexts } from './declaration-context-admission';
+import { joinEvidenceDiagnostics } from './diagnostic-budget';
 import {
   nativeEvidenceEntries,
   nativeQueries,
@@ -125,7 +126,7 @@ function nativeEntries(analysis: DependencyAnalysisResult) {
 
 export class CandidateAdmissionUnavailable extends Error {
   constructor(reasons: readonly string[]) {
-    super(reasons.join('\n\n'));
+    super(joinEvidenceDiagnostics(reasons));
     this.name = 'CandidateAdmissionUnavailable';
   }
 }

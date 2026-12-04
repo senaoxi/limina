@@ -44,6 +44,7 @@ import {
 } from '../core/analysis-cache/snapshot-shards';
 import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
 import {
   analysisBlockPath,
@@ -505,7 +506,7 @@ it('publishes current rows without constructing an explicit whole-cache snapshot
   expect(snapshot?.projects.source).toEqual(project);
 });
 
-it('publishes reachable rows across paged scopes using the existing v5 blocks', () => {
+it('publishes reachable rows across paged scopes using the existing v5 blocks', async () => {
   const f = fixture();
   const expected = records(f.file);
   const cache = f.cache();
@@ -576,6 +577,32 @@ it('publishes reachable rows across paged scopes using the existing v5 blocks', 
   const expectedBlocks = [...encodeAnalysisBlocks(expected)];
   const actual = [...encodeScopedAnalysisBlocks(snapshotPublication(cache))];
   expect(actual).toEqual(expectedBlocks);
+  const store = new AnalysisCacheStore(f.options);
+  const blocks = new AnalysisCacheBlocks(
+    f.options.namespace,
+    path.dirname(store.path),
+  );
+  const candidate = snapshotPublication(cache);
+  expect(candidate.projectScopes.length).toBeGreaterThan(2);
+  const publication = blocks.write(candidate);
+  const original = source.project.fileNames;
+  source.project.fileNames = [f.file('after-capture.ts')];
+  const { index: published } = await publication;
+  source.project.fileNames = original;
+  expect(published.storage.blocks).toEqual(
+    expectedBlocks.map((block) => block.reference),
+  );
+  for (const { reference, text } of expectedBlocks)
+    expect(blocks.read(reference, 'read-block').toString()).toBe(text);
+  expect((await blocks.write(candidate)).writtenBytes).toBe(0);
+  const damaged = expectedBlocks.at(-1)!;
+  writeFileSync(analysisBlockPath(store.path, damaged.reference), 'broken');
+  expect((await blocks.write(candidate)).writtenBytes).toBe(
+    damaged.reference.bytes,
+  );
+  expect(blocks.read(damaged.reference, 'read-block').toString()).toBe(
+    damaged.text,
+  );
   const index = {
     header: expected.header,
     configModules: expected.configModules,

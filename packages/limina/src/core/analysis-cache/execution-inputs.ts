@@ -29,6 +29,12 @@ export function retainEquivalentOutputExecutionInputs(
   equivalentOutputs.set(receipt, inputs);
 }
 
+export function hasEquivalentOutputExecutionInputs(
+  receipt: OutputProjectionReceipt,
+): boolean {
+  return equivalentOutputs.has(receipt);
+}
+
 export function retainContextExecutionInputs(
   snapshot: NativeEvidenceSnapshot | undefined,
   configPath: string,

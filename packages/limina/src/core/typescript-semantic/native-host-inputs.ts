@@ -1,15 +1,7 @@
-import {
-  type AnalysisReadDescriptor,
-  observeAnalysisRead,
-  readAnalysisInput,
-} from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
-import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
-import {
-  observeNativePhysicalProbe,
-  preparePhysicalTypeScriptContentObservation,
-} from '../analysis-cache/epoch-inputs';
+import { preparePhysicalTypeScriptContentObservation } from '../analysis-cache/epoch-inputs';
+import { observePathRead } from '../analysis-cache/physical-probe';
 
 /**
 Every compiler input remains replayable, including negative resolution reads.
@@ -18,22 +10,18 @@ export function observeNativeHostInputs(
   host: ts.CompilerHost,
   shouldSharePhysicalProbes = false,
 ): void {
+  const reader = shouldSharePhysicalProbes ? undefined : {};
   const readFile = host.readFile.bind(host);
   host.readFile = (file) =>
-    readAnalysisInput(file, () => readFile(file), 'typescript-content');
+    observePathRead(file, 'typescript-content', () => readFile(file), reader);
   const fileExists = host.fileExists.bind(host);
   host.fileExists = (file) =>
-    observePathRead(
-      file,
-      'file',
-      () => fileExists(file),
-      shouldSharePhysicalProbes,
-    );
-  attachDirectoryReads(host, shouldSharePhysicalProbes);
+    observePathRead(file, 'file', () => fileExists(file), reader);
+  attachDirectoryReads(host, reader);
   const realpath = host.realpath?.bind(host);
   if (realpath !== undefined)
     host.realpath = (file) =>
-      observePathRead(file, 'realpath', () => realpath(file));
+      observePathRead(file, 'realpath', () => realpath(file), reader);
 }
 
 export function observeNativeRootSourceReads(
@@ -54,48 +42,20 @@ export function observeNativeRootSourceReads(
   };
 }
 
-function attachDirectoryReads(
-  host: ts.CompilerHost,
-  shouldSharePhysicalProbes: boolean,
-): void {
+function attachDirectoryReads(host: ts.CompilerHost, reader?: object): void {
   const directoryExists = host.directoryExists?.bind(host);
   if (directoryExists !== undefined)
     host.directoryExists = (file) =>
-      observePathRead(
-        file,
-        'directory',
-        () => directoryExists(file),
-        shouldSharePhysicalProbes,
-      );
-  attachDirectoryEnumeration(host);
+      observePathRead(file, 'directory', () => directoryExists(file), reader);
+  attachDirectoryEnumeration(host, reader);
 }
 
-function attachDirectoryEnumeration(host: ts.CompilerHost): void {
+function attachDirectoryEnumeration(
+  host: ts.CompilerHost,
+  reader?: object,
+): void {
   const getDirectories = host.getDirectories?.bind(host);
   if (getDirectories !== undefined)
     host.getDirectories = (file) =>
-      observePathRead(file, 'directories', () => getDirectories(file));
-}
-
-function observePathRead<T>(
-  file: string,
-  kind: Extract<
-    AnalysisReadDescriptor,
-    { kind: 'file' | 'directory' | 'directories' | 'realpath' }
-  >['kind'],
-  read: () => T,
-  shouldSharePhysicalProbes = false,
-): T {
-  const value = read();
-  const input = {
-    path: file,
-    descriptor: { kind, path: file },
-    key: JSON.stringify([kind, file]),
-    value,
-    read,
-  };
-  if (shouldSharePhysicalProbes && normalizeAbsolutePath(file) === file)
-    observeNativePhysicalProbe(input);
-  else observeAnalysisRead(input);
-  return value;
+      observePathRead(file, 'directories', () => getDirectories(file), reader);
 }

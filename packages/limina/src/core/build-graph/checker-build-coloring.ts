@@ -9,6 +9,7 @@ import {
   declarationDependencyTarget,
 } from './checker-ownership-fact-qualification';
 import { createActualMembershipIndex } from './checker-ownership-membership';
+import { lockedOwnershipFacts } from './checker-ownership-pages';
 import type {
   CheckerDependencyFact,
   TypeConfigOwnershipState,
@@ -87,7 +88,7 @@ function addDependencyEdges(options: {
   const membership = createActualMembershipIndex(
     options.discovery.projectByConfigPath,
   );
-  for (const fact of options.discovery.plan.dependencyFacts) {
+  for (const fact of lockedOwnershipFacts(options.discovery.plan)) {
     const edge = createDependencyEdge({
       ...options,
       fact,

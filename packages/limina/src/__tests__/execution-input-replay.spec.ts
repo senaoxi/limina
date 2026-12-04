@@ -93,44 +93,65 @@ it.each(['content', 'binding'] as const)(
   },
 );
 
-it('keeps paths and descriptor order distinct when the read key matches', async () => {
-  const fixturePaths = fixture();
-  const capture = (path: string, isReversed = false) => {
-    const scope = new EpochInputs();
-    const read = vi.fn(() => readFileSync(path, 'utf8'));
-    const descriptor = isReversed
-      ? { path, kind: 'content' as const }
-      : { kind: 'content' as const, path };
-    scope.run(() =>
-      observeAnalysisRead({
-        key: 'same-read-key',
-        path,
-        descriptor,
-        read,
-        value: read(),
-      }),
+it.each(['opaque', 'canonical'])(
+  'keeps paths and descriptor order distinct when the read key matches (%s)',
+  async (form) => {
+    const fixturePaths = fixture();
+    const key =
+      form === 'canonical'
+        ? JSON.stringify(['physical', 'content', fixturePaths.target])
+        : 'same-read-key';
+    const capture = (
+      path: string,
+      isReversed = false,
+      descriptorPath = path,
+    ) => {
+      const scope = new EpochInputs();
+      const read = vi.fn(() => readFileSync(path, 'utf8'));
+      const descriptor = isReversed
+        ? { path: descriptorPath, kind: 'content' as const }
+        : { kind: 'content' as const, path: descriptorPath };
+      scope.run(() =>
+        observeAnalysisRead({
+          key,
+          path,
+          descriptor,
+          read,
+          value: read(),
+        }),
+      );
+      read.mockClear();
+      return { scope, read };
+    };
+    const original = capture(fixturePaths.target);
+    const otherPath = capture(fixturePaths.file('b', 'value.ts'));
+    const otherDescriptor = capture(fixturePaths.target, true);
+    const alias = capture(
+      fixturePaths.target,
+      false,
+      fixturePaths.file('a', 'value.ts'),
     );
-    read.mockClear();
-    return { scope, read };
-  };
-  const original = capture(fixturePaths.target);
-  const otherPath = capture(fixturePaths.file('b', 'value.ts'));
-  const otherDescriptor = capture(fixturePaths.target, true);
-  const duplicate = capture(fixturePaths.target);
+    const duplicate = capture(fixturePaths.target);
 
-  writeFileSync(fixturePaths.file('b', 'value.ts'), 'export const value = 2;');
-  const replay = new EpochInputReplay();
-  await original.scope.assertStable(undefined, replay);
-  await expect(otherPath.scope.assertStable(undefined, replay)).rejects.toThrow(
-    AnalysisInputDriftError,
-  );
-  await otherDescriptor.scope.assertStable(undefined, replay);
-  await duplicate.scope.assertStable(undefined, replay);
-  expect(original.read).toHaveBeenCalledTimes(1);
-  expect(otherPath.read).toHaveBeenCalledTimes(1);
-  expect(otherDescriptor.read).toHaveBeenCalledTimes(1);
-  expect(duplicate.read).not.toHaveBeenCalled();
-});
+    writeFileSync(
+      fixturePaths.file('b', 'value.ts'),
+      'export const value = 2;',
+    );
+    const replay = new EpochInputReplay();
+    await original.scope.assertStable(undefined, replay);
+    await expect(
+      otherPath.scope.assertStable(undefined, replay),
+    ).rejects.toThrow(AnalysisInputDriftError);
+    await otherDescriptor.scope.assertStable(undefined, replay);
+    await alias.scope.assertStable(undefined, replay);
+    await duplicate.scope.assertStable(undefined, replay);
+    expect(original.read).toHaveBeenCalledTimes(1);
+    expect(otherPath.read).toHaveBeenCalledTimes(1);
+    expect(otherDescriptor.read).toHaveBeenCalledTimes(1);
+    expect(alias.read).toHaveBeenCalledTimes(1);
+    expect(duplicate.read).not.toHaveBeenCalled();
+  },
+);
 
 it('does not transfer a managed-write exception to a strict scope in the same round', async () => {
   const f = fixture();
@@ -171,6 +192,26 @@ it('rechecks shared negative resolution lookups against each scope’s managed o
   await expect(strict!.assertStable(undefined, replay)).rejects.toThrow(
     AnalysisInputDriftError,
   );
+});
+
+it('separates negative file and directory resolution probes at one path', async () => {
+  const f = fixture();
+  const cache = new NativeAnalysisCache('fixture', undefined, 'config');
+  const candidate = f.file('a', 'candidate');
+  const scope = new EpochInputs(cache.inputs);
+  bindResolutionExecutionInputs(
+    scope,
+    cache,
+    [],
+    [
+      cache.inputs.observe(candidate, 'directory'),
+      cache.inputs.observe(candidate, 'file'),
+    ],
+  );
+  scope.compact();
+  await scope.assertStable();
+  mkdirSync(candidate);
+  await expect(scope.assertStable()).rejects.toThrow(AnalysisInputDriftError);
 });
 
 it('captures new resolution path bindings when a symlink is retargeted between scopes', async () => {

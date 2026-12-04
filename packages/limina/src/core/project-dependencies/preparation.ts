@@ -3,6 +3,7 @@ import type { DeclarationClosure } from '../typescript-semantic/declaration-clos
 import {
   cloneProjectDependencyPreparation,
   getProjectSemanticCacheIdentity,
+  isProjectedNativeRequest,
 } from './cache';
 import type {
   ProjectDependencyPreparation,
@@ -68,6 +69,7 @@ function finishPreparation(options: {
     ),
     ready: options.ready,
   };
+  if (isProjectedNativeRequest(options.base.request)) return preparation;
   options.base.request.caches?.projectDependencyPreparationCache.set(
     options.cacheKey,
     cloneProjectDependencyPreparation(preparation),

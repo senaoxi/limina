@@ -17,12 +17,9 @@ import {
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import type { ConsumerDeclarationProject } from './declaration-consumer-requests';
-import type { NativeAnalysisEvidence } from './native-analysis-evidence';
-import {
-  nativeAnalysisContexts,
-  nativeQueries,
-} from './native-analysis-payload';
+import { nativeQueries } from './native-analysis-payload';
 import type { ReplayRequest } from './native-request-selection';
+import type { ProjectionSource } from './projection-evidence';
 
 type Mapping = DeclarationCandidateObservation['mappings'][number];
 type Replay = Pick<
@@ -34,7 +31,7 @@ interface ReplayInput {
   candidate: DeclarationCandidateInput;
   seeds: readonly DeclarationContextDecision[];
   selected: ReadonlyMap<string, ConsumerDeclarationProject>;
-  nativeEvidence: readonly NativeAnalysisEvidence[];
+  nativeEvidence: ReadonlyMap<string, ProjectionSource>;
   lookupMapping(file: string): Mapping | undefined;
   fileKey(file: string): string;
 }
@@ -73,18 +70,23 @@ interface PendingDeclaration {
   external: boolean;
 }
 
+export function canReplayNativeDeclarations(
+  project: Pick<DeclarationCandidateInput, 'checker' | 'parsed'>,
+): boolean {
+  return (
+    project.checker === 'tsc' &&
+    ts.version === '6.0.3' &&
+    !project.parsed.options.outFile
+  );
+}
+
 /** Replay only an already observed declaration inventory. A new declaration or
  * unqualified compiler behavior needs an observation from this consumer. */
 export function replayNativeDeclarationRequests(
   input: ReplayInput,
 ): Replay | undefined {
   const { candidate, fileKey } = input;
-  if (
-    candidate.checker !== 'tsc' ||
-    ts.version !== '6.0.3' ||
-    candidate.parsed.options.outFile
-  )
-    return undefined;
+  if (input.nativeEvidence.size === 0) return undefined;
   const compiler = ts as typeof ts & Partial<SourceFormatApi>;
   if (
     typeof compiler.getImpliedNodeFormatForFileWorker !== 'function' ||
@@ -180,19 +182,10 @@ function sourceInventory(
   input: ReplayInput,
   config: string,
 ): SourceInventory | undefined {
-  const entry = input.nativeEvidence.find((item) =>
-    nativeAnalysisContexts(item).some(
-      (context) =>
-        context.inputs.config === config &&
-        context.inputs.sourceConfig === config &&
-        context.inputs.typescriptVersion === ts.version &&
-        context.authority.phase === 'locked' &&
-        context.authority.family === 'typescript',
-    ),
-  );
-  if (!entry) return undefined;
+  const source = input.nativeEvidence.get(config);
+  if (source === undefined) return undefined;
   const observed = nativeQueries.declarationInputs(
-    entry,
+    source.entry,
     new Set(input.seeds.flatMap((seed) => seed.requestIds)),
   );
   if (observed === undefined) return undefined;

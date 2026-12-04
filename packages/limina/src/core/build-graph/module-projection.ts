@@ -1,4 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { readAnalysisRecord } from '../analysis-cache/analysis-record-origin';
@@ -8,6 +9,10 @@ import type {
 } from '../analysis-cache/contracts';
 import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
 import { analysisHash } from '../analysis-cache/identity';
+import {
+  readModuleProjection,
+  retainModuleProjection,
+} from '../analysis-cache/module-projection-records';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import {
   type CacheOrigin,
@@ -20,42 +25,7 @@ import { effectiveCompilerOptions } from '../typescript-semantic/compiler-option
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import { validateJsonInputMembership } from './json-input-membership';
-import {
-  nativeAnalysisContexts,
-  nativeEvidenceEntries,
-  nativeQueries,
-} from './native-analysis-payload';
 import type { ModuleProjectionInput } from './native-module-requests';
-import type { DependencyAnalysisResult } from './types';
-
-/** Only actual locked requests supply the expected selection. These probes
- * validate configuration relocation; they create no source facts or edges. */
-export function moduleProjectionInputs(
-  analysis: DependencyAnalysisResult,
-): Map<string, ModuleProjectionInput[]> {
-  const inputs = new Map<string, ModuleProjectionInput[]>();
-  const evidence = nativeEvidenceEntries(analysis);
-  const inactive = new Set(analysis.inactiveDeclarationRequests);
-  for (const entry of evidence) {
-    for (const context of nativeAnalysisContexts(entry)) {
-      if (
-        context.authority.phase !== 'locked' ||
-        context.authority.family !== 'typescript' ||
-        context.inputs.config !== context.inputs.sourceConfig
-      )
-        continue;
-      const entries = inputs.get(context.inputs.config) ?? [];
-      for (const request of nativeQueries.moduleRequests(
-        entry,
-        context.id,
-        inactive,
-      ))
-        entries.push(request);
-      if (entries.length > 0) inputs.set(context.inputs.config, entries);
-    }
-  }
-  return inputs;
-}
 
 interface ProjectionValidationInput {
   sourceConfig: string;
@@ -114,7 +84,11 @@ export function validateModuleProjection(
     identity === undefined || cache === undefined
       ? undefined
       : restoreProjection(input, cache, identity, probes.length);
-  const reads = restored?.reads ?? new EpochInputs();
+  const reads =
+    restored?.reads ??
+    new EpochInputs(
+      workflowMode() === 'active' ? cache?.analysis.inputs : undefined,
+    );
   const resolutions =
     restored?.record.resolutions ?? resolveProbes(input, probes, reads);
   for (const [index, probe] of probes.entries())
@@ -122,14 +96,22 @@ export function validateModuleProjection(
       validateSelection(input.generatedConfig, entry, resolutions[index]!);
   const stagedFiles = restored?.record.stagedFiles ?? reads.stagedFiles();
   if (restored !== undefined && cache !== undefined) {
-    cache.analysis.moduleProjections[input.generatedConfig] = restored.record;
+    retainModuleProjection(
+      cache.analysis.moduleProjections,
+      cache.analysis.previous,
+      input.generatedConfig,
+      restored.record,
+    );
     recordCacheHit(
       'generated-module-projection',
       restored.origin,
       input.generatedConfig,
     );
   } else if (identity !== undefined && cache !== undefined) {
-    const physical = reads.snapshot({ physicalOnly: true });
+    const physical = reads.snapshot({
+      physicalOnly: true,
+      sharePhysicalRecords: true,
+    });
     if (physical !== undefined)
       cache.analysis.moduleProjections[input.generatedConfig] = {
         sourceConfig: input.sourceConfig,
@@ -197,7 +179,7 @@ function restoreProjection(
   | undefined {
   const { analysis, replay } = cache;
   const file = input.generatedConfig;
-  const current = analysis.moduleProjections[file];
+  const current = readModuleProjection(analysis.moduleProjections, file);
   const previous =
     current ?? readAnalysisRecord(analysis.previous?.moduleProjections, file);
   if (previous === undefined) {
