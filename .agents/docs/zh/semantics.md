@@ -48,7 +48,11 @@ Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版
 
 每份成功准备的 TypeScript 源配置有一个锁定的源码语义上下文。多轮 Bounded Program、请求级补充评估和生成候选是该上下文内部或下游的独立工作。成功准备的框架源配置直接进入所选框架路径。Astro 和 Svelte 可以在各自框架权威下委派 TypeScript 配套输入的分析，这类上下文有独立用途。Pending Local Owner 描述执行检查器尚待染色。
 
-同色边只来自合格声明依赖、有效声明上下文选择和 implicitRefs。Vue promotion 与组件染色共用声明关系资格判断；纯 solution 聚合和 framework schedule 不传播颜色。显式 ownership 在冻结前施加，冻结后的执行染色不改写语义解释权。
+执行归属待定的项目先沿[合格的消费者请求](../../../packages/limina/src/core/build-graph/checker-ownership-promotion.ts)查找可达框架。[固定点算法](../../../packages/limina/src/core/build-graph/framework-promotion.ts)沿依赖方向经过归属待定的项目，到已锁定的归属为止。只有 `vue-tsc`、`astro` 和 `svelte-check` 参与传播。唯一可达的 Checker 成为执行归属。多个可达 Checker 构成阻断性冲突，诊断按确定的顺序给出最短请求路径。没有可达框架时，项目仍待定，继续参与构建染色和默认选择。
+
+构建染色要求合格声明依赖、选定声明上下文和有效 `implicitRefs` 两端使用完全相同的 Checker。Solution 聚合和框架调度不能建立这种同色关系。[提升约束](../../../packages/limina/src/core/build-graph/checker-ownership-promotion-constraints.ts)在筛选生产者之前拒绝指向已提升为非构建 Checker 项目的必要构建引用，包括 solution 引用、声明引用和隐式引用。这类项目也无法保留 `liminaOptions.outputs` 或 `liminaOptions.implicitRefs`。显式 Astro 项目消费 Svelte 项目中的普通 TypeScript 时，仍可只产生 `framework-schedule` 边，不产生构建引用。
+
+提升后的 TypeScript 项目使用自身工具链和冻结的根文件。[Proof 覆盖检查](../../../packages/limina/src/proof/framework-governance-coverage.ts)承认提升后的 Astro 执行能力，仍会核对源码覆盖。提升不能保证 Checker 成功。缺少 Svelte 输入或 Astro 输入超出 `rootDir` 都可能让实际检查失败。
 
 [依赖收集](../../../packages/limina/src/core/build-graph/checker-ownership-dependency-facts.ts)按选定的语义确定输入要求与声明关系。修改导入可能改变必要引用或声明构建的执行检查器。
 
@@ -62,7 +66,7 @@ Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版
 
 例如，同时命中 Astro 与 Vue 配置意图的源项目采用 Native 基线。在同一次分析中，归属歧义可产生非阻断 Warning，而必要 Vue 请求的 unknown 编译义务仍可能阻断准入。
 
-首个补充义务适配器覆盖 Vue 实现目标。声明输入继续使用 Checker 中立的共享声明治理及其真实 tsc 或 Vue 候选适配器；不支持的自定义插件委派保持 unavailable，不能绕过能力资格。没有 Oxc 声明闭包、新 Source Config、扩大 region 或相互依赖的能力证明。生成产物可用性与义务存在性分离。`noResolve`、augmentation、root 身份、有效 JS 输入／发射规则及引用映射保持共用语义；ambient TypeEvidence、类型导入、`skipLibCheck` 和 `noCheck` 不是通用义务取消规则。
+当前提升流程排除 `not-required` 请求。即使另一个请求指向同一提供方，或双方执行归属相同，补充探测得到的 `unknown` 仍不可用。源文件的 `noResolve` 不会禁用 `compilerOptions.types`。声明输入继续使用 Checker 中立的共享声明治理及其真实 tsc 或 Vue 候选适配器；不支持的自定义插件委派保持 unavailable，不能绕过能力资格。没有 Oxc 声明闭包、新 Source Config、扩大 region 或相互依赖的能力证明。生成产物可用性与义务存在性分离。`noResolve`、augmentation、root 身份、有效 JS 输入／发射规则及引用映射保持共用语义；ambient TypeEvidence、类型导入、`skipLibCheck` 和 `noCheck` 不是通用义务取消规则。
 
 Locked [ProjectSemanticContext](../../../packages/limina/src/core/project-dependencies/contracts.ts) 在类型层要求 `LockedSemanticAuthority`。它与 pending discovery 是不同入口；构造函数复制 authority 不等于对任意 JavaScript 伪造对象做完整运行时认证。生产调用合法性来自求解流程和类型边界，不能把它写成不可绕过的安全 capability。
 
