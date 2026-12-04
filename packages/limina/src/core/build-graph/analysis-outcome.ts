@@ -11,11 +11,8 @@ import { bindSupplementalCompilationContexts } from './compilation-projection';
 import {
   effectiveNativeCollection,
   type NativeAnalysisEvidence,
-  retainArchivedNativeAnalysis,
-  retainNativeAnalysis,
 } from './native-analysis-evidence';
 import {
-  ArchivedNativeSnapshot,
   nativeAnalysisContexts,
   nativeEvidenceEntries,
   nativeQueries,
@@ -60,10 +57,7 @@ export function finishAnalysisOutcome(
   if (caches.nativeObservations !== undefined)
     bindCurrentCompilationContexts(
       analysis.candidate,
-      caches.nativeObservations
-        .retainedValues()
-        .flatMap((snapshot) => snapshot.contexts)
-        .toArray(),
+      caches.nativeObservations.contexts().toArray(),
     );
   const core = collectionSummary(analysis, caches);
   const graphTransaction = transactionSummary(analysis, caches, governance);
@@ -87,12 +81,7 @@ function retainCollectedEvidence(
   analysis: DependencyAnalysisResult,
   caches: ProjectDependencyCaches,
 ): void {
-  const snapshots = caches.nativeObservations?.retainedValues() ?? [];
-  for (const snapshot of snapshots) {
-    if (snapshot instanceof ArchivedNativeSnapshot)
-      retainArchivedNativeAnalysis(analysis, snapshot);
-    else retainNativeAnalysis(analysis, snapshot);
-  }
+  caches.nativeObservations?.retainIn(analysis);
   retainCoreFacts(analysis, caches);
 }
 function retainCoreFacts(

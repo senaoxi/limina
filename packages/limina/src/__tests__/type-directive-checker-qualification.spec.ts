@@ -5,7 +5,10 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { prepareAndMaterializeGeneratedTsconfigGraph } from './helpers/generated-graph';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+const observed = observeNativeIssuance();
 
 const require = createRequire(import.meta.url);
 const nativeRoot = path.dirname(
@@ -185,7 +188,8 @@ describe('host type directive authority with independent Checker execution', () 
         expect(graph.dependencyEdges).toEqual([]);
         expect(
           graph.dependencyAnalysis?.nativeEvidence
-            ?.flatMap(({ snapshot }) => snapshot.resolutions)
+            ?.map(observed)
+            .flatMap(({ snapshot }) => snapshot.resolutions)
             .some((resolution) =>
               resolution.target?.lexicalPath.endsWith('/v6.d.ts'),
             ),

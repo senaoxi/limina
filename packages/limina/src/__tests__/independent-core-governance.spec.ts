@@ -5,7 +5,10 @@ import { expect, it } from 'vitest';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+const observed = observeNativeIssuance();
 const json = (value: unknown) => JSON.stringify(value);
 const options = {
   target: 'ES2022',
@@ -166,9 +169,9 @@ it.each(['direct', 'solution', 'same-family'] as const)(
       expectEqual(analysis.outcome!.core.executionFailureIds, []);
       expectEqual(analysis.outcome!.governance.state, 'violations');
       expectEqual(analysis.outcome!.buildAdmission.state, 'denied');
-      const observations = analysis.nativeEvidence!.map(
-        ({ snapshot }) => snapshot,
-      );
+      const observations = analysis
+        .nativeEvidence!.map(observed)
+        .map(({ snapshot }) => snapshot);
       const badConfig = f.path('bad/tsconfig.json');
       const badSource = observations.filter((snapshot) =>
         snapshot.contexts.some(

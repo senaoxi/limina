@@ -45,6 +45,7 @@ import {
 import {
   archivedNativeAnalysisEntry,
   ArchivedNativeSnapshot,
+  nativeAnalysisContexts,
   nativeAnalysisInputReceipt,
   nativeQueries,
   requiresNativeObligationCheck,
@@ -312,6 +313,17 @@ it('publishes a stable immutable output proof with its original bindings', () =>
   const beforePublication = collectIncrementalInputs(graph, new Set([output]));
   expect(beforePublication.get(output)?.declarations.size).toBe(1);
 
+  if (!('snapshot' in entry)) {
+    expect(entry).not.toHaveProperty('referenceProjection');
+    expect(nativeAnalysisContexts(entry)).toBe(snapshot.contexts);
+    expect(nativeAnalysisInputReceipt(entry)).toBe(
+      nativeContextInputReceipt(snapshot),
+    );
+    expect(collectIncrementalInputs(graph, new Set([output]))).toEqual(
+      beforePublication,
+    );
+    return;
+  }
   const published = entry.snapshot;
   const request = published.requests[0]!;
   const projection = entry.referenceProjection;
@@ -371,14 +383,15 @@ it('keeps an exposed snapshot and an output with no receipt resident', () => {
   const result = analysis();
   retainNativeAnalysis(result, snapshot, output);
   const exposed = result.nativeEvidence![0]!;
-  expect(exposed.snapshot).toBe(snapshot);
+  expect(nativeAnalysisContexts(exposed)).toBe(snapshot.contexts);
   expect(exposed.collection.traversal).toBe('incomplete');
-  const request = exposed.snapshot.requests[0];
+  if (workflowMode() === 'active')
+    expect(exposed).not.toHaveProperty('snapshot');
 
   retainContextExecutionInputs(snapshot, output, new EpochInputs());
   retainNativeAnalysis(result, snapshot, output);
   expect(result.nativeEvidence).toEqual([exposed]);
-  expect(exposed.snapshot.requests[0]).toBe(request);
+  expect(result.nativeEvidence![0]).toBe(exposed);
 });
 
 it('keeps each issued receipt when a cache replay reuses the same proof', async () => {
@@ -439,8 +452,9 @@ it('validates the original output host reads before any proof is exposed', async
     writeFileSync(missing, 'export {};');
     await expect(scope.assertStable()).rejects.toThrow(AnalysisInputDriftError);
     await scope.assertStable(new Set([missing]));
-    const published = result.nativeEvidence![0]!.snapshot;
-    expect(nativeContextInputReceipt(published)?.inputs).toBe(outputInputs);
+    expect(nativeAnalysisInputReceipt(result.nativeEvidence![0]!)?.inputs).toBe(
+      outputInputs,
+    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -544,11 +558,12 @@ it('keeps a proof resident once an observation consumer can retain any descendan
   retainContextExecutionInputs(snapshot, config, new EpochInputs());
   const observations = new NativeObservations();
   observations.retain(snapshot);
-  const held = observations.values().next().value!.requests[0]!.entry;
+  observations.markPublished(snapshot);
   const capture = vi.fn(() => ArchivedNativeSnapshot.capture(snapshot, []));
   observations.archive(snapshot, capture);
   expect(capture).not.toHaveBeenCalled();
-  expect(observations.values().next().value!.requests[0]!.entry).toBe(held);
+  expect(observations.contexts().next().value).toBe(snapshot.contexts[0]);
+  expect(observations).not.toHaveProperty('retainedValues');
 });
 
 it('keeps foreign and unbound observations in their original representation', () => {
@@ -699,8 +714,8 @@ it.each([true, false])(
       publishProjectRowPage(page);
       const published = page.anchors[0] as NativeEvidenceSnapshot;
       const reopened = page.anchors[1] as typeof fact;
-      expect(published).toBe(
-        state.dependencyAnalysis.nativeEvidence![0]!.snapshot,
+      expect(published.contexts[0]).toBe(
+        nativeAnalysisContexts(state.dependencyAnalysis.nativeEvidence![0]!)[0],
       );
       expect(published).not.toBe(snapshot);
       expect(reopened).not.toBe(fact);
@@ -799,6 +814,7 @@ it('restores physical inputs for the generated output before a real build', asyn
       `
 import { writeFileSync } from 'node:fs';
 import { loadConfig } from ${url('config/loader')};
+import {nativeAnalysisContexts} from ${url('core/build-graph/native-analysis-payload')};
 import { LiminaPreflightManager } from ${url('preflight/manager')};
 import { runBuildImpl } from ${url('typecheck/build/runner')};
 import { ExecutionAdmission } from ${url('typecheck/admission/execution-admission')};
@@ -810,7 +826,7 @@ try {
   const graph = await preflight.ensureGeneratedGraph();
   const target = graph.configToOutputBuild.get('tsc').get(source).path;
   const context = graph.dependencyAnalysis.nativeEvidence
-    .flatMap(entry => entry.snapshot.contexts)
+    .flatMap(nativeAnalysisContexts)
     .find(entry => entry.inputs.config === target);
   let build;
   if (process.argv[2] === 'drift') {

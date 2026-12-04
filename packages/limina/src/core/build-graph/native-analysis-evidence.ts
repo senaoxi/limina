@@ -17,11 +17,19 @@ import {
   isSameNativeAnalysisSnapshot,
   nativeQueries,
   packUnpublishedOutputEvidence,
+  residentNativeAnalysisEntry,
 } from './native-analysis-payload';
 import { inactiveObligationIds } from './native-evidence-queries';
 import type { DependencyAnalysisResult } from './types';
 
-export interface NativeAnalysisEvidence {
+export type NativeAnalysisEvidence =
+  | LegacyNativeAnalysisEvidence
+  | {
+      readonly contexts: NativeEvidenceSnapshot['contexts'];
+      readonly collection: NativeCollectionStatus;
+    };
+
+export interface LegacyNativeAnalysisEvidence {
   readonly snapshot: NativeEvidenceSnapshot;
   readonly collection: NativeCollectionStatus;
   readonly referenceProjection: NativeReferenceProjection;
@@ -35,11 +43,15 @@ const archivedEntries = new WeakMap<
 export function archiveNativeAnalysisEntry(
   snapshot: NativeEvidenceSnapshot,
   archive: ArchivedNativeSnapshot,
-  collection: NativeCollectionStatus,
+  collection?: NativeCollectionStatus,
 ): NativeAnalysisEvidence {
   const retained = archivedEntries.get(archive);
   if (retained !== undefined) return retained;
-  const entry = archivedNativeAnalysisEntry(archive, collection, snapshot);
+  const entry = archivedNativeAnalysisEntry(
+    archive,
+    collection ?? nativeCollectionStatus(snapshot),
+    snapshot,
+  );
   archivedEntries.set(archive, entry);
   return entry;
 }
@@ -59,29 +71,20 @@ export function retainArchivedNativeAnalysis(
   analysis: DependencyAnalysisResult,
   archive: ArchivedNativeSnapshot,
 ): void {
+  retainNativeEntry(analysis, issuedArchiveEntry(archive));
+}
+
+export function issuedArchiveEntry(
+  archive: ArchivedNativeSnapshot,
+): NativeAnalysisEvidence {
   const entry = archivedEntries.get(archive);
-  if (entry !== undefined) {
-    retainNativeEntry(analysis, entry);
-    return;
-  }
-  const snapshot = archive.readTransient();
-  if (
-    analysis.nativeEvidence?.some((entry) =>
-      isSameNativeAnalysisSnapshot(entry, snapshot),
-    )
-  )
-    return;
-  const collection = nativeCollectionStatus(snapshot);
-  (analysis.nativeEvidence ??= []).push(
-    archiveNativeAnalysisEntry(snapshot, archive, collection),
-  );
-  analysis.complete &&=
-    effectiveNativeCollection(analysis, () => snapshot, collection)
-      .compilationRelations === 'determined';
+  if (entry === undefined)
+    throw new Error('Unbound archived compiler observation.');
+  return entry;
 }
 
 /**
-These graph paths leave the current preparation and expose raw proof roots.
+Legacy analysis returns raw proof roots whose identity must survive later reads.
 */
 export function markPublishedNativeAnalysis(
   analysis: DependencyAnalysisResult,
@@ -124,13 +127,16 @@ export function retainNativeAnalysis(
           collected,
           unpublishedOutputConfig,
         );
-  const entry = packed ?? {
-    snapshot,
-    collection: collected,
-    referenceProjection: projectNativeReferences(snapshot),
-  };
-  if (packed === undefined && workflowMode() !== 'legacy')
-    bindEvidenceEntry(entry, snapshot);
+  const entry =
+    packed ??
+    (workflowMode() === 'active'
+      ? residentNativeAnalysisEntry(snapshot, collected)
+      : {
+          snapshot,
+          collection: collected,
+          referenceProjection: projectNativeReferences(snapshot),
+        });
+  if (packed === undefined) bindEvidenceEntry(entry, snapshot);
   analysis.nativeEvidence.push(entry);
   analysis.complete &&=
     effectiveNativeCollection(analysis, () => snapshot, collected)

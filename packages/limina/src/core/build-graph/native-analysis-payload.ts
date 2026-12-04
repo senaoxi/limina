@@ -31,7 +31,10 @@ import {
   issuedInputReceipt,
   withEntryEvidence,
 } from './evidence-reader';
-import type { NativeAnalysisEvidence } from './native-analysis-evidence';
+import type {
+  LegacyNativeAnalysisEvidence,
+  NativeAnalysisEvidence,
+} from './native-analysis-evidence';
 import { publishDecoded, restoreArchivedFact } from './native-archive-facts';
 import { nativePageQueries } from './native-evidence-queries';
 import { isModuleProjectionChannel } from './native-module-requests';
@@ -70,6 +73,35 @@ interface NativeAnalysisPayload extends NativeSnapshotBindings {
 
 const payloads = new WeakMap<NativeAnalysisEvidence, NativeAnalysisPayload>();
 const entries = new WeakMap<NativeEvidenceSnapshot, NativeAnalysisEvidence>();
+
+const resident = new WeakMap<NativeAnalysisEvidence, NativeEvidenceSnapshot>();
+
+export function residentNativeAnalysisEntry(
+  snapshot: NativeEvidenceSnapshot,
+  collection: NativeCollectionStatus,
+): NativeAnalysisEvidence {
+  const entry = Object.freeze({ contexts: snapshot.contexts, collection });
+  resident.set(entry, snapshot);
+  return entry;
+}
+
+export function residentSourceSlots(
+  entries: readonly NativeAnalysisEvidence[],
+): WeakMap<NativeEvidenceSnapshot, number[]> {
+  const positions = new WeakMap<NativeEvidenceSnapshot, number[]>();
+  for (const [index, entry] of entries.entries()) {
+    const proof =
+      resident.get(entry) ??
+      (Object.getOwnPropertyDescriptor(entry, 'snapshot')?.value as
+        | NativeEvidenceSnapshot
+        | undefined);
+    if (proof === undefined) continue;
+    const slots = positions.get(proof) ?? [];
+    slots.push(index);
+    positions.set(proof, slots);
+  }
+  return positions;
+}
 
 function compilationCheckConfigs(
   snapshot: NativeEvidenceSnapshot,
@@ -350,8 +382,13 @@ function createEntry(
   payload: NativeAnalysisPayload,
   collection: NativeCollectionStatus,
 ): NativeAnalysisEvidence {
+  if (workflowMode() === 'active') {
+    const handle = Object.freeze({ contexts: payload.contexts, collection });
+    payloads.set(handle, payload);
+    return handle;
+  }
   let projection: NativeReferenceProjection | undefined;
-  const entry: NativeAnalysisEvidence = {
+  const entry: LegacyNativeAnalysisEvidence = {
     get snapshot() {
       if (
         'bytes' in payload.data ||
@@ -443,7 +480,7 @@ export function isSameNativeAnalysisSnapshot(
 ): boolean {
   const payload = payloads.get(entry);
   return payload === undefined
-    ? entry.snapshot === snapshot
+    ? ('snapshot' in entry ? entry.snapshot : resident.get(entry)) === snapshot
     : entries.get(snapshot) === entry ||
         (payload.data instanceof ArchivedNativeSnapshot &&
           payload.data.matches(snapshot));
@@ -452,7 +489,9 @@ export function isSameNativeAnalysisSnapshot(
 export function nativeAnalysisContexts(
   entry: NativeAnalysisEvidence,
 ): NativeEvidenceSnapshot['contexts'] {
-  return payloads.get(entry)?.contexts ?? entry.snapshot.contexts;
+  return 'contexts' in entry
+    ? entry.contexts
+    : (payloads.get(entry)?.contexts ?? entry.snapshot.contexts);
 }
 
 export function nativeAnalysisInputReceipt(
@@ -460,8 +499,7 @@ export function nativeAnalysisInputReceipt(
 ): NativeContextInputReceipt | undefined {
   return workflowMode() === 'active'
     ? issuedInputReceipt(entry)
-    : (payloads.get(entry)?.receipt ??
-        nativeContextInputReceipt(entry.snapshot));
+    : (payloads.get(entry)?.receipt ?? issuedInputReceipt(entry));
 }
 
 export function requiresNativeObligationCheck(
@@ -519,6 +557,9 @@ type NativeQueries = {
 };
 
 export const nativeQueries: NativeQueries = Object.freeze({
+  failureDetails: singlePage('source', (queries) => queries.failureDetails),
+  ownership: singlePage('source', (queries) => queries.ownership),
+  declarations: singlePage('source', (queries) => queries.declarations),
   assess: singlePage('candidate', (queries) => queries.assess),
   hasObligations: singlePage('execution', (queries) => queries.hasObligations),
   hasObservedPartition: singlePage(
@@ -575,7 +616,13 @@ function readNativeAnalysisSnapshot(
   entry: NativeAnalysisEvidence,
 ): NativeEvidenceSnapshot {
   const payload = payloads.get(entry);
-  if (payload === undefined) return entry.snapshot;
+  if (payload === undefined) {
+    const snapshot = resident.get(entry);
+    if (snapshot !== undefined) return snapshot;
+    if (workflowMode() !== 'active' && 'snapshot' in entry)
+      return entry.snapshot;
+    throw new Error('Unbound Native evidence entry.');
+  }
   const data = payload.data;
   if (data instanceof ArchivedNativeSnapshot) return data.readTransient();
   return 'bytes' in data ? unpackSnapshot(payload, data) : data;

@@ -21,7 +21,6 @@ import { finishAnalysisOutcome } from './analysis-outcome';
 import { coreCollectionRun } from './core-collection-run';
 import { joinEvidenceDiagnostics } from './diagnostic-budget';
 import { markPublishedNativeAnalysis } from './native-analysis-evidence';
-import { ArchivedNativeSnapshot } from './native-analysis-payload';
 import type { DependencyAnalysisResult } from './types';
 
 class GraphPreparationError extends Error {
@@ -142,12 +141,10 @@ function affectedScope(
   configPath: string | undefined,
 ): NativeEvidenceFailure['affected'] {
   const ids = new Set<string>();
-  const observations = caches.nativeObservations?.retainedValues() ?? [];
-  for (const snapshot of observations) {
-    for (const context of snapshot.contexts) {
-      if ((context.inputs.sourceConfig ?? context.inputs.config) === configPath)
-        ids.add(context.id);
-    }
+  const contexts = caches.nativeObservations?.contexts() ?? [];
+  for (const context of contexts) {
+    if ((context.inputs.sourceConfig ?? context.inputs.config) === configPath)
+      ids.add(context.id);
   }
   return ids.size > 0
     ? { kind: 'contexts', contextIds: [...ids] }
@@ -216,12 +213,7 @@ export function assertCollectedExecution(
     throw new CollectedAnalysisFailure(collectedFailureDetails(caches));
 }
 function* collectedFailureDetails(caches: ProjectDependencyCaches) {
-  const observations = caches.nativeObservations?.retainedValues() ?? [];
-  for (const value of observations) {
-    const snapshot =
-      value instanceof ArchivedNativeSnapshot ? value.readTransient() : value;
-    for (const failure of snapshot.failures) yield failure.detail;
-  }
+  yield* caches.nativeObservations?.failureDetails() ?? [];
 }
 function isBlockedTransaction(error: unknown): boolean {
   return [

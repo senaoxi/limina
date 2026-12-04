@@ -30,8 +30,9 @@ import {
 } from './json-input-membership';
 import type { ModuleProjectionCache } from './module-projection';
 import {
-  retainArchivedNativeAnalysis,
+  archiveNativeAnalysisEntry,
   retainNativeAnalysis,
+  retainNativeEntry,
 } from './native-analysis-evidence';
 import { hasCandidateImpact } from './native-compilation-assessment';
 import { proveNativeOutputEquivalence } from './native-output-equivalence';
@@ -242,7 +243,11 @@ function nativeReceipt(
           : undefined;
       if (archive === undefined)
         retainNativeAnalysis(dependencyAnalysis, evidence, output.configPath);
-      else retainArchivedNativeAnalysis(dependencyAnalysis, archive);
+      else
+        retainNativeEntry(
+          dependencyAnalysis,
+          archiveNativeAnalysisEntry(evidence, archive),
+        );
     }
     return {
       ...baseReceipt(input.project, output),

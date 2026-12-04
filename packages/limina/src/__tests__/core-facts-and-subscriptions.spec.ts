@@ -54,8 +54,11 @@ import { LiminaPreflightManager } from '../preflight';
 import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
 import { withTemporaryVirtualEntries } from '../source-check/knip/temporary';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import { createFixturePathResolver } from './helpers/path';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
+
+const observed = observeNativeIssuance();
 
 function createWorkspaceFixture(
   files: Record<string, string>,
@@ -312,9 +315,11 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       expect(analysis.declarationContexts).toEqual([]);
       const evidence = analysis.declarationEvidence![0]!;
       const rows = evidence.declarations;
-      const proof = analysis.nativeEvidence!.find(
-        ({ snapshot }) => snapshot.contexts[0]?.id === evidence.contextId,
-      )!.snapshot;
+      const proof = analysis
+        .nativeEvidence!.map(observed)
+        .find(
+          ({ snapshot }) => snapshot.contexts[0]?.id === evidence.contextId,
+        )!.snapshot;
       const relations = proof.relations.filter(
         (row) => row.kind === 'declaration-consumption',
       );
@@ -432,10 +437,12 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         'absent',
       );
       const binding = facts[1]!.nativeEvidence!;
-      const proof = analysis.nativeEvidence!.find(
-        ({ snapshot }) =>
-          snapshot.contexts[0]?.id === binding.origin.context.id,
-      )!.snapshot;
+      const proof = analysis
+        .nativeEvidence!.map(observed)
+        .find(
+          ({ snapshot }) =>
+            snapshot.contexts[0]?.id === binding.origin.context.id,
+        )!.snapshot;
       expect(
         proof.requests.find(({ id }) => id === binding.requestId)?.origin,
       ).toBe(binding.origin);
@@ -562,11 +569,13 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
             (receipt) => receipt.sourceConfig === sourceConfig,
           )!;
           const id = output.contextId!;
-          const snapshot = graph.dependencyAnalysis!.nativeEvidence!.find(
-            (entry) =>
-              entry.snapshot.contexts[0]?.inputs.config ===
-              output.generatedConfig,
-          )!.snapshot;
+          const snapshot = graph
+            .dependencyAnalysis!.nativeEvidence!.map(observed)
+            .find(
+              (entry) =>
+                entry.snapshot.contexts[0]?.inputs.config ===
+                output.generatedConfig,
+            )!.snapshot;
           const proof = snapshot.contexts[0]!;
           expect(proof.inputs.sourceConfig).toBe(sourceConfig);
           expect(cache.hasArchivedContext(id, proof.id)).toBe(isPaged);
