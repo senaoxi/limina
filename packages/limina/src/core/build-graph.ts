@@ -8,6 +8,7 @@ import { withSourceConfigTextScope } from '#utils/source-config-text';
 import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../application/analysis/observability';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { withProjectEvidence } from './analysis-cache/evidence-scope';
 import type { FrameworkInferenceAmbiguity } from './build-graph/core-collection-run';
 import { observeGraphRequest } from './build-graph/graph-profile';
 import type { ProducerBuildReceipt } from './build-graph/producer-receipt';
@@ -206,7 +207,9 @@ export class BuildGraphCore {
 
   getGraph(): Promise<GeneratedTsconfigGraphResult> {
     const request = this.#requestCoreGraph('complete', this.#graphPromise, () =>
-      this.#prepareGraph(),
+      withProjectEvidence(this.#projectDependencies, () =>
+        this.#prepareGraph(),
+      ),
     );
     return (this.#graphPromise ??= request);
   }
@@ -250,7 +253,10 @@ export class BuildGraphCore {
     const request = this.#requestCoreGraph(
       'producer-build',
       this.#producerPromise,
-      () => this.#prepareProducers(),
+      () =>
+        withProjectEvidence(this.#projectDependencies, () =>
+          this.#prepareProducers(),
+        ),
     );
     return (this.#producerPromise ??= request);
   }

@@ -1,19 +1,37 @@
-import { expect, it } from 'vitest';
-import { readAnalysisRecord } from '../core/analysis-cache/analysis-record-origin';
-import type { AnalysisSnapshot } from '../core/analysis-cache/contracts';
+import * as evidenceBudget from '#utils/evidence-budget';
+import { workflowMode } from '#utils/workflow-mode';
+import { fileURLToPath } from 'node:url';
+import { expect, it, vi } from 'vitest';
+import {
+  isAnalysisRecord,
+  readAnalysisRecord,
+} from '../core/analysis-cache/analysis-record-origin';
+import type {
+  AnalysisSnapshot,
+  CaptureStoredStartup,
+  StoredSnapshotStartup,
+} from '../core/analysis-cache/contracts';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { materializePagedAnalysisSnapshot } from '../core/analysis-cache/paged-analysis-records';
+import { analysisRecordEntries } from '../core/analysis-cache/record-iteration';
 import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
 import { emptySnapshot } from '../core/analysis-cache/snapshot-records';
 import { hasStoredNativeBindings } from '../core/analysis-cache/snapshot-schema';
 import {
   ANALYSIS_STORAGE,
   type AnalysisBlockReference,
+  emptyRecords,
   encodeAnalysisBlocks,
+  encodeScopedAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
+import { refreshStoredStartup } from '../core/analysis-cache/snapshot-startup';
 
-function stored(snapshot: AnalysisSnapshot) {
-  const blocks = [...encodeAnalysisBlocks(snapshot)];
+function stored(
+  snapshot: AnalysisSnapshot,
+  captureStartup?: CaptureStoredStartup,
+  blocks = [...encodeAnalysisBlocks(snapshot)],
+) {
   const disk = new Map(
     blocks.map(({ reference, text }) => [reference.digest, Buffer.from(text)]),
   );
@@ -38,9 +56,59 @@ function stored(snapshot: AnalysisSnapshot) {
         read,
         snapshot.header.identity,
         snapshot.header.configVersion!,
+        { captureStartup },
       ),
   };
 }
+
+it('replays distinct importer versions in order when the stored baseline is reused', () => {
+  const filePath = fileURLToPath(import.meta.url);
+  const version = new NativeAnalysisCache('identity').inputs.observe(
+    filePath,
+    'content',
+  ).expectedVersion;
+  const snapshot = emptySnapshot('identity', 'config-version');
+  for (const id of ['a', 'b', 'c'])
+    snapshot.importers[id] = {
+      contextId: id,
+      filePath,
+      sourceVersion: id === 'b' ? 'changed' : version,
+      environmentVersion: 'env',
+      membershipVersion: 'members',
+      coverage: 'unknown',
+      occurrences: [],
+      dependencies: [],
+      queryIds: [],
+      facts: {},
+    };
+  let startup: StoredSnapshotStartup | undefined;
+  const fixture = stored(snapshot, (value) => {
+    startup = value;
+  });
+  const previous = fixture.open()!;
+  fixture.disk.clear();
+  const versions = startup!.importerVersions;
+  const first = [...versions];
+  expect(first.map(([id, row]) => [id, row.sourceVersion])).toEqual([
+    ['a', version],
+    ['b', 'changed'],
+    ['c', version],
+  ]);
+  if (workflowMode() === 'active') {
+    expect(first[0]![1]).toBe(first[2]![1]);
+    expect(Object.isFrozen(first[0]![1])).toBe(true);
+    expect([...versions][0]).not.toBe(first[0]);
+  }
+  const dirty = (candidate: AnalysisSnapshot) =>
+    new NativeAnalysisCache('identity', candidate, {
+      configVersion: 'config-version',
+      startup: refreshStoredStartup(previous, versions),
+    }).invalidation.syntaxDirty;
+  expect(dirty(previous)).toEqual(new Set(['b']));
+  snapshot.importers.c!.sourceVersion = 'edited';
+  expect(dirty(snapshot)).toEqual(new Set(['b', 'c']));
+  expect(dirty(previous)).toEqual(new Set(['b']));
+});
 
 it('keeps admitted bytes readable and keeps an exposed row after unrelated scopes load', () => {
   const snapshot = emptySnapshot('identity', 'config-version');
@@ -57,26 +125,34 @@ it('keeps admitted bytes readable and keeps an exposed row after unrelated scope
     };
 
   const fixture = stored(snapshot);
-  const previous = fixture.open()!;
-  expect(hasStoredNativeBindings(previous)).toBe(true);
+  const invocation = new EvidenceScope();
+  const producer = invocation.run(() => new EvidenceScope(true));
+  try {
+    const previous = producer.run(fixture.open)!;
+    producer.dispose();
+    expect(hasStoredNativeBindings(previous)).toBe(true);
 
-  for (const bytes of fixture.disk.values()) bytes.fill(0);
-  fixture.disk.clear();
-  const first = previous.sourceConfigs['scope-a']!;
-  expect(first).toEqual(snapshot.sourceConfigs['scope-a']);
-  first.authority.provider = 'exposed';
+    for (const bytes of fixture.disk.values()) bytes.fill(0);
+    fixture.disk.clear();
+    const first = previous.sourceConfigs['scope-a']!;
+    expect(first).toEqual(snapshot.sourceConfigs['scope-a']);
+    first.authority.provider = 'exposed';
 
-  for (const scope of scopes.slice(1))
-    expect(readAnalysisRecord(previous.sourceConfigs, scope)).toEqual(
-      snapshot.sourceConfigs[scope],
-    );
+    for (const scope of scopes.slice(1))
+      expect(readAnalysisRecord(previous.sourceConfigs, scope)).toEqual(
+        snapshot.sourceConfigs[scope],
+      );
 
-  expect(previous.sourceConfigs['scope-a']).toBe(first);
-  expect(materializePagedAnalysisSnapshot(previous)).toBe(previous);
-  expect(previous.sourceConfigs['scope-a']).toBe(first);
-  expect(
-    structuredClone(previous).sourceConfigs['scope-a']!.authority.provider,
-  ).toBe('exposed');
+    expect(previous.sourceConfigs['scope-a']).toBe(first);
+    expect(materializePagedAnalysisSnapshot(previous)).toBe(previous);
+    expect(previous.sourceConfigs['scope-a']).toBe(first);
+    expect(
+      structuredClone(previous).sourceConfigs['scope-a']!.authority.provider,
+    ).toBe('exposed');
+  } finally {
+    producer.dispose();
+    invocation.dispose();
+  }
 });
 
 it('keeps the same qualified root in repeated explicit snapshots of an unchanged cache', () => {
@@ -92,3 +168,134 @@ it('keeps the same qualified root in repeated explicit snapshots of an unchanged
   expect(Object.isFrozen(snapshot.contexts)).toBe(true);
   expect(structuredClone(snapshot)).toEqual(snapshot);
 });
+
+it('charges large prior blocks until the last owner releases and rolls back partial adoption', () => {
+  const budget = evidenceBudget.EVIDENCE_DISK_BYTES;
+  const capacity = evidenceBudget.residentSnapshotRoom;
+  const initial = capacity(budget);
+  expect(capacity((3 * budget) / 4)).toBe(0);
+  expect(initial).toBeLessThanOrEqual(Math.floor(budget / 5));
+  const selector = vi
+    .spyOn(evidenceBudget, 'residentSnapshotRoom')
+    .mockImplementation(() => capacity(budget));
+  const invocation = new EvidenceScope();
+  const producer = invocation.run(() => new EvidenceScope(true));
+  const snapshot = emptySnapshot('identity', 'config-version');
+  const scopes = ['a', 'b', 'c', 'd'];
+  for (const scope of scopes)
+    snapshot.sourceConfigs[scope] = {
+      authority: {
+        family: 'typescript',
+        source: 'config',
+        toolchain: 'toolchain',
+        provider: scope,
+      },
+      projections: {},
+    };
+  try {
+    const failed = stored(snapshot);
+    const digest = failed.disk.keys().toArray().at(-1)!;
+    failed.disk.delete(digest);
+    expect(() => producer.run(failed.open)).toThrow(
+      'Snapshot scope was removed.',
+    );
+    expect(capacity(budget)).toBe(initial);
+
+    const corrupt = stored(snapshot);
+    corrupt.disk.get(corrupt.disk.keys().toArray().at(-1)!)!.fill(0);
+    expect(() => producer.run(corrupt.open)).toThrow();
+    expect(capacity(budget)).toBe(initial);
+
+    const rejected = stored(snapshot, () => {
+      throw new Error('Aborted');
+    });
+    expect(() => producer.run(rejected.open)).toThrow('Aborted');
+    expect(capacity(budget)).toBe(initial);
+
+    snapshot.importers.bad = {
+      contextId: 'bad',
+      filePath: 'bad',
+      sourceVersion: 'current',
+      membershipVersion: 'm',
+      environmentVersion: 'e',
+      queryIds: ['absent'],
+      coverage: 'unknown',
+      facts: {},
+      occurrences: [],
+      dependencies: [],
+    };
+    expect(producer.run(stored(snapshot).open)).toBeUndefined();
+    expect(capacity(budget)).toBe(initial);
+    delete snapshot.importers.bad;
+    const valid = stored(snapshot);
+    const prior = producer.run(valid.open)!;
+    valid.disk.clear();
+    producer.dispose();
+    if (workflowMode() === 'active')
+      expect(capacity(budget)).toBeLessThan(initial);
+    for (const scope of scopes)
+      expect(readAnalysisRecord(prior.sourceConfigs, scope)).toEqual(
+        snapshot.sourceConfigs[scope],
+      );
+    invocation.dispose();
+    expect(capacity(budget)).toBe(initial);
+    if (workflowMode() === 'active')
+      expect(() => readAnalysisRecord(prior.sourceConfigs, 'a')).toThrow(
+        'pages are closed',
+      );
+  } finally {
+    selector.mockRestore();
+    producer.dispose();
+    invocation.dispose();
+  }
+});
+
+it.each([false, true])(
+  'keeps mixed ledger and project records in index order and rejects duplicate keys (reversed: %s)',
+  (reversed) => {
+    const snapshot = emptySnapshot('identity', 'config-version');
+    const open = (projectKey: string) => {
+      const blocks = [
+        ...encodeScopedAnalysisBlocks({
+          projectScopes: ['project'],
+          readScope(scope) {
+            const rows = emptyRecords();
+            const key = scope === null ? 'ledger' : projectKey;
+            rows.sourceConfigs[key] = {
+              authority: {
+                family: 'typescript',
+                source: 'config',
+                provider: key,
+                toolchain: 'toolchain',
+              },
+              projections: {},
+            };
+            return rows;
+          },
+        }),
+      ];
+      return stored(
+        snapshot,
+        undefined,
+        reversed ? blocks.toReversed() : blocks,
+      ).open()!;
+    };
+    const previous = open('project');
+    const table = previous.sourceConfigs;
+    const keys = reversed ? ['project', 'ledger'] : ['ledger', 'project'];
+    expect(Object.keys(table)).toEqual(keys);
+    expect([...analysisRecordEntries(table)].map(([key]) => key)).toEqual(keys);
+    const row = readAnalysisRecord(table, 'ledger')!;
+    expect(table.ledger).toBe(row);
+    expect(isAnalysisRecord(table, 'ledger', row)).toBe(true);
+    expect(isAnalysisRecord(table, 'ledger', { ...row })).toBe(false);
+    expect(isAnalysisRecord(table, 'project', row)).toBe(false);
+    expect(isAnalysisRecord(open('project').sourceConfigs, 'ledger', row)).toBe(
+      false,
+    );
+    expect(
+      materializePagedAnalysisSnapshot(previous).sourceConfigs.ledger,
+    ).toBe(row);
+    expect(() => open('ledger')).toThrow('Duplicate analysis record');
+  },
+);

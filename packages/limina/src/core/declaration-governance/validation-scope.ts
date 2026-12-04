@@ -76,7 +76,13 @@ function declarationTransitions(
     ),
   );
   const transitions = new Map<string, Transition[]>();
+  const owners = new Set(
+    input.decisions.flatMap((decision) =>
+      selectedContext(decision).map(([owner]) => owner),
+    ),
+  );
   for (const evidence of input.evidence) {
+    if (!owners.has(evidence.sourceConfig)) continue;
     const origins = new Map(
       evidence.requestOrigins.map((origin) => [origin.id, origin.file]),
     );

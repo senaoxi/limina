@@ -2,6 +2,7 @@ import {
   presortedDecodedMap,
   type SourceMapSegment,
 } from '@jridgewell/trace-mapping';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -25,6 +26,10 @@ import {
   SVELTE_SEMANTIC_ADAPTER_VERSION,
   type SvelteSemanticProject,
 } from '../core/svelte-semantic/types';
+import {
+  bindVirtualFileSources,
+  copyVirtualFiles,
+} from '../domain/artifacts/virtual-files';
 import { withAnalysisReads } from '../utils/analysis-input';
 import { AnalysisInputDriftError } from '../utils/analysis-input-drift';
 import { createFixturePathResolver } from './helpers/path';
@@ -417,6 +422,68 @@ describe('Svelte public bounded semantic adapter', () => {
       await writeFile(appPath, '<p>no imports</p>');
       expect(prepare('b', 2)).toBeUndefined();
       expect(transform).toHaveBeenCalledTimes(3);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('retains Svelte overlay priority and invalidation without reading a staged manifest', async () => {
+    const { appPath, project } = await createProject();
+    await linkSvelteToolchain(project.packageRootDir);
+    const file = createFixturePathResolver(project.packageRootDir);
+    const manifest = file('.limina', 'manifest.json');
+    const manifestText = '{"version":7}\n';
+    const read = vi.fn(() => manifestText);
+    const digest = createHash('sha256').update(manifestText).digest('hex');
+    const component =
+      '<script lang="ts">import Child from "./Child.svelte";</script><Child />';
+    const staged = bindVirtualFileSources(
+      new Map([
+        [appPath, component],
+        [manifest, ''],
+      ]),
+      new Map([[manifest, { read, digest }]]),
+    );
+    const base = new Map([
+      [appPath, '<p>base</p>'],
+      [manifest, '{"version":6}'],
+    ]);
+    const view = copyVirtualFiles(base, staged);
+    const manager = new SvelteSemanticContextManager();
+    try {
+      const acquire = (virtualFiles: ReadonlyMap<string, string>) =>
+        manager.acquire({
+          ...project,
+          options: { ...project.options, noLib: true, types: [] },
+          virtualFiles,
+        });
+      const context = acquire(view);
+      const result = context.prepare(appPath);
+      if (result.kind !== 'supported') throw new Error(result.reason);
+      expect(
+        result.facts.find(
+          (fact) => fact.importRecord.specifier === './Child.svelte',
+        )?.target?.resolvedFileName,
+      ).toBe(file('Child.svelte'));
+      const cloned = copyVirtualFiles(view);
+      const isReused = acquire(cloned) === context;
+      expect(isReused).toBe(true);
+      cloned.set(appPath, '<p>replacement</p>');
+      const updated = acquire(cloned);
+      const isReplaced = updated !== context;
+      expect(isReplaced).toBe(true);
+      expect(updated.prepare(appPath)).toMatchObject({
+        kind: 'supported',
+        facts: [],
+      });
+      expect(read).not.toHaveBeenCalled();
+
+      const ordinary = copyVirtualFiles(staged, base);
+      expect(ordinary.get(manifest)).toBe('{"version":6}');
+      expect(ordinary.get(appPath)).toBe('<p>base</p>');
+      expect(read).not.toHaveBeenCalled();
+      expect(view.get(manifest)).toBe(manifestText);
+      expect(read).toHaveBeenCalledTimes(1);
     } finally {
       manager.dispose();
     }

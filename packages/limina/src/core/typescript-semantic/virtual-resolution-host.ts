@@ -4,6 +4,7 @@ import {
   withoutAnalysisReads,
 } from '#utils/analysis-input';
 import { normalizeAbsolutePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { randomUUID } from 'node:crypto';
 import path from 'pathe';
 import type ts from 'typescript';
@@ -24,11 +25,7 @@ export function withVirtualResolutionFiles<T extends ts.ModuleResolutionHost>(
   const directoryExists = host.directoryExists?.bind(host);
   const realpath = host.realpath?.bind(host);
   const stagedScope = options?.observeStaged ? randomUUID() : undefined;
-  const directories = new Set<string>();
-  const staged = files?.keys() ?? [];
-  for (const file of staged) addDirectories(directories, file);
-  for (const file of plannedOutputs)
-    addDirectories(directories, normalizeAbsolutePath(file));
+  const directories = stagedDirectories(files, plannedOutputs);
   return {
     ...host,
     ...(stagedScope !== undefined &&
@@ -83,6 +80,32 @@ function observeOverlayFile(
     virtual: true,
     stagedFile: true,
   });
+}
+
+const ancestry = new WeakMap<
+  ReadonlyMap<string, string>,
+  { keys: readonly string[]; directories: Set<string> }
+>();
+
+function stagedDirectories(
+  files: ReadonlyMap<string, string> | undefined,
+  planned: readonly string[],
+): ReadonlySet<string> {
+  const canShare =
+    workflowMode() === 'active' && files !== undefined && planned.length === 0;
+  const previous = canShare ? ancestry.get(files) : undefined;
+  const keys = Array.from(files?.keys() ?? []);
+  if (
+    previous?.keys.length === keys.length &&
+    keys.every((file, index) => file === previous.keys[index])
+  )
+    return previous.directories;
+  const directories = new Set<string>();
+  for (const file of keys) addDirectories(directories, file);
+  for (const file of planned)
+    addDirectories(directories, normalizeAbsolutePath(file));
+  if (canShare) ancestry.set(files, { keys, directories });
+  return directories;
 }
 
 function addDirectories(directories: Set<string>, file: string): void {

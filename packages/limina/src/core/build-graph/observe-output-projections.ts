@@ -1,3 +1,5 @@
+import { workflowMode } from '#utils/workflow-mode';
+import { setImmediate } from 'node:timers/promises';
 import { currentProfile } from '../../application/analysis/observability';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { observeAsyncWork } from '../analysis-profile';
@@ -20,7 +22,7 @@ export async function observeOutputProjections(
 ): Promise<void> {
   const staged = createStagedOutputView(state.writeContext.files);
   for (const projects of state.outputProjectsByChecker.values()) {
-    for (const project of projects)
+    for (const project of projects) {
       await observeOutput({
         state,
         caches,
@@ -28,6 +30,8 @@ export async function observeOutputProjections(
         staged,
         moduleProjectionCache,
       });
+      if (workflowMode() === 'active') await setImmediate();
+    }
   }
 }
 

@@ -1,5 +1,6 @@
 import type { AnalysisProviderSet } from '#core';
 import { compareCodeUnits } from '#utils/collections';
+import { setImmediate } from 'node:timers/promises';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import type { GeneratedTsconfigGraphResult } from '../build-graph/types';
 import type { ProjectDependencyCollection } from '../project-dependencies/contracts';
@@ -52,10 +53,16 @@ export function prepareSourceProjectEntries(
   });
 }
 
+export type SourceFactConsumer = (
+  entry: SourceProjectEntry,
+  facts: SourceProjectFacts,
+) => void;
+
 export async function collectSourceProjectFacts(
   options: SourceFactInputs,
   entries: readonly SourceProjectEntry[],
-): Promise<ReadonlyMap<string, SourceProjectFacts>> {
+  consume: SourceFactConsumer,
+): Promise<void> {
   const { providers, workspaceLookup } = options;
   const workspaceSourceBoundary = providers.facts.hasWorkspaceSourceBoundary()
     ? providers.facts.getWorkspaceSourceBoundary()
@@ -69,7 +76,6 @@ export async function collectSourceProjectFacts(
   );
   const unitByPath = createUnitByProjectPath(options.generatedGraph);
   const resourceCollector = new ResourceFactCollector(workspaceLookup);
-  const result = new Map<string, SourceProjectFacts>();
   try {
     for (const entry of entries) {
       const project = {
@@ -107,21 +113,22 @@ export async function collectSourceProjectFacts(
         checkerNames: entry.checkerNames,
         typeEvidence: providers.typeEvidence,
       });
-      result.set(project.configPath, { runtime, resources });
+      consume(entry, { runtime, resources });
       providers.typeEvidence.completeProject(governingProject.configPath);
+      await setImmediate();
     }
   } finally {
     resourceCollector.dispose();
   }
-  return result;
 }
 
 export async function prepareSourceProjectFacts(
   options: SourceFactInputs,
 ): Promise<SourceGovernanceFacts> {
   const entries = await prepareSourceProjectEntries(options);
-  return {
-    entries,
-    projectFacts: await collectSourceProjectFacts(options, entries),
-  };
+  const projectFacts = new Map<string, SourceProjectFacts>();
+  await collectSourceProjectFacts(options, entries, ({ project }, facts) => {
+    projectFacts.set(project.configPath, facts);
+  });
+  return { entries, projectFacts };
 }

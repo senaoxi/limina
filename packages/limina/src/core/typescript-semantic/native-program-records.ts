@@ -1,3 +1,4 @@
+import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
 import type { NativeRequest } from '../../domain/analysis/native-evidence';
 import type {
@@ -12,6 +13,14 @@ import { syntheticModuleMetadata } from './native-program-synthetic';
 export interface NativeRequestRecord {
   readonly record: ImportRecord;
   readonly request: NativeRequest;
+}
+
+const ownedOccurrences = new WeakSet<object>();
+
+export function isNativeProgramOccurrence(
+  value: object,
+): value is ImportRecord {
+  return ownedOccurrences.has(value);
 }
 
 /**
@@ -34,6 +43,7 @@ export function nativeProgramRecords(
     ]);
     record.locator.occurrence = occurrences.get(key) ?? 0;
     occurrences.set(key, record.locator.occurrence + 1);
+    if (workflowMode() === 'active') ownedOccurrences.add(record);
     return [{ request, record }];
   });
 }

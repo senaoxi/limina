@@ -5,7 +5,7 @@ import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import {
   collectSourceProjectFacts,
   prepareSourceProjectEntries,
-  type SourceProjectFacts,
+  type SourceFactConsumer,
 } from '../core/facts/source-projects';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
@@ -55,9 +55,7 @@ export interface SourceCheckState {
   readonly projectPaths: string[];
   readonly rootPackage: WorkspacePackage | null;
   readonly sourceIssues: SourceCheckIssue[];
-  readonly collectProjectFacts: () => Promise<
-    ReadonlyMap<string, SourceProjectFacts>
-  >;
+  readonly collectProjectFacts: (consume: SourceFactConsumer) => Promise<void>;
   readonly sourceProjectEntries: SourceProjectEntry[];
   readonly workspaceContext: ValidatedWorkspaceContext;
   readonly workspaceDependencyDeclarations: WorkspaceDependencyDeclaration[];
@@ -113,11 +111,22 @@ export async function createSourceCheckState(
   const sourceProjectEntries =
     legacyGovernance?.entries ??
     (await withInputs(() => prepareSourceProjectEntries(factInputs)));
-  const collectProjectFacts = async () =>
-    legacyGovernance?.projectFacts ??
-    withInputs(() =>
-      collectSourceProjectFacts(factInputs, sourceProjectEntries),
-    );
+  const collectProjectFacts = async (consume: SourceFactConsumer) => {
+    if (legacyGovernance === undefined) {
+      await withInputs(() =>
+        collectSourceProjectFacts(factInputs, sourceProjectEntries, consume),
+      );
+      return;
+    }
+    for (const entry of legacyGovernance.entries) {
+      const facts = legacyGovernance.projectFacts.get(entry.project.configPath);
+      if (facts === undefined)
+        throw new Error(
+          `Missing prepared import facts for source-check project ${entry.project.configPath}.`,
+        );
+      consume(entry, facts);
+    }
+  };
   readView?.assertCurrent();
   readView?.observe('generatedGraph', generatedGraph);
   readView?.observe('sourceGraphProjectExtensions', graphRoute);

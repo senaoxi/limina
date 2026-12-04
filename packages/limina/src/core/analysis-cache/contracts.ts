@@ -234,13 +234,13 @@ export interface AnalysisSnapshot {
 
 export type ImporterSourceVersion = readonly [
   id: string,
-  importer: Pick<ImporterRecord, 'filePath' | 'sourceVersion'>,
+  importer: Readonly<Pick<ImporterRecord, 'filePath' | 'sourceVersion'>>,
 ];
 
 export interface StoredSnapshotStartup {
   readonly snapshot: AnalysisSnapshot;
   readonly vueToolCandidates: ReadonlySet<string>;
-  readonly importerVersions: readonly ImporterSourceVersion[];
+  readonly importerVersions: Iterable<ImporterSourceVersion>;
   readonly vueModuleContexts: ReadonlyMap<string, string>;
 }
 

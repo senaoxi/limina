@@ -33,6 +33,7 @@ import {
   type NativeProgramObservationOptions,
 } from './native-observation-adapter';
 import { nativeObservationFailureKind } from './native-observation-failure';
+import { reserveProgram } from './program-budget';
 import type { CaptureNativeRuntimeModuleQuery } from './runtime-module-queries';
 
 type CollectedContext = TypeScriptSemanticDependencyContext & {
@@ -179,17 +180,33 @@ function observeProgram(
     cache.recordProgram();
   }
   return withNativeFingerprintRecords(() => {
-    const adapter = new NativeObservationAdapter({
-      ...input,
-      collectSyntaxParents:
-        cache !== undefined || shouldCollectFileDependencyFacts,
-    });
-    const context = new NativeDependencyContext(
-      input,
-      adapter,
-      createProgramSyntaxReader(input, cache, shouldCollectFileDependencyFacts),
+    const budget = reserveProgram(
+      input.observationRootNames ?? input.project.fileNames,
+      input.project.virtualFiles,
     );
-    return { adapter, context };
+    try {
+      const adapter = new NativeObservationAdapter(
+        {
+          ...input,
+          collectSyntaxParents:
+            cache !== undefined || shouldCollectFileDependencyFacts,
+        },
+        undefined,
+        budget,
+      );
+      const context = new NativeDependencyContext(
+        input,
+        adapter,
+        createProgramSyntaxReader(
+          input,
+          cache,
+          shouldCollectFileDependencyFacts,
+        ),
+      );
+      return { adapter, context };
+    } finally {
+      budget?.release();
+    }
   });
 }
 

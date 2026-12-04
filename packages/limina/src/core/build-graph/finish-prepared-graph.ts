@@ -21,10 +21,7 @@ import {
   sealCandidateCompleteness,
 } from './candidate-completeness-seal';
 import { coreCollectionRun } from './core-collection-run';
-import {
-  validateStagedDeclarationContexts,
-  withDeclarationEvidence,
-} from './declaration-context-candidate';
+import { validateStagedDeclarationContexts } from './declaration-context-candidate';
 import { finalizeGeneratedGraph } from './finalize-generated-graph';
 import { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { assertGeneratedReferenceBinding } from './generated-reference-binding';
@@ -102,21 +99,16 @@ export async function finishPreparedGraph(input: {
     moduleProjectionCache,
   );
   const observer = currentProfile();
-  const validateDeclarations = () =>
-    observeWork(observer, 'graph.validate.declaration-contexts', () =>
+  const vueExecutionReceipts = await observeAsyncWork(
+    observer,
+    'graph.validate.declaration-contexts',
+    () =>
       validateStagedDeclarationContexts(
         state,
         projectDependencyCaches.metrics,
         moduleProjectionCache,
       ),
-    );
-  const vueExecutionReceipts =
-    workflowMode() === 'active'
-      ? await withDeclarationEvidence(
-          state.dependencyAnalysis,
-          validateDeclarations,
-        )
-      : validateDeclarations();
+  );
   const run = coreCollectionRun(projectDependencyCaches);
   if (run.transaction !== 'failed') run.transaction = 'completed';
   observeWork(observer, 'graph.finish.analysis-outcome', () =>

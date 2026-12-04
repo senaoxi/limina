@@ -1,5 +1,6 @@
+import { workflowMode } from '#utils/workflow-mode';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
-import type { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
+import { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
 import {
   isAnalysisRecord,
   isPagedAnalysisTable,
@@ -9,6 +10,8 @@ import type { NativeContextArchiveLocator } from './context-records';
 import type { AnalysisSnapshot } from './contracts';
 import {
   archiveProjectRowProof,
+  type InvocationAnchors,
+  NonDataCacheRecordError,
   type PackedProjectRows,
   packProjectRows,
   type ProjectGroup,
@@ -43,7 +46,7 @@ class PreviousScope extends RowBinding {
     this.table = table;
   }
 }
-type ProjectPage = PackedProjectRows & { contextId: string };
+type ProjectPage = PackedProjectRows & { contextId: string; scope: string };
 class PackedRow extends RowBinding {
   readonly page: ProjectPage;
   readonly index: number;
@@ -55,6 +58,36 @@ class PackedRow extends RowBinding {
   get contextId(): string {
     return this.page.contextId;
   }
+}
+class PackedGroup extends PackedRow {
+  readonly #keys: string[];
+  readonly #positions = new WeakMap<ProjectRow[], Map<string, number>>();
+  constructor(page: ProjectPage, index: number, keys: string[]) {
+    super(page, index);
+    this.#keys = keys;
+  }
+  position(rows: ProjectRow[], id: string): number {
+    let positions = this.#positions.get(rows);
+    if (positions === undefined) {
+      positions = new Map();
+      for (const [offset, key] of this.#keys.entries())
+        positions.set(key, this.index + offset);
+      this.#positions.set(rows, positions);
+    }
+    const position = positions.get(id);
+    if (position === undefined) throw new Error('Missing sealed record key.');
+    return position;
+  }
+}
+
+function packedRow(
+  slot: PackedRow,
+  rows: ProjectRow[],
+  id: string,
+): ProjectRow {
+  const position =
+    slot instanceof PackedGroup ? slot.position(rows, id) : slot.index;
+  return rows[position]!;
 }
 type Binding = ResidentRow | PreviousScope | PackedRow;
 interface PublicBinding {
@@ -81,7 +114,11 @@ function setRow(
  * Internal collectors borrow finalized rows; scans consume a scope at a time. */
 export class ScopedAnalysisRecords {
   readonly #previous?: AnalysisSnapshot;
-  readonly #origins = new WeakMap<ProjectRow, Binding>();
+  readonly #priorProofs = new WeakMap<NativeEvidenceSnapshot, PreviousScope>();
+  readonly #origins = new WeakMap<
+    ProjectRow,
+    { slot: PackedRow; id: string }
+  >();
   readonly #slots = new WeakMap<() => unknown, PublicBinding>();
   readonly #previousScopes = new WeakMap<
     Record<string, ProjectRow>,
@@ -91,7 +128,7 @@ export class ScopedAnalysisRecords {
   readonly #contexts = new Map<string, { scope: string; evidence?: string }>();
   readonly #completed = new Set<string>();
   readonly #publishedScopes = new Set<string | null>();
-  #active?: { page: PackedProjectRows; rows: ProjectRow[] };
+  #active?: { page: ProjectPage; rows: ProjectRow[] };
   #scopeIndex?: ScopeIndex;
 
   readonly #exposed = new Set<ProjectGroup>();
@@ -158,14 +195,23 @@ export class ScopedAnalysisRecords {
     return scope;
   }
 
+  #trackPriorProof(slot: PreviousScope, row: ProjectRow): void {
+    if (slot.table !== this.#previous?.contexts) return;
+    const proof = (row as ProjectRows['contexts'][string]).native?.snapshot;
+    if (proof !== undefined) this.#priorProofs.set(proof, slot);
+  }
+
   #read(slot: Binding, id: string, shouldTrack: boolean): ProjectRow {
     if (slot instanceof ResidentRow) return slot.row;
-    if (slot instanceof PreviousScope)
-      return readAnalysisRecord(slot.table, id)!;
+    if (slot instanceof PreviousScope) {
+      const row = readAnalysisRecord(slot.table, id)!;
+      this.#trackPriorProof(slot, row);
+      return row;
+    }
     if (this.#active?.page !== slot.page)
       this.#active = { page: slot.page, rows: unpackProjectRows(slot.page) };
-    const row = this.#active.rows[slot.index]!;
-    if (shouldTrack) this.#origins.set(row, slot);
+    const row = packedRow(slot, this.#active.rows, id);
+    if (shouldTrack) this.#origins.set(row, { slot, id });
     return row;
   }
   #peek(group: ProjectGroup, id: string, shouldTrack = true): ProjectRow {
@@ -179,7 +225,7 @@ export class ScopedAnalysisRecords {
     for (const id of ids) yield [id, this.#peek(group, id, false)];
   }
 
-  #seal(contextId: string): void {
+  #seal(contextId: string, scope: string): void {
     const pending = this.#pending.get(contextId);
     if (!pending) return;
     this.#pending.delete(contextId);
@@ -202,14 +248,41 @@ export class ScopedAnalysisRecords {
     if (entries.length === 0) return;
     let page: ProjectPage;
     try {
-      page = Object.assign(packProjectRows(entries), { contextId });
-    } catch {
+      page = Object.assign(packProjectRows(entries), { contextId, scope });
+    } catch (error) {
+      if (
+        workflowMode() === 'active' &&
+        !(error instanceof NonDataCacheRecordError)
+      )
+        throw error;
       return;
-    } // Non-DTO rows retain their original runtime representation.
+    }
+    const shared = new Map<ProjectGroup, PackedGroup>();
+    if (workflowMode() === 'active') {
+      let start = 0;
+      const byGroup = Map.groupBy(entries, (item) => item.group);
+      for (const [group, members] of byGroup) {
+        if (
+          (group === 'queries' || group === 'importers') &&
+          !this.#exposed.has(group) &&
+          members.length > 1
+        )
+          shared.set(
+            group,
+            new PackedGroup(
+              page,
+              start,
+              members.map((item) => item.id),
+            ),
+          );
+        start += members.length;
+      }
+    }
     for (const [index, { id, group, slot }] of entries.entries()) {
       const table = this.#tables[group];
       const descriptor = Object.getOwnPropertyDescriptor(table, id);
-      if (descriptor?.value === slot) table[id] = new PackedRow(page, index);
+      if (descriptor?.value === slot)
+        table[id] = shared.get(group) ?? new PackedRow(page, index);
       else if (descriptor?.get !== undefined) {
         const owner = this.#slots.get(descriptor.get);
         if (owner?.binding === slot) owner.binding = new PackedRow(page, index);
@@ -266,9 +339,10 @@ export class ScopedAnalysisRecords {
         Object.getOwnPropertyDescriptor(this.#tables[group], id)?.value === row
       );
     if (slot instanceof ResidentRow) return slot.row === row;
-    return slot instanceof PreviousScope
-      ? isAnalysisRecord(slot.table, id, row)
-      : this.#origins.get(row) === slot;
+    if (slot instanceof PreviousScope)
+      return isAnalysisRecord(slot.table, id, row);
+    const origin = this.#origins.get(row);
+    return origin?.slot === slot && origin.id === id;
   }
 
   /** The producer transfers ownership of new rows. A replay can also present
@@ -307,6 +381,7 @@ export class ScopedAnalysisRecords {
       isPrior && prior !== undefined && isPagedAnalysisTable(prior)
         ? this.#priorScope(prior, contextId)
         : new ResidentRow(contextId, row, !isPrior);
+    if (slot instanceof PreviousScope) this.#trackPriorProof(slot, row);
     if (this.#exposed.has(group)) this.#accessor(table, group, id, slot);
     else
       Object.defineProperty(table, id, {
@@ -328,7 +403,7 @@ export class ScopedAnalysisRecords {
     const ids: string[] = [];
     for (const [id, context] of this.#contexts) {
       if (context.scope !== scope) continue;
-      this.#seal(id);
+      this.#seal(id, scope);
       this.#completed.add(id);
       if (
         context.evidence !== undefined &&
@@ -364,6 +439,12 @@ export class ScopedAnalysisRecords {
     )
       return undefined;
     const slot = this.#slot('contexts', recordId);
+    if (
+      workflowMode() === 'active' &&
+      slot instanceof PreviousScope &&
+      this.#priorProofs.get(snapshot) === slot
+    )
+      return ArchivedNativeSnapshot.capture(snapshot, additionalAliases ?? []);
     if (!(slot instanceof PackedRow)) return undefined;
     const { page } = slot;
     const archived = archiveProjectRowProof(page, snapshot, {
@@ -371,7 +452,12 @@ export class ScopedAnalysisRecords {
       privateImporters: !this.#exposed.has('importers'),
     });
     if (archived === undefined) return undefined;
-    if (this.#active?.page === page) this.#active = undefined;
+    if (
+      this.#active?.page === page ||
+      (workflowMode() === 'active' &&
+        this.#active?.page.scope === snapshot.contexts[0].inputs.sourceConfig)
+    )
+      this.#active = undefined;
     return archived;
   }
 
@@ -408,7 +494,11 @@ export class ScopedAnalysisRecords {
     this.#scopeIndex = index;
     return index.keys();
   }
-  scopeRecords(scope: string | null, shouldReadTransient?: true): ProjectRows {
+  scopeRecords(
+    scope: string | null,
+    shouldReadTransient?: true,
+    borrowed?: InvocationAnchors,
+  ): ProjectRows {
     if (!this.#scopeIndex) this.scopes();
     const bucket = this.#scopeIndex!.get(scope);
     if (!shouldReadTransient && bucket !== undefined)
@@ -424,14 +514,14 @@ export class ScopedAnalysisRecords {
           get: () => {
             const slot = this.#slot(group, id);
             if (!(slot instanceof PackedRow)) return this.#peek(group, id);
-            const { page, index } = slot;
+            const { page } = slot;
             if (this.#publishedScopes.has(scope)) publishProjectRowPage(page);
             let rows = pages.get(page);
             if (rows === undefined) {
-              rows = unpackProjectRows(page, shouldReadTransient);
+              rows = unpackProjectRows(page, shouldReadTransient, borrowed);
               pages.set(page, rows);
             }
-            return rows[index];
+            return packedRow(slot, rows, id);
           },
         });
       Object.defineProperty(result, group, { enumerable: true, value: table });

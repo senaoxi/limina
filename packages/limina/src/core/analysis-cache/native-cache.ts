@@ -1,4 +1,5 @@
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
+import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import type { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
@@ -56,7 +57,7 @@ import {
   recordCacheHit,
   recordCacheMiss,
 } from './profile-decisions';
-import type { ProjectRows } from './project-row-page';
+import type { InvocationAnchors, ProjectRows } from './project-row-page';
 import { effectiveAnalysisRecords } from './record-iteration';
 import { ResolutionQueries, type ResolutionQuery } from './resolution-queries';
 import { ScopedAnalysisRecords } from './scoped-records';
@@ -245,6 +246,8 @@ export class NativeAnalysisCache {
   }
   finishProjectRecords(configPath: string): void {
     const archived = this.#records.complete(configPath);
+    if (archived.length > 0 && workflowMode() === 'active')
+      this.#resolutions.complete(archived);
     for (const id of archived) this.#contexts.releaseRestored(id);
   }
   hasCurrentContextRecord(id: string, record: NativeContextRecord): boolean {
@@ -267,8 +270,11 @@ export class NativeAnalysisCache {
   currentRecordScopes(): Iterable<string | null> {
     return this.#records.scopes();
   }
-  currentScopeRecords(scope: string | null): ProjectRows {
-    return this.#records.scopeRecords(scope, true);
+  currentScopeRecords(
+    scope: string | null,
+    borrowed?: InvocationAnchors,
+  ): ProjectRows {
+    return this.#records.scopeRecords(scope, true, borrowed);
   }
 
   get snapshotDecision(): string | undefined {

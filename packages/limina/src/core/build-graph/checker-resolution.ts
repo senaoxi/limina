@@ -32,7 +32,7 @@ export async function resolveGeneratedGraphCheckers(
     importAnalysisContext: options.importAnalysisContext,
   });
   try {
-    const resolveOwnership = await prepareCheckerOwnership({
+    const ownership = await prepareCheckerOwnership({
       activatedRegions:
         options.workspacePathIndex ??
         new WorkspaceRegionPathIndex(workspaceContext),
@@ -41,7 +41,7 @@ export async function resolveGeneratedGraphCheckers(
       projectConfigCache: options.projectConfigCache,
       workspaceSourceConfigPaths: workspaceContext.sourceConfigPaths,
     });
-    return resolveOwnership().selections.map(({ checker }) => checker);
+    return ownership.selections.map(({ checker }) => checker);
   } finally {
     disposeOwnedImportAnalysis(ownedImportAnalysis);
   }

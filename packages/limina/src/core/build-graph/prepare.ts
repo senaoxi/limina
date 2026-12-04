@@ -1,6 +1,7 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
+import { workflowMode } from '#utils/workflow-mode';
 import {
   currentProfile,
   observeWork,
@@ -8,10 +9,7 @@ import {
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { retainGraphExecutionInputs } from '../analysis-cache/execution-inputs';
-import {
-  createProjectDependencyCaches,
-  withProjectDependencyReplay,
-} from '../project-dependencies/runner';
+import { createProjectDependencyCaches } from '../project-dependencies/runner';
 import {
   type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
@@ -119,7 +117,7 @@ async function prepareGraphInScope(
     // Shared ownership can finish before this graph starts collecting inputs.
     options.precomputedCheckerSelection?.inputs.publish();
     const coloringStart = performance.now();
-    const resolveCheckerSelections =
+    const checkerResolution =
       options.precomputedCheckerSelection === undefined
         ? await prepareCheckerOwnership({
             activatedRegions,
@@ -129,103 +127,93 @@ async function prepareGraphInScope(
             projectConfigCache: options.projectConfigCache,
             workspaceSourceConfigPaths: workspaceContext.sourceConfigPaths,
           })
-        : () => options.precomputedCheckerSelection!;
-    const { checkers, state } = withProjectDependencyReplay(
-      projectDependencyCaches,
-      () => {
-        const checkerResolution = resolveCheckerSelections();
-        recordElapsed(projectDependencyCaches, 'coloringMs', coloringStart);
-        const checkerSelections = checkerResolution.selections;
-        const checkers = checkerSelections.map(({ checker }) => checker);
-        const state = createGeneratedGraphPreparationState(
-          config.rootDir,
-          checkerResolution.ownershipPlan,
-          purpose,
-        );
-        analysis = state.dependencyAnalysis;
-        prepareAndRegisterCheckers(
-          {
-            activatedRegions,
-            config,
-            ownershipPlan: checkerResolution.ownershipPlan,
-            frozenProjectsByConfigPath:
-              checkerResolution.frozenProjectsByConfigPath,
-            projectConfigCache: options.projectConfigCache,
-            selections: checkerSelections,
-          },
-          state,
-        );
-        if (
-          purpose === 'complete' &&
-          options.producerBuildReceipt !== undefined
-        ) {
-          createSvelteConsumerView(
-            state,
-            options.producerBuildReceipt,
-            config.rootDir,
-          );
-          projectSvelteConsumerConfigs(state, config);
-        }
-        completePreparedGraph(isAnalysisOnly, {
-          activatedRegions,
-          checkers,
-          config,
-          importAnalysisContext,
-          projectDependencyCaches,
-          projectConfigCache: options.projectConfigCache,
-          state,
-        });
-        if (state.svelteConsumerView !== undefined) {
-          const first = state.dependencyEdges.filter(
-            (edge) => edge.fromChecker === 'svelte-check',
-          );
-          projectSvelteConsumerConfigs(state, config);
-          const inferCheckerReferences = createReferenceInference({
-            activatedRegions,
-            config,
-            importAnalysisContext,
-            ownerGovernedSources: state.governedSourcesByChecker
-              .values()
-              .toArray()
-              .flat(),
-            ownerProjects: state.projectsByChecker.values().toArray().flat(),
-            projectDependencyCaches,
-            svelteConsumerView: state.svelteConsumerView,
-          });
-          const confirmed = inferCheckerReferences({
-            governedSources:
-              state.governedSourcesByChecker.get('svelte-check') ?? [],
-            primaryProjects:
-              state.primaryProjectsByChecker.get('svelte-check') ?? [],
-            projects: state.projectsByChecker.get('svelte-check') ?? [],
-          });
-          const identity = (edges: typeof first) =>
-            JSON.stringify(
-              [
-                ...new Set(
-                  edges.map((edge) =>
-                    JSON.stringify([edge.fromConfigPath, edge.toConfigPath]),
-                  ),
-                ),
-              ].sort(compareCodeUnits),
-            );
-          if (
-            confirmed.problems.length > 0 ||
-            identity(first) !== identity(confirmed.dependencyEdges)
-          )
-            throw new Error(
-              `Final Svelte execution view changes consumer bindings: ${confirmed.problems.join('\n')}\nCandidate: ${JSON.stringify(first)}\nFinal: ${JSON.stringify(confirmed.dependencyEdges)}`,
-            );
-          state.dependencyEdges = [
-            ...state.dependencyEdges.filter(
-              (edge) => edge.fromChecker !== 'svelte-check',
-            ),
-            ...confirmed.dependencyEdges,
-          ];
-        }
-        return { checkers, state };
-      },
+        : options.precomputedCheckerSelection;
+    recordElapsed(projectDependencyCaches, 'coloringMs', coloringStart);
+    const checkerSelections = checkerResolution.selections;
+    const checkers = checkerSelections.map(({ checker }) => checker);
+    const state = createGeneratedGraphPreparationState(
+      config.rootDir,
+      checkerResolution.ownershipPlan,
+      purpose,
     );
+    analysis = state.dependencyAnalysis;
+    prepareAndRegisterCheckers(
+      {
+        activatedRegions,
+        config,
+        ownershipPlan: checkerResolution.ownershipPlan,
+        frozenProjectsByConfigPath:
+          checkerResolution.frozenProjectsByConfigPath,
+        projectConfigCache: options.projectConfigCache,
+        selections: checkerSelections,
+      },
+      state,
+    );
+    if (purpose === 'complete' && options.producerBuildReceipt !== undefined) {
+      createSvelteConsumerView(
+        state,
+        options.producerBuildReceipt,
+        config.rootDir,
+      );
+      projectSvelteConsumerConfigs(state, config);
+    }
+    completePreparedGraph(isAnalysisOnly, {
+      activatedRegions,
+      checkers,
+      config,
+      importAnalysisContext,
+      projectDependencyCaches,
+      projectConfigCache: options.projectConfigCache,
+      state,
+    });
+    if (state.svelteConsumerView !== undefined) {
+      const first = state.dependencyEdges.filter(
+        (edge) => edge.fromChecker === 'svelte-check',
+      );
+      projectSvelteConsumerConfigs(state, config);
+      const inferCheckerReferences = createReferenceInference({
+        activatedRegions,
+        config,
+        importAnalysisContext,
+        ownerGovernedSources: state.governedSourcesByChecker
+          .values()
+          .toArray()
+          .flat(),
+        ownerProjects: state.projectsByChecker.values().toArray().flat(),
+        projectDependencyCaches,
+        svelteConsumerView: state.svelteConsumerView,
+      });
+      const confirmed = inferCheckerReferences({
+        governedSources:
+          state.governedSourcesByChecker.get('svelte-check') ?? [],
+        primaryProjects:
+          state.primaryProjectsByChecker.get('svelte-check') ?? [],
+        projects: state.projectsByChecker.get('svelte-check') ?? [],
+      });
+      const identity = (edges: typeof first) =>
+        JSON.stringify(
+          [
+            ...new Set(
+              edges.map((edge) =>
+                JSON.stringify([edge.fromConfigPath, edge.toConfigPath]),
+              ),
+            ),
+          ].sort(compareCodeUnits),
+        );
+      if (
+        confirmed.problems.length > 0 ||
+        identity(first) !== identity(confirmed.dependencyEdges)
+      )
+        throw new Error(
+          `Final Svelte execution view changes consumer bindings: ${confirmed.problems.join('\n')}\nCandidate: ${JSON.stringify(first)}\nFinal: ${JSON.stringify(confirmed.dependencyEdges)}`,
+        );
+      state.dependencyEdges = [
+        ...state.dependencyEdges.filter(
+          (edge) => edge.fromChecker !== 'svelte-check',
+        ),
+        ...confirmed.dependencyEdges,
+      ];
+    }
     const result = await finishPreparedGraph({
       isAnalysisOnly,
       checkers,
@@ -370,10 +358,15 @@ export function prepareGeneratedTsconfigGraph(
   options: PrepareGeneratedTsconfigGraphOptions,
 ): Promise<GeneratedTsconfigGraphResult> {
   return observeCorePreparation(async () => {
-    const inputs = new EpochInputs();
+    const inputs = new EpochInputs(
+      workflowMode() === 'active'
+        ? options.projectDependencyCaches?.analysisCache?.inputs
+        : undefined,
+    );
     const graph = (await inputs.collect(() =>
       prepareGraph(config, options, false),
     )) as GeneratedTsconfigGraphResult;
+    if (workflowMode() === 'active') inputs.compact();
     retainGraphExecutionInputs(graph, inputs);
     return graph;
   }, options.coreAnalysisWork);
@@ -384,7 +377,11 @@ export function prepareProducerBuildPlan(
   options: PrepareGeneratedTsconfigGraphOptions,
 ): Promise<ProducerBuildPlan> {
   return observeCorePreparation(async () => {
-    const inputs = new EpochInputs();
+    const inputs = new EpochInputs(
+      workflowMode() === 'active'
+        ? options.projectDependencyCaches?.analysisCache?.inputs
+        : undefined,
+    );
     const graph = await inputs.collect(() =>
       prepareGraph(config, options, false, 'producer-build'),
     );
@@ -395,6 +392,7 @@ export function prepareProducerBuildPlan(
     graph.declarationOutputs = await inputs.collect(() =>
       observeProducerOutputMappings(graph, config.rootDir),
     );
+    if (workflowMode() === 'active') inputs.compact();
     retainGraphExecutionInputs(graph, inputs);
     return graph;
   });

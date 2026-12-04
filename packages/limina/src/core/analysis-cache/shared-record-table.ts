@@ -154,13 +154,7 @@ export class PublicationRecordPool {
         if (shared[id] !== 0 || (owners[id] !== scope && owners[id] !== -1))
           continue;
         references[id] = local.length;
-        local.push(
-          Array.isArray(entry)
-            ? entry.map((item) =>
-                typeof item === 'number' ? references[item]! : item,
-              )
-            : entry,
-        );
+        local.push(localReferences(entry, references, owners[id] === scope));
       }
       return {
         version: 4,
@@ -176,4 +170,18 @@ export class PublicationRecordPool {
     this.#entries.push(Array.from({ length: root }, (_, index) => index));
     return { version: 4, entries: this.#entries, root };
   }
+}
+
+// The writer allocated every fields array. Only multi-owner entries need
+// their original child IDs for a later root.
+function localReferences(
+  entry: RecordEntry,
+  references: Int32Array,
+  isExclusive: boolean,
+): RecordEntry {
+  if (!Array.isArray(entry)) return entry;
+  const fields = isExclusive ? entry : [...entry];
+  for (const [index, value] of fields.entries())
+    if (typeof value === 'number') fields[index] = references[value]!;
+  return fields;
 }

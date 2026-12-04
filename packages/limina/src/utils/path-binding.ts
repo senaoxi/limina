@@ -3,14 +3,16 @@ import {
   PhysicalFileReplay,
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
+import { workflowMode } from '#utils/workflow-mode';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { lstatSync, readlinkSync, type Stats } from 'node:fs';
 import path from 'pathe';
 
 type LinkBindings = [string, string][];
+const emptyLinks = Object.freeze([]);
 interface BindingRound {
   ancestors: Map<string, LinkBindings>;
-  leaves?: Map<string, unknown>;
+  leaves?: Map<string, string | readonly unknown[]>;
 }
 const bindingRounds = new AsyncLocalStorage<BindingRound>();
 
@@ -107,14 +109,33 @@ function realBinding(file: string, isLink: boolean): string | null {
 export function pathBinding(file: string): unknown {
   const leaves = bindingRounds.getStore()?.leaves;
   const previous = leaves?.get(file);
+  if (typeof previous === 'string')
+    return Object.freeze([
+      file,
+      previous,
+      previous === 'missing' ? null : file,
+      emptyLinks,
+    ]);
   if (previous !== undefined) return previous;
   const physical = physicalBinding(file);
   const links = pathLinkBindings(file);
-  const value = [file, ...physical, links];
+  const value = [
+    file,
+    physical[0],
+    physical[1],
+    leaves !== undefined && links.length === 0 ? emptyLinks : links,
+  ];
   if (leaves !== undefined) {
     for (const link of links) Object.freeze(link);
     Object.freeze(links);
-    leaves.set(file, Object.freeze(value));
+    Object.freeze(value);
+    // With no links, these bindings can be reproduced from the map key
+    // and kind alone. Keep aliases and every observed link intact.
+    const canCompact =
+      workflowMode() === 'active' &&
+      links.length === 0 &&
+      (physical[0] === 'missing' || physical[1] === file);
+    leaves.set(file, canCompact ? physical[0] : value);
   }
   return value;
 }

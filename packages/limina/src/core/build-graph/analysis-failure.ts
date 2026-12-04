@@ -19,6 +19,7 @@ import { CandidateAdmissionUnavailable } from './analysis-admission';
 import type { AnalysisOutcome } from './analysis-outcome';
 import { finishAnalysisOutcome } from './analysis-outcome';
 import { coreCollectionRun } from './core-collection-run';
+import { joinEvidenceDiagnostics } from './diagnostic-budget';
 import { markPublishedNativeAnalysis } from './native-analysis-evidence';
 import { ArchivedNativeSnapshot } from './native-analysis-payload';
 import type { DependencyAnalysisResult } from './types';
@@ -202,8 +203,8 @@ function retainBlockedTransaction(
 }
 
 class CollectedAnalysisFailure extends Error {
-  constructor(details: readonly string[]) {
-    super([...new Set(details)].join('\n\n'));
+  constructor(details: Iterable<string>) {
+    super(joinEvidenceDiagnostics(details, true));
     this.name = 'CollectedAnalysisFailure';
   }
 }
@@ -214,15 +215,13 @@ export function assertCollectedExecution(
   if (coreCollectionRun(caches).failureIds.size > 0)
     throw new CollectedAnalysisFailure(collectedFailureDetails(caches));
 }
-function collectedFailureDetails(caches: ProjectDependencyCaches): string[] {
-  const details: string[] = [];
+function* collectedFailureDetails(caches: ProjectDependencyCaches) {
   const observations = caches.nativeObservations?.retainedValues() ?? [];
   for (const value of observations) {
     const snapshot =
       value instanceof ArchivedNativeSnapshot ? value.readTransient() : value;
-    for (const failure of snapshot.failures) details.push(failure.detail);
+    for (const failure of snapshot.failures) yield failure.detail;
   }
-  return details;
 }
 function isBlockedTransaction(error: unknown): boolean {
   return [

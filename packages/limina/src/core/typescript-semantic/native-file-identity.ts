@@ -1,5 +1,4 @@
 import { analysisHash } from '#utils/analysis-hash';
-import { readAnalysisInput } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import { readPhysicalFileBinding } from '#utils/physical-file-identity';
@@ -7,6 +6,7 @@ import { createHash } from 'node:crypto';
 import type ts from 'typescript';
 import type { NativeFileIdentity } from '../../domain/analysis/native-coverage';
 import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
+import { observePathRead } from '../analysis-cache/physical-probe';
 
 const fingerprints = new WeakMap<object, string>();
 const recordScopes: WeakMap<object, Record<string, unknown>>[] = [];
@@ -94,10 +94,8 @@ export function observeNativeFileIdentity(
   inputVersion: string,
 ): NativeFileIdentity {
   const lexicalPath = normalizeAbsolutePath(fileName);
-  const receipt = readAnalysisInput(
-    lexicalPath,
-    () => readPhysicalFileBinding(lexicalPath),
-    'file-binding',
+  const receipt = observePathRead(lexicalPath, 'file-binding', () =>
+    readPhysicalFileBinding(lexicalPath),
   );
   return {
     lexicalPath,

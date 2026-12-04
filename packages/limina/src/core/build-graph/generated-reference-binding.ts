@@ -23,6 +23,8 @@ type ReferenceGraph = Pick<
   | 'dependencyAnalysis'
   | 'ownershipPlan'
   | 'manifest'
+  | 'manifestPath'
+  | 'artifactPlan'
 >;
 
 function references(graph: ReferenceGraph, file: string): string[] {

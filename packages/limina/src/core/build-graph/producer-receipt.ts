@@ -16,10 +16,12 @@ import { graphExecutionInputScope } from '../analysis-cache/execution-inputs';
 import { vueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
 import { observeWork } from '../analysis-profile';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import { reserveProgram } from '../typescript-semantic/program-budget';
 import { parseTypeScriptProjectConfig } from '../typescript-semantic/project-references';
 import { observeNativeReferenceMapping } from '../typescript-semantic/reference-redirect';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import { observeVueProducerOutputMappings } from '../vue-semantic/declaration-candidate';
+import { copyGeneratedFiles } from './artifact-writer';
 import { governedSourceConfig } from './governed-sources';
 import type { PreparedTsconfigGraph, ProducerBuildPlan } from './types';
 import { generatedVueExecutionInputs } from './vue-execution-receipt';
@@ -247,7 +249,7 @@ export function observeProducerOutputMappings(
     const probe = normalizeAbsolutePath(
       path.join(projectRootDirectory, '.limina', 'producer-reference-map.json'),
     );
-    const files = new Map(plan.generatedFiles);
+    const files = copyGeneratedFiles(plan.generatedFiles);
     files.set(
       probe,
       JSON.stringify({
@@ -306,23 +308,28 @@ export function observeProducerOutputMappings(
             referenceInputs: sourceInputs,
           })
         : (() => {
-            const program = observeWork(
-              currentProfile(),
-              'producer-output-mapping-program-create',
-              () =>
-                ts.createProgram({
-                  rootNames: [],
-                  options: parsed.options,
-                  projectReferences: parsed.projectReferences,
-                  host,
-                }),
-              undefined,
-              1,
-            );
-            return sourceInputs.map((file) => ({
-              file,
-              ...observeNativeReferenceMapping(program, file, ts),
-            }));
+            const budget = reserveProgram(sourceInputs, undefined, true);
+            try {
+              const program = observeWork(
+                currentProfile(),
+                'producer-output-mapping-program-create',
+                () =>
+                  ts.createProgram({
+                    rootNames: [],
+                    options: parsed.options,
+                    projectReferences: parsed.projectReferences,
+                    host,
+                  }),
+                undefined,
+                1,
+              );
+              return sourceInputs.map((file) => ({
+                file,
+                ...observeNativeReferenceMapping(program, file, ts),
+              }));
+            } finally {
+              budget?.release();
+            }
           })();
     for (const mapping of mappings) {
       if (

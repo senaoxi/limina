@@ -24,12 +24,14 @@ import {
   NativeProgramRequests,
 } from './native-program-requests';
 import { assertNativeObservationInputs } from './native-program-validity';
+import type { ProgramBudget } from './program-budget';
 export function createBoundedProgramClosure(
   options: NativeProgramObservationOptions & {
     observationRootNames: readonly string[];
   },
   compiler: typeof ts,
   frontier: NativeProgramFrontier,
+  budget: ProgramBudget,
 ): {
   program: NativeObservedProgram;
   host: NativeProgramHost;
@@ -75,6 +77,7 @@ export function createBoundedProgramClosure(
       requests,
       contextId: context.id,
       failures,
+      budget,
       collectSyntaxParents: options.collectSyntaxParents,
       syntaxFiles: options.syntaxFiles,
     });

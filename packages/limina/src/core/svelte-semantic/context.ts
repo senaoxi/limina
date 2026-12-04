@@ -15,7 +15,11 @@ import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import type { SvelteDependencyPreparation } from './dependency';
 import { prepareSvelteSemanticDependencies } from './dependency';
 import { createBoundedProgram } from './generated-script';
-import { svelteCompilerOptions, svelteSemanticOptions } from './project';
+import {
+  svelteCompilerOptions,
+  svelteSemanticOptions,
+  svelteVirtualFilesIdentity,
+} from './project';
 import {
   resolveSvelteSemanticToolchain,
   type SvelteSemanticToolchain,
@@ -39,10 +43,7 @@ function projectIdentity(project: SvelteSemanticProject): string {
     generation: project.generation,
     packageRootDir: project.packageRootDir,
     resolverConfigPath: project.resolverConfigPath,
-    virtualFiles:
-      project.virtualFiles === undefined
-        ? undefined
-        : [...project.virtualFiles],
+    virtualFiles: svelteVirtualFilesIdentity(project.virtualFiles),
     references: project.references,
     svelteOptions: project.svelteOptions,
   });

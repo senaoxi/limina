@@ -23,6 +23,10 @@ import {
 import { parseProjectConfigWithExtensions } from '../checker/project-base';
 import { loadConfig } from '../config/loader';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import {
+  currentEvidenceSpool,
+  withProjectEvidence,
+} from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import type { GeneratedTsconfigGraphResult } from '../core/build-graph/types';
@@ -34,6 +38,7 @@ import { taskId } from '../execution/tasks';
 import { LiminaPreflightManager } from '../preflight';
 import { AnalysisCacheController } from '../preflight/analysis-cache';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
+import { createPreflightGenerationController } from '../preflight/generation';
 import { readStoredAnalysisSnapshot } from './helpers/analysis-snapshot';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
@@ -567,6 +572,100 @@ it('validates changed publication once per write boundary', async () => {
   writeFileSync(input, 'stable');
 });
 
+it('does not mark a new epoch analyzed when input revalidation overlaps refresh', async () => {
+  const f = fixture();
+  const input = f.path('input');
+  writeFileSync(input, 'stable');
+  const controller = new AnalysisCacheController(f.config, f.namespace);
+  let isRevalidating = false;
+  await expect(
+    controller.analyze({
+      refresh: () => controller.refresh(),
+      analyze: async () => {
+        readAnalysisInput(input, () => {
+          if (isRevalidating) queueMicrotask(() => controller.refresh());
+          return readFileSync(input, 'utf8');
+        });
+        isRevalidating = true;
+      },
+    }),
+  ).rejects.toThrow('Analysis epoch was replaced');
+  await controller.publish();
+  expect(
+    await glob('.limina/cache/**/index.liminainfo', { cwd: f.rootDir }),
+  ).toEqual([]);
+});
+
+it.each([
+  ['reusable', 'advance'],
+  ['reusable', 'dispose'],
+  ['cli', 'advance'],
+  ['cli', 'dispose'],
+])(
+  'rejects a pending index publication across %s manager %s',
+  async (owner, action) => {
+    const f = fixture();
+    writeFileSync(
+      f.path('tsconfig.json'),
+      '{"include":["*.ts"],"compilerOptions":{"types":[],"noLib":true}}',
+    );
+    writeFileSync(f.path('entry.ts'), 'export {};');
+    const options = { analysisCache: true, config: f.config };
+    const manager =
+      owner === 'cli'
+        ? LiminaPreflightManager.forCliCheck(options)
+        : new LiminaPreflightManager(options);
+    try {
+      await manager.ensureGeneratedGraph();
+      const pending = manager.publishAnalysisCache();
+      if (action === 'dispose') manager.dispose();
+      else {
+        createPreflightGenerationController(manager).startNextGeneration();
+        writeFileSync(f.path('added.ts'), 'export {};');
+      }
+      await expect(pending).rejects.toThrow(
+        action === 'dispose' ? 'disposed' : 'Analysis epoch was replaced',
+      );
+      expect(
+        await glob('.limina/cache/**/index.liminainfo', { cwd: f.rootDir }),
+      ).toEqual([]);
+    } finally {
+      manager.dispose();
+    }
+  },
+);
+
+it('preserves the previous index when its writer loses ownership during final validation', async () => {
+  const f = fixture();
+  const store = new AnalysisCacheStore({
+    namespace: f.namespace,
+    identity: 'fixture',
+    configPath: f.config.configPath,
+    configVersion: 'fixture-config',
+  });
+  store.read();
+  await store.publish(
+    new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
+  );
+  const previous = readFileSync(store.path);
+  const next = new NativeAnalysisCache('fixture', undefined, 'fixture-config');
+  writeFileSync(f.path('input'), 'new');
+  next.inputs.observe(f.path('input'), 'content');
+  const owner = new AbortController();
+  let validations = 0;
+  await expect(
+    store.publish(
+      next,
+      () => {
+        if (++validations === 2)
+          queueMicrotask(() => owner.abort(new Error('Writer retired')));
+      },
+      () => owner.signal.throwIfAborted(),
+    ),
+  ).rejects.toThrow('Writer retired');
+  expect(readFileSync(store.path)).toEqual(previous);
+});
+
 it('rejects drift after temporary snapshot serialization and before atomic replacement', async () => {
   const f = fixture();
   const store = new AnalysisCacheStore({
@@ -876,3 +975,37 @@ function storedSnapshot(store: AnalysisCacheStore) {
     store.identity,
   );
 }
+
+it.skipIf(
+  process.env.LIMINA_WORKFLOW === 'legacy' ||
+    process.env.LIMINA_WORKFLOW === 'shadow',
+)(
+  'retires uncached evidence at the last read of each command generation',
+  () => {
+    const f = fixture();
+    const manager = new LiminaPreflightManager({
+      config: { ...f.config, cache: false },
+      analysisCache: true,
+    });
+    const controller = createPreflightGenerationController(manager);
+    const capture = () =>
+      withProjectEvidence(manager.providers.projectDependencies, () =>
+        currentEvidenceSpool()!.write(Buffer.from('same page')),
+      );
+    const release = manager.retainActiveProviders();
+    try {
+      const old = capture();
+      controller.startNextGeneration();
+      const current = capture();
+      expect(old.read().toString()).toBe('same page');
+      release();
+      expect(() => old.read()).toThrow(/closed/);
+      expect(current.read().toString()).toBe('same page');
+      controller.startNextGeneration();
+      expect(() => current.read()).toThrow(/closed/);
+    } finally {
+      release();
+      manager.dispose();
+    }
+  },
+);

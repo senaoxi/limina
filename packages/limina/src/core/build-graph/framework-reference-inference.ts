@@ -397,6 +397,7 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
       options.context.projectDependencyCaches,
       options.source.configPath,
       collection.nativeEvidence,
+      collection.archivedEvidence,
     );
   const scope = referenceDeclarationScope(options.context, project, collection);
   const indexes = activeReferencePurposeIndexes(collection);

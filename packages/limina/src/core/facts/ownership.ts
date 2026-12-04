@@ -1,11 +1,13 @@
 import type { CheckerProjectConfigCache } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
+import { workflowMode } from '#utils/workflow-mode';
 import {
   type AnalysisObserver,
   currentProfile,
 } from '../../application/analysis/observability';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
+import { withProjectEvidence } from '../analysis-cache/evidence-scope';
 import { prepareCheckerOwnership } from '../build-graph/checker-ownership-resolution';
 import {
   beginCoreCollection,
@@ -69,9 +71,13 @@ export class CoreOwnershipProvider {
         ]);
         beginCoreCollection(this.#projectDependencies);
         try {
-          const inputs = new EpochInputs();
-          const resolution = await inputs.collect(async () => {
-            const resolveOwnership = await prepareCheckerOwnership({
+          const inputs = new EpochInputs(
+            workflowMode() === 'active'
+              ? this.#projectDependencies.analysisCache?.inputs
+              : undefined,
+          );
+          const resolution = await inputs.collect(() =>
+            prepareCheckerOwnership({
               activatedRegions: workspacePathIndex,
               config: this.#config,
               importAnalysisContext: this.#imports.context,
@@ -79,9 +85,8 @@ export class CoreOwnershipProvider {
               projectConfigCache: this.#projectConfigs,
               projectDependencyCaches: this.#projectDependencies,
               workspaceSourceConfigPaths: workspaceContext.sourceConfigPaths,
-            });
-            return resolveOwnership();
-          });
+            }),
+          );
           if (!this.#facts.hasWorkspaceSourceBoundary()) {
             this.#facts.publishWorkspaceSourceBoundary(
               this.#projectDependencies.lockedWorkspaceSourceBoundary ??
@@ -93,18 +98,21 @@ export class CoreOwnershipProvider {
                 ),
             );
           }
+          if (workflowMode() === 'active') inputs.compact();
           return { ...resolution, inputs };
         } finally {
           this.retainInferenceDiagnostics(this.#projectDependencies);
         }
       };
       const profile = currentProfile();
-      if (profile === undefined) return execute();
+      const prepare = () =>
+        withProjectEvidence(this.#projectDependencies, execute);
+      if (profile === undefined) return prepare();
       const work = profile.start('core.analyze');
       this.#profileWork.set(profile, work);
       return profile.inWork(work, async () => {
         try {
-          const resolution = await execute();
+          const resolution = await prepare();
           profile.finish(work, 'computed');
           return resolution;
         } catch (error) {

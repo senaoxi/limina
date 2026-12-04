@@ -24,7 +24,11 @@ import {
   type AnalysisObserver,
   currentProfile,
 } from '../application/analysis/observability';
-import type { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import {
+  type EpochInputs,
+  releasePhysicalObservationMemos,
+} from '../core/analysis-cache/epoch-inputs';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import type { FrameworkInferenceAmbiguity } from '../core/build-graph/core-collection-run';
 import {
   graphPreparationWork,
@@ -70,6 +74,17 @@ import type {
   PackageEntryPlanOptions,
 } from './types';
 export class LiminaPreflightManager {
+  static forCliCheck(
+    options: Pick<
+      LiminaPreflightManagerOptions,
+      'config' | 'analysisCache' | 'forceAnalysisCache' | 'subscriptionPlan'
+    >,
+  ): LiminaPreflightManager {
+    const manager = new LiminaPreflightManager(options);
+    manager.#ownedCheck = workflowMode() === 'active';
+    return manager;
+  }
+  #evidence = new EvidenceScope();
   readonly #instanceId = randomUUID();
   readonly #generatedGraphProvider:
     | (() => Promise<GeneratedTsconfigGraphResult>)
@@ -78,7 +93,10 @@ export class LiminaPreflightManager {
   readonly #profilingMetrics: AnalysisMetricsRecorder | undefined;
   readonly #signal: AbortSignal;
   readonly #subscriptionPlan: SubscriptionPlan | undefined;
-  #cache = new PreflightGenerationCache(0);
+  #ownedCheck = false;
+  #tasks:
+    | { cache: PreflightGenerationCache; providers: AnalysisProviderSet }
+    | { checkers: GeneratedTsconfigGraphResult['checkers'] | undefined };
   #generation = 0;
   #providerGeneration = 0;
   #providerReason = 'initial';
@@ -99,7 +117,6 @@ export class LiminaPreflightManager {
     | undefined;
   artifactNamespace: LiminaArtifactNamespace;
   readonly config: ResolvedLiminaConfig;
-  providers: AnalysisProviderSet;
   run: AnalysisRun;
   constructor(rawOptions: LiminaPreflightManagerOptions) {
     const options = withAnalysisProfileMetrics(rawOptions);
@@ -111,23 +128,38 @@ export class LiminaPreflightManager {
     this.#subscriptionPlan = options.subscriptionPlan;
     this.#usesCustomProviders = options.providers !== undefined;
     this.artifactNamespace = setup.resolveArtifactNamespace(options);
-    this.#analysisCache = setup.createAnalysisCache(
-      options,
-      this.artifactNamespace,
-    );
-    this.#configuration = setup.observeExecutionConfig(
-      options,
-      this.#analysisCache,
-    );
-    this.providers = setup.resolveProviders({
-      analysisCache: this.#analysisCache?.cache,
-      artifactNamespace: this.artifactNamespace,
-      managerOptions: options,
-    });
+    try {
+      this.#analysisCache = this.#evidence.run(() =>
+        setup.createAnalysisCache(options, this.artifactNamespace),
+      );
+      this.#configuration = setup.observeExecutionConfig(
+        options,
+        this.#analysisCache,
+      );
+      const providers = this.#evidence.run(() =>
+        setup.resolveProviders({
+          analysisCache: this.#analysisCache?.cache,
+          artifactNamespace: this.artifactNamespace,
+          managerOptions: options,
+        }),
+      );
+      this.#tasks = { cache: new PreflightGenerationCache(0), providers };
+    } catch (error) {
+      this.#evidence.dispose();
+      throw error;
+    }
     this.run = this.#createRun();
     registerPreflightGenerationAdvancer(this, () =>
       this.#replaceProviderGeneration({ advance: true }),
     );
+  }
+  get #activeTasks() {
+    if (!('cache' in this.#tasks))
+      throw new Error('Check tasks have finished.');
+    return this.#tasks;
+  }
+  get #cache(): PreflightGenerationCache {
+    return this.#activeTasks.cache;
   }
   #ensureCheckerRouteSnapshot(): Promise<CheckerRoutes.CheckerRouteSnapshotCollection> {
     this.#cache.checkerRouteSnapshot ??= queries.loadCheckerRouteSnapshot(
@@ -178,8 +210,10 @@ export class LiminaPreflightManager {
     this.#assertDefaultProvidersCanAdvance();
     if (options.advance || options.clearDiagnostics)
       this.#frameworkInferenceAmbiguities = undefined;
-    this.#disposeProviders();
-    this.#analysisCache?.refresh(options.refreshReason);
+    if ('cache' in this.#tasks) this.#disposeProviders();
+    this.#evidence.run(() =>
+      this.#analysisCache?.refresh(options.refreshReason),
+    );
     const analysisCache = this.#analysisCache?.cache;
     if (options.advance) {
       this.#generation += 1;
@@ -189,17 +223,20 @@ export class LiminaPreflightManager {
     this.#providerGeneration += 1;
     this.#providerReason =
       options.reason ?? options.refreshReason ?? 'generation-advance';
-    this.#cache = new PreflightGenerationCache(this.#generation, options.slot);
+    const cache = new PreflightGenerationCache(this.#generation, options.slot);
     this.artifactNamespace = createLiminaArtifactNamespace({
       generation: this.#providerGeneration,
       rootDir: this.config.rootDir,
     });
-    this.providers = createAnalysisProviders(
-      this.config,
-      this.artifactNamespace,
-      this.#profilingMetrics,
-      { analysisCache, subscriptionPlan: this.#subscriptionPlan },
+    const providers = this.#evidence.run(() =>
+      createAnalysisProviders(
+        this.config,
+        this.artifactNamespace,
+        this.#profilingMetrics,
+        { analysisCache, subscriptionPlan: this.#subscriptionPlan },
+      ),
     );
+    this.#tasks = { cache, providers };
     if (this.#producerReceipt !== undefined)
       this.providers.buildGraph.useProducerBuildReceipt(this.#producerReceipt);
     this.run = this.#createRun();
@@ -368,8 +405,10 @@ export class LiminaPreflightManager {
         this.#frameworkInferenceAmbiguities =
           pending.#frameworkInferenceAmbiguities;
       this.#disposeProviders();
-      this.#cache = pending.#cache;
+      this.#activeTasks.cache = pending.#cache;
       this.providers = pending.providers;
+      this.#evidence.dispose();
+      this.#evidence = pending.#evidence;
       this.artifactNamespace = pending.artifactNamespace;
       this.#providerGeneration = pending.#providerGeneration;
       this.#providerReason = pending.#providerReason;
@@ -392,6 +431,26 @@ export class LiminaPreflightManager {
       pending.dispose();
       throw error;
     }
+  }
+  #releaseCheckTasks(controller: AnalysisCacheController): void {
+    if (
+      !this.#ownedCheck ||
+      this.#usesCustomProviders ||
+      this.#retainedProviders.size > 0
+    )
+      return;
+    const checkers = this.getMaterializedCheckers();
+    this.#disposeProviders();
+    this.#tasks = { checkers };
+    this.#producerReceipt = undefined;
+    controller.cache.inputs.releaseMemos();
+    releasePhysicalObservationMemos(controller.cache.inputs);
+  }
+  get providers(): AnalysisProviderSet {
+    return this.#activeTasks.providers;
+  }
+  set providers(value: AnalysisProviderSet) {
+    this.#activeTasks.providers = value;
   }
   get profilingMetrics(): AnalysisMetricsRecorder | undefined {
     return this.#profilingMetrics;
@@ -423,14 +482,26 @@ export class LiminaPreflightManager {
       this.#analysisCache?.recordManagedOutput(path, observation);
   }
   async publishAnalysisCache(): Promise<void> {
-    this.#signal.throwIfAborted();
-    this.#configuration.assertStable();
-    if (!this.#usesCustomProviders && this.#analysisCache !== undefined)
-      this.providers.releaseDependencyMemos();
-    await this.#analysisCache?.publish();
+    this.assertExecutionConfigurationStable();
+    const controller = this.#analysisCache;
+    if (controller === undefined) return;
+    const token = this.run.snapshotToken;
+    if (!this.#usesCustomProviders) this.providers.releaseDependencyMemos();
+    this.#releaseCheckTasks(controller);
+    await this.#evidence.run(() =>
+      controller.publish(() => {
+        this.#assertActive();
+        this.#signal.throwIfAborted();
+        if (
+          this.#analysisCache !== controller ||
+          this.run.snapshotToken !== token
+        )
+          throw new Error('Analysis owner changed before publication.');
+      }),
+    );
   }
   captureTaskReadView(task: TaskReadViewKind): TaskReadView | undefined {
-    if (this.#disposed) return undefined;
+    if (this.#disposed || !('cache' in this.#tasks)) return undefined;
     const cache = this.#cache;
     const providers = this.providers;
     const run = this.run;
@@ -514,6 +585,8 @@ export class LiminaPreflightManager {
       return;
     }
     this.#disposed = true;
+    this.#evidence.dispose();
+    if (!('cache' in this.#tasks)) return;
     if (workflowMode() !== 'legacy') {
       this.#disposeProviders();
       return;
@@ -601,6 +674,13 @@ export class LiminaPreflightManager {
     );
     this.#cache.generatedGraph ??= request;
     return request;
+  }
+  getMaterializedCheckers():
+    | GeneratedTsconfigGraphResult['checkers']
+    | undefined {
+    return 'checkers' in this.#tasks
+      ? this.#tasks.checkers
+      : this.getMaterializedGraph()?.checkers;
   }
   getMaterializedGraph(): GeneratedTsconfigGraphResult | undefined {
     const graph = this.#cache.materializationSlot.receipt?.graph;

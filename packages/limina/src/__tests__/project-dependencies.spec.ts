@@ -11,7 +11,6 @@ import {
   projectDependencyCreatesSourceEdge,
   type ProjectDependencyPreparation,
   type ProjectSemanticContext,
-  withProjectDependencyReplay,
 } from '#core/project-dependencies/runner';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1357,7 +1356,7 @@ describe('project dependency authority', () => {
   });
 
   it.each(['local', 'persistent'] as const)(
-    'preserves runtime evidence separately from a native checker miss in the %s replay',
+    'preserves runtime evidence separately from a native checker miss with the %s cache',
     async (mode) => {
       const temporaryDirectory = await mkdtemp(
         path.join(tmpdir(), 'limina-observation-evidence-'),
@@ -1387,11 +1386,11 @@ describe('project dependency authority', () => {
         caches,
         importAnalysis: { ...base, resolveCheckerImportEvidence },
       };
-      const [first, cached] = withProjectDependencyReplay(caches, () => [
-        collectProjectDependencies(request),
-        collectProjectDependencies(request),
-      ]);
-      expect(resolveCheckerImportEvidence).toHaveBeenCalledTimes(1);
+      const first = collectProjectDependencies(request);
+      const cached = collectProjectDependencies(request);
+      expect(resolveCheckerImportEvidence).toHaveBeenCalledTimes(
+        isPersistent ? 2 : 1,
+      );
       expect(first.dependencies).toEqual([]);
       expect(first.observations).toMatchObject([
         {
@@ -1426,7 +1425,7 @@ describe('project dependency authority', () => {
       cached.observations.pop();
       expect(collectProjectDependencies(request)).toEqual(first);
       expect(resolveCheckerImportEvidence).toHaveBeenCalledTimes(
-        isPersistent ? 2 : 1,
+        isPersistent ? 3 : 1,
       );
       expect(caches.projectDependencyCache.size).toBe(isPersistent ? 0 : 1);
     },

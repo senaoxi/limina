@@ -32,6 +32,12 @@ type BoundedQueryOrigin =
   | { kind: 'library'; libraryFileName: string }
   | { kind: 'compiler' };
 
+const owned = new WeakSet<object>();
+
+export function isBoundedQueryIdentity(value: unknown): boolean {
+  return Array.isArray(value) && owned.has(value);
+}
+
 export class BoundedResolutionQueries {
   readonly #cache: NativeAnalysisCache;
   readonly #contextId: string;
@@ -122,6 +128,7 @@ export class BoundedResolutionQueries {
         configPaths,
       },
     ];
+    owned.add(identity);
     return this.#cache.query({
       contextId: this.#contextId,
       file: normalizeAbsolutePath(request.file),

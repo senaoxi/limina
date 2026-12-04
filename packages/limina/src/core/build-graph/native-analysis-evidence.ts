@@ -28,8 +28,8 @@ export interface NativeAnalysisEvidence {
 }
 
 const archivedEntries = new WeakMap<
-  NativeAnalysisEvidence,
-  ArchivedNativeSnapshot
+  ArchivedNativeSnapshot,
+  NativeAnalysisEvidence
 >();
 
 export function archiveNativeAnalysisEntry(
@@ -37,21 +37,33 @@ export function archiveNativeAnalysisEntry(
   archive: ArchivedNativeSnapshot,
   collection: NativeCollectionStatus,
 ): NativeAnalysisEvidence {
+  const retained = archivedEntries.get(archive);
+  if (retained !== undefined) return retained;
   const entry = archivedNativeAnalysisEntry(archive, collection, snapshot);
-  archivedEntries.set(entry, archive);
+  archivedEntries.set(archive, entry);
   return entry;
+}
+
+export function retainNativeEntry(
+  analysis: DependencyAnalysisResult,
+  entry: NativeAnalysisEvidence,
+): void {
+  if (analysis.nativeEvidence?.includes(entry)) return;
+  (analysis.nativeEvidence ??= []).push(entry);
+  analysis.complete &&=
+    effectiveNativeCollection(analysis, entry, entry.collection)
+      .compilationRelations === 'determined';
 }
 
 export function retainArchivedNativeAnalysis(
   analysis: DependencyAnalysisResult,
   archive: ArchivedNativeSnapshot,
 ): void {
-  if (
-    analysis.nativeEvidence?.some(
-      (entry) => archivedEntries.get(entry) === archive,
-    )
-  )
+  const entry = archivedEntries.get(archive);
+  if (entry !== undefined) {
+    retainNativeEntry(analysis, entry);
     return;
+  }
   const snapshot = archive.readTransient();
   if (
     analysis.nativeEvidence?.some((entry) =>

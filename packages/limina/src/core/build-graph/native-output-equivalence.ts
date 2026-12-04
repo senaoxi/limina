@@ -25,6 +25,7 @@ import {
   nativeQueries,
 } from './native-analysis-payload';
 import type { GeneratedGraphPreparationState } from './prepare-state';
+import { withProjectionEvidence } from './projection-evidence';
 import type { SourceProject } from './types';
 
 interface EquivalenceInput {
@@ -161,9 +162,13 @@ export async function proveNativeOutputEquivalence(
   const coverageIdentity = nativeFingerprint(coverage);
   const hostContract = nativeHostContract();
   const noReferences = nativeFingerprint([]);
-  const entry = state.dependencyAnalysis.nativeEvidence?.find((record) =>
-    nativeAnalysisContexts(record).some(
-      (context) =>
+  const source = state.dependencyAnalysis.nativeEvidence
+    ?.values()
+    .flatMap((entry) =>
+      nativeAnalysisContexts(entry).map((context) => ({ entry, context })),
+    )
+    .find(
+      ({ context }) =>
         context.authority.phase === 'locked' &&
         context.authority.family === 'typescript' &&
         context.inputs.config === project.configPath &&
@@ -174,58 +179,66 @@ export async function proveNativeOutputEquivalence(
         context.inputs.roots === rootIdentity &&
         context.inputs.options === optionIdentity &&
         context.inputs.rawReferences === noReferences,
-    ),
-  );
+    );
   if (
-    entry === undefined ||
-    entry.collection.execution !== 'completed' ||
-    entry.collection.traversal !== 'complete-within-boundary' ||
-    entry.collection.compilationRelations !== 'determined'
+    source === undefined ||
+    source.entry.collection.execution !== 'completed' ||
+    source.entry.collection.traversal !== 'complete-within-boundary' ||
+    source.entry.collection.compilationRelations !== 'determined'
   )
     return undefined;
 
-  const receipt = nativeAnalysisInputReceipt(entry);
+  const receipt = nativeAnalysisInputReceipt(source.entry);
   if (
     receipt?.configPath !== project.configPath ||
     receipt.inputs.hasAffectedOutput(new Set(overlay.keys()))
   )
     return undefined;
-  const selection = nativeQueries.plainModules(
-    entry,
-    roots,
-    project.options,
-    new Set(state.dependencyAnalysis.inactiveDeclarationRequests),
+  let projection:
+    | { sourceContextId: string; stagedFiles: readonly string[] }
+    | undefined;
+  const status = await withProjectionEvidence(
+    state.dependencyAnalysis,
+    [source],
+    () => {
+      const selection = nativeQueries.plainModules(
+        source.entry,
+        roots,
+        project.options,
+        new Set(state.dependencyAnalysis.inactiveDeclarationRequests),
+      );
+      if (selection === undefined) return;
+      try {
+        const validated = outputInputs.collect(() =>
+          validateModuleProjection({
+            sourceConfig: project.configPath,
+            generatedConfig: output.configPath,
+            parsed: {
+              options: output.options,
+              fileNames: [...output.fileNames],
+              errors: [],
+            },
+            files: state.writeContext.files,
+            requests: selection.requests,
+            cache: input.moduleProjectionCache,
+          }),
+        );
+        projection = {
+          sourceContextId: selection.sourceContextId,
+          stagedFiles: validated?.stagedFiles ?? [],
+        };
+      } catch (error) {
+        if (error instanceof AnalysisInputDriftError) throw error;
+      }
+    },
   );
-  if (selection === undefined) return undefined;
-  const { requests, sourceContextId } = selection;
-  let stagedFiles: readonly string[];
-  try {
-    const receipt = outputInputs.collect(() =>
-      validateModuleProjection({
-        sourceConfig: project.configPath,
-        generatedConfig: output.configPath,
-        parsed: {
-          options: output.options,
-          fileNames: [...output.fileNames],
-          errors: [],
-        },
-        files: state.writeContext.files,
-        requests,
-        cache: input.moduleProjectionCache,
-      }),
-    );
-    stagedFiles = receipt?.stagedFiles ?? [];
-  } catch (error) {
-    if (error instanceof AnalysisInputDriftError) throw error;
-    return undefined;
-  }
+  if (status === 'unavailable' || projection === undefined) return undefined;
 
   const replay = new EpochInputReplay({ strictConfigContents: true });
   await receipt.inputs.assertStable(undefined, replay);
   await outputInputs.assertStable(undefined, replay);
   return {
-    sourceContextId,
+    ...projection,
     sourceInputs: receipt.inputs,
-    stagedFiles,
   };
 }

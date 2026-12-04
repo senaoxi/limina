@@ -1,4 +1,5 @@
 import { compareCodeUnits } from '#utils/collections';
+import { workflowMode } from '#utils/workflow-mode';
 import { randomUUID } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
 import { hostname } from 'node:os';
@@ -10,6 +11,7 @@ import {
 } from '../../domain/artifacts/namespace';
 import { createMaterializationRevision } from '../../domain/artifacts/plan';
 import type { MaterializationRevision } from '../../domain/shared/identifiers';
+import { reserveEvidenceBytes } from '../../utils/evidence-budget';
 import type { CrossProcessLeaseOwner } from '../../utils/mutation/cross-process-lease';
 import {
   isMatchesRecordSchema,
@@ -18,6 +20,11 @@ import {
   isString,
   isStringArray,
 } from '../../utils/validation/record-schema';
+import { readArtifactBytes } from './artifact-file-bytes';
+import {
+  ManifestStreamFormatError,
+  readCanonicalManifestOwnedPaths,
+} from './manifest-stream-binding';
 import { isOwnedArtifactLedgerVersion } from './manifest-version';
 
 export const materializationMarkerRelativePath: string = path.join(
@@ -98,6 +105,40 @@ async function readOptionalText(filePath: string): Promise<string | null> {
   }
 }
 
+function readBudgetedText(
+  filePath: string,
+  reservation: ReturnType<typeof reserveEvidenceBytes>,
+): string | null {
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+  let text = '';
+  try {
+    for (const chunk of readArtifactBytes(filePath)) {
+      reservation.resize((text.length + chunk.byteLength) * 16);
+      text += decoder.decode(chunk, { stream: true });
+    }
+    return text + decoder.decode();
+  } catch (error) {
+    return missingFileOrThrow(error);
+  }
+}
+
+async function readParsedOptional<T>(
+  filePath: string,
+  parse: (text: string) => T,
+): Promise<T | null> {
+  if (workflowMode() !== 'active') {
+    const text = await readOptionalText(filePath);
+    return text === null ? null : parse(text);
+  }
+  const reservation = reserveEvidenceBytes('decode', 0);
+  try {
+    const text = readBudgetedText(filePath, reservation);
+    return text === null ? null : parse(text);
+  } finally {
+    reservation.release();
+  }
+}
+
 function assertMarkerPaths(
   namespace: LiminaArtifactNamespace,
   marker: MaterializationInProgressMarker,
@@ -128,13 +169,13 @@ export async function readMaterializationMarker(
   namespace: LiminaArtifactNamespace,
 ): Promise<MaterializationInProgressMarker | null> {
   const markerPath = getMaterializationMarkerPath(namespace);
-  const text = await readOptionalText(markerPath);
-  if (text === null) return null;
-  try {
-    return parseMarker(namespace, text);
-  } catch (error) {
-    throw corruptMarker(error);
-  }
+  return readParsedOptional(markerPath, (text) => {
+    try {
+      return parseMarker(namespace, text);
+    } catch (error) {
+      throw corruptMarker(error);
+    }
+  });
 }
 
 export async function writeMaterializationMarker(options: {
@@ -182,17 +223,37 @@ function corruptManifest(error: unknown): CorruptMaterializationStateError {
 async function readManifestOwnedPaths(
   namespace: LiminaArtifactNamespace,
 ): Promise<string[]> {
-  const manifestPath = path.join(namespace.rootDir, 'manifest.json');
-  const text =
-    (await readOptionalText(
-      path.join(namespace.rootDir, materializationLedgerRelativePath),
-    )) ?? (await readOptionalText(manifestPath));
-  if (text === null) return [];
-  try {
-    return parseManifest(text);
-  } catch (error) {
-    throw corruptManifest(error);
+  const read = (filePath: string) =>
+    readParsedOptional(filePath, (text) => {
+      try {
+        return parseManifest(text);
+      } catch (error) {
+        throw corruptManifest(error);
+      }
+    });
+  const ledger = await read(
+    path.join(namespace.rootDir, materializationLedgerRelativePath),
+  );
+  if (ledger !== null) return ledger;
+  const incumbent = path.join(namespace.rootDir, 'manifest.json');
+  if (workflowMode() === 'active') {
+    try {
+      const ownedPaths = readCanonicalManifestOwnedPaths(
+        readArtifactBytes(incumbent),
+      );
+      if (ownedPaths !== undefined) return ownedPaths.sort(compareCodeUnits);
+    } catch (error) {
+      if (hasCode(error, 'ENOENT')) return [];
+      if (
+        error instanceof ManifestStreamFormatError ||
+        error instanceof SyntaxError ||
+        hasCode(error, 'ERR_ENCODING_INVALID_ENCODED_DATA')
+      )
+        throw corruptManifest(error);
+      throw error;
+    }
   }
+  return (await read(incumbent)) ?? [];
 }
 
 async function readRevisionEntry(options: {
@@ -216,15 +277,35 @@ async function readRevisionEntry(options: {
   }
 }
 
+function* readRevisionBytes(file: string): Generator<string | Uint8Array> {
+  try {
+    yield* readArtifactBytes(file);
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error;
+    yield 'missing';
+  }
+}
+
 export async function readMaterializationStateSnapshot(
   namespace: LiminaArtifactNamespace,
 ): Promise<MaterializationStateSnapshot> {
   const ownedPaths = await readManifestOwnedPaths(namespace);
-  const entries = await Promise.all(
-    ownedPaths.map((relativePath) =>
-      readRevisionEntry({ namespace, relativePath }),
-    ),
-  );
+  const entries =
+    workflowMode() === 'active'
+      ? ownedPaths.map((relativePath) => ({
+          content: {
+            chunks: () =>
+              readRevisionBytes(
+                resolveArtifactNamespaceRelativePath(namespace, relativePath),
+              ),
+          },
+          path: relativePath,
+        }))
+      : await Promise.all(
+          ownedPaths.map((relativePath) =>
+            readRevisionEntry({ namespace, relativePath }),
+          ),
+        );
   return {
     ownedPaths,
     revision: createMaterializationRevision(entries),

@@ -1,5 +1,11 @@
-import { type AnalysisRead, withAnalysisReads } from '#utils/analysis-input';
-import { mkdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import {
+  type AnalysisRead,
+  observeAnalysisRead,
+  withAnalysisReads,
+} from '#utils/analysis-input';
+import { pathBinding, PathBindingReplay } from '#utils/path-binding';
+import { workflowMode } from '#utils/workflow-mode';
+import { mkdir, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
@@ -7,7 +13,10 @@ import {
   EpochInputs,
 } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
 import { observeNativeHostInputs } from '../core/typescript-semantic/native-host-inputs';
+import { NativeIdentityObservations } from '../core/typescript-semantic/native-identity-observations';
+import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../core/typescript-semantic/virtual-resolution-host';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -64,6 +73,18 @@ it('shares equal stock receipts after each physical read and applies output exce
   expect([a.result, b.result]).toEqual([false, false]);
   expect(a.observed[0]).not.toBe(b.observed[0]);
   expect(a.published[0]).toBe(b.published[0]);
+  const projection = { physicalOnly: true, sharePhysicalRecords: true };
+  const first = a.scope.snapshot(projection)!;
+  const second = b.scope.snapshot(projection)!;
+  expect(first).toEqual(a.scope.snapshot());
+  expect(Reflect.set(first[0]!, 'version', 'changed')).toBe(false);
+  expect(Reflect.set(first[0]!.descriptor, 'path', 'changed')).toBe(false);
+  first.pop();
+  expect(second).toEqual(b.scope.snapshot());
+  const output = a.scope.snapshot({ physicalOnly: true })![0]!;
+  expect(Reflect.set(output, 'version', 'changed')).toBe(true);
+  expect(Reflect.set(output.descriptor, 'path', 'changed')).toBe(true);
+  expect(b.scope.snapshot({ physicalOnly: true })).toEqual(second);
   const other = scoped(new NativeAnalysisCache('other').inputs, () =>
     standardHost().fileExists(target),
   );
@@ -76,6 +97,115 @@ it('shares equal stock receipts after each physical read and applies output exce
   ).resolves.toBeUndefined();
   await expect(b.scope.assertStable(undefined, replay)).rejects.toThrow(target);
 });
+
+it('keeps a copied observation bound to its own reader', async () => {
+  const { path, generation } = await setup();
+  const target = path('missing.ts');
+  const stock = scoped(generation, () => standardHost().fileExists(target));
+  const original = stock.observed[0]!;
+  let isPresent = false;
+  const isAvailable = () => isPresent;
+  const copy = Object.defineProperties(
+    { ...original, replayReader: isAvailable },
+    {
+      ...Object.getOwnPropertyDescriptors(original),
+      read: { value: isAvailable },
+    },
+  );
+  const custom = scoped(generation, () => observeAnalysisRead(copy));
+  isPresent = true;
+  const replay = new EpochInputReplay();
+  await expect(
+    stock.scope.assertStable(undefined, replay),
+  ).resolves.toBeUndefined();
+  await expect(custom.scope.assertStable(undefined, replay)).rejects.toThrow(
+    target,
+  );
+});
+
+it('keeps replayed leaf bindings frozen and specific to the path and round', async () => {
+  const { path } = await setup();
+  const folder = path('original');
+  const alias = path('alias');
+  await mkdir(folder);
+  await symlink(folder, alias, 'junction');
+  const missing = path('original/entry.ts');
+  const linked = path('alias/entry.ts');
+  const paths = [missing, linked, folder, path('original/other.ts')];
+  const first = paths.map(pathBinding);
+  const replay = new PathBindingReplay({ reuseLeafBindings: true });
+  const observe = () => replay.run(() => paths.map(pathBinding));
+  expect(observe()).toEqual(first);
+  await writeFile(missing, 'export {};');
+  const again = observe();
+  expect(again).toEqual(first);
+  for (const value of again) expect(Object.isFrozen(value)).toBe(true);
+  expect(pathBinding(missing)).not.toEqual(first[0]);
+  expect(pathBinding(linked)).not.toEqual(first[1]);
+});
+
+it('keeps an owned resolution key distinct from a mutable read with another descriptor', async () => {
+  const { path } = await setup();
+  const cache = new NativeAnalysisCache('replay-keys');
+  const scope = new EpochInputs(cache.inputs);
+  const target = path('missing.ts');
+  bindResolutionExecutionInputs(
+    scope,
+    cache,
+    [],
+    [cache.inputs.observe(target, 'file')],
+  );
+  const published: AnalysisRead[] = [];
+  withAnalysisReads(
+    (input) => {
+      published.push(input);
+    },
+    () => scope.publish(),
+  );
+  const original = published[0]!;
+  if (workflowMode() === 'active') {
+    expect(Reflect.set(original, 'key', 'other')).toBe(false);
+    expect(Reflect.set(original.descriptor!, 'path', 'other')).toBe(false);
+  }
+  const copy: AnalysisRead = {
+    ...original,
+    descriptor: { kind: 'file', path: path('other.ts') },
+    read: () => false,
+  };
+  const custom = scoped(cache.inputs, () => observeAnalysisRead(copy));
+  copy.read = () => true;
+  const replay = new EpochInputReplay();
+  await scope.assertStable(undefined, replay);
+  await expect(custom.scope.assertStable(undefined, replay)).rejects.toThrow(
+    target,
+  );
+});
+
+it.each(['fileExists', 'directoryExists'] as const)(
+  'replays a custom resolution %s after an equal stock answer',
+  async (method) => {
+    const { path, generation } = await setup();
+    const target = path('absent');
+    let isPresent = false;
+    const config = path('tsconfig.json');
+    const physical = observedResolutionHost(ts, config);
+    const overlay = observedResolutionHost(ts, config, {
+      ...ts.sys,
+      [method]: () => isPresent,
+    });
+    const stock = scoped(generation, () => physical[method]!(target));
+    const custom = scoped(generation, () => overlay[method]!(target));
+    expect([stock.result, custom.result]).toEqual([false, false]);
+    isPresent = true;
+    const replay = new EpochInputReplay();
+    await expect(
+      stock.scope.assertStable(undefined, replay),
+    ).resolves.toBeUndefined();
+    await expect(custom.scope.assertStable(undefined, replay)).rejects.toThrow(
+      target,
+    );
+  },
+);
 
 it('keeps distinct physical directory bindings when the existence result stays equal', async () => {
   const { path, generation } = await setup();
@@ -124,4 +254,118 @@ it('retains custom readers and keeps staged answers separate from physical fallb
   const physical = scoped(generation, () => standardHost().fileExists(target));
   expect(physical.result).toBe(false);
   expect(physical.scope.snapshot()).toHaveLength(1);
+});
+
+it('rechecks a replaced declaration even when its text and spelling are unchanged', async () => {
+  const { path, generation } = await setup();
+  const target = path('input.d.ts');
+  await writeFile(target, 'export {};');
+  const capture = () =>
+    scoped(generation, () =>
+      new NativeIdentityObservations('project').read(target),
+    );
+  const a = capture();
+  const b = capture();
+  await rename(target, path('previous.d.ts'));
+  await writeFile(target, 'export {};');
+  const fresh = capture();
+  const replay = new EpochInputReplay();
+  await fresh.scope.assertStable(undefined, replay);
+  await expect(a.scope.assertStable(undefined, replay)).rejects.toThrow(target);
+  await expect(b.scope.assertStable(undefined, replay)).rejects.toThrow(target);
+});
+
+it('rejects drift in shared stock compiler text while a same-text overlay stays valid', async () => {
+  const { path, generation } = await setup();
+  const target = path('ambient.d.ts');
+  await writeFile(target, 'export {};');
+  const a = scoped(generation, () => standardHost().readFile(target));
+  const b = scoped(generation, () => standardHost().readFile(target));
+  const host = ts.createCompilerHost({});
+  host.readFile = () => 'export {};';
+  observeNativeHostInputs(host);
+  const overlay = scoped(generation, () => host.readFile(target));
+  expect(a.result).toBe(overlay.result);
+  expect(b.result).toBe(overlay.result);
+  await writeFile(target, 'export type T = 0;');
+  const replay = new EpochInputReplay();
+  await overlay.scope.assertStable(undefined, replay);
+  await expect(a.scope.assertStable(undefined, replay)).rejects.toThrow(target);
+  await expect(b.scope.assertStable(undefined, replay)).rejects.toThrow(target);
+});
+
+it('replays compiler text with the originating custom host even when bytes initially match', async () => {
+  const { path, generation } = await setup();
+  const target = path('ambient.d.ts');
+  let text = 'export {};';
+  const capture = (read: () => string) => {
+    const host = ts.createCompilerHost({});
+    host.readFile = read;
+    observeNativeHostInputs(host);
+    return scoped(generation, () => host.readFile(target));
+  };
+  const a = capture(() => 'export {};');
+  const b = capture(() => text);
+  text = 'export type T = 0;';
+  const replay = new EpochInputReplay();
+  await a.scope.assertStable(undefined, replay);
+  await expect(b.scope.assertStable(undefined, replay)).rejects.toThrow(target);
+});
+
+it('preserves exact receipt order and drift checks across overlapping compacted scopes', async () => {
+  const { path, generation } = await setup();
+  const files = Array.from({ length: 175 }, (_, index) =>
+    path(`ref-${index}.ts`),
+  );
+  const other = path('other.ts');
+  const host = standardHost();
+  const capture = (paths: string[]) =>
+    scoped(generation, () => paths.map((file) => host.fileExists(file))).scope;
+  const first = capture(files);
+  const shifted = [
+    other,
+    ...files.slice(0, 129),
+    ...files.slice(129).toReversed(),
+  ];
+  const second = capture(shifted);
+  const third = capture(files.toReversed());
+  const versions = first.snapshot()!;
+  const changed = files[71]!;
+  second.collect(() => host.fileExists(path('new.ts')));
+  second.compact();
+  expect(second.snapshot()!.map((row) => row.path)).toEqual([
+    ...shifted,
+    path('new.ts'),
+  ]);
+  expect(first.snapshot()).toEqual(versions);
+  expect(third.snapshot()).toEqual(versions.toReversed());
+  expect(second.hasAffectedOutput(new Set([other]))).toBe(true);
+  expect(first.hasAffectedOutput(new Set([other]))).toBe(false);
+  await writeFile(changed, 'export {};');
+  const replay = new EpochInputReplay();
+  for (const scope of [third, first, second])
+    await expect(scope.assertStable(undefined, replay)).rejects.toThrow(
+      changed,
+    );
+});
+
+it('isolates staged directory inventories from replaced keys and planned outputs', async () => {
+  const { path } = await setup();
+  const overlay = new Map([[path('first/a.ts'), 'before']]);
+  const createHost = (planned: string[] = []) =>
+    withVirtualResolutionFiles(standardHost(), overlay, planned);
+  const old = createHost();
+  overlay.set(path('first/a.ts'), 'after');
+  expect(createHost().readFile(path('first/a.ts'))).toBe('after');
+  overlay.delete(path('first/a.ts'));
+  overlay.set(path('second/a.ts'), 'replacement');
+  const current = createHost();
+  const planned = createHost([path('third/b.d.ts')]);
+  expect(old.directoryExists!(path('first'))).toBe(true);
+  expect(current.directoryExists!(path('first'))).toBe(false);
+  expect(current.directoryExists!(path('second'))).toBe(true);
+  expect(current.directoryExists!(path('third'))).toBe(false);
+  expect(planned.directoryExists!(path('third'))).toBe(true);
+  expect(planned.fileExists(path('third/b.d.ts'))).toBe(false);
+  expect(createHost().directoryExists!(path('third'))).toBe(false);
 });

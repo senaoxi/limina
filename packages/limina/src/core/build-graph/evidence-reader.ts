@@ -1,9 +1,12 @@
+import { reserveEvidenceBytes } from '#utils/evidence-budget';
 import { workflowMode } from '#utils/workflow-mode';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { serialize } from 'node:v8';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
+import type { CompressedEvidencePage } from '../analysis-cache/compressed-evidence-page';
+import { serializeEvidence } from '../analysis-cache/evidence-encoding';
+import type { EvidenceShard } from '../analysis-cache/evidence-spool';
 import { nativeContextInputReceipt } from '../analysis-cache/native-context-input-receipt';
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
 
@@ -42,6 +45,7 @@ interface EntryBinding {
 
 const tokens = new WeakMap<NativeEvidenceSnapshot, object>();
 const bindings = new WeakMap<NativeAnalysisEvidence, EntryBinding>();
+const storage = new WeakMap<object, CompressedEvidencePage>();
 
 function identity(snapshot: NativeEvidenceSnapshot): object {
   let token = tokens.get(snapshot);
@@ -50,6 +54,56 @@ function identity(snapshot: NativeEvidenceSnapshot): object {
     tokens.set(snapshot, token);
   }
   return token;
+}
+
+export function bindEvidenceStorage(
+  snapshot: NativeEvidenceSnapshot,
+  page: CompressedEvidencePage,
+): void {
+  if (workflowMode() !== 'active' || Buffer.isBuffer(page.bytes)) return;
+  const token = identity(snapshot);
+  if (!storage.has(token)) storage.set(token, page);
+}
+
+function reserveStorage(
+  tokens: ReadonlySet<object>,
+  purpose: EvidencePurpose,
+): () => void {
+  const shards = new Set<EvidenceShard>();
+  let size = 0;
+  for (const token of tokens) {
+    const page = storage.get(token);
+    if (
+      page === undefined ||
+      Buffer.isBuffer(page.bytes) ||
+      shards.has(page.bytes)
+    )
+      continue;
+    shards.add(page.bytes);
+    size =
+      purpose === 'projection'
+        ? size + page.expandedLength
+        : Math.max(size, page.expandedLength);
+  }
+  const releases: (() => void)[] = [];
+  const reservation = reserveEvidenceBytes('borrow', size + 128 * tokens.size);
+  const release = () => {
+    try {
+      for (const close of releases) close();
+    } finally {
+      reservation.release();
+    }
+  };
+  try {
+    for (const shard of shards) {
+      releases.push(shard.borrow());
+      shard.verify();
+    }
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 export function bindEvidenceEntry(
@@ -87,6 +141,7 @@ export function issuedInputReceipt(
 }
 
 interface LocalRead {
+  slot?: object;
   readonly purpose: EvidencePurpose;
   readonly tokens: ReadonlySet<object>;
   readonly isCurrent: () => boolean;
@@ -115,18 +170,23 @@ export function withEntryEvidence(
     purpose,
     isCurrent: () => isCurrent,
   };
+  const release = reserveStorage(scope.tokens, purpose);
   try {
     assertSynchronousResult(local.run(scope, isValid));
     if (currentBinding(entry) !== binding)
       throw new Error('Invalid evidence result.');
   } finally {
     isCurrent = false;
+    release();
   }
 }
 
 export function guardEvidenceQuery(
   entry: NativeAnalysisEvidence,
-): (current: NativeAnalysisEvidence, purpose: EvidencePurpose) => void {
+): (
+  current: NativeAnalysisEvidence,
+  purpose: EvidencePurpose,
+) => object | undefined {
   const scope = local.getStore();
   const issued = bindings.get(entry);
   if (
@@ -137,7 +197,7 @@ export function guardEvidenceQuery(
       'Unbound Native evidence query outside the reserved scope.',
     );
   let isUsed = false;
-  return (current: NativeAnalysisEvidence, purpose: EvidencePurpose): void => {
+  return (current: NativeAnalysisEvidence, purpose: EvidencePurpose) => {
     if (isUsed) throw new Error('Expired evidence query.');
     isUsed = true;
     if (
@@ -151,6 +211,7 @@ export function guardEvidenceQuery(
       throw new Error('Evidence outside the reserved scope.');
     if (currentBinding(current) !== issued)
       throw new Error('Evidence entry changed after binding.');
+    return scope?.slot;
   };
 }
 
@@ -165,7 +226,7 @@ function describe(snapshot: NativeEvidenceSnapshot): PageIdentity {
     throw new Error(
       'An evidence page must have one published compiler context.',
     );
-  const bytes = serialize({
+  const bytes = serializeEvidence({
     ...snapshot,
     coverageIndexes: snapshot.coverageIndexes.map(
       ({ universe, inputVersion }) => [
@@ -192,6 +253,8 @@ interface EvidenceRequest {
 
 interface Reservation {
   readonly lease: ReservedEvidenceLease;
+  readonly tokens: ReadonlySet<object>;
+  readonly release?: () => void;
   readonly pages: ReadonlySet<EvidencePage>;
   readonly signal?: AbortSignal;
   borrowed: boolean;
@@ -207,6 +270,7 @@ export class EvidenceReader {
     if (current?.lease !== lease) return;
     current.signal?.removeEventListener('abort', lease.release);
     this.#reservation = undefined;
+    if (!current.borrowed) current.release?.();
   }
 
   isBound(page: EvidencePage, entry: NativeAnalysisEvidence): boolean {
@@ -259,13 +323,26 @@ export class EvidenceReader {
       purpose: request.purpose,
       release: () => this.#release(lease),
     });
+    const tokens = new Set(
+      pages.values().map((page) => this.#pages.get(page)!),
+    );
+    const release =
+      workflowMode() === 'active'
+        ? reserveStorage(tokens, request.purpose)
+        : undefined;
     this.#reservation = {
       lease,
+      tokens,
+      release,
       pages,
       signal: request.signal,
       borrowed: false,
     };
     request.signal?.addEventListener('abort', lease.release, { once: true });
+    if (request.signal?.aborted) {
+      lease.release();
+      request.signal.throwIfAborted();
+    }
     return lease;
   }
 
@@ -282,10 +359,9 @@ export class EvidenceReader {
     }
     current.borrowed = true;
     const scope: LocalRead = {
+      slot: {},
       purpose: lease.purpose,
-      tokens: new Set(
-        current.pages.values().map((page) => this.#pages.get(page)!),
-      ),
+      tokens: current.tokens,
       isCurrent: () => this.#reservation === current,
     };
     try {
@@ -307,6 +383,8 @@ export class EvidenceReader {
       return isAccepted;
     } finally {
       this.#release(lease);
+      scope.slot = undefined;
+      current.release?.();
     }
   }
 }

@@ -1,3 +1,4 @@
+import { workflowMode } from '#utils/workflow-mode';
 import type {
   AnalysisSnapshot,
   ImporterSourceVersion,
@@ -7,9 +8,28 @@ import { analysisRecordEntries } from './record-iteration';
 import type { SnapshotRecordGroups } from './snapshot-shards';
 import type { VueContextRecord } from './vue-contracts';
 
+type Version = ImporterSourceVersion[1];
+
+function orderedVersions(
+  ids: readonly string[],
+  versions: readonly Version[],
+): Iterable<ImporterSourceVersion> {
+  return Object.freeze({
+    *[Symbol.iterator](): IterableIterator<ImporterSourceVersion> {
+      for (const [offset, id] of ids.entries()) yield [id, versions[offset]!];
+    },
+  });
+}
+
 export class SnapshotStartupRecords {
+  readonly #ids: string[] = [];
+  readonly #versions: Version[] = [];
+  readonly #files = new Map<string, Map<string, Version>>();
+  readonly #legacy: ImporterSourceVersion[] | undefined =
+    workflowMode() === 'active' ? undefined : [];
   readonly vueToolCandidates: Set<string> = new Set();
-  readonly importerVersions: ImporterSourceVersion[] = [];
+  readonly importerVersions: Iterable<ImporterSourceVersion> =
+    this.#legacy ?? orderedVersions(this.#ids, this.#versions);
   readonly vueModuleContexts: Map<string, string> = new Map();
 
   collect(
@@ -18,8 +38,24 @@ export class SnapshotStartupRecords {
   ): void {
     for (const [id, { filePath, sourceVersion }] of Object.entries(
       rows.importers,
-    ))
-      this.importerVersions.push([id, { filePath, sourceVersion }]);
+    )) {
+      if (this.#legacy !== undefined) {
+        this.#legacy.push([id, { filePath, sourceVersion }]);
+        continue;
+      }
+      let versions = this.#files.get(filePath);
+      if (versions === undefined) {
+        versions = new Map();
+        this.#files.set(filePath, versions);
+      }
+      let version = versions.get(sourceVersion);
+      if (version === undefined) {
+        version = Object.freeze({ filePath, sourceVersion });
+        versions.set(sourceVersion, version);
+      }
+      this.#ids.push(id);
+      this.#versions.push(version);
+    }
     this.collectVue(Object.entries(rows.vueContexts), ledger);
   }
 

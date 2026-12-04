@@ -19,6 +19,7 @@ import { inputStat, isRegularFile } from './input-state';
 import type { NativeAnalysisCache } from './native-cache';
 import { typePackageInventory } from './package-inputs';
 import { physicalEntry } from './physical-entry';
+import { resolutionExecutionInput } from './physical-probe';
 
 function* contextDependencies(
   cache: NativeAnalysisCache,
@@ -49,13 +50,22 @@ export function bindResolutionExecutionInputs(
       cache,
     );
     if (receipt === null) continue;
-    const input = {
-      key: JSON.stringify(['resolution-execution', kind, path]),
+    const input = resolutionExecutionInput(
+      dependency.inputId,
+      kind,
       path,
-      ...receipt,
-    };
+      receipt,
+    );
     bindings.run(() => scope.bindResolution(input, cache.inputs));
   }
+}
+
+function isFileAtPath(this: AnalysisRead): boolean {
+  return inputStat(this.path)?.isFile() ?? false;
+}
+
+function isDirectoryAtPath(this: AnalysisRead): boolean {
+  return inputStat(this.path)?.isDirectory() ?? false;
 }
 
 function executionReceipt(
@@ -78,12 +88,8 @@ function executionReceipt(
     case 'file':
     case 'directory': {
       return {
-        descriptor: { kind, path },
         value: version === analysisHash(true),
-        read: () =>
-          kind === 'file'
-            ? (inputStat(path)?.isFile() ?? false)
-            : (inputStat(path)?.isDirectory() ?? false),
+        read: kind === 'file' ? isFileAtPath : isDirectoryAtPath,
       };
     }
     case 'directories': {

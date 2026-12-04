@@ -1,7 +1,10 @@
 import { createAstroSemanticProject, resolveVueSourceProfile } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
 import { createSvelteSemanticProject } from '../svelte-semantic/project';
-import { getProjectSemanticCacheIdentity } from './cache';
+import {
+  getProjectSemanticCacheIdentity,
+  isProjectedNativeRequest,
+} from './cache';
 import type {
   ProjectDependencyCollection,
   ProjectDependencyRequest,
@@ -122,7 +125,9 @@ export function collectFileSourceEvidence(
   if (semanticSource !== null) return semanticSource;
   const source = collectSourceEvidence({
     caches: request.caches,
-    cacheIdentity: getProjectSemanticCacheIdentity(request),
+    cacheIdentity: isProjectedNativeRequest(request)
+      ? undefined
+      : getProjectSemanticCacheIdentity(request),
     filePath: options.fileName,
     generation: request.context.generation,
     importAnalysis: request.importAnalysis,

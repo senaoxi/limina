@@ -5,7 +5,6 @@ import {
   createFileOwnerLookup,
   type ProjectInfo,
 } from '#core/import-graph/context';
-import { prepareGraphProjectDependencies } from '../core/facts/graph-projects';
 import { createManagedOutputDeclarationLookup } from '../core/import-graph/managed-output-provider';
 import { joinTaskReads } from '../core/promise';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
@@ -131,14 +130,6 @@ export async function createGraphCheckState(
     }),
   );
   const providers = reads.providers;
-  const projectDependencies = prepareGraphProjectDependencies({
-    generatedGraph,
-    managedOutputLookup,
-    projects,
-    providers,
-    rootDir: config.rootDir,
-    workspaceLookup,
-  });
   const referenceExpectations = await collectExpectedReferences(
     {
       config,
@@ -153,7 +144,7 @@ export async function createGraphCheckState(
       projectsByPath,
       workspaceLookup,
     },
-    projectDependencies,
+    providers,
   );
   readView?.assertCurrent();
   const projectConfigCache =

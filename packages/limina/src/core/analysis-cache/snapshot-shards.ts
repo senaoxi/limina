@@ -1,10 +1,12 @@
 import { compareCodeUnits } from '#utils/collections';
+import { reserveEvidenceBytes } from '#utils/evidence-budget';
 import { isPlainRecord } from '#utils/values';
+import { workflowMode } from '#utils/workflow-mode';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { AnalysisSnapshot } from './contracts';
-import { packAnalysisRecord, unpackAnalysisRecord } from './record-payload';
-import { unpackRecordTable } from './record-table';
+import { packPublicationTable, unpackAnalysisRecord } from './record-payload';
+import { type RecordTable, unpackRecordTable } from './record-table';
 import {
   packSharedRecordTables,
   PublicationRecordPool,
@@ -32,6 +34,10 @@ export interface AnalysisBlockReference {
   kind: 'facts' | 'pool';
   digest: string;
   bytes: number;
+}
+interface EncodedBlock {
+  reference: AnalysisBlockReference;
+  text: string;
 }
 interface AnalysisBlockStorage {
   version: typeof ANALYSIS_STORAGE;
@@ -120,7 +126,7 @@ function partition(snapshot: AnalysisSnapshot): Map<string | null, Records> {
 
 export function* encodeAnalysisBlocks(
   snapshot: AnalysisSnapshot,
-): Generator<{ reference: AnalysisBlockReference; text: string }> {
+): Generator<EncodedBlock> {
   const recordsByScope = partition(snapshot);
   yield* encodeScopedAnalysisBlocks({
     projectScopes: recordsByScope
@@ -137,7 +143,7 @@ export function* encodeAnalysisBlocks(
 
 export function* encodeScopedAnalysisBlocks(
   source: SnapshotScopes,
-): Generator<{ reference: AnalysisBlockReference; text: string }> {
+): Generator<EncodedBlock> {
   const { projectScopes } = source;
   if (projectScopes.length <= 2) {
     // Reading the ledger last includes the receipts of every selected query.
@@ -150,53 +156,69 @@ export function* encodeScopedAnalysisBlocks(
     tables.reverse();
     yield encodeBlock('pool:context-facts-v1', 'pool', shared);
     for (const scope of [null, ...projectScopes])
-      yield encodeBlock(scope, 'facts', tables.pop());
+      yield encodeBlock(scope, 'facts', tables.pop()!);
     return;
   }
-  // Keep project-sized tables on the JS heap. Capture compressed bytes before
-  // yielding control so asynchronous writes see one synchronous snapshot.
+  const reservation =
+    workflowMode() === 'active' ? reserveEvidenceBytes('buffer', 0) : undefined;
+  let size = 0;
+  try {
+    const captured = captureProjectBlocks(source, ({ reference, text }) => {
+      size += reference.bytes;
+      reservation?.resize(size);
+      return { reference, bytes: Buffer.from(text) };
+    });
+    captured.reverse();
+    while (captured.length > 0) {
+      const { reference, bytes } = captured.pop()!;
+      reservation?.resize(size + 2 * bytes.length);
+      yield { reference, text: bytes.toString('utf8') };
+      size -= bytes.length;
+      reservation?.resize(size);
+    }
+  } finally {
+    reservation?.release();
+  }
+}
+
+export function captureProjectBlocks<T>(
+  source: SnapshotScopes,
+  capture: (block: EncodedBlock) => T,
+): T[] {
+  const { projectScopes } = source;
   const pool = new PublicationRecordPool();
-  const captured: { reference: AnalysisBlockReference; bytes: Buffer }[] = [];
+  const captured: T[] = [];
+  const read = (scope: string | null) =>
+    encodeAnalysisRecords(source.readScope(scope));
   const byteLimit = 4 * 1024 * 1024;
   for (let offset = 0; offset < projectScopes.length; offset += 2) {
     const pair = projectScopes.slice(offset, offset + 2);
     const end = Math.min(offset + 2, projectScopes.length);
     // Reserve half the dictionary for common data first observed in later pairs.
     const budget = (byteLimit * (1 + end / projectScopes.length)) / 2;
-    const tables = pool.pack(
-      pair
-        .values()
-        .map((scope) => encodeAnalysisRecords(source.readScope(scope))),
-      budget,
-    );
-    for (const [index, scope] of pair.entries()) {
-      const { reference, text } = encodeBlock(scope, 'facts', tables[index]);
-      captured.push({ reference, bytes: Buffer.from(text) });
+    const tables = pool.pack(pair.values().map(read), budget);
+    for (const scope of pair) {
+      const block = encodeBlock(scope, 'facts', tables.shift()!);
+      captured.push(capture(block));
     }
   }
-  const [ledger] = pool.pack(
-    [encodeAnalysisRecords(source.readScope(null))],
-    0,
+  const [ledger] = pool.pack([null].values().map(read), 0);
+  const shared = capture(encodeBlock(null, 'facts', ledger));
+  const dictionary = capture(
+    encodeBlock('pool:context-facts-v1', 'pool', pool.finish()),
   );
-  const block = encodeBlock(null, 'facts', ledger);
-  captured.reverse();
-  yield encodeBlock('pool:context-facts-v1', 'pool', pool.finish());
-  yield block;
-  while (captured.length > 0) {
-    const { reference, bytes } = captured.pop()!;
-    yield { reference, text: bytes.toString('utf8') };
-  }
+  return [dictionary, shared, ...captured];
 }
 
 function encodeBlock(
   scope: string | null,
   kind: AnalysisBlockReference['kind'],
-  value: unknown,
-) {
+  value: RecordTable,
+): EncodedBlock {
   const text = `${JSON.stringify({
     scope,
     kind,
-    payload: packAnalysisRecord(value, 'json', 'brotli'),
+    payload: packPublicationTable(value),
   })}\n`;
   return {
     reference: {
@@ -303,7 +325,23 @@ export function analysisBlockReader(
   if (facts.every((block) => block.scope !== null))
     throw new Error('Missing analysis input ledger.');
   const [pool] = pools;
-  const shared = unpackRecordTable(readPayload(pool, read(pool)));
+  function readReserved<T>(
+    block: AnalysisBlockReference,
+    decode: (bytes: Buffer) => T,
+  ): T {
+    const reservation =
+      workflowMode() === 'active'
+        ? reserveEvidenceBytes('buffer', block.bytes * 4)
+        : undefined;
+    try {
+      return decode(read(block));
+    } finally {
+      reservation?.release();
+    }
+  }
+  const shared = readReserved(pool, (bytes) =>
+    unpackRecordTable(readPayload(pool, bytes)),
+  );
   if (!Array.isArray(shared)) throw new Error('Invalid shared record pool.');
   const allowedScopes = options?.filter?.scopes;
   return {
@@ -314,6 +352,7 @@ export function analysisBlockReader(
         scope === null ||
         allowedScopes.has(scope),
     ),
-    read: (block) => readBlock(block, read(block), shared),
+    read: (block) =>
+      readReserved(block, (bytes) => readBlock(block, bytes, shared)),
   };
 }

@@ -14,6 +14,26 @@ import {
 
 const requireFromLimina = createRequire(import.meta.url);
 
+export function nativeDeclarationObservations(
+  snapshot: NativeEvidenceSnapshot,
+): DeclarationCompilationEvidence['declarations'] {
+  const context = snapshot.contexts[0]!;
+  return snapshot.relations.flatMap((relation) =>
+    relation.kind === 'declaration-consumption' &&
+    relation.consumerContextId === context.id
+      ? [
+          {
+            kind: 'consumption' as const,
+            contextId: context.id,
+            consumerConfig: context.inputs.config,
+            file: relation.file,
+            requestIds: relation.requestIds,
+          },
+        ]
+      : [],
+  );
+}
+
 export function nativeDeclarationEvidence(
   snapshot: NativeEvidenceSnapshot,
   checker = 'tsc',
@@ -58,20 +78,7 @@ export function nativeDeclarationEvidence(
         }),
       };
     }),
-    declarations: snapshot.relations.flatMap((relation) =>
-      relation.kind === 'declaration-consumption' &&
-      relation.consumerContextId === context.id
-        ? [
-            {
-              kind: 'consumption' as const,
-              contextId: context.id,
-              consumerConfig: context.inputs.config,
-              file: relation.file,
-              requestIds: relation.requestIds,
-            },
-          ]
-        : [],
-    ),
+    declarations: nativeDeclarationObservations(snapshot),
     completeness: snapshot.run === 'completed' ? 'complete' : 'incomplete',
   });
 }

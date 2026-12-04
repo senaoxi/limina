@@ -5,6 +5,7 @@ import type {
 } from '#config/runner';
 import { appendRecords } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { createProjectDependencyCaches } from '../project-dependencies/cache';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
@@ -18,10 +19,12 @@ import {
   createCandidateBuildPlan,
 } from './candidate-build-plan';
 import { compareDependencyEdges } from './dependency-edge-order';
+import { archiveAnalysisDiagnostics } from './diagnostic-budget';
 import {
   addDuplicateCheckerOwnershipProblems,
   addOverlappingCheckerEntryProblems,
 } from './generated/validation';
+import { mergeManifestEdges } from './manifest-edge-merge';
 import { mergeNativeAnalysis } from './native-analysis-evidence';
 import { createCheckerOutputGraph } from './output-graph';
 import type { GeneratedGraphPreparationState } from './prepare-state';
@@ -278,7 +281,9 @@ export function analyzeAndCompleteGeneratedGraph(options: {
   synchronizeBuildProjectionSolutions(options.state);
   addDeclarationCheckerInvariantProblems(options);
   addCheckerOutputGraphs({ ...options, allProjects });
-  options.state.dependencyEdges.sort(compareDependencyEdges);
+  if (workflowMode() === 'active')
+    mergeManifestEdges(options.state.dependencyEdges);
+  else options.state.dependencyEdges.sort(compareDependencyEdges);
   const { dependencyAnalysis: analysis } = options.state;
   analysis.candidate = createCandidateBuildPlan(
     options.state.purpose === 'producer-build'
@@ -313,6 +318,8 @@ export function analyzeAndCompleteGeneratedGraph(options: {
     },
   );
   sealSourceCompleteness(analysis, options.projectDependencyCaches);
+  if (analysis.complete && options.state.problems.length === 0)
+    archiveAnalysisDiagnostics(analysis);
 }
 
 export function validateAndCompleteGeneratedGraph(

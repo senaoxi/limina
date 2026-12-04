@@ -144,15 +144,20 @@ export class AnalysisCacheController {
     return cache;
   }
 
+  #assertEpoch(epoch: NativeAnalysisCache): void {
+    if (epoch !== this.cache)
+      throw new Error('Analysis epoch was replaced before completion.');
+  }
+
   async #attempt<T>(analyze: () => Promise<T>): Promise<T> {
     this.assertConfigurationStable();
     const epoch = this.cache;
     const result = await epoch.configReads.run(() => epoch.epoch.run(analyze));
-    if (epoch !== this.cache)
-      throw new Error('Analysis epoch was replaced before completion.');
+    this.#assertEpoch(epoch);
     this.assertConfigurationStable();
-    await this.cache.epoch.assertStable();
-    this.cache.inputs.assertStable();
+    await epoch.epoch.assertStable();
+    epoch.inputs.assertStable();
+    this.#assertEpoch(epoch);
     this.#analyzed = true;
     return result;
   }
@@ -211,8 +216,10 @@ export class AnalysisCacheController {
     // Discard this publication only. All other original reads must still
     // agree, and every authorized output must match its post-run receipt.
     const outputs = new Set(this.#managedOutputs.keys());
-    await this.cache.epoch.assertStable(outputs);
-    this.cache.inputs.assertStable(outputs);
+    const epoch = this.cache;
+    await epoch.epoch.assertStable(outputs);
+    this.#assertEpoch(epoch);
+    epoch.inputs.assertStable(outputs);
     this.assertConfigurationStable();
     for (const receipt of this.#managedOutputs.values())
       await receipt.assertStable();
@@ -267,7 +274,13 @@ export class AnalysisCacheController {
   /**
   Called after execution, outside retry; completed commands are never replayed.
   */
-  async publish(): Promise<void> {
+  async publish(assertOwner?: () => void): Promise<void> {
+    const epoch = this.cache;
+    const assertEpoch = () => {
+      this.#assertEpoch(epoch);
+      assertOwner?.();
+    };
+    assertEpoch();
     this.assertConfigurationStable();
     if (!this.#analyzed) {
       this.#recordSkippedPublication('analysis-not-completed');
@@ -275,16 +288,24 @@ export class AnalysisCacheController {
     }
     try {
       if (this.#canPublish) {
-        await this.#store.publish(this.cache, async () => {
-          this.assertConfigurationStable();
-          await this.cache.epoch.assertStable();
-        });
+        await this.#store.publish(
+          epoch,
+          async () => {
+            assertEpoch();
+            this.assertConfigurationStable();
+            await epoch.epoch.assertStable();
+            assertEpoch();
+          },
+          assertEpoch,
+        );
       } else {
-        await this.cache.epoch.assertStable();
-        this.cache.inputs.assertStable();
+        await epoch.epoch.assertStable();
+        assertEpoch();
+        epoch.inputs.assertStable();
         this.#recordSkippedPublication('read-only');
       }
     } catch (error) {
+      assertEpoch();
       try {
         await this.#validateManagedDrift(error);
       } catch (error_) {
@@ -294,6 +315,7 @@ export class AnalysisCacheController {
       }
       this.#recordSkippedPublication('managed-output-drift-discard');
     }
+    assertEpoch();
     this.#reportMetrics();
   }
 }

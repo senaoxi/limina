@@ -9,15 +9,30 @@ import { readFile } from 'node:fs/promises';
 import path from 'pathe';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import { createRevisionedArtifactPlan } from '../../domain/artifacts/plan';
+import { captureIncumbentManifest } from './artifact-file-bytes';
 import {
   createOwnedArtifactLedger,
   removeStaleGeneratedFiles,
 } from './artifact-ledger';
-import { writeGeneratedContent, writeGeneratedJson } from './artifact-writer';
+import {
+  stageGeneratedByteSource,
+  writeGeneratedContent,
+  writeGeneratedJson,
+} from './artifact-writer';
 import type { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { generatedManifestPath } from './generated/paths';
-import { createManifest } from './manifest';
+import {
+  createDependencyEdgeManifest,
+  createManifest,
+  createManifestSections,
+} from './manifest';
+import { mergeManifestEdges } from './manifest-edge-merge';
 import { projectShadowManifestBytes } from './manifest-shadow';
+import {
+  declarationBindingRows,
+  prepareManifestByteSource,
+  projectManifestConsumerBindings,
+} from './manifest-stream';
 import { generatedGraphManifestVersion } from './manifest-version';
 import {
   materializationLedgerRelativePath,
@@ -26,7 +41,10 @@ import {
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import { createResult } from './result';
 import { planScopedCheckArtifacts } from './scoped-check-artifacts';
-import type { PreparedTsconfigGraph } from './types';
+import type {
+  GeneratedTsconfigGraphManifest,
+  PreparedTsconfigGraph,
+} from './types';
 
 type GeneratedKnipPreparation = ReturnType<
   typeof prepareGeneratedKnipPackageConfigs
@@ -79,22 +97,37 @@ export async function finalizeGeneratedGraph(options: {
     rootDir: options.config.rootDir,
     sourceToBuildByChecker: options.state.sourceToBuildByChecker,
   };
-  const manifest = createManifest(manifestInput);
-  if (options.state.svelteConsumerView !== undefined)
-    manifest.declarationBindings = options.state.svelteConsumerView.bindings
-      .values()
-      .map((binding) => ({
-        sourceConfig: path.relative(
-          options.config.rootDir,
-          binding.sourceConfig,
-        ),
-        sourceFile: path.relative(options.config.rootDir, binding.sourceFile),
-        outputFile: path.relative(options.config.rootDir, binding.outputFile),
-        mirrorFile: path.relative(options.config.rootDir, binding.mirrorFile),
-        contentIdentity: binding.contentIdentity,
-        receipt: options.state.svelteConsumerView!.receipt.identity,
-      }))
-      .toArray();
+  const isStreamManifest = workflowMode() === 'active';
+  if (isStreamManifest) mergeManifestEdges(options.state.dependencyEdges);
+  const fields = isStreamManifest
+    ? createManifestSections(manifestInput)
+    : undefined;
+  const { rootDir } = options.config;
+  const { dependencyEdges, checkerOwnershipPlan, svelteConsumerView } =
+    options.state;
+  const manifest: GeneratedTsconfigGraphManifest =
+    isStreamManifest && fields !== undefined
+      ? {
+          ...fields,
+          get dependencyEdges() {
+            return dependencyEdges.map((edge) =>
+              createDependencyEdgeManifest(edge, rootDir),
+            );
+          },
+        }
+      : createManifest(manifestInput);
+  const consumerView = projectManifestConsumerBindings(svelteConsumerView);
+  if (consumerView !== undefined) {
+    if (fields === undefined)
+      manifest.declarationBindings = [
+        ...declarationBindingRows(consumerView, rootDir),
+      ];
+    else
+      Object.defineProperty(manifest, 'declarationBindings', {
+        enumerable: true,
+        get: () => [...declarationBindingRows(consumerView, rootDir)],
+      });
+  }
   const baseState = await readMaterializationStateSnapshot(
     options.artifactNamespace,
   );
@@ -103,11 +136,28 @@ export async function finalizeGeneratedGraph(options: {
       path.join(options.artifactNamespace.rootDir, relativePath),
     ),
   );
-  await writeGeneratedJson({
-    context: options.state.writeContext,
-    filePath: manifestPath,
-    value: manifest,
-  });
+  if (fields === undefined) {
+    await writeGeneratedJson({
+      context: options.state.writeContext,
+      filePath: manifestPath,
+      value: manifest,
+    });
+  } else {
+    const staged = prepareManifestByteSource({
+      fields,
+      edges: dependencyEdges,
+      root: rootDir,
+      ownershipPlan: checkerOwnershipPlan,
+      consumerView,
+      ownedArtifacts: manifestInput.ownedArtifacts,
+      view: manifest,
+    });
+    stageGeneratedByteSource({
+      ...staged,
+      context: options.state.writeContext,
+      filePath: manifestPath,
+    });
+  }
   if (workflowMode() === 'shadow') {
     let hasMatchingBytes: boolean;
     try {
@@ -146,11 +196,18 @@ export async function finalizeGeneratedGraph(options: {
       )
         continue;
       try {
-        await writeGeneratedContent({
-          context: options.state.writeContext,
-          filePath: file,
-          content: await readFile(file, 'utf8'),
-        });
+        if (isStreamManifest && file === getManifestPath(options.config)) {
+          stageGeneratedByteSource({
+            ...captureIncumbentManifest(file),
+            context: options.state.writeContext,
+            filePath: file,
+          });
+        } else
+          await writeGeneratedContent({
+            context: options.state.writeContext,
+            filePath: file,
+            content: await readFile(file, 'utf8'),
+          });
       } catch (error) {
         if (
           !(
@@ -196,6 +253,7 @@ export async function finalizeGeneratedGraph(options: {
     generatedFiles: options.state.writeContext.files,
     governedSourcesByChecker: options.state.governedSourcesByChecker,
     manifest,
+    ...(isStreamManifest && { dependencyEdges: options.state.dependencyEdges }),
     manifestPath,
     outputDeclarationCopiesByChecker:
       options.state.outputDeclarationCopiesByChecker,

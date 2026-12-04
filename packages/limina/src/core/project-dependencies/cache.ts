@@ -1,4 +1,5 @@
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
+import { currentEvidenceSpool } from '../analysis-cache/evidence-scope';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import type { SubscriptionPlan } from '../facts/subscription';
 import { cloneTypeEvidence } from '../framework-semantic/prepared-dependency';
@@ -9,6 +10,7 @@ import type {
   ProjectDependencyCollection,
   ProjectDependencyObservation,
   ProjectDependencyPreparation,
+  ProjectDependencyRequest,
   SourceEvidence,
 } from './contracts';
 import { cloneDependencyEvidence } from './evidence';
@@ -18,6 +20,17 @@ export {
   getProjectSemanticCacheIdentity,
   PROJECT_DEPENDENCY_ADAPTER_VERSION,
 } from './identity';
+
+export function isProjectedNativeRequest(
+  request: ProjectDependencyRequest,
+): boolean {
+  return (
+    currentEvidenceSpool() !== undefined &&
+    request.context.semanticAuthority.family === 'typescript' &&
+    (request.purpose === 'runtime-source' ||
+      request.compilationObligationScope === 'generated-declaration-project-v1')
+  );
+}
 
 export function createProjectDependencyCaches(
   analysisCache?: NativeAnalysisCache,

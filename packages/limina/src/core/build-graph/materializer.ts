@@ -173,6 +173,12 @@ async function materializeUnderWriteLease(options: {
         orderedChanges,
         plan: selected.plan,
       });
+      for (const change of orderedChanges) {
+        if (change.status === 'delete') continue;
+        const source = change.artifact.byteSource;
+        source?.assertCurrent?.();
+        source?.verify(source.chunks());
+      }
       const marker = createMaterializationMarker({
         baseRevision: selected.plan.baseRevision,
         currentOwnedPaths: current.ownedPaths,

@@ -16,7 +16,7 @@ export function retainGeneratedExecutionInputs(
   inputs: EpochInputs,
   stagedFiles: readonly string[] = inputs.stagedFiles(),
 ): void {
-  if (inputs.paths.size === 0 && stagedFiles.length === 0) return;
+  if (!inputs.hasReads && stagedFiles.length === 0) return;
   let byConfig = inputsByAnalysis.get(analysis);
   if (byConfig === undefined) {
     byConfig = new Map();
@@ -24,6 +24,7 @@ export function retainGeneratedExecutionInputs(
   }
   const existing = byConfig.get(generatedConfig);
   if (existing === undefined) {
+    inputs.compact();
     byConfig.set(generatedConfig, {
       inputs,
       stagedFiles: new Set(stagedFiles),
@@ -31,6 +32,7 @@ export function retainGeneratedExecutionInputs(
     return;
   }
   existing.inputs.append(inputs);
+  existing.inputs.compact();
   for (const file of stagedFiles) existing.stagedFiles.add(file);
 }
 

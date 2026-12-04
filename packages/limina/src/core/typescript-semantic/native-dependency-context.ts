@@ -39,7 +39,7 @@ import {
 export interface NativeContextData {
   evidence: NativeEvidenceSnapshot;
   inventory: NativeContextInventory;
-  records: readonly NativeRequestRecord[];
+  records: readonly Pick<NativeRequestRecord, 'record'>[];
   facts: Map<string, NativeDependencyFact>;
   syntax: ReadonlyMap<string, FileDependencyFacts>;
 }
@@ -65,11 +65,24 @@ export class NativeDependencyContext
   readonly nativeInventory: NativeContextInventory;
 
   constructor(
-    options: NativeProgramObservationOptions,
-    adapter: NativeObservationAdapter = new NativeObservationAdapter(options),
+    options:
+      | NativeProgramObservationOptions
+      | {
+          context: NativeProgramObservationOptions['context'];
+          captured: NativeContextData;
+        },
+    adapter?: NativeObservationAdapter,
     readSyntax?: FileDependencyFactsReader,
-    data: NativeContextData = captureContextData(adapter, readSyntax),
+    composed?: NativeContextData,
   ) {
+    const data =
+      'captured' in options
+        ? options.captured
+        : (composed ??
+          captureContextData(
+            adapter ?? new NativeObservationAdapter(options),
+            readSyntax,
+          ));
     this.identity = options.context.id;
     this.nativeEvidence = data.evidence;
     this.#files = new Set(data.inventory.members);
@@ -80,7 +93,7 @@ export class NativeDependencyContext
     this.#registerRecords(data.records);
   }
 
-  #registerRecords(entries: readonly NativeRequestRecord[]): void {
+  #registerRecords(entries: NativeContextData['records']): void {
     for (const entry of entries) {
       const record = freezeOwnedImportRecord(entry.record);
       const records = this.#records.get(record.filePath) ?? [];

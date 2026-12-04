@@ -1,4 +1,3 @@
-import { readAnalysisInput } from '#utils/analysis-input';
 import { normalizeAbsolutePath } from '#utils/path';
 import {
   type PhysicalFileIdentity,
@@ -6,6 +5,7 @@ import {
 } from '#utils/physical-file-identity';
 import type { NativeFileIdentity } from '../../domain/analysis/native-coverage';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
+import { observePathRead } from '../analysis-cache/physical-probe';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import {
   nativeFingerprint,
@@ -65,9 +65,7 @@ export class NativeIdentityObservations {
 }
 
 function observeDeclaration(path: string): PhysicalFileIdentity {
-  return readAnalysisInput(
-    path,
-    () => readPhysicalFileIdentity(path),
-    'file-identity',
+  return observePathRead(path, 'file-identity', () =>
+    readPhysicalFileIdentity(path),
   );
 }
