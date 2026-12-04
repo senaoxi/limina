@@ -29,6 +29,10 @@ import {
   releasePhysicalObservationMemos,
 } from '../core/analysis-cache/epoch-inputs';
 import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
+import {
+  bindCollectionGeneration,
+  retireCollectionGeneration,
+} from '../core/build-graph/collection-generation';
 import type { FrameworkInferenceAmbiguity } from '../core/build-graph/core-collection-run';
 import {
   graphPreparationWork,
@@ -250,12 +254,18 @@ export class LiminaPreflightManager {
     providerSet.dispose?.();
   }
   #disposeProviders(): void {
+    retireCollectionGeneration(this.providers.projectDependencies);
     this.#disposeProviderSet(this.providers);
   }
   #assertActive(): void {
     if (this.#disposed) throw new Error('Preflight manager has been disposed.');
   }
   #createRun(): AnalysisRun {
+    bindCollectionGeneration(
+      this.providers.projectDependencies,
+      this.#generation,
+      this.#providerGeneration,
+    );
     return setup.createPreflightRun({
       generation: this.#generation,
       instanceId: this.#instanceId,

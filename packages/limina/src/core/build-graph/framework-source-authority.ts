@@ -4,6 +4,7 @@ import {
 } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
+import { workflowMode } from '#utils/workflow-mode';
 import { createRequire } from 'node:module';
 import { canReuseConfigProjection } from '../../checker/project-base';
 import { isVueCacheTuple } from '../../checker/vue-semantic-compatibility';
@@ -77,22 +78,34 @@ export function bindVueSourceConfig(
   return binding;
 }
 
+const toolchains = new WeakMap<FrozenSemanticProject['project'], string>();
+
+export function sourceProjectToolchain(
+  project: FrozenSemanticProject['project'],
+): string | undefined {
+  const vue = project.context.vueSemanticIdentity?.toolchain;
+  return vue === undefined
+    ? toolchains.get(project)
+    : analysisHash([vue.adapter, vue.paths, vue.versions]);
+}
+
 export function recordFrameworkSourceAuthority(input: {
   cache?: NativeAnalysisCache;
   config: ResolvedLiminaInputs;
   frozen: FrozenSemanticProject;
 }): void {
-  if (input.cache === undefined) return;
+  if (input.cache === undefined && workflowMode() !== 'active') return;
   const { authority, project } = input.frozen;
   const { family, source } = authority;
   if (family === 'typescript' || family === 'vue') return;
   const configPath = project.configPath;
   const binding = frameworkAuthorityBinding(input.frozen, input.config);
   if (binding === undefined) {
-    input.cache.invalidateSourceConfig(configPath);
+    input.cache?.invalidateSourceConfig(configPath);
     return;
   }
-  input.cache.recordSourceConfigAuthority({
+  toolchains.set(project, binding.toolchain);
+  input.cache?.recordSourceConfigAuthority({
     configPath,
     family,
     source,

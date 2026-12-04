@@ -26,6 +26,7 @@ import {
   sourceCompletenessSeal,
 } from './source-completeness-seal';
 import {
+  freezeSourceTopology,
   readTopologyManifest,
   type TopologyManifest,
 } from './topology-manifest';
@@ -105,6 +106,7 @@ function collectCandidateSeal(
   const source = sourceCompletenessSeal(analysis);
   if (
     source === undefined ||
+    source.topology !== freezeSourceTopology(state.checkerOwnershipPlan) ||
     source.coverageVersion !== state.sourceConfigCoverage?.inputVersion
   )
     throw new Error('Source completeness is unavailable.');
@@ -345,6 +347,10 @@ export async function isExecutionComplete(
     );
     if (
       !isComplete ||
+      sourceCompletenessSeal(analysis) !== seal.source ||
+      seal.source.coverageVersion !==
+        graph.sourceConfigCoverage?.inputVersion ||
+      freezeSourceTopology(graph.ownershipPlan) !== seal.source.topology ||
       !hasCurrentFrameworkWork(seal.source, scope) ||
       graph.dependencyAnalysis !== analysis ||
       analysis.candidate !== candidate ||

@@ -12,6 +12,10 @@ import {
 import type { NativeAnalysisCache } from './analysis-cache/native-cache';
 import { AstroSemanticContextManager } from './astro-semantic/context';
 import { BuildGraphCore } from './build-graph';
+import {
+  bindCollectionGeneration,
+  retireCollectionGeneration,
+} from './build-graph/collection-generation';
 import { CoreOwnershipProvider } from './facts/ownership';
 import { PackageArtifactProvider } from './facts/package-artifacts';
 import { CoreFactSession } from './facts/session';
@@ -138,6 +142,11 @@ export class AnalysisProviderSet {
       options.metrics,
       options.dependencies.subscriptionPlan,
     );
+    bindCollectionGeneration(
+      this.projectDependencies,
+      0,
+      options.artifactNamespace.generation,
+    );
     this.facts = new CoreFactSession(
       this.projectDependencies,
       options.dependencies.subscriptionPlan,
@@ -217,6 +226,7 @@ export class AnalysisProviderSet {
   }
 
   dispose(): void {
+    retireCollectionGeneration(this.projectDependencies);
     closeProjectEvidence(this.projectDependencies);
     this.facts.dispose();
     this.packageArtifacts.dispose();

@@ -32,7 +32,7 @@ import { getCheckerProjects } from './prepare-state';
 import { createSourceProjectsByDtsPath } from './project-indexes';
 import { addOutputBuildOwnerCollisionProblems } from './provider-selection';
 import { createReferenceInference } from './reference-inference';
-import { sealSourceCompleteness } from './source-completeness-seal';
+import { bindSourceCompleteness } from './source-completeness-seal';
 import { createEmptySourceConfigCollection } from './source-config-collection';
 import { addActivatedRegionSourceProjectProblems } from './source-projects';
 import type { PrepareGeneratedTsconfigGraphOptions } from './types';
@@ -317,7 +317,7 @@ export function analyzeAndCompleteGeneratedGraph(options: {
       diagnostics: [...options.state.problems],
     },
   );
-  sealSourceCompleteness(analysis, options.projectDependencyCaches);
+  bindSourceCompleteness(analysis, options.projectDependencyCaches);
   if (analysis.complete && options.state.problems.length === 0)
     archiveAnalysisDiagnostics(analysis);
 }

@@ -5,6 +5,7 @@ import type { CoreWorkItem } from '../../domain/analysis/core-collection';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import { NativeObservations } from '../project-dependencies/native-evidence-retention';
+import { restartCollectionGeneration } from './collection-generation';
 import type { SemanticSourceRelation } from './types';
 
 export interface FrameworkInferenceAmbiguity {
@@ -90,6 +91,7 @@ export function beginCoreCollection(
   caches: ProjectDependencyCaches,
   shouldRetainCoreRelations?: boolean,
 ): void {
+  restartCollectionGeneration(caches);
   caches.coreCollectionRun = createCoreCollectionRun(shouldRetainCoreRelations);
   caches.declarationContextPolicy = undefined;
   caches.referenceFacts?.clear();

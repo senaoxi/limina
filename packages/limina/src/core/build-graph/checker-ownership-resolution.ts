@@ -38,6 +38,7 @@ import {
   recordFrameworkInferenceAmbiguities,
 } from './core-collection-run';
 import { createGeneratedGraphStructuredError } from './problems';
+import { closeSourceWork } from './source-completeness-seal';
 import type {
   CheckerSelectionResolution,
   CoreAnalysisPhase,
@@ -219,6 +220,8 @@ async function resolveCheckerOwnership(
   assertCollectedExecution(options.projectDependencyCaches);
   if (discovery.collectionInputFailure !== undefined)
     throw discovery.collectionInputFailure;
+  if (options.projectDependencyCaches)
+    closeSourceWork(options.projectDependencyCaches, discovery.plan);
   withSyncPhase(options.onPhase, 'ownership-finalization', () =>
     observeWork(observer, 'checker-ownership-finalization', () =>
       finalizeLockedOwnership({ config: options.config, discovery }),

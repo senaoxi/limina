@@ -7,7 +7,13 @@ import type {
   ProjectSemanticContext,
 } from '../project-dependencies/contracts';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
+import { CandidateAdmissionUnavailable } from './analysis-admission';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
+import {
+  collectionGeneration,
+  type CollectionGeneration,
+  isCollectionCurrent,
+} from './collection-generation';
 import {
   type CoreCollectionRun,
   coreCollectionRun,
@@ -26,6 +32,9 @@ import {
 import type { DependencyAnalysisResult } from './types';
 
 interface SourceWorkInventory {
+  readonly owner: CollectionGeneration;
+  readonly coverageVersion: string | undefined;
+  locked?: SourceCompletenessSeal;
   readonly topology: Pick<
     TopologyManifest,
     'sources' | 'entries' | 'solutions'
@@ -37,7 +46,9 @@ interface SourceWorkInventory {
 }
 
 export interface SourceCompletenessSeal
-  extends Omit<SourceWorkInventory, 'observed' | 'required' | 'references'> {
+  extends CollectionGeneration,
+    Pick<SourceWorkInventory, 'topology' | 'reader'> {
+  readonly toolchain: string;
   readonly coverageVersion: string | undefined;
   readonly roleByConfig: ReadonlyMap<string, string>;
   readonly work: readonly CoreWorkItem[];
@@ -57,26 +68,32 @@ const inventories = new WeakMap<CoreCollectionRun, SourceWorkInventory>();
 const seals = new WeakMap<DependencyAnalysisResult, SourceCompletenessSeal>();
 
 // Object identity binds the frozen context, counts and digest to this issuance.
-const issuedFramework = new WeakMap<
+const issued = new WeakMap<
   SourceCompletenessSeal,
-  ReadonlyMap<string, FrameworkSourceWork>
+  {
+    owner: CollectionGeneration;
+    framework: ReadonlyMap<string, FrameworkSourceWork>;
+  }
 >();
 
 export function hasCurrentFrameworkWork(
   source: SourceCompletenessSeal,
   scope?: ReadonlySet<string>,
 ): boolean {
-  const issued = issuedFramework.get(source);
-  if (issued === undefined) return false;
-  if (scope === undefined && source.framework.size !== issued.size)
+  const binding = issued.get(source);
+  if (!binding || !isCollectionCurrent(binding.owner)) return false;
+  const expected = binding.framework;
+  if (scope === undefined && source.framework.size !== expected.size)
     return false;
-  for (const path of scope ?? issued.keys()) {
-    if (issued.get(path) !== source.framework.get(path)) return false;
+  const paths = scope ?? expected.keys();
+  for (const path of paths) {
+    if (expected.get(path) !== source.framework.get(path)) return false;
   }
   return true;
 }
 
 interface SourceWork {
+  readonly toolchain: string;
   readonly page?: EvidencePage;
   readonly framework?: FrameworkSourceWork;
 }
@@ -85,10 +102,12 @@ export function recordSourceWork(
   caches: ProjectDependencyCaches,
   context: ProjectSemanticContext,
   collection: ReferenceGraphFacts,
+  frameworkToolchain?: string,
 ): void {
   if (workflowMode() === 'legacy') return;
   const inventory = inventories.get(coreCollectionRun(caches));
   if (inventory === undefined) return;
+  if (inventory.locked) throw new Error('Source work is already sealed.');
   const id = coreWorkId(context.configPath, 'locked');
   if (inventory.observed.has(id)) {
     inventory.observed.set(id, null);
@@ -96,13 +115,31 @@ export function recordSourceWork(
   }
   try {
     const native = collection.nativeEvidence;
+    const proof = native?.contexts[0];
+    if (
+      context.generation !== inventory.owner.providerGeneration ||
+      (proof === undefined &&
+        frameworkToolchain === undefined &&
+        workflowMode() === 'active') ||
+      (proof !== undefined &&
+        (proof.epoch !== inventory.coverageVersion ||
+          proof.inputs.config !== context.configPath))
+    )
+      throw new Error('Source work belongs to another collection.');
+    const toolchain = analysisHash([
+      proof?.inputs.toolchain,
+      proof?.inputs.typescriptVersion,
+      proof?.inputs.typescriptImplementation,
+      proof?.inputs.hostContract,
+      frameworkToolchain,
+    ]);
     const page =
       native === undefined ? undefined : inventory.reader.register(id, native);
     const framework =
       context.semanticAuthority.family === 'typescript'
         ? undefined
         : frameworkReceipt(context, collection);
-    inventory.observed.set(id, Object.freeze({ page, framework }));
+    inventory.observed.set(id, Object.freeze({ page, framework, toolchain }));
   } catch {
     inventory.observed.set(id, null);
   }
@@ -239,6 +276,8 @@ export function captureSourceWorkRequirements(
       source.semanticFamily,
     );
   inventories.set(run, {
+    owner: collectionGeneration(caches),
+    coverageVersion: caches.sourceConfigCoverage?.inputVersion,
     topology,
     required,
     reader: new EvidenceReader(),
@@ -247,7 +286,31 @@ export function captureSourceWorkRequirements(
   });
 }
 
-export function sealSourceCompleteness(
+// Close the independently scheduled source set before final owners exist.
+export function closeSourceWork(
+  caches: ProjectDependencyCaches,
+  plan: CheckerOwnershipPlan,
+): void {
+  if (workflowMode() === 'legacy') return;
+  const run = coreCollectionRun(caches);
+  const inventory = inventories.get(run);
+  if (
+    inventory !== undefined &&
+    run.closed &&
+    inventory.owner === collectionGeneration(caches) &&
+    inventory.coverageVersion === caches.sourceConfigCoverage?.inputVersion &&
+    inventory.topology === freezeSourceTopology(plan)
+  ) {
+    inventory.locked ??= collectSourceSeal(run, inventory);
+    if (inventory.locked !== undefined) return;
+  }
+  if (workflowMode() === 'active')
+    throw new CandidateAdmissionUnavailable([
+      'Source completeness is unavailable before ownership finalization.',
+    ]);
+}
+
+export function bindSourceCompleteness(
   analysis: DependencyAnalysisResult,
   caches: ProjectDependencyCaches | undefined,
 ): void {
@@ -260,13 +323,13 @@ export function sealSourceCompleteness(
     outcome.core.entries.every(isCompleteWork);
   let seal: SourceCompletenessSeal | undefined;
   try {
-    if (inventory !== undefined && run.closed)
-      seal = collectSourceSeal(
-        analysis,
-        run,
-        inventory,
-        caches.sourceConfigCoverage?.inputVersion,
-      );
+    if (
+      inventory?.locked &&
+      run.closed &&
+      inventory.owner === collectionGeneration(caches) &&
+      inventory.coverageVersion === caches.sourceConfigCoverage?.inputVersion
+    )
+      seal = bindSourcePages(analysis, inventory, inventory.locked);
   } catch {
     seal = undefined;
   }
@@ -278,7 +341,9 @@ export function sealSourceCompleteness(
 export function sourceCompletenessSeal(
   analysis: DependencyAnalysisResult,
 ): SourceCompletenessSeal | undefined {
-  return seals.get(analysis);
+  const seal = seals.get(analysis);
+  const binding = seal && issued.get(seal);
+  return binding && isCollectionCurrent(binding.owner) ? seal : undefined;
 }
 
 export function sourceWorkReader(
@@ -292,21 +357,24 @@ function isCompleteWork(work: CoreWorkItem): boolean {
 }
 
 function collectSourceSeal(
-  analysis: DependencyAnalysisResult,
   run: CoreCollectionRun,
   inventory: SourceWorkInventory,
-  coverageVersion: string | undefined,
 ): SourceCompletenessSeal | undefined {
-  const work = [...inventory.required].map(([id, family]) => {
+  if (run.work.size !== inventory.required.size) return undefined;
+  const work: CoreWorkItem[] = [];
+  for (const [id, family] of inventory.required) {
     const item = run.work.get(id);
     if (
       item === undefined ||
+      item.id !== id ||
+      coreWorkId(item.configPath, item.phase) !== id ||
       !isCompleteWork(item) ||
       (family !== undefined && family !== item.family)
     )
-      throw new Error(`Incomplete source work ${id}`);
-    return Object.freeze({ ...item });
-  });
+      return undefined;
+    work.push(Object.freeze({ ...item }));
+  }
+  const toolchains: [string, string][] = [];
   const { reader } = inventory;
   const expected = new Map<string, EvidencePage>();
   const framework = new Map<string, FrameworkSourceWork>();
@@ -314,20 +382,49 @@ function collectSourceSeal(
     if (item.phase !== 'locked') continue;
     const receipt = inventory.observed.get(item.id);
     if (!receipt) return undefined;
+    toolchains.push([item.id, receipt.toolchain]);
     const { page, framework: adapter } = receipt;
     if (page === undefined && item.family === 'typescript') return undefined;
     if (adapter === undefined && item.family !== 'typescript') return undefined;
-    if (page !== undefined) expected.set(page.contextId, page);
+    if (page !== undefined) {
+      if (page.endpoint !== item.configPath || expected.has(page.contextId))
+        return undefined;
+      expected.set(page.contextId, page);
+    }
     if (adapter !== undefined) framework.set(item.configPath, adapter);
   }
+  const roleByConfig = new Map(
+    work.map((item) => [item.configPath, item.family]),
+  );
+  const seal = Object.freeze({
+    topology: inventory.topology,
+    reader,
+    ...inventory.owner,
+    toolchain: analysisHash(toolchains),
+    coverageVersion: inventory.coverageVersion,
+    roleByConfig,
+    work: Object.freeze(work),
+    pages: Object.freeze(expected.values().toArray()),
+    pageByContext: expected,
+    framework: new Map(framework),
+  });
+  issued.set(seal, { owner: inventory.owner, framework });
+  return seal;
+}
+
+// Reference replay may reissue an equivalent page or add a new context.
+function bindSourcePages(
+  analysis: DependencyAnalysisResult,
+  inventory: SourceWorkInventory,
+  locked: SourceCompletenessSeal,
+): SourceCompletenessSeal | undefined {
+  const { roleByConfig, reader } = locked;
+  const expected = new Map(locked.pageByContext);
   for (const page of inventory.references.values()) {
     if (page === null) return undefined;
     if (page !== undefined) expected.set(page.contextId, page);
   }
   const observed = new Set<string>();
-  const roleByConfig = new Map(
-    work.map((item) => [item.configPath, item.family]),
-  );
   const entries = nativeEvidenceEntries(analysis);
   for (const entry of entries) {
     const [context] = nativeAnalysisContexts(entry);
@@ -349,16 +446,11 @@ function collectSourceSeal(
   }
   if (observed.size !== expected.size) return undefined;
   const seal = Object.freeze({
-    topology: inventory.topology,
-    reader,
-    coverageVersion,
-    roleByConfig,
-    work: Object.freeze(work),
+    ...locked,
     pages: Object.freeze(expected.values().toArray()),
     pageByContext: expected,
-    framework: new Map(framework),
   });
-  issuedFramework.set(seal, framework);
+  issued.set(seal, issued.get(locked)!);
   return seal;
 }
 
