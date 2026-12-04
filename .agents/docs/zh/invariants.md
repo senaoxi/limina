@@ -36,6 +36,8 @@
 
 **隐式归属守卫**：按精确 Checker 名称合并文档规定的配置触发项。多个不同结果保留 Pending Local Owner，冻结 Native TypeScript 语义，产生一条非阻断 Warning。显式冲突仍然阻断。冻结后的执行 Checker 可以由声明关系决定。见[推导语义](./semantics.md#确定性框架推导)。
 
+[提升测试](../../../packages/limina/src/__tests__/framework-promotion.spec.ts)覆盖归属待定的环、已锁定的边界及指向同一提供方的独立请求。[图测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)覆盖冲突和指向已提升为非构建 Checker 项目的必要引用。见[执行归属](./semantics.md#从-ownership-候选到-locked-context)。
+
 ## I03 — Importer roots、支撑准入与解析相互独立
 
 - **Statement / Applies when**：完整项目根集决定成员身份和编译义务。选入 Program 的观察入口、编译器请求、物理加载、Coverage 与治理 owner 各自形成事实。非 root 实现记录 Coverage 后停止；本地声明 roots 具有当前源配置成员资格时展开；外部受管声明在创建 SourceFile 前停止，仅独立候选验证可授予后续加载资格。

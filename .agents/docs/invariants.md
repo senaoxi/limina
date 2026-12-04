@@ -36,6 +36,8 @@ This page registers 12 properties that affect system correctness. They come from
 
 **Implicit ownership guard**: Deduplicate the documented configuration triggers by exact checker name. Multiple distinct results keep local ownership pending, freeze Native TypeScript semantics and produce one nonblocking warning. Explicit conflicts remain blocking. Declaration relationships can determine execution after freeze. See [inference semantics](./semantics.md#deterministic-framework-inference).
 
+[Promotion tests](../../packages/limina/src/__tests__/framework-promotion.spec.ts) cover pending cycles, locked boundaries and separate requests to one provider. [Graph tests](../../packages/limina/src/__tests__/generated-graph.spec.ts) cover conflicts and required references into a promoted non-build project. See [execution ownership](./semantics.md#from-ownership-candidates-to-a-locked-context).
+
 ## I03 — Importer roots, support admission, and resolution stay separate
 
 - **Statement / Applies when**: Complete project roots establish membership and compilation obligations. The selected Program observation roots, compiler requests, physical loading, Coverage and governance ownership are independent facts. Non-root implementations record Coverage and stop; local declaration roots expand with current source-config membership; external managed declarations stop before SourceFile creation until a separate candidate-validation grant.
