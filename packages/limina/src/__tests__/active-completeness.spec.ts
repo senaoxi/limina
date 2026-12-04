@@ -247,3 +247,26 @@ it('retires candidate authority while the previous provider is still borrowed', 
     await fixture.cleanup();
   }
 });
+
+it('shares provider retirement with independent producer collections', async () => {
+  const { fixture, preflight } = await createWorkspace();
+  try {
+    const clock = createPreflightGenerationController(preflight);
+    clock.startNextGeneration();
+    const producer = (await preflight.ensureProducerBuildPlan())
+      .dependencyAnalysis!;
+    const complete = (await preflight.ensureGeneratedGraph())
+      .dependencyAnalysis!;
+    const issued = sourceSeals.sourceCompletenessSeal(producer)!;
+    expect(issued).toMatchObject({ generation: 1, providerGeneration: 1 });
+    expect(issued.runToken).not.toBe(
+      sourceSeals.sourceCompletenessSeal(complete)!.runToken,
+    );
+    clock.startNextGeneration();
+    expect(sourceSeals.sourceCompletenessSeal(producer)).toBeUndefined();
+    expect(sourceSeals.sourceCompletenessSeal(complete)).toBeUndefined();
+  } finally {
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});
