@@ -24,6 +24,7 @@ import {
   nativeEvidenceEntries,
   nativeQueries,
 } from './native-analysis-payload';
+import type { SupplementalAssessment } from './pending-supplemental-assessment';
 import {
   freezeSourceTopology,
   type TopologyManifest,
@@ -42,6 +43,7 @@ interface SourceWorkInventory {
   readonly reader: EvidenceReader;
   readonly observed: Map<string, SourceWork | null>;
   readonly references: Map<string, EvidencePage | undefined | null>;
+  readonly supplements: SupplementalAssessment[];
 }
 
 export interface SourceCompletenessSeal
@@ -54,6 +56,7 @@ export interface SourceCompletenessSeal
   readonly pages: readonly EvidencePage[];
   readonly pageByContext: ReadonlyMap<string, EvidencePage>;
   readonly framework: ReadonlyMap<string, FrameworkSourceWork>;
+  readonly supplements: readonly SupplementalAssessment[];
 }
 
 interface FrameworkSourceWork {
@@ -95,6 +98,33 @@ interface SourceWork {
   readonly toolchain: string;
   readonly page?: EvidencePage;
   readonly framework?: FrameworkSourceWork;
+}
+
+export function recordSupplementalWork(
+  caches: ProjectDependencyCaches,
+  assessment: SupplementalAssessment,
+): void {
+  const inventory = inventories.get(coreCollectionRun(caches));
+  if (inventory === undefined) return;
+  if (inventory.locked) throw new Error('Source work is already sealed.');
+  inventory.supplements.push(assessment);
+}
+
+export function hasCurrentSupplementalWork(
+  source: SourceCompletenessSeal,
+  observed: readonly SupplementalAssessment[] | undefined,
+  scope?: ReadonlySet<string>,
+): boolean {
+  if (observed === undefined) return false;
+  const isInScope = (item: SupplementalAssessment) =>
+    scope === undefined || scope.has(item.obligation.consumerConfigId);
+  const expected = source.supplements.values().filter(isInScope);
+  for (const item of observed) {
+    if (!isInScope(item)) continue;
+    const next = expected.next();
+    if (next.done || next.value !== item) return false;
+  }
+  return expected.next().done === true;
 }
 
 export function recordSourceWork(
@@ -282,6 +312,7 @@ export function captureSourceWorkRequirements(
     reader: new EvidenceReader(),
     observed: new Map(),
     references: new Map(),
+    supplements: [],
   });
 }
 
@@ -301,7 +332,14 @@ export function hasSealedSourceWork(
     inventory.topology === freezeSourceTopology(plan)
   ) {
     inventory.locked ??= collectSourceSeal(run, inventory);
-    if (inventory.locked !== undefined) return true;
+    if (
+      inventory.locked !== undefined &&
+      hasCurrentSupplementalWork(
+        inventory.locked,
+        caches.supplementalAssessments,
+      )
+    )
+      return true;
   }
   return workflowMode() !== 'active';
 }
@@ -321,6 +359,10 @@ export function bindSourceCompleteness(
   try {
     if (
       inventory?.locked &&
+      hasCurrentSupplementalWork(
+        inventory.locked,
+        analysis.supplementalAssessments,
+      ) &&
       run.closed &&
       inventory.owner === collectionGeneration(caches) &&
       inventory.coverageVersion === caches.sourceConfigCoverage?.inputVersion
@@ -392,6 +434,12 @@ function collectSourceSeal(
   const roleByConfig = new Map(
     work.map((item) => [item.configPath, item.family]),
   );
+  for (const assessment of inventory.supplements)
+    if (
+      expected.get(assessment.baselineContextId)?.endpoint !==
+      assessment.obligation.consumerConfigId
+    )
+      return undefined;
   const seal = Object.freeze({
     topology: inventory.topology,
     reader,
@@ -403,6 +451,7 @@ function collectSourceSeal(
     pages: Object.freeze(expected.values().toArray()),
     pageByContext: expected,
     framework: new Map(framework),
+    supplements: Object.freeze(inventory.supplements),
   });
   issued.set(seal, { owner: inventory.owner, framework });
   return seal;
@@ -477,8 +526,5 @@ export function compilationActivityDigest(
   const requests = (analysis.inactiveDeclarationRequests ?? []).filter(
     (id) => owners.get(id) === config,
   );
-  const supplements = (analysis.supplementalAssessments ?? []).filter(
-    (assessment) => config === assessment.obligation.consumerConfigId,
-  );
-  return analysisHash([requests, supplements]);
+  return analysisHash(requests);
 }

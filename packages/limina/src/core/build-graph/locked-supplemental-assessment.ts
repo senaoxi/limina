@@ -8,6 +8,7 @@ import type { collectLockedProjectFacts } from './checker-ownership-locked-facts
 import { resolveSupplementalCandidate } from './checker-ownership-physical-candidate';
 import type { CheckerDependencyFact } from './checker-ownership-types';
 import { assessUnselectedFrameworkRequest } from './pending-supplemental-assessment';
+import { recordSupplementalWork } from './source-completeness-seal';
 
 type AssessmentInput = Parameters<typeof collectLockedProjectFacts>[0] & {
   facts: CheckerDependencyFact[];
@@ -108,6 +109,7 @@ export function assessMissingNativeImports(input: AssessmentInput): string[] {
       occurrence: fact.importRecord,
     });
     fact.supplementalAssessment = assessment;
+    recordSupplementalWork(input.caches, assessment);
     input.caches.supplementalAssessments!.push(assessment);
   }
   return problems;
