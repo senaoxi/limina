@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { assessCompilationPrerequisites } from '../core/build-graph/analysis-admission';
 import { isExecutionComplete } from '../core/build-graph/candidate-completeness-seal';
+import { materializeGeneratedArtifactPlan } from '../core/build-graph/materializer';
 import * as nativeAnalysis from '../core/build-graph/native-analysis-evidence';
 import { nativeAnalysisContexts } from '../core/build-graph/native-analysis-payload';
 import { LiminaPreflightManager } from '../preflight/manager';
@@ -138,6 +139,39 @@ it('refuses graph materialization if a Native output observation is lost before 
   } finally {
     workflow.unsubscribe(observe);
     dropOutput.mockRestore();
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});
+
+it('rechecks an issued graph under the write lease before starting the artifact transaction', async () => {
+  const { fixture, preflight } = await createWorkspace();
+  try {
+    const graph = await preflight.ensureGeneratedGraph();
+    const analysis = graph.dependencyAnalysis!;
+    const entries = analysis.nativeEvidence!;
+    const output = graph.outputProjections![0]!.generatedConfig;
+    await expect(
+      materializeGeneratedArtifactPlan(
+        preflight.artifactNamespace,
+        graph.artifactPlan,
+        {
+          afterPlanSafetyValidation: () => {
+            analysis.nativeEvidence = entries.filter((entry) =>
+              nativeAnalysisContexts(entry).every(
+                (item) => item.inputs.config !== output,
+              ),
+            );
+          },
+        },
+      ),
+    ).rejects.toThrow(/incomplete/iu);
+    expect(existsSync(output)).toBe(false);
+    expect(existsSync(fixture.path('.limina/manifest.json'))).toBe(false);
+    analysis.nativeEvidence = entries;
+    await preflight.ensureGeneratedArtifactsMaterialized();
+    expect(existsSync(output)).toBe(true);
+  } finally {
     preflight.dispose();
     await fixture.cleanup();
   }

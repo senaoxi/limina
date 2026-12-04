@@ -14,6 +14,13 @@ export function bindCollectionGeneration(
   generation: number,
   providerGeneration: number,
 ): void {
+  const current = owners.get(caches);
+  if (
+    current?.generation === generation &&
+    current.providerGeneration === providerGeneration &&
+    isCollectionCurrent(current)
+  )
+    return;
   retireCollectionGeneration(caches);
   const owner = Object.freeze({
     generation,
