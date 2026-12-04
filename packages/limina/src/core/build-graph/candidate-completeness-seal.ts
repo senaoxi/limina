@@ -21,6 +21,7 @@ import type { ProducerBuildReceipt } from './producer-receipt';
 import {
   compilationActivityDigest,
   compilationRequestOwners,
+  hasCurrentFrameworkWork,
   type SourceCompletenessSeal,
   sourceCompletenessSeal,
 } from './source-completeness-seal';
@@ -73,7 +74,10 @@ export async function sealCandidateCompleteness(
       candidates.delete(candidate);
       preparations.delete(state);
       const seal = collectCandidateSeal(state, receipt, candidate);
-      if (await areVerifiedPages(analysis, seal, seal.scope)) {
+      if (
+        (await areVerifiedPages(analysis, seal, seal.scope)) &&
+        hasCurrentFrameworkWork(seal.source)
+      ) {
         if (
           workflowMode() === 'active' &&
           sealCompilationProjection(candidate) === undefined
@@ -341,6 +345,7 @@ export async function isExecutionComplete(
     );
     if (
       !isComplete ||
+      !hasCurrentFrameworkWork(seal.source, scope) ||
       graph.dependencyAnalysis !== analysis ||
       analysis.candidate !== candidate ||
       closureFingerprint !== executionClosureDigest(closure) ||
@@ -428,6 +433,7 @@ export function isCompilationComplete(
   const scope = execution?.scope ?? seal.scope;
   return (
     sourceCompletenessSeal(analysis) === seal.source &&
+    hasCurrentFrameworkWork(seal.source, execution?.scope) &&
     seal.candidateDigest === analysisHash(original) &&
     (execution === undefined || execution.digest === analysisHash(candidate)) &&
     expectedConfigs.size === configs.size &&
