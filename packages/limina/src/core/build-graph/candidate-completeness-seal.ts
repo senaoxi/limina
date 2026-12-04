@@ -3,6 +3,7 @@ import { analysisHash } from '#utils/analysis-hash';
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { notifyGraph } from '#utils/workflow-notifications';
 import { createHash } from 'node:crypto';
+import type { ArtifactPlan } from '../../domain/artifacts/plan';
 import { frameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
 import type { CandidateBuildPlan } from './analysis-admission';
 import {
@@ -54,6 +55,7 @@ interface CandidateCompletenessSeal {
 
 const candidates = new WeakMap<CandidateBuildPlan, CandidateCompletenessSeal>();
 const graphs = new WeakMap<PreparedTsconfigGraph, DependencyAnalysisResult>();
+const graphPlans = new WeakMap<ArtifactPlan, PreparedTsconfigGraph>();
 const preparations = new WeakMap<
   GeneratedGraphPreparationState,
   CandidateBuildPlan
@@ -260,6 +262,9 @@ export function bindCandidateCompleteness(
   graph: PreparedTsconfigGraph,
   state: GeneratedGraphPreparationState,
 ): void {
+  graphPlans.set(graph.artifactPlan, graph);
+  const auxiliaries = graph.auxiliaryArtifacts ?? [];
+  for (const auxiliary of auxiliaries) graphPlans.set(auxiliary.plan, graph);
   const analysis = graph.dependencyAnalysis;
   if (
     analysis?.candidate === undefined ||
@@ -270,6 +275,43 @@ export function bindCandidateCompleteness(
   graphs.set(graph, analysis);
   const source = sourceCompletenessSeal(analysis);
   if (source) notifyGraph('buildEnd', graph.purpose, source);
+}
+
+export function hasMaterializationCompleteness(
+  initial: ArtifactPlan,
+  selected: ArtifactPlan,
+): boolean {
+  const graph = graphPlans.get(selected) ?? graphPlans.get(initial);
+  if (graph === undefined) return true;
+  if (
+    graph.artifactPlan !== selected &&
+    !(
+      selected.desiredRevision === initial.desiredRevision &&
+      graph.auxiliaryArtifacts?.some(({ plan }) => plan === initial)
+    )
+  )
+    return false;
+  const analysis = graphs.get(graph);
+  const candidate = analysis?.candidate;
+  const seal = candidate && candidates.get(candidate);
+  if (
+    !analysis ||
+    !candidate ||
+    !seal ||
+    graph.dependencyAnalysis !== analysis ||
+    analysis.outcome?.buildAdmission.state !== 'admitted' ||
+    analysis.referenceValidation?.state !== 'admitted' ||
+    seal.source.coverageVersion !== graph.sourceConfigCoverage?.inputVersion ||
+    freezeSourceTopology(graph.ownershipPlan) !== seal.source.topology ||
+    !isCompilationComplete(analysis, candidate, seal.configs)
+  )
+    return false;
+  for (const [path, endpoint] of seal.endpoints) {
+    const text = graph.generatedFiles.get(path);
+    if (text === undefined || bytesDigest(text) !== endpoint.digest)
+      return false;
+  }
+  return areEndpointReceiptsCurrent(graph, analysis, seal);
 }
 
 export function hasSealedCandidate(
@@ -343,7 +385,8 @@ export async function isExecutionComplete(
     const scope = executionScope(graph, seal, closure, invocation);
     if (
       scope === undefined ||
-      !areExecutionReceiptsCurrent(graph, analysis, seal, scope, closure)
+      !areActivitiesCurrent(analysis, seal, scope) ||
+      !areEndpointReceiptsCurrent(graph, analysis, seal, scope, closure)
     )
       return false;
     const closureFingerprint = executionClosureDigest(closure);
@@ -616,12 +659,12 @@ function executionScope(
     : sources.union(invokedSources).union(reached);
 }
 
-function areExecutionReceiptsCurrent(
+function areEndpointReceiptsCurrent(
   graph: PreparedTsconfigGraph,
   analysis: DependencyAnalysisResult,
   seal: CandidateCompletenessSeal,
-  scope: ReadonlySet<string>,
-  closure: ExecutionClosure,
+  scope?: ReadonlySet<string>,
+  closure?: ExecutionClosure,
 ): boolean {
   const output = Map.groupBy(
     graph.outputProjections ?? [],
@@ -631,12 +674,11 @@ function areExecutionReceiptsCurrent(
     analysis.declarationValidation?.receipts ?? [],
     (receipt) => receipt.generatedConfig,
   );
-  if (
-    analysis.declarationValidation?.state !== 'admitted' ||
-    !areActivitiesCurrent(analysis, seal, scope)
-  )
-    return false;
-  for (const path of scope) {
+  if (analysis.declarationValidation?.state !== 'admitted') return false;
+  const paths =
+    scope ??
+    new Set([...seal.endpoints.keys(), ...output.keys(), ...mapping.keys()]);
+  for (const path of paths) {
     const outputReceipts = output.get(path);
     if (
       !isCurrentReceipt(seal.outputReceipts.get(path), outputReceipts) ||
@@ -656,7 +698,11 @@ function areExecutionReceiptsCurrent(
   return (
     graph.producerBuildReceipt === seal.handoff.receipt &&
     seal.handoff.mirrors.every((mirror) => {
-      if (!scope.has(mirror.source) && !closure.inputs.has(mirror.path))
+      if (
+        closure &&
+        !paths.has(mirror.source) &&
+        !closure.inputs.has(mirror.path)
+      )
         return true;
       const bytes = graph.generatedFiles.get(mirror.path);
       return bytes !== undefined && bytesDigest(bytes) === mirror.digest;

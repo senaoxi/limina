@@ -1,3 +1,4 @@
+import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../../application/analysis/observability';
 import {
   type ArtifactSafetyMetricsRecorder,
@@ -16,6 +17,8 @@ import {
   type CrossProcessLeaseOptions,
 } from '../../utils/mutation/cross-process-lease';
 import { observeAsyncWork } from '../analysis-profile';
+import { CandidateAdmissionUnavailable } from './analysis-admission';
+import { hasMaterializationCompleteness } from './candidate-completeness-seal';
 import {
   deleteNonTargetOwnedPaths,
   getTargetArtifacts,
@@ -193,6 +196,13 @@ async function materializeUnderWriteLease(options: {
         ),
         targetOwnedPaths: selected.plan.ownedPaths,
       });
+      if (
+        workflowMode() === 'active' &&
+        !hasMaterializationCompleteness(options.plan, selected.plan)
+      )
+        throw new CandidateAdmissionUnavailable([
+          'Compilation evidence is incomplete before materialization.',
+        ]);
       await writeMaterializationMarker({
         marker,
         namespace: selected.namespace,

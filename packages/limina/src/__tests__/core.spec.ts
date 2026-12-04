@@ -272,11 +272,17 @@ describe('AnalysisProviderSet', () => {
       expect(analysis.changed).toBe(true);
       expect(existsSync(generatedDirectory)).toBe(false);
 
-      await new LiminaPreflightManager({
+      const manager = new LiminaPreflightManager({
         config: fixture.config,
         providers: fixture.core,
-      }).ensureGeneratedArtifactsMaterialized();
-      expect(existsSync(generatedDirectory)).toBe(true);
+      });
+      try {
+        const receipt = await manager.ensureGeneratedArtifactsMaterialized();
+        expect(receipt.graph).toBe(analysis);
+        expect(existsSync(generatedDirectory)).toBe(true);
+      } finally {
+        manager.dispose();
+      }
     } finally {
       await fixture.cleanup();
     }

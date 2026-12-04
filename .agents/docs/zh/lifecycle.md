@@ -91,6 +91,8 @@ Native 建图通过有界 Program 取得编译器的完整请求清单。每份�
 
 框架源码收据用冻结对象的身份绑定上下文、计数和摘要。候选准入核对全部已签发收据。执行准入核对本次调用闭包中的源码，包括只读取输入而无需启动另一个 Checker 的项目。缺失或替换必要收据都会阻止授权。[启动回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)
 
+[物化器](../../../packages/limina/src/core/build-graph/materializer.ts)取得写租约、选定计划并完成安全校验后，复核已签发图对应的计划。当前候选、源码证据、暂存端点和收据必须一致，才能写入事务标记或目标产物。preflight 接管同一组仍有效且 G、P 均未变化的 Core providers 时，[保留已签发的图](../../../packages/limina/src/__tests__/core.spec.ts)。根计划重新规划时使用新签发的图，辅助计划重新规划时保留原图与目标修订号。[写入回归](../../../packages/limina/src/__tests__/active-completeness.spec.ts)
+
 [证据读取器](../../../packages/limina/src/core/build-graph/evidence-reader.ts)先预约并验证页，再同步消费。嵌套预约和过期视图会被拒绝。[投影流程](../../../packages/limina/src/core/build-graph/projection-evidence.ts)在解码之前选定相关源码上下文。[源码](../../../packages/limina/src/core/build-graph/archive-source-analysis.ts)和[输出](../../../packages/limina/src/core/build-graph/output-projection.ts)可按各自的上下文和收据归档合格的 Native 证据。归档通过弱引用绑定 Coverage 和共享别名，既保留仍被使用的对象身份，又无需保留整份已解码快照。
 
 即使禁用持久缓存，[私有暂存区](../../../packages/limina/src/core/analysis-cache/evidence-spool.ts)仍可在工作区之外暂存压缩证据。正常清理须等最后一个[作用域持有者](../../../packages/limina/src/core/analysis-cache/evidence-scope.ts)退出且借用结束。[崩溃回收](../../../packages/limina/src/core/analysis-cache/evidence-spool-domain.ts)在暂存区所属的物理域内取得排他锁，隔离归档后再次核对已登记的持有者和归档身份。对异机、仍存活或无法核实的持有者保留其归档。禁止持读锁升级写锁，也禁止持写锁等待借用者。[回收测试](../../../packages/limina/src/__tests__/evidence-spool.spec.ts)
