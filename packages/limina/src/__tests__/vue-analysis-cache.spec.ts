@@ -1118,14 +1118,25 @@ describe('persistent Vue and mixed graph analysis', () => {
 
   it('keeps forced, disabled and read-only cache policies for Vue graphs', () => {
     const f = fixture();
-    f.run();
-    expectRestored(f.run({ cache: 'read-only' }));
+    expect(f.run().restored).toEqual([]);
+    const warm = f.run({ cache: 'read-only' });
+    expectRestored(warm);
+    const configPath = f.path('vue/tsconfig.json');
+    const vue = warm.restored.filter(
+      (event) => event.configPath === configPath,
+    );
+    expect(vue).toHaveLength(1);
+    expect(vue[0]!.frozen).toBe(true);
+    expect(Object.keys(f.snapshot().vueContexts)).toContain(vue[0]!.contextId);
     const before = readFileSync(f.snapshotFile(), 'utf8');
     const disabled = f.run({ cache: false });
     expect(disabled.vuePrograms).toBeGreaterThan(0);
     expect(cacheMetric(disabled, 'restoredVueContexts')).toBe(0);
+    expect(disabled.restored).toEqual([]);
     expect(readFileSync(f.snapshotFile(), 'utf8')).toBe(before);
-    expectCold(f.run({ force: true }));
+    const forced = f.run({ force: true });
+    expectCold(forced);
+    expect(forced.restored).toEqual([]);
     expectRestored(f.run());
   });
 

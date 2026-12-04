@@ -22,6 +22,7 @@ import { createFixturePathResolver } from './path';
 
 export interface VueCacheRun {
   events: { name: string; kind: string; count: number }[];
+  restored: { configPath: string; contextId: string; frozen: boolean }[];
   graph: { manifest: GeneratedTsconfigGraphManifest; ownershipPlan: unknown };
   passed: boolean;
   vuePrograms: number;
@@ -117,6 +118,11 @@ import {createCheckerTarget} from ${JSON.stringify(url('typecheck/targets'))};
 import {ExecutionAdmission} from ${JSON.stringify(url('typecheck/admission/execution-admission'))};
 import {executeAuthorizedTypecheck} from ${JSON.stringify(url('typecheck/checker/typecheck-execution'))};
 import {statSync,utimesSync,writeFileSync} from 'node:fs';
+import {channel as lifecycleChannel} from 'node:diagnostics_channel';
+const restored=[];
+lifecycleChannel('limina.workflow.lifecycle').subscribe(event=>{
+  if(event.stage==='projectCacheResolved')restored.push({configPath:event.configPath,contextId:event.contextId,frozen:Object.isFrozen(event)});
+});
 const descriptor=Object.getOwnPropertyDescriptor(VueSemanticContext.prototype,'program');
 const seen=new WeakSet();let vuePrograms=0;
 Object.defineProperty(VueSemanticContext.prototype,'program',{...descriptor,get(){const program=descriptor.get.call(this);if(!seen.has(program)){seen.add(program);vuePrograms++;}return program;}});
@@ -146,7 +152,7 @@ try {
   const diagnostics=analysis?.diagnostics??[];
   const declarationAdapters=analysis?.declarationValidation?.receipts.map(receipt=>receipt.authority.adapter)??[];
   const outputConfigs=graph.outputProjections?.map(receipt=>receipt.generatedConfig)??[];
-  console.log(JSON.stringify({events,graph:{manifest:graph.manifest,ownershipPlan:graph.ownershipPlan},passed,vuePrograms,identities,execution,diagnostics,declarationAdapters,outputConfigs}));
+  console.log(JSON.stringify({events,graph:{manifest:graph.manifest,ownershipPlan:graph.ownershipPlan},passed,vuePrograms,identities,execution,diagnostics,declarationAdapters,outputConfigs,restored}));
 }finally{manager.dispose();}
 `,
   );

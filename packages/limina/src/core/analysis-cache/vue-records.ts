@@ -1,4 +1,5 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { projectCacheResolved } from '#utils/workflow-notifications';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeContextRestore } from '../analysis-profile';
 import type { ImportRecord } from '../import-analysis/records';
@@ -194,15 +195,14 @@ export class VueAnalysisRecords {
     this.cache.inputs.consume(record.dependencies);
     this.cache.inputs.consumeNative();
     this.cache.increment('restoredVueContexts');
-    recordCacheHit(
-      'vue-context',
+    const origin =
       this.records[id] === record
         ? 'invocation-memory'
-        : this.cache.previousOrigin,
-      sourceConfig(identity),
-    );
+        : this.cache.previousOrigin;
+    recordCacheHit('vue-context', origin, sourceConfig(identity));
     this.records[id] = record;
     this.#qualified.add(id);
+    if (origin === 'prior-disk') projectCacheResolved(identity.configPath, id);
     return record;
   }
 
