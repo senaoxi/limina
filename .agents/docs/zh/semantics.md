@@ -60,7 +60,7 @@ Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版
 
 **补充输入观察：**对于 Native 未解析的模块请求，[请求发现](../../../packages/limina/src/core/import-analysis/supplemental-resolution.ts)可以使用编译器记录的位置、mode 和有效选项探测物理框架目标。独立物理查找不会增加 roots，也不会改写 Native 编译器的解析结果。
 
-[补充评估](../../../packages/limina/src/core/build-graph/locked-supplemental-assessment.ts)将候选与当前锁定的请求及有效成员关系绑定。`noResolve` 等独立证据可以证明该请求没有编译义务。必要输入不在冻结语义的解释能力内时，该义务保持 unknown，并可能阻断准入。两种结果都不能改变既定语义类型。
+[补充评估](../../../packages/limina/src/core/build-graph/locked-supplemental-assessment.ts)将候选与当前锁定的请求及有效成员关系绑定。`noResolve` 等独立证据可以证明该请求没有编译义务。必要输入不在冻结语义的解释能力内时，该义务保持 unknown，并可能阻断准入。两种结果都不能改变既定语义类型。[源码封条](../../../packages/limina/src/core/build-graph/source-completeness-seal.ts)在发现请求时独立记录每份冻结的评估，将其绑定到锁定的源码上下文，并在分配 Checker 前封存有序清单。候选准入核对整份序列，执行准入只复核本次调用输入闭包内的相关请求。清单缺失、请求遗漏或使用评估副本均不能消解义务。[提升与执行回归](../../../packages/limina/src/__tests__/generated-graph.spec.ts)
 
 显式 Native 归属保留普通 Locked Native 采集路径。已完成解析、未选中文件输入的 unresolved `.vue` 请求，可以依据 [compiler-completed-resolution-without-file-input 规则](../../../packages/limina/src/core/typescript-semantic/native-program-obligations.ts)得到 Native `not-required`。物理文件或 provider Checker 本身不能制造 supplemental `unknown` 或项目引用。原始 unresolved 观察仍然保留；Graph Admission 不证明类型检查成功，真实 `tsc` 仍可能报告 `TS2307`。
 

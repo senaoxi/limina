@@ -47,6 +47,9 @@ import { VueSemanticContextManager } from '../core/vue-semantic/context';
 import { collectVueRequestInventory } from '../core/vue-semantic/request-inventory';
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { LiminaPreflightManager } from '../preflight/manager';
+import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
+import { createCheckerTarget } from '../typecheck/targets';
 import {
   conditionalProviders,
   conditionalReferenceFiles,
@@ -305,6 +308,70 @@ async function createAstroPromotionFixture(
 }
 
 describe('framework promotion in graph preparation', () => {
+  it('refuses a lost supplemental request even after a native import selected the same provider', async () => {
+    const fixture = await createAstroPromotionFixture(
+      "export { theme } from '../../astro/src/theme';\nexport { default as Page } from '../../astro/src/Page.astro';",
+    );
+    const manager = new LiminaPreflightManager({ config: fixture.config });
+    try {
+      const { ownershipPlan } = await manager.ensureOwnershipProjection();
+      expect(
+        ownershipPlan.typeConfigs.get(
+          fixture.path('packages/app/tsconfig.json'),
+        )?.finalOwner,
+      ).toBe('astro');
+      const assessments =
+        manager.providers.projectDependencies.supplementalAssessments!;
+      expect(assessments.shift()?.obligation.existence.state).toBe('unknown');
+      await expect(
+        manager.ensureGeneratedArtifactsMaterialized(),
+      ).rejects.toThrow(/completeness|incomplete/iu);
+      expect(existsSync(fixture.path('.limina/manifest.json'))).toBe(false);
+    } finally {
+      manager.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it('requires the issued noResolve supplement when authorizing its consumer', async () => {
+    const fixture = await createAstroPromotionFixture(
+      "export { default as Page } from '../../astro/src/Page.astro';",
+      { noResolve: true },
+    );
+    const manager = new LiminaPreflightManager({ config: fixture.config });
+    try {
+      const { graph } = await manager.ensureGeneratedArtifactsMaterialized();
+      const source = fixture.path('packages/app/tsconfig.json');
+      const target = createCheckerTarget({
+        checker: graph.checkers.find((item) => item.name === 'tsc')!,
+        configPath: graph.sourceToDts.get('tsc')!.get(source)!,
+        executionKind: 'build',
+        projectRootDir: fixture.rootDir,
+      });
+      const admission = new ExecutionAdmission(manager, graph, [target]);
+      const launch = vi.fn(() => Promise.resolve(true));
+      const run = () =>
+        admission.withAuthorizedTarget(target, 'launch', launch);
+      const analysis = graph.dependencyAnalysis!;
+      const assessments = analysis.supplementalAssessments!;
+      expect(assessments).toMatchObject([
+        { obligation: { existence: { state: 'absent' } } },
+      ]);
+      await expect(run()).resolves.toMatchObject({ state: 'executed' });
+      analysis.supplementalAssessments = assessments.map((item) => ({
+        ...item,
+      }));
+      await expect(run()).resolves.toMatchObject({
+        state: 'refused',
+        rejection: { decision: 'unavailable' },
+      });
+      expect(launch).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.dispose();
+      await fixture.cleanup();
+    }
+  });
+
   it('schedules a qualified Astro input with frozen TypeScript semantics', async () => {
     const fixture = await createAstroPromotionFixture(
       "import { theme } from '../../astro/src/theme'; export const value = theme;",

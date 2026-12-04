@@ -46,14 +46,14 @@ export function finishAnalysisOutcome(
   governance: AnalysisOutcome['governance'],
 ): void {
   retainCollectedEvidence(analysis, caches);
-  analysis.supplementalAssessments = caches.supplementalAssessments ?? [];
-  bindSupplementalCompilationContexts(
-    analysis.candidate,
-    analysis.supplementalAssessments,
-  );
-  analysis.complete &&= analysis.supplementalAssessments.every(
-    (item) => summarizeCompilationObligation(item.obligation) !== 'unknown',
-  );
+  const supplements = caches.supplementalAssessments;
+  analysis.supplementalAssessments = supplements;
+  if (supplements !== undefined) {
+    bindSupplementalCompilationContexts(analysis.candidate, supplements);
+    analysis.complete &&= supplements.every(
+      (item) => summarizeCompilationObligation(item.obligation) !== 'unknown',
+    );
+  }
   if (caches.nativeObservations !== undefined)
     bindCurrentCompilationContexts(
       analysis.candidate,

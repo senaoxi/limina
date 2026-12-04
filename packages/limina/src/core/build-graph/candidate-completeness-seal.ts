@@ -23,6 +23,7 @@ import {
   compilationActivityDigest,
   compilationRequestOwners,
   hasCurrentFrameworkWork,
+  hasCurrentSupplementalWork,
   type SourceCompletenessSeal,
   sourceCompletenessSeal,
 } from './source-completeness-seal';
@@ -78,7 +79,11 @@ export async function sealCandidateCompleteness(
       const seal = collectCandidateSeal(state, receipt, candidate);
       if (
         (await areVerifiedPages(analysis, seal, seal.scope)) &&
-        hasCurrentFrameworkWork(seal.source)
+        hasCurrentFrameworkWork(seal.source) &&
+        hasCurrentSupplementalWork(
+          seal.source,
+          analysis.supplementalAssessments,
+        )
       ) {
         if (
           workflowMode() === 'active' &&
@@ -356,6 +361,11 @@ export async function isExecutionComplete(
         graph.sourceConfigCoverage?.inputVersion ||
       freezeSourceTopology(graph.ownershipPlan) !== seal.source.topology ||
       !hasCurrentFrameworkWork(seal.source, scope) ||
+      !hasCurrentSupplementalWork(
+        seal.source,
+        analysis.supplementalAssessments,
+        scope,
+      ) ||
       graph.dependencyAnalysis !== analysis ||
       analysis.candidate !== candidate ||
       closureFingerprint !== executionClosureDigest(closure) ||
@@ -444,6 +454,11 @@ export function isCompilationComplete(
   return (
     sourceCompletenessSeal(analysis) === seal.source &&
     hasCurrentFrameworkWork(seal.source, execution?.scope) &&
+    hasCurrentSupplementalWork(
+      seal.source,
+      analysis.supplementalAssessments,
+      execution?.scope,
+    ) &&
     seal.candidateDigest === analysisHash(original) &&
     (execution === undefined || execution.digest === analysisHash(candidate)) &&
     expectedConfigs.size === configs.size &&
