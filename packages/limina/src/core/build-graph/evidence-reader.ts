@@ -8,6 +8,10 @@ import type { CompressedEvidencePage } from '../analysis-cache/compressed-eviden
 import { serializeEvidence } from '../analysis-cache/evidence-encoding';
 import type { EvidenceShard } from '../analysis-cache/evidence-spool';
 import { nativeContextInputReceipt } from '../analysis-cache/native-context-input-receipt';
+import {
+  type CollectionGeneration,
+  isCollectionCurrent,
+} from './collection-generation';
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
 
 interface PageIdentity {
@@ -38,6 +42,7 @@ interface EvidenceView {
 }
 
 interface EntryBinding {
+  owner?: CollectionGeneration;
   readonly token: object;
   readonly getter?: () => NativeEvidenceSnapshot;
   readonly receipt: ReturnType<typeof nativeContextInputReceipt>;
@@ -46,6 +51,22 @@ interface EntryBinding {
 const tokens = new WeakMap<NativeEvidenceSnapshot, object>();
 const bindings = new WeakMap<NativeAnalysisEvidence, EntryBinding>();
 const storage = new WeakMap<object, CompressedEvidencePage>();
+
+export function bindEvidenceOwner(
+  entry: NativeAnalysisEvidence,
+  owner: CollectionGeneration,
+): void {
+  const binding = bindings.get(entry);
+  if (!binding) throw new Error('Unbound Native analysis entry.');
+  if (binding.owner !== undefined && binding.owner !== owner)
+    throw new Error('Native analysis entry belongs to another collection.');
+  binding.owner = owner;
+}
+
+function assertOpen(owner: CollectionGeneration | undefined): void {
+  if (owner && !isCollectionCurrent(owner))
+    throw new Error('Task input view changed. Evidence collection is retired.');
+}
 
 function identity(snapshot: NativeEvidenceSnapshot): object {
   let token = tokens.get(snapshot);
@@ -147,6 +168,7 @@ export function issuedInputReceipt(
 
 interface LocalRead {
   slot?: object;
+  readonly owner?: CollectionGeneration;
   readonly purpose: EvidencePurpose;
   readonly tokens: ReadonlySet<object>;
   readonly isCurrent: () => boolean;
@@ -169,8 +191,10 @@ export function withEntryEvidence(
   }
   const binding = currentBinding(entry);
   if (binding === undefined) throw new Error('Unbound Native analysis entry.');
+  assertOpen(binding.owner);
   let isCurrent = true;
   const scope: LocalRead = {
+    owner: binding.owner,
     tokens: new Set([binding.token]),
     purpose,
     isCurrent: () => isCurrent,
@@ -209,6 +233,7 @@ export function guardEvidenceQuery(
       scope !== local.getStore() ||
       (scope !== undefined &&
         (issued === undefined ||
+          (issued.owner !== undefined && issued.owner !== scope.owner) ||
           scope.purpose !== purpose ||
           !scope.isCurrent() ||
           !scope.tokens.has(issued.token)))
@@ -266,9 +291,14 @@ interface Reservation {
 }
 
 export class EvidenceReader {
+  readonly #owner?: CollectionGeneration;
   readonly #pages = new WeakMap<EvidencePage, object>();
   #reservation?: Reservation;
   #tail: Promise<void> = Promise.resolve();
+
+  constructor(owner?: CollectionGeneration) {
+    this.#owner = owner;
+  }
 
   #release(lease: ReservedEvidenceLease): void {
     const current = this.#reservation;
@@ -280,7 +310,11 @@ export class EvidenceReader {
 
   isBound(page: EvidencePage, entry: NativeAnalysisEvidence): boolean {
     const binding = currentBinding(entry);
-    return binding !== undefined && this.#pages.get(page) === binding.token;
+    return (
+      binding !== undefined &&
+      (binding.owner === undefined || binding.owner === this.#owner) &&
+      this.#pages.get(page) === binding.token
+    );
   }
 
   identifies(page: EvidencePage, snapshot: NativeEvidenceSnapshot): boolean {
@@ -289,6 +323,7 @@ export class EvidenceReader {
   }
 
   register(workId: string, snapshot: NativeEvidenceSnapshot): EvidencePage {
+    assertOpen(this.#owner);
     const page = Object.freeze({ workId, ...describe(snapshot) });
     this.#pages.set(page, identity(snapshot));
     return page;
@@ -316,6 +351,7 @@ export class EvidenceReader {
     request: EvidenceRequest,
   ): Promise<ReservedEvidenceLease> {
     request.signal?.throwIfAborted();
+    assertOpen(this.#owner);
     if (this.#reservation !== undefined)
       throw new Error('Evidence reservation is already active.');
     const pages = new Set(request.pages);
@@ -365,6 +401,7 @@ export class EvidenceReader {
     current.borrowed = true;
     const scope: LocalRead = {
       slot: {},
+      owner: this.#owner,
       purpose: lease.purpose,
       tokens: current.tokens,
       isCurrent: () => this.#reservation === current,

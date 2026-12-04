@@ -304,12 +304,13 @@ export function captureSourceWorkRequirements(
       coreWorkId(source.configPath, 'locked'),
       source.semanticFamily,
     );
+  const owner = collectionGeneration(caches);
   inventories.set(run, {
-    owner: collectionGeneration(caches),
+    owner,
     coverageVersion: caches.sourceConfigCoverage?.inputVersion,
     topology,
     required,
-    reader: new EvidenceReader(),
+    reader: new EvidenceReader(owner),
     observed: new Map(),
     references: new Map(),
     supplements: [],
