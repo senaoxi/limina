@@ -87,6 +87,8 @@ Native 建图通过有界 Program 取得编译器的完整请求清单。每份�
 
 [源码完整性检查](../../../packages/limina/src/core/build-graph/source-completeness-seal.ts)将已调度工作绑定到上下文、已签发的页和收据。[候选完整性检查](../../../packages/limina/src/core/build-graph/candidate-completeness-seal.ts)依据暂存端点核对必要工作，包括源码采集后新增的声明交接和输出观测。执行前，准入流程复核本次调用的引用闭包及必要输入证据。发现工作区确实为空时可以签发空计划。缺失的清单、复制的计划或未绑定的页都不能授予权限。[准入回归](../../../packages/limina/src/__tests__/active-completeness.spec.ts)
 
+框架源码收据用冻结对象的身份绑定上下文、计数和摘要。候选准入核对全部已签发收据。执行准入核对本次调用闭包中的源码，包括只读取输入而无需启动另一个 Checker 的项目。缺失或替换必要收据都会阻止授权。[启动回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)
+
 [证据读取器](../../../packages/limina/src/core/build-graph/evidence-reader.ts)先预约并验证页，再同步消费。嵌套预约和过期视图会被拒绝。[投影流程](../../../packages/limina/src/core/build-graph/projection-evidence.ts)在解码之前选定相关源码上下文。[源码](../../../packages/limina/src/core/build-graph/archive-source-analysis.ts)和[输出](../../../packages/limina/src/core/build-graph/output-projection.ts)可按各自的上下文和收据归档合格的 Native 证据。归档通过弱引用绑定 Coverage 和共享别名，既保留仍被使用的对象身份，又无需保留整份已解码快照。
 
 即使禁用持久缓存，[私有暂存区](../../../packages/limina/src/core/analysis-cache/evidence-spool.ts)仍可在工作区之外暂存压缩证据。正常清理须等最后一个[作用域持有者](../../../packages/limina/src/core/analysis-cache/evidence-scope.ts)退出且借用结束。[崩溃回收](../../../packages/limina/src/core/analysis-cache/evidence-spool-domain.ts)在暂存区所属的物理域内取得排他锁，隔离归档后再次核对已登记的持有者和归档身份。对异机、仍存活或无法核实的持有者保留其归档。禁止持读锁升级写锁，也禁止持写锁等待借用者。[回收测试](../../../packages/limina/src/__tests__/evidence-spool.spec.ts)

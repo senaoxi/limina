@@ -18,6 +18,8 @@ import { describe, expect, it } from 'vitest';
 import { createCheckerFailureIssues } from '../commands/checker-failure-issues';
 import { loadConfig } from '../config/loader';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import { assessCompilationPrerequisites } from '../core/build-graph/analysis-admission';
+import { sourceCompletenessSeal } from '../core/build-graph/source-completeness-seal';
 import { identifier } from '../domain/shared/identifiers';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
@@ -98,6 +100,55 @@ async function frameworkInputFixture(hasConfig: boolean) {
   const preflight = new LiminaPreflightManager({ config });
   return { f, preflight };
 }
+
+it.runIf(workflowMode() === 'active')(
+  'requires the issued framework receipt for admission and launch',
+  async () => {
+    const { f, preflight } = await frameworkInputFixture(false);
+    try {
+      const { graph } = await preflight.ensureGeneratedArtifactsMaterialized();
+      const targets = createFrameworkCheckerTargets({
+        generatedGraph: graph,
+        workspaceRootDir: f.root,
+      });
+      const target = targets[0]!;
+      const admission = new ExecutionAdmission(preflight, graph, targets);
+      const analysis = graph.dependencyAnalysis!;
+      const candidate = analysis.candidate!;
+      const scope = new Set(candidate.configPaths);
+      const source = f.path('a/tsconfig.json');
+      const receipts = sourceCompletenessSeal(analysis)!.framework;
+      const original = receipts.get(source)!;
+      expect(original).toBeDefined();
+      const launch = () =>
+        admission.withAuthorizedTarget(target, 'launch', () =>
+          Promise.resolve('started'),
+        );
+      for (const replacement of [
+        undefined,
+        { ...original },
+        { ...original, digest: '' },
+      ]) {
+        if (replacement === undefined)
+          Map.prototype.delete.call(receipts, source);
+        else Map.prototype.set.call(receipts, source, replacement);
+        expect(
+          assessCompilationPrerequisites(analysis, candidate, scope).unknown
+            .length,
+        ).toBeGreaterThan(0);
+        await expect(launch()).resolves.toMatchObject({
+          state: 'refused',
+          rejection: { decision: 'unavailable' },
+        });
+      }
+      Map.prototype.set.call(receipts, source, original);
+      await expect(launch()).resolves.toMatchObject({ state: 'executed' });
+    } finally {
+      preflight.dispose();
+      await f.cleanup();
+    }
+  },
+);
 
 it.each(['transitive', 'unrelated', 'new-config', 'config-import'])(
   'binds framework execution to consumed inputs (%s)',

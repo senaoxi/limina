@@ -56,6 +56,26 @@ interface FrameworkSourceWork {
 const inventories = new WeakMap<CoreCollectionRun, SourceWorkInventory>();
 const seals = new WeakMap<DependencyAnalysisResult, SourceCompletenessSeal>();
 
+// Object identity binds the frozen context, counts and digest to this issuance.
+const issuedFramework = new WeakMap<
+  SourceCompletenessSeal,
+  ReadonlyMap<string, FrameworkSourceWork>
+>();
+
+export function hasCurrentFrameworkWork(
+  source: SourceCompletenessSeal,
+  scope?: ReadonlySet<string>,
+): boolean {
+  const issued = issuedFramework.get(source);
+  if (issued === undefined) return false;
+  if (scope === undefined && source.framework.size !== issued.size)
+    return false;
+  for (const path of scope ?? issued.keys()) {
+    if (issued.get(path) !== source.framework.get(path)) return false;
+  }
+  return true;
+}
+
 interface SourceWork {
   readonly page?: EvidencePage;
   readonly framework?: FrameworkSourceWork;
@@ -328,7 +348,7 @@ function collectSourceSeal(
     observed.add(context.id);
   }
   if (observed.size !== expected.size) return undefined;
-  return Object.freeze({
+  const seal = Object.freeze({
     topology: inventory.topology,
     reader,
     coverageVersion,
@@ -336,8 +356,10 @@ function collectSourceSeal(
     work: Object.freeze(work),
     pages: Object.freeze(expected.values().toArray()),
     pageByContext: expected,
-    framework,
+    framework: new Map(framework),
   });
+  issuedFramework.set(seal, framework);
+  return seal;
 }
 
 export function compilationRequestOwners(
