@@ -7,7 +7,7 @@ export interface CollectionGeneration {
 }
 
 const owners = new WeakMap<ProjectDependencyCaches, CollectionGeneration>();
-const live = new WeakSet<CollectionGeneration>();
+const providers = new WeakMap<CollectionGeneration, { retired: boolean }>();
 
 export function bindCollectionGeneration(
   caches: ProjectDependencyCaches,
@@ -21,7 +21,7 @@ export function bindCollectionGeneration(
     runToken: Symbol(),
   });
   owners.set(caches, owner);
-  live.add(owner);
+  providers.set(owner, { retired: false });
 }
 
 export function collectionGeneration(
@@ -35,17 +35,28 @@ export function restartCollectionGeneration(
   caches: ProjectDependencyCaches,
 ): void {
   const old = collectionGeneration(caches);
-  if (live.has(old))
-    bindCollectionGeneration(caches, old.generation, old.providerGeneration);
+  forkCollectionGeneration(caches, caches);
+  providers.delete(old);
 }
 
 export function retireCollectionGeneration(
   caches: ProjectDependencyCaches,
 ): void {
   const owner = owners.get(caches);
-  if (owner !== undefined) live.delete(owner);
+  const provider = owner && providers.get(owner);
+  if (provider) provider.retired = true;
 }
 
 export function isCollectionCurrent(owner: CollectionGeneration): boolean {
-  return live.has(owner);
+  return providers.get(owner)?.retired === false;
+}
+
+export function forkCollectionGeneration(
+  parent: ProjectDependencyCaches,
+  child: ProjectDependencyCaches,
+): void {
+  const original = collectionGeneration(parent);
+  const owner = Object.freeze({ ...original, runToken: Symbol() });
+  owners.set(child, owner);
+  providers.set(owner, providers.get(original)!);
 }

@@ -9,6 +9,7 @@ import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../application/analysis/observability';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withProjectEvidence } from './analysis-cache/evidence-scope';
+import { forkCollectionGeneration } from './build-graph/collection-generation';
 import type { FrameworkInferenceAmbiguity } from './build-graph/core-collection-run';
 import { observeGraphRequest } from './build-graph/graph-profile';
 import type { ProducerBuildReceipt } from './build-graph/producer-receipt';
@@ -162,6 +163,7 @@ export class BuildGraphCore {
     const dependencies = createProjectDependencyCaches(
       this.#projectDependencies.analysisCache,
     );
+    forkCollectionGeneration(this.#projectDependencies, dependencies);
     try {
       return await prepareProducerBuildPlan(this.#config, {
         artifactNamespace: this.#artifactNamespace,
