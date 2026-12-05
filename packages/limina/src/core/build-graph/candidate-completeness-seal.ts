@@ -11,7 +11,7 @@ import {
   type SvelteHandoffSeal,
 } from './candidate-endpoints';
 import { sealCompilationProjection } from './compilation-projection';
-import { endpointCompletions, isIssuedVueOutputReceipt } from './endpoint-work';
+import { endpointCompletions, isIssuedOutputReceipt } from './endpoint-work';
 import type { EvidencePage } from './evidence-reader';
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
 import {
@@ -699,8 +699,9 @@ function areEndpointReceiptsCurrent(
     const receipt = outputReceipts?.[0];
     if (
       receipt !== undefined &&
-      seal.source.roleByConfig.get(receipt.sourceConfig) === 'vue' &&
-      !isIssuedVueOutputReceipt(analysis, receipt)
+      (seal.source.roleByConfig.get(receipt.sourceConfig) === 'vue' ||
+        receipt.equivalence !== undefined) &&
+      !isIssuedOutputReceipt(analysis, receipt)
     )
       return false;
   }

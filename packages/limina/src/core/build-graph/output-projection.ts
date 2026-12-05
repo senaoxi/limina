@@ -20,10 +20,7 @@ import type {
   TypeScriptSemanticProject,
 } from '../typescript-semantic/contracts';
 import { projectNativeDeclarationClosure } from '../typescript-semantic/native-closure';
-import {
-  recordNativeOutputPage,
-  recordVueOutputReceipt,
-} from './endpoint-work';
+import { recordNativeOutputPage, recordOutputReceipt } from './endpoint-work';
 import {
   jsonMembershipInputs,
   validateJsonInputMembership,
@@ -194,7 +191,7 @@ function vueReceipt(
     vueContextId: projection.contextId,
     covered: coverTargets(input.project, owners, projection.dependencies),
   };
-  recordVueOutputReceipt(input.state.dependencyAnalysis, receipt);
+  recordOutputReceipt(input.state.dependencyAnalysis, receipt);
   return receipt;
 }
 function disposeContext(context: TypeScriptSemanticDependencyContext): void {
@@ -346,6 +343,7 @@ export async function proveOutputProjection(
   };
   outputInputs.compact();
   retainEquivalentOutputExecutionInputs(receipt, [proof.sourceInputs]);
+  recordOutputReceipt(state.dependencyAnalysis, receipt);
   retainGeneratedExecutionInputs(
     state.dependencyAnalysis,
     output.configPath,
