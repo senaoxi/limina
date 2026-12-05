@@ -66,7 +66,7 @@ Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版
 
 例如，同时命中 Astro 与 Vue 配置意图的源项目采用 Native 基线。在同一次分析中，归属歧义可产生非阻断 Warning，而必要 Vue 请求的 unknown 编译义务仍可能阻断准入。
 
-当前提升流程排除 `not-required` 请求。即使另一个请求指向同一提供方，或双方执行归属相同，补充探测得到的 `unknown` 仍不可用。源文件的 `noResolve` 不会禁用 `compilerOptions.types`。声明输入继续使用 Checker 中立的共享声明治理及其真实 tsc 或 Vue 候选适配器；不支持的自定义插件委派保持 unavailable，不能绕过能力资格。没有 Oxc 声明闭包、新 Source Config、扩大 region 或相互依赖的能力证明。生成产物可用性与义务存在性分离。`noResolve`、augmentation、root 身份、有效 JS 输入／发射规则及引用映射保持共用语义；ambient TypeEvidence、类型导入、`skipLibCheck` 和 `noCheck` 不是通用义务取消规则。
+当前提升流程排除 `not-required` 请求。即使另一个请求指向同一提供方，或双方执行归属相同，补充探测得到的 `unknown` 仍不可用。源文件的 `noResolve` 不会禁用 `compilerOptions.types`。声明输入继续使用 Checker 中立的共享声明治理及其真实 tsc 或 Vue 候选适配器；不支持的自定义插件委派保持 unavailable，不能绕过能力资格。没有 Oxc 声明闭包、新 Source Config、扩大 region 或相互依赖的能力证明。生成产物可用性与义务存在性分离。`noResolve`、augmentation、root 身份、有效 JS 输入／发射规则及引用映射保持共用语义；ambient TypeEvidence、类型导入、`skipLibCheck` 和 `noCheck` 不是通用义务取消规则。Svelte 消费者可以对被提升的提供方做模块扩充，无需为此添加调度边。[交接](../../../packages/limina/src/__tests__/svelte-handoff-admission.spec.ts)跳过提升边上不构成编译义务的请求，独立的必要请求仍然有效。
 
 Locked [ProjectSemanticContext](../../../packages/limina/src/core/project-dependencies/contracts.ts) 在类型层要求 `LockedSemanticAuthority`。它与 pending discovery 是不同入口；构造函数复制 authority 不等于对任意 JavaScript 伪造对象做完整运行时认证。生产调用合法性来自求解流程和类型边界，不能把它写成不可绕过的安全 capability。
 
