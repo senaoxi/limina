@@ -7,6 +7,7 @@ import { formatImportRecordLocation as importLocation } from '#core/import-graph
 import { uniqueCodeUnitSortedStrings } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { currentProfile } from '../../application/analysis/observability';
+import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { collectFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
 import { observeWork } from '../analysis-profile';
 import {
@@ -179,6 +180,14 @@ function isValidPromotedSchedule(
     !isBuildCapablePreset(provider.frameworkPromotion.checker);
   if (!isPromotedConsumer && !isPromotedProvider) return true;
   const { projectDependency: request, context, importRecord } = options;
+  const obligation = request.nativeFact?.nativeEvidence?.obligation;
+  if (
+    importRecord.kind === 'module-augmentation' ||
+    importRecord.kind === 'require-resolve' ||
+    (obligation &&
+      summarizeCompilationObligation(obligation) === 'not-required')
+  )
+    return false;
   const isNativeSchedule = [
     request.targetKind === 'source',
     isNativeTypeScriptProjectInput(target.resolution.filePath),

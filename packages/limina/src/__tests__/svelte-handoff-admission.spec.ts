@@ -11,7 +11,8 @@ import { createFrameworkCheckerTargets } from '../typecheck/targets';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
-async function createConsumerChain() {
+async function createConsumerChain(mode: 'reference' | 'augmentation') {
+  const projects = mode === 'reference' ? ['a', 'b', 'c'] : ['b', 'c'];
   const config = {
     compilerOptions: {
       module: 'ESNext',
@@ -31,7 +32,10 @@ async function createConsumerChain() {
     'limina.config.mjs': 'export default {}',
     'b/src/theme.ts': 'export const n = 1;',
     'a/src/index.ts': 'export { n } from "../../b/src/theme";',
-    'c/src/index.ts': 'export const entry = true;',
+    'c/src/index.ts':
+      mode === 'reference'
+        ? 'export const entry = true;'
+        : 'export {}; declare module "../../a/src/index" { interface Extra { value: number } }',
   };
   for (const name of ['a', 'b', 'c']) {
     files[`${name}/package.json`] = JSON.stringify({
@@ -39,14 +43,17 @@ async function createConsumerChain() {
       type: 'module',
       devDependencies: { svelte: '4.0.0', 'svelte-check': '4.0.0' },
     });
-    files[`${name}/src/App.svelte`] = '<p>Hello</p>';
+    if (projects.includes(name))
+      files[`${name}/src/App.svelte`] = '<p>Hello</p>';
     files[`${name}/tsconfig.json`] = JSON.stringify({
       ...config,
-      ...(name === 'c' && {
-        liminaOptions: {
-          implicitRefs: [{ path: '../a/tsconfig.json', reason: 'consumer' }],
-        },
-      }),
+      include: projects.includes(name) ? config.include : ['src/**/*.ts'],
+      ...(name === 'c' &&
+        mode === 'reference' && {
+          liminaOptions: {
+            implicitRefs: [{ path: '../a/tsconfig.json', reason: 'consumer' }],
+          },
+        }),
     });
   }
   const f = await createSemanticRepairFixture(files);
@@ -73,7 +80,7 @@ async function createConsumerChain() {
       scope: {
         checkers: {
           'svelte-check': {
-            include: ['a/tsconfig.json', 'b/tsconfig.json', 'c/tsconfig.json'],
+            include: projects.map((name) => `${name}/tsconfig.json`),
           },
         },
       },
@@ -92,7 +99,7 @@ async function prepareCheck(preflight: LiminaPreflightManager) {
 it.runIf(workflowMode() === 'active')(
   'requires receipts for inputs read only by a referenced Svelte check',
   async () => {
-    const { f, preflight } = await createConsumerChain();
+    const { f, preflight } = await createConsumerChain('reference');
     try {
       const graph = await prepareCheck(preflight);
       const target = createFrameworkCheckerTargets({
@@ -118,6 +125,30 @@ it.runIf(workflowMode() === 'active')(
       });
       Map.prototype.set.call(receipts, input, original);
       await expect(launch()).resolves.toMatchObject({ state: 'executed' });
+    } finally {
+      preflight.dispose();
+      await f.cleanup();
+    }
+  },
+);
+
+it.runIf(workflowMode() === 'active')(
+  'keeps a Svelte augmentation of a promoted provider out of the handoff schedule',
+  async () => {
+    const { f, preflight } = await createConsumerChain('augmentation');
+    try {
+      const graph = await prepareCheck(preflight);
+      expect(
+        graph.ownershipPlan.typeConfigs.get(f.path('a/tsconfig.json'))
+          ?.frameworkPromotion?.checker,
+      ).toBe('svelte-check');
+      expect(graph.dependencyEdges).toMatchObject([
+        {
+          fromConfigPath: f.path('a/tsconfig.json'),
+          toConfigPath: f.path('b/tsconfig.json'),
+          kind: 'framework-schedule',
+        },
+      ]);
     } finally {
       preflight.dispose();
       await f.cleanup();
