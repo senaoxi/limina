@@ -40,6 +40,7 @@ import { nativeFrameworkTarget } from './native-framework-target';
 import type { ReferenceImportContext } from './reference-import-types';
 import {
   processDeclarationProviderImport,
+  recordReferenceGovernance,
   referenceDeclarationScope,
 } from './reference-imports';
 import { recordReferenceSourceWork } from './source-completeness-seal';
@@ -403,6 +404,17 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
   const indexes = activeReferencePurposeIndexes(collection);
   const isActiveSource = (entry: { importRecord: { filePath: string } }) =>
     scope.isActiveSource(entry.importRecord.filePath);
+  if (isPromotedTypeScriptSource(options.source)) {
+    const audit =
+      indexes?.audit.dependencies.map((row) => row.value) ??
+      collection.dependencies;
+    recordReferenceGovernance(
+      { context: options.context, project },
+      collection,
+      scope,
+      audit.filter(isActiveSource),
+    );
+  }
   if (options.source.checkConfigPath !== undefined) {
     const indexedDependencies =
       indexes?.audit.dependencies.map((row) => row.value) ??
@@ -478,6 +490,14 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
   });
 }
 
+function isPromotedTypeScriptSource(source: GovernedSourceUnit): boolean {
+  return (
+    source.frameworkPromotion !== undefined &&
+    !isBuildCapablePreset(source.frameworkPromotion.checker) &&
+    source.semanticAuthority.family === 'typescript'
+  );
+}
+
 export function processFrameworkSourceReferences(options: {
   ownerSourceByConfigPath: ReadonlyMap<string, GovernedSourceUnit>;
   context: ReferenceImportContext;
@@ -485,8 +505,12 @@ export function processFrameworkSourceReferences(options: {
   primaryProjectsByConfigPath: ReadonlyMap<string, SourceProject>;
 }): void {
   const observer = currentProfile();
+  const schedulingContext = { ...options.context, analysis: undefined };
   for (const source of options.governedSources) {
-    const input = { ...options, source };
+    const context = isPromotedTypeScriptSource(source)
+      ? options.context
+      : schedulingContext;
+    const input = { ...options, source, context };
     if (observer === undefined) processFrameworkSource(input);
     else
       observeWork(

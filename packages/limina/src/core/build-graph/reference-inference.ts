@@ -159,7 +159,6 @@ export function createReferenceInference(options: {
       ),
     };
     processReferenceImports({ context, governedSources, projects });
-    context.analysis = undefined;
     processFrameworkSourceReferences({
       ownerSourceByConfigPath,
       context,

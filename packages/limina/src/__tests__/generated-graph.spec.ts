@@ -308,6 +308,79 @@ async function createAstroPromotionFixture(
 }
 
 describe('framework promotion in graph preparation', () => {
+  it('refuses an excluded declaration even after promoting its TypeScript consumer', async () => {
+    const fixture = await createAstroPromotionFixture(
+      "export { theme } from '../../astro/src/theme';\nexport type { Secret } from '../../outside/secret';",
+    );
+    try {
+      await writeText(
+        fixture.path('packages/outside/package.json'),
+        json({ name: 'outside' }),
+      );
+      await writeText(
+        fixture.path('packages/outside/secret.d.ts'),
+        'export type Secret = string;',
+      );
+      fixture.config.scope!.regions = {
+        exclude: [
+          {
+            kind: 'workspace-package',
+            include: ['packages/outside'],
+            reason: 'Separate governance',
+          },
+        ],
+      };
+      await expect(
+        prepareGeneratedTsconfigGraph(fixture.config),
+      ).rejects.toThrow(
+        /Generated graph import crosses governance boundary[\s\S]*packages\/app\/src\/index\.ts/u,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('retains an unresolved declaration choice for a promoted TypeScript consumer', async () => {
+    const fixture = await createFixture({
+      ...astroPromotionProvider,
+      'packages/app/src/index.ts':
+        "export {theme} from '../../astro/src/theme';\nexport type {Shared} from '../../astro/src/shared';",
+      'packages/app/tsconfig.json': json({
+        compilerOptions: promotionCompilerOptions,
+        files: ['src/index.ts'],
+      }),
+      'packages/astro/src/shared.d.ts': 'export type Shared = string;',
+      'packages/astro/src/Other.astro': '<p>Other</p>',
+      'packages/astro/tsconfig.json': json({
+        files: [],
+        references: [
+          { path: './tsconfig.first.json' },
+          { path: './tsconfig.other.json' },
+        ],
+      }),
+      'packages/astro/tsconfig.first.json': json({
+        compilerOptions: promotionCompilerOptions,
+        include: ['src/Page.astro', 'src/shared.d.ts', 'src/theme.ts'],
+      }),
+      'packages/astro/tsconfig.other.json': json({
+        compilerOptions: promotionCompilerOptions,
+        include: ['src/Other.astro', 'src/shared.d.ts'],
+      }),
+    });
+    fixture.config.scope!.checkers = {
+      astro: { include: ['packages/astro/tsconfig.json'] },
+    };
+    try {
+      await expect(
+        prepareGeneratedTsconfigGraph(fixture.config),
+      ).rejects.toThrow(
+        /packages\/app\/tsconfig\.json: .*packages\/astro\/src\/shared\.d\.ts: Choose a declaration context/u,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('refuses a lost supplemental request even after a native import selected the same provider', async () => {
     const fixture = await createAstroPromotionFixture(
       "export { theme } from '../../astro/src/theme';\nexport { default as Page } from '../../astro/src/Page.astro';",
