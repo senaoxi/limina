@@ -695,7 +695,7 @@ describe('framework promotion in graph preparation', () => {
     },
   );
 
-  it('preserves the build boundary of an auto solution with a newly promoted member', async () => {
+  it('projects only the buildable members of a mixed auto solution after promotion', async () => {
     const fixture = await createFixture({
       ...astroPromotionProvider,
       'packages/app/tsconfig.json': json({
@@ -719,11 +719,14 @@ describe('framework promotion in graph preparation', () => {
     });
     fixture.config.scope!.checkers = { auto: {} };
     try {
-      await expect(
-        prepareGeneratedTsconfigGraph(fixture.config),
-      ).rejects.toThrow(
-        /Build checker cannot reference a project promoted to a non-build checker:[\s\S]+packages\/app\/tsconfig\.json[\s\S]+packages\/app\/tsconfig\.primary\.json[\s\S]+obligation: solution reference/u,
+      const graph = await prepareGeneratedTsconfigGraph(fixture.config);
+      const app = fixture.path('packages/app/tsconfig.primary.json');
+      const lib = fixture.path('packages/app/tsconfig.secondary.json');
+      expect(graph.ownershipPlan.typeConfigs.get(app)?.finalOwner).toBe(
+        'astro',
       );
+      expect(graph.sourceToDts.get('tsc')?.has(lib)).toBe(true);
+      expect(graph.sourceToBuild.get('tsc')?.has(app)).toBe(false);
     } finally {
       await fixture.cleanup();
     }

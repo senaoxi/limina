@@ -50,7 +50,7 @@ Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版
 
 执行归属待定的项目先沿[合格的消费者请求](../../../packages/limina/src/core/build-graph/checker-ownership-promotion.ts)查找可达框架。[固定点算法](../../../packages/limina/src/core/build-graph/framework-promotion.ts)沿依赖方向经过归属待定的项目，到已锁定的归属为止。只有 `vue-tsc`、`astro` 和 `svelte-check` 参与传播。唯一可达的 Checker 成为执行归属。多个可达 Checker 构成阻断性冲突，诊断按确定的顺序给出最短请求路径。没有可达框架时，项目仍待定，继续参与构建染色和默认选择。
 
-构建染色要求合格声明依赖、选定声明上下文和有效 `implicitRefs` 两端使用完全相同的 Checker。Solution 聚合和框架调度不能建立这种同色关系。[提升约束](../../../packages/limina/src/core/build-graph/checker-ownership-promotion-constraints.ts)在筛选生产者之前拒绝指向已提升为非构建 Checker 项目的必要构建引用，包括 solution 引用、声明引用和隐式引用。这类项目也无法保留 `liminaOptions.outputs` 或 `liminaOptions.implicitRefs`。显式 Astro 项目消费 Svelte 项目中的普通 TypeScript 时，仍可只产生 `framework-schedule` 边，不产生构建引用。
+构建染色要求合格声明依赖、选定声明上下文和有效 `implicitRefs` 两端使用完全相同的 Checker。Solution 聚合和框架调度不能建立这种同色关系。[提升约束](../../../packages/limina/src/core/build-graph/checker-ownership-promotion-constraints.ts)在筛选生产者之前拒绝指向已提升为非构建 Checker 项目的必要构建引用，包括 solution 引用、声明引用和隐式引用。这类项目也无法保留 `liminaOptions.outputs` 或 `liminaOptions.implicitRefs`。显式 Astro 项目消费 Svelte 项目中的普通 TypeScript 时，仍可只产生 `framework-schedule` 边，不产生构建引用。无归属约束的 solution 为每个 Checker 仅投影其拥有的终端。构建消费者通过 `implicitRefs` 引用该 solution 时，所有被引用终端仍须具备构建能力。
 
 提升后的 TypeScript 项目使用自身工具链和冻结的根文件。[Proof 覆盖检查](../../../packages/limina/src/proof/framework-governance-coverage.ts)承认提升后的 Astro 执行能力，仍会核对源码覆盖。提升不能保证 Checker 成功。缺少 Svelte 输入或 Astro 输入超出 `rootDir` 都可能让实际检查失败。纯 TypeScript 项目提升为 Astro 或 Svelte 消费者后，[图准入](../../../packages/limina/src/core/build-graph/reference-imports.ts)仍依据冻结的源码根保留声明选择，并在写入产物前检查活动请求的解析目标是否越过工作区边界。未决的声明选择继续阻止准入。
 
