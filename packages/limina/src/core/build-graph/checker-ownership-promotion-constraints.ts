@@ -129,17 +129,15 @@ function configuredReferenceProblems(options: PromotionConstraints): string[] {
 
 function solutionReferenceProblems(options: PromotionConstraints): string[] {
   const { config, discovery, nonBuild } = options;
-  const { solutions, typeConfigs } = discovery.plan;
-  return solutions
+  return discovery.plan.solutions
     .values()
-    .flatMap((solution) => {
-      const targets = solution.sourceConfigPaths;
-      const hasBuildOwner =
-        solution.declaredConstraint === undefined
-          ? targets.some((path) => isBuildOwner(typeConfigs.get(path)))
-          : isBuildCapablePreset(solution.declaredConstraint);
-      if (!hasBuildOwner) return [];
-      return targets
+    .filter(
+      (solution) =>
+        solution.declaredConstraint !== undefined &&
+        isBuildCapablePreset(solution.declaredConstraint),
+    )
+    .flatMap((solution) =>
+      solution.sourceConfigPaths
         .filter((target) => nonBuild.has(target))
         .map((to) =>
           formatRejectedReference(config, {
@@ -147,8 +145,8 @@ function solutionReferenceProblems(options: PromotionConstraints): string[] {
             to,
             origin: 'solution reference',
           }),
-        );
-    })
+        ),
+    )
     .toArray();
 }
 
