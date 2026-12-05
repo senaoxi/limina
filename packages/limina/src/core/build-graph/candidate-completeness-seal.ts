@@ -596,7 +596,6 @@ function executionScope(
   invocation: Invocation,
 ): Set<string> | undefined {
   const reached = new Set<string>();
-  const sources = new Set<string>();
   const invokedSources = new Set<string>();
   const pending = [invocation.configPath];
   if (invocation.checkerFamily !== undefined) {
@@ -614,16 +613,7 @@ function executionScope(
           ),
       );
     if (source === undefined) return undefined;
-    sources.add(source.configPath);
     invokedSources.add(source.configPath);
-    const inputs = new Set<string>();
-    frameworkExecutionInputs(source).appendPathsTo(inputs);
-    const units = graph.governedSources
-      .values()
-      .flatMap((units) => units.values());
-    for (const unit of units)
-      if (unit.ownedFileNames.some((file) => inputs.has(file)))
-        sources.add(unit.configPath);
     if (invocation.configPath === source.configPath) {
       pending.pop();
       reached.add(source.configPath);
@@ -654,9 +644,30 @@ function executionScope(
     !closure.executedConfigs.values().every((path) => reached.has(path)) ||
     invokedSources.size !== closure.configs.size ||
     !closure.configs.values().every((source) => invokedSources.has(source));
-  return isIncomplete
-    ? undefined
-    : sources.union(invokedSources).union(reached);
+  if (isIncomplete) return undefined;
+  const scope = invokedSources.union(reached);
+  if (invocation.checkerFamily !== undefined)
+    includeFrameworkInputOwners(graph, invokedSources, scope);
+  return scope;
+}
+
+function includeFrameworkInputOwners(
+  graph: PreparedTsconfigGraph,
+  invokedSources: ReadonlySet<string>,
+  scope: Set<string>,
+): void {
+  const inputs = new Set<string>();
+  const units = () =>
+    graph.governedSources.values().flatMap((group) => group.values());
+  for (const unit of units())
+    if (
+      invokedSources.has(unit.configPath) &&
+      unit.frameworkCapabilities.length > 0
+    )
+      frameworkExecutionInputs(unit).appendPathsTo(inputs);
+  for (const unit of units())
+    if (unit.ownedFileNames.some((file) => inputs.has(file)))
+      scope.add(unit.configPath);
 }
 
 function areEndpointReceiptsCurrent(

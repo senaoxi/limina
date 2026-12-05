@@ -89,7 +89,7 @@ Native 建图通过有界 Program 取得编译器的完整请求清单。每份�
 
 [源码完整性检查](../../../packages/limina/src/core/build-graph/source-completeness-seal.ts)在确定最终归属之前封存已调度工作。每份源码的上下文、计数、有序页摘要和收据绑定到[私有采集登记](../../../packages/limina/src/core/build-graph/collection-generation.ts)，其中包括新的运行令牌、输入代际 G、提供者代际 P、覆盖版本和工具链指纹。引用重放可以追加上下文或重签等价证据，不能补签缺失的锁定工作。生产者和完整图各有独立的采集令牌，共用提供者生命周期。提供者退役即撤销准入，已有读者可完成借读。[候选完整性检查](../../../packages/limina/src/core/build-graph/candidate-completeness-seal.ts)依据暂存端点核对必要工作，包括源码采集后新增的声明交接和输出观测。执行前，准入流程复核本次调用的引用闭包及必要输入证据。发现工作区确实为空时可以签发空计划。缺失的清单、复制的计划或未绑定的页都不能授予权限。[准入回归](../../../packages/limina/src/__tests__/active-completeness.spec.ts)
 
-框架源码收据用冻结对象的身份绑定上下文、计数和摘要。候选准入核对全部已签发收据。执行准入核对本次调用闭包中的源码，包括只读取输入而无需启动另一个 Checker 的项目。缺失或替换必要收据都会阻止授权。[启动回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)
+框架源码收据用冻结对象的身份绑定上下文、计数和摘要。候选准入核对全部已签发收据。执行准入核对本次调用闭包中的源码，包括只读取输入而无需启动另一个 Checker 的项目。Svelte 的[每个被引用检查配置](../../../packages/limina/src/__tests__/svelte-handoff-admission.spec.ts)都将自身观测到的输入纳入核对范围。缺失或替换必要收据都会阻止授权。[启动回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)
 
 [物化器](../../../packages/limina/src/core/build-graph/materializer.ts)取得写租约、选定计划并完成安全校验后，复核已签发图对应的计划。当前候选、源码证据、暂存端点和收据必须一致，才能写入事务标记或目标产物。preflight 接管同一组仍有效且 G、P 均未变化的 Core providers 时，[保留已签发的图](../../../packages/limina/src/__tests__/core.spec.ts)。根计划重新规划时使用新签发的图，辅助计划重新规划时保留原图与目标修订号。[写入回归](../../../packages/limina/src/__tests__/active-completeness.spec.ts)
 
