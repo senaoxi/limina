@@ -2,7 +2,7 @@ import { analysisHash } from '#utils/analysis-hash';
 import { createHash } from 'node:crypto';
 import {
   endpointCompletions,
-  isIssuedVueOutputReceipt,
+  isIssuedOutputReceipt,
   svelteHandoffWork,
 } from './endpoint-work';
 import type { EvidencePage } from './evidence-reader';
@@ -95,7 +95,7 @@ function checkedOutputs(
   analysis: DependencyAnalysisResult,
 ): ReadonlyMap<string, string> {
   const accepted = new Map<string, string>();
-  const { outputs, vueOutputs } = endpointCompletions(analysis);
+  const { outputs, outputReceipts } = endpointCompletions(analysis);
   const byEndpoint = Map.groupBy(
     receipts,
     (receipt) => receipt.generatedConfig,
@@ -117,6 +117,7 @@ function checkedOutputs(
       } else if (
         work !== undefined ||
         receipt.equivalence === undefined ||
+        !isIssuedOutputReceipt(analysis, receipt) ||
         source.pages.every(
           (page) =>
             page.contextId !== receipt.equivalence!.sourceContextId ||
@@ -127,7 +128,7 @@ function checkedOutputs(
       }
     } else if (
       work !== undefined ||
-      (family === 'vue' && !isIssuedVueOutputReceipt(analysis, receipt))
+      (family === 'vue' && !isIssuedOutputReceipt(analysis, receipt))
     ) {
       throw new Error(`Unqualified output adapter receipt ${endpoint.path}`);
     }
@@ -137,7 +138,7 @@ function checkedOutputs(
     accepted.size !== required.length ||
     accepted.size !== receipts.length ||
     outputs.keys().some((path) => !accepted.has(path)) ||
-    vueOutputs.keys().some((path) => !accepted.has(path))
+    outputReceipts.keys().some((path) => !accepted.has(path))
   )
     throw new Error(
       'Output work does not match the configured output endpoints.',

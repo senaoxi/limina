@@ -24,7 +24,7 @@ interface EndpointWork {
     string,
     { page: EvidencePage; semanticId: string } | null
   >;
-  readonly vueOutputs: Map<
+  readonly outputReceipts: Map<
     string,
     { receipt: OutputProjectionReceipt; digest: string } | null
   >;
@@ -98,7 +98,7 @@ export function endpointCompletions(
   const work = {
     declarations: new Map(),
     outputs: new Map(),
-    vueOutputs: new Map(),
+    outputReceipts: new Map(),
   };
   inventories.set(analysis, work);
   return work;
@@ -127,26 +127,28 @@ export function recordNativeOutputPage(
   }
 }
 
-export function recordVueOutputReceipt(
+export function recordOutputReceipt(
   analysis: DependencyAnalysisResult,
   receipt: OutputProjectionReceipt,
 ): void {
   if (workflowMode() === 'legacy') return;
-  const { vueOutputs } = endpointCompletions(analysis);
+  const { outputReceipts } = endpointCompletions(analysis);
   const config = receipt.generatedConfig;
-  vueOutputs.set(
+  outputReceipts.set(
     config,
-    vueOutputs.has(config) ? null : { receipt, digest: analysisHash(receipt) },
+    outputReceipts.has(config)
+      ? null
+      : { receipt, digest: analysisHash(receipt) },
   );
 }
 
-export function isIssuedVueOutputReceipt(
+export function isIssuedOutputReceipt(
   analysis: DependencyAnalysisResult,
   receipt: OutputProjectionReceipt,
 ): boolean {
   const work = inventories
     .get(analysis)
-    ?.vueOutputs.get(receipt.generatedConfig);
+    ?.outputReceipts.get(receipt.generatedConfig);
   return work?.receipt === receipt && work.digest === analysisHash(receipt);
 }
 

@@ -74,8 +74,8 @@ import {
   freezeNativeData,
   isPublishedNativeData,
 } from '../domain/analysis/native-evidence-freeze';
+import { LiminaPreflightManager } from '../preflight/manager';
 import { collectIncrementalInputs } from '../typecheck/managed/incremental-inputs';
-import { prepareAndMaterializeGeneratedTsconfigGraph } from './helpers/generated-graph';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
@@ -491,27 +491,39 @@ it('retains physical input observations for an equivalent output leaf', async ()
     'src/a.ts': 'export { value } from "./b.js";',
     'src/b.ts': 'export const value = 1;',
   });
+  const manager = new LiminaPreflightManager({
+    analysisCache: false,
+    config: withFixtureGovernanceRoot({
+      rootDir: fixture.path(),
+      configPath: fixture.path('limina.config.mjs'),
+      scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    }),
+  });
   try {
-    const graph = await prepareAndMaterializeGeneratedTsconfigGraph(
-      withFixtureGovernanceRoot({
-        rootDir: fixture.path(),
-        configPath: fixture.path('limina.config.mjs'),
-        scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
-      }),
-    );
-    const receipt = graph.outputProjections?.[0];
-    expect(receipt?.equivalence).toBeDefined();
-    expect(receipt?.contextId).toBeNull();
+    const graph = await manager.ensureGeneratedGraph();
+    const receipt = graph.outputProjections![0]!;
+    expect(receipt.equivalence).toBeDefined();
+    expect(receipt.contextId).toBeNull();
+    if (workflowMode() === 'active') {
+      graph.outputProjections = [{ ...receipt }];
+      await expect(
+        manager.ensureGeneratedArtifactsMaterialized(),
+      ).rejects.toThrow(/evidence is incomplete before materialization/u);
+      expect(existsSync(fixture.path('.limina/manifest.json'))).toBe(false);
+      graph.outputProjections = [receipt];
+    }
+    await manager.ensureGeneratedArtifactsMaterialized();
     const source = fixture.path('src/b.ts');
     const scope = graphExecutionInputScope(graph, new Set(), {
       paths: new Set(),
-      executedConfigs: new Set([receipt!.generatedConfig]),
+      executedConfigs: new Set([receipt.generatedConfig]),
     });
     expect(scope.paths.has(source)).toBe(true);
     await scope.assertStable();
     writeFileSync(source, 'export const value = 200;');
     await expect(scope.assertStable()).rejects.toThrow(AnalysisInputDriftError);
   } finally {
+    manager.dispose();
     await fixture.cleanup();
   }
 });
