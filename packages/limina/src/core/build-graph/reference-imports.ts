@@ -108,10 +108,6 @@ function addProjectDependencyFailures(options: {
     collection.nativeEvidence,
     collection.archivedEvidence,
   );
-  if (options.context.analysis && collection.declarationEvidence)
-    (options.context.analysis.declarationEvidence ??= []).push(
-      collection.declarationEvidence,
-    );
   const declaration = referenceDeclarationScope(
     options.context,
     options.project,
@@ -142,39 +138,8 @@ function addProjectDependencyFailures(options: {
       isActiveSource,
     );
   });
-  recordCollectionGovernance(options, governance);
-  addDependencyCollectionFailures(
-    options.context,
-    collection.failures.filter(
-      (failure) =>
-        !failure.importRecord ||
-        isActiveSource({ importRecord: failure.importRecord }),
-    ),
-  );
-  options.context.problems.push(...declaration.problems);
-  const analysis = options.context.analysis;
-  if (analysis) {
-    analysis.diagnostics.push(...declaration.diagnostics);
-    if (
-      declaration.decisions.some(
-        (decision) => !('config' in decision.selection),
-      )
-    )
-      analysis.complete = false;
-    if (
-      declaration.inactiveRequests.size > 0 &&
-      (workflowMode() !== 'active' ||
-        collection.declarationEvidence?.authority.adapter ===
-          'typescript-declarations-v1')
-    )
-      (analysis.inactiveDeclarationRequests ??= []).push(
-        ...declaration.inactiveRequests,
-      );
-  }
-  if (options.context.analysis)
-    (options.context.analysis.declarationContexts ??= []).push(
-      ...declaration.decisions,
-    );
+  recordReferenceGovernance(options, collection, declaration, governance);
+  const { analysis } = options.context;
   const entry = collection.archivedEvidence;
   if (entry && analysis) retainNativeEntry(analysis, entry);
   else retainNativeAnalysis(analysis, collection.nativeEvidence);
@@ -195,6 +160,43 @@ function addProjectDependencyFailures(options: {
     collection,
     declaration.isActiveSource,
   );
+}
+
+export function recordReferenceGovernance(
+  options: { context: ReferenceImportContext; project: SourceProject },
+  collection: ReferenceGraphFacts,
+  declaration: DeclarationContextProjection,
+  governance: ReferenceGraphFacts['dependencies'],
+): void {
+  recordCollectionGovernance(options, governance);
+  addDependencyCollectionFailures(
+    options.context,
+    collection.failures.filter(
+      (failure) =>
+        !failure.importRecord ||
+        declaration.isActiveSource(failure.importRecord.filePath),
+    ),
+  );
+  options.context.problems.push(...declaration.problems);
+  const analysis = options.context.analysis;
+  if (!analysis) return;
+  if (collection.declarationEvidence)
+    (analysis.declarationEvidence ??= []).push(collection.declarationEvidence);
+  (analysis.declarationContexts ??= []).push(...declaration.decisions);
+  analysis.diagnostics.push(...declaration.diagnostics);
+  if (
+    declaration.decisions.some((decision) => !('config' in decision.selection))
+  )
+    analysis.complete = false;
+  if (
+    declaration.inactiveRequests.size > 0 &&
+    (workflowMode() !== 'active' ||
+      collection.declarationEvidence?.authority.adapter ===
+        'typescript-declarations-v1')
+  )
+    (analysis.inactiveDeclarationRequests ??= []).push(
+      ...declaration.inactiveRequests,
+    );
 }
 
 function recordCollectionGovernance(
