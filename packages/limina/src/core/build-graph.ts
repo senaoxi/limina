@@ -53,6 +53,7 @@ export class BuildGraphCore {
 
   #graphPromise: Promise<GeneratedTsconfigGraphResult> | undefined;
   #producerPromise: Promise<ProducerBuildPlan> | undefined;
+  #ownershipConsumer: 'complete' | 'producer-build' | undefined;
   #svelteExclusion: Promise<boolean> | undefined;
   #producerReceipt: ProducerBuildReceipt | undefined;
 
@@ -76,12 +77,29 @@ export class BuildGraphCore {
     this.#workspace = options.workspace;
   }
 
-  #prepareGraph(): Promise<GeneratedTsconfigGraphResult> {
-    notifyGraph(
-      'buildStart',
-      'complete',
-      collectionGeneration(this.#projectDependencies),
+  #forkProjectDependencies(): ProjectDependencyCaches {
+    const dependencies = createProjectDependencyCaches(
+      this.#projectDependencies.analysisCache,
+      this.#projectDependencies.metrics,
+      this.#projectDependencies.subscriptionPlan,
     );
+    forkCollectionGeneration(this.#projectDependencies, dependencies);
+    return dependencies;
+  }
+
+  #prepareGraph(): Promise<GeneratedTsconfigGraphResult> {
+    const shouldReuseOwnership = this.#ownershipConsumer === undefined;
+    if (shouldReuseOwnership) {
+      this.#ownershipConsumer = 'complete';
+      notifyGraph(
+        'buildStart',
+        'complete',
+        collectionGeneration(this.#projectDependencies),
+      );
+    }
+    const dependencies = shouldReuseOwnership
+      ? this.#projectDependencies
+      : this.#forkProjectDependencies();
     const workspacePromise = Promise.all([
       this.#workspace.getValidatedContext(),
       this.#workspace.getPathIndex(),
@@ -97,14 +115,16 @@ export class BuildGraphCore {
         const profile = currentProfile();
         const graph = await prepareGeneratedTsconfigGraph(this.#config, {
           coreAnalysisWork:
-            profile === undefined
+            !shouldReuseOwnership || profile === undefined
               ? undefined
               : this.#ownership.getProfileWork(profile),
-          precomputedCheckerSelection,
+          precomputedCheckerSelection: shouldReuseOwnership
+            ? precomputedCheckerSelection
+            : undefined,
           producerBuildReceipt: this.#producerReceipt,
           artifactNamespace: this.#artifactNamespace,
           importAnalysisContext: this.#imports.context,
-          projectDependencyCaches: this.#projectDependencies,
+          projectDependencyCaches: dependencies,
           projectConfigCache: this.#projectConfigs,
           workspaceContext,
           workspacePathIndex,
@@ -159,20 +179,53 @@ export class BuildGraphCore {
         }
         return graph;
       } finally {
-        this.#retainInferenceDiagnostics(this.#projectDependencies);
+        this.#retainInferenceDiagnostics(dependencies);
       }
     })();
   }
 
   async #prepareProducers(): Promise<ProducerBuildPlan> {
+    const shouldReuseOwnership = this.#ownershipConsumer === undefined;
+    if (shouldReuseOwnership) {
+      this.#ownershipConsumer = 'producer-build';
+      notifyGraph(
+        'buildStart',
+        'producer-build',
+        collectionGeneration(this.#projectDependencies),
+      );
+      const [
+        workspaceContext,
+        workspacePathIndex,
+        precomputedCheckerSelection,
+      ] = await Promise.all([
+        this.#workspace.getValidatedContext(),
+        this.#workspace.getPathIndex(),
+        this.getOwnershipProjection(),
+      ]);
+      const profile = currentProfile();
+      try {
+        return await prepareProducerBuildPlan(this.#config, {
+          coreAnalysisWork:
+            profile === undefined
+              ? undefined
+              : this.#ownership.getProfileWork(profile),
+          precomputedCheckerSelection,
+          artifactNamespace: this.#artifactNamespace,
+          importAnalysisContext: this.#imports.context,
+          projectConfigCache: this.#projectConfigs,
+          projectDependencyCaches: this.#projectDependencies,
+          workspaceContext,
+          workspacePathIndex,
+        });
+      } finally {
+        this.#retainInferenceDiagnostics(this.#projectDependencies);
+      }
+    }
     const [workspaceContext, workspacePathIndex] = await Promise.all([
       this.#workspace.getValidatedContext(),
       this.#workspace.getPathIndex(),
     ]);
-    const dependencies = createProjectDependencyCaches(
-      this.#projectDependencies.analysisCache,
-    );
-    forkCollectionGeneration(this.#projectDependencies, dependencies);
+    const dependencies = this.#forkProjectDependencies();
     try {
       return await prepareProducerBuildPlan(this.#config, {
         artifactNamespace: this.#artifactNamespace,

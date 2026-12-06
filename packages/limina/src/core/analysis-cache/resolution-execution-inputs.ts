@@ -17,6 +17,10 @@ import type { EpochInputs } from './epoch-inputs';
 import { analysisHash } from './identity';
 import { inputStat, isRegularFile } from './input-state';
 import type { NativeAnalysisCache } from './native-cache';
+import {
+  DirectoryChildrenReplay,
+  readMissingChildVersion,
+} from './negative-probe';
 import { typePackageInventory } from './package-inputs';
 import { physicalEntry } from './physical-entry';
 import { resolutionExecutionInput } from './physical-probe';
@@ -39,25 +43,32 @@ export function bindResolutionExecutionInputs(
 ): void {
   const seen = new Set<string>();
   const bindings = new PathBindingReplay({ reuseLeafBindings: true });
-  for (const dependency of contextDependencies(cache, queryIds, environment)) {
-    if (seen.has(dependency.inputId)) continue;
-    seen.add(dependency.inputId);
-    const { kind, path } = cache.inputs.records[dependency.inputId];
-    const receipt = executionReceipt(
-      kind,
-      path,
-      dependency.expectedVersion,
+  const directories = new DirectoryChildrenReplay();
+  directories.run(() => {
+    for (const dependency of contextDependencies(
       cache,
-    );
-    if (receipt === null) continue;
-    const input = resolutionExecutionInput(
-      dependency.inputId,
-      kind,
-      path,
-      receipt,
-    );
-    bindings.run(() => scope.bindResolution(input, cache.inputs));
-  }
+      queryIds,
+      environment,
+    )) {
+      if (seen.has(dependency.inputId)) continue;
+      seen.add(dependency.inputId);
+      const { kind, path } = cache.inputs.records[dependency.inputId];
+      const receipt = executionReceipt(
+        kind,
+        path,
+        dependency.expectedVersion,
+        cache,
+      );
+      if (receipt === null) continue;
+      const input = resolutionExecutionInput(
+        dependency.inputId,
+        kind,
+        path,
+        receipt,
+      );
+      bindings.run(() => scope.bindResolution(input, cache.inputs));
+    }
+  });
 }
 
 function isFileAtPath(this: AnalysisRead): boolean {
@@ -133,6 +144,13 @@ function executionReceipt(
     }
     case 'binding': {
       return { value: version, read: () => analysisHash(pathBinding(path)) };
+    }
+    case 'missing-child': {
+      return {
+        descriptor: { kind: 'missing-child', path },
+        value: version,
+        read: () => readMissingChildVersion(path),
+      };
     }
     default: {
       return null;

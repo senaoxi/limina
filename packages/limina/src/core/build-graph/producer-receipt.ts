@@ -1,5 +1,10 @@
 import { isBuildCapablePreset } from '#checkers';
-import { readAnalysisFileDigest } from '#utils/analysis-input';
+import {
+  observeAnalysisRead,
+  readAnalysisFileDigest,
+} from '#utils/analysis-input';
+import { configFileStamp } from '#utils/config-file-stamp';
+import { digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
 import { typeScriptBomText } from '#utils/typescript-bom';
 import { createHash } from 'node:crypto';
@@ -58,8 +63,33 @@ export interface ProducerBuildReceipt extends ProducerBuildInputs {
 }
 
 const issued = new WeakMap<ProducerBuildReceipt, string>();
+const inputStamps = new WeakMap<
+  ReadonlyMap<string, string>,
+  Map<string, string>
+>();
+const declarationStamps = new WeakMap<ProducerDeclaration, string>();
+const declarationDigests = new WeakMap<ProducerDeclaration, string>();
 const hash = (value: string) =>
   createHash('sha256').update(value).digest('hex');
+
+function assertFileDigest(
+  file: string,
+  expected: string,
+  stamp: string | undefined,
+  errorMessage: string,
+): void {
+  if (stamp !== undefined && configFileStamp(file) === stamp) {
+    observeAnalysisRead({
+      path: file,
+      descriptor: { kind: 'file-digest', path: file },
+      key: JSON.stringify(['file-digest', file]),
+      value: expected,
+      read: () => digestFile(file).hash,
+    });
+    return;
+  }
+  if (readAnalysisFileDigest(file) !== expected) throw new Error(errorMessage);
+}
 
 export function producerSemantics(graph: PreparedTsconfigGraph): string {
   const units = graph.governedSources
@@ -155,6 +185,16 @@ export function captureProducerBuildInputs(
   plan: ProducerBuildPlan,
 ): ProducerBuildInputs {
   const inputs = new Map<string, string>();
+  const stamps = new Map<string, string>();
+  const captureInput = (file: string) => {
+    if (inputs.has(file)) return;
+    const before = configFileStamp(file);
+    const digest = readAnalysisFileDigest(file);
+    inputs.set(file, digest);
+    if (before !== undefined && before === configFileStamp(file)) {
+      stamps.set(file, before);
+    }
+  };
   const producers = plan.governedSources
     .values()
     .flatMap((units) => units.values())
@@ -186,8 +226,7 @@ export function captureProducerBuildInputs(
       file.endsWith('.tsbuildinfo')
     )
       continue;
-    if (statSync(file, { throwIfNoEntry: false })?.isFile())
-      inputs.set(file, readAnalysisFileDigest(file));
+    if (statSync(file, { throwIfNoEntry: false })?.isFile()) captureInput(file);
   }
   const fromRuntime = createRequire(import.meta.url);
   for (const specifier of [
@@ -196,14 +235,13 @@ export function captureProducerBuildInputs(
     'typescript/package.json',
   ]) {
     const file = fromRuntime.resolve(specifier);
-    inputs.set(file, readAnalysisFileDigest(file));
+    captureInput(file);
   }
   const splitCompiler = path.join(
     path.dirname(fromRuntime.resolve('typescript')),
     '_tsc.js',
   );
-  if (existsSync(splitCompiler))
-    inputs.set(splitCompiler, readAnalysisFileDigest(splitCompiler));
+  if (existsSync(splitCompiler)) captureInput(splitCompiler);
   // Include the ownership inputs too: a later consumer relation may not recolor
   // the already admitted producer closure.
   for (const units of plan.governedSources.values())
@@ -223,8 +261,9 @@ export function captureProducerBuildInputs(
           (entry) => entry.filePath,
         ) ?? []),
       ];
-      for (const file of files) inputs.set(file, readAnalysisFileDigest(file));
+      for (const file of files) captureInput(file);
     }
+  inputStamps.set(inputs, stamps);
   return {
     semantics: producerSemantics(plan),
     ownership: ownershipIdentity(plan),
@@ -234,9 +273,14 @@ export function captureProducerBuildInputs(
 }
 
 function assertInputs(inputs: ReadonlyMap<string, string>): void {
+  const stamps = inputStamps.get(inputs);
   for (const [file, identity] of inputs)
-    if (readAnalysisFileDigest(file) !== identity)
-      throw new Error(`Producer build input changed: ${file}`);
+    assertFileDigest(
+      file,
+      identity,
+      stamps?.get(file),
+      `Producer build input changed: ${file}`,
+    );
 }
 
 export function observeProducerOutputMappings(
@@ -372,14 +416,24 @@ export function issueProducerBuildReceipt(
     throw new Error(
       'Producer declaration output mapping changed during build.',
     );
-  const declarations = mappings.map((mapping) => {
-    const bytes = readFileSync(mapping.outputFile);
-    return {
-      ...mapping,
-      content: typeScriptBomText(bytes) ?? bytes.toString('utf8'),
-      contentIdentity: readAnalysisFileDigest(mapping.outputFile, bytes),
-    };
-  });
+  const declarations = Object.freeze(
+    mappings.map((mapping) => {
+      const before = configFileStamp(mapping.outputFile);
+      const bytes = readFileSync(mapping.outputFile);
+      const declaration = Object.freeze({
+        ...mapping,
+        content: typeScriptBomText(bytes) ?? bytes.toString('utf8'),
+        contentIdentity: readAnalysisFileDigest(mapping.outputFile, bytes),
+      });
+      if (
+        before !== undefined &&
+        before === configFileStamp(mapping.outputFile)
+      )
+        declarationStamps.set(declaration, before);
+      declarationDigests.set(declaration, hash(JSON.stringify(declaration)));
+      return declaration;
+    }),
+  );
   assertInputs(baseline.inputs);
   const receipt: ProducerBuildReceipt = {
     ...baseline,
@@ -420,13 +474,12 @@ export function assertProducerBuildReceipt(
       'Producer Source Config closure binding changed after build.',
     );
   for (const declaration of receipt.declarations)
-    if (
-      readAnalysisFileDigest(declaration.outputFile) !==
-      declaration.contentIdentity
-    )
-      throw new Error(
-        `Producer declaration changed after build: ${declaration.outputFile}`,
-      );
+    assertFileDigest(
+      declaration.outputFile,
+      declaration.contentIdentity,
+      declarationStamps.get(declaration),
+      `Producer declaration changed after build: ${declaration.outputFile}`,
+    );
   if (
     finalGraph !== undefined &&
     ownershipIdentity(finalGraph) !== receipt.ownership
@@ -450,6 +503,13 @@ export function assertProducerBuildReceipt(
     );
 }
 
+function declarationIdentity(declaration: ProducerDeclaration): string {
+  const cached = declarationDigests.get(declaration);
+  return cached !== undefined && Object.isFrozen(declaration)
+    ? cached
+    : hash(JSON.stringify(declaration));
+}
+
 function receiptIdentity(receipt: ProducerBuildReceipt): string {
   return hash(
     JSON.stringify([
@@ -458,7 +518,7 @@ function receiptIdentity(receipt: ProducerBuildReceipt): string {
       receipt.ownership,
       receipt.sourceConfigClosures,
       [...receipt.inputs],
-      receipt.declarations,
+      receipt.declarations.map(declarationIdentity),
     ]),
   );
 }

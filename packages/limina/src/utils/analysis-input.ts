@@ -15,6 +15,7 @@ export type AnalysisReadDescriptor =
   | { kind: 'config-text'; path: string }
   | { kind: 'file-identity'; path: string }
   | { kind: 'file-binding'; path: string }
+  | { kind: 'missing-child'; path: string }
   | {
       kind: 'ts-directory';
       arguments: [
@@ -154,14 +155,22 @@ export function readAnalysisInput<T>(
 
 export function readAnalysisFileDigest(path: string, bytes?: Buffer): string {
   const read = () => digestFile(path).hash;
+  const shouldObserve = observations.getStore() !== undefined;
+  const before =
+    shouldObserve && bytes === undefined ? configFileStamp(path) : undefined;
   const value =
     bytes === undefined
       ? read()
       : createHash('sha256').update(bytes).digest('hex');
+  const configStamp =
+    before !== undefined && before === configFileStamp(path)
+      ? before
+      : undefined;
   observeAnalysisRead({
     path,
     descriptor: { kind: 'file-digest', path },
     key: JSON.stringify(['file-digest', path]),
+    configStamp,
     value,
     read,
   });

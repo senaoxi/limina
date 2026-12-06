@@ -18,7 +18,7 @@ import {
 import {
   nativeAnalysisContexts,
   nativeEvidenceEntries,
-  nativeQueries,
+  nativeSummary,
 } from './native-analysis-payload';
 import type { DependencyAnalysisResult } from './types';
 
@@ -186,7 +186,7 @@ function executionSummary(
     (entry) => entry.execution === 'completed',
   );
   const hasObservedPartition = observations.some((entry) =>
-    nativeQueries.hasObservedPartition(entry),
+    nativeSummary.hasObservedPartition(entry),
   );
   return hasCompletedProject || hasObservedPartition ? 'partial' : 'failed';
 }

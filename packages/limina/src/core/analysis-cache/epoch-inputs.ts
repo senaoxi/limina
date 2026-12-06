@@ -13,7 +13,7 @@ import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
 import { AnalysisInputDriftError, type DiscoveryRecord } from './contracts';
-import { pathBinding, PathBindingReplay } from './directory-fingerprint';
+import { pathBindingHash, PathBindingReplay } from './directory-fingerprint';
 import {
   replayDiscoveryRead,
   replaySynchronousDiscoveryRead,
@@ -24,6 +24,7 @@ import {
   isDescendantDirectoryRead,
   isManagedChange,
 } from './managed-output-reads';
+import { DirectoryChildrenReplay } from './negative-probe';
 import { hasCanonicalProbeKey, isPhysicalProbe } from './physical-probe';
 
 interface Observation {
@@ -70,11 +71,19 @@ function canStampText(
       descriptor.reader === 'physical')
   );
 }
+function canStampRead(
+  descriptor: AnalysisRead['descriptor'],
+): descriptor is
+  | { kind: 'config-text'; path: string }
+  | { kind: 'typescript-content'; path: string; reader: 'physical' }
+  | { kind: 'file-digest'; path: string } {
+  return canStampText(descriptor) || descriptor?.kind === 'file-digest';
+}
 function hasSameConfigStamp(left: AnalysisRead, right: AnalysisRead): boolean {
   return (
     left.descriptor?.kind === right.descriptor?.kind &&
-    canStampText(left.descriptor) &&
-    canStampText(right.descriptor) &&
+    canStampRead(left.descriptor) &&
+    canStampRead(right.descriptor) &&
     left.path === right.path &&
     left.configStamp !== undefined &&
     left.configStamp === right.configStamp
@@ -128,11 +137,9 @@ function observation(input: AnalysisRead): Observation {
 function captureObservation(input: AnalysisRead): Observation {
   const binding = input.virtual
     ? 'virtual'
-    : analysisHash(
-        input.descriptor?.kind === 'staged-realpath'
-          ? pathLinkBindings(input.path)
-          : pathBinding(input.path),
-      );
+    : input.descriptor?.kind === 'staged-realpath'
+      ? analysisHash(pathLinkBindings(input.path))
+      : pathBindingHash(input.path, analysisHash);
   if (!canStampText(input.descriptor))
     return { version: analysisHash(observedValue(input)), binding, input };
   let version: string | undefined;
@@ -206,7 +213,7 @@ export function preparePhysicalTypeScriptContentObservation(
     configStamp,
     value,
     observe() {
-      const binding = analysisHash(pathBinding(path));
+      const binding = pathBindingHash(path, analysisHash);
       observeAnalysisRead(input, {
         derive: captureObservation,
         value: {
@@ -250,7 +257,7 @@ function readStampedObservation(
       get version() {
         return record.version;
       },
-      binding: analysisHash(pathBinding(path)),
+      binding: pathBindingHash(path, analysisHash),
       input: {
         path,
         key,
@@ -325,7 +332,7 @@ class RestoredProbe implements Observation, AnalysisRead {
     this.descriptor = Object.freeze({ kind, path: this.path });
     this.read = isStrict && kind === 'file' ? isCompilerFile : readProbe;
     this.value = this.read();
-    const binding = analysisHash(pathBinding(this.path));
+    const binding = pathBindingHash(this.path, analysisHash);
     this.binding = physical?.binding === binding ? physical.binding : binding;
     this.#version = analysisHash(this.value);
     Object.freeze(this);
@@ -419,6 +426,7 @@ export class EpochInputReplay {
   readonly #inputKeys = new WeakMap<AnalysisRead, ReplayKey>();
   readonly #readerIds = new Map<object, number>();
   readonly #bindings = new PathBindingReplay({ reuseLeafBindings: true });
+  readonly #directories = new DirectoryChildrenReplay();
   readonly #strictConfigContents: boolean;
   readonly #physicalInputs?: AnalysisInputs;
   #bindingsDepth = 0;
@@ -500,7 +508,7 @@ export class EpochInputReplay {
     if (this.#bindingsDepth > 0) return operation();
     this.#bindingsDepth += 1;
     try {
-      return this.#bindings.run(operation);
+      return this.#directories.run(() => this.#bindings.run(operation));
     } finally {
       this.#bindingsDepth -= 1;
     }
@@ -540,7 +548,7 @@ export class EpochInputReplay {
     }
     const version = inputs.sourceTextVersion(path, descriptor.kind);
     if (version === undefined) return undefined;
-    const binding = this.runBindings(() => analysisHash(pathBinding(path)));
+    const binding = this.runBindings(() => pathBindingHash(path, analysisHash));
     const read = () => replaySynchronousDiscoveryRead(descriptor);
     const result: Observation = {
       sourceReceipt: true,
@@ -586,7 +594,7 @@ export class EpochInputReplay {
     currentConfigs?: ReadonlySet<string>,
   ): Observation | Promise<Observation> {
     const { descriptor, key: inputKey, path, configStamp } = input;
-    if (canStampText(descriptor)) {
+    if (canStampRead(descriptor)) {
       const record = {
         key: inputKey,
         path,
@@ -667,7 +675,7 @@ export class EpochInputReplay {
       this.#strictConfigContents,
     );
     const current = this.runBindings(() =>
-      canStampText(descriptor) && descriptor.path === record.path
+      canStampRead(descriptor) && descriptor.path === record.path
         ? readStampedObservation(record, read, {
             hasCurrentMtimeProof:
               descriptor.kind === 'config-text' &&
@@ -869,6 +877,20 @@ export class EpochInputs {
   bind(input: AnalysisRead, replay: EpochInputReplay): void {
     this.#recordObservation(replay.observe(input));
   }
+  bindStructural(
+    record: {
+      key: string;
+      path: string;
+      descriptor: { kind: 'directory' | 'directories'; path: string };
+      version: string;
+    },
+    replay: EpochInputReplay,
+  ): void {
+    const next = replay.readSynchronous(record);
+    if (next === undefined || next.version !== record.version)
+      throw new AnalysisInputDriftError(record.path);
+    this.#recordObservation(next);
+  }
   // These reads have a fixed physical reader. Each scope captures its own
   // binding before it can share an observation from the same analysis.
   bindResolution(input: AnalysisRead, generation: AnalysisInputs): void {
@@ -898,8 +920,10 @@ export class EpochInputs {
       this.#reads = receiptSequence(this.#reads.values().toArray());
   }
   run<T>(operation: () => T): T {
-    return new PathBindingReplay({ reuseLeafBindings: true }).run(() =>
-      withAnalysisReads((input) => this.#observe(input), operation),
+    return new DirectoryChildrenReplay().run(() =>
+      new PathBindingReplay({ reuseLeafBindings: true }).run(() =>
+        withAnalysisReads((input) => this.#observe(input), operation),
+      ),
     );
   }
   collect<T>(operation: () => T): T {
@@ -1042,7 +1066,7 @@ export class EpochInputs {
         descriptor: isShared ? Object.freeze(descriptor) : descriptor,
         version,
         binding,
-        ...(input.descriptor.kind === 'config-text' &&
+        ...(canStampText(input.descriptor) &&
           input.configStamp !== undefined && {
             configStamp: input.configStamp,
           }),

@@ -1,5 +1,7 @@
+import { normalizeAbsolutePath } from '#utils/path';
 import { renameSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
+import path from 'pathe';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -2125,5 +2127,108 @@ it('does not transfer a declaration root grant to its physical alias', async () 
   expect(real.decision).toEqual({
     action: 'expand',
     basis: 'consumer-declaration',
+  });
+});
+
+describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
+  it('skips bundled compiler lib.*.d.ts in ordinary bounded Programs while preserving library requests, @types, and type-evidence loading', async () => {
+    const { fixture, project, coverage, adapter } = await setup({
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          ...compilerOptions,
+          lib: ['ES2022'],
+          types: ['ambient-pkg'],
+        },
+        files: ['src/index.ts', 'src/local.ts'],
+      }),
+      'src/local.ts': 'export const value = 1;',
+      'src/index.ts': [
+        '/// <reference lib="es2022.array" />',
+        'import { value } from "./local.js";',
+        'export const doubled = [value].flatMap((n) => [n, n]);',
+      ].join('\n'),
+      'node_modules/@types/ambient-pkg/package.json': JSON.stringify({
+        name: '@types/ambient-pkg',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@types/ambient-pkg/index.d.ts':
+        'declare const AMBIENT_VALUE: number;',
+    });
+    const defaultLibraryDirectory = normalizeAbsolutePath(
+      path.dirname(ts.getDefaultLibFilePath(project.options)),
+    );
+    const isBundledCompilerLibrary = (fileName: string) =>
+      normalizeAbsolutePath(fileName).startsWith(`${defaultLibraryDirectory}/`);
+
+    const ordinarySourceFiles = adapter.program
+      .getSourceFiles()
+      .map((sf) => normalizeAbsolutePath(sf.fileName));
+    expect(ordinarySourceFiles.filter(isBundledCompilerLibrary)).toEqual([]);
+    expect(adapter.program.getCompilerOptions().noLib).toBeUndefined();
+    expect(ordinarySourceFiles).toContain(
+      fixture.path('node_modules/@types/ambient-pkg/index.d.ts'),
+    );
+    expect(adapter.snapshot.failures).toEqual([]);
+    expect(nativeCollectionStatus(adapter.snapshot)).toMatchObject({
+      execution: 'completed',
+      traversal: 'complete-within-boundary',
+      compilationRelations: 'determined',
+    });
+    const librarySpecifiers = adapter.snapshot.requests
+      .filter((request) => request.channel === 'library')
+      .map((request) => request.specifier);
+    expect(librarySpecifiers).toContain('lib.es2022.d.ts');
+    expect(librarySpecifiers).toContain('es2022.array');
+    expect(
+      adapter.snapshot.resolutions.some(
+        (resolution) =>
+          resolution.target?.lexicalPath === fixture.path('src/local.ts'),
+      ),
+    ).toBe(true);
+
+    const typeEvidence = new NativeObservationAdapter({
+      project,
+      coverage,
+      context: adapter.options.context,
+      profileRole: 'type-evidence',
+    });
+    const typeEvidenceSourceFiles = typeEvidence.program
+      .getSourceFiles()
+      .map((sf) => normalizeAbsolutePath(sf.fileName));
+    expect(
+      typeEvidenceSourceFiles.filter(isBundledCompilerLibrary).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it('retains @typescript/lib-* replacements and workspace-covered lib.*.d.ts files in bounded Programs', async () => {
+    const { fixture, adapter } = await setup({
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          ...compilerOptions,
+          lib: ['DOM', 'ES2022'],
+          libReplacement: true,
+          types: [],
+        },
+        files: ['src/index.ts', 'src/lib.custom.d.ts'],
+      }),
+      'src/index.ts': 'export const value: CustomGlobal = 1;',
+      'src/lib.custom.d.ts': 'declare type CustomGlobal = number;',
+      'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
+        name: '@typescript/lib-dom',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/@typescript/lib-dom/index.d.ts':
+        'interface ReplacementDomMarker {}',
+    });
+    const loadedFiles = adapter.program
+      .getSourceFiles()
+      .map((sf) => normalizeAbsolutePath(sf.fileName));
+    expect(adapter.snapshot.failures).toEqual([]);
+    expect(loadedFiles).toContain(
+      fixture.path('node_modules/@typescript/lib-dom/index.d.ts'),
+    );
+    expect(loadedFiles).toContain(fixture.path('src/lib.custom.d.ts'));
   });
 });

@@ -323,7 +323,13 @@ export function createBoundedProgram(options: {
             ++pass,
             'computed',
           );
-    prepareTypeScriptSupportInputs({ admission, host: raw, project, tsModule });
+    if (admission.hasExcluded())
+      prepareTypeScriptSupportInputs({
+        admission,
+        host: raw,
+        project,
+        tsModule,
+      });
   } while (admission.needsProgramRebuild());
   const bounded: SvelteBoundedProgram = {
     compilerRequests,

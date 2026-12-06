@@ -24,17 +24,18 @@ import {
 } from '../analysis-cache/native-context-input-receipt';
 import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
 import {
+  assertIndexCurrent,
   bindEvidenceEntry,
   bindEvidenceStorage,
-  type EvidencePurpose,
+  evidencePurpose,
   guardEvidenceQuery,
   issuedInputReceipt,
-  withEntryEvidence,
 } from './evidence-reader';
 import type {
   LegacyNativeAnalysisEvidence,
   NativeAnalysisEvidence,
 } from './native-analysis-evidence';
+import { NativeAnalysisIndex } from './native-analysis-index';
 import { publishDecoded, restoreArchivedFact } from './native-archive-facts';
 import { nativePageQueries } from './native-evidence-queries';
 import { isModuleProjectionChannel } from './native-module-requests';
@@ -82,6 +83,7 @@ export function residentNativeAnalysisEntry(
 ): NativeAnalysisEvidence {
   const entry = Object.freeze({ contexts: snapshot.contexts, collection });
   resident.set(entry, snapshot);
+  indexNativeEntry(entry, snapshot);
   return entry;
 }
 
@@ -170,6 +172,7 @@ export function packUnpublishedOutputEvidence(
   };
   const entry = createEntry(payload, collection);
   entries.set(snapshot, entry);
+  indexNativeEntry(entry, snapshot);
   if (workflowMode() !== 'legacy') bindEvidenceEntry(entry, snapshot);
   return entry;
 }
@@ -324,6 +327,7 @@ export function archivedNativeAnalysisEntry(
     collection,
   );
   entries.set(snapshot, entry);
+  indexNativeEntry(entry, snapshot);
   if (workflowMode() !== 'legacy') bindEvidenceEntry(entry, snapshot);
   return entry;
 }
@@ -396,6 +400,7 @@ function createEntry(
       ) {
         const snapshot = readPackedSnapshot(payload, payload.data);
         entries.set(snapshot, entry);
+        indexNativeEntry(entry, snapshot);
         payload.data = snapshot;
       }
       return payload.data;
@@ -533,22 +538,6 @@ export function canContainModuleProjectionInputs(
 }
 
 type PageQueries = ReturnType<typeof nativePageQueries>;
-type Projection = ReturnType<PageQueries[keyof PageQueries]>;
-
-function singlePage<Arguments extends unknown[], Result extends Projection>(
-  purpose: EvidencePurpose,
-  select: (queries: PageQueries) => (...parameters: Arguments) => Result,
-) {
-  return (entry: NativeAnalysisEvidence, ...parameters: Arguments): Result => {
-    let result!: Result;
-    withEntryEvidence(entry, purpose, () => {
-      result = select(queryNativeEvidence(entry))(...parameters);
-      return true;
-    });
-    return result;
-  };
-}
-
 type NativeQueries = {
   readonly [Key in keyof PageQueries]: (
     entry: NativeAnalysisEvidence,
@@ -556,38 +545,71 @@ type NativeQueries = {
   ) => ReturnType<PageQueries[Key]>;
 };
 
-export const nativeQueries: NativeQueries = Object.freeze({
-  failureDetails: singlePage('source', (queries) => queries.failureDetails),
-  ownership: singlePage('source', (queries) => queries.ownership),
-  declarations: singlePage('source', (queries) => queries.declarations),
-  assess: singlePage('candidate', (queries) => queries.assess),
-  hasObligations: singlePage('execution', (queries) => queries.hasObligations),
-  hasObservedPartition: singlePage(
-    'source',
-    (queries) => queries.hasObservedPartition,
-  ),
-  inactiveRequests: singlePage(
-    'candidate',
-    (queries) => queries.inactiveRequests,
-  ),
-  inactiveObligations: singlePage(
-    'source',
-    (queries) => queries.inactiveObligations,
-  ),
-  moduleRequests: singlePage('projection', (queries) => queries.moduleRequests),
-  plainModules: singlePage('projection', (queries) => queries.plainModules),
-  declarationInputs: singlePage(
-    'projection',
-    (queries) => queries.declarationInputs,
-  ),
-  incrementalInputs: singlePage(
-    'execution',
-    (queries) => queries.incrementalInputs,
-  ),
-  unresolvedRequests: singlePage(
-    'execution',
-    (queries) => queries.unresolvedRequests,
-  ),
+const indexes = new WeakMap<NativeAnalysisEvidence, NativeAnalysisIndex>();
+const issuedIndexes = new WeakMap<
+  NativeEvidenceSnapshot,
+  NativeAnalysisIndex
+>();
+
+function indexNativeEntry(
+  entry: NativeAnalysisEvidence,
+  snapshot: NativeEvidenceSnapshot,
+): void {
+  if (workflowMode() !== 'active') return;
+  let index = issuedIndexes.get(snapshot);
+  if (!index) {
+    index = new NativeAnalysisIndex(snapshot);
+    issuedIndexes.set(snapshot, index);
+  }
+  indexes.set(entry, index);
+}
+
+function indexed(entry: NativeAnalysisEvidence) {
+  if (workflowMode() !== 'active' || evidencePurpose() !== undefined)
+    return queryNativeEvidence(entry);
+  assertIndexCurrent(entry);
+  const index = indexes.get(entry);
+  if (!index) throw new Error('Missing Native analysis index.');
+  return index;
+}
+
+// The synchronous inference and Checker planning passes cannot open a page.
+export const nativeSummary: Pick<NativeQueries, keyof NativeAnalysisIndex> =
+  Object.freeze({
+    failureDetails: (entry) => indexed(entry).failureDetails(),
+    hasObservedPartition: (entry) => indexed(entry).hasObservedPartition(),
+    hasObligations: (entry, configs) => indexed(entry).hasObligations(configs),
+    inactiveObligations: (entry, ids) =>
+      indexed(entry).inactiveObligations(ids),
+    incrementalInputs: (entry, context) =>
+      indexed(entry).incrementalInputs(context),
+    unresolvedRequests: (entry, contexts) =>
+      indexed(entry).unresolvedRequests(contexts),
+    assess: (entry, candidate, result) =>
+      indexed(entry).assess(candidate, result),
+  });
+
+export const nativeQueries: Pick<
+  NativeQueries,
+  | 'hasObservedPartition'
+  | 'inactiveRequests'
+  | 'incrementalInputs'
+  | 'moduleRequests'
+  | 'plainModules'
+  | 'declarationInputs'
+> = Object.freeze({
+  hasObservedPartition: (entry) =>
+    queryNativeEvidence(entry).hasObservedPartition(),
+  inactiveRequests: (entry, ids) =>
+    queryNativeEvidence(entry).inactiveRequests(ids),
+  incrementalInputs: (entry, context) =>
+    queryNativeEvidence(entry).incrementalInputs(context),
+  moduleRequests: (entry, context, inactive) =>
+    queryNativeEvidence(entry).moduleRequests(context, inactive),
+  plainModules: (entry, roots, options, inactive) =>
+    queryNativeEvidence(entry).plainModules(roots, options, inactive),
+  declarationInputs: (entry, seeds) =>
+    queryNativeEvidence(entry).declarationInputs(seeds),
 });
 
 const decoded = new WeakMap<
@@ -600,16 +622,19 @@ export function queryNativeEvidence(
 ): PageQueries {
   const check = guardEvidenceQuery(entry);
   const reference = new WeakRef(entry);
-  return nativePageQueries((purpose) => {
-    const current = reference.deref();
-    if (current === undefined) throw new Error('Expired evidence entry.');
-    const lease = check(current, purpose);
-    const previous = lease === undefined ? undefined : decoded.get(lease);
-    if (previous?.entry === current) return previous.snapshot;
-    const snapshot = readNativeAnalysisSnapshot(current);
-    if (lease !== undefined) decoded.set(lease, { entry: current, snapshot });
-    return snapshot;
-  });
+  return nativePageQueries(
+    (purpose) => {
+      const current = reference.deref();
+      if (current === undefined) throw new Error('Expired evidence entry.');
+      const lease = check(current, purpose);
+      const previous = lease === undefined ? undefined : decoded.get(lease);
+      if (previous?.entry === current) return previous.snapshot;
+      const snapshot = readNativeAnalysisSnapshot(current);
+      if (lease !== undefined) decoded.set(lease, { entry: current, snapshot });
+      return snapshot;
+    },
+    evidencePurpose() === 'execution' ? 'execution' : 'candidate',
+  );
 }
 
 function readNativeAnalysisSnapshot(

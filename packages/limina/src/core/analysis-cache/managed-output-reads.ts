@@ -31,6 +31,15 @@ function isCreatedDirectory(input: AnalysisRead, value: unknown): boolean {
     value === true,
   ].every(Boolean);
 }
+function isCreatedMissingChild(input: AnalysisRead, value: unknown): boolean {
+  return (
+    input.descriptor?.kind === 'missing-child' &&
+    typeof input.value === 'string' &&
+    input.value.startsWith('absent:') &&
+    typeof value === 'string' &&
+    value.startsWith('present:')
+  );
+}
 function hasWrittenDescendant(
   file: string,
   outputs: ReadonlySet<string>,
@@ -89,15 +98,19 @@ function isManagedDescendantChange(
   value: unknown,
   outputs: ReadonlySet<string>,
 ): boolean {
-  return isCreatedDirectory(input, value)
+  return isCreatedDirectory(input, value) || isCreatedMissingChild(input, value)
     ? hasWrittenDescendant(input.path, outputs)
     : isMembershipChange(input, value, outputs);
 }
 
 function hasDirectoryDescriptor(input: AnalysisRead): boolean {
-  return ['directories', 'directory', 'glob', 'ts-directory'].includes(
-    input.descriptor?.kind ?? '',
-  );
+  return [
+    'directories',
+    'directory',
+    'glob',
+    'ts-directory',
+    'missing-child',
+  ].includes(input.descriptor?.kind ?? '');
 }
 function isEnumeration(input: AnalysisRead): boolean {
   return (

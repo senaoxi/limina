@@ -7,7 +7,11 @@ import { AnalysisInputDriftError } from './contracts';
 import { analysisHash } from './identity';
 import { physicalEntry } from './physical-entry';
 
-export { pathBinding, PathBindingReplay } from '#utils/path-binding';
+export {
+  pathBinding,
+  pathBindingHash,
+  PathBindingReplay,
+} from '#utils/path-binding';
 
 function childNames(file: string): string[] {
   return readdirSync(file)

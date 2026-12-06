@@ -1379,6 +1379,305 @@ describe('bounded compiler context replacement and incremental inputs', () => {
       expect(result.cache.metrics.semanticPrograms).toBe(1);
     },
   );
+
+  it('rebinds an unaffected sibling Native context without a Program when workspace Coverage changes, and re-observes on stop<->expand transitions', () => {
+    const f = fixture();
+    f.write('pkg-a/a.ts', 'export const a = 1;');
+    f.write('pkg-a/shared.d.ts', 'import "./inner.js"; export const s: 1;');
+    f.write('pkg-a/inner.d.ts', 'export const inner: 1;');
+    f.write('pkg-b/clean.ts', 'export const clean = 1;');
+    f.write(
+      'pkg-b/b.ts',
+      'import { s } from "../pkg-a/shared.js"; export const b = s;',
+    );
+    f.write('pkg-c/c.ts', 'export const c = 1;');
+    const writeConfig = (name: string, files: string[]) => {
+      f.write(
+        name,
+        JSON.stringify({
+          compilerOptions: {
+            noLib: true,
+            types: [],
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+          },
+          files,
+        }),
+      );
+    };
+    writeConfig('pkg-a/tsconfig.json', ['a.ts', 'shared.d.ts']);
+    writeConfig('pkg-b/tsconfig.json', ['clean.ts', 'b.ts']);
+    writeConfig('pkg-c/tsconfig.json', ['c.ts']);
+
+    const makeProject = (
+      configName: string,
+      files: string[],
+      allFiles: string[],
+      configs: string[],
+    ): TypeScriptSemanticProject => ({
+      configPath: f.file(configName),
+      fileNames: files.map((name) => f.file(name)),
+      admissionMode: 'coverage-bounded',
+      compilationObligationScope: 'generated-declaration-project-v1',
+      analysisBinding: { phase: 'locked', checker: 'tsc' },
+      options: {
+        noLib: true,
+        types: [],
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+      },
+      workspaceSourceBoundary: createWorkspaceSourceBoundary(
+        allFiles.map((name) => f.file(name)),
+        undefined,
+        readFixtureSourceCoverage(configs.map((name) => f.file(name))),
+      ),
+    });
+
+    const runWithClosure = (
+      projects: TypeScriptSemanticProject[],
+      previous?: NativeAnalysisCache,
+    ) => {
+      const priorSnapshot =
+        previous === undefined
+          ? undefined
+          : (() => {
+              const raw = previous.snapshot();
+              raw.header.baselineTime = Date.now() + 60_000;
+              return parseAnalysisSnapshot(
+                roundTripAnalysisSnapshot(raw),
+                'test',
+                'config',
+              );
+            })();
+      const cache = new NativeAnalysisCache('test', priorSnapshot, 'config');
+      const contexts = projects.map((project) => {
+        cache.configClosures.set(project.configPath, [project.configPath]);
+        cache.inputs.observeConfig([{ filePath: project.configPath }]);
+        const context =
+          cache.restoreContext(project) ??
+          createTypeScriptDependencyContext(project, { analysisCache: cache });
+        const members = [...context.getContributionFileNames!()];
+        const evidence = context.nativeEvidence;
+        if ('dispose' in context && typeof context.dispose === 'function')
+          context.dispose();
+        return { members, evidence };
+      });
+      return { cache, contexts };
+    };
+
+    const configs = [
+      'pkg-a/tsconfig.json',
+      'pkg-b/tsconfig.json',
+      'pkg-c/tsconfig.json',
+    ];
+    const allRun1 = [
+      'pkg-a/a.ts',
+      'pkg-a/shared.d.ts',
+      'pkg-b/clean.ts',
+      'pkg-b/b.ts',
+      'pkg-c/c.ts',
+    ];
+    const run1 = runWithClosure([
+      makeProject(
+        'pkg-b/tsconfig.json',
+        ['pkg-b/clean.ts', 'pkg-b/b.ts'],
+        allRun1,
+        configs,
+      ),
+      makeProject('pkg-c/tsconfig.json', ['pkg-c/c.ts'], allRun1, configs),
+    ]);
+    expect(run1.cache.metrics.semanticPrograms).toBe(2);
+    expect(run1.contexts[0]!.members).not.toContain(
+      f.file('pkg-a/shared.d.ts'),
+    );
+
+    // Sibling pkg-a adds a new governed file -> workspace Coverage changes, pkg-c must restore with 0 Programs.
+    f.write('pkg-a/added.ts', 'export const added = 1;');
+    writeConfig('pkg-a/tsconfig.json', ['a.ts', 'shared.d.ts', 'added.ts']);
+    const allRun2 = [...allRun1, 'pkg-a/added.ts'];
+    const packageCRun2 = makeProject(
+      'pkg-c/tsconfig.json',
+      ['pkg-c/c.ts'],
+      allRun2,
+      configs,
+    );
+    const run2 = runWithClosure([packageCRun2], run1.cache);
+    expect(run2.cache.metrics.semanticPrograms).toBe(0);
+    expect(run2.cache.metrics.restoredContexts).toBe(1);
+    expect(run2.contexts[0]!.evidence?.contexts[0]?.inputs.coverage).toBe(
+      nativeFingerprint(
+        packageCRun2.workspaceSourceBoundary.sourceConfigCoverage,
+      ),
+    );
+    expect(validatedSnapshot(run2.cache.snapshot())).toBeDefined();
+
+    // stop -> expand: pkg-a drops shared.d.ts (file stays untouched on disk!) -> pkg-b must re-observe b.ts incrementally and expand shared.d.ts + inner.d.ts.
+    writeConfig('pkg-a/tsconfig.json', ['a.ts', 'added.ts']);
+    const allRun3 = [
+      'pkg-a/a.ts',
+      'pkg-a/added.ts',
+      'pkg-b/clean.ts',
+      'pkg-b/b.ts',
+      'pkg-c/c.ts',
+    ];
+    const packageBRun3 = makeProject(
+      'pkg-b/tsconfig.json',
+      ['pkg-b/clean.ts', 'pkg-b/b.ts'],
+      allRun3,
+      configs,
+    );
+    const run3 = runWithClosure([packageBRun3], run1.cache);
+    expect(run3.cache.metrics.semanticPrograms).toBe(1);
+    expect(run3.cache.metrics.partialContexts).toBe(1);
+    expect(run3.cache.metrics.restoredImporters).toBe(1);
+    expect(run3.contexts[0]!.members).toContain(f.file('pkg-a/shared.d.ts'));
+    expect(run3.contexts[0]!.members).toContain(f.file('pkg-a/inner.d.ts'));
+
+    // expand -> stop: pkg-a re-claims shared.d.ts -> pkg-b must re-observe b.ts incrementally and stop before loading shared.d.ts.
+    writeConfig('pkg-a/tsconfig.json', ['a.ts', 'shared.d.ts', 'added.ts']);
+    const packageBRun4 = makeProject(
+      'pkg-b/tsconfig.json',
+      ['pkg-b/clean.ts', 'pkg-b/b.ts'],
+      allRun2,
+      configs,
+    );
+    const run4 = runWithClosure([packageBRun4], run3.cache);
+    expect(run4.cache.metrics.semanticPrograms).toBe(1);
+    expect(run4.cache.metrics.partialContexts).toBe(1);
+    expect(run4.cache.metrics.restoredImporters).toBe(1);
+    expect(run4.contexts[0]!.members).not.toContain(
+      f.file('pkg-a/shared.d.ts'),
+    );
+    expect(run4.contexts[0]!.members).not.toContain(f.file('pkg-a/inner.d.ts'));
+  });
+
+  it('incrementally observes added and deleted governed roots without editing tsconfig and restores cleanly on the next run', () => {
+    const f = fixture();
+    f.write('src/clean.ts', 'export const clean = 1;');
+    f.write(
+      'src/importer.ts',
+      'import { helper } from "./helper"; export const used = helper;',
+    );
+    f.write('src/unused.ts', 'export const unused = 1;');
+    f.write(
+      'tsconfig.json',
+      JSON.stringify({
+        compilerOptions: {
+          noLib: true,
+          types: [],
+          module: 'ESNext',
+          moduleResolution: 'Bundler',
+        },
+        include: ['src'],
+      }),
+    );
+
+    const makeProject = (files: string[]): TypeScriptSemanticProject => ({
+      configPath: f.file('tsconfig.json'),
+      fileNames: files.map((name) => f.file(name)),
+      admissionMode: 'coverage-bounded',
+      compilationObligationScope: 'generated-declaration-project-v1',
+      analysisBinding: { phase: 'locked', checker: 'tsc' },
+      options: {
+        noLib: true,
+        types: [],
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+      },
+      workspaceSourceBoundary: createWorkspaceSourceBoundary(
+        files.map((name) => f.file(name)),
+        undefined,
+        readFixtureSourceCoverage([f.file('tsconfig.json')]),
+      ),
+    });
+
+    const runStep = (
+      project: TypeScriptSemanticProject,
+      previous?: NativeAnalysisCache,
+    ) => {
+      const priorSnapshot =
+        previous === undefined
+          ? undefined
+          : (() => {
+              const raw = previous.snapshot();
+              raw.header.baselineTime = Date.now() + 60_000;
+              return parseAnalysisSnapshot(
+                roundTripAnalysisSnapshot(raw),
+                'test',
+                'config',
+              );
+            })();
+      const cache = new NativeAnalysisCache('test', priorSnapshot, 'config');
+      cache.configClosures.set(project.configPath, [project.configPath]);
+      cache.inputs.observeConfig([{ filePath: project.configPath }]);
+      const context =
+        cache.restoreContext(project) ??
+        createTypeScriptDependencyContext(project, { analysisCache: cache });
+      const members = [...context.getContributionFileNames!()].sort(
+        compareCodeUnits,
+      );
+      const importerRecords = context.getImportRecords(
+        f.file('src/importer.ts'),
+      );
+      const importerTarget = importerRecords[0]
+        ? context.getDependencyFact(importerRecords[0]).resolution.target
+            ?.resolvedFileName
+        : undefined;
+      if ('dispose' in context && typeof context.dispose === 'function')
+        context.dispose();
+      return { cache, members, importerTarget };
+    };
+
+    const run1 = runStep(
+      makeProject(['src/clean.ts', 'src/importer.ts', 'src/unused.ts']),
+    );
+    expect(run1.cache.metrics.semanticPrograms).toBe(1);
+    expect(run1.importerTarget).toBeUndefined();
+
+    // Add helper.ts (resolving importer.ts's previously missing import) + extra.ts without editing tsconfig.json.
+    f.write('src/helper.ts', 'export const helper = 1;');
+    f.write('src/extra.ts', 'export const extra = 1;');
+    const afterAddFiles = [
+      'src/clean.ts',
+      'src/extra.ts',
+      'src/helper.ts',
+      'src/importer.ts',
+      'src/unused.ts',
+    ];
+    const run2 = runStep(makeProject(afterAddFiles), run1.cache);
+    expect(run2.cache.metrics.semanticPrograms).toBe(1);
+    expect(run2.cache.metrics.partialContexts).toBe(1);
+    expect(run2.cache.metrics.restoredImporters).toBe(2);
+    expect(run2.importerTarget).toBe(f.file('src/helper.ts'));
+    expect(run2.members).toEqual(
+      afterAddFiles.map((name) => f.file(name)).sort(compareCodeUnits),
+    );
+    expect(validatedSnapshot(run2.cache.snapshot())).toBeDefined();
+
+    // Delete unreferenced unused.ts without editing tsconfig.json.
+    rmSync(f.file('src/unused.ts'));
+    const afterDeleteFiles = [
+      'src/clean.ts',
+      'src/extra.ts',
+      'src/helper.ts',
+      'src/importer.ts',
+    ];
+    const afterDeleteProject = makeProject(afterDeleteFiles);
+    const run3 = runStep(afterDeleteProject, run2.cache);
+    expect(run3.cache.metrics.semanticPrograms).toBe(1);
+    expect(run3.cache.metrics.partialContexts).toBe(1);
+    expect(run3.cache.metrics.restoredImporters).toBe(3);
+    expect(run3.members).toEqual(
+      afterDeleteFiles.map((name) => f.file(name)).sort(compareCodeUnits),
+    );
+    expect(validatedSnapshot(run3.cache.snapshot())).toBeDefined();
+
+    // Subsequent unchanged run must restore with 0 Programs (proving deleted discovery receipts were pruned).
+    const run4 = runStep(afterDeleteProject, run3.cache);
+    expect(run4.cache.metrics.semanticPrograms).toBe(0);
+    expect(run4.cache.metrics.restoredContexts).toBe(1);
+    expect(run4.importerTarget).toBe(f.file('src/helper.ts'));
+  });
 });
 
 function serializedSnapshot(cache: NativeAnalysisCache): unknown {

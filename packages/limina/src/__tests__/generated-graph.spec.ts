@@ -721,11 +721,13 @@ describe('framework promotion in graph preparation', () => {
     try {
       const graph = await prepareGeneratedTsconfigGraph(fixture.config);
       const app = fixture.path('packages/app/tsconfig.primary.json');
-      const lib = fixture.path('packages/app/tsconfig.secondary.json');
+      const secondaryConfig = fixture.path(
+        'packages/app/tsconfig.secondary.json',
+      );
       expect(graph.ownershipPlan.typeConfigs.get(app)?.finalOwner).toBe(
         'astro',
       );
-      expect(graph.sourceToDts.get('tsc')?.has(lib)).toBe(true);
+      expect(graph.sourceToDts.get('tsc')?.has(secondaryConfig)).toBe(true);
       expect(graph.sourceToBuild.get('tsc')?.has(app)).toBe(false);
     } finally {
       await fixture.cleanup();

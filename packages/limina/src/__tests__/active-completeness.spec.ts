@@ -2,8 +2,12 @@ import { channel } from 'node:diagnostics_channel';
 import * as sourceSeals from '../core/build-graph/source-completeness-seal';
 import { createPreflightGenerationController } from '../preflight/generation';
 
-import { existsSync } from 'node:fs';
-import { expect, it, vi } from 'vitest';
+import { existsSync, writeFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  AnalysisObserver,
+  runWithProfile,
+} from '../application/analysis/observability';
 import { assessCompilationPrerequisites } from '../core/build-graph/analysis-admission';
 import { isExecutionComplete } from '../core/build-graph/candidate-completeness-seal';
 import { materializeGeneratedArtifactPlan } from '../core/build-graph/materializer';
@@ -17,6 +21,7 @@ import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
 import { collectExecutionReferenceClosure } from '../typecheck/admission/reference-closure';
 import { createCheckerTarget } from '../typecheck/targets';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 vi.hoisted(() => vi.stubEnv('LIMINA_WORKFLOW', 'active'));
@@ -89,6 +94,58 @@ it('requires the issued candidate and complete scope for direct compilation admi
     preflight.dispose();
     await fixture.cleanup();
   }
+});
+
+describe('archived source ownership', () => {
+  const observed = observeNativeIssuance();
+  it('restores local imports without returning Native page objects', async () => {
+    const { fixture, preflight } = await createWorkspace();
+    try {
+      const config = fixture.path('tsconfig.json');
+      writeFileSync(
+        config,
+        JSON.stringify({
+          compilerOptions: {
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            types: [],
+          },
+          files: ['index.ts', 'value.ts'],
+        }),
+      );
+      writeFileSync(
+        fixture.path('index.ts'),
+        "export { value } from './value';",
+      );
+      writeFileSync(fixture.path('value.ts'), 'export const value = 1;');
+      const graph = await preflight.ensureGeneratedGraph();
+      const entry = graph.dependencyAnalysis!.nativeEvidence!.find((entry) =>
+        nativeAnalysisContexts(entry).some(
+          (context) => context.inputs.config === config,
+        ),
+      )!;
+      const { snapshot } = observed(entry);
+      const local = graph.ownershipPlan.dependencyFacts.find(
+        (fact) => fact.importRecord.specifier === './value',
+      )!.nativeEvidence!;
+      const obligation = snapshot.obligations.find((row) =>
+        row.requestIds.includes(local.requestId),
+      );
+      const coverage = snapshot.coverage.find(
+        (row) => row.target.lexicalPath === fixture.path('value.ts'),
+      );
+      expect(obligation).toBeDefined();
+      expect(coverage).toBeDefined();
+      expect(local.obligation).toEqual(obligation);
+      expect(local.obligation).not.toBe(obligation);
+      expect(local.coverage).toEqual(coverage);
+      expect(local.coverage).not.toBe(coverage);
+      expect(Object.isFrozen(local.coverage)).toBe(true);
+    } finally {
+      preflight.dispose();
+      await fixture.cleanup();
+    }
+  });
 });
 
 it('admits a discovered empty workspace with its issued empty candidate', async () => {
@@ -339,6 +396,41 @@ it('shares provider retirement with independent producer collections', async () 
     clock.startNextGeneration();
     expect(sourceSeals.sourceCompletenessSeal(producer)).toBeUndefined();
     expect(sourceSeals.sourceCompletenessSeal(complete)).toBeUndefined();
+  } finally {
+    preflight.dispose();
+    await fixture.cleanup();
+  }
+});
+
+it('reuses Stage B1 ownership projection when preparing producer build plan before complete graph', async () => {
+  const { fixture, preflight } = await createWorkspace();
+  try {
+    const observer = new AnalysisObserver(
+      'producer-ownership-reuse',
+      performance.now(),
+    );
+    await runWithProfile(observer, async () => {
+      await preflight.providers.buildGraph.getOwnershipProjection();
+      await preflight.ensureProducerBuildPlan();
+    });
+    const snapshot = observer.snapshot();
+    const ownershipRuns = snapshot.work.filter(
+      ({ op }) => op === 'checker-ownership-discovery',
+    );
+    const coreAnalyze = snapshot.work.find(({ op }) => op === 'core.analyze');
+    const producerCore = snapshot.work.find(
+      ({ op }) => op === 'graph.prepare.core',
+    );
+    expect(ownershipRuns).toHaveLength(1);
+    expect(coreAnalyze).toBeDefined();
+    expect(producerCore).toBeDefined();
+    expect(snapshot.links).toContainEqual(
+      expect.objectContaining({
+        kind: 'uses-result',
+        from: producerCore!.id,
+        to: coreAnalyze!.id,
+      }),
+    );
   } finally {
     preflight.dispose();
     await fixture.cleanup();

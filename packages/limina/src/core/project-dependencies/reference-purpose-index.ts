@@ -2,16 +2,10 @@ import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
 import type { DeclarationCompilationEvidence } from '../../domain/analysis/declaration-governance';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
-import {
-  compressedEvidencePage,
-  type CompressedEvidencePage,
-  decodeEvidencePage,
-} from '../analysis-cache/compressed-evidence-page';
 import { currentEvidenceSpool } from '../analysis-cache/evidence-scope';
 import type { ArchivedOwnershipFact } from '../build-graph/checker-ownership-pages';
 import { coreWorkId } from '../build-graph/core-collection-run';
-import type { NativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
-import { nativeQueries } from '../build-graph/native-analysis-payload';
+import { archiveEvidenceSupport } from '../build-graph/evidence-reader';
 import { restoreArchivedFact } from '../build-graph/native-archive-facts';
 import { createImportRecordIdentity } from '../typescript-semantic/import-record';
 import type { ProjectDependencyCollection } from './contracts';
@@ -271,7 +265,8 @@ type SupportRows = Pick<
   'dependencies' | 'unresolved'
 >;
 
-interface StoredSupport extends SupportRows {
+export interface StoredSupport extends SupportRows {
+  readonly declarations?: Declarations;
   readonly coloring: readonly number[];
   readonly ownership: readonly ArchivedOwnershipFact[];
   readonly origins?: DeclarationCompilationEvidence['requestOrigins'];
@@ -291,8 +286,7 @@ export function declarationDecisionInputs(
 
 function deferredInventory(
   evidence: DeclarationCompilationEvidence,
-  page: CompressedEvidencePage,
-  entry: NativeAnalysisEvidence,
+  read: () => StoredSupport,
   eligible?: Declarations,
 ): DeclarationCompilationEvidence {
   let origins: DeclarationCompilationEvidence['requestOrigins'] | undefined;
@@ -300,11 +294,17 @@ function deferredInventory(
   const archived = Object.freeze({
     ...evidence,
     get declarations() {
-      return (declarations ??= nativeQueries.declarations(entry));
+      if (declarations === undefined) {
+        const data = read();
+        if (data.declarations === undefined)
+          throw new Error('Missing archived declaration inventory.');
+        declarations = freezeNativeData(data.declarations);
+      }
+      return declarations;
     },
     get requestOrigins() {
       if (origins === undefined) {
-        const data = decodeEvidencePage<StoredSupport>(page);
+        const data = read();
         if (data.origins === undefined)
           throw new Error('Missing archived declaration request inventory.');
         origins = freezeNativeData(data.origins);
@@ -342,30 +342,27 @@ export function archiveReferenceIndexes(
     coloring: buildColoring.map((row) => row.key.originalSeq),
     ownership,
     origins: target.declarationEvidence?.requestOrigins,
+    declarations: eligible && target.declarationEvidence?.declarations,
     dependencies: audit.dependencies.filter((row) => !owned.has(row)),
     unresolved: audit.unresolved,
   };
-  const page = compressedEvidencePage(support);
+  const readPage = archiveEvidenceSupport(target.archivedEvidence!, support);
   const observations = audit.observations;
   const retained = {
     archivedEvidence: target.archivedEvidence,
     declarationEvidence:
       target.declarationEvidence &&
-      deferredInventory(
-        target.declarationEvidence,
-        page,
-        target.archivedEvidence!,
-        eligible,
-      ),
+      deferredInventory(target.declarationEvidence, readPage, eligible),
     failures: target.failures,
     referenceInputs: target.referenceInputs,
     observations: target.observations,
   };
   return {
-    readOwnership: ownership.length === 0 ? undefined : ownershipReader(page),
+    readOwnership:
+      ownership.length === 0 ? undefined : () => readPage().ownership,
     get facts() {
       let complete: ReturnType<typeof readSupportRows> | undefined;
-      const read = () => (complete ??= readSupportRows(page, promotion));
+      const read = () => (complete ??= readSupportRows(readPage(), promotion));
       const facts: ReferenceGraphFacts = {
         ...retained,
         get ownershipInputs() {
@@ -408,15 +405,7 @@ export function archiveReferenceIndexes(
   };
 }
 
-function ownershipReader(page: CompressedEvidencePage) {
-  return () => decodeEvidencePage<StoredSupport>(page).ownership;
-}
-
-function readSupportRows(
-  page: CompressedEvidencePage,
-  owned: readonly DependencyRow[],
-) {
-  const data = decodeEvidencePage<StoredSupport>(page);
+function readSupportRows(data: StoredSupport, owned: readonly DependencyRow[]) {
   const support = restoreArchivedFact(
     { dependencies: data.dependencies, unresolved: data.unresolved },
     new WeakMap(),

@@ -1,13 +1,24 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { compareCodeUnits } from '#utils/collections';
+import { normalizeAbsolutePath } from '#utils/path';
+import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
+import { evaluateDeclarationLoading } from '../declaration-governance/loading';
+import { isDeclarationFile } from '../import-graph/declaration-classifier';
+import { deriveCompilerCoverage } from '../typescript-semantic/compiler-coverage';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
+import { observeNativeFileIdentity } from '../typescript-semantic/native-file-identity';
 import { encodeData } from './data-codec';
 import { analysisHash } from './identity';
 import type { NativeAnalysisCache } from './native-cache';
+import { hasSameOwnerList } from './native-context-rebind';
 import { createQueryDataPool } from './record-table';
 import { retainData } from './snapshot-records';
 import { observeTypeEnvironment } from './type-environment';
-import type { VueContextRecord, VueQueryRecord } from './vue-contracts';
+import type {
+  VueContextRecord,
+  VueDeclarationCoverageReceipt,
+  VueQueryRecord,
+} from './vue-contracts';
 import { bindVueExecutionInputs } from './vue-execution-inputs';
 import {
   VUE_ANALYSIS_ADAPTER,
@@ -16,6 +27,7 @@ import {
 } from './vue-identity';
 import { VueInputTrace } from './vue-inputs';
 import { VueModuleReplay } from './vue-module-replay';
+import { decodeVueModuleResult } from './vue-module-result';
 import { observeVueTools } from './vue-toolchain-inputs';
 
 function vueEnvironmentProject(
@@ -57,6 +69,7 @@ export class VueRecordState {
       identity,
       cache.inputs,
       this.trace.dependencies.values(),
+      cache.configReads.replay(),
     );
   }
 
@@ -65,6 +78,7 @@ export class VueRecordState {
       this.trace.dependencies.set(dependency.inputId, dependency);
     for (const member of previous.members) this.trace.members.add(member);
     Object.assign(this.trace.generated, previous.generated);
+    Object.assign(this.trace.declarationCoverage, previous.declarationCoverage);
   }
 
   captureQuery(
@@ -99,6 +113,7 @@ export class VueRecordState {
       environment,
       members,
       generated: { ...this.trace.generated },
+      declarationCoverage: { ...this.trace.declarationCoverage },
       queries: { ...this.queries },
       queryIds: Object.keys(this.queries).sort(compareCodeUnits),
       moduleResolutions: this.trace.moduleReplay?.records ?? {},
@@ -130,6 +145,7 @@ export function vueRecordRejection(
       'vue-context-input-stale',
       record.dependencies.every((input) => cache.inputs.valid(input)),
     ],
+    ['vue-coverage-changed', hasCurrentVueCoverage(identity, record)],
   ] as const;
   const rejection = checks.find(([, valid]) => !valid)?.[0];
   if (rejection !== undefined) return rejection;
@@ -153,4 +169,70 @@ function isCurrentVueEnvironment(
     environment.evidence !== 'unknown' &&
     analysisHash(environment) === analysisHash(record.environment)
   );
+}
+
+function hasSameDeclarationDecision(
+  previous: VueDeclarationCoverageReceipt,
+  current: VueDeclarationCoverageReceipt,
+): boolean {
+  return (
+    previous.allowed === current.allowed &&
+    previous.state === current.state &&
+    previous.completeness === current.completeness &&
+    previous.members.length === current.members.length &&
+    previous.members.every((member, index) => member === current.members[index])
+  );
+}
+
+function hasCurrentVueCoverage(
+  identity: VueProjectSemanticIdentity,
+  record: VueContextRecord,
+): boolean {
+  const plan = identity.declarationLoading;
+  if (plan === undefined) return true;
+  const fileKey = vueCompilerPathPolicy(identity).key;
+  const rootNames = new Set(identity.fileNames.map(fileKey));
+  for (const [file, previous] of Object.entries(record.declarationCoverage)) {
+    const current = evaluateDeclarationLoading(plan, rootNames, fileKey, file);
+    if (!hasSameDeclarationDecision(previous, current)) return false;
+  }
+  if (plan.purpose !== 'type-provider') {
+    for (const file of identity.fileNames) {
+      if (
+        isDeclarationFile(file) &&
+        !evaluateDeclarationLoading(plan, rootNames, fileKey, file).allowed
+      )
+        return false;
+    }
+  }
+  const index = plan.coverage;
+  for (const resolution of Object.values(record.moduleResolutions)) {
+    const decoded = decodeVueModuleResult(resolution.result);
+    if (decoded === undefined) return false;
+    const target = decoded.resolvedModule?.resolvedFileName;
+    if (target === undefined) continue;
+    if (resolution.targetOwners === null) {
+      if (
+        !Object.hasOwn(
+          record.declarationCoverage,
+          normalizeAbsolutePath(target),
+        )
+      )
+        return false;
+      continue;
+    }
+    const coverage = deriveCompilerCoverage(
+      index,
+      observeNativeFileIdentity(target, index.inputVersion),
+      fileKey,
+    );
+    const owners =
+      coverage.completeness === 'complete' &&
+      (coverage.state === 'unique' || coverage.state === 'uncovered')
+        ? coverage.members.map((member) => member.configId)
+        : null;
+    if (owners === null || !hasSameOwnerList(resolution.targetOwners, owners))
+      return false;
+  }
+  return true;
 }

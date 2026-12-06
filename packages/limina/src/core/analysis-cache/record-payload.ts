@@ -77,11 +77,19 @@ function publicationBytes(
     text = '';
   }
   function scalar(value: RecordReference | string): void {
-    if (typeof value === 'string' && value.length > chunk) {
-      // JSON may escape each UTF-16 code unit into six ASCII characters.
-      budget.resize(length + scratch + 18 * value.length);
+    if (typeof value === 'number') {
+      text += value;
+    } else if (value === null) {
+      text += 'null';
+    } else if (typeof value === 'boolean') {
+      text += value ? 'true' : 'false';
+    } else {
+      if (value.length > chunk) {
+        // JSON may escape each UTF-16 code unit into six ASCII characters.
+        budget.resize(length + scratch + 18 * value.length);
+      }
+      text += JSON.stringify(value);
     }
-    text += JSON.stringify(value);
     if (text.length >= chunk) flush();
   }
   function write(entry: RecordEntry): void {

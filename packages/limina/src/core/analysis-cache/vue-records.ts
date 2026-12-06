@@ -153,7 +153,12 @@ export class VueAnalysisRecords {
     if (bound !== undefined && bound.record === record) {
       appendVueExecutionInputs(bound.identity, identity);
     } else {
-      bindVueExecutionInputs(identity, this.cache.inputs, record.dependencies);
+      bindVueExecutionInputs(
+        identity,
+        this.cache.inputs,
+        record.dependencies,
+        this.cache.configReads.replay(),
+      );
       this.#boundContexts.set(id, { record, identity });
     }
     this.#executionIdentities.add(identity);

@@ -158,11 +158,28 @@ export class ExecutionAdmission {
     const graph = this.graph;
     if (governance === undefined && workflowMode() === 'active') {
       const snapshot = this.preflight.run.snapshotToken;
-      await isExecutionComplete(graph, closure, target);
+      let refusal: Refusal | undefined;
+      const isVerified = await isExecutionComplete(
+        graph,
+        closure,
+        target,
+        () => {
+          refusal = executionCompilationDiagnostics(graph, closure, target);
+        },
+      );
       if (graph !== this.graph || snapshot !== this.preflight.run.snapshotToken)
         throw new Error(
           'Execution graph changed during compilation verification.',
         );
+      if (isVerified) return { closure, refusal };
+      return {
+        closure,
+        refusal:
+          executionCompilationDiagnostics(graph, closure, target) ??
+          inputRefusal(
+            'Compilation evidence is incomplete for the selected scope.',
+          ),
+      };
     }
     const refusal =
       governance ?? executionCompilationDiagnostics(graph, closure, target);

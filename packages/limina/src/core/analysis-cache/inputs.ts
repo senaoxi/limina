@@ -19,6 +19,11 @@ import {
   observedFile,
   readInput,
 } from './input-state';
+import {
+  DirectoryChildrenReplay,
+  isAbsentMissingChildVersion,
+  resolveNegativeProbe,
+} from './negative-probe';
 import { analysisRecordEntries } from './record-iteration';
 
 export class AnalysisInputs {
@@ -29,6 +34,7 @@ export class AnalysisInputs {
   readonly #mtimes = new Map<string, number | undefined>();
   #drift: string | undefined;
   readonly #observations = new Map<string, unknown>();
+  readonly #observedIds = new Map<InputKind, Map<string, string>>();
   readonly #dependencies = new Map<
     string,
     InputDependency | Map<string, InputDependency>
@@ -71,12 +77,19 @@ export class AnalysisInputs {
     kind: InputKind,
     previous?: AnalysisInput,
   ): AnalysisInput {
-    const stamp = kind === 'content' ? configFileStamp(path) : undefined;
+    const stamp =
+      kind === 'content' || kind === 'bytes'
+        ? configFileStamp(path)
+        : undefined;
     const bound = this.#boundPrevious(path, kind, previous);
     const input = this.#readInput(path, kind, bound);
     if (stamp !== undefined) {
-      this.#recordSourceStamp(path, stamp);
-      if (input !== bound) input.contentStamp = stamp;
+      if (kind === 'content') {
+        this.#recordSourceStamp(path, stamp);
+        if (input !== bound) input.contentStamp = stamp;
+      } else if (input !== bound && stamp === configFileStamp(path)) {
+        input.contentStamp = stamp;
+      }
     }
     this.#checkBytes(previous, input);
     return retainedInput(previous, input);
@@ -237,13 +250,27 @@ export class AnalysisInputs {
     return value;
   }
   #observeInput(filePath: string, kind: InputKind): string {
+    let byPath = this.#observedIds.get(kind);
+    const cached = byPath?.get(filePath);
+    if (cached !== undefined) return cached;
     const path = normalizeAbsolutePath(filePath);
+    const cachedNormalized = path === filePath ? undefined : byPath?.get(path);
+    if (cachedNormalized !== undefined) {
+      byPath!.set(filePath, cachedNormalized);
+      return cachedNormalized;
+    }
     const inputId = JSON.stringify(['physical', kind, path]);
     this.records[inputId] ??= this.#read(
       path,
       kind,
       readAnalysisRecord(this.previous, inputId),
     );
+    if (byPath === undefined) {
+      byPath = new Map();
+      this.#observedIds.set(kind, byPath);
+    }
+    byPath.set(path, inputId);
+    if (filePath !== path) byPath.set(filePath, inputId);
     return inputId;
   }
 
@@ -316,6 +343,15 @@ export class AnalysisInputs {
   observe(filePath: string, kind: InputKind): InputDependency {
     const inputId = this.#observeInput(filePath, kind);
     return this.#dependency(inputId, this.records[inputId].version);
+  }
+
+  observeAbsent(filePath: string): InputDependency | undefined {
+    const probe = resolveNegativeProbe(filePath);
+    if (probe === null) return undefined;
+    const dependency = this.observe(probe.childPath, 'missing-child');
+    if (!isAbsentMissingChildVersion(dependency.expectedVersion))
+      this.#rejectDrift(probe.childPath);
+    return dependency;
   }
 
   observeContent(options: {
@@ -395,6 +431,7 @@ export class AnalysisInputs {
   releaseMemos(): void {
     this.#dependencies.clear();
     this.#observations.clear();
+    this.#observedIds.clear();
   }
 
   memoizeObservation<T>(key: string, observe: () => T): T {
@@ -441,22 +478,27 @@ export class AnalysisInputs {
   }
 
   validatePrevious(): void {
-    new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
-      for (const [, input] of analysisRecordEntries(this.previous))
-        if (workflowMode() === 'active')
-          this.#observeInput(input.path, input.kind);
-        else this.observe(input.path, input.kind);
-    });
+    new DirectoryChildrenReplay().run(() =>
+      new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
+        for (const [, input] of analysisRecordEntries(this.previous))
+          if (workflowMode() === 'active')
+            this.#observeInput(input.path, input.kind);
+          else this.observe(input.path, input.kind);
+      }),
+    );
   }
 
   assertStable(managedOutputs?: ReadonlySet<string>): void {
     if (this.#drift !== undefined)
       throw new AnalysisInputDriftError(this.#drift);
     this.#assertConsumedVersions();
-    new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
-      for (const input of Object.values(this.records))
-        if (!managedOutputs?.has(input.path)) this.#assertStoredInput(input);
-    });
+    new DirectoryChildrenReplay().run(() =>
+      new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
+        for (const input of Object.values(this.records))
+          if (!isManagedOutputInput(input, managedOutputs))
+            this.#assertStoredInput(input);
+      }),
+    );
   }
 
   structural(
@@ -469,4 +511,18 @@ export class AnalysisInputs {
       this.#rejectDrift(filePath);
     return dependency;
   }
+}
+
+function isManagedOutputInput(
+  input: AnalysisInput,
+  managedOutputs: ReadonlySet<string> | undefined,
+): boolean {
+  if (managedOutputs === undefined) return false;
+  if (managedOutputs.has(input.path)) return true;
+  if (input.kind === 'missing-child') {
+    const prefix = `${input.path}/`;
+    for (const output of managedOutputs)
+      if (output.startsWith(prefix)) return true;
+  }
+  return false;
 }

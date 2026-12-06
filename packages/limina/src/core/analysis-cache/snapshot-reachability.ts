@@ -131,6 +131,12 @@ export function currentSnapshotScopes(
   }
   return {
     projectScopes: orderedProjects(scopes),
+    resolveInput(id) {
+      return cache.inputs.records[id];
+    },
+    resolveFile(file) {
+      return cache.files[file];
+    },
     readScope(scope) {
       const keys = scopes.get(scope) ?? {};
       const native = cache.currentScopeRecords(scope, borrowed);

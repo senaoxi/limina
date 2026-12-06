@@ -1,27 +1,18 @@
-import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
-import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { nativeDependencyTarget } from './checker-ownership-fact-qualification';
 import type {
   CheckerDependencyFact,
   CheckerOwnershipPlan,
 } from './checker-ownership-types';
-import { restoreArchivedFact } from './native-archive-facts';
+import { publishDecoded, restoreArchivedFact } from './native-archive-facts';
 
 export interface ArchivedOwnershipFact {
   position: number;
-  fact: Omit<CheckerDependencyFact, 'nativeEvidence'>;
-  request: number;
-  coverage: number | null;
-  obligation: number | null;
+  readonly fact: CheckerDependencyFact;
 }
 
 export interface OwnershipFacts {
   facts: CheckerDependencyFact[];
   readFacts?: () => CheckerDependencyFact[];
-}
-
-function positions<T>(values: readonly T[]): ReadonlyMap<T, number> {
-  return new Map(values.map((value, index) => [value, index]));
 }
 
 function requiresOwnership(fact: CheckerDependencyFact): boolean {
@@ -34,40 +25,21 @@ function requiresOwnership(fact: CheckerDependencyFact): boolean {
   );
 }
 
-export function partitionOwnership(
-  facts: CheckerDependencyFact[],
-  snapshot: NativeEvidenceSnapshot,
-): { active: CheckerDependencyFact[]; archived: ArchivedOwnershipFact[] } {
-  const requests = positions(snapshot.requests.map((row) => row.id));
-  const coverageIndex = positions(snapshot.coverage);
-  const obligations = positions(snapshot.obligations);
+export function partitionOwnership(facts: CheckerDependencyFact[]): {
+  active: CheckerDependencyFact[];
+  archived: ArchivedOwnershipFact[];
+} {
   const archived: ArchivedOwnershipFact[] = [];
   const active: CheckerDependencyFact[] = [];
-  for (const [position, original] of facts.entries()) {
-    const { nativeEvidence, ...fact } = original;
-    if (nativeEvidence === undefined || requiresOwnership(original)) {
-      active.push(original);
-      continue;
-    }
-    const request = requests.get(nativeEvidence.requestId);
-    const coverage =
-      nativeEvidence.coverage && coverageIndex.get(nativeEvidence.coverage);
-    const obligation =
-      nativeEvidence.obligation && obligations.get(nativeEvidence.obligation);
-    if (
-      request === undefined ||
-      coverage === undefined ||
-      obligation === undefined ||
-      snapshot.requests[request]!.origin !== nativeEvidence.origin
-    )
-      active.push(original);
-    else archived.push({ position, fact, request, coverage, obligation });
+  for (const [position, fact] of facts.entries()) {
+    if (fact.nativeEvidence === undefined || requiresOwnership(fact))
+      active.push(fact);
+    else archived.push({ position, fact });
   }
   return { active, archived };
 }
 
 export function expandOwnership(
-  snapshot: NativeEvidenceSnapshot,
   active: readonly CheckerDependencyFact[],
   archived: readonly ArchivedOwnershipFact[],
 ): CheckerDependencyFact[] {
@@ -76,24 +48,17 @@ export function expandOwnership(
   const shared = new WeakMap<object, object>();
   for (const row of archived) {
     while (ordered.length < row.position) ordered.push(active[next++]!);
-    const { id: requestId, origin } = snapshot.requests[row.request]!;
+    const { nativeEvidence, ...fact } = row.fact;
     ordered.push(
       Object.freeze({
-        nativeEvidence: freezeNativeData({
-          requestId,
-          origin,
-          coverage:
-            row.coverage === null ? null : snapshot.coverage[row.coverage]!,
-          obligation:
-            row.obligation === null
-              ? null
-              : snapshot.obligations[row.obligation]!,
-        }),
-        ...restoreArchivedFact(row.fact, shared),
+        nativeEvidence: publishDecoded(nativeEvidence, shared),
+        ...restoreArchivedFact(fact, shared),
       }),
     );
   }
-  return ordered.concat(active.slice(next));
+  const rows = ordered.concat(active.slice(next));
+  Object.freeze(rows);
+  return rows;
 }
 
 const projections = new WeakMap<

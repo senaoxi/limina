@@ -2988,3 +2988,78 @@ console.log(JSON.stringify({ ...result, programs, freshLookups }));`;
   expect(warm.freshLookups).toBeGreaterThan(0);
   expect(graphMeaning(warm.graph)).toEqual(graphMeaning(cold.graph));
 }, 60_000);
+
+it('restores unaffected sibling projects and runs incremental observation when a peer adds or deletes a governed file', () => {
+  const f = fixture({
+    'package-lock.json': defaultFixtureFiles['package-lock.json'],
+  });
+  f.write(
+    'limina.config.mjs',
+    `export default {scope:{source:{include:['packages/*/src/**/*.ts']},checkers:{tsc:{include:['packages/*/tsconfig.json']}}}};`,
+  );
+  f.write(
+    'package.json',
+    JSON.stringify({
+      name: 'workspace',
+      private: true,
+      workspaces: ['packages/*'],
+    }),
+  );
+  for (const name of ['a', 'b']) {
+    f.write(
+      `packages/${name}/package.json`,
+      JSON.stringify({ name: `@test/${name}`, private: true }),
+    );
+    f.write(
+      `packages/${name}/tsconfig.json`,
+      JSON.stringify({
+        compilerOptions: {
+          composite: true,
+          declaration: true,
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          noLib: true,
+          types: [],
+          outDir: 'dist',
+        },
+        include: ['src'],
+      }),
+    );
+  }
+  f.write('packages/a/src/keep.ts', 'export const keep = 1;');
+  f.write('packages/a/src/unused.ts', 'export const unused = 1;');
+  f.write('packages/b/src/b.ts', 'export const b = 1;');
+
+  const run = () =>
+    f.execute<GraphRunResult>('console.log(JSON.stringify(await runCache()));');
+  const cold = () =>
+    f.execute<GraphRunResult>(
+      'console.log(JSON.stringify(await runCache({cache:false})));',
+    );
+
+  const seed = run();
+  expect(cacheCount(seed, 'semanticPrograms')).toBe(2);
+
+  // Add a governed file in packages/a without touching any tsconfig.json.
+  f.write('packages/a/src/added.ts', 'export const added = 1;');
+  const afterAdd = run();
+  expect(graphMeaning(afterAdd.graph)).toEqual(graphMeaning(cold().graph));
+  expect(cacheCount(afterAdd, 'semanticPrograms')).toBe(1);
+  expect(cacheCount(afterAdd, 'restoredContexts')).toBe(1);
+  expect(cacheCount(afterAdd, 'partialContexts')).toBe(1);
+  expect(cacheCount(afterAdd, 'restoredImporters')).toBe(2);
+
+  // Delete an unreferenced governed file in packages/a without touching any tsconfig.json.
+  rmSync(f.file('packages/a/src/unused.ts'));
+  const afterDelete = run();
+  expect(graphMeaning(afterDelete.graph)).toEqual(graphMeaning(cold().graph));
+  expect(cacheCount(afterDelete, 'semanticPrograms')).toBe(1);
+  expect(cacheCount(afterDelete, 'restoredContexts')).toBe(1);
+  expect(cacheCount(afterDelete, 'partialContexts')).toBe(1);
+  expect(cacheCount(afterDelete, 'restoredImporters')).toBe(1);
+
+  // Next unchanged run restores both packages with 0 Programs.
+  const settled = run();
+  expectRestoredFacts(settled);
+  expect(cacheCount(settled, 'semanticPrograms')).toBe(0);
+}, 60_000);

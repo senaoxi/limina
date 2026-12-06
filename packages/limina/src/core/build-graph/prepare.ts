@@ -403,7 +403,7 @@ export function prepareProducerBuildPlan(
     if (workflowMode() === 'active') inputs.compact();
     retainGraphExecutionInputs(graph, inputs);
     return graph;
-  });
+  }, options.coreAnalysisWork);
 }
 
 function observeCorePreparation<T extends PreparedTsconfigGraph>(

@@ -247,6 +247,12 @@ const moduleResolutionSchema = z.object({
   result: vueModuleResultSchema,
   targetOwners: texts.nullable(),
 });
+const declarationCoverageSchema = z.object({
+  allowed: z.boolean(),
+  state: z.enum(['uncovered', 'unavailable', 'unique', 'ambiguous']),
+  completeness: z.enum(['complete', 'incomplete']),
+  members: texts,
+});
 export const vueContextSchema: z.ZodType<unknown> = z.object({
   adapter: z.literal(VUE_ANALYSIS_ADAPTER),
   project: z.strictObject({
@@ -258,6 +264,7 @@ export const vueContextSchema: z.ZodType<unknown> = z.object({
   environment: typeEnvironmentSchema,
   members: texts,
   generated: z.record(text, text),
+  declarationCoverage: z.record(text, declarationCoverageSchema),
   queryIds: texts,
   queries: z.record(text, querySchema),
   moduleResolutions: z.record(text, moduleResolutionSchema),

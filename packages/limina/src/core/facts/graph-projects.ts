@@ -66,7 +66,6 @@ export async function visitGraphProjectDependencies(
     },
     generatedGraph.sourceConfigCoverage,
   );
-  let isArchived: boolean;
   async function visitProject(project: ProjectInfo): Promise<void> {
     const owner = workspaceLookup.findOwnerForFile(project.configPath);
     const packageRootDirectory = owner?.directory ?? options.rootDir;
@@ -98,26 +97,27 @@ export async function visitGraphProjectDependencies(
     try {
       visit({ declaration: declarationFacts, project, runtime });
     } finally {
-      isArchived =
+      if (
         unit !== undefined &&
         'dtsConfigPath' in unit.buildProjection &&
         unit.buildProjection.dtsConfigPath === project.configPath &&
-        unit.configPath === project.resolverConfigPath &&
+        unit.configPath === project.resolverConfigPath
+      ) {
         withProjectEvidence(providers.projectDependencies, () =>
           archiveNativeProjectContext(
             { ...declarationRequest, caches: providers.projectDependencies },
             nativeEvidence,
           ),
-        ) !== undefined;
+        );
+      }
     }
   }
   for (const project of projects) {
-    isArchived = false;
     try {
       await visitProject(project);
     } finally {
-      // WeakRefs keep new targets alive until the current event-loop turn ends.
-      if (isArchived) await setImmediate();
+      // Yield between projects so WeakRefs release and parallel tasks stay responsive.
+      await setImmediate();
     }
   }
 }

@@ -930,7 +930,7 @@ describe('persistent Vue and mixed graph analysis', () => {
     );
     expect(initialResolution?.failedLookupLocations).toContain(preferred);
     expect(initialResolution?.inputs).toContainEqual(
-      expect.objectContaining({ path: preferred, kind: 'file' }),
+      expect.objectContaining({ path: preferred, kind: 'missing-child' }),
     );
 
     f.write('vue/preferred/value.d.ts', 'export declare const shared: 2;');
@@ -1211,3 +1211,23 @@ it.each([
     expect(generatedReferences(f, warm)).toEqual(expected);
   },
 );
+
+it('restores an unaffected Vue project without rebuilding its Program when a sibling TypeScript package adds or deletes a governed file', () => {
+  const f = crossProjectFixture({ noLib: true });
+  const cold = f.run();
+  expectCold(cold);
+
+  f.write('native/src/added.ts', 'export const added = 1;');
+  const afterAdd = f.run();
+  expect(afterAdd.passed).toBe(true);
+  expect(afterAdd.vuePrograms).toBe(0);
+  expect(cacheMetric(afterAdd, 'restoredVueContexts')).toBeGreaterThan(0);
+  expect(afterAdd.graph).toEqual(f.run({ force: true }).graph);
+
+  rmSync(f.path('native/src/added.ts'));
+  const afterDelete = f.run();
+  expect(afterDelete.passed).toBe(true);
+  expect(afterDelete.vuePrograms).toBe(0);
+  expect(cacheMetric(afterDelete, 'restoredVueContexts')).toBeGreaterThan(0);
+  expect(afterDelete.graph).toEqual(cold.graph);
+}, 60_000);

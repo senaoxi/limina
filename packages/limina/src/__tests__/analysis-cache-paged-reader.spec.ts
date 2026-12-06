@@ -33,7 +33,7 @@ function stored(
   blocks = [...encodeAnalysisBlocks(snapshot)],
 ) {
   const disk = new Map(
-    blocks.map(({ reference, text }) => [reference.digest, Buffer.from(text)]),
+    blocks.map(({ reference, bytes }) => [reference.digest, bytes]),
   );
   const index = {
     header: snapshot.header,

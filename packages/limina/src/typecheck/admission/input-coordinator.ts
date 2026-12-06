@@ -31,6 +31,10 @@ export class ExecutionInputCoordinator {
   readonly #preflight: LiminaPreflightManager;
   #snapshot: string;
   readonly #baselines = new Map<string, ExecutionInputScope>();
+  readonly #scopes = new Map<
+    string,
+    { closure: ExecutionReferenceClosure; inputs: ExecutionInputScope }
+  >();
   readonly #writes = new Set<string>();
   readonly #outputObservations = new Map<
     string,
@@ -49,13 +53,17 @@ export class ExecutionInputCoordinator {
     this.#original = graph;
     this.#snapshot = preflight.run.snapshotToken;
   }
-  #scope(target: TypecheckTarget, graph = this.#graph) {
+  #scope(target: TypecheckTarget, graph = this.#graph, shouldRefresh = false) {
+    if (!shouldRefresh && graph === this.#graph) {
+      const cached = this.#scopes.get(target.id);
+      if (cached !== undefined) return cached;
+    }
     const closure = collectExecutionReferenceClosure(
       graph,
       target,
       this.#preflight.config,
     );
-    return {
+    const entry = {
       closure,
       inputs: graphExecutionInputScope(graph, closure.configs, {
         paths: closure.inputs,
@@ -63,6 +71,8 @@ export class ExecutionInputCoordinator {
         executedConfigs: closure.executedConfigs,
       }),
     };
+    if (graph === this.#graph) this.#scopes.set(target.id, entry);
+    return entry;
   }
   #baseline(target: TypecheckTarget): ExecutionInputScope {
     const scope =
@@ -93,6 +103,7 @@ export class ExecutionInputCoordinator {
     this.#graph = (
       await this.#preflight.refreshAfterManagedOutputs(this.#graph.purpose)
     ).graph;
+    this.#scopes.clear();
     this.#snapshot = this.#preflight.run.snapshotToken;
     this.#validation.invalidate();
   }
@@ -108,6 +119,7 @@ export class ExecutionInputCoordinator {
     const baseline = this.#baseline(target);
     const replay = this.#validation.read();
     await baseline.assertStable(this.#writes, replay);
+    if (this.#graph === this.#original && this.#writes.size === 0) return;
     if (await isExecutionScopeStable(this.#scope(target).inputs, replay))
       return;
     await this.#handoff(target, baseline);
@@ -244,8 +256,17 @@ export class ExecutionInputCoordinator {
     shouldRefresh = false,
   ): Promise<ExecutionReferenceClosure> {
     const replay = this.#validation.read(shouldRefresh);
+    if (this.#graph === this.#original && this.#writes.size === 0) {
+      const { closure, inputs } = this.#scope(
+        target,
+        this.#graph,
+        shouldRefresh,
+      );
+      await inputs.assertStable(undefined, replay);
+      return closure;
+    }
     await this.#baseline(target).assertStable(this.#writes, replay);
-    const { closure, inputs } = this.#scope(target);
+    const { closure, inputs } = this.#scope(target, this.#graph, shouldRefresh);
     await inputs.assertStable(undefined, replay);
     return closure;
   }

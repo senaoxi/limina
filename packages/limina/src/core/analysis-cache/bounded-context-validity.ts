@@ -81,28 +81,32 @@ function hasConsistentBoundedProof(
 ): boolean {
   const snapshot = record.native!.snapshot;
   const context = snapshot.contexts[0]!;
-  const contextFingerprint = nativeFingerprint(context);
-  return [
-    record.project.admissionMode === 'coverage-bounded',
-    hasBoundPathSelections(snapshot),
-    !record.complete || hasCompletedCollection(record),
-    hasCompleteResolutions(record),
-    context.id ===
+  if (
+    record.project.admissionMode !== 'coverage-bounded' ||
+    context.authority.phase !== record.project.analysisBinding?.phase ||
+    (record.complete && !hasCompletedCollection(record)) ||
+    !hasCompleteResolutions(record) ||
+    !hasBoundPathSelections(snapshot) ||
+    context.id !==
       nativeFingerprint([
         context.inputs,
         context.epoch,
         context.collectionId,
         context.authority,
-      ]),
-    context.authority.phase === record.project.analysisBinding?.phase,
-    hasMatchingProjectInputs(record, context),
+      ]) ||
+    !hasMatchingProjectInputs(record, context)
+  )
+    return false;
+  let contextFingerprint: string | undefined;
+  return (
     snapshot.requests.every(
       (request) =>
         request.consumerContextId === context.id &&
-        nativeFingerprint(request.origin.context) === contextFingerprint,
-    ),
-    hasBoundObligations(record, context, index),
-  ].every(Boolean);
+        (request.origin.context === context ||
+          nativeFingerprint(request.origin.context) ===
+            (contextFingerprint ??= nativeFingerprint(context))),
+    ) && hasBoundObligations(record, context, index)
+  );
 }
 
 function hasCompletedCollection(record: NativeContextRecord): boolean {
@@ -198,14 +202,17 @@ function hasMatchingFactEvidence(
   const { evidence, request, resolution, fact } = input;
   const expectedCoverage =
     resolution.target === null ? null : index.coverage(resolution.target);
-  return [
-    nativeFingerprint(request.origin) === nativeFingerprint(evidence.origin),
-    hasMatchingResolvedTarget(resolution, fact),
-    nativeFingerprint(evidence.coverage) ===
-      nativeFingerprint(expectedCoverage),
-    hasMatchingObligation(index, evidence),
-    hasProvenReferenceRequirement(fact),
-  ].every(Boolean);
+  return (
+    hasMatchingResolvedTarget(resolution, fact) &&
+    (request.origin === evidence.origin ||
+      nativeFingerprint(request.origin) ===
+        nativeFingerprint(evidence.origin)) &&
+    (evidence.coverage === expectedCoverage ||
+      nativeFingerprint(evidence.coverage) ===
+        nativeFingerprint(expectedCoverage)) &&
+    hasMatchingObligation(index, evidence) &&
+    hasProvenReferenceRequirement(fact)
+  );
 }
 
 function hasProvenReferenceRequirement(fact: NativeDependencyFact): boolean {
@@ -213,10 +220,11 @@ function hasProvenReferenceRequirement(fact: NativeDependencyFact): boolean {
   const isRequired =
     obligation !== null &&
     summarizeCompilationObligation(obligation) === 'required';
-  const expected = isRequired ? requiredReference(fact) : null;
-  return (
-    nativeFingerprint(fact.referenceRequirement) === nativeFingerprint(expected)
-  );
+  return isRequired
+    ? fact.referenceRequirement !== null &&
+        nativeFingerprint(fact.referenceRequirement) ===
+          nativeFingerprint(requiredReference(fact))
+    : fact.referenceRequirement === null;
 }
 
 function requiredReference(fact: NativeDependencyFact) {
@@ -244,5 +252,8 @@ function hasMatchingObligation(
   evidence: NonNullable<NativeDependencyFact['nativeEvidence']>,
 ): boolean {
   const expected = index.obligations.get(evidence.requestId) ?? null;
-  return nativeFingerprint(expected) === nativeFingerprint(evidence.obligation);
+  return (
+    expected === evidence.obligation ||
+    nativeFingerprint(expected) === nativeFingerprint(evidence.obligation)
+  );
 }

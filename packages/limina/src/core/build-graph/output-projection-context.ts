@@ -1,5 +1,6 @@
 import { isNativeTypeScriptProjectInput } from '#checkers';
 import { analysisHash } from '#utils/analysis-hash';
+import { normalizeAbsolutePath } from '#utils/path';
 import ts from 'typescript';
 import { configInputIdentity } from '../tsconfig/input-identity';
 import { createWorkspaceSourceBoundaryFromProjects } from '../typescript-semantic';
@@ -52,12 +53,13 @@ export function outputSemanticProject(
   const stagedOutputIdentity =
     project.semanticAuthority.family === 'typescript'
       ? analysisHash({
-          files:
-            virtualFiles === staged.files
-              ? staged.identity
-              : configInputIdentity(virtualFiles),
+          files: stagedOutputConfigIdentity(
+            configPath,
+            parsed,
+            virtualFiles,
+            project.virtualFiles,
+          ),
           roots: parsed.fileNames.filter(isNativeTypeScriptProjectInput),
-          coverage: workspaceSourceBoundary.identity,
         })
       : undefined;
   return {
@@ -75,4 +77,52 @@ export function outputSemanticProject(
     workspaceSourceBoundary,
     stagedOutputIdentity,
   };
+}
+
+function stagedOutputConfigIdentity(
+  configPath: string,
+  parsed: ts.ParsedCommandLine,
+  virtualFiles: ReadonlyMap<string, string>,
+  callerOverlay: ReadonlyMap<string, string> | undefined,
+): string | undefined {
+  const scoped = new Map<string, string>();
+  if (callerOverlay !== undefined)
+    for (const [file, content] of callerOverlay) scoped.set(file, content);
+  const visited = new Set<string>();
+  const queue: { path: string; commandLine?: ts.ParsedCommandLine }[] = [
+    { path: configPath, commandLine: parsed },
+  ];
+  while (queue.length > 0) {
+    const next = queue.pop()!;
+    const normalized = normalizeAbsolutePath(next.path);
+    if (visited.has(normalized)) continue;
+    visited.add(normalized);
+    const content = virtualFiles.get(normalized);
+    if (content !== undefined) scoped.set(normalized, content);
+    const commandLine =
+      next.commandLine ??
+      (content === undefined
+        ? undefined
+        : parseTypeScriptProjectConfig({
+            configPath: normalized,
+            virtualFiles,
+            tsModule: ts,
+          }));
+    if (commandLine === undefined) continue;
+    const configFile = commandLine.options.configFile as
+      | ts.TsConfigSourceFile
+      | undefined;
+    const extendedSourceFiles = configFile?.extendedSourceFiles ?? [];
+    for (const extended of extendedSourceFiles) {
+      const normalizedExtended = normalizeAbsolutePath(extended);
+      const extendedContent = virtualFiles.get(normalizedExtended);
+      if (extendedContent !== undefined)
+        scoped.set(normalizedExtended, extendedContent);
+    }
+    const projectReferences = commandLine.projectReferences ?? [];
+    for (const reference of projectReferences) {
+      queue.push({ path: ts.resolveProjectReferencePath(reference) });
+    }
+  }
+  return configInputIdentity(scoped);
 }

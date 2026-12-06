@@ -5,7 +5,7 @@ import {
   nativeAnalysisContexts,
   nativeAnalysisInputReceipt,
   nativeEvidenceEntries,
-  nativeQueries,
+  nativeSummary,
 } from '../build-graph/native-analysis-payload';
 import type { OutputProjectionReceipt } from '../build-graph/output-projection';
 import type { PreparedTsconfigGraph } from '../build-graph/types';
@@ -210,7 +210,7 @@ function requireUnrelatedEntry(
   entry: NativeAnalysisEvidence,
   configs: ReadonlySet<string>,
 ): EpochInputs[] {
-  if (nativeQueries.hasObligations(entry, configs))
+  if (nativeSummary.hasObligations(entry, configs))
     throw new Error(
       'Necessary Native context input observations are unavailable.',
     );

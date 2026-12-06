@@ -2,9 +2,13 @@ import { createHash } from 'node:crypto';
 
 const trueVersion = hashJson('true');
 const falseVersion = hashJson('false');
+const nullVersion = hashJson('null');
+const undefinedVersion = hashJson('undefined');
 const stringChunkSize = 64 * 1024;
 
 export function analysisHash(value: unknown): string {
+  if (value === null) return nullVersion;
+  if (value === undefined) return undefinedVersion;
   if (typeof value === 'boolean') return value ? trueVersion : falseVersion;
   if (typeof value === 'string' && value.length > stringChunkSize) {
     const hash = createHash('sha256').update('"');

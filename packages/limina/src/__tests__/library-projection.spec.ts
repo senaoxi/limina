@@ -18,6 +18,7 @@ import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
+import { assertExecutionLibraryProjections } from '../core/build-graph/library-projection';
 import { collectLibrarySelections } from '../core/typescript-semantic/library-selection';
 import { LiminaPreflightManager } from '../preflight';
 import { runCheckerBuildImpl } from '../typecheck/checker/build-runner';
@@ -437,6 +438,34 @@ it('refuses a modified library forwarding manifest before launching the Checker'
     expect(result.passed).toBe(false);
     expect(result.failureKind).toBe('execution-admission');
     expect(result.targetResults).toEqual([]);
+  } finally {
+    manager.dispose();
+  }
+});
+
+it('validates execution library projections via the preparation catalog without spawning compiler Programs when libReplacement is inactive', async () => {
+  const input = fixture({ libReplacement: false });
+  const manager = new LiminaPreflightManager({ config: input.config });
+  try {
+    await manager.ensureGeneratedArtifactsMaterialized();
+    const graph = await manager.ensureGeneratedGraph();
+    const generatedConfigs = new Set(
+      (graph.libraryProjections ?? []).map(
+        (receipt) => receipt.generatedConfig,
+      ),
+    );
+    expect(generatedConfigs.size).toBeGreaterThan(0);
+    const observer = new AnalysisObserver(
+      'execution-library-check',
+      performance.now(),
+    );
+    runWithProfile(observer, () => {
+      assertExecutionLibraryProjections(graph, generatedConfigs);
+    });
+    const programs = observer
+      .snapshot()
+      .work.filter(({ op }) => op === 'library-selection-program-create');
+    expect(programs).toHaveLength(0);
   } finally {
     manager.dispose();
   }

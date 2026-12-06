@@ -13,6 +13,7 @@ const emptyLinks = Object.freeze([]);
 interface BindingRound {
   ancestors: Map<string, LinkBindings>;
   leaves?: Map<string, string | readonly unknown[]>;
+  leafHashes?: Map<string, string>;
 }
 const bindingRounds = new AsyncLocalStorage<BindingRound>();
 
@@ -27,6 +28,7 @@ export class PathBindingReplay {
     this.#round = {
       ancestors: new Map(),
       leaves: options.reuseLeafBindings ? new Map() : undefined,
+      leafHashes: options.reuseLeafBindings ? new Map() : undefined,
     };
     this.#physical = options.reuseLeafBindings
       ? new PhysicalFileReplay()
@@ -138,4 +140,16 @@ export function pathBinding(file: string): unknown {
     leaves.set(file, canCompact ? physical[0] : value);
   }
   return value;
+}
+
+export function pathBindingHash(
+  file: string,
+  hash: (value: unknown) => string,
+): string {
+  const hashes = bindingRounds.getStore()?.leafHashes;
+  const cached = hashes?.get(file);
+  if (cached !== undefined) return cached;
+  const digest = hash(pathBinding(file));
+  hashes?.set(file, digest);
+  return digest;
 }

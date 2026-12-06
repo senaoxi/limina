@@ -53,6 +53,11 @@ interface CandidateCompletenessSeal {
   readonly handoff?: SvelteHandoffSeal;
 }
 
+type PageInventory = Omit<
+  CandidateCompletenessSeal,
+  'activity' | 'requestOwners'
+>;
+
 const candidates = new WeakMap<CandidateBuildPlan, CandidateCompletenessSeal>();
 const graphs = new WeakMap<PreparedTsconfigGraph, DependencyAnalysisResult>();
 const graphPlans = new WeakMap<ArtifactPlan, PreparedTsconfigGraph>();
@@ -78,23 +83,32 @@ export async function sealCandidateCompleteness(
       const candidate = analysis.candidate!;
       candidates.delete(candidate);
       preparations.delete(state);
-      const seal = collectCandidateSeal(state, receipt, candidate);
-      if (
-        (await areVerifiedPages(analysis, seal, seal.scope)) &&
-        hasCurrentFrameworkWork(seal.source) &&
-        hasCurrentSupplementalWork(
-          seal.source,
-          analysis.supplementalAssessments,
-        )
-      ) {
-        if (
-          workflowMode() === 'active' &&
-          sealCompilationProjection(candidate) === undefined
-        )
-          throw new Error('The candidate compilation projection is missing.');
-        candidates.set(candidate, seal);
-        preparations.set(state, candidate);
-      } else
+      const inventory = collectCandidatePages(state, receipt, candidate);
+      const isVerified = await areVerifiedPages(
+        analysis,
+        inventory,
+        inventory.scope,
+        'candidate',
+        () => {
+          if (
+            !hasCurrentFrameworkWork(inventory.source) ||
+            !hasCurrentSupplementalWork(
+              inventory.source,
+              analysis.supplementalAssessments,
+            )
+          )
+            return false;
+          if (
+            workflowMode() === 'active' &&
+            sealCompilationProjection(candidate) === undefined
+          )
+            throw new Error('The candidate compilation projection is missing.');
+          candidates.set(candidate, bindActivity(inventory));
+          preparations.set(state, candidate);
+          return true;
+        },
+      );
+      if (!isVerified)
         reason =
           'Evidence pages do not match the required source and output work.';
     } catch (error) {
@@ -105,11 +119,11 @@ export async function sealCandidateCompleteness(
   return reason;
 }
 
-function collectCandidateSeal(
+function collectCandidatePages(
   state: GeneratedGraphPreparationState,
   receipt: ProducerBuildReceipt | undefined,
   candidate: CandidateBuildPlan,
-): CandidateCompletenessSeal {
+): PageInventory {
   const analysis = state.dependencyAnalysis;
   const source = sourceCompletenessSeal(analysis);
   if (
@@ -170,13 +184,6 @@ function collectCandidateSeal(
       .flatMap((work) => (work === null ? [] : [work.page])),
     ...observedChecks.values().toArray().flat(),
   ];
-  const requestOwners = compilationRequestOwners(analysis, checkOwners);
-  if (
-    (analysis.inactiveDeclarationRequests ?? []).some(
-      (id) => !requestOwners.has(id),
-    )
-  )
-    throw new Error('Inactive request ownership is unavailable.');
   return {
     analysis,
     source,
@@ -193,33 +200,50 @@ function collectCandidateSeal(
     candidateDigest: analysisHash(candidate),
     outputReceipts,
     mappingReceipts,
+    handoff,
+  };
+}
+
+function bindActivity(inventory: PageInventory): CandidateCompletenessSeal {
+  const { analysis, checkOwners, source } = inventory;
+  const requestOwners = compilationRequestOwners(analysis, checkOwners);
+  if (
+    (analysis.inactiveDeclarationRequests ?? []).some(
+      (id) => !requestOwners.has(id),
+    )
+  )
+    throw new Error('Inactive request ownership is unavailable.');
+  return {
+    ...inventory,
+    requestOwners,
     activity: new Map(
-      manifest.sources.map(({ configPath }) => [
+      source.topology.sources.map(({ configPath }) => [
         configPath,
         compilationActivityDigest(analysis, requestOwners, configPath),
       ]),
     ),
-    requestOwners,
-    handoff,
   };
 }
 
 async function areVerifiedPages(
   analysis: DependencyAnalysisResult,
-  seal: CandidateCompletenessSeal,
+  seal: PageInventory,
   scope: ReadonlySet<string>,
-  purpose: 'candidate' | 'execution' = 'candidate',
+  purpose: 'candidate' | 'execution',
+  isValid: () => boolean,
 ): Promise<boolean> {
   const pages = pagesInScope(seal, scope);
-  return seal.source.reader.verify({ pages, purpose }, (view) =>
-    areRequiredPagesPresent(analysis, seal, pages, scope, (page, entry) =>
-      view.matches(page, entry),
-    ),
+  return seal.source.reader.verify(
+    { pages, purpose },
+    (view) =>
+      areRequiredPagesPresent(analysis, seal, pages, scope, (page, entry) =>
+        view.matches(page, entry),
+      ) && isValid(),
   );
 }
 
 function evidenceEndpoint(
-  seal: CandidateCompletenessSeal,
+  seal: PageInventory,
   input: { config: string; sourceConfig?: string },
 ): string {
   return input.sourceConfig !== undefined &&
@@ -229,7 +253,7 @@ function evidenceEndpoint(
 }
 
 function pagesInScope(
-  seal: CandidateCompletenessSeal,
+  seal: PageInventory,
   scope: ReadonlySet<string>,
 ): EvidencePage[] {
   return seal.pages.filter((page) =>
@@ -239,7 +263,7 @@ function pagesInScope(
 
 function areRequiredPagesPresent(
   analysis: DependencyAnalysisResult,
-  seal: CandidateCompletenessSeal,
+  seal: PageInventory,
   pages: readonly EvidencePage[],
   scope: ReadonlySet<string>,
   isBound: (page: EvidencePage, entry: NativeAnalysisEvidence) => boolean,
@@ -364,6 +388,7 @@ export async function isExecutionComplete(
   graph: PreparedTsconfigGraph,
   closure: ExecutionClosure,
   invocation: Invocation,
+  onVerified?: () => undefined,
 ): Promise<boolean> {
   executionProofs.delete(closure);
   const analysis = graphs.get(graph);
@@ -383,55 +408,50 @@ export async function isExecutionComplete(
     return false;
   try {
     const scope = executionScope(graph, seal, closure, invocation);
-    if (
-      scope === undefined ||
-      !areActivitiesCurrent(analysis, seal, scope) ||
-      !areEndpointReceiptsCurrent(graph, analysis, seal, scope, closure)
-    )
-      return false;
+    if (scope === undefined) return false;
     const closureFingerprint = executionClosureDigest(closure);
     const invocationDigest = analysisHash(invocation);
-    const isComplete = await areVerifiedPages(
-      analysis,
-      seal,
-      scope,
-      'execution',
-    );
-    if (
-      !isComplete ||
-      sourceCompletenessSeal(analysis) !== seal.source ||
-      seal.source.coverageVersion !==
-        graph.sourceConfigCoverage?.inputVersion ||
-      freezeSourceTopology(graph.ownershipPlan) !== seal.source.topology ||
-      !hasCurrentFrameworkWork(seal.source, scope) ||
-      !hasCurrentSupplementalWork(
-        seal.source,
-        analysis.supplementalAssessments,
-        scope,
-      ) ||
-      graph.dependencyAnalysis !== analysis ||
-      analysis.candidate !== candidate ||
-      closureFingerprint !== executionClosureDigest(closure) ||
-      invocationDigest !== analysisHash(invocation)
-    )
-      return false;
-    if (workflowMode() === 'active') {
-      executionProofs.set(
-        closure,
-        Object.freeze({
-          graph,
-          invocation,
-          analysis,
-          original: candidate,
-          invocationDigest,
+    return await areVerifiedPages(analysis, seal, scope, 'execution', () => {
+      if (
+        seal.candidateDigest !== analysisHash(candidate) ||
+        !areActivitiesCurrent(analysis, seal, scope) ||
+        !areEndpointReceiptsCurrent(graph, analysis, seal, scope, closure) ||
+        sourceCompletenessSeal(analysis) !== seal.source ||
+        seal.source.coverageVersion !==
+          graph.sourceConfigCoverage?.inputVersion ||
+        freezeSourceTopology(graph.ownershipPlan) !== seal.source.topology ||
+        !hasCurrentFrameworkWork(seal.source, scope) ||
+        !hasCurrentSupplementalWork(
+          seal.source,
+          analysis.supplementalAssessments,
           scope,
-          configs: new Set(closure.configs),
-          closureDigest: closureFingerprint,
-        }),
-      );
-    }
-    return true;
+        ) ||
+        graph.dependencyAnalysis !== analysis ||
+        analysis.candidate !== candidate ||
+        closureFingerprint !== executionClosureDigest(closure) ||
+        invocationDigest !== analysisHash(invocation)
+      )
+        return false;
+      if (workflowMode() === 'active') {
+        executionProofs.set(
+          closure,
+          Object.freeze({
+            graph,
+            invocation,
+            analysis,
+            original: candidate,
+            invocationDigest,
+            scope,
+            configs: new Set(closure.configs),
+            closureDigest: closureFingerprint,
+          }),
+        );
+      }
+      onVerified?.();
+      return true;
+    });
   } catch {
+    executionProofs.delete(closure);
     return false;
   }
 }

@@ -58,6 +58,14 @@ import { observeNativeIssuance } from './helpers/issued-observation';
 import { createFixturePathResolver } from './helpers/path';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
 
+function expectArchivedProjection(actual: unknown, issued: unknown): void {
+  expect(issued).toBeDefined();
+  expect(actual).toEqual(issued);
+  expect(Object.isFrozen(actual)).toBe(true);
+  if (workflowMode() === 'active') expect(actual).not.toBe(issued);
+  else expect(actual).toBe(issued);
+}
+
 const observed = observeNativeIssuance();
 
 function createWorkspaceFixture(
@@ -331,8 +339,8 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       );
       expect(rows).toHaveLength(relations.length);
       for (const [index, row] of rows.entries()) {
-        expect(row.file).toBe(relations[index]!.file);
-        expect(row.requestIds).toBe(relations[index]!.requestIds);
+        expectArchivedProjection(row.file, relations[index]!.file);
+        expectArchivedProjection(row.requestIds, relations[index]!.requestIds);
       }
       expect(Object.isFrozen(rows)).toBe(true);
       expect(evidence.declarations).toBe(rows);
@@ -443,10 +451,14 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
           ({ snapshot }) =>
             snapshot.contexts[0]?.id === binding.origin.context.id,
         )!.snapshot;
-      expect(
+      expectArchivedProjection(
+        binding.origin,
         proof.requests.find(({ id }) => id === binding.requestId)?.origin,
-      ).toBe(binding.origin);
-      expect(proof.obligations).toContain(binding.obligation);
+      );
+      expectArchivedProjection(
+        binding.obligation,
+        proof.obligations.find((row) => row.id === binding.obligation?.id),
+      );
       expect(graph.ownershipPlan.dependencyFacts).toBe(facts);
     } finally {
       providers.dispose();
@@ -790,7 +802,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         [
           {
             scope: null,
-            kind: 'facts',
+            kind: 'ledger',
             digest: activeDigest,
             bytes: Buffer.byteLength('active-payload'),
           },
@@ -937,7 +949,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     const storedBlocks = new Map<string, Buffer>();
     const references = [];
     for (const block of encodeAnalysisBlocks(snapshot)) {
-      storedBlocks.set(block.reference.digest, Buffer.from(block.text, 'utf8'));
+      storedBlocks.set(block.reference.digest, block.bytes);
       references.push(block.reference);
     }
 
@@ -1791,16 +1803,27 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       });
       const indexWith = withParents.program.getSourceFile(indexFile)!;
       expect(indexWith.endOfFileToken.parent).toBe(indexWith);
-      const defaultLibrary = withParents.program.getSourceFile(
-        ts.getDefaultLibFilePath(project.options),
-      );
-      expect(defaultLibrary).toBeDefined();
-      expect(defaultLibrary!.endOfFileToken.parent).toBeUndefined();
+      expect(
+        withParents.program.getSourceFile(
+          ts.getDefaultLibFilePath(project.options),
+        ),
+      ).toBeUndefined();
       const externalLibrary = withParents.program.getSourceFile(
         fixture.path('packages/a/node_modules/ext-pkg/index.d.ts'),
       );
       expect(externalLibrary).toBeDefined();
       expect(externalLibrary!.endOfFileToken.parent).toBeUndefined();
+
+      const typeEvidenceWithParents = new NativeObservationAdapter({
+        ...inputs,
+        collectSyntaxParents: true,
+        profileRole: 'type-evidence',
+      });
+      const defaultLibrary = typeEvidenceWithParents.program.getSourceFile(
+        ts.getDefaultLibFilePath(project.options),
+      );
+      expect(defaultLibrary).toBeDefined();
+      expect(defaultLibrary!.endOfFileToken.parent).toBeUndefined();
 
       const facts = extractFileDependencyFacts(
         indexFile,

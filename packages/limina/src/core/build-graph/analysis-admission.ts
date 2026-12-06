@@ -15,7 +15,7 @@ import { assessDeclarationContexts } from './declaration-context-admission';
 import { joinEvidenceDiagnostics } from './diagnostic-budget';
 import {
   nativeEvidenceEntries,
-  nativeQueries,
+  nativeSummary,
   requiresNativeObligationCheck,
 } from './native-analysis-payload';
 import { pendingReferenceValidation } from './reference-validation';
@@ -183,7 +183,7 @@ function assessObservedPrerequisites(
   };
   for (const evidence of evidenceEntries)
     if (requiresNativeObligationCheck(evidence, configs))
-      nativeQueries.assess(evidence, candidate, result);
+      nativeSummary.assess(evidence, candidate, result);
   const assessments = analysis.supplementalAssessments ?? [];
   for (const assessment of assessments) {
     if (!configs.has(assessment.obligation.consumerConfigId)) continue;

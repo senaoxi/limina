@@ -17,6 +17,7 @@ import {
 import { projectDependencyFactsKey } from '../project-dependencies/semantic-facts';
 import { isNodeModulesPath } from '../workspace/lookup/shared';
 import {
+  expandOwnership,
   lockedOwnershipFacts,
   type OwnershipFacts,
   partitionOwnership,
@@ -25,7 +26,7 @@ import type { CheckerDependencyFact } from './checker-ownership-types';
 import { collectionGeneration } from './collection-generation';
 import { bindEvidenceOwner } from './evidence-reader';
 import { archiveNativeAnalysisEntry } from './native-analysis-evidence';
-import { nativeQueries, residentSourceSlots } from './native-analysis-payload';
+import { residentSourceSlots } from './native-analysis-payload';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 
 export function archiveLockedSource(
@@ -46,7 +47,7 @@ export function archiveLockedSource(
   const key = projectDependencyFactsKey(request);
   if (memo.get(key)?.facts !== collection) return undefined;
   const { active, archived } = currentEvidenceSpool()
-    ? partitionOwnership(ownership, snapshot)
+    ? partitionOwnership(ownership)
     : { active: ownership, archived: [] };
   const aliases: unknown[] = [];
   for (const { nativeEvidence, supplementalAssessment } of active)
@@ -82,8 +83,7 @@ export function archiveLockedSource(
   if (readOwnership)
     return {
       facts: active,
-      readFacts: () =>
-        nativeQueries.ownership(archivedEvidence, active, readOwnership()),
+      readFacts: () => expandOwnership(active, readOwnership()),
     };
   return undefined;
 }

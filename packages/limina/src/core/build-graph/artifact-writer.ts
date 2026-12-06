@@ -67,23 +67,38 @@ export async function writeGeneratedJson(options: {
   });
 }
 
+export function recordGeneratedContent(options: {
+  context: GeneratedGraphWriteContext;
+  filePath: string;
+  content: string;
+  status: 'create' | 'unchanged' | 'update';
+}): void {
+  const { context, filePath, content, status } = options;
+  const artifact = createGeneratedArtifact(filePath, content);
+  context.expectedFiles.add(filePath);
+  context.files.set(filePath, content);
+  context.changes.push({ artifact, status });
+  if (status !== 'unchanged') {
+    context.changed = true;
+  }
+}
+
 export async function writeGeneratedContent(options: {
   context: GeneratedGraphWriteContext;
   filePath: string;
   content: string;
 }): Promise<void> {
   const content = options.content;
-  const artifact = createGeneratedArtifact(options.filePath, content);
-  options.context.expectedFiles.add(options.filePath);
-  options.context.files.set(options.filePath, content);
   const status = await getArtifactWriteStatus({
     content,
     filePath: options.filePath,
   });
-  options.context.changes.push({ artifact, status });
-  if (status !== 'unchanged') {
-    options.context.changed = true;
-  }
+  recordGeneratedContent({
+    context: options.context,
+    filePath: options.filePath,
+    content,
+    status,
+  });
 }
 
 function readGeneratedByteSource(source: BoundArtifactByteSource): string {

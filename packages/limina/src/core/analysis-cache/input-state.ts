@@ -22,8 +22,10 @@ import {
   directoryObservation,
   packageManifestState,
   pathBinding,
+  pathBindingHash,
 } from './directory-fingerprint';
 import { analysisHash } from './identity';
+import { readMissingChildVersion } from './negative-probe';
 import { typePackageInventory } from './package-inputs';
 import { physicalEntry } from './physical-entry';
 
@@ -89,7 +91,12 @@ function readVersioned(options: InputReadOptions): AnalysisInput {
   return {
     path: options.path,
     kind: options.kind,
-    version: analysisHash(readStructural(options.path, options.kind)),
+    version:
+      options.kind === 'missing-child'
+        ? readMissingChildVersion(options.path)
+        : options.kind === 'binding'
+          ? pathBindingHash(options.path, analysisHash)
+          : analysisHash(readStructural(options.path, options.kind)),
   };
 }
 export function readInput(options: InputReadOptions): AnalysisInput {

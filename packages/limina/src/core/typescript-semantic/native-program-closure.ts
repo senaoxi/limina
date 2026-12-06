@@ -57,6 +57,7 @@ export function createBoundedProgramClosure(
     compiler,
     frontier,
     failures: { contextId: context.id, failures },
+    skipBuiltInLibraries: options.profileRole !== 'type-evidence',
   });
   let requests: NativeProgramRequests;
   let program: NativeObservedProgram;
@@ -138,7 +139,10 @@ export function createBoundedProgramClosure(
     // are actual Compiler inventory targets, not filesystem pre-scan grants.
     for (const { request, resolution } of requests.entries)
       if (request.channel === 'library')
-        loads.grant(resolution.target?.lexicalPath);
+        loads.grantLibrary(
+          resolution.target?.lexicalPath,
+          resolution.externalLibrary === true,
+        );
     isRepeat = loads.finishPass(rawProgram, revision);
     assertNativeObservationInputs(options, compiler);
   } while (isRepeat);

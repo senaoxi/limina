@@ -247,6 +247,32 @@ function asWriteChange(
     : change;
 }
 
+const maxConcurrentArtifactWrites = 16;
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let index = 0;
+  let hasFailed = false;
+  const runWorker = async () => {
+    while (!hasFailed) {
+      const current = index++;
+      if (current >= items.length) return;
+      try {
+        await worker(items[current]!);
+      } catch (error) {
+        hasFailed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, runWorker),
+  );
+}
+
 export async function writeTargetArtifacts(options: {
   force: boolean;
   manifestOnly: boolean;
@@ -258,7 +284,41 @@ export async function writeTargetArtifacts(options: {
     (change): change is Exclude<ArtifactChange, { status: 'delete' }> =>
       shouldWriteChange({ ...options, change }),
   );
-  for (const change of changes) {
+  const plainChanges: Exclude<ArtifactChange, { status: 'delete' }>[] = [];
+  const sequentialChanges: Exclude<ArtifactChange, { status: 'delete' }>[] = [];
+  const seenPaths = new Set<string>();
+  const canParallelize =
+    !options.manifestOnly &&
+    options.materialization.beforeMutation === undefined &&
+    changes.length > 1;
+  if (canParallelize) {
+    for (const change of changes) {
+      if (
+        change.artifact.byteSource === undefined &&
+        !seenPaths.has(change.artifact.path)
+      ) {
+        seenPaths.add(change.artifact.path);
+        plainChanges.push(change);
+      } else {
+        sequentialChanges.push(change);
+      }
+    }
+  } else {
+    sequentialChanges.push(...changes);
+  }
+  if (plainChanges.length > 0) {
+    await runWithConcurrency(
+      plainChanges,
+      maxConcurrentArtifactWrites,
+      (change) =>
+        applyWriteChange(
+          options.namespace,
+          asWriteChange(change),
+          options.materialization,
+        ),
+    );
+  }
+  for (const change of sequentialChanges) {
     await applyWriteChange(
       options.namespace,
       asWriteChange(change),

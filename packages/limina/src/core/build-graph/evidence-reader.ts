@@ -4,10 +4,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
-import type { CompressedEvidencePage } from '../analysis-cache/compressed-evidence-page';
+import {
+  type CompressedEvidencePage,
+  compressedEvidencePage,
+  decodeEvidencePage,
+} from '../analysis-cache/compressed-evidence-page';
 import { serializeEvidence } from '../analysis-cache/evidence-encoding';
 import type { EvidenceShard } from '../analysis-cache/evidence-spool';
 import { nativeContextInputReceipt } from '../analysis-cache/native-context-input-receipt';
+import type { StoredSupport } from '../project-dependencies/reference-purpose-index';
 import {
   type CollectionGeneration,
   isCollectionCurrent,
@@ -176,38 +181,35 @@ interface LocalRead {
 
 const local = new AsyncLocalStorage<LocalRead>();
 
-function assertSynchronousResult(value: unknown): void {
-  if (value !== true) throw new Error('Invalid evidence result.');
+export function evidencePurpose(): EvidencePurpose | undefined {
+  return local.getStore()?.purpose;
 }
 
-export function withEntryEvidence(
-  entry: NativeAnalysisEvidence,
-  purpose: EvidencePurpose,
-  isValid: () => boolean,
-): void {
-  if (workflowMode() !== 'active' || local.getStore() !== undefined) {
-    assertSynchronousResult(isValid());
-    return;
-  }
+export function assertIndexCurrent(entry: NativeAnalysisEvidence): void {
   const binding = currentBinding(entry);
-  if (binding === undefined) throw new Error('Unbound Native analysis entry.');
+  if (!binding) throw new Error('Unbound Native analysis index.');
   assertOpen(binding.owner);
-  let isCurrent = true;
-  const scope: LocalRead = {
-    owner: binding.owner,
-    tokens: new Set([binding.token]),
-    purpose,
-    isCurrent: () => isCurrent,
+}
+
+// This private shard contains detached support rows, never a Native snapshot.
+// Keep the shard and its issuing entry together for every lazy index read.
+export function archiveEvidenceSupport(
+  entry: NativeAnalysisEvidence,
+  support: StoredSupport,
+): () => StoredSupport {
+  assertIndexCurrent(entry);
+  const page = compressedEvidencePage(support);
+  return () => {
+    assertIndexCurrent(entry);
+    const release = Buffer.isBuffer(page.bytes)
+      ? undefined
+      : page.bytes.borrow();
+    try {
+      return decodeEvidencePage<StoredSupport>(page);
+    } finally {
+      release?.();
+    }
   };
-  const release = reserveStorage(scope.tokens, purpose);
-  try {
-    assertSynchronousResult(local.run(scope, isValid));
-    if (currentBinding(entry) !== binding)
-      throw new Error('Invalid evidence result.');
-  } finally {
-    isCurrent = false;
-    release();
-  }
 }
 
 export function guardEvidenceQuery(
@@ -218,6 +220,7 @@ export function guardEvidenceQuery(
 ) => object | undefined {
   const scope = local.getStore();
   const issued = bindings.get(entry);
+  if (scope === undefined) assertOpen(issued?.owner);
   if (
     workflowMode() === 'active' &&
     (issued === undefined || scope === undefined)

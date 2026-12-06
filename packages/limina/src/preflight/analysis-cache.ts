@@ -210,7 +210,10 @@ export class AnalysisCacheController {
   async #validateManagedDrift(error: unknown): Promise<void> {
     if (
       !(error instanceof AnalysisInputDriftError) ||
-      !this.#managedOutputs.has(error.inputPath)
+      (!this.#managedOutputs.has(error.inputPath) &&
+        this.#managedOutputs
+          .keys()
+          .every((output) => !output.startsWith(`${error.inputPath}/`)))
     )
       throw error;
     // Discard this publication only. All other original reads must still

@@ -41,6 +41,7 @@ function resolveLibraryFileName(options: {
 export class TypeScriptInclusionLedger {
   readonly #loadingCeiling: ((file: string) => boolean) | undefined;
   readonly #defaultLibDirectory: string;
+  readonly #libReplacement: boolean;
 
   readonly #mode: NonNullable<TypeScriptSemanticProject['admissionMode']>;
 
@@ -56,8 +57,9 @@ export class TypeScriptInclusionLedger {
   constructor(project: TypeScriptSemanticProject, tsModule: typeof ts) {
     this.#loadingCeiling = project.loadingCeiling;
     this.#mode = project.admissionMode ?? 'full-program';
-    this.#defaultLibDirectory = path.dirname(
-      tsModule.getDefaultLibFilePath(project.options),
+    this.#libReplacement = project.options.libReplacement === true;
+    this.#defaultLibDirectory = normalizeAbsolutePath(
+      path.dirname(tsModule.getDefaultLibFilePath(project.options)),
     );
     this.#addProjectRoots(project.fileNames);
     this.#addInitialTransitiveFiles(project, tsModule);
@@ -119,6 +121,15 @@ export class TypeScriptInclusionLedger {
     return fileName !== undefined && this.isSupportInput(fileName);
   }
 
+  #isBuiltInDefaultLib(normalizedFileName: string): boolean {
+    return (
+      !this.#libReplacement &&
+      normalizeAbsolutePath(path.dirname(normalizedFileName)) ===
+        this.#defaultLibDirectory &&
+      /^lib\.[^/]+\.d\.ts$/u.test(path.basename(normalizedFileName))
+    );
+  }
+
   #addReason(
     fileName: string,
     identity: string,
@@ -126,7 +137,13 @@ export class TypeScriptInclusionLedger {
   ): void {
     const reasons = this.#reasons.get(identity) ?? new Set();
     if (!reasons.has(reason)) {
-      this.#pending.add(normalizeAbsolutePath(fileName));
+      const normalized = normalizeAbsolutePath(fileName);
+      // Bundled compiler libs are admitted on demand via allowDefaultLib;
+      // skipping pre-scan expansion avoids parsing ~90 lib.*.d.ts files twice.
+      if (
+        !(reason === 'lib-environment' && this.#isBuiltInDefaultLib(normalized))
+      )
+        this.#pending.add(normalized);
       this.#revision++;
     }
     reasons.add(reason);
@@ -160,6 +177,10 @@ export class TypeScriptInclusionLedger {
 
   exclude(fileName: string): void {
     this.#excluded.add(fileName);
+  }
+
+  hasExcluded(): boolean {
+    return this.#excluded.size > 0;
   }
 
   needsProgramRebuild(): boolean {

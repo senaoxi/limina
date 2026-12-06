@@ -2,7 +2,7 @@ import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
 import {
   nativeAnalysisContexts,
   nativeEvidenceEntries,
-  nativeQueries,
+  nativeSummary,
 } from '../../core/build-graph/native-analysis-payload';
 import { compilerFileKey } from '../../core/typescript-semantic/compiler-coverage';
 
@@ -28,7 +28,7 @@ export function collectIncrementalInputs(
         requiresFullCheck: false,
         declarations: new Set<string>(),
       };
-      const projected = nativeQueries.incrementalInputs(entry, context.id);
+      const projected = nativeSummary.incrementalInputs(entry, context.id);
       inputs.requiresFullCheck ||= projected.requiresFullCheck;
       for (const file of projected.declarations) inputs.declarations.add(file);
       consumers.set(context.inputs.config, inputs);
