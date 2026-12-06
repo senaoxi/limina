@@ -136,6 +136,7 @@ function isValidLibraryProjection(input: {
   const base = {
     compiler,
     libReplacement: receipt.libReplacement,
+    preparationCatalog: true as const,
     profile: {
       sourceConfigPath: receipt.sourceConfig,
       checker: receipt.checkerName,

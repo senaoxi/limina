@@ -10,8 +10,8 @@ import type { NativeContextInventory } from '../typescript-semantic/native-conte
 import type { TypeEnvironmentRecord } from './type-environment';
 import type { VueContextRecord } from './vue-contracts';
 
-export const ANALYSIS_ADAPTER = 'analysis-facts-v1';
-export const ANALYSIS_SCHEMA = 20;
+export const ANALYSIS_ADAPTER = 'analysis-facts-v2';
+export const ANALYSIS_SCHEMA = 21;
 
 export interface InputDependency {
   inputId: string;
@@ -32,7 +32,8 @@ export type InputKind =
   | 'type-packages'
   | 'directory-identity'
   | 'tree'
-  | 'bytes';
+  | 'bytes'
+  | 'missing-child';
 
 export interface AnalysisInput {
   path: string;

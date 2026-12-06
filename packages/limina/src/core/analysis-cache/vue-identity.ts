@@ -7,7 +7,7 @@ import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { type DataNode, encodeData } from './data-codec';
 import { analysisHash } from './identity';
 
-export const VUE_ANALYSIS_ADAPTER = 'vue-3.2.4-v17-context-facts';
+export const VUE_ANALYSIS_ADAPTER = 'vue-3.2.4-v19-scoped-coverage';
 
 function hasPlugins(plugins: unknown): boolean {
   return plugins !== undefined && hasPluginEntries(plugins);
@@ -68,7 +68,11 @@ function vueSemanticInputs(identity: VueProjectSemanticIdentity) {
     declarationLoading:
       identity.declarationLoading === undefined
         ? undefined
-        : nativeFingerprint(identity.declarationLoading),
+        : nativeFingerprint({
+            version: identity.declarationLoading.version,
+            sourceConfig: identity.declarationLoading.sourceConfig,
+            purpose: identity.declarationLoading.purpose,
+          }),
     configPath: identity.configPath,
     outputProjection:
       identity.outputProjection === undefined

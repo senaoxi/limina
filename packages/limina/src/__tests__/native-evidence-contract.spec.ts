@@ -1051,15 +1051,26 @@ describe('immutable, non-executable native evidence publication', () => {
     let later: ReturnType<typeof queryNativeEvidence> | undefined;
     const ids = new Set(data.requests.map((request) => request.id));
     if (!['legacy', 'shadow'].includes(process.env.LIMINA_WORKFLOW ?? '')) {
+      const empty = await reader.reserveAndVerifyPages({
+        pages: [],
+        purpose: 'execution',
+      });
+      try {
+        expect(() => nativeQueries.hasObservedPartition(entry)).toThrow(
+          /scope/,
+        );
+      } finally {
+        empty.release();
+      }
+      expect(() => nativeQueries.inactiveRequests(entry, ids)).toThrow(/scope/);
       expect(() => queryNativeEvidence(entry)).toThrow(/scope/);
       expect(() => nativeQueries.inactiveRequests({ ...entry }, ids)).toThrow(
         /Unbound/,
       );
     }
-    expect(nativeQueries.inactiveRequests(entry, ids)).toEqual([...ids]);
     expect(
       await reader.verify({ pages: [page], purpose: 'candidate' }, () => {
-        const selected = queryNativeEvidence(entry).inactiveRequests(ids);
+        const selected = nativeQueries.inactiveRequests(entry, ids);
         expect(selected).toEqual([...ids]);
         expect(Object.isFrozen(selected)).toBe(true);
         expect(() => queryNativeEvidence(entry).hasObservedPartition()).toThrow(

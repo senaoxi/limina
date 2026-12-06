@@ -19,7 +19,6 @@ import { readdir, rmdir, unlink } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
-import { writeJsonAtomically } from '../check-reporting/atomic-writer';
 import { readExactly } from '../core/analysis-cache/evidence-spool-io';
 import { analysisHash } from '../core/analysis-cache/identity';
 import type { SnapshotPublication } from '../core/analysis-cache/snapshot-records';
@@ -29,7 +28,6 @@ import {
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
   captureProjectBlocks,
-  encodeScopedAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathLexicallyContained,
@@ -67,7 +65,7 @@ function inspectFile(
 function writeImmutableBlock(
   namespace: LiminaArtifactNamespace,
   file: string,
-  text: string,
+  bytes: Buffer,
 ): void {
   inspectFile(namespace, file, false);
   mkdirSync(path.dirname(file), { recursive: true });
@@ -88,9 +86,9 @@ function writeImmutableBlock(
       identity = fstatSync(descriptor);
       const observe = snapshotWriteObserver('write-block');
       const start = performance.now();
-      writeFileSync(descriptor, text);
+      writeFileSync(descriptor, bytes);
       observe?.({
-        bytes: Buffer.byteLength(text),
+        bytes: bytes.length,
         durationMs: performance.now() - start,
       });
       fsyncSync(descriptor);
@@ -191,11 +189,13 @@ export class AnalysisCacheBlocks {
 
   #path(block: AnalysisBlockReference): string {
     const owner = block.scope === null ? 'shared' : analysisHash(block.scope);
+    const suffix =
+      block.kind === 'ledger' ? '.liminainfo' : `.${block.kind}.liminainfo`;
     return path.join(
       this.#directory,
       'scopes',
       owner,
-      `${block.digest}.liminainfo`,
+      `${block.digest}${suffix}`,
     );
   }
   #hasContent(block: AnalysisBlockReference): boolean {
@@ -225,33 +225,7 @@ export class AnalysisCacheBlocks {
   ): Promise<{ index: AnalysisSnapshotIndex; writtenBytes: number }> {
     const header = structuredClone(snapshot.header);
     const configModules = structuredClone(snapshot.configModules);
-    if (workflowMode() === 'active' && snapshot.projectScopes.length > 2) {
-      let writtenBytes = 0;
-      const blocks = captureProjectBlocks(snapshot, ({ reference, text }) => {
-        if (!this.#hasContent(reference)) {
-          const reservation = reserveEvidenceBytes(
-            'buffer',
-            3 * reference.bytes,
-          );
-          try {
-            writeImmutableBlock(this.#namespace, this.#path(reference), text);
-            writtenBytes += reference.bytes;
-          } finally {
-            reservation.release();
-          }
-        }
-        return reference;
-      });
-      return {
-        index: {
-          header,
-          configModules,
-          storage: { version: ANALYSIS_STORAGE, blocks },
-        },
-        writtenBytes,
-      };
-    }
-    const blocks: AnalysisBlockReference[] = [];
+    let writtenBytes = 0;
     const proposal =
       workflowMode() === 'shadow'
         ? {
@@ -263,48 +237,43 @@ export class AnalysisCacheBlocks {
             },
           }
         : undefined;
-    const observePayloadWrite = snapshotWriteObserver('write-block');
-    let writtenBytes = 0;
-    for (const block of encodeScopedAnalysisBlocks(snapshot)) {
+    const blocks = captureProjectBlocks(snapshot, ({ reference, bytes }) => {
       if (proposal !== undefined) {
-        const seq = blocks.length;
         proposal.storage.blocks.push({
-          scope:
-            seq === 0
-              ? 'pool:context-facts-v1'
-              : seq === 1
-                ? null
-                : snapshot.projectScopes[seq - 2]!,
-          kind: seq === 0 ? 'pool' : 'facts',
-          digest: analysisBlockDigest(block.text),
-          bytes: Buffer.byteLength(block.text),
+          scope: reference.scope,
+          kind: reference.kind,
+          digest: analysisBlockDigest(bytes),
+          bytes: bytes.length,
         });
       }
-      if (!this.#hasContent(block.reference)) {
-        await writeJsonAtomically(
-          this.#namespace,
-          this.#path(block.reference),
-          null,
-          {
-            observePayloadWrite,
-            serialize: () => block.text.trimEnd(),
-          },
-        );
-        writtenBytes += block.reference.bytes;
+      if (!this.#hasContent(reference)) {
+        const reservation =
+          workflowMode() === 'active'
+            ? reserveEvidenceBytes('buffer', 2 * reference.bytes)
+            : undefined;
+        try {
+          writeImmutableBlock(this.#namespace, this.#path(reference), bytes);
+          writtenBytes += reference.bytes;
+        } finally {
+          reservation?.release();
+        }
       }
-      blocks.push(block.reference);
-    }
+      return reference;
+    });
     const index: AnalysisSnapshotIndex = {
       header,
       configModules,
       storage: { version: ANALYSIS_STORAGE, blocks },
     };
-    if (proposal !== undefined)
+    if (proposal !== undefined) {
+      const ledgerReference = proposal.storage.blocks.pop();
+      if (ledgerReference !== undefined)
+        proposal.storage.blocks.unshift(ledgerReference);
       shadowComparison(
         'generation-index',
-        blocks.length === snapshot.projectScopes.length + 2 &&
-          JSON.stringify(index) === JSON.stringify(proposal),
+        JSON.stringify(index) === JSON.stringify(proposal),
       );
+    }
     return { index, writtenBytes };
   }
 

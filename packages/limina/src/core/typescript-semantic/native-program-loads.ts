@@ -33,6 +33,9 @@ export class NativeProgramLoads {
   readonly #grants = new Map<string, string>();
   readonly #candidates = new Set<string>();
   readonly #redirects = new Map<string, NativeReferenceObservation>();
+  readonly #skipBuiltInLibraries: boolean;
+  readonly #defaultLibraryDirectory: string;
+  readonly #defaultLibraryDirectoryKey: string;
   #referenceProgram: ts.Program | undefined;
   #revision = 0;
   readonly paths: Map<string, NativePathReceipt> = new Map();
@@ -47,6 +50,7 @@ export class NativeProgramLoads {
     compiler: typeof ts;
     frontier: NativeProgramFrontier;
     failures: NativeHostFailures;
+    skipBuiltInLibraries?: boolean;
   }) {
     const { project, observationRootNames, compiler, frontier, failures } =
       input;
@@ -54,12 +58,19 @@ export class NativeProgramLoads {
     this.compiler = compiler;
     this.frontier = frontier;
     this.failures = failures;
+    this.#skipBuiltInLibraries = input.skipBuiltInLibraries === true;
+    this.#defaultLibraryDirectory = normalizeAbsolutePath(
+      path.dirname(compiler.getDefaultLibFilePath(project.options)),
+    );
+    this.#defaultLibraryDirectoryKey = frontier.fileKey(
+      this.#defaultLibraryDirectory,
+    );
     for (const root of observationRootNames)
       this.#grants.set(frontier.fileKey(root), root);
     if (observationRootNames.length === 0 || project.options.noLib) return;
     const libraries = project.options.lib;
     if (libraries === undefined) {
-      this.grant(compiler.getDefaultLibFilePath(project.options));
+      this.grantLibrary(compiler.getDefaultLibFilePath(project.options));
     } else if (
       Array.isArray(libraries) &&
       libraries.length > 0 &&
@@ -70,7 +81,7 @@ export class NativeProgramLoads {
       const builtIn = new Set(nativeLibraryFileNames(compiler));
       const directory = this.defaultLibraryDirectory();
       for (const file of libraries)
-        if (builtIn.has(file)) this.grant(path.join(directory, file));
+        if (builtIn.has(file)) this.grantLibrary(path.join(directory, file));
     }
   }
 
@@ -82,8 +93,32 @@ export class NativeProgramLoads {
   }
 
   private defaultLibraryDirectory(): string {
-    return path.dirname(
-      this.compiler.getDefaultLibFilePath(this.project.options),
+    return this.#defaultLibraryDirectory;
+  }
+
+  private isSkippedBuiltInLibrary(
+    file: string,
+    isExternalLibrary?: boolean,
+  ): boolean {
+    if (
+      isExternalLibrary === true ||
+      !this.#skipBuiltInLibraries ||
+      this.project.options.libReplacement === true
+    )
+      return false;
+    const target = normalizeAbsolutePath(file);
+    if (
+      this.frontier.fileKey(path.dirname(target)) !==
+        this.#defaultLibraryDirectoryKey ||
+      !/^lib\.[^/]+\.d\.ts$/u.test(path.basename(target))
+    )
+      return false;
+    // Always consult Source Config Coverage before exempting a bundled library.
+    const attempt = this.frontier.inspect(target);
+    return (
+      !this.frontier.isProjectRoot(attempt.file.lexicalPath) &&
+      attempt.coverage.members.length === 0 &&
+      attempt.coverage.completeness === 'complete'
     );
   }
 
@@ -193,6 +228,15 @@ export class NativeProgramLoads {
     this.#revision++;
   }
 
+  grantLibrary(file: string | undefined, isExternalLibrary?: boolean): void {
+    if (
+      file === undefined ||
+      this.isSkippedBuiltInLibrary(file, isExternalLibrary)
+    )
+      return;
+    this.grant(file);
+  }
+
   resolved(file: string | undefined): void {
     if (file === undefined) return;
     const redirect = this.redirect(file);
@@ -219,7 +263,7 @@ export class NativeProgramLoads {
           name: reference.fileName,
           target,
         });
-        this.grant(target);
+        this.grantLibrary(target);
       }
     }
     for (const reference of source.referencedFiles) {

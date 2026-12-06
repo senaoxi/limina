@@ -1,14 +1,14 @@
-import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import {
   type NativeCompilationObligation,
   summarizeCompilationObligation,
 } from '../../domain/analysis/native-obligation';
 import type { CandidateBuildPlan } from './analysis-admission';
+import type { CompilationInputs } from './compilation-prerequisite';
 import { compilationRelationFor } from './compilation-prerequisite';
 import { hasProjectedCompilationReference } from './compilation-reference';
 
 export function assessRelations(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   candidate: CandidateBuildPlan,
   result: {
     unknown: string[];
@@ -31,7 +31,7 @@ export function assessRelations(
 }
 function assessObligation(
   input: {
-    snapshot: NativeEvidenceSnapshot;
+    snapshot: CompilationInputs;
     candidate: CandidateBuildPlan;
     result: { unknown: string[]; denied: string[] };
   },
@@ -45,7 +45,7 @@ function assessObligation(
     assessUnknown({ snapshot, candidate }, obligation, result.unknown);
 }
 function assessRequired(
-  input: { snapshot: NativeEvidenceSnapshot; candidate: CandidateBuildPlan },
+  input: { snapshot: CompilationInputs; candidate: CandidateBuildPlan },
   obligation: NativeCompilationObligation,
   denied: string[],
 ): void {
@@ -53,7 +53,7 @@ function assessRequired(
     denied.push(`Unsatisfied compilation obligation: ${obligation.id}`);
 }
 function assessUnknown(
-  input: { snapshot: NativeEvidenceSnapshot; candidate: CandidateBuildPlan },
+  input: { snapshot: CompilationInputs; candidate: CandidateBuildPlan },
   obligation: NativeCompilationObligation,
   unknown: string[],
 ): void {
@@ -82,7 +82,7 @@ function assessUnknown(
 }
 
 function isCandidateObligation(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
   configs: ReadonlySet<string>,
 ): boolean {
@@ -96,7 +96,7 @@ function isCandidateObligation(
 }
 
 function hasReference(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   candidate: CandidateBuildPlan,
   obligation: NativeCompilationObligation,
 ): boolean {
@@ -119,7 +119,7 @@ function hasReference(
 }
 
 export function hasCandidateImpact(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
 ): boolean {
   return (
@@ -129,7 +129,7 @@ export function hasCandidateImpact(
   );
 }
 function hasUnknownTargetImpact(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
 ): boolean {
   const resolutions = snapshot.resolutions.filter((resolution) =>
@@ -144,8 +144,8 @@ function hasUnknownTargetImpact(
   );
 }
 function hasCoveredCandidate(
-  snapshot: NativeEvidenceSnapshot,
-  resolutions: NativeEvidenceSnapshot['resolutions'],
+  snapshot: CompilationInputs,
+  resolutions: CompilationInputs['resolutions'],
 ): boolean {
   return resolutions.some((resolution) =>
     snapshot.coverage.some(

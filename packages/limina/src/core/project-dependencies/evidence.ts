@@ -1,4 +1,6 @@
 import type { ResolvedCheckerModuleName } from '#checkers';
+import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
+import { isDecodedRecord } from '../analysis-cache/record-table';
 import type { SupplementalAssessment } from '../build-graph/pending-supplemental-assessment';
 import type { PreparedDependencyFact } from '../framework-semantic/contracts';
 import type { ImportRuntimeResolutionEvidence } from '../import-analysis/evidence';
@@ -75,12 +77,33 @@ export function restoreDependencyEvidence(
   publishedEvidence.add(evidence);
 }
 
+function isImmutableSharedData(value: unknown): boolean {
+  return isPublishedNativeData(value) || isDecodedRecord(value);
+}
+
+function cloneAndFreeze(value: unknown): unknown {
+  if (!isSnapshotObject(value) || isImmutableSharedData(value)) return value;
+  if (Array.isArray(value)) {
+    const copy = Array.from({ length: value.length });
+    for (let index = 0; index < value.length; index += 1)
+      copy[index] = cloneAndFreeze(value[index]);
+    return Object.freeze(copy);
+  }
+  if (Object.getPrototypeOf(value) === Object.prototype) {
+    const copy: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value))
+      copy[key] = cloneAndFreeze(item);
+    return Object.freeze(copy);
+  }
+  return freezeSnapshot(structuredClone(value));
+}
+
 export function cloneDependencyEvidence(
   evidence: ProjectDependencyEvidence,
 ): ProjectDependencyEvidence {
   const result = publishedEvidence.has(evidence)
     ? Object.freeze({ ...evidence })
-    : freezeSnapshot(structuredClone(evidence));
+    : (cloneAndFreeze(evidence) as ProjectDependencyEvidence);
   publishedEvidence.add(result);
   return result;
 }

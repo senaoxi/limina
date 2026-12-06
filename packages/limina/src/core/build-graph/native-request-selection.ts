@@ -150,7 +150,7 @@ export interface UnresolvedRequest {
 }
 
 export function unresolvedRequests(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: Pick<NativeEvidenceSnapshot, 'requests' | 'resolutions'>,
   contexts: ReadonlyMap<string, NativeEvidenceContext>,
 ): readonly UnresolvedRequest[] {
   const rows: UnresolvedRequest[] = [];

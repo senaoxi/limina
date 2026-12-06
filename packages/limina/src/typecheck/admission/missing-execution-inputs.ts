@@ -5,7 +5,7 @@ import { governedSourceConfig } from '../../core/build-graph/governed-sources';
 import {
   canContainNativeRequests,
   nativeEvidenceEntries,
-  nativeQueries,
+  nativeSummary,
 } from '../../core/build-graph/native-analysis-payload';
 import type { UnresolvedRequest } from '../../core/build-graph/native-request-selection';
 import type { GovernedSourceUnit } from '../../core/build-graph/types';
@@ -92,7 +92,7 @@ export function* missingExecutionInputs(
   const evidence = nativeEvidenceEntries(graph.dependencyAnalysis);
   for (const entry of evidence) {
     if (!canContainNativeRequests(entry, (id) => contexts.has(id))) continue;
-    for (const request of nativeQueries.unresolvedRequests(entry, contexts))
+    for (const request of nativeSummary.unresolvedRequests(entry, contexts))
       yield new Set([
         ...request.paths.filter((file) => !ts.sys.fileExists(file)),
         ...moduleCandidates({ graph, target }, request, request.config),

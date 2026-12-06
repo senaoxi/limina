@@ -270,7 +270,7 @@ it.runIf(workflowMode() === 'active')(
       );
       expect(() =>
         nativeQueries.incrementalInputs(entry, page.contextId),
-      ).toThrow(/closed/iu);
+      ).toThrow(/scope/iu);
     } finally {
       scope.dispose();
     }
@@ -374,7 +374,8 @@ it('reads incremental input proofs only for sources of the selected checker leav
   );
   expect(inputs.has(app!.config)).toBe(false);
   expect(app!.read).not.toHaveBeenCalled();
-  expect(tests!.read).toHaveBeenCalledOnce();
+  if (workflowMode() === 'active') expect(tests!.read).not.toHaveBeenCalled();
+  else expect(tests!.read).toHaveBeenCalledOnce();
 });
 
 it('keeps an exposed snapshot and an output with no receipt resident', () => {

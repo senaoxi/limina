@@ -16,7 +16,10 @@ import {
 } from './bounded-observation-plan';
 import { createContextRecord, isCompleteImporter } from './context-capture';
 import { currentContextReads } from './context-environment';
-import { isCurrentContextShape } from './context-shape';
+import {
+  isCurrentContextShape,
+  isCurrentContextShapeWithoutCoverage,
+} from './context-shape';
 import type {
   AnalysisSnapshot,
   ImporterRecord,
@@ -29,6 +32,7 @@ import { encodeData } from './data-codec';
 import type { EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { nativeContextId } from './identity';
 import type { NativeAnalysisCache } from './native-cache';
+import { rebindNativeContextToCoverage } from './native-context-rebind';
 import {
   type CacheDecisionReference,
   keepCacheDecision,
@@ -219,20 +223,28 @@ function qualifiedContextReads(options: {
   candidate: Candidate;
   replay: EpochInputReplay | undefined;
   miss?: ContextMiss;
-}): EpochInputs | undefined {
+}): { reads: EpochInputs; candidate: Candidate } | undefined {
   const { cache, project, id, candidate, replay, miss } = options;
   const stale = candidate.record.dependencies.find(
     (dependency) => !cache.inputs.valid(dependency),
   );
   if (stale !== undefined) return miss?.('context-input-stale', stale);
-  if (!isCurrentContextShape(project, candidate))
+  const hasExactShape = isCurrentContextShape(project, candidate);
+  if (
+    !hasExactShape &&
+    !isCurrentContextShapeWithoutCoverage(project, candidate)
+  )
     return miss?.('context-shape-changed');
   const reads = currentContextReads(cache, project, candidate, replay);
   if (reads === undefined)
     return miss?.('context-environment-or-compiler-reads-changed');
-  return hasQualifiedBindings(cache.previous, id, candidate)
-    ? reads
-    : miss?.('context-inventory-binding-invalid');
+  if (!hasQualifiedBindings(cache.previous, id, candidate))
+    return miss?.('context-inventory-binding-invalid');
+  if (hasExactShape) return { reads, candidate };
+  const rebound = rebindNativeContextToCoverage(candidate, project, id);
+  return rebound === undefined
+    ? miss?.('context-shape-changed')
+    : { reads, candidate: rebound };
 }
 
 export class NativeContextRecords {
@@ -268,7 +280,7 @@ export class NativeContextRecords {
       return miss('context-revoked');
     const candidate = candidateFor(this.#cache, id);
     if (typeof candidate === 'string') return miss(candidate);
-    const reads = qualifiedContextReads({
+    const qualified = qualifiedContextReads({
       cache: this.#cache,
       project,
       id,
@@ -276,9 +288,9 @@ export class NativeContextRecords {
       replay,
       miss,
     });
-    if (reads === undefined) return undefined;
-    this.#cache.epoch.append(reads);
-    return this.#adopt(project, identity, candidate);
+    if (qualified === undefined) return undefined;
+    this.#cache.epoch.append(qualified.reads);
+    return this.#adopt(project, identity, qualified.candidate);
   }
   #adopt(
     project: TypeScriptSemanticProject,
@@ -460,15 +472,16 @@ export class NativeContextRecords {
       return undefined;
     const candidate = completeCandidate(cache, { record, state }, undefined);
     if (typeof candidate === 'string') return undefined;
-    const reads = qualifiedContextReads({
+    const qualified = qualifiedContextReads({
       cache,
       project,
       id,
       candidate,
       replay,
     });
-    if (reads === undefined) return undefined;
-    cache.epoch.append(reads);
+    if (qualified === undefined || qualified.candidate.record !== record)
+      return undefined;
+    cache.epoch.append(qualified.reads);
     return restoredDependencyContext(
       createTypeScriptSemanticContextIdentity(project),
       record,

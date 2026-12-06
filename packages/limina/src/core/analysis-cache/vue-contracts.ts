@@ -1,5 +1,6 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import type { CheckerRequestInventory } from '../../domain/analysis/declaration-governance';
+import type { NativeCoverage } from '../../domain/analysis/native-coverage';
 import type {
   FrameworkSemanticDependencyPreparation,
   FrameworkSemanticEvidence,
@@ -58,6 +59,12 @@ export interface VueModuleRecord {
   result: DataNode;
   targetOwners: string[] | null;
 }
+export interface VueDeclarationCoverageReceipt {
+  allowed: boolean;
+  state: NativeCoverage['state'];
+  completeness: NativeCoverage['completeness'];
+  members: string[];
+}
 export interface VueContextRecord {
   adapter: typeof VUE_ANALYSIS_ADAPTER;
   project: { configPath: string; sourceConfigPath?: string };
@@ -66,6 +73,7 @@ export interface VueContextRecord {
   environment: TypeEnvironmentRecord;
   members: string[];
   generated: Record<string, string>;
+  declarationCoverage: Record<string, VueDeclarationCoverageReceipt>;
   queries: Record<string, VueQueryRecord>;
   queryIds: string[];
   moduleResolutions: Record<string, VueModuleRecord>;

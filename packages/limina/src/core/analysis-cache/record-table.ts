@@ -26,6 +26,12 @@ export function ownDecodedRecord<T extends object>(value: T): T {
   return value;
 }
 
+export function ownTableRecord<T extends object>(value: T): T {
+  Object.freeze(value);
+  owned.set(value, 'table');
+  return value;
+}
+
 // A table entry and every child came from our finite JSON scalar and reference
 // grammar. Other private decoded data can also contain Maps and Sets.
 export function isRecordTableData(value: unknown): value is object {
@@ -136,7 +142,7 @@ class RecordTableWriter {
   }
 }
 
-function recordHash(entry: RecordFields): number {
+export function recordHash(entry: RecordFields): number {
   const prime = 16_777_619;
   let hash = entry.length;
   for (const item of entry) {
@@ -155,7 +161,7 @@ function recordHash(entry: RecordFields): number {
   return hash;
 }
 
-function hasSameRecordFields(
+export function hasSameRecordFields(
   prior: RecordEntry,
   current: RecordFields,
 ): boolean {
@@ -249,10 +255,12 @@ function readOwnedEntry(
  * value retains its ordered tags, and only private immutable arrays are shared. */
 export function createQueryDataPool(): (value: DataNode) => DataNode {
   const values: unknown[] = [];
+  const packed: RecordEntry[] = [];
   const writer = new RecordTableWriter((entry) => {
+    packed.push(entry);
     const value = readOwnedEntry(entry, values, []);
     values.push(value);
-  });
+  }, packed);
   return (value) => readReference(writer.value(value), values, []) as DataNode;
 }
 

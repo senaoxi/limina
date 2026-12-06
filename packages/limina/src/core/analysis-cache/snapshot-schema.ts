@@ -135,6 +135,7 @@ const inputsRecord = z.object({
     'directory-identity',
     'tree',
     'bytes',
+    'missing-child',
   ]),
   version: text,
   contentStamp: text.optional(),
@@ -305,7 +306,8 @@ function freezeStoredBinding(value: unknown): void {
   if (
     value === null ||
     typeof value !== 'object' ||
-    isPublishedNativeData(value)
+    isPublishedNativeData(value) ||
+    Object.isFrozen(value)
   )
     return;
   for (const child of Object.values(value)) freezeStoredBinding(child);

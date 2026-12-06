@@ -15,7 +15,7 @@ import {
   archivedNativeAnalysisEntry,
   type ArchivedNativeSnapshot,
   isSameNativeAnalysisSnapshot,
-  nativeQueries,
+  nativeSummary,
   packUnpublishedOutputEvidence,
   residentNativeAnalysisEntry,
 } from './native-analysis-payload';
@@ -193,7 +193,7 @@ export function effectiveNativeCollection(
   const withdrawn =
     typeof evidence === 'function'
       ? inactiveObligationIds(evidence(), inactive)
-      : nativeQueries.inactiveObligations(evidence, inactive);
+      : nativeSummary.inactiveObligations(evidence, inactive);
   for (const id of withdrawn) unknown.delete(id);
   const boundaries = collected.relationBoundaryIds.filter(
     (id) => !inactive.has(id),

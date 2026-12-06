@@ -28,10 +28,15 @@ export function compressedEvidencePage(value: unknown): CompressedEvidencePage {
 export function compressEvidenceBytes(
   raw: Buffer,
   spool: EvidenceSpool | undefined,
+  options?: { readonly precompressed?: boolean },
 ): CompressedEvidencePage {
   const expandedLength = raw.length;
   const compression = workflowMode() === 'active' ? 'zstd' : 'deflate';
-  const isLargeShard = spool !== undefined && expandedLength >= 1024 ** 2;
+  const isLargeShard =
+    !options?.precompressed &&
+    spool !== undefined &&
+    expandedLength >= 1024 ** 2;
+  const level = options?.precompressed ? 1 : isLargeShard ? 9 : 3;
   const reservation =
     compression === 'zstd'
       ? reserveEvidenceBytes(
@@ -44,7 +49,7 @@ export function compressEvidenceBytes(
       compression === 'zstd'
         ? zstdCompressSync(raw, {
             params: {
-              [constants.ZSTD_c_compressionLevel]: isLargeShard ? 9 : 3,
+              [constants.ZSTD_c_compressionLevel]: level,
             },
           })
         : deflateRawSync(raw, { level: 1 });

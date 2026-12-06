@@ -38,14 +38,13 @@ function hasBrokenSources(
   snapshot: SnapshotRecordGroups,
   rows: SnapshotRecordGroups,
 ): boolean {
-  return Object.entries(rows.contexts).some(([id, context]) =>
-    [
-      snapshot.projects[id] === undefined,
+  return Object.entries(rows.contexts).some(
+    ([id, context]) =>
+      snapshot.projects[id] === undefined ||
       Object.values(context.sources).some(
         (source) =>
           source !== null && snapshot.importers[source]?.contextId !== id,
       ),
-    ].some(Boolean),
   );
 }
 function hasBrokenFacts(snapshot: SnapshotRecordGroups): boolean {
@@ -62,13 +61,14 @@ function hasBrokenFile(snapshot: SnapshotRecordGroups, file: string): boolean {
   const facts = snapshot.files[file];
   const input = snapshot.inputs[JSON.stringify(['physical', 'content', file])];
   const text = input?.textVersions;
-  return [
-    facts.filePath !== file,
-    facts.compilerVersion !== ts.version,
-    input === undefined || input.version !== facts.physicalVersion,
-    (text?.typescript ?? text?.utf8) !== facts.sourceVersion,
-    facts.requests.some((request) => request.occurrence.filePath !== file),
-  ].some(Boolean);
+  return (
+    facts.filePath !== file ||
+    facts.compilerVersion !== ts.version ||
+    input === undefined ||
+    input.version !== facts.physicalVersion ||
+    (text?.typescript ?? text?.utf8) !== facts.sourceVersion ||
+    facts.requests.some((request) => request.occurrence.filePath !== file)
+  );
 }
 function hasBrokenSourceVersion(
   snapshot: SnapshotRecordGroups,
@@ -91,22 +91,22 @@ function hasBrokenContextSyntax(
         request.sourceFile?.lexicalPath,
       ]),
     );
-    return [
-      files.size !== syntax.length,
-      files.size !== members.length,
-      members.some((file) => !files.has(file)),
+    return (
+      files.size !== syntax.length ||
+      files.size !== members.length ||
+      members.some((file) => !files.has(file)) ||
       syntax.some(
         ({ file, fingerprint }) =>
           nativeFingerprint(snapshot.files[file]) !== fingerprint,
-      ),
+      ) ||
       inventory.modules.some(({ requestId, sourceFingerprint }) => {
         const file = sources.get(requestId);
         return (
           file === undefined ||
           snapshot.files[file]?.sourceVersion !== sourceFingerprint
         );
-      }),
-    ].some(Boolean);
+      })
+    );
   }
   return (
     context.collection?.mode === 'programless' &&
@@ -146,7 +146,7 @@ export function hasValidSnapshotRecords(
     ...Object.values(rows.contexts).map((context) => context.environment),
     ...Object.values(rows.contexts).map((context) => context.sharedEnvironment),
   ];
-  const broken = [
+  return !(
     Object.entries(rows.contexts).some(
       ([id, context]) =>
         !hasValidBoundedContext(context, snapshot.importers, {
@@ -154,21 +154,20 @@ export function hasValidSnapshotRecords(
           contextId: id,
           queries: snapshot.queries,
         }),
-    ),
-    Object.values(rows.queries).some((query) => !hasResolutionReceipt(query)),
+    ) ||
+    Object.values(rows.queries).some((query) => !hasResolutionReceipt(query)) ||
     Object.values(rows.runtimeQueries).some(
       (query) => !hasResolutionReceipt(query),
-    ),
-    hasBrokenInputs(snapshot, records),
-    hasBrokenQueries(snapshot, rows),
-    hasBrokenSources(snapshot, rows),
-    hasBrokenFacts(rows),
-    hasBrokenSyntax(snapshot, rows),
+    ) ||
+    hasBrokenInputs(snapshot, records) ||
+    hasBrokenQueries(snapshot, rows) ||
+    hasBrokenSources(snapshot, rows) ||
+    hasBrokenFacts(rows) ||
+    hasBrokenSyntax(snapshot, rows) ||
     Object.entries(rows.vueContexts).some(
       ([id, context]) => !isVueRecordValid(id, context),
-    ),
-  ];
-  return !broken.some(Boolean);
+    )
+  );
 }
 
 function isVueRecordValid(
@@ -182,14 +181,14 @@ function isVueRecordValid(
       dependency.expectedVersion,
     ]),
   );
-  return [
-    analysisHash(context.identity) === id,
-    hasVueModuleContextId(context.identity, context.moduleContextId),
-    context.queryIds.length === Object.keys(context.queries).length,
-    context.queryIds.every((key) => context.queries[key] !== undefined),
+  return (
+    analysisHash(context.identity) === id &&
+    hasVueModuleContextId(context.identity, context.moduleContextId) &&
+    context.queryIds.length === Object.keys(context.queries).length &&
+    context.queryIds.every((key) => context.queries[key] !== undefined) &&
     Object.values(context.queries).every((query) =>
       hasValidVueQuery(query.kind, query.data),
-    ),
+    ) &&
     Object.values(context.moduleResolutions).every(
       (resolution) =>
         resolution.members.every((file) => members.has(file)) &&
@@ -197,8 +196,8 @@ function isVueRecordValid(
           (dependency) =>
             dependencies.get(dependency.inputId) === dependency.expectedVersion,
         ),
-    ),
-  ].every(Boolean);
+    )
+  );
 }
 
 function hasDifferentSourceVersion(

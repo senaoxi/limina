@@ -10,6 +10,7 @@ import { glob } from 'tinyglobby';
 import ts from 'typescript';
 import { createLexicalDirectoryFs } from '../workspace/lexical-directory-fs';
 import { inputStat } from './input-state';
+import { readMissingChildVersion } from './negative-probe';
 function readContent(file: string): string | undefined {
   try {
     return readFileSync(file, 'utf8');
@@ -52,6 +53,8 @@ const readers = {
     readPhysicalFileBinding(descriptor.path),
   'file-identity': (descriptor: { path: string }) =>
     readPhysicalFileIdentity(descriptor.path),
+  'missing-child': (descriptor: { path: string }) =>
+    readMissingChildVersion(descriptor.path),
   directory: (descriptor: { path: string }) =>
     ts.sys.directoryExists(descriptor.path),
   directories: (descriptor: { path: string }) =>

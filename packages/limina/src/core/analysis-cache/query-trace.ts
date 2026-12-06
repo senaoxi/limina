@@ -19,6 +19,13 @@ export class QueryTrace {
 
   #fileExists(base: ts.ModuleResolutionHost, path: string): boolean {
     const isValue = base.fileExists(path);
+    if (!isValue) {
+      const absent = this.inputs.observeAbsent(path);
+      if (absent !== undefined) {
+        this.record(absent);
+        return false;
+      }
+    }
     this.add(path, 'binding');
     const dependency = this.inputs.structural(path, 'file', isValue);
     this.record(dependency);
@@ -31,6 +38,13 @@ export class QueryTrace {
       return true;
     }
     const isValue = base.directoryExists(path);
+    if (!isValue) {
+      const absent = this.inputs.observeAbsent(path);
+      if (absent !== undefined) {
+        this.record(absent);
+        return false;
+      }
+    }
     if (path.split('/').at(-1) === 'node_modules')
       this.add(path, 'directory-identity');
     if (isValue) this.add(path, 'binding');
@@ -67,18 +81,31 @@ export class QueryTrace {
   }
 
   #readFile(base: ts.ModuleResolutionHost, path: string): string | undefined {
-    this.add(path, 'binding');
-    this.add(
-      path,
-      path.endsWith('/package.json') ? 'manifest' : 'affecting-mtime',
-    );
     const start = performance.now();
     const text = base.readFile(path);
     this.inputs.metrics.reads += 1;
     this.inputs.metrics.resolverFileReads =
       (this.inputs.metrics.resolverFileReads ?? 0) + 1;
     this.inputs.metrics.readMs += performance.now() - start;
-    if (text === undefined) this.add(path, 'file');
+    if (text === undefined) {
+      const absent = this.inputs.observeAbsent(path);
+      if (absent !== undefined) {
+        this.record(absent);
+        return undefined;
+      }
+      this.add(path, 'binding');
+      this.add(
+        path,
+        path.endsWith('/package.json') ? 'manifest' : 'affecting-mtime',
+      );
+      this.add(path, 'file');
+      return undefined;
+    }
+    this.add(path, 'binding');
+    this.add(
+      path,
+      path.endsWith('/package.json') ? 'manifest' : 'affecting-mtime',
+    );
     return text;
   }
 
@@ -106,7 +133,14 @@ export class QueryTrace {
         path,
         path.endsWith('/package.json') ? 'manifest' : 'affecting-mtime',
       );
-    } else this.add(path, 'file');
+    } else {
+      const absent = this.inputs.observeAbsent(path);
+      if (absent === undefined) {
+        this.add(path, 'file');
+      } else {
+        this.record(absent);
+      }
+    }
   }
 
   protected record(dependency: InputDependency): void {

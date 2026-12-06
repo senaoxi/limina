@@ -9,26 +9,44 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
+import ts from 'typescript';
 import { afterEach, expect, it } from 'vitest';
 import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
 import { readAnalysisRecord } from '../core/analysis-cache/analysis-record-origin';
-import type { AnalysisSnapshot } from '../core/analysis-cache/contracts';
+import {
+  ANALYSIS_SCHEMA,
+  type AnalysisSnapshot,
+} from '../core/analysis-cache/contracts';
+import { encodeData } from '../core/analysis-cache/data-codec';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { resolveNegativeProbe } from '../core/analysis-cache/negative-probe';
+import { QueryTrace } from '../core/analysis-cache/query-trace';
 import {
-  packAnalysisRecord,
-  unpackAnalysisRecord,
-} from '../core/analysis-cache/record-payload';
-import {
+  isRecordTableData,
   packRecordTable,
   unpackRecordTable,
 } from '../core/analysis-cache/record-table';
+import {
+  decodeShardPayload,
+  encodeShardPayload,
+  type ShardPayloadV6,
+} from '../core/analysis-cache/shard-codec';
+import {
+  decodeShardContainer,
+  encodeShardContainer,
+  inspectShardContainerHeader,
+  ShardCompression,
+} from '../core/analysis-cache/shard-container';
 import {
   emptySnapshot,
   snapshotPublication,
@@ -42,6 +60,7 @@ import {
   encodeScopedAnalysisBlocks,
   readAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
+import { VUE_ANALYSIS_ADAPTER } from '../core/analysis-cache/vue-identity';
 import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
@@ -211,7 +230,7 @@ it('rejects incompatible storage and graph blocks before opening the generation'
   const snapshot = records(f.file);
   const encoded = [...encodeAnalysisBlocks(snapshot)];
   const contents = new Map(
-    encoded.map((item) => [item.reference.digest, Buffer.from(item.text)]),
+    encoded.map((item) => [item.reference.digest, item.bytes]),
   );
   const blocks = encoded.map((item) => item.reference);
   const index = {
@@ -238,8 +257,19 @@ it('rejects incompatible storage and graph blocks before opening the generation'
       blocks: [...blocks, { ...blocks[0], kind: 'graph', scope: 'legacy' }],
     },
   };
+  const legacyV5 = {
+    ...index,
+    storage: {
+      version: 5,
+      blocks: [
+        { ...blocks[0], kind: 'pool', scope: 'pool:context-facts-v1' },
+        { ...blocks[0], kind: 'facts', scope: null },
+      ],
+    },
+  };
   for (const obsolete of [
     legacy,
+    legacyV5,
     { ...index, storage: { ...index.storage, version: 4 } },
   ]) {
     let reads = 0;
@@ -254,86 +284,109 @@ it('rejects incompatible storage and graph blocks before opening the generation'
 });
 
 it.each([
-  'length',
-  'receipt-block',
-  'receipt-input',
+  'magic',
+  'format-version',
+  'schema-version',
+  'raw-length',
+  'raw-digest',
+  'dep-run',
+  'dep-input',
   'expected-version',
   'obsolete-group',
-  'record-reference',
-  'shared-reference',
-  'duplicate-key',
+  'path-reference',
+  'duplicate-input-key',
 ] as const)(
-  'rejects %s corruption inside a correctly hashed scope envelope',
+  'rejects %s corruption inside a correctly hashed v6 binary shard',
   (fault) => {
     const f = fixture();
     const snapshot = records(f.file);
     const encoded = [...encodeAnalysisBlocks(snapshot)];
     const target = encoded.find(
-      (block) => block.reference.scope === f.file('a', 'tsconfig.json'),
+      (block) =>
+        block.reference.scope === f.file('a', 'tsconfig.json') &&
+        block.reference.kind === 'src',
     )!;
-    const block = JSON.parse(target.text);
-    const sharedBlock = encoded.find((item) => item.reference.kind === 'pool')!;
-    const sharedPayload = unpackAnalysisRecord(
-      JSON.parse(sharedBlock.text).payload,
-    );
-    const shared = unpackRecordTable(sharedPayload) as readonly unknown[];
-    if (fault === 'length') block.payload.byteLength += 1;
-    else if (
-      ['duplicate-key', 'record-reference', 'shared-reference'].includes(fault)
+    const header = inspectShardContainerHeader(target.bytes);
+    expect(header.format).toBe(ANALYSIS_STORAGE);
+    expect([
+      ShardCompression.None,
+      ShardCompression.Zstd,
+      ShardCompression.Brotli,
+    ]).toContain(header.compression);
+
+    if (
+      [
+        'magic',
+        'format-version',
+        'schema-version',
+        'raw-length',
+        'raw-digest',
+      ].includes(fault)
     ) {
-      const table = unpackAnalysisRecord(block.payload) as {
-        entries: unknown[];
-        root: number;
-      };
-      if (fault === 'duplicate-key')
-        table.entries.push(['object', '__proto__', false, '__proto__', null]);
-      else
-        table.root =
-          fault === 'record-reference'
-            ? Number.MAX_SAFE_INTEGER
-            : Number.MIN_SAFE_INTEGER;
-      block.payload = packAnalysisRecord(table, 'json', 'brotli');
-    } else {
-      const payload = structuredClone(
-        unpackRecordTable(unpackAnalysisRecord(block.payload), shared),
-      ) as {
-        graphs?: Record<string, unknown>;
-        queries: Record<string, { dependencies: unknown }>;
-        receiptEncoding: {
-          dependencies: { inputId: unknown; expectedVersion: string }[];
-        };
-      };
+      const mutated = Buffer.from(target.bytes);
       switch (fault) {
-        case 'receipt-block': {
-          payload.queries['source-0']!.dependencies = {
-            receiptBlocks: [Number.MAX_SAFE_INTEGER],
-          };
+        case 'magic': {
+          mutated[0] = 0x00;
           break;
         }
-        case 'receipt-input': {
-          payload.receiptEncoding.dependencies[0]!.inputId = 1;
+        case 'format-version': {
+          mutated.writeUInt16BE(5, 4);
           break;
         }
-        case 'obsolete-group': {
-          payload.graphs = { legacy: {} };
+        case 'schema-version': {
+          mutated.writeUInt16BE(20, 6);
           break;
         }
-        case 'expected-version': {
-          payload.receiptEncoding.dependencies[0]!.expectedVersion = 'stale';
+        case 'raw-length': {
+          mutated.writeUInt32BE(header.rawByteLength + 1, 9);
+          break;
+        }
+        case 'raw-digest': {
+          mutated[13] = mutated[13]! ^ 0xff;
           break;
         }
       }
-      block.payload = packAnalysisRecord(
-        packRecordTable(payload),
-        'json',
-        'brotli',
-      );
+      target.bytes = mutated;
+    } else {
+      const payload = structuredClone(
+        decodeShardContainer(target.bytes),
+      ) as ShardPayloadV6 & { g: Record<string, unknown> };
+      switch (fault) {
+        case 'dep-run': {
+          (payload.g.queries as Record<string, { dependencies: unknown }>)[
+            'source-0'
+          ]!.dependencies = { $d: [Number.MAX_SAFE_INTEGER] };
+          break;
+        }
+        case 'dep-input': {
+          payload.dr[0]![0] = Number.MAX_SAFE_INTEGER;
+          break;
+        }
+        case 'obsolete-group': {
+          payload.g.graphs = { legacy: {} };
+          break;
+        }
+        case 'path-reference': {
+          payload.in.items[0]![0] = Number.MAX_SAFE_INTEGER;
+          break;
+        }
+        case 'duplicate-input-key': {
+          payload.in.items.push([
+            ...payload.in.items[0]!,
+          ] as (typeof payload.in.items)[number]);
+          break;
+        }
+        case 'expected-version': {
+          payload.dr[0]![0] = ['input-0', 'stale'];
+          break;
+        }
+      }
+      target.bytes = encodeShardContainer(payload);
     }
-    target.text = JSON.stringify(block);
-    target.reference.digest = analysisBlockDigest(target.text);
-    target.reference.bytes = Buffer.byteLength(target.text);
+    target.reference.digest = analysisBlockDigest(target.bytes);
+    target.reference.bytes = target.bytes.length;
     const contents = new Map(
-      encoded.map((item) => [item.reference.digest, Buffer.from(item.text)]),
+      encoded.map((item) => [item.reference.digest, item.bytes]),
     );
     const read = () =>
       readAnalysisBlocks(
@@ -444,7 +497,7 @@ it('keeps scope payloads independent and losslessly shares long receipt sequence
   const encoded = [...encodeAnalysisBlocks(snapshot)];
   expect(
     encoded
-      .filter((block) => block.reference.kind === 'facts')
+      .filter((block) => block.reference.kind === 'src')
       .map((block) => block.reference.scope)
       .filter((scope) => scope !== null)
       .sort(compareCodeUnits),
@@ -458,7 +511,7 @@ it('keeps scope payloads independent and losslessly shares long receipt sequence
     },
   };
   const contents = new Map(
-    encoded.map((block) => [block.reference.digest, Buffer.from(block.text)]),
+    encoded.map((block) => [block.reference.digest, block.bytes]),
   );
   expect(
     readAnalysisBlocks(index, (block) => contents.get(block.digest)!),
@@ -479,7 +532,9 @@ it('keeps scope payloads independent and losslessly shares long receipt sequence
   const changed = [...encodeAnalysisBlocks(snapshot)];
   for (const block of changed) {
     const prior = encoded.find(
-      (item) => item.reference.scope === block.reference.scope,
+      (item) =>
+        item.reference.scope === block.reference.scope &&
+        item.reference.kind === block.reference.kind,
     )!;
     if (block.reference.scope === f.file('a', 'tsconfig.json'))
       expect(block.reference.digest).not.toBe(prior.reference.digest);
@@ -506,7 +561,7 @@ it('publishes current rows without constructing an explicit whole-cache snapshot
   expect(snapshot?.projects.source).toEqual(project);
 });
 
-it('publishes reachable rows across paged scopes using the existing v5 blocks', async () => {
+it('publishes reachable rows across paged scopes using the v6 blocks', async () => {
   const f = fixture();
   const expected = records(f.file);
   const cache = f.cache();
@@ -592,24 +647,25 @@ it('publishes reachable rows across paged scopes using the existing v5 blocks', 
   expect(published.storage.blocks).toEqual(
     expectedBlocks.map((block) => block.reference),
   );
-  for (const { reference, text } of expectedBlocks)
-    expect(blocks.read(reference, 'read-block').toString()).toBe(text);
+  for (const { reference, bytes: blockBytes } of expectedBlocks)
+    expect(blocks.read(reference, 'read-block')).toEqual(blockBytes);
   expect((await blocks.write(candidate)).writtenBytes).toBe(0);
   const damaged = expectedBlocks.at(-1)!;
   writeFileSync(analysisBlockPath(store.path, damaged.reference), 'broken');
   expect((await blocks.write(candidate)).writtenBytes).toBe(
     damaged.reference.bytes,
   );
-  expect(blocks.read(damaged.reference, 'read-block').toString()).toBe(
-    damaged.text,
-  );
+  expect(blocks.read(damaged.reference, 'read-block')).toEqual(damaged.bytes);
   const index = {
     header: expected.header,
     configModules: expected.configModules,
-    storage: { version: 5, blocks: actual.map((block) => block.reference) },
+    storage: {
+      version: ANALYSIS_STORAGE,
+      blocks: actual.map((block) => block.reference),
+    },
   };
   const bytes = new Map(
-    actual.map((block) => [block.reference.digest, Buffer.from(block.text)]),
+    actual.map((block) => [block.reference.digest, block.bytes]),
   );
   expect(
     readAnalysisBlocks(index, (block) => bytes.get(block.digest)!),
@@ -692,7 +748,7 @@ it('detaches an unpublished producer generation before consumers read its pages'
   expect(() => store.refresh(cache)).toThrow();
 });
 
-it('captures later project pairs and shares the evidence they introduce', () => {
+it('stores self-contained per-project shards and splits stage-B2 projections into independent proj sub-shards', () => {
   const f = fixture();
   const snapshot = records(f.file);
   const scope = (id: string) => f.file(id, 'tsconfig.json');
@@ -704,15 +760,29 @@ it('captures later project pairs and shares the evidence they introduce', () => 
     context.queryIds = [];
     snapshot.contexts[id] = context;
   }
+  snapshot.moduleProjections['proj-d'] = {
+    sourceConfig: scope('late-d'),
+    identity: 'projection-1',
+    resolutions: [{ target: marker, external: false }],
+    reads: [],
+    stagedFiles: [],
+  };
   const expected = structuredClone(snapshot);
   const generator = encodeAnalysisBlocks(snapshot);
-  const pool = generator.next().value!;
-  const common = unpackRecordTable(
-    unpackAnalysisRecord(JSON.parse(pool.text).payload),
-  );
-  expect(common).toContain(marker);
+  const first = generator.next().value!;
   snapshot.contexts['late-d']!.project.fileNames = ['changed-after-capture'];
-  const blocks = [pool, ...generator];
+  const blocks = [first, ...generator];
+  expect(
+    blocks.every((block) => block.reference.kind !== ('pool' as string)),
+  ).toBe(true);
+  const lateDSource = blocks.find(
+    (b) => b.reference.scope === scope('late-d') && b.reference.kind === 'src',
+  )!;
+  const lateDProj = blocks.find(
+    (b) => b.reference.scope === scope('late-d') && b.reference.kind === 'proj',
+  )!;
+  expect(lateDSource).toBeDefined();
+  expect(lateDProj).toBeDefined();
   const index = {
     ...snapshot,
     storage: {
@@ -721,24 +791,44 @@ it('captures later project pairs and shares the evidence they introduce', () => 
     },
   };
   const bytes = new Map(
-    blocks.map((block) => [block.reference.digest, Buffer.from(block.text)]),
+    blocks.map((block) => [block.reference.digest, block.bytes]),
   );
   const restored = readAnalysisBlocks(
     index,
     (block) => bytes.get(block.digest)!,
   );
   expect(restored).toEqual(expected);
-  const opened: (string | null)[] = [];
+  const opened: { scope: string | null; kind: string }[] = [];
   const subset = readAnalysisBlocks(
     index,
     (block) => {
-      opened.push(block.scope);
+      opened.push({ scope: block.scope, kind: block.kind });
       return bytes.get(block.digest)!;
     },
     { filter: { scopes: new Set([scope('late-d')]) } },
   );
-  expect(opened).toEqual([pool.reference.scope, null, scope('late-d')]);
+  expect(opened).toEqual([
+    { scope: null, kind: 'ledger' },
+    { scope: scope('late-d'), kind: 'src' },
+    { scope: scope('late-d'), kind: 'proj' },
+  ]);
   expect(subset).toHaveProperty('contexts.late-d', expected.contexts['late-d']);
+  expect(subset).toHaveProperty(
+    'moduleProjections.proj-d',
+    expected.moduleProjections['proj-d'],
+  );
+
+  // Updating stage-B2 projection only changes the proj sub-shard, leaving src untouched.
+  expected.moduleProjections['proj-d']!.identity = 'projection-2';
+  const nextBlocks = [...encodeAnalysisBlocks(expected)];
+  const nextSource = nextBlocks.find(
+    (b) => b.reference.scope === scope('late-d') && b.reference.kind === 'src',
+  )!;
+  const nextProj = nextBlocks.find(
+    (b) => b.reference.scope === scope('late-d') && b.reference.kind === 'proj',
+  )!;
+  expect(nextSource.reference.digest).toBe(lateDSource.reference.digest);
+  expect(nextProj.reference.digest).not.toBe(lateDProj.reference.digest);
 });
 
 it('isolates later blocks from mutation after the first block is encoded', () => {
@@ -760,7 +850,7 @@ it('isolates later blocks from mutation after the first block is encoded', () =>
     },
   };
   const bytes = new Map(
-    encoded.map((block) => [block.reference.digest, Buffer.from(block.text)]),
+    encoded.map((block) => [block.reference.digest, block.bytes]),
   );
   expect(
     readAnalysisBlocks(index, (block) => bytes.get(block.digest)!),
@@ -878,4 +968,492 @@ it('publishes the index last and preserves shared block bytes on a forced refres
   expect(
     parseAnalysisSnapshot(readStoredAnalysisSnapshot(store.path), 'fixture'),
   ).toBeDefined();
+});
+
+it('tracks missing-child negative probes without unrelated-sibling invalidation while catching manifest, ancestor, and symlink changes', () => {
+  const f = fixture();
+  mkdirSync(f.file('pkg', 'src'), { recursive: true });
+  mkdirSync(f.file('target-a'), { recursive: true });
+  mkdirSync(f.file('target-b'), { recursive: true });
+  writeFileSync(f.file('pkg', 'regular.txt'), 'not-a-dir');
+  symlinkSync(f.file('target-a'), f.file('linked-dir'), 'dir');
+  symlinkSync(f.file('does-not-exist'), f.file('dangling-link'));
+
+  // Non-directory ancestors and .limina managed artifact paths fall back cleanly.
+  expect(
+    resolveNegativeProbe(f.file('pkg', 'regular.txt', 'package.json')),
+  ).toBeNull();
+  expect(
+    resolveNegativeProbe(f.file('dangling-link', 'package.json')),
+  ).toBeNull();
+  expect(
+    resolveNegativeProbe(f.file('.limina', 'tsconfig', 'missing.json')),
+  ).toBeNull();
+
+  // Deep missing path collapses to deepest existing directory + immediate missing child.
+  expect(
+    resolveNegativeProbe(f.file('pkg', 'deep', 'nested', 'package.json')),
+  ).toEqual({
+    dir: f.file('pkg'),
+    child: 'deep',
+    childPath: f.file('pkg', 'deep'),
+  });
+
+  const seed = f.cache();
+  const trace = new QueryTrace(seed.inputs);
+  const host = trace.host(ts.sys);
+  expect(host.fileExists(f.file('pkg', 'src', 'package.json'))).toBe(false);
+  expect(host.fileExists(f.file('pkg', 'deep', 'nested', 'package.json'))).toBe(
+    false,
+  );
+  expect(host.fileExists(f.file('linked-dir', 'package.json'))).toBe(false);
+
+  const missingDependencies = trace.dependencies.values().toArray();
+  expect(missingDependencies).toHaveLength(3);
+  expect(
+    missingDependencies.every(
+      (dependency) =>
+        seed.inputs.records[dependency.inputId]?.kind === 'missing-child',
+    ),
+  ).toBe(true);
+
+  const baseline = {
+    ...emptySnapshot('fixture', 'fixture-config'),
+    inputs: { ...seed.inputs.records },
+  };
+  const validateAll = () => {
+    const next = new NativeAnalysisCache('fixture', baseline, 'fixture-config');
+    next.inputs.validatePrevious();
+    return missingDependencies.map((dependency) =>
+      next.inputs.valid(dependency),
+    );
+  };
+
+  // Creating an unrelated sibling in the same directory causes zero false invalidation.
+  writeFileSync(f.file('pkg', 'src', 'unrelated.ts'), 'export const ok = 1;');
+  writeFileSync(f.file('pkg', 'unrelated-sibling.ts'), 'export const ok = 2;');
+  expect(validateAll()).toEqual([true, true, true]);
+
+  // Creating the probed package.json invalidates only that missing-child dependency.
+  writeFileSync(f.file('pkg', 'src', 'package.json'), '{"name":"sub"}');
+  expect(validateAll()).toEqual([false, true, true]);
+
+  // Creating the missing ancestor directory invalidates the collapsed deep probe.
+  mkdirSync(f.file('pkg', 'deep'));
+  expect(validateAll()).toEqual([false, false, true]);
+
+  // Retargeting a symlinked directory ancestor invalidates via directory binding hash.
+  rmSync(f.file('linked-dir'));
+  symlinkSync(f.file('target-b'), f.file('linked-dir'), 'dir');
+  expect(validateAll()).toEqual([false, false, false]);
+
+  // Once package.json exists, positive manifest probe catches both modification and deletion.
+  const presentCache = f.cache();
+  const presentDependency = presentCache.inputs.observe(
+    f.file('pkg', 'src', 'package.json'),
+    'manifest',
+  );
+  const presentBaseline = {
+    ...emptySnapshot('fixture', 'fixture-config'),
+    inputs: { ...presentCache.inputs.records },
+  };
+  const isPresentValid = () => {
+    const check = new NativeAnalysisCache(
+      'fixture',
+      presentBaseline,
+      'fixture-config',
+    );
+    check.inputs.validatePrevious();
+    return check.inputs.valid(presentDependency);
+  };
+  expect(isPresentValid()).toBe(true);
+  writeFileSync(
+    f.file('pkg', 'src', 'package.json'),
+    '{"name":"sub","exports":"./index.js"}',
+  );
+  expect(isPresentValid()).toBe(false);
+  rmSync(f.file('pkg', 'src', 'package.json'));
+  expect(isPresentValid()).toBe(false);
+});
+
+it('enforces LMNA container header, codec, zip-bomb maxOutputLength, and EvidenceScope budget release', () => {
+  const scope = new EvidenceScope();
+  try {
+    scope.run(() => {
+      const payload = { sample: 'a'.repeat(4096) };
+      const valid = encodeShardContainer(payload);
+      expect(decodeShardContainer(valid)).toEqual(payload);
+
+      // Truncated header
+      expect(() => decodeShardContainer(valid.subarray(0, 10))).toThrow(
+        'Truncated analysis shard header.',
+      );
+
+      // Unsupported compression codec byte
+      const badCodec = Buffer.from(valid);
+      badCodec.writeUInt8(99, 8);
+      expect(() => decodeShardContainer(badCodec)).toThrow(
+        'Unsupported analysis shard compression codec.',
+      );
+
+      // Zip-bomb / decompressed payload exceeding header rawByteLength
+      const expanded = Buffer.from(
+        JSON.stringify({ huge: 'x'.repeat(16_384) }),
+        'utf8',
+      );
+      const compressed = zstdCompressSync(expanded);
+      const bomb = Buffer.allocUnsafe(45 + compressed.length);
+      valid.copy(bomb, 0, 0, 45);
+      bomb.writeUInt16BE(ANALYSIS_STORAGE, 4);
+      bomb.writeUInt16BE(ANALYSIS_SCHEMA, 6);
+      bomb.writeUInt8(ShardCompression.Zstd, 8);
+      bomb.writeUInt32BE(64, 9);
+      compressed.copy(bomb, 45);
+      expect(() => decodeShardContainer(bomb)).toThrow();
+    });
+  } finally {
+    scope.dispose();
+  }
+});
+
+it('interns Vue DataNode DAGs into dn[] and normalizes importer nativeEvidence through $ne without losing non-matching evidence', () => {
+  const f = fixture();
+  const projectConfig = f.file('app', 'tsconfig.json');
+  const sourceFile = f.file('app', 'src', 'index.ts');
+  const targetFile = f.file('app', 'src', 'dep.ts');
+
+  const sharedLeaf = {
+    nested: [1, true, null, undefined, sourceFile],
+    unsafe: Object.defineProperty(
+      { '0': 'zero', constructor: 'ctor', ok: 'yes' },
+      '__proto__',
+      {
+        value: 'proto-val',
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      },
+    ),
+    set: new Set(['a', sourceFile]),
+    map: new Map<string, unknown>([['k', targetFile]]),
+  };
+  const encodedNodeA = encodeData({ first: sharedLeaf, second: sharedLeaf });
+  const encodedNodeB = encodeData({ reused: sharedLeaf });
+
+  const snapshot = emptySnapshot('fixture', 'fixture-config');
+  snapshot.vueContexts.vue1 = {
+    adapter: VUE_ANALYSIS_ADAPTER,
+    project: { configPath: projectConfig },
+    identity: encodeData({ kind: 'vue' }),
+    dependencies: [],
+    environment: {
+      policy: 'physical-type-roots-v1',
+      effectiveTypeRoots: [],
+      typeRootsHash: 'empty',
+      dependencies: [],
+      evidence: 'observed',
+    },
+    members: [sourceFile],
+    generated: {},
+    declarationCoverage: {},
+    queries: {
+      q1: { kind: 'compiler-source', data: encodedNodeA },
+      q2: { kind: 'compiler-source', data: encodedNodeB },
+    },
+    queryIds: ['q1', 'q2'],
+    moduleResolutions: {
+      m1: {
+        members: [sourceFile],
+        dependencies: [],
+        result: encodedNodeB,
+        targetOwners: [projectConfig],
+      },
+    },
+    moduleContextId: 'mod-1',
+    complete: true,
+  };
+
+  const primaryContext = {
+    id: 'ctx-1',
+    epoch: 'epoch-1',
+    collectionId: 'col-1',
+    authority: {
+      phase: 'locked' as const,
+      family: 'typescript' as const,
+      selectionEvidenceIds: [],
+    },
+    inputs: {
+      typescriptVersion: '5.9.0',
+      typescriptImplementation: 'tsc',
+      toolchain: 'tc-1',
+      hostContract: 'hc-1',
+      config: projectConfig,
+      roots: 'roots-1',
+      options: 'opts-1',
+      rawReferences: 'refs-1',
+      coverage: 'cov-1',
+      sourceVersion: 'sv-1',
+      compilationScope: 'cs-1',
+    },
+  };
+  const defaultOrigin = {
+    source: 'typescript-observation' as const,
+    family: 'typescript' as const,
+    context: primaryContext,
+  };
+  const targetIdentity = {
+    lexicalPath: targetFile,
+    physical: {
+      state: 'verified' as const,
+      canonicalId: 'canon-target',
+      evidenceId: 'ev-target',
+      inputVersion: 'ver-target',
+    },
+  };
+  const sourceIdentity = {
+    lexicalPath: sourceFile,
+    physical: {
+      state: 'verified' as const,
+      canonicalId: 'canon-source',
+      evidenceId: 'ev-source',
+      inputVersion: 'ver-source',
+    },
+  };
+  const coverageEntry = {
+    universeId: 'u1',
+    indexRevision: 'r1',
+    inputVersion: 'iv1',
+    target: targetIdentity,
+    members: [
+      {
+        configId: projectConfig,
+        membershipEvidenceId: 'me1',
+        match: 'lexical' as const,
+      },
+    ],
+    completeness: 'complete' as const,
+    gaps: [],
+    state: 'unique' as const,
+  };
+  const obligationEntry = {
+    id: 'obl-1',
+    requestIds: ['req-1'],
+    consumerContextId: 'ctx-1',
+    consumerConfigId: projectConfig,
+    rawReferenceFingerprint: 'fp-1',
+    targetConfigId: projectConfig,
+    existence: {
+      state: 'present' as const,
+      proof: {
+        kind: 'compiler-observation' as const,
+        evidenceId: 'req-1',
+        contextId: 'ctx-1',
+        ruleOrObservation: 'module',
+      },
+    },
+    structure: {
+      state: 'not-applicable' as const,
+      reason: 'same-project',
+    },
+    artifact: { state: 'not-applicable' as const, reason: 'same-project' },
+  };
+
+  snapshot.contexts.ctx1 = {
+    project: {
+      configPath: projectConfig,
+      fileNames: [sourceFile, targetFile],
+      options: { strict: true },
+      admissionMode: 'full-program',
+      analysisBinding: { phase: 'locked', checker: 'tsc' },
+    },
+    environment: {
+      policy: 'physical-type-roots-v1',
+      effectiveTypeRoots: [],
+      typeRootsHash: 'empty',
+      dependencies: [],
+      evidence: 'observed',
+    },
+    sharedEnvironment: { dependencies: [], queryIds: [], version: 'empty' },
+    dependencies: [],
+    queryIds: [],
+    boundary: [],
+    sources: { [sourceFile]: 'imp-1' },
+    typeEntries: [],
+    complete: true,
+    native: {
+      snapshot: {
+        version: 5,
+        run: 'completed',
+        contexts: [primaryContext],
+        coverageIndexes: [],
+        coverage: [coverageEntry],
+        requests: [
+          {
+            id: 'req-1',
+            consumerContextId: 'ctx-1',
+            origin: defaultOrigin,
+            channel: 'module',
+            sourceFile: sourceIdentity,
+            entry: {
+              kind: 'source',
+              file: sourceIdentity,
+              position: 0,
+            },
+            specifier: './dep',
+            resolutionMode: 'import',
+            predecessorId: null,
+          },
+        ],
+        traversal: [
+          {
+            requestId: 'req-1',
+            parentRequestIds: [],
+            rootFileNames: [sourceFile],
+          },
+        ],
+        resolutions: [
+          {
+            requestId: 'req-1',
+            state: 'resolved',
+            target: targetIdentity,
+            rawRedirectEvidenceIds: [],
+            externalLibrary: false,
+            compilerLoad: 'loaded',
+            evidenceIds: ['req-1'],
+          },
+        ],
+        relations: [],
+        obligations: [obligationEntry],
+        completeness: [
+          {
+            contextId: 'ctx-1',
+            channel: 'module',
+            entryId: 'req-1',
+            state: 'observed',
+            evidenceIds: ['req-1'],
+          },
+        ],
+        failures: [],
+      },
+      inventory: {
+        modules: [],
+        paths: [],
+        members: [sourceFile, targetFile],
+        syntax: [],
+        occurrences: [],
+        loads: [],
+        roots: [],
+      },
+      queryReceipts: {},
+      discovery: [],
+      boundaryIdentity: 'b1',
+    },
+  };
+  snapshot.importers['imp-1'] = {
+    contextId: 'ctx1',
+    filePath: sourceFile,
+    sourceVersion: 'sv1',
+    environmentVersion: 'ev1',
+    membershipVersion: 'mv1',
+    dependencies: [],
+    queryIds: [],
+    occurrences: [],
+    coverage: 'complete',
+    facts: {
+      matched: {
+        kind: 'module',
+        resolution: {
+          state: 'resolved',
+          target: { resolvedFileName: targetFile },
+        },
+        nativeEvidence: {
+          requestId: 'req-1',
+          origin: defaultOrigin,
+          coverage: coverageEntry,
+          obligation: obligationEntry,
+        },
+      } as unknown as AnalysisSnapshot['importers'][string]['facts'][string],
+      custom: {
+        kind: 'module',
+        resolution: { state: 'unresolved' },
+        nativeEvidence: {
+          requestId: 'req-1',
+          origin: defaultOrigin,
+          coverage: null,
+          obligation: null,
+        },
+      } as unknown as AnalysisSnapshot['importers'][string]['facts'][string],
+    },
+  };
+
+  const payload = encodeShardPayload(projectConfig, 'src', {
+    inputs: snapshot.inputs,
+    files: snapshot.files,
+    queries: snapshot.queries,
+    runtimeQueries: snapshot.runtimeQueries,
+    importers: snapshot.importers,
+    projects: snapshot.projects,
+    contexts: snapshot.contexts,
+    vueContexts: snapshot.vueContexts,
+    sourceConfigs: snapshot.sourceConfigs,
+    moduleProjections: snapshot.moduleProjections,
+  });
+
+  // Vue DataNode DAG was interned into dn[] and shared across queries/moduleResolutions.
+  expect(payload.dn?.length ?? 0).toBeGreaterThan(0);
+
+  // Matching importer nativeEvidence was normalized to integer $ne; non-matching stayed verbatim.
+  const encodedImporter = payload.g.importers!['imp-1'] as {
+    facts: Record<string, Record<string, unknown>>;
+  };
+  expect(encodedImporter.facts.matched!.$ne).toBe(0);
+  expect(encodedImporter.facts.matched).not.toHaveProperty('nativeEvidence');
+  expect(encodedImporter.facts.custom).not.toHaveProperty('$ne');
+  expect(encodedImporter.facts.custom).toHaveProperty('nativeEvidence');
+
+  // Lossless decode shares exact frozen DataNode and nativeEvidence references.
+  const decoded = decodeShardPayload(payload, {
+    scope: projectConfig,
+    kind: 'src',
+  });
+  const decodedVue = decoded.vueContexts
+    .vue1 as AnalysisSnapshot['vueContexts'][string];
+  expect(decodedVue.queries.q1!.data).toEqual(encodedNodeA);
+  expect(decodedVue.queries.q2!.data).toEqual(encodedNodeB);
+  expect(decodedVue.moduleResolutions.m1!.result).toBe(
+    decodedVue.queries.q2!.data,
+  );
+  expect(isRecordTableData(decodedVue.queries.q2!.data)).toBe(true);
+
+  const decodedContext = decoded.contexts
+    .ctx1 as AnalysisSnapshot['contexts'][string];
+  const decodedImp = decoded.importers[
+    'imp-1'
+  ] as AnalysisSnapshot['importers'][string];
+  expect(decodedImp.facts.matched!.nativeEvidence).toEqual(
+    snapshot.importers['imp-1']!.facts.matched!.nativeEvidence,
+  );
+  expect(decodedImp.facts.matched!.nativeEvidence!.origin).toBe(
+    decodedContext.native!.snapshot.requests[0]!.origin,
+  );
+  expect(decodedImp.facts.matched!.nativeEvidence!.coverage).toBe(
+    decodedContext.native!.snapshot.coverage[0],
+  );
+  expect(decodedImp.facts.matched!.nativeEvidence!.obligation).toBe(
+    decodedContext.native!.snapshot.obligations[0],
+  );
+  expect(decodedImp.facts.custom!.nativeEvidence).toEqual(
+    snapshot.importers['imp-1']!.facts.custom!.nativeEvidence,
+  );
+
+  // Tampered out-of-range $ne is rejected.
+  const tampered = structuredClone(payload);
+  (
+    tampered.g.importers!['imp-1'] as {
+      facts: Record<string, Record<string, unknown>>;
+    }
+  ).facts.matched!.$ne = 999;
+  expect(() =>
+    decodeShardPayload(tampered, { scope: projectConfig, kind: 'src' }),
+  ).toThrow('Missing normalized native fact reference.');
 });

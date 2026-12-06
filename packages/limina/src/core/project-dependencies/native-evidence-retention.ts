@@ -7,7 +7,7 @@ import {
 } from '../build-graph/native-analysis-evidence';
 import {
   ArchivedNativeSnapshot,
-  nativeQueries,
+  nativeSummary,
 } from '../build-graph/native-analysis-payload';
 import type { DependencyAnalysisResult } from '../build-graph/types';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
@@ -84,7 +84,7 @@ export class NativeObservations {
   *failureDetails(): Generator<string, void> {
     for (const value of this.#entries.values()) {
       if (value instanceof ArchivedNativeSnapshot)
-        yield* nativeQueries.failureDetails(issuedArchiveEntry(value));
+        yield* nativeSummary.failureDetails(issuedArchiveEntry(value));
       else for (const failure of value.failures) yield failure.detail;
     }
   }

@@ -1,6 +1,8 @@
 import {
+  hasSameRecordFields,
   packRecordRoots,
   type RecordEntry,
+  recordHash,
   type RecordReference,
   type RecordTable,
 } from './record-table';
@@ -114,28 +116,70 @@ export function packSharedRecordTables(values: Iterable<unknown>): {
 /** Local block IDs are assigned independently. Published shared IDs only grow,
  * so captured blocks remain valid as later scopes discover new common nodes. */
 export class PublicationRecordPool {
-  readonly #ids = new Map<string, number>();
+  readonly #scalars = new Map<string | number, number>();
+  readonly #arrays = new Map<number, number | Map<string, number>>();
   readonly #entries: RecordEntry[] = [];
   #bytes = 0;
 
   #pooled(value: RecordEntry, shared: Int32Array, budget: number): number {
-    let entry = value;
-    if (Array.isArray(entry)) {
-      if (entry.some((item) => typeof item === 'number' && shared[item] === 0))
-        return 0;
-      entry = entry.map((item) =>
-        typeof item === 'number' ? -shared[item]! - 1 : item,
-      );
+    if (budget === 0 && this.#entries.length === 0) return 0;
+    if (!Array.isArray(value)) {
+      const prior = this.#scalars.get(value);
+      if (prior !== undefined) return prior;
+      if (this.#bytes >= budget) return 0;
+      const bytes = Buffer.byteLength(JSON.stringify(value));
+      if (this.#bytes + bytes > budget) return 0;
+      this.#entries.push(value);
+      const id = -this.#entries.length;
+      this.#scalars.set(value, id);
+      this.#bytes += bytes;
+      return id;
     }
-    const key = JSON.stringify(entry);
-    const prior = this.#ids.get(key);
-    if (prior !== undefined) return prior;
+    for (const item of value)
+      if (typeof item === 'number' && shared[item] === 0) return 0;
+    const entry = value.map((item) =>
+      typeof item === 'number' ? -shared[item]! - 1 : item,
+    );
+    const hash = recordHash(entry);
+    const prior = this.#arrays.get(hash);
+    if (prior === undefined) {
+      if (this.#bytes >= budget) return 0;
+      const bytes = Buffer.byteLength(JSON.stringify(entry));
+      if (this.#bytes + bytes > budget) return 0;
+      this.#entries.push(entry);
+      const id = -this.#entries.length;
+      this.#arrays.set(hash, id);
+      this.#bytes += bytes;
+      return id;
+    }
+    if (typeof prior === 'number') {
+      const priorEntry = this.#entries[-prior - 1]!;
+      if (hasSameRecordFields(priorEntry, entry)) return prior;
+      if (this.#bytes >= budget) return 0;
+      const text = JSON.stringify(entry);
+      const bytes = Buffer.byteLength(text);
+      if (this.#bytes + bytes > budget) return 0;
+      this.#entries.push(entry);
+      const id = -this.#entries.length;
+      this.#arrays.set(
+        hash,
+        new Map([
+          [JSON.stringify(priorEntry), prior],
+          [text, id],
+        ]),
+      );
+      this.#bytes += bytes;
+      return id;
+    }
+    const text = JSON.stringify(entry);
+    const matched = prior.get(text);
+    if (matched !== undefined) return matched;
     if (this.#bytes >= budget) return 0;
-    const bytes = Buffer.byteLength(key);
+    const bytes = Buffer.byteLength(text);
     if (this.#bytes + bytes > budget) return 0;
     this.#entries.push(entry);
     const id = -this.#entries.length;
-    this.#ids.set(key, id);
+    prior.set(text, id);
     this.#bytes += bytes;
     return id;
   }
@@ -165,7 +209,8 @@ export class PublicationRecordPool {
   }
 
   finish(): RecordTable {
-    this.#ids.clear();
+    this.#scalars.clear();
+    this.#arrays.clear();
     const root = this.#entries.length;
     this.#entries.push(Array.from({ length: root }, (_, index) => index));
     return { version: 4, entries: this.#entries, root };

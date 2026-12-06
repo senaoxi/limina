@@ -12,6 +12,10 @@ import { EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { analysisHash } from './identity';
 import { inputStat, isRegularFile, readInput } from './input-state';
 import type { AnalysisInputs } from './inputs';
+import {
+  DirectoryChildrenReplay,
+  readMissingChildVersion,
+} from './negative-probe';
 import type { VueInputTrace } from './vue-inputs';
 
 const scopes = new WeakMap<VueProjectSemanticIdentity, EpochInputs>();
@@ -94,6 +98,13 @@ function dependencyRead(
   input: AnalysisInput,
   inputs: AnalysisInputs,
 ): Pick<AnalysisRead, 'read' | 'value' | 'descriptor'> {
+  if (input.kind === 'missing-child') {
+    return {
+      descriptor: { kind: 'missing-child', path: input.path },
+      value: input.version,
+      read: () => readMissingChildVersion(input.path),
+    };
+  }
   if (input.kind === 'directory')
     return structuralRead(input, () => ts.sys.directoryExists(input.path));
   if (input.kind === 'directories')
@@ -117,7 +128,10 @@ function dependencyRead(
   const read = () => readInput({ path, kind, metrics }).version;
   return {
     value: version,
-    read: kind === 'content' ? readStampedContent(input, inputs, read) : read,
+    read:
+      kind === 'content' || kind === 'bytes'
+        ? readStampedContent(input, inputs, read)
+        : read,
   };
 }
 
@@ -169,15 +183,31 @@ export function bindVueExecutionInputs(
   replay: EpochInputReplay = new EpochInputReplay(),
 ): void {
   const scope = currentScope(identity);
-  replay.runBindings(() => {
-    for (const dependency of dependencies) {
-      scope.bind(dependencyObservation(inputs, dependency), replay);
-      const input = inputs.records[dependency.inputId];
-      if (input.kind !== 'content') continue;
-      const binding = inputs.observe(input.path, 'binding');
-      scope.bind(dependencyObservation(inputs, binding), replay);
-    }
-  });
+  new DirectoryChildrenReplay().run(() =>
+    replay.runBindings(() => {
+      for (const dependency of dependencies) {
+        const input = inputs.records[dependency.inputId];
+        if (input?.version !== dependency.expectedVersion)
+          throw new Error('Vue execution input receipt is unbound.');
+        if (input.kind === 'directory' || input.kind === 'directories') {
+          scope.bindStructural(
+            {
+              key: dependency.inputId,
+              path: input.path,
+              descriptor: { kind: input.kind, path: input.path },
+              version: input.version,
+            },
+            replay,
+          );
+          continue;
+        }
+        scope.bind(dependencyObservation(inputs, dependency), replay);
+        if (input.kind !== 'content') continue;
+        const binding = inputs.observe(input.path, 'binding');
+        scope.bind(dependencyObservation(inputs, binding), replay);
+      }
+    }),
+  );
 }
 function dependencyObservation(
   inputs: AnalysisInputs,

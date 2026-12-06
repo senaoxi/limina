@@ -32,6 +32,7 @@ export class PagedAnalysisRecords {
   readonly #loaded = new Map<string, SnapshotRecordGroups>();
   #ledger: SnapshotRecordGroups | undefined;
   #leadingLedger?: SnapshotRecordGroups;
+  #sharedInputs?: Record<string, StoredRow>;
   readonly rows: SnapshotRecordGroups;
 
   constructor(
@@ -49,6 +50,11 @@ export class PagedAnalysisRecords {
     const exposed = new Map<string, StoredRow>();
     this.#exposed.set(group, exposed);
     const read = (id: string, shouldPublish?: true): StoredRow | undefined => {
+      if (group === 'inputs' && this.#sharedInputs !== undefined) {
+        return Object.hasOwn(this.#sharedInputs, id)
+          ? this.#sharedInputs[id]
+          : undefined;
+      }
       const owned = exposed.get(id);
       if (owned !== undefined) return owned;
       const scope = this.#addresses[group].get(id);
@@ -71,6 +77,8 @@ export class PagedAnalysisRecords {
         has: (_target, id) =>
           typeof id === 'string' && this.#hasRecord(group, id),
         ownKeys: () => {
+          if (group === 'inputs' && this.#sharedInputs !== undefined)
+            return Object.keys(this.#sharedInputs);
           const ids = this.#ledgerKeys(group);
           const addresses = this.#addresses[group];
           for (const id of addresses.keys()) ids.push(id);
@@ -93,11 +101,11 @@ export class PagedAnalysisRecords {
   }
 
   #hasRecord(group: Group, id: string): boolean {
-    return (
-      this.#addresses[group].has(id) ||
-      (this.#leadingLedger !== undefined &&
-        Object.hasOwn(this.#leadingLedger[group], id))
-    );
+    return group === 'inputs' && this.#sharedInputs !== undefined
+      ? Object.hasOwn(this.#sharedInputs, id)
+      : this.#addresses[group].has(id) ||
+          (this.#leadingLedger !== undefined &&
+            Object.hasOwn(this.#leadingLedger[group], id));
   }
 
   #ledgerKeys(group: Group): string[] {
@@ -105,6 +113,11 @@ export class PagedAnalysisRecords {
   }
 
   *#scan(group: Group): IterableIterator<readonly [string, unknown]> {
+    if (group === 'inputs' && this.#sharedInputs !== undefined) {
+      for (const [id, value] of Object.entries(this.#sharedInputs))
+        yield [id, value];
+      return;
+    }
     const exposed = this.#exposed.get(group)!;
     let scope: Scope | undefined;
     let rows: SnapshotRecordGroups | undefined;
@@ -127,19 +140,31 @@ export class PagedAnalysisRecords {
 
   #materializedRecords(): SnapshotRecordGroups {
     const records = emptyRecords();
+    if (this.#sharedInputs !== undefined) {
+      for (const [id, value] of Object.entries(this.#sharedInputs))
+        Object.defineProperty(records.inputs, id, {
+          enumerable: true,
+          configurable: true,
+          writable: true,
+          value,
+        });
+    }
     for (const scope of this.#scopes) {
       const page = this.readScope(scope);
       this.#publish?.(scope, page);
       for (const group of snapshotGroups) {
+        if (group === 'inputs' && this.#sharedInputs !== undefined) continue;
         const exposed = this.#exposed.get(group)!;
         const entries = Object.entries(page[group]);
-        for (const [id, value] of entries)
+        for (const [id, value] of entries) {
+          if (group === 'files' && Object.hasOwn(records.files, id)) continue;
           Object.defineProperty(records[group], id, {
             enumerable: true,
             configurable: true,
             writable: true,
             value: exposed.get(id) ?? value,
           });
+        }
       }
     }
     return records;
@@ -156,12 +181,22 @@ export class PagedAnalysisRecords {
     }
   }
 
-  registerStored(scope: Scope, rows: SnapshotRecordGroups): void {
+  bindSharedInputs(inputs: Record<string, StoredRow>): void {
+    this.#sharedInputs = inputs;
+    bindAnalysisLedger(this.rows.inputs, inputs);
+  }
+
+  registerStored(
+    scope: Scope,
+    rows: SnapshotRecordGroups,
+    options?: { skipInputs?: boolean; sharedFiles?: ReadonlySet<string> },
+  ): void {
     if (
       scope === null &&
       this.#scopes.size === 0 &&
       rows === this.#ledger &&
       !this.#publish &&
+      !options?.skipInputs &&
       workflowMode() === 'active'
     ) {
       this.#scopes.add(null);
@@ -173,7 +208,16 @@ export class PagedAnalysisRecords {
     this.register(
       scope,
       Object.fromEntries(
-        snapshotGroups.map((group) => [group, Object.keys(rows[group])]),
+        snapshotGroups.map((group) => {
+          if (group === 'inputs' && options?.skipInputs) return [group, []];
+          const keys = Object.keys(rows[group]);
+          if (group === 'files' && options?.sharedFiles !== undefined)
+            return [
+              group,
+              keys.filter((key) => !options.sharedFiles!.has(key)),
+            ];
+          return [group, keys];
+        }),
       ),
     );
   }

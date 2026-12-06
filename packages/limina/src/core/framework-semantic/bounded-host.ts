@@ -246,6 +246,7 @@ export function createBoundedLanguageServiceHost(
       admission.beginProgram();
     },
     needsRebuild: (observe = runInputs) => {
+      if (!admission.hasExcluded()) return false;
       observe('rebuild-prepare-inputs', (measure) =>
         prepareInputs(options, admission, resolver, measure),
       );

@@ -397,8 +397,9 @@ function grantLibrary(
   const directory = path.dirname(
     input.compiler.getDefaultLibFilePath(effective),
   );
-  input.loads.grant(
+  input.loads.grantLibrary(
     raw.resolvedModule?.resolvedFileName ??
       path.join(directory, libraryFileName),
+    raw.resolvedModule !== undefined,
   );
 }
