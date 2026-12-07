@@ -174,6 +174,7 @@ function createCheckItems(
       issues: result.passed ? 0 : Math.max(1, result.issues.length),
       name: result.label,
       total: 1,
+      unit: 'packages',
     }),
   );
 }
@@ -182,7 +183,8 @@ function countPassedChecks(
   checkItems: readonly LiminaCheckRunCheckItemSummary[],
 ): number {
   return checkItems.reduce(
-    (total, item) => total + (item.checksPassed ?? 0),
+    (total, item) =>
+      item.itemKind === 'phase' ? total : total + (item.checksPassed ?? 0),
     0,
   );
 }

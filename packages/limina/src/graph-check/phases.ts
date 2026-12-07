@@ -46,7 +46,7 @@ export function runGraphRoutePhase(state: GraphCheckState): void {
   }
 
   state.checks.add(state.projectPaths.length);
-  state.checkItems.record('source graph routes');
+  state.checkItems.record('source graph routes', { unit: 'projects' });
 }
 
 function createLabelDiagnosticEvidence(
@@ -147,7 +147,7 @@ export function runProjectReferencePhase(state: GraphCheckState): void {
     projectCheckerNamesByPath: state.projectCheckerNamesByPath,
     projects: state.projects,
   });
-  state.checkItems.record('project references');
+  state.checkItems.record('project references', { unit: 'checks' });
 }
 
 export function runReferenceCompletenessPhase(state: GraphCheckState): void {
@@ -184,5 +184,5 @@ export function runReferenceCompletenessPhase(state: GraphCheckState): void {
     projects: state.projects,
     projectsByPath: state.projectsByPath,
   });
-  state.checkItems.record('reference completeness');
+  state.checkItems.record('reference completeness', { unit: 'references' });
 }

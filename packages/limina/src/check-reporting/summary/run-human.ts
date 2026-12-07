@@ -160,6 +160,12 @@ function formatIssueSections(options: {
   ];
 }
 
+function formatRunDurationLine(durationMs: number | undefined): string {
+  return durationMs === undefined
+    ? 'Duration: (not recorded)'
+    : `Duration: ${formatDuration(durationMs)} (wall)`;
+}
+
 function createRunSummaryLines(options: {
   failedTask: FailedTaskSelection | null;
   nextCommands: ReturnType<typeof createCheckRunNextCommands>;
@@ -172,7 +178,7 @@ function createRunSummaryLines(options: {
   return [
     `Command: ${options.request.run.command}`,
     `Config: ${formatConfigPath(options.request.run, options.request.rootDir)}`,
-    `Duration: ${formatDuration(options.request.run.durationMs)}`,
+    formatRunDurationLine(options.request.run.durationMs),
     ...formatRunExecutionLines({
       issueCount: options.overview.issueCount,
       run: options.request.run,
@@ -184,7 +190,6 @@ function createRunSummaryLines(options: {
       run: options.request.run,
       verbose: options.verbose,
     }),
-    'Validation units:',
     ...formatTaskStatsLines({
       issues: options.request.issues,
       run: options.request.run,

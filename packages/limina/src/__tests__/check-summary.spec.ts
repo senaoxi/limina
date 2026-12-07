@@ -343,7 +343,7 @@ describe('check run summary reporting', () => {
     expect(plainOutput).toContain('Command: limina check');
     expect(output).toContain('\u{1B}[36mCommand:\u{1B}[0m limina check');
     expect(plainOutput).toContain('Config: limina.config.mjs');
-    expect(plainOutput).toContain('Duration: 3.0s');
+    expect(plainOutput).toContain('Duration: 3.0s (wall)');
     expect(plainOutput).toContain('Executed tasks: 3 / 3');
     expect(plainOutput).toContain('Passed tasks: 2 / 3');
     expect(plainOutput).toContain('Open issues: 1');
@@ -351,8 +351,8 @@ describe('check run summary reporting', () => {
     expect(plainOutput).not.toContain('Not reached after: source:check');
     expect(plainOutput).not.toContain('Blocked at: source:check');
     expect(plainOutput).toContain('Snapshot: .limina/check/last-run.json');
-    expect(plainOutput).toContain('Validation units:');
-    expect(output).toContain('\u{1B}[36mValidation units:\u{1B}[0m');
+    expect(plainOutput).toContain('Checks:');
+    expect(output).toContain('\u{1B}[36mChecks:\u{1B}[0m');
     expect(plainOutput).toContain('✓ graph:check');
     expect(output).toContain(
       `${ANSI_ESCAPE}[32m✓ graph:check${ANSI_ESCAPE}[0m`,
@@ -369,8 +369,9 @@ describe('check run summary reporting', () => {
     expect(output).toContain(
       `${ANSI_ESCAPE}[31m✕ source import authority${ANSI_ESCAPE}[0m`,
     );
-    expect(plainOutput).toContain('units 37');
-    expect(plainOutput).toMatch(/issues\s+1/u);
+    expect(plainOutput).toContain('37 checks');
+    expect(plainOutput).toContain('1 issue');
+    expect(plainOutput).not.toContain('issues 0');
     expect(plainOutput).not.toContain('skipped');
     expect(plainOutput).toContain('proof:check');
     expect(plainOutput).toContain('Issue overview:');
@@ -500,15 +501,13 @@ describe('check run summary reporting', () => {
     });
     const plainOutput = stripAnsi(output);
 
-    expect(plainOutput).toMatch(/✕ source:check\s+units\s+1\.5K\s+issues\s+1/u);
-    expect(plainOutput).toMatch(
-      /✓ source graph routes\s+units\s+1\.2K\s+issues\s+0/u,
-    );
+    expect(plainOutput).toMatch(/✕ source:check\s+1\.5K checks\s+1 issue/u);
+    expect(plainOutput).toMatch(/✓ source graph routes\s+1\.2K checks/u);
     expect(output).toContain(
       `${ANSI_ESCAPE}[32m✓ source graph routes${ANSI_ESCAPE}[0m`,
     );
     expect(plainOutput).toMatch(
-      /✕ source import authority\s+units\s+300\s+issues\s+1\.5K/u,
+      /✕ source import authority\s+300 checks\s+1\.5K issues/u,
     );
     expect(output).toContain(
       `${ANSI_ESCAPE}[31m✕ source import authority${ANSI_ESCAPE}[0m`,
@@ -615,22 +614,23 @@ describe('check run summary reporting', () => {
     });
     const checkLines = stripAnsi(output)
       .split('\n')
-      .filter((line) => line.includes('units') && line.includes('issues'));
+      .filter((line) => /[✓✕] /u.test(line) && /\bchecks\b/u.test(line));
     const durationPattern = /\b(?:\d+ms|\d+\.\d+s)\b/u;
 
     expect(checkLines).toHaveLength(5);
-    expect(new Set(checkLines.map((line) => line.indexOf('units'))).size).toBe(
-      1,
-    );
-    expect(new Set(checkLines.map((line) => line.indexOf('issues'))).size).toBe(
-      1,
-    );
+    expect(
+      new Set(
+        checkLines.map((line) => {
+          const match = /\b\d+(?:\.\d+)?[KMGTPE]? checks\b/u.exec(line);
+          return match === null ? undefined : match.index + match[0].length;
+        }),
+      ).size,
+    ).toBe(1);
     expect(
       new Set(
         checkLines.map((line) => {
           const match = durationPattern.exec(line);
-
-          return match?.index;
+          return match === null ? undefined : match.index + match[0].length;
         }),
       ).size,
     ).toBe(1);
@@ -691,14 +691,15 @@ describe('check run summary reporting', () => {
 
     expect(plainOutput).toContain('Limina check summary');
     expect(plainOutput).not.toContain('Result: PASSED');
-    expect(plainOutput).toContain('Duration: 12.1s');
-    expect(output).toContain('\u{1B}[36mDuration:\u{1B}[0m 12.1s');
+    expect(plainOutput).toContain('Duration: 12.1s (wall)');
+    expect(output).toContain('\u{1B}[36mDuration:\u{1B}[0m 12.1s (wall)');
     expect(plainOutput).toContain('Executed tasks: 2 / 2');
     expect(plainOutput).toContain('Passed tasks: 2 / 2');
     expect(plainOutput).toContain('Open issues: 0');
     expect(plainOutput).not.toContain('Adaptation:');
-    expect(plainOutput).toContain('Validation units:');
-    expect(plainOutput).toContain('units 37');
+    expect(plainOutput).toContain('Checks:');
+    expect(plainOutput).toContain('37 checks');
+    expect(plainOutput).not.toContain('issues 0');
     expect(plainOutput).toContain('✓ graph:check');
     expect(plainOutput).toContain('✓ source:check');
     expect(plainOutput).not.toContain('Snapshot:');
@@ -830,5 +831,401 @@ describe('check run summary reporting', () => {
     expect(verbose).toContain('Affected files: 1');
     expect(verbose).toContain('Representative: packages/p5/src/index.ts');
     expect(verbose).not.toContain('RAW_DETAIL_5');
+  });
+
+  it('reconciles preparation, phases, finalize timing, domain units, and filters redundant items in compact vs verbose views', () => {
+    const run: NonNullable<CheckIssueSnapshot['run']> = {
+      cachePublishDurationMs: 2400,
+      command: 'limina check',
+      completedAt: '2026-07-17T00:00:43.700Z',
+      configPath: '/repo/limina.config.mts',
+      createdAt: '2026-07-17T00:00:00.000Z',
+      durationMs: 43_700,
+      pipeline: 'default',
+      result: 'passed',
+      startedAt: '2026-07-17T00:00:00.000Z',
+      tasks: [
+        {
+          checkItems: [
+            {
+              durationMs: 600,
+              itemKind: 'phase',
+              name: 'discover checker ownership',
+              status: 'passed',
+            },
+            {
+              durationMs: 9600,
+              itemKind: 'phase',
+              name: 'analyze workspace dependencies',
+              status: 'passed',
+            },
+          ],
+          completedAt: '2026-07-17T00:00:10.200Z',
+          durationMs: 10_200,
+          generation: 0,
+          id: 'prep:core',
+          issueTask: 'core:analyze',
+          kind: 'preparation',
+          label: 'core:analyze',
+          startedAt: '2026-07-17T00:00:00.000Z',
+          state: 'passed',
+        },
+        {
+          checkItems: [
+            {
+              durationMs: 3800,
+              itemKind: 'phase',
+              name: 'prepare graph check inputs',
+              status: 'passed',
+            },
+            {
+              checksPassed: 17,
+              checksTotal: 17,
+              durationMs: 0.02,
+              issues: 0,
+              itemKind: 'check',
+              name: 'source graph routes',
+              status: 'passed',
+              unit: 'projects',
+            },
+            {
+              checksPassed: 690,
+              checksTotal: 690,
+              durationMs: 123,
+              issues: 0,
+              itemKind: 'check',
+              name: 'project references',
+              status: 'passed',
+              unit: 'checks',
+            },
+            {
+              checksPassed: 8,
+              checksTotal: 8,
+              durationMs: 4,
+              issues: 0,
+              itemKind: 'check',
+              name: 'reference completeness',
+              status: 'passed',
+              unit: 'references',
+            },
+          ],
+          checksPassed: 715,
+          checksTotal: 715,
+          completedAt: '2026-07-17T00:00:14.100Z',
+          durationMs: 3900,
+          generation: 0,
+          id: 'task:graph',
+          issueTask: 'graph:check',
+          kind: 'task',
+          label: 'graph:check',
+          startedAt: '2026-07-17T00:00:10.200Z',
+          state: 'passed',
+        },
+        {
+          checkItems: [
+            {
+              durationMs: 60,
+              itemKind: 'phase',
+              name: 'prepare source check inputs',
+              status: 'passed',
+            },
+            {
+              checksPassed: 17,
+              checksTotal: 17,
+              durationMs: 0.01,
+              issues: 0,
+              itemKind: 'check',
+              name: 'source graph routes',
+              status: 'passed',
+              unit: 'projects',
+            },
+            {
+              checksPassed: 13_424,
+              checksTotal: 13_424,
+              durationMs: 711,
+              issues: 0,
+              itemKind: 'check',
+              name: 'source import authority',
+              status: 'passed',
+              unit: 'imports',
+            },
+          ],
+          checksPassed: 13_441,
+          checksTotal: 13_441,
+          completedAt: '2026-07-17T00:00:20.800Z',
+          durationMs: 6700,
+          generation: 0,
+          id: 'task:source',
+          issueTask: 'source:check',
+          kind: 'task',
+          label: 'source:check',
+          startedAt: '2026-07-17T00:00:14.100Z',
+          state: 'passed',
+        },
+        {
+          checkItems: [
+            {
+              durationMs: 2900,
+              itemKind: 'phase',
+              name: 'prepare proof inputs',
+              status: 'passed',
+            },
+            {
+              checksPassed: 0,
+              checksTotal: 0,
+              durationMs: 0.05,
+              issues: 0,
+              itemKind: 'check',
+              name: 'proof allowlist',
+              status: 'passed',
+              unit: 'rules',
+            },
+            {
+              checksPassed: 2087,
+              checksTotal: 2087,
+              durationMs: 75,
+              issues: 0,
+              itemKind: 'check',
+              name: 'source coverage',
+              status: 'passed',
+              unit: 'files',
+            },
+          ],
+          checksPassed: 2087,
+          checksTotal: 2087,
+          completedAt: '2026-07-17T00:00:24.100Z',
+          durationMs: 3300,
+          generation: 0,
+          id: 'task:proof',
+          issueTask: 'proof:check',
+          kind: 'task',
+          label: 'proof:check',
+          startedAt: '2026-07-17T00:00:20.800Z',
+          state: 'passed',
+        },
+        {
+          checkItems: [
+            {
+              checksPassed: 0,
+              checksTotal: 0,
+              id: 'checker-target:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              issues: 0,
+              itemKind: 'checker-target',
+              name: 'reused tsc checker entry',
+              status: 'reused',
+              unit: 'entries',
+            },
+            {
+              checksPassed: 0,
+              checksTotal: 0,
+              id: 'checker-target:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              issues: 0,
+              itemKind: 'checker-target',
+              name: 'reused tsgo checker entry',
+              status: 'reused',
+              unit: 'entries',
+            },
+            {
+              checksPassed: 1,
+              checksTotal: 1,
+              commandDurationMs: 1400,
+              durationMs: 2300,
+              id: 'checker-target:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+              issues: 0,
+              itemKind: 'checker-target',
+              name: 'astro: examples/astro/tsconfig.json',
+              status: 'passed',
+              unit: 'targets',
+            },
+            {
+              durationMs: 1200,
+              itemKind: 'phase',
+              name: 'validate reused Svelte producer receipt',
+              status: 'passed',
+            },
+          ],
+          checksPassed: 1,
+          checksTotal: 1,
+          completedAt: '2026-07-17T00:00:30.300Z',
+          durationMs: 6200,
+          generation: 0,
+          id: 'task:typecheck',
+          issueTask: 'checker:typecheck',
+          kind: 'task',
+          label: 'checker:typecheck',
+          startedAt: '2026-07-17T00:00:24.100Z',
+          state: 'passed',
+        },
+      ],
+    };
+
+    const compact = stripAnsi(
+      formatCheckRunSummaryHuman({ issues: [], rootDir: '/repo', run }),
+    );
+    const verbose = stripAnsi(
+      formatCheckRunSummaryHuman({
+        issues: [],
+        rootDir: '/repo',
+        run,
+        verbose: true,
+      }),
+    );
+
+    expect(compact).toContain('Preparation:');
+    expect(compact).toContain('✓ core:analyze');
+    expect(compact).not.toContain('discover checker ownership');
+    expect(compact).toContain('Checks:');
+    expect(compact).toContain('Finalize:');
+    expect(compact).toContain('✓ publish analysis cache');
+    expect(compact).toContain('· prepare graph check inputs');
+    expect(compact).toContain('<1ms');
+    expect(compact).not.toContain('0ms');
+    expect(compact).toContain('17 projects');
+    expect(compact).toContain('690 checks');
+    expect(compact).toContain('8 references');
+    expect(compact).toContain('13.4K imports');
+    expect(compact).toContain('2.1K files');
+    expect(compact).not.toContain('715 ');
+    expect(compact).not.toContain('13.4K checks');
+    expect(compact).toMatch(/✓ checker:typecheck\s+1 target\s+6\.2s/u);
+    expect(compact).not.toContain('reused tsc checker entry');
+    expect(compact).not.toContain('reused tsgo checker entry');
+    expect(compact).not.toContain('◇');
+    expect(compact.match(/source graph routes/gu)).toHaveLength(1);
+    expect(compact).not.toContain('proof allowlist');
+    expect(verbose).toContain('discover checker ownership');
+    expect(verbose).toContain('proof allowlist');
+    expect(verbose.match(/source graph routes/gu)).toHaveLength(2);
+    expect(verbose).toContain('· reused 2 producer entries');
+    expect(verbose).toContain('2.3s (cmd 1.4s)');
+  });
+
+  it('reports disabled tasks without inflating executed counts, renders blocked targets with ⊘, and isolates command issues', () => {
+    const commandFailure = createLiminaCheckIssue({
+      code: 'LIMINA_COMMAND_FAILED',
+      reason: 'eslint failed',
+      rootDir: '/repo',
+      task: 'command',
+      title: 'Pipeline command failed',
+    });
+    const run: NonNullable<CheckIssueSnapshot['run']> = {
+      command: 'limina check',
+      completedAt: '2026-07-17T00:00:03.000Z',
+      configPath: '/repo/limina.config.mts',
+      createdAt: '2026-07-17T00:00:00.000Z',
+      durationMs: 3000,
+      result: 'failed',
+      startedAt: '2026-07-17T00:00:00.000Z',
+      tasks: [
+        {
+          checkItems: [
+            {
+              checksPassed: 1,
+              checksTotal: 1,
+              durationMs: 100,
+              issues: 0,
+              itemKind: 'check',
+              name: 'command execution',
+              status: 'passed',
+              unit: 'commands',
+            },
+          ],
+          checksPassed: 1,
+          checksTotal: 1,
+          completedAt: '2026-07-17T00:00:01.000Z',
+          durationMs: 100,
+          generation: 0,
+          id: 'cmd:prettier',
+          issueTask: 'command',
+          kind: 'command',
+          label: 'prettier --check .',
+          startedAt: '2026-07-17T00:00:00.000Z',
+          state: 'passed',
+        },
+        {
+          checkItems: [
+            {
+              checksPassed: 0,
+              checksTotal: 1,
+              durationMs: 200,
+              issues: 1,
+              itemKind: 'check',
+              name: 'command execution',
+              status: 'failed',
+              unit: 'commands',
+            },
+          ],
+          checksPassed: 0,
+          checksTotal: 1,
+          completedAt: '2026-07-17T00:00:02.000Z',
+          durationMs: 200,
+          generation: 0,
+          id: 'cmd:eslint',
+          issueTask: 'command',
+          kind: 'command',
+          label: 'eslint .',
+          reason: 'eslint . failed',
+          startedAt: '2026-07-17T00:00:01.000Z',
+          state: 'failed',
+        },
+        {
+          checkItems: [
+            {
+              checksPassed: 0,
+              checksTotal: 0,
+              id: 'checker-target:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+              issues: 0,
+              itemKind: 'checker-target',
+              name: 'svelte-check: examples/svelte/tsconfig.json',
+              status: 'blocked',
+              unit: 'targets',
+            },
+          ],
+          checksPassed: 0,
+          checksTotal: 0,
+          completedAt: '2026-07-17T00:00:02.500Z',
+          durationMs: 500,
+          generation: 0,
+          id: 'task:build',
+          issueTask: 'checker:build',
+          kind: 'task',
+          label: 'checker:build',
+          reason: 'checker:build failed',
+          startedAt: '2026-07-17T00:00:02.000Z',
+          state: 'failed',
+        },
+        {
+          completedAt: '2026-07-17T00:00:02.600Z',
+          durationMs: 0.4,
+          generation: 0,
+          id: 'task:typecheck',
+          issueTask: 'checker:typecheck',
+          kind: 'task',
+          label: 'checker:typecheck',
+          startedAt: '2026-07-17T00:00:02.600Z',
+          state: 'disabled',
+        },
+      ],
+    };
+
+    const colored = formatCheckRunSummaryHuman({
+      issues: [commandFailure],
+      rootDir: '/repo',
+      run,
+    });
+    const plain = stripAnsi(colored);
+
+    expect(plain).toContain('Executed tasks: 3 / 4 (1 disabled)');
+    expect(plain).toContain('Passed tasks: 1 / 3');
+    expect(plain).toMatch(
+      /◇ checker:typecheck \(no framework targets\)\s+disabled\s+<1ms/u,
+    );
+    expect(plain).toMatch(/✓ prettier --check \.\s+1 command\s+100ms/u);
+    expect(plain).not.toMatch(/✓ prettier --check \..*issue/u);
+    expect(plain).toMatch(/✕ eslint \.\s+1 command\s+1 issue\s+200ms/u);
+    expect(plain).toContain('⊘ svelte-check: examples/svelte/tsconfig.json');
+    expect(colored).toContain(
+      `${ANSI_ESCAPE}[33m⊘ svelte-check: examples/svelte/tsconfig.json${ANSI_ESCAPE}[0m`,
+    );
   });
 });

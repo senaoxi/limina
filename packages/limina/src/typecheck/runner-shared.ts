@@ -143,19 +143,55 @@ type FinishCheckerTargetAdmission = (
   finishedAt?: number,
 ) => void;
 
+export interface MeasuredPhaseInterval {
+  completedAt: number;
+  failed?: boolean;
+  startedAt: number;
+}
+
+export function measureUnionDurationMs(
+  intervals: readonly MeasuredPhaseInterval[],
+): number {
+  const valid = intervals
+    .filter(
+      (interval) =>
+        Number.isFinite(interval.startedAt) &&
+        Number.isFinite(interval.completedAt) &&
+        interval.completedAt > interval.startedAt,
+    )
+    .sort((left, right) => left.startedAt - right.startedAt);
+  let total = 0;
+  let coveredUntil = -Infinity;
+  for (const interval of valid) {
+    const start = Math.max(interval.startedAt, coveredUntil);
+    if (interval.completedAt <= start) continue;
+    total += interval.completedAt - start;
+    coveredUntil = interval.completedAt;
+  }
+  return total;
+}
+
 export function startCheckerTargetAdmission(
   progress: TaskProgressReporter | undefined,
+  onInterval?: (interval: MeasuredPhaseInterval) => void,
 ): FinishCheckerTargetAdmission | undefined {
   const item = observeTargetProgress(() =>
     progress?.planItem('verify build inputs'),
   );
-  if (item === undefined) return undefined;
-  observeTargetProgress(() => item.start());
+  if (item === undefined && onInterval === undefined) return undefined;
+  if (item !== undefined) observeTargetProgress(() => item.start());
   const startedAt = performance.now();
   return (status, finishedAt = performance.now()) => {
-    observeTargetProgress(() =>
-      item[status](undefined, { elapsedTimeMs: finishedAt - startedAt }),
-    );
+    onInterval?.({
+      completedAt: finishedAt,
+      failed: status === 'fail',
+      startedAt,
+    });
+    if (item !== undefined) {
+      observeTargetProgress(() =>
+        item[status](undefined, { elapsedTimeMs: finishedAt - startedAt }),
+      );
+    }
   };
 }
 

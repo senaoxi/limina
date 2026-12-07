@@ -1,6 +1,7 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { isBuildGraphConfigPath } from '#core/tsconfig/actions';
 import path from 'pathe';
+import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
 import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
 import { measureTaskProgress } from '../execution/progress';
 import { withPreflight } from '../preflight/resolve';
@@ -148,7 +149,7 @@ async function isRunProjectConfigPhase(state: ProofRunState): Promise<boolean> {
   state.checks.add(
     state.entryProjectPaths.length + state.dtsConfigPaths.length,
   );
-  state.checkItems.record('project routes and configs');
+  state.checkItems.record('project routes and configs', { unit: 'configs' });
   return isFinishProofPhase(state);
 }
 
@@ -163,7 +164,7 @@ async function isRunCheckerTargetPhase(state: ProofRunState): Promise<boolean> {
   state.findings.push(...collection.findings);
   state.checkerTargets = collection.targets;
   state.checks.add(collection.targets.length);
-  state.checkItems.record('checker coverage targets');
+  state.checkItems.record('checker coverage targets', { unit: 'targets' });
   return isFinishProofPhase(state);
 }
 
@@ -225,7 +226,7 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
   const allowlist = collectConfiguredAllowlistEntries(state.config);
   state.findings.push(...allowlist.findings);
   state.checks.add(allowlist.entries.length);
-  state.checkItems.record('proof allowlist');
+  state.checkItems.record('proof allowlist', { unit: 'rules' });
   state.checkItems.start('source coverage');
   const outsideCoverage = new Map<string, CoverageSource[]>();
   const baseCoverageByFile = collectCoverage({
@@ -254,7 +255,7 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
     state,
   });
   state.checks.add(sourceFiles.size);
-  state.checkItems.record('source coverage');
+  state.checkItems.record('source coverage', { unit: 'files' });
 
   if (!(await isFinishProofPhase(state))) {
     return false;
@@ -304,12 +305,19 @@ export async function isRunProofCheckImpl(
 ): Promise<boolean> {
   return withPreflight(config, options, undefined, (preflight) => {
     const isRunProof = async (borrow?: CaptureTaskReadView) => {
+      let preparePhase: ExecutionPhaseItemSnapshot | undefined;
       const state = await measureTaskProgress(
         options.progress,
         'prepare proof inputs',
         () => createProofRunState(config, { ...options, preflight }, borrow),
         (prepared) => prepared.findings.length === 0,
+        (phase) => {
+          preparePhase = phase;
+        },
       );
+      if (preparePhase !== undefined) {
+        state.checkItems.recordPhase(preparePhase);
+      }
       return isExecuteProofPhases(state);
     };
     return capture === undefined

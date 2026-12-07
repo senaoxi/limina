@@ -498,7 +498,7 @@ describe('check issue snapshots', () => {
     }
   });
 
-  it.each([1, 2, 3, 4, 5, 6, 7, CHECK_ISSUE_SNAPSHOT_VERSION + 1])(
+  it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, CHECK_ISSUE_SNAPSHOT_VERSION + 1])(
     'returns null for check snapshot version %i',
     async (version) => {
       const rootDirectory = await mkdtemp(
@@ -1009,6 +1009,159 @@ describe('check issue snapshots', () => {
       await expect(
         readCheckIssueSnapshot(rootDirectory),
       ).resolves.not.toBeNull();
+    } finally {
+      await rm(rootDirectory, { force: true, recursive: true });
+    }
+  });
+
+  it('validates v11 phase items, reused checker targets, domain units, and cache publish duration', async () => {
+    const rootDirectory = await mkdtemp(
+      path.join(tmpdir(), 'limina-snapshot-v11-'),
+    );
+    const reusedId = createCheckerTargetId(['reused-producer']);
+    const validRun = {
+      ...createCompletedRun([
+        {
+          checkItems: [
+            {
+              durationMs: 120,
+              itemKind: 'phase' as const,
+              name: 'prepare graph check inputs',
+              status: 'passed' as const,
+            },
+            {
+              checksPassed: 1,
+              checksTotal: 1,
+              durationMs: 1,
+              issues: 0,
+              itemKind: 'check' as const,
+              name: 'source graph routes',
+              status: 'passed' as const,
+              unit: 'projects' as const,
+            },
+            {
+              checksPassed: 0,
+              checksTotal: 0,
+              id: reusedId,
+              issues: 0,
+              itemKind: 'checker-target' as const,
+              name: 'reused tsc checker entry',
+              status: 'reused' as const,
+              unit: 'entries' as const,
+            },
+          ],
+          checksPassed: 1,
+          checksTotal: 1,
+          completedAt: '2026-06-20T00:00:01.000Z',
+          durationMs: 1000,
+          generation: 0,
+          id: 'task:v11',
+          issueTask: 'graph:check' as const,
+          kind: 'task' as const,
+          label: 'graph:check',
+          startedAt: '2026-06-20T00:00:00.000Z',
+          state: 'passed' as const,
+        },
+      ]),
+      cachePublishDurationMs: 42.5,
+    };
+
+    try {
+      await writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), {
+        ...createCheckSnapshot([]),
+        run: validRun,
+      });
+      const restored = await readCheckIssueSnapshot(rootDirectory);
+      expect(restored?.run?.cachePublishDurationMs).toBe(42.5);
+      expect(restored?.run?.tasks[0]?.checkItems).toMatchObject([
+        {
+          durationMs: 120,
+          itemKind: 'phase',
+          name: 'prepare graph check inputs',
+          status: 'passed',
+        },
+        {
+          itemKind: 'check',
+          name: 'source graph routes',
+          unit: 'projects',
+        },
+        {
+          id: reusedId,
+          itemKind: 'checker-target',
+          status: 'reused',
+          unit: 'entries',
+        },
+      ]);
+
+      const invalidPhaseSnapshot = {
+        ...createCheckSnapshot([]),
+        run: {
+          ...validRun,
+          tasks: [
+            {
+              ...validRun.tasks[0]!,
+              checkItems: [
+                {
+                  checksTotal: 1,
+                  durationMs: 10,
+                  itemKind: 'phase',
+                  name: 'invalid phase with checksTotal',
+                  status: 'passed',
+                },
+              ],
+            },
+          ],
+        },
+      } as unknown as CheckIssueSnapshot;
+      await expect(
+        writeCheckIssueSnapshotOnly(
+          artifactNamespace(rootDirectory),
+          invalidPhaseSnapshot,
+        ),
+      ).rejects.toThrow();
+
+      const invalidUnitSnapshot = {
+        ...createCheckSnapshot([]),
+        run: {
+          ...validRun,
+          tasks: [
+            {
+              ...validRun.tasks[0]!,
+              checkItems: [
+                {
+                  checksPassed: 1,
+                  checksTotal: 1,
+                  issues: 0,
+                  itemKind: 'check',
+                  name: 'bad unit',
+                  status: 'passed',
+                  unit: 'widgets',
+                },
+              ],
+            },
+          ],
+        },
+      } as unknown as CheckIssueSnapshot;
+      await expect(
+        writeCheckIssueSnapshotOnly(
+          artifactNamespace(rootDirectory),
+          invalidUnitSnapshot,
+        ),
+      ).rejects.toThrow();
+
+      const invalidCachePublishSnapshot = {
+        ...createCheckSnapshot([]),
+        run: {
+          ...validRun,
+          cachePublishDurationMs: -1,
+        },
+      } as unknown as CheckIssueSnapshot;
+      await expect(
+        writeCheckIssueSnapshotOnly(
+          artifactNamespace(rootDirectory),
+          invalidCachePublishSnapshot,
+        ),
+      ).rejects.toThrow();
     } finally {
       await rm(rootDirectory, { force: true, recursive: true });
     }

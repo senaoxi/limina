@@ -119,6 +119,29 @@ function finishCheckRecording(
   recorder?.finish(outcome);
 }
 
+async function publishAnalysisCacheObserved(
+  options: RunExecutionPlanOptions,
+): Promise<void> {
+  if (!options.preflight.isAnalysisCacheEnabled) {
+    await options.preflight.publishAnalysisCache();
+    return;
+  }
+  const cacheNode = options.flow?.tree('publish analysis cache');
+  cacheNode?.start();
+  const startedAt = performance.now();
+  try {
+    await options.preflight.publishAnalysisCache();
+  } catch (error) {
+    cacheNode?.fail(undefined, {
+      elapsedTimeMs: Math.max(0, performance.now() - startedAt),
+    });
+    throw error;
+  }
+  const durationMs = Math.max(0, performance.now() - startedAt);
+  cacheNode?.pass(undefined, { elapsedTimeMs: durationMs });
+  options.checkRunRecorder?.recordCachePublish(durationMs);
+}
+
 async function runExecutionPlanWithController(
   plan: ExecutionPlan,
   options: RunExecutionPlanOptions,
@@ -133,7 +156,7 @@ async function runExecutionPlanWithController(
     try {
       const context = createSchedulerContext(plan, options, controller);
       await runScheduler(context);
-      await options.preflight.publishAnalysisCache();
+      await publishAnalysisCacheObserved(options);
       const publicationInputs = {
         diagnostics: collectFrameworkInferenceIssues(options.preflight),
         orderedTasks: context.orderedTasks,

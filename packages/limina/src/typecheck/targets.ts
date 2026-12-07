@@ -301,6 +301,9 @@ export async function runTargetWithMeasuredDuration(
 
   return {
     ...result,
+    ...(target.checkerName !== undefined && {
+      checkerName: target.checkerName,
+    }),
     sourceConfigPath: target.sourceConfigPath,
     durationMs: result.durationMs ?? performance.now() - startedAt,
     id: target.id,

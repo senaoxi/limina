@@ -1,3 +1,4 @@
+import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
 import type {
   LiminaFlowFailureOptions,
   LiminaFlowMessageOptions,
@@ -54,6 +55,7 @@ export async function measureTaskProgress<T>(
   name: string,
   operation: () => T | Promise<T>,
   isPassed?: (result: T) => boolean,
+  onPhase?: (phase: ExecutionPhaseItemSnapshot) => void,
 ): Promise<T> {
   let item: TaskProgressItem | undefined;
   try {
@@ -61,14 +63,28 @@ export async function measureTaskProgress<T>(
   } catch {
     // Run the operation even if the renderer could not plan its row.
   }
-  const finish = startTaskProgressTiming(item);
+  const startedAt = performance.now();
+  const finish = startTaskProgressTiming(item, startedAt);
   try {
     const pending = operation();
     const result = pending instanceof Promise ? await pending : pending;
-    finish?.(isPassed?.(result) === false ? 'fail' : 'pass');
+    const status = isPassed?.(result) === false ? 'fail' : 'pass';
+    finish?.(status);
+    onPhase?.({
+      durationMs: Math.max(0, performance.now() - startedAt),
+      itemKind: 'phase',
+      name,
+      status: status === 'pass' ? 'passed' : 'failed',
+    });
     return result;
   } catch (error) {
     finish?.('fail');
+    onPhase?.({
+      durationMs: Math.max(0, performance.now() - startedAt),
+      itemKind: 'phase',
+      name,
+      status: 'failed',
+    });
     throw error;
   }
 }

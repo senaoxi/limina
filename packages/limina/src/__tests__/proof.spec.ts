@@ -886,9 +886,16 @@ describe('runProofCheck dts config semantics', () => {
       });
       expect(onStats.mock.calls[0]?.[0].items).toEqual([
         expect.objectContaining({
+          itemKind: 'phase',
+          name: 'prepare proof inputs',
+          status: 'failed',
+        }),
+        expect.objectContaining({
           issues: 0,
+          itemKind: 'check',
           name: 'project routes and configs',
           status: 'passed',
+          unit: 'configs',
         }),
       ]);
     } finally {
@@ -3332,12 +3339,26 @@ describe('runProofCheck dts config semantics', () => {
         /\[pass\] expected source files \((?:<?\d+ms|\d+(?:\.\d+)?s)\)/u,
       );
       expect(
-        onStats.mock.calls[0]?.[0].items?.map((item) => item.name),
+        onStats.mock.calls[0]?.[0].items?.map((item) => ({
+          itemKind: item.itemKind,
+          name: item.name,
+          ...(item.itemKind !== 'phase' && { unit: item.unit }),
+        })),
       ).toEqual([
-        'project routes and configs',
-        'checker coverage targets',
-        'proof allowlist',
-        'source coverage',
+        { itemKind: 'phase', name: 'prepare proof inputs' },
+        {
+          itemKind: 'check',
+          name: 'project routes and configs',
+          unit: 'configs',
+        },
+        {
+          itemKind: 'check',
+          name: 'checker coverage targets',
+          unit: 'targets',
+        },
+        { itemKind: 'phase', name: 'expected source files' },
+        { itemKind: 'check', name: 'proof allowlist', unit: 'rules' },
+        { itemKind: 'check', name: 'source coverage', unit: 'files' },
       ]);
     } finally {
       await fixture.cleanup();
