@@ -16,6 +16,7 @@ import {
 } from './build-graph/collection-generation';
 import type { FrameworkInferenceAmbiguity } from './build-graph/core-collection-run';
 import { observeGraphRequest } from './build-graph/graph-profile';
+import { clearProducerLockedHandoffs } from './build-graph/producer-handoff';
 import type { ProducerBuildReceipt } from './build-graph/producer-receipt';
 import { canExcludeSvelteProjects } from './build-graph/svelte-route-precheck';
 import type {
@@ -180,6 +181,7 @@ export class BuildGraphCore {
         return graph;
       } finally {
         this.#retainInferenceDiagnostics(dependencies);
+        clearProducerLockedHandoffs(dependencies);
       }
     })();
   }

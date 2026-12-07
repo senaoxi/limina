@@ -16,6 +16,11 @@ import {
   bindCollectionGeneration,
   retireCollectionGeneration,
 } from './build-graph/collection-generation';
+import {
+  attachProducerHandoff,
+  clearProducerLockedHandoffs,
+  type ProducerHandoffContext,
+} from './build-graph/producer-handoff';
 import { CoreOwnershipProvider } from './facts/ownership';
 import { PackageArtifactProvider } from './facts/package-artifacts';
 import { CoreFactSession } from './facts/session';
@@ -93,10 +98,11 @@ export type {
   TypeEvidenceProvider,
   TypeEvidenceProviderCache,
 } from './type-evidence';
-export { WorkspaceCore } from './workspace';
+export { WorkspaceCore, type WorkspaceValidatedHandoff } from './workspace';
 
 export interface AnalysisProviderSetDependencies {
   readonly analysisCache?: NativeAnalysisCache;
+  readonly producerHandoff?: ProducerHandoffContext;
   readonly subscriptionPlan?: SubscriptionPlan;
   readonly workspace?: WorkspaceCoreDependencies;
 }
@@ -142,6 +148,12 @@ export class AnalysisProviderSet {
       options.metrics,
       options.dependencies.subscriptionPlan,
     );
+    if (options.dependencies.producerHandoff !== undefined) {
+      attachProducerHandoff(
+        this.projectDependencies,
+        options.dependencies.producerHandoff,
+      );
+    }
     bindCollectionGeneration(
       this.projectDependencies,
       0,
@@ -227,6 +239,7 @@ export class AnalysisProviderSet {
 
   dispose(): void {
     retireCollectionGeneration(this.projectDependencies);
+    clearProducerLockedHandoffs(this.projectDependencies);
     closeProjectEvidence(this.projectDependencies);
     this.facts.dispose();
     this.packageArtifacts.dispose();

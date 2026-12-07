@@ -3,9 +3,14 @@ import { compareCodeUnits } from '#utils/collections';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
+import { AnalysisInputDriftError } from '../analysis-cache/contracts';
+import { EpochInputReplay } from '../analysis-cache/epoch-inputs';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
-import { createProjectDependencyCaches } from '../project-dependencies/runner';
+import {
+  createAutoProjectSemanticContext,
+  createProjectDependencyCaches,
+} from '../project-dependencies/runner';
 import {
   createWorkspaceSourceBoundaryFromProjects,
   type WorkspaceSourceBoundary,
@@ -26,7 +31,14 @@ import type {
 import { coreCollectionRun } from './core-collection-run';
 import { createDeclarationContextPolicy } from './declaration-context-policy';
 import type { FileOwnerLookup } from './file-owner-lookup';
+import { sourceProjectToolchain } from './framework-source-authority';
 import { collectIndependentCoreWork } from './independent-core-work';
+import {
+  activeProducerHandoff,
+  computeLockedHandoffKey,
+  type ProducerHandoffContext,
+  type ProducerLockedProjectHandoff,
+} from './producer-handoff';
 import { captureSourceWorkRequirements } from './source-completeness-seal';
 
 interface FactCollectionOptions {
@@ -49,6 +61,7 @@ function collectProjectFacts(options: {
   base: FactCollectionOptions;
   caches: ReturnType<typeof createProjectDependencyCaches>;
   configPath: string;
+  verifiedHandoff?: ProducerLockedProjectHandoff;
 }): ProjectFacts {
   const state = options.base.discovery.plan.typeConfigs.get(
     options.configPath,
@@ -65,8 +78,61 @@ function collectProjectFacts(options: {
         { kind: 'locked' }
       >;
     },
+    verifiedHandoff: options.verifiedHandoff,
     workspaceSourceBoundary: options.base.workspaceSourceBoundary,
   });
+}
+
+async function verifyLockedProjectHandoff(options: {
+  base: FactCollectionOptions;
+  caches: ProjectDependencyCaches;
+  configPath: string;
+  handoff: ProducerHandoffContext;
+  replay: EpochInputReplay;
+}): Promise<ProducerLockedProjectHandoff | undefined> {
+  const entry = options.handoff.lockedProjects.get(options.configPath);
+  if (entry === undefined) return undefined;
+  const state = options.base.discovery.plan.typeConfigs.get(options.configPath);
+  if (
+    state === undefined ||
+    state.semanticAuthorityUnavailable !== undefined ||
+    state.semanticAuthority.kind !== 'locked' ||
+    state.semanticAuthority.family === 'typescript'
+  )
+    return undefined;
+  if (
+    state.semanticAuthority.family === 'vue' &&
+    !options.handoff.canReuseVueLocked
+  )
+    return undefined;
+  if (options.base.discovery.preparationFailures?.has(options.configPath))
+    return undefined;
+  const frozen = options.base.discovery.frozenProjectsByConfigPath.get(
+    options.configPath,
+  );
+  if (frozen === undefined || frozen.project.virtualFiles?.size)
+    return undefined;
+  const context = createAutoProjectSemanticContext({
+    authority: state.semanticAuthority,
+    project: frozen.project,
+    workspaceSourceBoundary: options.base.workspaceSourceBoundary,
+  });
+  const key = computeLockedHandoffKey({
+    context,
+    project: frozen.project,
+    coverageVersion: options.caches.sourceConfigCoverage?.inputVersion,
+    frameworkToolchain: sourceProjectToolchain(frozen.project),
+  });
+  if (entry.key !== key) return undefined;
+  try {
+    await entry.reads.assertStable(undefined, options.replay);
+    if (entry.vueExecutionInputs !== undefined)
+      await entry.vueExecutionInputs.assertStable(undefined, options.replay);
+  } catch (error) {
+    if (error instanceof AnalysisInputDriftError) return undefined;
+    throw error;
+  }
+  return entry;
 }
 
 function frozenProjectForCollection(
@@ -98,11 +164,25 @@ async function collectAllProjectFacts(
     .toArray()
     .sort(compareCodeUnits);
   const caches = options.projectDependencyCaches;
+  const handoff = activeProducerHandoff(caches);
+  const handoffReplay =
+    handoff === undefined ? undefined : new EpochInputReplay();
   for (const configPath of configs) {
+    const verifiedHandoff =
+      handoff === undefined
+        ? undefined
+        : await verifyLockedProjectHandoff({
+            base: options,
+            caches,
+            configPath,
+            handoff,
+            replay: handoffReplay!,
+          });
     const collected = collectIndependentProjectFacts({
       base: options,
       caches,
       configPath,
+      verifiedHandoff,
     });
     if (workflowMode() === 'active') await setImmediate();
     declarationContexts.push(...(collected.declarationContexts ?? []));

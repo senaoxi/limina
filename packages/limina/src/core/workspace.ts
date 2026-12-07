@@ -8,6 +8,8 @@ import {
   type WorkspacePackage,
 } from '#core/workspace/actions';
 import path from 'pathe';
+import { AnalysisInputDriftError } from './analysis-cache/contracts';
+import { EpochInputs } from './analysis-cache/epoch-inputs';
 import {
   collectWorkspaceDependencyDeclarations,
   type WorkspaceDependencyDeclaration,
@@ -58,7 +60,13 @@ export interface WorkspaceCoreMetricsRecorder {
   }): void;
 }
 
+export interface WorkspaceValidatedHandoff {
+  readonly context: ValidatedWorkspaceContext;
+  readonly inputs: EpochInputs;
+}
+
 export interface WorkspaceCoreDependencies {
+  readonly handoff?: WorkspaceValidatedHandoff;
   readonly runWithInputs?: <T>(operation: () => T) => T;
   readonly collectRawWorkspacePackages?: (
     config: ResolvedLiminaInputs,
@@ -66,6 +74,7 @@ export interface WorkspaceCoreDependencies {
 }
 
 export class WorkspaceCore {
+  readonly #handoff: WorkspaceValidatedHandoff | undefined;
   readonly #runWithInputs: <T>(operation: () => T) => T;
   readonly #collectRawWorkspacePackages: (
     config: ResolvedLiminaInputs,
@@ -74,6 +83,12 @@ export class WorkspaceCore {
   readonly #config: ResolvedLiminaInputs;
 
   readonly #metrics: WorkspaceCoreMetricsRecorder | undefined;
+
+  readonly #rawPackagesInputs = new EpochInputs();
+
+  readonly #topologyInputs = new EpochInputs();
+
+  #resolvedTopology: ValidatedWorkspaceContext | undefined;
 
   #importersPromise: Promise<ImporterInfo[]> | undefined;
 
@@ -96,6 +111,7 @@ export class WorkspaceCore {
     metrics?: WorkspaceCoreMetricsRecorder,
     dependencies: WorkspaceCoreDependencies = {},
   ) {
+    this.#handoff = dependencies.handoff;
     this.#collectRawWorkspacePackages =
       dependencies.collectRawWorkspacePackages ?? collectRawWorkspacePackages;
     this.#runWithInputs = inputRunner(dependencies);
@@ -117,7 +133,9 @@ export class WorkspaceCore {
 
   getRawPackages(): Promise<WorkspacePackage[]> {
     this.#rawPackagesPromise ??= this.#runWithInputs(() =>
-      this.#collectRawWorkspacePackages(this.#config),
+      this.#rawPackagesInputs.collect(() =>
+        this.#collectRawWorkspacePackages(this.#config),
+      ),
     );
     return mapPromise(this.#rawPackagesPromise, cloneWorkspacePackages);
   }
@@ -139,20 +157,54 @@ export class WorkspaceCore {
   }
 
   getValidatedContext(): Promise<ValidatedWorkspaceContext> {
-    this.#topologyPromise ??= mapPromise(
-      mapPromise(this.getRawPackages(), (rawPackages) =>
-        this.#runWithInputs(() =>
+    this.#topologyPromise ??= (async () => {
+      const handoff = this.#handoff;
+      if (handoff !== undefined) {
+        const reused = await this.#runWithInputs(async () => {
+          try {
+            await handoff.inputs.assertStable();
+            handoff.inputs.publish();
+            this.#topologyInputs.append(handoff.inputs);
+            return cloneValidatedWorkspaceContext(handoff.context);
+          } catch (error) {
+            if (error instanceof AnalysisInputDriftError) return null;
+            throw error;
+          }
+        });
+        if (reused !== null) {
+          this.#resolvedTopology = reused;
+          return reused;
+        }
+      }
+      const rawPackages = await this.getRawPackages();
+      const topology = await this.#runWithInputs(() =>
+        this.#topologyInputs.collect(() =>
           collectWorkspaceRegionTopology(this.#config, {
             provider: collectRawWorkspacePackages,
             rawPackages,
           }),
         ),
-      ),
-      (topology) =>
-        cloneValidatedWorkspaceContext(topology as ValidatedWorkspaceContext),
-    );
+      );
+      const cloned = cloneValidatedWorkspaceContext(
+        topology as ValidatedWorkspaceContext,
+      );
+      this.#resolvedTopology = cloned;
+      return cloned;
+    })();
 
     return mapPromise(this.#topologyPromise, cloneValidatedWorkspaceContext);
+  }
+
+  captureValidatedHandoff(): WorkspaceValidatedHandoff | undefined {
+    if (this.#resolvedTopology === undefined) return undefined;
+    const inputs = new EpochInputs();
+    inputs.append(this.#rawPackagesInputs);
+    inputs.append(this.#topologyInputs);
+    inputs.compact();
+    return {
+      context: this.#resolvedTopology,
+      inputs,
+    };
   }
 
   getPackageOwners(): Promise<PackageOwner[]> {

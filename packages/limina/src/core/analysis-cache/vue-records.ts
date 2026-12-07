@@ -6,7 +6,12 @@ import type { ImportRecord } from '../import-analysis/records';
 import { vueProfileConfigPath } from '../vue-semantic/output-identity';
 import { readAnalysisRecord } from './analysis-record-origin';
 import type { NativeAnalysisCache } from './native-cache';
-import { recordCacheHit, recordCacheMiss } from './profile-decisions';
+import {
+  type CacheDecisionReference,
+  keepCacheDecision,
+  recordCacheHit,
+  recordCacheMiss,
+} from './profile-decisions';
 import { QueryTrace } from './query-trace';
 import { analysisRecordEntries } from './record-iteration';
 import type {
@@ -45,6 +50,7 @@ export class VueAnalysisRecords {
     string,
     { record: VueContextRecord; identity: VueProjectSemanticIdentity }
   >();
+  readonly #adoptionDecisions = new Map<string, CacheDecisionReference>();
   readonly #previousModuleContexts: ReadonlyMap<string, string>;
   readonly #graphFacts = new WeakMap<VueContextRecord, VueGraphFacts>();
   readonly #memo = new VueAnalysisMemo();
@@ -204,7 +210,11 @@ export class VueAnalysisRecords {
       this.records[id] === record
         ? 'invocation-memory'
         : this.cache.previousOrigin;
-    recordCacheHit('vue-context', origin, sourceConfig(identity));
+    const config = sourceConfig(identity);
+    const adopted = keepCacheDecision(
+      recordCacheHit('vue-context', origin, config),
+    );
+    if (adopted !== undefined) this.#adoptionDecisions.set(config, adopted);
     this.records[id] = record;
     this.#qualified.add(id);
     if (origin === 'prior-disk') projectCacheResolved(identity.configPath, id);
@@ -439,6 +449,10 @@ export class VueAnalysisRecords {
     if (restored === undefined) return this.#collect(query, key);
     this.cache.increment('vueQueryHits');
     return restored;
+  }
+
+  adoptionDecision(configPath: string): CacheDecisionReference | undefined {
+    return this.#adoptionDecisions.get(configPath);
   }
 
   capture(): void {

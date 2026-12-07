@@ -3,8 +3,17 @@ import { isInsideNodeModules, toRelativePath } from '#utils/path';
 import { shadowComparison } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
+import { recordCacheHit } from '../analysis-cache/profile-decisions';
+import {
+  appendVueExecutionInputs,
+  peekVueExecutionInputs,
+} from '../analysis-cache/vue-execution-inputs';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../import-graph/declaration-reference-evidence';
+import { getProjectSemanticCacheIdentity } from '../project-dependencies/identity';
+import { retainNativeObservation } from '../project-dependencies/native-evidence-retention';
+import { withDeclarationLoading } from '../project-dependencies/provider';
 import {
   readReferenceGraphFacts,
   type ReferenceDependency,
@@ -34,6 +43,12 @@ import { coreCollectionRun } from './core-collection-run';
 import { collectDeclarationContextDecisions } from './declaration-context-decisions';
 import { sourceProjectToolchain } from './framework-source-authority';
 import { assessMissingNativeImports } from './locked-supplemental-assessment';
+import {
+  computeLockedHandoffKey,
+  freezeHandoffCollection,
+  type ProducerLockedProjectHandoff,
+  recordProducerLockedHandoff,
+} from './producer-handoff';
 import { recordSourceWork } from './source-completeness-seal';
 
 function formatProjectDependencyFailure(options: {
@@ -94,6 +109,7 @@ export function collectLockedProjectFacts(options: {
       { kind: 'locked' }
     >;
   };
+  verifiedHandoff?: ProducerLockedProjectHandoff;
   workspaceSourceBoundary: WorkspaceSourceBoundary;
 }): {
   facts: CheckerDependencyFact[];
@@ -119,13 +135,74 @@ export function collectLockedProjectFacts(options: {
         ? context.fileNames.filter((file) => !isInsideNodeModules(file))
         : undefined,
   };
-  const collection = readReferenceGraphFacts(request);
-  recordSourceWork(
-    options.caches,
-    context,
-    collection,
-    sourceProjectToolchain(options.project),
-  );
+  const frameworkToolchain = sourceProjectToolchain(options.project);
+  let collection: ReferenceGraphFacts;
+  if (options.verifiedHandoff !== undefined) {
+    options.verifiedHandoff.reads.publish();
+    options.verifiedHandoff.vueExecutionInputs?.publish();
+    if (
+      context.vueSemanticIdentity !== undefined &&
+      options.verifiedHandoff.vueIdentity !== undefined
+    ) {
+      appendVueExecutionInputs(
+        options.verifiedHandoff.vueIdentity,
+        context.vueSemanticIdentity,
+      );
+      recordCacheHit(
+        'vue-context',
+        'invocation-memory',
+        context.configPath,
+        options.verifiedHandoff.adoptionDecision,
+      );
+    }
+    collection = options.verifiedHandoff.collection;
+    retainNativeObservation(options.caches, collection.nativeEvidence);
+    const memoRequest = withDeclarationLoading(request);
+    const memoKey = JSON.stringify([
+      getProjectSemanticCacheIdentity(memoRequest),
+      memoRequest.compilationObligationScope,
+    ]);
+    options.caches.referenceFacts?.set(memoKey, {
+      facts: collection,
+      vueIdentity: memoRequest.context.vueSemanticIdentity,
+    });
+  } else if (
+    context.semanticAuthority.family !== 'typescript' &&
+    !context.virtualFiles?.size
+  ) {
+    const reads = new EpochInputs();
+    collection = reads.collect(() => readReferenceGraphFacts(request));
+    if (collection.failures.length === 0) {
+      const vueInputs =
+        context.semanticAuthority.family === 'vue'
+          ? peekVueExecutionInputs(context.vueSemanticIdentity)
+          : undefined;
+      if (
+        vueInputs !== undefined ||
+        context.semanticAuthority.family !== 'vue'
+      ) {
+        reads.compact();
+        recordProducerLockedHandoff(options.caches, context.configPath, {
+          key: computeLockedHandoffKey({
+            context,
+            project: options.project,
+            coverageVersion: options.caches.sourceConfigCoverage?.inputVersion,
+            frameworkToolchain,
+          }),
+          collection: freezeHandoffCollection(collection),
+          reads,
+          vueIdentity: context.vueSemanticIdentity,
+          vueExecutionInputs: vueInputs,
+          adoptionDecision: options.caches.analysisCache?.vue.adoptionDecision(
+            context.configPath,
+          ),
+        });
+      }
+    }
+  } else {
+    collection = readReferenceGraphFacts(request);
+  }
+  recordSourceWork(options.caches, context, collection, frameworkToolchain);
   const nativeFailures = collection.nativeEvidence?.failures ?? [];
   const run = coreCollectionRun(options.caches);
   for (const failure of nativeFailures) run.failureIds.add(failure.id);

@@ -25,6 +25,7 @@ import {
   nativeQueries,
 } from './native-analysis-payload';
 import type { SupplementalAssessment } from './pending-supplemental-assessment';
+import { cachedFrameworkCollectionDigest } from './producer-handoff';
 import {
   freezeSourceTopology,
   type TopologyManifest,
@@ -253,32 +254,34 @@ function frameworkReceipt(
     requestCount:
       collection.dependencies.length + collection.observations.length,
     obligationCount: collection.referenceInputs.length,
-    digest: analysisHash([
-      collection.dependencies.map((row) => [
-        row.importRecord,
-        row.resolvedFilePath,
-        row.evidence?.resolutionMode,
-        row.evidence?.context.identity,
-        row.evidence?.checker,
-        row.referenceRequirement,
+    digest: cachedFrameworkCollectionDigest(collection, () =>
+      analysisHash([
+        collection.dependencies.map((row) => [
+          row.importRecord,
+          row.resolvedFilePath,
+          row.evidence?.resolutionMode,
+          row.evidence?.context.identity,
+          row.evidence?.checker,
+          row.referenceRequirement,
+        ]),
+        collection.observations.map((row) =>
+          'evidence' in row
+            ? [
+                row.kind,
+                row.evidence.context.identity,
+                row.evidence.occurrence,
+                row.evidence.checker,
+              ]
+            : [row.kind, row.importRecord],
+        ),
+        collection.failures.map(({ identity, stage, reason, importRecord }) => [
+          identity,
+          stage,
+          reason,
+          importRecord,
+        ]),
       ]),
-      collection.observations.map((row) =>
-        'evidence' in row
-          ? [
-              row.kind,
-              row.evidence.context.identity,
-              row.evidence.occurrence,
-              row.evidence.checker,
-            ]
-          : [row.kind, row.importRecord],
-      ),
-      collection.failures.map(({ identity, stage, reason, importRecord }) => [
-        identity,
-        stage,
-        reason,
-        importRecord,
-      ]),
-    ]),
+    ),
   });
 }
 

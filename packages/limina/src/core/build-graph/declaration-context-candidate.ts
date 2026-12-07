@@ -5,12 +5,17 @@ import {
 } from './declaration-context-validation';
 import type { ModuleProjectionCache } from './module-projection';
 import type { GeneratedGraphPreparationState } from './prepare-state';
+import type { ProducerDeclarationTargetProof } from './producer-handoff';
 import type { VueExecutionReceipts } from './vue-execution-receipt';
 
 export function validateStagedDeclarationContexts(
   state: GeneratedGraphPreparationState,
   metrics?: AnalysisMetricsRecorder,
   moduleProjectionCache?: ModuleProjectionCache,
+  handoff?: {
+    handoffProofs?: ReadonlyMap<string, ProducerDeclarationTargetProof>;
+    captureProofs?: Map<string, ProducerDeclarationTargetProof>;
+  },
 ): Promise<VueExecutionReceipts> {
   const targets: DeclarationValidationTarget[] = [];
   for (const projects of state.projectsByChecker.values())
@@ -46,5 +51,7 @@ export function validateStagedDeclarationContexts(
     coverage: state.sourceConfigCoverage,
     targets,
     metrics,
+    handoffProofs: handoff?.handoffProofs,
+    captureProofs: handoff?.captureProofs,
   });
 }

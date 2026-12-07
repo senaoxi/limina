@@ -1,5 +1,6 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
+import { PathBindingReplay } from '#utils/path-binding';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
@@ -10,10 +11,12 @@ import type {
   DeclarationContextReceipt,
 } from '../../domain/analysis/declaration-context';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
-import { EpochInputs } from '../analysis-cache/epoch-inputs';
+import { AnalysisInputDriftError } from '../analysis-cache/contracts';
+import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
 import { hasEquivalentOutputExecutionInputs } from '../analysis-cache/execution-inputs';
 import { retainGeneratedExecutionInputs } from '../analysis-cache/generated-execution-inputs';
 import { analysisHash } from '../analysis-cache/identity';
+import { DirectoryChildrenReplay } from '../analysis-cache/negative-probe';
 import {
   type DeclarationCandidateInput,
   type DeclarationCandidateObservation,
@@ -30,8 +33,10 @@ import { observedConfigSystem } from '../typescript-semantic/observed-resolution
 import {
   assertVueDeclarationDelegationQualified,
   hasVueCandidatePlugins,
-  observeVueDeclarationCandidate,
-  observeVueGeneratedExecutionInputs,
+  prepareVueDeclarationCandidateJob,
+  prepareVueGeneratedExecutionInputsJob,
+  runVueCandidateJobsConcurrently,
+  type VueCandidateProcessJob,
 } from '../vue-semantic/declaration-candidate';
 import { validateConsumerDeclarationRequests } from './declaration-consumer-requests';
 import {
@@ -56,11 +61,13 @@ import {
   replayNativeDeclarationRequests,
 } from './native-declaration-replay';
 import type { OutputProjectionReceipt } from './output-projection';
+import type { ProducerDeclarationTargetProof } from './producer-handoff';
 import {
   type ProjectionSource,
   projectionSources,
   withProjectionEvidence,
 } from './projection-evidence';
+import { sourceCompletenessSeal } from './source-completeness-seal';
 import type {
   DependencyAnalysisResult,
   GeneratedDependencyEdge,
@@ -87,12 +94,60 @@ export interface DeclarationValidationInput {
   coverage?: SourceConfigCoverageIndex;
   targets: readonly DeclarationValidationTarget[];
   metrics?: AnalysisMetricsRecorder;
+  handoffProofs?: ReadonlyMap<string, ProducerDeclarationTargetProof>;
+  captureProofs?: Map<string, ProducerDeclarationTargetProof>;
 }
 interface CandidateProject extends DeclarationValidationTarget {
   parsed: ts.ParsedCommandLine;
   executionInputs?: EpochInputs;
 }
 class DeclarationContextConflict extends Error {}
+
+interface CapturedModuleProjection {
+  readonly reads: EpochInputs;
+  readonly stagedFiles: readonly string[];
+}
+
+type DeferredValidationSlot =
+  | {
+      readonly kind: 'ready';
+      readonly project: CandidateProject;
+      readonly receipt?: DeclarationContextReceipt;
+      readonly reads?: EpochInputs;
+    }
+  | {
+      readonly kind: 'vue-plugin';
+      readonly project: CandidateProject;
+      readonly signature?: string;
+      readonly moduleProjection?: CapturedModuleProjection;
+      readonly jobIndex: number;
+      readonly job: VueCandidateProcessJob<void>;
+    }
+  | {
+      readonly kind: 'vue-candidate';
+      readonly project: CandidateProject;
+      readonly signature?: string;
+      readonly moduleProjection?: CapturedModuleProjection;
+      readonly requiresPluginObservation: boolean;
+      readonly start: number;
+      readonly reads: EpochInputs;
+      readonly jobIndex: number;
+      readonly job: VueCandidateProcessJob<DeclarationCandidateObservation>;
+      readonly finish: (
+        observation: DeclarationCandidateObservation,
+      ) => DeclarationContextReceipt;
+    }
+  | {
+      readonly kind: 'error';
+      readonly error: unknown;
+    };
+
+function isExpectedValidationError(error: unknown): boolean {
+  return (
+    error instanceof DeclarationObservationUnavailable ||
+    error instanceof DeclarationContextConflict
+  );
+}
 
 /**
  * Check the staged graph without changing its roots or reference edges.
@@ -127,139 +182,383 @@ export async function validateDeclarationContexts(
   input.analysis.declarationValidation = result;
   const executionReceipts = new Map<string, EpochInputs>();
   try {
-    if (input.coverage === undefined)
-      throw new DeclarationObservationUnavailable(
-        'Declaration Coverage is unavailable.',
-      );
-    const coverage = input.coverage;
-    const projects = readProjects(input, executionReceipts);
-    const sources = projectionSources(input.analysis);
-    const inactive = new Set(input.analysis.inactiveDeclarationRequests);
-    const scope = createDeclarationValidationScope({
-      decisions,
-      evidence: input.analysis.declarationEvidence ?? [],
-      fileKey: (file, config) => fileKey(input, file, config),
-    });
-    for (const project of projects.values()) {
-      const packageFiles = declarationPackageFiles({
-        ...project,
-        files: input.files,
-        compiler: project.executionIdentity?.toolchain.tsModule,
-        vueProfiles: project.executionIdentity?.profilesByFileName,
-      });
-      for (const [file, content] of packageFiles)
-        if (input.files.get(file) !== content)
+    await new DirectoryChildrenReplay().run(() =>
+      new PathBindingReplay({ reuseLeafBindings: true }).run(async () => {
+        if (input.coverage === undefined)
           throw new DeclarationObservationUnavailable(
-            `Declaration package format projection changed: ${file}`,
+            'Declaration Coverage is unavailable.',
           );
-      const applicable = scope(project.sourceConfig);
-      const implementations = referenceInputs.get(project.sourceConfig) ?? [];
-      const requiresMappingReceipt =
-        applicable.length > 0 || implementations.length > 0;
-      const executionInputs = project.executionInputs;
-      const requiresPluginObservation =
-        executionInputs !== undefined &&
-        hasVueCandidatePlugins(project.executionIdentity);
-      const closure =
-        requiresMappingReceipt || requiresPluginObservation
-          ? referenceClosure(project, projects)
-          : { members: [project] };
-      const moduleSources = moduleSourcesForProject(
-        project,
-        sources.get(project.sourceConfig) ?? [],
-      );
-      const replaySources =
-        applicable.length > 0 &&
-        'members' in closure &&
-        canReplayNativeDeclarations(project)
-          ? declarationReplaySources(
-              sources,
+        const coverage = input.coverage;
+        const projects = readProjects(input, executionReceipts);
+        const sources = projectionSources(input.analysis);
+        const inactive = new Set(input.analysis.inactiveDeclarationRequests);
+        const scope = createDeclarationValidationScope({
+          decisions,
+          evidence: input.analysis.declarationEvidence ?? [],
+          fileKey: (file, config) => fileKey(input, file, config),
+        });
+        const slots: DeferredValidationSlot[] = [];
+        const vueJobs: VueCandidateProcessJob<unknown>[] = [];
+        const handoffReplay =
+          input.handoffProofs === undefined
+            ? undefined
+            : new EpochInputReplay();
+        for (const project of projects.values()) {
+          try {
+            const packageFiles = declarationPackageFiles({
+              ...project,
+              files: input.files,
+              compiler: project.executionIdentity?.toolchain.tsModule,
+              vueProfiles: project.executionIdentity?.profilesByFileName,
+            });
+            for (const [file, content] of packageFiles)
+              if (input.files.get(file) !== content)
+                throw new DeclarationObservationUnavailable(
+                  `Declaration package format projection changed: ${file}`,
+                );
+            const applicable = scope(project.sourceConfig);
+            const implementations =
+              referenceInputs.get(project.sourceConfig) ?? [];
+            const requiresMappingReceipt =
+              applicable.length > 0 || implementations.length > 0;
+            const executionInputs = project.executionInputs;
+            const requiresPluginObservation =
+              executionInputs !== undefined &&
+              hasVueCandidatePlugins(project.executionIdentity);
+            const closure =
+              requiresMappingReceipt || requiresPluginObservation
+                ? referenceClosure(project, projects)
+                : { members: [project] };
+            const moduleSources = moduleSourcesForProject(
               project,
-              closure.members,
-              applicable,
-              selectedRoots,
-            )
-          : new Map<string, ProjectionSource>();
-      const projection = await withProjectionEvidence(
-        input.analysis,
-        [...moduleSources, ...replaySources.values()],
-        () => {
-          const moduleProjection = validateModuleProjection({
-            ...project,
-            files: input.files,
-            requests: moduleSources.flatMap(({ entry, context }) =>
-              nativeQueries.moduleRequests(entry, context.id, inactive),
-            ),
-            cache: input.moduleProjectionCache,
-          });
-          if (moduleProjection !== undefined)
-            retainGeneratedExecutionInputs(
-              input.analysis,
-              project.generatedConfig,
-              moduleProjection.reads,
-              moduleProjection.stagedFiles,
+              sources.get(project.sourceConfig) ?? [],
             );
-          if ('error' in closure) throw closure.error;
-          if (!requiresMappingReceipt) {
-            if (requiresPluginObservation)
-              observeVueGeneratedExecutionInputs(
-                {
+            const targetSignature =
+              (input.handoffProofs !== undefined ||
+                input.captureProofs !== undefined) &&
+              'members' in closure
+                ? declarationTargetSignature({
+                    project,
+                    closure: closure.members,
+                    coverage,
+                    files: input.files,
+                    packageFiles,
+                    applicable,
+                    implementations,
+                    selectedRoots,
+                    evidence: input.analysis.declarationEvidence ?? [],
+                    moduleSources,
+                    inactive,
+                    requiresMappingReceipt,
+                    requiresPluginObservation,
+                  })
+                : undefined;
+            const reusedProof =
+              targetSignature === undefined ||
+              input.handoffProofs === undefined ||
+              (moduleSources.length > 0 &&
+                sourceCompletenessSeal(input.analysis) === undefined)
+                ? undefined
+                : await tryReuseDeclarationProof({
+                    proof: input.handoffProofs.get(project.generatedConfig),
+                    signature: targetSignature,
+                    requiresMappingReceipt,
+                    requiresPluginObservation,
+                    files: input.files,
+                    replay: handoffReplay!,
+                  });
+            if (reusedProof !== undefined) {
+              reusedProof.vueExecutionInputs?.publish();
+              reusedProof.reads?.publish();
+              reusedProof.moduleProjection?.reads.publish();
+              if (reusedProof.vueExecutionInputs !== undefined)
+                executionReceipts.set(
+                  project.generatedConfig,
+                  reusedProof.vueExecutionInputs,
+                );
+              if (reusedProof.moduleProjection !== undefined)
+                retainGeneratedExecutionInputs(
+                  input.analysis,
+                  project.generatedConfig,
+                  reusedProof.moduleProjection.reads,
+                  reusedProof.moduleProjection.stagedFiles,
+                );
+              if (vueJobs.length === 0) {
+                if (reusedProof.reads !== undefined)
+                  retainGeneratedExecutionInputs(
+                    input.analysis,
+                    project.generatedConfig,
+                    reusedProof.reads,
+                  );
+                if (reusedProof.receipt !== undefined)
+                  result.receipts.push(reusedProof.receipt);
+                recordDeclarationEndpointWork(
+                  input,
+                  project,
+                  reusedProof.receipt,
+                );
+              } else {
+                slots.push({
+                  kind: 'ready',
+                  project,
+                  receipt: reusedProof.receipt,
+                  reads: reusedProof.reads,
+                });
+              }
+              input.captureProofs?.set(project.generatedConfig, reusedProof);
+              if (workflowMode() === 'active') await setImmediate();
+              continue;
+            }
+            const replaySources =
+              applicable.length > 0 &&
+              'members' in closure &&
+              canReplayNativeDeclarations(project)
+                ? declarationReplaySources(
+                    sources,
+                    project,
+                    closure.members,
+                    applicable,
+                    selectedRoots,
+                  )
+                : new Map<string, ProjectionSource>();
+            const projection = await withProjectionEvidence(
+              input.analysis,
+              [...moduleSources, ...replaySources.values()],
+              () => {
+                const moduleProjection = validateModuleProjection({
                   ...project,
                   files: input.files,
-                  coverage,
-                  configs: closure.members.map(
-                    (member) => member.generatedConfig,
+                  requests: moduleSources.flatMap(({ entry, context }) =>
+                    nativeQueries.moduleRequests(entry, context.id, inactive),
                   ),
-                  metrics: input.metrics,
-                },
-                executionInputs,
-              );
-            recordDeclarationEndpointWork(input, project);
-            return;
-          }
-          const start = performance.now();
-          try {
-            const reads = new EpochInputs();
-            const receipt = reads.collect(() =>
-              validateProject(
-                input,
-                project,
-                closure.members,
-                applicable,
-                implementations,
-                selectedRoots,
-                replaySources,
-              ),
+                  cache: input.moduleProjectionCache,
+                });
+                const capturedModuleProjection =
+                  moduleProjection === undefined
+                    ? undefined
+                    : {
+                        reads: moduleProjection.reads,
+                        stagedFiles: moduleProjection.stagedFiles,
+                      };
+                if (moduleProjection !== undefined)
+                  retainGeneratedExecutionInputs(
+                    input.analysis,
+                    project.generatedConfig,
+                    moduleProjection.reads,
+                    moduleProjection.stagedFiles,
+                  );
+                if ('error' in closure) throw closure.error;
+                if (!requiresMappingReceipt) {
+                  if (requiresPluginObservation) {
+                    const job = prepareVueGeneratedExecutionInputsJob(
+                      {
+                        ...project,
+                        files: input.files,
+                        coverage,
+                        configs: closure.members.map(
+                          (member) => member.generatedConfig,
+                        ),
+                        metrics: input.metrics,
+                      },
+                      executionInputs,
+                    );
+                    const jobIndex = vueJobs.length;
+                    vueJobs.push(job);
+                    slots.push({
+                      kind: 'vue-plugin',
+                      project,
+                      signature: targetSignature,
+                      moduleProjection: capturedModuleProjection,
+                      jobIndex,
+                      job,
+                    });
+                    return;
+                  }
+                  if (targetSignature !== undefined) {
+                    input.captureProofs?.set(project.generatedConfig, {
+                      signature: targetSignature,
+                      requiresMappingReceipt: false,
+                      requiresPluginObservation: false,
+                      vueExecutionInputs: executionInputs,
+                      observedStagedFiles: captureObservedStagedFiles(
+                        input.files,
+                        executionInputs,
+                        capturedModuleProjection?.reads,
+                      ),
+                      moduleProjection: capturedModuleProjection,
+                    });
+                  }
+                  if (vueJobs.length === 0)
+                    recordDeclarationEndpointWork(input, project);
+                  else slots.push({ kind: 'ready', project });
+                  return;
+                }
+                const start = performance.now();
+                const reads = new EpochInputs();
+                const prepared = reads.collect(() =>
+                  prepareProjectValidation(
+                    input,
+                    project,
+                    closure.members,
+                    applicable,
+                    implementations,
+                    selectedRoots,
+                    replaySources,
+                  ),
+                );
+                if (prepared.kind === 'vue-async') {
+                  const jobIndex = vueJobs.length;
+                  vueJobs.push(prepared.job);
+                  slots.push({
+                    kind: 'vue-candidate',
+                    project,
+                    signature: targetSignature,
+                    moduleProjection: capturedModuleProjection,
+                    requiresPluginObservation,
+                    start,
+                    reads,
+                    jobIndex,
+                    job: prepared.job,
+                    finish: prepared.finish,
+                  });
+                  return;
+                }
+                input.metrics?.record({
+                  name: 'declaration-candidate',
+                  kind: 'generation',
+                  count: 1,
+                  durationMs: performance.now() - start,
+                });
+                if (targetSignature !== undefined) {
+                  input.captureProofs?.set(project.generatedConfig, {
+                    signature: targetSignature,
+                    requiresMappingReceipt: true,
+                    requiresPluginObservation,
+                    receipt: prepared.receipt,
+                    reads,
+                    vueExecutionInputs: executionInputs,
+                    observedStagedFiles: captureObservedStagedFiles(
+                      input.files,
+                      reads,
+                      executionInputs,
+                      capturedModuleProjection?.reads,
+                    ),
+                    moduleProjection: capturedModuleProjection,
+                  });
+                }
+                if (vueJobs.length === 0) {
+                  retainGeneratedExecutionInputs(
+                    input.analysis,
+                    project.generatedConfig,
+                    reads,
+                  );
+                  result.receipts.push(prepared.receipt);
+                  recordDeclarationEndpointWork(
+                    input,
+                    project,
+                    prepared.receipt,
+                  );
+                } else {
+                  slots.push({
+                    kind: 'ready',
+                    project,
+                    receipt: prepared.receipt,
+                    reads,
+                  });
+                }
+              },
             );
+            if (projection === 'unavailable')
+              throw new DeclarationObservationUnavailable(
+                `Unbound declaration projection evidence: ${project.generatedConfig}`,
+              );
+          } catch (error) {
+            if (vueJobs.length === 0 || !isExpectedValidationError(error))
+              throw error;
+            slots.push({ kind: 'error', error });
+            break;
+          }
+          if (workflowMode() === 'active') await setImmediate();
+        }
+        if (vueJobs.length === 0) return;
+        const workerResults = await runVueCandidateJobsConcurrently(vueJobs);
+        for (const slot of slots) {
+          if (slot.kind === 'error') throw slot.error;
+          if (slot.kind === 'ready') {
+            if (slot.reads !== undefined) {
+              retainGeneratedExecutionInputs(
+                input.analysis,
+                slot.project.generatedConfig,
+                slot.reads,
+              );
+            }
+            if (slot.receipt !== undefined) result.receipts.push(slot.receipt);
+            recordDeclarationEndpointWork(input, slot.project, slot.receipt);
+            continue;
+          }
+          const workerOutcome = workerResults[slot.jobIndex]!;
+          if (slot.kind === 'vue-plugin') {
+            if (workerOutcome.kind === 'error') throw workerOutcome.error;
+            slot.job.finalize(workerOutcome.value);
+            if (slot.signature !== undefined) {
+              input.captureProofs?.set(slot.project.generatedConfig, {
+                signature: slot.signature,
+                requiresMappingReceipt: false,
+                requiresPluginObservation: true,
+                vueExecutionInputs: slot.project.executionInputs,
+                observedStagedFiles: captureObservedStagedFiles(
+                  input.files,
+                  slot.project.executionInputs,
+                  slot.moduleProjection?.reads,
+                ),
+                moduleProjection: slot.moduleProjection,
+              });
+            }
+            recordDeclarationEndpointWork(input, slot.project);
+            continue;
+          }
+          try {
+            if (workerOutcome.kind === 'error') throw workerOutcome.error;
+            const receipt = slot.reads.collect(() =>
+              slot.finish(slot.job.finalize(workerOutcome.value)),
+            );
+            if (slot.signature !== undefined) {
+              input.captureProofs?.set(slot.project.generatedConfig, {
+                signature: slot.signature,
+                requiresMappingReceipt: true,
+                requiresPluginObservation: slot.requiresPluginObservation,
+                receipt,
+                reads: slot.reads,
+                vueExecutionInputs: slot.project.executionInputs,
+                observedStagedFiles: captureObservedStagedFiles(
+                  input.files,
+                  slot.reads,
+                  slot.project.executionInputs,
+                  slot.moduleProjection?.reads,
+                ),
+                moduleProjection: slot.moduleProjection,
+              });
+            }
             retainGeneratedExecutionInputs(
               input.analysis,
-              project.generatedConfig,
-              reads,
+              slot.project.generatedConfig,
+              slot.reads,
             );
             result.receipts.push(receipt);
-            recordDeclarationEndpointWork(input, project, receipt);
+            recordDeclarationEndpointWork(input, slot.project, receipt);
           } finally {
             input.metrics?.record({
               name: 'declaration-candidate',
               kind: 'generation',
               count: 1,
-              durationMs: performance.now() - start,
+              durationMs: performance.now() - slot.start,
             });
           }
-        },
-      );
-      if (projection === 'unavailable')
-        throw new DeclarationObservationUnavailable(
-          `Unbound declaration projection evidence: ${project.generatedConfig}`,
-        );
-      if (workflowMode() === 'active') await setImmediate();
-    }
+        }
+      }),
+    );
   } catch (error) {
-    if (
-      !(error instanceof DeclarationObservationUnavailable) &&
-      !(error instanceof DeclarationContextConflict)
-    )
-      throw error;
+    if (!isExpectedValidationError(error)) throw error;
     result.state =
       error instanceof DeclarationObservationUnavailable
         ? 'unavailable'
@@ -475,7 +774,17 @@ function checkOwner(owner: CandidateProject): void {
     );
 }
 
-function validateProject(
+type PreparedProjectValidation =
+  | { readonly kind: 'ready'; readonly receipt: DeclarationContextReceipt }
+  | {
+      readonly kind: 'vue-async';
+      readonly job: VueCandidateProcessJob<DeclarationCandidateObservation>;
+      readonly finish: (
+        observation: DeclarationCandidateObservation,
+      ) => DeclarationContextReceipt;
+    };
+
+function prepareProjectValidation(
   input: DeclarationValidationInput,
   project: CandidateProject,
   closure: readonly CandidateProject[],
@@ -483,7 +792,7 @@ function validateProject(
   implementations: readonly { file: string; provider: string }[],
   selectedRoots: ReadonlyMap<string, readonly DeclarationContextDecision[]>,
   replaySources: ReadonlyMap<string, ProjectionSource>,
-): DeclarationContextReceipt {
+): PreparedProjectValidation {
   const key = project.executionIdentity
     ? vueCompilerPathPolicy(project.executionIdentity).key
     : compilerFileKey;
@@ -573,10 +882,72 @@ function validateProject(
       };
     }
   }
-  observation ??=
-    preset === 'vue-tsc'
-      ? observeVueDeclarationCandidate(candidate, project.executionInputs)
-      : observeNativeDeclarationCandidate(candidate);
+  const finish = (
+    resolvedObservation: DeclarationCandidateObservation,
+  ): DeclarationContextReceipt =>
+    finishProjectValidation({
+      candidate,
+      closure,
+      decisions,
+      evidence,
+      expected,
+      implementations,
+      input,
+      key,
+      observation: resolvedObservation,
+      project,
+      referenceMap,
+      seeds,
+      selected,
+    });
+  if (observation === undefined && preset === 'vue-tsc') {
+    return {
+      kind: 'vue-async',
+      job: prepareVueDeclarationCandidateJob(
+        candidate,
+        project.executionInputs,
+      ),
+      finish,
+    };
+  }
+  return {
+    kind: 'ready',
+    receipt: finish(
+      observation ?? observeNativeDeclarationCandidate(candidate),
+    ),
+  };
+}
+
+function finishProjectValidation(options: {
+  candidate: DeclarationCandidateInput;
+  closure: readonly CandidateProject[];
+  decisions: readonly DeclarationContextDecision[];
+  evidence: NonNullable<DependencyAnalysisResult['declarationEvidence']>;
+  expected: Map<string, CandidateProject>;
+  implementations: readonly { file: string; provider: string }[];
+  input: DeclarationValidationInput;
+  key: (file: string) => string;
+  observation: DeclarationCandidateObservation;
+  project: CandidateProject;
+  referenceMap: ReturnType<typeof createNativeCandidateReferenceMap>;
+  seeds: readonly DeclarationContextDecision[];
+  selected: Map<string, CandidateProject>;
+}): DeclarationContextReceipt {
+  const {
+    candidate,
+    closure,
+    decisions,
+    evidence,
+    expected,
+    implementations,
+    input,
+    key,
+    observation,
+    project,
+    referenceMap,
+    seeds,
+    selected,
+  } = options;
   validateImplementationMappings(implementations, closure, observation);
   for (const mapping of observation.mappings) {
     if (
@@ -665,4 +1036,137 @@ function validateProject(
     referenceMappings: observation.mappings,
     requests: observation.requests,
   };
+}
+
+function declarationTargetSignature(options: {
+  project: CandidateProject;
+  closure: readonly CandidateProject[];
+  coverage: SourceConfigCoverageIndex;
+  files: ReadonlyMap<string, string>;
+  packageFiles: ReadonlyMap<string, string>;
+  applicable: readonly DeclarationContextDecision[];
+  implementations: readonly { file: string; provider: string }[];
+  selectedRoots: ReadonlyMap<string, readonly DeclarationContextDecision[]>;
+  evidence: NonNullable<DependencyAnalysisResult['declarationEvidence']>;
+  moduleSources: readonly ProjectionSource[];
+  inactive: ReadonlySet<string>;
+  requiresMappingReceipt: boolean;
+  requiresPluginObservation: boolean;
+}): string {
+  const {
+    project,
+    closure,
+    coverage,
+    files,
+    packageFiles,
+    applicable,
+    implementations,
+    selectedRoots,
+    evidence,
+    moduleSources,
+    inactive,
+    requiresMappingReceipt,
+    requiresPluginObservation,
+  } = options;
+  const closureSources = new Set(closure.map((member) => member.sourceConfig));
+  return analysisHash({
+    sourceConfig: project.sourceConfig,
+    generatedConfig: project.generatedConfig,
+    checker: project.checker,
+    preset: project.preset ?? null,
+    executionRoot: project.executionRoot ?? null,
+    coverageVersion: coverage.inputVersion,
+    requiresMappingReceipt,
+    requiresPluginObservation,
+    outputProjection: project.outputProjection ?? null,
+    closure: closure.map((member) => ({
+      sourceConfig: member.sourceConfig,
+      generatedConfig: member.generatedConfig,
+      checker: member.checker,
+      preset: member.preset ?? null,
+      stagedContent: files.get(member.generatedConfig) ?? null,
+      options: effectiveCompilerOptions(member.parsed.options),
+      fileNames: member.parsed.fileNames,
+      projectReferences: member.parsed.projectReferences ?? null,
+      vueIdentity:
+        member.executionIdentity === undefined
+          ? null
+          : {
+              toolchainPaths: member.executionIdentity.toolchain.paths,
+              versions: member.executionIdentity.toolchain.versions,
+              configClosure: member.executionIdentity.configClosure,
+              vueOptions: member.executionIdentity.vueOptions,
+            },
+    })),
+    packageFiles: [...packageFiles],
+    applicable,
+    implementations,
+    selectedRoots: closure.map((member) => [
+      member.sourceConfig,
+      selectedRoots.get(member.sourceConfig) ?? [],
+    ]),
+    evidence: evidence.filter((item) => closureSources.has(item.sourceConfig)),
+    moduleSources:
+      moduleSources.length === 0
+        ? null
+        : {
+            contexts: moduleSources.map(({ context }) => context.id),
+            inactive: [...inactive],
+          },
+  });
+}
+
+function captureObservedStagedFiles(
+  files: ReadonlyMap<string, string>,
+  ...inputs: readonly (EpochInputs | undefined)[]
+): ReadonlyMap<string, string | undefined> {
+  const observed = new Map<string, string | undefined>();
+  for (const scope of inputs) {
+    if (scope === undefined) continue;
+    for (const file of scope.paths) {
+      if (!observed.has(file)) observed.set(file, files.get(file));
+    }
+  }
+  return observed;
+}
+
+async function tryReuseDeclarationProof(options: {
+  proof: ProducerDeclarationTargetProof | undefined;
+  signature: string;
+  requiresMappingReceipt: boolean;
+  requiresPluginObservation: boolean;
+  files: ReadonlyMap<string, string>;
+  replay: EpochInputReplay;
+}): Promise<ProducerDeclarationTargetProof | undefined> {
+  const {
+    proof,
+    signature,
+    requiresMappingReceipt,
+    requiresPluginObservation,
+    files,
+    replay,
+  } = options;
+  if (
+    proof === undefined ||
+    proof.signature !== signature ||
+    proof.requiresMappingReceipt !== requiresMappingReceipt ||
+    proof.requiresPluginObservation !== requiresPluginObservation
+  )
+    return undefined;
+  if (proof.observedStagedFiles !== undefined) {
+    for (const [file, expected] of proof.observedStagedFiles)
+      if (files.get(file) !== expected) return undefined;
+  }
+  try {
+    if (proof.vueExecutionInputs !== undefined)
+      await proof.vueExecutionInputs.assertStable(undefined, replay);
+    if (proof.reads !== undefined)
+      await proof.reads.assertStable(undefined, replay);
+    if (proof.moduleProjection !== undefined)
+      await proof.moduleProjection.reads.assertStable(undefined, replay);
+  } catch (error) {
+    if (error instanceof AnalysisInputDriftError) return undefined;
+    throw error;
+  }
+  return proof;
 }
