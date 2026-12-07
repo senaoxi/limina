@@ -235,6 +235,7 @@ export interface ProjectDependencyCaches {
     string,
     TypeScriptSemanticDependencyContext
   >;
+  coverageBoundedContexts?: Map<string, TypeScriptSemanticDependencyContext>;
   nativeContextsByConfig?: Map<string, NativeConfigContext>;
   runtimeSourceResolvers?: Map<string, RuntimeSourceResolver>;
   factCounters?: {

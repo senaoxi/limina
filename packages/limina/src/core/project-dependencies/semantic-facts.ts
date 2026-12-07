@@ -12,20 +12,12 @@ import {
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import type { NativeRuntimeModuleQuery } from '../typescript-semantic/runtime-module-queries';
-import type {
-  ProjectDependencyCaches,
-  ProjectDependencyRequest,
-} from './contracts';
+import type { ProjectDependencyRequest } from './contracts';
 import {
   getProjectSemanticCacheIdentity,
   getWorkspaceSourceBoundarySnapshotIdentity,
 } from './identity';
 import { retainLiveNativeRuntimeReceipts } from './native-runtime-receipts';
-
-const coverageBoundedContexts = new WeakMap<
-  ProjectDependencyCaches,
-  Map<string, TypeScriptSemanticDependencyContext>
->();
 
 function normalizeProjectReference(reference: ts.ProjectReference) {
   return {
@@ -95,7 +87,7 @@ export function getReusableCoverageBoundedContext(
   const key = coverageBoundedContextKey(request);
   return key === undefined
     ? undefined
-    : coverageBoundedContexts.get(caches)?.get(key);
+    : caches.coverageBoundedContexts?.get(key);
 }
 
 export function retainReusableCoverageBoundedContext(
@@ -106,18 +98,12 @@ export function retainReusableCoverageBoundedContext(
   if (caches === undefined) return;
   const key = coverageBoundedContextKey(request);
   if (key === undefined) return;
-  let table = coverageBoundedContexts.get(caches);
+  let table = caches.coverageBoundedContexts;
   if (table === undefined) {
     table = new Map();
-    coverageBoundedContexts.set(caches, table);
+    caches.coverageBoundedContexts = table;
   }
   table.set(key, context);
-}
-
-export function clearCoverageBoundedContexts(
-  caches: ProjectDependencyCaches,
-): void {
-  coverageBoundedContexts.delete(caches);
 }
 
 export function projectDependencyFactsKey(

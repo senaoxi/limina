@@ -16,7 +16,6 @@ import type {
   SourceEvidence,
 } from './contracts';
 import { cloneDependencyEvidence } from './evidence';
-import { clearCoverageBoundedContexts } from './semantic-facts';
 
 export {
   createProjectSemanticCacheIdentity,
@@ -50,6 +49,7 @@ export function createProjectDependencyCaches(
     projectDependencyPreparationCache: new Map(),
     sourceEvidenceCache: new Map(),
     typeScriptSemanticFactsCache: new Map(),
+    coverageBoundedContexts: new Map(),
     nativeContextsByConfig: new Map(),
     runtimeSourceResolvers: new Map(),
     factCounters: {
@@ -70,7 +70,7 @@ export function releaseProjectDependencyMemos(
   caches.projectDependencyPreparationCache.clear();
   caches.sourceEvidenceCache.clear();
   caches.typeScriptSemanticFactsCache.clear();
-  clearCoverageBoundedContexts(caches);
+  caches.coverageBoundedContexts?.clear();
   caches.nativeContextsByConfig?.clear();
   caches.runtimeSourceResolvers?.clear();
   clearProducerLockedHandoffs(caches);
