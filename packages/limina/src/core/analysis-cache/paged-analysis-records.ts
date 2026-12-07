@@ -19,18 +19,35 @@ type Scope = string | null;
 type StoredRow = SnapshotRecordGroups[Group][string];
 type SnapshotRoot = Pick<AnalysisSnapshot, 'header' | 'configModules'>;
 export type AnalysisPageKeys = Partial<Record<Group, readonly string[]>>;
+export interface PagedAnalysisRecordsOptions {
+  readonly maxLoadedScopes?: number;
+  readonly maxLoadedBytes?: number;
+  readonly scopeBytes?: (scope: string) => number;
+}
+
+interface LoadedScopeEntry {
+  readonly rows: SnapshotRecordGroups;
+  readonly bytes: number;
+}
+
+const DEFAULT_LOADED_SCOPE_LIMIT = 2;
+const HIGH_MEMORY_THRESHOLD_BYTES = 384 * 1024 * 1024;
 
 const materialize = new WeakMap<AnalysisSnapshot, () => void>();
 
 export class PagedAnalysisRecords {
   readonly #load: (scope: Scope) => SnapshotRecordGroups;
   readonly #publish?: (scope: Scope, rows: SnapshotRecordGroups) => void;
+  readonly #maxLoadedScopes: number;
+  readonly #maxLoadedBytes: number | undefined;
+  readonly #scopeBytes: ((scope: string) => number) | undefined;
   readonly #scopes = new Set<Scope>();
   readonly #addresses = Object.fromEntries(
     snapshotGroups.map((group) => [group, new Map<string, Scope>()]),
   ) as Record<Group, Map<string, Scope> | StoredHashIndex>;
   readonly #exposed = new Map<Group, Map<string, StoredRow>>();
-  readonly #loaded = new Map<string, SnapshotRecordGroups>();
+  readonly #loaded = new Map<string, LoadedScopeEntry>();
+  #loadedBytes = 0;
   #closed = false;
   #ledger: SnapshotRecordGroups | undefined;
   #leadingLedger?: SnapshotRecordGroups;
@@ -40,9 +57,16 @@ export class PagedAnalysisRecords {
   constructor(
     load: (scope: Scope) => SnapshotRecordGroups,
     publish?: (scope: Scope, rows: SnapshotRecordGroups) => void,
+    options?: PagedAnalysisRecordsOptions,
   ) {
     this.#publish = publish;
     this.#load = load;
+    this.#maxLoadedScopes = Math.max(
+      DEFAULT_LOADED_SCOPE_LIMIT,
+      options?.maxLoadedScopes ?? DEFAULT_LOADED_SCOPE_LIMIT,
+    );
+    this.#maxLoadedBytes = options?.maxLoadedBytes;
+    this.#scopeBytes = options?.scopeBytes;
     this.rows = Object.fromEntries(
       snapshotGroups.map((group) => [group, this.#table(group)]),
     ) as SnapshotRecordGroups;
@@ -184,7 +208,49 @@ export class PagedAnalysisRecords {
   }
 
   #loadedScopeLimit(): number {
-    return availableEvidenceMemoryBytes() >= 384 * 1024 * 1024 ? 64 : 2;
+    if (this.#maxLoadedScopes <= DEFAULT_LOADED_SCOPE_LIMIT)
+      return DEFAULT_LOADED_SCOPE_LIMIT;
+    return availableEvidenceMemoryBytes() >= HIGH_MEMORY_THRESHOLD_BYTES
+      ? this.#maxLoadedScopes
+      : DEFAULT_LOADED_SCOPE_LIMIT;
+  }
+
+  #loadedBytesLimit(): number | undefined {
+    if (this.#maxLoadedBytes === undefined) return undefined;
+    const available = availableEvidenceMemoryBytes();
+    return available < HIGH_MEMORY_THRESHOLD_BYTES
+      ? 0
+      : Math.min(this.#maxLoadedBytes, Math.floor(available / 8));
+  }
+
+  #scopeWeight(scope: string): number {
+    return Math.max(0, this.#scopeBytes?.(scope) ?? 0);
+  }
+
+  #evictOldest(): void {
+    const oldest = this.#loaded.keys().next().value;
+    if (oldest === undefined) return;
+    const entry = this.#loaded.get(oldest)!;
+    this.#loaded.delete(oldest);
+    this.#loadedBytes = Math.max(0, this.#loadedBytes - entry.bytes);
+  }
+
+  #trimLoaded(incomingBytes = 0, shouldReserveSlot = false): void {
+    const limit = this.#loadedScopeLimit();
+    const maxCount = shouldReserveSlot ? Math.max(0, limit - 1) : limit;
+    const byteLimit = this.#loadedBytesLimit();
+    const minRetainedForBytes = shouldReserveSlot
+      ? DEFAULT_LOADED_SCOPE_LIMIT - 1
+      : DEFAULT_LOADED_SCOPE_LIMIT;
+    while (this.#loaded.size > 0) {
+      const isOverCount = this.#loaded.size > maxCount;
+      const isOverBytes =
+        byteLimit !== undefined &&
+        this.#loaded.size > minRetainedForBytes &&
+        this.#loadedBytes + incomingBytes > byteLimit;
+      if (!isOverCount && !isOverBytes) break;
+      this.#evictOldest();
+    }
   }
 
   bindSharedInputs(inputs: Record<string, StoredRow>): void {
@@ -249,6 +315,7 @@ export class PagedAnalysisRecords {
   close(): void {
     this.#closed = true;
     this.#loaded.clear();
+    this.#loadedBytes = 0;
   }
 
   readScope(scope: Scope): SnapshotRecordGroups {
@@ -258,15 +325,14 @@ export class PagedAnalysisRecords {
     if (prior !== undefined) {
       this.#loaded.delete(scope);
       this.#loaded.set(scope, prior);
-      return prior;
+      return prior.rows;
     }
-    const limit = this.#loadedScopeLimit();
-    while (this.#loaded.size >= limit && this.#loaded.size > 0)
-      this.#loaded.delete(this.#loaded.keys().next().value!);
+    const bytes = this.#scopeWeight(scope);
+    this.#trimLoaded(bytes, true);
     const rows = this.#load(scope);
-    this.#loaded.set(scope, rows);
-    while (this.#loaded.size > limit && this.#loaded.size > 0)
-      this.#loaded.delete(this.#loaded.keys().next().value!);
+    this.#loaded.set(scope, { rows, bytes });
+    this.#loadedBytes += bytes;
+    this.#trimLoaded();
     return rows;
   }
 
@@ -274,9 +340,7 @@ export class PagedAnalysisRecords {
     root: SnapshotRoot,
     finalize?: (records: SnapshotRecordGroups) => void,
   ): AnalysisSnapshot {
-    const limit = this.#loadedScopeLimit();
-    while (this.#loaded.size > limit && this.#loaded.size > 0)
-      this.#loaded.delete(this.#loaded.keys().next().value!);
+    this.#trimLoaded();
     this.#sealStoredAddresses();
     const backing = { records: this.rows };
     const snapshot = { ...root } as AnalysisSnapshot;
