@@ -1070,12 +1070,19 @@ describe('runPipeline', () => {
       }
 
       const proofItemTotal = proofTask.checkItems.reduce(
-        (total, item) => total + (item.checksTotal ?? 1),
+        (total, item) =>
+          item.itemKind === 'phase' ? total : total + (item.checksTotal ?? 1),
         0,
       );
 
       expect(proofTask.checksPassed).toBe(proofItemTotal);
       expect(proofTask.checksTotal).toBe(proofItemTotal);
+      expect(
+        proofTask.checkItems.some(
+          (item) =>
+            item.itemKind === 'phase' && item.name === 'prepare proof inputs',
+        ),
+      ).toBe(true);
     } finally {
       await fixture.cleanup();
     }
@@ -1632,7 +1639,7 @@ it('counts actual processes once while retaining reused and blocked target ident
   expect(reused).toMatchObject({
     total: 0,
     passed: 0,
-    items: [{ id: producer, status: 'skipped', checksTotal: 0 }],
+    items: [{ id: producer, status: 'reused', checksTotal: 0 }],
   });
   const blocked = createCheckerTaskStats({
     ...result,

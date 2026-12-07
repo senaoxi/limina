@@ -201,7 +201,9 @@ async function runCheckerTypecheckTask(
     disabled: result.disabled,
     issues: context.issues,
     passed: result.passed,
-    stats: result.disabled ? undefined : createCheckerTaskStats(result),
+    stats: result.disabled
+      ? undefined
+      : createCheckerTaskStats(result, { unit: 'targets' }),
   };
 }
 
@@ -212,7 +214,7 @@ async function runCheckerBuildTask(
   return {
     issues: context.issues,
     passed: result.passed,
-    stats: createCheckerTaskStats(result),
+    stats: createCheckerTaskStats(result, { unit: 'entries' }),
   };
 }
 

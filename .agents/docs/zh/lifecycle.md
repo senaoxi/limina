@@ -40,7 +40,7 @@ Svelte 生产者的编译器视图可能比原提供者存活更久。应对[既
 
 对调度任务，[任务计时](../../../packages/limina/src/execution/trace.ts)分别记录调度器启动至派发、依赖与执行代次全部就绪至派发的时间。前者包括等待前置任务的时间。派发至 runner 入口的区间覆盖进入任务体之前的工作。检查结果中的 runner 耗时也使用任务体入口和完成时间戳。阻塞任务可以结束而没有进入 runner。[计时回归](../../../packages/limina/src/__tests__/execution-timing.spec.ts)覆盖依赖顺序、代次变化、观测器延迟及未启动的任务。
 
-Flow 的 `default check` 和命名流水线行计量从执行已准备的计划到结果发布完成的区间。任务行使用 runner 墙钟。[进度子项](../../../packages/limina/src/execution/progress.ts)计量其描述的操作，包括其中等待输入或准入的时间。`outside reported phases` 显示直接子阶段的区间并集以外的显著 runner 耗时。[物化进度](../../../packages/limina/src/execution/graph-materialization-progress.ts)从实际凭据槽区分发起物化、等待正在执行的物化和复用已完成的凭据。复用行只显示状态。禁用的框架任务显示原因，目标发现保留自己的耗时。跳过和阻塞行显示状态与原因。实测不足一毫秒显示为 `<1ms`。
+Flow 的 `default check` 和命名流水线行计量从执行已准备的计划到结果发布完成的区间，启用持久化分析缓存时包含 `publish analysis cache` 行。任务行使用 runner 墙钟。[进度子项](../../../packages/limina/src/execution/progress.ts)计量其描述的操作，包括其中等待输入或准入的时间，并把阶段条目记录给检查摘要。`outside reported phases` 显示直接子阶段的区间并集以外的显著 runner 耗时。[物化进度](../../../packages/limina/src/execution/graph-materialization-progress.ts)从实际凭据槽区分发起物化、等待正在执行的物化和复用已完成的凭据。复用行只显示状态。禁用的框架任务显示原因，目标发现保留自己的耗时。跳过和阻塞行显示状态与原因。实测不足一毫秒在 Flow 和检查摘要中均显示为 `<1ms`。
 
 进程外计时覆盖模块加载、性能报告写入、摘要输出和进程退出。[运行时身份](../../../packages/limina/src/profiling/identity.ts)区分精确源码入口的 source/bin/manifest 清单与已安装二进制的完整包清单。两者均保留 canonical containment 和预期身份检查；源码身份不为 workspace 配置或依赖内容建立指纹。[Profiling 回归](../../../packages/limina/src/__tests__/profiling.spec.ts)保护入口、符号链接和内容检查。
 
@@ -405,7 +405,7 @@ POSIX Checker 执行由主进程先拥有 detached supervisor 进程组，再发
 
 进程组终止使用单调时钟计量 500ms 宽限期，并在实际强制终止尝试后等待最多 1,500ms。逾期 poll 在判断超时之前执行强制升级，避免事件循环阻塞导致尚未执行的 force timer 被取消。事件循环阻塞时，实际清理耗时可能超过两秒；该协议在获得调度后有界，不是硬实时期限。
 
-Checker `durationMs` 从主进程 request 计到等待清理完成，包括 supervisor 启动、IPC 与主事件循环延迟。可选 `commandDurationMs` 在 supervisor 内从命令 spawn 计到 close，不包括启动和后代清理；可靠结果丢失或直接执行时不提供该指标。成功与取消都保留实际 request elapsed。该字段贯穿 target outcome、pipeline statistics 和 check snapshot；只有 checker-target item 接受有限非负 command duration。Snapshot v10 拒绝旧计量 wire model，但允许旧完成快照之后分配新 attempt。逐 target supervision 增加进程启动成本，短命令基准必须在 E2E 中保留此成本。
+Checker `durationMs` 从主进程 request 计到等待清理完成，包括 supervisor 启动、IPC 与主事件循环延迟。可选 `commandDurationMs` 在 supervisor 内从命令 spawn 计到 close，不包括启动和后代清理；可靠结果丢失或直接执行时不提供该指标。成功与取消都保留实际 request elapsed。该字段贯穿 target outcome、pipeline statistics 和 check snapshot；只有 checker-target item 接受有限非负 command duration。Snapshot v11 新增显式 `phase` 阶段项（`itemKind: 'phase'`）、领域统计单位 `unit`、区分于 `skipped` 的 `reused` checker-target 状态以及运行级 `cachePublishDurationMs`，拒绝旧版 check wire model，但允许旧完成快照之后分配新 attempt。逐 target supervision 增加进程启动成本，短命令基准必须在 E2E 中保留此成本。
 
 ## Issue identity 与 freshness
 
@@ -415,7 +415,7 @@ inline 终端写入跟踪转发 chunk 时保留原 Writable 接收者，结束�
 
 Finding producer 保留 typed semantic facts，issue projector 按域组成稳定 identity、去重与排序；同一位置的不同 semantic finding 不能因展示字段相同而吞掉。[check-reporting](../../../packages/limina/src/check-reporting) 定义 canonical issue inventory；terminal presentation 不决定事实 identity。
 
-[check-attempt-io](../../../packages/limina/src/check-reporting/snapshot/check-attempt-io.ts) 发布 sequence、attempt identity 与 started metadata，完成时提交 `last-run.json` 与认证它的 latest-completed metadata/digest。较旧 completion 不能压过较新 sequence。当前 [snapshot types](../../../packages/limina/src/check-reporting/snapshot/types.ts) 是 check v10、source v2；standalone [invocation snapshot](../../../packages/limina/src/check-reporting/invocation-snapshot.ts) 是另一个 v1 schema，使用独立 invocation ID。三个版本不能混写。读取器和写入器的拒绝消息从 `CHECK_ISSUE_SNAPSHOT_VERSION` 获取支持的 check 版本；旧版和未来版 check wire model 仍被拒绝。[快照测试](../../../packages/limina/src/__tests__/source-snapshot.spec.ts)与[完成 attempt 测试](../../../packages/limina/src/__tests__/check-attempt.spec.ts)覆盖无效写入、版本拒绝，以及 metadata 一致但快照使用旧版本的情况。
+[check-attempt-io](../../../packages/limina/src/check-reporting/snapshot/check-attempt-io.ts) 发布 sequence、attempt identity 与 started metadata，完成时提交 `last-run.json` 与认证它的 latest-completed metadata/digest。较旧 completion 不能压过较新 sequence。当前 [snapshot types](../../../packages/limina/src/check-reporting/snapshot/types.ts) 是 check v11、source v2；standalone [invocation snapshot](../../../packages/limina/src/check-reporting/invocation-snapshot.ts) 是另一个 v1 schema，使用独立 invocation ID。三个版本不能混写。读取器和写入器的拒绝消息从 `CHECK_ISSUE_SNAPSHOT_VERSION` 获取支持的 check 版本；旧版和未来版 check wire model 仍被拒绝。[快照测试](../../../packages/limina/src/__tests__/source-snapshot.spec.ts)与[完成 attempt 测试](../../../packages/limina/src/__tests__/check-attempt.spec.ts)覆盖无效写入、版本拒绝，以及 metadata 一致但快照使用旧版本的情况。
 
 `check --issues` 查询 persisted state，不运行新检查。它的 `QueryConfigAnchor` 与 `ExecutionConfigLocation` 不同：显式路径相对 cwd 做 lexical 解析，可以不存在。locator 从其 dirname 寻找最近 manifest，验证对象，不分类 membership、不 import 配置、不执行配置函数、不构建 preflight。未指定路径时发现当前存在的默认配置，缺少记录不重定向到祖先 workspace。生成的 invocation 命令绑定绝对配置、Node 路径和已安装 Limina binary；[回放测试](../../../packages/limina/src/__tests__/single-package-cli.spec.ts) 删除配置并检查持久化状态不变、配置没有额外执行。latest running/interrupted/aborted/persistence-failed/corrupt metadata 或不一致 completion pair 禁止 fallback 到旧 inventory；corrupt latest attempt 还阻止新 sequence 分配。显式 standalone invocation query 有自己的输入校验，不等于 latest full check。
 

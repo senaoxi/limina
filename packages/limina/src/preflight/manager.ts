@@ -569,6 +569,9 @@ export class LiminaPreflightManager {
     if (token === this.run.snapshotToken)
       this.#analysisCache?.recordManagedOutput(path, observation);
   }
+  get isAnalysisCacheEnabled(): boolean {
+    return this.#analysisCache !== undefined;
+  }
   async publishAnalysisCache(): Promise<void> {
     this.assertExecutionConfigurationStable();
     const controller = this.#analysisCache;

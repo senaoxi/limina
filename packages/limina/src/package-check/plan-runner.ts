@@ -168,6 +168,7 @@ function createSkippedItem(
   return createSkippedCheckItemStats({
     durationMs: result.durationMs,
     name: result.label,
+    unit: 'checks',
   });
 }
 
@@ -180,6 +181,7 @@ function createExecutedItem(
     issues,
     name: result.label,
     total: result.checkedToolCount,
+    unit: 'checks',
   });
 }
 
@@ -195,7 +197,11 @@ function sumCheckItemField(
   items: readonly LiminaCheckRunCheckItemSummary[],
   field: 'checksPassed' | 'checksTotal',
 ): number {
-  return items.reduce((total, item) => total + (item[field] ?? 0), 0);
+  return items.reduce(
+    (total, item) =>
+      item.itemKind === 'phase' ? total : total + (item[field] ?? 0),
+    0,
+  );
 }
 
 function isReportResults(options: {

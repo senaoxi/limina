@@ -2635,7 +2635,11 @@ export default {scope: {checkers: {
       expect(checkFailurePlainStdout).toContain('Limina check summary');
       expect(checkFailurePlainStdout).not.toContain('Result: FAILED');
       expect(checkFailurePlainStdout).not.toContain('Blocked at: source:check');
-      expect(checkFailurePlainStdout).toContain('Executed tasks: 5 / 5');
+      expect(checkFailurePlainStdout).toContain(
+        'Executed tasks: 4 / 5 (1 disabled)',
+      );
+      expect(checkFailurePlainStdout).toContain('Passed tasks: 2 / 4');
+      expect(checkFailurePlainStdout).toContain('◇ checker:typecheck');
       expect(checkFailurePlainStdout).toContain('✕ source:check');
       expect(checkFailurePlainStdout).toContain('✕ knip source usage');
       expect(checkFailurePlainStdout).toContain('Next commands:');

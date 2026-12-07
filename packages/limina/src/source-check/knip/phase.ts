@@ -99,7 +99,9 @@ export async function runKnipSourcePhase(
   state: KnipSourcePhaseInput,
 ): Promise<void> {
   if (!isSourceKnipEnabled(state.config)) {
-    state.checkItems.skip('knip source usage', 'source.knip is disabled');
+    state.checkItems.skip('knip source usage', 'source.knip is disabled', {
+      unit: 'checks',
+    });
     return;
   }
   state.checkItems.start('knip source usage');
@@ -128,5 +130,5 @@ export async function runKnipSourcePhase(
   } catch (error) {
     state.checkItems.failActive(error);
   }
-  state.checkItems.record('knip source usage');
+  state.checkItems.record('knip source usage', { unit: 'checks' });
 }

@@ -4,6 +4,7 @@ import {
   collectGovernedSourceConfigPaths,
 } from '#core/build-graph/runner';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
+import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
 import { measureTaskProgress } from '../execution/progress';
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
 import { createSourceDiagnosticFinding } from './finding-utilities';
@@ -49,7 +50,7 @@ async function runSourceRoutePhase(
     ),
   );
   state.checks.add(state.projectPaths.length);
-  state.checkItems.record('source graph routes');
+  state.checkItems.record('source graph routes', { unit: 'projects' });
 }
 
 type TsconfigGovernancePhaseInput = Readonly<
@@ -87,7 +88,7 @@ async function runTsconfigGovernancePhase(
         : state.readView.projectConfigs,
     workspaceLookup: state.workspaceLookup,
   });
-  state.checkItems.record('tsconfig governance');
+  state.checkItems.record('tsconfig governance', { unit: 'checks' });
 }
 
 type SourceProjectOwnershipPhaseInput = Readonly<
@@ -113,7 +114,7 @@ function runSourceProjectOwnershipPhase(
     sourceProjectEntries: state.sourceProjectEntries,
     workspaceLookup: state.workspaceLookup,
   });
-  state.checkItems.record('source project ownership');
+  state.checkItems.record('source project ownership', { unit: 'checks' });
 }
 
 type SourceImportAuthorityPhaseInput = Readonly<
@@ -173,7 +174,7 @@ async function runSourceImportAuthorityPhase(
       workspaceLookup: state.workspaceLookup,
     }),
   );
-  state.checkItems.record('source import authority');
+  state.checkItems.record('source import authority', { unit: 'imports' });
 }
 
 function resolveKnipDependency(
@@ -196,6 +197,7 @@ export async function prepareSourceCheck(
   options: RunSourceCheckImplOptions = {},
   capture?: CaptureTaskReadView,
 ): Promise<SourceCheckState> {
+  let preparePhase: ExecutionPhaseItemSnapshot | undefined;
   const state = await measureTaskProgress(
     options.progress,
     'prepare source check inputs',
@@ -203,7 +205,12 @@ export async function prepareSourceCheck(
       precheckKnipDependency(config, options);
       return createSourceCheckState(config, options, capture);
     },
+    undefined,
+    (phase) => {
+      preparePhase = phase;
+    },
   );
+  if (preparePhase !== undefined) state.checkItems.recordPhase(preparePhase);
 
   try {
     await runSourceRoutePhase({

@@ -6,6 +6,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'pathe';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
+import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
 import {
   collectDependencyGraph,
   type DependencyGraphDocument,
@@ -46,11 +47,16 @@ async function isRunGraphCheck(
   capture?: CaptureTaskReadView,
 ): Promise<boolean> {
   let state;
+  let preparePhase: ExecutionPhaseItemSnapshot | undefined;
   try {
     state = await measureTaskProgress(
       options.progress,
       'prepare graph check inputs',
       () => createGraphCheckState(config, options, capture),
+      undefined,
+      (phase) => {
+        preparePhase = phase;
+      },
     );
   } catch (error) {
     if (
@@ -62,6 +68,8 @@ async function isRunGraphCheck(
       return isReportGraphPreparationFailure(options, error.issues);
     throw error;
   }
+
+  if (preparePhase !== undefined) state.checkItems.recordPhase(preparePhase);
 
   state.readView?.assertCurrent();
   try {

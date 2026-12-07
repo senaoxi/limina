@@ -3,6 +3,7 @@ import type { BuildCheckerPreset, ResolvedLiminaConfig } from '#config/runner';
 import type { AnalysisProviderSet } from '#core';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { CheckIssueReportOptions } from '../check-reporting/human';
+import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
 import type { TaskProgressReporter } from '../execution/progress';
 import type { LiminaFlowReporter } from '../flow';
 import type { LiminaPreflightManager } from '../preflight';
@@ -51,6 +52,7 @@ export type CheckerFailureKind =
   | 'target-selection';
 
 export interface RunCheckerBuildResult {
+  phases?: readonly ExecutionPhaseItemSnapshot[];
   reusedTargetResults?: readonly TypecheckTargetResult[];
   failedTargets: CheckerFailureTarget[];
   failureKind?: CheckerFailureKind;
@@ -68,6 +70,7 @@ export interface CheckerBuildExecutionResult {
   failedResults: TypecheckTargetResult[];
   failedTargets: CheckerFailureTarget[];
   passed: boolean;
+  phases?: readonly ExecutionPhaseItemSnapshot[];
   results: TypecheckTargetResult[];
   targetOutcomes: CheckerTargetOutcome[];
 }
@@ -122,6 +125,7 @@ export interface RunCheckerTypecheckOptions {
 }
 
 export interface RunCheckerTypecheckResult {
+  phases?: readonly ExecutionPhaseItemSnapshot[];
   reusedTargetResults?: readonly TypecheckTargetResult[];
   targetOutcomes?: CheckerTargetOutcome[];
   checkerNames?: string[];

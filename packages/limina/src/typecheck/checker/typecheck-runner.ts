@@ -1,9 +1,11 @@
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import path from 'pathe';
+import type { ExecutionPhaseItemSnapshot } from '../../check-reporting/snapshot';
 import { resolveCheckerTypecheckConcurrency } from '../../execution/config';
 import { measureGraphMaterialization } from '../../execution/graph-materialization-progress';
 import { measureTaskProgress } from '../../execution/progress';
+import { createPhaseItemStats } from '../../execution/stats';
 import { TypecheckLogger } from '../../logger';
 import { resolvePreflight } from '../../preflight';
 import { ExecutionAdmission } from '../admission/execution-admission';
@@ -15,6 +17,8 @@ import { runComponentTargets } from '../build/component-execution';
 import { createBuildDependencyPlan } from '../build/dependency-plan';
 import {
   createCheckerTargetFlow,
+  type MeasuredPhaseInterval,
+  measureUnionDurationMs,
   resolveTypecheckRunner,
   shouldLogCheckReport,
 } from '../runner-shared';
@@ -118,10 +122,14 @@ function normalizeTargetError(
   error: unknown,
 ): TypecheckTargetResult {
   return {
+    ...(target.checkerName !== undefined && {
+      checkerName: target.checkerName,
+    }),
     configPath: target.configPath,
     durationMs: 0,
     error: error instanceof Error ? error : new Error(String(error)),
     id: target.id,
+    sourceConfigPath: target.sourceConfigPath,
     status: 1,
   };
 }
@@ -129,6 +137,7 @@ function normalizeTargetError(
 async function executeTypecheckTargets(options: {
   admission: ExecutionAdmission;
   context: CheckerTypecheckContext;
+  phases: ExecutionPhaseItemSnapshot[];
   targets: readonly TypecheckTarget[];
 }): Promise<BuildTargetCompletion[]> {
   const taskFlow = createCheckerTargetFlow({
@@ -145,6 +154,7 @@ async function executeTypecheckTargets(options: {
     options.admission.graph.dependencyEdges,
   );
   const completions = new Map<CheckerTargetId, BuildTargetCompletion>();
+  const admissionIntervals: MeasuredPhaseInterval[] = [];
   await options.admission.withReadOnlyValidation(() =>
     runComponentTargets({
       plan,
@@ -163,6 +173,9 @@ async function executeTypecheckTargets(options: {
           result ??= await executeAuthorizedTypecheck(
             {
               admission: options.admission,
+              onAdmissionInterval: (interval) => {
+                admissionIntervals.push(interval);
+              },
               progress: taskFlow.progress(target),
               signal: options.context.options.signal,
             },
@@ -177,6 +190,17 @@ async function executeTypecheckTargets(options: {
       },
     }),
   );
+  if (admissionIntervals.length > 0) {
+    options.phases.push(
+      createPhaseItemStats({
+        durationMs: measureUnionDurationMs(admissionIntervals),
+        name: 'verify build inputs',
+        status: admissionIntervals.some((interval) => interval.failed)
+          ? 'failed'
+          : 'passed',
+      }),
+    );
+  }
   return options.targets.map((target) => completions.get(target.id)!);
 }
 
@@ -201,10 +225,14 @@ async function runConfiguredTypecheck(
   options: RunCheckerTypecheckOptions,
   preflight: ReturnType<typeof resolvePreflight>,
 ): Promise<RunCheckerTypecheckResult> {
+  const phases: ExecutionPhaseItemSnapshot[] = [];
   const existingGraph = preflight.getMaterializedGraph();
   const { graph } =
     existingGraph === undefined
       ? await measureGraphMaterialization({
+          onPhase: (phase) => {
+            phases.push(phase);
+          },
           progress: options.progress,
           purpose: 'complete',
           materialize: (onAccess) =>
@@ -225,6 +253,7 @@ async function runConfiguredTypecheck(
     context,
     targets,
     new ExecutionAdmission(preflight, graph, targets),
+    phases,
   );
 }
 
@@ -232,6 +261,7 @@ async function runMaterializedTypecheck(
   context: CheckerTypecheckContext,
   targets: TypecheckTarget[],
   admission: ExecutionAdmission,
+  phases: ExecutionPhaseItemSnapshot[],
 ): Promise<RunCheckerTypecheckResult> {
   const peerFailure = await measureTaskProgress(
     context.options.progress,
@@ -246,21 +276,30 @@ async function runMaterializedTypecheck(
         targets,
       }),
     (failure) => failure === undefined,
+    (phase) => {
+      phases.push(phase);
+    },
   );
-  if (peerFailure !== undefined) return peerFailure;
+  if (peerFailure !== undefined)
+    return { ...peerFailure, ...(phases.length > 0 && { phases }) };
   logTypecheckStart({ context, targets });
   const completions = await executeTypecheckTargets({
     context,
+    phases,
     targets,
     admission,
   });
-  return createTypecheckExecutionResult({
+  const executionResult = createTypecheckExecutionResult({
     completions,
     targets,
     request: context.options,
     projectRootDir: context.projectRootDir,
     rootConfigPaths: context.rootConfigPaths,
   });
+  return {
+    ...executionResult,
+    ...(phases.length > 0 && { phases }),
+  };
 }
 
 export async function runCheckerTypecheckImpl(
@@ -322,16 +361,37 @@ export async function runCheckerTypecheckImpl(
       targetOutcomes: [...(producers.result.targetOutcomes ?? []), ...blocked],
     };
   }
+  const consumerPhases: ExecutionPhaseItemSnapshot[] = [];
   await measureTaskProgress(
     options.progress,
     'ensure Svelte consumer inputs',
     () => preflight.prepareConsumerPhase(producers.receipt),
+    undefined,
+    (phase) => {
+      consumerPhases.push(phase);
+    },
   );
   const result = await runConfiguredTypecheck(options, preflight);
-  if (producers.reused)
-    return { ...result, reusedTargetResults: producers.result.targetResults };
+  if (producers.reused) {
+    const phases = [
+      ...(producers.reusePhase === undefined ? [] : [producers.reusePhase]),
+      ...consumerPhases,
+      ...(result.phases ?? []),
+    ];
+    return {
+      ...result,
+      ...(phases.length > 0 && { phases }),
+      reusedTargetResults: producers.result.targetResults,
+    };
+  }
+  const phases = [
+    ...(producers.result.phases ?? []),
+    ...consumerPhases,
+    ...(result.phases ?? []),
+  ];
   return {
     ...result,
+    ...(phases.length > 0 && { phases }),
     rootConfigPaths: [
       ...new Set([
         ...producers.result.rootConfigPaths,

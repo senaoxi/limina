@@ -1,17 +1,17 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type {
-  CoreAnalysisPhase,
-  CoreAnalysisPhaseHandle,
-  CoreAnalysisPhaseObserver,
-} from '#core';
+import type { CoreAnalysisPhase, CoreAnalysisPhaseObserver } from '#core';
 import { LiminaStructuredError } from '../check-reporting/errors';
-import { createTaskFailureIssue } from '../check-reporting/snapshot';
+import {
+  createTaskFailureIssue,
+  type ExecutionPhaseItemSnapshot,
+} from '../check-reporting/snapshot';
 import { measureGraphMaterialization } from '../execution/graph-materialization-progress';
 import {
   measureTaskProgress,
   startTaskProgressTiming,
   type TaskProgressReporter,
 } from '../execution/progress';
+import { createPhaseItemStats } from '../execution/stats';
 import type {
   ExecutionTask,
   ExecutionTaskRunResult,
@@ -131,37 +131,48 @@ const coreAnalysisPhaseLabels: Record<CoreAnalysisPhase, string> = {
 
 function createCoreAnalysisPhaseObserver(
   progress: TaskProgressReporter | undefined,
-): CoreAnalysisPhaseObserver | undefined {
-  return progress === undefined
+  phases: ExecutionPhaseItemSnapshot[],
+): CoreAnalysisPhaseObserver {
+  return (phase) => {
+    const label = coreAnalysisPhaseLabels[phase];
+    const startedAt = performance.now();
+    let finish: ((status: 'pass' | 'fail') => void) | undefined;
+    try {
+      const item = progress?.planItem(label);
+      finish = startTaskProgressTiming(item, startedAt);
+    } catch {
+      // Flow reporting does not own the task outcome.
+    }
+    let isSettled = false;
+    const settle = (status: 'pass' | 'fail'): void => {
+      if (isSettled) return;
+      isSettled = true;
+      phases.push(
+        createPhaseItemStats({
+          durationMs: performance.now() - startedAt,
+          name: label,
+          status: status === 'pass' ? 'passed' : 'failed',
+        }),
+      );
+      try {
+        finish?.(status);
+      } catch {
+        // Flow reporting does not own the task outcome.
+      }
+    };
+    return {
+      fail: () => settle('fail'),
+      pass: () => settle('pass'),
+    };
+  };
+}
+
+function createPhaseOnlyTaskStats(
+  phases: readonly ExecutionPhaseItemSnapshot[],
+) {
+  return phases.length === 0
     ? undefined
-    : (phase) => {
-        let handle: CoreAnalysisPhaseHandle | undefined;
-        try {
-          const item = progress.planItem(coreAnalysisPhaseLabels[phase]);
-          const finish = startTaskProgressTiming(item, performance.now());
-          if (finish !== undefined) {
-            handle = {
-              fail: () => {
-                try {
-                  finish('fail');
-                } catch {
-                  // Flow reporting does not own the task outcome.
-                }
-              },
-              pass: () => {
-                try {
-                  finish('pass');
-                } catch {
-                  // Flow reporting does not own the task outcome.
-                }
-              },
-            };
-          }
-        } catch {
-          // Flow reporting does not own the task outcome.
-        }
-        return handle;
-      };
+    : { items: phases, passed: 0, total: 0 };
 }
 
 function createCoreAnalysisFailure(
@@ -206,14 +217,20 @@ export function createCoreAnalysisTask(options: {
       read: ['repository:snapshot', 'workspace:manifest'],
     },
     run: async ({ preflight, progress }) => {
+      const phases: ExecutionPhaseItemSnapshot[] = [];
       try {
         await preflight.ensureCoreAnalysisPrepared({
-          onPhase: createCoreAnalysisPhaseObserver(progress),
+          onPhase: createCoreAnalysisPhaseObserver(progress, phases),
         });
-        return { issues: [], status: 'passed' };
+        return {
+          issues: [],
+          stats: createPhaseOnlyTaskStats(phases),
+          status: 'passed',
+        };
       } catch (error) {
         return {
           issues: getCoreAnalysisIssues(options.config, error),
+          stats: createPhaseOnlyTaskStats(phases),
           status: 'failed',
         };
       }
@@ -240,19 +257,30 @@ export function createMaterializationTask(options: {
       write: ['workspace:generated-files'],
     },
     run: async ({ preflight, progress }) => {
+      const phases: ExecutionPhaseItemSnapshot[] = [];
+      const recordPhase = (phase: ExecutionPhaseItemSnapshot) => {
+        phases.push(phase);
+      };
       if (preflight.hasProducerReceipt()) {
         await measureTaskProgress(
           progress,
           'validate Svelte producer receipt',
           () => preflight.assertProducerReceiptCurrent(),
+          undefined,
+          recordPhase,
         );
         await measureGraphMaterialization({
           materialize: (onAccess) =>
             preflight.ensureGeneratedArtifactsMaterialized(onAccess),
+          onPhase: recordPhase,
           progress,
           purpose: 'complete',
         });
-        return { issues: [], status: 'passed' };
+        return {
+          issues: [],
+          stats: createPhaseOnlyTaskStats(phases),
+          status: 'passed',
+        };
       }
       const hasSvelte = await preflight.hasSvelteCheckProjects();
       const purpose = hasSvelte ? 'producer-build' : 'complete';
@@ -264,10 +292,15 @@ export function createMaterializationTask(options: {
                 'producer-build',
                 onAccess,
               ),
+        onPhase: recordPhase,
         progress,
         purpose,
       });
-      return { issues: [], status: 'passed' };
+      return {
+        issues: [],
+        stats: createPhaseOnlyTaskStats(phases),
+        status: 'passed',
+      };
     },
   };
 }

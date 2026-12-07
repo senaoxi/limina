@@ -3,6 +3,7 @@ import type { ExecutionAdmission } from '../admission/execution-admission';
 import type { ProducerPreparation } from '../admission/execution-prerequisites';
 import { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import {
+  type MeasuredPhaseInterval,
   resolveTypecheckRunner,
   runCheckerTargetProcess,
   startCheckerTargetAdmission,
@@ -12,6 +13,7 @@ import type { executeCheckerBuildTargets } from './build-execution';
 
 export async function executeAuthorizedBuild(
   options: Parameters<typeof executeCheckerBuildTargets>[0] & {
+    onAdmissionInterval?: (interval: MeasuredPhaseInterval) => void;
     preparation?: ProducerPreparation;
     progress?: TaskProgressReporter;
   },
@@ -28,7 +30,10 @@ export async function executeAuthorizedBuild(
       workspaceContext: await options.preflight.ensureWorkspaceValidated(),
     });
   let isLaunchedProcess = false;
-  let finishAdmission = startCheckerTargetAdmission(options.progress);
+  let finishAdmission = startCheckerTargetAdmission(
+    options.progress,
+    options.onAdmissionInterval,
+  );
   try {
     let initial: Awaited<ReturnType<typeof prepare>>;
     return await admission.withManagedWrites(

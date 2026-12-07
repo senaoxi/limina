@@ -1959,6 +1959,64 @@ describe('checker target snapshot projection', () => {
       });
     });
   });
+
+  it('emits a live flow node and records cachePublishDurationMs when analysis cache is enabled', async () => {
+    await withTemporaryRoot(async (rootDirectory) => {
+      const config = withFixtureGovernanceRoot(
+        createConfig({ tasks: 4 }, rootDirectory),
+      );
+      const preflight = LiminaPreflightManager.forCliCheck({
+        analysisCache: true,
+        config,
+      });
+      const output: string[] = [];
+      const flow = new LiminaFlowReporter({
+        env: { CI: 'true' },
+        output: {
+          write: (chunk) => {
+            output.push(chunk);
+          },
+        },
+        stdout: { isTTY: false },
+      });
+      const task: ExecutionTask = {
+        failPolicy: 'continue',
+        generation: 0,
+        id: taskId('execution:noop'),
+        issueTask: 'graph:check',
+        kind: 'task',
+        label: 'graph:check',
+        order: 0,
+        resources: {},
+        run: async () => ({ issues: [], status: 'passed' }),
+      };
+      const recorder = createCheckRunRecorder({
+        command: 'limina check',
+        plannedTasks: [task],
+        rootDir: rootDirectory,
+      });
+
+      try {
+        await runExecutionTasks({
+          checkRunRecorder: recorder,
+          command: 'limina check',
+          flow,
+          preflight,
+          rootDir: rootDirectory,
+          tasks: [task],
+        });
+        await flow.close();
+
+        const snapshot = await readCheckIssueSnapshot(rootDirectory);
+        expect(snapshot?.run?.cachePublishDurationMs).toBeGreaterThanOrEqual(0);
+        expect(output.join('')).toMatch(
+          /\[pass\] publish analysis cache \((?:<\d+ms|\d+ms|\d+\.\d+s)\)/u,
+        );
+      } finally {
+        preflight.dispose();
+      }
+    });
+  });
 });
 
 describe('execution task lifecycle guard', () => {
