@@ -4504,6 +4504,53 @@ export default component;
     }
   });
 
+  it('deduplicates source project-reference problems when a leaf is reached both directly and via a solution', async () => {
+    const fixture = await createFixture({
+      'packages/app/tsconfig.json': json({
+        files: [],
+        references: [{ path: './leaf' }],
+      }),
+      'packages/app/leaf/src/index.ts': 'export const value = 1;\n',
+      'packages/app/leaf/tsconfig.json': json({
+        compilerOptions: {
+          module: 'ESNext',
+          moduleResolution: 'bundler',
+          noLib: true,
+          strict: true,
+          target: 'ES2023',
+          types: [],
+        },
+        include: ['src/**/*.ts'],
+        references: [],
+      }),
+    });
+
+    try {
+      let caught: unknown;
+      try {
+        await prepareGeneratedTsconfigGraph({
+          ...fixture.config,
+          scope: {
+            regions: fixture.config.scope?.regions,
+            checkers: { auto: {} },
+          },
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(LiminaStructuredError);
+      const issues = (caught as LiminaStructuredError).issues;
+      expect(issues).toHaveLength(1);
+      expect(issues[0]).toMatchObject({
+        code: 'LIMINA_GRAPH_PREPARE_FAILED',
+        filePath: 'packages/app/leaf/tsconfig.json',
+        title: 'Source typecheck config declares project references',
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('respects auto checker exclude for discovered entries', async () => {
     const fixture = await createFixture({
       'packages/app/src/index.ts': 'export const value = 1;\n',
