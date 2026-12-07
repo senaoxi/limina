@@ -127,10 +127,13 @@ function collectObservedSupportContributions(
     ],
     incomplete: [],
     loaded: (file) => supportFiles().has(file),
-    records: (file) =>
-      roots.has(file)
-        ? (recordsByRoot.get(file) ?? [])
-        : (supportFiles().get(file) ?? []),
+    records: (file) => {
+      if (roots.has(file)) return recordsByRoot.get(file) ?? [];
+      const current = supportFiles();
+      return (
+        ('read' in current ? current.read?.(file) : current.get(file)) ?? []
+      );
+    },
     fact: (record) => {
       const key = createImportRecordIdentity(record);
       const cached = facts.get(key);

@@ -20,7 +20,8 @@ function missingNativeEvidence(
   context: TypeScriptSemanticDependencyContext,
   record: AssessmentInput['records'][number]['record'],
 ) {
-  const fact = context.getDependencyFact(record);
+  const fact =
+    context.readDependencyFact?.(record) ?? context.getDependencyFact(record);
   return fact.resolution.target === null ? fact.nativeEvidence : undefined;
 }
 

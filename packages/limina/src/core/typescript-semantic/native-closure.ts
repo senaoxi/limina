@@ -35,15 +35,21 @@ function projectLegacyNativeClosure(
           kind: 'root' as const,
           fileName,
         })),
-      ...(context.getTypeEnvironmentEntries?.() ?? []),
+      ...(context.readTypeEnvironmentEntries?.() ??
+        context.getTypeEnvironmentEntries?.() ??
+        []),
     ],
     noResolve: project.options.noResolve,
     boundary: project.workspaceSourceBoundary,
     managedOutputLookup,
     records: (file) =>
-      context.hasSourceFile(file) ? context.getImportRecords(file) : undefined,
+      context.hasSourceFile(file)
+        ? (context.readImportRecords?.(file) ?? context.getImportRecords(file))
+        : undefined,
     fact: (record) => {
-      const fact = context.getDependencyFact(record);
+      const fact =
+        context.readDependencyFact?.(record) ??
+        context.getDependencyFact(record);
       return { ...fact, target: fact.resolution.target };
     },
   });
@@ -69,10 +75,13 @@ function projectObservedNativeClosure(
   return projectObservedDeclarationClosure({
     configPath: project.configPath,
     entries,
-    records: (file) => context.getImportRecords(file),
+    records: (file) =>
+      context.readImportRecords?.(file) ?? context.getImportRecords(file),
     loaded: (file) => context.hasSourceFile(file),
     fact: (record) => {
-      const fact = context.getDependencyFact(record);
+      const fact =
+        context.readDependencyFact?.(record) ??
+        context.getDependencyFact(record);
       return { ...fact, target: fact.resolution.target };
     },
     stop: (_record, fact) => {
@@ -92,7 +101,11 @@ function projectObservedNativeClosure(
 }
 
 function environmentEntries(context: TypeScriptSemanticDependencyContext) {
-  return context.getTypeEnvironmentEntries?.() ?? [];
+  return (
+    context.readTypeEnvironmentEntries?.() ??
+    context.getTypeEnvironmentEntries?.() ??
+    []
+  );
 }
 
 const stopIndexes = new WeakMap<

@@ -1,4 +1,5 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { clonePlainValue } from '#utils/values';
 import { projectCacheResolved } from '#utils/workflow-notifications';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeContextRestore } from '../analysis-profile';
@@ -238,11 +239,14 @@ export class VueAnalysisRecords {
   #read<K extends VueQueryKind>(
     query: VueQuery<K>,
     key: string,
+    isReadonly = false,
   ): VueQueryResults[K] | undefined {
     if (this.cache.inputs.toolchainChanged) return undefined;
     const context = this.#context(query.identity);
     const record = context?.queries[key];
-    const restored = this.#memo.decode(query.kind, record);
+    const restored = isReadonly
+      ? this.#memo.read(query.kind, record)
+      : this.#memo.decode(query.kind, record);
     if (restored === undefined) {
       recordCacheMiss(
         'vue-query',
@@ -383,6 +387,7 @@ export class VueAnalysisRecords {
         return result;
       },
       source: (file) => (isCurrent() ? facts.source(file) : undefined),
+      readSource: (file) => (isCurrent() ? facts.readSource(file) : undefined),
       runtimeSource: (file) =>
         isCurrent() ? facts.runtimeSource(file) : undefined,
       support: () => (isCurrent() ? facts.support(isCurrent) : undefined),
@@ -434,9 +439,9 @@ export class VueAnalysisRecords {
     recordCacheHit('vue-query', origin, sourceConfig(identity));
     this.cache.increment('vueQueryHits');
     return {
-      ...structuredClone(resolved),
+      ...clonePlainValue(resolved),
       provenance: 'direct-source',
-      sourceRecord: structuredClone(record),
+      sourceRecord: clonePlainValue(record),
     };
   }
 
@@ -446,6 +451,17 @@ export class VueAnalysisRecords {
     if (!this.supports(query.identity)) return query.collect();
     const key = vueQueryKey(query.kind, query.request);
     const restored = this.#read(query, key);
+    if (restored === undefined) return this.#collect(query, key);
+    this.cache.increment('vueQueryHits');
+    return restored;
+  }
+
+  readQuery<K extends VueQueryKind>(
+    query: VueQuery<K>,
+  ): VueQueryResults[K] | undefined {
+    if (!this.supports(query.identity)) return query.collect();
+    const key = vueQueryKey(query.kind, query.request);
+    const restored = this.#read(query, key, true);
     if (restored === undefined) return this.#collect(query, key);
     this.cache.increment('vueQueryHits');
     return restored;

@@ -273,7 +273,7 @@ export function createVueDependencyObserver(
       const identity = request.vueSemanticIdentity;
       return identity === undefined || request.semanticFamily !== 'vue'
         ? undefined
-        : manager.query({
+        : manager.readQuery({
             identity,
             kind: 'request-inventory',
             request: [],
@@ -285,7 +285,7 @@ export function createVueDependencyObserver(
       const identity = context.vueSemanticIdentity;
       return identity === undefined || context.semanticFamily !== 'vue'
         ? undefined
-        : manager.query({
+        : manager.readQuery({
             identity,
             kind: 'compiler-source',
             request: [filePath],
@@ -306,7 +306,7 @@ export function createVueDependencyObserver(
       if ([!identity, request.semanticFamily !== 'vue'].some(Boolean))
         return [];
       return (
-        manager.query({
+        manager.readQuery({
           identity: identity!,
           kind: 'type-environment-entries',
           request: [],

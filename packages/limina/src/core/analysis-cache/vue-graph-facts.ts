@@ -169,12 +169,14 @@ export interface VueGraphOccurrence {
 export interface VueSupportFileIndex
   extends Pick<ReadonlyMap<string, readonly ImportRecord[]>, 'has' | 'get'> {
   isCurrent(): boolean;
+  read?(file: string): readonly ImportRecord[] | undefined;
 }
 
 export interface VueGraphFactReader {
   occurrence(record: ImportRecord): VueGraphOccurrence | undefined;
   runtimeOccurrence(record: ImportRecord): VueGraphOccurrence | undefined;
   source(file: string): ImportRecord[] | undefined;
+  readSource?(file: string): readonly ImportRecord[] | undefined;
   runtimeSource(file: string): ImportRecord[] | undefined;
   support(): VueSupportFileIndex | undefined;
 }
@@ -229,6 +231,10 @@ export class VueGraphFacts {
     return this.#memo.decode('compiler-source', this.#context.queries[key]);
   }
 
+  readSource(file: string): readonly ImportRecord[] | undefined {
+    return this.#readCompilerSource(file);
+  }
+
   runtimeSource(file: string): ImportRecord[] | undefined {
     const key = vueQueryKey('runtime-source-syntax', [file]);
     const syntax = this.#memo.read(
@@ -273,6 +279,7 @@ export class VueGraphFacts {
       has: (file: string) => isCurrent() && files.has(file),
       get: (file: string) =>
         isCurrent() ? clonePlainValue(files.get(file)) : undefined,
+      read: (file: string) => (isCurrent() ? files.get(file) : undefined),
     });
   }
 

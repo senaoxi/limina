@@ -62,6 +62,9 @@ export interface TypeScriptSemanticResolution {
 export interface TypeScriptSemanticResolutionContext {
   readonly identity: string;
   resolveImportRecord(importRecord: ImportRecord): TypeScriptSemanticResolution;
+  readImportResolution?(
+    importRecord: ImportRecord,
+  ): TypeScriptSemanticResolution;
 }
 
 export interface TypeScriptSemanticDependencyContext
@@ -71,12 +74,18 @@ export interface TypeScriptSemanticDependencyContext
   getNativeFileRequests?(file: string): readonly NativeFileRequest[];
   getFileDependencyFacts?(fileName: string): FileDependencyFacts | undefined;
   getTypeEnvironmentEntries?(): readonly DeclarationEntry[];
+  readTypeEnvironmentEntries?(): readonly DeclarationEntry[];
   getContributionFileNames?(): readonly string[];
   getDependencyFact(importRecord: ImportRecord): NativeDependencyFact;
+  readDependencyFact?(importRecord: ImportRecord): NativeDependencyFact;
   findDependencyFact?(
     importRecord: ImportRecord,
   ): NativeDependencyFact | undefined;
+  findReadonlyDependencyFact?(
+    importRecord: ImportRecord,
+  ): NativeDependencyFact | undefined;
   getImportRecords(fileName: string): readonly ImportRecord[];
+  readImportRecords?(fileName: string): readonly ImportRecord[];
   hasSourceFile(fileName: string): boolean;
   getCollectedDependencyFacts?(): ReadonlyMap<string, NativeDependencyFact>;
 }

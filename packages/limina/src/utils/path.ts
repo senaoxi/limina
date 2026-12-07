@@ -13,9 +13,12 @@ export function toPosixPath(value: string): string {
 }
 
 const isWindows = process.platform === 'win32';
+const MAX_VERIFIED_POSIX_PATHS = 65_536;
+const verifiedNormalizedPosixPaths = new Set<string>();
 
-function isNormalizedPosixAbsolutePath(value: string): boolean {
+export function isNormalizedPosixAbsolutePath(value: string): boolean {
   if (typeof value !== 'string') return false;
+  if (verifiedNormalizedPosixPaths.has(value)) return true;
   const length = value.length;
   if (length === 0 || value.codePointAt(0) !== 47) return false;
   if (length === 1) return true;
@@ -35,6 +38,10 @@ function isNormalizedPosixAbsolutePath(value: string): boolean {
     }
     dot = value.indexOf('/.', dot + 2);
   }
+  if (verifiedNormalizedPosixPaths.size >= MAX_VERIFIED_POSIX_PATHS) {
+    verifiedNormalizedPosixPaths.clear();
+  }
+  verifiedNormalizedPosixPaths.add(value);
   return true;
 }
 
