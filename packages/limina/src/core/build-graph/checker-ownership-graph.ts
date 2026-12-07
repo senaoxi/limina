@@ -23,6 +23,19 @@ export function collectOwnershipScopes(options: {
 }): AutoScope[] {
   const explicitOwnerByConfigPath = new Map(options.explicitOwnerByEntryPath);
   const scopes: AutoScope[] = [];
+  const seenProblems = new Set<string>();
+  const reportProblems =
+    options.onProblems === undefined
+      ? undefined
+      : (problems: string[]) => {
+          const unique: string[] = [];
+          for (const problem of problems) {
+            if (seenProblems.has(problem)) continue;
+            seenProblems.add(problem);
+            unique.push(problem);
+          }
+          if (unique.length > 0) options.onProblems!(unique);
+        };
   const entries = [...options.entryConfigPaths].sort(
     (left, right) =>
       Number(explicitOwnerByConfigPath.has(right)) -
@@ -39,6 +52,7 @@ export function collectOwnershipScopes(options: {
         options.explicitOwnerByEntryPath.get(entryConfigPath);
       const scope = collectOwnershipScope({
         ...options,
+        onProblems: reportProblems,
         checkerName: explicitChecker,
         explicitOwnerByConfigPath,
         entryConfigPath,
@@ -58,8 +72,8 @@ export function collectOwnershipScopes(options: {
         options.onInputError(entryConfigPath, error);
         continue;
       }
-      if (options.onProblems === undefined) throw error;
-      options.onProblems([
+      if (reportProblems === undefined) throw error;
+      reportProblems([
         `Checker scope discovery failed: ${entryConfigPath}\n${error instanceof Error ? error.message : String(error)}`,
       ]);
     }

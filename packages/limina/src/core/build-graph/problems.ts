@@ -143,9 +143,10 @@ export function createGeneratedGraphStructuredError(options: {
   fallback: string;
   problems: readonly string[];
 }): LiminaStructuredError {
+  const uniqueProblems = [...new Set(options.problems)];
   return new LiminaStructuredError(
-    formatProblemList(options.problems, options.fallback),
-    options.problems.map((problem) =>
+    formatProblemList(uniqueProblems, options.fallback),
+    uniqueProblems.map((problem) =>
       createGeneratedGraphProblemIssue({
         config: options.config,
         fallback: options.fallback,
