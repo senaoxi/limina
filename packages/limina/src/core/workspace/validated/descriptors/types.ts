@@ -1,5 +1,4 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
-import type { lstat } from 'node:fs/promises';
 import type {
   ExtendedPackageScope,
   PackageScopeRegionBoundary,
@@ -25,5 +24,8 @@ export interface IslandWalkContext {
   rules: readonly CompiledExclusionRule[];
 }
 
-export type DirectoryEntryStats = Awaited<ReturnType<typeof lstat>>;
+export interface DirectoryEntryStats {
+  isDirectory(): boolean;
+  isFile(): boolean;
+}
 export type DirectoryEntries = Map<string, DirectoryEntryStats>;
