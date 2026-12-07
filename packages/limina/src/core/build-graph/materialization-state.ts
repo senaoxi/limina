@@ -1,6 +1,7 @@
 import { compareCodeUnits } from '#utils/collections';
 import { workflowMode } from '#utils/workflow-mode';
 import { randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { readFile, rm } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import path from 'pathe';
@@ -286,18 +287,103 @@ function* readRevisionBytes(file: string): Generator<string | Uint8Array> {
   }
 }
 
+interface CachedMaterializationRevision {
+  readonly ownedPaths: readonly string[];
+  readonly stamps: readonly string[];
+  readonly revision: MaterializationRevision;
+}
+
+const MAX_REVISION_CACHE_ENTRIES = 8;
+const revisionCache = new Map<string, CachedMaterializationRevision>();
+
+function artifactRevisionStamp(absolutePath: string): string | undefined {
+  try {
+    const stat = lstatSync(absolutePath, { bigint: true });
+    return !stat.isFile() ||
+      stat.ino === 0n ||
+      stat.ctimeNs <= 0n ||
+      stat.ctimeNs % 1_000_000n === 0n
+      ? undefined
+      : `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch (error) {
+    return hasCode(error, 'ENOENT') ? 'missing' : undefined;
+  }
+}
+
+function captureRevisionStamps(
+  absolutePaths: readonly string[],
+): string[] | undefined {
+  const stamps: string[] = [];
+  for (const absolutePath of absolutePaths) {
+    const stamp = artifactRevisionStamp(absolutePath);
+    if (stamp === undefined) return undefined;
+    stamps.push(stamp);
+  }
+  return stamps;
+}
+
+function hasMatchingRevisionCache(
+  cached: CachedMaterializationRevision,
+  ownedPaths: readonly string[],
+  absolutePaths: readonly string[],
+): boolean {
+  if (cached.ownedPaths.length !== ownedPaths.length) return false;
+  for (const [index, ownedPath] of ownedPaths.entries()) {
+    if (cached.ownedPaths[index] !== ownedPath) return false;
+  }
+  for (const [index, absolutePath] of absolutePaths.entries()) {
+    if (artifactRevisionStamp(absolutePath) !== cached.stamps[index])
+      return false;
+  }
+  return true;
+}
+
+function hasUnchangedStamps(
+  absolutePaths: readonly string[],
+  beforeStamps: readonly string[],
+): boolean {
+  for (const [index, absolutePath] of absolutePaths.entries()) {
+    if (artifactRevisionStamp(absolutePath) !== beforeStamps[index])
+      return false;
+  }
+  return true;
+}
+
+function storeRevisionCache(
+  key: string,
+  entry: CachedMaterializationRevision,
+): void {
+  if (revisionCache.has(key)) revisionCache.delete(key);
+  else if (revisionCache.size >= MAX_REVISION_CACHE_ENTRIES) {
+    const oldest = revisionCache.keys().next().value;
+    if (oldest !== undefined) revisionCache.delete(oldest);
+  }
+  revisionCache.set(key, entry);
+}
+
 export async function readMaterializationStateSnapshot(
   namespace: LiminaArtifactNamespace,
 ): Promise<MaterializationStateSnapshot> {
   const ownedPaths = await readManifestOwnedPaths(namespace);
+  const absolutePaths = ownedPaths.map((relativePath) =>
+    resolveArtifactNamespaceRelativePath(namespace, relativePath),
+  );
+  const cached = revisionCache.get(namespace.rootDir);
+  if (
+    cached !== undefined &&
+    hasMatchingRevisionCache(cached, ownedPaths, absolutePaths)
+  ) {
+    return {
+      ownedPaths,
+      revision: cached.revision,
+    };
+  }
+  const beforeStamps = captureRevisionStamps(absolutePaths);
   const entries =
     workflowMode() === 'active'
-      ? ownedPaths.map((relativePath) => ({
+      ? ownedPaths.map((relativePath, index) => ({
           content: {
-            chunks: () =>
-              readRevisionBytes(
-                resolveArtifactNamespaceRelativePath(namespace, relativePath),
-              ),
+            chunks: () => readRevisionBytes(absolutePaths[index]!),
           },
           path: relativePath,
         }))
@@ -306,9 +392,20 @@ export async function readMaterializationStateSnapshot(
             readRevisionEntry({ namespace, relativePath }),
           ),
         );
+  const revision = createMaterializationRevision(entries);
+  if (
+    beforeStamps !== undefined &&
+    hasUnchangedStamps(absolutePaths, beforeStamps)
+  ) {
+    storeRevisionCache(namespace.rootDir, {
+      ownedPaths: [...ownedPaths],
+      stamps: beforeStamps,
+      revision,
+    });
+  }
   return {
     ownedPaths,
-    revision: createMaterializationRevision(entries),
+    revision,
   };
 }
 

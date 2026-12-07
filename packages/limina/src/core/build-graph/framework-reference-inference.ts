@@ -350,10 +350,11 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
         const toolchain = resolveSvelteSemanticToolchain(
           semantic.packageRootDir,
         );
-        for (const request of observeSvelteNativeComponentRequests(
-          semantic,
-          toolchain,
-        )) {
+        const componentRequests =
+          options.context.importAnalysis.observeSvelteNativeComponentRequests?.(
+            semantic,
+          ) ?? observeSvelteNativeComponentRequests(semantic, toolchain);
+        for (const request of componentRequests) {
           const target = createSvelteModuleTarget(
             request.raw?.resolvedModule,
             toolchain.tsModule,

@@ -122,6 +122,7 @@ async function selectValidatedPlan(options: {
   plan: ArtifactPlan;
   replan?: MaterializeGeneratedArtifactPlanOptions['replan'];
 }): Promise<{
+  current: Awaited<ReturnType<typeof readMaterializationStateSnapshot>>;
   namespace: LiminaArtifactNamespace;
   plan: ArtifactPlan;
   recovered: boolean;
@@ -132,6 +133,7 @@ async function selectValidatedPlan(options: {
     current.revision === options.plan.baseRevision
   ) {
     return {
+      current,
       namespace: options.namespace,
       plan: options.plan,
       recovered: false,
@@ -141,7 +143,14 @@ async function selectValidatedPlan(options: {
     namespace: options.namespace,
     replan: requireReplan(options.replan),
   });
-  return { ...replanned, recovered: options.markerPresent };
+  const nextCurrent = await readMaterializationStateSnapshot(
+    replanned.namespace,
+  );
+  return {
+    ...replanned,
+    current: nextCurrent,
+    recovered: options.markerPresent,
+  };
 }
 
 async function materializeUnderWriteLease(options: {
@@ -166,9 +175,7 @@ async function materializeUnderWriteLease(options: {
       assertLiminaArtifactNamespace(selected.namespace);
       assertArtifactPlan(selected.plan);
       assertMatchingGeneration(selected.namespace, selected.plan);
-      const current = await readMaterializationStateSnapshot(
-        selected.namespace,
-      );
+      const current = selected.current;
       const orderedChanges = orderArtifactChanges(selected.plan);
       await validateArtifactPlanSafety({
         materialization: options.materialization,
@@ -203,6 +210,19 @@ async function materializeUnderWriteLease(options: {
         throw new CandidateAdmissionUnavailable([
           'Compilation evidence is incomplete before materialization.',
         ]);
+      const targetOwnedPaths = new Set(marker.targetOwnedPaths);
+      const isNoOp =
+        !selected.recovered &&
+        options.materialization.removeMarker === undefined &&
+        options.materialization.beforeMutation === undefined &&
+        current.revision === selected.plan.desiredRevision &&
+        orderedChanges.every((change) => change.status === 'unchanged') &&
+        marker.ownedPathUniverse.every((ownedPath) =>
+          targetOwnedPaths.has(ownedPath),
+        );
+      if (isNoOp) {
+        return { namespace: selected.namespace, plan: selected.plan };
+      }
       await writeMaterializationMarker({
         marker,
         namespace: selected.namespace,
@@ -222,7 +242,7 @@ async function materializeUnderWriteLease(options: {
         materialization: options.materialization,
         namespace: selected.namespace,
         ownedPathUniverse: marker.ownedPathUniverse,
-        targetOwnedPaths: new Set(marker.targetOwnedPaths),
+        targetOwnedPaths,
       });
       await writeTargetArtifacts({
         force: selected.recovered,

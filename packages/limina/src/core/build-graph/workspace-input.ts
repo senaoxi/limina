@@ -23,6 +23,7 @@ export async function getBuildGraphWorkspace(options: {
       rawPackages: await collectRawWorkspacePackages(options.config),
     }));
   const topology = manifestTopology(context);
+  let stamps = context.descriptorStamps;
   observeAnalysisRead({
     key: JSON.stringify(['region-package-scopes', options.config.rootDir]),
     path: options.config.rootDir,
@@ -30,21 +31,26 @@ export async function getBuildGraphWorkspace(options: {
     value: topology,
     read: () => {
       if (
-        context.descriptorStamps !== undefined &&
-        [...context.descriptorStamps].every(
+        stamps !== undefined &&
+        [...stamps].every(
           ([file, stamp]) =>
             stamp !== undefined && descriptorStamp(file) === stamp,
         )
       )
         return topology;
-      return withoutAnalysisReads(async () =>
-        manifestTopology(
-          await collectValidatedWorkspaceContext({
-            config: options.config,
-            rawPackages: await collectRawWorkspacePackages(options.config),
-          }),
-        ),
-      );
+      return withoutAnalysisReads(async () => {
+        const refreshed = await collectValidatedWorkspaceContext({
+          config: options.config,
+          rawPackages: await collectRawWorkspacePackages(options.config),
+        });
+        const nextTopology = manifestTopology(refreshed);
+        if (
+          nextTopology.length === topology.length &&
+          nextTopology.every((entry, index) => entry === topology[index])
+        )
+          stamps = refreshed.descriptorStamps;
+        return nextTopology;
+      });
     },
   });
   return context;
