@@ -155,7 +155,10 @@ export class NativeAnalysisCache {
     );
     this.epoch = new EpochInputs(this.inputs);
     new DirectoryChildrenReplay().run(() =>
-      new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
+      new PathBindingReplay({
+        reuseLeafBindings: true,
+        reuseAbsentListings: true,
+      }).run(() => {
         observePreviousVueBytes(state, this.inputs, startup?.vueToolCandidates);
         this.inputs.validatePrevious();
       }),

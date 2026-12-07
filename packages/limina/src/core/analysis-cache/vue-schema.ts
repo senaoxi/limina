@@ -421,6 +421,141 @@ function isFastRequestInventoryQuery(data: unknown): boolean {
   return true;
 }
 
+function countOwnKeys(record: Record<string, unknown>): number {
+  let count = 0;
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) count += 1;
+  }
+  return count;
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isFastEvidenceQuery(data: unknown): boolean {
+  if (!isPlainRecord(data)) return false;
+  switch (data.kind) {
+    case 'missing': {
+      return countOwnKeys(data) === 1;
+    }
+    case 'checker-source': {
+      return countOwnKeys(data) === 2 && typeof data.filePath === 'string';
+    }
+    case 'ambient': {
+      if (
+        countOwnKeys(data) !== 3 ||
+        typeof data.modulePattern !== 'string' ||
+        !Array.isArray(data.declarationFilePaths)
+      )
+        return false;
+      for (const item of data.declarationFilePaths) {
+        if (typeof item !== 'string') return false;
+      }
+      return true;
+    }
+    case 'concrete-declaration': {
+      const expectedKeys = data.managedSource === undefined ? 2 : 3;
+      if (
+        countOwnKeys(data) !== expectedKeys ||
+        typeof data.filePath !== 'string'
+      )
+        return false;
+      if (data.managedSource !== undefined) {
+        const managed = data.managedSource;
+        if (
+          !isPlainRecord(managed) ||
+          countOwnKeys(managed) !== 5 ||
+          !Array.isArray(managed.checkerNames) ||
+          typeof managed.declarationFilePath !== 'string' ||
+          typeof managed.mappedSourceFilePath !== 'string' ||
+          managed.reason !== 'owned-source' ||
+          typeof managed.sourceConfigPath !== 'string'
+        )
+          return false;
+        for (const name of managed.checkerNames) {
+          if (typeof name !== 'string') return false;
+        }
+      }
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+function isFastRuntimeResolutionQuery(data: unknown): boolean {
+  return (
+    isPlainRecord(data) &&
+    countOwnKeys(data) === 2 &&
+    ['default', 'import', 'require'].includes(data.resolutionMode as string) &&
+    isFastVueTarget(data.target)
+  );
+}
+
+function isFastRuntimeSourceSyntaxQuery(data: unknown): boolean {
+  if (!isPlainRecord(data)) return false;
+  if (data.mode === 'compiler-source') {
+    const expectedKeys = data.overrides === undefined ? 1 : 2;
+    if (countOwnKeys(data) !== expectedKeys) return false;
+    if (data.overrides === undefined) return true;
+    if (!Array.isArray(data.overrides)) return false;
+    for (const override of data.overrides) {
+      if (
+        !Array.isArray(override) ||
+        override.length !== 3 ||
+        !isNonNegativeSafeInteger(override[0]) ||
+        typeof override[1] !== 'string' ||
+        !isNonNegativeSafeInteger(override[2])
+      )
+        return false;
+    }
+    return true;
+  }
+  return (
+    data.mode === 'explicit' &&
+    countOwnKeys(data) === 2 &&
+    isFastOccurrenceArray(data.records)
+  );
+}
+
+function isFastTypeEnvironmentEntriesQuery(data: unknown): boolean {
+  if (!Array.isArray(data)) return false;
+  for (const entry of data) {
+    if (!isPlainRecord(entry)) return false;
+    const kind = entry.kind;
+    if (
+      kind !== 'root' &&
+      kind !== 'type-environment' &&
+      kind !== 'framework-environment'
+    )
+      return false;
+    if (typeof entry.fileName !== 'string') return false;
+    let expectedKeys = 2;
+    if (entry.name !== undefined) {
+      if (typeof entry.name !== 'string') return false;
+      expectedKeys += 1;
+    }
+    if (entry.origin !== undefined) {
+      if (!isFastOrigin(entry.origin)) return false;
+      expectedKeys += 1;
+    }
+    if (countOwnKeys(entry) !== expectedKeys) return false;
+    if (
+      kind !== 'root' &&
+      !hasDeclarationReceipt({
+        resolvedFileName: entry.fileName,
+        resolutionOrigin: entry.origin as Parameters<
+          typeof hasDeclarationReceipt
+        >[0]['resolutionOrigin'],
+      })
+    )
+      return false;
+  }
+  return true;
+}
+
 function isFastVueQuery(kind: VueQueryKind, data: unknown): boolean {
   switch (kind) {
     case 'resolution': {
@@ -437,6 +572,18 @@ function isFastVueQuery(kind: VueQueryKind, data: unknown): boolean {
     }
     case 'request-inventory': {
       return isFastRequestInventoryQuery(data);
+    }
+    case 'evidence': {
+      return isFastEvidenceQuery(data);
+    }
+    case 'runtime-resolution': {
+      return isFastRuntimeResolutionQuery(data);
+    }
+    case 'runtime-source-syntax': {
+      return isFastRuntimeSourceSyntaxQuery(data);
+    }
+    case 'type-environment-entries': {
+      return isFastTypeEnvironmentEntriesQuery(data);
     }
     default: {
       return false;
@@ -462,10 +609,25 @@ export function decodeVueQuery<K extends VueQueryKind>(
   return value;
 }
 
+function isAlreadyFrozenQueryValue(value: object): boolean {
+  return isDecodedRecord(value) || Object.isFrozen(value);
+}
+
 function freezeQueryResult(value: unknown): void {
-  if (value === null || typeof value !== 'object' || Object.isFrozen(value))
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    isAlreadyFrozenQueryValue(value)
+  )
     return;
-  for (const child of Object.values(value)) freezeQueryResult(child);
+  if (Array.isArray(value)) {
+    for (const item of value) freezeQueryResult(item);
+  } else {
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) freezeQueryResult(record[key]);
+    }
+  }
   Object.freeze(value);
 }
 

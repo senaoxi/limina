@@ -1,3 +1,4 @@
+import { isPlainRecord } from '#utils/values';
 import { z } from 'zod';
 import type {
   NativeEvidenceContext,
@@ -8,7 +9,7 @@ import type {
   NativeFileIdentity,
   SourceConfigCoverageIndex,
 } from '../../domain/analysis/native-coverage';
-import { immutableNativeSchema } from './immutable-schema';
+import { immutableNativeSchema, parseImmutableFast } from './immutable-schema';
 
 const text = z.string();
 const texts = z.array(text);
@@ -69,8 +70,47 @@ const nativeFileIdentitySchemaShape = z.object({
   lexicalPath: text,
   physical,
 });
+function isStringList(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  for (const item of value) {
+    if (typeof item !== 'string') return false;
+  }
+  return true;
+}
+
+function fastParseFileIdentity(value: unknown): NativeFileIdentity | undefined {
+  if (!isPlainRecord(value) || typeof value.lexicalPath !== 'string')
+    return undefined;
+  const p = value.physical;
+  if (!isPlainRecord(p)) return undefined;
+  if (p.state === 'verified') {
+    if (
+      typeof p.canonicalId !== 'string' ||
+      typeof p.evidenceId !== 'string' ||
+      typeof p.inputVersion !== 'string'
+    )
+      return undefined;
+    return {
+      lexicalPath: value.lexicalPath,
+      physical: {
+        state: 'verified',
+        canonicalId: p.canonicalId,
+        evidenceId: p.evidenceId,
+        inputVersion: p.inputVersion,
+      },
+    };
+  }
+  if (p.state === 'unavailable' && typeof p.reason === 'string') {
+    return {
+      lexicalPath: value.lexicalPath,
+      physical: { state: 'unavailable', reason: p.reason },
+    };
+  }
+  return undefined;
+}
+
 export const nativeFileIdentitySchema: z.ZodType<NativeFileIdentity> =
-  immutableNativeSchema(nativeFileIdentitySchemaShape);
+  immutableNativeSchema(nativeFileIdentitySchemaShape, fastParseFileIdentity);
 const impact = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('unbounded') }),
   z.object({
@@ -126,5 +166,50 @@ const nativeCoverageSchemaShape = z.object({
   gaps: texts,
   state: z.enum(['uncovered', 'unavailable', 'unique', 'ambiguous']),
 });
+function fastParseCoverage(value: unknown): NativeCoverage | undefined {
+  if (
+    !isPlainRecord(value) ||
+    typeof value.universeId !== 'string' ||
+    typeof value.indexRevision !== 'string' ||
+    typeof value.inputVersion !== 'string' ||
+    (value.completeness !== 'complete' &&
+      value.completeness !== 'incomplete') ||
+    !isStringList(value.gaps) ||
+    (value.state !== 'uncovered' &&
+      value.state !== 'unavailable' &&
+      value.state !== 'unique' &&
+      value.state !== 'ambiguous') ||
+    !Array.isArray(value.members)
+  )
+    return undefined;
+  const target = parseImmutableFast(nativeFileIdentitySchema, value.target);
+  if (target === undefined) return undefined;
+  const members: NativeCoverage['members'][number][] = [];
+  for (const item of value.members) {
+    if (
+      !isPlainRecord(item) ||
+      typeof item.configId !== 'string' ||
+      typeof item.membershipEvidenceId !== 'string' ||
+      item.match !== 'lexical'
+    )
+      return undefined;
+    members.push({
+      configId: item.configId,
+      membershipEvidenceId: item.membershipEvidenceId,
+      match: 'lexical',
+    });
+  }
+  return {
+    universeId: value.universeId,
+    indexRevision: value.indexRevision,
+    inputVersion: value.inputVersion,
+    target,
+    members,
+    completeness: value.completeness,
+    gaps: [...value.gaps],
+    state: value.state,
+  };
+}
+
 export const nativeCoverageSchema: z.ZodType<NativeCoverage> =
-  immutableNativeSchema(nativeCoverageSchemaShape);
+  immutableNativeSchema(nativeCoverageSchemaShape, fastParseCoverage);

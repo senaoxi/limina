@@ -18,6 +18,43 @@ interface DecodeState {
   values: WeakMap<object, unknown>;
 }
 type Decoder = (node: unknown[], state: DecodeState) => unknown;
+const OBJECT_PROTO_KEYS = new Set(Object.getOwnPropertyNames(Object.prototype));
+
+function decodeObjectNode(node: unknown[], state: DecodeState): unknown {
+  if (node.length !== 2 || !Array.isArray(node[1]))
+    throw new Error('Invalid data entries.');
+  const rawEntries = node[1];
+  if (!state.retain) {
+    const keys = new Set<string>();
+    for (const rawEntry of rawEntries) {
+      const [, child] = requireUniqueEntry(rawEntry, keys);
+      decodeNode(child, state);
+    }
+    return undefined;
+  }
+  const record: Record<string, unknown> = {};
+  for (const entry of rawEntries) {
+    if (!Array.isArray(entry) || entry.length !== 2)
+      throw new Error('Invalid data entry.');
+    const key = entry[0];
+    if (typeof key !== 'string') throw new Error('Invalid data key.');
+    if (Object.hasOwn(record, key)) throw new Error('Duplicate data key.');
+    const value = decodeNode(entry[1], state);
+    if (OBJECT_PROTO_KEYS.has(key)) {
+      Object.defineProperty(record, key, {
+        __proto__: null,
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      } as PropertyDescriptor);
+    } else {
+      record[key] = value;
+    }
+  }
+  return record;
+}
+
 const decoders: Record<string, Decoder> = {
   undefined: (node) => {
     requireArity(node, 1);
@@ -38,35 +75,7 @@ const decoders: Record<string, Decoder> = {
     const entries = decodeSequence(node, state);
     return state.retain ? new Set(entries) : undefined;
   },
-  object: (node, state) => {
-    const rawEntries = requireEntries(node);
-    if (!state.retain) {
-      const keys = new Set<string>();
-      for (const entry of rawEntries) {
-        const [, child] = requireUniqueEntry(entry, keys);
-        decodeNode(child, state);
-      }
-      return state.retain ? {} : undefined;
-    }
-    const record: Record<string, unknown> = {};
-    for (const entry of rawEntries) {
-      const [key, child] = requireEntry(entry);
-      if (Object.hasOwn(record, key)) throw new Error('Duplicate data key.');
-      const value = decodeNode(child, state);
-      if (Object.hasOwn(Object.prototype, key)) {
-        Object.defineProperty(record, key, {
-          __proto__: null,
-          value,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        } as PropertyDescriptor);
-      } else {
-        record[key] = value;
-      }
-    }
-    return record;
-  },
+  object: decodeObjectNode,
   map: (node, state) => {
     const entries = decodeEntries(node, state);
     return state.retain ? new Map(entries) : undefined;
@@ -150,10 +159,20 @@ function decodeNode(node: unknown, state: DecodeState): unknown {
   }
   const isShared =
     isDecodedRecord(node) && (!state.retain || state.shouldShare);
-  if (isShared && state.values.has(node)) return state.values.get(node);
-  const decode = decoders[String(tag)];
-  if (decode === undefined) throw new Error('Invalid data tag.');
-  const value = decode(node, state);
+  if (isShared) {
+    const cached = state.values.get(node);
+    if (cached !== undefined || state.values.has(node)) return cached;
+  }
+  let value: unknown;
+  if (tag === 'object') {
+    value = decodeObjectNode(node, state);
+  } else if (tag === 'array') {
+    value = decodeSequence(node, state);
+  } else {
+    const decode = decoders[String(tag)];
+    if (decode === undefined) throw new Error('Invalid data tag.');
+    value = decode(node, state);
+  }
   if (isShared) {
     if (value !== null && typeof value === 'object') ownDecodedRecord(value);
     state.values.set(node, value);
