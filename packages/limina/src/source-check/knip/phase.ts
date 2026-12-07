@@ -1,7 +1,9 @@
 import { isSourceKnipEnabled } from '#config/runner';
 import { observeAnalysisRead } from '#utils/analysis-input';
+import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
 import path from 'pathe';
+import { EpochInputReplay } from '../../core/analysis-cache/epoch-inputs';
 import { assertObservedGraphInputsStable } from '../../core/analysis-cache/execution-inputs';
 import type { SourceCheckState } from '../run-state';
 import { addKnipBackedSourceProblems } from './source-validation';
@@ -63,10 +65,20 @@ function observeKnipInputs(state: KnipSourcePhaseInput): void {
   ]);
   for (const file of paths) {
     const read = () => knipInputDigest(file);
+    const before = configFileStamp(file);
+    const verified =
+      before === undefined
+        ? undefined
+        : state.readView?.verifiedContentDigest(file, before);
+    const { value, configStamp } =
+      verified === undefined
+        ? readStampedConfig(file, read, before)
+        : { value: verified, configStamp: before };
     observeAnalysisRead({
       path: file,
       key: JSON.stringify(['knip-input', file]),
-      value: read(),
+      configStamp,
+      value,
       read,
     });
   }
@@ -78,8 +90,9 @@ async function assertKnipInputsStable(
   const view = state.readView;
   if (view?.queries === undefined) return;
   view.assertCurrent();
-  await assertObservedGraphInputsStable(state.generatedGraph);
-  await view.assertInputsStable();
+  const replay = new EpochInputReplay();
+  await assertObservedGraphInputsStable(state.generatedGraph, replay);
+  await view.assertInputsStable(replay);
 }
 
 export async function runKnipSourcePhase(

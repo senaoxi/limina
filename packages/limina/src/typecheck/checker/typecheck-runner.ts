@@ -145,36 +145,38 @@ async function executeTypecheckTargets(options: {
     options.admission.graph.dependencyEdges,
   );
   const completions = new Map<CheckerTargetId, BuildTargetCompletion>();
-  await runComponentTargets({
-    plan,
-    concurrency: resolveCheckerTypecheckConcurrency({
-      config: options.context.options.config,
-      itemCount: options.targets.length,
-    }),
-    run: async (target) => {
-      let result: BuildTargetCompletion | undefined;
-      try {
+  await options.admission.withReadOnlyValidation(() =>
+    runComponentTargets({
+      plan,
+      concurrency: resolveCheckerTypecheckConcurrency({
+        config: options.context.options.config,
+        itemCount: options.targets.length,
+      }),
+      run: async (target) => {
+        let result: BuildTargetCompletion | undefined;
         try {
-          taskFlow.start(target);
+          try {
+            taskFlow.start(target);
+          } catch (error) {
+            result = rejectedBeforeLaunch(target, error);
+          }
+          result ??= await executeAuthorizedTypecheck(
+            {
+              admission: options.admission,
+              progress: taskFlow.progress(target),
+              signal: options.context.options.signal,
+            },
+            target,
+            runner,
+          );
         } catch (error) {
-          result = rejectedBeforeLaunch(target, error);
+          result = normalizeTargetError(target, error);
         }
-        result ??= await executeAuthorizedTypecheck(
-          {
-            admission: options.admission,
-            progress: taskFlow.progress(target),
-            signal: options.context.options.signal,
-          },
-          target,
-          runner,
-        );
-      } catch (error) {
-        result = normalizeTargetError(target, error);
-      }
-      completions.set(target.id, result);
-      taskFlow.complete(target, result);
-    },
-  });
+        completions.set(target.id, result);
+        taskFlow.complete(target, result);
+      },
+    }),
+  );
   return options.targets.map((target) => completions.get(target.id)!);
 }
 
