@@ -1,3 +1,4 @@
+import { clonePlainValue } from '#utils/values';
 import type { DeclarationClosure } from '../typescript-semantic/declaration-closure';
 import { createImportRecordIdentity } from '../typescript-semantic/import-record';
 import type {
@@ -30,20 +31,20 @@ function mergeProjection(
 ): void {
   const previous = collection.declarationClosure;
   if (previous === undefined)
-    collection.declarationClosure = structuredClone(closure);
+    collection.declarationClosure = clonePlainValue(closure);
   else {
     const offset = previous.entries.length;
-    previous.entryStates.push(...structuredClone(closure.entryStates));
-    previous.entries.push(...structuredClone(closure.entries));
+    previous.entryStates.push(...clonePlainValue(closure.entryStates));
+    previous.entries.push(...clonePlainValue(closure.entries));
     previous.links.push(
       ...closure.links.map((link) => ({
-        ...structuredClone(link),
+        ...clonePlainValue(link),
         entry: link.entry + offset,
       })),
     );
-    previous.records.push(...structuredClone(closure.records));
-    previous.requirements.push(...structuredClone(closure.requirements));
-    previous.incomplete.push(...structuredClone(closure.incomplete));
+    previous.records.push(...clonePlainValue(closure.records));
+    previous.requirements.push(...clonePlainValue(closure.requirements));
+    previous.incomplete.push(...clonePlainValue(closure.incomplete));
   }
 }
 

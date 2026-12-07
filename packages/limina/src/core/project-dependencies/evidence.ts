@@ -62,10 +62,14 @@ function isSnapshotObject(value: unknown): value is object {
   return value !== null && typeof value === 'object';
 }
 
+const frozenSnapshots = new WeakSet<object>();
+
 function freezeSnapshot<T>(value: T): T {
-  if (!isSnapshotObject(value)) return value;
+  if (!isSnapshotObject(value) || frozenSnapshots.has(value)) return value;
   for (const child of Object.values(value)) freezeSnapshot(child);
-  return Object.freeze(value);
+  Object.freeze(value);
+  frozenSnapshots.add(value);
+  return value;
 }
 
 const publishedEvidence = new WeakSet<ProjectDependencyEvidence>();
@@ -77,23 +81,34 @@ export function restoreDependencyEvidence(
   publishedEvidence.add(evidence);
 }
 
-function isImmutableSharedData(value: unknown): boolean {
-  return isPublishedNativeData(value) || isDecodedRecord(value);
+function isImmutableSharedData(value: object): boolean {
+  return (
+    frozenSnapshots.has(value) ||
+    isPublishedNativeData(value) ||
+    isDecodedRecord(value)
+  );
 }
 
 function cloneAndFreeze(value: unknown): unknown {
   if (!isSnapshotObject(value) || isImmutableSharedData(value)) return value;
   if (Array.isArray(value)) {
-    const copy = Array.from({ length: value.length });
-    for (let index = 0; index < value.length; index += 1)
+    const length = value.length;
+    const copy = Array.from({ length });
+    for (let index = 0; index < length; index += 1)
       copy[index] = cloneAndFreeze(value[index]);
-    return Object.freeze(copy);
+    Object.freeze(copy);
+    frozenSnapshots.add(copy);
+    return copy;
   }
   if (Object.getPrototypeOf(value) === Object.prototype) {
     const copy: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value))
-      copy[key] = cloneAndFreeze(item);
-    return Object.freeze(copy);
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) copy[key] = cloneAndFreeze(record[key]);
+    }
+    Object.freeze(copy);
+    frozenSnapshots.add(copy);
+    return copy;
   }
   return freezeSnapshot(structuredClone(value));
 }

@@ -10,6 +10,7 @@ import type ts from 'typescript';
 import type { CheckerRequestInventory } from '../../domain/analysis/declaration-governance';
 import type { VueGraphFactReader } from '../analysis-cache/vue-graph-facts';
 import type { AstroSemanticContextManager } from '../astro-semantic/context';
+import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type {
   FrameworkSemanticDependencyPreparation,
   FrameworkSemanticEvidence,
@@ -90,6 +91,9 @@ export interface ImportAnalysisContext {
   restoreVueGraphFacts?: (
     identity: VueProjectSemanticIdentity,
   ) => VueGraphFactReader | undefined;
+  observeSvelteNativeComponentRequests?: (
+    project: SvelteSemanticProject,
+  ) => FrameworkCompilerRequest[];
   collectCheckerRequestInventory?: (
     context: ImportResolveContextFields,
   ) => CheckerRequestInventory | undefined;

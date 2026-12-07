@@ -1,7 +1,7 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import { TraceMap } from '@jridgewell/trace-mapping';
 import path from 'node:path';
-import type ts from 'typescript';
+import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { copyVirtualFiles } from '../../domain/artifacts/virtual-files';
 import { observeWork, profileContextScope } from '../analysis-profile';
@@ -12,13 +12,19 @@ import {
 import type { FrameworkRuntimeModuleResolver } from '../framework-semantic/runtime-dependencies';
 import { buildLineStarts } from '../import-analysis/records';
 import { TypeScriptInclusionLedger } from '../typescript-semantic/admission';
-import { observeNativeHostInputs } from '../typescript-semantic/native-host-inputs';
+import {
+  observeNativeHostInputs,
+  observePhysicalTypeScriptReads,
+} from '../typescript-semantic/native-host-inputs';
 import { NativeObservationError } from '../typescript-semantic/native-observation-failure';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { getCompilerReferenceForModuleQuery } from '../typescript-semantic/reference-redirect';
 import { resolveModuleWithOrigin } from '../typescript-semantic/resolution-origin';
 import { runtimeModuleResolutionMode } from '../typescript-semantic/runtime-module-queries';
-import { prepareTypeScriptSupportInputs } from '../typescript-semantic/support-inputs';
+import {
+  type ParsedSupportSourceFile,
+  prepareTypeScriptSupportInputs,
+} from '../typescript-semantic/support-inputs';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic/workspace-source-boundary';
 import { createSvelteResolutionHost } from './module-resolution';
@@ -91,8 +97,36 @@ export function createGeneratedSemanticScript(options: {
   };
 }
 
+function consumeCachedSourceFile(
+  parsedSourceFiles: Map<string, ParsedSupportSourceFile>,
+  fileName: string,
+  languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions,
+): ts.SourceFile | undefined {
+  const cached = parsedSourceFiles.get(fileName);
+  if (cached === undefined) return undefined;
+  const requestedLanguageVersion =
+    typeof languageVersionOrOptions === 'number'
+      ? languageVersionOrOptions
+      : languageVersionOrOptions.languageVersion;
+  const requestedFormat =
+    typeof languageVersionOrOptions === 'number'
+      ? undefined
+      : languageVersionOrOptions.impliedNodeFormat;
+  if (
+    cached.languageVersion !== requestedLanguageVersion ||
+    cached.impliedNodeFormat !== requestedFormat ||
+    (typeof languageVersionOrOptions !== 'number' &&
+      (languageVersionOrOptions.jsDocParsingMode !== undefined ||
+        languageVersionOrOptions.setExternalModuleIndicator !== undefined))
+  )
+    return undefined;
+  parsedSourceFiles.delete(fileName);
+  return cached.sourceFile;
+}
+
 function createOverlayHost(options: {
   generated?: GeneratedSemanticScript;
+  parsedSourceFiles?: Map<string, ParsedSupportSourceFile>;
   physicalRequestRoots?: ReadonlySet<string>;
   project: SvelteSemanticProject;
   toolchain: SvelteSemanticToolchain;
@@ -100,7 +134,9 @@ function createOverlayHost(options: {
   const tsModule = options.toolchain.tsModule;
   const generatedPath = options.generated?.filePath;
   const physical = tsModule.createCompilerHost(options.project.options, true);
-  observeNativeHostInputs(physical);
+  observeNativeHostInputs(physical, tsModule === ts);
+  if (tsModule === ts)
+    observePhysicalTypeScriptReads(physical, options.project.virtualFiles);
   const host = withVirtualResolutionFiles(
     physical,
     options.project.virtualFiles,
@@ -130,8 +166,17 @@ function createOverlayHost(options: {
       return options.generated.sourceFile;
     let text = options.project.virtualFiles?.get(name);
     if (text === undefined) {
-      if (!options.physicalRequestRoots?.has(name))
-        return getSourceFile(...arguments_);
+      if (!options.physicalRequestRoots?.has(name)) {
+        const cached =
+          options.parsedSourceFiles === undefined
+            ? undefined
+            : consumeCachedSourceFile(
+                options.parsedSourceFiles,
+                arguments_[0],
+                arguments_[1],
+              );
+        return cached ?? getSourceFile(...arguments_);
+      }
       // TypeScript's default getSourceFile turns read failures into empty source.
       text = readFile(name);
     }
@@ -142,18 +187,27 @@ function createOverlayHost(options: {
   return host;
 }
 
+export function nativeSvelteRequestRoots(
+  project: SvelteSemanticProject,
+): Set<string> {
+  return new Set(
+    project.fileNames.filter(
+      (file) => /\.[cm]?[jt]sx?$/iu.test(file) && !/\.d\.[cm]?ts$/iu.test(file),
+    ),
+  );
+}
+
 /** Native roots in a Svelte execution view still issue real Compiler requests.
  * The component host qualifies source associations without loading foreign
  * implementations into the bounded Program. */
 export function observeSvelteNativeComponentRequests(
   project: SvelteSemanticProject,
   toolchain: SvelteSemanticToolchain,
+  getSharedProgram?: () => SvelteBoundedProgram,
 ): FrameworkCompilerRequest[] {
   if (project.options.noResolve) return [];
-  const roots = project.fileNames.filter(
-    (file) => /\.[cm]?[jt]sx?$/iu.test(file) && !/\.d\.[cm]?ts$/iu.test(file),
-  );
-  const physicalRequestRoots = new Set(roots);
+  const physicalRequestRoots = nativeSvelteRequestRoots(project);
+  const roots = [...physicalRequestRoots];
   let shared: SvelteBoundedProgram | undefined;
   const requests: FrameworkCompilerRequest[] = [];
   for (const file of roots) {
@@ -168,11 +222,13 @@ export function observeSvelteNativeComponentRequests(
         physicalRequestRoots,
       });
     } else {
-      shared ??= createBoundedProgram({
-        project,
-        toolchain,
-        physicalRequestRoots,
-      });
+      shared ??=
+        getSharedProgram?.() ??
+        createBoundedProgram({
+          project,
+          toolchain,
+          physicalRequestRoots,
+        });
       bounded = shared;
     }
     const source = bounded.program.getSourceFile(file);
@@ -221,7 +277,13 @@ export function createBoundedProgram(options: {
     options.generated?.compilerRequests ??
     new FrameworkCompilerRequests(tsModule, project.configPath);
   const admission = new TypeScriptInclusionLedger(project, tsModule);
-  const raw = createOverlayHost(options);
+  const parsedSourceFiles = new Map<string, ParsedSupportSourceFile>();
+  const raw = createOverlayHost({ ...options, parsedSourceFiles });
+  const resolutionCache = tsModule.createModuleResolutionCache(
+    raw.getCurrentDirectory(),
+    (fileName) => raw.getCanonicalFileName(fileName),
+    project.options,
+  );
   const resolve = (
     specifier: string,
     containingFile: string,
@@ -235,7 +297,7 @@ export function createBoundedProgram(options: {
       containingFile,
       compilerOptions,
       raw,
-      undefined,
+      resolutionCache,
       redirect,
       mode,
     );
@@ -301,7 +363,14 @@ export function createBoundedProgram(options: {
         });
   let pass = 0;
   do {
-    prepareTypeScriptSupportInputs({ admission, host: raw, project, tsModule });
+    prepareTypeScriptSupportInputs({
+      admission,
+      host: raw,
+      moduleResolutionCache: resolutionCache,
+      parsedSourceFiles,
+      project,
+      tsModule,
+    });
     admission.beginProgram();
     const request = {
       host,
@@ -323,10 +392,13 @@ export function createBoundedProgram(options: {
             ++pass,
             'computed',
           );
+    parsedSourceFiles.clear();
     if (admission.hasExcluded())
       prepareTypeScriptSupportInputs({
         admission,
         host: raw,
+        moduleResolutionCache: resolutionCache,
+        parsedSourceFiles,
         project,
         tsModule,
       });

@@ -65,6 +65,8 @@ export function createImportAnalysisContext(
       });
       return discoverSupplementalTarget(request);
     },
+    observeSvelteNativeComponentRequests: (project) =>
+      svelte.manager.acquire(project).observeNativeComponentRequests(),
     clearOxcResolverCaches: () => clearOxcResolverCaches(caches),
     collectImportsFromFile: source.collectImportsFromFile,
     dispose: () => {

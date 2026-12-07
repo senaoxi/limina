@@ -23,16 +23,54 @@ export type MeasureSupportInput = <T>(
 
 const runOperation: MeasureSupportInput = (_phase, operation) => operation();
 
+export interface ParsedSupportSourceFile {
+  readonly languageVersion: ts.ScriptTarget;
+  readonly impliedNodeFormat: ts.ResolutionMode;
+  readonly sourceFile: ts.SourceFile;
+}
+
 interface SupportInputOptions {
   admission: TypeScriptInclusionLedger;
   host: ts.ModuleResolutionHost;
   project: TypeScriptSemanticProject;
   tsModule: typeof ts;
   measure?: MeasureSupportInput;
+  moduleResolutionCache?: ts.ModuleResolutionCache;
+  parsedSourceFiles?: Map<string, ParsedSupportSourceFile>;
   resolveModules?: (
     file: ts.SourceFile,
     literals: ts.StringLiteralLike[],
   ) => readonly ts.ResolvedModuleWithFailedLookupLocations[];
+}
+
+interface SupportResolutionCaches {
+  readonly moduleCache: ts.ModuleResolutionCache;
+  readonly typeCache: ts.TypeReferenceDirectiveResolutionCache;
+  readonly packageJsonCache: ts.PackageJsonInfoCache | undefined;
+}
+
+function createSupportResolutionCaches(
+  options: SupportInputOptions,
+): SupportResolutionCaches {
+  const { host, project, tsModule } = options;
+  const currentDirectory = host.getCurrentDirectory?.() ?? '';
+  const getCanonicalFileName = (fileName: string) =>
+    tsModule.sys.useCaseSensitiveFileNames ? fileName : fileName.toLowerCase();
+  const moduleCache =
+    options.moduleResolutionCache ??
+    tsModule.createModuleResolutionCache(
+      currentDirectory,
+      getCanonicalFileName,
+      project.options,
+    );
+  const packageJsonCache = moduleCache.getPackageJsonInfoCache();
+  const typeCache = tsModule.createTypeReferenceDirectiveResolutionCache(
+    currentDirectory,
+    getCanonicalFileName,
+    project.options,
+    packageJsonCache,
+  );
+  return { moduleCache, typeCache, packageJsonCache };
 }
 function admitTypeReference(
   options: SupportInputOptions,
@@ -41,7 +79,10 @@ function admitTypeReference(
   const target = result.resolvedTypeReferenceDirective?.resolvedFileName;
   if (target !== undefined) options.admission.addTypeReference(target);
 }
-function seedTypeEnvironment(options: SupportInputOptions): void {
+function seedTypeEnvironment(
+  options: SupportInputOptions,
+  caches: SupportResolutionCaches,
+): void {
   const { admission, host, project, tsModule } = options;
   const containingFile = path.join(
     path.dirname(project.configPath),
@@ -56,6 +97,8 @@ function seedTypeEnvironment(options: SupportInputOptions): void {
         containingFile,
         project.options,
         host,
+        undefined,
+        caches.typeCache,
       ),
     );
   }
@@ -80,6 +123,7 @@ function admitPathAndLibraryReferences(
 function admitTypeReferences(
   options: SupportInputOptions,
   file: ts.SourceFile,
+  caches: SupportResolutionCaches,
 ): void {
   for (const reference of file.typeReferenceDirectives) {
     admitTypeReference(
@@ -90,7 +134,7 @@ function admitTypeReferences(
         options.project.options,
         options.host,
         undefined,
-        undefined,
+        caches.typeCache,
         reference.resolutionMode ?? file.impliedNodeFormat,
       ),
     );
@@ -125,6 +169,7 @@ function moduleLiterals(
 function resolveModules(
   options: SupportInputOptions,
   file: ts.SourceFile,
+  caches: SupportResolutionCaches,
 ): readonly ts.ResolvedModuleWithFailedLookupLocations[] {
   const literals = moduleLiterals(options, file);
   return options.resolveModules === undefined
@@ -134,7 +179,7 @@ function resolveModules(
           file.fileName,
           options.project.options,
           options.host,
-          undefined,
+          caches.moduleCache,
           undefined,
           options.tsModule.getModeForUsageLocation(
             file,
@@ -148,8 +193,9 @@ function resolveModules(
 function admitModuleTargets(
   options: SupportInputOptions,
   file: ts.SourceFile,
+  caches: SupportResolutionCaches,
 ): void {
-  for (const result of resolveModules(options, file)) {
+  for (const result of resolveModules(options, file, caches)) {
     if (result.resolvedModule !== undefined)
       options.admission.allowModuleTarget(result.resolvedModule, file.fileName);
   }
@@ -157,6 +203,7 @@ function admitModuleTargets(
 function expandSupportInput(
   options: SupportInputOptions,
   fileName: string,
+  caches: SupportResolutionCaches,
 ): void {
   const { measure = runOperation, tsModule } = options;
   const text = measure('read-text', () => supportText(options, fileName));
@@ -165,7 +212,7 @@ function expandSupportInput(
   const impliedNodeFormat = measure('source-format', () =>
     tsModule.getImpliedNodeFormatForFile(
       fileName as ts.Path,
-      undefined,
+      caches.packageJsonCache,
       options.host,
       options.project.options,
     ),
@@ -178,19 +225,27 @@ function expandSupportInput(
       true,
     ),
   );
-  measure('resolve-references', () => admitFileReferences(options, file));
+  options.parsedSourceFiles?.set(fileName, {
+    languageVersion,
+    impliedNodeFormat,
+    sourceFile: file,
+  });
+  measure('resolve-references', () =>
+    admitFileReferences(options, file, caches),
+  );
 }
 
 function admitFileReferences(
   options: SupportInputOptions,
   file: ts.SourceFile,
+  caches: SupportResolutionCaches,
 ): void {
   if (options.project.options.noResolve) {
     admitLibraries(options, file);
   } else {
     admitPathAndLibraryReferences(options, file);
-    admitTypeReferences(options, file);
-    admitModuleTargets(options, file);
+    admitTypeReferences(options, file, caches);
+    admitModuleTargets(options, file, caches);
   }
 }
 function admitLibraries(
@@ -206,12 +261,13 @@ function expandPendingInputs(
   options: SupportInputOptions,
   pending: string[],
   processed: Map<string, boolean>,
+  caches: SupportResolutionCaches,
 ): void {
   for (const fileName of pending) {
     const isSupport = options.admission.isSupportInput(fileName);
     if (processed.get(fileName) === isSupport) continue;
     processed.set(fileName, isSupport);
-    expandSupportInput(options, fileName);
+    expandSupportInput(options, fileName, caches);
   }
 }
 /**
@@ -221,14 +277,15 @@ export function prepareTypeScriptSupportInputs(
   options: SupportInputOptions,
 ): number {
   if (options.project.admissionMode === 'root-facts') return 0;
-  seedTypeEnvironment(options);
+  const caches = createSupportResolutionCaches(options);
+  seedTypeEnvironment(options, caches);
   const processed = new Map<string, boolean>();
   for (
     let pending = options.admission.takePendingInputs();
     pending.length > 0;
     pending = options.admission.takePendingInputs()
   ) {
-    expandPendingInputs(options, pending, processed);
+    expandPendingInputs(options, pending, processed, caches);
   }
   return processed.size;
 }

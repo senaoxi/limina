@@ -1,14 +1,16 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
-import { existsSync, realpathSync } from 'node:fs';
+import { resolvePhysicalPath } from '#utils/physical-file-identity';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import { nativeFingerprint } from './native-file-identity';
 
 function getRealPath(fileName: string): string {
-  return normalizeAbsolutePath(
-    existsSync(fileName) ? realpathSync.native(fileName) : fileName,
-  );
+  try {
+    return resolvePhysicalPath(fileName);
+  } catch {
+    return normalizeAbsolutePath(fileName);
+  }
 }
 
 function getPathIdentities(fileName: string): string[] {

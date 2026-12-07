@@ -55,6 +55,7 @@ export function createSourceProject(options: {
   const outputOptions = readOutputOptions(options.config, sourceConfigPath);
 
   return {
+    analysisGeneration: parsed.analysisGeneration,
     checkerName: options.checkerName,
     configClosure: [...parsed.configClosure],
     configPath: sourceConfigPath,

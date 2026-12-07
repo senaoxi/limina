@@ -1,4 +1,6 @@
+import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { frameworkCompilationObligation } from '../framework-semantic/compilation-obligation';
 import type {
   FrameworkSemanticDependencyPreparation,
@@ -14,7 +16,10 @@ import { collectGeneratedRuntimeFacts } from '../framework-semantic/runtime-depe
 import { collectFrameworkSupportContributions } from '../framework-semantic/support-contributions';
 import { strictBackprojectVolarDependency } from '../framework-semantic/volar-backprojection';
 import type { ImportRecord } from '../import-analysis/records';
-import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
+import {
+  type ManagedOutputDeclarationLookup,
+  managedOutputLookupIdentity,
+} from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import type {
   AstroSemanticContext,
@@ -298,6 +303,25 @@ function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function preparationCacheKey(options: {
+  supportInputBoundary?: WorkspaceSourceBoundary;
+  filePath: string;
+  includeRuntimeOnly?: boolean;
+  managedOutputLookup?: ManagedOutputDeclarationLookup;
+}): string | undefined {
+  const lookup =
+    options.managedOutputLookup === undefined
+      ? null
+      : managedOutputLookupIdentity(options.managedOutputLookup);
+  if (lookup === undefined) return undefined;
+  return JSON.stringify([
+    normalizeAbsolutePath(options.filePath),
+    options.supportInputBoundary?.identity ?? null,
+    options.includeRuntimeOnly === true,
+    lookup,
+  ]);
+}
+
 export function prepareAstroSemanticDependencies(options: {
   supportInputBoundary?: WorkspaceSourceBoundary;
   context: AstroSemanticContext;
@@ -307,6 +331,20 @@ export function prepareAstroSemanticDependencies(options: {
 }): FrameworkSemanticDependencyPreparation {
   try {
     options.context.assertActive();
+    const cacheKey = preparationCacheKey(options);
+    if (cacheKey !== undefined) {
+      const cached = options.context.getPrepared(cacheKey);
+      if (cached !== undefined) {
+        cached.reads.publish();
+        return cached.preparation;
+      }
+      const reads = new EpochInputs();
+      const preparation = reads.collect(() => prepareUnchecked(options));
+      if (preparation.kind === 'supported') {
+        options.context.setPrepared(cacheKey, { preparation, reads });
+      }
+      return preparation;
+    }
     return prepareUnchecked(options);
   } catch (error) {
     return createFailure(
