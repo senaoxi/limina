@@ -56,6 +56,18 @@ const shared = process as NodeJS.Process & {
   [key]?: ReturnType<typeof createBudget>;
 };
 
+export function availableEvidenceMemoryBytes(): number {
+  shared[key] ??= createBudget();
+  const budget = shared[key];
+  return Math.max(
+    0,
+    Math.min(
+      budget.treeLimit - budget.process - budget.memory,
+      budget.memoryLimit - budget.memory,
+    ),
+  );
+}
+
 export function residentSnapshotRoom(capturedBytes: number): number {
   shared[key] ??= createBudget();
   const budget = shared[key];

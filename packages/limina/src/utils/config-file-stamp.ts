@@ -5,9 +5,10 @@ A cheap identity for a physical config read. Unknown identities require hashing.
 */
 export function configFileStamp(path: string): string | undefined {
   try {
-    const stat = statSync(path, { bigint: true });
+    const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
     // A coarse change time cannot distinguish an in-place rewrite with a restored mtime.
-    return !stat.isFile() ||
+    return stat === undefined ||
+      !stat.isFile() ||
       stat.ino === 0n ||
       stat.ctimeNs <= 0n ||
       stat.ctimeNs % 1_000_000n === 0n

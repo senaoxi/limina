@@ -19,56 +19,83 @@ export function isPublishedNativeData(value: unknown): value is object {
 }
 
 function clonePrimitive(value: unknown): unknown {
-  if (typeof value === 'number') return cloneNumber(value);
-  if (['string', 'number', 'boolean'].includes(typeof value)) return value;
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'boolean') return value;
+  if (kind === 'number') {
+    if (!Number.isFinite(value as number))
+      throw new TypeError('Non-finite evidence');
+    return value;
+  }
   throw new TypeError('Evidence must contain only JSON data');
 }
 
-function cloneNumber(value: number): number {
-  if (!Number.isFinite(value)) throw new TypeError('Non-finite evidence');
-  return value;
+function cloneArray(value: readonly unknown[], ancestors: Set<object>): object {
+  const length = value.length;
+  const names = Object.getOwnPropertyNames(value);
+  if (names.length !== length + 1) {
+    for (const name of names) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, name);
+      if (descriptor !== undefined && !('value' in descriptor))
+        throw new TypeError('Evidence accessors are not data');
+    }
+  }
+  const copy = Array.from<unknown>({ length });
+  for (let index = 0; index < length; index += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, index);
+    if (descriptor !== undefined && !('value' in descriptor))
+      throw new TypeError('Evidence accessors are not data');
+    copy[index] = cloneData(
+      descriptor === undefined ? value[index] : descriptor.value,
+      ancestors,
+    );
+  }
+  return copy;
 }
-function cloneEntries(value: object, ancestors: ReadonlySet<object>): object {
-  assertDataProperties(value);
-  if (Array.isArray(value))
-    return value.map((item: unknown) => cloneData(item, ancestors));
+
+function clonePlainEntries(value: object, ancestors: Set<object>): object {
+  const names = Object.getOwnPropertyNames(value);
+  const copy: Record<string, unknown> = {};
+  for (const name of names) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
+    if (!('value' in descriptor))
+      throw new TypeError('Evidence accessors are not data');
+    if (descriptor.enumerable) {
+      Object.defineProperty(copy, name, {
+        value: cloneData(descriptor.value, ancestors),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return copy;
+}
+
+function cloneEntries(value: object, ancestors: Set<object>): object {
+  if (Object.getOwnPropertySymbols(value).length > 0)
+    throw new TypeError('Symbol evidence');
+  if (Array.isArray(value)) return cloneArray(value, ancestors);
   if (Object.getPrototypeOf(value) !== Object.prototype)
     throw new TypeError('Non-DTO evidence');
   return clonePlainEntries(value, ancestors);
 }
 
-function clonePlainEntries(
-  value: object,
-  ancestors: ReadonlySet<object>,
-): object {
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]: [string, unknown]) => [
-      key,
-      cloneData(item, ancestors),
-    ]),
-  );
-}
-
-function assertDataProperties(value: object): void {
-  const descriptors = Object.values(Object.getOwnPropertyDescriptors(value));
-  if (descriptors.some((descriptor) => !('value' in descriptor))) {
-    throw new TypeError('Evidence accessors are not data');
-  }
-  if (Object.getOwnPropertySymbols(value).length > 0)
-    throw new TypeError('Symbol evidence');
-}
-function cloneData(value: unknown, ancestors: ReadonlySet<object>): unknown {
+function cloneData(value: unknown, ancestors: Set<object>): unknown {
   if (value === null) return null;
   return typeof value === 'object'
     ? cloneObject(value, ancestors)
     : clonePrimitive(value);
 }
 
-function cloneObject(value: object, ancestors: ReadonlySet<object>): object {
+function cloneObject(value: object, ancestors: Set<object>): object {
   if (PublishedData.has(value)) return value;
   if (ancestors.has(value)) throw new TypeError('Cyclic evidence');
-  const next = new Set(ancestors).add(value);
-  return Object.freeze(new PublishedData(cloneEntries(value, next)));
+  ancestors.add(value);
+  try {
+    return Object.freeze(new PublishedData(cloneEntries(value, ancestors)));
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 /**
@@ -79,6 +106,47 @@ export function freezeNativeEvidence(
   snapshot: NativeEvidenceSnapshot,
 ): NativeEvidenceSnapshot {
   return freezeNativeData(snapshot);
+}
+
+/**
+ * Freeze a freshly constructed, caller-unreachable plain JSON tree in place
+ * (e.g. a Zod parse output). Already-frozen non-published objects still clone.
+ */
+function freezeOwnedData(value: unknown): unknown {
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'boolean') return value;
+  if (kind === 'number') {
+    if (!Number.isFinite(value as number))
+      throw new TypeError('Non-finite evidence');
+    return value;
+  }
+  if (kind !== 'object')
+    throw new TypeError('Evidence must contain only JSON data');
+  const object = value as object;
+  if (PublishedData.has(object)) return object;
+  if (Object.isFrozen(object)) return cloneObject(object, new Set());
+  if (Array.isArray(object)) {
+    for (let index = 0; index < object.length; index += 1)
+      object[index] = freezeOwnedData(object[index]);
+    return Object.freeze(new PublishedData(object));
+  }
+  if (Object.getPrototypeOf(object) !== Object.prototype)
+    throw new TypeError('Non-DTO evidence');
+  const record = object as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    const child = record[key];
+    if (child === undefined) {
+      delete record[key];
+    } else {
+      record[key] = freezeOwnedData(child);
+    }
+  }
+  return Object.freeze(new PublishedData(record));
+}
+
+export function freezeOwnedNativeData<T>(value: T): T {
+  return freezeOwnedData(value) as T;
 }
 
 /**
