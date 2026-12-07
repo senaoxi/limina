@@ -3,7 +3,6 @@ import {
   reserveEvidenceBytes,
   residentSnapshotRoom,
 } from '#utils/evidence-budget';
-import { isDeepStrictEqual } from 'node:util';
 import { readAnalysisRecord } from './analysis-record-origin';
 import {
   type CompressedEvidencePage,
@@ -60,28 +59,53 @@ function lookup(
   return records;
 }
 
+function isSameAnalysisInput(
+  left: AnalysisInput,
+  right: AnalysisInput,
+): boolean {
+  if (
+    left.path !== right.path ||
+    left.kind !== right.kind ||
+    left.version !== right.version ||
+    left.contentStamp !== right.contentStamp
+  )
+    return false;
+  const leftText = left.textVersions;
+  const rightText = right.textVersions;
+  return (
+    leftText === rightText ||
+    (leftText !== undefined &&
+      rightText !== undefined &&
+      leftText.utf8 === rightText.utf8 &&
+      leftText.typescript === rightText.typescript)
+  );
+}
+
 function canMergeSharedInputs(
   target: Record<string, AnalysisInput>,
   source: Record<string, AnalysisInput>,
 ): boolean {
   for (const [id, input] of Object.entries(source)) {
     if (Object.hasOwn(target, id)) {
-      if (!isDeepStrictEqual(target[id], input)) return false;
+      if (!isSameAnalysisInput(target[id]!, input)) return false;
       continue;
     }
-    Object.defineProperty(target, id, {
-      value: input,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    if (Object.hasOwn(Object.prototype, id)) {
+      Object.defineProperty(target, id, {
+        value: input,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      target[id] = input;
+    }
   }
   return true;
 }
 
 function hasValidPages(
   pageKeys: Iterable<PageKey>,
-  read: (key: PageKey) => SnapshotRecordGroups,
   pages: PagedAnalysisRecords,
   startup?: SnapshotStartupRecords,
 ): boolean {
@@ -92,7 +116,7 @@ function hasValidPages(
   const outside: PageKey[] = [];
 
   for (const pageKey of pageKeys) {
-    const rows = pageKey === null ? ledger : read(pageKey);
+    const rows = pageKey === null ? ledger : pages.readScope(pageKey);
     if (!canMergeSharedInputs(mergedInputs, rows.inputs)) return false;
 
     const duplicateFiles = new Set<string>();
@@ -113,24 +137,28 @@ function hasValidPages(
     });
     startup?.collect(rows, mergedInputs);
 
-    let hasOutsideLookup = false;
-    const available = lookup((group, id) => {
-      if (group === 'inputs') {
-        if (Object.hasOwn(rows.inputs, id)) return rows.inputs[id];
-        if (Object.hasOwn(mergedInputs, id)) return mergedInputs[id];
-        hasOutsideLookup = true;
-        return ledger.inputs[id];
-      }
-      const row = Object.hasOwn(rows[group], id)
-        ? rows[group][id]
-        : Object.hasOwn(ledger[group], id)
-          ? ledger[group][id]
-          : undefined;
-      if (row === undefined) hasOutsideLookup = true;
-      return row;
-    });
-    if (hasValidSnapshotRecords(rows, available)) continue;
-    if (!hasOutsideLookup) return false;
+    let isValidated = hasValidSnapshotRecords(rows, rows);
+    if (!isValidated) {
+      let hasOutsideLookup = false;
+      const available = lookup((group, id) => {
+        if (group === 'inputs') {
+          if (Object.hasOwn(rows.inputs, id)) return rows.inputs[id];
+          if (Object.hasOwn(mergedInputs, id)) return mergedInputs[id];
+          hasOutsideLookup = true;
+          return ledger.inputs[id];
+        }
+        const row = Object.hasOwn(rows[group], id)
+          ? rows[group][id]
+          : Object.hasOwn(ledger[group], id)
+            ? ledger[group][id]
+            : undefined;
+        if (row === undefined) hasOutsideLookup = true;
+        return row;
+      });
+      isValidated = hasValidSnapshotRecords(rows, available);
+      if (!isValidated && !hasOutsideLookup) return false;
+    }
+    if (isValidated) continue;
     // A shard describes storage placement. Validate cross-shard joins after
     // all keys are known, without turning the stored model into one large table.
     outside.push(pageKey);
@@ -218,7 +246,7 @@ export function openStoredAnalysisSnapshot(
   const startup = options?.captureStartup && new SnapshotStartupRecords();
   let isOpen = false;
   try {
-    if (!hasValidPages(blocks.keys(), load, pages, startup)) return undefined;
+    if (!hasValidPages(blocks.keys(), pages, startup)) return undefined;
     readStorage = undefined;
     const snapshot = markStoredSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),
@@ -229,12 +257,14 @@ export function openStoredAnalysisSnapshot(
         ...startup,
         importerVersions: startup.orderedImporters(snapshot.importers),
       });
-    if (credit !== undefined) retainSnapshotPages(credit, captured);
+    if (credit !== undefined || currentEvidenceSpool() !== undefined)
+      retainSnapshotPages(credit, captured, pages);
     isOpen = true;
     return snapshot;
   } finally {
     readStorage = undefined;
     if (!isOpen) {
+      pages.close();
       captured.clear();
       credit?.release();
     }
@@ -242,14 +272,16 @@ export function openStoredAnalysisSnapshot(
 }
 
 function retainSnapshotPages(
-  credit: EvidenceReservation,
-  pages: Map<string, Buffer | CompressedEvidencePage>,
+  credit: EvidenceReservation | undefined,
+  captured: Map<string, Buffer | CompressedEvidencePage>,
+  pages: PagedAnalysisRecords,
 ): void {
   retainEvidenceReservation({
-    resize: (bytes) => credit.resize(bytes),
+    resize: (bytes) => credit?.resize(bytes),
     release() {
-      pages.clear();
-      credit.release();
+      pages.close();
+      captured.clear();
+      credit?.release();
     },
   });
 }

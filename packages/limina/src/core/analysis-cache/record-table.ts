@@ -1,3 +1,4 @@
+import { BrandTarget } from '#utils/brand-target';
 import { isPlainRecord } from '#utils/values';
 
 import type { DataNode } from './data-codec';
@@ -12,23 +13,48 @@ export interface RecordTable {
   entries: RecordEntry[];
   root: RecordReference;
 }
-const owned = new WeakMap<object, 'table' | 'decoded'>();
+
+class OwnedRecord extends BrandTarget {
+  static has(value: object): boolean {
+    return #kind in value;
+  }
+
+  static isTable(value: object): boolean {
+    return #kind in value && (value as OwnedRecord).#kind === 'table';
+  }
+
+  static mark(value: object, kind: 'table' | 'decoded'): void {
+    if (#kind in value) {
+      (value as OwnedRecord).#kind = kind;
+    } else {
+      // eslint-disable-next-line no-new -- BrandTarget initializes the private slot directly on value.
+      new OwnedRecord(value, kind);
+    }
+  }
+
+  #kind: 'table' | 'decoded';
+
+  constructor(value: object, kind: 'table' | 'decoded') {
+    super(value);
+    this.#kind = kind;
+  }
+}
 
 /**
 Private, immutable decoder data; caller-owned frozen values never qualify.
 */
 export function isDecodedRecord(value: unknown): value is object {
-  return value !== null && typeof value === 'object' && owned.has(value);
+  return value !== null && typeof value === 'object' && OwnedRecord.has(value);
 }
 export function ownDecodedRecord<T extends object>(value: T): T {
+  OwnedRecord.mark(value, 'decoded');
   Object.freeze(value);
-  owned.set(value, 'decoded');
   return value;
 }
 
 export function ownTableRecord<T extends object>(value: T): T {
+  OwnedRecord.mark(value, 'table');
   Object.freeze(value);
-  owned.set(value, 'table');
   return value;
 }
 
@@ -36,7 +62,7 @@ export function ownTableRecord<T extends object>(value: T): T {
 // grammar. Other private decoded data can also contain Maps and Sets.
 export function isRecordTableData(value: unknown): value is object {
   return (
-    value !== null && typeof value === 'object' && owned.get(value) === 'table'
+    value !== null && typeof value === 'object' && OwnedRecord.isTable(value)
   );
 }
 
@@ -246,9 +272,7 @@ function readOwnedEntry(
     value[0] === 'object'
       ? readObject(value, entries, shared)
       : value.map((item) => readReference(item, entries, shared));
-  Object.freeze(record);
-  owned.set(record, 'table');
-  return record;
+  return ownTableRecord(record);
 }
 
 /** Intern validated query payloads while a context is collecting. The wire

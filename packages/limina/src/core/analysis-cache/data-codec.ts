@@ -39,8 +39,33 @@ const decoders: Record<string, Decoder> = {
     return state.retain ? new Set(entries) : undefined;
   },
   object: (node, state) => {
-    const entries = decodeEntries(node, state);
-    return state.retain ? Object.fromEntries(entries) : undefined;
+    const rawEntries = requireEntries(node);
+    if (!state.retain) {
+      const keys = new Set<string>();
+      for (const entry of rawEntries) {
+        const [, child] = requireUniqueEntry(entry, keys);
+        decodeNode(child, state);
+      }
+      return state.retain ? {} : undefined;
+    }
+    const record: Record<string, unknown> = {};
+    for (const entry of rawEntries) {
+      const [key, child] = requireEntry(entry);
+      if (Object.hasOwn(record, key)) throw new Error('Duplicate data key.');
+      const value = decodeNode(child, state);
+      if (Object.hasOwn(Object.prototype, key)) {
+        Object.defineProperty(record, key, {
+          __proto__: null,
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        } as PropertyDescriptor);
+      } else {
+        record[key] = value;
+      }
+    }
+    return record;
   },
   map: (node, state) => {
     const entries = decodeEntries(node, state);
@@ -98,10 +123,35 @@ function requireUniqueEntry(
 }
 function decodeNode(node: unknown, state: DecodeState): unknown {
   if (!Array.isArray(node)) throw new Error('Invalid data node.');
+  const tag = node[0];
+  if (tag === 'string') {
+    if (node.length !== 2 || typeof node[1] !== 'string')
+      throw new Error('Invalid scalar type.');
+    return node[1];
+  }
+  if (tag === 'boolean') {
+    if (node.length !== 2 || typeof node[1] !== 'boolean')
+      throw new Error('Invalid scalar type.');
+    return node[1];
+  }
+  if (tag === 'number') {
+    if (node.length !== 2 || typeof node[1] !== 'number')
+      throw new Error('Invalid scalar type.');
+    if (!Number.isFinite(node[1])) throw new Error('Non-finite data.');
+    return node[1];
+  }
+  if (tag === 'null') {
+    if (node.length !== 1) throw new Error('Invalid data arity.');
+    return null;
+  }
+  if (tag === 'undefined') {
+    if (node.length !== 1) throw new Error('Invalid data arity.');
+    return undefined;
+  }
   const isShared =
     isDecodedRecord(node) && (!state.retain || state.shouldShare);
   if (isShared && state.values.has(node)) return state.values.get(node);
-  const decode = decoders[String(node[0])];
+  const decode = decoders[String(tag)];
   if (decode === undefined) throw new Error('Invalid data tag.');
   const value = decode(node, state);
   if (isShared) {
@@ -185,8 +235,12 @@ function encodeContainer(value: unknown, stack: Set<object>): DataNode {
     stack.delete(object);
   }
 }
-export function decodeData(node: unknown, shouldShare = false): unknown {
-  return decodeNode(node, { retain: true, shouldShare, values: new WeakMap() });
+export function decodeData(
+  node: unknown,
+  shouldShare = false,
+  values: WeakMap<object, unknown> = new WeakMap(),
+): unknown {
+  return decodeNode(node, { retain: true, shouldShare, values });
 }
 
 /** Copy the same accepted plain-data grammar without allocating a second

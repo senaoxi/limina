@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
+import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { isDecodedRecord } from './record-table';
 
 /**
@@ -24,7 +24,7 @@ export function immutableNativeSchema<T>(schema: z.ZodType<T>): z.ZodType<T> {
       );
       return z.NEVER;
     }
-    const data = freezeNativeData(result.data);
+    const data = freezeOwnedNativeData(result.data);
     if (data !== null && typeof data === 'object') results.add(data);
     if (isDecodedRecord(value)) parsed.set(value, data);
     return data;

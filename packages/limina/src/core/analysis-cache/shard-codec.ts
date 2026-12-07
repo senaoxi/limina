@@ -148,11 +148,51 @@ function encodePathValue(base: string, rawPath: string): string {
   return `\0${rawPath}`;
 }
 
-function decodePathValue(base: string, encoded: string): string {
+const SIMPLE_RELATIVE_SEGMENT_RE =
+  /^(?:[^./\\][^/\\]*|\.[^./\\][^/\\]*|\.\.[^/\\]+)(?:\/(?:[^./\\][^/\\]*|\.[^./\\][^/\\]*|\.\.[^/\\]+))*$/u;
+const SIMPLE_CHILD_NAME_RE = /^[^/\\]+$/u;
+// eslint-disable-next-line no-control-regex -- Detect JSON-escapable control characters and lone surrogates in file paths.
+const JSON_ESCAPE_RE = /["\\\u{0}-\u{1F}\u{D800}-\u{DFFF}]/u;
+
+function isSimpleNormalizedPosixDirectory(value: string): boolean {
+  return (
+    value.length > 1 &&
+    value.startsWith('/') &&
+    !value.endsWith('/') &&
+    !value.includes('\\') &&
+    !value.includes('//')
+  );
+}
+
+export function physicalInputId(kind: InputKind, filePath: string): string {
+  return JSON_ESCAPE_RE.test(filePath)
+    ? JSON.stringify(['physical', kind, filePath])
+    : `["physical","${kind}","${filePath}"]`;
+}
+
+function decodePathValue(
+  base: string,
+  isSimpleBase: boolean,
+  encoded: string,
+): string {
   if (encoded.startsWith('\0')) return encoded.slice(1);
-  return encoded === ''
-    ? base
-    : normalizeAbsolutePath(path.resolve(base, encoded));
+  if (encoded === '') return base;
+  if (isSimpleBase) {
+    let baseEnd = base.length;
+    let offset = 0;
+    while (encoded.startsWith('../', offset)) {
+      const slash = base.lastIndexOf('/', baseEnd - 1);
+      if (slash <= 0) break;
+      baseEnd = slash;
+      offset += 3;
+    }
+    const tail = offset === 0 ? encoded : encoded.slice(offset);
+    if (SIMPLE_RELATIVE_SEGMENT_RE.test(tail)) {
+      const prefix = baseEnd === base.length ? base : base.slice(0, baseEnd);
+      return `${prefix}/${tail}`;
+    }
+  }
+  return normalizeAbsolutePath(path.resolve(base, encoded));
 }
 
 function canonicalizeValue(value: unknown, isOpaque = false): unknown {
@@ -442,9 +482,10 @@ class ShardDecoder implements ShardDecodeContext, ShardPathResolver {
   readonly inputs: Record<string, AnalysisInput> = {};
 
   constructor(payload: ShardPayloadV6) {
+    const isSimpleBase = isSimpleNormalizedPosixDirectory(payload.base);
     this.#paths = payload.p.map((entry) => {
       if (typeof entry !== 'string') throw new Error('Invalid shard path.');
-      return decodePathValue(payload.base, entry);
+      return decodePathValue(payload.base, isSimpleBase, entry);
     });
     this.#strings = payload.s.map((entry) => {
       if (typeof entry !== 'string') throw new Error('Invalid shard string.');
@@ -515,13 +556,15 @@ class ShardDecoder implements ShardDecodeContext, ShardPathResolver {
         throw new Error('Invalid shard missing-child group.');
       const directory = this.resolvePath(group[0]);
       const binding = this.resolveString(group[1]);
+      const isSimpleDirectory = isSimpleNormalizedPosixDirectory(directory);
+      const absentVersion = `absent:${binding}`;
       const childEntries = group[2];
       for (const childEntry of childEntries) {
         let child: string;
         let version: string;
         if (typeof childEntry === 'string') {
           child = childEntry;
-          version = `absent:${binding}`;
+          version = absentVersion;
         } else if (
           Array.isArray(childEntry) &&
           childEntry.length === 2 &&
@@ -533,19 +576,21 @@ class ShardDecoder implements ShardDecodeContext, ShardPathResolver {
         } else {
           throw new Error('Invalid shard missing-child entry.');
         }
-        const childPath = normalizeAbsolutePath(path.join(directory, child));
-        const inputId = JSON.stringify([
-          'physical',
-          'missing-child',
-          childPath,
-        ]);
+        const childPath =
+          isSimpleDirectory &&
+          child !== '.' &&
+          child !== '..' &&
+          SIMPLE_CHILD_NAME_RE.test(child)
+            ? `${directory}/${child}`
+            : normalizeAbsolutePath(path.join(directory, child));
+        const inputId = physicalInputId('missing-child', childPath);
         if (Object.hasOwn(this.inputs, inputId))
           throw new Error('Duplicate analysis input key.');
-        setOwnProperty(this.inputs, inputId, {
+        this.inputs[inputId] = {
           path: childPath,
           kind: 'missing-child',
           version,
-        });
+        };
         indexed.push({ inputId, version });
       }
     }
@@ -574,7 +619,7 @@ class ShardDecoder implements ShardDecodeContext, ShardPathResolver {
       const inputId =
         typeof customKey === 'string'
           ? customKey
-          : JSON.stringify(['physical', kind, filePath]);
+          : physicalInputId(kind, filePath);
       const entry: AnalysisInput = { path: filePath, kind, version };
       const contentStamp = tuple[4];
       if (typeof contentStamp === 'string') entry.contentStamp = contentStamp;
@@ -591,7 +636,9 @@ class ShardDecoder implements ShardDecodeContext, ShardPathResolver {
       }
       if (Object.hasOwn(this.inputs, inputId))
         throw new Error('Duplicate analysis input key.');
-      setOwnProperty(this.inputs, inputId, entry);
+      if (typeof customKey === 'string')
+        setOwnProperty(this.inputs, inputId, entry);
+      else this.inputs[inputId] = entry;
       indexed.push({ inputId, version });
     }
   }

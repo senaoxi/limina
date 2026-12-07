@@ -1,6 +1,10 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  hasActivePathBindingReplay,
+  PathBindingReplay,
+} from '#utils/path-binding';
 import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
 import { evaluateDeclarationLoading } from '../declaration-governance/loading';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
@@ -206,33 +210,43 @@ function hasCurrentVueCoverage(
     }
   }
   const index = plan.coverage;
-  for (const resolution of Object.values(record.moduleResolutions)) {
-    const decoded = decodeVueModuleResult(resolution.result);
-    if (decoded === undefined) return false;
-    const target = decoded.resolvedModule?.resolvedFileName;
-    if (target === undefined) continue;
-    if (resolution.targetOwners === null) {
-      if (
-        !Object.hasOwn(
-          record.declarationCoverage,
-          normalizeAbsolutePath(target),
+  const checkResolutions = () => {
+    const ownersByTarget = new Map<string, readonly string[] | null>();
+    for (const resolution of Object.values(record.moduleResolutions)) {
+      const decoded = decodeVueModuleResult(resolution.result);
+      if (decoded === undefined) return false;
+      const target = decoded.resolvedModule?.resolvedFileName;
+      if (target === undefined) continue;
+      if (resolution.targetOwners === null) {
+        if (
+          !Object.hasOwn(
+            record.declarationCoverage,
+            normalizeAbsolutePath(target),
+          )
         )
-      )
+          return false;
+        continue;
+      }
+      let owners = ownersByTarget.get(target);
+      if (owners === undefined) {
+        const coverage = deriveCompilerCoverage(
+          index,
+          observeNativeFileIdentity(target, index.inputVersion),
+          fileKey,
+        );
+        owners =
+          coverage.completeness === 'complete' &&
+          (coverage.state === 'unique' || coverage.state === 'uncovered')
+            ? coverage.members.map((member) => member.configId)
+            : null;
+        ownersByTarget.set(target, owners);
+      }
+      if (owners === null || !hasSameOwnerList(resolution.targetOwners, owners))
         return false;
-      continue;
     }
-    const coverage = deriveCompilerCoverage(
-      index,
-      observeNativeFileIdentity(target, index.inputVersion),
-      fileKey,
-    );
-    const owners =
-      coverage.completeness === 'complete' &&
-      (coverage.state === 'unique' || coverage.state === 'uncovered')
-        ? coverage.members.map((member) => member.configId)
-        : null;
-    if (owners === null || !hasSameOwnerList(resolution.targetOwners, owners))
-      return false;
-  }
-  return true;
+    return true;
+  };
+  return hasActivePathBindingReplay(true)
+    ? checkResolutions()
+    : new PathBindingReplay({ reuseLeafBindings: true }).run(checkResolutions);
 }

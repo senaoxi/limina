@@ -1,4 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
+import { clonePlainValue } from '#utils/values';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import type { ImportRecord } from '../import-analysis/records';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
@@ -110,7 +111,7 @@ export function storedContextFacts(
       getFileDependencyFacts: (file: string) =>
         readFileDependencyFacts(normalizeAbsolutePath(file)),
     }),
-    getTypeEnvironmentEntries: () => structuredClone(context.typeEntries),
+    getTypeEnvironmentEntries: () => clonePlainValue(context.typeEntries),
     getContributionFileNames: () => Object.keys(context.sources),
     hasSourceFile: (file) =>
       Object.hasOwn(context.sources, normalizeAbsolutePath(file)),
@@ -119,12 +120,12 @@ export function storedContextFacts(
         nativeFileRequest(record, factFor(record)),
       ),
     getImportRecords: (file) =>
-      structuredClone(importerFor(file)?.occurrences ?? []),
-    getDependencyFact: (record) => structuredClone(factFor(record)),
+      clonePlainValue(importerFor(file)?.occurrences ?? []),
+    getDependencyFact: (record) => clonePlainValue(factFor(record)),
     findDependencyFact: (record) => {
       const exact = importerFor(record.filePath)?.facts[occurrenceKey(record)];
       if (exact !== undefined) {
-        return structuredClone(restoredFact(exact, record, restoredIdentity));
+        return clonePlainValue(restoredFact(exact, record, restoredIdentity));
       }
       const index = spanIndexFor(record.filePath);
       const matched = nativeOccurrenceSpanKeys(record)
@@ -132,12 +133,12 @@ export function storedContextFacts(
         .find((entry) => entry !== undefined);
       return matched === undefined
         ? undefined
-        : structuredClone(
+        : clonePlainValue(
             restoredFact(matched.fact, matched.record, restoredIdentity),
           );
     },
     resolveImportRecord: (record) =>
-      structuredClone(factFor(record).resolution),
+      clonePlainValue(factFor(record).resolution),
   };
 }
 
