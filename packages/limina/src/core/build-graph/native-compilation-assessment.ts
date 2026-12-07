@@ -7,6 +7,62 @@ import type { CompilationInputs } from './compilation-prerequisite';
 import { compilationRelationFor } from './compilation-prerequisite';
 import { hasProjectedCompilationReference } from './compilation-reference';
 
+interface AssessmentIndex {
+  readonly lockedContexts: ReadonlySet<string>;
+  readonly candidateConfigs: ReadonlySet<string>;
+  readonly referencePairs: ReadonlySet<string>;
+  readonly schedulePairs: ReadonlySet<string>;
+  readonly resolutionsByRequestId: ReadonlyMap<
+    string,
+    CompilationInputs['resolutions'][number][]
+  >;
+  readonly coveredTargetPaths: ReadonlySet<string>;
+}
+
+function pairKey(from: string, to: string): string {
+  return `${from}\0${to}`;
+}
+
+function buildAssessmentIndex(
+  snapshot: CompilationInputs,
+  candidate: CandidateBuildPlan,
+): AssessmentIndex {
+  const lockedContexts = new Set<string>();
+  for (const item of snapshot.contexts)
+    if (item.authority.phase === 'locked') lockedContexts.add(item.id);
+  const candidateConfigs = new Set(candidate.configPaths);
+  const referencePairs = new Set<string>();
+  for (const pair of candidate.references)
+    referencePairs.add(pairKey(pair.from, pair.to));
+  const schedulePairs = new Set<string>();
+  for (const pair of candidate.schedules)
+    schedulePairs.add(pairKey(pair.from, pair.to));
+  const resolutionsByRequestId = new Map<
+    string,
+    CompilationInputs['resolutions'][number][]
+  >();
+  for (const resolution of snapshot.resolutions) {
+    let bucket = resolutionsByRequestId.get(resolution.requestId);
+    if (bucket === undefined) {
+      bucket = [];
+      resolutionsByRequestId.set(resolution.requestId, bucket);
+    }
+    bucket.push(resolution);
+  }
+  const coveredTargetPaths = new Set<string>();
+  for (const coverage of snapshot.coverage)
+    if (coverage.members.length > 0)
+      coveredTargetPaths.add(coverage.target.lexicalPath);
+  return {
+    lockedContexts,
+    candidateConfigs,
+    referencePairs,
+    schedulePairs,
+    resolutionsByRequestId,
+    coveredTargetPaths,
+  };
+}
+
 export function assessRelations(
   snapshot: CompilationInputs,
   candidate: CandidateBuildPlan,
@@ -18,58 +74,72 @@ export function assessRelations(
   },
 ): void {
   const configs = result.configs;
-  const applicable = snapshot.obligations.filter(
-    (obligation) =>
-      isCandidateObligation(snapshot, obligation, configs) &&
-      !(
-        obligation.requestIds.length > 0 &&
-        obligation.requestIds.every((id) => result.inactive.has(id))
-      ),
-  );
-  for (const obligation of applicable)
-    assessObligation({ snapshot, candidate, result }, obligation);
+  const index = buildAssessmentIndex(snapshot, candidate);
+  for (const obligation of snapshot.obligations) {
+    if (
+      !index.lockedContexts.has(obligation.consumerContextId) ||
+      !configs.has(obligation.consumerConfigId)
+    )
+      continue;
+    if (
+      obligation.requestIds.length > 0 &&
+      obligation.requestIds.every((id) => result.inactive.has(id))
+    )
+      continue;
+    assessObligation({ snapshot, candidate, result, index }, obligation);
+  }
 }
 function assessObligation(
   input: {
     snapshot: CompilationInputs;
     candidate: CandidateBuildPlan;
     result: { unknown: string[]; denied: string[] };
+    index: AssessmentIndex;
   },
   obligation: NativeCompilationObligation,
 ): void {
-  const { snapshot, candidate, result } = input;
+  const { snapshot, candidate, result, index } = input;
   const state = summarizeCompilationObligation(obligation);
-  if (['required', 'already-satisfied'].includes(state))
-    assessRequired({ snapshot, candidate }, obligation, result.denied);
+  if (state === 'required' || state === 'already-satisfied')
+    assessRequired({ snapshot, candidate, index }, obligation, result.denied);
   else if (state === 'unknown')
-    assessUnknown({ snapshot, candidate }, obligation, result.unknown);
+    assessUnknown({ snapshot, candidate, index }, obligation, result.unknown);
 }
 function assessRequired(
-  input: { snapshot: CompilationInputs; candidate: CandidateBuildPlan },
+  input: {
+    snapshot: CompilationInputs;
+    candidate: CandidateBuildPlan;
+    index: AssessmentIndex;
+  },
   obligation: NativeCompilationObligation,
   denied: string[],
 ): void {
-  if (!hasReference(input.snapshot, input.candidate, obligation))
+  if (!hasReference(input.snapshot, input.candidate, obligation, input.index))
     denied.push(`Unsatisfied compilation obligation: ${obligation.id}`);
 }
 function assessUnknown(
-  input: { snapshot: CompilationInputs; candidate: CandidateBuildPlan },
+  input: {
+    snapshot: CompilationInputs;
+    candidate: CandidateBuildPlan;
+    index: AssessmentIndex;
+  },
   obligation: NativeCompilationObligation,
   unknown: string[],
 ): void {
-  const { snapshot, candidate } = input;
+  const { snapshot, candidate, index } = input;
   if (
-    hasReference(snapshot, candidate, obligation) ||
-    !hasCandidateImpact(snapshot, obligation)
+    hasReference(snapshot, candidate, obligation, index) ||
+    !hasCandidateImpact(snapshot, obligation, index)
   )
     return;
-  const targets = snapshot.resolutions
-    .filter((resolution) =>
-      obligation.requestIds.includes(resolution.requestId),
-    )
-    .flatMap((resolution) =>
-      resolution.target === null ? [] : [resolution.target.lexicalPath],
-    );
+  const targets: string[] = [];
+  for (const requestId of obligation.requestIds) {
+    const bucket = index.resolutionsByRequestId.get(requestId);
+    if (bucket === undefined) continue;
+    for (const resolution of bucket)
+      if (resolution.target !== null)
+        targets.push(resolution.target.lexicalPath);
+  }
   const membership =
     obligation.existence.state === 'present' &&
     obligation.existence.proof.ruleOrObservation ===
@@ -81,57 +151,61 @@ function assessUnknown(
   );
 }
 
-function isCandidateObligation(
-  snapshot: CompilationInputs,
-  obligation: NativeCompilationObligation,
-  configs: ReadonlySet<string>,
-): boolean {
-  const context = snapshot.contexts.find(
-    (item) => item.id === obligation.consumerContextId,
-  );
-  return (
-    context?.authority.phase === 'locked' &&
-    configs.has(obligation.consumerConfigId)
-  );
-}
-
 function hasReference(
   snapshot: CompilationInputs,
   candidate: CandidateBuildPlan,
   obligation: NativeCompilationObligation,
+  index: AssessmentIndex,
 ): boolean {
   const relation = compilationRelationFor(snapshot, obligation, candidate);
-  if (relation === undefined) return false;
+  if (
+    relation === undefined ||
+    obligation.targetConfigId === null ||
+    !index.candidateConfigs.has(obligation.targetConfigId)
+  )
+    return false;
   const pairs =
     relation === 'declaration-reference'
-      ? candidate.references
-      : candidate.schedules;
-  return [
-    hasProjectedCompilationReference(snapshot, obligation, candidate),
-    obligation.targetConfigId !== null,
-    candidate.configPaths.includes(obligation.targetConfigId!),
-    pairs.some(
-      (pair) =>
-        pair.from === obligation.consumerConfigId &&
-        pair.to === obligation.targetConfigId,
-    ),
-  ].every(Boolean);
+      ? index.referencePairs
+      : index.schedulePairs;
+  return (
+    pairs.has(
+      pairKey(obligation.consumerConfigId, obligation.targetConfigId),
+    ) && hasProjectedCompilationReference(snapshot, obligation, candidate)
+  );
 }
 
 export function hasCandidateImpact(
   snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
+  index?: AssessmentIndex,
 ): boolean {
   return (
     obligation.existence.state === 'present' ||
     obligation.targetConfigId !== null ||
-    hasUnknownTargetImpact(snapshot, obligation)
+    hasUnknownTargetImpact(snapshot, obligation, index)
   );
 }
 function hasUnknownTargetImpact(
   snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
+  index?: AssessmentIndex,
 ): boolean {
+  if (index !== undefined) {
+    for (const requestId of obligation.requestIds) {
+      const bucket = index.resolutionsByRequestId.get(requestId);
+      if (bucket === undefined) continue;
+      for (const resolution of bucket) {
+        if (resolution.pathSelection?.state === 'unavailable') return true;
+        if (
+          resolution.target !== null &&
+          index.coveredTargetPaths.has(resolution.target.lexicalPath)
+        )
+          return true;
+      }
+    }
+    return false;
+  }
   const resolutions = snapshot.resolutions.filter((resolution) =>
     obligation.requestIds.includes(resolution.requestId),
   );

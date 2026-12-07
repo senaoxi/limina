@@ -8,13 +8,15 @@ import { createImportRecordIdentity } from '../typescript-semantic/import-record
 
 /** Projection of inventoried requests only. The adapter owns loading and raw
  * facts; this traversal does not resolve, scan source text or select owners. */
-export function projectObservedDeclarationClosure(input: {
+export function projectObservedDeclarationClosure<
+  TFact extends ClosureFact = ClosureFact,
+>(input: {
   configPath: string;
   entries: readonly DeclarationEntry[];
   records(file: string): readonly ImportRecord[];
   loaded(file: string): boolean;
-  fact(record: ImportRecord): ClosureFact;
-  stop?(record: ImportRecord): string | undefined;
+  fact(record: ImportRecord): TFact;
+  stop?(record: ImportRecord, fact: TFact): string | undefined;
   incomplete: DeclarationClosure['incomplete'];
 }): DeclarationClosure {
   const result: DeclarationClosure = {
@@ -43,7 +45,7 @@ export function projectObservedDeclarationClosure(input: {
       for (const occurrence of input.records(file)) {
         const fact = input.fact(occurrence);
         const target = fact.target?.resolvedFileName ?? null;
-        const stop = input.stop?.(occurrence);
+        const stop = input.stop?.(occurrence, fact);
         const isExpansion =
           stop === undefined &&
           target !== null &&

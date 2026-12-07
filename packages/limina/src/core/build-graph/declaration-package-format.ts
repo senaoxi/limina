@@ -26,6 +26,20 @@ export function declarationPackageFiles(input: {
     observedResolutionHost(compiler, input.sourceConfig),
     input.files,
   );
+  const formatOptions: ts.CompilerOptions = {
+    ...parsed.options,
+    moduleResolution: compiler.ModuleResolutionKind.NodeNext,
+  };
+  const packageJsonInfoCache = compiler
+    .createModuleResolutionCache(
+      path.dirname(input.sourceConfig),
+      (fileName) =>
+        compiler.sys.useCaseSensitiveFileNames
+          ? fileName
+          : fileName.toLowerCase(),
+      formatOptions,
+    )
+    .getPackageJsonInfoCache();
   for (const source of parsed.fileNames) {
     const isVueInput = input.vueProfiles?.has(source) === true;
     if (
@@ -46,12 +60,9 @@ export function declarationPackageFiles(input: {
     if (output === undefined) continue;
     const format = compiler.getImpliedNodeFormatForFile(
       isVueInput ? `${source}.d.ts` : source,
-      undefined,
+      packageJsonInfoCache,
       host,
-      {
-        ...parsed.options,
-        moduleResolution: compiler.ModuleResolutionKind.NodeNext,
-      },
+      formatOptions,
     );
     if (format === undefined)
       throw new DeclarationObservationUnavailable(

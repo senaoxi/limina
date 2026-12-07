@@ -16,16 +16,26 @@ const incumbentReservations = new FinalizationRegistry<EvidenceReservation>(
   (reservation) => reservation.release(),
 );
 
+const readArtifactBufferSize = 64 * 1024;
+const sharedReadBufferState = {
+  buffer: Buffer.allocUnsafe(readArtifactBufferSize),
+  inUse: false,
+};
+
 export function* readArtifactBytes(file: string): Generator<Buffer> {
-  const size = 64 * 1024;
+  const size = readArtifactBufferSize;
+  const isUseShared = !sharedReadBufferState.inUse;
   const reservation =
-    workflowMode() === 'active'
+    !isUseShared && workflowMode() === 'active'
       ? reserveEvidenceBytes('buffer', size)
       : undefined;
+  if (isUseShared) sharedReadBufferState.inUse = true;
   try {
     const fd = openSync(file, 'r');
     try {
-      const buffer = Buffer.allocUnsafe(size);
+      const buffer = isUseShared
+        ? sharedReadBufferState.buffer
+        : Buffer.allocUnsafe(size);
       for (;;) {
         const bytes = readSync(fd, buffer);
         if (bytes === 0) return;
@@ -35,6 +45,7 @@ export function* readArtifactBytes(file: string): Generator<Buffer> {
       closeSync(fd);
     }
   } finally {
+    if (isUseShared) sharedReadBufferState.inUse = false;
     reservation?.release();
   }
 }
