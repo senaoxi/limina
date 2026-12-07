@@ -1,6 +1,9 @@
+import { isNormalizedPosixAbsolutePath } from '#utils/path';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'pathe';
+
+const isWindows = process.platform === 'win32';
 
 export const LIMINA_ARTIFACT_DIR_NAME = '.limina';
 
@@ -43,13 +46,28 @@ export interface ArtifactSafetyMetricsRecorder {
 }
 
 export function normalizeArtifactAbsolutePath(value: string): string {
-  return path.normalize(path.resolve(value));
+  return !isWindows && isNormalizedPosixAbsolutePath(value)
+    ? value
+    : path.normalize(path.resolve(value));
 }
 
 export function isArtifactPathInsideOrEqual(
   parentPath: string,
   childPath: string,
 ): boolean {
+  if (
+    !isWindows &&
+    isNormalizedPosixAbsolutePath(parentPath) &&
+    isNormalizedPosixAbsolutePath(childPath)
+  ) {
+    return (
+      childPath === parentPath ||
+      parentPath === '/' ||
+      (childPath.length > parentPath.length &&
+        childPath.codePointAt(parentPath.length) === 47 &&
+        childPath.startsWith(parentPath))
+    );
+  }
   const relative = path.relative(parentPath, childPath);
   return (
     relative === '' ||
@@ -188,10 +206,56 @@ function assertSafeRelativePath(
   }
 }
 
+function isCleanNormalizedPosixRelativePath(value: string): boolean {
+  const length = value.length;
+  if (length === 0) return false;
+  const first = value.codePointAt(0);
+  if (
+    first === 47 ||
+    value.codePointAt(length - 1) === 47 ||
+    value.includes('\\') ||
+    value.includes('//') ||
+    value.includes(':')
+  )
+    return false;
+  if (first === 46) {
+    if (length === 1) return false;
+    const second = value.codePointAt(1);
+    if (second === 47) return false;
+    if (second === 46 && (length === 2 || value.codePointAt(2) === 47))
+      return false;
+  }
+  let dot = value.indexOf('/.');
+  while (dot !== -1) {
+    const after = value.codePointAt(dot + 2);
+    if (after === undefined || after === 47) return false;
+    if (after === 46) {
+      const third = value.codePointAt(dot + 3);
+      if (third === undefined || third === 47) return false;
+    }
+    dot = value.indexOf('/.', dot + 2);
+  }
+  return true;
+}
+
 export function resolveArtifactNamespaceRelativePath(
   namespace: LiminaArtifactNamespace,
   relativePath: string,
 ): string {
+  assertLiminaArtifactNamespace(namespace);
+  if (
+    !isWindows &&
+    isCleanNormalizedPosixRelativePath(relativePath) &&
+    isNormalizedPosixAbsolutePath(namespace.rootDir)
+  ) {
+    const targetPath =
+      namespace.rootDir === '/'
+        ? `/${relativePath}`
+        : `${namespace.rootDir}/${relativePath}`;
+    if (isArtifactPathInsideOrEqual(namespace.rootDir, targetPath)) {
+      return targetPath;
+    }
+  }
   const normalized = path.normalize(relativePath);
   assertSafeRelativePath(relativePath, normalized);
   const targetPath = normalizeArtifactAbsolutePath(
@@ -205,6 +269,29 @@ export function toArtifactNamespaceRelativePath(
   namespace: LiminaArtifactNamespace,
   targetPath: string,
 ): string {
+  assertLiminaArtifactNamespace(namespace);
+  if (
+    !isWindows &&
+    isNormalizedPosixAbsolutePath(namespace.rootDir) &&
+    isNormalizedPosixAbsolutePath(targetPath)
+  ) {
+    if (targetPath === namespace.rootDir) {
+      throw new ArtifactNamespaceContainmentError(
+        'The artifact namespace root is not a file ownership entry.',
+      );
+    }
+    if (namespace.rootDir === '/') return targetPath.slice(1);
+    if (
+      targetPath.length > namespace.rootDir.length &&
+      targetPath.codePointAt(namespace.rootDir.length) === 47 &&
+      targetPath.startsWith(namespace.rootDir)
+    ) {
+      return targetPath.slice(namespace.rootDir.length + 1);
+    }
+    throw new ArtifactNamespaceContainmentError(
+      `Generated-artifact path escapes the trusted namespace: ${targetPath}.`,
+    );
+  }
   assertArtifactPathLexicallyContained(namespace, targetPath);
   const relativePath = path.relative(
     namespace.rootDir,

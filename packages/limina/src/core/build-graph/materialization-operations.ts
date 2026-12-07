@@ -9,13 +9,14 @@ import {
   type LiminaArtifactNamespace,
   resolveArtifactNamespaceRelativePath,
 } from '../../domain/artifacts/namespace';
-import {
-  type ArtifactChange,
-  type ArtifactPlan,
-  createMaterializationRevision,
-} from '../../domain/artifacts/plan';
+import type { ArtifactChange, ArtifactPlan } from '../../domain/artifacts/plan';
 import { reserveEvidenceBytes } from '../../utils/evidence-budget';
 import { readArtifactBytes } from './artifact-file-bytes';
+import {
+  captureRevisionStampsAndSizes,
+  createMaterializationRevisionFromFiles,
+  recordVerifiedMaterializationRevision,
+} from './materialization-state';
 import type { MaterializeGeneratedArtifactPlanOptions } from './materializer';
 
 function isGeneratedManifestChange(change: ArtifactChange): boolean {
@@ -61,10 +62,7 @@ function assertOwnedPathsContained(
   ownedPaths: readonly string[],
 ): void {
   for (const ownedPath of ownedPaths) {
-    assertArtifactPathLexicallyContained(
-      namespace,
-      resolveArtifactNamespaceRelativePath(namespace, ownedPath),
-    );
+    resolveArtifactNamespaceRelativePath(namespace, ownedPath);
   }
 }
 
@@ -327,36 +325,41 @@ export async function writeTargetArtifacts(options: {
   }
 }
 
-function readDesiredEntries(options: {
-  namespace: LiminaArtifactNamespace;
-  plan: ArtifactPlan;
-  targetArtifacts: Map<string, TargetArtifact>;
-}) {
-  const entries = [];
-  for (const relativePath of options.plan.ownedPaths) {
-    const artifact = options.targetArtifacts.get(relativePath);
-    if (artifact === undefined) {
-      throw new Error(
-        `Generated-artifact plan is missing desired content for ${relativePath}.`,
-      );
-    }
-    const path = resolveArtifactNamespaceRelativePath(
-      options.namespace,
-      relativePath,
-    );
-    const content = { chunks: () => readArtifactBytes(path) };
-    entries.push({ content, path: relativePath });
-  }
-  return entries;
-}
-
 export async function verifyDesiredTree(options: {
   namespace: LiminaArtifactNamespace;
   plan: ArtifactPlan;
   targetArtifacts: Map<string, TargetArtifact>;
 }): Promise<void> {
-  const entries = readDesiredEntries(options);
-  if (createMaterializationRevision(entries) === options.plan.desiredRevision) {
+  const ownedPaths = options.plan.ownedPaths;
+  const absolutePaths: string[] = [];
+  for (const relativePath of ownedPaths) {
+    if (!options.targetArtifacts.has(relativePath)) {
+      throw new Error(
+        `Generated-artifact plan is missing desired content for ${relativePath}.`,
+      );
+    }
+    absolutePaths.push(
+      resolveArtifactNamespaceRelativePath(options.namespace, relativePath),
+    );
+  }
+  const { stamps: beforeStamps, byteLengths } =
+    captureRevisionStampsAndSizes(absolutePaths);
+  const actualRevision = await createMaterializationRevisionFromFiles(
+    ownedPaths.map((relativePath, index) => ({
+      path: relativePath,
+      absolutePath: absolutePaths[index]!,
+      byteLength: byteLengths[index],
+    })),
+    { shouldAllowMissing: false },
+  );
+  if (actualRevision === options.plan.desiredRevision) {
+    recordVerifiedMaterializationRevision(
+      options.namespace,
+      ownedPaths,
+      absolutePaths,
+      beforeStamps,
+      actualRevision,
+    );
     return;
   }
   throw new Error(
