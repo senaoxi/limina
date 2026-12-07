@@ -1,6 +1,6 @@
 import type { AnalysisRead } from '#utils/analysis-input';
-import { normalizeAbsolutePath } from '#utils/path';
-import { realpathSync } from 'node:fs';
+import { hasActivePathBindingReplay } from '#utils/path-binding';
+import { resolvePhysicalPath } from '#utils/physical-file-identity';
 import ts from 'typescript';
 import {
   AnalysisInputDriftError,
@@ -11,6 +11,7 @@ import {
   directoryFingerprint,
   packageManifestState,
   pathBinding,
+  pathBindingHash,
   PathBindingReplay,
 } from './directory-fingerprint';
 import type { EpochInputs } from './epoch-inputs';
@@ -19,6 +20,7 @@ import { inputStat, isRegularFile } from './input-state';
 import type { NativeAnalysisCache } from './native-cache';
 import {
   DirectoryChildrenReplay,
+  hasActiveDirectoryChildrenReplay,
   readMissingChildVersion,
 } from './negative-probe';
 import { typePackageInventory } from './package-inputs';
@@ -42,32 +44,40 @@ export function bindResolutionExecutionInputs(
   environment: readonly InputDependency[] = [],
 ): void {
   const seen = new Set<string>();
-  const bindings = new PathBindingReplay({ reuseLeafBindings: true });
-  const directories = new DirectoryChildrenReplay();
-  directories.run(() => {
-    for (const dependency of contextDependencies(
-      cache,
-      queryIds,
-      environment,
-    )) {
-      if (seen.has(dependency.inputId)) continue;
-      seen.add(dependency.inputId);
-      const { kind, path } = cache.inputs.records[dependency.inputId];
-      const receipt = executionReceipt(
-        kind,
-        path,
-        dependency.expectedVersion,
+  const runInBindings = (operation: () => void): void =>
+    hasActivePathBindingReplay(true)
+      ? operation()
+      : new PathBindingReplay({ reuseLeafBindings: true }).run(operation);
+  const runInDirectories = (operation: () => void): void =>
+    hasActiveDirectoryChildrenReplay()
+      ? operation()
+      : new DirectoryChildrenReplay().run(operation);
+  runInDirectories(() => {
+    runInBindings(() => {
+      for (const dependency of contextDependencies(
         cache,
-      );
-      if (receipt === null) continue;
-      const input = resolutionExecutionInput(
-        dependency.inputId,
-        kind,
-        path,
-        receipt,
-      );
-      bindings.run(() => scope.bindResolution(input, cache.inputs));
-    }
+        queryIds,
+        environment,
+      )) {
+        if (seen.has(dependency.inputId)) continue;
+        seen.add(dependency.inputId);
+        const { kind, path } = cache.inputs.records[dependency.inputId];
+        const receipt = executionReceipt(
+          kind,
+          path,
+          dependency.expectedVersion,
+          cache,
+        );
+        if (receipt === null) continue;
+        const input = resolutionExecutionInput(
+          dependency.inputId,
+          kind,
+          path,
+          receipt,
+        );
+        scope.bindResolution(input, cache.inputs);
+      }
+    });
   });
 }
 
@@ -114,11 +124,7 @@ function executionReceipt(
       return {
         value: version,
         read: () =>
-          analysisHash(
-            inputStat(path)
-              ? normalizeAbsolutePath(realpathSync.native(path))
-              : null,
-          ),
+          analysisHash(inputStat(path) ? resolvePhysicalPath(path) : null),
       };
     }
     case 'manifest': {
@@ -143,7 +149,10 @@ function executionReceipt(
       return { value: version, read: () => directoryFingerprint(path) };
     }
     case 'binding': {
-      return { value: version, read: () => analysisHash(pathBinding(path)) };
+      return {
+        value: version,
+        read: () => pathBindingHash(path, analysisHash),
+      };
     }
     case 'missing-child': {
       return {

@@ -70,8 +70,9 @@ export function retainGraphExecutionInputs(
 
 export async function assertObservedGraphInputsStable(
   graph: PreparedTsconfigGraph,
+  replay?: EpochInputReplay,
 ): Promise<void> {
-  await graphs.get(graph)?.assertStable();
+  await graphs.get(graph)?.assertStable(undefined, replay);
 }
 
 export interface ExecutionInputScope {
@@ -200,7 +201,9 @@ async function validateSelected(
   except?: ReadonlySet<string>,
   replay = new EpochInputReplay(),
 ): Promise<void> {
-  for (const input of inputs) await input.assertStable(except, replay);
+  await replay.runBindings(async () => {
+    for (const input of inputs) await input.assertStable(except, replay);
+  });
 }
 function nativeEntries(graph: PreparedTsconfigGraph) {
   return nativeEvidenceEntries(graph.dependencyAnalysis);

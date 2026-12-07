@@ -4,7 +4,9 @@ import {
   readAnalysisFileDigest,
   readAnalysisInput,
 } from '#utils/analysis-input';
+import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
+import path from 'pathe';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { svelteSourceMembership } from '../../checker/svelte-source-membership';
@@ -18,10 +20,16 @@ import type {
 import type { ImportRecord } from '../import-analysis/records';
 import type { ImportAnalysisContext } from '../import-analysis/types';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
-import { observeNativeHostInputs } from '../typescript-semantic/native-host-inputs';
+import {
+  observeNativeHostInputs,
+  observePhysicalTypeScriptReads,
+} from '../typescript-semantic/native-host-inputs';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
-import { EpochInputs } from './epoch-inputs';
+import {
+  EpochInputs,
+  preparePhysicalTypeScriptContentObservation,
+} from './epoch-inputs';
 import {
   collectFrameworkConfigInputs,
   type FrameworkConfigLoads,
@@ -59,7 +67,10 @@ interface FrameworkInput {
   analysis: ImportAnalysisContext;
 }
 function readContent(file: string): void {
-  readAnalysisInput(file, () => ts.sys.readFile(file), 'typescript-content');
+  preparePhysicalTypeScriptContentObservation(
+    file,
+    configFileStamp(file),
+  ).observe();
 }
 function isFrameworkComponent(file: string): boolean {
   return /\.(?:svelte|astro)$/u.test(file);
@@ -132,20 +143,32 @@ function collectConsumption(
   const execution = input.project.executionConfig;
   const options = execution?.options ?? input.project.options;
   const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
+  const resolverConfigPath = execution?.configPath ?? input.project.configPath;
   let resolutionHost: ts.ModuleResolutionHost | undefined;
+  let resolutionCache: ts.ModuleResolutionCache | undefined;
+  const seenImports = new Set<string>();
   const observeImport = (record: ImportRecord) => {
-    resolutionHost ??= withVirtualResolutionFiles(
-      observedResolutionHost(
-        ts,
-        execution?.configPath ?? input.project.configPath,
-      ),
-      virtualFiles,
-    );
+    const importKey = `${record.filePath}\0${record.specifier}`;
+    if (seenImports.has(importKey)) return;
+    seenImports.add(importKey);
+    if (resolutionHost === undefined) {
+      resolutionHost = withVirtualResolutionFiles(
+        observedResolutionHost(ts, resolverConfigPath),
+        virtualFiles,
+      );
+      resolutionCache = ts.createModuleResolutionCache(
+        path.dirname(resolverConfigPath),
+        (fileName) =>
+          ts.sys.useCaseSensitiveFileNames ? fileName : fileName.toLowerCase(),
+        options,
+      );
+    }
     ts.resolveModuleName(
       record.specifier,
       record.filePath,
       options,
       resolutionHost,
+      resolutionCache,
     );
   };
   const roots = new Set([
@@ -156,7 +179,8 @@ function collectConsumption(
     if ('importRecord' in entry) observeImport(entry.importRecord);
   collectFrameworkClosure(input, roots, observeImport);
   const physicalHost = ts.createCompilerHost(options, true);
-  observeNativeHostInputs(physicalHost);
+  observeNativeHostInputs(physicalHost, true);
+  observePhysicalTypeScriptReads(physicalHost, virtualFiles);
   const host = withVirtualResolutionFiles(physicalHost, virtualFiles);
   const original = host.getSourceFile.bind(host);
   host.getSourceFile = (...arguments_) => {

@@ -1,4 +1,5 @@
 import { configFileStamp } from '#utils/config-file-stamp';
+import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import { preparePhysicalTypeScriptContentObservation } from '../analysis-cache/epoch-inputs';
 import { observePathRead } from '../analysis-cache/physical-probe';
@@ -24,15 +25,13 @@ export function observeNativeHostInputs(
       observePathRead(file, 'realpath', () => realpath(file), reader);
 }
 
-export function observeNativeRootSourceReads(
+export function observePhysicalTypeScriptReads(
   host: ts.CompilerHost,
-  isProjectRoot: (file: string) => boolean,
-  virtualFiles: ReadonlyMap<string, string> | undefined,
+  virtualFiles?: ReadonlyMap<string, string>,
 ): void {
-  const readFile = host.readFile;
+  const readFile = host.readFile.bind(host);
   host.readFile = (file) => {
-    if ((virtualFiles?.size ?? 0) !== 0 || !isProjectRoot(file))
-      return readFile(file);
+    if (virtualFiles?.has(normalizeAbsolutePath(file))) return readFile(file);
     const source = preparePhysicalTypeScriptContentObservation(
       file,
       configFileStamp(file),
@@ -40,6 +39,14 @@ export function observeNativeRootSourceReads(
     source.observe();
     return source.value;
   };
+}
+
+export function observeNativeRootSourceReads(
+  host: ts.CompilerHost,
+  _isProjectRoot: (file: string) => boolean,
+  virtualFiles: ReadonlyMap<string, string> | undefined,
+): void {
+  observePhysicalTypeScriptReads(host, virtualFiles);
 }
 
 function attachDirectoryReads(host: ts.CompilerHost, reader?: object): void {
