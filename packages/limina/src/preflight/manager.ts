@@ -5,6 +5,7 @@ import {
   type CoreAnalysisPhaseObserver,
   createAnalysisProviders,
   type SubscriptionPlan,
+  type WorkspaceValidatedHandoff,
 } from '#core';
 import type {
   GeneratedTsconfigGraphResult,
@@ -39,6 +40,11 @@ import {
   observeGraphRequest,
   recordGraphPreparation,
 } from '../core/build-graph/graph-profile';
+import {
+  type ProducerHandoffContext,
+  readCapturedLockedHandoffs,
+  readProducerDeclarationProofs,
+} from '../core/build-graph/producer-handoff';
 import {
   assertProducerBuildReceipt,
   type ProducerBuildReceipt,
@@ -206,6 +212,11 @@ export class LiminaPreflightManager {
       slot?: PreflightGenerationCache['materializationSlot'];
       clearDiagnostics?: true;
       refreshReason?: 'producer-handoff';
+      producerHandoff?: {
+        shouldContinueAnalysisCache: boolean;
+        providerHandoff?: ProducerHandoffContext;
+        workspaceHandoff?: WorkspaceValidatedHandoff;
+      };
       reason?: string;
     } = {},
   ): void {
@@ -215,9 +226,11 @@ export class LiminaPreflightManager {
     if (options.advance || options.clearDiagnostics)
       this.#frameworkInferenceAmbiguities = undefined;
     if ('cache' in this.#tasks) this.#disposeProviders();
-    this.#evidence.run(() =>
-      this.#analysisCache?.refresh(options.refreshReason),
-    );
+    if (!options.producerHandoff?.shouldContinueAnalysisCache) {
+      this.#evidence.run(() =>
+        this.#analysisCache?.refresh(options.refreshReason),
+      );
+    }
     const analysisCache = this.#analysisCache?.cache;
     if (options.advance) {
       this.#generation += 1;
@@ -237,7 +250,15 @@ export class LiminaPreflightManager {
         this.config,
         this.artifactNamespace,
         this.#profilingMetrics,
-        { analysisCache, subscriptionPlan: this.#subscriptionPlan },
+        {
+          analysisCache,
+          producerHandoff: options.producerHandoff?.providerHandoff,
+          subscriptionPlan: this.#subscriptionPlan,
+          workspace:
+            options.producerHandoff?.workspaceHandoff === undefined
+              ? undefined
+              : { handoff: options.producerHandoff.workspaceHandoff },
+        },
       ),
     );
     this.#tasks = { cache, providers };
@@ -299,6 +320,55 @@ export class LiminaPreflightManager {
         previous.producerMaterializationSlot;
     }
   }
+  async #captureProducerHandoff(receipt: ProducerBuildReceipt): Promise<
+    | {
+        shouldContinueAnalysisCache: boolean;
+        providerHandoff?: ProducerHandoffContext;
+        workspaceHandoff?: WorkspaceValidatedHandoff;
+      }
+    | undefined
+  > {
+    if (
+      this.#usesCustomProviders ||
+      !('cache' in this.#tasks) ||
+      this.getMaterializedProducerGraph() !== receipt.plan ||
+      receipt.plan.dependencyAnalysis?.outcome?.buildAdmission.state !==
+        'admitted'
+    )
+      return undefined;
+    const workspaceHandoff = this.providers.workspace.captureValidatedHandoff();
+    const lockedProjects = readCapturedLockedHandoffs(
+      this.providers.projectDependencies,
+    );
+    const declarationProofs = readProducerDeclarationProofs(receipt.plan);
+    const shouldContinueAnalysisCache =
+      this.#analysisCache !== undefined &&
+      (await this.#analysisCache.tryContinueProducerHandoff());
+    const canReuseVueLocked =
+      this.#analysisCache === undefined || shouldContinueAnalysisCache;
+    const hasProviderHandoff =
+      (lockedProjects?.size ?? 0) > 0 || (declarationProofs?.size ?? 0) > 0;
+    if (
+      !shouldContinueAnalysisCache &&
+      workspaceHandoff === undefined &&
+      !hasProviderHandoff
+    )
+      return undefined;
+    return {
+      shouldContinueAnalysisCache,
+      workspaceHandoff,
+      providerHandoff: hasProviderHandoff
+        ? {
+            lockedProjects:
+              lockedProjects === undefined
+                ? new Map()
+                : new Map(lockedProjects),
+            canReuseVueLocked,
+            declarationProofs: declarationProofs ?? new Map(),
+          }
+        : undefined,
+    };
+  }
   async #prepareConsumerPhase(receipt: ProducerBuildReceipt): Promise<void> {
     const generation = this.run.generation;
     await materializeProducerDeclarationMirrors(
@@ -310,8 +380,16 @@ export class LiminaPreflightManager {
     if (generation !== this.run.generation)
       throw new Error('Consumer preparation generation changed.');
     assertProducerBuildReceipt(receipt);
+    const producerHandoff = await this.#captureProducerHandoff(receipt);
+    this.assertExecutionConfigurationStable();
+    if (generation !== this.run.generation)
+      throw new Error('Consumer preparation generation changed.');
+    assertProducerBuildReceipt(receipt);
     this.#producerReceipt = receipt;
-    this.#replaceProviderGeneration({ refreshReason: 'producer-handoff' });
+    this.#replaceProviderGeneration({
+      refreshReason: 'producer-handoff',
+      producerHandoff,
+    });
   }
   #recordSvelteRoute(hasSvelte: boolean): boolean {
     if (!hasSvelte) this.#svelteRouteExcluded = true;

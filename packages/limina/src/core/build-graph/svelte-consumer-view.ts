@@ -6,6 +6,7 @@ import path from 'pathe';
 import ts from 'typescript';
 import { parseFrameworkProjectConfig } from '../../checker/framework-project-config';
 import { copyVirtualFiles } from '../../domain/artifacts/virtual-files';
+import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import {
   createSvelteSemanticProject,
   parseSvelteConfig,
@@ -17,6 +18,7 @@ import {
   type SvelteSemanticToolchain,
 } from '../svelte-semantic/toolchain';
 import { copyGeneratedFiles } from './artifact-writer';
+import { FileOwnerLookup } from './file-owner-lookup';
 import { readImplicitReferences } from './generated/config-readers';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import {
@@ -182,9 +184,10 @@ Install a staged execution view without changing source ownership or roots.
 export function projectSvelteConsumerConfigs(
   state: GeneratedGraphPreparationState,
   config: ResolvedLiminaInputs,
-): void {
+  options?: { projectDependencyCaches?: ProjectDependencyCaches },
+): { changed: boolean } {
   const view = state.svelteConsumerView;
-  if (view === undefined) return;
+  if (view === undefined) return { changed: false };
   const projects = (
     state.primaryProjectsByChecker.get('svelte-check') ?? []
   ).filter(requiresLocalProjection);
@@ -230,6 +233,51 @@ export function projectSvelteConsumerConfigs(
       .filter((edge) => edge.kind === 'framework-schedule')
       .map((edge) => edge.fromConfigPath),
   );
+  if (options?.projectDependencyCaches !== undefined && checks.length > 0) {
+    const ownerLookup = new FileOwnerLookup(
+      state.governedSourcesByChecker
+        .values()
+        .toArray()
+        .flat()
+        .map((unit) => ({
+          configPath: unit.configPath,
+          fileNames: unit.ownedFileNames,
+        })),
+    );
+    const eligibleConsumers = new Set(
+      checks
+        .filter(({ project }) => !project.options.noResolve)
+        .map(({ project }) => project.configPath),
+    );
+    const referenceFacts =
+      options.projectDependencyCaches.referenceFacts?.values() ?? [];
+    for (const entry of referenceFacts) {
+      for (const dependency of entry.facts.dependencies) {
+        if (
+          dependency.targetKind !== 'source' ||
+          dependency.importRecord.kind === 'module-augmentation' ||
+          dependency.importRecord.kind === 'require-resolve' ||
+          /\.vue$/iu.test(dependency.resolvedFilePath)
+        )
+          continue;
+        const consumerOwners =
+          ownerLookup.get(dependency.importRecord.filePath) ?? [];
+        if (
+          consumerOwners.length !== 1 ||
+          consumerOwners[0] === undefined ||
+          !eligibleConsumers.has(consumerOwners[0])
+        )
+          continue;
+        const targetOwners = ownerLookup.get(dependency.resolvedFilePath) ?? [];
+        if (
+          targetOwners.length === 1 &&
+          targetOwners[0] !== undefined &&
+          targetOwners[0] !== consumerOwners[0]
+        )
+          sourceConsumers.add(consumerOwners[0]);
+      }
+    }
+  }
   let nextFiles: Map<string, string> | undefined;
   for (const { project, source, check, references, original } of checks) {
     const roots = [
@@ -266,7 +314,7 @@ export function projectSvelteConsumerConfigs(
       if (capability.family === 'svelte')
         capability.executionConfigPath = check;
   }
-  if (nextFiles === undefined) return;
+  if (nextFiles === undefined) return { changed: false };
   // Both provisional and final checker views retain their independently observed bytes.
   view.files = nextFiles;
   const virtualFiles = config.virtualFiles?.size
@@ -310,4 +358,5 @@ export function projectSvelteConsumerConfigs(
       svelteOptions: svelteSemanticOptions(parsed.raw.svelteOptions),
     });
   }
+  return { changed: true };
 }

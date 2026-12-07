@@ -1,6 +1,8 @@
+import { clonePlainValue } from '#utils/values';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { currentEvidenceSpool } from '../analysis-cache/evidence-scope';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import { clearProducerLockedHandoffs } from '../build-graph/producer-handoff';
 import type { SubscriptionPlan } from '../facts/subscription';
 import { cloneTypeEvidence } from '../framework-semantic/prepared-dependency';
 import type { ImportRecord } from '../import-analysis/records';
@@ -69,6 +71,7 @@ export function releaseProjectDependencyMemos(
   caches.typeScriptSemanticFactsCache.clear();
   caches.nativeContextsByConfig?.clear();
   caches.runtimeSourceResolvers?.clear();
+  clearProducerLockedHandoffs(caches);
 }
 
 export function cloneProjectDependencyCollection(
@@ -80,23 +83,23 @@ export function cloneProjectDependencyCollection(
     declarationClosure:
       collection.declarationClosure === undefined
         ? undefined
-        : structuredClone(collection.declarationClosure),
+        : clonePlainValue(collection.declarationClosure),
     referenceInputs:
       collection.referenceInputs === undefined
         ? undefined
-        : structuredClone(collection.referenceInputs),
+        : clonePlainValue(collection.referenceInputs),
     dependencies: collection.dependencies.map((dependency) => ({
       ...dependency,
       evidence: cloneDependencyEvidence(dependency.evidence),
       nativeFact:
         dependency.nativeFact === undefined
           ? undefined
-          : structuredClone(dependency.nativeFact),
+          : clonePlainValue(dependency.nativeFact),
       referenceRequirement:
         dependency.referenceRequirement === null
           ? null
           : { ...dependency.referenceRequirement },
-      importRecord: structuredClone(dependency.importRecord),
+      importRecord: clonePlainValue(dependency.importRecord),
       typeEvidence: cloneTypeEvidence(dependency.typeEvidence),
     })),
     failures: collection.failures.map((failure) => ({
@@ -107,7 +110,7 @@ export function cloneProjectDependencyCollection(
       importRecord:
         failure.importRecord === undefined
           ? undefined
-          : structuredClone(failure.importRecord),
+          : clonePlainValue(failure.importRecord),
     })),
     observations: collection.observations.map(cloneObservation),
   };
@@ -120,18 +123,18 @@ export function cloneProjectDependencyPreparation(
     declarationClosure:
       preparation.declarationClosure === undefined
         ? undefined
-        : structuredClone(preparation.declarationClosure),
+        : clonePlainValue(preparation.declarationClosure),
     directSourceRecords: preparation.directSourceRecords.map((record) =>
-      structuredClone(record),
+      clonePlainValue(record),
     ),
     facts: preparation.facts.map((fact) => ({
       ...fact,
       compilationObligation:
         fact.compilationObligation === undefined
           ? undefined
-          : structuredClone(fact.compilationObligation),
-      importRecord: structuredClone(fact.importRecord),
-      target: fact.target === null ? null : structuredClone(fact.target),
+          : clonePlainValue(fact.compilationObligation),
+      importRecord: clonePlainValue(fact.importRecord),
+      target: fact.target === null ? null : clonePlainValue(fact.target),
       typeEvidence: cloneTypeEvidence(fact.typeEvidence),
       typeEvidenceOrigin:
         fact.typeEvidenceOrigin === undefined
@@ -146,7 +149,7 @@ export function cloneProjectDependencyPreparation(
       importRecord:
         failure.importRecord === undefined
           ? undefined
-          : structuredClone(failure.importRecord),
+          : clonePlainValue(failure.importRecord),
     })),
     observations: preparation.observations.map(cloneObservation),
     ready: preparation.ready,

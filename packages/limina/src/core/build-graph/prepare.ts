@@ -163,7 +163,9 @@ async function prepareGraphInScope(
         options.producerBuildReceipt,
         config.rootDir,
       );
-      projectSvelteConsumerConfigs(state, config);
+      projectSvelteConsumerConfigs(state, config, {
+        projectDependencyCaches,
+      });
     }
     completePreparedGraph(isAnalysisOnly, {
       activatedRegions,
@@ -175,52 +177,54 @@ async function prepareGraphInScope(
       state,
     });
     if (state.svelteConsumerView !== undefined) {
-      const first = state.dependencyEdges.filter(
-        (edge) => edge.fromChecker === 'svelte-check',
-      );
-      projectSvelteConsumerConfigs(state, config);
-      const inferCheckerReferences = createReferenceInference({
-        activatedRegions,
-        config,
-        importAnalysisContext,
-        ownerGovernedSources: state.governedSourcesByChecker
-          .values()
-          .toArray()
-          .flat(),
-        ownerProjects: state.projectsByChecker.values().toArray().flat(),
-        projectDependencyCaches,
-        svelteConsumerView: state.svelteConsumerView,
-      });
-      const confirmed = inferCheckerReferences({
-        governedSources:
-          state.governedSourcesByChecker.get('svelte-check') ?? [],
-        primaryProjects:
-          state.primaryProjectsByChecker.get('svelte-check') ?? [],
-        projects: state.projectsByChecker.get('svelte-check') ?? [],
-      });
-      const identity = (edges: typeof first) =>
-        JSON.stringify(
-          [
-            ...new Set(
-              edges.map((edge) =>
-                JSON.stringify([edge.fromConfigPath, edge.toConfigPath]),
+      const { changed } = projectSvelteConsumerConfigs(state, config);
+      if (changed) {
+        const first = state.dependencyEdges.filter(
+          (edge) => edge.fromChecker === 'svelte-check',
+        );
+        const inferCheckerReferences = createReferenceInference({
+          activatedRegions,
+          config,
+          importAnalysisContext,
+          ownerGovernedSources: state.governedSourcesByChecker
+            .values()
+            .toArray()
+            .flat(),
+          ownerProjects: state.projectsByChecker.values().toArray().flat(),
+          projectDependencyCaches,
+          svelteConsumerView: state.svelteConsumerView,
+        });
+        const confirmed = inferCheckerReferences({
+          governedSources:
+            state.governedSourcesByChecker.get('svelte-check') ?? [],
+          primaryProjects:
+            state.primaryProjectsByChecker.get('svelte-check') ?? [],
+          projects: state.projectsByChecker.get('svelte-check') ?? [],
+        });
+        const identity = (edges: typeof first) =>
+          JSON.stringify(
+            [
+              ...new Set(
+                edges.map((edge) =>
+                  JSON.stringify([edge.fromConfigPath, edge.toConfigPath]),
+                ),
               ),
-            ),
-          ].sort(compareCodeUnits),
-        );
-      if (
-        confirmed.problems.length > 0 ||
-        identity(first) !== identity(confirmed.dependencyEdges)
-      )
-        throw new Error(
-          `Final Svelte execution view changes consumer bindings: ${confirmed.problems.join('\n')}\nCandidate: ${JSON.stringify(first)}\nFinal: ${JSON.stringify(confirmed.dependencyEdges)}`,
-        );
-      state.dependencyEdges = [
-        ...state.dependencyEdges.filter(
-          (edge) => edge.fromChecker !== 'svelte-check',
-        ),
-        ...confirmed.dependencyEdges,
-      ];
+            ].sort(compareCodeUnits),
+          );
+        if (
+          confirmed.problems.length > 0 ||
+          identity(first) !== identity(confirmed.dependencyEdges)
+        )
+          throw new Error(
+            `Final Svelte execution view changes consumer bindings: ${confirmed.problems.join('\n')}\nCandidate: ${JSON.stringify(first)}\nFinal: ${JSON.stringify(confirmed.dependencyEdges)}`,
+          );
+        state.dependencyEdges = [
+          ...state.dependencyEdges.filter(
+            (edge) => edge.fromChecker !== 'svelte-check',
+          ),
+          ...confirmed.dependencyEdges,
+        ];
+      }
     }
     const result = await finishPreparedGraph({
       isAnalysisOnly,

@@ -29,6 +29,11 @@ import { createModuleProjectionCache } from './module-projection';
 import { markPublishedNativeAnalysis } from './native-analysis-evidence';
 import { observeOutputProjections } from './observe-output-projections';
 import type { createGeneratedGraphPreparationState } from './prepare-state';
+import {
+  activeProducerHandoff,
+  type ProducerDeclarationTargetProof,
+  recordProducerDeclarationProofs,
+} from './producer-handoff';
 import { assertProducerBuildReceipt } from './producer-receipt';
 import { validateStagedReferences } from './reference-validation';
 import { sourceCompletenessSeal } from './source-completeness-seal';
@@ -99,6 +104,14 @@ export async function finishPreparedGraph(input: {
     moduleProjectionCache,
   );
   const observer = currentProfile();
+  const capturedDeclarationProofs =
+    state.purpose === 'producer-build'
+      ? new Map<string, ProducerDeclarationTargetProof>()
+      : undefined;
+  const handoffDeclarationProofs =
+    state.purpose === 'complete'
+      ? activeProducerHandoff(projectDependencyCaches)?.declarationProofs
+      : undefined;
   const vueExecutionReceipts = await observeAsyncWork(
     observer,
     'graph.validate.declaration-contexts',
@@ -107,6 +120,10 @@ export async function finishPreparedGraph(input: {
         state,
         projectDependencyCaches.metrics,
         moduleProjectionCache,
+        {
+          handoffProofs: handoffDeclarationProofs,
+          captureProofs: capturedDeclarationProofs,
+        },
       ),
   );
   const run = coreCollectionRun(projectDependencyCaches);
@@ -140,6 +157,11 @@ export async function finishPreparedGraph(input: {
   result.dependencyAnalysis = state.dependencyAnalysis;
   result.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
   retainVueExecutionReceipts(result, vueExecutionReceipts);
+  if (
+    capturedDeclarationProofs !== undefined &&
+    state.dependencyAnalysis.declarationValidation?.state === 'admitted'
+  )
+    recordProducerDeclarationProofs(result, capturedDeclarationProofs);
   observeWork(observer, 'graph.validate.reference-bindings', () =>
     assertGeneratedReferenceBinding(result, config),
   );

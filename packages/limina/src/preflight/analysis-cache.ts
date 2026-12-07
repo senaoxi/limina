@@ -245,6 +245,28 @@ export class AnalysisCacheController {
     this.#analyzed = false;
   }
 
+  /**
+  Keep the current analysis epoch across a producer handoff when zero observed
+  inputs drifted after producer builds and declaration mirror publication.
+  */
+  async tryContinueProducerHandoff(): Promise<boolean> {
+    this.assertConfigurationStable();
+    if (!this.#analyzed) return false;
+    const epoch = this.cache;
+    try {
+      await epoch.epoch.assertStable();
+      epoch.inputs.assertStable();
+    } catch (error) {
+      if (error instanceof AnalysisInputDriftError) return false;
+      throw error;
+    }
+    this.#assertEpoch(epoch);
+    this.assertConfigurationStable();
+    this.#managedOutputs.clear();
+    this.#analyzed = false;
+    return true;
+  }
+
   assertConfigurationStable(): void {
     this.#configuration.assertStable();
     this.#tools.assertStable();
