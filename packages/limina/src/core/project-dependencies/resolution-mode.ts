@@ -109,9 +109,13 @@ function semanticResolutionMode(options: {
   importRecord: DirectSourceDependency['importRecord'];
   request: ProjectDependencyRequest;
 }): ts.ResolutionMode {
-  return options.request.typeScriptSemanticContext?.resolveImportRecord(
-    options.importRecord,
-  ).resolutionMode;
+  const context = options.request.typeScriptSemanticContext;
+  return context === undefined
+    ? undefined
+    : (
+        context.readImportResolution?.(options.importRecord) ??
+        context.resolveImportRecord(options.importRecord)
+      ).resolutionMode;
 }
 
 function formatTypeScriptResolutionMode(

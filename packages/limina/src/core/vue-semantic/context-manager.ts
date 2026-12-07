@@ -197,6 +197,15 @@ export class VueSemanticContextManager {
       : this.analysisCache.vue.query(query);
   }
 
+  readQuery<K extends VueQueryKind>(
+    query: VueQuery<K>,
+  ): VueQueryResults[K] | undefined {
+    this.#assertActive();
+    return this.analysisCache === undefined
+      ? query.collect()
+      : this.analysisCache.vue.readQuery(query);
+  }
+
   release(identity: VueProjectSemanticIdentity): void {
     this.#assertActive();
     if (!isOwnsActiveIdentity(identity)) return;

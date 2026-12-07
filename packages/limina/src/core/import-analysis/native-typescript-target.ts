@@ -27,8 +27,9 @@ export function resolveNativeTypeScriptTarget(options: {
   if (semanticContext === undefined) {
     return resolveTypeScriptResult(options.dependencies, options.request);
   }
-  const target = semanticContext.resolveImportRecord(
-    options.importRecord,
+  const target = (
+    semanticContext.readImportResolution?.(options.importRecord) ??
+    semanticContext.resolveImportRecord(options.importRecord)
   ).target;
   return target === null ? resolveCheckerSourceTarget(options.request) : target;
 }

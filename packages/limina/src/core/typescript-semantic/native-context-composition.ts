@@ -153,14 +153,17 @@ function collectRows(
   );
   const records = new Map(
     inventory.members.flatMap((file) =>
-      context.getImportRecords(file).map((record) => {
-        const { nativeEvidence, resolution } =
-          context.getDependencyFact(record);
-        return [
-          nativeEvidence!.requestId,
-          { record, origin: resolution.target?.resolutionOrigin },
-        ] as const;
-      }),
+      (context.readImportRecords?.(file) ?? context.getImportRecords(file)).map(
+        (record) => {
+          const { nativeEvidence, resolution } =
+            context.readDependencyFact?.(record) ??
+            context.getDependencyFact(record);
+          return [
+            nativeEvidence!.requestId,
+            { record, origin: resolution.target?.resolutionOrigin },
+          ] as const;
+        },
+      ),
     ),
   );
   const rows: NativeObservationRow[] = [];

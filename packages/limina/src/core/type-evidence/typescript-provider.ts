@@ -87,7 +87,9 @@ export function createTypeScriptTypeEvidenceProvider(options: {
       return collectNativeProviderEvidence({
         context,
         record: importRecord,
-        resolution: context.resolveImportRecord(importRecord),
+        resolution:
+          context.readImportResolution?.(importRecord) ??
+          context.resolveImportRecord(importRecord),
         tsModule: ts,
         getAmbientEvidence: memoizedNativeAmbientEvidence(options.cache),
       });

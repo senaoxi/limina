@@ -1,4 +1,3 @@
-import { clonePlainValue } from '#utils/values';
 import type { DeclarationClosure } from '../typescript-semantic/declaration-closure';
 import { createImportRecordIdentity } from '../typescript-semantic/import-record';
 import type {
@@ -6,6 +5,12 @@ import type {
   ProjectDependencyRequest,
 } from './contracts';
 import { createProjectDependencyFailure } from './failure';
+
+function appendItems<T>(target: T[], items: readonly T[]): void {
+  for (const item of items) {
+    target.push(item);
+  }
+}
 
 export function addDeclarationProjection(
   collection: ProjectDependencyCollection,
@@ -30,21 +35,29 @@ function mergeProjection(
   closure: DeclarationClosure,
 ): void {
   const previous = collection.declarationClosure;
-  if (previous === undefined)
-    collection.declarationClosure = clonePlainValue(closure);
-  else {
+  if (previous === undefined) {
+    collection.declarationClosure = {
+      consumer: closure.consumer,
+      entryStates: [...closure.entryStates],
+      entries: [...closure.entries],
+      links: [...closure.links],
+      records: [...closure.records],
+      requirements: [...closure.requirements],
+      incomplete: [...closure.incomplete],
+    };
+  } else {
     const offset = previous.entries.length;
-    previous.entryStates.push(...clonePlainValue(closure.entryStates));
-    previous.entries.push(...clonePlainValue(closure.entries));
-    previous.links.push(
-      ...closure.links.map((link) => ({
-        ...clonePlainValue(link),
+    appendItems(previous.entryStates, closure.entryStates);
+    appendItems(previous.entries, closure.entries);
+    for (const link of closure.links) {
+      previous.links.push({
+        ...link,
         entry: link.entry + offset,
-      })),
-    );
-    previous.records.push(...clonePlainValue(closure.records));
-    previous.requirements.push(...clonePlainValue(closure.requirements));
-    previous.incomplete.push(...clonePlainValue(closure.incomplete));
+      });
+    }
+    appendItems(previous.records, closure.records);
+    appendItems(previous.requirements, closure.requirements);
+    appendItems(previous.incomplete, closure.incomplete);
   }
 }
 

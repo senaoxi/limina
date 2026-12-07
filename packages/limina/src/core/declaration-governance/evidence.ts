@@ -6,7 +6,8 @@ import { createRequire } from 'node:module';
 import type { DeclarationCompilationEvidence } from '../../domain/analysis/declaration-governance';
 import type { NativeFileIdentity } from '../../domain/analysis/native-coverage';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
-import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
+import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
+import { isDecodedRecord } from '../analysis-cache/record-table';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import type {
   ProjectDependencyCollection,
@@ -45,6 +46,24 @@ export function nativeDeclarationObservations(
   );
 }
 
+const vueRequestIdCache = new WeakMap<
+  object,
+  { readonly identityId: string; readonly digest: string }
+>();
+
+function vueRequestId(identityId: string, item: object): string {
+  if (isDecodedRecord(item)) {
+    const cached = vueRequestIdCache.get(item);
+    if (cached !== undefined && cached.identityId === identityId) {
+      return cached.digest;
+    }
+    const digest = nativeFingerprint([identityId, item]);
+    vueRequestIdCache.set(item, { identityId, digest });
+    return digest;
+  }
+  return nativeFingerprint([identityId, item]);
+}
+
 export function nativeDeclarationEvidence(
   snapshot: NativeEvidenceSnapshot,
   checker = 'tsc',
@@ -58,7 +77,7 @@ export function nativeDeclarationEvidence(
       resolution,
     ]),
   );
-  return freezeNativeData({
+  return freezeOwnedNativeData({
     version: 5,
     authority: {
       checker,
@@ -122,13 +141,15 @@ export function collectDeclarationCompilationEvidence(
   const buildEvidence = (): DeclarationCompilationEvidence =>
     withNativeFingerprintRecords(() => {
       const requestIds = inventory.requests.map((item) =>
-        nativeFingerprint([identity.id, item]),
+        vueRequestId(identity.id, item),
       );
       const targetIdentities = new Map<string, NativeFileIdentity>();
       const targetIdentity = (target: string): NativeFileIdentity => {
         const cached = targetIdentities.get(target);
         if (cached !== undefined) return cached;
-        const observed = observeNativeFileIdentity(target, index.inputVersion);
+        const observed = freezeOwnedNativeData(
+          observeNativeFileIdentity(target, index.inputVersion),
+        );
         targetIdentities.set(target, observed);
         return observed;
       };
@@ -173,7 +194,7 @@ export function collectDeclarationCompilationEvidence(
           requestIds: [requestId],
         });
       }
-      return freezeNativeData({
+      return freezeOwnedNativeData({
         version: 5,
         authority: {
           checker: request.context.analysisChecker ?? 'vue-tsc',

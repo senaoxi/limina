@@ -7,8 +7,22 @@ import type ts from 'typescript';
 import type { NativeFileIdentity } from '../../domain/analysis/native-coverage';
 import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { observePathRead } from '../analysis-cache/physical-probe';
+import {
+  isDecodedRecord,
+  isRecordTableData,
+} from '../analysis-cache/record-table';
 
 const fingerprints = new WeakMap<object, string>();
+
+function isImmutableFingerprintData(value: unknown): value is object {
+  return (
+    isPublishedNativeData(value) ||
+    isRecordTableData(value) ||
+    (isDecodedRecord(value) &&
+      !(value instanceof Map) &&
+      !(value instanceof Set))
+  );
+}
 
 interface FingerprintRecordScope {
   readonly digests: WeakMap<object, string>;
@@ -30,7 +44,7 @@ export function nativeFingerprint(value: unknown): string {
   if (typeof value === 'string') return analysisHash(value);
   // Schema decoding may change object insertion order; ordered roots/references
   // still retain array order. A proof identity must survive a JSON round trip.
-  const isImmutable = isPublishedNativeData(value);
+  const isImmutable = isImmutableFingerprintData(value);
   const previous = isImmutable ? fingerprints.get(value) : undefined;
   if (previous !== undefined) return previous;
   const scope = recordScopes.at(-1);
@@ -148,7 +162,8 @@ function canonicalizeRecord(
   const keys = Object.keys(record);
   const isSorted = keys.length <= 1 || hasSortedKeys(keys);
   if (!isSorted) keys.sort(compareCodeUnits);
-  let isDeepFrozen = isPublishedNativeData(record) || Object.isFrozen(record);
+  let isDeepFrozen =
+    isImmutableFingerprintData(record) || Object.isFrozen(record);
   let copy: Record<string, unknown> | undefined = isSorted ? undefined : {};
   for (const key of keys) {
     const item = record[key];

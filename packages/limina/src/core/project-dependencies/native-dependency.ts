@@ -15,14 +15,17 @@ export function getDirectNativeFact(options: {
   if (context === undefined) return undefined;
   return options.request.purpose === 'runtime-source'
     ? matchNativeRuntimeFact(context, options.importRecord)
-    : context.getDependencyFact(options.importRecord);
+    : (context.readDependencyFact?.(options.importRecord) ??
+        context.getDependencyFact(options.importRecord));
 }
 
 export function matchNativeRuntimeFact(
   context: TypeScriptSemanticDependencyContext,
   record: ImportRecord,
 ): NativeDependencyFact | undefined {
-  const matched = context.findDependencyFact?.(record);
+  const matched =
+    context.findReadonlyDependencyFact?.(record) ??
+    context.findDependencyFact?.(record);
   const requestId = matched?.nativeEvidence?.requestId;
   if (matched === undefined || requestId === undefined) return undefined;
   if (matched.resolution.target === null && isModuleImportRecord(record)) {

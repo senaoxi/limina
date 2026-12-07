@@ -127,7 +127,10 @@ function resolveNonAstroPair(options: {
       typescript:
         semanticContext === undefined
           ? resolveTypeScriptResult(options.dependencies, options.request)
-          : semanticContext.resolveImportRecord(options.importRecord).target,
+          : (
+              semanticContext.readImportResolution?.(options.importRecord) ??
+              semanticContext.resolveImportRecord(options.importRecord)
+            ).target,
     };
   }
   return resolveVueSemanticPair({
