@@ -9,10 +9,16 @@ import { isPublishedNativeData } from '../../domain/analysis/native-evidence-fre
 import { observePathRead } from '../analysis-cache/physical-probe';
 
 const fingerprints = new WeakMap<object, string>();
-const recordScopes: WeakMap<object, Record<string, unknown>>[] = [];
+
+interface FingerprintRecordScope {
+  readonly digests: WeakMap<object, string>;
+  readonly canonical: WeakMap<object, unknown>;
+}
+
+const recordScopes: FingerprintRecordScope[] = [];
 
 export function withNativeFingerprintRecords<T>(collect: () => T): T {
-  recordScopes.push(new WeakMap());
+  recordScopes.push({ digests: new WeakMap(), canonical: new WeakMap() });
   try {
     return collect();
   } finally {
@@ -27,10 +33,23 @@ export function nativeFingerprint(value: unknown): string {
   const isImmutable = isPublishedNativeData(value);
   const previous = isImmutable ? fingerprints.get(value) : undefined;
   if (previous !== undefined) return previous;
+  const scope = recordScopes.at(-1);
+  const isObject = value !== null && typeof value === 'object';
+  if (scope !== undefined && isObject && Object.isFrozen(value)) {
+    const scoped = scope.digests.get(value);
+    if (scoped !== undefined) return scoped;
+  }
+  const canonical = canonicalizeForJson(value, scope?.canonical);
   const fingerprint = createHash('sha256')
-    .update(JSON.stringify(value, canonicalFields))
+    .update(
+      canonical.isCanonical
+        ? JSON.stringify(canonical.value)
+        : JSON.stringify(value, canonicalFields),
+    )
     .digest('hex');
   if (isImmutable) fingerprints.set(value, fingerprint);
+  else if (scope !== undefined && isObject && canonical.isDeepFrozen)
+    scope.digests.set(value, fingerprint);
   return fingerprint;
 }
 
@@ -52,20 +71,122 @@ export function nativeSourceTextVersion(
   return version;
 }
 
+function hasSortedKeys(keys: readonly string[]): boolean {
+  for (let index = 1; index < keys.length; index += 1) {
+    if (keys[index - 1]! > keys[index]!) return false;
+  }
+  return true;
+}
+
 function canonicalFields(_key: string, value: unknown): unknown {
   if (!isRecord(value)) return value;
-  const records = recordScopes.at(-1);
-  const canReuse = records !== undefined && isPublishedNativeData(value);
-  const previous = canReuse ? records.get(value) : undefined;
-  if (previous !== undefined) return previous;
-  const ordered = Object.fromEntries(
-    Object.entries(value).sort(([left], [right]) =>
-      compareCodeUnits(left, right),
-    ),
-  );
-  // Shared nested proofs can occur beneath different (uncached) wrapper arrays.
-  if (canReuse) records.set(value, ordered);
+  const keys = Object.keys(value);
+  if (keys.length <= 1 || hasSortedKeys(keys)) return value;
+  keys.sort(compareCodeUnits);
+  const ordered: Record<string, unknown> = {};
+  for (const key of keys) ordered[key] = value[key];
   return ordered;
+}
+
+interface CanonicalPrepareResult {
+  readonly isCanonical: boolean;
+  readonly isDeepFrozen: boolean;
+  readonly value: unknown;
+}
+
+const PRIMITIVE_RESULT = (value: unknown): CanonicalPrepareResult => ({
+  isCanonical: true,
+  isDeepFrozen: true,
+  value,
+});
+
+function canonicalizeArray(
+  items: readonly unknown[],
+  cache: WeakMap<object, unknown> | undefined,
+): CanonicalPrepareResult {
+  const length = items.length;
+  let isDeepFrozen = Object.isFrozen(items);
+  let copy: unknown[] | undefined;
+  for (let index = 0; index < length; index += 1) {
+    const item = items[index];
+    if (item === null || typeof item !== 'object') {
+      if (copy !== undefined) copy[index] = item;
+      continue;
+    }
+    const child = canonicalizeForJson(item, cache);
+    if (!child.isCanonical) return child;
+    if (!child.isDeepFrozen) isDeepFrozen = false;
+    if (child.value !== item) {
+      copy ??= items.slice();
+      copy[index] = child.value;
+    } else if (copy !== undefined) {
+      copy[index] = item;
+    }
+  }
+  const result = copy ?? items;
+  if (cache !== undefined && isDeepFrozen) cache.set(items, result);
+  return { isCanonical: true, isDeepFrozen, value: result };
+}
+
+function copyRecordPrefix(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+  stopKey: string,
+): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const prior of keys) {
+    if (prior === stopKey) break;
+    copy[prior] = record[prior];
+  }
+  return copy;
+}
+
+function canonicalizeRecord(
+  record: Record<string, unknown>,
+  cache: WeakMap<object, unknown> | undefined,
+): CanonicalPrepareResult {
+  const keys = Object.keys(record);
+  const isSorted = keys.length <= 1 || hasSortedKeys(keys);
+  if (!isSorted) keys.sort(compareCodeUnits);
+  let isDeepFrozen = isPublishedNativeData(record) || Object.isFrozen(record);
+  let copy: Record<string, unknown> | undefined = isSorted ? undefined : {};
+  for (const key of keys) {
+    const item = record[key];
+    if (item === null || typeof item !== 'object') {
+      if (copy !== undefined) copy[key] = item;
+      continue;
+    }
+    const child = canonicalizeForJson(item, cache);
+    if (!child.isCanonical) return child;
+    if (!child.isDeepFrozen) isDeepFrozen = false;
+    if (copy === undefined && child.value !== item) {
+      copy = copyRecordPrefix(record, keys, key);
+    }
+    if (copy !== undefined) copy[key] = child.value;
+  }
+  const result = copy ?? record;
+  if (cache !== undefined && isDeepFrozen) cache.set(record, result);
+  return { isCanonical: true, isDeepFrozen, value: result };
+}
+
+function canonicalizeForJson(
+  value: unknown,
+  cache: WeakMap<object, unknown> | undefined,
+): CanonicalPrepareResult {
+  if (value === null || typeof value !== 'object')
+    return PRIMITIVE_RESULT(value);
+  const object = value as object;
+  if (typeof (object as { toJSON?: unknown }).toJSON === 'function')
+    return { isCanonical: false, isDeepFrozen: false, value };
+  if (cache !== undefined && cache.has(object))
+    return {
+      isCanonical: true,
+      isDeepFrozen: true,
+      value: cache.get(object),
+    };
+  return Array.isArray(object)
+    ? canonicalizeArray(object, cache)
+    : canonicalizeRecord(object as Record<string, unknown>, cache);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

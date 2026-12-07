@@ -153,7 +153,11 @@ export function readAnalysisInput<T>(
   return value;
 }
 
-export function readAnalysisFileDigest(path: string, bytes?: Buffer): string {
+export function readAnalysisFileDigest(
+  path: string,
+  bytes?: Buffer,
+  stamped?: string,
+): string {
   const read = () => digestFile(path).hash;
   const shouldObserve = observations.getStore() !== undefined;
   const before =
@@ -163,9 +167,11 @@ export function readAnalysisFileDigest(path: string, bytes?: Buffer): string {
       ? read()
       : createHash('sha256').update(bytes).digest('hex');
   const configStamp =
-    before !== undefined && before === configFileStamp(path)
-      ? before
-      : undefined;
+    bytes === undefined
+      ? before !== undefined && before === configFileStamp(path)
+        ? before
+        : undefined
+      : stamped;
   observeAnalysisRead({
     path,
     descriptor: { kind: 'file-digest', path },
@@ -202,6 +208,7 @@ export function readTypeScriptConfigInput(
 export function readTypeScriptContentInput(
   path: string,
   system: { readFile(path: string): string | undefined },
+  isPhysical = false,
 ): string | undefined {
   if (observations.getStore() === undefined) return system.readFile(path);
   const read = () => system.readFile(path);
@@ -210,7 +217,7 @@ export function readTypeScriptContentInput(
     key: JSON.stringify(['typescript-content', path]),
     path,
     descriptor: { kind: 'typescript-content', path },
-    replayReader: system,
+    ...(!isPhysical && { replayReader: system }),
     value,
     read,
   });

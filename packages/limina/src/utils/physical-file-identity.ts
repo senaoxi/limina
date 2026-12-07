@@ -1,7 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'pathe';
-import { normalizeAbsolutePath } from './path';
+import {
+  normalizeAbsolutePath,
+  normalizedBaseName,
+  normalizedJoinChild,
+  normalizedParentDirectory,
+} from './path';
 
 export type PhysicalFileIdentity =
   | {
@@ -14,42 +19,145 @@ export type PhysicalFileIdentity =
     }
   | { state: 'unavailable'; reason: string };
 
+export interface PhysicalDirectoryListing {
+  readonly isDir: boolean;
+  readonly names: ReadonlySet<string>;
+  foldedNames?: ReadonlySet<string>;
+}
+
 interface PhysicalRound {
+  readonly reuseAbsentListings: boolean;
+  paths: Map<string, string>;
+  parentHits: Map<string, number>;
   parents: Map<string, string>;
-  names: Map<string, ReadonlySet<string> | null>;
+  listings: Map<string, PhysicalDirectoryListing | null>;
   identities: Map<string, PhysicalFileIdentity>;
 }
 const physicalRounds = new AsyncLocalStorage<PhysicalRound>();
+const PARENT_AMORTIZE_THRESHOLD = 8;
+const emptyDirectoryNames: ReadonlySet<string> = new Set();
+
+function isMissingDirectoryError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function isAsciiName(name: string): boolean {
+  for (let index = 0; index < name.length; index += 1) {
+    if (name.codePointAt(index)! >= 0x80) return false;
+  }
+  return true;
+}
+
+function foldDirectoryName(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
+function ensureFoldedNames(
+  listing: PhysicalDirectoryListing,
+): ReadonlySet<string> {
+  if (listing.foldedNames !== undefined) return listing.foldedNames;
+  const folded = new Set<string>();
+  for (const name of listing.names) folded.add(foldDirectoryName(name));
+  listing.foldedNames = folded;
+  return folded;
+}
 
 /**
 Only an explicit read-only replay owns these observations.
 */
 export class PhysicalFileReplay {
-  readonly #round: PhysicalRound = {
-    parents: new Map(),
-    names: new Map(),
-    identities: new Map(),
-  };
+  readonly #round: PhysicalRound;
+
+  constructor(options: { reuseAbsentListings?: boolean } = {}) {
+    this.#round = {
+      reuseAbsentListings: options.reuseAbsentListings === true,
+      paths: new Map(),
+      parentHits: new Map(),
+      parents: new Map(),
+      listings: new Map(),
+      identities: new Map(),
+    };
+  }
+
+  isActive(): boolean {
+    return physicalRounds.getStore() === this.#round;
+  }
 
   run<T>(operation: () => T): T {
     return physicalRounds.run(this.#round, operation);
   }
 }
 
+function readListing(
+  directory: string,
+  round: PhysicalRound,
+): PhysicalDirectoryListing | null {
+  if (round.listings.has(directory)) return round.listings.get(directory)!;
+  let listing: PhysicalDirectoryListing | null;
+  try {
+    listing = { isDir: true, names: new Set(readdirSync(directory)) };
+  } catch (error) {
+    // Searching an executable directory need not require listing permission.
+    listing = isMissingDirectoryError(error)
+      ? { isDir: false, names: emptyDirectoryNames }
+      : null;
+  }
+  round.listings.set(directory, listing);
+  return listing;
+}
+
+/**
+Share one directory listing across negative probes and physical resolution in
+the active replay round. Returns `undefined` when no replay is active, or `null`
+when listing failed with a non-missing error (e.g. EACCES).
+*/
+export function readPhysicalDirectoryListing(
+  directory: string,
+  requiresFoldedNames: boolean,
+): PhysicalDirectoryListing | null | undefined {
+  const round = physicalRounds.getStore();
+  if (round === undefined) return undefined;
+  const listing = readListing(directory, round);
+  if (requiresFoldedNames && listing?.isDir) ensureFoldedNames(listing);
+  return listing;
+}
+
+/**
+Return true only when an already-cached parent directory listing in the active
+replay round proves that `file` does not exist on disk (even case-insensitively).
+Never performs new filesystem I/O.
+*/
+export function isKnownAbsentInPhysicalReplay(file: string): boolean {
+  const round = physicalRounds.getStore();
+  if (
+    round === undefined ||
+    !round.reuseAbsentListings ||
+    process.platform === 'win32' ||
+    file !== normalizeAbsolutePath(file)
+  )
+    return false;
+  const parent = normalizedParentDirectory(file);
+  if (parent === file) return false;
+  const listing = round.listings.get(parent);
+  if (listing === undefined || listing === null) return false;
+  if (!listing.isDir) return true;
+  const base = normalizedBaseName(file);
+  return (
+    base !== '.' &&
+    base !== '..' &&
+    isAsciiName(base) &&
+    !listing.names.has(base) &&
+    !ensureFoldedNames(listing).has(base.toLowerCase())
+  );
+}
+
 function parentNames(
   parent: string,
   round: PhysicalRound,
 ): ReadonlySet<string> | null {
-  if (round.names.has(parent)) return round.names.get(parent)!;
-  let names: ReadonlySet<string> | null;
-  try {
-    names = new Set(readdirSync(parent));
-  } catch {
-    // Searching an executable directory need not require listing permission.
-    names = null;
-  }
-  round.names.set(parent, names);
-  return names;
+  const listing = readListing(parent, round);
+  return listing?.isDir ? listing.names : null;
 }
 
 /**
@@ -57,25 +165,50 @@ Native resolution remains authoritative for aliases and unknown spellings.
 */
 export function resolvePhysicalPath(file: string, isLink?: boolean): string {
   const round = physicalRounds.getStore();
+  if (round === undefined)
+    return normalizeAbsolutePath(realpathSync.native(file));
+  const cached = round.paths.get(file);
+  if (cached !== undefined) return cached;
   // Native resolution owns dot segments and trailing directory symlinks.
-  if (
-    round === undefined ||
-    process.platform === 'win32' ||
-    file !== normalizeAbsolutePath(file)
-  )
-    return normalizeAbsolutePath(realpathSync.native(file));
-  const parent = path.dirname(file);
-  if (parent === file || (isLink ?? lstatSync(file).isSymbolicLink()))
-    return normalizeAbsolutePath(realpathSync.native(file));
-  const names = parentNames(parent, round);
-  if (!names?.has(path.basename(file)))
-    return normalizeAbsolutePath(realpathSync.native(file));
-  let canonical = round.parents.get(parent);
-  if (canonical === undefined) {
-    canonical = normalizeAbsolutePath(realpathSync.native(parent));
-    round.parents.set(parent, canonical);
+  if (process.platform === 'win32' || file !== normalizeAbsolutePath(file)) {
+    const canonical = normalizeAbsolutePath(realpathSync.native(file));
+    round.paths.set(file, canonical);
+    return canonical;
   }
-  return path.join(canonical, path.basename(file));
+  const parent = normalizedParentDirectory(file);
+  if (parent === file || (isLink ?? lstatSync(file).isSymbolicLink())) {
+    const canonical = normalizeAbsolutePath(realpathSync.native(file));
+    round.paths.set(file, canonical);
+    return canonical;
+  }
+  // Avoid expensive readdirSync on large lightly-queried directories;
+  // amortize parent canonicalization + readdirSync once enough siblings are queried.
+  const hits = round.parentHits.get(parent) ?? 0;
+  if (hits < PARENT_AMORTIZE_THRESHOLD) {
+    round.parentHits.set(parent, hits + 1);
+    const canonical = normalizeAbsolutePath(realpathSync.native(file));
+    round.paths.set(file, canonical);
+    // Since `file` is not a symlink, dirname(realpath(file)) is realpath(parent).
+    if (!round.parents.has(parent)) {
+      round.parents.set(parent, normalizedParentDirectory(canonical));
+    }
+    return canonical;
+  }
+  const names = parentNames(parent, round);
+  const base = normalizedBaseName(file);
+  if (!names?.has(base)) {
+    const canonical = normalizeAbsolutePath(realpathSync.native(file));
+    round.paths.set(file, canonical);
+    return canonical;
+  }
+  let canonicalParent = round.parents.get(parent);
+  if (canonicalParent === undefined) {
+    canonicalParent = normalizeAbsolutePath(realpathSync.native(parent));
+    round.parents.set(parent, canonicalParent);
+  }
+  const canonical = normalizedJoinChild(canonicalParent, base);
+  round.paths.set(file, canonical);
+  return canonical;
 }
 
 export function canonicalProjectedPathSync(targetPath: string): string {
@@ -93,9 +226,9 @@ export function canonicalProjectedPathSync(targetPath: string): string {
       )
         throw error;
     }
-    const parent = path.dirname(cursor);
+    const parent = normalizedParentDirectory(cursor);
     if (parent === cursor) return normalizedTarget;
-    suffix.push(path.basename(cursor));
+    suffix.push(normalizedBaseName(cursor));
     cursor = parent;
   }
 }
@@ -135,8 +268,15 @@ export function readPhysicalFileIdentity(file: string): PhysicalFileIdentity {
 
 function observePhysicalFileIdentity(file: string): PhysicalFileIdentity {
   try {
-    const canonicalPath = resolvePhysicalPath(file);
-    const stat = statSync(canonicalPath, { bigint: true });
+    const linkStat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (linkStat === undefined)
+      return { state: 'unavailable', reason: 'ENOENT' };
+    const isLink = linkStat.isSymbolicLink();
+    const canonicalPath = resolvePhysicalPath(file, isLink);
+    const stat = isLink
+      ? statSync(canonicalPath, { bigint: true, throwIfNoEntry: false })
+      : linkStat;
+    if (stat === undefined) return { state: 'unavailable', reason: 'ENOENT' };
     if (!isVerifiedFile(stat))
       return { state: 'unavailable', reason: 'unverified-file-identity' };
     return {

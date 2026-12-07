@@ -1,12 +1,12 @@
-import { normalizeAbsolutePath } from '#utils/path';
+import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
 import {
+  isKnownAbsentInPhysicalReplay,
   PhysicalFileReplay,
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
 import { workflowMode } from '#utils/workflow-mode';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { lstatSync, readlinkSync, type Stats } from 'node:fs';
-import path from 'pathe';
 
 type LinkBindings = [string, string][];
 const emptyLinks = Object.freeze([]);
@@ -24,15 +24,29 @@ export class PathBindingReplay {
   readonly #round: BindingRound;
   readonly #physical: PhysicalFileReplay | undefined;
 
-  constructor(options: { reuseLeafBindings?: boolean } = {}) {
+  constructor(
+    options: {
+      reuseLeafBindings?: boolean;
+      reuseAbsentListings?: boolean;
+    } = {},
+  ) {
     this.#round = {
       ancestors: new Map(),
       leaves: options.reuseLeafBindings ? new Map() : undefined,
       leafHashes: options.reuseLeafBindings ? new Map() : undefined,
     };
     this.#physical = options.reuseLeafBindings
-      ? new PhysicalFileReplay()
+      ? new PhysicalFileReplay({
+          reuseAbsentListings: options.reuseAbsentListings,
+        })
       : undefined;
+  }
+
+  isActive(): boolean {
+    return (
+      bindingRounds.getStore() === this.#round &&
+      (this.#physical === undefined || this.#physical.isActive())
+    );
   }
 
   run<T>(operation: () => T): T {
@@ -41,36 +55,57 @@ export class PathBindingReplay {
   }
 }
 
+export function hasActivePathBindingReplay(
+  shouldReuseLeafBindings = false,
+): boolean {
+  const store = bindingRounds.getStore();
+  return (
+    store !== undefined &&
+    (!shouldReuseLeafBindings || store.leaves !== undefined)
+  );
+}
+
 export function optionalLstat(file: string): Stats | undefined {
   try {
-    return lstatSync(file);
+    return lstatSync(file, { throwIfNoEntry: false });
   } catch (error) {
-    if (
-      ['ENOENT', 'ENOTDIR'].includes(
-        String((error as NodeJS.ErrnoException).code),
-      )
-    )
-      return undefined;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
     throw error;
   }
 }
 export function entryKind(stat: Stats): string {
-  const kinds = [
-    ['link', stat.isSymbolicLink()],
-    ['directory', stat.isDirectory()],
-    ['file', stat.isFile()],
-  ] as const;
-  return kinds.find(([, applies]) => applies)?.[0] ?? 'other';
+  if (stat.isSymbolicLink()) return 'link';
+  if (stat.isDirectory()) return 'directory';
+  return stat.isFile() ? 'file' : 'other';
 }
 function recordLink(file: string, links: [string, string][]): void {
   if (optionalLstat(file)?.isSymbolicLink())
     links.push([file, readlinkSync(file)]);
 }
+function pathLinkBindingsWithStat(
+  file: string,
+  stat: Stats | undefined,
+): LinkBindings {
+  const cursor = normalizeAbsolutePath(file);
+  const parent = normalizedParentDirectory(cursor);
+  if (cursor === file) {
+    const ownLinks: LinkBindings = stat?.isSymbolicLink()
+      ? [[cursor, readlinkSync(cursor)]]
+      : [];
+    if (parent === cursor) return ownLinks;
+    const inherited = parentBindings(parent);
+    return ownLinks.length === 0 ? inherited : [...ownLinks, ...inherited];
+  }
+  const links: LinkBindings = [];
+  recordLink(cursor, links);
+  return parent === cursor ? links : [...links, ...parentBindings(parent)];
+}
 export function pathLinkBindings(file: string): LinkBindings {
   const cursor = normalizeAbsolutePath(file);
   const links: LinkBindings = [];
   recordLink(cursor, links);
-  const parent = path.dirname(cursor);
+  const parent = normalizedParentDirectory(cursor);
   return parent === cursor ? links : [...links, ...parentBindings(parent)];
 }
 function parentBindings(file: string): LinkBindings {
@@ -85,12 +120,18 @@ function parentBindings(file: string): LinkBindings {
 function collectParentBindings(file: string): LinkBindings {
   const links: LinkBindings = [];
   recordLink(file, links);
-  const parent = path.dirname(file);
-  if (parent !== file) links.push(...parentBindings(parent));
+  const parent = normalizedParentDirectory(file);
+  if (parent !== file) {
+    const inherited = parentBindings(parent);
+    if (links.length === 0) return inherited;
+    if (inherited.length > 0) links.push(...inherited);
+  }
   return links;
 }
-function physicalBinding(file: string): [string, string | null] {
-  const stat = optionalLstat(file);
+function physicalBindingFromStat(
+  file: string,
+  stat: Stats | undefined,
+): [string, string | null] {
   return stat === undefined
     ? ['missing', null]
     : [entryKind(stat), realBinding(file, stat.isSymbolicLink())];
@@ -99,12 +140,8 @@ function realBinding(file: string, isLink: boolean): string | null {
   try {
     return resolvePhysicalPath(file, isLink);
   } catch (error) {
-    if (
-      ['ENOENT', 'ENOTDIR'].includes(
-        String((error as NodeJS.ErrnoException).code),
-      )
-    )
-      return null;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
     throw error;
   }
 }
@@ -119,8 +156,11 @@ export function pathBinding(file: string): unknown {
       emptyLinks,
     ]);
   if (previous !== undefined) return previous;
-  const physical = physicalBinding(file);
-  const links = pathLinkBindings(file);
+  const stat = isKnownAbsentInPhysicalReplay(file)
+    ? undefined
+    : optionalLstat(file);
+  const physical = physicalBindingFromStat(file, stat);
+  const links = pathLinkBindingsWithStat(file, stat);
   const value = [
     file,
     physical[0],
@@ -128,8 +168,10 @@ export function pathBinding(file: string): unknown {
     leaves !== undefined && links.length === 0 ? emptyLinks : links,
   ];
   if (leaves !== undefined) {
-    for (const link of links) Object.freeze(link);
-    Object.freeze(links);
+    if (links.length > 0) {
+      for (const link of links) Object.freeze(link);
+      Object.freeze(links);
+    }
     Object.freeze(value);
     // With no links, these bindings can be reproduced from the map key
     // and kind alone. Keep aliases and every observed link intact.

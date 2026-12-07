@@ -16,6 +16,15 @@ export function hasVirtualFileOverlay(
   return virtualSourceReaders.has(files);
 }
 
+export function getVirtualFileSource(
+  files: ReadonlyMap<string, string> | undefined,
+  path: string,
+): VirtualFileSource | undefined {
+  return files === undefined
+    ? undefined
+    : virtualSourceReaders.get(files)?.(path);
+}
+
 export function bindVirtualFileSources(
   values: Map<string, string>,
   sources: Map<string, VirtualFileSource>,
