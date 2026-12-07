@@ -155,6 +155,7 @@ const FALSE_NODE = ownTableRecord(['boolean', false] as const);
 export class DataNodeTableReader {
   readonly #paths: ShardPathResolver;
   readonly #stringNodes = new Map<string, DataNode>();
+  readonly #numberNodes = new Map<number, DataNode>();
   readonly #nodes: unknown[] = [];
 
   constructor(entries: unknown, paths: ShardPathResolver) {
@@ -171,6 +172,15 @@ export class DataNodeTableReader {
     if (node === undefined) {
       node = ownTableRecord(['string', text] as DataNode);
       this.#stringNodes.set(text, node);
+    }
+    return node;
+  }
+
+  #numberNode(value: number): DataNode {
+    let node = this.#numberNodes.get(value);
+    if (node === undefined) {
+      node = ownTableRecord(['number', value] as DataNode);
+      this.#numberNodes.set(value, node);
     }
     return node;
   }
@@ -238,13 +248,16 @@ export class DataNodeTableReader {
   decode(value: unknown): unknown {
     if (value === null) return NULL_NODE;
     if (typeof value === 'boolean') return value ? TRUE_NODE : FALSE_NODE;
-    if (typeof value === 'number') return ownTableRecord(['number', value]);
+    if (typeof value === 'number') return this.#numberNode(value);
     if (typeof value === 'string') return this.#stringNode(value);
     if (Array.isArray(value)) return this.#decodeArray(value);
     if (isPlainRecord(value)) {
-      const entries: unknown[] = Array.from(Object.keys(value), (key) =>
-        ownTableRecord([key, this.decode(value[key])]),
-      );
+      const entries: unknown[] = [];
+      for (const key in value) {
+        if (Object.hasOwn(value, key)) {
+          entries.push(ownTableRecord([key, this.decode(value[key])]));
+        }
+      }
       return ownTableRecord(['object', ownTableRecord(entries)]);
     }
     throw new Error('Invalid compact data node.');

@@ -34,7 +34,7 @@ interface PhysicalRound {
   identities: Map<string, PhysicalFileIdentity>;
 }
 const physicalRounds = new AsyncLocalStorage<PhysicalRound>();
-const PARENT_AMORTIZE_THRESHOLD = 8;
+const PARENT_AMORTIZE_THRESHOLD = 3;
 const emptyDirectoryNames: ReadonlySet<string> = new Set();
 
 function isMissingDirectoryError(error: unknown): boolean {
@@ -180,6 +180,21 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
     const canonical = normalizeAbsolutePath(realpathSync.native(file));
     round.paths.set(file, canonical);
     return canonical;
+  }
+  // Reuse an already-cached parent directory listing + canonical parent
+  // without issuing additional realpath or readdir syscalls.
+  const existingListing = round.listings.get(parent);
+  const existingCanonicalParent = round.parents.get(parent);
+  if (
+    existingCanonicalParent !== undefined &&
+    existingListing?.isDir === true
+  ) {
+    const base = normalizedBaseName(file);
+    if (existingListing.names.has(base)) {
+      const canonical = normalizedJoinChild(existingCanonicalParent, base);
+      round.paths.set(file, canonical);
+      return canonical;
+    }
   }
   // Avoid expensive readdirSync on large lightly-queried directories;
   // amortize parent canonicalization + readdirSync once enough siblings are queried.

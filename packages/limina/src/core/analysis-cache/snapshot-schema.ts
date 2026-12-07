@@ -16,6 +16,7 @@ import { discoveryRecordSchema } from './discovery-schema';
 import { nativeContextSchema } from './environment-schema';
 import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { occurrenceSchema } from './occurrence-schema';
+import { isDecodedRecord } from './record-table';
 import type { SnapshotRecordGroups } from './snapshot-shards';
 import { validatedSnapshot } from './snapshot-validation';
 import { tryFastParseStoredSnapshotRecords } from './stored-records-validation';
@@ -307,15 +308,29 @@ export function markStoredSnapshot(parsed: AnalysisSnapshot): AnalysisSnapshot {
   return parsed;
 }
 
+function isAlreadyImmutableStoredBinding(value: object): boolean {
+  return (
+    isPublishedNativeData(value) ||
+    isDecodedRecord(value) ||
+    Object.isFrozen(value)
+  );
+}
+
 function freezeStoredBinding(value: unknown): void {
   if (
     value === null ||
     typeof value !== 'object' ||
-    isPublishedNativeData(value) ||
-    Object.isFrozen(value)
+    isAlreadyImmutableStoredBinding(value)
   )
     return;
-  for (const child of Object.values(value)) freezeStoredBinding(child);
+  if (Array.isArray(value)) {
+    for (const item of value) freezeStoredBinding(item);
+  } else {
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) freezeStoredBinding(record[key]);
+    }
+  }
   Object.freeze(value);
 }
 

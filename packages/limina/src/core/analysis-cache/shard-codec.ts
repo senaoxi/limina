@@ -187,6 +187,11 @@ function decodePathValue(
       offset += 3;
     }
     const tail = offset === 0 ? encoded : encoded.slice(offset);
+    if (tail === '..') {
+      const slash = base.lastIndexOf('/', baseEnd - 1);
+      if (slash > 0) return base.slice(0, slash);
+      if (slash === 0) return '/';
+    }
     if (SIMPLE_RELATIVE_SEGMENT_RE.test(tail)) {
       const prefix = baseEnd === base.length ? base : base.slice(0, baseEnd);
       return `${prefix}/${tail}`;
@@ -494,6 +499,10 @@ class ShardDecoder implements ShardDecodeContext, ShardPathResolver {
     this.#dataNodes = new DataNodeTableReader(payload.dn, this);
     const indexedInputs: { inputId: string; version: string }[] = [];
     this.#decodeInputs(payload.in, indexedInputs);
+    const sharedIndexedDependencies = Array.from<InputDependency | undefined>({
+      length: indexedInputs.length,
+    });
+    const sharedLiteralDependencies = new Map<string, InputDependency>();
     this.#depRuns = payload.dr.map((run) => {
       if (!Array.isArray(run) || run.length > RUN_CHUNK)
         throw new Error('Invalid dependency run.');
@@ -505,11 +514,16 @@ class ShardDecoder implements ShardDecodeContext, ShardPathResolver {
             entry >= indexedInputs.length
           )
             throw new Error('Missing analysis input reference.');
-          const item = indexedInputs[entry]!;
-          return shareValidatedDependency({
-            inputId: item.inputId,
-            expectedVersion: item.version,
-          });
+          let shared = sharedIndexedDependencies[entry];
+          if (shared === undefined) {
+            const item = indexedInputs[entry]!;
+            shared = shareValidatedDependency({
+              inputId: item.inputId,
+              expectedVersion: item.version,
+            });
+            sharedIndexedDependencies[entry] = shared;
+          }
+          return shared;
         }
         if (
           Array.isArray(entry) &&
@@ -517,10 +531,16 @@ class ShardDecoder implements ShardDecodeContext, ShardPathResolver {
           typeof entry[0] === 'string' &&
           typeof entry[1] === 'string'
         ) {
-          return shareValidatedDependency({
-            inputId: entry[0],
-            expectedVersion: entry[1],
-          });
+          const literalKey = `${entry[0]}\0${entry[1]}`;
+          let shared = sharedLiteralDependencies.get(literalKey);
+          if (shared === undefined) {
+            shared = shareValidatedDependency({
+              inputId: entry[0],
+              expectedVersion: entry[1],
+            });
+            sharedLiteralDependencies.set(literalKey, shared);
+          }
+          return shared;
         }
         throw new Error('Invalid analysis dependency entry.');
       });

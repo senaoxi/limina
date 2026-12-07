@@ -535,7 +535,10 @@ export class AnalysisInputs {
     const inBindings = () =>
       hasActivePathBindingReplay(true)
         ? run()
-        : new PathBindingReplay({ reuseLeafBindings: true }).run(run);
+        : new PathBindingReplay({
+            reuseLeafBindings: true,
+            reuseAbsentListings: true,
+          }).run(run);
     if (hasActiveDirectoryChildrenReplay()) inBindings();
     else new DirectoryChildrenReplay().run(inBindings);
   }
@@ -545,7 +548,10 @@ export class AnalysisInputs {
       throw new AnalysisInputDriftError(this.#drift);
     this.#assertConsumedVersions();
     new DirectoryChildrenReplay().run(() =>
-      new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
+      new PathBindingReplay({
+        reuseLeafBindings: true,
+        reuseAbsentListings: true,
+      }).run(() => {
         for (const input of Object.values(this.records))
           if (!isManagedOutputInput(input, managedOutputs))
             this.#assertStoredInput(input);

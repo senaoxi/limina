@@ -2,11 +2,20 @@ import { isPlainRecord } from '#utils/values';
 import type { z } from 'zod';
 import { hasDeclarationReceipt } from './declaration-schema';
 import { isSharedValidatedDependency } from './dependency-schema';
+import { parseImmutableFast } from './immutable-schema';
 import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { isRecordTableData } from './record-table';
 import type { SnapshotRecordGroups } from './snapshot-shards';
 import { VUE_ANALYSIS_ADAPTER } from './vue-identity';
 import { isQualifiedVueModuleResult } from './vue-module-result';
+
+function countOwnKeys(record: Record<string, unknown>): number {
+  let count = 0;
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) count += 1;
+  }
+  return count;
+}
 
 const INPUT_KINDS = new Set([
   'config-mtime',
@@ -125,7 +134,7 @@ function isValidResolutionOrigin(value: unknown): boolean {
   if (!isPlainRecord(value)) return false;
   const expectedKeys = value.originalPath === undefined ? 4 : 5;
   return (
-    Object.keys(value).length === expectedKeys &&
+    countOwnKeys(value) === expectedKeys &&
     value.version === 1 &&
     typeof value.compiler === 'string' &&
     typeof value.route === 'string' &&
@@ -147,14 +156,14 @@ function isValidInputRecord(value: unknown): boolean {
     if (!isPlainRecord(text) || typeof text.utf8 !== 'string') return false;
     const textKeys = text.typescript === undefined ? 1 : 2;
     if (
-      Object.keys(text).length !== textKeys ||
+      countOwnKeys(text) !== textKeys ||
       (text.typescript !== undefined && typeof text.typescript !== 'string')
     )
       return false;
     expectedKeys += 1;
   }
   return (
-    Object.keys(value).length === expectedKeys &&
+    countOwnKeys(value) === expectedKeys &&
     typeof value.path === 'string' &&
     typeof value.kind === 'string' &&
     INPUT_KINDS.has(value.kind) &&
@@ -171,7 +180,7 @@ function isValidOccurrence(value: unknown): boolean {
     if (!isPlainRecord(compilerRequest)) return false;
     const requestKeys = compilerRequest.mode === undefined ? 6 : 7;
     if (
-      Object.keys(compilerRequest).length !== requestKeys ||
+      countOwnKeys(compilerRequest) !== requestKeys ||
       typeof compilerRequest.contextConfig !== 'string' ||
       typeof compilerRequest.fileName !== 'string' ||
       (compilerRequest.role !== 'import' &&
@@ -189,7 +198,7 @@ function isValidOccurrence(value: unknown): boolean {
     if (!isPlainRecord(configurationSource)) return false;
     const sourceKeys = configurationSource.resolutionMode === undefined ? 2 : 3;
     if (
-      Object.keys(configurationSource).length !== sourceKeys ||
+      countOwnKeys(configurationSource) !== sourceKeys ||
       typeof configurationSource.configPath !== 'string' ||
       (configurationSource.option !== 'jsxImportSource' &&
         configurationSource.option !== 'importHelpers') ||
@@ -200,13 +209,13 @@ function isValidOccurrence(value: unknown): boolean {
   }
   return (
     isPlainRecord(locator) &&
-    Object.keys(value).length === expectedKeys &&
+    countOwnKeys(value) === expectedKeys &&
     typeof value.filePath === 'string' &&
     typeof value.domain === 'string' &&
     typeof value.kind === 'string' &&
     isFiniteNumber(value.line) &&
     typeof value.specifier === 'string' &&
-    Object.keys(locator).length === 3 &&
+    countOwnKeys(locator) === 3 &&
     isFiniteNumber(locator.occurrence) &&
     isFiniteNumber(locator.sourceStart) &&
     isFiniteNumber(locator.sourceEnd)
@@ -289,7 +298,7 @@ function isValidQueryRecord(value: unknown): boolean {
   if (!isPlainRecord(value)) return false;
   const expectedKeys = value.targetOwners === undefined ? 6 : 7;
   return (
-    Object.keys(value).length === expectedKeys &&
+    countOwnKeys(value) === expectedKeys &&
     typeof value.contextId === 'string' &&
     typeof value.file === 'string' &&
     (value.coverage === 'complete' || value.coverage === 'unknown') &&
@@ -331,10 +340,18 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
   let expectedKeys = 3;
   if (value.nativeEvidence !== undefined) {
     expectedKeys += 1;
-    const parsed = nativeFactEvidenceSchema.safeParse(value.nativeEvidence);
-    if (!parsed.success) return false;
-    if (value.nativeEvidence !== parsed.data)
-      value.nativeEvidence = parsed.data;
+    const fast = parseImmutableFast(
+      nativeFactEvidenceSchema,
+      value.nativeEvidence,
+    );
+    if (fast === undefined) {
+      const parsed = nativeFactEvidenceSchema.safeParse(value.nativeEvidence);
+      if (!parsed.success) return false;
+      if (value.nativeEvidence !== parsed.data)
+        value.nativeEvidence = parsed.data;
+    } else if (value.nativeEvidence !== fast) {
+      value.nativeEvidence = fast;
+    }
   }
   if (value.eligibility !== undefined) {
     expectedKeys += 1;
@@ -366,7 +383,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
       return false;
   }
   if (
-    Object.keys(value).length !== expectedKeys ||
+    countOwnKeys(value) !== expectedKeys ||
     typeof value.admission !== 'string' ||
     !ADMISSIONS.has(value.admission)
   )
@@ -375,7 +392,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
   if (
     requirement !== null &&
     (!isPlainRecord(requirement) ||
-      Object.keys(requirement).length !== 2 ||
+      countOwnKeys(requirement) !== 2 ||
       (requirement.kind !== 'compiler-membership' &&
         requirement.kind !== 'source-semantic') ||
       typeof requirement.targetFileName !== 'string')
@@ -385,7 +402,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
   if (!isPlainRecord(resolution)) return false;
   const resolutionKeys = resolution.resolutionMode === undefined ? 4 : 5;
   if (
-    Object.keys(resolution).length !== resolutionKeys ||
+    countOwnKeys(resolution) !== resolutionKeys ||
     typeof resolution.channel !== 'string' ||
     !RESOLUTION_CHANNELS.has(resolution.channel) ||
     typeof resolution.identity !== 'string' ||
@@ -400,7 +417,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
     if (!isPlainRecord(target)) return false;
     const targetKeys = target.resolutionOrigin === undefined ? 3 : 4;
     if (
-      Object.keys(target).length !== targetKeys ||
+      countOwnKeys(target) !== targetKeys ||
       typeof target.resolvedFileName !== 'string' ||
       target.resolvedBy !== 'typescript' ||
       typeof target.isExternalLibraryImport !== 'boolean' ||
@@ -422,7 +439,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
 function isValidImporterRecord(value: unknown): boolean {
   if (
     !isPlainRecord(value) ||
-    Object.keys(value).length !== 10 ||
+    countOwnKeys(value) !== 10 ||
     typeof value.contextId !== 'string' ||
     typeof value.filePath !== 'string' ||
     typeof value.sourceVersion !== 'string' ||
@@ -475,7 +492,7 @@ function isValidFileFactsRecord(value: unknown): boolean {
       requestKeys += 1;
     }
     if (
-      Object.keys(request).length !== requestKeys ||
+      countOwnKeys(request) !== requestKeys ||
       typeof request.governance !== 'boolean' ||
       typeof request.expansion !== 'boolean' ||
       !isValidOccurrence(request.occurrence)
@@ -627,8 +644,9 @@ export function tryFastParseStoredSnapshotRecords(
     readonly moduleProjection: z.ZodType<unknown>;
   },
 ): SnapshotRecordGroups | undefined {
-  if (!isPlainRecord(value) || Object.keys(value).length !== 10)
-    return undefined;
+  if (!isPlainRecord(value) || countOwnKeys(value) !== 10) return undefined;
+  const contexts = parseZodGroup(value.contexts, schemas.context);
+  if (contexts === undefined) return undefined;
   if (
     !isValidRecordMap(value.inputs, isValidInputRecord) ||
     !isValidRecordMap(value.files, isValidFileFactsRecord) ||
@@ -645,8 +663,6 @@ export function tryFastParseStoredSnapshotRecords(
     )
   )
     return undefined;
-  const contexts = parseZodGroup(value.contexts, schemas.context);
-  if (contexts === undefined) return undefined;
   const sourceConfigs = parseZodGroup(
     value.sourceConfigs,
     schemas.sourceConfig,
