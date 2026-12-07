@@ -1,6 +1,7 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import type { AnalysisRead } from '#utils/analysis-input';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
+import { pathBindingHash } from '#utils/path-binding';
 import ts from 'typescript';
 import { observedCompilerSystem } from '../typescript-semantic/observed-resolution-host';
 import {
@@ -12,10 +13,7 @@ import { EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { analysisHash } from './identity';
 import { inputStat, isRegularFile, readInput } from './input-state';
 import type { AnalysisInputs } from './inputs';
-import {
-  DirectoryChildrenReplay,
-  readMissingChildVersion,
-} from './negative-probe';
+import { readMissingChildVersion } from './negative-probe';
 import type { VueInputTrace } from './vue-inputs';
 
 const scopes = new WeakMap<VueProjectSemanticIdentity, EpochInputs>();
@@ -66,6 +64,12 @@ export function vueExecutionInputs(
   if (inputs === undefined)
     throw new Error('Vue execution input observations are unavailable.');
   return inputs;
+}
+
+export function peekVueExecutionInputs(
+  identity: VueProjectSemanticIdentity | undefined,
+): EpochInputs | undefined {
+  return identity === undefined ? undefined : scopes.get(identity);
 }
 export function retainVueExecutionInputs(
   source: VueProjectSemanticIdentity,
@@ -140,7 +144,12 @@ function readStampedContent(
   inputs: AnalysisInputs,
   read: () => string,
 ): () => string {
-  let stamp = input.contentStamp;
+  let stamp =
+    input.contentStamp ??
+    inputs.sourceStamp(
+      input.path,
+      input.kind === 'bytes' ? 'bytes' : 'content',
+    );
   return () => {
     const before = configFileStamp(input.path);
     if (before !== undefined && before === stamp) {
@@ -183,31 +192,30 @@ export function bindVueExecutionInputs(
   replay: EpochInputReplay = new EpochInputReplay(),
 ): void {
   const scope = currentScope(identity);
-  new DirectoryChildrenReplay().run(() =>
-    replay.runBindings(() => {
-      for (const dependency of dependencies) {
-        const input = inputs.records[dependency.inputId];
-        if (input?.version !== dependency.expectedVersion)
-          throw new Error('Vue execution input receipt is unbound.');
-        if (input.kind === 'directory' || input.kind === 'directories') {
-          scope.bindStructural(
-            {
-              key: dependency.inputId,
-              path: input.path,
-              descriptor: { kind: input.kind, path: input.path },
-              version: input.version,
-            },
-            replay,
-          );
-          continue;
-        }
-        scope.bind(dependencyObservation(inputs, dependency), replay);
-        if (input.kind !== 'content') continue;
-        const binding = inputs.observe(input.path, 'binding');
-        scope.bind(dependencyObservation(inputs, binding), replay);
+  replay.runBindings(() => {
+    for (const dependency of dependencies) {
+      const input = inputs.records[dependency.inputId];
+      if (input?.version !== dependency.expectedVersion)
+        throw new Error('Vue execution input receipt is unbound.');
+      if (input.kind === 'directory' || input.kind === 'directories') {
+        scope.bindStructural(
+          {
+            key: dependency.inputId,
+            path: input.path,
+            descriptor: { kind: input.kind, path: input.path },
+            version: input.version,
+          },
+          replay,
+        );
+        continue;
       }
-    }),
-  );
+      scope.bind(dependencyObservation(inputs, dependency), replay);
+      if (input.kind !== 'content') continue;
+      const binding = inputs.observe(input.path, 'binding');
+      if (pathBindingHash(input.path, analysisHash) !== binding.expectedVersion)
+        throw new AnalysisInputDriftError(input.path);
+    }
+  });
 }
 function dependencyObservation(
   inputs: AnalysisInputs,

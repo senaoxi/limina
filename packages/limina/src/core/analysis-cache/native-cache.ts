@@ -1,3 +1,4 @@
+import { PathBindingReplay } from '#utils/path-binding';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
@@ -44,6 +45,7 @@ import { type FactRequest, ImporterFacts } from './importer-facts';
 import { AnalysisInputs } from './inputs';
 import { AnalysisInvalidation } from './invalidation';
 import { InvocationConfigReads } from './invocation-config-reads';
+import { DirectoryChildrenReplay } from './negative-probe';
 import {
   capturePackageScopes,
   invalidatedPackageConfigs,
@@ -152,8 +154,12 @@ export class NativeAnalysisCache {
       config.liveConfigTimes,
     );
     this.epoch = new EpochInputs(this.inputs);
-    observePreviousVueBytes(state, this.inputs, startup?.vueToolCandidates);
-    this.inputs.validatePrevious();
+    new DirectoryChildrenReplay().run(() =>
+      new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
+        observePreviousVueBytes(state, this.inputs, startup?.vueToolCandidates);
+        this.inputs.validatePrevious();
+      }),
+    );
     this.invalidation = new AnalysisInvalidation(
       this.previous,
       this.inputs,

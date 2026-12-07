@@ -1,6 +1,10 @@
 import { configFileStamp } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  hasActivePathBindingReplay,
+  PathBindingReplay,
+} from '#utils/path-binding';
 import { workflowMode } from '#utils/workflow-mode';
 import { readAnalysisRecord } from './analysis-record-origin';
 import type {
@@ -10,7 +14,6 @@ import type {
   InputKind,
 } from './contracts';
 import { AnalysisInputDriftError } from './contracts';
-import { PathBindingReplay } from './directory-fingerprint';
 import { analysisHash } from './identity';
 import { hasChangedBytes, retainedInput } from './input-equality';
 import {
@@ -21,16 +24,25 @@ import {
 } from './input-state';
 import {
   DirectoryChildrenReplay,
+  hasActiveDirectoryChildrenReplay,
   isAbsentMissingChildVersion,
   resolveNegativeProbe,
 } from './negative-probe';
 import { analysisRecordEntries } from './record-iteration';
+
+const contentInputKinds: ReadonlySet<InputKind> = new Set([
+  'content',
+  'bytes',
+  'config-mtime',
+  'affecting-mtime',
+]);
 
 export class AnalysisInputs {
   #nativeConsumed = false;
   readonly #baseline: { baselineTime: number; generation: string } | undefined;
   readonly #liveConfigTimes: ReadonlyMap<string, number> | undefined;
   readonly #sourceStamps = new Map<string, string>();
+  readonly #bytesStamps = new Map<string, string>();
   readonly #mtimes = new Map<string, number | undefined>();
   #drift: string | undefined;
   readonly #observations = new Map<string, unknown>();
@@ -87,8 +99,9 @@ export class AnalysisInputs {
       if (kind === 'content') {
         this.#recordSourceStamp(path, stamp);
         if (input !== bound) input.contentStamp = stamp;
-      } else if (input !== bound && stamp === configFileStamp(path)) {
-        input.contentStamp = stamp;
+      } else if (stamp === configFileStamp(path)) {
+        this.#bytesStamps.set(path, stamp);
+        if (input !== bound) input.contentStamp = stamp;
       }
     }
     this.#checkBytes(previous, input);
@@ -166,11 +179,7 @@ export class AnalysisInputs {
   }
 
   #assertStoredInput(input: AnalysisInput): void {
-    if (
-      ['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(
-        input.kind,
-      )
-    ) {
+    if (contentInputKinds.has(input.kind)) {
       this.#assertContentStable(input);
       return;
     }
@@ -272,6 +281,35 @@ export class AnalysisInputs {
     byPath.set(path, inputId);
     if (filePath !== path) byPath.set(filePath, inputId);
     return inputId;
+  }
+
+  sourceStamp(
+    filePath: string,
+    kind: 'content' | 'bytes' = 'content',
+  ): string | undefined {
+    const file = normalizeAbsolutePath(filePath);
+    return kind === 'content'
+      ? this.#sourceStamps.get(file)
+      : this.#bytesStamps.get(file);
+  }
+
+  verifiedContentDigest(filePath: string, stamp: string): string | undefined {
+    const file = normalizeAbsolutePath(filePath);
+    return this.#sourceStamps.get(file) === stamp
+      ? this.records[JSON.stringify(['physical', 'content', file])]?.version
+      : undefined;
+  }
+
+  verifiedDigest(filePath: string, stamp: string): string | undefined {
+    const file = normalizeAbsolutePath(filePath);
+    if (this.#sourceStamps.get(file) === stamp) {
+      const content =
+        this.records[JSON.stringify(['physical', 'content', file])]?.version;
+      if (content !== undefined) return content;
+    }
+    return this.#bytesStamps.get(file) === stamp
+      ? this.records[JSON.stringify(['physical', 'bytes', file])]?.version
+      : undefined;
   }
 
   sourceDigest(filePath: string): string {
@@ -381,18 +419,22 @@ export class AnalysisInputs {
     path: string;
     bytes: Buffer;
     beforeMtime: number;
+    beforeStamp?: string;
   }): InputDependency {
     const path = normalizeAbsolutePath(options.path);
     const { version } = this.#observeFile(options, path, 'bytes');
-    return this.adoptBytes(path, version, options.beforeMtime);
+    const contentStamp =
+      options.beforeStamp !== undefined &&
+      options.beforeStamp === configFileStamp(path)
+        ? options.beforeStamp
+        : undefined;
+    return this.adoptBytes(path, version, options.beforeMtime, contentStamp);
   }
 
   adoptObserved(inputId: string, source: AnalysisInputs): void {
     const observed = source.records[inputId];
     const { path, kind, version } = observed;
-    if (
-      ['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(kind)
-    ) {
+    if (contentInputKinds.has(kind)) {
       const binding = source.observe(path, 'binding');
       this.adoptObserved(binding.inputId, source);
       this.#observeMtime(path, source.observedMtime(path));
@@ -412,7 +454,12 @@ export class AnalysisInputs {
     );
   }
 
-  adoptBytes(file: string, version: string, mtime: number): InputDependency {
+  adoptBytes(
+    file: string,
+    version: string,
+    mtime: number,
+    contentStamp?: string,
+  ): InputDependency {
     const path = normalizeAbsolutePath(file);
     this.#observeMtime(path, mtime);
     const inputId = JSON.stringify(['physical', 'bytes', path]);
@@ -421,6 +468,7 @@ export class AnalysisInputs {
       path,
       kind: 'bytes',
       version,
+      ...(contentStamp !== undefined && { contentStamp }),
     };
     this.#checkBytes(readAnalysisRecord(this.previous, inputId), next);
     const prior =
@@ -478,14 +526,18 @@ export class AnalysisInputs {
   }
 
   validatePrevious(): void {
-    new DirectoryChildrenReplay().run(() =>
-      new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
-        for (const [, input] of analysisRecordEntries(this.previous))
-          if (workflowMode() === 'active')
-            this.#observeInput(input.path, input.kind);
-          else this.observe(input.path, input.kind);
-      }),
-    );
+    const run = () => {
+      for (const [, input] of analysisRecordEntries(this.previous))
+        if (workflowMode() === 'active')
+          this.#observeInput(input.path, input.kind);
+        else this.observe(input.path, input.kind);
+    };
+    const inBindings = () =>
+      hasActivePathBindingReplay(true)
+        ? run()
+        : new PathBindingReplay({ reuseLeafBindings: true }).run(run);
+    if (hasActiveDirectoryChildrenReplay()) inBindings();
+    else new DirectoryChildrenReplay().run(inBindings);
   }
 
   assertStable(managedOutputs?: ReadonlySet<string>): void {

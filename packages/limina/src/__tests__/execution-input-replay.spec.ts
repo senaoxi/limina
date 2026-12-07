@@ -1061,3 +1061,65 @@ it('replays a staged package through materialization and rejects a later link', 
     AnalysisInputDriftError,
   );
 });
+
+it('replays async observations concurrently while preserving receipt-order drift reporting and per-round bindings', async () => {
+  const f = fixture();
+  mkdirSync(f.file('async'), { recursive: true });
+  const first = f.file('async/first.ts');
+  const second = f.file('async/second.ts');
+  writeFileSync(first, 'export const a = 1;');
+  writeFileSync(second, 'export const b = 1;');
+  const started: string[] = [];
+  let releaseFirst!: () => void;
+  let firstValue = 'v1';
+  let secondValue = 'v1';
+  const inputs = new EpochInputs();
+  inputs.run(() => {
+    observeAnalysisRead({
+      key: JSON.stringify(['async-first', first]),
+      path: first,
+      value: firstValue,
+      read: () => {
+        started.push('first');
+        return new Promise<string>((resolve) => {
+          releaseFirst = () => resolve(firstValue);
+        });
+      },
+    });
+    observeAnalysisRead({
+      key: JSON.stringify(['async-second', second]),
+      path: second,
+      value: secondValue,
+      read: async () => {
+        started.push('second');
+        return secondValue;
+      },
+    });
+  });
+
+  const probe = vi.spyOn(fs, 'lstatSync');
+  syncBuiltinESMExports();
+  try {
+    const ancestorReads = () =>
+      probe.mock.calls.filter(([file]) => file === f.file('async')).length;
+    const stable = inputs.assertStable();
+    expect(started).toEqual(['first', 'second']);
+    releaseFirst();
+    await stable;
+    expect(ancestorReads()).toBe(1);
+
+    started.length = 0;
+    firstValue = 'v2-first';
+    secondValue = 'v2-second';
+    const drifted = inputs.assertStable();
+    expect(started).toEqual(['first', 'second']);
+    // Let the second read settle as drifted before the first resolves.
+    await Promise.resolve();
+    releaseFirst();
+    await expect(drifted).rejects.toThrow(first);
+    expect(ancestorReads()).toBe(2);
+  } finally {
+    probe.mockRestore();
+    syncBuiltinESMExports();
+  }
+});

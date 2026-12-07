@@ -20,7 +20,8 @@ export function observedResolutionHost(
     getCurrentDirectory: () => path.dirname(configPath),
     fileExists: (file) =>
       observePathRead(file, 'file', () => system.fileExists(file), reader),
-    readFile: (file) => readTypeScriptContentInput(file, system),
+    readFile: (file) =>
+      readTypeScriptContentInput(file, system, system === ts.sys),
     directoryExists: (file) =>
       observePathRead(
         file,

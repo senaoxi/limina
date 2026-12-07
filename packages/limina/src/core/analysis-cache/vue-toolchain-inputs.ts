@@ -1,4 +1,5 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { configFileStamp } from '#utils/config-file-stamp';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { readAnalysisRecord } from './analysis-record-origin';
@@ -9,6 +10,7 @@ import { QueryTrace } from './query-trace';
 import { analysisRecordEntries } from './record-iteration';
 export function observeVueToolFile(file: string, trace: QueryTrace): void {
   const dependency = trace.inputs.memoizeObservation(`vue-tool:${file}`, () => {
+    const beforeStamp = configFileStamp(file);
     const before = inputStat(file);
     return before === undefined
       ? trace.inputs.observe(file, 'bytes')
@@ -16,6 +18,7 @@ export function observeVueToolFile(file: string, trace: QueryTrace): void {
           path: file,
           bytes: readFileSync(file),
           beforeMtime: before.mtimeMs,
+          beforeStamp,
         });
   });
   trace.dependencies.set(dependency.inputId, dependency);
