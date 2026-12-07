@@ -16,6 +16,7 @@ import type {
   SourceEvidence,
 } from './contracts';
 import { cloneDependencyEvidence } from './evidence';
+import { clearCoverageBoundedContexts } from './semantic-facts';
 
 export {
   createProjectSemanticCacheIdentity,
@@ -69,6 +70,7 @@ export function releaseProjectDependencyMemos(
   caches.projectDependencyPreparationCache.clear();
   caches.sourceEvidenceCache.clear();
   caches.typeScriptSemanticFactsCache.clear();
+  clearCoverageBoundedContexts(caches);
   caches.nativeContextsByConfig?.clear();
   caches.runtimeSourceResolvers?.clear();
   clearProducerLockedHandoffs(caches);
@@ -219,7 +221,7 @@ function cloneMappedObservation(
     { kind: 'unmapped-generated' }
   >,
 ): ProjectDependencyObservation {
-  const importRecord = structuredClone(observation.importRecord);
+  const importRecord = clonePlainValue(observation.importRecord);
   if (observation.kind === 'missing')
     return cloneMissingObservation(observation, importRecord);
   return observation.kind === 'resource'
@@ -231,6 +233,6 @@ export function cloneSourceEvidence(evidence: SourceEvidence): SourceEvidence {
   return {
     diagnostics: [...evidence.diagnostics],
     filePath: evidence.filePath,
-    records: evidence.records.map((record) => structuredClone(record)),
+    records: evidence.records.map((record) => clonePlainValue(record)),
   };
 }

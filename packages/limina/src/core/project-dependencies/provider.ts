@@ -34,8 +34,10 @@ import { PrivateNativeContext } from './private-native-context';
 import {
   collectionProject,
   createCollectionContext,
+  getReusableCoverageBoundedContext,
   projectDependencyFactsKey,
   restoreCollectionContext,
+  retainReusableCoverageBoundedContext,
 } from './semantic-facts';
 import { collectSupportContributions } from './support-contributions';
 
@@ -301,6 +303,10 @@ function collectProjectDependenciesWithNewContext(options: {
       options.factsCacheKey,
       typeScriptSemanticContext,
     );
+    retainReusableCoverageBoundedContext(
+      options.request,
+      typeScriptSemanticContext,
+    );
     registerNativeConfigContext(options.request, typeScriptSemanticContext);
   } finally {
     typeScriptSemanticContext.dispose();
@@ -344,7 +350,9 @@ function cachedCollectionContext(options: {
   return (
     options.request.caches?.typeScriptSemanticFactsCache.get(
       options.factsCacheKey,
-    ) ?? restoreCollectionContext(options.request)
+    ) ??
+    getReusableCoverageBoundedContext(options.request) ??
+    restoreCollectionContext(options.request)
   );
 }
 function collectUncachedProjectDependencies(options: {

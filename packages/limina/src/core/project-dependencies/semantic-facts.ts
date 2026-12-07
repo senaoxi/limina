@@ -1,16 +1,124 @@
 import { isNativeTypeScriptProjectInput } from '#checkers';
+import { normalizeAbsolutePath } from '#utils/path';
+import { createHash } from 'node:crypto';
+import type ts from 'typescript';
+import { configInputIdentity } from '../tsconfig/input-identity';
 import {
   createTypeScriptDependencyContext,
   createTypeScriptProjectDependencyFactsIdentity,
+  type TypeScriptSemanticDependencyContext,
   type TypeScriptSemanticProject,
 } from '../typescript-semantic';
+import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
+import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import type { NativeRuntimeModuleQuery } from '../typescript-semantic/runtime-module-queries';
-import type { ProjectDependencyRequest } from './contracts';
+import type {
+  ProjectDependencyCaches,
+  ProjectDependencyRequest,
+} from './contracts';
 import {
   getProjectSemanticCacheIdentity,
   getWorkspaceSourceBoundarySnapshotIdentity,
 } from './identity';
 import { retainLiveNativeRuntimeReceipts } from './native-runtime-receipts';
+
+const coverageBoundedContexts = new WeakMap<
+  ProjectDependencyCaches,
+  Map<string, TypeScriptSemanticDependencyContext>
+>();
+
+function normalizeProjectReference(reference: ts.ProjectReference) {
+  return {
+    circular: reference.circular === true,
+    originalPath: reference.originalPath ?? null,
+    path: normalizeAbsolutePath(reference.path),
+    prepend: reference.prepend === true,
+  };
+}
+
+/**
+ * Reuse key for coverage-bounded framework Native contexts (e.g., virtual
+ * Svelte check configs) across phases within one provider generation.
+ * Coverage-bounded Native observation reads only `sourceConfigCoverage` from
+ * `workspaceSourceBoundary` and never depends on `managedOutputLookup`.
+ */
+function coverageBoundedContextKey(
+  request: ProjectDependencyRequest,
+): string | undefined {
+  const { context } = request;
+  const family = context.semanticAuthority.family;
+  const coverage = context.workspaceSourceBoundary.sourceConfigCoverage;
+  if (family === 'typescript' || coverage === undefined) return undefined;
+  const caches = request.caches;
+  const shouldCollectRuntimeSyntax =
+    request.purpose === 'runtime-source' ||
+    caches?.subscriptionPlan?.products.includes('runtime-only') === true;
+  const canPersist =
+    caches?.analysisCache !== undefined &&
+    (context.virtualFiles?.size ?? 0) === 0 &&
+    context.fileNames.some(isNativeTypeScriptProjectInput);
+  const { fileNames, packageRootByFileName } = context;
+  const syntaxFiles =
+    !canPersist && shouldCollectRuntimeSyntax
+      ? (
+          request.runtimeFileNames ??
+          (packageRootByFileName.size === 0
+            ? fileNames
+            : fileNames.filter((file) => packageRootByFileName.has(file)))
+        ).map(normalizeAbsolutePath)
+      : null;
+  const payload = JSON.stringify({
+    adapterVersion: 'coverage-bounded-native-reuse-v1',
+    compilationObligationScope: request.compilationObligationScope ?? null,
+    family,
+    checker: context.analysisChecker ?? 'tsc',
+    generation: context.generation,
+    configPath: normalizeAbsolutePath(context.configPath),
+    sourceConfigPath: normalizeAbsolutePath(context.resolverConfigPath),
+    fileNames: context.fileNames
+      .filter(isNativeTypeScriptProjectInput)
+      .map(normalizeAbsolutePath),
+    options: effectiveCompilerOptions(context.compilerOptions),
+    projectReferences: context.references.map(normalizeProjectReference),
+    virtualFiles: configInputIdentity(context.virtualFiles),
+    coverage: nativeFingerprint(coverage),
+    syntaxFiles,
+  });
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+export function getReusableCoverageBoundedContext(
+  request: ProjectDependencyRequest,
+): TypeScriptSemanticDependencyContext | undefined {
+  const caches = request.caches;
+  if (caches === undefined) return undefined;
+  const key = coverageBoundedContextKey(request);
+  return key === undefined
+    ? undefined
+    : coverageBoundedContexts.get(caches)?.get(key);
+}
+
+export function retainReusableCoverageBoundedContext(
+  request: ProjectDependencyRequest,
+  context: TypeScriptSemanticDependencyContext,
+): void {
+  const caches = request.caches;
+  if (caches === undefined) return;
+  const key = coverageBoundedContextKey(request);
+  if (key === undefined) return;
+  let table = coverageBoundedContexts.get(caches);
+  if (table === undefined) {
+    table = new Map();
+    coverageBoundedContexts.set(caches, table);
+  }
+  table.set(key, context);
+}
+
+export function clearCoverageBoundedContexts(
+  caches: ProjectDependencyCaches,
+): void {
+  coverageBoundedContexts.delete(caches);
+}
 
 export function projectDependencyFactsKey(
   request: ProjectDependencyRequest,

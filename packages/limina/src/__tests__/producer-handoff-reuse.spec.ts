@@ -12,6 +12,7 @@ import {
 } from '../application/analysis/observability';
 import { loadConfig } from '../config/loader';
 import { sourceCompletenessSeal } from '../core/build-graph/source-completeness-seal';
+import { isRunGraphCheckImpl } from '../graph-check/runner';
 import { LiminaPreflightManager } from '../preflight';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
 import { ensureBuilt } from '../typecheck/checker/build-runner';
@@ -84,6 +85,7 @@ async function createSvelteProducerWorkspace() {
     }),
     'app/src/App.svelte':
       '<script lang="ts">import { greet } from "@fixture/shared"; export const msg = greet("hi");</script><p>{msg}</p>\n',
+    'app/src/helper.ts': 'export { greet } from "@fixture/shared";\n',
     'app/tsconfig.json': JSON.stringify({
       compilerOptions: {
         module: 'ESNext',
@@ -233,6 +235,10 @@ describe.runIf(workflowMode() === 'active')(
 
             const materialized =
               await preflight.ensureGeneratedArtifactsMaterialized();
+            const isGraphCheckPassed = await isRunGraphCheckImpl(config, {
+              preflight,
+            });
+            expect(isGraphCheckPassed).toBe(true);
             return {
               producerPlan: built.receipt.plan,
               completeGraph: materialized.graph,
@@ -309,6 +315,30 @@ describe.runIf(workflowMode() === 'active')(
             (entry) => entry.op === 'framework-execution-input-program-create',
           ),
         ).toHaveLength(1);
+        // Priority 1 Target 2: graph:check reuses complete's coverage-bounded Svelte context
+        // without creating a duplicate native program for the Svelte check config.
+        const contextById = new Map(
+          profile.contexts.map((context) => [context.id, context]),
+        );
+        const appCheckProjectId = observer.project(
+          fixture.path('app/.limina/check/tsconfig.check.json'),
+        );
+        const svelteCheckPrograms = work.filter((entry) => {
+          if (entry.op !== 'native-program-create') return false;
+          const projectId =
+            entry.scope[0] === 'project'
+              ? entry.scope[1]
+              : entry.scope[0] === 'context'
+                ? contextById.get(entry.scope[1])?.project
+                : undefined;
+          return projectId === appCheckProjectId;
+        });
+        expect(svelteCheckPrograms).toHaveLength(1);
+        expect(
+          svelteCheckPrograms.filter(
+            (entry) => entry.time !== undefined && entry.time[0] >= completeEnd,
+          ),
+        ).toEqual([]);
 
         // I09: disposing the manager revokes the complete generation's seal too.
         preflight.dispose();
