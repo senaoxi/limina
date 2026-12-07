@@ -105,7 +105,7 @@ function checkExecutionView(
     options: execution.options,
     executionConfigPath: execution.configPath,
     resolverProjectReferences: execution.references,
-    virtualFiles: graph.generatedFiles,
+    virtualFiles: execution.virtualFiles,
     // Project identity and Source Coverage remain original; references point at
     // the executable configurations used by this same final semantic view.
     references: new Set(
