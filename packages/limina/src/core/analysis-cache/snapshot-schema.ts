@@ -18,6 +18,7 @@ import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { occurrenceSchema } from './occurrence-schema';
 import type { SnapshotRecordGroups } from './snapshot-shards';
 import { validatedSnapshot } from './snapshot-validation';
+import { tryFastParseStoredSnapshotRecords } from './stored-records-validation';
 import { vueContextSchema } from './vue-schema';
 
 const text = z.string();
@@ -277,9 +278,13 @@ export function parseStoredAnalysisSnapshot(
 export function parseStoredSnapshotRecords(
   value: unknown,
 ): SnapshotRecordGroups {
-  const parsed = snapshotRecordsSchema.parse(
-    value,
-  ) as unknown as SnapshotRecordGroups;
+  const parsed =
+    tryFastParseStoredSnapshotRecords(value, {
+      context: nativeContextSchema,
+      sourceConfig,
+      moduleProjection,
+    }) ??
+    (snapshotRecordsSchema.parse(value) as unknown as SnapshotRecordGroups);
   freezeStoredAnalysisRecords(parsed);
   return parsed;
 }

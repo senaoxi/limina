@@ -1,3 +1,4 @@
+import { isPlainRecord } from '#utils/values';
 import { z } from 'zod';
 import { declarationRequestSchema } from '../declaration-governance/schema';
 import { decodeData } from './data-codec';
@@ -177,10 +178,277 @@ const schemas = {
 };
 const decoded = new WeakMap<object, Map<VueQueryKind, unknown>>();
 
+const VUE_PROVENANCES = new Set([
+  'direct-source',
+  'strict-source-map',
+  'compiler-request',
+]);
+const VUE_PROFILES = new Set([
+  'vue-sfc',
+  'petite-vue-html',
+  'vitepress-markdown',
+]);
+const VUE_OBLIGATION_STATES = new Set(['present', 'absent', 'unknown']);
+const VUE_COMPILER_REQUEST_ROLES = new Set([
+  'import',
+  'augmentation',
+  'path-directive',
+  'type-directive',
+]);
+const VUE_DECL_RESOLUTION_STATES = new Set([
+  'resolved',
+  'unresolved',
+  'ambient',
+  'suppressed',
+  'unavailable',
+]);
+const VUE_ORIGIN_ROUTES = new Set([
+  'local',
+  'package',
+  'type-root',
+  'incomplete',
+]);
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isFastOrigin(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const expectedKeys = value.originalPath === undefined ? 4 : 5;
+  return (
+    Object.keys(value).length === expectedKeys &&
+    value.version === 1 &&
+    typeof value.compiler === 'string' &&
+    typeof value.route === 'string' &&
+    VUE_ORIGIN_ROUTES.has(value.route) &&
+    typeof value.target === 'string' &&
+    (value.originalPath === undefined || typeof value.originalPath === 'string')
+  );
+}
+
+function isFastVueTarget(value: unknown): boolean {
+  if (value === null) return true;
+  if (!isPlainRecord(value)) return false;
+  const expectedKeys = value.resolutionOrigin === undefined ? 3 : 4;
+  return (
+    Object.keys(value).length === expectedKeys &&
+    typeof value.resolvedFileName === 'string' &&
+    (value.resolvedBy === 'typescript' ||
+      value.resolvedBy === 'checker-source') &&
+    typeof value.isExternalLibraryImport === 'boolean' &&
+    (value.resolutionOrigin === undefined ||
+      isFastOrigin(value.resolutionOrigin)) &&
+    hasDeclarationReceipt(value as Parameters<typeof hasDeclarationReceipt>[0])
+  );
+}
+
+function isFastOccurrence(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const { compilerRequest, configurationSource, locator } = value;
+  let expectedKeys = 6;
+  if (compilerRequest !== undefined) {
+    expectedKeys += 1;
+    if (!isPlainRecord(compilerRequest)) return false;
+    const requestKeys = compilerRequest.mode === undefined ? 6 : 7;
+    if (
+      Object.keys(compilerRequest).length !== requestKeys ||
+      typeof compilerRequest.contextConfig !== 'string' ||
+      typeof compilerRequest.fileName !== 'string' ||
+      (compilerRequest.role !== 'import' &&
+        compilerRequest.role !== 'augmentation') ||
+      (compilerRequest.mode !== undefined &&
+        !isFiniteNumber(compilerRequest.mode)) ||
+      !isFiniteNumber(compilerRequest.occurrence) ||
+      !isFiniteNumber(compilerRequest.start) ||
+      !isFiniteNumber(compilerRequest.end)
+    )
+      return false;
+  }
+  if (configurationSource !== undefined) {
+    expectedKeys += 1;
+    if (!isPlainRecord(configurationSource)) return false;
+    const sourceKeys = configurationSource.resolutionMode === undefined ? 2 : 3;
+    if (
+      Object.keys(configurationSource).length !== sourceKeys ||
+      typeof configurationSource.configPath !== 'string' ||
+      (configurationSource.option !== 'jsxImportSource' &&
+        configurationSource.option !== 'importHelpers') ||
+      (configurationSource.resolutionMode !== undefined &&
+        !isFiniteNumber(configurationSource.resolutionMode))
+    )
+      return false;
+  }
+  return (
+    isPlainRecord(locator) &&
+    Object.keys(value).length === expectedKeys &&
+    typeof value.filePath === 'string' &&
+    typeof value.domain === 'string' &&
+    typeof value.kind === 'string' &&
+    isFiniteNumber(value.line) &&
+    typeof value.specifier === 'string' &&
+    Object.keys(locator).length === 3 &&
+    isFiniteNumber(locator.occurrence) &&
+    isFiniteNumber(locator.sourceStart) &&
+    isFiniteNumber(locator.sourceEnd)
+  );
+}
+
+function isFastCompilerRequest(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const expectedKeys = value.mode === undefined ? 6 : 7;
+  return (
+    Object.keys(value).length === expectedKeys &&
+    typeof value.fileName === 'string' &&
+    isFiniteNumber(value.start) &&
+    isFiniteNumber(value.end) &&
+    typeof value.specifier === 'string' &&
+    (value.mode === undefined || isFiniteNumber(value.mode)) &&
+    typeof value.role === 'string' &&
+    VUE_COMPILER_REQUEST_ROLES.has(value.role) &&
+    (value.target === null || typeof value.target === 'string')
+  );
+}
+
+function isFastCompilationObligation(value: unknown): boolean {
+  if (
+    !isPlainRecord(value) ||
+    Object.keys(value).length !== 4 ||
+    typeof value.state !== 'string' ||
+    !VUE_OBLIGATION_STATES.has(value.state) ||
+    typeof value.contextConfig !== 'string' ||
+    typeof value.reason !== 'string' ||
+    !Array.isArray(value.requests)
+  )
+    return false;
+  for (const request of value.requests) {
+    if (!isFastCompilerRequest(request)) return false;
+  }
+  return true;
+}
+
+function isFastRedirect(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    Object.keys(value).length === 4 &&
+    typeof value.originalTarget === 'string' &&
+    typeof value.declarationTarget === 'string' &&
+    typeof value.referenceConfig === 'string' &&
+    (value.availability === 'present' || value.availability === 'missing')
+  );
+}
+
+function isFastResolutionQuery(data: unknown): boolean {
+  if (!isPlainRecord(data)) return false;
+  const expectedKeys = data.profile === undefined ? 6 : 7;
+  return (
+    Object.keys(data).length === expectedKeys &&
+    data.framework === 'vue' &&
+    (data.profile === undefined ||
+      (typeof data.profile === 'string' && VUE_PROFILES.has(data.profile))) &&
+    typeof data.provenance === 'string' &&
+    VUE_PROVENANCES.has(data.provenance) &&
+    typeof data.resolutionMode === 'string' &&
+    typeof data.semanticSpecifier === 'string' &&
+    isFastOccurrence(data.sourceRecord) &&
+    isFastVueTarget(data.target)
+  );
+}
+
+function isFastDependencyObservationQuery(data: unknown): boolean {
+  if (!isPlainRecord(data)) return false;
+  const expectedKeys = data.redirect === undefined ? 2 : 3;
+  return (
+    Object.keys(data).length === expectedKeys &&
+    data.coverage === 'complete' &&
+    isFastCompilationObligation(data.compilationObligation) &&
+    (data.redirect === undefined || isFastRedirect(data.redirect))
+  );
+}
+
+function isFastOccurrenceArray(data: unknown): boolean {
+  if (!Array.isArray(data)) return false;
+  for (const item of data) {
+    if (!isFastOccurrence(item)) return false;
+  }
+  return true;
+}
+
+function isFastSupportInputsQuery(data: unknown): boolean {
+  if (!Array.isArray(data)) return false;
+  for (const item of data) {
+    if (
+      !isPlainRecord(item) ||
+      Object.keys(item).length !== 2 ||
+      typeof item.filePath !== 'string' ||
+      !isFastOccurrenceArray(item.records)
+    )
+      return false;
+  }
+  return true;
+}
+
+function isFastRequestInventoryQuery(data: unknown): boolean {
+  if (
+    !isPlainRecord(data) ||
+    Object.keys(data).length !== 2 ||
+    typeof data.complete !== 'boolean' ||
+    !Array.isArray(data.requests)
+  )
+    return false;
+  for (const request of data.requests) {
+    if (
+      !isPlainRecord(request) ||
+      Object.keys(request).length !== 10 ||
+      typeof request.file !== 'string' ||
+      !isFiniteNumber(request.position) ||
+      typeof request.channel !== 'string' ||
+      typeof request.specifier !== 'string' ||
+      (request.mode !== null && typeof request.mode !== 'string') ||
+      (request.target !== null && typeof request.target !== 'string') ||
+      typeof request.resolutionState !== 'string' ||
+      !VUE_DECL_RESOLUTION_STATES.has(request.resolutionState) ||
+      !Array.isArray(request.redirects) ||
+      !isPlainRecord(request.environment) ||
+      (request.externalLibrary !== null &&
+        typeof request.externalLibrary !== 'boolean')
+    )
+      return false;
+    for (const redirect of request.redirects) {
+      if (typeof redirect !== 'string') return false;
+    }
+  }
+  return true;
+}
+
+function isFastVueQuery(kind: VueQueryKind, data: unknown): boolean {
+  switch (kind) {
+    case 'resolution': {
+      return isFastResolutionQuery(data);
+    }
+    case 'dependency-observation': {
+      return isFastDependencyObservationQuery(data);
+    }
+    case 'compiler-source': {
+      return isFastOccurrenceArray(data);
+    }
+    case 'support-inputs': {
+      return isFastSupportInputsQuery(data);
+    }
+    case 'request-inventory': {
+      return isFastRequestInventoryQuery(data);
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
 export function parseVueQuery<K extends VueQueryKind>(
   kind: K,
   data: unknown,
 ): VueQueryResults[K] | undefined {
+  if (isFastVueQuery(kind, data)) return data as VueQueryResults[K];
   const parsed = schemas[kind].safeParse(data);
   return parsed.success ? (parsed.data as VueQueryResults[K]) : undefined;
 }
@@ -204,12 +472,16 @@ function freezeQueryResult(value: unknown): void {
 function qualifiedVueQuery<K extends VueQueryKind>(
   kind: K,
   data: unknown,
+  decodeValues?: WeakMap<object, unknown>,
 ): VueQueryResults[K] | undefined {
   const isPrivateData = isDecodedRecord(data);
   const prior = isPrivateData ? decoded.get(data) : undefined;
   if (prior?.has(kind)) return prior.get(kind) as VueQueryResults[K];
   try {
-    const result = parseVueQuery(kind, decodeData(data, isPrivateData));
+    const result = parseVueQuery(
+      kind,
+      decodeData(data, isPrivateData, decodeValues),
+    );
     if (isPrivateData && result !== undefined) {
       const entries = prior ?? new Map<VueQueryKind, unknown>();
       entries.set(kind, result);
@@ -221,8 +493,12 @@ function qualifiedVueQuery<K extends VueQueryKind>(
   }
 }
 
-export function hasValidVueQuery(kind: VueQueryKind, data: unknown): boolean {
-  return qualifiedVueQuery(kind, data) !== undefined;
+export function hasValidVueQuery(
+  kind: VueQueryKind,
+  data: unknown,
+  decodeValues?: WeakMap<object, unknown>,
+): boolean {
+  return qualifiedVueQuery(kind, data, decodeValues) !== undefined;
 }
 
 const querySchema = z.object({

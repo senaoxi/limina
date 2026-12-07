@@ -1,3 +1,4 @@
+import { availableEvidenceMemoryBytes } from '#utils/evidence-budget';
 import { workflowMode } from '#utils/workflow-mode';
 import {
   bindAnalysisLedger,
@@ -30,6 +31,7 @@ export class PagedAnalysisRecords {
   ) as Record<Group, Map<string, Scope> | StoredHashIndex>;
   readonly #exposed = new Map<Group, Map<string, StoredRow>>();
   readonly #loaded = new Map<string, SnapshotRecordGroups>();
+  #closed = false;
   #ledger: SnapshotRecordGroups | undefined;
   #leadingLedger?: SnapshotRecordGroups;
   #sharedInputs?: Record<string, StoredRow>;
@@ -181,6 +183,10 @@ export class PagedAnalysisRecords {
     }
   }
 
+  #loadedScopeLimit(): number {
+    return availableEvidenceMemoryBytes() >= 384 * 1024 * 1024 ? 64 : 2;
+  }
+
   bindSharedInputs(inputs: Record<string, StoredRow>): void {
     this.#sharedInputs = inputs;
     bindAnalysisLedger(this.rows.inputs, inputs);
@@ -240,19 +246,26 @@ export class PagedAnalysisRecords {
     }
   }
 
+  close(): void {
+    this.#closed = true;
+    this.#loaded.clear();
+  }
+
   readScope(scope: Scope): SnapshotRecordGroups {
+    if (this.#closed) throw new Error('Stored analysis pages are closed.');
     if (scope === null) return (this.#ledger ??= this.#load(scope));
     const prior = this.#loaded.get(scope);
-    this.#loaded.delete(scope);
-    if (
-      this.#loaded.size === 2 &&
-      this.#publish === undefined &&
-      workflowMode() === 'active'
-    )
+    if (prior !== undefined) {
+      this.#loaded.delete(scope);
+      this.#loaded.set(scope, prior);
+      return prior;
+    }
+    const limit = this.#loadedScopeLimit();
+    while (this.#loaded.size >= limit && this.#loaded.size > 0)
       this.#loaded.delete(this.#loaded.keys().next().value!);
-    const rows = prior ?? this.#load(scope);
+    const rows = this.#load(scope);
     this.#loaded.set(scope, rows);
-    if (this.#loaded.size > 2)
+    while (this.#loaded.size > limit && this.#loaded.size > 0)
       this.#loaded.delete(this.#loaded.keys().next().value!);
     return rows;
   }
@@ -261,7 +274,9 @@ export class PagedAnalysisRecords {
     root: SnapshotRoot,
     finalize?: (records: SnapshotRecordGroups) => void,
   ): AnalysisSnapshot {
-    this.#loaded.clear();
+    const limit = this.#loadedScopeLimit();
+    while (this.#loaded.size > limit && this.#loaded.size > 0)
+      this.#loaded.delete(this.#loaded.keys().next().value!);
     this.#sealStoredAddresses();
     const backing = { records: this.rows };
     const snapshot = { ...root } as AnalysisSnapshot;

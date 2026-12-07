@@ -1,4 +1,5 @@
 import type { ResolvedCheckerModuleName } from '#checkers';
+import { clonePlainValue } from '#utils/values';
 import { isFrameworkRuntimeCandidate } from '../framework-semantic/runtime-dependencies';
 import type {
   ImportRecord,
@@ -271,7 +272,7 @@ export class VueGraphFacts {
       isCurrent,
       has: (file: string) => isCurrent() && files.has(file),
       get: (file: string) =>
-        isCurrent() ? structuredClone(files.get(file)) : undefined,
+        isCurrent() ? clonePlainValue(files.get(file)) : undefined,
     });
   }
 

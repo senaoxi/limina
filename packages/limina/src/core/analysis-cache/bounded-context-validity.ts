@@ -220,18 +220,13 @@ function hasProvenReferenceRequirement(fact: NativeDependencyFact): boolean {
   const isRequired =
     obligation !== null &&
     summarizeCompilationObligation(obligation) === 'required';
-  return isRequired
-    ? fact.referenceRequirement !== null &&
-        nativeFingerprint(fact.referenceRequirement) ===
-          nativeFingerprint(requiredReference(fact))
-    : fact.referenceRequirement === null;
-}
-
-function requiredReference(fact: NativeDependencyFact) {
-  return {
-    kind: 'compiler-membership',
-    targetFileName: fact.resolution.target?.resolvedFileName,
-  };
+  if (!isRequired) return fact.referenceRequirement === null;
+  const requirement = fact.referenceRequirement;
+  return (
+    requirement !== null &&
+    requirement.kind === 'compiler-membership' &&
+    requirement.targetFileName === fact.resolution.target?.resolvedFileName
+  );
 }
 
 function hasMatchingResolvedTarget(

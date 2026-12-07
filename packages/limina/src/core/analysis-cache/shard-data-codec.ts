@@ -200,21 +200,30 @@ export class DataNodeTableReader {
       }
       case 'a':
       case 's': {
-        const items = ownTableRecord(
-          value.slice(1).map((item) => this.decode(item)),
-        );
-        return ownTableRecord([tag === 'a' ? 'array' : 'set', items]);
+        const items: unknown[] = Array.from({ length: value.length - 1 });
+        for (let index = 1; index < value.length; index += 1)
+          items[index - 1] = this.decode(value[index]);
+        return ownTableRecord([
+          tag === 'a' ? 'array' : 'set',
+          ownTableRecord(items),
+        ]);
       }
       case 'm':
       case 'o': {
-        const entries = ownTableRecord(
-          value.slice(1).map((entry) => {
-            if (!Array.isArray(entry) || entry.length !== 2)
-              throw new Error('Invalid compact data entry.');
-            return ownTableRecord([entry[0], this.decode(entry[1])]);
-          }),
-        );
-        return ownTableRecord([tag === 'm' ? 'map' : 'object', entries]);
+        const entries: unknown[] = Array.from({ length: value.length - 1 });
+        for (let index = 1; index < value.length; index += 1) {
+          const entry = value[index];
+          if (!Array.isArray(entry) || entry.length !== 2)
+            throw new Error('Invalid compact data entry.');
+          entries[index - 1] = ownTableRecord([
+            entry[0],
+            this.decode(entry[1]),
+          ]);
+        }
+        return ownTableRecord([
+          tag === 'm' ? 'map' : 'object',
+          ownTableRecord(entries),
+        ]);
       }
       case 'raw': {
         if (value.length !== 2) throw new Error('Invalid raw data tag.');
@@ -233,12 +242,10 @@ export class DataNodeTableReader {
     if (typeof value === 'string') return this.#stringNode(value);
     if (Array.isArray(value)) return this.#decodeArray(value);
     if (isPlainRecord(value)) {
-      const entries = ownTableRecord(
-        Object.entries(value).map(([key, item]) =>
-          ownTableRecord([key, this.decode(item)]),
-        ),
+      const entries: unknown[] = Array.from(Object.keys(value), (key) =>
+        ownTableRecord([key, this.decode(value[key])]),
       );
-      return ownTableRecord(['object', entries]);
+      return ownTableRecord(['object', ownTableRecord(entries)]);
     }
     throw new Error('Invalid compact data node.');
   }

@@ -14,7 +14,7 @@ import type { EvidenceShard, EvidenceSpool } from './evidence-spool';
 
 export interface CompressedEvidencePage {
   readonly bytes: Buffer | EvidenceShard;
-  readonly compression: 'deflate' | 'zstd';
+  readonly compression: 'none' | 'deflate' | 'zstd';
   readonly expandedLength: number;
 }
 
@@ -31,25 +31,25 @@ export function compressEvidenceBytes(
   options?: { readonly precompressed?: boolean },
 ): CompressedEvidencePage {
   const expandedLength = raw.length;
+  if (options?.precompressed) {
+    const owned = spool?.write(raw) ?? Buffer.from(raw);
+    return {
+      bytes: owned,
+      compression: 'none',
+      expandedLength,
+    };
+  }
   const compression = workflowMode() === 'active' ? 'zstd' : 'deflate';
-  const isLargeShard =
-    !options?.precompressed &&
-    spool !== undefined &&
-    expandedLength >= 1024 ** 2;
-  const level = options?.precompressed ? 1 : isLargeShard ? 9 : 3;
   const reservation =
     compression === 'zstd'
-      ? reserveEvidenceBytes(
-          'encode',
-          3 * expandedLength + (isLargeShard ? 24 * 1024 ** 2 : 65_536),
-        )
+      ? reserveEvidenceBytes('encode', 3 * expandedLength + 65_536)
       : undefined;
   try {
     const bytes =
       compression === 'zstd'
         ? zstdCompressSync(raw, {
             params: {
-              [constants.ZSTD_c_compressionLevel]: level,
+              [constants.ZSTD_c_compressionLevel]: 1,
             },
           })
         : deflateRawSync(raw, { level: 1 });
@@ -72,6 +72,20 @@ export function expandEvidenceBytes<T>(
   consume: (raw: Buffer) => T,
 ): T {
   const { bytes, expandedLength } = page;
+  if (page.compression === 'none') {
+    const reservation =
+      workflowMode() === 'active'
+        ? reserveEvidenceBytes('decode', expandedLength)
+        : undefined;
+    try {
+      const raw = Buffer.isBuffer(bytes) ? bytes : bytes.read();
+      if (raw.length !== expandedLength)
+        throw new Error('Incomplete evidence page.');
+      return consume(raw);
+    } finally {
+      reservation?.release();
+    }
+  }
   const reservation =
     workflowMode() === 'active'
       ? reserveEvidenceBytes('decode', bytes.byteLength + 2 * expandedLength)

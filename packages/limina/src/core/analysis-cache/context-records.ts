@@ -65,8 +65,14 @@ type ContextMiss = (code: string, input?: InputDependency) => undefined;
 function hasValidInputs(
   cache: NativeAnalysisCache,
   dependencies: InputDependency[],
+  verified?: Set<InputDependency>,
 ): boolean {
-  return dependencies.every((dependency) => cache.inputs.valid(dependency));
+  for (const dependency of dependencies) {
+    if (verified?.has(dependency)) continue;
+    if (!cache.inputs.valid(dependency)) return false;
+    verified?.add(dependency);
+  }
+  return true;
 }
 function isSerializableProject(
   project: NativeContextRecord['project'],
@@ -88,11 +94,10 @@ function qualifiedImporter(
   cache: NativeAnalysisCache,
   key: string,
   item: ImporterRecord,
+  verified: Set<InputDependency>,
 ): [string, ImporterRecord] | undefined {
-  return [
-    isCompleteImporter(item),
-    hasValidInputs(cache, item.dependencies),
-  ].every(Boolean)
+  return isCompleteImporter(item) &&
+    hasValidInputs(cache, item.dependencies, verified)
     ? [key, item]
     : undefined;
 }
@@ -100,12 +105,11 @@ function qualifiedQuery(
   cache: NativeAnalysisCache,
   key: string,
   item: ResolutionRecord,
+  verified: Set<InputDependency>,
 ): [string, ResolutionRecord] | undefined {
-  return [
-    item.coverage === 'complete',
-    hasResolutionReceipt(item),
-    hasValidInputs(cache, item.dependencies),
-  ].every(Boolean)
+  return item.coverage === 'complete' &&
+    hasResolutionReceipt(item) &&
+    hasValidInputs(cache, item.dependencies, verified)
     ? [key, item]
     : undefined;
 }
@@ -113,6 +117,7 @@ function currentImporter(
   cache: NativeAnalysisCache,
   key: string,
   previous: AnalysisSnapshot | undefined,
+  verified: Set<InputDependency>,
 ): [string, ImporterRecord] | undefined {
   const current = cache.borrowedProjectRecords.importers[key];
   if (
@@ -122,18 +127,23 @@ function currentImporter(
   )
     return undefined;
   const item = current ?? readAnalysisRecord(previous?.importers, key);
-  return item === undefined ? undefined : qualifiedImporter(cache, key, item);
+  return item === undefined
+    ? undefined
+    : qualifiedImporter(cache, key, item, verified);
 }
 function currentQuery(
   cache: NativeAnalysisCache,
   key: string,
   previous: AnalysisSnapshot | undefined,
+  verified: Set<InputDependency>,
 ): [string, ResolutionRecord] | undefined {
   const current = cache.borrowedProjectRecords.queries[key];
   if (current === undefined && cache.invalidation.resolutionDirty.has(key))
     return undefined;
   const item = current ?? readAnalysisRecord(previous?.queries, key);
-  return item === undefined ? undefined : qualifiedQuery(cache, key, item);
+  return item === undefined
+    ? undefined
+    : qualifiedQuery(cache, key, item, verified);
 }
 function preferred<T>(
   current: Record<string, T>,
@@ -171,11 +181,12 @@ function completeCandidate(
   { record, state }: Pick<Candidate, 'record' | 'state'>,
   previous: AnalysisSnapshot | undefined,
 ): Candidate | string {
+  const verified = new Set<InputDependency>();
   const importers = Object.values(record.sources)
     .filter((key): key is string => key !== null)
-    .map((key) => currentImporter(cache, key, previous));
+    .map((key) => currentImporter(cache, key, previous, verified));
   const queries = record.queryIds.map((key) =>
-    currentQuery(cache, key, previous),
+    currentQuery(cache, key, previous, verified),
   );
   const hasMissingImporter = importers.includes(undefined);
   const hasMissingQuery = queries.includes(undefined);
