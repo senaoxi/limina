@@ -104,13 +104,16 @@ function createResultFailureIssues(
   context: CheckerBuildContext,
   result: RunCheckerBuildResult,
 ): LiminaCheckIssue[] {
+  const isDeferred = isTypecheckReportDeferred(context.options);
   return createCheckerFailureIssues({
     failedTargets: result.failedTargets,
     fallbackFilePath: getCheckerFailureFilePath(context.options),
     fallbackReason: 'Checker build finished with failures.',
     failureKind: result.failureKind,
-    fix: 'Inspect the checker build output above, then rerun `limina checker build` or `limina check`.',
-    hideExecutionDetails: isTypecheckReportDeferred(context.options),
+    fix: isDeferred
+      ? 'Run `limina checker build` to inspect the checker diagnostics, then rerun `limina check`.'
+      : 'Inspect the checker build output above, then rerun `limina checker build` or `limina check`.',
+    hideExecutionDetails: isDeferred,
     projectRootDir: result.projectRootDir,
     problems: result.problems,
     task: 'checker:build',
@@ -158,15 +161,18 @@ function createUnexpectedBuildIssue(
   error: unknown,
 ): LiminaCheckIssue {
   const errorMessage = formatErrorMessage(error);
+  const isDeferred = isTypecheckReportDeferred(context.options);
   const presentation = getUnexpectedBuildIssuePresentation(
-    isTypecheckReportDeferred(context.options),
+    isDeferred,
     errorMessage,
   );
   return createTaskFailureIssue({
     code: 'LIMINA_CHECKER_BUILD_FAILED',
     ...presentation,
     filePath: getCheckerFailureFilePath(context.options),
-    fix: 'Inspect the checker build error above, then rerun `limina checker build` or `limina check`.',
+    fix: isDeferred
+      ? 'Run `limina checker build` to inspect the checker error, then rerun `limina check`.'
+      : 'Inspect the checker build error above, then rerun `limina checker build` or `limina check`.',
     rootDir: context.options.config.rootDir,
     task: 'checker:build',
     title: 'Checker build failed',

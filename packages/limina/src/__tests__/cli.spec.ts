@@ -2141,6 +2141,17 @@ export default {scope: {checkers: {
       expect(`${stdout}\n${stderr}`).not.toContain(
         `Checker build failed: ${secretError}`,
       );
+      const snapshot = JSON.parse(
+        await readFile(
+          path.join(rootDir, '.limina/check/last-run.json'),
+          'utf8',
+        ),
+      ) as { issues: { code: string; fix?: string }[] };
+      const buildIssue = snapshot.issues.find(
+        (issue) => issue.code === 'LIMINA_CHECKER_BUILD_FAILED',
+      );
+      expect(buildIssue?.fix).toContain('Run `limina checker build`');
+      expect(buildIssue?.fix).not.toContain('output above');
     });
   }, 30_000);
 

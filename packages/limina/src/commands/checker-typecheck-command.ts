@@ -21,6 +21,7 @@ import {
   failTypecheckTask,
   getTypecheckReportCommand,
   initializeTypecheckCommand,
+  isTypecheckReportDeferred,
   logCheckerIssueReport,
   passTypecheckTask,
   shouldLogTypecheckSuccess,
@@ -115,13 +116,16 @@ function createResultFailureIssues(
   context: CheckerTypecheckContext,
   result: RunCheckerTypecheckResult,
 ): LiminaCheckIssue[] {
+  const isDeferred = isTypecheckReportDeferred(context.options);
   return createCheckerFailureIssues({
     failedTargets: result.failedTargets,
     fallbackCheckerNames: result.checkerNames,
     fallbackFilePath: context.options.config.configPath,
     fallbackReason: 'Checker typecheck finished with failures.',
     failureKind: result.failureKind,
-    fix: 'Inspect the checker typecheck output above, then rerun `limina checker typecheck` or `limina check`.',
+    fix: isDeferred
+      ? 'Run `limina checker typecheck` to inspect the checker diagnostics, then rerun `limina check`.'
+      : 'Inspect the checker typecheck output above, then rerun `limina checker typecheck` or `limina check`.',
     projectRootDir: result.projectRootDir,
     problems: result.problems,
     task: 'checker:typecheck',
@@ -148,11 +152,14 @@ function createUnexpectedTypecheckIssue(
   error: unknown,
 ): LiminaCheckIssue {
   const errorMessage = formatErrorMessage(error);
+  const isDeferred = isTypecheckReportDeferred(context.options);
   return createTaskFailureIssue({
     code: 'LIMINA_CHECKER_TYPECHECK_FAILED',
     detailLines: [errorMessage],
     filePath: context.options.config.configPath,
-    fix: 'Inspect the checker typecheck error above, then rerun `limina checker typecheck` or `limina check`.',
+    fix: isDeferred
+      ? 'Run `limina checker typecheck` to inspect the checker error, then rerun `limina check`.'
+      : 'Inspect the checker typecheck error above, then rerun `limina checker typecheck` or `limina check`.',
     reason: `Checker typecheck failed: ${errorMessage}.`,
     rootDir: context.options.config.rootDir,
     task: 'checker:typecheck',
