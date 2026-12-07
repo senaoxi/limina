@@ -413,3 +413,51 @@ it('keeps complete stored query IDs distinct in both storage and adoption order'
     scope.dispose();
   }
 });
+
+it('bounds decoded page retention by configured byte weight while preserving at least two pages', () => {
+  const loaded: string[] = [];
+  const pages = new PagedAnalysisRecords(
+    (scope) => {
+      if (scope !== null) loaded.push(scope);
+      return emptyRecords();
+    },
+    undefined,
+    {
+      maxLoadedScopes: 64,
+      maxLoadedBytes: 10,
+      scopeBytes: () => 4,
+    },
+  );
+  pages.readScope('a');
+  pages.readScope('b');
+  pages.readScope('c');
+  expect(loaded).toEqual(['a', 'b', 'c']);
+  pages.readScope('b');
+  expect(loaded).toEqual(['a', 'b', 'c']);
+  pages.readScope('a');
+  expect(loaded).toEqual(['a', 'b', 'c', 'a']);
+  const heavyLoaded: string[] = [];
+  const heavy = new PagedAnalysisRecords(
+    (scope) => {
+      if (scope !== null) heavyLoaded.push(scope);
+      return emptyRecords();
+    },
+    undefined,
+    {
+      maxLoadedScopes: 64,
+      maxLoadedBytes: 10,
+      scopeBytes: () => 20,
+    },
+  );
+  heavy.readScope('x');
+  heavy.readScope('y');
+  heavy.readScope('x');
+  expect(heavyLoaded).toEqual(['x', 'y']);
+  heavy.readScope('z');
+  heavy.readScope('y');
+  expect(heavyLoaded).toEqual(['x', 'y', 'z', 'y']);
+  heavy.close();
+  expect(() => heavy.readScope('x')).toThrow(
+    'Stored analysis pages are closed.',
+  );
+});

@@ -41,6 +41,10 @@ type Group = keyof SnapshotRecordGroups;
 type PageKey = string | null;
 type Row = SnapshotRecordGroups[Group][string];
 
+const MAX_STORED_LOADED_SCOPES = 64;
+const MAX_STORED_DECODED_BYTES = 384 * 1024 * 1024;
+const STORED_DECODED_BYTE_MULTIPLIER = 16;
+
 function lookup(
   read: (group: Group, id: string) => Row | undefined,
 ): SnapshotRecordGroups {
@@ -242,7 +246,12 @@ export function openStoredAnalysisSnapshot(
   );
   const load = (key: PageKey): SnapshotRecordGroups =>
     parseStoredSnapshotRecords(source.read(blocks.get(key)!));
-  const pages = new PagedAnalysisRecords(load);
+  const pages = new PagedAnalysisRecords(load, undefined, {
+    maxLoadedScopes: MAX_STORED_LOADED_SCOPES,
+    maxLoadedBytes: MAX_STORED_DECODED_BYTES,
+    scopeBytes: (scope) =>
+      (blocks.get(scope)?.bytes ?? 0) * STORED_DECODED_BYTE_MULTIPLIER,
+  });
   const startup = options?.captureStartup && new SnapshotStartupRecords();
   let isOpen = false;
   try {
