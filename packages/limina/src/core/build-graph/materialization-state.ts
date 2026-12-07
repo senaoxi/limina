@@ -1,6 +1,6 @@
 import { compareCodeUnits } from '#utils/collections';
 import { workflowMode } from '#utils/workflow-mode';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { readFile, rm } from 'node:fs/promises';
 import { hostname } from 'node:os';
@@ -10,8 +10,10 @@ import {
   type LiminaArtifactNamespace,
   resolveArtifactNamespaceRelativePath,
 } from '../../domain/artifacts/namespace';
-import { createMaterializationRevision } from '../../domain/artifacts/plan';
-import type { MaterializationRevision } from '../../domain/shared/identifiers';
+import {
+  identifier,
+  type MaterializationRevision,
+} from '../../domain/shared/identifiers';
 import { reserveEvidenceBytes } from '../../utils/evidence-budget';
 import type { CrossProcessLeaseOwner } from '../../utils/mutation/cross-process-lease';
 import {
@@ -257,27 +259,6 @@ async function readManifestOwnedPaths(
   return (await read(incumbent)) ?? [];
 }
 
-async function readRevisionEntry(options: {
-  namespace: LiminaArtifactNamespace;
-  relativePath: string;
-}) {
-  const absolutePath = resolveArtifactNamespaceRelativePath(
-    options.namespace,
-    options.relativePath,
-  );
-  try {
-    return {
-      content: await readFile(absolutePath),
-      path: options.relativePath,
-    };
-  } catch (error) {
-    if (hasCode(error, 'ENOENT')) {
-      return { content: null, path: options.relativePath };
-    }
-    throw error;
-  }
-}
-
 function* readRevisionBytes(file: string): Generator<string | Uint8Array> {
   try {
     yield* readArtifactBytes(file);
@@ -294,32 +275,58 @@ interface CachedMaterializationRevision {
 }
 
 const MAX_REVISION_CACHE_ENTRIES = 8;
+const MAX_INLINE_REVISION_FILE_BYTES = 256 * 1024;
+const MAX_CONCURRENT_REVISION_READS = 16;
 const revisionCache = new Map<string, CachedMaterializationRevision>();
 
-function artifactRevisionStamp(absolutePath: string): string | undefined {
+interface RevisionFileProbe {
+  readonly stamp: string | undefined;
+  readonly byteLength: number | undefined;
+}
+
+function probeArtifactRevisionFile(absolutePath: string): RevisionFileProbe {
   try {
     const stat = lstatSync(absolutePath, { bigint: true });
-    return !stat.isFile() ||
-      stat.ino === 0n ||
-      stat.ctimeNs <= 0n ||
-      stat.ctimeNs % 1_000_000n === 0n
-      ? undefined
-      : `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    if (!stat.isFile()) return { stamp: undefined, byteLength: undefined };
+    const byteLength =
+      stat.size <= BigInt(MAX_INLINE_REVISION_FILE_BYTES)
+        ? Number(stat.size)
+        : undefined;
+    const stamp =
+      stat.ino === 0n || stat.ctimeNs <= 0n || stat.ctimeNs % 1_000_000n === 0n
+        ? undefined
+        : `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    return { stamp, byteLength };
   } catch (error) {
-    return hasCode(error, 'ENOENT') ? 'missing' : undefined;
+    return hasCode(error, 'ENOENT')
+      ? { stamp: 'missing', byteLength: -1 }
+      : { stamp: undefined, byteLength: undefined };
   }
 }
 
-function captureRevisionStamps(
+function artifactRevisionStamp(absolutePath: string): string | undefined {
+  return probeArtifactRevisionFile(absolutePath).stamp;
+}
+
+export function captureRevisionStampsAndSizes(
   absolutePaths: readonly string[],
-): string[] | undefined {
+): {
+  readonly stamps: string[] | undefined;
+  readonly byteLengths: (number | undefined)[];
+} {
   const stamps: string[] = [];
+  const byteLengths: (number | undefined)[] = [];
+  let areAllStamped = true;
   for (const absolutePath of absolutePaths) {
-    const stamp = artifactRevisionStamp(absolutePath);
-    if (stamp === undefined) return undefined;
-    stamps.push(stamp);
+    const probe = probeArtifactRevisionFile(absolutePath);
+    byteLengths.push(probe.byteLength);
+    if (probe.stamp === undefined) {
+      areAllStamped = false;
+    } else if (areAllStamped) {
+      stamps.push(probe.stamp);
+    }
   }
-  return stamps;
+  return { stamps: areAllStamped ? stamps : undefined, byteLengths };
 }
 
 function hasMatchingRevisionCache(
@@ -338,7 +345,7 @@ function hasMatchingRevisionCache(
   return true;
 }
 
-function hasUnchangedStamps(
+export function hasUnchangedStamps(
   absolutePaths: readonly string[],
   beforeStamps: readonly string[],
 ): boolean {
@@ -361,6 +368,106 @@ function storeRevisionCache(
   revisionCache.set(key, entry);
 }
 
+export function recordVerifiedMaterializationRevision(
+  namespace: LiminaArtifactNamespace,
+  ownedPaths: readonly string[],
+  absolutePaths: readonly string[],
+  beforeStamps: readonly string[] | undefined,
+  revision: MaterializationRevision,
+): void {
+  if (
+    beforeStamps !== undefined &&
+    hasUnchangedStamps(absolutePaths, beforeStamps)
+  ) {
+    storeRevisionCache(namespace.rootDir, {
+      ownedPaths: [...ownedPaths],
+      stamps: [...beforeStamps],
+      revision,
+    });
+  }
+}
+
+type SmallRevisionReadOutcome =
+  | { readonly ok: true; readonly content: Buffer | null }
+  | { readonly ok: false; readonly error: unknown };
+
+async function readSmallRevisionFile(
+  absolutePath: string,
+  shouldAllowMissing: boolean,
+): Promise<SmallRevisionReadOutcome> {
+  try {
+    return { ok: true, content: await readFile(absolutePath) };
+  } catch (error) {
+    return shouldAllowMissing && hasCode(error, 'ENOENT')
+      ? { ok: true, content: null }
+      : { ok: false, error };
+  }
+}
+
+export async function createMaterializationRevisionFromFiles(
+  entries: readonly {
+    readonly path: string;
+    readonly absolutePath: string;
+    readonly byteLength?: number;
+  }[],
+  options: { readonly shouldAllowMissing: boolean },
+): Promise<MaterializationRevision> {
+  const ordered = [...entries].sort((left, right) =>
+    compareCodeUnits(left.path, right.path),
+  );
+  const hash = createHash('sha256');
+  const windowSize = Math.min(MAX_CONCURRENT_REVISION_READS, ordered.length);
+  const prefetched = Array.from<Promise<SmallRevisionReadOutcome> | undefined>({
+    length: windowSize,
+  });
+  const startPrefetch = (index: number): void => {
+    const entry = ordered[index];
+    if (entry === undefined) return;
+    const slot = index % windowSize;
+    prefetched[slot] =
+      entry.byteLength !== undefined && entry.byteLength >= 0
+        ? readSmallRevisionFile(entry.absolutePath, options.shouldAllowMissing)
+        : undefined;
+  };
+  for (let index = 0; index < windowSize; index += 1) {
+    startPrefetch(index);
+  }
+  for (let index = 0; index < ordered.length; index += 1) {
+    const entry = ordered[index]!;
+    const slot = index % windowSize;
+    const pending = prefetched[slot];
+    prefetched[slot] = undefined;
+    if (index + windowSize < ordered.length) {
+      startPrefetch(index + windowSize);
+    }
+    hash.update(entry.path);
+    hash.update('\0');
+    if (pending !== undefined) {
+      const outcome = await pending;
+      if (!outcome.ok) throw outcome.error;
+      if (outcome.content === null) {
+        hash.update('missing');
+      } else {
+        hash.update(outcome.content);
+      }
+    } else if (options.shouldAllowMissing && entry.byteLength === -1) {
+      // Re-verify on disk in case the file appeared between lstat and hash.
+      for (const chunk of readRevisionBytes(entry.absolutePath)) {
+        hash.update(chunk);
+      }
+    } else {
+      const chunks = options.shouldAllowMissing
+        ? readRevisionBytes(entry.absolutePath)
+        : readArtifactBytes(entry.absolutePath);
+      for (const chunk of chunks) {
+        hash.update(chunk);
+      }
+    }
+    hash.update('\0');
+  }
+  return identifier<'MaterializationRevision'>(hash.digest('hex'));
+}
+
 export async function readMaterializationStateSnapshot(
   namespace: LiminaArtifactNamespace,
 ): Promise<MaterializationStateSnapshot> {
@@ -378,31 +485,23 @@ export async function readMaterializationStateSnapshot(
       revision: cached.revision,
     };
   }
-  const beforeStamps = captureRevisionStamps(absolutePaths);
-  const entries =
-    workflowMode() === 'active'
-      ? ownedPaths.map((relativePath, index) => ({
-          content: {
-            chunks: () => readRevisionBytes(absolutePaths[index]!),
-          },
-          path: relativePath,
-        }))
-      : await Promise.all(
-          ownedPaths.map((relativePath) =>
-            readRevisionEntry({ namespace, relativePath }),
-          ),
-        );
-  const revision = createMaterializationRevision(entries);
-  if (
-    beforeStamps !== undefined &&
-    hasUnchangedStamps(absolutePaths, beforeStamps)
-  ) {
-    storeRevisionCache(namespace.rootDir, {
-      ownedPaths: [...ownedPaths],
-      stamps: beforeStamps,
-      revision,
-    });
-  }
+  const { stamps: beforeStamps, byteLengths } =
+    captureRevisionStampsAndSizes(absolutePaths);
+  const revision = await createMaterializationRevisionFromFiles(
+    ownedPaths.map((relativePath, index) => ({
+      path: relativePath,
+      absolutePath: absolutePaths[index]!,
+      byteLength: byteLengths[index],
+    })),
+    { shouldAllowMissing: true },
+  );
+  recordVerifiedMaterializationRevision(
+    namespace,
+    ownedPaths,
+    absolutePaths,
+    beforeStamps,
+    revision,
+  );
   return {
     ownedPaths,
     revision,
