@@ -137,12 +137,46 @@ function hasGovernedSources(
   );
 }
 
+function buildVueIdentitiesByDtsConfig(
+  generatedGraph: GeneratedTsconfigGraphResult | undefined,
+): ReadonlyMap<
+  string,
+  NonNullable<
+    Parameters<typeof createCheckerProjectContext>[0]['vueSemanticIdentity']
+  >
+> {
+  const result = new Map<
+    string,
+    NonNullable<
+      Parameters<typeof createCheckerProjectContext>[0]['vueSemanticIdentity']
+    >
+  >();
+  if (generatedGraph?.governedSources instanceof Map) {
+    for (const units of generatedGraph.governedSources.values()) {
+      for (const unit of units.values()) {
+        const identity = unit.context.vueSemanticIdentity;
+        if (
+          identity === undefined ||
+          !('dtsConfigPath' in unit.buildProjection)
+        )
+          continue;
+        const dtsPath = unit.buildProjection.dtsConfigPath;
+        if (!result.has(dtsPath)) result.set(dtsPath, identity);
+      }
+    }
+  }
+  return result;
+}
+
 function createCheckerProjectCoverageEntries(options: {
   config: ResolvedLiminaConfig;
   configPath: string;
   target: CheckerCoverageTarget;
   projectConfigCache?: CheckerProjectConfigCache;
   virtualFiles: ReadonlyMap<string, string>;
+  vueSemanticIdentity?: Parameters<
+    typeof createCheckerProjectContext
+  >[0]['vueSemanticIdentity'];
 }): CoverageEntry[] {
   const projectContext = createCheckerProjectContext({
     config: options.config,
@@ -150,6 +184,7 @@ function createCheckerProjectCoverageEntries(options: {
     extensions: options.target.checker.extensions,
     preset: options.target.checker.name,
     virtualFiles: options.virtualFiles,
+    vueSemanticIdentity: options.vueSemanticIdentity,
   });
   const source: CoverageSource = {
     checkerEntryPath: options.target.configPath,
@@ -171,9 +206,11 @@ function createCheckerProjectCoverageEntries(options: {
 function createCheckerCoverageEntries(options: {
   checkerTargets: CheckerCoverageTarget[];
   config: ResolvedLiminaConfig;
+  generatedGraph?: GeneratedTsconfigGraphResult;
   projectConfigCache?: CheckerProjectConfigCache;
   virtualFiles: ReadonlyMap<string, string>;
 }): CoverageEntry[] {
+  const vueIdentities = buildVueIdentitiesByDtsConfig(options.generatedGraph);
   return options.checkerTargets.flatMap((target) =>
     target.coverageConfigPaths.filter(isDtsConfigPath).flatMap((configPath) =>
       createCheckerProjectCoverageEntries({
@@ -182,6 +219,7 @@ function createCheckerCoverageEntries(options: {
         projectConfigCache: options.projectConfigCache,
         target,
         virtualFiles: options.virtualFiles,
+        vueSemanticIdentity: vueIdentities.get(configPath),
       }),
     ),
   );

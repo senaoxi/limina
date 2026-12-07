@@ -420,7 +420,11 @@ export async function ensureBuilt(
     const baseline = await measureTaskProgress(
       options.progress,
       'capture Svelte producer inputs',
-      () => captureProducerBuildInputs(plan),
+      () =>
+        captureProducerBuildInputs(
+          plan,
+          preflight.providers.projectDependencies.analysisCache?.inputs,
+        ),
     );
     const result = await runGeneratedCheckerBuild(context);
     if (!result.passed) {

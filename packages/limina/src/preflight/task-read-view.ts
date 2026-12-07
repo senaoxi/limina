@@ -1,7 +1,10 @@
 import type { AnalysisProviderSet } from '#core';
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import type { AnalysisRun } from '../application/analysis/analysis-run';
-import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import {
+  type EpochInputReplay,
+  EpochInputs,
+} from '../core/analysis-cache/epoch-inputs';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import type { ProducerBuildReceipt } from '../core/build-graph/producer-receipt';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
@@ -114,6 +117,13 @@ export class TaskReadView {
     this.#options.assertConfigurationStable();
   }
 
+  verifiedContentDigest(file: string, stamp: string): string | undefined {
+    return this.#options.analysisCache?.inputs.verifiedContentDigest(
+      file,
+      stamp,
+    );
+  }
+
   runWithInputs<T>(operation: () => T): T {
     if (this.queries === undefined) return operation();
     this.assertCurrent();
@@ -127,9 +137,9 @@ export class TaskReadView {
     await this.assertInputsStable();
   }
 
-  async assertInputsStable(): Promise<void> {
+  async assertInputsStable(replay?: EpochInputReplay): Promise<void> {
     this.assertCurrent();
-    await this.#inputs.assertStable();
+    await this.#inputs.assertStable(undefined, replay);
     this.assertCurrent();
   }
 

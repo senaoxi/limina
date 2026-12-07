@@ -18,6 +18,7 @@ import {
   PathBindingReplay,
 } from '../analysis-cache/directory-fingerprint';
 import { graphExecutionInputScope } from '../analysis-cache/execution-inputs';
+import type { AnalysisInputs } from '../analysis-cache/inputs';
 import { vueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
 import { observeWork } from '../analysis-profile';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
@@ -83,6 +84,7 @@ function assertFileDigest(
       path: file,
       descriptor: { kind: 'file-digest', path: file },
       key: JSON.stringify(['file-digest', file]),
+      configStamp: stamp,
       value: expected,
       read: () => digestFile(file).hash,
     });
@@ -183,17 +185,45 @@ function sourceConfigClosureIdentity(graph: PreparedTsconfigGraph): string {
 
 export function captureProducerBuildInputs(
   plan: ProducerBuildPlan,
+  analysisInputs?: AnalysisInputs,
 ): ProducerBuildInputs {
   const inputs = new Map<string, string>();
   const stamps = new Map<string, string>();
-  const captureInput = (file: string) => {
+  const recordObservedDigest = (
+    file: string,
+    digest: string,
+    stamp: string | undefined,
+  ) => {
+    observeAnalysisRead({
+      path: file,
+      descriptor: { kind: 'file-digest', path: file },
+      key: JSON.stringify(['file-digest', file]),
+      configStamp: stamp,
+      value: digest,
+      read: () => digestFile(file).hash,
+    });
+  };
+  const captureInput = (file: string, knownBefore?: string) => {
     if (inputs.has(file)) return;
-    const before = configFileStamp(file);
-    const digest = readAnalysisFileDigest(file);
-    inputs.set(file, digest);
-    if (before !== undefined && before === configFileStamp(file)) {
-      stamps.set(file, before);
+    const before = knownBefore ?? configFileStamp(file);
+    const verified =
+      before === undefined
+        ? undefined
+        : analysisInputs?.verifiedDigest(file, before);
+    if (verified !== undefined) {
+      recordObservedDigest(file, verified, before);
+      inputs.set(file, verified);
+      stamps.set(file, before!);
+      return;
     }
+    const digest = digestFile(file).hash;
+    const stamp =
+      before !== undefined && before === configFileStamp(file)
+        ? before
+        : undefined;
+    recordObservedDigest(file, digest, stamp);
+    inputs.set(file, digest);
+    if (stamp !== undefined) stamps.set(file, stamp);
   };
   const producers = plan.governedSources
     .values()
@@ -221,12 +251,16 @@ export function captureProducerBuildInputs(
   // expected to change during the build and receive their own output identity.
   for (const file of observed) {
     if (
+      inputs.has(file) ||
       plan.generatedFiles.has(file) ||
       outputs.has(file) ||
       file.endsWith('.tsbuildinfo')
     )
       continue;
-    if (statSync(file, { throwIfNoEntry: false })?.isFile()) captureInput(file);
+    const before = configFileStamp(file);
+    if (before !== undefined) captureInput(file, before);
+    else if (statSync(file, { throwIfNoEntry: false })?.isFile())
+      captureInput(file);
   }
   const fromRuntime = createRequire(import.meta.url);
   for (const specifier of [
@@ -314,27 +348,6 @@ export function observeProducerOutputMappings(
       .keys()
       .flatMap((source) => units.get(source)?.ownedFileNames ?? [])
       .toArray();
-    const host = withVirtualResolutionFiles(
-      ts.createCompilerHost(parsed.options),
-      files,
-    );
-    const getSourceFile = host.getSourceFile.bind(host);
-    host.getSourceFile = (
-      file,
-      languageVersion,
-      onError,
-      shouldCreateNewSourceFile,
-    ) => {
-      const virtual = files.get(normalizeAbsolutePath(file));
-      return virtual === undefined
-        ? getSourceFile(
-            file,
-            languageVersion,
-            onError,
-            shouldCreateNewSourceFile,
-          )
-        : ts.createSourceFile(file, virtual, languageVersion);
-    };
     const mappings =
       checker === 'vue-tsc'
         ? observeVueProducerOutputMappings({
@@ -352,6 +365,27 @@ export function observeProducerOutputMappings(
             referenceInputs: sourceInputs,
           })
         : (() => {
+            const host = withVirtualResolutionFiles(
+              ts.createCompilerHost(parsed.options),
+              files,
+            );
+            const getSourceFile = host.getSourceFile.bind(host);
+            host.getSourceFile = (
+              file,
+              languageVersion,
+              onError,
+              shouldCreateNewSourceFile,
+            ) => {
+              const virtual = files.get(normalizeAbsolutePath(file));
+              return virtual === undefined
+                ? getSourceFile(
+                    file,
+                    languageVersion,
+                    onError,
+                    shouldCreateNewSourceFile,
+                  )
+                : ts.createSourceFile(file, virtual, languageVersion);
+            };
             const budget = reserveProgram(sourceInputs, undefined, true);
             try {
               const program = observeWork(
@@ -375,6 +409,9 @@ export function observeProducerOutputMappings(
               budget?.release();
             }
           })();
+    const sourceConfigByGenerated = new Map<string, string>();
+    for (const [source, generated] of configs)
+      sourceConfigByGenerated.set(generated, source);
     for (const mapping of mappings) {
       if (
         /\.d\.[cm]?ts$/iu.test(mapping.file) ||
@@ -382,9 +419,10 @@ export function observeProducerOutputMappings(
       )
         continue;
       const output = mapping.declarationOutput;
-      const sourceConfig = [...configs].find(
-        ([, generated]) => generated === mapping.referenceConfig,
-      )?.[0];
+      const sourceConfig =
+        mapping.referenceConfig == null
+          ? undefined
+          : sourceConfigByGenerated.get(mapping.referenceConfig);
       if (output == null || sourceConfig === undefined || !mapping.qualified)
         throw new Error(
           `Producer has no qualified declaration output mapping: ${mapping.file}`,
@@ -420,16 +458,20 @@ export function issueProducerBuildReceipt(
     mappings.map((mapping) => {
       const before = configFileStamp(mapping.outputFile);
       const bytes = readFileSync(mapping.outputFile);
+      const stamp =
+        before !== undefined && before === configFileStamp(mapping.outputFile)
+          ? before
+          : undefined;
       const declaration = Object.freeze({
         ...mapping,
         content: typeScriptBomText(bytes) ?? bytes.toString('utf8'),
-        contentIdentity: readAnalysisFileDigest(mapping.outputFile, bytes),
+        contentIdentity: readAnalysisFileDigest(
+          mapping.outputFile,
+          bytes,
+          stamp,
+        ),
       });
-      if (
-        before !== undefined &&
-        before === configFileStamp(mapping.outputFile)
-      )
-        declarationStamps.set(declaration, before);
+      if (stamp !== undefined) declarationStamps.set(declaration, stamp);
       declarationDigests.set(declaration, hash(JSON.stringify(declaration)));
       return declaration;
     }),
