@@ -1,5 +1,6 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { frameworkCompilationObligation } from '../framework-semantic/compilation-obligation';
 import type {
   FrameworkSemanticDependencyPreparation,
@@ -142,6 +143,23 @@ function prepareProjectedCandidates(options: {
   };
 }
 
+export interface SvelteComponentBasePreparation {
+  readonly sourceText: string;
+  readonly reads: EpochInputs;
+  readonly generated: GeneratedSemanticScript;
+  readonly bounded: ReturnType<typeof createBoundedProgram>;
+  readonly identity: string;
+  readonly directSourceRecords: Extract<
+    FrameworkSemanticDependencyPreparation,
+    { kind: 'supported' }
+  >['directSourceRecords'];
+  readonly unmapped: Extract<
+    FrameworkSemanticDependencyPreparation,
+    { kind: 'supported' }
+  >['unmapped'];
+  readonly projected: ReturnType<typeof collectSvelteMappedCandidates>;
+}
+
 interface SveltePreparationOptions {
   supportInputBoundary?: WorkspaceSourceBoundary;
   filePath: string;
@@ -151,59 +169,95 @@ interface SveltePreparationOptions {
   sourceText: string;
   toolchain: SvelteSemanticToolchain;
   transforms?: SvelteTransformCache;
+  baseCache?: Map<string, SvelteComponentBasePreparation>;
+}
+
+function getOrCreateBasePreparation(
+  filePath: string,
+  options: SveltePreparationOptions,
+): SvelteComponentBasePreparation {
+  const cached = options.baseCache?.get(filePath);
+  if (cached?.sourceText === options.sourceText) {
+    cached.reads.publish();
+    return cached;
+  }
+  const reads = new EpochInputs();
+  const base = reads.collect(() => {
+    const generatedOutput = transformSvelteComponent(
+      filePath,
+      options.sourceText,
+      options.project.svelteOptions?.namespace,
+      options.toolchain,
+      options.transforms,
+    );
+    const generated = createGeneratedSemanticScript({
+      filePath,
+      generated: generatedOutput,
+      project: options.project,
+      toolchain: options.toolchain,
+    });
+    const bounded = createBoundedProgram({ ...options, generated });
+    const { program } = bounded;
+    const requests = generated.compilerRequests.collect(
+      program,
+      generated.sourceFile,
+    );
+    const dependencies = [
+      ...requests,
+      ...enumerateGeneratedSemanticDependencies({
+        generatedFilePath: generated.filePath,
+        sourceFile: generated.sourceFile,
+        tsModule: options.toolchain.tsModule,
+      }).filter((dependency) => dependency.literal === null),
+    ];
+    const directSourceRecords: Extract<
+      FrameworkSemanticDependencyPreparation,
+      { kind: 'supported' }
+    >['directSourceRecords'] = [];
+    const unmapped: Extract<
+      FrameworkSemanticDependencyPreparation,
+      { kind: 'supported' }
+    >['unmapped'] = [];
+    const identity = createIdentity(options);
+    const projected = collectSvelteMappedCandidates({
+      dependencies,
+      directSourceRecords,
+      generated,
+      identity,
+      project: options.project,
+      sourceFilePath: filePath,
+      sourceText: options.sourceText,
+      toolchain: options.toolchain,
+      unmapped,
+    });
+    return {
+      sourceText: options.sourceText,
+      reads,
+      generated,
+      bounded,
+      identity,
+      directSourceRecords,
+      unmapped,
+      projected,
+    };
+  });
+  options.baseCache?.set(filePath, base);
+  return base;
 }
 
 function prepareUnchecked(
   options: SveltePreparationOptions,
 ): FrameworkSemanticDependencyPreparation {
   const filePath = normalizeAbsolutePath(options.filePath);
-  const generatedOutput = transformSvelteComponent(
-    filePath,
-    options.sourceText,
-    options.project.svelteOptions?.namespace,
-    options.toolchain,
-    options.transforms,
-  );
-  const generated = createGeneratedSemanticScript({
-    filePath,
-    generated: generatedOutput,
-    project: options.project,
-    toolchain: options.toolchain,
-  });
-  const bounded = createBoundedProgram({ ...options, generated });
-  const { program } = bounded;
-  const requests = generated.compilerRequests.collect(
-    program,
-    generated.sourceFile,
-  );
-  const dependencies = [
-    ...requests,
-    ...enumerateGeneratedSemanticDependencies({
-      generatedFilePath: generated.filePath,
-      sourceFile: generated.sourceFile,
-      tsModule: options.toolchain.tsModule,
-    }).filter((dependency) => dependency.literal === null),
-  ];
-  const directSourceRecords: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['directSourceRecords'] = [];
-  const unmapped: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['unmapped'] = [];
-  const identity = createIdentity(options);
-  const projected = collectSvelteMappedCandidates({
-    dependencies,
-    directSourceRecords,
+  const {
     generated,
+    bounded,
     identity,
-    project: options.project,
-    sourceFilePath: filePath,
-    sourceText: options.sourceText,
-    toolchain: options.toolchain,
+    directSourceRecords,
     unmapped,
-  });
+    projected,
+  } = getOrCreateBasePreparation(filePath, options);
+  const { program } = bounded;
   if (projected.kind === 'unsupported') return projected;
   if (
     !options.project.options.noResolve &&

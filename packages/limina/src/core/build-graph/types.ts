@@ -173,6 +173,7 @@ export interface SourceProjectExecutionConfig {
 }
 
 export interface SourceProject {
+  analysisGeneration?: number;
   executionConfig?: SourceProjectExecutionConfig;
   outputProjections?: OutputProjectionReceipt[];
   typeInputProjections?: TypeInputProjectionReceipt[];

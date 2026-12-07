@@ -71,7 +71,11 @@ function packageRootsForFiles(
 }
 
 function getSourceAnalysisGeneration(project: SourceProject): number {
-  return project.context.vueSemanticIdentity?.generation ?? 0;
+  return (
+    project.context.vueSemanticIdentity?.generation ??
+    project.analysisGeneration ??
+    0
+  );
 }
 
 function getSourceAstroProject(

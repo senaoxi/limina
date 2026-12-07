@@ -3,12 +3,40 @@ import type { DeclarationLoadingPlan } from '../../domain/analysis/declaration-g
 import { shareVueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 
+const loadingIdsByCoverage = new WeakMap<object, Map<string, string>>();
+
+function declarationLoadingIdentity(
+  declarationBaseId: string,
+  declarationLoading: DeclarationLoadingPlan,
+): string {
+  let byPlan = loadingIdsByCoverage.get(declarationLoading.coverage);
+  if (byPlan === undefined) {
+    byPlan = new Map();
+    loadingIdsByCoverage.set(declarationLoading.coverage, byPlan);
+  }
+  const cacheKey = `${declarationBaseId}\0${declarationLoading.version}\0${declarationLoading.sourceConfig}\0${declarationLoading.purpose}`;
+  const cached = byPlan.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const id = nativeFingerprint([declarationBaseId, declarationLoading]);
+  byPlan.set(cacheKey, id);
+  return id;
+}
+
 export function withVueDeclarationLoading(
   identity: VueProjectSemanticIdentity,
   declarationLoading: DeclarationLoadingPlan,
 ): VueProjectSemanticIdentity {
+  const existing = identity.declarationLoading;
+  if (
+    existing !== undefined &&
+    existing.coverage === declarationLoading.coverage &&
+    existing.version === declarationLoading.version &&
+    existing.sourceConfig === declarationLoading.sourceConfig &&
+    existing.purpose === declarationLoading.purpose
+  )
+    return identity;
   const declarationBaseId = identity.declarationBaseId ?? identity.id;
-  const id = nativeFingerprint([declarationBaseId, declarationLoading]);
+  const id = declarationLoadingIdentity(declarationBaseId, declarationLoading);
   if (id === identity.id) return identity;
   const scoped = { ...identity, declarationBaseId, declarationLoading, id };
   shareVueExecutionInputs(identity, scoped);

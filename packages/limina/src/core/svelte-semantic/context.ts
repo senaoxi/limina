@@ -5,16 +5,23 @@ import {
   currentProfile,
   type ProfileScope,
 } from '../../application/analysis/observability';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import {
   observeWork,
   priorProfileContextScope,
   profileContextScope,
 } from '../analysis-profile';
+import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import type { SvelteDependencyPreparation } from './dependency';
 import { prepareSvelteSemanticDependencies } from './dependency';
-import { createBoundedProgram } from './generated-script';
+import {
+  createBoundedProgram,
+  nativeSvelteRequestRoots,
+  observeSvelteNativeComponentRequests,
+} from './generated-script';
+import type { SvelteComponentBasePreparation } from './preparation';
 import {
   svelteCompilerOptions,
   svelteSemanticOptions,
@@ -72,11 +79,15 @@ export class SvelteSemanticContext {
     Map<string, PreparedFile>
   >();
 
+  readonly #baseByFileName = new Map<string, SvelteComponentBasePreparation>();
+
   readonly #transforms: SvelteTransformCache;
 
   #disposed = false;
 
   #boundedProgram: ReturnType<typeof createBoundedProgram> | undefined;
+
+  #boundedProgramReads: EpochInputs | undefined;
 
   readonly project: SvelteSemanticProject;
 
@@ -132,6 +143,7 @@ export class SvelteSemanticContext {
       sourceText,
       toolchain: this.toolchain,
       transforms: this.#transforms,
+      baseCache: this.#baseByFileName,
     };
     const preparation =
       observer === undefined
@@ -148,11 +160,29 @@ export class SvelteSemanticContext {
 
   get boundedProgram(): ReturnType<typeof createBoundedProgram> {
     this.assertActive();
-    this.#boundedProgram ??= createBoundedProgram({
-      project: this.project,
-      toolchain: this.toolchain,
-    });
+    if (this.#boundedProgram !== undefined) {
+      this.#boundedProgramReads?.publish();
+      return this.#boundedProgram;
+    }
+    const reads = new EpochInputs();
+    this.#boundedProgram = reads.collect(() =>
+      createBoundedProgram({
+        physicalRequestRoots: nativeSvelteRequestRoots(this.project),
+        project: this.project,
+        toolchain: this.toolchain,
+      }),
+    );
+    this.#boundedProgramReads = reads;
     return this.#boundedProgram;
+  }
+
+  observeNativeComponentRequests(): FrameworkCompilerRequest[] {
+    this.assertActive();
+    return observeSvelteNativeComponentRequests(
+      this.project,
+      this.toolchain,
+      () => this.boundedProgram,
+    );
   }
 
   profileScope(
@@ -182,8 +212,12 @@ export class SvelteSemanticContext {
       'svelte-context-dispose',
       () => {
         this.#preparedByFileName.clear();
+        for (const base of this.#baseByFileName.values())
+          base.bounded.compilerRequests.dispose();
+        this.#baseByFileName.clear();
         this.#boundedProgram?.compilerRequests.dispose();
         this.#boundedProgram = undefined;
+        this.#boundedProgramReads = undefined;
       },
       priorProfileContextScope(observer, this),
     );
@@ -197,9 +231,9 @@ export class SvelteSemanticContextManager {
 
   #transformGeneration: number | undefined;
 
-  #active: SvelteSemanticContext | undefined;
+  readonly #contexts = new Map<string, SvelteSemanticContext>();
 
-  #activeIdentity: string | undefined;
+  readonly #maxCachedContexts = 4;
 
   #disposed = false;
 
@@ -212,9 +246,13 @@ export class SvelteSemanticContextManager {
   private getReusableActive(
     identity: string,
   ): SvelteSemanticContext | undefined {
-    if (this.#activeIdentity !== identity) return undefined;
-    this.#active?.assertActive();
-    return this.#active;
+    const cached = this.#contexts.get(identity);
+    if (cached === undefined) return undefined;
+    cached.assertActive();
+    // Refresh LRU order.
+    this.#contexts.delete(identity);
+    this.#contexts.set(identity, cached);
+    return cached;
   }
 
   private getToolchain(packageRootDirectory: string): SvelteSemanticToolchain {
@@ -230,15 +268,22 @@ export class SvelteSemanticContextManager {
     const identity = projectIdentity(project);
     const active = this.getReusableActive(identity);
     if (active !== undefined) return active;
-    this.#active?.dispose();
     if (this.#transformGeneration !== project.generation) {
+      for (const context of this.#contexts.values()) context.dispose();
+      this.#contexts.clear();
       this.#transforms.clear();
       this.#transformGeneration = project.generation;
+    }
+    while (this.#contexts.size >= this.#maxCachedContexts) {
+      const oldest = this.#contexts.keys().next().value;
+      if (oldest === undefined) break;
+      this.#contexts.get(oldest)?.dispose();
+      this.#contexts.delete(oldest);
     }
     const packageRootDirectory = normalizeAbsolutePath(project.packageRootDir);
     const observer = currentProfile();
     const projectId = observer?.project(project.configPath);
-    this.#active = observeWork(
+    const created = observeWork(
       observer,
       'svelte-context-create',
       () => {
@@ -251,17 +296,16 @@ export class SvelteSemanticContextManager {
       },
       projectId === undefined ? undefined : ['project', projectId],
     );
-    this.#active.profileScope(observer);
-    this.#activeIdentity = identity;
-    return this.#active;
+    created.profileScope(observer);
+    this.#contexts.set(identity, created);
+    return created;
   }
 
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.#active?.dispose();
-    this.#active = undefined;
-    this.#activeIdentity = undefined;
+    for (const context of this.#contexts.values()) context.dispose();
+    this.#contexts.clear();
     this.#toolchainByRoot.clear();
     this.#transforms.clear();
   }

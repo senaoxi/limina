@@ -13,13 +13,17 @@ import {
   resolveAstroSemanticToolchain,
 } from '#checkers';
 import { observeAnalysisRead, readAnalysisInput } from '#utils/analysis-input';
+import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
+import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import type { GovernanceRootBase } from '#utils/workspace-root';
 import type ts from 'typescript';
 import {
   currentProfile,
   type ProfileScope,
 } from '../../application/analysis/observability';
+import { isUnpatchedTypeScriptReadFile } from '../../checker/astro-semantic-runtime';
+import type { EpochInputs } from '../analysis-cache/epoch-inputs';
 import {
   observeWork,
   priorProfileContextScope,
@@ -27,6 +31,7 @@ import {
 } from '../analysis-profile';
 import { createBoundedLanguageServiceHost } from '../framework-semantic/bounded-host';
 import { FrameworkCompilerRequests } from '../framework-semantic/compiler-requests';
+import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
 import type { FrameworkRuntimeModuleResolver } from '../framework-semantic/runtime-dependencies';
 import { createVolarRuntimeResolution } from '../framework-semantic/volar-runtime-resolution';
 import type { ImportAnalysisMetricsRecorder } from '../import-analysis/types';
@@ -57,6 +62,11 @@ interface SnapshotEntry {
   text: string;
 }
 
+export interface AstroPreparedEntry {
+  readonly preparation: FrameworkSemanticDependencyPreparation;
+  readonly reads: EpochInputs;
+}
+
 export type AstroSemanticToolchainResolver = (
   packageRootDirectory: string,
 ) => AstroSemanticToolchain;
@@ -65,6 +75,7 @@ export class AstroSemanticContext {
   readonly #scriptRegistry = new Map<AstroUri, AstroSourceScript>();
   readonly #snapshots = new Map<string, SnapshotEntry>();
   readonly #uriByFileName = new Map<string, AstroUri>();
+  readonly #preparations = new Map<string, AstroPreparedEntry>();
   #languageService: ts.LanguageService | undefined;
   readonly #boundedHost: ReturnType<typeof createBoundedLanguageServiceHost>;
   readonly #getExtraServiceScript:
@@ -161,16 +172,34 @@ export class AstroSemanticContext {
   #hasCurrentSnapshot(fileName: string, text: string): boolean {
     return this.#snapshots.get(fileName)?.text === text;
   }
+  #readScriptText(fileName: string): string | undefined {
+    const read = () => this.toolchain.tsModule.sys.readFile(fileName);
+    if (!isUnpatchedTypeScriptReadFile(this.toolchain.tsModule.sys))
+      return readAnalysisInput(fileName, read, 'typescript-content');
+    const { value, configStamp } = readStampedConfig(
+      fileName,
+      read,
+      configFileStamp(fileName),
+    );
+    observeAnalysisRead({
+      path: fileName,
+      key: JSON.stringify(['typescript-content', fileName, 'physical']),
+      descriptor: {
+        kind: 'typescript-content',
+        path: fileName,
+        reader: 'physical',
+      },
+      configStamp,
+      value,
+      read: () => readPhysicalTypeScriptContent(fileName),
+    });
+    return value;
+  }
   #syncScript(id: AstroUri): void {
     const fileName = normalizeAbsolutePath(id.fsPath);
     // A context owns one input view; missing/throwing reads remain retryable.
     const text =
-      this.#snapshots.get(fileName)?.text ??
-      readAnalysisInput(
-        fileName,
-        () => this.toolchain.tsModule.sys.readFile(fileName),
-        'typescript-content',
-      );
+      this.#snapshots.get(fileName)?.text ?? this.#readScriptText(fileName);
     if (text === undefined) {
       this.#deleteScript(id, fileName);
       return;
@@ -282,6 +311,14 @@ export class AstroSemanticContext {
       literals,
     });
   }
+  getPrepared(key: string): AstroPreparedEntry | undefined {
+    this.assertActive();
+    return this.#preparations.get(key);
+  }
+  setPrepared(key: string, entry: AstroPreparedEntry): void {
+    this.assertActive();
+    this.#preparations.set(key, entry);
+  }
   assertActive(): void {
     if (this.#disposed) {
       throw new Error('Astro semantic context was disposed.');
@@ -302,6 +339,7 @@ export class AstroSemanticContext {
         this.#snapshots.clear();
         this.#scriptRegistry.clear();
         this.#uriByFileName.clear();
+        this.#preparations.clear();
       },
       priorProfileContextScope(observer, this),
     );
@@ -312,7 +350,8 @@ export class AstroSemanticContextManager {
   readonly #metrics: ImportAnalysisMetricsRecorder | undefined;
   readonly #resolveToolchain: AstroSemanticToolchainResolver;
   readonly #toolchainByRoot = new Map<string, AstroSemanticToolchain>();
-  #active: AstroSemanticContext | undefined;
+  readonly #contexts: AstroSemanticContext[] = [];
+  readonly #maxCachedContexts = 4;
   #disposed = false;
   constructor(
     options: {
@@ -332,14 +371,50 @@ export class AstroSemanticContextManager {
             : undefined,
         ));
   }
-  #disposeActive(): void {
-    if (this.#active === undefined) return;
-    this.#active.dispose();
-    this.#active = undefined;
+  #disposeContext(context: AstroSemanticContext): void {
+    context.dispose();
     recordAstroMetric({
       metrics: this.#metrics,
       name: 'astro-context-dispose',
     });
+  }
+  #disposeAll(): void {
+    for (const context of this.#contexts) this.#disposeContext(context);
+    this.#contexts.length = 0;
+  }
+  #findReusable(
+    project: AstroSemanticProject,
+    toolchain: AstroSemanticToolchain,
+  ): AstroSemanticContext | undefined {
+    for (let index = this.#contexts.length - 1; index >= 0; index -= 1) {
+      const candidate = this.#contexts[index]!;
+      const reusable = { active: candidate, project, toolchain };
+      if (!canReuseAstroContext(reusable)) continue;
+      reusable.active.assertActive();
+      if (index !== this.#contexts.length - 1) {
+        this.#contexts.splice(index, 1);
+        this.#contexts.push(reusable.active);
+      }
+      return reusable.active;
+    }
+    return undefined;
+  }
+  #evictStaleOrExcess(project: AstroSemanticProject): void {
+    const seed = project.seed;
+    for (let index = this.#contexts.length - 1; index >= 0; index -= 1) {
+      const candidate = this.#contexts[index]!;
+      if (
+        candidate.project.seed.configPath !== seed.configPath ||
+        candidate.project.seed.packageRootDir !== seed.packageRootDir
+      )
+        continue;
+      this.#contexts.splice(index, 1);
+      this.#disposeContext(candidate);
+    }
+    while (this.#contexts.length >= this.#maxCachedContexts) {
+      const oldest = this.#contexts.shift();
+      if (oldest !== undefined) this.#disposeContext(oldest);
+    }
   }
   #getToolchain(packageRootDirectory: string): AstroSemanticToolchain {
     const root = normalizeAbsolutePath(packageRootDirectory);
@@ -357,18 +432,17 @@ export class AstroSemanticContextManager {
   acquire(project: AstroSemanticProject): AstroSemanticContext {
     this.#assertActive();
     const toolchain = this.#getToolchain(project.seed.packageRootDir);
-    const reusable = { active: this.#active, project, toolchain };
-    if (canReuseAstroContext(reusable)) {
-      reusable.active.assertActive();
+    const reusable = this.#findReusable(project, toolchain);
+    if (reusable !== undefined) {
       recordAstroMetric({
         metrics: this.#metrics,
         name: 'astro-context-reuse',
       });
-      return reusable.active;
+      return reusable;
     }
     const observer = currentProfile();
     const projectId = observer?.project(project.seed.configPath);
-    this.#active = observeWork(
+    const created = observeWork(
       observer,
       'astro-context-create',
       () => {
@@ -376,7 +450,7 @@ export class AstroSemanticContextManager {
           project,
           toolchain,
         );
-        this.#disposeActive();
+        this.#evictStaleOrExcess(project);
         return new AstroSemanticContext({
           project: materializedProject,
           toolchain,
@@ -384,17 +458,18 @@ export class AstroSemanticContextManager {
       },
       projectId === undefined ? undefined : ['project', projectId],
     );
-    this.#active.profileScope(observer);
+    created.profileScope(observer);
+    this.#contexts.push(created);
     recordAstroMetric({
       metrics: this.#metrics,
       name: 'astro-context-materialize',
     });
-    return this.#active;
+    return created;
   }
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.#disposeActive();
+    this.#disposeAll();
     this.#toolchainByRoot.clear();
   }
 }

@@ -2,6 +2,7 @@ import { readAnalysisFileDigest } from '#utils/analysis-input';
 import { AnalysisInputDriftError } from '#utils/analysis-input-drift';
 import { compareCodeUnits } from '#utils/collections';
 import { compilerPathPolicy } from '#utils/compiler-path-policy';
+import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
 import { parseLiveConfig } from '#utils/resolved-config-cache';
 import {
@@ -183,16 +184,21 @@ function readVueCommandLine(
 
 function observeVueConfigBytes(entries: Iterable<VueConfigClosureEntry>): void {
   for (const { filePath, contentHash } of entries) {
+    const before = configFileStamp(filePath);
     let bytes: Buffer;
     try {
       bytes = readFileSync(filePath);
     } catch {
       throw new AnalysisInputDriftError(filePath);
     }
+    const stamp =
+      before !== undefined && before === configFileStamp(filePath)
+        ? before
+        : undefined;
     const text = typeScriptBomText(bytes) ?? bytes.toString('utf8');
     if (createHash('sha256').update(text).digest('hex') !== contentHash)
       throw new AnalysisInputDriftError(filePath);
-    readAnalysisFileDigest(filePath, bytes);
+    readAnalysisFileDigest(filePath, bytes, stamp);
   }
 }
 
@@ -487,16 +493,43 @@ export function resolveVueSourceProfile(options: {
   );
 }
 
+const vuePathPolicies = new WeakMap<
+  object,
+  ReturnType<typeof compilerPathPolicy>
+>();
+const canonicalFileNameByTs = new WeakMap<
+  typeof ts,
+  (fileName: string) => string
+>();
+
+function canonicalFileNameForTs(
+  tsModule: typeof ts,
+  options: ts.CompilerOptions,
+): (fileName: string) => string {
+  const cached = canonicalFileNameByTs.get(tsModule);
+  if (cached !== undefined) return cached;
+  const canonical = tsModule.createCompilerHost(options).getCanonicalFileName;
+  canonicalFileNameByTs.set(tsModule, canonical);
+  return canonical;
+}
+
 export function vueCompilerPathPolicy(
   identity: Pick<
     VueProjectSemanticIdentity,
     'toolchain' | 'configPath' | 'options'
   >,
 ): ReturnType<typeof compilerPathPolicy> {
-  return compilerPathPolicy(identity.toolchain.tsModule, {
-    getCurrentDirectory: () => path.dirname(identity.configPath),
-    getCanonicalFileName: identity.toolchain.tsModule.createCompilerHost(
-      identity.options,
-    ).getCanonicalFileName,
+  const cached = vuePathPolicies.get(identity);
+  if (cached !== undefined) return cached;
+  const currentDirectory = path.dirname(identity.configPath);
+  const getCanonicalFileName = canonicalFileNameForTs(
+    identity.toolchain.tsModule,
+    identity.options,
+  );
+  const policy = compilerPathPolicy(identity.toolchain.tsModule, {
+    getCurrentDirectory: () => currentDirectory,
+    getCanonicalFileName,
   });
+  vuePathPolicies.set(identity, policy);
+  return policy;
 }
