@@ -1,5 +1,6 @@
 import { channel } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import {
   currentEvidenceSpool,
@@ -264,4 +265,22 @@ it('refunds archived diagnostics even when spool cleanup fails', () => {
     scope.dispose();
     spool.dispose();
   }
+});
+
+it('hashes workspace source boundary identity into a fixed-size digest that changes when membership changes', () => {
+  const virtualRoot = path.resolve(process.cwd(), 'virtual-workspace');
+  const files = Array.from({ length: 2000 }, (_, index) =>
+    path.join(virtualRoot, `pkg-${index % 50}`, 'src', `file-${index}.ts`),
+  );
+  const first = createWorkspaceSourceBoundary(files);
+  const same = createWorkspaceSourceBoundary(files.toReversed());
+  const different = createWorkspaceSourceBoundary([
+    ...files,
+    path.join(virtualRoot, 'pkg-extra', 'src', 'added.ts'),
+  ]);
+  expect(first.identity).toMatch(
+    /^workspace-source-boundary-v2:[0-9a-f]{64}$/u,
+  );
+  expect(first.identity).toBe(same.identity);
+  expect(first.identity).not.toBe(different.identity);
 });

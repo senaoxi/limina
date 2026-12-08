@@ -209,14 +209,18 @@ export function readTypeScriptContentInput(
   path: string,
   system: { readFile(path: string): string | undefined },
   isPhysical = false,
+  canStamp: boolean = isPhysical,
 ): string | undefined {
   if (observations.getStore() === undefined) return system.readFile(path);
   const read = () => system.readFile(path);
-  const value = read();
+  const { value, configStamp } = canStamp
+    ? readStampedConfig(path, read, configFileStamp(path))
+    : { value: read(), configStamp: undefined };
   observeAnalysisRead({
     key: JSON.stringify(['typescript-content', path]),
     path,
     descriptor: { kind: 'typescript-content', path },
+    configStamp,
     ...(!isPhysical && { replayReader: system }),
     value,
     read,

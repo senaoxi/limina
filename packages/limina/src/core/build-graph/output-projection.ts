@@ -303,16 +303,45 @@ function retainNativeOutputInputs(
   );
 }
 
+const cachedOwnersByState = new WeakMap<
+  GeneratedGraphPreparationState,
+  {
+    readonly projects: readonly SourceProject[];
+    readonly byFileKey: Map<
+      (file: string) => string,
+      Map<string, SourceProject>
+    >;
+  }
+>();
+
+function outputProjectOwners(
+  state: GeneratedGraphPreparationState,
+  fileKey: (file: string) => string,
+): Map<string, SourceProject> {
+  let entry = cachedOwnersByState.get(state);
+  if (entry === undefined) {
+    entry = {
+      projects: state.projectsByChecker.values().toArray().flat(),
+      byFileKey: new Map(),
+    };
+    cachedOwnersByState.set(state, entry);
+  }
+  let owners = entry.byFileKey.get(fileKey);
+  if (owners === undefined) {
+    owners = new Map();
+    for (const owner of entry.projects) {
+      for (const file of owner.ownedFileNames) owners.set(fileKey(file), owner);
+    }
+    entry.byFileKey.set(fileKey, owners);
+  }
+  return owners;
+}
+
 export async function proveOutputProjection(
   input: ProjectionInput,
 ): Promise<OutputProjectionReceipt> {
-  const projects = input.state.projectsByChecker.values().toArray().flat();
   const fileKey = outputFileKey(input.project);
-  const owners = new Map(
-    projects.flatMap((owner) =>
-      owner.ownedFileNames.map((file) => [fileKey(file), owner] as const),
-    ),
-  );
+  const owners = outputProjectOwners(input.state, fileKey);
   const { project, state } = input;
   const parse = () =>
     outputSemanticProject(project, state, owners, input.staged);

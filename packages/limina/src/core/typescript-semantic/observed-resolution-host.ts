@@ -9,6 +9,8 @@ import path from 'node:path';
 import ts from 'typescript';
 import { observePathRead } from '../analysis-cache/physical-probe';
 
+const defaultTypeScriptReadFile = ts.sys.readFile;
+
 export function observedResolutionHost(
   compiler: typeof ts,
   configPath: string,
@@ -21,7 +23,12 @@ export function observedResolutionHost(
     fileExists: (file) =>
       observePathRead(file, 'file', () => system.fileExists(file), reader),
     readFile: (file) =>
-      readTypeScriptContentInput(file, system, system === ts.sys),
+      readTypeScriptContentInput(
+        file,
+        system,
+        system === ts.sys,
+        system === ts.sys && system.readFile === defaultTypeScriptReadFile,
+      ),
     directoryExists: (file) =>
       observePathRead(
         file,
