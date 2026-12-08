@@ -47,6 +47,57 @@ function stringifyConfig(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
+async function withTemporaryDirectory<T>(
+  run: (rootDirectory: string) => Promise<T>,
+  prefix = 'limina-config-',
+): Promise<T> {
+  const rootDirectory = await mkdtemp(path.join(tmpdir(), prefix));
+  try {
+    return await run(rootDirectory);
+  } finally {
+    await rm(rootDirectory, { force: true, recursive: true });
+  }
+}
+
+async function withConfigWorkspace<T>(
+  files: Record<string, string>,
+  run: (rootDirectory: string) => Promise<T>,
+  options?: { workspace?: 'empty' | 'metadata' | 'none' },
+): Promise<T> {
+  return withTemporaryDirectory(async (rootDirectory) => {
+    const workspace = options?.workspace ?? 'empty';
+    if (workspace === 'metadata') {
+      await writeWorkspaceMetadata(rootDirectory);
+    } else if (workspace === 'empty') {
+      await writeText(
+        path.join(rootDirectory, 'pnpm-workspace.yaml'),
+        'packages: []\n',
+      );
+      await writeText(path.join(rootDirectory, 'package.json'), '{}');
+    }
+    for (const [relativePath, content] of Object.entries(files)) {
+      await writeText(path.join(rootDirectory, relativePath), content);
+    }
+    return run(rootDirectory);
+  });
+}
+
+async function expectInvalidLoadedConfig(
+  configSource: string,
+  expectedError: string | RegExp,
+  options?: { workspace?: 'empty' | 'metadata' | 'none' },
+): Promise<void> {
+  await withConfigWorkspace(
+    { 'limina.config.mjs': configSource },
+    async (rootDirectory) => {
+      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
+        expectedError,
+      );
+    },
+    options,
+  );
+}
+
 describe('defineConfig', () => {
   it('returns the explicit user config unchanged', () => {
     const config = defineConfig({
@@ -244,150 +295,105 @@ describe('defineConfig', () => {
   });
 
   it('accepts tsgo as a build checker identity', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeWorkspaceMetadata(rootDirectory);
-      await writeText(
-        path.join(rootDirectory, 'tsconfig.build.json'),
-        JSON.stringify({
+    await withConfigWorkspace(
+      {
+        'tsconfig.build.json': JSON.stringify({
           files: [],
-          references: [
-            {
-              path: './packages/app/tsconfig.lib.dts.json',
-            },
-          ],
+          references: [{ path: './packages/app/tsconfig.lib.dts.json' }],
         }),
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/app/tsconfig.lib.dts.json'),
-        JSON.stringify({
+        'packages/app/tsconfig.lib.dts.json': JSON.stringify({
           extends: './tsconfig.lib.json',
           references: [],
         }),
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/app/tsconfig.lib.json'),
-        JSON.stringify({
+        'packages/app/tsconfig.lib.json': JSON.stringify({
           files: ['src/index.ts'],
         }),
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/app/tsconfig.json'),
-        JSON.stringify({
+        'packages/app/tsconfig.json': JSON.stringify({
           files: [],
-          references: [
-            {
-              path: './tsconfig.lib.json',
-            },
-          ],
+          references: [{ path: './tsconfig.lib.json' }],
         }),
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/app/src/index.ts'),
-        'export const value = 1;\n',
-      );
-
-      const config = withFixtureGovernanceRoot({
-        configPath: path.join(rootDirectory, 'limina.config.mjs'),
-        rootDir: rootDirectory,
-        scope: {
-          checkers: {
-            tsgo: {
-              include: ['packages/app/tsconfig.json'],
-            },
+        'packages/app/src/index.ts': 'export const value = 1;\n',
+      },
+      async (rootDirectory) => {
+        const config = withFixtureGovernanceRoot({
+          configPath: path.join(rootDirectory, 'limina.config.mjs'),
+          rootDir: rootDirectory,
+          scope: {
+            checkers: { tsgo: { include: ['packages/app/tsconfig.json'] } },
           },
-        },
-      });
-      const activeCheckers = getActiveCheckers(config);
-      const generatedGraph = await prepareGeneratedTsconfigGraph(config, {
-        artifactNamespace: createLiminaArtifactNamespace({
-          generation: 0,
-          rootDir: config.rootDir,
-        }),
-      });
-      const graphRoutes = collectGraphProjectRoutes(config, generatedGraph);
+        });
+        const activeCheckers = getActiveCheckers(config);
+        const generatedGraph = await prepareGeneratedTsconfigGraph(config, {
+          artifactNamespace: createLiminaArtifactNamespace({
+            generation: 0,
+            rootDir: config.rootDir,
+          }),
+        });
+        const graphRoutes = collectGraphProjectRoutes(config, generatedGraph);
 
-      expect(activeCheckers).toEqual([
-        {
-          exclude: [],
-          extensions: [
-            '.d.cts',
-            '.d.mts',
-            '.d.ts',
-            '.json',
-            '.cts',
-            '.mts',
-            '.tsx',
-            '.ts',
-          ],
-          include: ['packages/app/tsconfig.json'],
-          name: 'tsgo',
-        },
-      ]);
-      expect(graphRoutes.problems).toEqual([]);
-      expect(graphRoutes.routes).toHaveLength(1);
-      expect(graphRoutes.routes[0]?.checkerName).toBe('tsgo');
-      expect(
-        toPortableRelativePaths(
-          rootDirectory,
-          graphRoutes.routes[0]?.projectPaths ?? [],
-        ),
-      ).toEqual([
-        '.limina/tsconfig/checkers/tsgo/projects/packages/app/tsconfig.lib.dts.json',
-      ]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+        expect(activeCheckers).toEqual([
+          {
+            exclude: [],
+            extensions: [
+              '.d.cts',
+              '.d.mts',
+              '.d.ts',
+              '.json',
+              '.cts',
+              '.mts',
+              '.tsx',
+              '.ts',
+            ],
+            include: ['packages/app/tsconfig.json'],
+            name: 'tsgo',
+          },
+        ]);
+        expect(graphRoutes.problems).toEqual([]);
+        expect(graphRoutes.routes).toHaveLength(1);
+        expect(graphRoutes.routes[0]?.checkerName).toBe('tsgo');
+        expect(
+          toPortableRelativePaths(
+            rootDirectory,
+            graphRoutes.routes[0]?.projectPaths ?? [],
+          ),
+        ).toEqual([
+          '.limina/tsconfig/checkers/tsgo/projects/packages/app/tsconfig.lib.dts.json',
+        ]);
+      },
+      { workspace: 'metadata' },
+    );
   });
 
   it('resolves Vue checker extensions from the checker API', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'tsconfig.vue.build.json'),
-        JSON.stringify({
+    await withConfigWorkspace(
+      {
+        'tsconfig.vue.build.json': JSON.stringify({
           files: [],
-          vueCompilerOptions: {
-            extensions: ['.vue', '.md'],
-          },
+          vueCompilerOptions: { extensions: ['.vue', '.md'] },
         }),
-      );
-
-      const config = withFixtureGovernanceRoot({
-        configPath: path.join(rootDirectory, 'limina.config.mjs'),
-        rootDir: rootDirectory,
-        scope: {
-          checkers: {
-            'vue-tsc': {
-              include: ['tsconfig.vue.json'],
-            },
+      },
+      async (rootDirectory) => {
+        const config = withFixtureGovernanceRoot({
+          configPath: path.join(rootDirectory, 'limina.config.mjs'),
+          rootDir: rootDirectory,
+          scope: {
+            checkers: { 'vue-tsc': { include: ['tsconfig.vue.json'] } },
           },
-        },
-      });
-      const activeCheckers = getActiveCheckers(config);
-
-      expect(activeCheckers[0]?.extensions).toEqual([
-        '.d.cts',
-        '.d.mts',
-        '.d.ts',
-        '.json',
-        '.cts',
-        '.mts',
-        '.tsx',
-        '.vue',
-        '.ts',
-      ]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+        });
+        expect(getActiveCheckers(config)[0]?.extensions).toEqual([
+          '.d.cts',
+          '.d.mts',
+          '.d.ts',
+          '.json',
+          '.cts',
+          '.mts',
+          '.tsx',
+          '.vue',
+          '.ts',
+        ]);
+      },
+      { workspace: 'none' },
+    );
   });
 
   it('returns config factories unchanged', async () => {
@@ -528,121 +534,57 @@ describe('source.knip configuration contract', () => {
 
 describe('loadConfig', () => {
   it('rejects unknown source boundary config fields under scope.source', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default { scope: { source: { tsconfigOwnership: { ignore: [] } } } };
-`,
-      );
-
-      await expect(
-        loadConfig({
-          cwd: rootDirectory,
-        }),
-      ).rejects.toThrow('unknown source boundary config field');
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await expectInvalidLoadedConfig(
+      'export default { scope: { source: { tsconfigOwnership: { ignore: [] } } } };\n',
+      'unknown source boundary config field',
+    );
   });
 
   it.each([
     {
       error: /scope\.source\.include must be a non-empty string array/u,
       name: 'empty include',
-      source: {
-        include: [],
-      },
+      source: { include: [] },
     },
     {
       error: /scope\.source\.exclude must be a non-empty string array/u,
       name: 'empty exclude',
-      source: {
-        exclude: [],
-      },
+      source: { exclude: [] },
     },
     {
       error: /scope\.source\.include entries must be non-empty strings/u,
       name: 'empty include entry',
-      source: {
-        include: [''],
-      },
+      source: { include: [''] },
     },
     {
       error: /scope\.source\.exclude entries must be non-empty strings/u,
       name: 'empty exclude entry',
-      source: {
-        exclude: [''],
-      },
+      source: { exclude: [''] },
     },
     {
       error: /scope\.source\.include may contain "\.\.\." at most once/u,
       name: 'duplicate include default token',
-      source: {
-        include: ['...', '...'],
-      },
+      source: { include: ['...', '...'] },
     },
     {
       error: /scope\.source\.exclude may contain "\.\.\." at most once/u,
       name: 'duplicate exclude default token',
-      source: {
-        exclude: ['...', '...'],
-      },
+      source: { exclude: ['...', '...'] },
     },
   ])(
     'rejects invalid source boundary config: $name',
     async ({ error, source }) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-config-'),
+      await expectInvalidLoadedConfig(
+        `export default ${stringifyConfig({ scope: { source } })}`,
+        error,
       );
-
-      try {
-        await writeText(
-          path.join(rootDirectory, 'pnpm-workspace.yaml'),
-          'packages: []\n',
-        );
-        await writeText(path.join(rootDirectory, 'package.json'), '{}');
-        await writeText(
-          path.join(rootDirectory, 'limina.config.mjs'),
-          `export default ${stringifyConfig({ scope: { source } })}`,
-        );
-
-        await expect(
-          loadConfig({
-            cwd: rootDirectory,
-          }),
-        ).rejects.toThrow(error);
-      } finally {
-        await rm(rootDirectory, {
-          force: true,
-          recursive: true,
-        });
-      }
     },
   );
 
   it('accepts source default tokens and embedded default-like glob segments', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `export default ${stringifyConfig({
+    await withConfigWorkspace(
+      {
+        'limina.config.mjs': `export default ${stringifyConfig({
           scope: {
             source: {
               exclude: ['...', 'generated/.../**'],
@@ -650,258 +592,128 @@ export default { scope: { source: { tsconfigOwnership: { ignore: [] } } } };
             },
           },
         })}`,
-      );
-
-      const config = await loadConfig({
-        cwd: rootDirectory,
-      });
-
-      expect(config.scope?.source?.include).toEqual(['...', 'src/.../*.ts']);
-      expect(config.scope?.source?.exclude).toEqual([
-        '...',
-        'generated/.../**',
-      ]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(config.scope?.source?.include).toEqual(['...', 'src/.../*.ts']);
+        expect(config.scope?.source?.exclude).toEqual([
+          '...',
+          'generated/.../**',
+        ]);
+      },
+    );
   });
 
   it('rejects unknown top-level source config fields', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default { source: { tsconfigOwnership: { ignore: [] } } };
-`,
-      );
-
-      await expect(
-        loadConfig({
-          cwd: rootDirectory,
-        }),
-      ).rejects.toThrow('unknown source config field');
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await expectInvalidLoadedConfig(
+      'export default { source: { tsconfigOwnership: { ignore: [] } } };\n',
+      'unknown source config field',
+    );
   });
 
   it('loads owner-keyed source import authority config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'package.json'),
-        stringifyConfig({
-          dependencies: {
-            zod: '^1.0.0',
-          },
+    await withConfigWorkspace(
+      {
+        'package.json': stringifyConfig({
+          dependencies: { zod: '^1.0.0' },
           name: 'root',
           private: true,
         }),
-      );
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {source: {
-    importAuthority: {
-      allow: {
-        "@example/app": [
-          {
-            include: ["test/**/*.ts"],
-            workspaceRootDependencies: ["zod"],
-            reason: "The root manifest declares shared test fixtures.",
-          },
-        ],
+        'limina.config.mjs': `export default {source: { importAuthority: { allow: { "@example/app": [{ include: ["test/**/*.ts"], workspaceRootDependencies: ["zod"], reason: "The root manifest declares shared test fixtures." }] } } }};\n`,
       },
-    },
-  }};
-`,
-      );
-
-      const config = await loadConfig({
-        cwd: rootDirectory,
-      });
-
-      expect(
-        config.source?.importAuthority?.allow?.['@example/app']?.[0],
-      ).toMatchObject({
-        include: ['test/**/*.ts'],
-        workspaceRootDependencies: ['zod'],
-      });
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(
+          config.source?.importAuthority?.allow?.['@example/app']?.[0],
+        ).toMatchObject({
+          include: ['test/**/*.ts'],
+          workspaceRootDependencies: ['zod'],
+        });
+      },
+    );
   });
 
   it('loads region extension and explicit region exclusions', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeWorkspaceMetadata(rootDirectory);
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {regions: {
-    extendNestedPackageScopes: true,
-    exclude: [
+    await withConfigWorkspace(
       {
-        include: ['packages/legacy'],
-        kind: 'workspace-package',
-        reason: 'Legacy package.',
+        'limina.config.mjs': `export default {scope: {regions: {
+          extendNestedPackageScopes: true,
+          exclude: [
+            { include: ['packages/legacy'], kind: 'workspace-package', reason: 'Legacy package.' },
+            { include: ['packages/app/fixtures/parser'], kind: 'package-scope', reason: 'Parser fixture.' },
+          ],
+        }}};\n`,
       },
-      {
-        include: ['packages/app/fixtures/parser'],
-        kind: 'package-scope',
-        reason: 'Parser fixture.',
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(config.scope?.regions?.extendNestedPackageScopes).toBe(true);
+        expect(config.scope?.regions?.exclude?.[0]?.include).toEqual([
+          'packages/legacy',
+        ]);
+        expect(config.scope?.regions?.exclude?.[0]?.kind).toBe(
+          'workspace-package',
+        );
+        expect(
+          config.scope?.regions?.exclude?.map((entry) => entry.kind),
+        ).toEqual(['workspace-package', 'package-scope']);
+        expect(config.scope?.regions?.exclude?.[0]?.reason).toBe(
+          'Legacy package.',
+        );
       },
-    ],
-  }}};
-`,
-      );
-
-      const config = await loadConfig({ cwd: rootDirectory });
-
-      expect(config.scope?.regions?.extendNestedPackageScopes).toBe(true);
-      expect(config.scope?.regions?.exclude?.[0]?.include).toEqual([
-        'packages/legacy',
-      ]);
-      expect(config.scope?.regions?.exclude?.[0]?.kind).toBe(
-        'workspace-package',
-      );
-      expect(
-        config.scope?.regions?.exclude?.map((entry) => entry.kind),
-      ).toEqual(['workspace-package', 'package-scope']);
-      expect(config.scope?.regions?.exclude?.[0]?.reason).toBe(
-        'Legacy package.',
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      { workspace: 'metadata' },
+    );
   });
 
   it('treats nested package scope extension as disabled when omitted', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeWorkspaceMetadata(rootDirectory);
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {regions: {}}};
-`,
-      );
-
-      const config = await loadConfig({ cwd: rootDirectory });
-
-      expect(config.scope?.regions?.extendNestedPackageScopes ?? false).toBe(
-        false,
-      );
-      expect(config.scope?.regions?.exclude ?? []).toEqual([]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      { 'limina.config.mjs': 'export default {scope: {regions: {}}};\n' },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(config.scope?.regions?.extendNestedPackageScopes ?? false).toBe(
+          false,
+        );
+        expect(config.scope?.regions?.exclude ?? []).toEqual([]);
+      },
+      { workspace: 'metadata' },
+    );
   });
 
   it('accepts an explicitly empty region exclusion list', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeWorkspaceMetadata(rootDirectory);
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {regions: {
-    exclude: [],
-  }}};
-`,
-      );
-
-      const config = await loadConfig({ cwd: rootDirectory });
-
-      expect(config.scope?.regions?.exclude).toEqual([]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      {
+        'limina.config.mjs':
+          'export default {scope: {regions: { exclude: [] }}};\n',
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(config.scope?.regions?.exclude).toEqual([]);
+      },
+      { workspace: 'metadata' },
+    );
   });
 
-  it('rejects non-boolean nested package scope extension config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeWorkspaceMetadata(rootDirectory);
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {regions: {
-    extendNestedPackageScopes: 'yes',
-  }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        'scope.regions.extendNestedPackageScopes must be a boolean',
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects unknown region config fields', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeWorkspaceMetadata(rootDirectory);
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {regions: {
-    nestedPackages: true,
-  }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        'unknown regions config field',
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+  it.each([
+    {
+      config:
+        "export default {scope: {regions: { extendNestedPackageScopes: 'yes' }}};\n",
+      expected: 'scope.regions.extendNestedPackageScopes must be a boolean',
+      name: 'rejects non-boolean nested package scope extension config',
+    },
+    {
+      config: 'export default {scope: {regions: { nestedPackages: true }}};\n',
+      expected: 'unknown regions config field',
+      name: 'rejects unknown region config fields',
+    },
+    {
+      config:
+        "export default {scope: {regions: { exclude: [{ kind: 'package-scope', include: ['packages/app/test/fixtures/**'] }] }}};\n",
+      expected: 'reason must be a non-empty string',
+      name: 'rejects region boundary exclusions without a reason',
+    },
+  ])('$name', async ({ config, expected }) => {
+    await expectInvalidLoadedConfig(config, expected, {
+      workspace: 'metadata',
+    });
   });
 
   it.each([
@@ -944,100 +756,40 @@ export default {scope: {regions: {
   ])(
     'rejects invalid region exclusions: $name',
     async ({ entry, expected }) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-config-'),
+      await expectInvalidLoadedConfig(
+        `export default {scope: {regions: { exclude: [${entry}] }}};\n`,
+        expected,
+        { workspace: 'metadata' },
       );
-
-      try {
-        await writeWorkspaceMetadata(rootDirectory);
-        await writeText(
-          path.join(rootDirectory, 'limina.config.mjs'),
-          `
-export default {scope: {regions: {
-    exclude: [${entry}],
-  }}};
-`,
-        );
-
-        await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-          expected,
-        );
-      } finally {
-        await rm(rootDirectory, {
-          force: true,
-          recursive: true,
-        });
-      }
     },
   );
 
   it.each(['js', 'mjs', 'ts'])(
     'rejects the removed pnpm-workspace region kind during %s config validation',
     async (extension) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-config-'),
-      );
-
-      try {
-        await writeWorkspaceMetadata(rootDirectory);
-        await writeText(
-          path.join(rootDirectory, 'package.json'),
-          JSON.stringify({ name: 'root', private: true, type: 'module' }),
-        );
-        const configPath = path.join(
-          rootDirectory,
-          `limina.config.${extension}`,
-        );
-
-        await writeText(
-          configPath,
-          `export default {scope: {regions: { exclude: [{ kind: 'pnpm-workspace', include: ['packages/app'], reason: 'removed' }] }}};
-`,
-        );
-
-        await expect(
-          loadConfig({
-            configPath,
-            cwd: rootDirectory,
+      await withConfigWorkspace(
+        {
+          'package.json': JSON.stringify({
+            name: 'root',
+            private: true,
+            type: 'module',
           }),
-        ).rejects.toMatchObject({
-          name: 'ConfigurationError',
-        });
-      } finally {
-        await rm(rootDirectory, { force: true, recursive: true });
-      }
+          [`limina.config.${extension}`]:
+            "export default {scope: {regions: { exclude: [{ kind: 'pnpm-workspace', include: ['packages/app'], reason: 'removed' }] }}};\n",
+        },
+        async (rootDirectory) => {
+          const configPath = path.join(
+            rootDirectory,
+            `limina.config.${extension}`,
+          );
+          await expect(
+            loadConfig({ configPath, cwd: rootDirectory }),
+          ).rejects.toMatchObject({ name: 'ConfigurationError' });
+        },
+        { workspace: 'metadata' },
+      );
     },
   );
-
-  it('rejects region boundary exclusions without a reason', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeWorkspaceMetadata(rootDirectory);
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {regions: {
-    exclude: [
-      {
-        kind: 'package-scope',
-        include: ['packages/app/test/fixtures/**'],
-      },
-    ],
-  }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        'reason must be a non-empty string',
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
 
   it.each([
     {
@@ -1144,729 +896,342 @@ export default {scope: {regions: {
     },
   ])(
     'rejects invalid source import authority config: $name',
-    async (testCase) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-config-'),
+    async ({ config, expected }) => {
+      await withConfigWorkspace(
+        {
+          'package.json': stringifyConfig({ name: 'root', private: true }),
+          'limina.config.mjs': `export default { source: { importAuthority: { ${config} } } };\n`,
+        },
+        async (rootDirectory) => {
+          await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
+            expected,
+          );
+        },
       );
-
-      try {
-        await writeText(
-          path.join(rootDirectory, 'pnpm-workspace.yaml'),
-          'packages: []\n',
-        );
-        await writeText(path.join(rootDirectory, 'package.json'), '{}');
-        await writeText(
-          path.join(rootDirectory, 'package.json'),
-          stringifyConfig({
-            name: 'root',
-            private: true,
-          }),
-        );
-        await writeText(
-          path.join(rootDirectory, 'limina.config.mjs'),
-          `
-export default { source: {
-    importAuthority: { ${testCase.config} },
-  } };
-`,
-        );
-
-        await expect(
-          loadConfig({
-            cwd: rootDirectory,
-          }),
-        ).rejects.toThrow(testCase.expected);
-      } finally {
-        await rm(rootDirectory, {
-          force: true,
-          recursive: true,
-        });
-      }
     },
   );
 
   it('rejects workspace root dependency grants when the workspace root package.json is missing', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {source: {
-    importAuthority: {
-      allow: {
-        "@example/app": [
-          {
-            include: ["src/**"],
-            workspaceRootDependencies: ["zod"],
-            reason: "The root manifest declares shared dependencies.",
-          },
-        ],
+    await withConfigWorkspace(
+      {
+        'pnpm-workspace.yaml': 'packages: []\n',
+        'limina.config.mjs':
+          'export default {source: { importAuthority: { allow: { "@example/app": [{ include: ["src/**"], workspaceRootDependencies: ["zod"], reason: "The root manifest declares shared dependencies." }] } } }};\n',
       },
-    },
-  }};
-`,
-      );
-
-      await expect(
-        loadConfig({
-          cwd: rootDirectory,
-        }),
-      ).rejects.toThrow('No package.json found');
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      async (rootDirectory) => {
+        await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
+          'No package.json found',
+        );
+      },
+      { workspace: 'none' },
+    );
   });
 
   it('loads promised config objects', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default Promise.resolve({});
-`,
-      );
-
-      const config = await loadConfig({
-        cwd: rootDirectory,
-      });
-
-      expect(toPortablePath(config.rootDir)).toBe(
-        toPortablePath(rootDirectory),
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      { 'limina.config.mjs': 'export default Promise.resolve({});\n' },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(toPortablePath(config.rootDir)).toBe(
+          toPortablePath(rootDirectory),
+        );
+      },
+    );
   });
 
   it('loads config factories with the current env', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-import { defineConfig } from '${new URL('../config/runner.ts', import.meta.url).href}';
-
-export default defineConfig(async ({ mode }) => ({scope: {checkers: {
-      tsc: {
-        include: [\`tsconfig.\${mode}.json\`],
+    await withConfigWorkspace(
+      {
+        'limina.config.mjs': `import { defineConfig } from '${new URL('../config/runner.ts', import.meta.url).href}';
+export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { include: [\`tsconfig.\${mode}.json\`] } }}}));\n`,
       },
-    }}}));
-`,
-      );
-
-      const config = await loadConfig({
-        command: 'graph',
-        cwd: rootDirectory,
-        mode: 'ci',
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(path.join(rootDirectory, 'limina.config.mjs')),
-      );
-      expect(toPortablePath(config.rootDir)).toBe(
-        toPortablePath(rootDirectory),
-      );
-      expect(config.scope?.checkers?.tsc?.include).toEqual([
-        'tsconfig.ci.json',
-      ]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      async (rootDirectory) => {
+        const config = await loadConfig({
+          command: 'graph',
+          cwd: rootDirectory,
+          mode: 'ci',
+        });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(path.join(rootDirectory, 'limina.config.mjs')),
+        );
+        expect(toPortablePath(config.rootDir)).toBe(
+          toPortablePath(rootDirectory),
+        );
+        expect(config.scope?.checkers?.tsc?.include).toEqual([
+          'tsconfig.ci.json',
+        ]);
+      },
+    );
   });
 
   it('finds the nearest limina.config.mts from cwd parents by default', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mts'),
-        `
-export default {};
-`,
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/core/package.json'),
-        '{}\n',
-      );
-
-      const config = await loadConfig({
-        cwd: path.join(rootDirectory, 'packages/core'),
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(path.join(rootDirectory, 'limina.config.mts')),
-      );
-      expect(toPortablePath(config.rootDir)).toBe(
-        toPortablePath(rootDirectory),
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      {
+        'limina.config.mts': 'export default {};\n',
+        'packages/core/package.json': '{}\n',
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({
+          cwd: path.join(rootDirectory, 'packages/core'),
+        });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(path.join(rootDirectory, 'limina.config.mts')),
+        );
+        expect(toPortablePath(config.rootDir)).toBe(
+          toPortablePath(rootDirectory),
+        );
+      },
+    );
   });
 
   it('prefers limina.config.mts over limina.config.ts', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.ts'),
-        `
-export default {graph: {
-    rules: {
-      tsConfig: {},
-    },
-  }};
-`,
-      );
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mts'),
-        `
-export default {graph: {
-    rules: {
-      mtsConfig: {},
-    },
-  }};
-`,
-      );
-
-      const config = await loadConfig({
-        cwd: rootDirectory,
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(path.join(rootDirectory, 'limina.config.mts')),
-      );
-      expect(Object.keys(config.graph?.rules ?? {})).toEqual(['mtsConfig']);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      {
+        'limina.config.ts':
+          'export default {graph: { rules: { tsConfig: {} } }};\n',
+        'limina.config.mts':
+          'export default {graph: { rules: { mtsConfig: {} } }};\n',
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(path.join(rootDirectory, 'limina.config.mts')),
+        );
+        expect(Object.keys(config.graph?.rules ?? {})).toEqual(['mtsConfig']);
+      },
+    );
   });
 
   it('prefers limina.config.mjs over limina.config.ts', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.ts'),
-        `
-export default {graph: {
-    rules: {
-      tsConfig: {},
-    },
-  }};
-`,
-      );
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {graph: {
-    rules: {
-      mjsConfig: {},
-    },
-  }};
-`,
-      );
-
-      const config = await loadConfig({
-        cwd: rootDirectory,
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(path.join(rootDirectory, 'limina.config.mjs')),
-      );
-      expect(toPortablePath(config.rootDir)).toBe(
-        toPortablePath(rootDirectory),
-      );
-      expect(Object.keys(config.graph?.rules ?? {})).toEqual(['mjsConfig']);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      {
+        'limina.config.ts':
+          'export default {graph: { rules: { tsConfig: {} } }};\n',
+        'limina.config.mjs':
+          'export default {graph: { rules: { mjsConfig: {} } }};\n',
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(path.join(rootDirectory, 'limina.config.mjs')),
+        );
+        expect(toPortablePath(config.rootDir)).toBe(
+          toPortablePath(rootDirectory),
+        );
+        expect(Object.keys(config.graph?.rules ?? {})).toEqual(['mjsConfig']);
+      },
+    );
   });
 
   it('loads limina.config.ts when it is the only default config file', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.ts'),
-        `
-export default {};
-`,
-      );
-
-      const config = await loadConfig({
-        cwd: rootDirectory,
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(path.join(rootDirectory, 'limina.config.ts')),
-      );
-      expect(toPortablePath(config.rootDir)).toBe(
-        toPortablePath(rootDirectory),
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      { 'limina.config.ts': 'export default {};\n' },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(path.join(rootDirectory, 'limina.config.ts')),
+        );
+        expect(toPortablePath(config.rootDir)).toBe(
+          toPortablePath(rootDirectory),
+        );
+      },
+    );
   });
 
   it('prefers the nearest directory before checking parent default configs', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.ts'),
-        `
-export default {graph: {
-    rules: {
-      root: {},
-    },
-  }};
-`,
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/core/limina.config.mjs'),
-        `
-export default {graph: {
-    rules: {
-      child: {},
-    },
-  }};
-`,
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/core/src/index.ts'),
-        '\n',
-      );
-
-      const config = await loadConfig({
-        cwd: path.join(rootDirectory, 'packages/core/src'),
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(
-          path.join(rootDirectory, 'packages/core/limina.config.mjs'),
-        ),
-      );
-      expect(Object.keys(config.graph?.rules ?? {})).toEqual(['child']);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      {
+        'limina.config.ts':
+          'export default {graph: { rules: { root: {} } }};\n',
+        'packages/core/limina.config.mjs':
+          'export default {graph: { rules: { child: {} } }};\n',
+        'packages/core/src/index.ts': '\n',
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({
+          cwd: path.join(rootDirectory, 'packages/core/src'),
+        });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(
+            path.join(rootDirectory, 'packages/core/limina.config.mjs'),
+          ),
+        );
+        expect(Object.keys(config.graph?.rules ?? {})).toEqual(['child']);
+      },
+    );
   });
 
   it('uses the root selected by the default config module', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'tools/limina.config.mjs'),
-        `
-export default {};
-`,
-      );
-
-      const config = await loadConfig({
-        configPath: 'tools/limina.config.mjs',
-        cwd: rootDirectory,
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(path.join(rootDirectory, 'tools/limina.config.mjs')),
-      );
-      expect(toPortablePath(config.rootDir)).toBe(
-        toPortablePath(rootDirectory),
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      { 'tools/limina.config.mjs': 'export default {};\n' },
+      async (rootDirectory) => {
+        const config = await loadConfig({
+          configPath: 'tools/limina.config.mjs',
+          cwd: rootDirectory,
+        });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(path.join(rootDirectory, 'tools/limina.config.mjs')),
+        );
+        expect(toPortablePath(config.rootDir)).toBe(
+          toPortablePath(rootDirectory),
+        );
+      },
+    );
   });
 
   it('uses the root selected by an explicit config path', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages:\n  - packages/*\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'packages/child/pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/child/package.json'),
-        '{}',
-      );
-      await writeText(
-        path.join(rootDirectory, 'packages/child/limina.config.mjs'),
-        `
-export default {};
-`,
-      );
-
-      const config = await loadConfig({
-        configPath: 'packages/child/limina.config.mjs',
-        cwd: rootDirectory,
-      });
-
-      expect(toPortablePath(config.rootDir)).toBe(
-        toPortablePath(path.join(rootDirectory, 'packages/child')),
-      );
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(
-          path.join(rootDirectory, 'packages/child/limina.config.mjs'),
-        ),
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      {
+        'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+        'packages/child/pnpm-workspace.yaml': 'packages: []\n',
+        'packages/child/package.json': '{}',
+        'packages/child/limina.config.mjs': 'export default {};\n',
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({
+          configPath: 'packages/child/limina.config.mjs',
+          cwd: rootDirectory,
+        });
+        expect(toPortablePath(config.rootDir)).toBe(
+          toPortablePath(path.join(rootDirectory, 'packages/child')),
+        );
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(
+            path.join(rootDirectory, 'packages/child/limina.config.mjs'),
+          ),
+        );
+      },
+    );
   });
 
   it('accepts an absolute config path', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'tools/limina.config.mjs'),
-        `
-export default {};
-`,
-      );
-
-      const configPath = path.join(rootDirectory, 'tools/limina.config.mjs');
-      const config = await loadConfig({
-        configPath,
-        cwd: path.join(rootDirectory, 'packages/core'),
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(configPath),
-      );
-      expect(toPortablePath(config.rootDir)).toBe(
-        toPortablePath(rootDirectory),
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      { 'tools/limina.config.mjs': 'export default {};\n' },
+      async (rootDirectory) => {
+        const configPath = path.join(rootDirectory, 'tools/limina.config.mjs');
+        const config = await loadConfig({
+          configPath,
+          cwd: path.join(rootDirectory, 'packages/core'),
+        });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(configPath),
+        );
+        expect(toPortablePath(config.rootDir)).toBe(
+          toPortablePath(rootDirectory),
+        );
+      },
+    );
   });
 
   it('uses an explicit config path instead of nearby default configs', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.ts'),
-        `
-export default {graph: {
-    rules: {
-      defaultConfig: {},
-    },
-  }};
-`,
-      );
-      await writeText(
-        path.join(rootDirectory, 'tools/custom.config.mjs'),
-        `
-export default {graph: {
-    rules: {
-      explicitConfig: {},
-    },
-  }};
-`,
-      );
-
-      const config = await loadConfig({
-        configPath: 'tools/custom.config.mjs',
-        cwd: rootDirectory,
-      });
-
-      expect(toPortablePath(config.configPath)).toBe(
-        toPortablePath(path.join(rootDirectory, 'tools/custom.config.mjs')),
-      );
-      expect(Object.keys(config.graph?.rules ?? {})).toEqual([
-        'explicitConfig',
-      ]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      {
+        'limina.config.ts':
+          'export default {graph: { rules: { defaultConfig: {} } }};\n',
+        'tools/custom.config.mjs':
+          'export default {graph: { rules: { explicitConfig: {} } }};\n',
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({
+          configPath: 'tools/custom.config.mjs',
+          cwd: rootDirectory,
+        });
+        expect(toPortablePath(config.configPath)).toBe(
+          toPortablePath(path.join(rootDirectory, 'tools/custom.config.mjs')),
+        );
+        expect(Object.keys(config.graph?.rules ?? {})).toEqual([
+          'explicitConfig',
+        ]);
+      },
+    );
   });
 
   it('loads a TypeScript config through the tsx config loader', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.ts'),
-        `
-export default {scope: {checkers: {
-      tsc: {
-        include: ['tsconfig.json'],
+    await withConfigWorkspace(
+      {
+        'limina.config.ts':
+          "export default {scope: {checkers: { tsc: { include: ['tsconfig.json'] } }}};\n",
       },
-    }}};
-`,
-      );
-
-      const config = await loadConfig({
-        configLoader: 'tsx',
-        cwd: rootDirectory,
-      });
-
-      expect(config.scope?.checkers?.tsc?.include).toEqual(['tsconfig.json']);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      async (rootDirectory) => {
+        const config = await loadConfig({
+          configLoader: 'tsx',
+          cwd: rootDirectory,
+        });
+        expect(config.scope?.checkers?.tsc?.include).toEqual(['tsconfig.json']);
+      },
+    );
   });
 
   it('rejects unsupported config loaders', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.ts'),
-        `
-export default {};
-`,
-      );
-
-      for (const configLoader of ['auto', 'unrun']) {
-        await expect(
-          loadConfig({
-            configLoader: configLoader as never,
-            cwd: rootDirectory,
-          }),
-        ).rejects.toThrow(/Expected one of: native, tsx/u);
-      }
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      { 'limina.config.ts': 'export default {};\n' },
+      async (rootDirectory) => {
+        for (const configLoader of ['auto', 'unrun']) {
+          await expect(
+            loadConfig({
+              configLoader: configLoader as never,
+              cwd: rootDirectory,
+            }),
+          ).rejects.toThrow(/Expected one of: native, tsx/u);
+        }
+      },
+    );
   });
 
   it('rejects explicit config paths without a nearest manifest', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-    const externalDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-external-config-'),
-    );
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      const externalConfigPath = path.join(
-        externalDirectory,
-        'limina.config.mjs',
-      );
-
-      await writeText(
-        externalConfigPath,
-        `
-throw new Error('external config should not be imported');
-`,
-      );
-
-      await expect(
-        loadConfig({
-          configPath: externalConfigPath,
-          cwd: rootDirectory,
-        }),
-      ).rejects.toThrow(/No package.json found/u);
-    } finally {
-      await Promise.all([
-        rm(rootDirectory, {
-          force: true,
-          recursive: true,
-        }),
-        rm(externalDirectory, {
-          force: true,
-          recursive: true,
-        }),
-      ]);
-    }
-  });
-
-  it('rejects non-object config exports', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default null;
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /limina config must export or return an object/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace({}, async (rootDirectory) => {
+      await withTemporaryDirectory(async (externalDirectory) => {
+        const externalConfigPath = path.join(
+          externalDirectory,
+          'limina.config.mjs',
+        );
+        await writeText(
+          externalConfigPath,
+          "throw new Error('external config should not be imported');\n",
+        );
+        await expect(
+          loadConfig({
+            configPath: externalConfigPath,
+            cwd: rootDirectory,
+          }),
+        ).rejects.toThrow(/No package.json found/u);
+      }, 'limina-external-config-');
+    });
   });
 
   it('loads release contentHash function config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
+    await withConfigWorkspace(
+      {
+        'limina.config.mjs': `export default {release: {
+          contentHash: {
+            baselineTag: ({ importerName, dependencyName }) =>
+              importerName === '@example/app' && dependencyName === '@example/dep'
+                ? 'beta'
+                : 'latest',
+            builtinIgnore: true,
+            ignore: ({ dependencyName }) =>
+              dependencyName === '@example/dep' ? ['client/**'] : undefined,
+          },
+        }};\n`,
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        const baselineTag = config.release?.contentHash?.baselineTag;
+        const ignore = config.release?.contentHash?.ignore;
 
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {release: {
-    contentHash: {
-      baselineTag: ({ importerName, dependencyName }) =>
-        importerName === '@example/app' && dependencyName === '@example/dep'
-          ? 'beta'
-          : 'latest',
-      builtinIgnore: true,
-      ignore: ({ dependencyName }) =>
-        dependencyName === '@example/dep' ? ['client/**'] : undefined,
-    },
-  }};
-`,
-      );
+        expect(typeof baselineTag).toBe('function');
+        expect(config.release?.contentHash?.builtinIgnore).toBe(true);
+        expect(typeof ignore).toBe('function');
 
-      const config = await loadConfig({ cwd: rootDirectory });
-      const baselineTag = config.release?.contentHash?.baselineTag;
-      const builtinIgnore = config.release?.contentHash?.builtinIgnore;
-      const ignore = config.release?.contentHash?.ignore;
-
-      expect(typeof baselineTag).toBe('function');
-      expect(builtinIgnore).toBe(true);
-      expect(typeof ignore).toBe('function');
-
-      if (typeof baselineTag === 'function') {
-        expect(
-          baselineTag({
-            dependencyName: '@example/dep',
-            importerName: '@example/app',
-          }),
-        ).toBe('beta');
-      }
-
-      if (typeof ignore === 'function') {
+        if (typeof baselineTag === 'function') {
+          expect(
+            baselineTag({
+              dependencyName: '@example/dep',
+              importerName: '@example/app',
+            }),
+          ).toBe('beta');
+        }
+        if (typeof ignore !== 'function') return;
         expect(
           ignore({
             dependencyName: '@example/dep',
@@ -1879,146 +1244,13 @@ export default {release: {
             importerName: '@example/app',
           }),
         ).toBeUndefined();
-      }
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects empty release contentHash baseline tags', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {release: {
-    contentHash: {
-      baselineTag: '',
-    },
-  }};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /baselineTag must be a non-empty string or function/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects non-boolean release contentHash builtinIgnore config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {release: {
-    contentHash: {
-      builtinIgnore: 'yes',
-    },
-  }};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /builtinIgnore must be a boolean/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects non-array release contentHash ignore config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {release: {
-    contentHash: {
-      ignore: 'client/**',
-    },
-  }};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /ignore must be an array of non-empty strings or function/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects empty release contentHash ignore patterns', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {release: {
-    contentHash: {
-      ignore: ['client/**', ''],
-    },
-  }};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /ignore patterns must be non-empty strings/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      },
+    );
   });
 
   it('accepts boolean and object npm-package-json-lint release config', () => {
     expect(() =>
-      validateLiminaConfig({
-        release: {
-          npmPackageJsonLint: true,
-        },
-      }),
+      validateLiminaConfig({ release: { npmPackageJsonLint: true } }),
     ).not.toThrow();
     expect(() =>
       validateLiminaConfig({
@@ -2063,50 +1295,33 @@ export default {release: {
   ])('rejects $name', ({ error, value }) => {
     expect(() =>
       validateLiminaConfig({
-        release: {
-          npmPackageJsonLint: value,
-        },
+        release: { npmPackageJsonLint: value },
       } as never),
     ).toThrow(error);
   });
 
   it('accepts canonical execution config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {concurrency: {
-    tasks: 'auto',
-    checkerBuild: 'auto',
-    checkerTypecheck: 2,
-    packageEntries: 3,
-    releaseEntries: 2,
-  }};
-`,
-      );
-
-      const config = await loadConfig({ cwd: rootDirectory });
-
-      expect(config.concurrency).toEqual({
-        checkerBuild: 'auto',
-        checkerTypecheck: 2,
-        packageEntries: 3,
-        releaseEntries: 2,
-        tasks: 'auto',
-      });
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withConfigWorkspace(
+      {
+        'limina.config.mjs': `export default {concurrency: {
+          tasks: 'auto',
+          checkerBuild: 'auto',
+          checkerTypecheck: 2,
+          packageEntries: 3,
+          releaseEntries: 2,
+        }};\n`,
+      },
+      async (rootDirectory) => {
+        const config = await loadConfig({ cwd: rootDirectory });
+        expect(config.concurrency).toEqual({
+          checkerBuild: 'auto',
+          checkerTypecheck: 2,
+          packageEntries: 3,
+          releaseEntries: 2,
+          tasks: 'auto',
+        });
+      },
+    );
   });
 
   it.each([
@@ -2118,11 +1333,7 @@ export default {concurrency: {
   ] as const)('accepts every execution concurrency form for %s', (key) => {
     for (const value of ['auto', 1, 8] as const) {
       expect(() =>
-        validateLiminaConfig({
-          concurrency: {
-            [key]: value,
-          },
-        }),
+        validateLiminaConfig({ concurrency: { [key]: value } }),
       ).not.toThrow();
     }
   });
@@ -2149,17 +1360,11 @@ export default {concurrency: {
         [],
       ]) {
         let error: unknown;
-
         try {
-          validateLiminaConfig({
-            concurrency: {
-              [key]: value,
-            },
-          } as never);
+          validateLiminaConfig({ concurrency: { [key]: value } } as never);
         } catch (caughtError) {
           error = caughtError;
         }
-
         expect(error).toBeInstanceOf(Error);
         expect((error as Error).message).toContain(
           `  field: concurrency.${key}`,
@@ -2173,11 +1378,7 @@ export default {concurrency: {
 
   it('preserves the exact execution unknown-field path and message', () => {
     expect(() =>
-      validateLiminaConfig({
-        concurrency: {
-          legacy: true,
-        },
-      } as never),
+      validateLiminaConfig({ concurrency: { legacy: true } } as never),
     ).toThrow(
       [
         'Invalid Limina concurrency config:',
@@ -2190,18 +1391,13 @@ export default {concurrency: {
 
   it('reports unknown and invalid execution fields together', () => {
     let error: unknown;
-
     try {
       validateLiminaConfig({
-        concurrency: {
-          legacy: true,
-          tasks: 0,
-        },
+        concurrency: { legacy: true, tasks: 0 },
       } as never);
     } catch (caughtError) {
       error = caughtError;
     }
-
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain(
       '  reason: unknown concurrency config field.',
@@ -2209,87 +1405,6 @@ export default {concurrency: {
     expect((error as Error).message).toContain(
       '  reason: concurrency must be a positive integer or "auto".',
     );
-  });
-
-  it('rejects concurrency.failFast through the unknown-field contract', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `export default {concurrency: { failFast: false }};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /unknown concurrency config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
-  });
-
-  it('rejects invalid execution concurrency config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {concurrency: {
-    checkerTypecheck: 0,
-  }};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /concurrency must be a positive integer or "auto"/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects unknown execution config fields', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {concurrency: {
-    legacy: true,
-  }};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /unknown concurrency config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
   });
 
   it('accepts flat auto checker config', () => {
@@ -2316,698 +1431,214 @@ export default {concurrency: {
     });
   });
 
-  it('rejects the removed Vue import analysis config with migration guidance', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {
-  config: {
-    imports: {
-      vue: 'compiler-sfc',
+  it.each([
+    {
+      config: 'export default null;\n',
+      expected: /limina config must export or return an object/u,
+      name: 'rejects non-object config exports',
     },
-  },
-};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
+    {
+      config:
+        "export default {release: { contentHash: { baselineTag: '' } }};\n",
+      expected: /baselineTag must be a non-empty string or function/u,
+      name: 'rejects empty release contentHash baseline tags',
+    },
+    {
+      config:
+        "export default {release: { contentHash: { builtinIgnore: 'yes' } }};\n",
+      expected: /builtinIgnore must be a boolean/u,
+      name: 'rejects non-boolean release contentHash builtinIgnore config',
+    },
+    {
+      config:
+        "export default {release: { contentHash: { ignore: 'client/**' } }};\n",
+      expected: /ignore must be an array of non-empty strings or function/u,
+      name: 'rejects non-array release contentHash ignore config',
+    },
+    {
+      config:
+        "export default {release: { contentHash: { ignore: ['client/**', ''] } }};\n",
+      expected: /ignore patterns must be non-empty strings/u,
+      name: 'rejects empty release contentHash ignore patterns',
+    },
+    {
+      config: 'export default {concurrency: { failFast: false }};\n',
+      expected: /unknown concurrency config field/u,
+      name: 'rejects concurrency.failFast through the unknown-field contract',
+    },
+    {
+      config: 'export default {concurrency: { checkerTypecheck: 0 }};\n',
+      expected: /concurrency must be a positive integer or "auto"/u,
+      name: 'rejects invalid execution concurrency config',
+    },
+    {
+      config: 'export default {concurrency: { legacy: true }};\n',
+      expected: /unknown concurrency config field/u,
+      name: 'rejects unknown execution config fields',
+    },
+    {
+      config:
+        "export default { config: { imports: { vue: 'compiler-sfc' } } };\n",
+      expected:
         /config\.imports\.vue was removed[\s\S]*Delete config\.imports\.vue; there is no replacement field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects string auto checker mode', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: 'auto'}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
+      name: 'rejects the removed Vue import analysis config with migration guidance',
+    },
+    {
+      config: "export default {scope: {checkers: 'auto'}};\n",
+      expected:
         /scope\.checkers must be an object keyed by auto or checker name/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects invalid auto checker exclude config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      auto: {
-        exclude: ['packages/playground/tsconfig.json', ''],
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /auto checker exclude entries must be non-empty string paths/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects a non-boolean auto useTsgo option', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      auto: {
-        useTsgo: 'yes',
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /auto checker useTsgo must be a boolean/u,
-      );
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
-  });
-
-  it('rejects the removed checker mode field', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      mode: 'manual',
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /scope\.checkers\.mode was removed/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects legacy auto mode even when named checkers are present', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      mode: 'auto',
-      tsc: {
-        include: ['tsconfig.json'],
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /scope\.checkers\.mode was removed/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects invalid checker maps', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: ['typescript']}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
+      name: 'rejects string auto checker mode',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { auto: { exclude: ['packages/playground/tsconfig.json', ''] } }}};\n",
+      expected: /auto checker exclude entries must be non-empty string paths/u,
+      name: 'rejects invalid auto checker exclude config',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { auto: { useTsgo: 'yes' } }}};\n",
+      expected: /auto checker useTsgo must be a boolean/u,
+      name: 'rejects a non-boolean auto useTsgo option',
+    },
+    {
+      config: "export default {scope: {checkers: { mode: 'manual' }}};\n",
+      expected: /scope\.checkers\.mode was removed/u,
+      name: 'rejects the removed checker mode field',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { mode: 'auto', tsc: { include: ['tsconfig.json'] } }}};\n",
+      expected: /scope\.checkers\.mode was removed/u,
+      name: 'rejects legacy auto mode even when named checkers are present',
+    },
+    {
+      config: "export default {scope: {checkers: ['typescript']}};\n",
+      expected:
         /scope\.checkers must be an object keyed by auto or checker name/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects non-object checker entries', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      tsc: 'tsconfig.build.json',
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /checker entries must be objects/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects the removed preset field', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      tsc: {
-        preset: 1,
-        include: ['tsconfig.json'],
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /unknown checker config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects non-string checker entries', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      tsc: {
-        entry: 1,
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /unknown checker config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects checker extension config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      tsc: {
-        include: ['tsconfig.json'],
-        extensions: ['ts'],
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /unknown checker config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects neutral unknown named checker fields', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      tsc: {
-        include: ['tsconfig.json'],
-        experimental: true,
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
+      name: 'rejects invalid checker maps',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { tsc: 'tsconfig.build.json' }}};\n",
+      expected: /checker entries must be objects/u,
+      name: 'rejects non-object checker entries',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { tsc: { preset: 1, include: ['tsconfig.json'] } }}};\n",
+      expected: /unknown checker config field/u,
+      name: 'rejects the removed preset field',
+    },
+    {
+      config: 'export default {scope: {checkers: { tsc: { entry: 1 } }}};\n',
+      expected: /unknown checker config field/u,
+      name: 'rejects non-string checker entries',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { tsc: { include: ['tsconfig.json'], extensions: ['ts'] } }}};\n",
+      expected: /unknown checker config field/u,
+      name: 'rejects checker extension config',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { tsc: { include: ['tsconfig.json'], experimental: true } }}};\n",
+      expected:
         /scope\.checkers\.tsc\.experimental[\s\S]*unknown checker config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects removed checker routes config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      'vue-tsc': {
-        include: ['tsconfig.json'],
-        routes: {
-          typecheck: 'tsconfig.sfc.json',
-          build: 'tsconfig.vue.build.json',
-        },
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /unknown checker config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects removed paths config', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {
-  paths: {
-    artifactDirectories: ['lib'],
-  },
-};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /unknown Limina config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects neutral unknown top-level config fields', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {
-  experimental: true,
-};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /field: experimental[\s\S]*unknown Limina config field/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects custom checker aliases', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      custom: {
-        include: ['tsconfig.custom.json'],
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /scope\.checkers keys must be one of/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects custom checker aliases even when extensions are configured', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      custom: {
-        extensions: ['.custom'],
-        include: ['tsconfig.custom.json'],
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /scope\.checkers keys must be one of/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects checker configs without entries', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      'vue-tsc': {
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /checker include must be a non-empty string array/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('rejects empty checker entries', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      'vue-tsc': {
-        include: [],
-      },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /checker include must be a non-empty string array/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      name: 'rejects neutral unknown named checker fields',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { 'vue-tsc': { include: ['tsconfig.json'], routes: { typecheck: 'tsconfig.sfc.json', build: 'tsconfig.vue.build.json' } } }}};\n",
+      expected: /unknown checker config field/u,
+      name: 'rejects removed checker routes config',
+    },
+    {
+      config: "export default { paths: { artifactDirectories: ['lib'] } };\n",
+      expected: /unknown Limina config field/u,
+      name: 'rejects removed paths config',
+    },
+    {
+      config: 'export default { experimental: true };\n',
+      expected: /field: experimental[\s\S]*unknown Limina config field/u,
+      name: 'rejects neutral unknown top-level config fields',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { custom: { include: ['tsconfig.custom.json'] } }}};\n",
+      expected: /scope\.checkers keys must be one of/u,
+      name: 'rejects custom checker aliases',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { custom: { extensions: ['.custom'], include: ['tsconfig.custom.json'] } }}};\n",
+      expected: /scope\.checkers keys must be one of/u,
+      name: 'rejects custom checker aliases even when extensions are configured',
+    },
+    {
+      config: "export default {scope: {checkers: { 'vue-tsc': {} }}};\n",
+      expected: /checker include must be a non-empty string array/u,
+      name: 'rejects checker configs without entries',
+    },
+    {
+      config:
+        "export default {scope: {checkers: { 'vue-tsc': { include: [] } }}};\n",
+      expected: /checker include must be a non-empty string array/u,
+      name: 'rejects empty checker entries',
+    },
+  ])('$name', async ({ config, expected }) => {
+    await expectInvalidLoadedConfig(config, expected);
   });
 
   it('accepts graph-capable checker entries without a separate typecheck dependency graph', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {scope: {checkers: {
-      tsc: {
-        include: ['tsconfig.json'],
+    await withConfigWorkspace(
+      {
+        'limina.config.mjs':
+          "export default {scope: {checkers: { tsc: { include: ['tsconfig.json'] } }}};\n",
       },
-    }}};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).resolves.toMatchObject({
-        scope: {
-          checkers: {
-            tsc: {
-              include: ['tsconfig.json'],
-            },
+      async (rootDirectory) => {
+        await expect(loadConfig({ cwd: rootDirectory })).resolves.toMatchObject(
+          {
+            scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
           },
-        },
-      });
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+        );
+      },
+    );
   });
 
   it('discovers default config independently of workspace descriptors', async () => {
-    const parentDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-config-'),
+    await withConfigWorkspace(
+      {
+        'package.json': '{}',
+        'limina.config.mjs': 'export default {};\n',
+        'workspace/pnpm-workspace.yaml': 'packages: []\n',
+        'workspace/package.json': '{}',
+      },
+      async (parentDirectory) => {
+        const config = await loadConfig({
+          cwd: path.join(parentDirectory, 'workspace/packages/core'),
+        });
+        expect(config.rootDir).toBe(toPortablePath(parentDirectory));
+      },
+      { workspace: 'none' },
     );
-    const rootDirectory = path.join(parentDirectory, 'workspace');
-
-    try {
-      await writeText(path.join(parentDirectory, 'package.json'), '{}');
-      await writeText(
-        path.join(parentDirectory, 'limina.config.mjs'),
-        `
-export default {};
-`,
-      );
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-
-      const config = await loadConfig({
-        cwd: path.join(rootDirectory, 'packages/core'),
-      });
-      expect(config.rootDir).toBe(toPortablePath(parentDirectory));
-    } finally {
-      await rm(parentDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
   });
 
   it('fails clearly when no limina config can be found upward', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages: []\n',
-      );
-      await writeText(path.join(rootDirectory, 'package.json'), '{}');
-
+    await withConfigWorkspace({}, async (rootDirectory) => {
       await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
         /Searched for "limina\.config\.mts", "limina\.config\.mjs", "limina\.config\.ts", "limina\.config\.js" from/u,
       );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('fails clearly when the selected config has no nearest manifest', async () => {
-    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-config-'));
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'limina.config.mjs'),
-        `
-export default {};
-`,
-      );
-
-      await expect(loadConfig({ cwd: rootDirectory })).rejects.toThrow(
-        /No package.json found/u,
-      );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await expectInvalidLoadedConfig(
+      'export default {};\n',
+      /No package.json found/u,
+      { workspace: 'none' },
+    );
   });
 });
 
@@ -3385,15 +2016,9 @@ describe('configuration-driven default governance', () => {
   it.each(['native', 'tsx'] as const)(
     'preserves factory results and explicit fields with %s',
     async (configLoader) => {
-      const root = await mkdtemp(
-        path.join(tmpdir(), 'limina-governance-config-'),
-      );
-      try {
-        await writeWorkspaceMetadata(root);
-        const configPath = path.join(root, 'limina.config.mts');
-        await writeText(
-          configPath,
-          `
+      await withConfigWorkspace(
+        {
+          'limina.config.mts': `
 import { appendFileSync } from 'node:fs';
 export default async ({ mode }: { mode: string }) => {
   appendFileSync(new URL('./calls.txt', import.meta.url), mode + '\\n');
@@ -3401,38 +2026,40 @@ export default async ({ mode }: { mode: string }) => {
   return mode === 'minimal' ? config : Object.defineProperty(config, 'source', { value: { knip: false } });
 };
 `,
-        );
-        const config = await loadConfig({
-          configPath,
-          cwd: root,
-          configLoader,
-          mode: 'full',
-        });
-        expect(config.graph).toEqual({ rules: {} });
-        expect(config.proof).toEqual({ allowlist: [] });
-        expect(config.source).toEqual({ knip: false });
-        expect(
-          Object.getOwnPropertyDescriptor(config, 'source')?.enumerable,
-        ).toBe(false);
-        expect(() => getActiveCheckers(config)).not.toThrow();
-        expect(await readFile(path.join(root, 'calls.txt'), 'utf8')).toBe(
-          'full\n',
-        );
-        const minimal = await loadConfig({
-          configPath,
-          cwd: root,
-          configLoader,
-          mode: 'minimal',
-        });
-        expect(Object.hasOwn(minimal, 'source')).toBe(false);
-        expect(Object.hasOwn(minimal, 'graph')).toBe(false);
-        expect(Object.hasOwn(minimal, 'proof')).toBe(false);
-        expect(await readFile(path.join(root, 'calls.txt'), 'utf8')).toBe(
-          'full\nminimal\n',
-        );
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
+        },
+        async (root) => {
+          const configPath = path.join(root, 'limina.config.mts');
+          const config = await loadConfig({
+            configPath,
+            cwd: root,
+            configLoader,
+            mode: 'full',
+          });
+          expect(config.graph).toEqual({ rules: {} });
+          expect(config.proof).toEqual({ allowlist: [] });
+          expect(config.source).toEqual({ knip: false });
+          expect(
+            Object.getOwnPropertyDescriptor(config, 'source')?.enumerable,
+          ).toBe(false);
+          expect(() => getActiveCheckers(config)).not.toThrow();
+          expect(await readFile(path.join(root, 'calls.txt'), 'utf8')).toBe(
+            'full\n',
+          );
+          const minimal = await loadConfig({
+            configPath,
+            cwd: root,
+            configLoader,
+            mode: 'minimal',
+          });
+          expect(Object.hasOwn(minimal, 'source')).toBe(false);
+          expect(Object.hasOwn(minimal, 'graph')).toBe(false);
+          expect(Object.hasOwn(minimal, 'proof')).toBe(false);
+          expect(await readFile(path.join(root, 'calls.txt'), 'utf8')).toBe(
+            'full\nminimal\n',
+          );
+        },
+        { workspace: 'metadata' },
+      );
     },
   );
 
