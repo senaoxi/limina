@@ -1,15 +1,21 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
-import { isOrdinarySourceTypecheckConfigPath } from '#core/tsconfig/actions';
+import {
+  isOrdinarySourceTypecheckConfigPath,
+  readJsonConfig,
+} from '#core/tsconfig/actions';
+import { normalizeAbsolutePath } from '#utils/path';
+import { isPlainRecord } from '#utils/values';
+import path from 'pathe';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type {
   NativeCoverage,
   NativeFileIdentity,
   SourceConfigCoverageIndex,
 } from '../../domain/analysis/native-coverage';
+import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { deriveCompilerCoverage } from '../typescript-semantic/compiler-coverage';
 import { observeNativeFileIdentity } from '../typescript-semantic/native-file-identity';
 import { isNodeModulesPath } from '../workspace/lookup/shared';
-import { readDeclarationContextChoices } from './declaration-context-options';
 import { managedDeclarationRoots } from './source-config-discovery';
 
 type Selection = DeclarationContextDecision['selection'];
@@ -31,6 +37,62 @@ interface Choice {
   owner: string;
   file: NativeFileIdentity;
   config: NativeFileIdentity;
+}
+
+interface DeclarationContextChoice {
+  file: string;
+  config: string;
+}
+
+function isRelativePath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    !path.isAbsolute(value) &&
+    !/[*?[\]{}]/.test(value)
+  );
+}
+
+function parseChoice(
+  entry: unknown,
+  sourceConfig: string,
+): DeclarationContextChoice | string {
+  if (
+    !isPlainRecord(entry) ||
+    !isRelativePath(entry.file) ||
+    !isRelativePath(entry.config)
+  )
+    return `${sourceConfig}: declarationContexts entries require relative file and config paths without globs.`;
+  const base = path.dirname(sourceConfig);
+  const file = normalizeAbsolutePath(path.resolve(base, entry.file));
+  const config = normalizeAbsolutePath(path.resolve(base, entry.config));
+  return isDeclarationFile(file)
+    ? { file, config }
+    : `${sourceConfig}: declarationContexts file must select a declaration.`;
+}
+
+function readDeclarationContextChoices(
+  config: ResolvedLiminaInputs,
+  sourceConfig: string,
+): { choices: DeclarationContextChoice[]; problems: string[] } {
+  const raw = readJsonConfig(config, sourceConfig).liminaOptions;
+  const value = isPlainRecord(raw) ? raw.declarationContexts : undefined;
+  const choices: DeclarationContextChoice[] = [];
+  const problems: string[] = [];
+  if (value === undefined) return { choices, problems };
+  if (!Array.isArray(value))
+    return {
+      choices,
+      problems: [
+        `${sourceConfig}: liminaOptions.declarationContexts must be an array.`,
+      ],
+    };
+  for (const entry of value) {
+    const choice = parseChoice(entry, sourceConfig);
+    if (typeof choice === 'string') problems.push(choice);
+    else choices.push(choice);
+  }
+  return { choices, problems };
 }
 
 function hasSameBinding(a: NativeFileIdentity, b: NativeFileIdentity) {
@@ -66,11 +128,11 @@ export function createDeclarationContextPolicy(input: {
   const identities = new Map<string, NativeFileIdentity>();
   const choices: Choice[] = [];
   const problems = new Map<string, string[]>();
-  function identity(path: string) {
-    const previous = identities.get(path);
+  function identity(filePath: string) {
+    const previous = identities.get(filePath);
     if (previous) return previous;
-    const receipt = observeNativeFileIdentity(path, coverage.inputVersion);
-    identities.set(path, receipt);
+    const receipt = observeNativeFileIdentity(filePath, coverage.inputVersion);
+    identities.set(filePath, receipt);
     return receipt;
   }
   for (const owner of units) {
@@ -123,20 +185,20 @@ export function createDeclarationContextPolicy(input: {
   ):
     | { state: 'valid'; config: string }
     | { state: 'invalid' | 'unavailable'; reason: string } {
-    const path = choice.config.lexicalPath;
+    const configPath = choice.config.lexicalPath;
     if (isNodeModulesPath(choice.file.lexicalPath))
       return {
         state: 'invalid',
         reason: 'external declaration outside managed source coverage',
       };
-    if (!isOrdinarySourceTypecheckConfigPath(path, input.config.rootDir))
+    if (!isOrdinarySourceTypecheckConfigPath(configPath, input.config.rootDir))
       return { state: 'invalid', reason: 'not an ordinary Source Config path' };
-    if (!inRegion(path))
+    if (!inRegion(configPath))
       return { state: 'invalid', reason: 'outside the activated Regions' };
     if (
-      !sourceIds.has(path) &&
+      !sourceIds.has(configPath) &&
       coverage.universe.discovery === 'closed' &&
-      [...sourceIds].every((id) => key(id) !== key(path))
+      [...sourceIds].every((id) => key(id) !== key(configPath))
     )
       return {
         state: 'invalid',
@@ -147,7 +209,9 @@ export function createDeclarationContextPolicy(input: {
         state: 'unavailable',
         reason: 'declaration Coverage is incomplete',
       };
-    const matching = members.filter((member) => key(member) === key(path));
+    const matching = members.filter(
+      (member) => key(member) === key(configPath),
+    );
     if (matching.length === 0)
       return {
         state: 'invalid',

@@ -1,12 +1,11 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import {
-  formatUnknownValue,
-  isNonEmptyString,
-  isPlainRecord,
-} from '#utils/values';
+import { isNonEmptyString, isPlainRecord } from '#utils/values';
 import { createNormalizedDependency } from './dependency-rules';
 import type { GraphFinding } from './findings';
-import { addRuleEntryConfigFinding } from './rule-findings';
+import {
+  addRuleEntryConfigFinding,
+  addRuleEntryValueConfigFinding,
+} from './rule-findings';
 import type { GraphRuleDependencyDeny } from './rule-types';
 
 export interface AddNormalizedDependencyOptions {
@@ -20,42 +19,6 @@ export interface AddNormalizedDependencyOptions {
 
 function getDependencyField(options: AddNormalizedDependencyOptions): string {
   return `graph.rules.${options.label}.deny.deps[${options.index}]`;
-}
-
-function addInvalidDependencyEntry(
-  options: AddNormalizedDependencyOptions,
-  field: string,
-): void {
-  const reason =
-    'deny.deps entries must be objects with non-empty name and reason fields.';
-  addRuleEntryConfigFinding({
-    config: options.config,
-    details: [
-      `  field: ${field}`,
-      `  value: ${formatUnknownValue(options.entry)}`,
-      `  reason: ${reason}`,
-    ],
-    findings: options.findings,
-    reason,
-  });
-}
-
-function addInvalidDependencyValue(options: {
-  field: string;
-  normalizedOptions: AddNormalizedDependencyOptions;
-  reason: string;
-  value: unknown;
-}): void {
-  addRuleEntryConfigFinding({
-    config: options.normalizedOptions.config,
-    details: [
-      `  field: ${options.field}`,
-      `  value: ${formatUnknownValue(options.value)}`,
-      `  reason: ${options.reason}`,
-    ],
-    findings: options.normalizedOptions.findings,
-    reason: options.reason,
-  });
 }
 
 function addUnsupportedDependencyName(options: {
@@ -98,9 +61,10 @@ function parseDependencyRecord(options: {
 }): ParsedDependencyEntry | null {
   const nameValue = options.record.name;
   if (!isNonEmptyString(nameValue)) {
-    addInvalidDependencyValue({
+    addRuleEntryValueConfigFinding({
+      config: options.normalizedOptions.config,
       field: `${options.field}.name`,
-      normalizedOptions: options.normalizedOptions,
+      findings: options.normalizedOptions.findings,
       reason: 'deny.deps name is required and must be a non-empty string.',
       value: nameValue,
     });
@@ -108,9 +72,10 @@ function parseDependencyRecord(options: {
   }
   const reasonValue = options.record.reason;
   if (!isNonEmptyString(reasonValue)) {
-    addInvalidDependencyValue({
+    addRuleEntryValueConfigFinding({
+      config: options.normalizedOptions.config,
       field: `${options.field}.reason`,
-      normalizedOptions: options.normalizedOptions,
+      findings: options.normalizedOptions.findings,
       reason: 'deny.deps reason is required and must be a non-empty string.',
       value: reasonValue,
     });
@@ -124,7 +89,14 @@ function parseDependencyEntry(
   field: string,
 ): ParsedDependencyEntry | null {
   if (!isPlainRecord(options.entry)) {
-    addInvalidDependencyEntry(options, field);
+    addRuleEntryValueConfigFinding({
+      config: options.config,
+      field,
+      findings: options.findings,
+      reason:
+        'deny.deps entries must be objects with non-empty name and reason fields.',
+      value: options.entry,
+    });
     return null;
   }
   return parseDependencyRecord({
