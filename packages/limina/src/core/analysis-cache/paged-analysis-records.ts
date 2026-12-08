@@ -46,6 +46,7 @@ export class PagedAnalysisRecords {
     snapshotGroups.map((group) => [group, new Map<string, Scope>()]),
   ) as Record<Group, Map<string, Scope> | StoredHashIndex>;
   readonly #exposed = new Map<Group, Map<string, StoredRow>>();
+  readonly #retainedSourceConfigs = new Map<string, StoredRow>();
   readonly #loaded = new Map<string, LoadedScopeEntry>();
   #loadedBytes = 0;
   #closed = false;
@@ -83,10 +84,30 @@ export class PagedAnalysisRecords {
       }
       const owned = exposed.get(id);
       if (owned !== undefined) return owned;
+      if (group === 'sourceConfigs') {
+        const retained = this.#retainedSourceConfigs.get(id);
+        if (retained !== undefined) {
+          if (shouldPublish) exposed.set(id, retained);
+          return retained;
+        }
+      }
       const scope = this.#addresses[group].get(id);
       if (scope === undefined) {
         const ledger = this.#leadingLedger?.[group];
         return ledger && Object.hasOwn(ledger, id) ? ledger[id] : undefined;
+      }
+      if (
+        group === 'files' &&
+        (!shouldPublish || this.#publish === undefined)
+      ) {
+        for (const entry of this.#loaded.values()) {
+          if (Object.hasOwn(entry.rows.files, id)) {
+            const value = entry.rows.files[id]!;
+            markRestoredAnalysisRow(table, id, value);
+            if (shouldPublish) exposed.set(id, value);
+            return value;
+          }
+        }
       }
       const rows = this.readScope(scope);
       if (shouldPublish) this.#publish?.(scope, rows);
@@ -258,6 +279,17 @@ export class PagedAnalysisRecords {
     bindAnalysisLedger(this.rows.inputs, inputs);
   }
 
+  retainExposedGroup(
+    group: 'sourceConfigs',
+    entries: Iterable<readonly [string, StoredRow]>,
+  ): void {
+    const table = this.rows[group];
+    for (const [id, value] of entries) {
+      this.#retainedSourceConfigs.set(id, value);
+      markRestoredAnalysisRow(table, id, value);
+    }
+  }
+
   registerStored(
     scope: Scope,
     rows: SnapshotRecordGroups,
@@ -314,6 +346,7 @@ export class PagedAnalysisRecords {
 
   close(): void {
     this.#closed = true;
+    this.#retainedSourceConfigs.clear();
     this.#loaded.clear();
     this.#loadedBytes = 0;
   }

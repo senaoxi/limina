@@ -199,6 +199,7 @@ type NativeConfigContext =
       readonly kind: 'live';
       readonly context: TypeScriptSemanticDependencyContext;
       readonly binding?: NativeContextArchiveBinding;
+      readonly compilationObligationScope?: ProjectDependencyRequest['compilationObligationScope'];
     }
   | {
       readonly kind: 'archived';

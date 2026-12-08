@@ -3064,4 +3064,169 @@ describe('runGraphCheck graph rules', () => {
       );
     },
   );
+
+  it('reuses locked source Native context for unmodified generated dts leaves without duplicating denied findings, and falls back when a dts leaf is tampered on disk', async () => {
+    await withFixture(
+      {
+        'packages/app/package.json': stringifyConfig({
+          dependencies: { '@example/internal': 'workspace:*' },
+          name: '@example/app',
+          type: 'module',
+        }),
+        'packages/app/src/index.ts':
+          "import { value } from '../../internal/src/index';\nexport const appValue = value + 1;\n",
+        'packages/app/tsconfig.json': stringifyConfig({
+          compilerOptions: {
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            noLib: true,
+            strict: true,
+            target: 'ESNext',
+            types: [],
+          },
+          include: ['src/**/*.ts'],
+          liminaOptions: { graphRules: ['runtime'] },
+        }),
+        'packages/internal/package.json': stringifyConfig({
+          name: '@example/internal',
+          type: 'module',
+        }),
+        'packages/internal/src/index.ts': 'export const value = 1;\n',
+        'packages/internal/tsconfig.json': stringifyConfig({
+          compilerOptions: {
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            noLib: true,
+            strict: true,
+            target: 'ESNext',
+            types: [],
+          },
+          include: ['src/**/*.ts'],
+        }),
+        'pnpm-workspace.yaml': PACKAGES_WORKSPACE_YAML,
+        'tsconfig.json': solutionConfig([
+          './packages/app/tsconfig.json',
+          './packages/internal/tsconfig.json',
+        ]),
+      },
+      async (fixture) => {
+        const preflight = new LiminaPreflightManager({
+          config: fixture.config,
+        });
+        try {
+          const receipt =
+            await preflight.ensureGeneratedArtifactsMaterialized();
+          const appSourceConfig = fixture.path('packages/app/tsconfig.json');
+          const appDtsConfig = receipt.graph.sourceToDts
+            .get('tsc')!
+            .get(appSourceConfig)!;
+
+          // Positive control: graph:check reuses the source Native context without
+          // creating any .dts.json Native context or emitting duplicate denied-import findings.
+          const prepareSpy = vi.spyOn(
+            preflight.providers.facts,
+            'prepareSemanticProjectDependencies',
+          );
+          const issues: NonNullable<RunGraphCheckOptions['issues']> = [];
+          const isPassed = await isRunGraphCheckImpl(fixture.config, {
+            issues,
+            preflight,
+            report: { defer: true },
+          });
+          expect(isPassed).toBe(false);
+          const deniedIssues = issues.filter(
+            (issue) =>
+              issue.code === LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+          );
+          expect(deniedIssues).toHaveLength(1);
+          expect(deniedIssues[0]).toMatchObject({
+            code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+            title: 'Denied graph access',
+          });
+          expect(deniedIssues[0]?.evidence).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ label: 'referenced project' }),
+              expect.objectContaining({ label: 'denied reference' }),
+            ]),
+          );
+          const preparedConfigs = prepareSpy.mock.calls.map(([request]) =>
+            normalizeAbsolutePath(request.context.configPath),
+          );
+          expect(preparedConfigs).toContain(
+            normalizeAbsolutePath(appSourceConfig),
+          );
+          expect(preparedConfigs).not.toContain(
+            normalizeAbsolutePath(appDtsConfig),
+          );
+
+          // Negative control: tampering with the generated .dts.json on disk after
+          // materialization removes its project reference; graph:check must detect
+          // the mismatch, fall back to direct .dts.json Native collection, and report
+          // the denied import finding.
+          const tamperedPreflight = new LiminaPreflightManager({
+            config: fixture.config,
+          });
+          try {
+            await tamperedPreflight.ensureGeneratedArtifactsMaterialized();
+            const dtsJson = JSON.parse(
+              await readFile(appDtsConfig, 'utf8'),
+            ) as {
+              references?: unknown[];
+            };
+            dtsJson.references = [];
+            await writeFile(appDtsConfig, JSON.stringify(dtsJson, null, 2));
+
+            const tamperedPrepareSpy = vi.spyOn(
+              tamperedPreflight.providers.facts,
+              'prepareSemanticProjectDependencies',
+            );
+            const tamperedIssues: NonNullable<RunGraphCheckOptions['issues']> =
+              [];
+            const isTamperedPassed = await isRunGraphCheckImpl(fixture.config, {
+              issues: tamperedIssues,
+              preflight: tamperedPreflight,
+              report: { defer: true },
+            });
+            expect(isTamperedPassed).toBe(false);
+            const expectedImportDeniedEvidence = expect.arrayContaining([
+              expect.objectContaining({ label: 'import' }),
+              expect.objectContaining({ label: 'denied reference' }),
+            ]);
+            expect(tamperedIssues).toContainEqual(
+              expect.objectContaining({
+                code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+                evidence: expectedImportDeniedEvidence,
+              }),
+            );
+            const tamperedPreparedConfigs = tamperedPrepareSpy.mock.calls.map(
+              ([request]) => normalizeAbsolutePath(request.context.configPath),
+            );
+            expect(tamperedPreparedConfigs).toContain(
+              normalizeAbsolutePath(appDtsConfig),
+            );
+          } finally {
+            tamperedPreflight.dispose();
+          }
+        } finally {
+          preflight.dispose();
+        }
+      },
+      {
+        graph: {
+          rules: {
+            runtime: {
+              deny: {
+                refs: [
+                  {
+                    path: 'packages/internal/tsconfig.json',
+                    reason: 'runtime must not reference internal',
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    );
+  });
 });

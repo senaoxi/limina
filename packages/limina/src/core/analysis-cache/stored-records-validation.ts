@@ -1,8 +1,13 @@
 import { isPlainRecord } from '#utils/values';
 import type { z } from 'zod';
+import {
+  freezeOwnedNativeData,
+  isPublishedNativeData,
+} from '../../domain/analysis/native-evidence-freeze';
 import { hasDeclarationReceipt } from './declaration-schema';
 import { isSharedValidatedDependency } from './dependency-schema';
 import { parseImmutableFast } from './immutable-schema';
+import { nativeEvidenceSchema } from './native-evidence-schema';
 import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { isRecordTableData } from './record-table';
 import type { SnapshotRecordGroups } from './snapshot-shards';
@@ -94,6 +99,7 @@ function isJsonValue(value: unknown): boolean {
   if (valueType === 'string' || valueType === 'boolean') return true;
   if (valueType === 'number') return Number.isFinite(value as number);
   if (valueType !== 'object') return false;
+  if (isRecordTableData(value)) return true;
   if (Array.isArray(value)) {
     for (const item of value) {
       if (!isJsonValue(item)) return false;
@@ -603,17 +609,560 @@ function isValidRecordMap(
   return true;
 }
 
-function parseZodGroup(
+const SIMPLE_PATH_DISCOVERY_KINDS = new Set([
+  'file-identity',
+  'file-binding',
+  'missing-child',
+  'directory',
+  'directories',
+  'realpath',
+  'staged-realpath',
+  'file',
+  'content',
+  'file-digest',
+  'source-digest',
+  'file-size',
+  'config-text',
+]);
+const ADMISSION_MODES = new Set([
+  'full-program',
+  'root-facts',
+  'coverage-bounded',
+]);
+const DECLARATION_ENTRY_KINDS = new Set([
+  'root',
+  'type-environment',
+  'framework-environment',
+]);
+const SOURCE_AUTHORITY_FAMILIES = new Set([
+  'astro',
+  'svelte',
+  'typescript',
+  'vue',
+]);
+const SOURCE_AUTHORITY_SOURCES = new Set(['explicit', 'config', 'baseline']);
+
+function isValidStringRecord(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  for (const item of Object.values(value)) {
+    if (typeof item !== 'string') return false;
+  }
+  return true;
+}
+
+function isValidJsonRecord(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  if (isRecordTableData(value)) return true;
+  for (const item of Object.values(value)) {
+    if (!isJsonValue(item)) return false;
+  }
+  return true;
+}
+
+function isValidDiscoveryDescriptor(value: unknown): boolean {
+  if (!isPlainRecord(value) || typeof value.kind !== 'string') return false;
+  if (SIMPLE_PATH_DISCOVERY_KINDS.has(value.kind)) {
+    return Object.keys(value).length === 2 && typeof value.path === 'string';
+  }
+  if (value.kind === 'typescript-content') {
+    const expectedKeys = value.reader === undefined ? 2 : 3;
+    return (
+      Object.keys(value).length === expectedKeys &&
+      typeof value.path === 'string' &&
+      (value.reader === undefined || value.reader === 'physical')
+    );
+  }
+  if (value.kind === 'ts-directory') {
+    const argumentList = value.arguments;
+    return (
+      Object.keys(value).length === 2 &&
+      Array.isArray(argumentList) &&
+      argumentList.length === 5 &&
+      typeof argumentList[0] === 'string' &&
+      (argumentList[1] === null || isStringArray(argumentList[1])) &&
+      (argumentList[2] === null || isStringArray(argumentList[2])) &&
+      (argumentList[3] === null || isStringArray(argumentList[3])) &&
+      (argumentList[4] === null || isFiniteNumber(argumentList[4]))
+    );
+  }
+  if (value.kind === 'glob') {
+    const expectedKeys = value.lexicalDirectories === undefined ? 3 : 4;
+    if (
+      Object.keys(value).length !== expectedKeys ||
+      !isStringArray(value.patterns) ||
+      (value.lexicalDirectories !== undefined &&
+        typeof value.lexicalDirectories !== 'boolean') ||
+      !isPlainRecord(value.options)
+    )
+      return false;
+    const options = value.options;
+    let optionKeys = 3;
+    if (options.onlyDirectories !== undefined) {
+      if (typeof options.onlyDirectories !== 'boolean') return false;
+      optionKeys += 1;
+    }
+    if (options.onlyFiles !== undefined) {
+      if (typeof options.onlyFiles !== 'boolean') return false;
+      optionKeys += 1;
+    }
+    if (options.expandDirectories !== undefined) {
+      if (typeof options.expandDirectories !== 'boolean') return false;
+      optionKeys += 1;
+    }
+    if (options.dot !== undefined) {
+      if (typeof options.dot !== 'boolean') return false;
+      optionKeys += 1;
+    }
+    if (options.followSymbolicLinks !== undefined) {
+      if (typeof options.followSymbolicLinks !== 'boolean') return false;
+      optionKeys += 1;
+    }
+    return (
+      Object.keys(options).length === optionKeys &&
+      options.absolute === true &&
+      typeof options.cwd === 'string' &&
+      isStringArray(options.ignore)
+    );
+  }
+  return false;
+}
+
+function isValidDiscoveryRecord(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const expectedKeys = value.configStamp === undefined ? 5 : 6;
+  return (
+    Object.keys(value).length === expectedKeys &&
+    typeof value.key === 'string' &&
+    typeof value.path === 'string' &&
+    typeof value.version === 'string' &&
+    typeof value.binding === 'string' &&
+    (value.configStamp === undefined ||
+      typeof value.configStamp === 'string') &&
+    isValidDiscoveryDescriptor(value.descriptor)
+  );
+}
+
+function isValidDiscoveryArray(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  for (const item of value) {
+    if (!isValidDiscoveryRecord(item)) return false;
+  }
+  return true;
+}
+
+function isValidCompilerInventory(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  let expectedKeys = 7;
+  if (value.inclusions !== undefined) {
+    expectedKeys += 1;
+    const inc = value.inclusions;
+    if (
+      !isPlainRecord(inc) ||
+      Object.keys(inc).length !== 2 ||
+      !Array.isArray(inc.requests) ||
+      !isStringArray(inc.projectReferences)
+    )
+      return false;
+    for (const item of inc.requests) {
+      if (
+        !isPlainRecord(item) ||
+        Object.keys(item).length !== 2 ||
+        typeof item.requestId !== 'string' ||
+        typeof item.source !== 'string'
+      )
+        return false;
+    }
+  }
+  if (
+    Object.keys(value).length !== expectedKeys ||
+    !Array.isArray(value.modules) ||
+    !Array.isArray(value.paths) ||
+    !isStringArray(value.members) ||
+    !Array.isArray(value.syntax) ||
+    !Array.isArray(value.occurrences) ||
+    !Array.isArray(value.loads) ||
+    !Array.isArray(value.roots)
+  )
+    return false;
+  for (const moduleEntry of value.modules) {
+    if (!isPlainRecord(moduleEntry)) return false;
+    let moduleKeys = 7;
+    if (moduleEntry.sourceLoadGap !== undefined) {
+      if (typeof moduleEntry.sourceLoadGap !== 'string') return false;
+      moduleKeys += 1;
+    }
+    if (moduleEntry.mode !== undefined) {
+      if (!isFiniteNumber(moduleEntry.mode)) return false;
+      moduleKeys += 1;
+    }
+    if (moduleEntry.options !== undefined) {
+      if (!isValidJsonRecord(moduleEntry.options)) return false;
+      moduleKeys += 1;
+    }
+    if (moduleEntry.targetExtension !== undefined) {
+      if (typeof moduleEntry.targetExtension !== 'string') return false;
+      moduleKeys += 1;
+    }
+    if (
+      Object.keys(moduleEntry).length !== moduleKeys ||
+      typeof moduleEntry.requestId !== 'string' ||
+      (moduleEntry.role !== 'import' && moduleEntry.role !== 'augmentation') ||
+      typeof moduleEntry.sourceFingerprint !== 'string' ||
+      typeof moduleEntry.sourceIsDeclaration !== 'boolean' ||
+      typeof moduleEntry.sourceIsExternal !== 'boolean' ||
+      typeof moduleEntry.excludedDocumentation !== 'boolean' ||
+      typeof moduleEntry.ownAmbient !== 'boolean'
+    )
+      return false;
+  }
+  for (const entry of value.paths) {
+    if (!isPlainRecord(entry)) return false;
+    const pathKeys = entry.sourceLoadGap === undefined ? 2 : 3;
+    if (
+      Object.keys(entry).length !== pathKeys ||
+      typeof entry.requestId !== 'string' ||
+      typeof entry.sourceIsExternal !== 'boolean' ||
+      (entry.sourceLoadGap !== undefined &&
+        typeof entry.sourceLoadGap !== 'string')
+    )
+      return false;
+  }
+  for (const entry of value.syntax) {
+    if (
+      !isPlainRecord(entry) ||
+      Object.keys(entry).length !== 2 ||
+      typeof entry.file !== 'string' ||
+      typeof entry.fingerprint !== 'string'
+    )
+      return false;
+  }
+  for (const entry of value.occurrences) {
+    if (
+      !isPlainRecord(entry) ||
+      Object.keys(entry).length !== 2 ||
+      typeof entry.requestId !== 'string' ||
+      typeof entry.fingerprint !== 'string'
+    )
+      return false;
+  }
+  for (const entry of value.loads) {
+    if (
+      !isPlainRecord(entry) ||
+      Object.keys(entry).length !== 3 ||
+      typeof entry.requestId !== 'string' ||
+      typeof entry.target !== 'string' ||
+      typeof entry.source !== 'string'
+    )
+      return false;
+  }
+  for (const entry of value.roots) {
+    if (
+      !isPlainRecord(entry) ||
+      Object.keys(entry).length !== 2 ||
+      typeof entry.root !== 'string' ||
+      typeof entry.source !== 'string'
+    )
+      return false;
+  }
+  return true;
+}
+
+function isValidContextProject(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  let expectedKeys = 3;
+  if (value.sourceConfigPath !== undefined) {
+    if (typeof value.sourceConfigPath !== 'string') return false;
+    expectedKeys += 1;
+  }
+  if (value.projectReferences !== undefined) {
+    if (!Array.isArray(value.projectReferences)) return false;
+    expectedKeys += 1;
+    for (const reference of value.projectReferences) {
+      if (!isPlainRecord(reference)) return false;
+      let referenceKeys = 1;
+      if (reference.originalPath !== undefined) {
+        if (typeof reference.originalPath !== 'string') return false;
+        referenceKeys += 1;
+      }
+      if (reference.prepend !== undefined) {
+        if (typeof reference.prepend !== 'boolean') return false;
+        referenceKeys += 1;
+      }
+      if (reference.circular !== undefined) {
+        if (typeof reference.circular !== 'boolean') return false;
+        referenceKeys += 1;
+      }
+      if (
+        Object.keys(reference).length !== referenceKeys ||
+        typeof reference.path !== 'string'
+      )
+        return false;
+    }
+  }
+  if (value.admissionMode !== undefined) {
+    if (
+      typeof value.admissionMode !== 'string' ||
+      !ADMISSION_MODES.has(value.admissionMode)
+    )
+      return false;
+    expectedKeys += 1;
+  }
+  if (value.analysisBinding !== undefined) {
+    const binding = value.analysisBinding;
+    if (!isPlainRecord(binding)) return false;
+    const bindingKeys =
+      binding.workspaceSourceBoundaryIdentity === undefined ? 2 : 3;
+    if (
+      Object.keys(binding).length !== bindingKeys ||
+      (binding.phase !== 'pending' && binding.phase !== 'locked') ||
+      typeof binding.checker !== 'string' ||
+      (binding.workspaceSourceBoundaryIdentity !== undefined &&
+        typeof binding.workspaceSourceBoundaryIdentity !== 'string')
+    )
+      return false;
+    expectedKeys += 1;
+  }
+  if (value.compilationObligationScope !== undefined) {
+    if (value.compilationObligationScope !== 'generated-declaration-project-v1')
+      return false;
+    expectedKeys += 1;
+  }
+  return (
+    Object.keys(value).length === expectedKeys &&
+    typeof value.configPath === 'string' &&
+    isStringArray(value.fileNames) &&
+    isValidJsonRecord(value.options)
+  );
+}
+
+function isValidContextRecord(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  let expectedKeys = 9;
+  if (value.native !== undefined) {
+    expectedKeys += 1;
+    const native = value.native;
+    if (!isPlainRecord(native)) return false;
+    let nativeKeys = 5;
+    if (native.stagedOutput !== undefined) {
+      const staged = native.stagedOutput;
+      if (
+        !isPlainRecord(staged) ||
+        Object.keys(staged).length !== 2 ||
+        typeof staged.identity !== 'string' ||
+        !isStringArray(staged.files)
+      )
+        return false;
+      nativeKeys += 1;
+    }
+    if (
+      Object.keys(native).length !== nativeKeys ||
+      typeof native.boundaryIdentity !== 'string' ||
+      !isValidStringRecord(native.queryReceipts) ||
+      !isValidDiscoveryArray(native.discovery) ||
+      !isValidCompilerInventory(native.inventory)
+    )
+      return false;
+    const parsedSnapshot = parseImmutableFast(
+      nativeEvidenceSchema,
+      native.snapshot,
+    );
+    if (parsedSnapshot === undefined) return false;
+    if (native.snapshot !== parsedSnapshot) {
+      if (Object.isFrozen(native)) return false;
+      native.snapshot = parsedSnapshot;
+    }
+  }
+  if (value.collection !== undefined) {
+    expectedKeys += 1;
+    const collection = value.collection;
+    if (!isPlainRecord(collection)) return false;
+    const collectionKeys = collection.reason === undefined ? 2 : 3;
+    if (
+      Object.keys(collection).length !== collectionKeys ||
+      collection.adapter !== 'native-requests-v1' ||
+      (collection.mode !== 'programless' &&
+        collection.mode !== 'compatibility') ||
+      (collection.reason !== undefined && typeof collection.reason !== 'string')
+    )
+      return false;
+  }
+  if (
+    Object.keys(value).length !== expectedKeys ||
+    !Array.isArray(value.typeEntries) ||
+    !isValidContextProject(value.project) ||
+    !isPlainRecord(value.sharedEnvironment) ||
+    !isValidTypeEnvironment(value.environment) ||
+    !isDependencyArray(value.dependencies) ||
+    !isStringArray(value.queryIds) ||
+    !Array.isArray(value.boundary) ||
+    !isPlainRecord(value.sources) ||
+    typeof value.complete !== 'boolean'
+  )
+    return false;
+  const shared = value.sharedEnvironment;
+  if (
+    Object.keys(shared).length !== 3 ||
+    !isDependencyArray(shared.dependencies) ||
+    !isStringArray(shared.queryIds) ||
+    typeof shared.version !== 'string'
+  )
+    return false;
+  const shouldRequireReceipt = value.native === undefined;
+  for (const entry of value.typeEntries) {
+    if (!isPlainRecord(entry)) return false;
+    let entryKeys = 2;
+    if (entry.name !== undefined) {
+      if (typeof entry.name !== 'string') return false;
+      entryKeys += 1;
+    }
+    if (entry.origin !== undefined) {
+      if (!isValidResolutionOrigin(entry.origin)) return false;
+      entryKeys += 1;
+    }
+    if (
+      Object.keys(entry).length !== entryKeys ||
+      typeof entry.kind !== 'string' ||
+      !DECLARATION_ENTRY_KINDS.has(entry.kind) ||
+      typeof entry.fileName !== 'string'
+    )
+      return false;
+    if (
+      shouldRequireReceipt &&
+      entry.kind !== 'root' &&
+      !hasDeclarationReceipt({
+        resolvedFileName: entry.fileName,
+        resolutionOrigin: entry.origin as Parameters<
+          typeof hasDeclarationReceipt
+        >[0]['resolutionOrigin'],
+      })
+    )
+      return false;
+  }
+  for (const item of value.boundary) {
+    if (
+      !Array.isArray(item) ||
+      item.length !== 2 ||
+      typeof item[0] !== 'string' ||
+      typeof item[1] !== 'boolean'
+    )
+      return false;
+  }
+  for (const source of Object.values(value.sources)) {
+    if (source !== null && typeof source !== 'string') return false;
+  }
+  if (
+    isPlainRecord(value.native) &&
+    !Object.isFrozen(value.native) &&
+    value.native.inventory !== undefined &&
+    !isPublishedNativeData(value.native.inventory) &&
+    !Object.isFrozen(value.native.inventory)
+  ) {
+    value.native.inventory = freezeOwnedNativeData(value.native.inventory);
+  }
+  return true;
+}
+
+function isValidSourceConfigRecord(value: unknown): boolean {
+  if (
+    !isPlainRecord(value) ||
+    Object.keys(value).length !== 2 ||
+    !isPlainRecord(value.authority) ||
+    !isPlainRecord(value.projections)
+  )
+    return false;
+  const auth = value.authority;
+  if (
+    Object.keys(auth).length !== 4 ||
+    typeof auth.family !== 'string' ||
+    !SOURCE_AUTHORITY_FAMILIES.has(auth.family) ||
+    typeof auth.source !== 'string' ||
+    !SOURCE_AUTHORITY_SOURCES.has(auth.source) ||
+    typeof auth.provider !== 'string' ||
+    typeof auth.toolchain !== 'string'
+  )
+    return false;
+  for (const projection of Object.values(value.projections)) {
+    if (
+      !isPlainRecord(projection) ||
+      Object.keys(projection).length !== 3 ||
+      typeof projection.data !== 'string' ||
+      typeof projection.integrity !== 'string' ||
+      !isValidDiscoveryArray(projection.reads) ||
+      (projection.reads as unknown[]).length === 0
+    )
+      return false;
+  }
+  return true;
+}
+
+function isValidModuleProjectionRecord(value: unknown): boolean {
+  if (
+    !isPlainRecord(value) ||
+    Object.keys(value).length !== 5 ||
+    typeof value.sourceConfig !== 'string' ||
+    typeof value.identity !== 'string' ||
+    !Array.isArray(value.resolutions) ||
+    !isValidDiscoveryArray(value.reads) ||
+    !isStringArray(value.stagedFiles)
+  )
+    return false;
+  for (const resolution of value.resolutions) {
+    if (resolution === null) continue;
+    if (
+      !isPlainRecord(resolution) ||
+      Object.keys(resolution).length !== 2 ||
+      typeof resolution.target !== 'string' ||
+      typeof resolution.external !== 'boolean'
+    )
+      return false;
+  }
+  return true;
+}
+
+function parseGroupWithFastPath(
   group: unknown,
+  isValid: (entry: unknown) => boolean,
   schema: z.ZodType<unknown>,
 ): Record<string, unknown> | undefined {
   if (!isPlainRecord(group)) return undefined;
   const entries = Object.entries(group);
   if (entries.length === 0) return {};
-  const parsed: Record<string, unknown> = {};
-  for (const [key, item] of entries) {
+  let parsed: Record<string, unknown> | undefined;
+  for (let index = 0; index < entries.length; index += 1) {
+    const [key, item] = entries[index]!;
+    if (isValid(item)) {
+      if (parsed !== undefined) {
+        if (Object.hasOwn(Object.prototype, key)) {
+          Object.defineProperty(parsed, key, {
+            value: item,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          parsed[key] = item;
+        }
+      }
+      continue;
+    }
     const result = schema.safeParse(item);
     if (!result.success) return undefined;
+    if (parsed === undefined) {
+      parsed = {};
+      for (let prior = 0; prior < index; prior += 1) {
+        const [priorKey, priorItem] = entries[prior]!;
+        if (Object.hasOwn(Object.prototype, priorKey)) {
+          Object.defineProperty(parsed, priorKey, {
+            value: priorItem,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          parsed[priorKey] = priorItem;
+        }
+      }
+    }
     if (Object.hasOwn(Object.prototype, key)) {
       Object.defineProperty(parsed, key, {
         value: result.data,
@@ -625,7 +1174,7 @@ function parseZodGroup(
       parsed[key] = result.data;
     }
   }
-  return parsed;
+  return parsed ?? group;
 }
 
 export function tryFastParseStoredSnapshotRecords(
@@ -638,7 +1187,11 @@ export function tryFastParseStoredSnapshotRecords(
 ): SnapshotRecordGroups | undefined {
   if (!isPlainRecord(value) || Object.keys(value).length !== 10)
     return undefined;
-  const contexts = parseZodGroup(value.contexts, schemas.context);
+  const contexts = parseGroupWithFastPath(
+    value.contexts,
+    isValidContextRecord,
+    schemas.context,
+  );
   if (contexts === undefined) return undefined;
   if (
     !isValidRecordMap(value.inputs, isValidInputRecord) ||
@@ -656,13 +1209,15 @@ export function tryFastParseStoredSnapshotRecords(
     )
   )
     return undefined;
-  const sourceConfigs = parseZodGroup(
+  const sourceConfigs = parseGroupWithFastPath(
     value.sourceConfigs,
+    isValidSourceConfigRecord,
     schemas.sourceConfig,
   );
   if (sourceConfigs === undefined) return undefined;
-  const moduleProjections = parseZodGroup(
+  const moduleProjections = parseGroupWithFastPath(
     value.moduleProjections,
+    isValidModuleProjectionRecord,
     schemas.moduleProjection,
   );
   if (moduleProjections === undefined) return undefined;

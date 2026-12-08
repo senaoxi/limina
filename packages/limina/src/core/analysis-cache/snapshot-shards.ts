@@ -32,12 +32,23 @@ export interface SnapshotLedgerExclude {
   readonly inputs: ReadonlySet<string>;
   readonly files: ReadonlySet<string>;
 }
+export interface ReusableSourceBlock {
+  readonly block: EncodedBlock;
+  readonly emittedInputs: Iterable<string>;
+  readonly emittedFiles: Iterable<string>;
+}
 // One synchronous capture. Read each project before the global ledger.
 export interface SnapshotScopes {
   readonly projectScopes: readonly string[];
   readScope(scope: string | null, exclude?: SnapshotLedgerExclude): Records;
   resolveInput?(id: string): AnalysisInput | undefined;
   resolveFile?(file: string): FileDependencyFacts | undefined;
+  readUntouchedSrcBlock?(scope: string): ReusableSourceBlock | undefined;
+  readProjScope?(scope: string): Records | undefined;
+  checkUnchangedScope?(
+    scope: string,
+    previous: AnalysisSnapshot,
+  ): Readonly<Record<Group, number>> | null | undefined;
 }
 type Group = keyof Records;
 export const snapshotGroups = [...SHARD_PAYLOAD_GROUPS] as Group[];
@@ -417,6 +428,21 @@ export function captureProjectBlocks<T>(
   const emittedFiles = new Set<string>();
   const capturedProjects: T[] = [];
   for (const scope of source.projectScopes) {
+    const reused = source.readUntouchedSrcBlock?.(scope);
+    if (reused !== undefined) {
+      for (const id of reused.emittedInputs) emittedInputs.add(id);
+      for (const file of reused.emittedFiles) emittedFiles.add(file);
+      capturedProjects.push(capture(reused.block));
+      const projRows = source.readProjScope?.(scope);
+      if (projRows !== undefined && hasAnyGroup(projRows, PROJ_GROUPS)) {
+        const proj = emptyRecords();
+        for (const group of PROJ_GROUPS) proj[group] = projRows[group] as never;
+        if (source.resolveInput !== undefined)
+          collectProjShardEvidence(proj, source.resolveInput, emittedInputs);
+        capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+      }
+      continue;
+    }
     const rows = source.readScope(scope);
     const { src, proj } = splitProjectShard(
       rows,

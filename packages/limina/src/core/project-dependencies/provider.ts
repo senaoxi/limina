@@ -1,4 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { PathBindingReplay } from '../analysis-cache/directory-fingerprint';
 import { currentEvidenceSpool } from '../analysis-cache/evidence-scope';
@@ -18,6 +19,7 @@ import {
 import type {
   NativeContextArchiveBinding,
   ProjectDependency,
+  ProjectDependencyCaches,
   ProjectDependencyCollection,
   ProjectDependencyObservation,
   ProjectDependencyRequest,
@@ -65,11 +67,14 @@ function cacheCollection(options: {
   cacheKey: string;
   collection: ProjectDependencyCollection;
   request: ProjectDependencyRequest;
+  skipObservationRetention?: boolean;
 }): void {
-  retainNativeObservation(
-    options.request.caches,
-    options.collection.nativeEvidence,
-  );
+  if (!options.skipObservationRetention) {
+    retainNativeObservation(
+      options.request.caches,
+      options.collection.nativeEvidence,
+    );
+  }
   collectionReferenceInputs(options.collection);
   if (
     managedOutputLookupIdentity(options.request.managedOutputLookup) ===
@@ -119,6 +124,21 @@ export function nativeConfigContextKey(
   ]);
 }
 
+const scopedBorrowedContexts = new AsyncLocalStorage<{
+  readonly caches: ProjectDependencyCaches;
+  readonly byKey: Map<
+    string,
+    NonNullable<ProjectDependencyRequest['typeScriptSemanticContext']>
+  >;
+}>();
+
+export async function withScopedBorrowedNativeContexts<T>(
+  caches: ProjectDependencyCaches,
+  operation: () => Promise<T> | T,
+): Promise<T> {
+  return scopedBorrowedContexts.run({ caches, byKey: new Map() }, operation);
+}
+
 export function lookupSharedNativeContext(request: ProjectDependencyRequest):
   | {
       context: NonNullable<
@@ -129,11 +149,24 @@ export function lookupSharedNativeContext(request: ProjectDependencyRequest):
   | undefined {
   if (request.context.semanticAuthority.family !== 'typescript')
     return undefined;
-  const memo = request.caches?.nativeContextsByConfig?.get(
-    nativeConfigContextKey(request.context),
-  );
+  const configKey = nativeConfigContextKey(request.context);
+  const memo = request.caches?.nativeContextsByConfig?.get(configKey);
   if (memo === undefined) return undefined;
   if (memo.kind === 'live') return { context: memo.context, isArchived: false };
+  const scope = scopedBorrowedContexts.getStore();
+  const borrowKey =
+    scope !== undefined && scope.caches === request.caches
+      ? JSON.stringify([
+          configKey,
+          memo.kind === 'archived'
+            ? (memo.binding.compilationObligationScope ?? null)
+            : 'private',
+        ])
+      : undefined;
+  if (borrowKey !== undefined) {
+    const existing = scope!.byKey.get(borrowKey);
+    if (existing !== undefined) return { context: existing, isArchived: true };
+  }
   // Borrow the proof under the compilation scope that produced it.
   const context =
     memo.kind === 'private'
@@ -147,7 +180,53 @@ export function lookupSharedNativeContext(request: ProjectDependencyRequest):
         );
   if (context === undefined) return undefined;
   bindNativeRuntimeReceiptMemo(context, memo.runtimeReceipts);
+  if (borrowKey !== undefined) scope!.byKey.set(borrowKey, context);
   return { context, isArchived: true };
+}
+
+function hasMatchingSharedContextScope(
+  memo: NonNullable<
+    NonNullable<ProjectDependencyRequest['caches']>['nativeContextsByConfig']
+  > extends Map<string, infer V>
+    ? V
+    : never,
+  scope: ProjectDependencyRequest['compilationObligationScope'],
+): boolean {
+  if (memo.kind === 'live') return memo.compilationObligationScope === scope;
+  return memo.kind === 'archived'
+    ? memo.binding.compilationObligationScope === scope
+    : scope === 'generated-declaration-project-v1';
+}
+
+export function hasSharedNativeContextForScope(
+  caches: ProjectDependencyRequest['caches'],
+  request: Pick<
+    ProjectDependencyRequest,
+    'compilationObligationScope' | 'context'
+  >,
+): boolean {
+  if (request.context.semanticAuthority.family !== 'typescript') return false;
+  const memo = caches?.nativeContextsByConfig?.get(
+    nativeConfigContextKey(request.context),
+  );
+  return (
+    memo !== undefined &&
+    hasMatchingSharedContextScope(memo, request.compilationObligationScope)
+  );
+}
+
+function lookupSharedNativeContextForScope(
+  request: ProjectDependencyRequest,
+): ReturnType<typeof lookupSharedNativeContext> {
+  if (request.context.semanticAuthority.family !== 'typescript')
+    return undefined;
+  const memo = request.caches?.nativeContextsByConfig?.get(
+    nativeConfigContextKey(request.context),
+  );
+  return memo === undefined ||
+    !hasMatchingSharedContextScope(memo, request.compilationObligationScope)
+    ? undefined
+    : lookupSharedNativeContext(request);
 }
 
 export function registerNativeConfigContext(
@@ -159,11 +238,17 @@ export function registerNativeConfigContext(
   if (contexts === undefined) return;
   const key = nativeConfigContextKey(request.context);
   const previous = contexts.get(key);
-  if (previous?.kind === 'live' && previous.context === context) return;
+  if (
+    previous?.kind === 'live' &&
+    previous.context === context &&
+    previous.compilationObligationScope === request.compilationObligationScope
+  )
+    return;
   contexts.set(key, {
     kind: 'live',
     context,
     binding: sourceArchiveBinding(request, context),
+    compilationObligationScope: request.compilationObligationScope,
   });
 }
 
@@ -318,18 +403,21 @@ function collectProjectDependenciesWithNewContext(options: {
 function collectProjectDependenciesWithContext(options: {
   request: ProjectDependencyRequest;
   factsCacheKey: string;
+  retainContext?: boolean;
   typeScriptSemanticContext: NonNullable<
     ProjectDependencyRequest['typeScriptSemanticContext']
   >;
 }): ProjectDependencyCollection {
-  options.request.caches?.typeScriptSemanticFactsCache.set(
-    options.factsCacheKey,
-    options.typeScriptSemanticContext,
-  );
-  registerNativeConfigContext(
-    options.request,
-    options.typeScriptSemanticContext,
-  );
+  if (options.retainContext !== false) {
+    options.request.caches?.typeScriptSemanticFactsCache.set(
+      options.factsCacheKey,
+      options.typeScriptSemanticContext,
+    );
+    registerNativeConfigContext(
+      options.request,
+      options.typeScriptSemanticContext,
+    );
+  }
   const collection = createEmptyCollection();
   const request = {
     ...options.request,
@@ -346,30 +434,52 @@ function collectProjectDependenciesWithContext(options: {
 function cachedCollectionContext(options: {
   factsCacheKey: string;
   request: ProjectDependencyRequest;
-}) {
-  return (
-    options.request.caches?.typeScriptSemanticFactsCache.get(
-      options.factsCacheKey,
-    ) ??
-    getReusableCoverageBoundedContext(options.request) ??
-    restoreCollectionContext(options.request)
+}):
+  | {
+      context: NonNullable<
+        ProjectDependencyRequest['typeScriptSemanticContext']
+      >;
+      isArchived: boolean;
+    }
+  | undefined {
+  const live = options.request.caches?.typeScriptSemanticFactsCache.get(
+    options.factsCacheKey,
   );
+  if (live !== undefined) return { context: live, isArchived: false };
+  const shared = lookupSharedNativeContextForScope(options.request);
+  if (shared !== undefined) return shared;
+  const restored =
+    getReusableCoverageBoundedContext(options.request) ??
+    restoreCollectionContext(options.request);
+  return restored === undefined
+    ? undefined
+    : { context: restored, isArchived: false };
 }
 function collectUncachedProjectDependencies(options: {
   factsCacheKey: string;
   request: ProjectDependencyRequest;
-}): ProjectDependencyCollection {
+}): { collection: ProjectDependencyCollection; isBorrowedArchived: boolean } {
   if (options.request.context.semanticAuthority.family === 'vue') {
-    return collectVueDependencies(options.request);
+    return {
+      collection: collectVueDependencies(options.request),
+      isBorrowedArchived: false,
+    };
   }
   const cachedContext = cachedCollectionContext(options);
   if (cachedContext === undefined) {
-    return collectProjectDependenciesWithNewContext(options);
+    return {
+      collection: collectProjectDependenciesWithNewContext(options),
+      isBorrowedArchived: false,
+    };
   }
-  return collectProjectDependenciesWithContext({
-    ...options,
-    typeScriptSemanticContext: cachedContext,
-  });
+  return {
+    collection: collectProjectDependenciesWithContext({
+      ...options,
+      retainContext: !cachedContext.isArchived,
+      typeScriptSemanticContext: cachedContext.context,
+    }),
+    isBorrowedArchived: cachedContext.isArchived,
+  };
 }
 
 export function collectProjectDependencies(
@@ -388,10 +498,12 @@ export function collectProjectDependencies(
     projectSemanticCacheIdentity: projectSemanticIdentity,
   };
   const factsCacheKey = projectDependencyFactsKey(semanticRequest);
-  const collection = collectUncachedProjectDependencies({
-    factsCacheKey,
-    request: semanticRequest,
-  });
+  const { collection, isBorrowedArchived } = collectUncachedProjectDependencies(
+    {
+      factsCacheKey,
+      request: semanticRequest,
+    },
+  );
   collection.declarationEvidence = collectDeclarationCompilationEvidence(
     collection,
     semanticRequest,
@@ -400,6 +512,7 @@ export function collectProjectDependencies(
     cacheKey,
     collection,
     request: semanticRequest,
+    skipObservationRetention: isBorrowedArchived,
   });
   request.caches?.analysisCache?.finishProjectRecords(
     request.context.configPath,

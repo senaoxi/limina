@@ -2,6 +2,12 @@ import { getCheckerAdapter } from '#checkers';
 import type { ResolvedCheckerConfig } from '#config/runner';
 import type { MutationBoundaryTarget } from '#utils/mutation-boundary';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  createExtraFileExtensions,
+  getTypeScriptCheckerExtensions,
+  resolveExtensionsForChecker,
+} from '../../checker/extensions';
+import { createParsedCheckerProjectConfig } from '../../checker/project-base';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import { parseConfigWithDependencyProof } from './config';
@@ -56,11 +62,36 @@ function assertNoOutFile(parsed: ParsedProject): void {
 function prepareLeafProject(options: {
   checker: ResolvedCheckerConfig;
   configPath: string;
+  parsedProof?: ParsedConfigProof;
   projectRootDir: string;
 }): LeafPreparation {
   const adapter = requireBuildAdapter(options.checker);
-  const parsedProof = parseConfigWithDependencyProof(options.configPath);
-  const parsed = adapter.parseProjectConfig({
+  const parsedProof =
+    options.parsedProof ?? parseConfigWithDependencyProof(options.configPath);
+  let parsed: ParsedProject | undefined;
+  if (
+    (adapter.name === 'tsc' || adapter.name === 'tsgo') &&
+    parsedProof.parsed.errors.length === 0
+  ) {
+    const resolvedExtensions = resolveExtensionsForChecker(
+      {
+        configPath: options.configPath,
+        extensions: options.checker.extensions,
+        projectRootDir: options.projectRootDir,
+      },
+      getTypeScriptCheckerExtensions(),
+    );
+    if (createExtraFileExtensions(resolvedExtensions).length === 0) {
+      parsed = createParsedCheckerProjectConfig({
+        configClosure: [],
+        configuredVueExtensions: [],
+        extensions: resolvedExtensions,
+        fileNames: parsedProof.parsed.fileNames,
+        parsed: parsedProof.parsed,
+      });
+    }
+  }
+  parsed ??= adapter.parseProjectConfig({
     configPath: options.configPath,
     extensions: options.checker.extensions,
     projectRootDir: options.projectRootDir,
@@ -174,6 +205,7 @@ export async function proveLeafMutation(options: {
   checker: ResolvedCheckerConfig;
   classification: ManagedLeafClassification;
   configPath: string;
+  parsedProof?: ParsedConfigProof;
   projectRootDir: string;
   incrementalInputs: IncrementalInputs | undefined;
   workspaceContext: ValidatedWorkspaceContext;

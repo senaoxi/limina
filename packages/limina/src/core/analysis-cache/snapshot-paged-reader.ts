@@ -36,6 +36,11 @@ import {
 } from './snapshot-shards';
 import { SnapshotStartupRecords } from './snapshot-startup';
 import { hasValidSnapshotRecords } from './snapshot-validation';
+import {
+  registerStoredSourceScopeSummaries,
+  type StoredSourceScopeSummary,
+  summarizeStoredSourceScope,
+} from './stored-scope-summary';
 
 type Group = keyof SnapshotRecordGroups;
 type PageKey = string | null;
@@ -109,8 +114,9 @@ function canMergeSharedInputs(
 }
 
 function hasValidPages(
-  pageKeys: Iterable<PageKey>,
+  blocks: ReadonlyMap<PageKey, AnalysisBlockReference>,
   pages: PagedAnalysisRecords,
+  summaries: Map<string, StoredSourceScopeSummary>,
   startup?: SnapshotStartupRecords,
 ): boolean {
   const ledger = pages.readScope(null);
@@ -119,7 +125,7 @@ function hasValidPages(
   const fileSignatures = new Map<string, string>();
   const outside: PageKey[] = [];
 
-  for (const pageKey of pageKeys) {
+  for (const [pageKey, block] of blocks) {
     const rows = pageKey === null ? ledger : pages.readScope(pageKey);
     if (!canMergeSharedInputs(mergedInputs, rows.inputs)) return false;
 
@@ -139,6 +145,13 @@ function hasValidPages(
       skipInputs: true,
       sharedFiles: duplicateFiles.size > 0 ? duplicateFiles : undefined,
     });
+    const sourceConfigEntries = Object.entries(rows.sourceConfigs);
+    if (sourceConfigEntries.length > 0)
+      pages.retainExposedGroup('sourceConfigs', sourceConfigEntries);
+    if (block.kind === 'src' && block.scope !== null) {
+      const summary = summarizeStoredSourceScope(block.scope, rows, block);
+      if (summary !== undefined) summaries.set(block.scope, summary);
+    }
     startup?.collect(rows, mergedInputs);
 
     let isValidated = hasValidSnapshotRecords(rows, rows);
@@ -252,14 +265,23 @@ export function openStoredAnalysisSnapshot(
     scopeBytes: (scope) =>
       (blocks.get(scope)?.bytes ?? 0) * STORED_DECODED_BYTE_MULTIPLIER,
   });
+  const readCapturedBytes = (digest: string): Buffer | undefined => {
+    const prior = captured.get(digest);
+    if (prior === undefined) return undefined;
+    return Buffer.isBuffer(prior)
+      ? prior
+      : expandEvidenceBytes(prior, (raw) => raw);
+  };
+  const summaries = new Map<string, StoredSourceScopeSummary>();
   const startup = options?.captureStartup && new SnapshotStartupRecords();
   let isOpen = false;
   try {
-    if (!hasValidPages(blocks.keys(), pages, startup)) return undefined;
+    if (!hasValidPages(blocks, pages, summaries, startup)) return undefined;
     readStorage = undefined;
     const snapshot = markStoredSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),
     );
+    registerStoredSourceScopeSummaries(snapshot, summaries, readCapturedBytes);
     if (startup !== undefined)
       options?.captureStartup?.({
         snapshot,

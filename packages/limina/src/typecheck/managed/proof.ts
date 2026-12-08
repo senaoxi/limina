@@ -216,6 +216,7 @@ export async function proveManagedCheckerMutationContext(options: {
         checker,
         classification,
         configPath,
+        parsedProof: closure.parsedProofs.get(configPath),
         expectedDeclarationOutputs:
           options.generatedGraph.purpose === 'producer-build'
             ? options.generatedGraph.declarationOutputs

@@ -279,7 +279,7 @@ it('hashes workspace source boundary identity into a fixed-size digest that chan
     path.join(virtualRoot, 'pkg-extra', 'src', 'added.ts'),
   ]);
   expect(first.identity).toMatch(
-    /^workspace-source-boundary-v2:[0-9a-f]{64}$/u,
+    /^workspace-source-boundary-v3:[0-9a-f]{64}$/u,
   );
   expect(first.identity).toBe(same.identity);
   expect(first.identity).not.toBe(different.identity);

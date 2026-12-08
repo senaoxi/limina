@@ -74,6 +74,7 @@ import {
   retainData,
 } from './snapshot-records';
 import { SourceConfigProjectionCache } from './source-config-projection';
+import type { StoredSourceScopeSummary } from './stored-scope-summary';
 import { VueAnalysisRecords } from './vue-records';
 import { observePreviousVueBytes } from './vue-toolchain-inputs';
 
@@ -288,6 +289,15 @@ export class NativeAnalysisCache {
   }
   currentRecordScopes(): Iterable<string | null> {
     return this.#records.scopes();
+  }
+  matchesPreviousScope(
+    scope: string,
+    summary: StoredSourceScopeSummary,
+  ): boolean {
+    return this.#records.matchesPreviousScope(scope, summary);
+  }
+  allContextsMatchPrevious(scope: string | null): boolean {
+    return this.#records.allGroupMatchesPrevious('contexts', scope);
   }
   currentScopeRecords(
     scope: string | null,

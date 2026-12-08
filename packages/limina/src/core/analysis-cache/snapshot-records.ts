@@ -259,6 +259,15 @@ export function isUnchangedCache(cache: NativeAnalysisCache): boolean {
   const source = currentSnapshotScopes(cache);
   const counts = new Map<keyof ReturnType<typeof emptyRecords>, number>();
   for (const scope of [...source.projectScopes, null]) {
+    if (scope !== null && source.checkUnchangedScope !== undefined) {
+      const fastCounts = source.checkUnchangedScope(scope, previous);
+      if (fastCounts === null) return false;
+      if (fastCounts !== undefined) {
+        for (const group of snapshotGroups)
+          counts.set(group, (counts.get(group) ?? 0) + fastCounts[group]);
+        continue;
+      }
+    }
     const records = source.readScope(scope);
     for (const group of snapshotGroups) {
       const ids = Object.keys(records[group]);
