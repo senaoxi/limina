@@ -1,8 +1,10 @@
 import { isSourceKnipEnabled, type ResolvedLiminaInputs } from '#config/runner';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
+import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { currentProfile } from '../../application/analysis/observability';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
+import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { completeFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
 import { observeAsyncWork, observeWork } from '../analysis-profile';
 import type {
@@ -11,8 +13,10 @@ import type {
 } from '../project-dependencies/contracts';
 import { nativeRuntimeReceiptMemo } from '../project-dependencies/native-runtime-receipts';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
+import { observationErrorDetail } from '../typescript-semantic/native-observation-failure';
 import type { ValidatedWorkspaceContext } from '../workspace/validated-context';
 import { CandidateAdmissionUnavailable } from './analysis-admission';
+import { retainAnalysisFailure } from './analysis-failure';
 import { finishAnalysisOutcome } from './analysis-outcome';
 import { archiveSourceAnalysis } from './archive-source-analysis';
 import { assertGeneratedGraphAdmission } from './candidate-build-plan';
@@ -21,14 +25,27 @@ import {
   sealCandidateCompleteness,
 } from './candidate-completeness-seal';
 import { coreCollectionRun } from './core-collection-run';
-import { validateStagedDeclarationContexts } from './declaration-context-candidate';
+import {
+  type DeclarationValidationTarget,
+  validateDeclarationContexts,
+} from './declaration-context-validation';
 import { finalizeGeneratedGraph } from './finalize-generated-graph';
 import { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { assertGeneratedReferenceBinding } from './generated-reference-binding';
-import { createModuleProjectionCache } from './module-projection';
+import {
+  createModuleProjectionCache,
+  type ModuleProjectionCache,
+} from './module-projection';
 import { markPublishedNativeAnalysis } from './native-analysis-evidence';
-import { observeOutputProjections } from './observe-output-projections';
-import type { createGeneratedGraphPreparationState } from './prepare-state';
+import { proveOutputProjection } from './output-projection';
+import {
+  createStagedOutputView,
+  type StagedOutputView,
+} from './output-projection-context';
+import type {
+  createGeneratedGraphPreparationState,
+  GeneratedGraphPreparationState,
+} from './prepare-state';
 import {
   activeProducerHandoff,
   type ProducerDeclarationTargetProof,
@@ -41,8 +58,12 @@ import type {
   DependencyAnalysisResult,
   PreparedTsconfigGraph,
   PrepareGeneratedTsconfigGraphOptions,
+  SourceProject,
 } from './types';
-import { retainVueExecutionReceipts } from './vue-execution-receipt';
+import {
+  retainVueExecutionReceipts,
+  type VueExecutionReceipts,
+} from './vue-execution-receipt';
 import { writeGeneratedGraphConfigs } from './write-generated-graph';
 
 export async function finishPreparedGraph(input: {
@@ -237,4 +258,104 @@ function prepareGeneratedKnip(options: {
     workspacePackages: options.workspaceContext.packages,
     workspaceContext: options.workspaceContext,
   });
+}
+
+function validateStagedDeclarationContexts(
+  state: GeneratedGraphPreparationState,
+  metrics?: AnalysisMetricsRecorder,
+  moduleProjectionCache?: ModuleProjectionCache,
+  handoff?: {
+    handoffProofs?: ReadonlyMap<string, ProducerDeclarationTargetProof>;
+    captureProofs?: Map<string, ProducerDeclarationTargetProof>;
+  },
+): Promise<VueExecutionReceipts> {
+  const targets: DeclarationValidationTarget[] = [];
+  for (const projects of state.projectsByChecker.values())
+    for (const project of projects)
+      targets.push({
+        sourceConfig: project.configPath,
+        generatedConfig: project.dtsConfigPath,
+        checker: project.checkerName,
+        executionRoot:
+          project.context.vueSemanticIdentity?.projectRootDir ??
+          state.writeContext.rootDir,
+        preset: project.checkerName,
+      });
+  for (const projects of state.outputProjectsByChecker.values())
+    for (const project of projects)
+      targets.push({
+        sourceConfig: project.configPath,
+        generatedConfig: project.outputConfigPath,
+        checker: project.checkerName,
+        executionRoot:
+          project.context.vueSemanticIdentity?.projectRootDir ??
+          state.writeContext.rootDir,
+        preset: project.checkerName,
+        outputProjection: project.outputProjections?.find(
+          (receipt) => receipt.generatedConfig === project.outputConfigPath,
+        ),
+      });
+  return validateDeclarationContexts({
+    analysis: state.dependencyAnalysis,
+    dependencyEdges: state.dependencyEdges,
+    files: state.writeContext.files,
+    moduleProjectionCache,
+    coverage: state.sourceConfigCoverage,
+    targets,
+    metrics,
+    handoffProofs: handoff?.handoffProofs,
+    captureProofs: handoff?.captureProofs,
+  });
+}
+
+async function observeOutputProjections(
+  state: GeneratedGraphPreparationState,
+  caches: ProjectDependencyCaches,
+  moduleProjectionCache?: ModuleProjectionCache,
+): Promise<void> {
+  const staged = createStagedOutputView(state.writeContext.files);
+  for (const projects of state.outputProjectsByChecker.values()) {
+    for (const project of projects) {
+      await observeOutput({
+        state,
+        caches,
+        project,
+        staged,
+        moduleProjectionCache,
+      });
+      if (workflowMode() === 'active') await setImmediate();
+    }
+  }
+}
+
+async function observeOutput(input: {
+  state: GeneratedGraphPreparationState;
+  caches: ProjectDependencyCaches;
+  project: SourceProject;
+  staged: StagedOutputView;
+  moduleProjectionCache?: ModuleProjectionCache;
+}): Promise<void> {
+  try {
+    const observer = currentProfile();
+    const project = observer?.project(input.project.configPath);
+    const receipt = await observeAsyncWork(
+      observer,
+      'graph-projection',
+      () =>
+        proveOutputProjection({
+          ...input,
+          cache: input.caches.analysisCache,
+          metrics: input.caches.metrics,
+        }),
+      undefined,
+      project === undefined ? undefined : ['project', project],
+    );
+    (input.project.outputProjections ??= []).push(receipt);
+  } catch (error) {
+    if (error instanceof AnalysisInputDriftError) throw error;
+    input.state.dependencyAnalysis.diagnostics.push(
+      observationErrorDetail(error),
+    );
+    retainAnalysisFailure(input.caches, error, input.project.configPath);
+  }
 }

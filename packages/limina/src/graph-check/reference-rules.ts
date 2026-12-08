@@ -1,14 +1,13 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { isDtsProjectConfig } from '#core/import-graph/context';
 import { normalizeAbsolutePath } from '#utils/path';
-import {
-  formatUnknownValue,
-  isNonEmptyString,
-  isPlainRecord,
-} from '#utils/values';
+import { isNonEmptyString, isPlainRecord } from '#utils/values';
 import path from 'pathe';
 import type { GraphFinding } from './findings';
-import { addRuleEntryConfigFinding } from './rule-findings';
+import {
+  addRuleEntryConfigFinding,
+  addRuleEntryValueConfigFinding,
+} from './rule-findings';
 import type {
   GraphRuleReference,
   GraphRuleReferenceAllow,
@@ -29,39 +28,6 @@ export interface AddNormalizedRuleReferenceOptions {
 }
 function getReferenceField(options: AddNormalizedRuleReferenceOptions): string {
   return `graph.rules.${options.label}.${options.ruleKind}.refs[${options.index}]`;
-}
-function addInvalidEntryFinding(
-  options: AddNormalizedRuleReferenceOptions,
-  field: string,
-): void {
-  const reason = `${options.ruleKind}.refs entries must be objects with non-empty path and reason fields.`;
-  addRuleEntryConfigFinding({
-    config: options.config,
-    details: [
-      `  field: ${field}`,
-      `  value: ${formatUnknownValue(options.entry)}`,
-      `  reason: ${reason}`,
-    ],
-    findings: options.findings,
-    reason,
-  });
-}
-function addInvalidValueFinding(options: {
-  field: string;
-  normalizedOptions: AddNormalizedRuleReferenceOptions;
-  reason: string;
-  value: unknown;
-}): void {
-  addRuleEntryConfigFinding({
-    config: options.normalizedOptions.config,
-    details: [
-      `  field: ${options.field}`,
-      `  value: ${formatUnknownValue(options.value)}`,
-      `  reason: ${options.reason}`,
-    ],
-    findings: options.normalizedOptions.findings,
-    reason: options.reason,
-  });
 }
 function resolveNormalizedReferencePath(
   options: AddNormalizedRuleReferenceOptions,
@@ -86,38 +52,21 @@ function asReferencePaths(
 ): readonly string[] {
   return typeof aliases === 'string' ? [aliases] : aliases;
 }
-function addUnreachablePathFinding(options: {
+function addInvalidPathFinding(options: {
   field: string;
   normalizedOptions: AddNormalizedRuleReferenceOptions;
   pathValue: string;
+  reason: string;
 }): void {
-  const reason = `${options.normalizedOptions.ruleKind}.refs path must point to a source tsconfig or generated declaration project reachable from a checker entry.`;
   addRuleEntryConfigFinding({
     config: options.normalizedOptions.config,
     details: [
       `  field: ${options.field}.path`,
       `  path: ${options.pathValue}`,
-      `  reason: ${reason}`,
+      `  reason: ${options.reason}`,
     ],
     findings: options.normalizedOptions.findings,
-    reason,
-  });
-}
-function addNonDeclarationPathFinding(options: {
-  field: string;
-  normalizedOptions: AddNormalizedRuleReferenceOptions;
-  pathValue: string;
-}): void {
-  const reason = `${options.normalizedOptions.ruleKind}.refs path must point to a tsconfig*.dts.json declaration leaf.`;
-  addRuleEntryConfigFinding({
-    config: options.normalizedOptions.config,
-    details: [
-      `  field: ${options.field}.path`,
-      `  path: ${options.pathValue}`,
-      `  reason: ${reason}`,
-    ],
-    findings: options.normalizedOptions.findings,
-    reason,
+    reason: options.reason,
   });
 }
 function storeNormalizedReference(options: {
@@ -158,11 +107,17 @@ function validateResolvedReference(options: {
     options.pathValue,
   );
   if (!hasReachablePaths(paths, options.normalizedOptions)) {
-    addUnreachablePathFinding(options);
+    addInvalidPathFinding({
+      ...options,
+      reason: `${options.normalizedOptions.ruleKind}.refs path must point to a source tsconfig or generated declaration project reachable from a checker entry.`,
+    });
     return;
   }
   if (paths.some((file) => !isDtsProjectConfig(file))) {
-    addNonDeclarationPathFinding(options);
+    addInvalidPathFinding({
+      ...options,
+      reason: `${options.normalizedOptions.ruleKind}.refs path must point to a tsconfig*.dts.json declaration leaf.`,
+    });
     return;
   }
   storeResolvedReferences(paths, options);
@@ -201,9 +156,10 @@ function parseRuleReferenceRecord(options: {
 }): ParsedRuleReferenceEntry | null {
   const pathValue = options.record.path;
   if (!isNonEmptyString(pathValue)) {
-    addInvalidValueFinding({
+    addRuleEntryValueConfigFinding({
+      config: options.normalizedOptions.config,
       field: `${options.field}.path`,
-      normalizedOptions: options.normalizedOptions,
+      findings: options.normalizedOptions.findings,
       reason: `${options.normalizedOptions.ruleKind}.refs path is required and must be a non-empty string.`,
       value: pathValue,
     });
@@ -211,9 +167,10 @@ function parseRuleReferenceRecord(options: {
   }
   const reasonValue = options.record.reason;
   if (!isNonEmptyString(reasonValue)) {
-    addInvalidValueFinding({
+    addRuleEntryValueConfigFinding({
+      config: options.normalizedOptions.config,
       field: `${options.field}.reason`,
-      normalizedOptions: options.normalizedOptions,
+      findings: options.normalizedOptions.findings,
       reason: `${options.normalizedOptions.ruleKind}.refs reason is required and must be a non-empty string.`,
       value: reasonValue,
     });
@@ -226,7 +183,13 @@ function parseRuleReferenceEntry(
   field: string,
 ): ParsedRuleReferenceEntry | null {
   if (!isPlainRecord(options.entry)) {
-    addInvalidEntryFinding(options, field);
+    addRuleEntryValueConfigFinding({
+      config: options.config,
+      field,
+      findings: options.findings,
+      reason: `${options.ruleKind}.refs entries must be objects with non-empty path and reason fields.`,
+      value: options.entry,
+    });
     return null;
   }
   return parseRuleReferenceRecord({

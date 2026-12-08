@@ -1,11 +1,13 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
+import { toRelativePath } from '#utils/path';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { EpochInputReplay } from '../analysis-cache/epoch-inputs';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
+import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import {
   createAutoProjectSemanticContext,
@@ -15,7 +17,6 @@ import {
   createWorkspaceSourceBoundaryFromProjects,
   type WorkspaceSourceBoundary,
 } from '../typescript-semantic';
-import { collectCanonicalOwnerProblems } from './canonical-owner-problems';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import { collectLockedProjectFacts } from './checker-ownership-locked-facts';
 import { createActualMembershipIndex } from './checker-ownership-membership';
@@ -194,11 +195,7 @@ async function collectAllProjectFacts(
     problems.push(...collected.problems);
   }
   problems.push(
-    ...collectCanonicalOwnerProblems({
-      facts,
-      membership: options.membership,
-      rootDir: options.config.rootDir,
-    }),
+    ...collectCanonicalOwnerProblems(facts, options.config.rootDir),
   );
   const readFacts = pages.some((page) => page.readFacts !== undefined)
     ? () => pages.flatMap((page) => page.readFacts?.() ?? page.facts)
@@ -211,6 +208,33 @@ async function collectAllProjectFacts(
     declarationContexts,
     promotionInputs,
   };
+}
+
+function collectCanonicalOwnerProblems(
+  facts: readonly CheckerDependencyFact[],
+  rootDirectory: string,
+): string[] {
+  const problems = new Set<string>();
+  for (const fact of facts) {
+    const coverage = fact.nativeEvidence?.coverage;
+    if (
+      coverage?.state !== 'ambiguous' ||
+      isDeclarationFile(coverage.target.lexicalPath)
+    )
+      continue;
+    problems.add(
+      [
+        'Ambiguous compiler input ownership:',
+        `  compiler target: ${toRelativePath(rootDirectory, coverage.target.lexicalPath)}`,
+        '  actual owning configs:',
+        ...coverage.members.map(
+          (member) => `    - ${toRelativePath(rootDirectory, member.configId)}`,
+        ),
+        '  reason: an implementation input must identify exactly one owning config.',
+      ].join('\n'),
+    );
+  }
+  return [...problems];
 }
 
 function collectIndependentProjectFacts(

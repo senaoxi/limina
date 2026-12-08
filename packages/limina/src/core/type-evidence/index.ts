@@ -15,14 +15,18 @@ import {
   TypeEvidenceGenerationCache,
   type TypeEvidenceMetricsRecorder,
 } from './cache';
+import {
+  resolveTypeScriptProviderEvidence,
+  resolveVueProviderEvidence,
+} from './provider-resolution';
 import type { ResolveImportEvidenceOptions } from './resolution';
 import {
   createUnsupportedCheckerEvidence,
   resolveImportPair,
   resolveManagedSource,
   resolveTypeScriptPreset,
+  resolveVuePreset,
 } from './resolution';
-import { resolveResourceProviderEvidence } from './resource-provider-resolution';
 import type {
   TypeEvidenceCoreOptions,
   WorkspaceBoundedImportEvidenceOptions,
@@ -109,12 +113,35 @@ export class TypeEvidenceCore {
     options: WorkspaceBoundedImportEvidenceOptions,
     runtimeEvidence: ImportRuntimeResolutionEvidence,
   ): ImportResolutionEvidence {
-    return resolveResourceProviderEvidence({
-      request: options,
-      runtimeEvidence,
-      nativeContext: this.#createProviderContext(),
-      vueContext: this.#createVueProviderContext(),
-    });
+    const vuePreset = resolveVuePreset(options.project.checkerPresets);
+    if (vuePreset !== null) {
+      return resolveVueProviderEvidence({
+        context: this.#createVueProviderContext(),
+        input: {
+          options,
+          preset: vuePreset,
+          runtimeEvidence,
+        },
+      });
+    }
+    const preset = resolveTypeScriptPreset(options.project.checkerPresets);
+    return preset === null
+      ? {
+          ...runtimeEvidence,
+          type: createUnsupportedCheckerEvidence({
+            checkerName: options.checkerName,
+            reason:
+              'This checker does not expose a supported resource type-evidence provider.',
+          }),
+        }
+      : resolveTypeScriptProviderEvidence({
+          context: this.#createProviderContext(),
+          input: {
+            options,
+            preset,
+            runtimeEvidence,
+          },
+        });
   }
 
   #createProviderContext() {

@@ -11,15 +11,12 @@ import type { ProjectDependencyCaches } from '../project-dependencies/contracts'
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { finishAnalysisOutcome } from './analysis-outcome';
 import {
-  addFrameworkOutputProblems,
-  synchronizeProjectionSolutionReferences,
-} from './build-projections';
-import {
   assertGeneratedGraphAdmission,
   createCandidateBuildPlan,
 } from './candidate-build-plan';
 import { compareDependencyEdges } from './dependency-edge-order';
 import { archiveAnalysisDiagnostics } from './diagnostic-budget';
+import { readOutputOptions } from './generated/config-readers';
 import {
   addDuplicateCheckerOwnershipProblems,
   addOverlappingCheckerEntryProblems,
@@ -35,7 +32,10 @@ import { createReferenceInference } from './reference-inference';
 import { bindSourceCompleteness } from './source-completeness-seal';
 import { createEmptySourceConfigCollection } from './source-config-collection';
 import { addActivatedRegionSourceProjectProblems } from './source-projects';
-import type { PrepareGeneratedTsconfigGraphOptions } from './types';
+import type {
+  GovernedSourceUnit,
+  PrepareGeneratedTsconfigGraphOptions,
+} from './types';
 function getAllProjects(
   state: GeneratedGraphPreparationState,
 ): ReturnType<typeof getCheckerProjects> {
@@ -171,14 +171,60 @@ function addInferredReferences(options: {
   }
 }
 
+function formatFrameworkOutputProblem(options: {
+  config: ResolvedLiminaInputs;
+  unit: GovernedSourceUnit;
+}): string {
+  const families = options.unit.frameworkCapabilities
+    .map((capability) => capability.family)
+    .join(', ');
+  return [
+    'Framework source configs cannot declare Limina application outputs:',
+    `  config: ${toRelativePath(options.config.rootDir, options.unit.configPath)}`,
+    `  capabilities: ${families}`,
+    '  field: liminaOptions.outputs',
+    '  reason: Limina only projects TypeScript declaration builds and does not build Astro or Svelte applications.',
+    '  fix: remove liminaOptions.outputs and run the framework application build with its owning framework tool.',
+  ].join('\n');
+}
+
+function addFrameworkOutputProblems(options: {
+  config: ResolvedLiminaInputs;
+  governedSources: readonly GovernedSourceUnit[];
+  problems: string[];
+}): void {
+  options.problems.push(
+    ...options.governedSources.flatMap((unit) => {
+      if (unit.frameworkCapabilities.length === 0) return [];
+      const output = readOutputOptions(options.config, unit.configPath);
+      return output.outputs === null
+        ? []
+        : [formatFrameworkOutputProblem({ config: options.config, unit })];
+    }),
+  );
+}
+
 function synchronizeBuildProjectionSolutions(
   state: GeneratedGraphPreparationState,
 ): void {
   for (const [checkerName, governedSources] of state.governedSourcesByChecker) {
-    synchronizeProjectionSolutionReferences({
-      governedSources,
-      solutions: state.solutionsByChecker.get(checkerName) ?? [],
-    });
+    const unitByBuildPath = new Map(
+      governedSources.flatMap((unit) => {
+        const projection = unit.buildProjection;
+        return 'buildConfigPath' in projection
+          ? [[projection.buildConfigPath, unit] as const]
+          : [];
+      }),
+    );
+    const solutions = state.solutionsByChecker.get(checkerName) ?? [];
+    for (const solution of solutions) {
+      const unit = unitByBuildPath.get(solution.buildConfigPath);
+      if (unit === undefined) continue;
+      const projection = unit.buildProjection;
+      solution.references = new Set(
+        'dtsConfigPath' in projection ? [projection.dtsConfigPath] : [],
+      );
+    }
   }
 }
 

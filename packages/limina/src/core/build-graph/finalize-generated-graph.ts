@@ -19,6 +19,7 @@ import {
   writeGeneratedContent,
   writeGeneratedJson,
 } from './artifact-writer';
+import { compareDependencyEdges } from './dependency-edge-order';
 import type { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { generatedManifestPath } from './generated/paths';
 import {
@@ -27,7 +28,6 @@ import {
   createManifestSections,
 } from './manifest';
 import { mergeManifestEdges } from './manifest-edge-merge';
-import { projectShadowManifestBytes } from './manifest-shadow';
 import {
   declarationBindingRows,
   prepareManifestByteSource,
@@ -39,9 +39,12 @@ import {
   readMaterializationStateSnapshot,
 } from './materialization-state';
 import type { GeneratedGraphPreparationState } from './prepare-state';
+import { stringifyJson } from './problems';
 import { createResult } from './result';
 import { planScopedCheckArtifacts } from './scoped-check-artifacts';
+import type { SvelteConsumerView } from './svelte-consumer-view';
 import type {
+  GeneratedDependencyEdge,
   GeneratedTsconfigGraphManifest,
   PreparedTsconfigGraph,
 } from './types';
@@ -54,6 +57,43 @@ function getManifestPath(config: ResolvedLiminaInputs): string {
   return normalizeAbsolutePath(
     path.join(config.rootDir, generatedManifestPath),
   );
+}
+
+function projectShadowManifestBytes(options: {
+  input: Parameters<typeof createManifestSections>[0] & {
+    dependencyEdges: readonly GeneratedDependencyEdge[];
+  };
+  consumerView?: Readonly<Pick<SvelteConsumerView, 'bindings' | 'receipt'>>;
+}): string {
+  const { rootDir } = options.input;
+  const dependencyEdges = options.input.dependencyEdges
+    .map((edge, originalSeq) => ({ edge, originalSeq }))
+    .sort(
+      (left, right) =>
+        compareDependencyEdges(left.edge, right.edge) ||
+        left.originalSeq - right.originalSeq,
+    )
+    .map(({ edge }) => createDependencyEdgeManifest(edge, rootDir));
+  const manifest: GeneratedTsconfigGraphManifest = {
+    ...createManifestSections(options.input),
+    dependencyEdges,
+  };
+  const view = options.consumerView;
+  if (view !== undefined) {
+    const { identity: receipt } = view.receipt;
+    manifest.declarationBindings = Array.from(
+      view.bindings.values(),
+      (binding) => ({
+        sourceConfig: path.relative(rootDir, binding.sourceConfig),
+        sourceFile: path.relative(rootDir, binding.sourceFile),
+        outputFile: path.relative(rootDir, binding.outputFile),
+        mirrorFile: path.relative(rootDir, binding.mirrorFile),
+        contentIdentity: binding.contentIdentity,
+        receipt,
+      }),
+    );
+  }
+  return stringifyJson(manifest);
 }
 
 export async function finalizeGeneratedGraph(options: {
@@ -163,10 +203,6 @@ export async function finalizeGeneratedGraph(options: {
     try {
       const bytes = projectShadowManifestBytes({
         input: manifestInput,
-        edges: manifestInput.dependencyEdges.map((edge, originalSeq) => ({
-          edge,
-          originalSeq,
-        })),
         consumerView: options.state.svelteConsumerView,
       });
       hasMatchingBytes =
