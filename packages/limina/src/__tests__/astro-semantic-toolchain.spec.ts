@@ -39,6 +39,7 @@ interface ToolchainFixtureOptions {
   declareCheck?: boolean;
   declareLanguageServer?: boolean;
   missingAstroCore?: boolean;
+  selfHostedAstro?: boolean;
   versionlessLeaf?: boolean;
 }
 
@@ -220,19 +221,26 @@ async function createToolchainFixture(options: ToolchainFixtureOptions = {}) {
   await writeFixtureFiles(fixture.path, {
     'package.json': manifest({
       dependencies: {
-        astro: '7.3.2',
+        ...(options.selfHostedAstro !== true && { astro: '7.3.2' }),
         ...(options.declareCheck !== false && { '@astrojs/check': '0.9.10' }),
         ...(options.declareLanguageServer === false && {
           '@astrojs/language-server': '2.16.13',
         }),
         typescript: '6.0.3',
       },
-      name: 'fixture',
-      version: options.versionlessLeaf ? undefined : '1.0.0',
+      name: options.selfHostedAstro === true ? 'astro' : 'fixture',
+      version:
+        options.selfHostedAstro === true
+          ? '7.3.2'
+          : options.versionlessLeaf
+            ? undefined
+            : '1.0.0',
     }),
-    'node_modules/astro/package.json': manifest({
-      name: 'astro',
-      version: '7.3.2',
+    ...(options.selfHostedAstro !== true && {
+      'node_modules/astro/package.json': manifest({
+        name: 'astro',
+        version: '7.3.2',
+      }),
     }),
     ...createPackageFiles(
       'node_modules/typescript',
@@ -696,6 +704,16 @@ describe('Astro semantic toolchain', () => {
     expect(resolveAstroSemanticToolchain(fixture.rootDir).adapter.kind).toBe(
       'supported',
     );
+  });
+
+  it('resolves a self-hosted astro package from its own manifest without node_modules/astro', async () => {
+    const fixture = await createToolchainFixture({ selfHostedAstro: true });
+    const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
+    expect(toolchain.adapter.kind).toBe('supported');
+    expect(toPortablePath(toolchain.paths.astro)).toBe(
+      fixture.path('package.json'),
+    );
+    expect(toolchain.versions.astro).toBe('7.3.2');
   });
 
   it.each<[string, readonly (readonly [ToolchainFixtureOptions, RegExp])[]]>([
