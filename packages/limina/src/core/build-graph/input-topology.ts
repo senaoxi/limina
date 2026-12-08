@@ -91,11 +91,12 @@ async function readSelection(
   sourceConfigPaths: readonly string[],
   selection: CheckerEntrySelectionOptions,
   diagnostics: InputTopologyDiagnostic[],
+  packageRootForPath?: (configPath: string) => string | undefined,
 ): Promise<string[]> {
   try {
     return (
       await resolveCheckerEntrySelection(
-        { config, sourceConfigPaths },
+        { config, sourceConfigPaths, packageRootForPath },
         selection,
       )
     ).effectiveEntryPaths;
@@ -285,6 +286,7 @@ async function readTopology(
     result.configPaths,
     result.diagnostics,
   );
+  const activatedRegions = new WorkspaceRegionPathIndex(result.workspace!);
   const auto = await readSelection(
     config,
     result.configPaths,
@@ -292,15 +294,17 @@ async function readTopology(
       checkerName: '__auto__',
       include: ['**/tsconfig.json'],
       exclude: getAutoCheckerConfig(config.scope?.checkers).exclude ?? [],
+      matchRelativeToPackageRoot: true,
     },
     result.diagnostics,
+    (configPath) => activatedRegions.findPackageForPath(configPath)?.directory,
   );
   const entries = new Set([...named.keys(), ...auto]);
   result.entries = [...entries].sort(compareCodeUnits);
   const context: InputReadContext = {
     config,
     result,
-    activatedRegions: new WorkspaceRegionPathIndex(result.workspace!),
+    activatedRegions,
     checkerByConfig: named,
   };
   const collections = [...entries].map((entry) => readEntry(context, entry));

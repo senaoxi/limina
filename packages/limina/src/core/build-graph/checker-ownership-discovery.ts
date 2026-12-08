@@ -137,6 +137,8 @@ export async function discoverCheckerOwnership(options: {
       resolveOwnershipEntries({
         config: options.config,
         sourceConfigPaths: options.workspaceSourceConfigPaths,
+        packageRootForPath: (configPath) =>
+          options.activatedRegions.findPackageForPath(configPath)?.directory,
       }),
   );
   for (const configPath of activeEntryPaths)

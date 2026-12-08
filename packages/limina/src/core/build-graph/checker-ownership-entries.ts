@@ -31,17 +31,20 @@ async function collectNamedSelections(options: {
 async function collectAutoEntryPaths(options: {
   config: ResolvedLiminaInputs;
   sourceConfigPaths: readonly string[];
+  packageRootForPath?: (configPath: string) => string | undefined;
 }): Promise<string[]> {
   const auto = getAutoCheckerConfig(options.config.scope?.checkers);
   const selection = await resolveCheckerEntrySelection(
     {
       config: options.config,
       sourceConfigPaths: options.sourceConfigPaths,
+      packageRootForPath: options.packageRootForPath,
     },
     {
       checkerName: '__auto__',
       exclude: auto.exclude ?? [],
       include: ['**/tsconfig.json'],
+      matchRelativeToPackageRoot: true,
     },
   );
   return selection.effectiveEntryPaths;
@@ -64,6 +67,7 @@ function collectActiveEntryPaths(options: {
 export async function resolveOwnershipEntries(options: {
   config: ResolvedLiminaInputs;
   sourceConfigPaths: readonly string[];
+  packageRootForPath?: (configPath: string) => string | undefined;
 }): Promise<{
   namedSelections: ResolvedCheckerEntrySelection[];
   activeEntryPaths: string[];

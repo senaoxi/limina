@@ -38,12 +38,14 @@ export interface CheckerEntrySelection {
 export interface CheckerEntrySelectionContext {
   config: ResolvedLiminaInputs;
   sourceConfigPaths: readonly string[];
+  packageRootForPath?: (configPath: string) => string | undefined;
 }
 
 export interface CheckerEntrySelectionOptions {
   checkerName: string;
   exclude: readonly string[];
   include: readonly string[];
+  matchRelativeToPackageRoot?: boolean;
 }
 
 function createMatchers(
@@ -113,18 +115,41 @@ function isMatchesAnyPattern(
   configPath: string,
   rootDirectory: string,
   matchers: readonly ((value: string) => boolean)[],
+  packageRootForPath?: (configPath: string) => string | undefined,
 ): boolean {
-  const relativePath = toPosixPath(toRelativePath(rootDirectory, configPath));
+  let baseDirectory = rootDirectory;
+  if (packageRootForPath !== undefined) {
+    const ownerDirectory = packageRootForPath(configPath);
+    if (ownerDirectory !== undefined) {
+      const packageRelative = toPosixPath(
+        toRelativePath(ownerDirectory, configPath),
+      );
+      if (packageRelative !== '' && !packageRelative.startsWith('..')) {
+        return matchers.some((matches) => matches(packageRelative));
+      }
+      baseDirectory = rootDirectory;
+    }
+  }
+  const relativePath = toPosixPath(toRelativePath(baseDirectory, configPath));
   return matchers.some((matches) => matches(relativePath));
 }
 
 function collectIncludedEntryPaths(
   context: CheckerEntrySelectionContext,
   includePatterns: readonly string[],
+  shouldMatchRelativeToPackageRoot = false,
 ): string[] {
   const matchers = createMatchers(includePatterns);
+  const packageRootForPath = shouldMatchRelativeToPackageRoot
+    ? context.packageRootForPath
+    : undefined;
   const discoveredPaths = context.sourceConfigPaths.filter((configPath) =>
-    isMatchesAnyPattern(configPath, context.config.rootDir, matchers),
+    isMatchesAnyPattern(
+      configPath,
+      context.config.rootDir,
+      matchers,
+      packageRootForPath,
+    ),
   );
 
   return [...new Set(discoveredPaths.map(normalizeAbsolutePath))].sort(
@@ -180,6 +205,7 @@ export async function resolveCheckerEntrySelection(
   const includedEntryPaths = collectIncludedEntryPaths(
     context,
     includePatterns,
+    options.matchRelativeToPackageRoot,
   );
 
   assertValidEntryPaths({
