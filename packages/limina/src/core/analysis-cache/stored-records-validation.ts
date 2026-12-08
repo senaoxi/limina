@@ -9,14 +9,6 @@ import type { SnapshotRecordGroups } from './snapshot-shards';
 import { VUE_ANALYSIS_ADAPTER } from './vue-identity';
 import { isQualifiedVueModuleResult } from './vue-module-result';
 
-export function countOwnKeys(record: Record<string, unknown>): number {
-  let count = 0;
-  for (const key in record) {
-    if (Object.hasOwn(record, key)) count += 1;
-  }
-  return count;
-}
-
 const INPUT_KINDS = new Set([
   'config-mtime',
   'affecting-mtime',
@@ -134,7 +126,7 @@ export function isValidResolutionOrigin(value: unknown): boolean {
   if (!isPlainRecord(value)) return false;
   const expectedKeys = value.originalPath === undefined ? 4 : 5;
   return (
-    countOwnKeys(value) === expectedKeys &&
+    Object.keys(value).length === expectedKeys &&
     value.version === 1 &&
     typeof value.compiler === 'string' &&
     typeof value.route === 'string' &&
@@ -156,14 +148,14 @@ function isValidInputRecord(value: unknown): boolean {
     if (!isPlainRecord(text) || typeof text.utf8 !== 'string') return false;
     const textKeys = text.typescript === undefined ? 1 : 2;
     if (
-      countOwnKeys(text) !== textKeys ||
+      Object.keys(text).length !== textKeys ||
       (text.typescript !== undefined && typeof text.typescript !== 'string')
     )
       return false;
     expectedKeys += 1;
   }
   return (
-    countOwnKeys(value) === expectedKeys &&
+    Object.keys(value).length === expectedKeys &&
     typeof value.path === 'string' &&
     typeof value.kind === 'string' &&
     INPUT_KINDS.has(value.kind) &&
@@ -180,7 +172,7 @@ export function isValidOccurrence(value: unknown): boolean {
     if (!isPlainRecord(compilerRequest)) return false;
     const requestKeys = compilerRequest.mode === undefined ? 6 : 7;
     if (
-      countOwnKeys(compilerRequest) !== requestKeys ||
+      Object.keys(compilerRequest).length !== requestKeys ||
       typeof compilerRequest.contextConfig !== 'string' ||
       typeof compilerRequest.fileName !== 'string' ||
       (compilerRequest.role !== 'import' &&
@@ -198,7 +190,7 @@ export function isValidOccurrence(value: unknown): boolean {
     if (!isPlainRecord(configurationSource)) return false;
     const sourceKeys = configurationSource.resolutionMode === undefined ? 2 : 3;
     if (
-      countOwnKeys(configurationSource) !== sourceKeys ||
+      Object.keys(configurationSource).length !== sourceKeys ||
       typeof configurationSource.configPath !== 'string' ||
       (configurationSource.option !== 'jsxImportSource' &&
         configurationSource.option !== 'importHelpers') ||
@@ -209,13 +201,13 @@ export function isValidOccurrence(value: unknown): boolean {
   }
   return (
     isPlainRecord(locator) &&
-    countOwnKeys(value) === expectedKeys &&
+    Object.keys(value).length === expectedKeys &&
     typeof value.filePath === 'string' &&
     typeof value.domain === 'string' &&
     typeof value.kind === 'string' &&
     isFiniteNumber(value.line) &&
     typeof value.specifier === 'string' &&
-    countOwnKeys(locator) === 3 &&
+    Object.keys(locator).length === 3 &&
     isFiniteNumber(locator.occurrence) &&
     isFiniteNumber(locator.sourceStart) &&
     isFiniteNumber(locator.sourceEnd)
@@ -298,7 +290,7 @@ function isValidQueryRecord(value: unknown): boolean {
   if (!isPlainRecord(value)) return false;
   const expectedKeys = value.targetOwners === undefined ? 6 : 7;
   return (
-    countOwnKeys(value) === expectedKeys &&
+    Object.keys(value).length === expectedKeys &&
     typeof value.contextId === 'string' &&
     typeof value.file === 'string' &&
     (value.coverage === 'complete' || value.coverage === 'unknown') &&
@@ -383,7 +375,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
       return false;
   }
   if (
-    countOwnKeys(value) !== expectedKeys ||
+    Object.keys(value).length !== expectedKeys ||
     typeof value.admission !== 'string' ||
     !ADMISSIONS.has(value.admission)
   )
@@ -392,7 +384,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
   if (
     requirement !== null &&
     (!isPlainRecord(requirement) ||
-      countOwnKeys(requirement) !== 2 ||
+      Object.keys(requirement).length !== 2 ||
       (requirement.kind !== 'compiler-membership' &&
         requirement.kind !== 'source-semantic') ||
       typeof requirement.targetFileName !== 'string')
@@ -402,7 +394,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
   if (!isPlainRecord(resolution)) return false;
   const resolutionKeys = resolution.resolutionMode === undefined ? 4 : 5;
   if (
-    countOwnKeys(resolution) !== resolutionKeys ||
+    Object.keys(resolution).length !== resolutionKeys ||
     typeof resolution.channel !== 'string' ||
     !RESOLUTION_CHANNELS.has(resolution.channel) ||
     typeof resolution.identity !== 'string' ||
@@ -417,7 +409,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
     if (!isPlainRecord(target)) return false;
     const targetKeys = target.resolutionOrigin === undefined ? 3 : 4;
     if (
-      countOwnKeys(target) !== targetKeys ||
+      Object.keys(target).length !== targetKeys ||
       typeof target.resolvedFileName !== 'string' ||
       target.resolvedBy !== 'typescript' ||
       typeof target.isExternalLibraryImport !== 'boolean' ||
@@ -439,7 +431,7 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
 function isValidImporterRecord(value: unknown): boolean {
   if (
     !isPlainRecord(value) ||
-    countOwnKeys(value) !== 10 ||
+    Object.keys(value).length !== 10 ||
     typeof value.contextId !== 'string' ||
     typeof value.filePath !== 'string' ||
     typeof value.sourceVersion !== 'string' ||
@@ -492,7 +484,7 @@ function isValidFileFactsRecord(value: unknown): boolean {
       requestKeys += 1;
     }
     if (
-      countOwnKeys(request) !== requestKeys ||
+      Object.keys(request).length !== requestKeys ||
       typeof request.governance !== 'boolean' ||
       typeof request.expansion !== 'boolean' ||
       !isValidOccurrence(request.occurrence)
@@ -644,7 +636,8 @@ export function tryFastParseStoredSnapshotRecords(
     readonly moduleProjection: z.ZodType<unknown>;
   },
 ): SnapshotRecordGroups | undefined {
-  if (!isPlainRecord(value) || countOwnKeys(value) !== 10) return undefined;
+  if (!isPlainRecord(value) || Object.keys(value).length !== 10)
+    return undefined;
   const contexts = parseZodGroup(value.contexts, schemas.context);
   if (contexts === undefined) return undefined;
   if (
