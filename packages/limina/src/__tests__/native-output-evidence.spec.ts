@@ -18,7 +18,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { deserialize, serialize } from 'node:v8';
 import ts from 'typescript';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
@@ -79,6 +79,15 @@ import { collectIncrementalInputs } from '../typecheck/managed/incremental-input
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+const DECLARATION_CONFIG = '/workspace/generated/declaration.json';
+const temporaryDirectories: string[] = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const directory of temporaryDirectories.splice(0))
+    rmSync(directory, { recursive: true, force: true });
+});
 
 function outputObservation(
   config: string,
@@ -183,17 +192,64 @@ function outputObservation(
   });
 }
 
-function analysis(): DependencyAnalysisResult {
-  return { complete: true, facts: [], diagnostics: [] };
+const analysis = (): DependencyAnalysisResult => ({
+  complete: true,
+  facts: [],
+  diagnostics: [],
+});
+
+function boundObservation(config: string, epoch = new EpochInputs()) {
+  const snapshot = outputObservation(config);
+  retainContextExecutionInputs(snapshot, config, epoch);
+  return snapshot;
 }
+
+function retainOutput(
+  config: string,
+  snapshot = outputObservation(config),
+  result = analysis(),
+  epoch = new EpochInputs(),
+) {
+  retainContextExecutionInputs(snapshot, config, epoch);
+  retainNativeAnalysis(result, snapshot, config);
+  return { snapshot, result, epoch, entry: result.nativeEvidence!.at(-1)! };
+}
+
+function createTemporaryDirectory(prefix: string, shouldUseRealpath = false) {
+  const temporary = mkdtempSync(path.join(tmpdir(), prefix));
+  const directory = shouldUseRealpath
+    ? realpathSync.native(temporary)
+    : temporary;
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
+function observeMissingFile(config: string, missingPath: string) {
+  const inputs = new EpochInputs();
+  const host = observedResolutionHost(ts, config);
+  expect(inputs.run(() => host.fileExists(missingPath))).toBe(false);
+  return inputs;
+}
+
+async function expectDriftOnWrite(
+  target: { assertStable(): Promise<void> },
+  targetPath: string,
+  content = 'export {};',
+) {
+  await target.assertStable();
+  writeFileSync(targetPath, content);
+  await expect(target.assertStable()).rejects.toThrow(AnalysisInputDriftError);
+}
+
+const clearNextWeakReference = () =>
+  vi.spyOn(WeakRef.prototype, 'deref').mockReturnValueOnce(undefined);
 
 it.each([true, false])(
   'keeps the compilation check for an unqualified absence (bound proof = %s)',
   (bound) => {
     const config = '/workspace/output.json';
-    const base = outputObservation(config);
     const snapshot = freezeNativeData<NativeEvidenceSnapshot>({
-      ...base,
+      ...outputObservation(config),
       obligations: [
         {
           id: 'obligation',
@@ -216,10 +272,7 @@ it.each([true, false])(
         },
       ],
     });
-    const result = analysis();
-    retainContextExecutionInputs(snapshot, config, new EpochInputs());
-    retainNativeAnalysis(result, snapshot, config);
-    const entry = result.nativeEvidence![0]!;
+    const { result, entry } = retainOutput(config, snapshot);
     expect(requiresNativeObligationCheck(entry, new Set([config]))).toBe(
       !bound,
     );
@@ -302,14 +355,8 @@ it('keeps publication local to the validated objects without changing their data
 
 it('publishes a stable immutable output proof with its original bindings', () => {
   const output = '/workspace/generated/output.json';
-  const snapshot = outputObservation(output);
-  const result = analysis();
-  const epoch = new EpochInputs();
-  retainContextExecutionInputs(snapshot, output, epoch);
-  retainNativeAnalysis(result, snapshot, output);
-  const entry = result.nativeEvidence![0]!;
+  const { snapshot, result, entry } = retainOutput(output);
   const graph = { dependencyAnalysis: result } as PreparedTsconfigGraph;
-
   const beforePublication = collectIncrementalInputs(graph, new Set([output]));
   expect(beforePublication.get(output)?.declarations.size).toBe(1);
 
@@ -353,13 +400,15 @@ it('reads incremental input proofs only for sources of the selected checker leav
   const result = analysis();
   const scopes = ['/workspace/app.json', '/workspace/tests.json'].map(
     (config) => {
-      const snapshot = outputObservation(config);
-      retainContextExecutionInputs(snapshot, config, new EpochInputs());
-      retainNativeAnalysis(result, snapshot, config);
+      const { snapshot, entry: retained } = retainOutput(
+        config,
+        undefined,
+        result,
+      );
       const archive = ArchivedNativeSnapshot.capture(snapshot, [])!;
       const entry = archivedNativeAnalysisEntry(
         archive,
-        result.nativeEvidence!.at(-1)!.collection,
+        retained.collection,
         snapshot,
       );
       return { config, entry, read: vi.spyOn(archive, 'readTransient') };
@@ -389,76 +438,57 @@ it('keeps an exposed snapshot and an output with no receipt resident', () => {
   if (workflowMode() === 'active')
     expect(exposed).not.toHaveProperty('snapshot');
 
-  retainContextExecutionInputs(snapshot, output, new EpochInputs());
-  retainNativeAnalysis(result, snapshot, output);
+  retainOutput(output, snapshot, result);
   expect(result.nativeEvidence).toEqual([exposed]);
   expect(result.nativeEvidence![0]).toBe(exposed);
 });
 
 it('keeps each issued receipt when a cache replay reuses the same proof', async () => {
-  const directory = mkdtempSync(path.join(tmpdir(), 'native-receipt-'));
-  try {
-    const config = path.join(directory, 'tsconfig.json');
-    const missing = path.join(directory, 'missing.ts');
-    const proof = outputObservation(config);
-    const inputs = new EpochInputs();
-    const host = observedResolutionHost(ts, config);
-    expect(inputs.run(() => host.fileExists(missing))).toBe(false);
-    const first = analysis();
-    retainContextExecutionInputs(proof, config, inputs);
-    retainNativeAnalysis(first, proof);
-    const replay = analysis();
-    const fresh = new EpochInputs();
-    retainContextExecutionInputs(proof, config, fresh);
-    retainNativeAnalysis(replay, proof);
-    expect(nativeAnalysisInputReceipt(replay.nativeEvidence![0]!)?.inputs).toBe(
-      fresh,
-    );
-    const issued = nativeAnalysisInputReceipt(first.nativeEvidence![0]!)!;
-    expect(issued.inputs).toBe(inputs);
-    await issued.inputs.assertStable();
-    writeFileSync(missing, 'export {};');
-    await expect(issued.inputs.assertStable()).rejects.toThrow(
-      AnalysisInputDriftError,
-    );
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  const directory = createTemporaryDirectory('native-receipt-');
+  const config = path.join(directory, 'tsconfig.json');
+  const missing = path.join(directory, 'missing.ts');
+  const proof = outputObservation(config);
+  const inputs = observeMissingFile(config, missing);
+  const first = analysis();
+  retainContextExecutionInputs(proof, config, inputs);
+  retainNativeAnalysis(first, proof);
+  const replay = analysis();
+  const fresh = new EpochInputs();
+  retainContextExecutionInputs(proof, config, fresh);
+  retainNativeAnalysis(replay, proof);
+  expect(nativeAnalysisInputReceipt(replay.nativeEvidence![0]!)?.inputs).toBe(
+    fresh,
+  );
+  const issued = nativeAnalysisInputReceipt(first.nativeEvidence![0]!)!;
+  expect(issued.inputs).toBe(inputs);
+  await expectDriftOnWrite(issued.inputs, missing);
 });
 
 it('validates the original output host reads before any proof is exposed', async () => {
-  const directory = mkdtempSync(path.join(tmpdir(), 'native-output-evidence-'));
-  try {
-    const output = path.join(directory, 'output.json');
-    const missing = path.join(directory, 'input.d.ts');
-    writeFileSync(output, '{}');
-    const graphInputs = new EpochInputs();
-    graphInputs.run(() =>
-      readAnalysisInput(output, () => readFileSync(output, 'utf8')),
-    );
-    const outputInputs = new EpochInputs();
-    const host = observedResolutionHost(ts, output);
-    expect(outputInputs.run(() => host.fileExists(missing))).toBe(false);
-    const snapshot = outputObservation(output);
-    retainContextExecutionInputs(snapshot, output, outputInputs);
-    const result = analysis();
-    const graph = { dependencyAnalysis: result } as PreparedTsconfigGraph;
-    retainNativeAnalysis(result, snapshot, output);
-    retainGraphExecutionInputs(graph, graphInputs);
+  const directory = createTemporaryDirectory('native-output-evidence-');
+  const output = path.join(directory, 'output.json');
+  const missing = path.join(directory, 'input.d.ts');
+  writeFileSync(output, '{}');
+  const graphInputs = new EpochInputs();
+  graphInputs.run(() =>
+    readAnalysisInput(output, () => readFileSync(output, 'utf8')),
+  );
+  const outputInputs = observeMissingFile(output, missing);
+  const { result, entry } = retainOutput(
+    output,
+    undefined,
+    undefined,
+    outputInputs,
+  );
+  const graph = { dependencyAnalysis: result } as PreparedTsconfigGraph;
+  retainGraphExecutionInputs(graph, graphInputs);
 
-    const scope = graphExecutionInputScope(graph, new Set([output]), new Set());
-    expect(scope.paths.has(missing)).toBe(true);
-    expect(scope.hasAffectedOutput(new Set([missing]))).toBe(true);
-    await scope.assertStable();
-    writeFileSync(missing, 'export {};');
-    await expect(scope.assertStable()).rejects.toThrow(AnalysisInputDriftError);
-    await scope.assertStable(new Set([missing]));
-    expect(nativeAnalysisInputReceipt(result.nativeEvidence![0]!)?.inputs).toBe(
-      outputInputs,
-    );
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  const scope = graphExecutionInputScope(graph, new Set([output]), new Set());
+  expect(scope.paths.has(missing)).toBe(true);
+  expect(scope.hasAffectedOutput(new Set([missing]))).toBe(true);
+  await expectDriftOnWrite(scope, missing);
+  await scope.assertStable(new Set([missing]));
+  expect(nativeAnalysisInputReceipt(entry)?.inputs).toBe(outputInputs);
 });
 
 it('retains physical input observations for an equivalent output leaf', async () => {
@@ -520,9 +550,7 @@ it('retains physical input observations for an equivalent output leaf', async ()
       executedConfigs: new Set([receipt.generatedConfig]),
     });
     expect(scope.paths.has(source)).toBe(true);
-    await scope.assertStable();
-    writeFileSync(source, 'export const value = 200;');
-    await expect(scope.assertStable()).rejects.toThrow(AnalysisInputDriftError);
+    await expectDriftOnWrite(scope, source, 'export const value = 200;');
   } finally {
     manager.dispose();
     await fixture.cleanup();
@@ -530,10 +558,7 @@ it('retains physical input observations for an equivalent output leaf', async ()
 });
 
 it('restores a sealed Native proof with aliases borrowed by another immutable row', () => {
-  const output = '/workspace/generated/declaration.json';
-  const snapshot = outputObservation(output);
-  const receipt = new EpochInputs();
-  retainContextExecutionInputs(snapshot, output, receipt);
+  const snapshot = boundObservation(DECLARATION_CONFIG);
   const request = snapshot.requests[0]!;
   // The outside row has a frozen wrapper that was never branded as Native data.
   const outside = Object.freeze({
@@ -542,33 +567,25 @@ it('restores a sealed Native proof with aliases borrowed by another immutable ro
   const archive = ArchivedNativeSnapshot.capture(snapshot, [outside])!;
   expect(archive.read()).toBe(snapshot);
   const originalReceipt = nativeContextInputReceipt(snapshot);
-  retainContextExecutionInputs(snapshot, output, new EpochInputs());
+  retainContextExecutionInputs(snapshot, DECLARATION_CONFIG, new EpochInputs());
   expect(nativeContextInputReceipt(snapshot)).toBe(originalReceipt);
 
-  const deref = vi
-    .spyOn(WeakRef.prototype, 'deref')
-    .mockReturnValueOnce(undefined);
-  try {
-    const reopened = archive.read();
-    expect(reopened).not.toBe(snapshot);
-    expect(reopened).toEqual(snapshot);
-    expect(reopened.requests[0]!.entry).toBe(outside.fact.entry);
-    expect(reopened.requests[0]!.origin).toBe(outside.fact.origin);
-    expect(reopened.resolutions[0]!.target).toBe(request.sourceFile);
-    expect(reopened.coverageIndexes).toBe(snapshot.coverageIndexes);
-    expect(isPublishedNativeData(reopened.requests[0])).toBe(true);
-    retainContextExecutionInputs(reopened, output, new EpochInputs());
-    expect(nativeContextInputReceipt(reopened)).toBe(originalReceipt);
-    expect(archive.read()).toBe(reopened);
-  } finally {
-    deref.mockRestore();
-  }
+  clearNextWeakReference();
+  const reopened = archive.read();
+  expect(reopened).not.toBe(snapshot);
+  expect(reopened).toEqual(snapshot);
+  expect(reopened.requests[0]!.entry).toBe(outside.fact.entry);
+  expect(reopened.requests[0]!.origin).toBe(outside.fact.origin);
+  expect(reopened.resolutions[0]!.target).toBe(request.sourceFile);
+  expect(reopened.coverageIndexes).toBe(snapshot.coverageIndexes);
+  expect(isPublishedNativeData(reopened.requests[0])).toBe(true);
+  retainContextExecutionInputs(reopened, DECLARATION_CONFIG, new EpochInputs());
+  expect(nativeContextInputReceipt(reopened)).toBe(originalReceipt);
+  expect(archive.read()).toBe(reopened);
 });
 
 it('keeps a proof resident once an observation consumer can retain any descendant', () => {
-  const config = '/workspace/generated/declaration.json';
-  const snapshot = outputObservation(config);
-  retainContextExecutionInputs(snapshot, config, new EpochInputs());
+  const snapshot = boundObservation(DECLARATION_CONFIG);
   const observations = new NativeObservations();
   observations.retain(snapshot);
   observations.markPublished(snapshot);
@@ -580,8 +597,7 @@ it('keeps a proof resident once an observation consumer can retain any descendan
 });
 
 it('keeps foreign and unbound observations in their original representation', () => {
-  const config = '/workspace/generated/declaration.json';
-  const snapshot = outputObservation(config);
+  const snapshot = outputObservation(DECLARATION_CONFIG);
   expect(ArchivedNativeSnapshot.capture(snapshot, [])).toBeUndefined();
   retainContextExecutionInputs(
     snapshot,
@@ -604,27 +620,28 @@ it('keeps foreign and unbound observations in their original representation', ()
       },
     ],
   });
-  retainContextExecutionInputs(foreign, config, new EpochInputs());
+  retainContextExecutionInputs(foreign, DECLARATION_CONFIG, new EpochInputs());
   expect(ArchivedNativeSnapshot.capture(foreign, [])).toBeUndefined();
 });
 
 it('replays shifted and changed dependency identities through sealed proof publication', () => {
-  const dependencies = Array.from({ length: 257 }, (_, n) =>
-    Object.freeze({ inputId: String(n), expectedVersion: 'v1' }),
+  const dependencies = Array.from({ length: 257 }, (_, index) =>
+    Object.freeze({ inputId: String(index), expectedVersion: 'v1' }),
   );
   const changed = [...dependencies];
   changed[137] = Object.freeze({ ...changed[137]! });
-  const views = [dependencies, dependencies.slice(1), changed];
-  const pages = views.map((view, index) => {
-    const config = compilerFileKey(`output-${index}.json`);
-    const snapshot = outputObservation(config);
-    retainContextExecutionInputs(snapshot, config, new EpochInputs());
-    const page = packInvocationData([snapshot, ...view]);
-    expect(
-      archiveProjectRowProof(page, snapshot, { privateImporters: true }),
-    ).toBeDefined();
-    return { page, snapshot, view };
-  });
+  const pages = [dependencies, dependencies.slice(1), changed].map(
+    (view, index) => {
+      const snapshot = boundObservation(
+        compilerFileKey(`output-${index}.json`),
+      );
+      const page = packInvocationData([snapshot, ...view]);
+      expect(
+        archiveProjectRowProof(page, snapshot, { privateImporters: true }),
+      ).toBeDefined();
+      return { page, snapshot, view };
+    },
+  );
   for (const { page, snapshot, view } of pages) {
     for (const isPublic of [false, true]) {
       if (isPublic) publishProjectRowPage(page);
@@ -720,85 +737,57 @@ it.each([true, false])(
       ),
     ).toBe(1);
     expect(page.anchors[1]).toBe(0);
-    const deref = vi
-      .spyOn(WeakRef.prototype, 'deref')
-      .mockReturnValueOnce(undefined);
-    try {
-      publishProjectRowPage(page);
-      const published = page.anchors[0] as NativeEvidenceSnapshot;
-      const reopened = page.anchors[1] as typeof fact;
-      expect(published.contexts[0]).toBe(
-        nativeAnalysisContexts(state.dependencyAnalysis.nativeEvidence![0]!)[0],
-      );
-      expect(published).not.toBe(snapshot);
-      expect(reopened).not.toBe(fact);
-      if (!isMutable) expect(reopened.nativeEvidence).toBe(checkerEvidence);
-      expect(reopened.nativeEvidence.origin).toBe(checkerEvidence.origin);
-      expect(reopened.nativeEvidence.origin).toBe(
-        published.requests[0]!.origin,
-      );
-      expect(Object.isFrozen(reopened.resolution)).toBe(true);
-      expect(Object.hasOwn(reopened.resolution, 'resolutionMode')).toBe(true);
-      expect(nativeContextInputReceipt(published)?.inputs).toBe(epoch);
-      publishProjectRowPage(page);
-      expect(page.anchors[1]).toBe(reopened);
-    } finally {
-      deref.mockRestore();
-    }
+    clearNextWeakReference();
+    publishProjectRowPage(page);
+    const published = page.anchors[0] as NativeEvidenceSnapshot;
+    const reopened = page.anchors[1] as typeof fact;
+    const retained = nativeAnalysisContexts(
+      state.dependencyAnalysis.nativeEvidence![0]!,
+    );
+    expect(published.contexts[0]).toBe(retained[0]);
+    expect(published).not.toBe(snapshot);
+    expect(reopened).not.toBe(fact);
+    if (!isMutable) expect(reopened.nativeEvidence).toBe(checkerEvidence);
+    expect(reopened.nativeEvidence.origin).toBe(checkerEvidence.origin);
+    expect(reopened.nativeEvidence.origin).toBe(published.requests[0]!.origin);
+    expect(Object.isFrozen(reopened.resolution)).toBe(true);
+    expect(Object.hasOwn(reopened.resolution, 'resolutionMode')).toBe(true);
+    expect(nativeContextInputReceipt(published)?.inputs).toBe(epoch);
+    publishProjectRowPage(page);
+    expect(page.anchors[1]).toBe(reopened);
   },
 );
 
 it('restores physical inputs for the generated output before a real build', async () => {
-  const temporary = mkdtempSync(path.join(tmpdir(), 'native-output-cache-'));
-  const root = realpathSync.native(temporary);
+  const root = createTemporaryDirectory('native-output-cache-', true);
   const file = createFixturePathResolver(root);
-  const write = (name: string, value: unknown) => {
-    const target = file(name);
-    mkdirSync(path.dirname(target), { recursive: true });
-    writeFileSync(
-      target,
-      typeof value === 'string' ? value : JSON.stringify(value),
-    );
-  };
   const resolve = createRequire(import.meta.url);
   const execute = promisify(execFile);
   const source = file('packages/a/tsconfig.json');
   const library = file('node_modules/@typescript/lib-es2020/index.d.ts');
   const emitted = file('packages/a/dist/index.d.ts');
-  const url = (name: string) =>
+  const moduleUrl = (name: string) =>
     JSON.stringify(new URL(`../${name}.ts`, import.meta.url).href);
-  try {
-    write('package.json', {
+  const files: Record<string, unknown> = {
+    'package.json': {
       name: 'output-cache',
       private: true,
       type: 'module',
       packageManager: 'pnpm@12.10.1',
-    });
-    write('pnpm-workspace.yaml', 'packages:\n  - packages/*\n');
-    write(
-      'pnpm-lock.yaml',
+    },
+    'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+    'pnpm-lock.yaml':
       "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  packages/a: {}\n",
-    );
-    write('node_modules/.modules.yaml', 'packageManager: pnpm@12.10.1\n');
-    symlinkSync(
-      path.dirname(resolve.resolve('typescript/package.json')),
-      file('node_modules/typescript'),
-      'junction',
-    );
-    write(
-      'limina.config.mjs',
+    'node_modules/.modules.yaml': 'packageManager: pnpm@12.10.1\n',
+    'limina.config.mjs':
       'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
-    );
-    write('tsconfig.json', {
-      files: [],
-      references: [{ path: './packages/a' }],
-    });
-    write('packages/a/package.json', {
+    'tsconfig.json': { files: [], references: [{ path: './packages/a' }] },
+    'packages/a/package.json': {
       name: '@fixture/a',
       private: true,
       type: 'module',
-    });
-    write('packages/a/tsconfig.json', {
+    },
+    'packages/a/tsconfig.json': {
       files: ['src/index.ts'],
       compilerOptions: {
         module: 'NodeNext',
@@ -811,26 +800,22 @@ it('restores physical inputs for the generated output before a real build', asyn
       liminaOptions: {
         outputs: { target: 'ES2020', rootDir: 'src', outDir: 'dist' },
       },
-    });
-    write('packages/a/src/index.ts', 'export const value = outputOnlyValue;');
-    write('node_modules/@typescript/lib-es2020/package.json', {
+    },
+    'packages/a/src/index.ts': 'export const value = outputOnlyValue;',
+    'node_modules/@typescript/lib-es2020/package.json': {
       name: '@typescript/lib-es2020',
       version: '1.0.0',
       types: 'index.d.ts',
-    });
-    write(
-      'node_modules/@typescript/lib-es2020/index.d.ts',
+    },
+    'node_modules/@typescript/lib-es2020/index.d.ts':
       '/// <reference lib="es2019" />\ndeclare const outputOnlyValue: "initial";',
-    );
-    write(
-      'runner.mjs',
-      `
+    'runner.mjs': `
 import { writeFileSync } from 'node:fs';
-import { loadConfig } from ${url('config/loader')};
-import {nativeAnalysisContexts} from ${url('core/build-graph/native-analysis-payload')};
-import { LiminaPreflightManager } from ${url('preflight/manager')};
-import { runBuildImpl } from ${url('typecheck/build/runner')};
-import { ExecutionAdmission } from ${url('typecheck/admission/execution-admission')};
+import { loadConfig } from ${moduleUrl('config/loader')};
+import {nativeAnalysisContexts} from ${moduleUrl('core/build-graph/native-analysis-payload')};
+import { LiminaPreflightManager } from ${moduleUrl('preflight/manager')};
+import { runBuildImpl } from ${moduleUrl('typecheck/build/runner')};
+import { ExecutionAdmission } from ${moduleUrl('typecheck/admission/execution-admission')};
 import {channel} from 'node:diagnostics_channel';
 const events = [];
 const workflow = channel('limina.workflow.lifecycle');
@@ -871,57 +856,62 @@ try {
   }
   console.log(JSON.stringify({contextId: context?.id, build, events}));
 } finally { preflight.dispose(); }`,
+  };
+  for (const [name, value] of Object.entries(files)) {
+    const target = file(name);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(
+      target,
+      typeof value === 'string' ? value : JSON.stringify(value),
     );
-    const run = async (mode: string) => {
-      const result = await execute(
-        process.execPath,
-        [
-          '--import',
-          pathToFileURL(resolve.resolve('tsx')).href,
-          file('runner.mjs'),
-          mode,
-        ],
-        { cwd: root, timeout: 30_000 },
-      );
-      return JSON.parse(result.stdout.trim().split('\n').at(-1)!);
-    };
-    const cold = await run('cold');
-    expect(cold.contextId).toEqual(expect.any(String));
-    const warm = await run('drift');
-    expect(warm.contextId).toBe(cold.contextId);
-    if (workflowMode() === 'active') {
-      for (const run of [cold, warm]) {
-        const events: { stage: string; immutable: boolean }[] = run.events;
-        expect(events.every((event) => event.immutable)).toBe(true);
-        expect(
-          events
-            .filter((event) => event.stage !== 'projectCacheResolved')
-            .map((event) => event.stage),
-        ).toEqual([
-          'configResolved',
-          'buildStart',
-          'analysisStart',
-          'buildEnd',
-        ]);
-      }
-      expect(cold.events).not.toContainEqual(
-        expect.objectContaining({ stage: 'projectCacheResolved' }),
-      );
-      expect(warm.events).toContainEqual(
-        expect.objectContaining({
-          stage: 'projectCacheResolved',
-          configPath: source,
-        }),
-      );
-    }
-    expect(warm.build).toEqual({
-      changed: true,
-      passed: false,
-      failureKind: 'execution-admission',
-      compiled: 0,
-    });
-    expect(existsSync(emitted)).toBe(false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
   }
+  symlinkSync(
+    path.dirname(resolve.resolve('typescript/package.json')),
+    file('node_modules/typescript'),
+    'junction',
+  );
+  const run = async (mode: string) => {
+    const result = await execute(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(resolve.resolve('tsx')).href,
+        file('runner.mjs'),
+        mode,
+      ],
+      { cwd: root, timeout: 30_000 },
+    );
+    return JSON.parse(result.stdout.trim().split('\n').at(-1)!);
+  };
+  const cold = await run('cold');
+  expect(cold.contextId).toEqual(expect.any(String));
+  const warm = await run('drift');
+  expect(warm.contextId).toBe(cold.contextId);
+  if (workflowMode() === 'active') {
+    for (const runResult of [cold, warm]) {
+      const events: { stage: string; immutable: boolean }[] = runResult.events;
+      expect(events.every((event) => event.immutable)).toBe(true);
+      expect(
+        events
+          .filter((event) => event.stage !== 'projectCacheResolved')
+          .map((event) => event.stage),
+      ).toEqual(['configResolved', 'buildStart', 'analysisStart', 'buildEnd']);
+    }
+    expect(cold.events).not.toContainEqual(
+      expect.objectContaining({ stage: 'projectCacheResolved' }),
+    );
+    expect(warm.events).toContainEqual(
+      expect.objectContaining({
+        stage: 'projectCacheResolved',
+        configPath: source,
+      }),
+    );
+  }
+  expect(warm.build).toEqual({
+    changed: true,
+    passed: false,
+    failureKind: 'execution-admission',
+    compiled: 0,
+  });
+  expect(existsSync(emitted)).toBe(false);
 }, 60_000);
