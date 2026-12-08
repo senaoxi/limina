@@ -1,7 +1,7 @@
 import { readAnalysisInput } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { spawnSync } from 'node:child_process';
-import {
+import fs, {
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -12,11 +12,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import ts from 'typescript';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import {
   AnalysisObserver,
   runWithProfile,
@@ -29,6 +30,7 @@ import {
 } from '../core/analysis-cache/contracts';
 import { encodeData } from '../core/analysis-cache/data-codec';
 import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
+import { analysisHash } from '../core/analysis-cache/identity';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { resolveNegativeProbe } from '../core/analysis-cache/negative-probe';
 import { QueryTrace } from '../core/analysis-cache/query-trace';
@@ -1326,4 +1328,171 @@ it('interns Vue DataNode DAGs into dn[] and normalizes importer nativeEvidence t
   expect(() =>
     decodeShardPayload(tampered, { scope: projectConfig, kind: 'src' }),
   ).toThrow('Missing normalized native fact reference.');
+});
+
+it('propagates non-storage ENOENT during snapshot serialization and rolls back uncommitted blocks without removing committed baseline blocks', async () => {
+  const { file, cache, seedStore } = createFixture();
+  const baseSnapshot = emptySnapshot('fixture', 'fixture-config');
+  const scopeA = file('a', 'tsconfig.json');
+  baseSnapshot.projects.a = createProjectRecord();
+  baseSnapshot.contexts.a = createContextRecord(scopeA);
+  const store = await seedStore(cache(baseSnapshot));
+
+  const listFiles = (directory: string): string[] => {
+    const out: string[] = [];
+    const entries = readdirSync(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) out.push(...listFiles(full));
+      else out.push(full);
+    }
+    return out.sort(compareCodeUnits);
+  };
+  const cacheDirectory = path.dirname(store.path);
+  const baselineFiles = listFiles(cacheDirectory);
+  const baselineIndex = readFileSync(store.path, 'utf8');
+
+  const failingCache = cache();
+  failingCache.projects.a = createProjectRecord();
+  failingCache.contexts.a = createContextRecord(scopeA);
+  const scopeB = file('b', 'tsconfig.json');
+  failingCache.projects.b = createProjectRecord();
+  failingCache.contexts.b = createContextRecord(scopeB);
+  Object.defineProperty(failingCache.contexts.b, 'sources', {
+    enumerable: true,
+    get() {
+      throw Object.assign(new Error('ENOENT: spool shard missing'), {
+        code: 'ENOENT',
+      });
+    },
+  });
+
+  await expect(store.publish(failingCache)).rejects.toThrow(
+    'ENOENT: spool shard missing',
+  );
+  expect(store.lastWriteFailed).toBe(false);
+  expect(readFileSync(store.path, 'utf8')).toBe(baselineIndex);
+  expect(listFiles(cacheDirectory)).toEqual(baselineFiles);
+});
+
+it('marks lastWriteFailed and rolls back newly written blocks when destination cache storage fails', async () => {
+  const { file, cache, seedStore } = createFixture();
+  const baseSnapshot = emptySnapshot('fixture', 'fixture-config');
+  const scopeA = file('a', 'tsconfig.json');
+  baseSnapshot.projects.a = createProjectRecord();
+  baseSnapshot.contexts.a = createContextRecord(scopeA);
+  const store = await seedStore(cache(baseSnapshot));
+
+  const listFiles = (directory: string): string[] => {
+    const out: string[] = [];
+    const entries = readdirSync(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) out.push(...listFiles(full));
+      else out.push(full);
+    }
+    return out.sort(compareCodeUnits);
+  };
+  const cacheDirectory = path.dirname(store.path);
+  const baselineFiles = listFiles(cacheDirectory);
+  const baselineIndex = readFileSync(store.path, 'utf8');
+
+  // Inject a real ENOSPC destination write failure on scopeC after scopeB's
+  // new block has already been written to disk.
+  const scopeB = file('b', 'tsconfig.json');
+  const scopeC = file('c', 'tsconfig.json');
+  const scopeCHash = analysisHash(scopeC);
+  const originalOpenSync = fs.openSync;
+  const openSpy = vi
+    .spyOn(fs, 'openSync')
+    .mockImplementation((target, flags, mode) => {
+      if (typeof target === 'string' && target.includes(scopeCHash)) {
+        throw Object.assign(new Error('ENOSPC: no space left on device'), {
+          code: 'ENOSPC',
+        });
+      }
+      return originalOpenSync(target, flags, mode);
+    });
+  syncBuiltinESMExports();
+
+  const nextCache = cache();
+  nextCache.projects.b = createProjectRecord();
+  nextCache.contexts.b = createContextRecord(scopeB);
+  nextCache.projects.c = createProjectRecord();
+  nextCache.contexts.c = createContextRecord(scopeC);
+
+  try {
+    await store.publish(nextCache);
+    expect(store.lastWriteFailed).toBe(true);
+    expect(readFileSync(store.path, 'utf8')).toBe(baselineIndex);
+    expect(listFiles(cacheDirectory)).toEqual(baselineFiles);
+  } finally {
+    openSpy.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+it('filters already-emitted inputs and files before building the global ledger shard', () => {
+  const { file, records } = createFixture();
+  const snapshot = records();
+  const ledgerOnlyInput = 'ledger-only-input';
+  snapshot.inputs[ledgerOnlyInput] = {
+    path: file('ledger-only.ts'),
+    kind: 'content',
+    version: 'v-ledger',
+  };
+  const receivedExclude: { inputs: number; files: number }[] = [];
+  const blocks = [
+    ...encodeScopedAnalysisBlocks({
+      projectScopes: [
+        file('a', 'tsconfig.json'),
+        file('b', 'tsconfig.dts.json'),
+      ],
+      resolveInput: (inputId) => snapshot.inputs[inputId],
+      resolveFile: (filePath) => snapshot.files[filePath],
+      readScope(scope, exclude) {
+        if (scope === null) {
+          receivedExclude.push({
+            inputs: exclude?.inputs.size ?? 0,
+            files: exclude?.files.size ?? 0,
+          });
+          const inputs: AnalysisSnapshot['inputs'] = {};
+          for (const [key, value] of Object.entries(snapshot.inputs)) {
+            if (!exclude?.inputs.has(key)) inputs[key] = value;
+          }
+          return {
+            ...emptySnapshot(
+              snapshot.header.identity,
+              snapshot.header.configVersion ?? undefined,
+            ),
+            inputs,
+          };
+        }
+        const isSource = scope === file('a', 'tsconfig.json');
+        const contextId = isSource ? 'source' : 'declaration';
+        const queries: AnalysisSnapshot['queries'] = {};
+        for (const [id, q] of Object.entries(snapshot.queries)) {
+          if (q.contextId === contextId) queries[id] = q;
+        }
+        return {
+          ...emptySnapshot(
+            snapshot.header.identity,
+            snapshot.header.configVersion ?? undefined,
+          ),
+          inputs: snapshot.inputs,
+          projects: { [contextId]: snapshot.projects[contextId]! },
+          contexts: { [contextId]: snapshot.contexts[contextId]! },
+          queries,
+        };
+      },
+    }),
+  ];
+  expect(receivedExclude).toEqual([{ inputs: 1025, files: 0 }]);
+  const ledgerBlock = blocks.find((block) => block.reference.scope === null);
+  expect(ledgerBlock).toBeDefined();
+  const decodedLedger = decodeShardPayload(
+    decodeShardContainer(ledgerBlock!.bytes) as ShardPayloadV6,
+    { scope: null, kind: 'ledger' },
+  );
+  expect(Object.keys(decodedLedger.inputs)).toEqual([ledgerOnlyInput]);
 });

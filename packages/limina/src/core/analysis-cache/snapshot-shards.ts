@@ -28,10 +28,14 @@ export type SnapshotRecordGroups = Omit<
   'header' | 'configModules'
 >;
 type Records = SnapshotRecordGroups;
+export interface SnapshotLedgerExclude {
+  readonly inputs: ReadonlySet<string>;
+  readonly files: ReadonlySet<string>;
+}
 // One synchronous capture. Read each project before the global ledger.
 export interface SnapshotScopes {
   readonly projectScopes: readonly string[];
-  readScope(scope: string | null): Records;
+  readScope(scope: string | null, exclude?: SnapshotLedgerExclude): Records;
   resolveInput?(id: string): AnalysisInput | undefined;
   resolveFile?(file: string): FileDependencyFacts | undefined;
 }
@@ -383,12 +387,20 @@ function filterLedgerRecords(
     inputs: {},
     files: {},
   };
-  for (const [id, input] of Object.entries(ledger.inputs))
-    if (ledgerNeededInputs.has(id) || !emittedInputs.has(id))
-      filtered.inputs[id] = input;
-  for (const [file, facts] of Object.entries(ledger.files))
-    if (ledgerNeededFiles.has(file) || !emittedFiles.has(file))
-      filtered.files[file] = facts;
+  for (const id in ledger.inputs) {
+    if (
+      Object.hasOwn(ledger.inputs, id) &&
+      (ledgerNeededInputs.has(id) || !emittedInputs.has(id))
+    )
+      filtered.inputs[id] = ledger.inputs[id]!;
+  }
+  for (const file in ledger.files) {
+    if (
+      Object.hasOwn(ledger.files, file) &&
+      (ledgerNeededFiles.has(file) || !emittedFiles.has(file))
+    )
+      filtered.files[file] = ledger.files[file]!;
+  }
   return filtered;
 }
 
@@ -419,7 +431,7 @@ export function captureProjectBlocks<T>(
       capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
   }
   const ledger = filterLedgerRecords(
-    source.readScope(null),
+    source.readScope(null, { inputs: emittedInputs, files: emittedFiles }),
     emittedInputs,
     emittedFiles,
   );

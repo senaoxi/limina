@@ -177,6 +177,22 @@ export interface AnalysisCacheGcReport {
   readonly reclaimedBlocks: number;
 }
 
+export class CacheStorageWriteError extends Error {
+  override readonly name = 'CacheStorageWriteError';
+  readonly code: string;
+
+  constructor(cause: Error & { code: string }) {
+    super(cause.message, { cause });
+    this.code = cause.code;
+  }
+}
+
+function isErrnoError(error: unknown): error is Error & { code: string } {
+  return (
+    error instanceof Error && 'code' in error && typeof error.code === 'string'
+  );
+}
+
 export const DEFAULT_ANALYSIS_CACHE_GC_GRACE_MS: number = 10 * 60 * 1000;
 
 export class AnalysisCacheBlocks {
@@ -220,12 +236,15 @@ export class AnalysisCacheBlocks {
       block.bytes,
     );
   }
-  async write(
-    snapshot: SnapshotPublication,
-  ): Promise<{ index: AnalysisSnapshotIndex; writtenBytes: number }> {
+  async write(snapshot: SnapshotPublication): Promise<{
+    index: AnalysisSnapshotIndex;
+    writtenBytes: number;
+    writtenPaths: readonly string[];
+  }> {
     const header = structuredClone(snapshot.header);
     const configModules = structuredClone(snapshot.configModules);
     let writtenBytes = 0;
+    const writtenPaths: string[] = [];
     const proposal =
       workflowMode() === 'shadow'
         ? {
@@ -237,44 +256,67 @@ export class AnalysisCacheBlocks {
             },
           }
         : undefined;
-    const blocks = captureProjectBlocks(snapshot, ({ reference, bytes }) => {
-      if (proposal !== undefined) {
-        proposal.storage.blocks.push({
-          scope: reference.scope,
-          kind: reference.kind,
-          digest: analysisBlockDigest(bytes),
-          bytes: bytes.length,
-        });
-      }
-      if (!this.#hasContent(reference)) {
-        const reservation =
-          workflowMode() === 'active'
-            ? reserveEvidenceBytes('buffer', 2 * reference.bytes)
-            : undefined;
-        try {
-          writeImmutableBlock(this.#namespace, this.#path(reference), bytes);
-          writtenBytes += reference.bytes;
-        } finally {
-          reservation?.release();
+    try {
+      const blocks = captureProjectBlocks(snapshot, ({ reference, bytes }) => {
+        if (proposal !== undefined) {
+          proposal.storage.blocks.push({
+            scope: reference.scope,
+            kind: reference.kind,
+            digest: analysisBlockDigest(bytes),
+            bytes: bytes.length,
+          });
         }
+        if (!this.#hasContent(reference)) {
+          const targetPath = this.#path(reference);
+          const reservation =
+            workflowMode() === 'active'
+              ? reserveEvidenceBytes('buffer', 2 * reference.bytes)
+              : undefined;
+          try {
+            try {
+              writeImmutableBlock(this.#namespace, targetPath, bytes);
+            } catch (error) {
+              if (isErrnoError(error)) throw new CacheStorageWriteError(error);
+              throw error;
+            }
+            writtenPaths.push(targetPath);
+            writtenBytes += reference.bytes;
+          } finally {
+            reservation?.release();
+          }
+        }
+        return reference;
+      });
+      const index: AnalysisSnapshotIndex = {
+        header,
+        configModules,
+        storage: { version: ANALYSIS_STORAGE, blocks },
+      };
+      if (proposal !== undefined) {
+        const ledgerReference = proposal.storage.blocks.pop();
+        if (ledgerReference !== undefined)
+          proposal.storage.blocks.unshift(ledgerReference);
+        shadowComparison(
+          'generation-index',
+          JSON.stringify(index) === JSON.stringify(proposal),
+        );
       }
-      return reference;
-    });
-    const index: AnalysisSnapshotIndex = {
-      header,
-      configModules,
-      storage: { version: ANALYSIS_STORAGE, blocks },
-    };
-    if (proposal !== undefined) {
-      const ledgerReference = proposal.storage.blocks.pop();
-      if (ledgerReference !== undefined)
-        proposal.storage.blocks.unshift(ledgerReference);
-      shadowComparison(
-        'generation-index',
-        JSON.stringify(index) === JSON.stringify(proposal),
-      );
+      return { index, writtenBytes, writtenPaths };
+    } catch (error) {
+      this.rollbackWrittenBlocks(writtenPaths);
+      throw error;
     }
-    return { index, writtenBytes };
+  }
+
+  rollbackWrittenBlocks(paths: readonly string[]): void {
+    for (const filePath of paths) {
+      try {
+        assertArtifactPathLexicallyContained(this.#namespace, filePath);
+        unlinkSync(filePath);
+      } catch {
+        // Best-effort rollback of blocks created solely by this uncommitted attempt.
+      }
+    }
   }
 
   async sweepUnreachable(

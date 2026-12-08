@@ -11,6 +11,7 @@ import { analysisRecordEntries } from './record-iteration';
 import {
   emptyRecords,
   snapshotGroups,
+  type SnapshotLedgerExclude,
   type SnapshotRecordGroups,
   type SnapshotScopes,
 } from './snapshot-shards';
@@ -85,7 +86,8 @@ export function currentSnapshotScopes(
     const contexts = current.contexts;
     keys.contexts = Object.keys(contexts);
     const sources = new Map<string, Set<string | null>>();
-    for (const [id, context] of Object.entries(contexts)) {
+    for (const id of keys.contexts) {
+      const context = contexts[id]!;
       sources.set(id, new Set(Object.values(context.sources)));
       addIds(used, context.queryIds);
       addIds(used, context.sharedEnvironment.queryIds);
@@ -96,7 +98,9 @@ export function currentSnapshotScopes(
     }
     const importers = current.importers;
     keys.importers = [];
-    for (const [id, row] of Object.entries(importers)) {
+    for (const id in importers) {
+      if (!Object.hasOwn(importers, id)) continue;
+      const row = importers[id]!;
       if (!sources.get(row.contextId)?.has(id)) continue;
       keys.importers.push(id);
       addIds(used, row.queryIds);
@@ -104,8 +108,7 @@ export function currentSnapshotScopes(
     }
     const projects = current.projects;
     keys.projects = Object.keys(projects);
-    for (const project of Object.values(projects))
-      addIds(members, project.members);
+    for (const id of keys.projects) addIds(members, projects[id]!.members);
     keys.queries = Object.keys(current.queries);
   }
   for (const keys of scopes.values())
@@ -137,7 +140,7 @@ export function currentSnapshotScopes(
     resolveFile(file) {
       return cache.files[file];
     },
-    readScope(scope) {
+    readScope(scope, exclude?: SnapshotLedgerExclude) {
       const keys = scopes.get(scope) ?? {};
       const native = cache.currentScopeRecords(scope, borrowed);
       const records = emptyRecords();
@@ -161,28 +164,62 @@ export function currentSnapshotScopes(
       );
       if (scope === null) {
         // The ledger follows the project reads, which contributed query receipts.
-        const paths = new Set(
-          referenced.values().map((id) => cache.inputs.records[id].path),
-        );
-        records.inputs = select(
-          cache.inputs.records,
-          Object.keys(cache.inputs.records)
-            .filter((id) => {
-              const input = cache.inputs.records[id]!;
-              return (
-                referenced.has(id) ||
-                members.has(input.path) ||
-                (input.kind === 'binding' && paths.has(input.path))
-              );
-            })
-            .sort(compareCodeUnits),
-        );
-        records.files = select(
-          cache.files,
-          Object.keys(cache.files)
-            .filter((file) => members.has(file))
-            .sort(compareCodeUnits),
-        );
+        const ledgerNeededInputs = new Set<string>();
+        const ledgerNeededFiles = new Set<string>();
+        if (exclude !== undefined) {
+          for (const query of Object.values(records.queries))
+            addInputs(ledgerNeededInputs, query.dependencies);
+          for (const runtimeQuery of Object.values(records.runtimeQueries))
+            addInputs(ledgerNeededInputs, runtimeQuery.dependencies);
+          for (const importer of Object.values(records.importers))
+            addInputs(ledgerNeededInputs, importer.dependencies);
+          for (const context of Object.values(records.contexts)) {
+            addInputs(ledgerNeededInputs, context.dependencies);
+            addInputs(ledgerNeededInputs, context.environment.dependencies);
+            addInputs(
+              ledgerNeededInputs,
+              context.sharedEnvironment.dependencies,
+            );
+            addIds(ledgerNeededFiles, context.native?.inventory.members ?? []);
+          }
+          for (const vue of Object.values(records.vueContexts)) {
+            addInputs(ledgerNeededInputs, vue.dependencies);
+            addInputs(ledgerNeededInputs, vue.environment.dependencies);
+          }
+        }
+        const paths = new Set<string>();
+        for (const id of referenced) paths.add(cache.inputs.records[id]!.path);
+        const inputIds: string[] = [];
+        for (const id in cache.inputs.records) {
+          if (!Object.hasOwn(cache.inputs.records, id)) continue;
+          if (
+            exclude !== undefined &&
+            exclude.inputs.has(id) &&
+            !ledgerNeededInputs.has(id)
+          )
+            continue;
+          const input = cache.inputs.records[id]!;
+          if (
+            referenced.has(id) ||
+            members.has(input.path) ||
+            (input.kind === 'binding' && paths.has(input.path))
+          )
+            inputIds.push(id);
+        }
+        inputIds.sort(compareCodeUnits);
+        records.inputs = select(cache.inputs.records, inputIds);
+        const fileNames: string[] = [];
+        for (const file of Object.keys(cache.files)) {
+          if (
+            exclude !== undefined &&
+            exclude.files.has(file) &&
+            !ledgerNeededFiles.has(file)
+          )
+            continue;
+          if (members.has(file)) fileNames.push(file);
+        }
+        fileNames.sort(compareCodeUnits);
+        records.files = select(cache.files, fileNames);
       }
       return records;
     },

@@ -572,6 +572,10 @@ export class LiminaPreflightManager {
   get isAnalysisCacheEnabled(): boolean {
     return this.#analysisCache !== undefined;
   }
+  get lastAnalysisCacheStorageFailed(): boolean {
+    return this.#analysisCache?.lastPublishStorageFailed === true;
+  }
+
   async publishAnalysisCache(): Promise<void> {
     this.assertExecutionConfigurationStable();
     const controller = this.#analysisCache;
