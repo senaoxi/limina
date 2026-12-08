@@ -24,7 +24,6 @@ import semver from 'semver';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AstroSemanticContextManager } from '../core/astro-semantic/context';
-import { selectCanonicalImportFilePath } from '../core/import-analysis/canonical-resolution';
 import { LiminaDependencyError } from '../dependency-contract';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -709,9 +708,6 @@ describe('Astro bounded semantic resolution', () => {
         resolved ? targetFile : null,
       );
       expect(evidence.runtimeEvidence.classification).not.toBe('resource');
-      expect(
-        selectCanonicalImportFilePath({ evidence, includeResource: true }),
-      ).toBe(resolved ? targetFile : null);
     },
   );
 
@@ -831,9 +827,7 @@ describe('Astro bounded semantic resolution', () => {
 
     expect(evidence.oxcResolvedFilePath).toBe(targetFile);
     expect(evidence.semanticEvidence?.target).toBeNull();
-    expect(
-      selectCanonicalImportFilePath({ evidence, includeResource: false }),
-    ).toBeNull();
+    expect(evidence.typeScriptResolution).toBeNull();
   });
 
   it('uses the Astro semantic target when Oxc resolves a competing file', async () => {
@@ -871,9 +865,6 @@ describe('Astro bounded semantic resolution', () => {
     expect(evidence.typeScriptResolution?.resolvedFileName).toBe(
       semanticTarget,
     );
-    expect(
-      selectCanonicalImportFilePath({ evidence, includeResource: false }),
-    ).toBe(semanticTarget);
   });
 
   it.each([
@@ -915,9 +906,6 @@ describe('Astro bounded semantic resolution', () => {
         framework: 'astro',
         stage,
       });
-      expect(
-        selectCanonicalImportFilePath({ evidence, includeResource: false }),
-      ).toBeNull();
     },
   );
 

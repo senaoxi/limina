@@ -329,7 +329,7 @@ Checker-qualified evidence 为版本 5，声明验证 receipt 为版本 3。旧�
 
 [v7 归并](../../../packages/limina/src/core/build-graph/manifest-edge-merge.ts)在六个比较字段相同时保留插入顺序，跨页也不例外。`resolvedFile` 不能作为额外排序键。流式序列化无需构造完整的 manifest 字符串，归并仍持有边数组。[独立绑定检查](../../../packages/limina/src/core/build-graph/manifest-stream-binding.ts)核对流中的字段、所有权、端点、绑定和边清单。[图准入](../../../packages/limina/src/core/build-graph/generated-manifest-binding.ts)还比对内存中的清单与当前投影。磁盘字节一致不能证明内存中被改动的段落有效。物化过程单独校验磁盘字节。[v1 导出](../../../packages/limina/src/dependency-graph/evidence-binding.ts)也会在返回文档前核对源码及产物证据。[清单测试](../../../packages/limina/src/__tests__/manifest-stream.spec.ts)
 
-这套 namespace materialization 管的是 managed generated artifacts。graph export 的用户目标文件、`build --raw` 的外部工具输出和 migration 有不同 writer contract；不能写成“全部磁盘写入都经过 materializer”。managed checker output 另经 [managed-mutation](../../../packages/limina/src/typecheck/managed-mutation.ts) 与 [output](../../../packages/limina/src/typecheck/output) 校验 authority。
+这套 namespace materialization 管的是 managed generated artifacts。graph export 的用户目标文件、`build --raw` 的外部工具输出和 migration 有不同 writer contract；不能写成“全部磁盘写入都经过 materializer”。managed checker output 另经 [managed](../../../packages/limina/src/typecheck/managed) 与 [output](../../../packages/limina/src/typecheck/output) 校验 authority。
 
 跨进程 holder 通过目录 rename 发布不可变、以 token 命名的 owner record。回收只删除观察到的 record，然后执行非递归 rmdir；替换 holder 的不同 record 会阻止其非空目录被删除。release 使用相同规则。清理中断留下的空已发布 slot 可以恢复；未发布的 reader candidate 不属于 reader membership，不能作为空 lease 被回收。旧 `owner.json` record 可以退役，但不再发布这种格式。这是当前 Limina 进程之间的协作协议；并发运行且递归删除 holder 的旧版二进制不在该协议内。[Lease 回收守卫](../../../packages/limina/src/__tests__/cross-process-lease-reclamation.spec.ts)在另一 writer 获得 slot 时分别延迟 record 删除与目录移除。
 

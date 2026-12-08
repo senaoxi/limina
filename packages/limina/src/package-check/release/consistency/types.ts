@@ -1,7 +1,4 @@
-import type {
-  ReleaseContentHashConfigArguments,
-  ResolvedLiminaConfig,
-} from '#config/runner';
+import type { ResolvedLiminaConfig } from '#config/runner';
 import type { PackageArtifactProvider } from '#core';
 import type {
   NamedWorkspacePackage,
@@ -204,9 +201,4 @@ export interface AssertPackageReleaseConsistencyOptions {
   packedTarball: Buffer;
   outDir: string;
   workspacePackages: readonly WorkspacePackage[];
-}
-
-export interface ContentHashContext {
-  baselineTag: string;
-  config: ReleaseContentHashConfigArguments | undefined;
 }

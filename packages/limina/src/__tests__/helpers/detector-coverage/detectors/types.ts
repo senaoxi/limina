@@ -1,5 +1,8 @@
-import { LIMINA_CHECK_ISSUE_CODES, type LiminaCheckIssueCode } from '../codes';
-import type { LiminaCheckTaskName } from '../snapshot';
+import {
+  LIMINA_CHECK_ISSUE_CODES,
+  type LiminaCheckIssueCode,
+} from '../../../../check-reporting/codes';
+import type { LiminaCheckTaskName } from '../../../../check-reporting/snapshot';
 
 export type DetectorCoverageEntry = { readonly task: LiminaCheckTaskName } & (
   | {

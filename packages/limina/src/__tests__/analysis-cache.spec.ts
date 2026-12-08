@@ -24,7 +24,6 @@ import { AnalysisInputs } from '../core/analysis-cache/inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { cloneAnalysisSnapshot } from '../core/analysis-cache/snapshot-receipts';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
-import { collectSourceConfigCoverage } from '../core/build-graph/source-config-coverage';
 import { createImportAnalysisContext } from '../core/import-analysis/runner';
 import { createProjectDependencyCaches } from '../core/project-dependencies/cache';
 import { collectProjectDependencies } from '../core/project-dependencies/provider';
@@ -39,6 +38,7 @@ import {
   readStoredAnalysisSnapshot,
   writeStoredAnalysisSnapshot,
 } from './helpers/analysis-snapshot';
+import { collectSourceConfigCoverage } from './helpers/native-coverage';
 import { createFixturePathResolver } from './helpers/path';
 
 const fixtures: string[] = [];

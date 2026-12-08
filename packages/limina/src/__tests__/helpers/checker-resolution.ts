@@ -3,15 +3,15 @@ import type {
   ResolvedLiminaInputs,
 } from '#config/runner';
 import { collectRawWorkspacePackages } from '#core/workspace/actions';
-import { SvelteSemanticContextManager } from '../svelte-semantic/context';
-import { VueSemanticContextManager } from '../vue-semantic/context';
+import { prepareCheckerOwnership } from '../../core/build-graph/checker-ownership-resolution';
+import { resolveBuildGraphImportAnalysis } from '../../core/build-graph/import-analysis-context';
+import type { PrepareGeneratedTsconfigGraphOptions } from '../../core/build-graph/types';
+import { SvelteSemanticContextManager } from '../../core/svelte-semantic/context';
+import { VueSemanticContextManager } from '../../core/vue-semantic/context';
 import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
-} from '../workspace/validated-context';
-import { prepareCheckerOwnership } from './checker-ownership-resolution';
-import { resolveBuildGraphImportAnalysis } from './import-analysis-context';
-import type { PrepareGeneratedTsconfigGraphOptions } from './types';
+} from '../../core/workspace/validated-context';
 
 export async function resolveGeneratedGraphCheckers(
   config: ResolvedLiminaInputs,

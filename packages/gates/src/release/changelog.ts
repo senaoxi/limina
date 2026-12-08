@@ -6,7 +6,6 @@ import {
   ChangelogLogger,
   type PromptVersionSelection,
   REPO_ROOT,
-  type ReleasePackageConfig,
   type ReleasePlan,
   type ResolvedReleasePackageConfig,
   compareVersions,
@@ -193,14 +192,6 @@ export function collectCommitLinesSinceTag(
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-}
-
-export function resolveChangelogBaseTag(
-  config: Pick<ReleasePackageConfig, 'tagPrefix' | 'legacyTagPrefix'>,
-  tags: string[],
-  fromTag?: string,
-): string | undefined {
-  return fromTag || selectPreviousGitTag(config, tags);
 }
 
 export function createReleasePlanFromVersionSelection(

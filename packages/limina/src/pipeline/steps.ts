@@ -60,10 +60,6 @@ export function isBuiltinTaskName(value: string): value is BuiltinTaskName {
   return builtInTaskNames.has(value);
 }
 
-export function assertNeverTaskName(taskName: never): never {
-  throw new Error(`Unsupported built-in task: ${taskName}`);
-}
-
 export function getPipelineStepLabel(step: NormalizedPipelineStep): string {
   return step.type === 'task'
     ? step.name

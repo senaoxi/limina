@@ -40,16 +40,6 @@ export function isAbsolutePublicSelector(value: string): boolean {
   return path.isAbsolute(selector) || /^[A-Za-z]:[\\/]/u.test(selector);
 }
 
-function isReservedPathSegment(value: string): boolean {
-  return value === '.' || value === '..';
-}
-
-export function isPathSafeIdentifier(value: string): boolean {
-  return (
-    value.length > 0 && !isReservedPathSegment(value) && !/[\\/]/u.test(value)
-  );
-}
-
 function addMissingArrayIssue(options: StringArrayFieldOptions): void {
   addConfigIssue(
     options.ctx,

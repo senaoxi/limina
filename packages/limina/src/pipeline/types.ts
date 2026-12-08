@@ -11,10 +11,7 @@ import type {
   ExecutionPhaseItemSnapshot,
   LiminaCheckIssue,
 } from '../check-reporting/snapshot';
-import type {
-  RunExecutionPlanOptions,
-  RunExecutionResult,
-} from '../execution/executor';
+import type { RunExecutionPlanOptions } from '../execution/executor';
 import type { TaskProgressReporter } from '../execution/progress';
 import type {
   CheckRunRecorder,
@@ -93,5 +90,3 @@ export interface CheckerTaskStatsInput {
   rootConfigPaths: readonly string[];
   targetResults: readonly TypecheckTargetResult[];
 }
-
-export type PipelineExecutionResult = RunExecutionResult;

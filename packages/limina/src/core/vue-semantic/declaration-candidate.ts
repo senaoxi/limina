@@ -200,17 +200,6 @@ type VueCompilerInput = Pick<
   | 'metrics'
 >;
 
-export function observeVueGeneratedExecutionInputs(
-  input: VueCompilerInput,
-  inputs: EpochInputs,
-): void {
-  observeVueCompiler(
-    { ...input, declarations: [], requiresDelegationProof: false },
-    'generated-execution-input',
-    inputs,
-  );
-}
-
 export function observeVueProducerOutputMappings(
   input: Omit<VueCompilerInput, 'executionIdentity' | 'metrics'> & {
     referenceInputs: readonly string[];

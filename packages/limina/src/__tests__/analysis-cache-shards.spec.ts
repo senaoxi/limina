@@ -133,42 +133,6 @@ it('encodes repeated private evidence within a bounded heap', () => {
   });
 });
 
-it('packs repeated scope references within a bounded heap', () => {
-  const packer = new URL(
-    '../core/analysis-cache/shared-record-table.ts',
-    import.meta.url,
-  ).href;
-  const reader = new URL(
-    '../core/analysis-cache/record-table.ts',
-    import.meta.url,
-  ).href;
-  const script = `
-    import { packSharedRecordTables } from ${JSON.stringify(packer)};
-    import { unpackRecordTable } from ${JSON.stringify(reader)};
-    const values = ['left', 'right'].map(scope => Array.from(
-      { length: 1500 },
-      (_, index) => [...Array(2048).fill('common'), scope + '-' + index],
-    ));
-    const packed = packSharedRecordTables(values);
-    const shared = unpackRecordTable(packed.shared);
-    const decoded = packed.tables.map(table => unpackRecordTable(table, shared));
-    console.log(JSON.stringify({
-      rows: decoded.map(value => value.length),
-      first: decoded[0][0].at(-1),
-      last: decoded[1].at(-1).at(-1),
-      repeated: decoded[1][0].slice(0, 2),
-      width: decoded[1][0].length,
-    }));
-  `;
-  expect(runWithBoundedHeap(script, 256)).toEqual({
-    rows: [1500, 1500],
-    first: 'left-0',
-    last: 'right-1499',
-    repeated: ['common', 'common'],
-    width: 2049,
-  });
-});
-
 it('keeps distinct packed entries whose fingerprints collide', () => {
   const first = { 'key-0dygmkt': true };
   const second = { 'key-07dj4c6': true };

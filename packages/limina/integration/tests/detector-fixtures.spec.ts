@@ -4,11 +4,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-import type { LiminaCheckIssueCode } from '../../src/check-reporting/codes';
 import {
   LIMINA_CHECK_ISSUE_DETECTOR_COVERAGE,
   LIMINA_DETECTOR_SCENARIO_COVERAGE,
-} from '../../src/check-reporting/detector-coverage';
+} from '../../src/__tests__/helpers/detector-coverage';
+import type { LiminaCheckIssueCode } from '../../src/check-reporting/codes';
 import { discoverDetectorFixtures } from '../helpers/detector-fixture-discovery';
 
 const workspaceRoot = fileURLToPath(new URL('../../../../', import.meta.url));

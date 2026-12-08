@@ -1,4 +1,3 @@
-import { uniqueSortedStrings } from '#utils/collections';
 import { isSourceStructuredIssue, isSourceUnusedModuleIssue } from './filters';
 import { getGenericSourceIssueLocation } from './locations';
 import type {
@@ -172,15 +171,4 @@ export function groupGenericSourceIssues(
       key,
     }))
     .sort(compareGenericGroups);
-}
-
-export function getOwnerNames(
-  groups: readonly (readonly { ownerName?: string }[])[],
-): string[] {
-  return uniqueSortedStrings(
-    groups.flatMap((group) => {
-      const first = group[0];
-      return first?.ownerName === undefined ? [] : [first.ownerName];
-    }),
-  );
 }

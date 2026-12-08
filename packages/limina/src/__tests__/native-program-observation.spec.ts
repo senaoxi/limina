@@ -15,7 +15,6 @@ import { nativeEvidenceSchema } from '../core/analysis-cache/native-evidence-sch
 import { occurrenceKey } from '../core/analysis-cache/semantic-state';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
-import { collectSourceConfigCoverage } from '../core/build-graph/source-config-coverage';
 import { SourceConfigDiscovery } from '../core/build-graph/source-config-discovery';
 import { projectNativeDeclarationClosure } from '../core/typescript-semantic/native-closure';
 import { createNativeDependencyContext } from '../core/typescript-semantic/native-context-factory';
@@ -38,6 +37,7 @@ import { projectNativeReferences } from '../domain/analysis/native-reference-pro
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { observeNativeIssuance } from './helpers/issued-observation';
+import { collectSourceConfigCoverage } from './helpers/native-coverage';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const observed = observeNativeIssuance();

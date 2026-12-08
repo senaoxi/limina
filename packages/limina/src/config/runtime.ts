@@ -1,4 +1,4 @@
-import { getResolvedCheckers, normalizeExtensions } from '#checkers';
+import { getResolvedCheckers } from '#checkers';
 import { validateLiminaConfig } from '#config/schema';
 import type {
   AutoCheckerConfig,
@@ -18,16 +18,6 @@ export function isSourceKnipEnabled(
   return knip === true || isSourceKnipConfig(knip);
 }
 
-/**
-@deprecated Auto discovery is always active in the flat checker model.
-*/
-export function isAutoCheckerConfigMode(
-  _checkers: CheckerConfigMode | undefined,
-): boolean {
-  if (_checkers === undefined) return false;
-  return false;
-}
-
 export function getAutoCheckerConfig(
   checkers: CheckerConfigMode | undefined,
 ): AutoCheckerConfig {
@@ -35,7 +25,6 @@ export function getAutoCheckerConfig(
 }
 
 export { defineConfig } from './define';
-export { getNamedCheckerConfigs } from './named-checkers';
 
 function isResolvedConfig(config: LiminaConfig): boolean {
   return 'governanceRoot' in config && 'rootDir' in config;
@@ -60,12 +49,6 @@ export function getActiveCheckers(
 ): ResolvedCheckerConfig[] {
   validateLiminaConfig(toUserConfig(config));
   return getResolvedCheckers(config);
-}
-
-export function getActiveCheckerExtensions(config: LiminaConfig): string[] {
-  return normalizeExtensions(
-    getActiveCheckers(config).flatMap((checker) => checker.extensions),
-  );
 }
 
 export function normalizeConfig(value: unknown): LiminaConfig {

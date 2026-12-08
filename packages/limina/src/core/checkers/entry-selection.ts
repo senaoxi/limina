@@ -1,5 +1,4 @@
 import type {
-  CheckerScope,
   ResolvedCheckerConfig,
   ResolvedLiminaInputs,
 } from '#config/runner';
@@ -207,26 +206,4 @@ export function createCheckerEntrySelectionOptions(
     exclude: checker.exclude,
     include: checker.include,
   };
-}
-
-export function isMatchesCheckerScope(options: {
-  config: ResolvedLiminaInputs;
-  configPath: string;
-  scope: CheckerScope;
-}): boolean {
-  const includeMatchers = createMatchers(
-    createIncludePatterns(options.config.rootDir, options.scope.include),
-  );
-  return (
-    isMatchesAnyPattern(
-      options.configPath,
-      options.config.rootDir,
-      includeMatchers,
-    ) &&
-    filterExcludedEntries(
-      options.config,
-      [options.configPath],
-      options.scope.exclude ?? [],
-    ).length > 0
-  );
 }

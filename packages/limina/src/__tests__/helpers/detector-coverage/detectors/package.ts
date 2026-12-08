@@ -1,4 +1,4 @@
-import { LIMINA_CHECK_ISSUE_CODES } from '../codes';
+import { LIMINA_CHECK_ISSUE_CODES } from '../../../../check-reporting/codes';
 import { FALLBACK_CONTRACT_TEST, FAULT_FIXTURE_TEST } from './shared';
 import type { PartialDetectorCoverageRegistry } from './types';
 

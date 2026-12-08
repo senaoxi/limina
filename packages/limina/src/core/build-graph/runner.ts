@@ -1,4 +1,3 @@
-export { resolveGeneratedGraphCheckers } from './checker-resolution';
 export {
   prepareGeneratedTsconfigGraph,
   prepareProducerBuildPlan,
