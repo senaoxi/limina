@@ -13,11 +13,8 @@ export type * from './release-types';
 export type * from './root-types';
 export {
   defineConfig,
-  getActiveCheckerExtensions,
   getActiveCheckers,
   getAutoCheckerConfig,
-  getNamedCheckerConfigs,
-  isAutoCheckerConfigMode,
   isSourceKnipEnabled,
 } from './runtime';
 export type * from './source-types';

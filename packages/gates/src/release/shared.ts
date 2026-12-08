@@ -1,7 +1,7 @@
 import { createLogger } from 'logaria';
 import { createElapsedTimer, formatErrorMessage } from 'logaria/helper';
 import type { LoggerLogOptions } from 'logaria/types';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -333,12 +333,6 @@ export function discoverReleasePackages(): ResolvedReleasePackageConfig[] {
         typeof manifest.version === 'string'
       );
     });
-}
-
-export function getPackageDisplayName(
-  config: Pick<ReleasePackageConfig, 'key' | 'packageName'>,
-): string {
-  return `${config.key} (${config.packageName})`;
 }
 
 export function normalizePackageSelector(selector: string): string {
@@ -880,12 +874,6 @@ export async function promptForChangelogReview(
 
   if (action !== 'continue') {
     throw new Error('Release cancelled after changelog review');
-  }
-}
-
-export function ensureFileExists(filePath: string, message: string): void {
-  if (!existsSync(filePath)) {
-    throw new Error(message);
   }
 }
 

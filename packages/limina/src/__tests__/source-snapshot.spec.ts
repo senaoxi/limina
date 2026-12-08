@@ -15,7 +15,6 @@ import {
   type CheckIssueSnapshot,
   completeCheckIssueSnapshot,
   formatCheckIssueSnapshotInventory,
-  formatSourceIssueSnapshotInventory,
   getCheckIssueSnapshotPath,
   type LiminaCheckRunSummary,
   readCheckIssueSnapshot,
@@ -264,59 +263,6 @@ describe('source issue snapshots', () => {
     } finally {
       await rm(rootDirectory, { force: true, recursive: true });
     }
-  });
-
-  it('formats available filters from the last run in count order', () => {
-    const output = formatSourceIssueSnapshotInventory(
-      createSnapshot([
-        {
-          code: SOURCE_ISSUE_CODES.unusedModule,
-          filePath: 'packages/app/src/theme/button.ts',
-          ownerName: '@example/app',
-        },
-        {
-          code: SOURCE_ISSUE_CODES.unusedModule,
-          filePath: 'packages/app/src/theme/card.ts',
-          ownerName: '@example/app',
-        },
-        {
-          code: SOURCE_ISSUE_CODES.unusedWorkspaceDependency,
-          ownerName: '@example/app',
-        },
-        {
-          code: SOURCE_ISSUE_CODES.unusedModule,
-          filePath: 'packages/shared/src/index.ts',
-          ownerName: '@example/shared',
-        },
-      ]),
-    );
-
-    expect(output).toContain('Issue filters available from last run:');
-    expect(output).toContain('packages:\n  - @example/app  3 issues');
-    expect(output).toContain('  - @example/shared  1 issue');
-    expect(output).toContain(
-      `rules:\n  - ${SOURCE_ISSUE_CODES.unusedModule}  3 issues`,
-    );
-    expect(output).toContain(
-      `  - ${SOURCE_ISSUE_CODES.unusedWorkspaceDependency}  1 issue`,
-    );
-    expect(output).toContain('scopes:\n  - packages/app/src/theme  2 issues');
-    expect(output).toContain('  - packages/shared/src  1 issue');
-  });
-
-  it('formats empty and unavailable snapshots', () => {
-    expect(formatSourceIssueSnapshotInventory(null)).toContain(
-      'No source issue snapshot found.',
-    );
-    expect(
-      formatSourceIssueSnapshotInventory({
-        ...createSnapshot([]),
-        status: 'not-run',
-      }),
-    ).toContain('No completed source issue snapshot is available');
-    expect(formatSourceIssueSnapshotInventory(createSnapshot([]))).toContain(
-      'The last source check completed without structured source issues.',
-    );
   });
 });
 

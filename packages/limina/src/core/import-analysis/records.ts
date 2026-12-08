@@ -162,10 +162,3 @@ export function createImportRecord(options: {
     specifier: options.specifier,
   };
 }
-
-export function setImportRecordDomain(
-  records: readonly ImportRecord[],
-  domain: ImportDomain,
-): ImportRecord[] {
-  return records.map((record) => ({ ...record, domain }));
-}

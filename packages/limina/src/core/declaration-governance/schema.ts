@@ -1,10 +1,6 @@
 import { z } from 'zod';
 import type { DeclarationCandidateRequest } from '../../domain/analysis/declaration-context';
-import type {
-  DeclarationLoadingPlan,
-  DeclarationRequestReceipt,
-} from '../../domain/analysis/declaration-governance';
-import { nativeCoverageIndexSchema } from '../analysis-cache/native-proof-schema';
+import type { DeclarationRequestReceipt } from '../../domain/analysis/declaration-governance';
 const text = z.string();
 const requestSchema = z.object({
   file: text,
@@ -36,11 +32,4 @@ export const declarationCandidateRequestSchema: z.ZodType<DeclarationCandidateRe
       'json-membership',
       'unavailable',
     ]),
-  });
-export const declarationLoadingSchema: z.ZodType<DeclarationLoadingPlan> =
-  z.object({
-    version: z.literal(1),
-    sourceConfig: text,
-    purpose: z.enum(['graph', 'candidate-validation', 'type-provider']),
-    coverage: nativeCoverageIndexSchema,
   });

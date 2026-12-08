@@ -19,7 +19,6 @@ export {
   assertCompletedRunSummary,
   getCompletedRunSemanticProblem,
 } from './snapshot/run-semantics';
-export { formatSourceIssueSnapshotInventory } from './snapshot/source-inventory';
 export {
   createCompletedSourceIssueSnapshot,
   createNotRunSourceIssueSnapshot,

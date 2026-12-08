@@ -4,7 +4,7 @@ import type {
   SourceIssueSnapshot,
 } from '../check-reporting/snapshot';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import type { LiminaFlowReporter, LiminaFlowTreeNode } from '../flow';
+import type { LiminaFlowReporter } from '../flow';
 import type { LiminaPreflightManager } from '../preflight';
 import type { ResourceRequest } from './resources';
 import type { CheckRunRecorder, LiminaCheckRunTaskStats } from './run-recorder';
@@ -75,8 +75,4 @@ export interface RunningTaskEntry {
   locks: ResourceRequest;
   settlement: Promise<RunningTaskSettlement>;
   task: ExecutionTask;
-}
-
-export interface ExecutionFlowNodes {
-  get(taskId: TaskId): LiminaFlowTreeNode | undefined;
 }

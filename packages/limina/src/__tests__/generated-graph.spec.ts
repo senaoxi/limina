@@ -1,9 +1,6 @@
 import { loadConfig } from '#config/loader';
 import type { ResolvedLiminaConfig, SourceCheckConfig } from '#config/runner';
-import {
-  prepareProducerBuildPlan,
-  resolveGeneratedGraphCheckers,
-} from '#core/build-graph/runner';
+import { prepareProducerBuildPlan } from '#core/build-graph/runner';
 import {
   createImportAnalysisContext,
   parseProject,
@@ -50,6 +47,7 @@ import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
 import { createCheckerTarget } from '../typecheck/targets';
+import { resolveGeneratedGraphCheckers } from './helpers/checker-resolution';
 import {
   conditionalProviders,
   conditionalReferenceFiles,

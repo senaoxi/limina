@@ -60,29 +60,6 @@ export function createTypeScriptProjectDependencyFactsIdentity(
   });
 }
 
-export function createRedirectedReferenceIdentity(
-  reference: ts.ResolvedProjectReference | undefined,
-): string | null {
-  if (reference === undefined) return null;
-  return JSON.stringify({
-    configPath: getRedirectedConfigPath(reference),
-    sourceFile: getRedirectedSourceFileName(reference),
-  });
-}
-
-function getRedirectedConfigPath(
-  reference: ts.ResolvedProjectReference,
-): string | null {
-  const configPath = reference.commandLine.options.configFilePath;
-  return typeof configPath === 'string' ? configPath : null;
-}
-
-function getRedirectedSourceFileName(
-  reference: ts.ResolvedProjectReference,
-): string | null {
-  return reference.sourceFile?.fileName ?? null;
-}
-
 export function createTypeScriptResolutionIdentity(options: {
   contextIdentity: string;
   importRecord: ImportRecord;

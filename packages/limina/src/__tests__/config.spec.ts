@@ -1,7 +1,6 @@
 import {
   defineConfig,
   getActiveCheckers,
-  isAutoCheckerConfigMode,
   isSourceKnipEnabled,
   type LiminaConfig,
   loadConfig,
@@ -154,11 +153,9 @@ describe('defineConfig', () => {
       },
     });
 
-    expect(
-      config.scope?.checkers && !isAutoCheckerConfigMode(config.scope.checkers)
-        ? config.scope.checkers.tsc?.include
-        : undefined,
-    ).toEqual(['tsconfig.custom.json']);
+    expect(config.scope?.checkers?.tsc?.include).toEqual([
+      'tsconfig.custom.json',
+    ]);
     expect(config.scope?.source?.include).toEqual(['src/**/*.ts']);
     expect(config.scope?.source?.exclude).toEqual(['dist']);
     expect(config.pipelines?.package).toEqual(['package:check']);
@@ -1293,12 +1290,9 @@ export default defineConfig(async ({ mode }) => ({scope: {checkers: {
       expect(toPortablePath(config.rootDir)).toBe(
         toPortablePath(rootDirectory),
       );
-      expect(
-        config.scope?.checkers &&
-          !isAutoCheckerConfigMode(config.scope.checkers)
-          ? config.scope.checkers.tsc?.include
-          : undefined,
-      ).toEqual(['tsconfig.ci.json']);
+      expect(config.scope?.checkers?.tsc?.include).toEqual([
+        'tsconfig.ci.json',
+      ]);
     } finally {
       await rm(rootDirectory, {
         force: true,
@@ -1716,12 +1710,7 @@ export default {scope: {checkers: {
         cwd: rootDirectory,
       });
 
-      expect(
-        config.scope?.checkers &&
-          !isAutoCheckerConfigMode(config.scope.checkers)
-          ? config.scope.checkers.tsc?.include
-          : undefined,
-      ).toEqual(['tsconfig.json']);
+      expect(config.scope?.checkers?.tsc?.include).toEqual(['tsconfig.json']);
     } finally {
       await rm(rootDirectory, {
         force: true,

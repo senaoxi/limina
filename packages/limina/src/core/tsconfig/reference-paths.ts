@@ -206,13 +206,3 @@ export function getRawReferencePaths(
     config.virtualFiles,
   ).references.map((reference) => reference.resolvedPath);
 }
-
-export function getRawReferencePathsForConfig(
-  rootDirectory: string,
-  configPath: string,
-): string[] {
-  return collectReferencePathInfosForConfig(
-    rootDirectory,
-    configPath,
-  ).references.map((reference) => reference.resolvedPath);
-}

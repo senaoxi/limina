@@ -14,16 +14,6 @@ export function rangeIdentity(start: number, end: number): string {
   return JSON.stringify([start, end]);
 }
 
-export function getRecordRangeIdentities(
-  record: ImportRecord,
-): readonly string[] {
-  const { sourceEnd, sourceStart } = record.locator;
-  return [
-    rangeIdentity(sourceStart, sourceEnd),
-    rangeIdentity(sourceStart + 1, sourceEnd - 1),
-  ];
-}
-
 export function findLiteralAtRecord(options: {
   record: ImportRecord;
   sourceFile: ts.SourceFile;
@@ -76,13 +66,4 @@ export function enumerateGeneratedSemanticDependencies(options: {
     record,
     sourceFile: options.sourceFile,
   }));
-}
-
-export function isRecordMatchesMappedRanges(options: {
-  mappedRanges: ReadonlySet<string>;
-  record: ImportRecord;
-}): boolean {
-  return getRecordRangeIdentities(options.record).some((identity) =>
-    options.mappedRanges.has(identity),
-  );
 }

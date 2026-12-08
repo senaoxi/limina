@@ -10,7 +10,6 @@ import {
   CHECKER_TARGET_ID_PATTERN,
   hasOnlyKeys,
   isAllValid,
-  isFiniteNonNegativeNumber,
   isKnownIssueTask,
   isLiminaCheckRunCheckItemStatus,
   isLiminaCheckRunPhaseStatus,
@@ -266,8 +265,4 @@ export function isLiminaCheckRunSummary(
     hasValidRunMetadata(value),
     isOptionalRecord(value.blockedBy, isLiminaCheckRunBlockedBy),
   ]);
-}
-
-export function isValidCompletedDuration(value: unknown): value is number {
-  return isFiniteNonNegativeNumber(value);
 }

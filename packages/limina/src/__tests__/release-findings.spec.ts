@@ -7,7 +7,6 @@ import {
   LIMINA_CHECK_ISSUE_CODES,
   listLiminaCheckIssueCodes,
 } from '../check-reporting/codes';
-import { LIMINA_CHECK_ISSUE_DETECTOR_COVERAGE } from '../check-reporting/detector-coverage';
 import { PackageReleaseConsistencyError } from '../package-check/release-consistency';
 import {
   createReleaseCheckIssueFromFinding,
@@ -18,6 +17,7 @@ import {
   type ReleaseFindingForCode,
   type ReleaseSemanticIssueCode,
 } from '../package-check/release-findings';
+import { LIMINA_CHECK_ISSUE_DETECTOR_COVERAGE } from './helpers/detector-coverage';
 
 const ROOT_DIR = '/repo';
 const WORKSPACE_ROOT = path.resolve(import.meta.dirname, '../../../..');

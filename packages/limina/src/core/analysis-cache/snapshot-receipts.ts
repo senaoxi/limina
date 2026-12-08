@@ -5,7 +5,6 @@ import { isPublishedNativeData } from '../../domain/analysis/native-evidence-fre
 import type { AnalysisSnapshot, InputDependency } from './contracts';
 import { cloneData } from './data-codec';
 import { shareValidatedDependency } from './dependency-schema';
-import { mapAnalysisRecords } from './record-payload';
 import { isDecodedRecord, ownDecodedRecord } from './record-table';
 
 const dependency = z.object({
@@ -325,4 +324,27 @@ export function decodeAnalysisRecords(
     }),
   );
   return decoded;
+}
+
+function mapAnalysisRecords(
+  groups: Record<string, unknown>,
+  transform: (record: unknown) => unknown,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(groups).map(([key, records]) => [
+      key,
+      mapGroup(records, transform),
+    ]),
+  );
+}
+
+function mapGroup(
+  value: unknown,
+  transform: (record: unknown) => unknown,
+): unknown {
+  return isPlainRecord(value)
+    ? Object.fromEntries(
+        Object.entries(value).map(([key, record]) => [key, transform(record)]),
+      )
+    : value;
 }

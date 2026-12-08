@@ -34,7 +34,6 @@ import {
   encodeAnalysisBlocks,
   readAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
-import { collectSourceConfigCoverage } from '../core/build-graph/source-config-coverage';
 import { nativeConfigContextKey } from '../core/project-dependencies/provider';
 import { getExplicitResolutionMode } from '../core/project-dependencies/resolution-mode';
 import {
@@ -55,6 +54,7 @@ import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
 import { withTemporaryVirtualEntries } from '../source-check/knip/temporary';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { observeNativeIssuance } from './helpers/issued-observation';
+import { collectSourceConfigCoverage } from './helpers/native-coverage';
 import { createFixturePathResolver } from './helpers/path';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
 

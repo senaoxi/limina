@@ -2,11 +2,8 @@ import { observeAnalysisRead } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
-import { glob, globSync } from 'tinyglobby';
-import {
-  createDirectoryBranchFs,
-  createLexicalDirectoryFs,
-} from './lexical-directory-fs';
+import { glob } from 'tinyglobby';
+import { createLexicalDirectoryFs } from './lexical-directory-fs';
 import type {
   WorkspacePackageGlobGroup,
   WorkspacePackageSelectionPolicy,
@@ -74,23 +71,5 @@ export async function expandPackageGlobs(
   ).flat();
   return [...new Set(directories.map(normalizeAbsolutePath))].sort(
     compareCodeUnits,
-  );
-}
-
-export function hasPackageDirectory(
-  options: ExpansionOptions,
-  candidate: string,
-): boolean {
-  const relative = path.relative(options.rootDir, candidate);
-  const settings = {
-    ...globOptions(options),
-    fs: createDirectoryBranchFs(candidate),
-  };
-  return globGroups(options).some(
-    (group) =>
-      group.acceptsDirectory?.(relative) !== false &&
-      globSync(group.packageGlobs, settings).some(
-        (match) => normalizeAbsolutePath(match) === candidate,
-      ),
   );
 }

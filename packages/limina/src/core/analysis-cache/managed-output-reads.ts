@@ -11,19 +11,6 @@ export function isDescendantDirectoryRead(input: AnalysisRead): boolean {
     hasDirectoryDescriptor(input)
   );
 }
-export function isAffectedByOutput(input: AnalysisRead, file: string): boolean {
-  return (
-    input.path === file ||
-    (input.membership?.mayChangeWith(file) ??
-      (!isDirectoryObservation(input) && isDescendantObservation(input, file)))
-  );
-}
-function isDescendantObservation(input: AnalysisRead, file: string): boolean {
-  return (
-    hasDirectoryDescriptor(input) &&
-    file.startsWith(`${input.path.replace(/\/$/u, '')}/`)
-  );
-}
 function isCreatedDirectory(input: AnalysisRead, value: unknown): boolean {
   return [
     input.descriptor?.kind === 'directory',

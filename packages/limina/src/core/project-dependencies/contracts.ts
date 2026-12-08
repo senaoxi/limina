@@ -243,7 +243,3 @@ export interface ProjectDependencyCaches {
     runtimeOnlyResolutions: number;
   };
 }
-
-export interface ProjectDependencyProvider {
-  collect(request: ProjectDependencyRequest): ProjectDependencyCollection;
-}

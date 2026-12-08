@@ -77,12 +77,6 @@ export function collectImportAuthorityAllowRules(options: {
   );
 }
 
-export function hasImportAuthorityWorkspaceRootDependencyGrants(
-  rules: CompiledImportAuthorityAllowRule[],
-): boolean {
-  return rules.some((rule) => rule.packageMatchers.length > 0);
-}
-
 export function getSourceOwnerIdentity(options: {
   config: ResolvedLiminaConfig;
   owner: PackageOwner;

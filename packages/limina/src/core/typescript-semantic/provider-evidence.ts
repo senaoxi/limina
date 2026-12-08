@@ -72,17 +72,3 @@ export function collectNativeProviderEvidence(
     ? sourceFileEvidence(getResolvedProgramFile(options))
     : collectModuleProviderEvidence(options);
 }
-
-export function isOriginalTargetInProgram(options: {
-  context: TypeScriptSemanticContext;
-  target: string;
-  tsModule: typeof ts;
-}): boolean {
-  const file = options.context.getSourceFile(options.target);
-  if (file === undefined) return false;
-  const names = [file.fileName, options.target].map(normalizeAbsolutePath);
-  const identities = options.tsModule.sys.useCaseSensitiveFileNames
-    ? names
-    : names.map((name) => name.toLowerCase());
-  return identities[0] === identities[1];
-}

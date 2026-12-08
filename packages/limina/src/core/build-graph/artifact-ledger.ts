@@ -1,73 +1,13 @@
 import { compareCodeUnits } from '#utils/collections';
-import { lstat, readFile } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import {
   type LiminaArtifactNamespace,
-  resolveArtifactNamespaceRelativePath,
   toArtifactNamespaceRelativePath,
 } from '../../domain/artifacts/namespace';
-import { isOwnedArtifactLedgerVersion } from './manifest-version';
 import type { GeneratedGraphWriteContext } from './types';
 
 function isMissingFileError(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
-}
-
-async function readManifestValue(manifestPath: string): Promise<unknown> {
-  try {
-    return JSON.parse(await readFile(manifestPath, 'utf8'));
-  } catch (error) {
-    if (isMissingFileError(error)) return null;
-    throw error;
-  }
-}
-
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function hasManifestIdentity(value: Record<string, unknown>): boolean {
-  return [
-    isOwnedArtifactLedgerVersion(value.version),
-    value.generatedBy === 'limina',
-  ].every(Boolean);
-}
-
-function getOwnedArtifactValue(value: unknown): unknown {
-  if (!isObjectRecord(value)) {
-    return null;
-  }
-  return hasManifestIdentity(value) ? value.ownedArtifacts : null;
-}
-
-function asStringArray(value: unknown): string[] | null {
-  if (!Array.isArray(value)) {
-    return null;
-  }
-  return value.every((entry) => typeof entry === 'string') ? value : null;
-}
-
-function getOwnedArtifacts(value: unknown): string[] | null {
-  return asStringArray(getOwnedArtifactValue(value));
-}
-
-export async function readPreviousOwnedArtifactPaths(options: {
-  artifactNamespace: LiminaArtifactNamespace;
-  manifestPath: string;
-}): Promise<string[]> {
-  const value = await readManifestValue(options.manifestPath);
-  if (value === null) return [];
-  const ownedArtifacts = getOwnedArtifacts(value);
-  if (!ownedArtifacts) {
-    throw new Error(
-      'Generated-artifact manifest is malformed or uses an unsupported future version.',
-    );
-  }
-  return ownedArtifacts.map((relativePath) =>
-    resolveArtifactNamespaceRelativePath(
-      options.artifactNamespace,
-      relativePath,
-    ),
-  );
 }
 
 async function isFileExists(filePath: string): Promise<boolean> {

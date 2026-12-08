@@ -128,12 +128,6 @@ function isExternalCheckerPackageName(
   return Object.hasOwn(externalCheckerDependencyContracts, packageName);
 }
 
-function isCheckerToolchainPackageName(
-  packageName: string,
-): packageName is CheckerToolchainPackageName {
-  return Object.hasOwn(checkerToolchainDependencyContracts, packageName);
-}
-
 function isLiminaRuntimePackageName(
   packageName: string,
 ): packageName is LiminaRuntimePackageName {
@@ -145,14 +139,6 @@ export function getExternalCheckerDependencyContract(
 ): LiminaDependencyContract | undefined {
   return isExternalCheckerPackageName(packageName)
     ? externalCheckerDependencyContracts[packageName]
-    : undefined;
-}
-
-export function getCheckerToolchainDependencyContract(
-  packageName: string,
-): LiminaDependencyContract | undefined {
-  return isCheckerToolchainPackageName(packageName)
-    ? checkerToolchainDependencyContracts[packageName]
     : undefined;
 }
 
@@ -258,12 +244,4 @@ export class LiminaDependencyError extends Error {
     this.ownership = options.ownership;
     this.packageName = options.packageName;
   }
-}
-
-export function getLiminaDependencyIssueIdentity(
-  error: unknown,
-): string | undefined {
-  return error instanceof LiminaDependencyError
-    ? error.issueIdentity
-    : undefined;
 }
