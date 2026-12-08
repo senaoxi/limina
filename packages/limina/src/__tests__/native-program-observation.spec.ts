@@ -55,30 +55,107 @@ const compilerOptions = {
   ignoreDeprecations: '6.0',
 };
 
-async function setup(
+const minimalCompilerOptions = { noLib: true, types: [] };
+
+type SemanticRepairFixture = Awaited<
+  ReturnType<typeof createSemanticRepairFixture>
+>;
+type Snapshot = NativeObservationAdapter['snapshot'];
+type ReferenceFault =
+  | 'none'
+  | 'unavailable'
+  | 'throw'
+  | 'resolution'
+  | 'unsupported-error';
+
+async function createManagedFixture(
   files: Record<string, string>,
-  configs = ['tsconfig.json'],
-  discovery: 'closed' | 'open' = 'closed',
-  compiler: typeof ts = ts,
-  effectiveOptions: ts.CompilerOptions = {},
-) {
+): Promise<SemanticRepairFixture> {
   const fixture = await createSemanticRepairFixture(files);
   cleanups.push(fixture.cleanup);
-  const parsed = fixture.parse();
-  Object.assign(parsed.options, effectiveOptions);
-  const coverage = collectSourceConfigCoverage({
+  return fixture;
+}
+
+function projectConfig(
+  files: string[],
+  extraOptions: Record<string, unknown> = {},
+  references?: string[],
+): string {
+  return JSON.stringify({
+    compilerOptions: { ...compilerOptions, ...extraOptions },
+    files,
+    ...(references && {
+      references: references.map((referencePath) => ({ path: referencePath })),
+    }),
+  });
+}
+
+function minimalConfig(
+  files: string[],
+  extraOptions: Record<string, unknown> = {},
+  references?: string[],
+): string {
+  return projectConfig(
+    files,
+    { ...minimalCompilerOptions, ...extraOptions },
+    references,
+  );
+}
+
+function solutionConfig(references: string[]): string {
+  return JSON.stringify({
+    files: [],
+    references: references.map((referencePath) => ({ path: referencePath })),
+  });
+}
+
+function typesPackageManifest(name: string): string {
+  return JSON.stringify({ name, version: '1.0.0', types: 'index.d.ts' });
+}
+
+function collectCoverage(
+  fixture: SemanticRepairFixture,
+  configs: string[],
+  options: {
+    discovery?: 'closed' | 'open';
+    id?: string;
+    scopeFingerprint?: string;
+    selectionEvidenceId?: string;
+  } = {},
+) {
+  return collectSourceConfigCoverage({
     universe: {
-      id: 'activated-fixture',
+      id: options.id ?? 'activated-fixture',
       revision: '1',
       inputVersion: '1',
-      selectionEvidenceId: 'explicit-fixture-selection',
-      scopeFingerprint: 'fixture',
-      sourceConfigIds: configs.map((config) => fixture.path(config)),
-      discovery,
+      selectionEvidenceId:
+        options.selectionEvidenceId ?? 'explicit-fixture-selection',
+      scopeFingerprint: options.scopeFingerprint ?? 'fixture',
+      sourceConfigIds: configs.map((configName) => fixture.path(configName)),
+      discovery: options.discovery ?? 'closed',
     },
     parse: (configPath) =>
       parseTypeScriptProjectConfig({ configPath, tsModule: ts }),
   });
+}
+
+async function setup(
+  files: Record<string, string>,
+  options: {
+    compiler?: typeof ts;
+    discovery?: 'closed' | 'open';
+    effectiveOptions?: ts.CompilerOptions;
+    extraConfigs?: string[];
+  } = {},
+) {
+  const fixture = await createManagedFixture(files);
+  const parsed = fixture.parse();
+  Object.assign(parsed.options, options.effectiveOptions ?? {});
+  const coverage = collectCoverage(
+    fixture,
+    ['tsconfig.json', ...(options.extraConfigs ?? [])],
+    { discovery: options.discovery ?? 'closed' },
+  );
   const project = {
     compilationObligationScope: 'generated-declaration-project-v1' as const,
     configPath: fixture.path('tsconfig.json'),
@@ -104,31 +181,138 @@ async function setup(
     coverage,
     adapter: new NativeObservationAdapter(
       { project, coverage, context },
-      compiler,
+      options.compiler ?? ts,
     ),
   };
 }
 
-function config(files: string[], extra: Record<string, unknown> = {}): string {
-  return JSON.stringify({ compilerOptions, files, ...extra });
+async function analyzeWorkspaceFixture(
+  files: Record<string, string>,
+  scope?: Parameters<typeof withFixtureGovernanceRoot>[0]['scope'],
+) {
+  const manifest = { name: 'native-fixture', private: true };
+  const fixture = await createManagedFixture({
+    'package.json': JSON.stringify(manifest),
+    'limina.config.mjs': 'export default {};',
+    ...files,
+  });
+  const inputs = withFixtureGovernanceRoot({
+    configPath: fixture.path('limina.config.mjs'),
+    rootDir: fixture.root,
+    ...(scope && { scope }),
+  });
+  const workspace = await collectValidatedWorkspaceContext({
+    config: inputs,
+    rawPackages: [{ directory: fixture.root, name: manifest.name, manifest }],
+  });
+  const analysis = await analyzeProjectDependencies(inputs, {
+    artifactNamespace: createLiminaArtifactNamespace({
+      generation: 0,
+      rootDir: fixture.root,
+    }),
+    workspaceContext: workspace,
+  });
+  const snapshots = analysis
+    .nativeEvidence!.map(observed)
+    .map((item) => item.snapshot);
+  return { analysis, fixture, snapshots };
+}
+
+async function seedAndRestoreBoundedContext(
+  files: Record<string, string>,
+  cacheName: string,
+) {
+  const { project, coverage, fixture } = await setup(files);
+  const input = {
+    ...project,
+    admissionMode: 'coverage-bounded' as const,
+    analysisBinding: { phase: 'locked' as const, checker: 'tsc' },
+    workspaceSourceBoundary: createWorkspaceSourceBoundary(
+      project.fileNames,
+      undefined,
+      coverage,
+    ),
+  };
+  const first = new NativeAnalysisCache(cacheName, undefined, 'config-1');
+  const cold = createNativeDependencyContext(input, first);
+  const snapshot = parseAnalysisSnapshot(
+    first.snapshot(),
+    cacheName,
+    'config-1',
+  );
+  expect(snapshot).toBeDefined();
+  const warm = new NativeAnalysisCache(cacheName, snapshot, 'config-1');
+  const restored = warm.restoreContext(input);
+  return { cold, fixture, input, restored, snapshot: snapshot!, warm };
+}
+
+function findObligation(snapshot: Snapshot, requestId: string) {
+  return snapshot.obligations.find((item) =>
+    item.requestIds.includes(requestId),
+  )!;
+}
+
+function findResolution(snapshot: Snapshot, requestId: string) {
+  return snapshot.resolutions.find((item) => item.requestId === requestId)!;
+}
+
+function hasRequestSpecifier(snapshot: Snapshot, specifier: string): boolean {
+  return snapshot.requests.some((request) => request.specifier === specifier);
+}
+
+function hasResolutionTarget(snapshot: Snapshot, lexicalPath: string): boolean {
+  return snapshot.resolutions.some(
+    (resolution) => resolution.target?.lexicalPath === lexicalPath,
+  );
+}
+
+function getNormalizedSourceFiles(adapter: NativeObservationAdapter): string[] {
+  return adapter.program
+    .getSourceFiles()
+    .map((sourceFile) => normalizeAbsolutePath(sourceFile.fileName));
+}
+
+function createPartialAdapter(
+  adapter: NativeObservationAdapter,
+  observationRootNames: string[],
+): NativeObservationAdapter {
+  return new NativeObservationAdapter({
+    ...adapter.options,
+    observationRootNames,
+  });
+}
+
+function expectExplicitReference(
+  snapshot: Snapshot,
+  targetConfigId: string,
+): void {
+  expect(snapshot.relations).toContainEqual(
+    expect.objectContaining({ kind: 'explicit-reference', targetConfigId }),
+  );
+}
+
+function createOracleProgram(
+  project: Awaited<ReturnType<typeof setup>>['project'],
+  shouldIncludeReferences = false,
+): ts.Program {
+  return ts.createProgram({
+    rootNames: [...project.fileNames],
+    options: project.options,
+    ...(shouldIncludeReferences && {
+      projectReferences: project.projectReferences,
+    }),
+  });
 }
 
 describe('compiler-owned Native Program observations', () => {
   it('creates only a locked Native Program for a healthy source leaf of a selected solution', async () => {
-    const fixture = await createSemanticRepairFixture({
+    const fixture = await createManagedFixture({
       'package.json': '{}',
       'limina.config.mjs': 'export default {};',
-      'tsconfig.json': JSON.stringify({
-        files: [],
-        references: [{ path: './tsconfig.leaf.json' }],
-      }),
-      'tsconfig.leaf.json': JSON.stringify({
-        compilerOptions: { ...compilerOptions, noLib: true },
-        files: ['source.ts'],
-      }),
+      'tsconfig.json': solutionConfig(['./tsconfig.leaf.json']),
+      'tsconfig.leaf.json': projectConfig(['source.ts'], { noLib: true }),
       'source.ts': 'export const value = 1;',
     });
-    cleanups.push(fixture.cleanup);
     const input = withFixtureGovernanceRoot({
       configPath: fixture.path('limina.config.mjs'),
       rootDir: fixture.root,
@@ -153,10 +337,10 @@ describe('compiler-owned Native Program observations', () => {
 
     const profile = observer.snapshot();
     const solution = profile.projects.find(
-      ({ path }) => path === 'tsconfig.json',
+      ({ path: projectPath }) => projectPath === 'tsconfig.json',
     );
     const leaf = profile.projects.find(
-      ({ path }) => path === 'tsconfig.leaf.json',
+      ({ path: projectPath }) => projectPath === 'tsconfig.leaf.json',
     );
     expect(solution).toMatchObject({ entry: true, role: 'solution' });
     expect(leaf).toMatchObject({ role: 'source', executionChecker: 'tsc' });
@@ -183,9 +367,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('retains uncovered declarations without claiming their uncovered implementation relation is complete', async () => {
     const { adapter } = await setup({
-      'tsconfig.json': config(['main.ts'], {
-        compilerOptions: { ...compilerOptions, noLib: true, types: [] },
-      }),
+      'tsconfig.json': minimalConfig(['main.ts']),
       'main.ts': 'import "./outside.js"; export {};',
       'outside.d.ts': 'import "./hidden.js"; export {};',
       'hidden.ts': 'export {};',
@@ -203,56 +385,25 @@ describe('compiler-owned Native Program observations', () => {
     expect(projection.relations).toHaveLength(2);
     expect(adapter.snapshot.failures).toEqual([]);
   });
+
   it('preserves independent selected entries when solution discovery reaches a malformed config', async () => {
-    const fixture = await createSemanticRepairFixture({
-      'package.json': JSON.stringify({ name: 'native-fixture', private: true }),
-      'limina.config.mjs': 'export default {};',
-      'tsconfig.json': JSON.stringify({
-        files: [],
-        references: [
-          { path: './tsconfig.good.json' },
-          { path: './tsconfig.bad.json' },
-        ],
-      }),
-      'tsconfig.good.json': config(['main.ts']),
+    const { analysis, fixture, snapshots } = await analyzeWorkspaceFixture({
+      'tsconfig.json': solutionConfig([
+        './tsconfig.good.json',
+        './tsconfig.bad.json',
+      ]),
+      'tsconfig.good.json': projectConfig(['main.ts']),
       'tsconfig.bad.json': '{ "compilerOptions": ',
-      'tsconfig.unselected.json': config(['main.ts']),
+      'tsconfig.unselected.json': projectConfig(['main.ts']),
       'main.ts': 'import "./missing.js"; export {};',
     });
-    cleanups.push(fixture.cleanup);
-    const inputs = withFixtureGovernanceRoot({
-      configPath: fixture.path('limina.config.mjs'),
-      rootDir: fixture.root,
-    });
-    const workspace = await collectValidatedWorkspaceContext({
-      config: inputs,
-      rawPackages: [
-        {
-          directory: fixture.root,
-          name: 'native-fixture',
-          manifest: { name: 'native-fixture', private: true },
-        },
-      ],
-    });
-    const analysis = await analyzeProjectDependencies(inputs, {
-      artifactNamespace: createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: fixture.root,
-      }),
-      workspaceContext: workspace,
-    });
-    const snapshots = analysis
-      .nativeEvidence!.map(observed)
-      .map((item) => item.snapshot);
     const independent = snapshots.find((item) =>
-      item.requests.some((request) => request.specifier === './missing.js'),
+      hasRequestSpecifier(item, './missing.js'),
     );
     expect(independent?.contexts).toMatchObject([
       {
         authority: { phase: 'locked' },
-        inputs: {
-          config: fixture.path('tsconfig.good.json'),
-        },
+        inputs: { config: fixture.path('tsconfig.good.json') },
       },
     ]);
     const coverage = independent!.coverageIndexes[0]!;
@@ -285,48 +436,23 @@ describe('compiler-owned Native Program observations', () => {
   });
 
   it('retains an independent explicit checker conflict beside a malformed selected config', async () => {
-    const fixture = await createSemanticRepairFixture({
-      'package.json': JSON.stringify({ name: 'native-fixture', private: true }),
-      'limina.config.mjs': 'export default {};',
-      'tsconfig.json': JSON.stringify({
-        files: [],
-        references: [
-          { path: './good/tsconfig.json' },
-          { path: './tsconfig.bad.json' },
-        ],
-      }),
-      'good/tsconfig.json': config(['main.ts']),
-      'tsconfig.bad.json': '{ "compilerOptions": ',
-      'good/main.ts': 'import "./missing.js"; export {};',
-    });
-    cleanups.push(fixture.cleanup);
-    const inputs = withFixtureGovernanceRoot({
-      configPath: fixture.path('limina.config.mjs'),
-      rootDir: fixture.root,
-      scope: {
+    const { analysis, fixture, snapshots } = await analyzeWorkspaceFixture(
+      {
+        'tsconfig.json': solutionConfig([
+          './good/tsconfig.json',
+          './tsconfig.bad.json',
+        ]),
+        'good/tsconfig.json': projectConfig(['main.ts']),
+        'tsconfig.bad.json': '{ "compilerOptions": ',
+        'good/main.ts': 'import "./missing.js"; export {};',
+      },
+      {
         checkers: {
           tsc: { include: ['good/tsconfig.json'] },
           tsgo: { include: ['good/tsconfig.json'] },
         },
       },
-    });
-    const workspace = await collectValidatedWorkspaceContext({
-      config: inputs,
-      rawPackages: [
-        {
-          directory: fixture.root,
-          name: 'native-fixture',
-          manifest: { name: 'native-fixture', private: true },
-        },
-      ],
-    });
-    const analysis = await analyzeProjectDependencies(inputs, {
-      artifactNamespace: createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: fixture.root,
-      }),
-      workspaceContext: workspace,
-    });
+    );
     expect(analysis.outcome).toMatchObject({
       execution: 'partial',
       traversal: 'incomplete',
@@ -334,9 +460,8 @@ describe('compiler-owned Native Program observations', () => {
       buildAdmission: { state: 'denied' },
     });
     expect(
-      analysis.nativeEvidence
-        ?.map(observed)
-        .flatMap((item) => item.snapshot.failures)
+      snapshots
+        .flatMap((snapshot) => snapshot.failures)
         .filter(
           (failure) =>
             failure.kind === 'config-parse' &&
@@ -347,90 +472,46 @@ describe('compiler-owned Native Program observations', () => {
     expect(analysis.outcome!.governance.diagnostics.join('\n')).toContain(
       'Checker ownership conflict',
     );
-    const observation = analysis.nativeEvidence
-      ?.map(observed)
-      .map(({ snapshot }) => snapshot)
-      .find((snapshot) =>
-        snapshot.requests.some(
-          (request) => request.specifier === './missing.js',
-        ),
-      );
+    const observation = snapshots.find((snapshot) =>
+      hasRequestSpecifier(snapshot, './missing.js'),
+    );
     expect(observation?.contexts).toMatchObject([
       {
         authority: { phase: 'locked' },
-        inputs: {
-          config: fixture.path('good/tsconfig.json'),
-        },
+        inputs: { config: fixture.path('good/tsconfig.json') },
       },
     ]);
   });
 
   it('records raw leaf references before governance without granting the referenced config source ownership', async () => {
-    const fixture = await createSemanticRepairFixture({
-      'package.json': JSON.stringify({ name: 'native-fixture', private: true }),
-      'limina.config.mjs': 'export default {};',
-      'tsconfig.json': config(['main.ts'], {
-        references: [{ path: './tsconfig.dep.json' }],
-      }),
-      'tsconfig.dep.json': config(['dep.ts'], {
-        compilerOptions: {
-          ...compilerOptions,
-          composite: true,
-          outDir: './dist',
-        },
+    const { fixture, snapshots } = await analyzeWorkspaceFixture({
+      'tsconfig.json': projectConfig(['main.ts'], {}, ['./tsconfig.dep.json']),
+      'tsconfig.dep.json': projectConfig(['dep.ts'], {
+        composite: true,
+        outDir: './dist',
       }),
       'main.ts': 'import {value} from "./dep.js"; export {value};',
       'dep.ts': 'export const value=1;',
     });
-    cleanups.push(fixture.cleanup);
-    const inputs = withFixtureGovernanceRoot({
-      configPath: fixture.path('limina.config.mjs'),
-      rootDir: fixture.root,
-    });
-    const workspace = await collectValidatedWorkspaceContext({
-      config: inputs,
-      rawPackages: [
-        {
-          directory: fixture.root,
-          name: 'native-fixture',
-          manifest: { name: 'native-fixture', private: true },
-        },
-      ],
-    });
-    const analysis = await analyzeProjectDependencies(inputs, {
-      artifactNamespace: createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: fixture.root,
-      }),
-      workspaceContext: workspace,
-    });
-    const evidence = analysis
-      .nativeEvidence!.map(observed)
-      .map((item) => item.snapshot)
-      .find((snapshot) =>
-        snapshot.contexts.some(
-          (context) =>
-            context.authority.phase === 'locked' &&
-            context.inputs.config === fixture.path('tsconfig.json'),
-        ),
-      )!;
+    const evidence = snapshots.find((snapshot) =>
+      snapshot.contexts.some(
+        (context) =>
+          context.authority.phase === 'locked' &&
+          context.inputs.config === fixture.path('tsconfig.json'),
+      ),
+    )!;
     expect(evidence.run).toBe('completed');
     expect(evidence.failures).toEqual([]);
     expect(evidence.coverageIndexes[0]!.universe.sourceConfigIds).toEqual([
       fixture.path('tsconfig.json'),
     ]);
-    expect(evidence.relations).toContainEqual(
-      expect.objectContaining({
-        kind: 'explicit-reference',
-        targetConfigId: fixture.path('tsconfig.dep.json'),
-      }),
-    );
+    expectExplicitReference(evidence, fixture.path('tsconfig.dep.json'));
   });
 
   it('retains JS compiler require and repeated imports without adopting TS runtime require', async () => {
     const { adapter, fixture } = await setup({
-      'tsconfig.json': config(['main.ts', 'script.js'], {
-        compilerOptions: { ...compilerOptions, allowJs: true },
+      'tsconfig.json': projectConfig(['main.ts', 'script.js'], {
+        allowJs: true,
       }),
       'main.ts':
         'import "./dep.js"; import "./dep.js"; require("./runtime.js");',
@@ -449,17 +530,12 @@ describe('compiler-owned Native Program observations', () => {
     expect(
       adapter.program.getSourceFile(fixture.path('dep.ts')),
     ).toBeUndefined();
-    expect(
-      adapter.snapshot.resolutions.some(
-        (resolution) =>
-          resolution.target?.lexicalPath === fixture.path('dep.ts'),
-      ),
-    ).toBe(true);
-    expect(
-      adapter.snapshot.requests.some(
-        (request) => request.specifier === './transitive.js',
-      ),
-    ).toBe(false);
+    expect(hasResolutionTarget(adapter.snapshot, fixture.path('dep.ts'))).toBe(
+      true,
+    );
+    expect(hasRequestSpecifier(adapter.snapshot, './transitive.js')).toBe(
+      false,
+    );
     const context = new NativeDependencyContext(adapter.options);
     expect(
       context
@@ -483,21 +559,17 @@ describe('compiler-owned Native Program observations', () => {
   ] as const)(
     'enforces the physical declaration frontier: $state',
     async ({ discovery, owners, expanded, state }) => {
-      const configs = [
-        'tsconfig.json',
-        ...['env-a.json', 'env-b.json'].slice(0, owners),
-      ];
+      const extraConfigs = ['env-a.json', 'env-b.json'].slice(0, owners);
       const { adapter, fixture } = await setup(
         {
-          'tsconfig.json': config(['main.ts']),
+          'tsconfig.json': projectConfig(['main.ts']),
           'main.ts': 'import "./env.js"; export {};',
           'env.d.ts': 'import "./next.js"; export {};',
           'next.ts': 'export {};',
-          'env-a.json': config(['env.d.ts']),
-          'env-b.json': config(['env.d.ts']),
+          'env-a.json': projectConfig(['env.d.ts']),
+          'env-b.json': projectConfig(['env.d.ts']),
         },
-        configs,
-        discovery,
+        { extraConfigs, discovery },
       );
       const attempt = adapter.frontier.attempts.find(
         (value) => value.file.lexicalPath === fixture.path('env.d.ts'),
@@ -506,11 +578,7 @@ describe('compiler-owned Native Program observations', () => {
       expect(
         adapter.program.getSourceFile(fixture.path('env.d.ts')) !== undefined,
       ).toBe(expanded);
-      expect(
-        adapter.snapshot.requests.some(
-          (request) => request.specifier === './next.js',
-        ),
-      ).toBe(expanded);
+      expect(hasRequestSpecifier(adapter.snapshot, './next.js')).toBe(expanded);
       // Full Program is an independent test Oracle, never a production fallback.
       const oracle = ts.createProgram(
         [fixture.path('main.ts')],
@@ -523,32 +591,22 @@ describe('compiler-owned Native Program observations', () => {
   it('preserves actual reference config parsing without admitting reference implementation roots', async () => {
     const { adapter, fixture } = await setup(
       {
-        'tsconfig.json': config(['main.ts'], {
-          references: [{ path: './dep.json' }],
-        }),
+        'tsconfig.json': projectConfig(['main.ts'], {}, ['./dep.json']),
         'main.ts': 'import "./dep.js"; export {};',
-        'dep.json': config(['dep.ts'], {
-          compilerOptions: {
-            ...compilerOptions,
-            composite: true,
-            outDir: './out',
-          },
+        'dep.json': projectConfig(['dep.ts'], {
+          composite: true,
+          outDir: './out',
         }),
         'dep.ts': 'import "./nested.js"; export {};',
         'nested.ts': 'export {};',
       },
-      ['tsconfig.json', 'dep.json'],
+      { extraConfigs: ['dep.json'] },
     );
     expect(adapter.configReads).toContain(fixture.path('dep.json'));
     expect(adapter.program.getProjectReferences()).toEqual(
       adapter.options.project.projectReferences,
     );
-    expect(adapter.snapshot.relations).toContainEqual(
-      expect.objectContaining({
-        kind: 'explicit-reference',
-        targetConfigId: fixture.path('dep.json'),
-      }),
-    );
+    expectExplicitReference(adapter.snapshot, fixture.path('dep.json'));
     expect(
       adapter.program.getResolvedProjectReferences()?.[0]?.commandLine
         .fileNames,
@@ -556,16 +614,12 @@ describe('compiler-owned Native Program observations', () => {
     expect(
       adapter.program.getSourceFile(fixture.path('dep.ts')),
     ).toBeUndefined();
-    expect(
-      adapter.snapshot.requests.some(
-        (request) => request.specifier === './nested.js',
-      ),
-    ).toBe(false);
+    expect(hasRequestSpecifier(adapter.snapshot, './nested.js')).toBe(false);
   });
 
   it('collects own ambient fast paths omitted by resolution callbacks', async () => {
     const { adapter } = await setup({
-      'tsconfig.json': config(['ambient.d.ts']),
+      'tsconfig.json': projectConfig(['ambient.d.ts']),
       'ambient.d.ts':
         'declare module "self" { import { A } from "self"; export interface A {} }',
     });
@@ -583,21 +637,18 @@ describe('compiler-owned Native Program observations', () => {
 
   it('retains configured declaration inputs and their requests without loading external implementations', async () => {
     const { adapter, fixture } = await setup({
-      'tsconfig.json': config(['main.ts'], {
-        compilerOptions: {
-          ...compilerOptions,
-          types: ['./env'],
-          lib: ['ES2022'],
-        },
+      'tsconfig.json': projectConfig(['main.ts'], {
+        types: ['./env'],
+        lib: ['ES2022'],
       }),
       'main.ts': 'export {};',
       'env.d.ts': 'import "./hidden.js"; export {};',
       'hidden.ts': 'export {};',
     });
-    const type = adapter.snapshot.requests.find(
+    const typeRequest = adapter.snapshot.requests.find(
       (request) => request.specifier === './env',
-    );
-    expect(type?.entry).toEqual({
+    )!;
+    expect(typeRequest.entry).toEqual({
       kind: 'config',
       configId: fixture.path('tsconfig.json'),
       field: 'types[0]',
@@ -611,9 +662,7 @@ describe('compiler-owned Native Program observations', () => {
       'lib.es2022.d.ts',
     ]);
     expect(adapter.program.getCompilerOptions().types).toEqual(['./env']);
-    const typeObligation = adapter.snapshot.obligations.find((item) =>
-      item.requestIds.includes(type!.id),
-    )!;
+    const typeObligation = findObligation(adapter.snapshot, typeRequest.id);
     expect(summarizeCompilationObligation(typeObligation)).toBe('not-required');
     expect(
       adapter.program
@@ -621,32 +670,26 @@ describe('compiler-owned Native Program observations', () => {
         .filter((file) => !adapter.program.isSourceFileDefaultLibrary(file))
         .map((file) => file.fileName),
     ).toEqual([fixture.path('main.ts'), fixture.path('env.d.ts')]);
-    expect(
-      adapter.snapshot.requests.some(
-        (request) => request.specifier === './hidden.js',
-      ),
-    ).toBe(true);
+    expect(hasRequestSpecifier(adapter.snapshot, './hidden.js')).toBe(true);
   });
 
   it('loads a transitive declaration chain with references in at most two Programs', async () => {
     const observer = new AnalysisObserver('Native closure', performance.now());
     const { adapter, fixture } = await runWithProfile(observer, () =>
       setup({
-        'tsconfig.json': config(['main.ts'], {
-          compilerOptions: {
-            ...compilerOptions,
-            noLib: true,
-            types: ['./env'],
-          },
-          references: [{ path: './provider.json' }],
-        }),
+        'tsconfig.json': projectConfig(
+          ['main.ts'],
+          { noLib: true, types: ['./env'] },
+          ['./provider.json'],
+        ),
         'main.ts': 'export {};',
         'env.d.ts': '/// <reference path="./first.d.ts" />\nexport {};',
         'first.d.ts': 'import "./second.js"; export {};',
         'second.d.ts': '/// <reference path="./last.d.ts" />\nexport {};',
         'last.d.ts': 'export {};',
-        'provider.json': config(['provider.ts'], {
-          compilerOptions: { ...compilerOptions, composite: true, noLib: true },
+        'provider.json': projectConfig(['provider.ts'], {
+          composite: true,
+          noLib: true,
         }),
         'provider.ts': 'export {};',
       }),
@@ -688,20 +731,15 @@ describe('compiler-owned Native Program observations', () => {
   });
 
   it('rejects a changed compiler mapping before publishing the next bounded pass', async () => {
-    const referenceOptions = {
-      ...compilerOptions,
-      composite: true,
-      noLib: true,
-      outDir: './out',
-    };
+    const referenceOptions = { composite: true, noLib: true, outDir: './out' };
     const parsedMembers: (readonly string[])[] = [];
     const createProgram: typeof ts.createProgram = (
-      ...arguments_: unknown[]
+      ...callArguments: unknown[]
     ) => {
       const program = Reflect.apply(
         ts.createProgram,
         ts,
-        arguments_,
+        callArguments,
       ) as ts.Program;
       const reference = program.getResolvedProjectReferences()?.[0];
       if (reference !== undefined) {
@@ -709,7 +747,7 @@ describe('compiler-owned Native Program observations', () => {
         if (parsedMembers.length === 1)
           writeFileSync(
             reference.sourceFile.fileName,
-            config(['value.ts'], { compilerOptions: referenceOptions }),
+            projectConfig(['value.ts'], referenceOptions),
           );
       }
       return program;
@@ -718,21 +756,14 @@ describe('compiler-owned Native Program observations', () => {
     await expect(
       setup(
         {
-          'tsconfig.json': config(['main.ts'], {
-            compilerOptions: { ...compilerOptions, noLib: true, types: [] },
-            references: [{ path: './provider.json' }],
-          }),
+          'tsconfig.json': minimalConfig(['main.ts'], {}, ['./provider.json']),
           'main.ts': '/// <reference path="./value.ts" />\nexport {};',
-          'provider.json': config(['provider.ts'], {
-            compilerOptions: referenceOptions,
-          }),
+          'provider.json': projectConfig(['provider.ts'], referenceOptions),
           'provider.ts': 'export {};',
           'value.ts': 'export {};',
           'out/value.d.ts': 'export {};',
         },
-        ['tsconfig.json'],
-        'closed',
-        { ...ts, createProgram },
+        { compiler: { ...ts, createProgram } },
       ),
     ).rejects.toMatchObject({ kind: 'input-drift' });
     expect(parsedMembers).toEqual([
@@ -743,12 +774,9 @@ describe('compiler-owned Native Program observations', () => {
 
   it('retains implicit JSX and helper compiler requests with explicit synthetic provenance', async () => {
     const { adapter } = await setup({
-      'tsconfig.json': config(['main.tsx'], {
-        compilerOptions: {
-          ...compilerOptions,
-          jsx: 'react-jsx',
-          importHelpers: true,
-        },
+      'tsconfig.json': projectConfig(['main.tsx'], {
+        jsx: 'react-jsx',
+        importHelpers: true,
       }),
       'main.tsx': 'export const element = <div />;',
     });
@@ -766,9 +794,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('keeps noResolve module observations while proving that no implementation was attempted', async () => {
     const { adapter, fixture } = await setup({
-      'tsconfig.json': config(['main.ts'], {
-        compilerOptions: { ...compilerOptions, noResolve: true },
-      }),
+      'tsconfig.json': projectConfig(['main.ts'], { noResolve: true }),
       'main.ts': 'import "./dep.js"; export {};',
       'dep.ts': 'export const value = 1;',
     });
@@ -787,15 +813,15 @@ describe('compiler-owned Native Program observations', () => {
   it('does not prove declaration uniqueness when another selected config fails parsing', async () => {
     const { adapter, fixture } = await setup(
       {
-        'tsconfig.json': config(['main.ts']),
+        'tsconfig.json': projectConfig(['main.ts']),
         'main.ts': 'import "./env.js"; export {};',
         'env.d.ts': 'import "./hidden.js"; export {};',
         'hidden.ts': 'export {};',
-        'good.json': config(['env.d.ts']),
+        'good.json': projectConfig(['env.d.ts']),
         'broken.json':
           '{"extends":"./missing-config.json","files":["other.ts"]}',
       },
-      ['tsconfig.json', 'good.json', 'broken.json'],
+      { extraConfigs: ['good.json', 'broken.json'] },
     );
     const attempt = adapter.frontier.attempts.find(
       (entry) => entry.file.lexicalPath === fixture.path('env.d.ts'),
@@ -809,7 +835,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('rejects stale context inputs instead of relabeling observations', async () => {
     const { adapter, project, coverage } = await setup({
-      'tsconfig.json': config(['main.ts']),
+      'tsconfig.json': projectConfig(['main.ts']),
       'main.ts': 'export {};',
     });
     expect(
@@ -834,10 +860,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('revokes resolved-only target identity when replacement happens before evidence publication', async () => {
     const { adapter, fixture } = await setup({
-      'tsconfig.json': JSON.stringify({
-        compilerOptions: { ...compilerOptions, noResolve: true },
-        files: ['main.ts'],
-      }),
+      'tsconfig.json': projectConfig(['main.ts'], { noResolve: true }),
       'main.ts': 'import "./foreign.js";',
       'foreign.ts': 'export {};',
       'replacement.ts': 'export {};',
@@ -847,8 +870,10 @@ describe('compiler-owned Native Program observations', () => {
     ).toBeUndefined();
     const compiler = {
       ...ts,
-      createProgram: ((...arguments_: Parameters<typeof ts.createProgram>) => {
-        const program = ts.createProgram(...arguments_);
+      createProgram: ((
+        ...callArguments: Parameters<typeof ts.createProgram>
+      ) => {
+        const program = ts.createProgram(...callArguments);
         renameSync(fixture.path('replacement.ts'), fixture.path('foreign.ts'));
         return program;
       }) as typeof ts.createProgram,
@@ -866,16 +891,9 @@ describe('compiler-owned Native Program observations', () => {
           type: 'commonjs',
           types: './env/helper.ts',
         }),
-        'tsconfig.json': config(
+        'tsconfig.json': projectConfig(
           ['src/main.ts', 'env/helper.ts', 'src/clean.ts'],
-          {
-            compilerOptions: {
-              ...compilerOptions,
-              noLib: true,
-              types: ['./'],
-              composite: true,
-            },
-          },
+          { noLib: true, types: ['./'], composite: true },
         ),
         'src/main.ts': [
           '/// <reference path="../env/helper.ts" />',
@@ -886,23 +904,19 @@ describe('compiler-owned Native Program observations', () => {
         ].join('\n'),
         'env/helper.ts': 'export const helper = 1;',
         'src/clean.ts': 'import "./clean-only.js";',
-        'other.json': config(['foreign.ts']),
+        'other.json': projectConfig(['foreign.ts']),
         'foreign.ts': 'export const foreign = 2;',
       },
-      ['tsconfig.json', 'other.json'],
+      { extraConfigs: ['other.json'] },
     );
     const main = fixture.path('src/main.ts');
     const helper = fixture.path('env/helper.ts');
-    const partial = new NativeObservationAdapter({
-      ...adapter.options,
-      observationRootNames: [main],
-    });
+    const partial = createPartialAdapter(adapter, [main]);
     expect(partial.program.getRootFileNames()).toEqual([main]);
     expect(
       new Set(partial.program.getSourceFiles().map((file) => file.fileName)),
     ).toEqual(new Set([main, helper]));
-    const { requests, resolutions, obligations, completeness, failures } =
-      partial.snapshot;
+    const { requests, resolutions, completeness, failures } = partial.snapshot;
     expect(failures).toEqual([]);
     expect(
       completeness
@@ -922,14 +936,12 @@ describe('compiler-owned Native Program observations', () => {
     );
     expect(helperRequests).toHaveLength(5);
     const helperProofs = helperRequests.map((request) => {
-      const existence = obligations.find((item) =>
-        item.requestIds.includes(request.id),
-      )?.existence;
+      const existence = findObligation(partial.snapshot, request.id).existence;
       return [
         request.channel,
         request.entry.kind,
-        existence?.state,
-        existence?.state === 'absent' && existence.proof.ruleOrObservation,
+        existence.state,
+        existence.state === 'absent' && existence.proof.ruleOrObservation,
       ];
     });
     expect(helperProofs).toEqual(
@@ -959,36 +971,29 @@ describe('compiler-owned Native Program observations', () => {
     const foreign = requests.find(
       (request) => request.specifier === '../foreign.js',
     )!;
-    expect(
-      obligations.find((item) => item.requestIds.includes(foreign.id))
-        ?.existence.state,
-    ).toBe('present');
-    expect(
-      resolutions.find((item) => item.requestId === foreign.id)?.compilerLoad,
-    ).toBe('attempted');
+    expect(findObligation(partial.snapshot, foreign.id).existence.state).toBe(
+      'present',
+    );
+    expect(findResolution(partial.snapshot, foreign.id).compilerLoad).toBe(
+      'attempted',
+    );
   });
 
   it('requires an observed entry or request before loading a declaration fallback', async () => {
-    const options = { ...compilerOptions, noLib: true, types: [] };
     const { adapter, fixture } = await setup(
       {
-        'tsconfig.json': config(['main.ts', 'value.d.ts'], {
-          compilerOptions: options,
-        }),
+        'tsconfig.json': minimalConfig(['main.ts', 'value.d.ts']),
         'main.ts': '/// <reference path="./value" />\nexport {};',
         'value.d.ts': 'import "./fallback-only.js";',
-        'other.json': config(['value.ts'], { compilerOptions: options }),
+        'other.json': minimalConfig(['value.ts']),
         'value.ts': 'export const value = 1;',
       },
-      ['tsconfig.json', 'other.json'],
+      { extraConfigs: ['other.json'] },
     );
     const main = fixture.path('main.ts');
     const fallback = fixture.path('value.d.ts');
     expect(adapter.program.getSourceFile(fallback)).toBeDefined();
-    const partial = new NativeObservationAdapter({
-      ...adapter.options,
-      observationRootNames: [main],
-    });
+    const partial = createPartialAdapter(adapter, [main]);
     expect(partial.program.getRootFileNames()).toEqual([main]);
     expect(partial.program.getSourceFile(fallback)).toBeUndefined();
     expect(partial.snapshot.requests.map((item) => item.specifier)).toEqual([
@@ -1009,44 +1014,32 @@ describe('compiler-owned Native Program observations', () => {
   it('checks selected entries against canonical project roots and scopes missing-root evidence', async () => {
     const { adapter, fixture } = await setup(
       {
-        'tsconfig.json': config(['src/main.ts', 'missing.ts'], {
-          compilerOptions: { ...compilerOptions, noLib: true, types: [] },
-        }),
+        'tsconfig.json': minimalConfig(['src/main.ts', 'missing.ts']),
         'src/main.ts': 'export {};',
-        'other.json': config(['foreign.ts']),
+        'other.json': projectConfig(['foreign.ts']),
         'foreign.ts': 'export {};',
       },
-      ['tsconfig.json', 'other.json'],
+      { extraConfigs: ['other.json'] },
     );
     const alternate = `${fixture.path('src')}/../src/main.ts`;
-    const loaded = new NativeObservationAdapter({
-      ...adapter.options,
-      observationRootNames: [alternate],
-    });
+    const loaded = createPartialAdapter(adapter, [alternate]);
     expect(loaded.program.getRootFileNames()).toEqual([alternate]);
     expect(
       loaded.program.getSourceFile(fixture.path('src/main.ts')),
     ).toBeDefined();
     expect(loaded.snapshot.failures).toEqual([]);
-    const missing = new NativeObservationAdapter({
-      ...adapter.options,
-      observationRootNames: [fixture.path('missing.ts')],
-    });
+    const missing = createPartialAdapter(adapter, [fixture.path('missing.ts')]);
     expect(
       missing.snapshot.failures.map(({ evidenceIds }) => evidenceIds),
     ).toEqual([[fixture.path('missing.ts')]]);
-    expect(
-      () =>
-        new NativeObservationAdapter({
-          ...adapter.options,
-          observationRootNames: [fixture.path('foreign.ts')],
-        }),
+    expect(() =>
+      createPartialAdapter(adapter, [fixture.path('foreign.ts')]),
     ).toThrow(NativeObservationError);
   });
 
   it('keeps unreadable roots unavailable instead of publishing a complete empty graph', async () => {
     const { adapter } = await setup({
-      'tsconfig.json': config(['absent.ts']),
+      'tsconfig.json': projectConfig(['absent.ts']),
     });
     expect(adapter.snapshot.run).toBe('unavailable');
     expect(adapter.snapshot.failures).toHaveLength(1);
@@ -1055,7 +1048,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('invalidates the coverage epoch for configuration, membership and physical identity changes', async () => {
     const { fixture } = await setup({
-      'tsconfig.json': config(['main.ts']),
+      'tsconfig.json': projectConfig(['main.ts']),
       'main.ts': 'export {};',
       'replacement.ts': 'export {};',
     });
@@ -1081,7 +1074,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('completes bounded traversal while retaining unresolved and unknown compilation relations', async () => {
     const { adapter } = await setup({
-      'tsconfig.json': config(['main.ts']),
+      'tsconfig.json': projectConfig(['main.ts']),
       'main.ts': 'import "./missing.js"; import "./dep.js";',
       'dep.ts': 'export {};',
     });
@@ -1108,44 +1101,21 @@ describe('compiler-owned Native Program observations', () => {
   });
 
   it('restores a bounded context without a Program and invalidates a formerly missing target', async () => {
-    const { project, coverage, fixture } = await setup({
-      'tsconfig.json': config(['main.ts']),
-      'main.ts': 'import "./late.js"; export {};',
-    });
-    const input = {
-      ...project,
-      admissionMode: 'coverage-bounded' as const,
-      analysisBinding: { phase: 'locked' as const, checker: 'tsc' },
-      workspaceSourceBoundary: createWorkspaceSourceBoundary(
-        project.fileNames,
-        undefined,
-        coverage,
-      ),
-    };
-    const first = new NativeAnalysisCache(
-      'bounded-fixture',
-      undefined,
-      'config-1',
-    );
-    const cold = createNativeDependencyContext(input, first);
-    const snapshot = parseAnalysisSnapshot(
-      first.snapshot(),
-      'bounded-fixture',
-      'config-1',
-    );
-    expect(snapshot).toBeDefined();
-    expect(snapshot!.header.schema).toBe(ANALYSIS_SCHEMA);
-    const warm = new NativeAnalysisCache(
-      'bounded-fixture',
-      snapshot,
-      'config-1',
-    );
-    const restored = warm.restoreContext(input);
+    const { cold, fixture, input, restored, snapshot, warm } =
+      await seedAndRestoreBoundedContext(
+        {
+          'tsconfig.json': projectConfig(['main.ts']),
+          'main.ts': 'import "./late.js"; export {};',
+        },
+        'bounded-fixture',
+      );
+    expect(snapshot.header.schema).toBe(ANALYSIS_SCHEMA);
     expect(restored).toBeDefined();
     expect(restored!.nativeEvidence).toEqual(cold.nativeEvidence);
     expect(warm.metrics.semanticPrograms).toBe(0);
     expect(warm.metrics.restoredContexts).toBe(1);
-    const foreignFacts = structuredClone(snapshot!);
+
+    const foreignFacts = structuredClone(snapshot);
     const [importerId, importer] = Object.entries(foreignFacts.importers).find(
       ([, row]) => row.filePath === fixture.path('main.ts'),
     )!;
@@ -1159,34 +1129,33 @@ describe('compiler-owned Native Program observations', () => {
         requestId: 'absent-request',
       },
     };
-    expect(
-      parseAnalysisSnapshot(foreignFacts, 'bounded-fixture', 'config-1'),
-    ).toBeUndefined();
-    const forgedRequirement = structuredClone(snapshot!);
-    const forgedImporter = forgedRequirement.importers[importerId]!;
-    forgedImporter.facts[factId]!.referenceRequirement = {
+    const forgedRequirement = structuredClone(snapshot);
+    forgedRequirement.importers[importerId]!.facts[
+      factId
+    ]!.referenceRequirement = {
       kind: 'compiler-membership',
       targetFileName: fixture.path('late.ts'),
     };
-    expect(
-      parseAnalysisSnapshot(forgedRequirement, 'bounded-fixture', 'config-1'),
-    ).toBeUndefined();
-    const relabeled = structuredClone(snapshot!);
-    const context = Object.values(relabeled.contexts)[0]!;
-    context.project.analysisBinding = { phase: 'pending', checker: 'tsc' };
-    expect(
-      parseAnalysisSnapshot(relabeled, 'bounded-fixture', 'config-1'),
-    ).toBeUndefined();
-    expect(
-      parseAnalysisSnapshot(
-        {
-          ...snapshot,
-          header: { ...snapshot!.header, schema: 8 },
-        },
-        'bounded-fixture',
-        'config-1',
-      ),
-    ).toBeUndefined();
+    const relabeled = structuredClone(snapshot);
+    Object.values(relabeled.contexts)[0]!.project.analysisBinding = {
+      phase: 'pending',
+      checker: 'tsc',
+    };
+    const staleSchema = {
+      ...snapshot,
+      header: { ...snapshot.header, schema: 8 },
+    };
+    for (const mutated of [
+      foreignFacts,
+      forgedRequirement,
+      relabeled,
+      staleSchema,
+    ]) {
+      expect(
+        parseAnalysisSnapshot(mutated, 'bounded-fixture', 'config-1'),
+      ).toBeUndefined();
+    }
+
     await writeFile(fixture.path('late.ts'), 'export {};');
     const changed = new NativeAnalysisCache(
       'bounded-fixture',
@@ -1197,40 +1166,17 @@ describe('compiler-owned Native Program observations', () => {
   });
 
   it('restores neutral syntax independently of Native request kinds and rejects erased syntax', async () => {
-    const { project, coverage, fixture } = await setup({
-      'tsconfig.json': config(['main.ts', 'dep.ts']),
-      'main.ts':
-        'import type { T } from "./dep.js";\nimport { value } from "./dep.js";\nconst other = require("./dep.js");\nexport { value };',
-      'dep.ts': 'export type T = string; export const value = 1;',
-    });
-    const input = {
-      ...project,
-      admissionMode: 'coverage-bounded' as const,
-      analysisBinding: { phase: 'locked' as const, checker: 'tsc' },
-      workspaceSourceBoundary: createWorkspaceSourceBoundary(
-        project.fileNames,
-        undefined,
-        coverage,
-      ),
-    };
-    const first = new NativeAnalysisCache(
-      'syntax-fixture',
-      undefined,
-      'config-1',
-    );
-    createNativeDependencyContext(input, first);
-    const snapshot = parseAnalysisSnapshot(
-      first.snapshot(),
-      'syntax-fixture',
-      'config-1',
-    );
-    expect(snapshot).toBeDefined();
-    const warm = new NativeAnalysisCache(
-      'syntax-fixture',
-      snapshot,
-      'config-1',
-    );
-    expect(warm.restoreContext(input)).toBeDefined();
+    const { fixture, restored, snapshot, warm } =
+      await seedAndRestoreBoundedContext(
+        {
+          'tsconfig.json': projectConfig(['main.ts', 'dep.ts']),
+          'main.ts':
+            'import type { T } from "./dep.js";\nimport { value } from "./dep.js";\nconst other = require("./dep.js");\nexport { value };',
+          'dep.ts': 'export type T = string; export const value = 1;',
+        },
+        'syntax-fixture',
+      );
+    expect(restored).toBeDefined();
     expect(
       warm.readSourceSyntax(fixture.path('main.ts'))?.map((record) => ({
         kind: record.kind,
@@ -1244,7 +1190,7 @@ describe('compiler-owned Native Program observations', () => {
       { kind: 'commonjs', specifier: './dep.js', line: 3, ordinal: 0 },
     ]);
     expect(warm.metrics.semanticPrograms).toBe(0);
-    const erased = structuredClone(snapshot!);
+    const erased = structuredClone(snapshot);
     erased.files[fixture.path('main.ts')]!.requests = [];
     expect(
       parseAnalysisSnapshot(erased, 'syntax-fixture', 'config-1'),
@@ -1255,11 +1201,11 @@ describe('compiler-owned Native Program observations', () => {
 
   it('retains independent context evidence after an input transaction fails', async () => {
     const failed = await setup({
-      'tsconfig.json': config(['main.ts']),
+      'tsconfig.json': projectConfig(['main.ts']),
       'main.ts': 'import "./invalid-context.js";',
     });
     const healthy = await setup({
-      'tsconfig.json': config(['main.ts']),
+      'tsconfig.json': projectConfig(['main.ts']),
       'main.ts': 'import "./covered.js";',
       'covered.ts': 'export {};',
     });
@@ -1298,7 +1244,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('preserves shared declaration provenance through both incoming entries', async () => {
     const { adapter, fixture } = await setup({
-      'tsconfig.json': config(['first.ts', 'second.ts', 'env.d.ts']),
+      'tsconfig.json': projectConfig(['first.ts', 'second.ts', 'env.d.ts']),
       'first.ts': 'import "./env.js";',
       'second.ts': 'import "./env.js";',
       'env.d.ts': 'import "./end.js";',
@@ -1323,7 +1269,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('keeps unknown path obligations and projects only the compiler bounded closure', async () => {
     const { adapter, project, fixture } = await setup({
-      'tsconfig.json': config(['main.ts', 'env.d.ts']),
+      'tsconfig.json': projectConfig(['main.ts', 'env.d.ts']),
       'main.ts':
         '/// <reference path="./foreign.ts" />\nimport "./env.js"; import "./outside.js";',
       'env.d.ts': 'import "./inside.js";',
@@ -1344,9 +1290,7 @@ describe('compiler-owned Native Program observations', () => {
     const request = adapter.snapshot.requests.find(
       (item) => item.channel === 'path-directive',
     )!;
-    const obligation = adapter.snapshot.obligations.find((item) =>
-      item.requestIds.includes(request.id),
-    )!;
+    const obligation = findObligation(adapter.snapshot, request.id);
     expect(summarizeCompilationObligation(obligation)).toBe('unknown');
     expect(
       adapter.program.getSourceFile(fixture.path('foreign.ts')),
@@ -1358,7 +1302,7 @@ describe('compiler-owned Native Program observations', () => {
 
   it('revokes epoch and restored identity qualification when an inode is replaced with equal bytes', async () => {
     const { fixture } = await setup({
-      'tsconfig.json': config(['main.ts']),
+      'tsconfig.json': projectConfig(['main.ts']),
       'main.ts': 'export {};',
       'replacement.ts': 'export {};',
     });
@@ -1376,12 +1320,12 @@ describe('compiler-owned Native Program observations', () => {
   it('collects fresh locked compiler facts without upgrading cached pending objects', async () => {
     const { project, coverage, fixture } = await setup(
       {
-        'tsconfig.json': config(['main.ts']),
+        'tsconfig.json': projectConfig(['main.ts']),
         'main.ts': 'import "./dep.js";',
-        'dep.json': config(['dep.ts']),
+        'dep.json': projectConfig(['dep.ts']),
         'dep.ts': 'export {};',
       },
-      ['tsconfig.json', 'dep.json'],
+      { extraConfigs: ['dep.json'] },
     );
     const input = {
       ...project,
@@ -1403,11 +1347,12 @@ describe('compiler-owned Native Program observations', () => {
       ...input,
       analysisBinding: { phase: 'locked', checker: 'tsc' },
     });
+    const mainPath = fixture.path('main.ts');
     const pendingFact = pending.getDependencyFact(
-      pending.getImportRecords(fixture.path('main.ts'))[0]!,
+      pending.getImportRecords(mainPath)[0]!,
     );
     const lockedFact = locked.getDependencyFact(
-      locked.getImportRecords(fixture.path('main.ts'))[0]!,
+      locked.getImportRecords(mainPath)[0]!,
     );
     expect(
       qualifiedNativeDependencyTarget(pendingFact.nativeEvidence!),
@@ -1434,7 +1379,7 @@ describe('compiler-owned Native Program observations', () => {
       analysisBinding: { phase: 'locked', checker: 'tsc' },
     });
     const unscopedFact = unscoped.getDependencyFact(
-      unscoped.getImportRecords(fixture.path('main.ts'))[0]!,
+      unscoped.getImportRecords(mainPath)[0]!,
     );
     expect(unscopedFact.nativeEvidence!.coverage!.state).toBe('unique');
     expect(
@@ -1449,28 +1394,28 @@ describe('compiler-owned Native Program observations', () => {
     {
       name: 'missing reference',
       noResolve: false,
-      references: [],
+      references: [] as string[],
       expected: 'required',
       diagnostic: 6307,
     },
     {
       name: 'wrong reference',
       noResolve: false,
-      references: [{ path: './other.json' }],
+      references: ['./other.json'],
       expected: 'required',
       diagnostic: 6307,
     },
     {
       name: 'missing output',
       noResolve: false,
-      references: [{ path: './dep.json' }],
+      references: ['./dep.json'],
       expected: 'already-satisfied',
       diagnostic: 6305,
     },
     {
       name: 'noResolve owner hit',
       noResolve: true,
-      references: [],
+      references: [] as string[],
       expected: 'not-required',
       diagnostic: 2307,
     },
@@ -1479,35 +1424,25 @@ describe('compiler-owned Native Program observations', () => {
     async ({ noResolve, references, expected, diagnostic }) => {
       const { adapter, fixture, project } = await setup(
         {
-          'tsconfig.json': config(['main.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              composite: true,
-              outDir: './out/main',
-              noResolve,
-            },
+          'tsconfig.json': projectConfig(
+            ['main.ts'],
+            { composite: true, outDir: './out/main', noResolve },
             references,
-          }),
+          ),
           'main.ts':
             'import {value} from "./dep.js"; export const output=value;',
-          'dep.json': config(['dep.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              composite: true,
-              outDir: './out/dep',
-            },
+          'dep.json': projectConfig(['dep.ts'], {
+            composite: true,
+            outDir: './out/dep',
           }),
           'dep.ts': 'export const value=1;',
-          'other.json': config(['other.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              composite: true,
-              outDir: './out/other',
-            },
+          'other.json': projectConfig(['other.ts'], {
+            composite: true,
+            outDir: './out/other',
           }),
           'other.ts': 'export const other=1;',
         },
-        ['tsconfig.json', 'dep.json', 'other.json'],
+        { extraConfigs: ['dep.json', 'other.json'] },
       );
       const obligation = adapter.snapshot.obligations[0]!;
       expect(summarizeCompilationObligation(obligation)).toBe(expected);
@@ -1516,11 +1451,7 @@ describe('compiler-owned Native Program observations', () => {
         expect(obligation.structure.state).toBe('satisfied');
         expect(obligation.artifact.state).toBe('missing');
       }
-      const oracle = ts.createProgram({
-        rootNames: [...project.fileNames],
-        options: project.options,
-        projectReferences: project.projectReferences,
-      });
+      const oracle = createOracleProgram(project, true);
       expect(
         ts.getPreEmitDiagnostics(oracle).map((item) => item.code),
       ).toContain(diagnostic);
@@ -1534,34 +1465,25 @@ describe('request-local compilation proofs and reference observations', () => {
     async (hasOutput) => {
       const { adapter } = await setup(
         {
-          'tsconfig.json': config(['main.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              noLib: true,
-              types: [],
-              allowJs: true,
-            },
-            references: [{ path: './dep.json' }],
-          }),
+          'tsconfig.json': minimalConfig(['main.ts'], { allowJs: true }, [
+            './dep.json',
+          ]),
           'main.ts': '/// <reference path="./value.js" />\nexport {};',
           'value.js': 'export const value=1;',
-          'dep.json': config(['value.js'], {
-            compilerOptions: {
-              ...compilerOptions,
-              allowJs: true,
-              composite: true,
-              outDir: './out',
-            },
+          'dep.json': projectConfig(['value.js'], {
+            allowJs: true,
+            composite: true,
+            outDir: './out',
           }),
-          'output.json': config(['out/value.d.ts']),
+          'output.json': projectConfig(['out/value.d.ts']),
           ...(hasOutput && {
             'out/value.d.ts': 'export declare const value=1;',
           }),
         },
-        ['tsconfig.json', 'dep.json', 'output.json'],
-        'closed',
-        ts,
-        { noEmitForJsFiles: true },
+        {
+          extraConfigs: ['dep.json', 'output.json'],
+          effectiveOptions: { noEmitForJsFiles: true },
+        },
       );
       const obligation = adapter.snapshot.obligations[0]!;
       expect(obligation.existence.state).toBe('unknown');
@@ -1570,6 +1492,7 @@ describe('request-local compilation proofs and reference observations', () => {
       expect(adapter.snapshot.run).toBe('completed');
     },
   );
+
   it.each(
     ['.js', '.jsx', '.mjs', '.cjs'].flatMap((extension) =>
       ['module', 'path'].flatMap((channel) =>
@@ -1581,38 +1504,30 @@ describe('request-local compilation proofs and reference observations', () => {
     async ({ extension, channel, suppressed }) => {
       const { adapter, project, fixture } = await setup(
         {
-          'tsconfig.json': config(['main.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              noLib: true,
-              types: [],
-              allowJs: false,
-              noImplicitAny: false,
-              jsx: 'preserve',
-            },
+          'tsconfig.json': minimalConfig(['main.ts'], {
+            allowJs: false,
+            noImplicitAny: false,
+            jsx: 'preserve',
           }),
           'main.ts':
             channel === 'path'
               ? `/// <reference path="./value${extension}" />\nexport {};`
               : `import "./value${extension}"; export {};`,
           [`value${extension}`]: 'export const value=1;',
-          'dep.json': config([`value${extension}`], {
-            compilerOptions: {
-              ...compilerOptions,
-              allowJs: true,
-              jsx: 'preserve',
-            },
+          'dep.json': projectConfig([`value${extension}`], {
+            allowJs: true,
+            jsx: 'preserve',
           }),
         },
-        ['tsconfig.json', 'dep.json'],
-        'closed',
-        ts,
-        { allowNonTsExtensions: true, noEmitForJsFiles: suppressed },
+        {
+          extraConfigs: ['dep.json'],
+          effectiveOptions: {
+            allowNonTsExtensions: true,
+            noEmitForJsFiles: suppressed,
+          },
+        },
       );
-      const oracle = ts.createProgram({
-        rootNames: [...project.fileNames],
-        options: project.options,
-      });
+      const oracle = createOracleProgram(project);
       expect(
         oracle.getSourceFile(fixture.path(`value${extension}`)) !== undefined,
       ).toBe(channel === 'path');
@@ -1621,6 +1536,7 @@ describe('request-local compilation proofs and reference observations', () => {
       ).toBe(channel === 'path' && !suppressed ? 'required' : 'not-required');
     },
   );
+
   it.each(
     ['ts', 'js'].flatMap((extension) =>
       [false, true].map((noResolve) => ({ extension, noResolve })),
@@ -1630,70 +1546,52 @@ describe('request-local compilation proofs and reference observations', () => {
     async ({ extension, noResolve }) => {
       const { adapter, fixture } = await setup(
         {
-          'tsconfig.json': config(['main.ts', 'types.d.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              noLib: true,
-              types: [],
-              allowJs: true,
-            },
-            references: [{ path: './types.json' }],
-          }),
+          'tsconfig.json': minimalConfig(
+            ['main.ts', 'types.d.ts'],
+            { allowJs: true },
+            ['./types.json'],
+          ),
           'main.ts': `/// <reference path="./types.d.ts" />\n${noResolve ? `/// <reference path="./value.${extension}" />\n` : ''}export {};`,
           'types.d.ts': 'import "./value.js"; export {};',
-          'types.json': config(['types.d.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              allowJs: false,
-              noImplicitAny: false,
-              noResolve,
-            },
+          'types.json': projectConfig(['types.d.ts'], {
+            allowJs: false,
+            noImplicitAny: false,
+            noResolve,
           }),
           [`value.${extension}`]: 'export const value=1;',
-          'dep.json': config([`value.${extension}`], {
-            compilerOptions: { ...compilerOptions, allowJs: true },
-          }),
+          'dep.json': projectConfig([`value.${extension}`], { allowJs: true }),
         },
-        ['tsconfig.json', 'types.json', 'dep.json'],
+        { extraConfigs: ['types.json', 'dep.json'] },
       );
       const request = adapter.snapshot.requests.find(
         (entry) =>
           entry.channel === 'module' && entry.specifier === './value.js',
       )!;
-      const resolution = adapter.snapshot.resolutions.find(
-        (entry) => entry.requestId === request.id,
-      )!;
+      const resolution = findResolution(adapter.snapshot, request.id);
       expect(resolution.rawRedirectEvidenceIds).toContain(
         fixture.path('types.json'),
       );
-      const obligation = adapter.snapshot.obligations.find((entry) =>
-        entry.requestIds.includes(request.id),
-      )!;
+      const obligation = findObligation(adapter.snapshot, request.id);
       expect(obligation.targetConfigId).toBe(fixture.path('dep.json'));
       expect(obligation.structure.state).toBe('unsatisfied');
       expect(summarizeCompilationObligation(obligation)).toBe(
         extension === 'ts' && !noResolve ? 'required' : 'not-required',
       );
       if (!noResolve) return;
-      {
-        const path = adapter.snapshot.requests.find(
-          (entry) =>
-            entry.channel === 'path-directive' &&
-            entry.specifier === `./value.${extension}`,
-        )!;
-        const pathObligation = adapter.snapshot.obligations.find((entry) =>
-          entry.requestIds.includes(path.id),
-        )!;
-        expect(path.id).not.toBe(request.id);
-        expect(summarizeCompilationObligation(pathObligation)).toBe('required');
-        expect(
-          adapter.snapshot.resolutions.find(
-            (entry) => entry.requestId === path.id,
-          )!.target,
-        ).toEqual(resolution.target);
-      }
+      const pathRequest = adapter.snapshot.requests.find(
+        (entry) =>
+          entry.channel === 'path-directive' &&
+          entry.specifier === `./value.${extension}`,
+      )!;
+      const pathObligation = findObligation(adapter.snapshot, pathRequest.id);
+      expect(pathRequest.id).not.toBe(request.id);
+      expect(summarizeCompilationObligation(pathObligation)).toBe('required');
+      expect(findResolution(adapter.snapshot, pathRequest.id).target).toEqual(
+        resolution.target,
+      );
     },
   );
+
   it.each(
     ['.js', '.jsx', '.mjs', '.cjs'].flatMap((extension) =>
       [false, true].map((noEmitForJsFiles) => ({
@@ -1706,35 +1604,25 @@ describe('request-local compilation proofs and reference observations', () => {
     async ({ extension, noEmitForJsFiles }) => {
       const { adapter, project, fixture } = await setup(
         {
-          'tsconfig.json': config(['main.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              noLib: true,
-              types: [],
-              checkJs: true,
-              jsx: 'preserve',
-              composite: true,
-            },
+          'tsconfig.json': minimalConfig(['main.ts'], {
+            checkJs: true,
+            jsx: 'preserve',
+            composite: true,
           }),
           'main.ts': `/// <reference path="./value${extension}" />\nexport {};`,
           [`value${extension}`]: 'export const value=1;',
-          'dep.json': config([`value${extension}`], {
-            compilerOptions: { ...compilerOptions, allowJs: true },
-          }),
+          'dep.json': projectConfig([`value${extension}`], { allowJs: true }),
         },
-        ['tsconfig.json', 'dep.json'],
-        'closed',
-        ts,
-        { noEmitForJsFiles },
+        {
+          extraConfigs: ['dep.json'],
+          effectiveOptions: { noEmitForJsFiles },
+        },
       );
       const obligation = adapter.snapshot.obligations[0]!;
       expect(summarizeCompilationObligation(obligation)).toBe(
         noEmitForJsFiles ? 'not-required' : 'required',
       );
-      const oracle = ts.createProgram({
-        rootNames: [...project.fileNames],
-        options: project.options,
-      });
+      const oracle = createOracleProgram(project);
       // noEmitForJsFiles suppresses emit, not Program membership.
       expect(
         oracle.getSourceFile(fixture.path(`value${extension}`)),
@@ -1755,21 +1643,12 @@ describe('request-local compilation proofs and reference observations', () => {
           : ts;
       const { adapter } = await setup(
         {
-          'tsconfig.json': config(['main.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              noResolve: true,
-              noLib: true,
-              types: [],
-            },
-          }),
+          'tsconfig.json': minimalConfig(['main.ts'], { noResolve: true }),
           'main.ts': `import "./${resolution === 'unresolved' ? 'missing' : 'value'}.js"; export {};`,
           'value.ts': 'export {};',
-          'dep.json': config(['value.ts']),
+          'dep.json': projectConfig(['value.ts']),
         },
-        ['tsconfig.json', 'dep.json'],
-        'closed',
-        compiler,
+        { extraConfigs: ['dep.json'], compiler },
       );
       expect(adapter.snapshot.resolutions[0]!.state).toBe(resolution);
       expect(
@@ -1786,38 +1665,30 @@ describe('request-local compilation proofs and reference observations', () => {
   );
 
   it.each(
-    ['none', 'unavailable', 'throw', 'unsupported-error'].flatMap((fault) =>
-      ['ts', 'js'].map((extension) => ({ fault, extension })),
+    (['none', 'unavailable', 'throw', 'unsupported-error'] as const).flatMap(
+      (fault) => ['ts', 'js'].map((extension) => ({ fault, extension })),
     ),
   )(
     'isolates augmentation and import with reference observation $fault, target $extension',
     async ({ fault, extension }) => {
       const { adapter, fixture } = await setup(
         {
-          'tsconfig.json': config(['main.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              noLib: true,
-              types: [],
-              composite: true,
-              allowJs: true,
-            },
-            references: [{ path: './other.json' }],
-          }),
+          'tsconfig.json': minimalConfig(
+            ['main.ts'],
+            { composite: true, allowJs: true },
+            ['./other.json'],
+          ),
           'main.ts':
             'import "./value.js"; declare module "./value.js" { interface Extra {} } export {};',
           [`value.${extension}`]: 'export const value=1;',
-          'dep.json': config([`value.${extension}`], {
-            compilerOptions: { ...compilerOptions, allowJs: true },
-          }),
-          'other.json': config(['other.ts']),
+          'dep.json': projectConfig([`value.${extension}`], { allowJs: true }),
+          'other.json': projectConfig(['other.ts']),
           'other.ts': 'export {};',
         },
-        ['tsconfig.json', 'dep.json', 'other.json'],
-        'closed',
-        compilerWithReferenceFault(
-          fault as Parameters<typeof compilerWithReferenceFault>[0],
-        ),
+        {
+          extraConfigs: ['dep.json', 'other.json'],
+          compiler: compilerWithReferenceFault(fault),
+        },
       );
       const observations = adapter.modules.filter(
         (entry) => entry.literal.text === './value.js',
@@ -1826,11 +1697,8 @@ describe('request-local compilation proofs and reference observations', () => {
         'import',
         'augmentation',
       ]);
-      const obligations = observations.map(
-        (entry) =>
-          adapter.snapshot.obligations.find((item) =>
-            item.requestIds.includes(entry.requestId),
-          )!,
+      const obligations = observations.map((entry) =>
+        findObligation(adapter.snapshot, entry.requestId),
       );
       expect(obligations.map((item) => item.existence.state)).toEqual([
         'present',
@@ -1840,19 +1708,14 @@ describe('request-local compilation proofs and reference observations', () => {
         fault === 'none' ? 'required' : 'unknown',
         'not-required',
       ]);
+      const isFailingFault = fault === 'throw' || fault.endsWith('error');
       expect(adapter.snapshot.run).toBe(
-        fault === 'throw' || fault.endsWith('error')
-          ? 'unavailable'
-          : 'completed',
+        isFailingFault ? 'unavailable' : 'completed',
       );
       expect(nativeCollectionStatus(adapter.snapshot).traversal).toBe(
-        fault === 'throw' || fault.endsWith('error')
-          ? 'incomplete'
-          : 'complete-within-boundary',
+        isFailingFault ? 'incomplete' : 'complete-within-boundary',
       );
-      expect(adapter.snapshot.failures.length).toBe(
-        fault === 'throw' || fault.endsWith('error') ? 1 : 0,
-      );
+      expect(adapter.snapshot.failures.length).toBe(isFailingFault ? 1 : 0);
       expect(
         adapter.program.getSourceFiles().map((file) => file.fileName),
       ).toEqual([fixture.path('main.ts')]);
@@ -1877,27 +1740,20 @@ describe('request-local compilation proofs and reference observations', () => {
     async (extension) => {
       const { adapter, fixture } = await setup(
         {
-          'tsconfig.json': config(['main.ts'], {
-            compilerOptions: {
-              ...compilerOptions,
-              resolveJsonModule: true,
-              noLib: true,
-              types: [],
-            },
-            references: [{ path: './dep.json' }],
-          }),
+          'tsconfig.json': minimalConfig(
+            ['main.ts'],
+            { resolveJsonModule: true },
+            ['./dep.json'],
+          ),
           'main.ts': `/// <reference path="./value${extension}" />\nexport {};`,
           [`value${extension}`]:
             extension === '.json' ? '{"value":1}' : 'export interface Value {}',
-          'dep.json': config([`value${extension}`], {
-            compilerOptions: {
-              ...compilerOptions,
-              composite: true,
-              resolveJsonModule: true,
-            },
+          'dep.json': projectConfig([`value${extension}`], {
+            composite: true,
+            resolveJsonModule: true,
           }),
         },
-        ['tsconfig.json', 'dep.json'],
+        { extraConfigs: ['dep.json'] },
       );
       const reference = adapter.references.get(
         fixture.path(`value${extension}`),
@@ -1914,12 +1770,7 @@ describe('request-local compilation proofs and reference observations', () => {
       );
       if (extension === '.json')
         expect(obligation.structure.state).toBe('unknown');
-      expect(adapter.snapshot.relations).toContainEqual(
-        expect.objectContaining({
-          kind: 'explicit-reference',
-          targetConfigId: fixture.path('dep.json'),
-        }),
-      );
+      expectExplicitReference(adapter.snapshot, fixture.path('dep.json'));
       expect(adapter.snapshot.failures).toEqual([]);
     },
   );
@@ -1927,22 +1778,15 @@ describe('request-local compilation proofs and reference observations', () => {
   it('does not classify allowNonTsExtensions as JavaScript qualification', async () => {
     const { adapter } = await setup(
       {
-        'tsconfig.json': config(['main.ts'], {
-          compilerOptions: {
-            ...compilerOptions,
-            noLib: true,
-            types: [],
-            allowJs: true,
-          },
-        }),
+        'tsconfig.json': minimalConfig(['main.ts'], { allowJs: true }),
         'main.ts': '/// <reference path="./value.vue" />\nexport {};',
         'value.vue': 'export const value=1;',
-        'dep.json': config(['value.vue']),
+        'dep.json': projectConfig(['value.vue']),
       },
-      ['tsconfig.json', 'dep.json'],
-      'closed',
-      ts,
-      { allowNonTsExtensions: true },
+      {
+        extraConfigs: ['dep.json'],
+        effectiveOptions: { allowNonTsExtensions: true },
+      },
     );
     expect(adapter.snapshot.obligations[0]!.existence).toMatchObject({
       state: 'unknown',
@@ -1951,14 +1795,14 @@ describe('request-local compilation proofs and reference observations', () => {
   });
 });
 
-function compilerWithReferenceFault(
-  fault: 'none' | 'unavailable' | 'throw' | 'resolution' | 'unsupported-error',
-): typeof ts {
-  const createProgram: typeof ts.createProgram = (...arguments_: unknown[]) => {
+function compilerWithReferenceFault(fault: ReferenceFault): typeof ts {
+  const createProgram: typeof ts.createProgram = (
+    ...callArguments: unknown[]
+  ) => {
     const program = Reflect.apply(
       ts.createProgram,
       ts,
-      arguments_,
+      callArguments,
     ) as ts.Program;
     if (fault === 'none') return program;
     if (fault === 'resolution')
@@ -2002,33 +1846,21 @@ describe('actual declaration target membership', () => {
           : channel === 'config'
             ? 'export {};'
             : `/// <reference ${channel === 'type' ? 'types' : 'path'}="./${alias}" />\nexport {};`;
-      const files = {
-        'tsconfig.json': config(['main.ts'], {
-          compilerOptions: {
-            ...compilerOptions,
-            composite: true,
-            noLib: true,
-            types: channel === 'config' ? [`./${alias}`] : [],
-            preserveSymlinks,
-          },
+      const fixture = await createManagedFixture({
+        'tsconfig.json': projectConfig(['main.ts'], {
+          composite: true,
+          noLib: true,
+          types: channel === 'config' ? [`./${alias}`] : [],
+          preserveSymlinks,
         }),
-        'b.json': config([alias], {
-          compilerOptions: {
-            ...compilerOptions,
-            composite: true,
-            noLib: true,
-            types: [],
-          },
-        }),
+        'b.json': minimalConfig([alias], { composite: true }),
         'main.ts': entry,
         [real]: 'export declare const value: number;',
         'real/package.json': JSON.stringify({
           name: 'proof',
           types: `./index.${extension}`,
         }),
-      };
-      const fixture = await createSemanticRepairFixture(files);
-      cleanups.push(fixture.cleanup);
+      });
       await mkdir(fixture.path('node_modules'), { recursive: true });
       await symlink(
         fixture.path('real'),
@@ -2036,20 +1868,10 @@ describe('actual declaration target membership', () => {
         'junction',
       );
       const parsed = fixture.parse();
-      const coverage = collectSourceConfigCoverage({
-        universe: {
-          id: 'aliases',
-          revision: '1',
-          inputVersion: '1',
-          selectionEvidenceId: 'configs',
-          scopeFingerprint: 'aliases',
-          sourceConfigIds: ['tsconfig.json', 'b.json'].map((name) =>
-            fixture.path(name),
-          ),
-          discovery: 'closed',
-        },
-        parse: (configPath) =>
-          parseTypeScriptProjectConfig({ configPath, tsModule: ts }),
+      const coverage = collectCoverage(fixture, ['tsconfig.json', 'b.json'], {
+        id: 'aliases',
+        selectionEvidenceId: 'configs',
+        scopeFingerprint: 'aliases',
       });
       const context = createNativeDependencyContext({
         configPath: fixture.path('tsconfig.json'),
@@ -2093,25 +1915,16 @@ describe('actual declaration target membership', () => {
 });
 
 it('does not transfer a declaration root grant to its physical alias', async () => {
-  const fixture = await createSemanticRepairFixture({
-    'tsconfig.json': config(['alias/api.d.ts']),
+  const fixture = await createManagedFixture({
+    'tsconfig.json': projectConfig(['alias/api.d.ts']),
     'real/api.d.ts': 'export type Value = number;',
   });
-  cleanups.push(fixture.cleanup);
   await symlink(fixture.path('real'), fixture.path('alias'), 'junction');
   const root = fixture.path('alias/api.d.ts');
-  const coverage = collectSourceConfigCoverage({
-    universe: {
-      id: 'roots',
-      revision: '1',
-      inputVersion: '1',
-      selectionEvidenceId: 'config',
-      scopeFingerprint: 'roots',
-      sourceConfigIds: [fixture.path('tsconfig.json')],
-      discovery: 'closed',
-    },
-    parse: (configPath) =>
-      parseTypeScriptProjectConfig({ configPath, tsModule: ts }),
+  const coverage = collectCoverage(fixture, ['tsconfig.json'], {
+    id: 'roots',
+    selectionEvidenceId: 'config',
+    scopeFingerprint: 'roots',
   });
   const frontier = new NativeProgramFrontier(
     fixture.path('tsconfig.json'),
@@ -2133,13 +1946,9 @@ it('does not transfer a declaration root grant to its physical alias', async () 
 describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
   it('skips bundled compiler lib.*.d.ts in ordinary bounded Programs while preserving library requests, @types, and type-evidence loading', async () => {
     const { fixture, project, coverage, adapter } = await setup({
-      'tsconfig.json': JSON.stringify({
-        compilerOptions: {
-          ...compilerOptions,
-          lib: ['ES2022'],
-          types: ['ambient-pkg'],
-        },
-        files: ['src/index.ts', 'src/local.ts'],
+      'tsconfig.json': projectConfig(['src/index.ts', 'src/local.ts'], {
+        lib: ['ES2022'],
+        types: ['ambient-pkg'],
       }),
       'src/local.ts': 'export const value = 1;',
       'src/index.ts': [
@@ -2147,11 +1956,8 @@ describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
         'import { value } from "./local.js";',
         'export const doubled = [value].flatMap((n) => [n, n]);',
       ].join('\n'),
-      'node_modules/@types/ambient-pkg/package.json': JSON.stringify({
-        name: '@types/ambient-pkg',
-        version: '1.0.0',
-        types: 'index.d.ts',
-      }),
+      'node_modules/@types/ambient-pkg/package.json':
+        typesPackageManifest('@types/ambient-pkg'),
       'node_modules/@types/ambient-pkg/index.d.ts':
         'declare const AMBIENT_VALUE: number;',
     });
@@ -2161,9 +1967,7 @@ describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
     const isBundledCompilerLibrary = (fileName: string) =>
       normalizeAbsolutePath(fileName).startsWith(`${defaultLibraryDirectory}/`);
 
-    const ordinarySourceFiles = adapter.program
-      .getSourceFiles()
-      .map((sf) => normalizeAbsolutePath(sf.fileName));
+    const ordinarySourceFiles = getNormalizedSourceFiles(adapter);
     expect(ordinarySourceFiles.filter(isBundledCompilerLibrary)).toEqual([]);
     expect(adapter.program.getCompilerOptions().noLib).toBeUndefined();
     expect(ordinarySourceFiles).toContain(
@@ -2181,10 +1985,7 @@ describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
     expect(librarySpecifiers).toContain('lib.es2022.d.ts');
     expect(librarySpecifiers).toContain('es2022.array');
     expect(
-      adapter.snapshot.resolutions.some(
-        (resolution) =>
-          resolution.target?.lexicalPath === fixture.path('src/local.ts'),
-      ),
+      hasResolutionTarget(adapter.snapshot, fixture.path('src/local.ts')),
     ).toBe(true);
 
     const typeEvidence = new NativeObservationAdapter({
@@ -2193,9 +1994,7 @@ describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
       context: adapter.options.context,
       profileRole: 'type-evidence',
     });
-    const typeEvidenceSourceFiles = typeEvidence.program
-      .getSourceFiles()
-      .map((sf) => normalizeAbsolutePath(sf.fileName));
+    const typeEvidenceSourceFiles = getNormalizedSourceFiles(typeEvidence);
     expect(
       typeEvidenceSourceFiles.filter(isBundledCompilerLibrary).length,
     ).toBeGreaterThan(0);
@@ -2203,28 +2002,20 @@ describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
 
   it('retains @typescript/lib-* replacements and workspace-covered lib.*.d.ts files in bounded Programs', async () => {
     const { fixture, adapter } = await setup({
-      'tsconfig.json': JSON.stringify({
-        compilerOptions: {
-          ...compilerOptions,
-          lib: ['DOM', 'ES2022'],
-          libReplacement: true,
-          types: [],
-        },
-        files: ['src/index.ts', 'src/lib.custom.d.ts'],
+      'tsconfig.json': projectConfig(['src/index.ts', 'src/lib.custom.d.ts'], {
+        lib: ['DOM', 'ES2022'],
+        libReplacement: true,
+        types: [],
       }),
       'src/index.ts': 'export const value: CustomGlobal = 1;',
       'src/lib.custom.d.ts': 'declare type CustomGlobal = number;',
-      'node_modules/@typescript/lib-dom/package.json': JSON.stringify({
-        name: '@typescript/lib-dom',
-        version: '1.0.0',
-        types: 'index.d.ts',
-      }),
+      'node_modules/@typescript/lib-dom/package.json': typesPackageManifest(
+        '@typescript/lib-dom',
+      ),
       'node_modules/@typescript/lib-dom/index.d.ts':
         'interface ReplacementDomMarker {}',
     });
-    const loadedFiles = adapter.program
-      .getSourceFiles()
-      .map((sf) => normalizeAbsolutePath(sf.fileName));
+    const loadedFiles = getNormalizedSourceFiles(adapter);
     expect(adapter.snapshot.failures).toEqual([]);
     expect(loadedFiles).toContain(
       fixture.path('node_modules/@typescript/lib-dom/index.d.ts'),

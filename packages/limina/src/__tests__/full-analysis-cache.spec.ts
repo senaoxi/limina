@@ -40,6 +40,7 @@ import { projectNativeReferenceFacts } from '../core/project-dependencies/native
 import { createBoundedTypeScriptSemanticContext } from '../core/typescript-semantic';
 import type { TypeScriptSemanticProject } from '../core/typescript-semantic/contracts';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
+import type { NativeCompilationObligation } from '../domain/analysis/native-obligation';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { LiminaPreflightManager } from '../preflight';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
@@ -61,11 +62,41 @@ import {
   toPortableRelativePath,
 } from './helpers/path';
 
+interface RunCacheOptions {
+  cache?: boolean | 'read-only';
+  check?: boolean;
+  deferPublish?: boolean;
+  force?: boolean;
+  materialize?: boolean;
+  refresh?: boolean;
+}
+
+interface GraphRunResult {
+  ambiguities: { sourceConfigPath: string; checkers: string[] }[];
+  graph: {
+    manifest: GeneratedTsconfigGraphManifest;
+    ownershipPlan: CheckerOwnershipPlan;
+    edges: GeneratedDependencyEdge[];
+  };
+  events: AnalysisMetricMeasurement[];
+  isPassed: boolean;
+}
+
+interface ProfiledGraphRunResult extends GraphRunResult {
+  profile: AnalysisProfile;
+}
+
+const moduleRequire = createRequire(import.meta.url);
+const tsxImportUrl = () => pathToFileURL(moduleRequire.resolve('tsx')).href;
+const moduleUrl = (relativePath: string) =>
+  new URL(`../${relativePath}.ts`, import.meta.url).href;
+
 const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0))
     rmSync(root, { recursive: true, force: true });
 });
+
 const defaultFixtureFiles = {
   'package.json': JSON.stringify({
     name: 'fixture',
@@ -96,6 +127,20 @@ const defaultFixtureFiles = {
   'src/value.d.ts': 'export interface V { value: string }',
 };
 
+const declarationGovernanceCompilerOptions = {
+  // These cases govern fixture declarations, independently of default libs.
+  noLib: true,
+  module: 'NodeNext',
+  moduleResolution: 'NodeNext',
+  types: [],
+};
+
+const declarationCandidateGenerationEvent = expect.objectContaining({
+  name: 'declaration-candidate',
+  kind: 'generation',
+  count: 1,
+});
+
 function fixture(initialFiles: Record<string, string> = defaultFixtureFiles) {
   const temporary = mkdtempSync(path.join(tmpdir(), 'limina-full-cache-'));
   const root = realpathSync.native(temporary);
@@ -105,13 +150,65 @@ function fixture(initialFiles: Record<string, string> = defaultFixtureFiles) {
     mkdirSync(path.dirname(file(name)), { recursive: true });
     writeFileSync(file(name), content);
   };
-  for (const [name, content] of Object.entries(initialFiles))
-    write(name, content);
+  const writeFiles = (files: Record<string, string>) => {
+    for (const [name, content] of Object.entries(files)) write(name, content);
+  };
+  const writeJson = (name: string, value: unknown) =>
+    write(name, JSON.stringify(value));
+  const readJson = <T = Record<string, unknown>>(name: string): T =>
+    JSON.parse(readFileSync(file(name), 'utf8')) as T;
+  const updateJson = <T = Record<string, unknown>>(
+    name: string,
+    mutate: (value: T) => T | void,
+  ): T => {
+    const current = readJson<T>(name);
+    const updated = mutate(current) ?? current;
+    writeJson(name, updated);
+    return updated;
+  };
+  const writeSolution = (referencePaths: readonly string[]) =>
+    writeJson('tsconfig.json', {
+      files: [],
+      references: referencePaths.map((referencePath) => ({
+        path: referencePath,
+      })),
+    });
+
+  writeFiles(initialFiles);
+
   const config = withFixtureGovernanceRoot({
     rootDir: root,
     configPath: file('limina.config.mjs'),
     scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   });
+  const store = (options?: {
+    configPath?: string;
+    identity?: string;
+    configVersion?: string;
+  }) =>
+    new AnalysisCacheStore({
+      namespace: createLiminaArtifactNamespace({
+        rootDir: root,
+        generation: 0,
+      }),
+      configPath: options?.configPath ?? config.configPath,
+      identity: options?.identity ?? 'unused',
+      ...(options?.configVersion !== undefined && {
+        configVersion: options.configVersion,
+      }),
+    });
+  const readSnapshot = () => readStoredAnalysisSnapshot(store().path);
+  const captureStore = () => {
+    const storePath = store().path;
+    const before = {
+      bytes: readFileSync(storePath),
+      mtime: statSync(storePath).mtimeMs,
+    };
+    return () => {
+      expect(readFileSync(storePath)).toEqual(before.bytes);
+      expect(statSync(storePath).mtimeMs).toBe(before.mtime);
+    };
+  };
   const project = (name = 'tsconfig.json'): TypeScriptSemanticProject => {
     const { parsed } = parseTypeScriptCommandLine({
       parseOptions: {
@@ -134,16 +231,14 @@ function fixture(initialFiles: Record<string, string> = defaultFixtureFiles) {
     };
   };
   const execute = <T>(script: string): T => {
-    const url = (name: string) =>
-      new URL(`../${name}.ts`, import.meta.url).href;
     write(
       'cache-runner.mjs',
       `
-import {loadConfig} from ${JSON.stringify(url('config/loader'))};
-import {LiminaPreflightManager} from ${JSON.stringify(url('preflight/manager'))};
-import {createPreflightGenerationController} from ${JSON.stringify(url('preflight/generation'))};
-import {isRunGraphCheckImpl} from ${JSON.stringify(url('graph-check/runner'))};
-import {AnalysisObserver,runWithProfile} from ${JSON.stringify(url('application/analysis/observability'))};
+import {loadConfig} from ${JSON.stringify(moduleUrl('config/loader'))};
+import {LiminaPreflightManager} from ${JSON.stringify(moduleUrl('preflight/manager'))};
+import {createPreflightGenerationController} from ${JSON.stringify(moduleUrl('preflight/generation'))};
+import {isRunGraphCheckImpl} from ${JSON.stringify(moduleUrl('graph-check/runner'))};
+import {AnalysisObserver,runWithProfile} from ${JSON.stringify(moduleUrl('application/analysis/observability'))};
 async function runCache(options={}) {
   const config=await loadConfig({configPath:${JSON.stringify(file('limina.config.mjs'))}});
   const events=[];
@@ -177,17 +272,89 @@ ${script}`,
     );
     const output = execFileSync(
       process.execPath,
-      [
-        '--import',
-        pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
-        file('cache-runner.mjs'),
-      ],
+      ['--import', tsxImportUrl(), file('cache-runner.mjs')],
       { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
     );
-    return JSON.parse(output.trim().split('\n').at(-1)!);
+    const lastLine = output.trim().split('\n').at(-1)!;
+    return JSON.parse(lastLine);
   };
-  return { root, file, write, config, project, execute };
+  const runCache = (options: RunCacheOptions = {}) =>
+    execute<GraphRunResult>(
+      `console.log(JSON.stringify(await runCache(${JSON.stringify(options)})));`,
+    );
+  const profileGraph = (options: RunCacheOptions = {}) =>
+    execute<ProfiledGraphRunResult>(
+      `console.log(JSON.stringify(await profileGraph(${JSON.stringify(options)})));`,
+    );
+  return {
+    root,
+    file,
+    write,
+    writeFiles,
+    writeJson,
+    readJson,
+    updateJson,
+    writeSolution,
+    config,
+    store,
+    readSnapshot,
+    captureStore,
+    project,
+    execute,
+    runCache,
+    profileGraph,
+  };
 }
+
+type FullCacheFixture = ReturnType<typeof fixture>;
+
+function fixtureCache(
+  previous?: ConstructorParameters<typeof NativeAnalysisCache>[1],
+): NativeAnalysisCache {
+  return new NativeAnalysisCache('fixture', previous, 'fixture-config');
+}
+
+function readFixtureSnapshot(storePath: string) {
+  return parseAnalysisSnapshot(
+    readStoredAnalysisSnapshot(storePath),
+    'fixture',
+  );
+}
+
+function cacheCount(result: GraphRunResult, kind: string): number {
+  return result.events.find((event) => event.kind === kind)?.count ?? 0;
+}
+
+function expectRestoredFacts(result: GraphRunResult): void {
+  expect(cacheCount(result, 'restoredContexts')).toBeGreaterThan(0);
+  expect(cacheCount(result, 'graphBuilds')).toBeGreaterThan(0);
+}
+
+function expectZeroSemanticProgramsEvent(result: GraphRunResult): void {
+  expect(result.events).toContainEqual(
+    expect.objectContaining({ kind: 'semanticPrograms', count: 0 }),
+  );
+}
+
+function expectNoSemanticProgramsBuilt(result: GraphRunResult): void {
+  expect(
+    result.events.some(
+      (event) => event.kind === 'semanticPrograms' && (event.count ?? 0) > 0,
+    ),
+  ).toBe(false);
+}
+
+function expectWarmRestored(
+  workspace: FullCacheFixture,
+  referenceGraph: GraphRunResult['graph'],
+  options?: RunCacheOptions,
+): GraphRunResult {
+  const warm = workspace.runCache(options);
+  expect(warm.graph).toEqual(referenceGraph);
+  expectRestoredFacts(warm);
+  return warm;
+}
+
 function analyze(
   project: TypeScriptSemanticProject,
   previous?: NativeAnalysisCache,
@@ -199,11 +366,9 @@ function analyze(
       ? undefined
       : parseAnalysisSnapshot(JSON.parse(encoded), 'fixture');
   if (previous !== undefined) expect(snapshot).toBeDefined();
-  return analyzeWithCache(
-    project,
-    new NativeAnalysisCache('fixture', snapshot, 'fixture-config'),
-  );
+  return analyzeWithCache(project, fixtureCache(snapshot));
 }
+
 function analyzeWithCache(
   project: TypeScriptSemanticProject,
   cache: NativeAnalysisCache,
@@ -226,88 +391,63 @@ describe('complete native restoration and R02 scope evidence', () => {
   it.each(['unchanged', 'new source root'] as const)(
     'restores the needed context after a producer handoff (%s)',
     async (change) => {
-      const f = fixture();
-      f.write(
+      const workspace = fixture();
+      workspace.write(
         'tsconfig.consumer.json',
         '{"files":["src/value.d.ts"],"compilerOptions":{"noLib":true,"types":[]}}',
       );
-      const consumerOnly = f.project('tsconfig.consumer.json');
-      const seed = analyze(f.project()).cache;
+      const consumerOnly = workspace.project('tsconfig.consumer.json');
+      const seed = analyze(workspace.project()).cache;
       analyzeWithCache(consumerOnly, seed);
-      const options = {
-        namespace: createLiminaArtifactNamespace({
-          rootDir: f.root,
-          generation: 0,
-        }),
-        configPath: f.config.configPath,
+      const storeOptions = {
         identity: 'fixture',
         configVersion: 'fixture-config',
       };
-      const writer = new AnalysisCacheStore(options);
+      const writer = workspace.store(storeOptions);
       await writer.publish(seed);
-      const prior = parseAnalysisSnapshot(
-        readStoredAnalysisSnapshot(writer.path),
-        'fixture',
-      );
+      const prior = readFixtureSnapshot(writer.path);
       expect(prior).toBeDefined();
       if (change === 'new source root')
-        f.write('src/added.ts', "export type { V } from './value.js';");
-      const project = f.project();
-      const producer = new NativeAnalysisCache(
-        'fixture',
-        prior,
-        'fixture-config',
-      );
+        workspace.write('src/added.ts', "export type { V } from './value.js';");
+      const project = workspace.project();
+      const producer = fixtureCache(prior);
       expect(analyzeWithCache(project, producer).restored).toBe(
         change === 'unchanged',
       );
-      const candidate = new AnalysisCacheStore(options).refresh(
-        producer,
-        'producer-handoff',
-      );
-      const consumer = new NativeAnalysisCache(
-        'fixture',
-        candidate,
-        'fixture-config',
-      );
+      const candidate = workspace
+        .store(storeOptions)
+        .refresh(producer, 'producer-handoff');
+      const consumer = fixtureCache(candidate);
       if (change === 'unchanged') {
         expect(
           consumer
             .restoreContext(consumerOnly)
-            ?.hasSourceFile(f.file('src/value.d.ts')),
+            ?.hasSourceFile(workspace.file('src/value.d.ts')),
         ).toBe(true);
       } else {
-        const source = f.file('src/added.ts');
+        const source = workspace.file('src/added.ts');
         const restored = consumer.restoreContext(project);
         expect(restored?.hasSourceFile(source)).toBe(true);
         const [request] = restored!.getImportRecords(source);
         expect(
           restored!.resolveImportRecord(request!).target?.resolvedFileName,
-        ).toBe(f.file('src/value.d.ts'));
+        ).toBe(workspace.file('src/value.d.ts'));
       }
     },
   );
 
   it('selects current config-only ownership without creating a selection Program', async () => {
-    const f = fixture();
-    f.write('limina.config.mjs', 'export default {};');
+    const workspace = fixture();
+    workspace.write('limina.config.mjs', 'export default {};');
     const config = await loadConfig({
-      configPath: f.file('limina.config.mjs'),
+      configPath: workspace.file('limina.config.mjs'),
     });
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
+    const store = workspace.store({
       configPath: config.configPath,
       identity: 'fixture',
       configVersion: 'fixture-config',
     });
-    const coldCache = new NativeAnalysisCache(
-      'fixture',
-      store.read(),
-      'fixture-config',
-    );
+    const coldCache = fixtureCache(store.read());
     const cold = createAnalysisProviders(config, undefined, undefined, {
       analysisCache: coldCache,
     });
@@ -317,16 +457,9 @@ describe('complete native restoration and R02 scope evidence', () => {
     } finally {
       cold.dispose();
     }
-    const snapshot = parseAnalysisSnapshot(
-      readStoredAnalysisSnapshot(store.path),
-      'fixture',
-    );
+    const snapshot = readFixtureSnapshot(store.path);
     expect(snapshot).toBeDefined();
-    const cache = new NativeAnalysisCache(
-      'fixture',
-      snapshot,
-      'fixture-config',
-    );
+    const cache = fixtureCache(snapshot);
     const events: AnalysisMetricMeasurement[] = [];
     const warm = createAnalysisProviders(
       config,
@@ -343,21 +476,19 @@ describe('complete native restoration and R02 scope evidence', () => {
       expect(cache.metrics.ownershipResolutions).toBe(1);
       expect(cache.metrics.restoredContexts).toBeGreaterThan(0);
       expect(cache.metrics.semanticPrograms).toBe(0);
-      expect(
-        events
-          .filter((event) => event.name === 'bounded-program-create')
-          .reduce((count, event) => count + (event.count ?? 0), 0),
-      ).toBe(0);
+      const boundedCreates = events
+        .filter((event) => event.name === 'bounded-program-create')
+        .reduce((count, event) => count + (event.count ?? 0), 0);
+      expect(boundedCreates).toBe(0);
     } finally {
       warm.dispose();
     }
   });
 
   it('preserves native customConditions through restoration and invalidates changed conditions', () => {
-    const f = fixture();
-    f.write(
-      'package.json',
-      JSON.stringify({
+    const workspace = fixture();
+    workspace.writeFiles({
+      'package.json': JSON.stringify({
         name: 'fixture',
         private: true,
         type: 'module',
@@ -368,43 +499,35 @@ describe('complete native restoration and R02 scope evidence', () => {
           },
         },
       }),
-    );
-    f.write('src/a.ts', "import { value } from 'fixture'; export { value };");
-    f.write('src/browser.d.ts', 'export declare const value: "browser";');
-    f.write('src/default.d.ts', 'export declare const value: "default";');
-    const sourceConfig = JSON.parse(
-      readFileSync(f.file('tsconfig.json'), 'utf8'),
-    );
-    const setConditions = (conditions: string[]) => {
-      f.write(
+      'src/a.ts': "import { value } from 'fixture'; export { value };",
+      'src/browser.d.ts': 'export declare const value: "browser";',
+      'src/default.d.ts': 'export declare const value: "default";',
+    });
+    const setConditions = (conditions: string[]) =>
+      workspace.updateJson<{ compilerOptions: Record<string, unknown> }>(
         'tsconfig.json',
-        JSON.stringify({
-          ...sourceConfig,
-          compilerOptions: {
-            ...sourceConfig.compilerOptions,
-            customConditions: conditions,
-          },
-        }),
+        (current) => {
+          current.compilerOptions.customConditions = conditions;
+        },
       );
-    };
     setConditions(['browser']);
-    const first = analyze(f.project());
+    const first = analyze(workspace.project());
     expect(first.facts[0]?.resolution.target?.resolvedFileName).toBe(
-      f.file('src/browser.d.ts'),
+      workspace.file('src/browser.d.ts'),
     );
-    const warm = analyze(f.project(), first.cache);
+    const warm = analyze(workspace.project(), first.cache);
     expect(warm.restored).toBe(true);
     expect(warm.cache.metrics.semanticPrograms).toBe(0);
     expect(warm.facts).toEqual(first.facts);
 
     setConditions(['server']);
-    const changed = analyze(f.project(), warm.cache);
+    const changed = analyze(workspace.project(), warm.cache);
     expect(changed.restored).toBe(false);
     expect(changed.cache.metrics.semanticPrograms).toBeGreaterThan(0);
     expect(changed.facts[0]?.resolution.target?.resolvedFileName).toBe(
-      f.file('src/default.d.ts'),
+      workspace.file('src/default.d.ts'),
     );
-    const restored = analyze(f.project(), changed.cache);
+    const restored = analyze(workspace.project(), changed.cache);
     expect(restored.restored).toBe(true);
     expect(restored.cache.metrics.semanticPrograms).toBe(0);
     expect(restored.facts).toEqual(changed.facts);
@@ -413,11 +536,12 @@ describe('complete native restoration and R02 scope evidence', () => {
   it.each([ts.ModuleKind.NodeNext, ts.ModuleKind.Node16])(
     'restores normal mode %s before Program and invalidates a nearer scope even with an identical target',
     (module) => {
-      const f = fixture();
+      const workspace = fixture();
+      const baseProject = workspace.project();
       const project = {
-        ...f.project(),
+        ...baseProject,
         options: {
-          ...f.project().options,
+          ...baseProject.options,
           module,
           moduleResolution:
             module === ts.ModuleKind.Node16
@@ -430,7 +554,7 @@ describe('complete native restoration and R02 scope evidence', () => {
       expect(clean.restored).toBe(true);
       expect(clean.cache.metrics.semanticPrograms).toBe(0);
       expect(clean.facts).toEqual(first.facts);
-      f.write('src/package.json', '{"type":"module"}');
+      workspace.write('src/package.json', '{"type":"module"}');
       const dirty = analyze(project, clean.cache);
       expect(dirty.restored).toBe(false);
       expect(dirty.facts[0]?.resolution.target).toEqual(
@@ -442,26 +566,31 @@ describe('complete native restoration and R02 scope evidence', () => {
       expect(dirty.facts.map(nativeFactMeaning)).toEqual(
         analyze(project).facts.map(nativeFactMeaning),
       );
-      rmSync(f.file('src/package.json'));
-      expect(
-        analyze(project, dirty.cache).facts.map(nativeFactMeaning),
-      ).toEqual(first.facts.map(nativeFactMeaning));
+      rmSync(workspace.file('src/package.json'));
+      const afterRemove = analyze(project, dirty.cache);
+      expect(afterRemove.facts.map(nativeFactMeaning)).toEqual(
+        first.facts.map(nativeFactMeaning),
+      );
     },
   );
 
   it('invalidates scope rebinding with identical content and timestamps', () => {
-    const f = fixture();
-    f.write('one.json', '{"type":"module"}');
-    f.write('two.json', '{"type":"module"}');
-    const same = Math.floor(statSync(f.file('one.json')).mtimeMs / 1000);
-    utimesSync(f.file('one.json'), same, same);
-    utimesSync(f.file('two.json'), same, same);
-    symlinkSync(f.file('one.json'), f.file('src/package.json'));
-    const first = analyze(f.project());
-    expect(analyze(f.project(), first.cache).restored).toBe(true);
-    rmSync(f.file('src/package.json'));
-    symlinkSync(f.file('two.json'), f.file('src/package.json'));
-    const next = analyze(f.project(), first.cache);
+    const workspace = fixture();
+    workspace.writeFiles({
+      'one.json': '{"type":"module"}',
+      'two.json': '{"type":"module"}',
+    });
+    const same = Math.floor(
+      statSync(workspace.file('one.json')).mtimeMs / 1000,
+    );
+    utimesSync(workspace.file('one.json'), same, same);
+    utimesSync(workspace.file('two.json'), same, same);
+    symlinkSync(workspace.file('one.json'), workspace.file('src/package.json'));
+    const first = analyze(workspace.project());
+    expect(analyze(workspace.project(), first.cache).restored).toBe(true);
+    rmSync(workspace.file('src/package.json'));
+    symlinkSync(workspace.file('two.json'), workspace.file('src/package.json'));
+    const next = analyze(workspace.project(), first.cache);
     expect(next.restored).toBe(false);
     expect(next.cache.metrics.semanticPrograms).toBe(1);
     expect(next.facts[0]?.nativeEvidence?.origin.context.id).not.toBe(
@@ -474,45 +603,23 @@ describe('physical type environments', () => {
   it.each([false, true])(
     'restores a shared pnpm member without scanning installed roots (explicit roots: %s)',
     (explicitRoots) => {
-      const f = fixture();
+      const workspace = fixture();
       const pnpmVersion = '12.10.1';
-      f.write(
-        'package.json',
-        JSON.stringify({
+      rmSync(workspace.file('package-lock.json'));
+      workspace.writeFiles({
+        'package.json': JSON.stringify({
           private: true,
           packageManager: `pnpm@${pnpmVersion}`,
         }),
-      );
-      rmSync(f.file('package-lock.json'));
-      f.write('pnpm-workspace.yaml', 'packages: [packages/*]\n');
-      f.write('pnpm-lock.yaml', 'opaque lock identity');
-      f.write(
-        'node_modules/.modules.yaml',
-        `packageManager: pnpm@${pnpmVersion}\nvirtualStoreDir: .pnpm\n`,
-      );
-      f.write(
-        'node_modules/.pnpm/types/node_modules/@types/pkg/index.d.ts',
-        'declare const installed: string;',
-      );
-      f.write(
-        'packages/member/package.json',
-        '{"name":"member","private":true}',
-      );
-      f.write(
-        'packages/member/src/a.ts',
-        "import type { V } from '../../../src/value.js'; export type T = V;",
-      );
-      mkdirSync(f.file('packages/member/node_modules/@types'), {
-        recursive: true,
-      });
-      symlinkSync(
-        f.file('node_modules/.pnpm/types/node_modules/@types/pkg'),
-        f.file('packages/member/node_modules/@types/pkg'),
-        'junction',
-      );
-      f.write(
-        'packages/member/tsconfig.json',
-        JSON.stringify({
+        'pnpm-workspace.yaml': 'packages: [packages/*]\n',
+        'pnpm-lock.yaml': 'opaque lock identity',
+        'node_modules/.modules.yaml': `packageManager: pnpm@${pnpmVersion}\nvirtualStoreDir: .pnpm\n`,
+        'node_modules/.pnpm/types/node_modules/@types/pkg/index.d.ts':
+          'declare const installed: string;',
+        'packages/member/package.json': '{"name":"member","private":true}',
+        'packages/member/src/a.ts':
+          "import type { V } from '../../../src/value.js'; export type T = V;",
+        'packages/member/tsconfig.json': JSON.stringify({
           compilerOptions: {
             noLib: true,
             types: ['pkg'],
@@ -524,135 +631,127 @@ describe('physical type environments', () => {
           },
           include: ['src/**/*.ts'],
         }),
+      });
+      mkdirSync(workspace.file('packages/member/node_modules/@types'), {
+        recursive: true,
+      });
+      symlinkSync(
+        workspace.file('node_modules/.pnpm/types/node_modules/@types/pkg'),
+        workspace.file('packages/member/node_modules/@types/pkg'),
+        'junction',
       );
-      const first = analyze(f.project('packages/member/tsconfig.json'));
-      const warm = analyze(
-        f.project('packages/member/tsconfig.json'),
-        first.cache,
-      );
+      const memberProject = () =>
+        workspace.project('packages/member/tsconfig.json');
+      const first = analyze(memberProject());
+      const warm = analyze(memberProject(), first.cache);
       expect(warm.restored).toBe(true);
       expect(warm.cache.metrics.semanticPrograms).toBe(0);
       expect(warm.cache.metrics.localRootScans ?? 0).toBe(0);
       expect(warm.facts).toEqual(first.facts);
-      f.write(
+      workspace.write(
         'node_modules/.pnpm/types/node_modules/@types/pkg/package.json',
         '{"name":"@types/pkg","version":"2.0.0"}',
       );
-      const changed = analyze(
-        f.project('packages/member/tsconfig.json'),
-        warm.cache,
-      );
+      const changed = analyze(memberProject(), warm.cache);
       expect(changed.restored).toBe(false);
-      expect(
-        analyze(f.project('packages/member/tsconfig.json'), changed.cache)
-          .restored,
-      ).toBe(true);
+      expect(analyze(memberProject(), changed.cache).restored).toBe(true);
     },
   );
 
   it('observes inherited paths, backdated additions, renames, touches and missing versus empty', () => {
-    const f = fixture();
-    f.write(
-      'base/tsconfig.json',
-      '{"compilerOptions":{"typeRoots":["../types","../missing"]}}',
-    );
-    f.write(
-      'tsconfig.json',
-      '{"extends":"./base/tsconfig.json","compilerOptions":{"noLib":true,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src/**/*.ts"]}',
-    );
-    f.write('types/pkg/index.d.ts', 'declare module "global-test" {}');
-    const first = analyze(f.project());
+    const workspace = fixture();
+    workspace.writeFiles({
+      'base/tsconfig.json':
+        '{"compilerOptions":{"typeRoots":["../types","../missing"]}}',
+      'tsconfig.json':
+        '{"extends":"./base/tsconfig.json","compilerOptions":{"noLib":true,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["src/**/*.ts"]}',
+      'types/pkg/index.d.ts': 'declare module "global-test" {}',
+    });
+    const first = analyze(workspace.project());
     expect(
       Object.values(first.cache.contexts)[0]?.environment.effectiveTypeRoots,
-    ).toEqual([f.file('types'), f.file('missing')]);
-    expect(analyze(f.project(), first.cache).restored).toBe(true);
-    f.write('types/unconsumed.txt', 'unconsumed');
-    utimesSync(f.file('types/unconsumed.txt'), 1, 1);
-    const added = analyze(f.project(), first.cache);
+    ).toEqual([workspace.file('types'), workspace.file('missing')]);
+    expect(analyze(workspace.project(), first.cache).restored).toBe(true);
+    workspace.write('types/unconsumed.txt', 'unconsumed');
+    utimesSync(workspace.file('types/unconsumed.txt'), 1, 1);
+    const added = analyze(workspace.project(), first.cache);
     expect(added.restored).toBe(false);
-    renameSync(f.file('types/unconsumed.txt'), f.file('types/renamed.txt'));
-    const renamed = analyze(f.project(), added.cache);
+    renameSync(
+      workspace.file('types/unconsumed.txt'),
+      workspace.file('types/renamed.txt'),
+    );
+    const renamed = analyze(workspace.project(), added.cache);
     expect(renamed.restored).toBe(false);
-    utimesSync(f.file('types/renamed.txt'), 2, 2);
-    const touched = analyze(f.project(), renamed.cache);
+    utimesSync(workspace.file('types/renamed.txt'), 2, 2);
+    const touched = analyze(workspace.project(), renamed.cache);
     expect(touched.restored).toBe(false);
-    mkdirSync(f.file('missing'));
-    expect(analyze(f.project(), touched.cache).restored).toBe(false);
+    mkdirSync(workspace.file('missing'));
+    expect(analyze(workspace.project(), touched.cache).restored).toBe(false);
   });
 
   it('scans structure and rejects failures while preserving the declared metadata blindspot', () => {
-    const f = fixture();
-    f.write('types/pkg/a.d.ts', 'old');
-    const file = f.file('types/pkg/a.d.ts');
+    const workspace = fixture();
+    workspace.write('types/pkg/a.d.ts', 'old');
+    const file = workspace.file('types/pkg/a.d.ts');
     const before = Math.floor(statSync(file).mtimeMs / 1000);
     utimesSync(file, before, before);
-    const hash = directoryFingerprint(f.file('types'));
+    const hash = directoryFingerprint(workspace.file('types'));
     writeFileSync(file, 'new');
     utimesSync(file, before, before);
-    expect(directoryFingerprint(f.file('types'))).toBe(hash);
-    renameSync(file, f.file('types/pkg/b.d.ts'));
-    expect(directoryFingerprint(f.file('types'))).not.toBe(hash);
-    symlinkSync(f.file('types'), f.file('types/pkg/cycle'));
-    expect(() => directoryFingerprint(f.file('types'))).toThrow('Cyclic');
+    expect(directoryFingerprint(workspace.file('types'))).toBe(hash);
+    renameSync(file, workspace.file('types/pkg/b.d.ts'));
+    expect(directoryFingerprint(workspace.file('types'))).not.toBe(hash);
+    symlinkSync(workspace.file('types'), workspace.file('types/pkg/cycle'));
+    expect(() => directoryFingerprint(workspace.file('types'))).toThrow(
+      'Cyclic',
+    );
   });
 });
 
 describe('R03 evaluation, own data and namespace validity', () => {
   it('reuses graph facts after reevaluating scheduling concurrency in the same configuration module', () => {
-    const f = fixture();
-    f.write(
+    const workspace = fixture();
+    workspace.write(
       'limina.config.mjs',
       `export default {
       scope:{checkers:{tsc:{include:['tsconfig.json']}}},
       concurrency:{checkerTypecheck:Number(process.env.LIMINA_TEST_CONCURRENCY ?? 1)}
     };`,
     );
-    const [first, changed] = f.execute<GraphRunResult[]>(`
+    const [first, changed] = workspace.execute<GraphRunResult[]>(`
       process.env.LIMINA_TEST_CONCURRENCY='1'; const first=await runCache();
       process.env.LIMINA_TEST_CONCURRENCY='2'; const changed=await runCache();
       console.log(JSON.stringify([first,changed]));`);
     expect(changed.graph).toEqual(first.graph);
     expectRestoredFacts(changed);
-    expect(changed.events).toContainEqual(
-      expect.objectContaining({ kind: 'semanticPrograms', count: 0 }),
-    );
+    expectZeroSemanticProgramsEvent(changed);
   });
 
   it('rebuilds the entire analysis model on policy changes and restores equal configuration without publishing', async () => {
-    const f = fixture();
-    const project = JSON.parse(readFileSync(f.file('tsconfig.json'), 'utf8'));
-    f.write(
-      'tsconfig.json',
-      JSON.stringify({
-        ...project,
-        liminaOptions: { graphRules: ['runtime'] },
-      }),
-    );
-    f.write('src/a.ts', "import fs from 'node:fs'; export const result = fs;");
-    f.write(
-      'limina.config.mjs',
-      `export default {scope: {checkers:{tsc:{include:['tsconfig.json']}}},
+    const workspace = fixture();
+    workspace.updateJson('tsconfig.json', (current) => {
+      current.liminaOptions = { graphRules: ['runtime'] };
+    });
+    workspace.writeFiles({
+      'src/a.ts': "import fs from 'node:fs'; export const result = fs;",
+      'limina.config.mjs': `export default {scope: {checkers:{tsc:{include:['tsconfig.json']}}},
 graph:{rules:{runtime:process.env.LIMINA_CONFIG_DENIED === 'yes' ? {deny:{deps:[{name:'node:*',reason:'runtime policy'}]}} : {}}}};`,
-    );
-    const results = f.execute<GraphRunResult[]>(`
+    });
+    const [first, changed, uncached, clean] = workspace.execute<
+      GraphRunResult[]
+    >(`
       const evaluate=async(deny,cache)=>{process.env.LIMINA_CONFIG_DENIED=deny?'yes':'no';return runCache({check:true,cache});};
       console.log(JSON.stringify([await evaluate(false,true),await evaluate(true,true),await evaluate(true,false),await evaluate(true,true)]));`);
-    const [first, changed, uncached, clean] = results;
     expect(first.isPassed).toBe(true);
     expect(changed.isPassed).toBe(false);
     expect(changed.isPassed).toBe(uncached.isPassed);
-    expect(
-      changed.events.find((event) => event.kind === 'semanticPrograms')?.count,
-    ).toBeGreaterThan(0);
-
+    expect(cacheCount(changed, 'semanticPrograms')).toBeGreaterThan(0);
     expect(changed.events).toContainEqual(
       expect.objectContaining({ kind: 'factHits', count: 0 }),
     );
     expect(cacheCount(changed, 'restoredContexts')).toBe(0);
     expect(clean.isPassed).toBe(false);
-    expect(clean.events).toContainEqual(
-      expect.objectContaining({ kind: 'semanticPrograms', count: 0 }),
-    );
+    expectZeroSemanticProgramsEvent(clean);
     expectRestoredFacts(clean);
     expect(clean.events).toContainEqual(
       expect.objectContaining({ kind: 'unchanged', count: 1 }),
@@ -667,37 +766,24 @@ graph:{rules:{runtime:process.env.LIMINA_CONFIG_DENIED === 'yes' ? {deny:{deps:[
   ] as const)(
     'evaluates load-time data and transitive modules with $loader/$extension in independent processes',
     async ({ loader, extension }) => {
-      const f = fixture();
+      const workspace = fixture();
       const isCommonJs = extension === 'cjs';
-      f.write(
-        `policy.${extension}`,
-        isCommonJs
+      workspace.writeFiles({
+        [`policy.${extension}`]: isCommonJs
           ? 'exports.policy = process.env.LIMINA_CACHE_TEST_POLICY;'
           : 'export const policy = process.env.LIMINA_CACHE_TEST_POLICY;',
-      );
-      f.write(
-        `limina.config.${extension}`,
-        isCommonJs
+        [`limina.config.${extension}`]: isCommonJs
           ? 'const { policy } = require("./policy.cjs"); module.exports = { pipelines: { [policy]: [] } };'
           : 'import { policy } from "./policy.mjs"; export default {pipelines: { [policy]: [] }};',
-      );
-      const loaderUrl = new URL('../config/loader.ts', import.meta.url).href;
-      const require = createRequire(import.meta.url);
-      f.write(
-        'runner.mjs',
-        `import {loadConfig} from ${JSON.stringify(loaderUrl)};
-const options = ${JSON.stringify({ configPath: f.file(`limina.config.${extension}`), configLoader: loader })};
+        'runner.mjs': `import {loadConfig} from ${JSON.stringify(moduleUrl('config/loader'))};
+const options = ${JSON.stringify({ configPath: workspace.file(`limina.config.${extension}`), configLoader: loader })};
 const config=await loadConfig(options);
 console.log(JSON.stringify([config.pipelines,Object.isFrozen(config.pipelines)]));`,
-      );
+      });
       const evaluate = (policy: string) => {
         const output = execFileSync(
           process.execPath,
-          [
-            '--import',
-            pathToFileURL(require.resolve('tsx')).href,
-            f.file('runner.mjs'),
-          ],
+          ['--import', tsxImportUrl(), workspace.file('runner.mjs')],
           {
             encoding: 'utf8',
             env: { ...process.env, LIMINA_CACHE_TEST_POLICY: policy },
@@ -707,8 +793,8 @@ console.log(JSON.stringify([config.pipelines,Object.isFrozen(config.pipelines)])
       };
       expect(evaluate('first')).toEqual([{ first: [] }, true]);
       expect(evaluate('second')).toEqual([{ second: [] }, true]);
-      rmSync(f.file(`policy.${extension}`));
-      f.write(
+      rmSync(workspace.file(`policy.${extension}`));
+      workspace.write(
         `limina.config.${extension}`,
         isCommonJs ? 'module.exports = {};' : 'export default {};',
       );
@@ -793,27 +879,18 @@ console.log(JSON.stringify([config.pipelines,Object.isFrozen(config.pipelines)])
   it.each([false, true])(
     'keeps a legal continuing callback cold without overwriting a prior pure-data model (force: %s)',
     async (forceAnalysisCache) => {
-      const f = fixture();
-      const store = new AnalysisCacheStore({
-        namespace: createLiminaArtifactNamespace({
-          rootDir: f.root,
-          generation: 0,
-        }),
-        configPath: f.config.configPath,
-        identity: 'unused',
-      });
+      const workspace = fixture();
       const seed = new LiminaPreflightManager({
-        config: f.config,
+        config: workspace.config,
         analysisCache: true,
       });
       await seed.ensureGeneratedGraph();
       await seed.publishAnalysisCache();
       seed.dispose();
-      const bytes = readFileSync(store.path);
-      const modified = statSync(store.path).mtimeMs;
+      const expectStoreUnchanged = workspace.captureStore();
       let environment = 'node';
       const config = {
-        ...f.config,
+        ...workspace.config,
         package: {
           entries: [
             {
@@ -856,8 +933,7 @@ console.log(JSON.stringify([config.pipelines,Object.isFrozen(config.pipelines)])
               count: 1,
             }),
           );
-          expect(readFileSync(store.path)).toEqual(bytes);
-          expect(statSync(store.path).mtimeMs).toBe(modified);
+          expectStoreUnchanged();
         } finally {
           manager.dispose();
         }
@@ -865,30 +941,6 @@ console.log(JSON.stringify([config.pipelines,Object.isFrozen(config.pipelines)])
     },
   );
 });
-
-interface GraphRunResult {
-  ambiguities: { sourceConfigPath: string; checkers: string[] }[];
-  graph: {
-    manifest: GeneratedTsconfigGraphManifest;
-    ownershipPlan: CheckerOwnershipPlan;
-    edges: GeneratedDependencyEdge[];
-  };
-  events: AnalysisMetricMeasurement[];
-  isPassed: boolean;
-}
-
-interface ProfiledGraphRunResult extends GraphRunResult {
-  profile: AnalysisProfile;
-}
-
-function cacheCount(result: GraphRunResult, kind: string): number {
-  return result.events.find((event) => event.kind === kind)?.count ?? 0;
-}
-
-function expectRestoredFacts(result: GraphRunResult): void {
-  expect(cacheCount(result, 'restoredContexts')).toBeGreaterThan(0);
-  expect(cacheCount(result, 'graphBuilds')).toBeGreaterThan(0);
-}
 
 function moduleProjectionResolverCalls(profile: AnalysisProfile): number {
   return profile.metrics
@@ -907,27 +959,28 @@ const moduleProjectionDiskHit = expect.objectContaining({
 
 it('restores generated module resolutions from disk until a resolver input changes', () => {
   const manifest = 'node_modules/dep/package.json';
-  const f = fixture({
+  const workspace = fixture({
     ...defaultFixtureFiles,
     'src/a.ts': "export { value } from 'dep';",
     [manifest]: '{"name":"dep","types":"index.d.ts","version":"1.0.0"}',
     'node_modules/dep/index.d.ts': 'export declare const value: 1;',
   });
-  const profiledRun =
-    'console.log(JSON.stringify(await profileGraph({materialize:true})));';
-  const cold = f.execute<ProfiledGraphRunResult>(profiledRun);
+  const cold = workspace.profileGraph({ materialize: true });
   expect(moduleProjectionResolverCalls(cold.profile)).toBeGreaterThan(0);
   expect(cold.profile.decisions).not.toContainEqual(moduleProjectionDiskHit);
-  const warm = f.execute<ProfiledGraphRunResult>(profiledRun);
+  const warm = workspace.profileGraph({ materialize: true });
   expect(warm.graph.manifest).toEqual(cold.graph.manifest);
   expect(moduleProjectionResolverCalls(warm.profile)).toBe(0);
   expect(warm.profile.decisions).toContainEqual(moduleProjectionDiskHit);
 
-  const stamp = statSync(f.file(manifest));
-  f.write(manifest, '{"name":"dep","types":"index.d.ts","version":"1.0.1"}');
-  utimesSync(f.file(manifest), stamp.atime, stamp.mtime);
+  const stamp = statSync(workspace.file(manifest));
+  workspace.write(
+    manifest,
+    '{"name":"dep","types":"index.d.ts","version":"1.0.1"}',
+  );
+  utimesSync(workspace.file(manifest), stamp.atime, stamp.mtime);
 
-  const changed = f.execute<ProfiledGraphRunResult>(profiledRun);
+  const changed = workspace.profileGraph({ materialize: true });
   expect(changed.graph.manifest).toEqual(cold.graph.manifest);
   expect(moduleProjectionResolverCalls(changed.profile)).toBeGreaterThan(0);
   expect(changed.profile.decisions).not.toContainEqual(moduleProjectionDiskHit);
@@ -950,15 +1003,15 @@ it('restores source and both generated outputs after a managed artifact build', 
     types: [],
     strict: true,
   };
-  const project = (file: string, outputDirectory: string) =>
+  const projectConfig = (sourceFile: string, outputDirectory: string) =>
     JSON.stringify({
       compilerOptions,
-      files: [file],
+      files: [sourceFile],
       liminaOptions: {
         outputs: { target: 'ES2020', rootDir: 'src', outDir: outputDirectory },
       },
     });
-  const f = fixture({
+  const workspace = fixture({
     'package.json': JSON.stringify({
       name: 'fixture',
       private: true,
@@ -974,8 +1027,8 @@ it('restores source and both generated outputs after a managed artifact build', 
         { path: './tsconfig.provider.json' },
       ],
     }),
-    'tsconfig.app.json': project('src/app.ts', 'out/app'),
-    'tsconfig.provider.json': project('src/model.d.ts', 'out/provider'),
+    'tsconfig.app.json': projectConfig('src/app.ts', 'out/app'),
+    'tsconfig.provider.json': projectConfig('src/model.d.ts', 'out/provider'),
     'src/app.ts':
       'import type { Managed } from "./model.js";\nimport type { Outside } from "outside-model";\nexport type Answer = [Managed, Outside];\n',
     'src/model.d.ts': 'export type Managed = 1;\n',
@@ -983,36 +1036,33 @@ it('restores source and both generated outputs after a managed artifact build', 
       '{"name":"outside-model","type":"module","types":"./index.d.ts"}',
     'node_modules/outside-model/index.d.ts': 'export type Outside = 1;\n',
   });
-  const resolver = createRequire(import.meta.url);
   symlinkSync(
-    path.dirname(resolver.resolve('typescript/package.json')),
-    f.file('node_modules/typescript'),
+    path.dirname(moduleRequire.resolve('typescript/package.json')),
+    workspace.file('node_modules/typescript'),
     'junction',
   );
-  const profiledRun =
-    'console.log(JSON.stringify(await profileGraph({materialize:true})));';
-  const cold = f.execute<ProfiledGraphRunResult>(profiledRun);
+  const cold = workspace.profileGraph({ materialize: true });
   expect(moduleProjectionResolverCalls(cold.profile)).toBeGreaterThan(0);
 
   execFileSync(
     process.execPath,
     [
       '--import',
-      pathToFileURL(resolver.resolve('tsx')).href,
+      tsxImportUrl(),
       fileURLToPath(new URL('../cli.ts', import.meta.url)),
       'build',
       'tsconfig.app.json',
     ],
-    { cwd: f.root, encoding: 'utf8' },
+    { cwd: workspace.root, encoding: 'utf8' },
   );
-  const declaration = f.file('out/app/app.d.ts');
+  const declaration = workspace.file('out/app/app.d.ts');
   const emitted = readFileSync(declaration, 'utf8');
   expect(emitted).toContain('export type Answer = [Managed, Outside];');
-  expect(readFileSync(f.file('out/provider/model.d.ts'), 'utf8')).toBe(
+  expect(readFileSync(workspace.file('out/provider/model.d.ts'), 'utf8')).toBe(
     'export type Managed = 1;\n',
   );
 
-  const { profile } = f.execute<ProfiledGraphRunResult>(profiledRun);
+  const { profile } = workspace.profileGraph({ materialize: true });
   const contextRoles = new Map(
     profile.contexts.map(({ id, role }) => [id, role]),
   );
@@ -1054,8 +1104,6 @@ it('restores source and both generated outputs after a managed artifact build', 
 });
 
 describe('persistent Native conditional self-references', () => {
-  const profiledRun =
-    'console.log(JSON.stringify(await profileGraph({materialize:true})));';
   const consumerAdoption = expect.objectContaining({
     layer: 'native-context',
     stage: 'adoption',
@@ -1065,15 +1113,15 @@ describe('persistent Native conditional self-references', () => {
   });
 
   function expectMaterializedReferences(
-    f: ReturnType<typeof fixture>,
+    workspace: FullCacheFixture,
     modes: readonly ConditionalReferenceMode[],
   ): void {
-    const manifest = JSON.parse(
-      readFileSync(f.file('.limina/manifest.json'), 'utf8'),
-    ) as GeneratedTsconfigGraphManifest;
+    const manifest = workspace.readJson<GeneratedTsconfigGraphManifest>(
+      '.limina/manifest.json',
+    );
     const mapping = manifest.checkers.tsc!.sourceToDts;
     const references = (source: string) => {
-      const config = f.file(mapping[source]!);
+      const config = workspace.file(mapping[source]!);
       const parsed = ts.getParsedCommandLineOfConfigFile(
         config,
         {},
@@ -1088,12 +1136,14 @@ describe('persistent Native conditional self-references', () => {
       )!;
       expect(parsed.errors).toEqual([]);
       return (parsed.projectReferences ?? [])
-        .map(({ path }) => normalizeAbsolutePath(path))
+        .map(({ path: referencePath }) => normalizeAbsolutePath(referencePath))
         .sort(compareCodeUnits);
     };
     expect(references('app/tsconfig.json')).toEqual(
       modes
-        .map((mode) => f.file(mapping[conditionalProviders[mode].config]!))
+        .map((mode) =>
+          workspace.file(mapping[conditionalProviders[mode].config]!),
+        )
         .sort(compareCodeUnits),
     );
     for (const { config } of Object.values(conditionalProviders)) {
@@ -1103,103 +1153,82 @@ describe('persistent Native conditional self-references', () => {
 
   it('restores both conditional self-reference occurrences to erased generated configs', () => {
     const modes = ['require', 'import'] as const;
-    const f = fixture(conditionalReferenceFiles(modes));
-    const cold = f.execute<ProfiledGraphRunResult>(profiledRun);
-    expectConditionalReferenceEdges(cold.graph.edges, f.file, modes);
-    expectMaterializedReferences(f, modes);
+    const workspace = fixture(conditionalReferenceFiles(modes));
+    const cold = workspace.profileGraph({ materialize: true });
+    expectConditionalReferenceEdges(cold.graph.edges, workspace.file, modes);
+    expectMaterializedReferences(workspace, modes);
 
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
-    expect(statSync(store.path).isFile()).toBe(true);
-    rmSync(f.file('.limina/tsconfig'), { recursive: true });
-    rmSync(f.file('.limina/manifest.json'));
+    expect(statSync(workspace.store().path).isFile()).toBe(true);
+    rmSync(workspace.file('.limina/tsconfig'), { recursive: true });
+    rmSync(workspace.file('.limina/manifest.json'));
 
-    const warm = f.execute<ProfiledGraphRunResult>(profiledRun);
+    const warm = workspace.profileGraph({ materialize: true });
     expect(warm.profile.decisions).toContainEqual(consumerAdoption);
-    expect(warm.events).toContainEqual(
-      expect.objectContaining({ kind: 'semanticPrograms', count: 0 }),
-    );
-    expectConditionalReferenceEdges(warm.graph.edges, f.file, modes);
-    expectMaterializedReferences(f, modes);
+    expectZeroSemanticProgramsEvent(warm);
+    expectConditionalReferenceEdges(warm.graph.edges, workspace.file, modes);
+    expectMaterializedReferences(workspace, modes);
   }, 60_000);
 
   it('rebuilds a consumer when its conditional self-reference switches resolution mode', () => {
-    const f = fixture(conditionalReferenceFiles(['require']));
-    const cold = f.execute<ProfiledGraphRunResult>(profiledRun);
-    expectConditionalReferenceEdges(cold.graph.edges, f.file, ['require']);
-    expectMaterializedReferences(f, ['require']);
+    const workspace = fixture(conditionalReferenceFiles(['require']));
+    const cold = workspace.profileGraph({ materialize: true });
+    expectConditionalReferenceEdges(cold.graph.edges, workspace.file, [
+      'require',
+    ]);
+    expectMaterializedReferences(workspace, ['require']);
 
-    f.write(
+    workspace.write(
       'app/index.ts',
       conditionalReferenceFiles(['import'])['app/index.ts']!,
     );
-    const changed = f.execute<ProfiledGraphRunResult>(profiledRun);
+    const changed = workspace.profileGraph({ materialize: true });
     expect(changed.profile.decisions).not.toContainEqual(consumerAdoption);
     expect(changed.events).toContainEqual(
       expect.objectContaining({
         name: 'analysis-cache',
         kind: 'context-rebuilt',
         provider: 'typescript',
-        context: f.file('app/tsconfig.json'),
+        context: workspace.file('app/tsconfig.json'),
       }),
     );
     expect(cacheCount(changed, 'semanticPrograms')).toBeGreaterThan(0);
-    expectConditionalReferenceEdges(changed.graph.edges, f.file, ['import']);
-    expectMaterializedReferences(f, ['import']);
+    expectConditionalReferenceEdges(changed.graph.edges, workspace.file, [
+      'import',
+    ]);
+    expectMaterializedReferences(workspace, ['import']);
   }, 60_000);
 });
 
 it('revalidates the containing scope when a manifest shadows and releases a source subtree', () => {
-  const f = fixture();
-  rmSync(f.file('package-lock.json'));
-  f.write(
-    'limina.config.mjs',
-    'export default {scope:{regions:{extendNestedPackageScopes:true},checkers:{tsc:{include:["**/tsconfig.json"]}}}};',
-  );
-  f.write('src/inner/index.ts', 'export const inner = 1;');
-  const run = 'console.log(JSON.stringify(await runCache()));';
-  const seed = f.execute<GraphRunResult>(run);
-  expectRestoredFacts(f.execute<GraphRunResult>(run));
-  f.write('src/inner/package.json', '{}');
-  expect(() => f.execute<GraphRunResult>(run)).toThrow(
+  const workspace = fixture();
+  rmSync(workspace.file('package-lock.json'));
+  workspace.writeFiles({
+    'limina.config.mjs':
+      'export default {scope:{regions:{extendNestedPackageScopes:true},checkers:{tsc:{include:["**/tsconfig.json"]}}}};',
+    'src/inner/index.ts': 'export const inner = 1;',
+  });
+  const seed = workspace.runCache();
+  expectRestoredFacts(workspace.runCache());
+  workspace.write('src/inner/package.json', '{}');
+  expect(() => workspace.runCache()).toThrow(
     /crosses its nearest package.json scope/u,
   );
   const options = { module: 'NodeNext', noLib: true, types: [] };
-  f.write(
-    'tsconfig.json',
-    JSON.stringify({
-      compilerOptions: options,
-      files: ['src/a.ts', 'src/value.d.ts'],
-    }),
-  );
-  f.write(
-    'src/inner/tsconfig.json',
-    JSON.stringify({ compilerOptions: options, files: ['index.ts'] }),
-  );
-  const profiled = 'console.log(JSON.stringify(await profileGraph()));';
-  const warm = f.execute<ProfiledGraphRunResult>(profiled);
-  const cold = f.execute<GraphRunResult>(
-    'console.log(JSON.stringify(await runCache({cache:false})));',
-  );
-  expect(graphMeaning(warm.graph)).toEqual(graphMeaning(cold.graph));
-  const store = new AnalysisCacheStore({
-    namespace: createLiminaArtifactNamespace({
-      rootDir: f.root,
-      generation: 0,
-    }),
-    configPath: f.config.configPath,
-    identity: 'unused',
+  workspace.writeJson('tsconfig.json', {
+    compilerOptions: options,
+    files: ['src/a.ts', 'src/value.d.ts'],
   });
-  const bindings = readStoredAnalysisSnapshot(store.path).header.packageScopes;
-  expect(bindings.configs[f.file('src/inner/tsconfig.json')]).toEqual({
+  workspace.writeJson('src/inner/tsconfig.json', {
+    compilerOptions: options,
+    files: ['index.ts'],
+  });
+  const warm = workspace.profileGraph();
+  const cold = workspace.runCache({ cache: false });
+  expect(graphMeaning(warm.graph)).toEqual(graphMeaning(cold.graph));
+  const bindings = workspace.readSnapshot().header.packageScopes;
+  expect(bindings.configs[workspace.file('src/inner/tsconfig.json')]).toEqual({
     role: 'source',
-    scope: f.file('src/inner/package.json'),
+    scope: workspace.file('src/inner/package.json'),
   });
   const invalidation = (profile: AnalysisProfile) =>
     profile.decisions
@@ -1210,11 +1239,12 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
           decision.outcome === 'rejected',
       )
       .map(({ subject, causes }) => [subject, causes?.[0].code]);
+  const expectedInvalidations = [
+    ['tsconfig.json', 'package-scope-containing-boundary-changed'],
+    ['src/inner/tsconfig.json', 'package-scope-binding-changed'],
+  ];
   expect(invalidation(warm.profile)).toEqual(
-    expect.arrayContaining([
-      ['tsconfig.json', 'package-scope-containing-boundary-changed'],
-      ['src/inner/tsconfig.json', 'package-scope-binding-changed'],
-    ]),
+    expect.arrayContaining(expectedInvalidations),
   );
   const innerProject = warm.profile.projects.find(
     (project) => project.path === 'src/inner/tsconfig.json',
@@ -1232,144 +1262,124 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
       kind: 'counter',
       unit: 'items',
     });
-  rmSync(f.file('src/inner/package.json'));
-  rmSync(f.file('src/inner/tsconfig.json'));
-  f.write(
-    'tsconfig.json',
-    JSON.stringify({ compilerOptions: options, include: ['src/**/*'] }),
-  );
-  const reflow = f.execute<ProfiledGraphRunResult>(profiled);
+  rmSync(workspace.file('src/inner/package.json'));
+  rmSync(workspace.file('src/inner/tsconfig.json'));
+  workspace.writeJson('tsconfig.json', {
+    compilerOptions: options,
+    include: ['src/**/*'],
+  });
+  const reflow = workspace.profileGraph();
   expect(invalidation(reflow.profile)).toEqual(
-    expect.arrayContaining([
-      ['tsconfig.json', 'package-scope-containing-boundary-changed'],
-      ['src/inner/tsconfig.json', 'package-scope-binding-changed'],
-    ]),
+    expect.arrayContaining(expectedInvalidations),
   );
-  expect(reflow.profile.projects.map(({ path }) => path)).not.toContain(
+  expect(reflow.profile.projects.map(({ path: p }) => p)).not.toContain(
     'src/inner/tsconfig.json',
   );
   expect(reflow.graph.edges).toEqual(seed.graph.edges);
-  const clean = f.execute<GraphRunResult>(
-    'console.log(JSON.stringify(await runCache({cache:false})));',
-  );
+  const clean = workspace.runCache({ cache: false });
   expect(graphMeaning(reflow.graph)).toEqual(graphMeaning(clean.graph));
   expect(
-    readStoredAnalysisSnapshot(store.path).header.packageScopes.manifests[
-      f.file('src/inner/package.json')
+    workspace.readSnapshot().header.packageScopes.manifests[
+      workspace.file('src/inner/package.json')
     ],
   ).toBeUndefined();
 }, 60_000);
 
 function solutionRetirementFixture() {
-  const f = fixture();
+  const workspace = fixture();
   const leaf = 'retired/tsconfig.leaf.json';
   const active = 'active/tsconfig.leaf.json';
   const compilerOptions = { noLib: true, types: [], module: 'NodeNext' };
-  const setSolution = (paths: string[]) =>
-    f.write(
-      'tsconfig.json',
-      JSON.stringify({
-        files: [],
-        references: paths.map((path) => ({ path })),
-      }),
-    );
   const setActive = (base?: string) =>
-    f.write(
-      active,
-      JSON.stringify({
-        ...(base !== undefined && { extends: `../${base}` }),
-        compilerOptions,
-        files: ['entry.ts', 'value.ts'],
-      }),
-    );
+    workspace.writeJson(active, {
+      ...(base !== undefined && { extends: `../${base}` }),
+      compilerOptions,
+      files: ['entry.ts', 'value.ts'],
+    });
   const setLeaf = (isStrict: boolean) =>
-    f.write(
-      leaf,
-      JSON.stringify({
-        compilerOptions: { ...compilerOptions, strict: isStrict },
-        files: ['value.ts'],
-      }),
-    );
+    workspace.writeJson(leaf, {
+      compilerOptions: { ...compilerOptions, strict: isStrict },
+      files: ['value.ts'],
+    });
   setLeaf(false);
-  f.write('retired/value.ts', 'export const retired = 1;');
-  f.write('active/value.ts', 'export const active = 1;');
-  f.write('active/entry.ts', 'export { active } from "./value.js";');
-  const run = () =>
-    f.execute<GraphRunResult>('console.log(JSON.stringify(await runCache()));');
-  const store = new AnalysisCacheStore({
-    namespace: createLiminaArtifactNamespace({
-      rootDir: f.root,
-      generation: 0,
-    }),
-    configPath: f.config.configPath,
-    identity: 'unused',
+  workspace.writeFiles({
+    'retired/value.ts': 'export const retired = 1;',
+    'active/value.ts': 'export const active = 1;',
+    'active/entry.ts': 'export { active } from "./value.js";',
   });
-  return { ...f, active, leaf, run, setActive, setLeaf, setSolution, store };
+  return {
+    ...workspace,
+    active,
+    leaf,
+    setActive,
+    setLeaf,
+    store: workspace.store(),
+  };
 }
 
 describe('retirement of graph config inputs', () => {
   it.each(['solution leaf', 'extends ancestor'] as const)(
     'reuses analysis facts when an unconsumed %s changes',
     (kind) => {
-      const f = solutionRetirementFixture();
+      const workspace = solutionRetirementFixture();
       const ancestor = '00-config/base.json';
-      const retiredPath = kind === 'solution leaf' ? f.leaf : ancestor;
+      const retiredPath = kind === 'solution leaf' ? workspace.leaf : ancestor;
       const setAncestor = (isStrict: boolean) =>
-        f.write(
-          ancestor,
-          JSON.stringify({ compilerOptions: { strict: isStrict } }),
-        );
+        workspace.writeJson(ancestor, {
+          compilerOptions: { strict: isStrict },
+        });
       setAncestor(false);
-      f.setActive(kind === 'extends ancestor' ? ancestor : undefined);
-      f.setSolution(kind === 'solution leaf' ? [f.active, f.leaf] : [f.active]);
-      f.run();
-      const cold = readStoredAnalysisSnapshot(f.store.path);
+      workspace.setActive(kind === 'extends ancestor' ? ancestor : undefined);
+      workspace.writeSolution(
+        kind === 'solution leaf'
+          ? [workspace.active, workspace.leaf]
+          : [workspace.active],
+      );
+      workspace.runCache();
+      const cold = readStoredAnalysisSnapshot(workspace.store.path);
       const receipt = JSON.stringify([
         'physical',
         'config-mtime',
-        f.file(retiredPath),
+        workspace.file(retiredPath),
       ]);
       expect(cold.inputs[receipt]).toBeDefined();
 
-      if (kind === 'solution leaf') f.setSolution([f.active]);
-      else f.setActive();
-      const current = f.run();
-      const index = readFileSync(f.store.path);
-      const stored = readStoredAnalysisSnapshot(f.store.path);
+      if (kind === 'solution leaf') workspace.writeSolution([workspace.active]);
+      else workspace.setActive();
+      const current = workspace.runCache();
+      const index = readFileSync(workspace.store.path);
+      const stored = readStoredAnalysisSnapshot(workspace.store.path);
 
-      if (kind === 'solution leaf') f.setLeaf(true);
+      if (kind === 'solution leaf') workspace.setLeaf(true);
       else setAncestor(true);
-      const restored = f.run();
+      const restored = workspace.runCache();
       expectRestoredFacts(restored);
       expect(cacheCount(restored, 'semanticPrograms')).toBe(0);
       expect(cacheCount(restored, 'resolverCalls')).toBe(0);
       expect(
-        restored.events.find(({ kind }) => kind === 'resolvedConfigParses')
-          ?.count,
+        restored.events.find(
+          ({ kind: eventKind }) => eventKind === 'resolvedConfigParses',
+        )?.count,
       ).toBeLessThanOrEqual(2);
       expect(graphMeaning(restored.graph)).toEqual(graphMeaning(current.graph));
-      expect(readFileSync(f.store.path)).toEqual(index);
+      expect(readFileSync(workspace.store.path)).toEqual(index);
       expect(stored.inputs[receipt]).toBeUndefined();
     },
   );
 
   it('keeps a retired leaf live through extends and resolves its ownership when it re-enters the solution', () => {
-    const f = solutionRetirementFixture();
-    f.setActive(f.leaf);
-    f.setSolution([f.active, f.leaf]);
-    const cold = f.run();
-    expect(
-      cold.events.find(({ kind }) => kind === 'resolverCalls')?.count,
-    ).toBeGreaterThan(0);
+    const workspace = solutionRetirementFixture();
+    workspace.setActive(workspace.leaf);
+    workspace.writeSolution([workspace.active, workspace.leaf]);
+    const cold = workspace.runCache();
+    expect(cacheCount(cold, 'resolverCalls')).toBeGreaterThan(0);
 
-    f.setSolution([f.active]);
-    const retired = f.run();
-    expect(
-      retired.events.find(({ kind }) => kind === 'resolverCalls')?.count,
-    ).toBe(0);
+    workspace.writeSolution([workspace.active]);
+    const retired = workspace.runCache();
+    expect(cacheCount(retired, 'resolverCalls')).toBe(0);
 
-    f.setLeaf(true);
-    const changed = f.run();
+    workspace.setLeaf(true);
+    const changed = workspace.runCache();
     expect(changed.events).toContainEqual(
       expect.objectContaining({ kind: 'graphBuilds', count: 1 }),
     );
@@ -1377,15 +1387,15 @@ describe('retirement of graph config inputs', () => {
       expect.objectContaining({ kind: 'ownershipResolutions', count: 1 }),
     );
 
-    f.setSolution([f.active, f.leaf]);
-    const reentered = f.run();
+    workspace.writeSolution([workspace.active, workspace.leaf]);
+    const reentered = workspace.runCache();
     expect(cacheCount(reentered, 'ownershipResolutions')).toBe(2);
     expect(reentered.graph.manifest).toEqual(cold.graph.manifest);
   });
 });
 
 function frameworkBindingFixture(checker: 'astro' | 'svelte-check') {
-  const f = fixture();
+  const workspace = fixture();
   const packages: [string, string][] =
     checker === 'astro'
       ? [
@@ -1406,7 +1416,7 @@ function frameworkBindingFixture(checker: 'astro' | 'svelte-check') {
       `../../node_modules/${installed}`,
       import.meta.url,
     );
-    const target = f.file('node_modules', name);
+    const target = workspace.file('node_modules', name);
     mkdirSync(path.dirname(target), { recursive: true });
     symlinkSync(
       realpathSync.native(fileURLToPath(installedPackage)),
@@ -1417,34 +1427,20 @@ function frameworkBindingFixture(checker: 'astro' | 'svelte-check') {
   if (checker === 'astro') {
     const versions = Object.fromEntries(
       dependencies.map(([name]) => {
-        const manifest = JSON.parse(
-          readFileSync(f.file('node_modules', name, 'package.json'), 'utf8'),
-        ) as { version: string };
+        const manifest = workspace.readJson<{ version: string }>(
+          `node_modules/${name}/package.json`,
+        );
         return [name, manifest.version] as const;
       }),
     );
-    f.write(
-      'package.json',
-      JSON.stringify({
-        name: 'fixture',
-        private: true,
-        type: 'commonjs',
-        packageManager: 'npm@11.6.1',
-        devDependencies: versions,
-      }),
-    );
+    workspace.writeJson('package.json', {
+      name: 'fixture',
+      private: true,
+      type: 'commonjs',
+      packageManager: 'npm@11.6.1',
+      devDependencies: versions,
+    });
   }
-  f.write(
-    'limina.config.mjs',
-    `export default {scope:{source:{include:["provider/src/**/*","consumer/src/**/*"]},checkers:{tsc:{include:["provider/tsconfig.json"]},"${checker}":{include:["consumer/tsconfig.json"]}}}};`,
-  );
-  f.write(
-    'tsconfig.json',
-    JSON.stringify({
-      files: [],
-      references: [{ path: './provider' }, { path: './consumer' }],
-    }),
-  );
   const compilerOptions = {
     composite: true,
     declaration: true,
@@ -1453,116 +1449,89 @@ function frameworkBindingFixture(checker: 'astro' | 'svelte-check') {
     module: 'ESNext',
     moduleResolution: 'Bundler',
   };
-  f.write(
-    'provider/tsconfig.json',
-    JSON.stringify({ compilerOptions, files: ['src/value.ts'] }),
-  );
-  f.write(
-    'consumer/tsconfig.json',
-    JSON.stringify({ compilerOptions, include: ['src/**/*'] }),
-  );
-  f.write('provider/src/value.ts', 'export const value = 1;');
-  f.write('consumer/src/local.ts', 'export const local = 1;');
   const imports =
     'import { value } from "../../provider/src/value.js"; import { local } from "./local.js";';
-  if (checker === 'astro')
-    f.write(
-      'consumer/src/App.astro',
-      `---\n${imports}\n---\n<p>{value + local}</p>`,
-    );
-  else
-    f.write(
-      'consumer/src/App.svelte',
-      `<script lang="ts">${imports}</script><p>{value + local}</p>`,
-    );
-  return f;
+  workspace.writeSolution(['./provider', './consumer']);
+  workspace.writeFiles({
+    'limina.config.mjs': `export default {scope:{source:{include:["provider/src/**/*","consumer/src/**/*"]},checkers:{tsc:{include:["provider/tsconfig.json"]},"${checker}":{include:["consumer/tsconfig.json"]}}}};`,
+    'provider/tsconfig.json': JSON.stringify({
+      compilerOptions,
+      files: ['src/value.ts'],
+    }),
+    'consumer/tsconfig.json': JSON.stringify({
+      compilerOptions,
+      include: ['src/**/*'],
+    }),
+    'provider/src/value.ts': 'export const value = 1;',
+    'consumer/src/local.ts': 'export const local = 1;',
+    ...(checker === 'astro'
+      ? {
+          'consumer/src/App.astro': `---\n${imports}\n---\n<p>{value + local}</p>`,
+        }
+      : {
+          'consumer/src/App.svelte': `<script lang="ts">${imports}</script><p>{value + local}</p>`,
+        }),
+  });
+  return workspace;
 }
 
 describe('framework graph binding', () => {
   it('recomputes live source authority before restoring facts across a TypeScript to Svelte change', () => {
-    const f = frameworkBindingFixture('svelte-check');
-    f.write(
+    const workspace = frameworkBindingFixture('svelte-check');
+    workspace.write(
       'limina.config.mjs',
       'export default {scope:{source:{include:["provider/src/**/*","consumer/src/**/*"]}}};',
     );
     const setInclude = (include: string[]) =>
-      f.write(
-        'consumer/tsconfig.json',
-        JSON.stringify({
-          compilerOptions: {
-            composite: true,
-            declaration: true,
-            noLib: true,
-            types: [],
-            module: 'ESNext',
-            moduleResolution: 'Bundler',
-          },
-          include,
-        }),
-      );
-    const run = () =>
-      f.execute<ProfiledGraphRunResult>(
-        'console.log(JSON.stringify(await profileGraph({})));',
-      );
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
+      workspace.updateJson('consumer/tsconfig.json', (current) => {
+        current.include = include;
+      });
     const authority = () =>
-      readStoredAnalysisSnapshot(store.path).sourceConfigs[
-        f.file('consumer/tsconfig.json')
+      workspace.readSnapshot().sourceConfigs[
+        workspace.file('consumer/tsconfig.json')
       ]?.authority;
     const authorityDecisions = (result: ProfiledGraphRunResult) =>
       result.profile.decisions.filter(
         ({ layer }) => layer === 'source-config-authority',
       );
+    const authorityChangedRejection = expect.objectContaining({
+      stage: 'admission',
+      outcome: 'rejected',
+      causes: [{ code: 'semantic-authority-changed' }],
+    });
 
     setInclude(['src/**/*.ts']);
-    const cold = run();
+    const cold = workspace.profileGraph();
     expect(authority()).toMatchObject({
       family: 'typescript',
       provider: 'native-typescript',
     });
     expect(cacheCount(cold, 'semanticPrograms')).toBeGreaterThan(0);
     setInclude(['src/**/*.ts', 'src/**/*.svelte']);
-    const changed = run();
+    const changed = workspace.profileGraph();
     expect(authority()).toMatchObject({ family: 'svelte', provider: 'svelte' });
     expect(authorityDecisions(changed)).toContainEqual(
-      expect.objectContaining({
-        stage: 'admission',
-        outcome: 'rejected',
-        causes: [{ code: 'semantic-authority-changed' }],
-      }),
+      authorityChangedRejection,
     );
     expect(cacheCount(changed, 'semanticPrograms')).toBeGreaterThan(0);
-    const warm = run();
+    const warm = workspace.profileGraph();
     expect(authority()).toMatchObject({ family: 'svelte', provider: 'svelte' });
     expect(authorityDecisions(warm)).not.toContainEqual(
-      expect.objectContaining({
-        stage: 'admission',
-        outcome: 'rejected',
-        causes: [{ code: 'semantic-authority-changed' }],
-      }),
+      authorityChangedRejection,
     );
     expectRestoredFacts(warm);
   }, 60_000);
 
   it('recomputes framework scheduling when the materialized manifest is corrupted', () => {
-    const f = frameworkBindingFixture('svelte-check');
-    const run =
-      'console.log(JSON.stringify(await runCache({materialize:true})));';
-    const initial = f.execute<GraphRunResult>(run);
-    const manifest = f.file('.limina', 'manifest.json');
+    const workspace = frameworkBindingFixture('svelte-check');
+    const initial = workspace.runCache({ materialize: true });
+    const manifest = workspace.file('.limina', 'manifest.json');
     const initialManifest = readFileSync(manifest);
     expect(initial.graph.edges).toContainEqual(
       expect.objectContaining({
         kind: 'framework-schedule',
-        fromConfigPath: f.file('consumer/tsconfig.json'),
-        toConfigPath: f.file('provider/tsconfig.json'),
+        fromConfigPath: workspace.file('consumer/tsconfig.json'),
+        toConfigPath: workspace.file('provider/tsconfig.json'),
         importedSpecifier: '../../provider/src/value.js',
       }),
     );
@@ -1573,52 +1542,39 @@ describe('framework graph binding', () => {
     expect(schedule).toBeDefined();
     schedule!.importedSpecifier = './incorrect-dependency.js';
     writeFileSync(manifest, JSON.stringify(edited));
-    const rebuilt = f.execute<GraphRunResult>(run);
-    expectRestoredFacts(rebuilt);
-    expect(graphMeaning(rebuilt.graph)).toEqual(graphMeaning(initial.graph));
-    expect(readFileSync(manifest)).toEqual(initialManifest);
-    const restored = f.execute<GraphRunResult>(run);
-    expectRestoredFacts(restored);
-    expect(graphMeaning(restored.graph)).toEqual(graphMeaning(initial.graph));
-    expect(readFileSync(manifest)).toEqual(initialManifest);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = workspace.runCache({ materialize: true });
+      expectRestoredFacts(result);
+      expect(graphMeaning(result.graph)).toEqual(graphMeaning(initial.graph));
+      expect(readFileSync(manifest)).toEqual(initialManifest);
+    }
   }, 60_000);
 
   it('exports from a fresh process after Astro graph checking observes another compiler boundary', () => {
-    const f = frameworkBindingFixture('astro');
-    const prepared = f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache({materialize:true, check:true})));',
-    );
+    const workspace = frameworkBindingFixture('astro');
+    const prepared = workspace.runCache({ materialize: true, check: true });
     expect(prepared.isPassed).toBe(true);
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
-    const original = readFileSync(store.path);
-    const runner = new URL('../graph-check/runner.ts', import.meta.url).href;
+    const storePath = workspace.store().path;
+    const original = readFileSync(storePath);
     const exportGraph = (analysisCache: boolean | 'read-only') =>
-      f.execute(`
-const config=await loadConfig({configPath:${JSON.stringify(f.config.configPath)}});
-const {runGraphExportImpl}=await import(${JSON.stringify(runner)});
+      workspace.execute(`
+const config=await loadConfig({configPath:${JSON.stringify(workspace.config.configPath)}});
+const {runGraphExportImpl}=await import(${JSON.stringify(moduleUrl('graph-check/runner'))});
 const preflight=new LiminaPreflightManager({config,analysisCache:${JSON.stringify(analysisCache)}});
 try { console.log(JSON.stringify(await runGraphExportImpl(config, { preflight, view: 'all' }))); }
 finally { preflight.dispose(); }
 `);
     expect(exportGraph('read-only')).toEqual(exportGraph(false));
-    expect(readFileSync(store.path)).toEqual(original);
+    expect(readFileSync(storePath)).toEqual(original);
   }, 120_000);
 });
 
 describe('persistent analysis facts and publication', () => {
   it('binds the live producer receipt separately from ordinary analysis facts', () => {
-    const f = fixture();
-    f.write('src/a.ts', 'export const value = 1;');
-    f.write(
-      'src/globals.d.ts',
-      [
+    const workspace = fixture();
+    workspace.writeFiles({
+      'src/a.ts': 'export const value = 1;',
+      'src/globals.d.ts': [
         'Array<T>',
         'Boolean',
         'CallableFunction',
@@ -1632,19 +1588,19 @@ describe('persistent analysis facts and publication', () => {
       ]
         .map((name) => `interface ${name} {}`)
         .join('\n'),
-    );
-    const result = f.execute<{
+    });
+    const result = workspace.execute<{
       declared: number;
       ordinaryContexts: number;
       boundReceipt: boolean;
     }>(`
-const { ensureBuilt } = await import(${JSON.stringify(new URL('../typecheck/checker/build-runner.ts', import.meta.url).href)});
-const { createDefaultRunner } = await import(${JSON.stringify(new URL('../typecheck/targets.ts', import.meta.url).href)});
-const config = await loadConfig({ configPath: ${JSON.stringify(f.config.configPath)} });
+const { ensureBuilt } = await import(${JSON.stringify(moduleUrl('typecheck/checker/build-runner'))});
+const { createDefaultRunner } = await import(${JSON.stringify(moduleUrl('typecheck/targets'))});
+const config = await loadConfig({ configPath: ${JSON.stringify(workspace.config.configPath)} });
 const builder = new LiminaPreflightManager({ config });
 const seed = new LiminaPreflightManager({ config, analysisCache: true });
 try {
-  const {receipt} = await ensureBuilt({config, preflight:builder, cwd:${JSON.stringify(f.root)}, runner:createDefaultRunner({stdio:'ignore'})});
+  const {receipt} = await ensureBuilt({config, preflight:builder, cwd:${JSON.stringify(workspace.root)}, runner:createDefaultRunner({stdio:'ignore'})});
   await builder.prepareConsumerPhase(receipt);
   await seed.ensureGeneratedArtifactsMaterialized();
   await seed.publishAnalysisCache();
@@ -1679,59 +1635,56 @@ try {
   ] as const)(
     'reuses the snapshot and rebuilds the affected authorities after %s',
     (change) => {
-      const f = fixture();
-      f.write('limina.config.mjs', 'export default {};');
-      f.write('src/a.ts', 'export const independent = 1;');
-      const rootConfig = JSON.parse(
-        readFileSync(f.file('tsconfig.json'), 'utf8'),
-      );
-      rootConfig.include.push('src/**/*.astro', 'src/**/*.svelte');
-      f.write('tsconfig.json', JSON.stringify(rootConfig));
+      const workspace = fixture();
       const preset = 'node_modules/fixture-preset/tsconfig.json';
       const base = '{"compilerOptions":{"strict":false}}';
-      f.write(preset, base);
-      f.write(
-        'provider/tsconfig.json',
-        JSON.stringify({
+      workspace.updateJson<{ include: string[] }>('tsconfig.json', (root) => {
+        root.include.push('src/**/*.astro', 'src/**/*.svelte');
+      });
+      workspace.writeFiles({
+        'limina.config.mjs': 'export default {};',
+        'src/a.ts': 'export const independent = 1;',
+        [preset]: base,
+        'provider/tsconfig.json': JSON.stringify({
           extends: 'fixture-preset/tsconfig.json',
           compilerOptions: { noLib: true, types: [], module: 'NodeNext' },
           include: ['*.ts'],
         }),
-      );
-      f.write('provider/value.ts', 'export const provider = 1;');
-      f.write('provider/index.ts', "export {provider} from './value.js';");
+        'provider/value.ts': 'export const provider = 1;',
+        'provider/index.ts': "export {provider} from './value.js';",
+      });
       if (change === 'rebound extends') {
         // Keep the installation fixed while TypeScript selects a nearer preset.
-        const installed = f.file('node_modules/fixture-host/node_modules');
+        const installed = workspace.file(
+          'node_modules/fixture-host/node_modules',
+        );
         mkdirSync(installed, { recursive: true });
-        symlinkSync(installed, f.file('provider/node_modules'), 'junction');
+        symlinkSync(
+          installed,
+          workspace.file('provider/node_modules'),
+          'junction',
+        );
       }
-      const run = 'console.log(JSON.stringify(await runCache()));';
-      const cold = f.execute<GraphRunResult>(run);
+      const cold = workspace.runCache();
       expect(cold.events).toContainEqual(
         expect.objectContaining({ kind: 'ownershipResolutions', count: 2 }),
       );
       if (change === 'changed options') {
-        f.write(preset, '{"compilerOptions":{"strict":true}}');
+        workspace.write(preset, '{"compilerOptions":{"strict":true}}');
       } else {
-        const ancestorTime = statSync(f.file(preset)).mtime;
+        const ancestorTime = statSync(workspace.file(preset)).mtime;
         const localPreset = `provider/${preset}`;
-        f.write(localPreset, base);
-        utimesSync(f.file(localPreset), ancestorTime, ancestorTime);
+        workspace.write(localPreset, base);
+        utimesSync(workspace.file(localPreset), ancestorTime, ancestorTime);
       }
-      const changed = f.execute<GraphRunResult>(run);
+      const changed = workspace.runCache();
       expect(cacheCount(changed, 'ownershipResolutions')).toBe(2);
       expect(cacheCount(changed, 'read-block')).toBeGreaterThan(0);
-      const resolutions = changed.events.find(
-        ({ kind }) => kind === 'resolverCalls',
-      );
-      expect(resolutions?.count).toBeGreaterThan(0);
-      const clean = f.execute<GraphRunResult>(
-        'console.log(JSON.stringify(await runCache({cache:false})));',
-      );
+      expect(cacheCount(changed, 'resolverCalls')).toBeGreaterThan(0);
+      const clean = workspace.runCache({ cache: false });
       expect(changed.ambiguities).toEqual([
         {
-          sourceConfigPath: f.file('tsconfig.json'),
+          sourceConfigPath: workspace.file('tsconfig.json'),
           checkers: ['astro', 'svelte-check'],
         },
       ]);
@@ -1759,10 +1712,9 @@ try {
   ] as const)(
     'recollects %s from the real store and publishes a complete JSDoc graph for the next process',
     (corruption) => {
-      const f = fixture();
-      f.write(
-        'tsconfig.json',
-        JSON.stringify({
+      const workspace = fixture();
+      workspace.writeFiles({
+        'tsconfig.json': JSON.stringify({
           compilerOptions: {
             allowJs: true,
             checkJs: true,
@@ -1775,26 +1727,13 @@ try {
           },
           files: ['src/a.js', 'src/value.d.ts', 'src/empty.ts'],
         }),
-      );
-      f.write(
-        'src/a.js',
-        '/** @type {import("./value.js").V} */\nexport let value;',
-      );
-      f.write('src/empty.ts', 'export const independent = 1;');
-      const run = 'console.log(JSON.stringify(await runCache({check:true})));';
-      const cold = f.execute<GraphRunResult>(run);
-      const warm = f.execute<GraphRunResult>(run);
-      expect(warm.graph).toEqual(cold.graph);
-      expectRestoredFacts(warm);
-      const store = new AnalysisCacheStore({
-        namespace: createLiminaArtifactNamespace({
-          rootDir: f.root,
-          generation: 0,
-        }),
-        configPath: f.config.configPath,
-        identity: 'unused',
+        'src/a.js': '/** @type {import("./value.js").V} */\nexport let value;',
+        'src/empty.ts': 'export const independent = 1;',
       });
-      const snapshot = readStoredAnalysisSnapshot(store.path);
+      const cold = workspace.runCache({ check: true });
+      expectWarmRestored(workspace, cold.graph, { check: true });
+      const storePath = workspace.store().path;
+      const snapshot = readStoredAnalysisSnapshot(storePath);
       expect(cold.graph.ownershipPlan.dependencyFacts).toHaveLength(1);
       expect(cold.graph.ownershipPlan.dependencyFacts[0]?.importRecord).toEqual(
         expect.objectContaining({ specifier: './value.js' }),
@@ -1817,8 +1756,7 @@ try {
             entry.referenceRequirement = null;
         }
         if ('existence' in entry && 'requestIds' in entry) {
-          const obligation =
-            entry as unknown as import('../domain/analysis/native-obligation').NativeCompilationObligation;
+          const obligation = entry as unknown as NativeCompilationObligation;
           if (obligation.existence.state !== 'unknown') {
             switch (corruption) {
               case 'foreign-proof-request': {
@@ -1838,7 +1776,7 @@ try {
                 break;
               }
               case 'foreign-obligation-target': {
-                const targetConfigId = f.file('foreign/tsconfig.json');
+                const targetConfigId = workspace.file('foreign/tsconfig.json');
                 Object.assign(obligation, { targetConfigId });
                 if ('mapping' in obligation.structure)
                   Object.assign(obligation.structure.mapping, {
@@ -1857,176 +1795,163 @@ try {
         corruptProofs(snapshot.contexts);
         corruptProofs(snapshot.importers);
       }
-      for (const [contextId, context] of Object.entries(snapshot.contexts)) {
-        const id = context.sources[f.file('src/a.js')];
-        if (id == null) continue;
+      const corruptContext = (
+        contextId: string,
+        context: (typeof snapshot.contexts)[string],
+      ): void => {
+        const id = context.sources[workspace.file('src/a.js')];
+        if (id == null) return;
         const importer = snapshot.importers[id];
         expect(importer.occurrences).toHaveLength(1);
-        const damage = () => {
-          switch (corruption) {
-            case 'missing-source': {
-              delete context.sources[f.file('src/a.js')];
-              break;
-            }
-            case 'missing-empty-source': {
-              delete context.sources[f.file('src/empty.ts')];
-              break;
-            }
-            case 'missing-occurrences': {
-              importer.occurrences = [];
-              importer.facts = {};
-              break;
-            }
-            case 'orphan-fact': {
-              importer.facts.orphan = structuredClone(
-                Object.values(importer.facts)[0]!,
-              );
-              break;
-            }
-            case 'shifted-range':
-            case 'wrong-kind': {
-              const occurrence = importer.occurrences[0]!;
-              const key = occurrenceKey(occurrence);
-              const fact = importer.facts[key];
-              delete importer.facts[key];
-              if (corruption === 'shifted-range') {
-                occurrence.locator.sourceStart += 100_000;
-                occurrence.locator.sourceEnd += 100_000;
-              } else occurrence.kind = 'export';
-              importer.facts[occurrenceKey(occurrence)] = fact;
-              break;
-            }
-            case 'missing-source-and-member':
-            case 'missing-loaded-source': {
-              const target = f.file('src/value.d.ts');
-              expect(context.sources[target]).toBeTruthy();
-              expect(context.native!.snapshot.resolutions).toContainEqual(
-                expect.objectContaining({
-                  compilerLoad: 'loaded',
-                  target: expect.objectContaining({ lexicalPath: target }),
-                }),
-              );
-              delete context.sources[target];
-              snapshot.projects[contextId].members = snapshot.projects[
-                contextId
-              ].members.filter((member) => member !== target);
-              if (corruption === 'missing-loaded-source') {
-                context.native!.inventory = {
-                  ...context.native!.inventory,
-                  members: context.native!.inventory.members.filter(
-                    (member) => member !== target,
-                  ),
-                };
-              }
-              break;
-            }
-            case 'missing-inventory': {
-              Reflect.deleteProperty(context.native!, 'inventory');
-              break;
-            }
-            case 'foreign-proof-request':
-            case 'foreign-proof-context':
-            case 'orphan-obligation-request':
-            case 'missing-obligations':
-            case 'foreign-obligation-target': {
-              break;
-            }
-            default: {
-              importer.occurrences.push(
-                structuredClone(importer.occurrences[0]!),
-              );
-            }
+        switch (corruption) {
+          case 'missing-source': {
+            delete context.sources[workspace.file('src/a.js')];
+            return;
           }
-        };
-        damage();
-      }
+          case 'missing-empty-source': {
+            delete context.sources[workspace.file('src/empty.ts')];
+            return;
+          }
+          case 'missing-occurrences': {
+            importer.occurrences = [];
+            importer.facts = {};
+            return;
+          }
+          case 'orphan-fact': {
+            importer.facts.orphan = structuredClone(
+              Object.values(importer.facts)[0]!,
+            );
+            return;
+          }
+          case 'shifted-range':
+          case 'wrong-kind': {
+            const occurrence = importer.occurrences[0]!;
+            const key = occurrenceKey(occurrence);
+            const fact = importer.facts[key];
+            delete importer.facts[key];
+            if (corruption === 'shifted-range') {
+              occurrence.locator.sourceStart += 100_000;
+              occurrence.locator.sourceEnd += 100_000;
+            } else occurrence.kind = 'export';
+            importer.facts[occurrenceKey(occurrence)] = fact;
+            return;
+          }
+          case 'missing-source-and-member':
+          case 'missing-loaded-source': {
+            const target = workspace.file('src/value.d.ts');
+            expect(context.sources[target]).toBeTruthy();
+            expect(context.native!.snapshot.resolutions).toContainEqual(
+              expect.objectContaining({
+                compilerLoad: 'loaded',
+                target: expect.objectContaining({ lexicalPath: target }),
+              }),
+            );
+            delete context.sources[target];
+            snapshot.projects[contextId].members = snapshot.projects[
+              contextId
+            ].members.filter((member) => member !== target);
+            if (corruption === 'missing-loaded-source') {
+              context.native!.inventory = {
+                ...context.native!.inventory,
+                members: context.native!.inventory.members.filter(
+                  (member) => member !== target,
+                ),
+              };
+            }
+            return;
+          }
+          case 'missing-inventory': {
+            Reflect.deleteProperty(context.native!, 'inventory');
+            return;
+          }
+          case 'foreign-proof-request':
+          case 'foreign-proof-context':
+          case 'orphan-obligation-request':
+          case 'missing-obligations':
+          case 'foreign-obligation-target': {
+            return;
+          }
+          default: {
+            importer.occurrences.push(
+              structuredClone(importer.occurrences[0]!),
+            );
+          }
+        }
+      };
+      for (const [contextId, context] of Object.entries(snapshot.contexts))
+        corruptContext(contextId, context);
       if (
         corruption === 'missing-obligations' ||
         corruption === 'foreign-obligation-target'
       )
         expect(compilerEvidence()).toEqual(retainedEvidence);
-      writeStoredAnalysisSnapshot(store.path, snapshot);
-      const rebuilt = f.execute<GraphRunResult>(run);
+      writeStoredAnalysisSnapshot(storePath, snapshot);
+      const rebuilt = workspace.runCache({ check: true });
       expect(rebuilt.events).toContainEqual(
         expect.objectContaining({
           kind: 'semanticPrograms',
           count: expect.any(Number),
         }),
       );
-      expect(
-        rebuilt.events
-          .filter((event) => event.kind === 'semanticPrograms')
-          .reduce((sum, event) => sum + (event.count ?? 0), 0),
-      ).toBeGreaterThan(0);
+      const rebuiltPrograms = rebuilt.events
+        .filter((event) => event.kind === 'semanticPrograms')
+        .reduce((sum, event) => sum + (event.count ?? 0), 0);
+      expect(rebuiltPrograms).toBeGreaterThan(0);
       expect(
         rebuilt.events.some(
           (event) => event.kind === 'restoredContexts' && event.count! > 0,
         ),
       ).toBe(false);
       expect(graphMeaning(rebuilt.graph)).toEqual(graphMeaning(cold.graph));
-      const repaired = readStoredAnalysisSnapshot(store.path);
+      const repaired = readStoredAnalysisSnapshot(storePath);
       expect(rebuilt.graph.ownershipPlan.dependencyFacts).toHaveLength(1);
       expect(rebuilt.isPassed).toBe(true);
       expect(repaired.header.revision).not.toBe(snapshot.header.revision);
-      const recovered = f.execute<GraphRunResult>(run);
-      expect(recovered.graph).toEqual(rebuilt.graph);
-      expectRestoredFacts(recovered);
-      expect(
-        recovered.events.some(
-          (event) => event.kind === 'semanticPrograms' && event.count! > 0,
-        ),
-      ).toBe(false);
-      expect(readStoredAnalysisSnapshot(store.path)).toEqual(repaired);
+      const recovered = expectWarmRestored(workspace, rebuilt.graph, {
+        check: true,
+      });
+      expectNoSemanticProgramsBuilt(recovered);
+      expect(readStoredAnalysisSnapshot(storePath)).toEqual(repaired);
     },
   );
 
   it.each(['missing', 'extra', 'redirected'] as const)(
     'reconstructs %s generated declaration references from current policy',
     (corruption) => {
-      const f = fixture();
-      const rootConfig = JSON.parse(
-        readFileSync(f.file('tsconfig.json'), 'utf8'),
-      );
-      rootConfig.liminaOptions = {
-        implicitRefs: [
-          { path: './provider/tsconfig.json', reason: 'runtime input' },
-        ],
-      };
-      f.write('tsconfig.json', JSON.stringify(rootConfig));
-      f.write(
-        'provider/tsconfig.json',
-        JSON.stringify({
+      const workspace = fixture();
+      workspace.updateJson('tsconfig.json', (root) => {
+        root.liminaOptions = {
+          implicitRefs: [
+            { path: './provider/tsconfig.json', reason: 'runtime input' },
+          ],
+        };
+      });
+      workspace.writeFiles({
+        'provider/tsconfig.json': JSON.stringify({
           compilerOptions: { noLib: true, types: [], module: 'NodeNext' },
           files: ['index.ts'],
         }),
-      );
-      f.write('provider/index.ts', 'export const provider = 1;');
-      f.write(
-        'limina.config.mjs',
-        'export default {scope:{checkers:{tsc:{include:["tsconfig.json", "provider/tsconfig.json"]}}}};',
-      );
+        'provider/index.ts': 'export const provider = 1;',
+        'limina.config.mjs':
+          'export default {scope:{checkers:{tsc:{include:["tsconfig.json", "provider/tsconfig.json"]}}}};',
+      });
 
-      const run =
-        'console.log(JSON.stringify(await runCache({materialize:true})));';
-      const cold = f.execute<GraphRunResult>(run);
+      const cold = workspace.runCache({ materialize: true });
       const dts = cold.graph.manifest.checkers.tsc!.sourceToDts;
-      const declaration = f.file(dts['tsconfig.json']!);
+      const declaration = workspace.file(dts['tsconfig.json']!);
       const bytes = readFileSync(declaration, 'utf8');
       const config = JSON.parse(bytes);
-      expect(config.references).toEqual([
-        {
-          path: `./${toPortableRelativePath(
-            path.dirname(declaration),
-            f.file(dts['provider/tsconfig.json']!),
-          )}`,
-        },
-      ]);
+      const providerRelative = toPortableRelativePath(
+        path.dirname(declaration),
+        workspace.file(dts['provider/tsconfig.json']!),
+      );
+      expect(config.references).toEqual([{ path: `./${providerRelative}` }]);
       const foreign = { path: './foreign.dts.json' };
       if (corruption === 'extra') config.references.push(foreign);
       else config.references = corruption === 'missing' ? [] : [foreign];
       writeFileSync(declaration, JSON.stringify(config));
 
-      const repaired = f.execute<GraphRunResult>(run);
+      const repaired = workspace.runCache({ materialize: true });
       expectRestoredFacts(repaired);
       expect(cacheCount(repaired, 'semanticPrograms')).toBe(0);
       expect(graphMeaning(repaired.graph)).toEqual(graphMeaning(cold.graph));
@@ -2035,14 +1960,11 @@ try {
   );
 
   function oracleSupportFixture() {
-    const f = fixture();
-    f.write(
-      'limina.config.mjs',
-      'export default {scope:{checkers:{tsc:{include:["tsconfig.json","b/tsconfig.json"]}}}};',
-    );
-    f.write(
-      'tsconfig.json',
-      JSON.stringify({
+    const workspace = fixture();
+    workspace.writeFiles({
+      'limina.config.mjs':
+        'export default {scope:{checkers:{tsc:{include:["tsconfig.json","b/tsconfig.json"]}}}};',
+      'tsconfig.json': JSON.stringify({
         compilerOptions: {
           composite: true,
           declaration: true,
@@ -2056,10 +1978,7 @@ try {
         },
         files: ['src/a.ts', 'src/value.d.ts'],
       }),
-    );
-    f.write(
-      'b/tsconfig.json',
-      JSON.stringify({
+      'b/tsconfig.json': JSON.stringify({
         compilerOptions: {
           composite: true,
           declaration: true,
@@ -2068,143 +1987,98 @@ try {
         },
         files: ['index.ts'],
       }),
-    );
-    f.write('b/index.ts', 'export interface Value {n:number}');
-    const addOracleSupport = () => {
-      f.write('src/value.d.ts', 'import "compat";export interface V {}');
-      f.write(
-        'node_modules/compat/package.json',
-        JSON.stringify({ name: 'compat', version: '1.0.0', main: 'index.js' }),
-      );
-      f.write(
-        'node_modules/compat/index.js',
-        'function use(require){return require("./nested");}export {};',
-      );
-      f.write(
-        'node_modules/compat/nested.d.ts',
-        'import type {Value} from "../../b/index";export declare const value:Value;',
-      );
-    };
-    const run = () =>
-      f.execute<GraphRunResult>(
-        'console.log(JSON.stringify(await runCache()));',
-      );
-    return { ...f, addOracleSupport, run };
+      'b/index.ts': 'export interface Value {n:number}',
+    });
+    const addOracleSupport = () =>
+      workspace.writeFiles({
+        'src/value.d.ts': 'import "compat";export interface V {}',
+        'node_modules/compat/package.json': JSON.stringify({
+          name: 'compat',
+          version: '1.0.0',
+          main: 'index.js',
+        }),
+        'node_modules/compat/index.js':
+          'function use(require){return require("./nested");}export {};',
+        'node_modules/compat/nested.d.ts':
+          'import type {Value} from "../../b/index";export declare const value:Value;',
+      });
+    return { ...workspace, addOracleSupport };
   }
 
   it('physically stops a non-root implementation while the full Oracle loads its support', () => {
-    const f = oracleSupportFixture();
-    f.run();
-    expectRestoredFacts(f.run());
-    f.addOracleSupport();
-    const compatibility = f.run();
+    const workspace = oracleSupportFixture();
+    workspace.runCache();
+    expectRestoredFacts(workspace.runCache());
+    workspace.addOracleSupport();
+    const compatibility = workspace.runCache();
     expect(compatibility.graph.edges).toEqual([]);
-    const original = f.project();
+    const original = workspace.project();
     const compilerProgram = ts.createProgram({
       rootNames: [...original.fileNames],
       options: original.options,
     });
     expect(
-      compilerProgram.getSourceFile(f.file('node_modules/compat/nested.d.ts')),
+      compilerProgram.getSourceFile(
+        workspace.file('node_modules/compat/nested.d.ts'),
+      ),
     ).toBeDefined();
-    expect(
-      compatibility.events.find((event) => event.kind === 'semanticPrograms')
-        ?.count,
-    ).toBeGreaterThan(0);
+    expect(cacheCount(compatibility, 'semanticPrograms')).toBeGreaterThan(0);
   });
 
   it('restores the non-root boundary and recognizes a later direct reference', () => {
-    const f = oracleSupportFixture();
-    f.addOracleSupport();
-    const compatibility = f.run();
+    const workspace = oracleSupportFixture();
+    workspace.addOracleSupport();
+    const compatibility = workspace.runCache();
     expect(compatibility.graph.edges).toEqual([]);
-    const restored = f.run();
-    expect(restored.graph).toEqual(compatibility.graph);
-    expectRestoredFacts(restored);
-    expect(restored.events).toContainEqual(
-      expect.objectContaining({ kind: 'semanticPrograms', count: 0 }),
-    );
-    f.write(
+    const restored = expectWarmRestored(workspace, compatibility.graph);
+    expectZeroSemanticProgramsEvent(restored);
+    workspace.write(
       'src/value.d.ts',
       'import type {Value} from "../b/index";export interface V extends Value {}',
     );
-    const recovered = f.run();
+    const recovered = workspace.runCache();
     expect(recovered.graph.edges.map((edge) => edge.toConfigPath)).toEqual([
-      f.file('b/tsconfig.json'),
+      workspace.file('b/tsconfig.json'),
     ]);
-    expect(
-      recovered.events.find((event) => event.kind === 'semanticPrograms')
-        ?.count,
-    ).toBeGreaterThan(0);
+    expect(cacheCount(recovered, 'semanticPrograms')).toBeGreaterThan(0);
   });
 
   it('rejects invalid configuration before adopting or replacing a warm snapshot', () => {
-    const f = fixture();
-    const run = 'console.log(JSON.stringify(await runCache()));';
-    f.execute<GraphRunResult>(run);
-    const warm = f.execute<GraphRunResult>(run);
+    const workspace = fixture();
+    workspace.runCache();
+    const warm = workspace.runCache();
     expectRestoredFacts(warm);
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
-    const before = readFileSync(store.path);
-    const mtime = statSync(store.path).mtimeMs;
-    const validConfig = readFileSync(f.file('limina.config.mjs'), 'utf8');
-    f.write(
+    const expectStoreUnchanged = workspace.captureStore();
+    const validConfig = readFileSync(
+      workspace.file('limina.config.mjs'),
+      'utf8',
+    );
+    workspace.write(
       'limina.config.mjs',
       'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}},experimental:true};',
     );
-    const rejected = f.execute<{ error?: string }>(
+    const rejected = workspace.execute<{ error?: string }>(
       'try { console.log(JSON.stringify(await runCache())); } catch (error) { console.log(JSON.stringify({error: String(error)})); }',
     );
     expect(rejected.error).toContain('unknown Limina config field');
-    expect(readFileSync(store.path)).toEqual(before);
-    expect(statSync(store.path).mtimeMs).toBe(mtime);
+    expectStoreUnchanged();
 
-    f.write('limina.config.mjs', validConfig);
-    const recovered = f.execute<GraphRunResult>(run);
-    expect(recovered.graph).toEqual(warm.graph);
-    expectRestoredFacts(recovered);
-    expect(recovered.events).toContainEqual(
-      expect.objectContaining({ kind: 'semanticPrograms', count: 0 }),
-    );
-    expect(readFileSync(store.path)).toEqual(before);
-    expect(statSync(store.path).mtimeMs).toBe(mtime);
+    workspace.write('limina.config.mjs', validConfig);
+    const recovered = expectWarmRestored(workspace, warm.graph);
+    expectZeroSemanticProgramsEvent(recovered);
+    expectStoreUnchanged();
   });
 
   it('restores read-only models but cannot publish newly analyzed source inputs', () => {
-    const f = fixture();
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
-    f.execute('console.log(JSON.stringify(await runCache()));');
-    const bytes = readFileSync(store.path);
-    const modified = statSync(store.path).mtimeMs;
-    const warm = f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache({cache:"read-only"})));',
-    );
-    expectRestoredFacts(warm);
-    f.write('src/a.ts', 'export const changed = true;');
-    const changed = f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache({cache:"read-only"})));',
-    );
-    expect(
-      changed.events.find((event) => event.kind === 'semanticPrograms')?.count,
-    ).toBeGreaterThan(0);
-
+    const workspace = fixture();
+    workspace.runCache();
+    const expectStoreUnchanged = workspace.captureStore();
+    expectRestoredFacts(workspace.runCache({ cache: 'read-only' }));
+    workspace.write('src/a.ts', 'export const changed = true;');
+    const changed = workspace.runCache({ cache: 'read-only' });
+    expect(cacheCount(changed, 'semanticPrograms')).toBeGreaterThan(0);
     expect(changed.events.some((event) => event.kind === 'write')).toBe(false);
-    expect(readFileSync(store.path)).toEqual(bytes);
-    expect(statSync(store.path).mtimeMs).toBe(modified);
+    expectStoreUnchanged();
   });
 
   it.each(
@@ -2214,32 +2088,16 @@ try {
   )(
     'honors cache: false (enumerable: $enumerable) over caller $mode and force without reading or changing a snapshot',
     ({ mode, enumerable }) => {
-      const f = fixture();
-      const store = new AnalysisCacheStore({
-        namespace: createLiminaArtifactNamespace({
-          rootDir: f.root,
-          generation: 0,
-        }),
-        configPath: f.config.configPath,
-        identity: 'unused',
-      });
-      const seed = f.execute<GraphRunResult>(
-        'console.log(JSON.stringify(await runCache()));',
-      );
-      const warm = f.execute<GraphRunResult>(
-        'console.log(JSON.stringify(await runCache()));',
-      );
-      expectRestoredFacts(warm);
-      const bytes = readFileSync(store.path);
-      const modified = statSync(store.path).mtimeMs;
-      f.write(
+      const workspace = fixture();
+      const seed = workspace.runCache();
+      expectRestoredFacts(workspace.runCache());
+      const expectStoreUnchanged = workspace.captureStore();
+      workspace.write(
         'limina.config.mjs',
         `export default Object.defineProperty({scope: {checkers:{tsc:{include:["tsconfig.json"]}}}}, 'cache', {value:false,enumerable:${enumerable}});`,
       );
       for (const isForced of [false, true]) {
-        const result = f.execute<GraphRunResult>(
-          `console.log(JSON.stringify(await runCache({cache:${JSON.stringify(mode)},force:${isForced}})));`,
-        );
+        const result = workspace.runCache({ cache: mode, force: isForced });
         expect(graphMeaning(result.graph)).toEqual(graphMeaning(seed.graph));
         expect(
           result.events.some((event) => event.name === 'analysis-cache'),
@@ -2247,36 +2105,25 @@ try {
         expect(result.events).toContainEqual(
           expect.objectContaining({ name: 'bounded-program-create' }),
         );
-        expect(readFileSync(store.path)).toEqual(bytes);
-        expect(statSync(store.path).mtimeMs).toBe(modified);
+        expectStoreUnchanged();
       }
     },
   );
 
   it('projects a restored request-bearing root and its cyclic support declarations once', async () => {
-    const f = fixture();
-    f.write('src/empty.ts', 'export {};');
-    f.write('src/a.ts', "export type { V } from '../support/first.js';");
-    f.write('support/first.d.ts', "export type { V } from './second.js';");
-    f.write(
-      'support/second.d.ts',
-      "import './first.js'; export type V = number;",
-    );
-    const project = f.project();
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
+    const workspace = fixture();
+    workspace.writeFiles({
+      'src/empty.ts': 'export {};',
+      'src/a.ts': "export type { V } from '../support/first.js';",
+      'support/first.d.ts': "export type { V } from './second.js';",
+      'support/second.d.ts': "import './first.js'; export type V = number;",
+    });
+    const project = workspace.project();
+    const store = workspace.store({
       identity: 'fixture',
       configVersion: 'fixture-config',
     });
-    const cache = new NativeAnalysisCache(
-      'fixture',
-      undefined,
-      'fixture-config',
-    );
+    const cache = fixtureCache();
     const live = createBoundedTypeScriptSemanticContext(project, {
       analysisCache: cache,
     });
@@ -2285,7 +2132,7 @@ try {
       compilerOptions: project.options,
       extensions: [],
     };
-    const source = f.file('src/a.ts');
+    const source = workspace.file('src/a.ts');
     const liveFacts = projectNativeReferenceFacts(live, projection)!;
     const liveRequest = live.getNativeFileRequests!(source)[0]!;
     liveRequest.record.specifier = './changed.js';
@@ -2299,15 +2146,8 @@ try {
     );
     live.dispose();
     await store.publish(cache);
-    const persisted = parseAnalysisSnapshot(
-      readStoredAnalysisSnapshot(store.path),
-      'fixture',
-    );
-    const restored = new NativeAnalysisCache(
-      'fixture',
-      persisted,
-      'fixture-config',
-    ).restoreContext(project)!;
+    const persisted = readFixtureSnapshot(store.path);
+    const restored = fixtureCache(persisted).restoreContext(project)!;
     const importers = vi.spyOn(restored, 'getNativeFileRequests');
     const legacyRecords = vi.spyOn(restored, 'getImportRecords');
     const legacyFacts = vi.spyOn(restored, 'getDependencyFact');
@@ -2316,16 +2156,16 @@ try {
     expect(facts.dependencies.map((row) => row.importRecord.specifier)).toEqual(
       ['../support/first.js', './second.js', './first.js'],
     );
-    expect(importers.mock.calls.map(([file]) => file)).toEqual([
-      f.file('src/a.ts'),
-      f.file('support/first.d.ts'),
-      f.file('support/second.d.ts'),
+    expect(importers.mock.calls.map(([calledFile]) => calledFile)).toEqual([
+      workspace.file('src/a.ts'),
+      workspace.file('support/first.d.ts'),
+      workspace.file('support/second.d.ts'),
     ]);
     expect(legacyRecords).not.toHaveBeenCalled();
     expect(legacyFacts).not.toHaveBeenCalled();
     expect(
       facts.ownershipInputs.map((row) => row.importRecord.filePath),
-    ).toEqual([f.file('src/a.ts')]);
+    ).toEqual([workspace.file('src/a.ts')]);
     expect(facts.referenceInputs).toEqual([]);
 
     const replayed = restored.getNativeFileRequests!(source)[0]!;
@@ -2336,57 +2176,41 @@ try {
   });
 
   it('recomputes graph and materializes deleted artifacts from a clean facts snapshot', () => {
-    const f = fixture();
-    const sourceConfig = JSON.parse(
-      readFileSync(f.file('tsconfig.json'), 'utf8'),
-    );
-    f.write(
+    const workspace = fixture();
+    workspace.updateJson<{ compilerOptions: Record<string, unknown> }>(
       'tsconfig.json',
-      JSON.stringify({
-        ...sourceConfig,
-        compilerOptions: {
-          ...sourceConfig.compilerOptions,
-          types: ['./env'],
-          typeRoots: ['./types'],
-        },
-      }),
+      (current) => {
+        current.compilerOptions.types = ['./env'];
+        current.compilerOptions.typeRoots = ['./types'];
+      },
     );
-    f.write('env.d.ts', 'export interface Competing {}');
-    f.write('types/env/index.d.ts', 'export interface Selected {}');
-    const profiledRun =
-      'console.log(JSON.stringify(await profileGraph({materialize:true})));';
-    const first = f.execute<ProfiledGraphRunResult>(profiledRun);
+    workspace.writeFiles({
+      'env.d.ts': 'export interface Competing {}',
+      'types/env/index.d.ts': 'export interface Selected {}',
+    });
+    const first = workspace.profileGraph({ materialize: true });
     for (const kind of [
       'semanticPrograms',
       'resolverCalls',
       'syntaxFactBuilds',
     ])
       expect(cacheCount(first, kind)).toBeGreaterThan(0);
-    const manifest = f.file('.limina/manifest.json');
+    const manifest = workspace.file('.limina/manifest.json');
     const expectedManifest = readFileSync(manifest);
-    const dts = f.file(
+    const dts = workspace.file(
       first.graph.manifest.checkers.tsc!.sourceToDts['tsconfig.json']!,
     );
     const expectedDeclarations = readFileSync(dts);
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
-    const before = readFileSync(store.path);
-    const encoded = readStoredAnalysisSnapshot(store.path);
+    const expectStoreUnchanged = workspace.captureStore();
+    const encoded = workspace.readSnapshot();
     const persisted = parseAnalysisSnapshot(encoded, encoded.header.identity);
     expect(persisted).toBeDefined();
     expect(Object.values(persisted!.contexts)).toEqual(
       expect.arrayContaining([expect.objectContaining({ complete: true })]),
     );
-    const mtime = statSync(store.path).mtimeMs;
-    rmSync(f.file('.limina/tsconfig'), { recursive: true });
+    rmSync(workspace.file('.limina/tsconfig'), { recursive: true });
     rmSync(manifest);
-    const next = f.execute<ProfiledGraphRunResult>(profiledRun);
+    const next = workspace.profileGraph({ materialize: true });
     expect(graphMeaning(next.graph)).toEqual(graphMeaning(first.graph));
     expect(readFileSync(manifest)).toEqual(expectedManifest);
     expect(readFileSync(dts)).toEqual(expectedDeclarations);
@@ -2395,17 +2219,16 @@ try {
     );
     expect(cacheCount(next, 'graphAdapterCollections')).toBe(0);
     const sourceProject = next.profile.projects.find(
-      ({ path }) => path === 'tsconfig.json',
+      ({ path: projectPath }) => projectPath === 'tsconfig.json',
     );
     expect(sourceProject).toBeDefined();
+    const firstSourceProject = first.profile.projects.find(
+      ({ path: projectPath }) => projectPath === 'tsconfig.json',
+    );
     expect(first.profile.work).toContainEqual(
       expect.objectContaining({
         op: 'source-config.live-parse',
-        scope: [
-          'project',
-          first.profile.projects.find(({ path }) => path === 'tsconfig.json')
-            ?.id,
-        ],
+        scope: ['project', firstSourceProject?.id],
         end: 'performed',
       }),
     );
@@ -2428,33 +2251,21 @@ try {
     expect(next.profile.work).not.toContainEqual(
       expect.objectContaining({ op: 'source-config.live-parse' }),
     );
-    expect(
-      next.profile.metrics.filter(
-        ({ key, unit }) =>
-          unit === 'calls' && key.startsWith('graph.reference-facts.'),
-      ),
-    ).toEqual([
-      {
-        key: 'graph.reference-facts.native.projection-attempts',
-        scope: ['project', sourceProject?.id],
-        value: 1,
-        kind: 'counter',
-        unit: 'calls',
-      },
-      {
-        key: 'graph.reference-facts.native.projections',
-        scope: ['project', sourceProject?.id],
-        value: 1,
-        kind: 'counter',
-        unit: 'calls',
-      },
-      {
-        key: 'graph.reference-facts.native.memo-hits',
-        scope: ['project', sourceProject?.id],
-        value: 2,
-        kind: 'counter',
-        unit: 'calls',
-      },
+    const referenceMetrics = next.profile.metrics.filter(
+      ({ key, unit }) =>
+        unit === 'calls' && key.startsWith('graph.reference-facts.'),
+    );
+    const callMetric = (key: string, value: number) => ({
+      key,
+      scope: ['project', sourceProject?.id],
+      value,
+      kind: 'counter',
+      unit: 'calls',
+    });
+    expect(referenceMetrics).toEqual([
+      callMetric('graph.reference-facts.native.projection-attempts', 1),
+      callMetric('graph.reference-facts.native.projections', 1),
+      callMetric('graph.reference-facts.native.memo-hits', 2),
     ]);
     expect(next.profile.metrics).toContainEqual({
       key: 'graph.reference-facts.native.projection-elapsed-sum',
@@ -2469,65 +2280,42 @@ try {
     expect(cacheCount(next, 'resolverCalls')).toBe(0);
     expect(cacheCount(next, 'syntaxFactBuilds')).toBe(0);
     expectRestoredFacts(next);
-    expect(next.events).toContainEqual(
-      expect.objectContaining({ kind: 'semanticPrograms', count: 0 }),
-    );
-    expect(readFileSync(store.path)).toEqual(before);
-    expect(statSync(store.path).mtimeMs).toBe(mtime);
+    expectZeroSemanticProgramsEvent(next);
+    expectStoreUnchanged();
   });
+
   it('cold-starts forced analysis, publishes its result and restores it on the next normal run', () => {
-    const f = fixture();
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
-    const seed = f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache()));',
-    );
-    const before = readFileSync(store.path);
-    const forced = f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache({force:true})));',
-    );
+    const workspace = fixture();
+    const storePath = workspace.store().path;
+    const seed = workspace.runCache();
+    const before = readFileSync(storePath);
+    const forced = workspace.runCache({ force: true });
     expect(graphMeaning(forced.graph)).toEqual(graphMeaning(seed.graph));
     expect(cacheCount(forced, 'restoredContexts')).toBe(0);
-    expect(
-      forced.events.find((event) => event.kind === 'semanticPrograms')?.count,
-    ).toBeGreaterThan(0);
+    expect(cacheCount(forced, 'semanticPrograms')).toBeGreaterThan(0);
     expect(forced.events).toContainEqual(
       expect.objectContaining({ kind: 'write' }),
     );
-    const refreshed = readFileSync(store.path);
+    const refreshed = readFileSync(storePath);
     expect(refreshed).not.toEqual(before);
-    const restored = f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache()));',
-    );
-    expect(restored.graph).toEqual(forced.graph);
-    expectRestoredFacts(restored);
-    expect(restored.events).toContainEqual(
-      expect.objectContaining({ kind: 'semanticPrograms', count: 0 }),
-    );
-    expect(readFileSync(store.path)).toEqual(refreshed);
+    const restored = expectWarmRestored(workspace, forced.graph);
+    expectZeroSemanticProgramsEvent(restored);
+    expect(readFileSync(storePath)).toEqual(refreshed);
   });
+
   it('reuses updated analysis facts across a provider refresh before publication', () => {
-    const f = fixture();
-    f.execute('console.log(JSON.stringify(await runCache()));');
-    f.write('src/a.ts', 'export const changed = 1;');
-    const result = f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache({refresh:true,deferPublish:true})));',
-    );
+    const workspace = fixture();
+    workspace.runCache();
+    workspace.write('src/a.ts', 'export const changed = 1;');
+    const result = workspace.runCache({ refresh: true, deferPublish: true });
     expectRestoredFacts(result);
     expect(cacheCount(result, 'graphBuilds')).toBe(2);
     expect(result.graph.ownershipPlan.dependencyFacts).toEqual([]);
   });
+
   it('reuses validated analysis from the forced invocation after a provider refresh', () => {
-    const f = fixture();
-    const result = f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache({force:true,refresh:true})));',
-    );
+    const workspace = fixture();
+    const result = workspace.runCache({ force: true, refresh: true });
     const programs = result.events
       .filter((event) => event.kind === 'semanticPrograms')
       .map((event) => event.count);
@@ -2538,273 +2326,173 @@ try {
 });
 
 it('keeps the replacement live context usable when an older equal-context instance is disposed', () => {
-  const f = fixture();
-  const cache = new NativeAnalysisCache('fixture', undefined, 'fixture-config');
-  const old = createBoundedTypeScriptSemanticContext(f.project(), {
+  const workspace = fixture();
+  const cache = fixtureCache();
+  const old = createBoundedTypeScriptSemanticContext(workspace.project(), {
     analysisCache: cache,
   });
-  const current = createBoundedTypeScriptSemanticContext(f.project(), {
+  const current = createBoundedTypeScriptSemanticContext(workspace.project(), {
     analysisCache: cache,
   });
   old.dispose();
-  const records = current.getImportRecords(f.file('src/a.ts'));
+  const records = current.getImportRecords(workspace.file('src/a.ts'));
   expect(records.length).toBeGreaterThan(0);
   const facts = records.map((record) => current.getDependencyFact(record));
   current.dispose();
-  expect(
-    cache.restoreContext(f.project())?.getDependencyFact(records[0]!),
-  ).toEqual(facts[0]);
+  const restoredFact = cache
+    .restoreContext(workspace.project())
+    ?.getDependencyFact(records[0]!);
+  expect(restoredFact).toEqual(facts[0]);
 });
 
 it.each(['relative', 'package-import'])(
   'publishes the first materialized candidate and restores %s through a provider refresh without rewriting it',
   async (route) => {
-    const f = fixture();
+    const workspace = fixture();
     if (route === 'package-import') {
-      const manifest = JSON.parse(readFileSync(f.file('package.json'), 'utf8'));
-      f.write(
-        'package.json',
-        JSON.stringify({
-          ...manifest,
-          imports: { '#value': './src/value.d.ts' },
-        }),
-      );
-      f.write(
+      workspace.updateJson('package.json', (manifest) => {
+        manifest.imports = { '#value': './src/value.d.ts' };
+      });
+      workspace.write(
         'src/a.ts',
         "import type { V } from '#value'; export type T = V;",
       );
     }
-    const run = () =>
-      f.execute<GraphRunResult>(
-        'console.log(JSON.stringify(await runCache({materialize:true})));',
-      );
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
-    run();
-    const bytes = readFileSync(store.path);
-    const mtime = statSync(store.path).mtimeMs;
-    run();
-    expect(readFileSync(store.path)).toEqual(bytes);
-    expect(statSync(store.path).mtimeMs).toBe(mtime);
+    workspace.runCache({ materialize: true });
+    const expectStoreUnchanged = workspace.captureStore();
+    workspace.runCache({ materialize: true });
+    expectStoreUnchanged();
   },
 );
+
+function createDeclarationPairFixture(
+  options: {
+    extraReferences?: string[];
+    aCompilerOptions?: Record<string, unknown>;
+  } = {},
+) {
+  const workspace = fixture();
+  const a = {
+    compilerOptions: {
+      ...declarationGovernanceCompilerOptions,
+      ...options.aCompilerOptions,
+    },
+    files: ['src/a.ts'],
+  };
+  const b = {
+    compilerOptions: declarationGovernanceCompilerOptions,
+    files: ['src/value.d.ts'],
+  };
+  workspace.writeSolution([
+    './tsconfig.a.json',
+    './tsconfig.b.json',
+    ...(options.extraReferences ?? []),
+  ]);
+  workspace.writeJson('tsconfig.a.json', a);
+  workspace.writeJson('tsconfig.b.json', b);
+  return { workspace, a, b };
+}
 
 // These cases start up to five Node runners plus candidate Checker processes.
 // Give slow Windows starts a case budget independent of the global default.
 it.each(['Coverage', 'explicit choice'] as const)(
   'revokes a cached declaration context when %s changes',
   (change) => {
-    const f = fixture();
-    const compilerOptions = {
-      // These cases govern fixture declarations, independently of default libs.
-      noLib: true,
-      module: 'NodeNext',
-      moduleResolution: 'NodeNext',
-      types: [],
-    };
-    const a = { compilerOptions, files: ['src/a.ts'] };
-    const b = { compilerOptions, files: ['src/value.d.ts'] };
+    const { workspace, a, b } = createDeclarationPairFixture({
+      ...(change === 'explicit choice' && {
+        extraReferences: ['./tsconfig.b2.json'],
+      }),
+    });
     const writeChoice = (config: string) =>
-      f.write(
-        'tsconfig.a.json',
-        JSON.stringify({
-          ...a,
-          liminaOptions: {
-            declarationContexts: [{ file: './src/value.d.ts', config }],
-          },
-        }),
-      );
-    const writeSolution = (configs: string[]) =>
-      f.write(
-        'tsconfig.json',
-        JSON.stringify({
-          files: [],
-          references: configs.map((path) => ({ path })),
-        }),
-      );
-    writeSolution([
-      './tsconfig.a.json',
-      './tsconfig.b.json',
-      ...(change === 'explicit choice' ? ['./tsconfig.b2.json'] : []),
-    ]);
-    f.write('tsconfig.a.json', JSON.stringify(a));
-    f.write('tsconfig.b.json', JSON.stringify(b));
+      workspace.writeJson('tsconfig.a.json', {
+        ...a,
+        liminaOptions: {
+          declarationContexts: [{ file: './src/value.d.ts', config }],
+        },
+      });
     if (change === 'explicit choice') {
-      f.write('tsconfig.b2.json', JSON.stringify(b));
+      workspace.writeJson('tsconfig.b2.json', b);
       writeChoice('./tsconfig.b.json');
     }
-    const run = 'console.log(JSON.stringify(await runCache()));';
-    const first = f.execute<GraphRunResult>(run);
-    const warm = f.execute<GraphRunResult>(run);
-    expectRestoredFacts(warm);
-    expect(warm.graph).toEqual(first.graph);
+    const first = workspace.runCache();
+    expectWarmRestored(workspace, first.graph);
     if (change === 'Coverage') {
-      f.write('tsconfig.b2.json', JSON.stringify(b));
-      writeSolution([
+      workspace.writeJson('tsconfig.b2.json', b);
+      workspace.writeSolution([
         './tsconfig.a.json',
         './tsconfig.b.json',
         './tsconfig.b2.json',
       ]);
-      const stopped = f.execute<{ error: string }>(
+      const stopped = workspace.execute<{ error: string }>(
         'try { await runCache(); console.log(JSON.stringify({error:"not refused"})); } catch(error) { console.log(JSON.stringify({error:error.message})); }',
       );
       expect(stopped.error).toContain('Choose a declaration context');
       return;
     }
     writeChoice('./tsconfig.b2.json');
-    const selected = f.execute<GraphRunResult>(run);
+    const selected = workspace.runCache();
     expect(
       selected.graph.edges.map((edge) => [
         edge.fromConfigPath,
         edge.toConfigPath,
       ]),
     ).toEqual([
-      [f.file('tsconfig.a.json'), f.file('tsconfig.b2.json')],
-      [f.file('tsconfig.b.json'), f.file('tsconfig.b2.json')],
+      [workspace.file('tsconfig.a.json'), workspace.file('tsconfig.b2.json')],
+      [workspace.file('tsconfig.b.json'), workspace.file('tsconfig.b2.json')],
     ]);
-    const restored = f.execute<GraphRunResult>(run);
-    expect(restored.graph).toEqual(selected.graph);
-    expectRestoredFacts(restored);
+    expectWarmRestored(workspace, selected.graph);
   },
   60_000,
 );
 
 it('revalidates declaration candidates and revokes the last independent types reference', () => {
-  const f = fixture();
-  const compilerOptions = {
-    noLib: true,
-    module: 'NodeNext',
-    moduleResolution: 'NodeNext',
-    types: [],
-  };
-  const a = {
-    compilerOptions: {
-      ...compilerOptions,
+  const { workspace, a } = createDeclarationPairFixture({
+    aCompilerOptions: {
       noResolve: true,
       noUncheckedSideEffectImports: false,
       types: ['./src/value'],
     },
-    files: ['src/a.ts'],
-  };
-  f.write(
-    'tsconfig.json',
-    JSON.stringify({
-      files: [],
-      references: [
-        { path: './tsconfig.a.json' },
-        { path: './tsconfig.b.json' },
-      ],
-    }),
-  );
-  f.write('tsconfig.a.json', JSON.stringify(a));
-  f.write(
-    'tsconfig.b.json',
-    JSON.stringify({ compilerOptions, files: ['src/value.d.ts'] }),
-  );
-  f.write('src/a.ts', 'import "./value.js"; export const value = 1;');
-  const run = 'console.log(JSON.stringify(await runCache()));';
-  const first = f.execute<GraphRunResult>(run);
+  });
+  workspace.write('src/a.ts', 'import "./value.js"; export const value = 1;');
+  const first = workspace.runCache();
   expect(first.graph.edges.map((edge) => edge.toConfigPath)).toEqual([
-    f.file('tsconfig.b.json'),
+    workspace.file('tsconfig.b.json'),
   ]);
-  expect(first.events).toContainEqual(
-    expect.objectContaining({
-      name: 'declaration-candidate',
-      kind: 'generation',
-      count: 1,
-    }),
-  );
-  const warm = f.execute<GraphRunResult>(run);
-  expect(warm.graph).toEqual(first.graph);
-  expectRestoredFacts(warm);
-  expect(warm.events).toContainEqual(
-    expect.objectContaining({
-      name: 'declaration-candidate',
-      kind: 'generation',
-      count: 1,
-    }),
-  );
+  expect(first.events).toContainEqual(declarationCandidateGenerationEvent);
+  const warm = expectWarmRestored(workspace, first.graph);
+  expect(warm.events).toContainEqual(declarationCandidateGenerationEvent);
   expect(warm.events).toContainEqual(
     expect.objectContaining({ name: 'bounded-program-create', count: 1 }),
   );
-  expect(
-    warm.events.find((event) => event.kind === 'semanticPrograms')?.count ?? 0,
-  ).toBe(0);
-  f.write('src/a.ts', 'export const value = 1;');
-  const typesOnly = f.execute<GraphRunResult>(run);
-  expect(typesOnly.graph.edges).toEqual(first.graph.edges);
+  expect(cacheCount(warm, 'semanticPrograms')).toBe(0);
+  workspace.write('src/a.ts', 'export const value = 1;');
+  expect(workspace.runCache().graph.edges).toEqual(first.graph.edges);
   a.compilerOptions.types = [];
-  f.write('tsconfig.a.json', JSON.stringify(a));
-  const removed = f.execute<GraphRunResult>(run);
+  workspace.writeJson('tsconfig.a.json', a);
+  const removed = workspace.runCache();
   expect(removed.graph.edges).toEqual([]);
-  const restored = f.execute<GraphRunResult>(run);
-  expect(restored.graph).toEqual(removed.graph);
-  expectRestoredFacts(restored);
+  expectWarmRestored(workspace, removed.graph);
 }, 60_000);
 
 it.each(['skipLibCheck', 'noCheck'] as const)(
   'rebuilds and restores an external declaration owner after enabling %s',
   (option) => {
-    const f = fixture();
-    const compilerOptions = {
-      noLib: true,
-      module: 'NodeNext',
-      moduleResolution: 'NodeNext',
-      types: [],
-    };
-    f.write(
-      'tsconfig.json',
-      JSON.stringify({
-        files: [],
-        references: [
-          { path: './tsconfig.a.json' },
-          { path: './tsconfig.b.json' },
-        ],
-      }),
-    );
-    f.write(
-      'tsconfig.a.json',
-      JSON.stringify({ compilerOptions, files: ['src/a.ts'] }),
-    );
-    const b = { compilerOptions, files: ['src/value.d.ts'] };
-    f.write('tsconfig.b.json', JSON.stringify(b));
-    const run = 'console.log(JSON.stringify(await runCache()));';
-    const first = f.execute<GraphRunResult>(run);
-    const warm = f.execute<GraphRunResult>(run);
-    expectRestoredFacts(warm);
-    f.write(
-      'tsconfig.b.json',
-      JSON.stringify({
-        ...b,
-        compilerOptions: { ...compilerOptions, [option]: true },
-      }),
-    );
-    const updated = f.execute<GraphRunResult>(run);
+    const { workspace, b } = createDeclarationPairFixture();
+    const first = workspace.runCache();
+    expectRestoredFacts(workspace.runCache());
+    workspace.writeJson('tsconfig.b.json', {
+      ...b,
+      compilerOptions: {
+        ...declarationGovernanceCompilerOptions,
+        [option]: true,
+      },
+    });
+    const updated = workspace.runCache();
     expect(cacheCount(updated, 'semanticPrograms')).toBeGreaterThan(0);
-    expect(updated.events).toContainEqual(
-      expect.objectContaining({
-        name: 'declaration-candidate',
-        kind: 'generation',
-        count: 1,
-      }),
-    );
+    expect(updated.events).toContainEqual(declarationCandidateGenerationEvent);
     expect(updated.graph.edges).toEqual(first.graph.edges);
-    const restored = f.execute<GraphRunResult>(run);
-    expect(restored.graph).toEqual(updated.graph);
-    expectRestoredFacts(restored);
-    expect(restored.events).toContainEqual(
-      expect.objectContaining({
-        name: 'declaration-candidate',
-        kind: 'generation',
-        count: 1,
-      }),
-    );
+    const restored = expectWarmRestored(workspace, updated.graph);
+    expect(restored.events).toContainEqual(declarationCandidateGenerationEvent);
   },
   60_000,
 );
@@ -2812,18 +2500,10 @@ it.each(['skipLibCheck', 'noCheck'] as const)(
 it.each(['analysis-v29', 'canonical-membership', 'host-policy'] as const)(
   'cold-rebuilds declaration evidence after %s and restores the new publication',
   (corruption) => {
-    const f = fixture();
-    const run = 'console.log(JSON.stringify(await runCache()));';
-    const cold = f.execute<GraphRunResult>(run);
-    const store = new AnalysisCacheStore({
-      namespace: createLiminaArtifactNamespace({
-        rootDir: f.root,
-        generation: 0,
-      }),
-      configPath: f.config.configPath,
-      identity: 'unused',
-    });
-    const snapshot = readStoredAnalysisSnapshot(store.path);
+    const workspace = fixture();
+    const cold = workspace.runCache();
+    const storePath = workspace.store().path;
+    const snapshot = readStoredAnalysisSnapshot(storePath);
     let changed = 0;
     const corrupt = (value: unknown): void => {
       if (value === null || typeof value !== 'object') return;
@@ -2846,122 +2526,96 @@ it.each(['analysis-v29', 'canonical-membership', 'host-policy'] as const)(
       changed++;
     } else corrupt(snapshot.contexts);
     expect(changed).toBeGreaterThan(0);
-    writeStoredAnalysisSnapshot(store.path, snapshot);
-    const rebuilt = f.execute<GraphRunResult>(run);
+    writeStoredAnalysisSnapshot(storePath, snapshot);
+    const rebuilt = workspace.runCache();
     expect(graphMeaning(rebuilt.graph)).toEqual(graphMeaning(cold.graph));
     expect(
       rebuilt.events.some(
         (event) => event.kind === 'semanticPrograms' && event.count! > 0,
       ),
     ).toBe(true);
-    const warm = f.execute<GraphRunResult>(run);
+    const warm = workspace.runCache();
     expectRestoredFacts(warm);
-    expect(
-      warm.events.some(
-        (event) => event.kind === 'semanticPrograms' && event.count! > 0,
-      ),
-    ).toBe(false);
+    expectNoSemanticProgramsBuilt(warm);
   },
   60_000,
 );
 
 it('recomputes logical declaration membership after alias retargeting across fresh processes', () => {
-  const f = fixture();
-  f.write(
-    'limina.config.mjs',
-    'export default {scope:{checkers:{tsc:{include:["tsconfig.json","b/tsconfig.json"]}}}};',
-  );
-  f.write(
-    'b/tsconfig.json',
-    JSON.stringify({
+  const workspace = fixture();
+  workspace.writeFiles({
+    'limina.config.mjs':
+      'export default {scope:{checkers:{tsc:{include:["tsconfig.json","b/tsconfig.json"]}}}};',
+    'b/tsconfig.json': JSON.stringify({
       compilerOptions: {
         composite: true,
-        noLib: true,
-        types: [],
-        module: 'NodeNext',
-        moduleResolution: 'NodeNext',
+        ...declarationGovernanceCompilerOptions,
       },
       files: ['../alias/value.d.ts'],
     }),
-  );
-  f.write('other/value.d.ts', 'export interface V { value: number }');
-  symlinkSync(f.file('src'), f.file('alias'), 'junction');
-  const run = 'console.log(JSON.stringify(await runCache()));';
-  const cold = f.execute<GraphRunResult>(run);
-  const warm = f.execute<GraphRunResult>(run);
-  expectRestoredFacts(warm);
-  rmSync(f.file('alias'), { recursive: true });
-  symlinkSync(f.file('other'), f.file('alias'), 'junction');
-  const changed = f.execute<GraphRunResult>(run);
+    'other/value.d.ts': 'export interface V { value: number }',
+  });
+  symlinkSync(workspace.file('src'), workspace.file('alias'), 'junction');
+  const cold = workspace.runCache();
+  expectRestoredFacts(workspace.runCache());
+  rmSync(workspace.file('alias'), { recursive: true });
+  symlinkSync(workspace.file('other'), workspace.file('alias'), 'junction');
+  const changed = workspace.runCache();
   expect(
     changed.events.some(
       (event) => event.kind === 'semanticPrograms' && event.count! > 0,
     ),
   ).toBe(true);
   expect(changed.graph.edges).toEqual(cold.graph.edges);
-  const decisions = (run: GraphRunResult) =>
-    (
-      run.graph
-        .ownershipPlan as import('../core/build-graph/checker-ownership-types').CheckerOwnershipPlan
-    ).declarationContexts!.map((decision) => ({
+  const decisions = (result: GraphRunResult) =>
+    result.graph.ownershipPlan.declarationContexts!.map((decision) => ({
       file: decision.file.lexicalPath,
       selection: decision.selection,
       members: decision.coverage.members.map((member) => member.configId),
     }));
   expect(decisions(changed)).toEqual(decisions(cold));
-  expectRestoredFacts(f.execute<GraphRunResult>(run));
+  expectRestoredFacts(workspace.runCache());
 }, 60_000);
 
 it.skipIf(ts.sys.useCaseSensitiveFileNames)(
   'caches and restores a consumer project with a case-variant root import across fresh processes',
   () => {
-    const f = fixture();
-    f.write(
-      'tsconfig.json',
-      JSON.stringify({
+    const workspace = fixture();
+    workspace.writeFiles({
+      'tsconfig.json': JSON.stringify({
         compilerOptions: {
           composite: true,
           declaration: true,
           forceConsistentCasingInFileNames: false,
-          noLib: true,
-          types: [],
-          module: 'NodeNext',
-          moduleResolution: 'NodeNext',
+          ...declarationGovernanceCompilerOptions,
           outDir: 'dist',
         },
         files: ['src/index.ts', 'src/Foo.ts'],
       }),
-    );
-    f.write('src/Foo.ts', 'export const value = 1;');
-    f.write(
-      'src/index.ts',
-      'import { value } from "./foo.js"; export const result = value;',
-    );
-    const run = 'console.log(JSON.stringify(await runCache()));';
-    const cold = f.execute<GraphRunResult>(run);
+      'src/Foo.ts': 'export const value = 1;',
+      'src/index.ts':
+        'import { value } from "./foo.js"; export const result = value;',
+    });
+    const cold = workspace.runCache();
     expect(cold.graph.edges).toEqual([]);
-    const warm = f.execute<GraphRunResult>(run);
-    expect(warm.graph).toEqual(cold.graph);
-    expectRestoredFacts(warm);
-    expect(
-      warm.events.find((event) => event.kind === 'semanticPrograms')?.count ??
-        0,
-    ).toBe(0);
+    const warm = expectWarmRestored(workspace, cold.graph);
+    expect(cacheCount(warm, 'semanticPrograms')).toBe(0);
   },
   60_000,
 );
 
 it('reassesses a missing Native import without creating a Program after warm adoption', () => {
-  const f = fixture();
-  f.write('limina.config.mjs', 'export default {scope:{checkers:{auto:{}}}};');
-  rmSync(f.file('src/value.d.ts'));
-  f.write(
+  const workspace = fixture();
+  workspace.write(
+    'limina.config.mjs',
+    'export default {scope:{checkers:{auto:{}}}};',
+  );
+  rmSync(workspace.file('src/value.d.ts'));
+  workspace.write(
     'src/a.ts',
     "export const value = 1; export type { Missing } from './missing.js';",
   );
-  const oxc = pathToFileURL(
-    createRequire(import.meta.url).resolve('oxc-resolver'),
-  ).href;
+  const oxc = pathToFileURL(moduleRequire.resolve('oxc-resolver')).href;
   const script = `
 import { ResolverFactory } from ${JSON.stringify(oxc)};
 const original = ResolverFactory.prototype.resolveFileSync;
@@ -2976,9 +2630,9 @@ const programs = profile.work.filter(row =>
 ).length;
 console.log(JSON.stringify({ ...result, programs, freshLookups }));`;
   const run = () =>
-    f.execute<GraphRunResult & { programs: number; freshLookups: number }>(
-      script,
-    );
+    workspace.execute<
+      GraphRunResult & { programs: number; freshLookups: number }
+    >(script);
   const cold = run();
   expect(cold.programs).toBeGreaterThan(0);
   expect(cold.freshLookups).toBeGreaterThan(0);
@@ -2990,76 +2644,62 @@ console.log(JSON.stringify({ ...result, programs, freshLookups }));`;
 }, 60_000);
 
 it('restores unaffected sibling projects and runs incremental observation when a peer adds or deletes a governed file', () => {
-  const f = fixture({
+  const workspace = fixture({
     'package-lock.json': defaultFixtureFiles['package-lock.json'],
   });
-  f.write(
-    'limina.config.mjs',
-    `export default {scope:{source:{include:['packages/*/src/**/*.ts']},checkers:{tsc:{include:['packages/*/tsconfig.json']}}}};`,
-  );
-  f.write(
-    'package.json',
-    JSON.stringify({
+  workspace.writeFiles({
+    'limina.config.mjs':
+      "export default {scope:{source:{include:['packages/*/src/**/*.ts']},checkers:{tsc:{include:['packages/*/tsconfig.json']}}}};",
+    'package.json': JSON.stringify({
       name: 'workspace',
       private: true,
       workspaces: ['packages/*'],
     }),
-  );
+    'packages/a/src/keep.ts': 'export const keep = 1;',
+    'packages/a/src/unused.ts': 'export const unused = 1;',
+    'packages/b/src/b.ts': 'export const b = 1;',
+  });
   for (const name of ['a', 'b']) {
-    f.write(
-      `packages/${name}/package.json`,
-      JSON.stringify({ name: `@test/${name}`, private: true }),
-    );
-    f.write(
-      `packages/${name}/tsconfig.json`,
-      JSON.stringify({
-        compilerOptions: {
-          composite: true,
-          declaration: true,
-          module: 'NodeNext',
-          moduleResolution: 'NodeNext',
-          noLib: true,
-          types: [],
-          outDir: 'dist',
-        },
-        include: ['src'],
-      }),
-    );
+    workspace.writeJson(`packages/${name}/package.json`, {
+      name: `@test/${name}`,
+      private: true,
+    });
+    workspace.writeJson(`packages/${name}/tsconfig.json`, {
+      compilerOptions: {
+        composite: true,
+        declaration: true,
+        ...declarationGovernanceCompilerOptions,
+        outDir: 'dist',
+      },
+      include: ['src'],
+    });
   }
-  f.write('packages/a/src/keep.ts', 'export const keep = 1;');
-  f.write('packages/a/src/unused.ts', 'export const unused = 1;');
-  f.write('packages/b/src/b.ts', 'export const b = 1;');
 
-  const run = () =>
-    f.execute<GraphRunResult>('console.log(JSON.stringify(await runCache()));');
-  const cold = () =>
-    f.execute<GraphRunResult>(
-      'console.log(JSON.stringify(await runCache({cache:false})));',
-    );
-
-  const seed = run();
+  const seed = workspace.runCache();
   expect(cacheCount(seed, 'semanticPrograms')).toBe(2);
+  const expectIncrementalStep = (expectedRestoredImporters: number) => {
+    const result = workspace.runCache();
+    expect(graphMeaning(result.graph)).toEqual(
+      graphMeaning(workspace.runCache({ cache: false }).graph),
+    );
+    expect(cacheCount(result, 'semanticPrograms')).toBe(1);
+    expect(cacheCount(result, 'restoredContexts')).toBe(1);
+    expect(cacheCount(result, 'partialContexts')).toBe(1);
+    expect(cacheCount(result, 'restoredImporters')).toBe(
+      expectedRestoredImporters,
+    );
+  };
 
   // Add a governed file in packages/a without touching any tsconfig.json.
-  f.write('packages/a/src/added.ts', 'export const added = 1;');
-  const afterAdd = run();
-  expect(graphMeaning(afterAdd.graph)).toEqual(graphMeaning(cold().graph));
-  expect(cacheCount(afterAdd, 'semanticPrograms')).toBe(1);
-  expect(cacheCount(afterAdd, 'restoredContexts')).toBe(1);
-  expect(cacheCount(afterAdd, 'partialContexts')).toBe(1);
-  expect(cacheCount(afterAdd, 'restoredImporters')).toBe(2);
+  workspace.write('packages/a/src/added.ts', 'export const added = 1;');
+  expectIncrementalStep(2);
 
   // Delete an unreferenced governed file in packages/a without touching any tsconfig.json.
-  rmSync(f.file('packages/a/src/unused.ts'));
-  const afterDelete = run();
-  expect(graphMeaning(afterDelete.graph)).toEqual(graphMeaning(cold().graph));
-  expect(cacheCount(afterDelete, 'semanticPrograms')).toBe(1);
-  expect(cacheCount(afterDelete, 'restoredContexts')).toBe(1);
-  expect(cacheCount(afterDelete, 'partialContexts')).toBe(1);
-  expect(cacheCount(afterDelete, 'restoredImporters')).toBe(1);
+  rmSync(workspace.file('packages/a/src/unused.ts'));
+  expectIncrementalStep(1);
 
   // Next unchanged run restores both packages with 0 Programs.
-  const settled = run();
+  const settled = workspace.runCache();
   expectRestoredFacts(settled);
   expect(cacheCount(settled, 'semanticPrograms')).toBe(0);
 }, 60_000);

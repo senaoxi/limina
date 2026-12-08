@@ -12,7 +12,7 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createUnsupportedVueToolchainCompatibilityError,
   resolveVueSemanticAdapter,
@@ -30,6 +30,29 @@ import { createTestMetricsRecorder } from './helpers/metrics';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const requireFromTest = createRequire(import.meta.url);
+const cleanups: (() => void | Promise<void>)[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const cleanup of cleanups.splice(0).toReversed()) {
+    await cleanup();
+  }
+});
+
+function trackDisposable<Resource extends { dispose?: () => void }>(
+  resource: Resource,
+): Resource {
+  cleanups.push(() => {
+    resource.dispose?.();
+  });
+  return resource;
+}
+
+function createManager(
+  metrics?: ReturnType<typeof createTestMetricsRecorder>,
+): VueSemanticContextManager {
+  return trackDisposable(new VueSemanticContextManager(metrics));
+}
 
 async function writeText(filePath: string, text: string): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
@@ -40,7 +63,6 @@ async function createFixture(
   files: Record<string, string>,
   options: { linkVueTsc?: boolean } = {},
 ): Promise<{
-  cleanup: () => Promise<void>;
   path: (...segments: string[]) => string;
   rootDir: string;
 }> {
@@ -48,14 +70,15 @@ async function createFixture(
     path.join(tmpdir(), 'limina-vue-semantic-'),
   );
   const rootDirectory = await realpath(rootDirectoryTemporaryPath);
-  const fixtureEntries1 = Object.entries({
+  cleanups.push(() => rm(rootDirectory, { force: true, recursive: true }));
+  const fixtureEntries = Object.entries({
     'node_modules/vue/index.d.ts': 'export {}\n',
     'node_modules/vue/package.json':
       '{"name":"vue","version":"3.5.0","types":"index.d.ts"}\n',
     'package.json': '{"name":"fixture","private":true}\n',
     ...files,
   });
-  for (const [relativePath, text] of fixtureEntries1) {
+  for (const [relativePath, text] of fixtureEntries) {
     await writeText(path.join(rootDirectory, relativePath), text);
   }
   if (options.linkVueTsc !== false) {
@@ -66,7 +89,6 @@ async function createFixture(
     await symlink(vueTscTarget, vueTscLink, 'junction');
   }
   return {
-    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     path: createFixturePathResolver(rootDirectory),
     rootDir: rootDirectory,
   };
@@ -96,6 +118,16 @@ function config(
   )}\n`;
 }
 
+function rawTsconfig(
+  compilerOptions: Record<string, unknown>,
+  selection: { files?: string[]; include?: string[] },
+): string {
+  return JSON.stringify({
+    compilerOptions: { types: [], ...compilerOptions },
+    ...selection,
+  });
+}
+
 function parseIdentity(options: {
   rootDir: string;
   virtualFiles?: ReadonlyMap<string, string>;
@@ -113,120 +145,150 @@ function parseIdentity(options: {
   return parsed.vueSemanticIdentity;
 }
 
+async function setupVueContext(
+  files: Record<string, string>,
+  metrics?: ReturnType<typeof createTestMetricsRecorder>,
+) {
+  const fixture = await createFixture(files);
+  const manager = createManager(metrics);
+  const identity = parseIdentity({ rootDir: fixture.rootDir });
+  const context = manager.acquire(identity);
+  return { context, fixture, identity, manager };
+}
+
+function strictSourceMapFacts(
+  prepared: ReturnType<typeof prepareVueSemanticDependencies>,
+) {
+  return prepared.kind === 'supported'
+    ? prepared.facts.filter((fact) => fact.provenance === 'strict-source-map')
+    : [];
+}
+
+function nextIdentity(
+  identity: ReturnType<typeof parseIdentity>,
+  suffix: string,
+) {
+  return {
+    ...identity,
+    generation: identity.generation + 1,
+    id: `${identity.id}:${suffix}`,
+  };
+}
+
+function expectUnsupportedVueToolchainMessage(error: unknown): void {
+  const message = String(error);
+  expect(message).toContain('Unsupported vue-tsc toolchain:');
+  expect(message).toContain('upgrade, downgrade, or reinstall vue-tsc');
+  expect(message).not.toContain('pnpm add -D @vue/language-core');
+  expect(message).not.toContain('pnpm add -D @volar/typescript');
+}
+
 describe('Vue semantic architecture', () => {
-  it.each([
-    { label: 'active', exports: { '.': './src/Widget.vue' }, stable: true },
+  it.each<{
+    exportTarget: unknown;
+    label: string;
+    module?: string;
+    stable: boolean;
+  }>([
+    { label: 'active', exportTarget: './src/Widget.vue', stable: true },
     {
       label: 'NodeNext import',
       module: 'NodeNext',
-      exports: { '.': { import: './src/Widget.vue' } },
+      exportTarget: { import: './src/Widget.vue' },
       stable: true,
     },
     {
       label: 'Node16 import',
       module: 'Node16',
-      exports: { '.': { import: './src/Widget.vue' } },
+      exportTarget: { import: './src/Widget.vue' },
       stable: true,
     },
     {
       label: 'NodeNext require',
       module: 'NodeNext',
-      exports: { '.': { require: './src/Widget.vue' } },
+      exportTarget: { require: './src/Widget.vue' },
       stable: true,
     },
     {
       label: 'mixed runtime branch',
       module: 'NodeNext',
-      exports: {
-        '.': { import: './src/Widget.vue', require: './runtime.cjs' },
-      },
+      exportTarget: { import: './src/Widget.vue', require: './runtime.cjs' },
       stable: true,
     },
     {
       label: 'NodeNext blocked',
       module: 'NodeNext',
-      exports: {
-        '.': {
-          types: null,
-          import: './src/Widget.vue',
-          require: './src/Widget.vue',
-        },
+      exportTarget: {
+        types: null,
+        import: './src/Widget.vue',
+        require: './src/Widget.vue',
       },
       stable: false,
     },
     {
       label: 'inactive',
-      exports: { '.': { never: './src/Widget.vue' } },
+      exportTarget: { never: './src/Widget.vue' },
       stable: false,
     },
     {
       label: 'null',
-      exports: { '.': { types: null, default: './src/Widget.vue' } },
+      exportTarget: { types: null, default: './src/Widget.vue' },
       stable: false,
     },
   ])(
     'uses the Vue host for a consumed self-name export ($label)',
-    async ({ exports, stable, module, label }) => {
+    async ({ exportTarget, stable, module, label }) => {
       const manifest = {
         name: 'vue-export-fixture',
         private: true,
         type: 'module',
-        exports,
+        exports: { '.': exportTarget },
       };
+      const isRequire = label === 'NodeNext require';
+      const consumerRelativePath = isRequire
+        ? 'src/consumer.cts'
+        : 'src/consumer.mts';
+      const sourceText = isRequire
+        ? `import value = require('${manifest.name}'); void value;`
+        : `import value from '${manifest.name}'; void value;`;
       const fixture = await createFixture({
         'package.json': JSON.stringify(manifest),
         'src/Widget.vue': '<script setup lang="ts">const value = 1;</script>',
         'runtime.cjs': 'module.exports = {};',
+        [consumerRelativePath]: sourceText,
         'tsconfig.json':
           module === undefined
             ? config()
-            : JSON.stringify({
-                compilerOptions: {
-                  module,
-                  moduleResolution: module,
-                  types: [],
-                },
-                include: ['src/**/*'],
-              }),
+            : rawTsconfig(
+                { module, moduleResolution: module },
+                { include: ['src/**/*'] },
+              ),
       });
-      const consumerPath = fixture.path(
-        'src',
-        label === 'NodeNext require' ? 'consumer.cts' : 'consumer.mts',
+      const consumerPath = fixture.path(consumerRelativePath);
+      const importAnalysis = trackDisposable(createImportAnalysisContext());
+      const identity = parseIdentity({ rootDir: fixture.rootDir });
+      const configPath = fixture.path('tsconfig.json');
+      const record = collectTypeScriptSourceTextImports({
+        filePath: consumerPath,
+        sourceText,
+      })[0]!;
+      const evidence = importAnalysis.resolveCheckerImportEvidence(
+        record,
+        consumerPath,
+        identity.options,
+        {
+          configPath,
+          resolverConfigPath: configPath,
+          extensions: ['.ts', '.vue'],
+          checkerPresets: ['vue-tsc'],
+          semanticFamily: 'vue',
+          vueSemanticIdentity: identity,
+        },
       );
-      const sourceText =
-        label === 'NodeNext require'
-          ? `import value = require('${manifest.name}'); void value;`
-          : `import value from '${manifest.name}'; void value;`;
-      await writeFile(consumerPath, sourceText);
-      const importAnalysis = createImportAnalysisContext();
-      try {
-        const identity = parseIdentity({ rootDir: fixture.rootDir });
-        const configPath = fixture.path('tsconfig.json');
-        const record = collectTypeScriptSourceTextImports({
-          filePath: consumerPath,
-          sourceText,
-        })[0]!;
-        const evidence = importAnalysis.resolveCheckerImportEvidence(
-          record,
-          consumerPath,
-          identity.options,
-          {
-            configPath,
-            resolverConfigPath: configPath,
-            extensions: ['.ts', '.vue'],
-            checkerPresets: ['vue-tsc'],
-            semanticFamily: 'vue',
-            vueSemanticIdentity: identity,
-          },
-        );
-        expect(evidence.semanticFailure).toBeUndefined();
-        expect(
-          evidence.semanticEvidence?.target?.resolvedFileName ?? null,
-        ).toBe(stable ? fixture.path('src/Widget.vue') : null);
-      } finally {
-        importAnalysis.dispose?.();
-        await fixture.cleanup();
-      }
+      expect(evidence.semanticFailure).toBeUndefined();
+      expect(evidence.semanticEvidence?.target?.resolvedFileName ?? null).toBe(
+        stable ? fixture.path('src/Widget.vue') : null,
+      );
     },
   );
 
@@ -241,101 +303,89 @@ describe('Vue semantic architecture', () => {
     async (file, packageType, module) => {
       const source =
         'import { branch } from "dual"; export const load = () => import("dual");';
-      const fixture = await createFixture({
-        'package.json': JSON.stringify({
-          name: 'fixture',
-          private: true,
-          type: packageType,
-        }),
-        [`src/${file}`]: source,
-        'src/App.vue': '<script setup lang="ts">const value = 1;</script>',
-        'node_modules/dual/package.json': JSON.stringify({
-          name: 'dual',
-          type: 'module',
-          exports: {
-            '.': {
-              import: { types: './import.d.mts' },
-              require: { types: './require.d.cts' },
-            },
-          },
-        }),
-        'node_modules/dual/import.d.mts':
-          'export declare const branch: "import";',
-        'node_modules/dual/require.d.cts':
-          'export declare const branch: "require";',
-        'tsconfig.json': JSON.stringify({
-          compilerOptions: {
-            module,
-            moduleResolution: module === 'ESNext' ? 'Bundler' : module,
-            types: [],
-            target: 'ES2022',
-          },
-          include: ['src/**/*'],
-        }),
-      });
       const metrics = createTestMetricsRecorder();
-      const manager = new VueSemanticContextManager(metrics);
-      try {
-        const identity = parseIdentity({ rootDir: fixture.rootDir });
-        const context = manager.acquire(identity);
-        const filePath = fixture.path('src', file!);
-        const fresh = context.getSemanticSourceFile(filePath)!;
-        const results = collectTypeScriptSourceTextImports({
-          filePath,
-          sourceText: source,
-        }).map((importRecord) =>
-          resolveVueSemanticImport({ identity, importRecord, manager }),
-        );
-        expect(
-          metrics
-            .snapshot()
-            .filter((metric) => metric.name === 'vue-program-create'),
-        ).toEqual([]);
-        const program = context.program;
-        const actual = program.getSourceFile(filePath)!;
-        expect(fresh.impliedNodeFormat).toBe(actual.impliedNodeFormat);
-        const oracle: { mode: string; target: string | undefined }[] = [];
-        const tsModule = context.tsModule;
-        const visit = (node: import('typescript').Node): void => {
-          if (tsModule.isStringLiteralLike(node) && node.text === 'dual') {
-            oracle.push({
-              mode: String(
-                tsModule.getModeForUsageLocation(
-                  actual,
-                  node,
-                  identity.options,
-                ),
-              ),
-              target: program
-                .getTypeChecker()
-                .getSymbolAtLocation(node)
-                ?.declarations?.[0]?.getSourceFile().fileName,
-            });
-          }
-          tsModule.forEachChild(node, visit);
-        };
-        visit(actual);
-        expect(oracle).toHaveLength(2);
-        expect(oracle.every((item) => item.target !== undefined)).toBe(true);
-        expect(
-          results.map((result) =>
-            result.kind === 'resolved'
-              ? {
-                  mode: result.resolutionMode,
-                  target: result.resolution?.resolvedFileName,
-                }
-              : result,
+      const { context, fixture, identity, manager } = await setupVueContext(
+        {
+          'package.json': JSON.stringify({
+            name: 'fixture',
+            private: true,
+            type: packageType,
+          }),
+          [`src/${file}`]: source,
+          'src/App.vue': '<script setup lang="ts">const value = 1;</script>',
+          'node_modules/dual/package.json': JSON.stringify({
+            name: 'dual',
+            type: 'module',
+            exports: {
+              '.': {
+                import: { types: './import.d.mts' },
+                require: { types: './require.d.cts' },
+              },
+            },
+          }),
+          'node_modules/dual/import.d.mts':
+            'export declare const branch: "import";',
+          'node_modules/dual/require.d.cts':
+            'export declare const branch: "require";',
+          'tsconfig.json': rawTsconfig(
+            {
+              module,
+              moduleResolution: module === 'ESNext' ? 'Bundler' : module,
+              target: 'ES2022',
+            },
+            { include: ['src/**/*'] },
           ),
-        ).toEqual(
-          oracle.map((item) => ({
-            ...item,
-            target: toPortablePath(item.target!),
-          })),
-        );
-      } finally {
-        manager.dispose();
-        await fixture.cleanup();
-      }
+        },
+        metrics,
+      );
+      const filePath = fixture.path('src', file);
+      const fresh = context.getSemanticSourceFile(filePath)!;
+      const results = collectTypeScriptSourceTextImports({
+        filePath,
+        sourceText: source,
+      }).map((importRecord) =>
+        resolveVueSemanticImport({ identity, importRecord, manager }),
+      );
+      expect(
+        metrics
+          .snapshot()
+          .filter((metric) => metric.name === 'vue-program-create'),
+      ).toEqual([]);
+      const program = context.program;
+      const actual = program.getSourceFile(filePath)!;
+      expect(fresh.impliedNodeFormat).toBe(actual.impliedNodeFormat);
+      const oracle: { mode: string; target: string | undefined }[] = [];
+      const tsModule = context.tsModule;
+      const visit = (node: import('typescript').Node): void => {
+        if (tsModule.isStringLiteralLike(node) && node.text === 'dual') {
+          oracle.push({
+            mode: String(
+              tsModule.getModeForUsageLocation(actual, node, identity.options),
+            ),
+            target: program
+              .getTypeChecker()
+              .getSymbolAtLocation(node)
+              ?.declarations?.[0]?.getSourceFile().fileName,
+          });
+        }
+        tsModule.forEachChild(node, visit);
+      };
+      visit(actual);
+      expect(oracle).toHaveLength(2);
+      expect(oracle.every((item) => item.target !== undefined)).toBe(true);
+      const normalizedResults = results.map((result) =>
+        result.kind === 'resolved'
+          ? {
+              mode: result.resolutionMode,
+              target: result.resolution?.resolvedFileName,
+            }
+          : result,
+      );
+      const expectedOracle = oracle.map((item) => ({
+        ...item,
+        target: toPortablePath(item.target!),
+      }));
+      expect(normalizedResults).toEqual(expectedOracle);
     },
   );
 
@@ -345,8 +395,7 @@ describe('Vue semantic architecture', () => {
       'package.json': '{"name":"fixture","private":true,"type":"module"}\n',
       'src/App.vue':
         '<script setup lang="ts">import value from "./value";</script><template>{{ value }}</template>\n',
-      'src/value.ts': `export default 1;
-`,
+      'src/value.ts': 'export default 1;\n',
       'tsconfig.json': config(),
     });
     const liminaConfig: ResolvedLiminaConfig = withFixtureGovernanceRoot({
@@ -384,78 +433,74 @@ describe('Vue semantic architecture', () => {
           entry === 'App.vue'
             ? `<script setup lang="ts">${request}</script><template><div/></template>`
             : `export {}; ${request}`,
-        'tsconfig.json': JSON.stringify({
-          compilerOptions: {
-            module: 'NodeNext',
-            noLib: true,
-            types: [],
+        'tsconfig.json': rawTsconfig(
+          { module: 'NodeNext', noLib: true },
+          {
+            files: [`src/${entry}`, 'src/imported.d.mts', 'src/required.d.cts'],
           },
-          files: [`src/${entry}`, 'src/imported.d.mts', 'src/required.d.cts'],
-        }),
+        ),
       });
       const liminaConfig = await loadConfig({
         configPath: fixture.path('limina.config.mjs'),
       });
       const subscriptionPlan = planCapabilitySubscriptions(['graph:check']);
-      const preflight = new LiminaPreflightManager({
-        config: liminaConfig,
-        analysisCache: cache,
-        subscriptionPlan,
-      });
+      const preflight = trackDisposable(
+        new LiminaPreflightManager({
+          config: liminaConfig,
+          analysisCache: cache,
+          subscriptionPlan,
+        }),
+      );
       const acquire = VueSemanticContextManager.prototype.acquire;
       const seen = new WeakSet<ReturnType<typeof acquire>>();
       const resolves = vi.fn();
-      const spy = vi
-        .spyOn(VueSemanticContextManager.prototype, 'acquire')
-        .mockImplementation(function (
-          this: VueSemanticContextManager,
-          identity,
-        ) {
-          const context = acquire.call(this, identity);
-          if (!seen.has(context)) {
-            seen.add(context);
-            const resolve = context.resolveRuntimeModule;
-            vi.spyOn(context, 'resolveRuntimeModule').mockImplementation(
-              (...requestArguments) => {
-                if (requestArguments[1].text === '#condition')
-                  resolves(context.analysisTrace !== undefined);
-                return resolve(...requestArguments);
-              },
-            );
-          }
-          return context;
-        });
-      try {
-        await expect(
-          isRunGraphCheckImpl(liminaConfig, { preflight }),
-        ).resolves.toBe(true);
-        const graph = await preflight.ensureGeneratedGraph();
-        const unit = graph.governedSources
-          .get('vue-tsc')!
-          .get(fixture.path('tsconfig.json'))!;
-        const runtime = preflight.providers.facts
-          .createSubscribedView(subscriptionPlan)
-          .getRuntimeProjectDependencies(unit);
-        const importRecord = expect.objectContaining({
-          filePath: fixture.path('src', entry),
-          kind: 'require-resolve',
-          specifier: '#condition',
-        });
-        expect(runtime.dependencies).toContainEqual(
-          expect.objectContaining({
-            importRecord,
-            referenceRequirement: null,
-            resolutionMode: 'require',
-            resolvedFilePath: fixture.path('src/required.d.cts'),
-          }),
-        );
-        expect(resolves).toHaveBeenCalledOnce();
-        expect(resolves).toHaveBeenCalledWith(cache);
-      } finally {
-        spy.mockRestore();
-        preflight.dispose();
-        await fixture.cleanup();
-      }
+      vi.spyOn(
+        VueSemanticContextManager.prototype,
+        'acquire',
+      ).mockImplementation(function (
+        this: VueSemanticContextManager,
+        identity,
+      ) {
+        const context = acquire.call(this, identity);
+        if (!seen.has(context)) {
+          seen.add(context);
+          const resolve = context.resolveRuntimeModule;
+          vi.spyOn(context, 'resolveRuntimeModule').mockImplementation(
+            (...requestArguments) => {
+              if (requestArguments[1].text === '#condition')
+                resolves(context.analysisTrace !== undefined);
+              return resolve(...requestArguments);
+            },
+          );
+        }
+        return context;
+      });
+
+      await expect(
+        isRunGraphCheckImpl(liminaConfig, { preflight }),
+      ).resolves.toBe(true);
+      const graph = await preflight.ensureGeneratedGraph();
+      const unit = graph.governedSources
+        .get('vue-tsc')!
+        .get(fixture.path('tsconfig.json'))!;
+      const runtime = preflight.providers.facts
+        .createSubscribedView(subscriptionPlan)
+        .getRuntimeProjectDependencies(unit);
+      const importRecord = expect.objectContaining({
+        filePath: fixture.path('src', entry),
+        kind: 'require-resolve',
+        specifier: '#condition',
+      });
+      expect(runtime.dependencies).toContainEqual(
+        expect.objectContaining({
+          importRecord,
+          referenceRequirement: null,
+          resolutionMode: 'require',
+          resolvedFilePath: fixture.path('src/required.d.cts'),
+        }),
+      );
+      expect(resolves).toHaveBeenCalledOnce();
+      expect(resolves).toHaveBeenCalledWith(cache);
     },
   );
 
@@ -467,33 +512,27 @@ describe('Vue semantic architecture', () => {
       const dispose = vi.spyOn(LiminaPreflightManager.prototype, 'dispose');
       const identities = new Set<string>();
 
-      try {
-        for (let iteration = 0; iteration < 3; iteration += 1) {
-          acquire.mockClear();
-          const exportGraph = runGraphExportImpl(fixture.config, {
-            outputPath: failOutput
-              ? fixture.path('src/App.vue/graph.json')
-              : undefined,
-          });
-          await (failOutput
-            ? expect(exportGraph).rejects.toThrow()
-            : expect(exportGraph).resolves.toMatchObject({ schemaVersion: 1 }));
+      for (let iteration = 0; iteration < 3; iteration += 1) {
+        acquire.mockClear();
+        const exportGraph = runGraphExportImpl(fixture.config, {
+          outputPath: failOutput
+            ? fixture.path('src/App.vue/graph.json')
+            : undefined,
+        });
+        await (failOutput
+          ? expect(exportGraph).rejects.toThrow()
+          : expect(exportGraph).resolves.toMatchObject({ schemaVersion: 1 }));
 
-          expect(acquire).toHaveBeenCalled();
-          for (const result of acquire.mock.results) {
-            if (result.type !== 'return') throw result.value;
-            identities.add(result.value.identity.id);
-            // Any unreleased process-wide owner would keep this context active.
-            expect(() => result.value.assertActive()).toThrow('disposed');
-          }
-          expect(dispose).toHaveBeenCalledTimes(iteration + 1);
+        expect(acquire).toHaveBeenCalled();
+        for (const result of acquire.mock.results) {
+          if (result.type !== 'return') throw result.value;
+          identities.add(result.value.identity.id);
+          // Any unreleased process-wide owner would keep this context active.
+          expect(() => result.value.assertActive()).toThrow('disposed');
         }
-        expect(identities.size).toBe(1);
-      } finally {
-        acquire.mockRestore();
-        dispose.mockRestore();
-        await fixture.cleanup();
+        expect(dispose).toHaveBeenCalledTimes(iteration + 1);
       }
+      expect(identities.size).toBe(1);
     },
   );
 
@@ -502,42 +541,37 @@ describe('Vue semantic architecture', () => {
     async (borrowed) => {
       const fixture = await createExportFixture();
       const providers = createAnalysisProviders(fixture.config);
-      const preflight = new LiminaPreflightManager({
-        config: fixture.config,
-        providers,
-      });
+      const preflight = trackDisposable(
+        new LiminaPreflightManager({
+          config: fixture.config,
+          providers,
+        }),
+      );
       const dispose = vi.spyOn(providers, 'dispose');
       const acquire = vi.spyOn(VueSemanticContextManager.prototype, 'acquire');
       const options = borrowed === 'preflight' ? { preflight } : { providers };
 
-      try {
-        const first = await runGraphExportImpl(fixture.config, options);
-        const context = acquire.mock.results.find(
-          (result) => result.type === 'return',
-        )?.value;
-        expect(context).toBeDefined();
-        const workspace = await preflight.ensureWorkspaceValidated();
-        await expect(
-          runGraphExportImpl(fixture.config, options),
-        ).resolves.toEqual(first);
-        expect(dispose).not.toHaveBeenCalled();
-        expect(preflight.providers).toBe(providers);
-        await expect(preflight.ensureWorkspaceValidated()).resolves.toBe(
-          workspace,
-        );
-        for (const result of acquire.mock.results) {
-          expect(result.value).toBe(context);
-        }
-        expect(() => context!.assertActive()).not.toThrow();
-        preflight.dispose();
-        expect(dispose).toHaveBeenCalledOnce();
-        expect(() => context!.assertActive()).toThrow('disposed');
-      } finally {
-        preflight.dispose();
-        dispose.mockRestore();
-        acquire.mockRestore();
-        await fixture.cleanup();
+      const first = await runGraphExportImpl(fixture.config, options);
+      const context = acquire.mock.results.find(
+        (result) => result.type === 'return',
+      )?.value;
+      expect(context).toBeDefined();
+      const workspace = await preflight.ensureWorkspaceValidated();
+      await expect(
+        runGraphExportImpl(fixture.config, options),
+      ).resolves.toEqual(first);
+      expect(dispose).not.toHaveBeenCalled();
+      expect(preflight.providers).toBe(providers);
+      await expect(preflight.ensureWorkspaceValidated()).resolves.toBe(
+        workspace,
+      );
+      for (const result of acquire.mock.results) {
+        expect(result.value).toBe(context);
       }
+      expect(() => context!.assertActive()).not.toThrow();
+      preflight.dispose();
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(() => context!.assertActive()).toThrow('disposed');
     },
   );
 
@@ -551,70 +585,54 @@ describe('Vue semantic architecture', () => {
     });
     const requireFromFixture = createRequire(fixture.path('package.json'));
 
-    try {
-      expect(() =>
-        requireFromFixture.resolve('@vue/language-core/package.json'),
-      ).toThrow();
-      expect(() =>
-        requireFromFixture.resolve('@volar/typescript/package.json'),
-      ).toThrow();
+    expect(() =>
+      requireFromFixture.resolve('@vue/language-core/package.json'),
+    ).toThrow();
+    expect(() =>
+      requireFromFixture.resolve('@volar/typescript/package.json'),
+    ).toThrow();
 
-      const parsed = parseCheckerProjectConfigForContext({
-        configPath: fixture.path('packages', 'app', 'tsconfig.json'),
-        context: { checkerPresets: ['vue-tsc'], extensions: [] },
-        projectRootDir: fixture.rootDir,
-      });
+    const parsed = parseCheckerProjectConfigForContext({
+      configPath: fixture.path('packages', 'app', 'tsconfig.json'),
+      context: { checkerPresets: ['vue-tsc'], extensions: [] },
+      projectRootDir: fixture.rootDir,
+    });
 
-      expect(parsed.vueSemanticIdentity?.toolchain.adapter).toEqual({
-        family: 'vue-tsc-3.2',
-        kind: 'supported',
-      });
-      expect(parsed.vueSemanticIdentity?.toolchain.paths.vueTsc).not.toContain(
-        toPortablePath(fixture.path('packages', 'app', 'node_modules')),
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(parsed.vueSemanticIdentity?.toolchain.adapter).toEqual({
+      family: 'vue-tsc-3.2',
+      kind: 'supported',
+    });
+    expect(parsed.vueSemanticIdentity?.toolchain.paths.vueTsc).not.toContain(
+      toPortablePath(fixture.path('packages', 'app', 'node_modules')),
+    );
   });
 
   it('reports missing and incomplete vue-tsc ownership without installing internals directly', async () => {
-    const missing = await createFixture(
-      {
-        'src/App.vue': '<script setup lang="ts">export {}</script>\n',
-        'tsconfig.json': config(),
-      },
-      { linkVueTsc: false },
-    );
+    const baseFiles = {
+      'src/App.vue': '<script setup lang="ts">export {}</script>\n',
+      'tsconfig.json': config(),
+    };
+    const missing = await createFixture(baseFiles, { linkVueTsc: false });
     const incomplete = await createFixture(
       {
+        ...baseFiles,
         'node_modules/vue-tsc/package.json':
           '{"name":"vue-tsc","version":"3.2.4"}\n',
-        'src/App.vue': '<script setup lang="ts">export {}</script>\n',
-        'tsconfig.json': config(),
       },
       { linkVueTsc: false },
     );
 
-    try {
-      expect(() => parseIdentity({ rootDir: missing.rootDir })).toThrow(
-        /Missing external checker:[\s\S]*checker: vue-tsc/u,
-      );
+    expect(() => parseIdentity({ rootDir: missing.rootDir })).toThrow(
+      /Missing external checker:[\s\S]*checker: vue-tsc/u,
+    );
 
-      let thrown: unknown;
-      try {
-        parseIdentity({ rootDir: incomplete.rootDir });
-      } catch (error) {
-        thrown = error;
-      }
-      expect(String(thrown)).toContain('Unsupported vue-tsc toolchain:');
-      expect(String(thrown)).toContain(
-        'upgrade, downgrade, or reinstall vue-tsc',
-      );
-      expect(String(thrown)).not.toContain('pnpm add -D @vue/language-core');
-      expect(String(thrown)).not.toContain('pnpm add -D @volar/typescript');
-    } finally {
-      await Promise.all([missing.cleanup(), incomplete.cleanup()]);
+    let thrown: unknown;
+    try {
+      parseIdentity({ rootDir: incomplete.rootDir });
+    } catch (error) {
+      thrown = error;
     }
+    expectUnsupportedVueToolchainMessage(thrown);
   });
 
   it('reports an incompatible version tuple as one vue-tsc toolchain failure', () => {
@@ -630,11 +648,8 @@ describe('Vue semantic architecture', () => {
       checkerExecutionRootDir: '/fixture',
       tuple,
     });
-    expect(String(error)).toContain('Unsupported vue-tsc toolchain:');
+    expectUnsupportedVueToolchainMessage(error);
     expect(String(error)).toContain('@volar/typescript 2.4.26');
-    expect(String(error)).toContain('upgrade, downgrade, or reinstall vue-tsc');
-    expect(String(error)).not.toContain('pnpm add -D @vue/language-core');
-    expect(String(error)).not.toContain('pnpm add -D @volar/typescript');
   });
 
   it('uses one overlay-aware identity for profiles and Program options', async () => {
@@ -654,38 +669,32 @@ describe('Vue semantic architecture', () => {
         vitePressExtensions: ['.md'],
       },
     });
-    const manager = new VueSemanticContextManager();
+    const manager = createManager();
+    const identity = parseIdentity({
+      rootDir: fixture.rootDir,
+      virtualFiles: new Map([[configPath, virtualConfig]]),
+    });
+    const context = manager.acquire(identity);
 
-    try {
-      const identity = parseIdentity({
-        rootDir: fixture.rootDir,
-        virtualFiles: new Map([[configPath, virtualConfig]]),
-      });
-      const context = manager.acquire(identity);
-
-      expect(identity.options.target).toBe(
-        identity.toolchain.tsModule.ScriptTarget.ES5,
-      );
-      expect(context.program.getCompilerOptions().target).toBe(
-        identity.toolchain.tsModule.ScriptTarget.ES5,
-      );
-      expect(
-        [...identity.profilesByFileName].map(([fileName, profile]) => [
-          path.basename(fileName),
-          profile,
-        ]),
-      ).toEqual([
-        ['App.component', 'vue-sfc'],
-        ['Page.md', 'vitepress-markdown'],
-        ['Widget.html', 'petite-vue-html'],
-      ]);
-      expect(context.languageServiceHost.getProjectVersion?.()).toBe(
-        `${identity.generation}:${identity.id}`,
-      );
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    expect(identity.options.target).toBe(
+      identity.toolchain.tsModule.ScriptTarget.ES5,
+    );
+    expect(context.program.getCompilerOptions().target).toBe(
+      identity.toolchain.tsModule.ScriptTarget.ES5,
+    );
+    expect(
+      [...identity.profilesByFileName].map(([fileName, profile]) => [
+        path.basename(fileName),
+        profile,
+      ]),
+    ).toEqual([
+      ['App.component', 'vue-sfc'],
+      ['Page.md', 'vitepress-markdown'],
+      ['Widget.html', 'petite-vue-html'],
+    ]);
+    expect(context.languageServiceHost.getProjectVersion?.()).toBe(
+      `${identity.generation}:${identity.id}`,
+    );
   });
 
   it('reuses the finalized identity for generated overlays and keeps upstream profile precedence', async () => {
@@ -700,42 +709,32 @@ describe('Vue semantic architecture', () => {
       }),
     });
     const generatedConfigPath = fixture.path('tsconfig.generated.json');
+    const identity = parseIdentity({ rootDir: fixture.rootDir });
+    const generatedConfig = `${rawTsconfig(
+      { module: 'NodeNext', moduleResolution: 'NodeNext', target: 'ES5' },
+      { files: [fixture.path('src/App.custom')] },
+    )}\n`;
+    const parsed = parseCheckerProjectConfigForContext({
+      configPath: generatedConfigPath,
+      context: {
+        checkerPresets: ['vue-tsc'],
+        extensions: [],
+        vueSemanticIdentity: identity,
+      },
+      projectRootDir: fixture.rootDir,
+      virtualFiles: new Map([[generatedConfigPath, generatedConfig]]),
+    });
 
-    try {
-      const identity = parseIdentity({ rootDir: fixture.rootDir });
-      const generatedConfig = `${JSON.stringify({
-        compilerOptions: {
-          module: 'NodeNext',
-          moduleResolution: 'NodeNext',
-          target: 'ES5',
-          types: [],
-        },
-        files: [fixture.path('src/App.custom')],
-      })}\n`;
-      const parsed = parseCheckerProjectConfigForContext({
-        configPath: generatedConfigPath,
-        context: {
-          checkerPresets: ['vue-tsc'],
-          extensions: [],
-          vueSemanticIdentity: identity,
-        },
-        projectRootDir: fixture.rootDir,
-        virtualFiles: new Map([[generatedConfigPath, generatedConfig]]),
-      });
-
-      expect(
-        identity.profilesByFileName.get(fixture.path('src/App.custom')),
-      ).toBe('vue-sfc');
-      expect(parsed.vueSemanticIdentity).toBe(identity);
-      expect(parsed.options.target).toBe(
-        identity.toolchain.tsModule.ScriptTarget.ES5,
-      );
-      expect(identity.options.target).toBe(
-        identity.toolchain.tsModule.ScriptTarget.ES2022,
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(
+      identity.profilesByFileName.get(fixture.path('src/App.custom')),
+    ).toBe('vue-sfc');
+    expect(parsed.vueSemanticIdentity).toBe(identity);
+    expect(parsed.options.target).toBe(
+      identity.toolchain.tsModule.ScriptTarget.ES5,
+    );
+    expect(identity.options.target).toBe(
+      identity.toolchain.tsModule.ScriptTarget.ES2022,
+    );
   });
 
   it.each([
@@ -758,141 +757,109 @@ describe('Vue semantic architecture', () => {
       supported: true,
     },
   ])('qualifies generated request failure with $name', async (scenario) => {
-    const fixture = await createFixture({
+    const { context, fixture } = await setupVueContext({
       'src/App.vue': '<script lang="tsx">export const view = <div />;</script>',
-      'tsconfig.json': JSON.stringify({
-        compilerOptions: {
+      'tsconfig.json': rawTsconfig(
+        {
           composite: true,
           target: 'ES2022',
           module: 'ESNext',
           moduleResolution: 'Bundler',
-          types: [],
           jsx: 'react-jsx',
           jsxImportSource: './missing',
           noResolve: scenario.noResolve,
         },
-        files: ['src/App.vue'],
-      }),
+        { files: ['src/App.vue'] },
+      ),
     });
-    const manager = new VueSemanticContextManager();
-    try {
-      const context = manager.acquire(
-        parseIdentity({ rootDir: fixture.rootDir }),
-      );
-      const collect = context.compilerRequests.collect.bind(
-        context.compilerRequests,
-      );
-      vi.spyOn(context.compilerRequests, 'collect').mockImplementation(
-        (program, source) =>
-          collect(program, source).map((request) => ({
-            ...request,
-            raw: scenario.completed ? { resolvedModule: undefined } : undefined,
-          })),
-      );
-      const prepared = prepareVueSemanticDependencies({
-        context,
-        filePath: fixture.path('src/App.vue'),
-      });
-      expect(prepared.kind).toBe(
-        scenario.supported ? 'supported' : 'unsupported',
-      );
-      if (prepared.kind === 'supported')
-        expect(
-          prepared.facts.every(
-            (fact) => fact.compilationObligation?.state === 'absent',
-          ),
-        ).toBe(true);
-      else
-        expect(prepared.reason).toContain(
-          'no qualified resolution observation',
-        );
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
+    const collect = context.compilerRequests.collect.bind(
+      context.compilerRequests,
+    );
+    vi.spyOn(context.compilerRequests, 'collect').mockImplementation(
+      (program, source) =>
+        collect(program, source).map((request) => ({
+          ...request,
+          raw: scenario.completed ? { resolvedModule: undefined } : undefined,
+        })),
+    );
+    const prepared = prepareVueSemanticDependencies({
+      context,
+      filePath: fixture.path('src/App.vue'),
+    });
+    expect(prepared.kind).toBe(
+      scenario.supported ? 'supported' : 'unsupported',
+    );
+    if (prepared.kind === 'supported') {
+      expect(
+        prepared.facts.every(
+          (fact) => fact.compilationObligation?.state === 'absent',
+        ),
+      ).toBe(true);
+    } else {
+      expect(prepared.reason).toContain('no qualified resolution observation');
     }
   });
 
   it('maps script src and generic imports while retaining non-producing compiler helpers', async () => {
-    const fixture = await createFixture({
-      'src/App.vue': ['<script lang="ts" src="./entry.ts"></script>', ''].join(
-        '\n',
-      ),
-      'src/Generic.vue': [
-        '<script setup lang="ts" generic="T extends import(\'./types\').Thing">',
-        'const value = 1',
-        '</script>',
-        '',
-      ].join('\n'),
-      'src/entry.ts': `export default {}
-`,
-      'src/types.ts': 'export interface Thing { value: string }\n',
-      'tsconfig.json': config(),
-    });
     const metrics = createTestMetricsRecorder();
-    const manager = new VueSemanticContextManager(metrics);
-
-    try {
-      const identity = parseIdentity({ rootDir: fixture.rootDir });
-      const filePath = fixture.path('src/App.vue');
-      const context = manager.acquire(identity);
-      const prepared = [
-        prepareVueSemanticDependencies({
-          context,
-          filePath,
-        }),
-        prepareVueSemanticDependencies({
-          context,
-          filePath: fixture.path('src/Generic.vue'),
-        }),
-      ];
-      expect(prepared.every((result) => result.kind === 'supported')).toBe(
-        true,
-      );
-      expect(
-        prepared.flatMap((result) =>
-          result.kind === 'supported'
-            ? result.facts
-                .filter((fact) => fact.provenance === 'strict-source-map')
-                .map((fact) => [
-                  fact.importRecord.filePath,
-                  fact.importRecord.specifier,
-                  fact.semanticSpecifier,
-                  fact.target?.resolvedFileName,
-                ])
-            : [],
-        ),
-      ).toEqual([
-        [filePath, './entry.js', './entry.js', fixture.path('src/entry.ts')],
-        [
-          fixture.path('src/Generic.vue'),
-          './types',
-          './types',
-          fixture.path('src/types.ts'),
-        ],
-      ]);
-      const compilerFacts = prepared.flatMap((result) =>
-        result.kind === 'supported'
-          ? result.facts.filter(
-              (fact) => fact.provenance === 'compiler-request',
-            )
-          : [],
-      );
-      expect(compilerFacts.length).toBeGreaterThan(0);
-      expect(
-        compilerFacts.every(
-          (fact) => fact.compilationObligation?.state === 'absent',
-        ),
-      ).toBe(true);
-      expect(
-        metrics
-          .snapshot()
-          .filter((metric) => metric.name === 'vue-program-create')
-          .reduce((total, metric) => total + metric.count, 0),
-      ).toBe(1);
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    const { context, fixture } = await setupVueContext(
+      {
+        'src/App.vue': '<script lang="ts" src="./entry.ts"></script>\n',
+        'src/Generic.vue': [
+          '<script setup lang="ts" generic="T extends import(\'./types\').Thing">',
+          'const value = 1',
+          '</script>',
+          '',
+        ].join('\n'),
+        'src/entry.ts': 'export default {}\n',
+        'src/types.ts': 'export interface Thing { value: string }\n',
+        'tsconfig.json': config(),
+      },
+      metrics,
+    );
+    const filePath = fixture.path('src/App.vue');
+    const prepared = [
+      prepareVueSemanticDependencies({ context, filePath }),
+      prepareVueSemanticDependencies({
+        context,
+        filePath: fixture.path('src/Generic.vue'),
+      }),
+    ];
+    expect(prepared.every((result) => result.kind === 'supported')).toBe(true);
+    const mappedFacts = prepared.flatMap((result) =>
+      strictSourceMapFacts(result).map((fact) => [
+        fact.importRecord.filePath,
+        fact.importRecord.specifier,
+        fact.semanticSpecifier,
+        fact.target?.resolvedFileName,
+      ]),
+    );
+    expect(mappedFacts).toEqual([
+      [filePath, './entry.js', './entry.js', fixture.path('src/entry.ts')],
+      [
+        fixture.path('src/Generic.vue'),
+        './types',
+        './types',
+        fixture.path('src/types.ts'),
+      ],
+    ]);
+    const compilerFacts = prepared.flatMap((result) =>
+      result.kind === 'supported'
+        ? result.facts.filter((fact) => fact.provenance === 'compiler-request')
+        : [],
+    );
+    expect(compilerFacts.length).toBeGreaterThan(0);
+    expect(
+      compilerFacts.every(
+        (fact) => fact.compilationObligation?.state === 'absent',
+      ),
+    ).toBe(true);
+    expect(
+      metrics
+        .snapshot()
+        .filter((metric) => metric.name === 'vue-program-create')
+        .reduce((total, metric) => total + metric.count, 0),
+    ).toBe(1);
   });
 
   it('preserves official Vue source projection across ASCII tag boundaries, closing whitespace, CR, and UTF-16 text', async () => {
@@ -906,48 +873,34 @@ describe('Vue semantic architecture', () => {
       "import second from './second';\r",
       '</script\r>',
     ].join('');
-    const fixture = await createFixture({
+    const { context, fixture } = await setupVueContext({
       'src/App.vue': sourceText,
-      'src/first.ts': `export default {}
-`,
-      'src/second.ts': `export default {}
-`,
+      'src/first.ts': 'export default {}\n',
+      'src/second.ts': 'export default {}\n',
       'tsconfig.json': config(),
     });
-    const manager = new VueSemanticContextManager();
+    const prepared = prepareVueSemanticDependencies({
+      context,
+      filePath: fixture.path('src/App.vue'),
+    });
 
-    try {
-      const prepared = prepareVueSemanticDependencies({
-        context: manager.acquire(parseIdentity({ rootDir: fixture.rootDir })),
-        filePath: fixture.path('src/App.vue'),
-      });
-
-      expect(prepared.kind).toBe('supported');
-      expect(
-        prepared.kind === 'supported'
-          ? prepared.facts
-              .filter((fact) => fact.provenance === 'strict-source-map')
-              .map((fact) => ({
-                line: fact.importRecord.line,
-                sourceText: sourceText.slice(
-                  fact.importRecord.locator.sourceStart,
-                  fact.importRecord.locator.sourceEnd,
-                ),
-                specifier: fact.semanticSpecifier,
-              }))
-          : [],
-      ).toEqual([
-        { line: 3, sourceText: "'./first'", specifier: './first' },
-        { line: 7, sourceText: "'./second'", specifier: './second' },
-      ]);
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    expect(prepared.kind).toBe('supported');
+    const projected = strictSourceMapFacts(prepared).map((fact) => ({
+      line: fact.importRecord.line,
+      sourceText: sourceText.slice(
+        fact.importRecord.locator.sourceStart,
+        fact.importRecord.locator.sourceEnd,
+      ),
+      specifier: fact.semanticSpecifier,
+    }));
+    expect(projected).toEqual([
+      { line: 3, sourceText: "'./first'", specifier: './first' },
+      { line: 7, sourceText: "'./second'", specifier: './second' },
+    ]);
   });
 
   it('resolves Vue-to-Vue imports through the checker source projection', async () => {
-    const fixture = await createFixture({
+    const { context, fixture } = await setupVueContext({
       'src/App.vue': [
         '<script setup lang="ts">',
         "import Component from './Component.vue';",
@@ -955,41 +908,26 @@ describe('Vue semantic architecture', () => {
         '</script>',
         '',
       ].join('\n'),
-      'src/Component.vue': `<script lang="ts">export default {}</script>
-`,
+      'src/Component.vue': '<script lang="ts">export default {}</script>\n',
       'tsconfig.json': config(),
     });
-    const manager = new VueSemanticContextManager();
-
-    try {
-      const identity = parseIdentity({ rootDir: fixture.rootDir });
-      const prepared = prepareVueSemanticDependencies({
-        context: manager.acquire(identity),
-        filePath: fixture.path('src/App.vue'),
-      });
-      expect(prepared.kind).toBe('supported');
-      expect(
-        prepared.kind === 'supported'
-          ? prepared.facts.filter(
-              (fact) => fact.provenance === 'strict-source-map',
-            )
-          : [],
-      ).toMatchObject([
-        {
-          target: {
-            resolvedBy: 'checker-source',
-            resolvedFileName: fixture.path('src/Component.vue'),
-          },
+    const prepared = prepareVueSemanticDependencies({
+      context,
+      filePath: fixture.path('src/App.vue'),
+    });
+    expect(prepared.kind).toBe('supported');
+    expect(strictSourceMapFacts(prepared)).toMatchObject([
+      {
+        target: {
+          resolvedBy: 'checker-source',
+          resolvedFileName: fixture.path('src/Component.vue'),
         },
-      ]);
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+      },
+    ]);
   });
 
   it('reuses successful input text while retaining Vue projection and empty scripts', async () => {
-    const fixture = await createFixture({
+    const { context, fixture } = await setupVueContext({
       'src/App.vue':
         '<script setup lang="ts">import { value } from "./dep"</script><template>{{ value }}</template>',
       'src/dep.ts': 'export const value = "ready";',
@@ -997,73 +935,47 @@ describe('Vue semantic architecture', () => {
       'src/empty.ts': '',
       'tsconfig.json': config(),
     });
-    const manager = new VueSemanticContextManager();
-    try {
-      const context = manager.acquire(
-        parseIdentity({ rootDir: fixture.rootDir }),
+    const reader = vi.spyOn(context.sys, 'readFile');
+    for (const name of ['App.vue', 'dep.ts', 'globals.d.ts', 'empty.ts']) {
+      const file = fixture.path('src', name);
+      const first = context.language.scripts.get(file);
+      expect(first).toBeDefined();
+      expect(context.language.scripts.get(file)?.snapshot).toBe(
+        first?.snapshot,
       );
-      const reader = vi.spyOn(context.sys, 'readFile');
-      for (const name of ['App.vue', 'dep.ts', 'globals.d.ts', 'empty.ts']) {
-        const file = fixture.path('src', name);
-        const first = context.language.scripts.get(file);
-        expect(first).toBeDefined();
-        expect(context.language.scripts.get(file)?.snapshot).toBe(
-          first?.snapshot,
-        );
-        expect(reader.mock.calls.filter(([id]) => id === file)).toHaveLength(1);
-      }
-      const projected = context.languageServiceHost.getScriptSnapshot(
-        fixture.path('src/App.vue'),
-      );
-      expect(projected?.getText(0, projected.getLength())).toContain('./dep');
-      expect(
-        context.language.scripts.get(fixture.path('src/App.vue'))?.generated,
-      ).toBeDefined();
-      expect(
-        context.language.scripts
-          .get(fixture.path('src/empty.ts'))
-          ?.snapshot?.getLength(),
-      ).toBe(0);
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
+      expect(reader.mock.calls.filter(([id]) => id === file)).toHaveLength(1);
     }
+    const appPath = fixture.path('src/App.vue');
+    const projected = context.languageServiceHost.getScriptSnapshot(appPath);
+    expect(projected?.getText(0, projected.getLength())).toContain('./dep');
+    expect(context.language.scripts.get(appPath)?.generated).toBeDefined();
+    expect(
+      context.language.scripts
+        .get(fixture.path('src/empty.ts'))
+        ?.snapshot?.getLength(),
+    ).toBe(0);
   });
 
   it('retries missing and throwing reads without converting them into cached text', async () => {
-    const fixture = await createFixture({
+    const { context, fixture } = await setupVueContext({
       'src/App.vue': '<script setup lang="ts">export {}</script>',
       'src/dep.ts': 'export const value = 1;',
       'tsconfig.json': config(),
     });
-    const manager = new VueSemanticContextManager();
-    try {
-      const context = manager.acquire(
-        parseIdentity({ rootDir: fixture.rootDir }),
-      );
-      const reader = vi.spyOn(context.sys, 'readFile');
-      const missing = fixture.path('src/missing.ts');
-      expect(context.language.scripts.get(missing)).toBeUndefined();
-      expect(context.language.scripts.get(missing)).toBeUndefined();
-      expect(reader.mock.calls.filter(([id]) => id === missing)).toHaveLength(
-        2,
-      );
-      const error = new Error('read failed');
-      reader.mockImplementationOnce(() => {
-        throw error;
-      });
-      expect(() =>
-        context.language.scripts.get(fixture.path('src/dep.ts')),
-      ).toThrow(error);
-      expect(
-        context.language.scripts
-          .get(fixture.path('src/dep.ts'))
-          ?.snapshot?.getText(0, 6),
-      ).toBe('export');
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    const reader = vi.spyOn(context.sys, 'readFile');
+    const missing = fixture.path('src/missing.ts');
+    expect(context.language.scripts.get(missing)).toBeUndefined();
+    expect(context.language.scripts.get(missing)).toBeUndefined();
+    expect(reader.mock.calls.filter(([id]) => id === missing)).toHaveLength(2);
+    const error = new Error('read failed');
+    reader.mockImplementationOnce(() => {
+      throw error;
+    });
+    const dependencyPath = fixture.path('src/dep.ts');
+    expect(() => context.language.scripts.get(dependencyPath)).toThrow(error);
+    expect(
+      context.language.scripts.get(dependencyPath)?.snapshot?.getText(0, 6),
+    ).toBe('export');
   });
 
   it('retains shared text until the last owner releases and then rereads an equal identity', async () => {
@@ -1071,93 +983,69 @@ describe('Vue semantic architecture', () => {
       'src/App.vue': '<script setup lang="ts">const value = "before"</script>',
       'tsconfig.json': config(),
     });
-    const firstManager = new VueSemanticContextManager();
-    const secondManager = new VueSemanticContextManager();
-    const nextManager = new VueSemanticContextManager();
-    try {
-      const identity = parseIdentity({ rootDir: fixture.rootDir });
-      const first = firstManager.acquire(identity);
-      const file = fixture.path('src/App.vue');
-      const snapshot = first.language.scripts.get(file)?.snapshot;
-      expect(snapshot).toBeDefined();
-      expect(secondManager.acquire(identity)).toBe(first);
-      firstManager.dispose();
-      expect(first.language.scripts.get(file)?.snapshot).toBe(snapshot);
-      secondManager.dispose();
-      expect(() => first.assertActive()).toThrow('disposed');
-      await writeText(
-        file,
-        '<script setup lang="ts">const value = "after"</script>',
-      );
-      const nextIdentity = parseIdentity({ rootDir: fixture.rootDir });
-      expect(nextIdentity.id).toBe(identity.id);
-      const next = nextManager.acquire(nextIdentity);
-      expect(next).not.toBe(first);
-      const updated = next.language.scripts.get(file)?.snapshot;
-      expect(updated?.getText(0, updated.getLength())).toContain('"after"');
-    } finally {
-      firstManager.dispose();
-      secondManager.dispose();
-      nextManager.dispose();
-      await fixture.cleanup();
-    }
+    const firstManager = createManager();
+    const secondManager = createManager();
+    const nextManager = createManager();
+    const identity = parseIdentity({ rootDir: fixture.rootDir });
+    const first = firstManager.acquire(identity);
+    const file = fixture.path('src/App.vue');
+    const snapshot = first.language.scripts.get(file)?.snapshot;
+    expect(snapshot).toBeDefined();
+    expect(secondManager.acquire(identity)).toBe(first);
+    firstManager.dispose();
+    expect(first.language.scripts.get(file)?.snapshot).toBe(snapshot);
+    secondManager.dispose();
+    expect(() => first.assertActive()).toThrow('disposed');
+    await writeText(
+      file,
+      '<script setup lang="ts">const value = "after"</script>',
+    );
+    const nextIdentity = parseIdentity({ rootDir: fixture.rootDir });
+    expect(nextIdentity.id).toBe(identity.id);
+    const next = nextManager.acquire(nextIdentity);
+    expect(next).not.toBe(first);
+    const updated = next.language.scripts.get(file)?.snapshot;
+    expect(updated?.getText(0, updated.getLength())).toContain('"after"');
   });
 
   it('reuses one identity and disposes on project switches', async () => {
-    const fixture = await createFixture({
+    const {
+      context: first,
+      identity,
+      manager,
+    } = await setupVueContext({
       'src/App.vue': '<script setup lang="ts">import \'./dep\'</script>\n',
       'src/dep.ts': 'export {}\n',
       'tsconfig.json': config(),
     });
-    const manager = new VueSemanticContextManager();
-
-    try {
-      const identity = parseIdentity({ rootDir: fixture.rootDir });
-      const first = manager.acquire(identity);
-      expect(manager.acquire(identity)).toBe(first);
-      const second = manager.acquire({
-        ...identity,
-        generation: identity.generation + 1,
-        id: `${identity.id}:next`,
-      });
-      expect(second).not.toBe(first);
-      expect(() => first.assertActive()).toThrow('disposed');
-      manager.release(second.identity);
-      expect(() => second.assertActive()).toThrow('disposed');
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    expect(manager.acquire(identity)).toBe(first);
+    const second = manager.acquire(nextIdentity(identity, 'next'));
+    expect(second).not.toBe(first);
+    expect(() => first.assertActive()).toThrow('disposed');
+    manager.release(second.identity);
+    expect(() => second.assertActive()).toThrow('disposed');
   });
 
   it('keeps one process-wide heavy context across independent managers', async () => {
-    const fixture = await createFixture({
+    const {
+      context: first,
+      identity,
+      manager: firstManager,
+    } = await setupVueContext({
       'src/App.vue': '<script setup lang="ts">export {}</script>\n',
       'tsconfig.json': config(),
     });
-    const firstManager = new VueSemanticContextManager();
-    const secondManager = new VueSemanticContextManager();
+    const secondManager = createManager();
+    expect(secondManager.acquire(identity)).toBe(first);
 
-    try {
-      const identity = parseIdentity({ rootDir: fixture.rootDir });
-      const first = firstManager.acquire(identity);
-      expect(secondManager.acquire(identity)).toBe(first);
+    const switched = secondManager.acquire(
+      nextIdentity(identity, 'other-manager'),
+    );
+    expect(() => first.assertActive()).toThrow('disposed');
 
-      const switched = secondManager.acquire({
-        ...identity,
-        generation: identity.generation + 1,
-        id: `${identity.id}:other-manager`,
-      });
-      expect(() => first.assertActive()).toThrow('disposed');
-
-      firstManager.dispose();
-      expect(() => switched.assertActive()).not.toThrow();
-      secondManager.dispose();
-      expect(() => switched.assertActive()).toThrow('disposed');
-    } finally {
-      firstManager.dispose();
-      secondManager.dispose();
-      await fixture.cleanup();
-    }
+    firstManager.dispose();
+    expect(() => switched.assertActive()).not.toThrow();
+    secondManager.dispose();
+    expect(() => switched.assertActive()).toThrow('disposed');
   });
 });

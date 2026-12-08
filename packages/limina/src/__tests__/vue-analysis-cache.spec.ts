@@ -5,7 +5,10 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { StoredSnapshotStartup } from '../core/analysis-cache/contracts';
+import type {
+  AnalysisSnapshot,
+  StoredSnapshotStartup,
+} from '../core/analysis-cache/contracts';
 import { decodeData } from '../core/analysis-cache/data-codec';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
@@ -23,106 +26,176 @@ import {
 
 const fixtures: ReturnType<typeof createVueCacheFixture>[] = [];
 afterEach(() => {
-  for (const fixture of fixtures.splice(0)) fixture.cleanup();
+  for (const current of fixtures.splice(0)) current.cleanup();
 });
-function fixture(options?: Parameters<typeof createVueCacheFixture>[0]) {
-  const result = createVueCacheFixture(options);
-  fixtures.push(result);
-  return result;
+
+const bundlerOptions = {
+  composite: true,
+  types: [],
+  module: 'ESNext',
+  moduleResolution: 'Bundler',
+};
+const es2022BundlerOptions = { ...bundlerOptions, target: 'ES2022' };
+const compositeDistributionOptions = {
+  ...es2022BundlerOptions,
+  declaration: true,
+  outDir: 'dist',
+};
+
+function tsconfigJson(
+  compilerOptions: Record<string, unknown>,
+  extra: Record<string, unknown> = {},
+): string {
+  return JSON.stringify({ compilerOptions, ...extra });
 }
-function expectRestored(run: VueCacheRun) {
+
+function readJsonFile<T = Record<string, unknown>>(filePath: string): T {
+  return JSON.parse(readFileSync(filePath, 'utf8')) as T;
+}
+
+function expectRestored(run: VueCacheRun): void {
   expect(run.passed).toBe(true);
   expect(run.vuePrograms).toBe(0);
   expect(cacheMetric(run, 'semanticPrograms')).toBe(0);
   expect(cacheMetric(run, 'restoredVueContexts')).toBeGreaterThan(0);
   expect(cacheMetric(run, 'graphBuilds')).toBeGreaterThan(0);
 }
-function expectCold(run: VueCacheRun) {
+
+function expectCold(run: VueCacheRun): void {
   expect(run.vuePrograms).toBeGreaterThan(0);
   expect(cacheMetric(run, 'graphBuilds')).toBeGreaterThan(0);
 }
 
-function generatedReferences(
-  f: ReturnType<typeof fixture>,
-  run: VueCacheRun,
-  source = 'vue/tsconfig.json',
-): string[] {
-  const checker = run.graph.manifest.checkers['vue-tsc']!;
-  const output = f.path(checker.sourceToDts[source]!);
-  const config = JSON.parse(readFileSync(output, 'utf8')) as {
-    references?: { path: string }[];
+function expectExecutionDriftRejected(run: VueCacheRun): void {
+  expectRestored(run);
+  expect(run.execution).toEqual({
+    before: 0,
+    after: 'admission-rejected',
+    starts: 1,
+  });
+}
+
+function expectUnaffectedVueRestored(run: VueCacheRun): void {
+  expect(run.passed).toBe(true);
+  expect(run.vuePrograms).toBe(0);
+  expect(cacheMetric(run, 'restoredVueContexts')).toBeGreaterThan(0);
+}
+
+function createFixture(options?: Parameters<typeof createVueCacheFixture>[0]) {
+  const base = createVueCacheFixture(options);
+  fixtures.push(base);
+  const writeFiles = (files: Record<string, string>) => {
+    for (const [relativePath, content] of Object.entries(files))
+      base.write(relativePath, content);
   };
-  return (config.references ?? [])
-    .map((reference) =>
-      toPortablePath(path.resolve(path.dirname(output), reference.path)),
-    )
-    .sort(compareCodeUnits);
-}
-
-function expectedProvider(
-  f: ReturnType<typeof fixture>,
-  run: VueCacheRun,
-  provider = 'vue/provider/tsconfig.json',
-): string {
-  return f.path(run.graph.manifest.checkers['vue-tsc']!.sourceToDts[provider]!);
-}
-
-function vueModuleObservations(f: ReturnType<typeof fixture>) {
-  const snapshot = f.snapshot();
-  return Object.values(snapshot.vueContexts).flatMap((context) =>
-    Object.values(context.moduleResolutions).map(
-      ({ result, dependencies }) => ({
-        ...(decodeData(result) as {
-          resolvedModule?: { resolvedFileName: string };
-          failedLookupLocations?: string[];
+  const updateJson = <T = Record<string, unknown>>(
+    relativePath: string,
+    mutate: (value: T) => T | void,
+  ): T => {
+    const current = readJsonFile<T>(base.path(relativePath));
+    const updated = mutate(current) ?? current;
+    base.write(relativePath, JSON.stringify(updated));
+    return updated;
+  };
+  const references = (run: VueCacheRun, source = 'vue/tsconfig.json') => {
+    const checker = run.graph.manifest.checkers['vue-tsc']!;
+    const output = base.path(checker.sourceToDts[source]!);
+    const config = readJsonFile<{ references?: { path: string }[] }>(output);
+    return (config.references ?? [])
+      .map((reference) =>
+        toPortablePath(path.resolve(path.dirname(output), reference.path)),
+      )
+      .sort(compareCodeUnits);
+  };
+  const provider = (run: VueCacheRun, name = 'vue/provider/tsconfig.json') =>
+    base.path(run.graph.manifest.checkers['vue-tsc']!.sourceToDts[name]!);
+  const contexts = (snapshot: AnalysisSnapshot = base.snapshot()) => {
+    const rows = Object.values(snapshot.vueContexts);
+    return {
+      source: rows.find(
+        (context) =>
+          context.project.configPath === base.path('vue/tsconfig.json'),
+      ),
+      projected: rows.filter(
+        (context) => context.project.sourceConfigPath !== undefined,
+      ),
+    };
+  };
+  const modules = () => {
+    const snapshot = base.snapshot();
+    return Object.values(snapshot.vueContexts).flatMap((context) =>
+      Object.values(context.moduleResolutions).map(
+        ({ result, dependencies }) => ({
+          ...(decodeData(result) as {
+            resolvedModule?: { resolvedFileName: string };
+            failedLookupLocations?: string[];
+          }),
+          inputs: dependencies.map(({ inputId }) => snapshot.inputs[inputId]),
         }),
-        inputs: dependencies.map(({ inputId }) => snapshot.inputs[inputId]),
-      }),
-    ),
-  );
+      ),
+    );
+  };
+  const expectRestoredReferences = (expected: string[]): VueCacheRun => {
+    const warm = base.run();
+    expectRestored(warm);
+    expect(references(warm)).toEqual(expected);
+    return warm;
+  };
+  const expectWarmAndForced = (
+    baseline: VueCacheRun,
+    shouldCompareMeaning = false,
+  ): [VueCacheRun, VueCacheRun] => {
+    const project = shouldCompareMeaning
+      ? graphMeaning
+      : (graph: VueCacheRun['graph']) => graph;
+    const warm = base.run();
+    expectRestored(warm);
+    expect(project(warm.graph)).toEqual(project(baseline.graph));
+    const forced = base.run({ force: true });
+    expectCold(forced);
+    expect(project(forced.graph)).toEqual(project(baseline.graph));
+    return [warm, forced];
+  };
+  return {
+    ...base,
+    writeFiles,
+    updateJson,
+    references,
+    provider,
+    contexts,
+    modules,
+    expectRestoredReferences,
+    expectWarmAndForced,
+  };
 }
 
 function crossProjectFixture(options: { noLib?: boolean } = {}) {
-  const f = fixture(options);
-  f.write(
-    'limina.config.mjs',
-    `export default {scope:{source:{include:['vue/src/**/*.{ts,vue}','vue/provider/*.ts','native/src/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']},tsc:{include:['native/tsconfig.json']}}}};`,
-  );
-  f.write('vue/provider/index.ts', 'export const shared = 1;');
-  f.write(
-    'vue/provider/tsconfig.json',
-    JSON.stringify({
-      compilerOptions: {
-        composite: true,
-        declaration: true,
-        noLib: options.noLib,
-        types: [],
-        target: 'ES2022',
-        module: 'ESNext',
-        moduleResolution: 'Bundler',
-        outDir: 'dist',
-      },
-      include: ['index.ts'],
-    }),
-  );
-  f.write(
-    'vue/src/Widget.vue',
-    `<script setup lang="ts">import { shared } from '../provider/index.js';</script><template>{{shared}}</template>`,
-  );
-  return f;
+  const fixture = createFixture(options);
+  fixture.writeFiles({
+    'limina.config.mjs':
+      "export default {scope:{source:{include:['vue/src/**/*.{ts,vue}','vue/provider/*.ts','native/src/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']},tsc:{include:['native/tsconfig.json']}}}};",
+    'vue/provider/index.ts': 'export const shared = 1;',
+    'vue/provider/tsconfig.json': tsconfigJson(
+      { ...compositeDistributionOptions, noLib: options.noLib },
+      { include: ['index.ts'] },
+    ),
+    'vue/src/Widget.vue':
+      '<script setup lang="ts">import { shared } from \'../provider/index.js\';</script><template>{{shared}}</template>',
+  });
+  return fixture;
 }
 
 // Each case starts multiple real compiler processes. Keep room for Windows
 // startup and cold analysis while retaining the warm/forced-cold controls.
 describe('persistent Vue and mixed graph analysis', () => {
   it('rechecks Vue tool bytes from another stored page and dirties changed Native importers', async () => {
-    const f = fixture({ noLib: true });
-    f.run();
-    const { header, configModules, ...rows } = f.snapshot();
+    const fixture = createFixture({ noLib: true });
+    fixture.run();
+    const { header, configModules, ...rows } = fixture.snapshot();
     const version = header.configVersion!;
-    const tool = f.path('tool.cjs');
+    const tool = fixture.path('tool.cjs');
     const oldTime = 1_700_000_000;
-    f.write('tool.cjs', 'v1');
+    fixture.write('tool.cjs', 'v1');
     utimesSync(tool, oldTime, oldTime);
     const seed = new NativeAnalysisCache(header.identity, undefined, version);
     const dependency = seed.inputs.observe(tool, 'bytes');
@@ -135,7 +208,7 @@ describe('persistent Vue and mixed graph analysis', () => {
     delete ledger.inputs[dependency.inputId];
     rows.inputs = {};
     const namespace = createLiminaArtifactNamespace({
-      rootDir: f.rootDir,
+      rootDir: fixture.rootDir,
       generation: 0,
     });
     const blocks = new AnalysisCacheBlocks(
@@ -169,10 +242,10 @@ describe('persistent Vue and mixed graph analysis', () => {
       previous: undefined,
       startup: undefined,
     });
-    f.write('tool.cjs', 'v2');
+    fixture.write('tool.cjs', 'v2');
     utimesSync(tool, oldTime, oldTime);
-    const source = f.path('native/src/index.ts');
-    f.write('native/src/index.ts', 'export const native = 2;');
+    const source = fixture.path('native/src/index.ts');
+    fixture.write('native/src/index.ts', 'export const native = 2;');
     const changedTime = (header.baselineTime! + 2000) / 1000;
     utimesSync(source, changedTime, changedTime);
     const { previous, startup } = open();
@@ -213,23 +286,23 @@ describe('persistent Vue and mixed graph analysis', () => {
   });
 
   it('observes a Vue tool dependency added to the same admitted snapshot before handoff', () => {
-    const f = fixture({ noLib: true });
-    const tool = f.path('additional-tool.cjs');
+    const fixture = createFixture({ noLib: true });
+    const tool = fixture.path('additional-tool.cjs');
     const oldTime = 1_700_000_000;
-    f.write('additional-tool.cjs', 'v1');
+    fixture.write('additional-tool.cjs', 'v1');
     utimesSync(tool, oldTime, oldTime);
     const seed = new NativeAnalysisCache('handoff');
     const dependency = seed.inputs.observe(tool, 'bytes');
     const source = (name: string) =>
       JSON.stringify(new URL(`../${name}.ts`, import.meta.url).href);
-    f.write(
+    fixture.write(
       'handoff.mjs',
       `
       import { loadConfig } from ${source('config/loader')};
       import { createLiminaArtifactNamespace } from ${source('domain/artifacts/namespace')};
       import { AnalysisCacheController } from ${source('preflight/analysis-cache')};
       import { utimesSync, writeFileSync } from 'node:fs';
-      const config = await loadConfig({ configPath: ${JSON.stringify(f.path('limina.config.mjs'))} });
+      const config = await loadConfig({ configPath: ${JSON.stringify(fixture.path('limina.config.mjs'))} });
       const namespace = createLiminaArtifactNamespace({ rootDir: config.rootDir, generation: 0 });
       const controller = new AnalysisCacheController(config, namespace);
       const previous = controller.cache.previous;
@@ -254,16 +327,16 @@ describe('persistent Vue and mixed graph analysis', () => {
       }));
     `,
     );
-    f.run();
-    const snapshot = f.snapshot();
+    fixture.run();
+    const snapshot = fixture.snapshot();
     Object.assign(snapshot.inputs, seed.inputs.records);
-    f.writeSnapshot(snapshot);
+    fixture.writeSnapshot(snapshot);
     const output = execFileSync(
       process.execPath,
       [
         '--import',
         pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
-        f.path('handoff.mjs'),
+        fixture.path('handoff.mjs'),
       ],
       { encoding: 'utf8' },
     );
@@ -277,16 +350,16 @@ describe('persistent Vue and mixed graph analysis', () => {
   });
 
   it('reuses qualified Vue module requests after a source edit but expires them on a config touch', () => {
-    const f = fixture();
-    const cold = f.run();
+    const fixture = createFixture();
+    const cold = fixture.run();
     expectCold(cold);
     expect(cacheMetric(cold, 'vueModuleResolutions')).toBeGreaterThan(0);
 
-    f.write(
+    fixture.write(
       'vue/src/index.ts',
       "import { value } from './value.js'; export const other = value;",
     );
-    const changed = f.run();
+    const changed = fixture.run();
     expectCold(changed);
     expect(
       cacheMetric(changed, 'restoredVueModuleResolutions'),
@@ -298,14 +371,16 @@ describe('persistent Vue and mixed graph analysis', () => {
     );
     expect(changed.graph).toEqual(cold.graph);
     const members = () =>
-      Object.values(f.snapshot().vueContexts).map((context) => context.members);
+      Object.values(fixture.snapshot().vueContexts).map(
+        (context) => context.members,
+      );
     const replayedMembers = members();
-    expect(f.run({ force: true }).graph).toEqual(changed.graph);
+    expect(fixture.run({ force: true }).graph).toEqual(changed.graph);
     expect(replayedMembers).toEqual(members());
 
     const now = new Date();
-    utimesSync(f.path('vue/tsconfig.json'), now, now);
-    const touched = f.run();
+    utimesSync(fixture.path('vue/tsconfig.json'), now, now);
+    const touched = fixture.run();
     expectCold(touched);
     expect(cacheMetric(touched, 'restoredVueModuleResolutions')).toBe(0);
     expect(cacheMetric(touched, 'vueModuleBackedQueries')).toBe(0);
@@ -314,222 +389,165 @@ describe('persistent Vue and mixed graph analysis', () => {
   });
 
   it('reruns Vue requests whose target moves to another Source Config', () => {
-    const f = crossProjectFixture({ noLib: true });
+    const fixture = crossProjectFixture({ noLib: true });
     const entry = 'vue/provider/tsconfig.json';
     const first = 'vue/provider/tsconfig.first.json';
     const second = 'vue/provider/tsconfig.second.json';
-    const { compilerOptions } = JSON.parse(readFileSync(f.path(entry), 'utf8'));
-    const setOwner = (provider: 'first' | 'second') => {
-      f.write(
-        first,
-        JSON.stringify({
-          compilerOptions,
-          files: provider === 'first' ? ['first.ts', 'index.ts'] : ['first.ts'],
+    const { compilerOptions } = readJsonFile<{
+      compilerOptions: Record<string, unknown>;
+    }>(fixture.path(entry));
+    const setOwner = (owner: 'first' | 'second') =>
+      fixture.writeFiles({
+        [first]: tsconfigJson(compilerOptions, {
+          files: owner === 'first' ? ['first.ts', 'index.ts'] : ['first.ts'],
         }),
-      );
-      f.write(
-        second,
-        JSON.stringify({
-          compilerOptions: { ...compilerOptions, outDir: 'dist-second' },
-          files:
-            provider === 'second' ? ['second.ts', 'index.ts'] : ['second.ts'],
-        }),
-      );
-    };
-    f.write('vue/provider/first.ts', 'export {};');
-    f.write('vue/provider/second.ts', 'export {};');
-    f.write(
-      entry,
-      JSON.stringify({
+        [second]: tsconfigJson(
+          { ...compilerOptions, outDir: 'dist-second' },
+          {
+            files:
+              owner === 'second' ? ['second.ts', 'index.ts'] : ['second.ts'],
+          },
+        ),
+      });
+    fixture.writeFiles({
+      'vue/provider/first.ts': 'export {};',
+      'vue/provider/second.ts': 'export {};',
+      [entry]: JSON.stringify({
         files: [],
         references: [
           { path: './tsconfig.first.json' },
           { path: './tsconfig.second.json' },
         ],
       }),
-    );
+    });
     setOwner('first');
-    const cold = f.run();
+    const cold = fixture.run();
     expectCold(cold);
-    expect(generatedReferences(f, cold)).toEqual([
-      expectedProvider(f, cold, first),
-    ]);
+    expect(fixture.references(cold)).toEqual([fixture.provider(cold, first)]);
     setOwner('second');
-    const changed = f.run();
+    const changed = fixture.run();
     expectCold(changed);
     expect(cacheMetric(changed, 'vueModuleOwnerMisses')).toBeGreaterThan(0);
     expect(
       cacheMetric(changed, 'restoredVueModuleResolutions'),
     ).toBeGreaterThan(0);
-    expect(generatedReferences(f, changed)).toEqual([
-      expectedProvider(f, changed, second),
+    expect(fixture.references(changed)).toEqual([
+      fixture.provider(changed, second),
     ]);
-    expect(changed.graph).toEqual(f.run({ force: true }).graph);
+    expect(changed.graph).toEqual(fixture.run({ force: true }).graph);
   });
 
   it('restores distinct SFC-only compiler requests without creating a Program', () => {
-    const f = fixture();
-    f.write(
-      'limina.config.mjs',
-      `export default {scope:{source:{include:['vue/**/*.vue','providers/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','providers/*/tsconfig.json']}}}};`,
-    );
-    const options = {
-      composite: true,
-      types: [],
-      target: 'ES2022',
-      module: 'ESNext',
-      moduleResolution: 'Bundler',
-    };
-    f.write(
-      'vue/tsconfig.json',
-      JSON.stringify({
-        compilerOptions: {
-          ...options,
+    const fixture = createFixture();
+    fixture.writeFiles({
+      'limina.config.mjs':
+        "export default {scope:{source:{include:['vue/**/*.vue','providers/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','providers/*/tsconfig.json']}}}};",
+      'vue/tsconfig.json': tsconfigJson(
+        {
+          ...es2022BundlerOptions,
           jsx: 'react-jsx',
           jsxImportSource: '../providers/jsx',
           importHelpers: true,
           paths: { tslib: ['../providers/helper/index.ts'] },
         },
-        files: ['App.vue'],
+        { files: ['App.vue'] },
+      ),
+      'vue/App.vue': '<script lang="tsx">export const view = <div />;</script>',
+      'providers/jsx/tsconfig.json': tsconfigJson(es2022BundlerOptions, {
+        include: ['*.ts'],
       }),
-    );
-    f.write(
-      'vue/App.vue',
-      '<script lang="tsx">export const view = <div />;</script>',
-    );
-    for (const provider of ['jsx', 'helper']) {
-      f.write(
-        `providers/${provider}/tsconfig.json`,
-        JSON.stringify({ compilerOptions: options, include: ['*.ts'] }),
-      );
-    }
-    f.write(
-      'providers/jsx/jsx-runtime.ts',
-      'export namespace JSX { export interface Element {} export interface IntrinsicElements { div: {} } } export const jsx = () => ({}); export const jsxs = jsx;',
-    );
-    f.write('providers/helper/index.ts', 'export const helper = 1;');
-    const cold = f.run();
+      'providers/helper/tsconfig.json': tsconfigJson(es2022BundlerOptions, {
+        include: ['*.ts'],
+      }),
+      'providers/jsx/jsx-runtime.ts':
+        'export namespace JSX { export interface Element {} export interface IntrinsicElements { div: {} } } export const jsx = () => ({}); export const jsxs = jsx;',
+      'providers/helper/index.ts': 'export const helper = 1;',
+    });
+    const cold = fixture.run();
     expectCold(cold);
     const targets = [
-      expectedProvider(f, cold, 'providers/helper/tsconfig.json'),
-      expectedProvider(f, cold, 'providers/jsx/tsconfig.json'),
+      fixture.provider(cold, 'providers/helper/tsconfig.json'),
+      fixture.provider(cold, 'providers/jsx/tsconfig.json'),
     ].sort(compareCodeUnits);
-    expect(generatedReferences(f, cold)).toEqual(targets);
-    const warm = f.run();
-    expectRestored(warm);
-    expect(generatedReferences(f, warm)).toEqual(targets);
-    f.write(
+    expect(fixture.references(cold)).toEqual(targets);
+    fixture.expectRestoredReferences(targets);
+    fixture.write(
       'vue/App.vue',
       '<script lang="tsx">export const view = <div id="changed" />;</script>',
     );
-    const changed = f.run();
+    const changed = fixture.run();
     expectCold(changed);
-    expect(generatedReferences(f, changed)).toEqual(targets);
-    expectRestored(f.run());
+    expect(fixture.references(changed)).toEqual(targets);
+    expectRestored(fixture.run());
   });
 
   it('requalifies a cached JS service reference when allowJs changes', () => {
-    const f = fixture();
-    f.write(
-      'limina.config.mjs',
-      `export default {scope:{source:{include:['vue/**/*.vue','vue/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']}}}};`,
-    );
-    const options = {
-      composite: true,
-      types: [],
-      target: 'ES2022',
-      module: 'ESNext',
-      moduleResolution: 'Bundler',
-      noImplicitAny: false,
-    };
-    f.write(
-      'vue/a.ts',
-      'import B from "./provider/B.vue"; export const component = B;',
-    );
-    f.write(
-      'vue/provider/B.vue',
-      '<script lang="js">export const value = 1;</script>',
-    );
-    f.write(
-      'vue/provider/tsconfig.json',
-      JSON.stringify({
-        compilerOptions: { ...options, allowJs: true },
-        files: ['B.vue'],
-      }),
-    );
+    const fixture = createFixture();
+    const options = { ...es2022BundlerOptions, noImplicitAny: false };
+    fixture.writeFiles({
+      'limina.config.mjs':
+        "export default {scope:{source:{include:['vue/**/*.vue','vue/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']}}}};",
+      'vue/a.ts':
+        'import B from "./provider/B.vue"; export const component = B;',
+      'vue/provider/B.vue':
+        '<script lang="js">export const value = 1;</script>',
+      'vue/provider/tsconfig.json': tsconfigJson(
+        { ...options, allowJs: true },
+        { files: ['B.vue'] },
+      ),
+    });
     for (const isJavaScriptAllowed of [false, true]) {
-      f.write(
+      fixture.write(
         'vue/tsconfig.json',
-        JSON.stringify({
-          compilerOptions: { ...options, allowJs: isJavaScriptAllowed },
-          files: ['a.ts'],
-        }),
+        tsconfigJson(
+          { ...options, allowJs: isJavaScriptAllowed },
+          { files: ['a.ts'] },
+        ),
       );
-      const rebuilt = f.run();
+      const rebuilt = fixture.run();
       expectCold(rebuilt);
-      const references = isJavaScriptAllowed
-        ? [expectedProvider(f, rebuilt)]
-        : [];
-      expect(generatedReferences(f, rebuilt)).toEqual(references);
-      const warm = f.run();
-      expectRestored(warm);
-      expect(generatedReferences(f, warm)).toEqual(references);
+      const expected = isJavaScriptAllowed ? [fixture.provider(rebuilt)] : [];
+      expect(fixture.references(rebuilt)).toEqual(expected);
+      fixture.expectRestoredReferences(expected);
     }
   });
 
   it.each(['appears', 'disappears'] as const)(
     'recomputes a configured Vue consumer’s reference when its target %s across processes',
     (change) => {
-      const f = fixture();
-      f.write(
-        'limina.config.mjs',
-        `export default {scope:{source:{include:['vue/**/*.vue','vue/**/*.ts']},checkers:{auto:{}}}};`,
-      );
-      const options = {
-        composite: true,
-        declaration: true,
-        types: [],
-        target: 'ES2022',
-        module: 'ESNext',
-        moduleResolution: 'Bundler',
-        outDir: 'dist',
-      };
-      f.write(
-        'vue/tsconfig.json',
-        JSON.stringify({
-          compilerOptions: options,
+      const fixture = createFixture();
+      fixture.writeFiles({
+        'limina.config.mjs':
+          "export default {scope:{source:{include:['vue/**/*.vue','vue/**/*.ts']},checkers:{auto:{}}}};",
+        'vue/tsconfig.json': tsconfigJson(compositeDistributionOptions, {
           files: ['a.ts'],
           vueCompilerOptions: {},
         }),
-      );
-      f.write(
-        'vue/a.ts',
-        'import Button from "./provider/Button.vue"; export const component = Button;',
-      );
-      f.write(
-        'vue/provider/tsconfig.json',
-        JSON.stringify({ compilerOptions: options, include: ['*.vue'] }),
-      );
-      f.write(
-        'vue/provider/Anchor.vue',
-        '<script setup lang="ts">const value = 1;</script>',
-      );
+        'vue/a.ts':
+          'import Button from "./provider/Button.vue"; export const component = Button;',
+        'vue/provider/tsconfig.json': tsconfigJson(
+          compositeDistributionOptions,
+          { include: ['*.vue'] },
+        ),
+        'vue/provider/Anchor.vue':
+          '<script setup lang="ts">const value = 1;</script>',
+      });
       const dependencies = (run: VueCacheRun) =>
-        generatedReferences(f, run).filter(
-          (target) => target === expectedProvider(f, run),
-        );
+        fixture
+          .references(run)
+          .filter((target) => target === fixture.provider(run));
       const addTarget = () =>
-        f.write(
+        fixture.write(
           'vue/provider/Button.vue',
           '<script setup lang="ts">const label = "hello";</script>',
         );
       if (change === 'disappears') addTarget();
-      const cold = f.run();
+      const cold = fixture.run();
       expect(cold.passed).toBe(true);
       expect(dependencies(cold)).toHaveLength(change === 'appears' ? 0 : 1);
       if (change === 'appears') addTarget();
-      else rmSync(f.path('vue/provider/Button.vue'));
-      const changed = f.run();
+      else rmSync(fixture.path('vue/provider/Button.vue'));
+      const changed = fixture.run();
       expect(changed.passed).toBe(true);
       expectCold(changed);
       expect(dependencies(changed)).toHaveLength(change === 'appears' ? 1 : 0);
@@ -537,46 +555,30 @@ describe('persistent Vue and mixed graph analysis', () => {
   );
 
   it('invalidates producer facts from the previous analysis adapter', () => {
-    const f = crossProjectFixture();
-    expectCold(f.run());
-    const snapshot = f.snapshot();
+    const fixture = crossProjectFixture();
+    expectCold(fixture.run());
+    const snapshot = fixture.snapshot();
     snapshot.header.implementation = 'checker-declaration-supplements-v29';
-    f.writeSnapshot(snapshot);
-    const rebuilt = f.run();
+    fixture.writeSnapshot(snapshot);
+    const rebuilt = fixture.run();
     expectCold(rebuilt);
     expect(cacheMetric(rebuilt, 'semanticPrograms')).toBeGreaterThan(0);
     expect(cacheMetric(rebuilt, 'restoredVueContexts')).toBe(0);
-    expectRestored(f.run());
+    expectRestored(fixture.run());
   });
 
   it('revalidates delegated declaration contexts after hot restoration and revokes an edited owner', () => {
-    const f = crossProjectFixture();
-    f.write(
-      'vue/provider/api.d.ts',
-      'export type { shared } from "./index.js";',
-    );
-    f.write(
-      'vue/provider/tsconfig.json',
-      JSON.stringify({
-        compilerOptions: {
-          composite: true,
-          declaration: true,
-          types: [],
-          target: 'ES2022',
-          module: 'ESNext',
-          moduleResolution: 'Bundler',
-          outDir: 'dist',
-        },
+    const fixture = crossProjectFixture();
+    fixture.writeFiles({
+      'vue/provider/api.d.ts': 'export type { shared } from "./index.js";',
+      'vue/provider/tsconfig.json': tsconfigJson(compositeDistributionOptions, {
         files: ['api.d.ts', 'index.ts'],
       }),
-    );
-    f.write(
-      'vue/src/Widget.vue',
-      '<script setup lang="ts">import type { shared } from "../provider/api"; let value: typeof shared;</script>',
-    );
-    const cold = f.run();
-    expect(cold.passed).toBe(true);
-    const warm = f.run();
+      'vue/src/Widget.vue':
+        '<script setup lang="ts">import type { shared } from "../provider/api"; let value: typeof shared;</script>',
+    });
+    expect(fixture.run().passed).toBe(true);
+    const warm = fixture.run();
     expectRestored(warm);
     expect(
       warm.events.some(
@@ -587,94 +589,77 @@ describe('persistent Vue and mixed graph analysis', () => {
     expect(new Set(warm.declarationAdapters)).toEqual(
       new Set(['vue-cli-declaration-candidate-v1']),
     );
-    f.write('vue/provider/api.d.ts', 'export declare const shared: number;');
-    const changed = f.run();
-    expectCold(changed);
+    fixture.write(
+      'vue/provider/api.d.ts',
+      'export declare const shared: number;',
+    );
+    expectCold(fixture.run());
   });
 
   it('restores cross-project Vue declaration references and removes them after the last import changes', () => {
-    const f = crossProjectFixture({ noLib: true });
-    const cold = f.run();
+    const fixture = crossProjectFixture({ noLib: true });
+    const cold = fixture.run();
     expectCold(cold);
-    const expected = [expectedProvider(f, cold)];
-    expect(generatedReferences(f, cold)).toEqual(expected);
+    const expected = [fixture.provider(cold)];
+    expect(fixture.references(cold)).toEqual(expected);
     expect(cacheMetric(cold, 'collectionReplayHits')).toBeGreaterThan(0);
-    const warm = f.run();
-    expectRestored(warm);
+    const warm = fixture.expectRestoredReferences(expected);
     expect(warm.graph).toEqual(cold.graph);
-    expect(generatedReferences(f, warm)).toEqual(expected);
-    f.write('vue/src/Widget.vue', '<template>local</template>');
-    const changed = f.run();
+    fixture.write('vue/src/Widget.vue', '<template>local</template>');
+    const changed = fixture.run();
     expectCold(changed);
-    expect(generatedReferences(f, changed)).toEqual([]);
-    const restored = f.run();
-    expectRestored(restored);
-    expect(generatedReferences(f, restored)).toEqual([]);
+    expect(fixture.references(changed)).toEqual([]);
+    fixture.expectRestoredReferences([]);
   }, 90_000);
 
   it.each(['workspace changes', 'materialized roots disagree'] as const)(
     'rechecks roots selected before Vue build ownership when %s',
     (change) => {
-      const f = fixture();
-      f.write(
-        'limina.config.mjs',
-        `export default {scope:{source:{include:['native/src/**/*.ts','vue/src/**/*.{ts,vue}']},checkers:{auto:{}}}};`,
-      );
-      f.write(
-        'native/src/index.ts',
-        'export { value } from "../../vue/src/value.js";',
-      );
-      const vueConfig = JSON.parse(
-        readFileSync(f.path('vue/tsconfig.json'), 'utf8'),
-      );
-      f.write(
-        'vue/tsconfig.json',
-        JSON.stringify({ ...vueConfig, vueCompilerOptions: {} }),
-      );
-      f.write('native/src/Widget.vue', '<template>Independent</template>');
-      f.write(
-        'native/tsconfig.json',
-        JSON.stringify({
-          compilerOptions: {
-            composite: true,
-            module: 'ESNext',
-            moduleResolution: 'Bundler',
-            noLib: true,
-            types: [],
-          },
-          include: ['src/**/*', 'src/**/*.astro', 'src/**/*.svelte'],
-        }),
-      );
-      const declaration = f.path(
+      const fixture = createFixture();
+      fixture.writeFiles({
+        'limina.config.mjs':
+          "export default {scope:{source:{include:['native/src/**/*.ts','vue/src/**/*.{ts,vue}']},checkers:{auto:{}}}};",
+        'native/src/index.ts':
+          'export { value } from "../../vue/src/value.js";',
+        'native/src/Widget.vue': '<template>Independent</template>',
+        'native/tsconfig.json': tsconfigJson(
+          { ...bundlerOptions, noLib: true },
+          { include: ['src/**/*', 'src/**/*.astro', 'src/**/*.svelte'] },
+        ),
+      });
+      fixture.updateJson('vue/tsconfig.json', (config) => ({
+        ...config,
+        vueCompilerOptions: {},
+      }));
+      const declaration = fixture.path(
         '.limina/tsconfig/checkers/vue-tsc/projects/native/tsconfig.dts.json',
       );
       const toDeclarationRelative = (source: string) =>
-        toPortableRelativePath(path.dirname(declaration), f.path(source));
-      const expectRoots = (roots: string[]) => {
-        const generated: unknown = JSON.parse(
-          readFileSync(declaration, 'utf8'),
-        );
-        expect(generated).toMatchObject({
+        toPortableRelativePath(path.dirname(declaration), fixture.path(source));
+      const expectRoots = (roots: string[]) =>
+        expect(readJsonFile(declaration)).toMatchObject({
           files: roots.map(toDeclarationRelative),
           include: [],
           references: [{ path: '../vue/tsconfig.dts.json' }],
         });
-      };
 
-      const cold = f.run();
+      const cold = fixture.run();
       expect(cold.passed).toBe(true);
       expectCold(cold);
       expectRoots(['native/src/index.ts']);
-      rmSync(f.path('.limina/tsconfig'), { force: true, recursive: true });
-      const warm = f.run();
+      rmSync(fixture.path('.limina/tsconfig'), {
+        force: true,
+        recursive: true,
+      });
+      const warm = fixture.run();
       expectRestored(warm);
       expect(warm.graph).toEqual(cold.graph);
       expectRoots(['native/src/index.ts']);
 
       if (change === 'workspace changes') {
-        f.write('native/src/extra.ts', 'export const extra = 1;');
+        fixture.write('native/src/extra.ts', 'export const extra = 1;');
       } else {
-        const generated = JSON.parse(readFileSync(declaration, 'utf8'));
+        const generated = readJsonFile(declaration);
         writeFileSync(
           declaration,
           JSON.stringify({
@@ -686,7 +671,7 @@ describe('persistent Vue and mixed graph analysis', () => {
         );
       }
 
-      const rebuilt = f.run();
+      const rebuilt = fixture.run();
       expect(rebuilt.passed).toBe(true);
       expect(cacheMetric(rebuilt, 'graphBuilds')).toBeGreaterThan(0);
       expectRoots(
@@ -700,12 +685,12 @@ describe('persistent Vue and mixed graph analysis', () => {
   it.each([false, true])(
     'recomputes erased generated Vue references (erase roots=%s)',
     (eraseRoots) => {
-      const f = crossProjectFixture();
-      const cold = f.run();
+      const fixture = crossProjectFixture();
+      const cold = fixture.run();
       expectCold(cold);
-      const expected = [expectedProvider(f, cold)];
-      expect(generatedReferences(f, cold)).toEqual(expected);
-      const declaration = f.path(
+      const expected = [fixture.provider(cold)];
+      expect(fixture.references(cold)).toEqual(expected);
+      const declaration = fixture.path(
         cold.graph.manifest.checkers['vue-tsc']!.sourceToDts[
           'vue/tsconfig.json'
         ]!,
@@ -716,83 +701,71 @@ describe('persistent Vue and mixed graph analysis', () => {
       if (eraseRoots) config.files = [];
       writeFileSync(declaration, JSON.stringify(config));
 
-      const rebuilt = f.run();
-      expectRestored(rebuilt);
+      const rebuilt = fixture.expectRestoredReferences(expected);
       expect(rebuilt.graph).toEqual(cold.graph);
       expect(readFileSync(declaration, 'utf8')).toBe(original);
-      expect(generatedReferences(f, rebuilt)).toEqual(expected);
     },
   );
 
   it('binds restored declaration inputs before Vue execution', () => {
-    const f = fixture();
-    f.write('vue/dist/input.d.ts', 'export declare const value:number;');
-    f.write(
-      'vue/src/index.ts',
-      'import {value} from "../dist/input.js"; export const result:number=value;',
+    const fixture = createFixture();
+    fixture.writeFiles({
+      'vue/dist/input.d.ts': 'export declare const value:number;',
+      'vue/src/index.ts':
+        'import {value} from "../dist/input.js"; export const result:number=value;',
+    });
+    expectCold(fixture.run());
+    expectExecutionDriftRejected(
+      fixture.run({
+        executionDrift: {
+          path: fixture.path('vue/dist/input.d.ts'),
+          content: 'export declare const value:string;',
+        },
+      }),
     );
-    expectCold(f.run());
-    const warm = f.run({
-      executionDrift: {
-        path: f.path('vue/dist/input.d.ts'),
-        content: 'export declare const value:string;',
-      },
-    });
-    expectRestored(warm);
-    expect(warm.execution).toEqual({
-      before: 0,
-      after: 'admission-rejected',
-      starts: 1,
-    });
   });
 
   it('rejects changed source bytes during restored Vue execution with equal mtime and compiler text', () => {
-    const f = fixture();
-    const file = f.path('vue/src/index.ts');
+    const fixture = createFixture();
+    const file = fixture.path('vue/src/index.ts');
     const text = `${readFileSync(file, 'utf8')}\n// `;
     writeFileSync(
       file,
       Buffer.concat([Buffer.from(text), Buffer.from([0x80])]),
     );
     utimesSync(file, 1000, 1000);
-    expect(f.run().passed).toBe(true);
-    const warm = f.run({
-      executionDrift: {
-        path: file,
-        content: `${text}\u{FFFD}`,
-        restoreMtime: true,
-      },
-    });
-    expectRestored(warm);
-    expect(warm.execution).toEqual({
-      before: 0,
-      after: 'admission-rejected',
-      starts: 1,
-    });
+    expect(fixture.run().passed).toBe(true);
+    expectExecutionDriftRejected(
+      fixture.run({
+        executionDrift: {
+          path: file,
+          content: `${text}\u{FFFD}`,
+          restoreMtime: true,
+        },
+      }),
+    );
   });
 
   it('rebinds restored Vue runtime identities and materializes missing artifacts', () => {
-    const f = fixture();
-    const cold = f.run();
+    const fixture = createFixture();
+    const cold = fixture.run();
     expectCold(cold);
     expect(cold.diagnostics).toEqual(
       expect.arrayContaining([expect.stringContaining('./theme.css')]),
     );
     expect(cold.passed).toBe(true);
-    const before = readFileSync(f.snapshotFile(), 'utf8');
-    const warm = f.run();
+    const before = readFileSync(fixture.snapshotFile(), 'utf8');
+    const warm = fixture.run();
     expectRestored(warm);
     expect(warm.graph).toEqual(cold.graph);
-    expect(readFileSync(f.snapshotFile(), 'utf8')).toBe(before);
-    const config = f.path(cold.graph.manifest.checkers['vue-tsc']!.entry);
+    expect(readFileSync(fixture.snapshotFile(), 'utf8')).toBe(before);
+    const config = fixture.path(cold.graph.manifest.checkers['vue-tsc']!.entry);
     const original = readFileSync(config);
-    rmSync(f.path('.limina/tsconfig'), { recursive: true });
+    rmSync(fixture.path('.limina/tsconfig'), { recursive: true });
 
-    const refreshed = f.run({ refresh: true });
-    expect(refreshed.passed).toBe(true);
+    const refreshed = fixture.run({ refresh: true });
+    expectUnaffectedVueRestored(refreshed);
     expect(graphMeaning(refreshed.graph)).toEqual(graphMeaning(cold.graph));
-    expect(refreshed.vuePrograms).toBe(0);
-    expect(cacheMetric(refreshed, 'restoredVueContexts')).toBeGreaterThan(0);
     expect(cacheMetric(refreshed, 'graphBuilds')).toBe(2);
     expect(readFileSync(config)).toEqual(original);
     expect(refreshed.identities.length).toBeGreaterThan(0);
@@ -804,45 +777,45 @@ describe('persistent Vue and mixed graph analysis', () => {
   });
 
   function outputTargetFixture() {
-    const f = fixture({ noLib: true });
-    const config = JSON.parse(
-      readFileSync(f.path('vue/tsconfig.json'), 'utf8'),
-    );
-    config.liminaOptions = {
-      outputs: { target: 'ES2020', rootDir: 'src', outDir: 'build' },
-    };
-    f.write('vue/tsconfig.json', JSON.stringify(config));
-    return { f, config };
+    const fixture = createFixture({ noLib: true });
+    const config = fixture.updateJson<{
+      liminaOptions?: {
+        outputs: { target: string; rootDir: string; outDir: string };
+      };
+    }>('vue/tsconfig.json', (current) => {
+      current.liminaOptions = {
+        outputs: { target: 'ES2020', rootDir: 'src', outDir: 'build' },
+      };
+    });
+    return { fixture, config };
   }
 
   it('restores distinct Vue output target contexts after generated artifacts are removed', () => {
-    const { f } = outputTargetFixture();
-    expectCold(f.run());
-    const projected = Object.values(f.snapshot().vueContexts).filter(
-      (context) => context.project.sourceConfigPath !== undefined,
-    );
+    const { fixture } = outputTargetFixture();
+    expectCold(fixture.run());
+    const { projected } = fixture.contexts();
     expect(projected).toHaveLength(1);
-    rmSync(f.path('.limina/tsconfig'), { recursive: true, force: true });
-    expectRestored(f.run());
+    rmSync(fixture.path('.limina/tsconfig'), { recursive: true, force: true });
+    expectRestored(fixture.run());
     expect(projected[0]!.project.sourceConfigPath).toBe(
-      f.path('vue/tsconfig.json'),
+      fixture.path('vue/tsconfig.json'),
     );
   });
 
   it('invalidates a changed Vue output target and restores its replacement', () => {
-    const { f, config } = outputTargetFixture();
-    expectCold(f.run());
-    config.liminaOptions.outputs.target = 'ES2023';
-    f.write('vue/tsconfig.json', JSON.stringify(config));
-    expectCold(f.run());
-    expectRestored(f.run());
+    const { fixture, config } = outputTargetFixture();
+    expectCold(fixture.run());
+    config.liminaOptions!.outputs.target = 'ES2023';
+    fixture.write('vue/tsconfig.json', JSON.stringify(config));
+    expectCold(fixture.run());
+    expectRestored(fixture.run());
   });
 
   it.each(['source-context', 'missing-query', 'generated-options'] as const)(
     'rebuilds the current Vue output config after %s corruption',
     (corruption) => {
-      const { f } = outputTargetFixture();
-      const cold = f.run();
+      const { fixture } = outputTargetFixture();
+      const cold = fixture.run();
       expectCold(cold);
       expect(cold.outputConfigs).toHaveLength(1);
       const [file] = cold.outputConfigs;
@@ -855,14 +828,9 @@ describe('persistent Vue and mixed graph analysis', () => {
         config.compilerOptions.target = 'ES2023';
         writeFileSync(file!, JSON.stringify(config));
       } else {
-        const snapshot = f.snapshot();
-        const source = Object.values(snapshot.vueContexts).find(
-          (context) =>
-            context.project.configPath === f.path('vue/tsconfig.json'),
-        );
-        const output = Object.values(snapshot.vueContexts).find(
-          (context) => context.project.sourceConfigPath !== undefined,
-        );
+        const snapshot = fixture.snapshot();
+        const { source, projected } = fixture.contexts(snapshot);
+        const output = projected[0];
         expect(source).toBeDefined();
         expect(output).toBeDefined();
         if (corruption === 'source-context')
@@ -874,217 +842,202 @@ describe('persistent Vue and mixed graph analysis', () => {
           expect(query).toBeDefined();
           delete output!.queries[query!];
         }
-        f.writeSnapshot(snapshot);
+        fixture.writeSnapshot(snapshot);
       }
-      const repaired = f.run();
+      const repaired = fixture.run();
       if (corruption === 'generated-options') expectRestored(repaired);
       else expectCold(repaired);
       expect(repaired.passed).toBe(true);
       expect(readFileSync(file!, 'utf8')).toBe(content);
-      expectRestored(f.run());
+      expectRestored(fixture.run());
     },
   );
 
   it('keeps the selected Vue module when a lower-priority declaration sibling appears', () => {
-    const f = fixture({ noLib: true });
-    const selected = f.path('vue/src/value.ts');
-    const sibling = f.path('vue/src/value.d.ts');
+    const fixture = createFixture({ noLib: true });
+    const selected = fixture.path('vue/src/value.ts');
+    const sibling = fixture.path('vue/src/value.d.ts');
     const selection = () =>
       new Set(
-        vueModuleObservations(f)
+        fixture
+          .modules()
           .map(({ resolvedModule }) => resolvedModule?.resolvedFileName)
           .filter((file) => file === selected || file === sibling),
       );
-    const cold = f.run();
+    const cold = fixture.run();
     expectCold(cold);
     expect(selection()).toEqual(new Set([selected]));
 
-    f.write('vue/src/value.d.ts', 'export declare const value: 2;');
-    const changed = f.run();
+    fixture.write('vue/src/value.d.ts', 'export declare const value: 2;');
+    const changed = fixture.run();
     expectRestored(changed);
     expect(selection()).toEqual(new Set([selected]));
     expect(graphMeaning(changed.graph)).toEqual(graphMeaning(cold.graph));
   });
 
   it('selects a newly present Vue module after probing it as a missing preferred candidate', () => {
-    const f = crossProjectFixture({ noLib: true });
-    const config = JSON.parse(
-      readFileSync(f.path('vue/tsconfig.json'), 'utf8'),
-    );
-    config.compilerOptions.paths = {
-      'fixture-value': ['./preferred/value.d.ts', './provider/index.ts'],
-    };
-    f.write('vue/tsconfig.json', JSON.stringify(config));
-    f.write('vue/preferred/.keep', '');
-    f.write(
-      'vue/src/Widget.vue',
-      '<script setup lang="ts">import { shared } from "fixture-value";</script><template>{{shared}}</template>',
-    );
-    const preferred = f.path('vue/preferred/value.d.ts');
-    const fallback = f.path('vue/provider/index.ts');
-    const seed = f.run();
+    const fixture = crossProjectFixture({ noLib: true });
+    fixture.updateJson<{
+      compilerOptions: { paths?: Record<string, string[]> };
+    }>('vue/tsconfig.json', (config) => {
+      config.compilerOptions.paths = {
+        'fixture-value': ['./preferred/value.d.ts', './provider/index.ts'],
+      };
+    });
+    fixture.writeFiles({
+      'vue/preferred/.keep': '',
+      'vue/src/Widget.vue':
+        '<script setup lang="ts">import { shared } from "fixture-value";</script><template>{{shared}}</template>',
+    });
+    const preferred = fixture.path('vue/preferred/value.d.ts');
+    const fallback = fixture.path('vue/provider/index.ts');
+    const seed = fixture.run();
     expectCold(seed);
-    expect(generatedReferences(f, seed)).toEqual([expectedProvider(f, seed)]);
-    const initialResolution = vueModuleObservations(f).find(
-      ({ resolvedModule }) => resolvedModule?.resolvedFileName === fallback,
-    );
+    expect(fixture.references(seed)).toEqual([fixture.provider(seed)]);
+    const initialResolution = fixture
+      .modules()
+      .find(
+        ({ resolvedModule }) => resolvedModule?.resolvedFileName === fallback,
+      );
     expect(initialResolution?.failedLookupLocations).toContain(preferred);
     expect(initialResolution?.inputs).toContainEqual(
       expect.objectContaining({ path: preferred, kind: 'missing-child' }),
     );
 
-    f.write('vue/preferred/value.d.ts', 'export declare const shared: 2;');
+    fixture.write(
+      'vue/preferred/value.d.ts',
+      'export declare const shared: 2;',
+    );
     utimesSync(preferred, 1000, 1000);
-    const changed = f.run();
+    const changed = fixture.run();
     expect(changed.passed).toBe(true);
     expect(cacheMetric(changed, 'vueModuleResolutions')).toBeGreaterThan(0);
-    const targets = vueModuleObservations(f).map(
-      ({ resolvedModule }) => resolvedModule?.resolvedFileName,
-    );
+    const targets = fixture
+      .modules()
+      .map(({ resolvedModule }) => resolvedModule?.resolvedFileName);
     expect(targets).toContain(preferred);
     expect(targets).not.toContain(fallback);
-    expect(generatedReferences(f, changed)).toEqual([]);
-
-    const warm = f.run();
-    expectRestored(warm);
-    expect(generatedReferences(f, warm)).toEqual([]);
-    expect(graphMeaning(warm.graph)).toEqual(graphMeaning(changed.graph));
-    const forced = f.run({ force: true });
-    expectCold(forced);
-    expect(generatedReferences(f, forced)).toEqual([]);
-    expect(graphMeaning(forced.graph)).toEqual(graphMeaning(changed.graph));
+    expect(fixture.references(changed)).toEqual([]);
+    for (const run of fixture.expectWarmAndForced(changed, true))
+      expect(fixture.references(run)).toEqual([]);
   });
 
   it.each(['source', 'ambient', 'config'] as const)(
     'invalidates changed %s inputs and warms the replacement',
     (input) => {
-      const f = fixture();
-      expectCold(f.run());
+      const fixture = createFixture();
+      expectCold(fixture.run());
       switch (input) {
         case 'source': {
-          f.write(
+          fixture.write(
             'vue/src/Widget.vue',
-            `<script setup lang="ts">import { value } from './value.js'; const result = value;</script><template>{{result + 1}}</template>`,
+            '<script setup lang="ts">import { value } from \'./value.js\'; const result = value;</script><template>{{result + 1}}</template>',
           );
           break;
         }
         case 'ambient': {
-          f.write(
+          fixture.write(
             'vue/src/ambient.d.ts',
             'declare module "*.css" { const value: number; export default value; }',
           );
           break;
         }
         case 'config': {
-          const config = JSON.parse(
-            readFileSync(f.path('vue/tsconfig.json'), 'utf8'),
-          );
-          config.vueCompilerOptions = { strictTemplates: true };
-          f.write('vue/tsconfig.json', JSON.stringify(config));
+          fixture.updateJson('vue/tsconfig.json', (config) => {
+            config.vueCompilerOptions = { strictTemplates: true };
+          });
           break;
         }
       }
-      const changed = f.run();
+      const changed = fixture.run();
       expect(changed.passed).toBe(true);
       expectCold(changed);
-      const restored = f.run();
-      expectRestored(restored);
-      expect(restored.graph).toEqual(changed.graph);
-      const forced = f.run({ force: true });
-      expectCold(forced);
-      expect(forced.graph).toEqual(changed.graph);
+      fixture.expectWarmAndForced(changed);
     },
   );
 
   it('restores Vue after a lockfile edit and reobserves an upgraded type package', () => {
-    const f = fixture();
-    f.write(
-      'node_modules/@types/fixture/package.json',
-      JSON.stringify({ name: '@types/fixture', version: '1.0.0' }),
+    const fixture = createFixture();
+    fixture.writeFiles({
+      'node_modules/@types/fixture/package.json': JSON.stringify({
+        name: '@types/fixture',
+        version: '1.0.0',
+      }),
+      'node_modules/@types/fixture/index.d.ts':
+        'declare const installedFixture: number;',
+    });
+    fixture.updateJson<{ compilerOptions: { types: string[] } }>(
+      'vue/tsconfig.json',
+      (config) => {
+        config.compilerOptions.types = ['fixture'];
+      },
     );
-    f.write(
-      'node_modules/@types/fixture/index.d.ts',
-      'declare const installedFixture: number;',
-    );
-    const config = JSON.parse(
-      readFileSync(f.path('vue/tsconfig.json'), 'utf8'),
-    );
-    config.compilerOptions.types = ['fixture'];
-    f.write('vue/tsconfig.json', JSON.stringify(config));
-    const seed = f.run();
+    const seed = fixture.run();
     expectCold(seed);
-    f.write(
+    fixture.write(
       'package-lock.json',
       '{"lockfileVersion":3,"packages":{"":{}},"revision":2}',
     );
-    const unchanged = f.run();
+    const unchanged = fixture.run();
     expectRestored(unchanged);
     expect(unchanged.graph).toEqual(seed.graph);
-    f.write(
+    fixture.write(
       'node_modules/@types/fixture/package.json',
       JSON.stringify({ name: '@types/fixture', version: '2.0.0' }),
     );
-    const changed = f.run();
+    const changed = fixture.run();
     expect(changed.passed).toBe(true);
     expectCold(changed);
     expect(changed.graph).toEqual(seed.graph);
   });
 
   it('retains a reference through unmanaged declarations when a sparse Vue query goes live', () => {
-    const f = crossProjectFixture({ noLib: true });
-    f.write('vue/src/Widget.vue', '<template><div/></template>');
-    f.write(
-      'vue/src/index.ts',
-      "export { shared } from '../unmanaged/first.js';",
-    );
-    f.write(
-      'vue/unmanaged/first.d.ts',
-      "export { shared } from './second.js';",
-    );
-    f.write(
-      'vue/unmanaged/second.d.ts',
-      "export { shared } from '../provider/index.js';",
-    );
-    const cold = f.run();
-    const expected = [expectedProvider(f, cold)];
-    expect(generatedReferences(f, cold)).toEqual(expected);
-    const seed = f.snapshot();
+    const fixture = crossProjectFixture({ noLib: true });
+    fixture.writeFiles({
+      'vue/src/Widget.vue': '<template><div/></template>',
+      'vue/src/index.ts': "export { shared } from '../unmanaged/first.js';",
+      'vue/unmanaged/first.d.ts': "export { shared } from './second.js';",
+      'vue/unmanaged/second.d.ts':
+        "export { shared } from '../provider/index.js';",
+    });
+    const cold = fixture.run();
+    const expected = [fixture.provider(cold)];
+    expect(fixture.references(cold)).toEqual(expected);
+    const seed = fixture.snapshot();
     for (const missing of ['type-environment-entries', 'resolution'] as const) {
       const snapshot = structuredClone(seed);
-      const source = Object.values(snapshot.vueContexts).find(
-        (context) => context.project.configPath === f.path('vue/tsconfig.json'),
-      )!;
+      const source = fixture.contexts(snapshot).source!;
       const key = source.queryIds.find((id) => {
         const row = source.queries[id]!;
         return (
           row.kind === missing &&
           (missing === 'type-environment-entries' ||
             decodeVueQuery('resolution', row.data)?.sourceRecord.filePath ===
-              f.path('vue/unmanaged/first.d.ts'))
+              fixture.path('vue/unmanaged/first.d.ts'))
         );
       });
       expect(key).toBeDefined();
       delete source.queries[key!];
       source.queryIds = source.queryIds.filter((id) => id !== key);
-      f.writeSnapshot(snapshot);
-      const repaired = f.run();
+      fixture.writeSnapshot(snapshot);
+      const repaired = fixture.run();
       expect(repaired.passed).toBe(true);
       expect(
         cacheMetric(repaired, 'vueQueries') +
           cacheMetric(repaired, 'vueModuleBackedQueries'),
         missing,
       ).toBeGreaterThan(0);
-      expect(generatedReferences(f, repaired)).toEqual(expected);
+      expect(fixture.references(repaired)).toEqual(expected);
     }
   });
 
   it.each(['context', 'query', 'module result'] as const)(
     'rebuilds the graph when the stored %s is incomplete or invalid',
     (input) => {
-      const f = fixture();
-      f.run();
-      expectRestored(f.run());
-      const snapshot = f.snapshot();
+      const fixture = createFixture();
+      fixture.run();
+      expectRestored(fixture.run());
+      const snapshot = fixture.snapshot();
       const [id, context] = Object.entries(snapshot.vueContexts).find(
         ([, value]) => Object.keys(value.queries).length > 0,
       )!;
@@ -1098,68 +1051,74 @@ describe('persistent Vue and mixed graph analysis', () => {
           break;
         }
         case 'module result': {
-          const [module] = Object.values(context.moduleResolutions);
-          module!.result = [
+          const [moduleResolution] = Object.values(context.moduleResolutions);
+          moduleResolution!.result = [
             'object',
             [['failedLookupLocations', ['number', 1]]],
           ];
           break;
         }
       }
-      f.writeSnapshot(snapshot);
-      const rebuilt = f.run();
+      fixture.writeSnapshot(snapshot);
+      const rebuilt = fixture.run();
       expectCold(rebuilt);
       expect(rebuilt.passed).toBe(true);
-      const restored = f.run();
+      const restored = fixture.run();
       expectRestored(restored);
       expect(restored.graph).toEqual(rebuilt.graph);
     },
   );
 
   it('keeps forced, disabled and read-only cache policies for Vue graphs', () => {
-    const f = fixture();
-    expect(f.run().restored).toEqual([]);
-    const warm = f.run({ cache: 'read-only' });
+    const fixture = createFixture();
+    expect(fixture.run().restored).toEqual([]);
+    const warm = fixture.run({ cache: 'read-only' });
     expectRestored(warm);
-    const configPath = f.path('vue/tsconfig.json');
+    const configPath = fixture.path('vue/tsconfig.json');
     const vue = warm.restored.filter(
       (event) => event.configPath === configPath,
     );
     expect(vue).toHaveLength(1);
     expect(vue[0]!.frozen).toBe(true);
-    expect(Object.keys(f.snapshot().vueContexts)).toContain(vue[0]!.contextId);
-    const before = readFileSync(f.snapshotFile(), 'utf8');
-    const disabled = f.run({ cache: false });
+    expect(Object.keys(fixture.snapshot().vueContexts)).toContain(
+      vue[0]!.contextId,
+    );
+    const before = readFileSync(fixture.snapshotFile(), 'utf8');
+    const disabled = fixture.run({ cache: false });
     expect(disabled.vuePrograms).toBeGreaterThan(0);
     expect(cacheMetric(disabled, 'restoredVueContexts')).toBe(0);
     expect(disabled.restored).toEqual([]);
-    expect(readFileSync(f.snapshotFile(), 'utf8')).toBe(before);
-    const forced = f.run({ force: true });
+    expect(readFileSync(fixture.snapshotFile(), 'utf8')).toBe(before);
+    const forced = fixture.run({ force: true });
     expectCold(forced);
     expect(forced.restored).toEqual([]);
-    expectRestored(f.run());
+    expectRestored(fixture.run());
   });
 
   it('keeps custom Vue plugins on the cold path for source and output contexts', () => {
-    const f = fixture();
-    f.write('vue/plugin.cjs', 'module.exports = () => ({version: 2.2});');
-    const config = JSON.parse(
-      readFileSync(f.path('vue/tsconfig.json'), 'utf8'),
-    );
-    config.vueCompilerOptions = { plugins: ['./plugin.cjs'] };
-    config.liminaOptions = {
-      outputs: { target: 'ES2020', rootDir: 'src', outDir: 'build' },
-    };
-    f.write('vue/tsconfig.json', JSON.stringify(config));
-    expectCold(f.run());
-    const second = f.run();
+    const fixture = createFixture();
+    fixture.write('vue/plugin.cjs', 'module.exports = () => ({version: 2.2});');
+    fixture.updateJson('vue/tsconfig.json', (config) => {
+      config.vueCompilerOptions = { plugins: ['./plugin.cjs'] };
+      config.liminaOptions = {
+        outputs: { target: 'ES2020', rootDir: 'src', outDir: 'build' },
+      };
+    });
+    expectCold(fixture.run());
+    const second = fixture.run();
     expectCold(second);
     expect(cacheMetric(second, 'restoredVueContexts')).toBe(0);
-    expect(Object.keys(f.snapshot().vueContexts)).toHaveLength(0);
+    expect(Object.keys(fixture.snapshot().vueContexts)).toHaveLength(0);
   });
 }, 60_000);
 
-it.each([
+it.each<{
+  name: string;
+  file: string;
+  source: string;
+  references: number;
+  noResolve?: boolean;
+}>([
   {
     name: 'ordinary TS require',
     file: 'index.ts',
@@ -1184,50 +1143,39 @@ it.each([
 ])(
   'restores Vue compiler obligations for $name without a new Program',
   (scenario) => {
-    const f = crossProjectFixture();
-    f.write('vue/src/Widget.vue', '<template><div /></template>');
-    f.write(
-      'vue/tsconfig.json',
-      JSON.stringify({
-        compilerOptions: {
-          composite: true,
-          module: 'ESNext',
-          moduleResolution: 'Bundler',
-          types: [],
+    const fixture = crossProjectFixture();
+    fixture.writeFiles({
+      'vue/src/Widget.vue': '<template><div /></template>',
+      'vue/tsconfig.json': tsconfigJson(
+        {
+          ...bundlerOptions,
           allowJs: scenario.file.endsWith('.js'),
           noResolve: scenario.noResolve,
         },
-        files: [`src/${scenario.file}`],
-      }),
-    );
-    f.write(`vue/src/${scenario.file}`, scenario.source);
-    const cold = f.run();
+        { files: [`src/${scenario.file}`] },
+      ),
+      [`vue/src/${scenario.file}`]: scenario.source,
+    });
+    const cold = fixture.run();
     expectCold(cold);
-    const expected =
-      scenario.references === 1 ? [expectedProvider(f, cold)] : [];
-    expect(generatedReferences(f, cold)).toEqual(expected);
-    const warm = f.run();
-    expectRestored(warm);
-    expect(generatedReferences(f, warm)).toEqual(expected);
+    const expected = scenario.references === 1 ? [fixture.provider(cold)] : [];
+    expect(fixture.references(cold)).toEqual(expected);
+    fixture.expectRestoredReferences(expected);
   },
 );
 
 it('restores an unaffected Vue project without rebuilding its Program when a sibling TypeScript package adds or deletes a governed file', () => {
-  const f = crossProjectFixture({ noLib: true });
-  const cold = f.run();
+  const fixture = crossProjectFixture({ noLib: true });
+  const cold = fixture.run();
   expectCold(cold);
 
-  f.write('native/src/added.ts', 'export const added = 1;');
-  const afterAdd = f.run();
-  expect(afterAdd.passed).toBe(true);
-  expect(afterAdd.vuePrograms).toBe(0);
-  expect(cacheMetric(afterAdd, 'restoredVueContexts')).toBeGreaterThan(0);
-  expect(afterAdd.graph).toEqual(f.run({ force: true }).graph);
+  fixture.write('native/src/added.ts', 'export const added = 1;');
+  const afterAdd = fixture.run();
+  expectUnaffectedVueRestored(afterAdd);
+  expect(afterAdd.graph).toEqual(fixture.run({ force: true }).graph);
 
-  rmSync(f.path('native/src/added.ts'));
-  const afterDelete = f.run();
-  expect(afterDelete.passed).toBe(true);
-  expect(afterDelete.vuePrograms).toBe(0);
-  expect(cacheMetric(afterDelete, 'restoredVueContexts')).toBeGreaterThan(0);
+  rmSync(fixture.path('native/src/added.ts'));
+  const afterDelete = fixture.run();
+  expectUnaffectedVueRestored(afterDelete);
   expect(afterDelete.graph).toEqual(cold.graph);
 }, 60_000);
