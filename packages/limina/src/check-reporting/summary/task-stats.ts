@@ -5,7 +5,6 @@ import type {
   LiminaCheckItemUnit,
   LiminaCheckRunSummary,
 } from '../snapshot';
-import { formatCheckCount } from './count-format';
 import { formatDuration } from './run-metadata';
 import {
   type ActiveCheckItemSummary,
@@ -14,6 +13,32 @@ import {
   createTaskExecutionStats,
   getCheckItemTotal,
 } from './task-aggregation';
+
+const CHECK_COUNT_UNITS = ['', 'K', 'M', 'B', 'T', 'P', 'E'] as const;
+
+function trimTrailingZeroes(value: string): string {
+  if (!value.includes('.')) return value;
+  const withoutZeroes = value.replace(/0+$/u, '');
+  return withoutZeroes.endsWith('.')
+    ? withoutZeroes.slice(0, -1)
+    : withoutZeroes;
+}
+
+function formatCheckCount(count: number): string {
+  const value = Math.max(0, Math.round(count));
+  if (value < 1000) return String(value);
+  let scaled = value;
+  let unitIndex = 0;
+  while (scaled >= 1000 && unitIndex < CHECK_COUNT_UNITS.length - 1) {
+    scaled /= 1000;
+    unitIndex += 1;
+  }
+  const precision = scaled >= 100 ? 0 : 1;
+  const rounded = Number(scaled.toFixed(precision));
+  return rounded < 1000 || unitIndex === CHECK_COUNT_UNITS.length - 1
+    ? `${trimTrailingZeroes(rounded.toFixed(precision))}${CHECK_COUNT_UNITS[unitIndex]}`
+    : `${trimTrailingZeroes((rounded / 1000).toFixed(1))}${CHECK_COUNT_UNITS[unitIndex + 1]}`;
+}
 
 const TASK_DISPLAY_LIMIT = 12;
 const MIN_COMPACT_PHASE_DURATION_MS = 100;

@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import {
   createLiminaArtifactNamespace,
   type LiminaArtifactNamespace,
@@ -20,7 +21,6 @@ import {
   type ReadJsonResult,
 } from './check-attempt-io';
 import { isSameAttempt } from './check-attempt-metadata';
-import { getIncompleteAttemptResult } from './check-attempt-owner-query';
 import type { CheckAttemptQueryResult } from './check-attempt-query-types';
 import { readCheckIssueSnapshot } from './check-io';
 
@@ -30,6 +30,50 @@ export type {
 } from './check-attempt-query-types';
 
 const CHECK_INDEX_LEASE = { leaseName: 'check-index' } as const;
+
+function isLocalProcessAlive(
+  owner: CheckAttemptStarted['owner'],
+): boolean | null {
+  if (owner.hostname !== hostname()) return null;
+  try {
+    process.kill(owner.pid, 0);
+    return true;
+  } catch (error) {
+    const code =
+      error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === 'ESRCH') return false;
+    if (code === 'EPERM') return true;
+    throw error;
+  }
+}
+
+function getIncompleteAttemptResult(
+  started: CheckAttemptStarted,
+): CheckAttemptQueryResult {
+  const alive = isLocalProcessAlive(started.owner);
+  if (alive === true) {
+    return {
+      message:
+        'The latest check attempt is still running; no issue inventory is available.',
+      snapshot: null,
+      state: 'running',
+    };
+  }
+  if (alive === false) {
+    return {
+      message:
+        'The latest check attempt was interrupted; refusing to return an older issue inventory.',
+      snapshot: null,
+      state: 'interrupted',
+    };
+  }
+  return {
+    message:
+      'The latest check attempt is incomplete and its owner cannot be verified; refusing to return an older issue inventory.',
+    snapshot: null,
+    state: 'incomplete',
+  };
+}
 
 function terminalFailureResult(
   status: CheckAttemptStatus,

@@ -6,7 +6,23 @@ import {
 import { compareCodeUnits } from '#utils/collections';
 import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
+import type { WorkspaceLookupIndex } from '../workspace/lookup';
 import type { ProjectInfo } from './project-types';
+
+export function filterProjectInfoToActivatedRegion(
+  project: ProjectInfo,
+  workspaceLookup: WorkspaceLookupIndex,
+): ProjectInfo {
+  return {
+    ...project,
+    fileNames: project.fileNames.filter((fileName) =>
+      workspaceLookup.isInsideActivatedRegion(fileName),
+    ),
+    ownedFileNames: project.ownedFileNames.filter((fileName) =>
+      workspaceLookup.isInsideActivatedRegion(fileName),
+    ),
+  };
+}
 
 function compareOwningProjectPaths(left: string, right: string): number {
   const depthOrder = path.dirname(right).length - path.dirname(left).length;

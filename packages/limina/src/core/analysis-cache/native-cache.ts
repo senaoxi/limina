@@ -64,18 +64,28 @@ import { effectiveAnalysisRecords } from './record-iteration';
 import { ResolutionQueries, type ResolutionQuery } from './resolution-queries';
 import { ScopedAnalysisRecords } from './scoped-records';
 import { SemanticState } from './semantic-state';
-import { measuredSnapshot } from './snapshot-measurement';
 import {
   type ConfigCacheOptions,
   configCacheState,
   currentSnapshotRecords,
   emptySnapshot,
   isUnchangedCache,
+  newSnapshot,
   retainData,
 } from './snapshot-records';
 import { SourceConfigProjectionCache } from './source-config-projection';
 import { VueAnalysisRecords } from './vue-records';
 import { observePreviousVueBytes } from './vue-toolchain-inputs';
+
+function measuredSnapshot(cache: NativeAnalysisCache): AnalysisSnapshot {
+  const start = performance.now();
+  try {
+    return newSnapshot(cache);
+  } finally {
+    cache.metrics.snapshotCopyMs =
+      (cache.metrics.snapshotCopyMs ?? 0) + performance.now() - start;
+  }
+}
 export class NativeAnalysisCache {
   readonly #fileSyntax = new Map<string, FileDependencyFacts>();
   readonly #invalidatedSources = new Set<string>();

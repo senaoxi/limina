@@ -6,6 +6,7 @@ export {
   collectGeneratedSourceConfigPaths,
   collectGovernedSourceConfigPaths,
 } from './result';
+export { hasGovernedSources } from './types';
 export type {
   FrameworkCapabilityDescriptor,
   GeneratedBuildModule,

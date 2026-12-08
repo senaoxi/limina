@@ -5,7 +5,44 @@ import {
   createImportRecord,
   type ImportRecordKind,
 } from './records';
-import { collectReferenceDirectives } from './reference-directives';
+
+function collectReferenceDirectives(options: {
+  filePath: string;
+  sourceText: string;
+  tsModule: typeof ts;
+  lineOffset?: number;
+  sourceOffset?: number;
+}): CollectedImportRecord[] {
+  const records: CollectedImportRecord[] = [];
+  const parsed = options.tsModule.preProcessFile(
+    options.sourceText,
+    false,
+    false,
+  );
+  const lineStarts = buildLineStarts(options.sourceText);
+  const lineOffset = options.lineOffset ?? 0;
+  const sourceOffset = options.sourceOffset ?? 0;
+  for (const [kind, references] of [
+    ['triple-slash-path', parsed.referencedFiles],
+    ['triple-slash-types', parsed.typeReferenceDirectives],
+  ] as const) {
+    for (const reference of references) {
+      records.push(
+        createImportRecord({
+          filePath: options.filePath,
+          kind,
+          specifier: reference.fileName,
+          pos: reference.pos - 1,
+          end: reference.end + 1,
+          lineOffset,
+          sourceOffset,
+          lineStarts,
+        }),
+      );
+    }
+  }
+  return records;
+}
 
 const jsDocumentImportRE = /import\(\s*['"]([^'"]+)['"]\s*\)(?:\.\w+)?/dgu;
 const jsDocumentImportTagRE =

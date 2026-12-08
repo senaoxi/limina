@@ -3,48 +3,19 @@ import {
   isBuildGraphConfigPath,
   isDtsConfigPath,
   isLiminaArtifactPath,
-  resolveReferencePath,
 } from '#core/tsconfig/actions';
 import { toRelativePath } from '#utils/path';
-import { isPlainRecord } from '#utils/values';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { addPureAggregatorFindings } from './aggregator-shape-findings';
 import { readProofConfig } from './config-reader';
 import {
+  collectReferenceEntries,
+  type ConfigReferenceEntry,
   createProofDiagnosticFinding,
   getProofPackageIdentity,
 } from './finding-utilities';
 import type { ProofFinding } from './findings';
-
-interface ConfigReferenceEntry {
-  configuredPath: string;
-  index: number;
-  resolvedPath: string;
-}
-
-function collectReferenceEntries(
-  configPath: string,
-  references: unknown,
-): ConfigReferenceEntry[] {
-  if (!Array.isArray(references)) {
-    return [];
-  }
-
-  return references.flatMap((reference, index) => {
-    if (!isPlainRecord(reference) || typeof reference.path !== 'string') {
-      return [];
-    }
-
-    return [
-      {
-        configuredPath: reference.path,
-        index,
-        resolvedPath: resolveReferencePath(configPath, reference.path),
-      },
-    ];
-  });
-}
 
 function isBuildReferenceTarget(configPath: string): boolean {
   return isBuildGraphConfigPath(configPath) || isDtsConfigPath(configPath);

@@ -6,6 +6,7 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import {
   createFileOwnerLookup,
+  filterProjectInfoToActivatedRegion,
   parseProject,
   type ProjectInfo,
 } from '#core/import-graph/context';
@@ -186,21 +187,6 @@ function findProjectByConfigPath(
     (candidate) => candidate.configPath === configPath,
   );
   return project === undefined ? null : project;
-}
-
-function filterProjectInfoToActivatedRegion(
-  project: ProjectInfo,
-  workspaceLookup: WorkspaceLookupIndex,
-): ProjectInfo {
-  return {
-    ...project,
-    fileNames: project.fileNames.filter((fileName) =>
-      workspaceLookup.isInsideActivatedRegion(fileName),
-    ),
-    ownedFileNames: project.ownedFileNames.filter((fileName) =>
-      workspaceLookup.isInsideActivatedRegion(fileName),
-    ),
-  };
 }
 
 function createProjectCacheKey(

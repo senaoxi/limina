@@ -9,7 +9,7 @@ import type { SnapshotRecordGroups } from './snapshot-shards';
 import { VUE_ANALYSIS_ADAPTER } from './vue-identity';
 import { isQualifiedVueModuleResult } from './vue-module-result';
 
-function countOwnKeys(record: Record<string, unknown>): number {
+export function countOwnKeys(record: Record<string, unknown>): number {
   let count = 0;
   for (const key in record) {
     if (Object.hasOwn(record, key)) count += 1;
@@ -84,7 +84,7 @@ const RAW_RESULT_KNOWN_KEYS = new Set([
   'affectingLocations',
 ]);
 
-function isFiniteNumber(value: unknown): value is number {
+export function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
@@ -130,7 +130,7 @@ function isDependencyArray(value: unknown): boolean {
   return true;
 }
 
-function isValidResolutionOrigin(value: unknown): boolean {
+export function isValidResolutionOrigin(value: unknown): boolean {
   if (!isPlainRecord(value)) return false;
   const expectedKeys = value.originalPath === undefined ? 4 : 5;
   return (
@@ -171,7 +171,7 @@ function isValidInputRecord(value: unknown): boolean {
   );
 }
 
-function isValidOccurrence(value: unknown): boolean {
+export function isValidOccurrence(value: unknown): boolean {
   if (!isPlainRecord(value)) return false;
   const { compilerRequest, configurationSource, locator } = value;
   let expectedKeys = 6;

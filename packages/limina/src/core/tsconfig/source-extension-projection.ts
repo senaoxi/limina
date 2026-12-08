@@ -3,11 +3,12 @@ import {
   normalizeExtensions,
 } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
-import type {
-  GeneratedTsconfigGraphResult,
-  GovernedSourceUnit,
-} from '#core/build-graph/runner';
 import { uniqueValues } from '#utils/collections';
+import {
+  type GeneratedTsconfigGraphResult,
+  type GovernedSourceUnit,
+  hasGovernedSources,
+} from '../build-graph/types';
 import type {
   CheckerRouteSnapshot,
   CheckerRouteSnapshotCollection,
@@ -22,18 +23,6 @@ import { isDtsConfigPath } from './config-paths';
 interface SourceExtensionState {
   projectContextsByPath: Map<string, CheckerProjectParseContext>;
   projectExtensionsByPath: Map<string, string[]>;
-}
-
-function hasGovernedSources(
-  generatedGraph: GeneratedTsconfigGraphResult | undefined,
-): generatedGraph is GeneratedTsconfigGraphResult {
-  return (
-    generatedGraph !== undefined &&
-    generatedGraph.governedSources instanceof Map &&
-    generatedGraph.governedSources
-      .values()
-      .some((governedSources) => governedSources.size > 0)
-  );
 }
 
 function recordSourceExtensionProjection(

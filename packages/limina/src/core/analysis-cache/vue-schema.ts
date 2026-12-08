@@ -12,6 +12,12 @@ import { dependencySchema } from './dependency-schema';
 import { typeEnvironmentSchema } from './environment-schema';
 import { occurrenceSchema } from './occurrence-schema';
 import { isDecodedRecord } from './record-table';
+import {
+  countOwnKeys,
+  isFiniteNumber,
+  isValidOccurrence,
+  isValidResolutionOrigin,
+} from './stored-records-validation';
 import type { VueQueryKind, VueQueryResults } from './vue-contracts';
 import { VUE_ANALYSIS_ADAPTER } from './vue-identity';
 import { vueModuleResultSchema } from './vue-module-result';
@@ -202,30 +208,6 @@ const VUE_DECL_RESOLUTION_STATES = new Set([
   'suppressed',
   'unavailable',
 ]);
-const VUE_ORIGIN_ROUTES = new Set([
-  'local',
-  'package',
-  'type-root',
-  'incomplete',
-]);
-
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function isFastOrigin(value: unknown): boolean {
-  if (!isPlainRecord(value)) return false;
-  const expectedKeys = value.originalPath === undefined ? 4 : 5;
-  return (
-    Object.keys(value).length === expectedKeys &&
-    value.version === 1 &&
-    typeof value.compiler === 'string' &&
-    typeof value.route === 'string' &&
-    VUE_ORIGIN_ROUTES.has(value.route) &&
-    typeof value.target === 'string' &&
-    (value.originalPath === undefined || typeof value.originalPath === 'string')
-  );
-}
 
 function isFastVueTarget(value: unknown): boolean {
   if (value === null) return true;
@@ -238,59 +220,8 @@ function isFastVueTarget(value: unknown): boolean {
       value.resolvedBy === 'checker-source') &&
     typeof value.isExternalLibraryImport === 'boolean' &&
     (value.resolutionOrigin === undefined ||
-      isFastOrigin(value.resolutionOrigin)) &&
+      isValidResolutionOrigin(value.resolutionOrigin)) &&
     hasDeclarationReceipt(value as Parameters<typeof hasDeclarationReceipt>[0])
-  );
-}
-
-function isFastOccurrence(value: unknown): boolean {
-  if (!isPlainRecord(value)) return false;
-  const { compilerRequest, configurationSource, locator } = value;
-  let expectedKeys = 6;
-  if (compilerRequest !== undefined) {
-    expectedKeys += 1;
-    if (!isPlainRecord(compilerRequest)) return false;
-    const requestKeys = compilerRequest.mode === undefined ? 6 : 7;
-    if (
-      Object.keys(compilerRequest).length !== requestKeys ||
-      typeof compilerRequest.contextConfig !== 'string' ||
-      typeof compilerRequest.fileName !== 'string' ||
-      (compilerRequest.role !== 'import' &&
-        compilerRequest.role !== 'augmentation') ||
-      (compilerRequest.mode !== undefined &&
-        !isFiniteNumber(compilerRequest.mode)) ||
-      !isFiniteNumber(compilerRequest.occurrence) ||
-      !isFiniteNumber(compilerRequest.start) ||
-      !isFiniteNumber(compilerRequest.end)
-    )
-      return false;
-  }
-  if (configurationSource !== undefined) {
-    expectedKeys += 1;
-    if (!isPlainRecord(configurationSource)) return false;
-    const sourceKeys = configurationSource.resolutionMode === undefined ? 2 : 3;
-    if (
-      Object.keys(configurationSource).length !== sourceKeys ||
-      typeof configurationSource.configPath !== 'string' ||
-      (configurationSource.option !== 'jsxImportSource' &&
-        configurationSource.option !== 'importHelpers') ||
-      (configurationSource.resolutionMode !== undefined &&
-        !isFiniteNumber(configurationSource.resolutionMode))
-    )
-      return false;
-  }
-  return (
-    isPlainRecord(locator) &&
-    Object.keys(value).length === expectedKeys &&
-    typeof value.filePath === 'string' &&
-    typeof value.domain === 'string' &&
-    typeof value.kind === 'string' &&
-    isFiniteNumber(value.line) &&
-    typeof value.specifier === 'string' &&
-    Object.keys(locator).length === 3 &&
-    isFiniteNumber(locator.occurrence) &&
-    isFiniteNumber(locator.sourceStart) &&
-    isFiniteNumber(locator.sourceEnd)
   );
 }
 
@@ -350,7 +281,7 @@ function isFastResolutionQuery(data: unknown): boolean {
     VUE_PROVENANCES.has(data.provenance) &&
     typeof data.resolutionMode === 'string' &&
     typeof data.semanticSpecifier === 'string' &&
-    isFastOccurrence(data.sourceRecord) &&
+    isValidOccurrence(data.sourceRecord) &&
     isFastVueTarget(data.target)
   );
 }
@@ -369,7 +300,7 @@ function isFastDependencyObservationQuery(data: unknown): boolean {
 function isFastOccurrenceArray(data: unknown): boolean {
   if (!Array.isArray(data)) return false;
   for (const item of data) {
-    if (!isFastOccurrence(item)) return false;
+    if (!isValidOccurrence(item)) return false;
   }
   return true;
 }
@@ -419,14 +350,6 @@ function isFastRequestInventoryQuery(data: unknown): boolean {
     }
   }
   return true;
-}
-
-function countOwnKeys(record: Record<string, unknown>): number {
-  let count = 0;
-  for (const key in record) {
-    if (Object.hasOwn(record, key)) count += 1;
-  }
-  return count;
 }
 
 function isNonNegativeSafeInteger(value: unknown): value is number {
@@ -538,7 +461,7 @@ function isFastTypeEnvironmentEntriesQuery(data: unknown): boolean {
       expectedKeys += 1;
     }
     if (entry.origin !== undefined) {
-      if (!isFastOrigin(entry.origin)) return false;
+      if (!isValidResolutionOrigin(entry.origin)) return false;
       expectedKeys += 1;
     }
     if (countOwnKeys(entry) !== expectedKeys) return false;
