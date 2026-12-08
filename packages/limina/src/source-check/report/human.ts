@@ -25,8 +25,10 @@ import type {
   SourceUnusedModuleIssue,
   SourceUnusedWorkspaceDependencyIssue,
 } from './types';
-import { formatUnusedDependencyGroup } from './unused-dependencies';
-import { formatUnusedModuleGroup } from './unused-modules';
+import {
+  formatUnusedDependencyGroup,
+  formatUnusedModuleGroup,
+} from './unused-modules';
 
 interface SourceReportGroups {
   generic: GenericSourceIssueGroup[];

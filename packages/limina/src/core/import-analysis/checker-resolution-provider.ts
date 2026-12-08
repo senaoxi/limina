@@ -1,3 +1,7 @@
+import {
+  resolveCheckerSourceModuleName,
+  type ResolvedCheckerModuleName,
+} from '#checkers';
 import { workflowMode } from '#utils/workflow-mode';
 import { serialize } from 'node:v8';
 import { hasVueOccurrenceResolution } from '../analysis-cache/vue-graph-facts';
@@ -5,10 +9,10 @@ import { createFrameworkSemanticFailure } from '../framework-semantic/contracts'
 import { resolveSvelteSemanticImport } from '../svelte-semantic/resolution';
 import { NativeDependencyContext } from '../typescript-semantic/native-dependency-context';
 import { resolveAstroSemanticPair } from './astro-pair-resolution';
-import { cloneCheckerResolutionEvidence } from './checker-resolution-clone';
-import { resolveNativeTypeScriptTarget } from './native-typescript-target';
 import type { ImportRecord } from './records';
 import type { ProviderDependencies } from './resolution-provider-types';
+import { resolveTypeScriptResult } from './resolution-results';
+import { cloneCanonicalImportResolutionEvidence } from './resolver-caches';
 import { classifyImportRuntimeEvidence } from './runtime-evidence';
 import { classifyAstroSemanticEligibility } from './semantic-eligibility';
 import type {
@@ -38,6 +42,33 @@ function createCacheKey(options: {
     semanticFamily: options.request.context.semanticFamily ?? 'typescript',
     specifier: options.importRecord.specifier,
   });
+}
+
+function resolveCheckerSourceTarget(
+  request: NormalizedModuleResolutionRequest,
+): ResolvedCheckerModuleName | null {
+  return resolveCheckerSourceModuleName({
+    compilerOptions: request.compilerOptions,
+    containingFile: request.containingFile,
+    extensions: request.context.extensions,
+    specifier: request.specifier,
+  });
+}
+
+function resolveNativeTypeScriptTarget(options: {
+  dependencies: ProviderDependencies;
+  importRecord: ImportRecord;
+  request: NormalizedModuleResolutionRequest;
+}): ResolvedCheckerModuleName | null {
+  const semanticContext = options.request.context.typeScriptSemanticContext;
+  if (semanticContext === undefined) {
+    return resolveTypeScriptResult(options.dependencies, options.request);
+  }
+  const target = (
+    semanticContext.readImportResolution?.(options.importRecord) ??
+    semanticContext.resolveImportRecord(options.importRecord)
+  ).target;
+  return target === null ? resolveCheckerSourceTarget(options.request) : target;
 }
 
 function resolveTypeScriptPair(options: {
@@ -334,8 +365,9 @@ export function createCheckerSemanticResolver(
       occurrences[cacheKey] = pair;
     }
     // Runtime evidence observes the current filesystem on every read.
-    const evidence = cloneCheckerResolutionEvidence(
+    const evidence = cloneCanonicalImportResolutionEvidence(
       lockedCheckerEvidence(pair, request, importRecord),
+      null,
     );
     const target = evidence.typeScriptResolution;
     if (target?.resolutionOrigin && Object.isFrozen(pair))

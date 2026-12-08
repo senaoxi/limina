@@ -6,6 +6,7 @@ import {
   PathBindingReplay,
 } from '#utils/path-binding';
 import { workflowMode } from '#utils/workflow-mode';
+import { isDeepStrictEqual } from 'node:util';
 import { readAnalysisRecord } from './analysis-record-origin';
 import type {
   AnalysisCacheMetrics,
@@ -15,7 +16,6 @@ import type {
 } from './contracts';
 import { AnalysisInputDriftError } from './contracts';
 import { analysisHash } from './identity';
-import { hasChangedBytes, retainedInput } from './input-equality';
 import {
   inputStat,
   isRegularFile,
@@ -29,6 +29,26 @@ import {
   resolveNegativeProbe,
 } from './negative-probe';
 import { analysisRecordEntries } from './record-iteration';
+
+function retainedInput(
+  previous: AnalysisInput | undefined,
+  next: AnalysisInput,
+): AnalysisInput {
+  return previous !== undefined && isDeepStrictEqual(previous, next)
+    ? previous
+    : next;
+}
+
+function hasChangedBytes(
+  previous: AnalysisInput | undefined,
+  input: AnalysisInput,
+): boolean {
+  return [
+    input.kind === 'bytes',
+    previous !== undefined,
+    previous?.version !== input.version,
+  ].every(Boolean);
+}
 
 const contentInputKinds: ReadonlySet<InputKind> = new Set([
   'content',

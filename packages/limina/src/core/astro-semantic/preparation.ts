@@ -7,6 +7,7 @@ import type {
   PreparedDependencyFact,
 } from '../framework-semantic/contracts';
 import {
+  createPreparationFailure as createFailure,
   mergePreparedDirectSourceRecords,
   mergePreparedRuntimeFacts,
   prepareResolvedFrameworkCandidates,
@@ -31,16 +32,6 @@ import {
   createAstroCheckerResolution,
   createResolvedAstroCandidate,
 } from './resolution-candidate';
-
-function createFailure(
-  reason: string,
-  stage: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'unsupported' }
-  >['stage'],
-): Extract<FrameworkSemanticDependencyPreparation, { kind: 'unsupported' }> {
-  return { kind: 'unsupported', reason, stage };
-}
 
 function getSnapshotText(snapshot: ts.IScriptSnapshot): string {
   return snapshot.getText(0, snapshot.getLength());

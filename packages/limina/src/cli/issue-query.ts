@@ -113,7 +113,7 @@ async function readInventoryInput(options: {
   };
 }
 
-function isUnavailableAttemptQuery(
+export function isUnavailableAttemptQuery(
   query: CheckAttemptQueryResult | undefined,
 ): query is Extract<CheckAttemptQueryResult, { snapshot: null }> {
   return (

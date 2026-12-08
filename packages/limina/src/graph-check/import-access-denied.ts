@@ -7,9 +7,10 @@ import {
 } from '#core/import-graph/context';
 import { toRelativePath } from '#utils/path';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
-import type { LiminaCheckIssueEvidence } from '../check-reporting/snapshot';
 import {
+  createGraphImportEvidence,
   createGraphImportFact,
+  createGraphImportLocation,
   getProjectCheckerName,
 } from './finding-utilities';
 import type { GraphAccessDeniedFinding, GraphFinding } from './findings';
@@ -21,20 +22,6 @@ interface DeniedImportOptions {
   importRecord: ImportRecord;
   project: ProjectInfo;
   projectCheckerNamesByPath: ReadonlyMap<string, string>;
-}
-
-function createImportEvidence(
-  importRecord: ImportRecord,
-): LiminaCheckIssueEvidence {
-  return {
-    label: 'import',
-    lines: [
-      `file: ${importRecord.filePath}`,
-      `line: ${importRecord.line}`,
-      `kind: ${importRecord.kind}`,
-    ],
-    value: importRecord.specifier,
-  };
 }
 
 export function addDeniedDependencyImportProblem(
@@ -57,7 +44,7 @@ export function addDeniedDependencyImportProblem(
     ),
     code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
     evidence: [
-      createImportEvidence(options.importRecord),
+      createGraphImportEvidence(options.importRecord),
       { label: 'denied dependency', value: options.rule.name },
     ],
     facts: {
@@ -70,11 +57,7 @@ export function addDeniedDependencyImportProblem(
     },
     filePath: options.importRecord.filePath,
     locations: [
-      {
-        filePath: options.importRecord.filePath,
-        label: 'import',
-        line: options.importRecord.line,
-      },
+      createGraphImportLocation(options.importRecord),
       { filePath: options.project.configPath, label: 'importing project' },
     ],
     packageName: options.rule.name,
@@ -111,7 +94,7 @@ export function addDeniedReferenceImportProblem(
     ),
     code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
     evidence: [
-      createImportEvidence(options.importRecord),
+      createGraphImportEvidence(options.importRecord),
       { label: 'denied reference', value: options.rule.path },
     ],
     facts: {
@@ -125,11 +108,7 @@ export function addDeniedReferenceImportProblem(
     },
     filePath: options.importRecord.filePath,
     locations: [
-      {
-        filePath: options.importRecord.filePath,
-        label: 'import',
-        line: options.importRecord.line,
-      },
+      createGraphImportLocation(options.importRecord),
       { filePath: options.project.configPath, label: 'importing project' },
       { filePath: options.targetProjectPath, label: 'target project' },
     ],

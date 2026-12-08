@@ -1,52 +1,21 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import {
-  isOrdinaryTypecheckConfigPath,
-  resolveReferencePath,
-} from '#core/tsconfig/actions';
+import { isOrdinaryTypecheckConfigPath } from '#core/tsconfig/actions';
 import { toRelativePath } from '#utils/path';
-import { isPlainRecord } from '#utils/values';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { readProofConfig } from './config-reader';
 import {
+  collectReferenceEntries,
+  type ConfigReferenceEntry,
   createProofDiagnosticFinding,
   getProofPackageIdentity,
 } from './finding-utilities';
 import type { ProofFinding } from './findings';
 
-interface ReferenceEntry {
-  configuredPath: string;
-  index: number;
-  resolvedPath: string;
-}
-
-function collectReferenceEntries(
-  configPath: string,
-  references: unknown,
-): ReferenceEntry[] {
-  if (!Array.isArray(references)) {
-    return [];
-  }
-
-  return references.flatMap((reference, index) => {
-    if (!isPlainRecord(reference) || typeof reference.path !== 'string') {
-      return [];
-    }
-
-    return [
-      {
-        configuredPath: reference.path,
-        index,
-        resolvedPath: resolveReferencePath(configPath, reference.path),
-      },
-    ];
-  });
-}
-
 function addInvalidReferenceFinding(options: {
   config: ResolvedLiminaConfig;
   configPath: string;
-  entry: ReferenceEntry;
+  entry: ConfigReferenceEntry;
   findings: ProofFinding[];
   workspaceLookup: WorkspaceLookupIndex;
 }): void {

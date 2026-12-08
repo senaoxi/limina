@@ -6,52 +6,69 @@ import { createVerboseCommand } from './filters';
 import type {
   SourceIssueReportOptions,
   SourceUnusedModuleIssue,
+  SourceUnusedWorkspaceDependencyIssue,
 } from './types';
 import { SOURCE_ISSUE_CODES } from './types';
 
 const DEFAULT_DETAIL_LIMIT = 5;
+
 function formatFixSteps(steps: readonly string[] = []): string[] {
   return steps.map((step, index) => `  ${index + 1}. ${step}`);
 }
 
-function getFirstIssue(
-  group: readonly SourceUnusedModuleIssue[],
-): SourceUnusedModuleIssue | undefined {
-  return group[0];
+function formatUnusedGroupHeader(options: {
+  config: ResolvedLiminaConfig;
+  firstIssue:
+    | SourceUnusedModuleIssue
+    | SourceUnusedWorkspaceDependencyIssue
+    | undefined;
+  reason: string;
+  rule: string;
+}): string[] {
+  if (options.firstIssue === undefined) return [];
+  return [
+    options.firstIssue.ownerName ??
+      toRelativePath(
+        options.config.rootDir,
+        options.firstIssue.packageJsonPath,
+      ),
+    `package manifest: ${toRelativePath(
+      options.config.rootDir,
+      options.firstIssue.packageJsonPath,
+    )}`,
+    `rule: ${options.rule}`,
+    '',
+    'reason:',
+    `  ${options.reason}`,
+    '',
+    'suggested fixes:',
+    ...formatFixSteps(options.firstIssue.fixSteps),
+  ];
 }
 
 function formatUnusedModuleGroupHeader(options: {
   config: ResolvedLiminaConfig;
   group: readonly SourceUnusedModuleIssue[];
 }): string[] {
-  const firstIssue = getFirstIssue(options.group);
-  if (firstIssue === undefined) return [];
-  return [
-    firstIssue.ownerName ??
-      toRelativePath(options.config.rootDir, firstIssue.packageJsonPath),
-    `package manifest: ${toRelativePath(
-      options.config.rootDir,
-      firstIssue.packageJsonPath,
-    )}`,
-    `rule: ${SOURCE_ISSUE_CODES.unusedModule}`,
-    '',
-    'reason:',
-    '  Owner-governed source modules must be reachable from package entries, binaries, scripts, or Knip plugin entries.',
-    '',
-    'suggested fixes:',
-    ...formatFixSteps(firstIssue.fixSteps),
-  ];
+  return formatUnusedGroupHeader({
+    config: options.config,
+    firstIssue: options.group[0],
+    reason:
+      'Owner-governed source modules must be reachable from package entries, binaries, scripts, or Knip plugin entries.',
+    rule: SOURCE_ISSUE_CODES.unusedModule,
+  });
 }
 
-function formatRemainingFiles(options: {
+function formatRemainingItems(options: {
   count: number;
+  noun: string;
   report: SourceIssueReportOptions;
 }): string[] {
   if (options.count === 0) return [];
   return [
     `  ... ${options.count} more`,
     '',
-    'Show all files:',
+    `Show all ${options.noun}:`,
     `  ${createVerboseCommand(options.report)}`,
   ];
 }
@@ -70,8 +87,41 @@ function formatDefaultUnusedModuleGroup(options: {
       (issue) =>
         `  - ${toRelativePath(options.config.rootDir, issue.filePath)}`,
     ),
-    ...formatRemainingFiles({
+    ...formatRemainingItems({
       count: options.group.length - visibleFiles.length,
+      noun: 'files',
+      report: options.report,
+    }),
+  ];
+}
+
+export function formatUnusedDependencyGroup(options: {
+  config: ResolvedLiminaConfig;
+  group: readonly SourceUnusedWorkspaceDependencyIssue[];
+  report: SourceIssueReportOptions;
+}): string[] {
+  const visibleIssues =
+    options.report.verbose === true
+      ? options.group
+      : options.group.slice(0, DEFAULT_DETAIL_LIMIT);
+  return [
+    ...formatUnusedGroupHeader({
+      config: options.config,
+      firstIssue: options.group[0],
+      reason:
+        'Workspace package dependencies must be reachable from package entries, binaries, scripts, or explicitly ignored when usage is not visible to Knip analysis.',
+      rule: SOURCE_ISSUE_CODES.unusedWorkspaceDependency,
+    }),
+    '',
+    'dependencies:',
+    ...visibleIssues.flatMap((issue) => [
+      `  - ${issue.dependencyName}`,
+      `    section: ${issue.sectionName}`,
+      `    specifier: ${issue.specifier}`,
+    ]),
+    ...formatRemainingItems({
+      count: options.group.length - visibleIssues.length,
+      noun: 'dependencies',
       report: options.report,
     }),
   ];

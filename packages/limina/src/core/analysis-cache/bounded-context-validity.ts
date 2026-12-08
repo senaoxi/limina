@@ -1,6 +1,9 @@
 import { nativeCollectionStatus } from '../../domain/analysis/native-collection';
 import type { NativeEvidenceContext } from '../../domain/analysis/native-context';
-import type { NativeResolution } from '../../domain/analysis/native-evidence';
+import type {
+  NativeEvidenceSnapshot,
+  NativeResolution,
+} from '../../domain/analysis/native-evidence';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
@@ -17,7 +20,29 @@ import type {
   ProjectRecord,
   ResolutionRecord,
 } from './contracts';
-import { hasBoundPathSelections } from './native-path-validity';
+
+function hasBoundPathSelections(snapshot: NativeEvidenceSnapshot): boolean {
+  return snapshot.requests
+    .filter((request) => request.channel === 'path-directive')
+    .every((request) => {
+      const resolution = snapshot.resolutions.find(
+        (candidate) => candidate.requestId === request.id,
+      );
+      if (resolution?.pathSelection === undefined) return false;
+      if (resolution.pathSelection.state !== 'selected') {
+        return resolution.target === null;
+      }
+      const firstPresent = resolution.pathSelection.candidates.find(
+        (candidate) => candidate.present,
+      );
+      return (
+        firstPresent !== undefined &&
+        resolution.state === 'resolved' &&
+        firstPresent.lexicalPath === resolution.pathSelection.logicalTarget &&
+        firstPresent.physicalPath === resolution.target?.lexicalPath
+      );
+    });
+}
 
 /**
 Storage checksums protect bytes; these joins protect their context meaning.

@@ -1,3 +1,4 @@
+import type { CheckerProjectConfigCache } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
@@ -10,7 +11,10 @@ import {
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { retainGraphExecutionInputs } from '../analysis-cache/execution-inputs';
+import { AstroSemanticContextManager } from '../astro-semantic/context';
 import { createProjectDependencyCaches } from '../project-dependencies/runner';
+import { SvelteSemanticContextManager } from '../svelte-semantic/context';
+import { VueSemanticContextManager } from '../vue-semantic/context';
 import {
   type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
@@ -20,6 +24,7 @@ import {
   failedGraphAnalysis,
 } from './analysis-failure';
 import { prepareCheckerOwnership } from './checker-ownership-resolution';
+import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import { collectionGeneration } from './collection-generation';
 import { beginCoreCollection } from './core-collection-run';
 import { finishPreparedGraph } from './finish-prepared-graph';
@@ -29,15 +34,8 @@ import {
   validateAndCompleteGeneratedGraph,
 } from './graph-validation';
 import { resolveBuildGraphImportAnalysis } from './import-analysis-context';
-import {
-  createOwnedAstroSemanticContexts,
-  createOwnedSvelteSemanticContexts,
-  createOwnedVueSemanticContexts,
-  disposeOwnedAstroSemanticContexts,
-  disposeOwnedSvelteSemanticContexts,
-  disposeOwnedVueSemanticContexts,
-} from './owned-semantic-contexts';
-import { prepareCheckerGraphs } from './prepare-checker-graphs';
+import type { FrozenSemanticProject } from './locked-semantic-project';
+import { prepareCheckerGraph } from './prepare-checkers';
 import {
   createGeneratedGraphPreparationState,
   registerPreparedChecker,
@@ -51,11 +49,41 @@ import {
 import type {
   DependencyAnalysisResult,
   GeneratedTsconfigGraphResult,
+  PreparedCheckerGraph,
   PreparedTsconfigGraph,
   PrepareGeneratedTsconfigGraphOptions,
   ProducerBuildPlan,
+  ResolvedCheckerEntrySelection,
 } from './types';
 import { getBuildGraphWorkspace } from './workspace-input';
+
+function prepareCheckerGraphs(options: {
+  activatedRegions: WorkspaceRegionPathIndex;
+  config: ResolvedLiminaInputs;
+  ownershipPlan: CheckerOwnershipPlan;
+  frozenProjectsByConfigPath: ReadonlyMap<string, FrozenSemanticProject>;
+  projectConfigCache?: CheckerProjectConfigCache;
+  selections: ResolvedCheckerEntrySelection[];
+}): PreparedCheckerGraph[] {
+  const explicitOwnerByConfigPath = new Map(
+    options.ownershipPlan.typeConfigs
+      .values()
+      .flatMap((state) =>
+        state.finalOwner === undefined
+          ? []
+          : [[state.configPath, state.finalOwner] as const],
+      ),
+  );
+  const inheritedOwnerByConfigPath = new Map(explicitOwnerByConfigPath);
+  return options.selections.map((selection) =>
+    prepareCheckerGraph({
+      ...options,
+      explicitOwnerByConfigPath,
+      inheritedOwnerByConfigPath,
+      selection,
+    }),
+  );
+}
 
 function getWorkspacePathIndex(options: {
   workspaceContext: ValidatedWorkspaceContext;
@@ -92,13 +120,21 @@ async function prepareGraphInScope(
     workspaceContext,
     workspacePathIndex: options.workspacePathIndex,
   });
-  const ownedVueSemanticContexts = createOwnedVueSemanticContexts(options);
-  const ownedAstroSemanticContexts = createOwnedAstroSemanticContexts(
-    options,
-    config,
-  );
-  const ownedSvelteSemanticContexts =
-    createOwnedSvelteSemanticContexts(options);
+  const hasExternalImportAnalysis = options.importAnalysisContext !== undefined;
+  const ownedVueSemanticContexts = hasExternalImportAnalysis
+    ? undefined
+    : new VueSemanticContextManager(
+        undefined,
+        options.projectDependencyCaches?.analysisCache,
+      );
+  const ownedAstroSemanticContexts = hasExternalImportAnalysis
+    ? undefined
+    : new AstroSemanticContextManager({
+        governanceRoot: config.governanceRoot,
+      });
+  const ownedSvelteSemanticContexts = hasExternalImportAnalysis
+    ? undefined
+    : new SvelteSemanticContextManager();
   const importAnalysisContext = resolveBuildGraphImportAnalysis({
     astroSemanticContexts: ownedAstroSemanticContexts,
     config,
@@ -250,9 +286,9 @@ async function prepareGraphInScope(
     );
     return returnFailedGraph(error, failed, isAnalysisOnly);
   } finally {
-    disposeOwnedAstroSemanticContexts(ownedAstroSemanticContexts);
-    disposeOwnedSvelteSemanticContexts(ownedSvelteSemanticContexts);
-    disposeOwnedVueSemanticContexts(ownedVueSemanticContexts);
+    ownedAstroSemanticContexts?.dispose();
+    ownedSvelteSemanticContexts?.dispose();
+    ownedVueSemanticContexts?.dispose();
   }
 }
 

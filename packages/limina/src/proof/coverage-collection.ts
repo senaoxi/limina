@@ -1,6 +1,9 @@
 import type { CheckerProjectConfigCache } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import {
+  type GeneratedTsconfigGraphResult,
+  hasGovernedSources,
+} from '#core/build-graph/runner';
 import type { CheckerGraphProjectRoute } from '#core/tsconfig/actions';
 import { isDtsConfigPath } from '#core/tsconfig/actions';
 import { isPathInsideDirectory, toRelativePath } from '#utils/path';
@@ -122,18 +125,6 @@ function createGovernedCoverageEntries(options: {
             .map((filePath) => ({ filePath, source }));
         })
         .toArray(),
-  );
-}
-
-function hasGovernedSources(
-  generatedGraph: GeneratedTsconfigGraphResult | undefined,
-): generatedGraph is GeneratedTsconfigGraphResult {
-  return (
-    generatedGraph !== undefined &&
-    generatedGraph.governedSources instanceof Map &&
-    generatedGraph.governedSources
-      .values()
-      .some((governedSources) => governedSources.size > 0)
   );
 }
 

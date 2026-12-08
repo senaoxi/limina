@@ -1,9 +1,12 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { isBuildGraphConfigPath } from '#core/tsconfig/actions';
 import path from 'pathe';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
 import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
+import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { measureTaskProgress } from '../execution/progress';
+import { ProofLogger } from '../logger';
 import { withPreflight } from '../preflight/resolve';
 import {
   type CaptureTaskReadView,
@@ -24,7 +27,11 @@ import { addDtsConfigFindings } from './declaration-config-findings';
 import { addDefaultTsconfigEnvironmentFindings } from './default-tsconfig-environment-findings';
 import { addDefaultTsconfigShapeFindings } from './default-tsconfig-shape-findings';
 import type { ProofFinding } from './findings';
-import { addFrameworkGovernanceFindings } from './framework-governance-findings';
+import { collectGovernedSourceEntries } from './framework-governance-common';
+import { addFrameworkCapabilityFindings } from './framework-governance-coverage';
+import { addFrameworkProjectionFindings } from './framework-governance-projections';
+import { addFrameworkSourceCoverageFindings } from './framework-governance-source-coverage';
+import { addFrameworkTargetFindings } from './framework-governance-targets';
 import {
   addDuplicateGraphCoverageFindings,
   collectConfigFileOwners,
@@ -41,8 +48,47 @@ import {
   addUncoveredSourceFindings,
 } from './source-coverage-findings';
 import { addSourceReferenceRoleFindings } from './source-reference-findings';
-import { logProofSuccess } from './success-report';
 import { addDuplicateTypecheckOwnershipFindings } from './typecheck-ownership';
+
+function logProofSuccess(options: {
+  coverageByFile: Map<string, CoverageSource[]>;
+  sourceFiles: Set<string>;
+  state: ProofRunState;
+}): void {
+  if (options.state.options.logSuccess === false) return;
+  const countCoverageType = (type: CoverageSource['type']): number =>
+    options.coverageByFile
+      .values()
+      .filter((sources) => sources.some((source) => source.type === type))
+      .toArray().length;
+  ProofLogger.success(
+    [
+      `Checked ${options.state.entryProjectPaths.length} checker entry projects and ${options.state.dtsConfigPaths.length} dts configs.`,
+      `Graph-capable checker entries cover ${countCoverageType('graph')} files; checker entries cover ${countCoverageType('checker')} files.`,
+      `Configured source boundary covers ${options.sourceFiles.size} files.`,
+    ].join('\n'),
+  );
+  const allowlist = options.state.config.proof?.allowlist ?? [];
+  if (allowlist.length > 0) {
+    ProofLogger.info(
+      `Explicit typecheck proof allowlist: ${allowlist.map((entry) => entry.file).join(', ')}`,
+    );
+  }
+}
+
+function addFrameworkGovernanceFindings(options: {
+  config: ResolvedLiminaConfig;
+  findings: ProofFinding[];
+  generatedGraph: GeneratedTsconfigGraphResult;
+  workspaceLookup: WorkspaceLookupIndex;
+}): number {
+  const entries = collectGovernedSourceEntries(options.generatedGraph);
+  addFrameworkSourceCoverageFindings({ ...options, entries });
+  addFrameworkCapabilityFindings({ ...options, entries });
+  addFrameworkTargetFindings(options);
+  addFrameworkProjectionFindings({ ...options, entries });
+  return entries.length;
+}
 
 export type { RunProofCheckOptions } from './runner-types';
 

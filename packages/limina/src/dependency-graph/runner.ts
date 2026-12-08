@@ -6,7 +6,7 @@ import {
 } from '#core';
 import {
   createFileOwnerLookup,
-  type ProjectInfo,
+  filterProjectInfoToActivatedRegion,
 } from '#core/import-graph/context';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import { workflowMode } from '#utils/workflow-mode';
@@ -41,21 +41,6 @@ export interface DependencyGraphCollectionContext {
   view: DependencyGraphView;
   workspaceLookup: WorkspaceLookupIndex;
   workspacePackages: WorkspacePackage[];
-}
-
-function filterProjectInfoToActivatedRegion(
-  project: ProjectInfo,
-  workspaceLookup: WorkspaceLookupIndex,
-): ProjectInfo {
-  return {
-    ...project,
-    fileNames: project.fileNames.filter((fileName) =>
-      workspaceLookup.isInsideActivatedRegion(fileName),
-    ),
-    ownedFileNames: project.ownedFileNames.filter((fileName) =>
-      workspaceLookup.isInsideActivatedRegion(fileName),
-    ),
-  };
 }
 
 function normalizeDependencyGraphView(

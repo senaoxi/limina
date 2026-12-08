@@ -24,7 +24,7 @@ import {
   retainNativeAnalysis,
   retainNativeEntry,
 } from './native-analysis-evidence';
-import { recordRequestGovernanceProblems } from './native-governance';
+import { formatReferenceBoundaryProblem } from './reference-boundary';
 import type {
   ReferenceImportContext,
   ReferenceImportOptions,
@@ -37,10 +37,40 @@ import {
   resolveUsableProvider,
 } from './reference-target-resolution';
 import { recordReferenceSourceWork } from './source-completeness-seal';
+import { isLocalPathOutsideActivatedRegions } from './source-projects';
 import { collectSupplementalReferenceInputs } from './supplemental-reference-inputs';
 import type { GovernedSourceUnit, SourceProject } from './types';
 
 export type { ReferenceImportContext } from './reference-import-types';
+
+function recordRequestGovernanceProblems(
+  options: ReferenceImportOptions,
+): void {
+  const resolvedFilePath = options.projectDependency.resolvedFilePath;
+  const { config, activatedRegions } = options.context;
+  const isNativeSourceObservation =
+    options.projectDependency.targetKind === 'source' &&
+    options.projectDependency.nativeFact?.nativeEvidence !== undefined;
+  if (
+    activatedRegions.findBoundaryForPath(resolvedFilePath) !== null ||
+    (isNativeSourceObservation &&
+      isLocalPathOutsideActivatedRegions({
+        config,
+        activatedRegions,
+        filePath: resolvedFilePath,
+      }))
+  ) {
+    options.context.problems.push(
+      formatReferenceBoundaryProblem({
+        config,
+        activatedRegions,
+        resolvedFilePath,
+        project: options.project,
+        importRecord: options.importRecord,
+      }),
+    );
+  }
+}
 
 export function processDeclarationProviderImport(
   options: ReferenceImportOptions,

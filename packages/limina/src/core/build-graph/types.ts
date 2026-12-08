@@ -413,3 +413,15 @@ export interface AutoScope {
   frameworkEvidence: AutoFrameworkEvidence[];
   candidates: SourceConfigCandidate[];
 }
+
+export function hasGovernedSources(
+  generatedGraph: GeneratedTsconfigGraphResult | undefined,
+): generatedGraph is GeneratedTsconfigGraphResult {
+  return (
+    generatedGraph !== undefined &&
+    generatedGraph.governedSources instanceof Map &&
+    generatedGraph.governedSources
+      .values()
+      .some((governedSources) => governedSources.size > 0)
+  );
+}

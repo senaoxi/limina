@@ -7,23 +7,7 @@ import type { ProjectInfo } from '#core/import-graph/context';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { readOutputOptions } from '../core/build-graph/generated/config-readers';
 import type { ManagedOutputProjectContext } from '../core/import-graph/managed-output-provider';
-import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { GraphConfigInvalidFinding, GraphFinding } from './findings';
-
-export function filterProjectInfoToActivatedRegion(
-  project: ProjectInfo,
-  workspaceLookup: WorkspaceLookupIndex,
-): ProjectInfo {
-  return {
-    ...project,
-    fileNames: project.fileNames.filter((fileName) =>
-      workspaceLookup.isInsideActivatedRegion(fileName),
-    ),
-    ownedFileNames: project.ownedFileNames.filter((fileName) =>
-      workspaceLookup.isInsideActivatedRegion(fileName),
-    ),
-  };
-}
 
 function getGovernedProjectPaths(unit: GovernedSourceUnit): string[] {
   const projection = unit.buildProjection;

@@ -1,8 +1,10 @@
 import type { ResolvedCheckerModuleName } from '#checkers';
 import type { ResolverFactory } from 'oxc-resolver';
 import ts from 'typescript';
+import type { FrameworkSemanticFailure } from '../framework-semantic/contracts';
 import { getResolverExtensions } from './resolver-profile';
 import type {
+  CanonicalImportResolutionEvidence,
   ImportAnalysisCaches,
   LazyModuleResolutionRecord,
   ResolvedImportContext,
@@ -53,11 +55,11 @@ function getSvelteSemanticIdentityId(
   });
 }
 
-function createTypeScriptModuleResolutionCacheKey(options: {
+function createBaseResolverCacheKeyFields(options: {
   compilerOptions: ts.CompilerOptions;
   context: ResolvedImportContext;
-}): string {
-  return JSON.stringify({
+}): Record<string, unknown> {
+  return {
     astroSemanticIdentity: getAstroSemanticIdentityId(options.context),
     compilerOptions: options.compilerOptions,
     configPath: optionalString(options.context.configPath),
@@ -68,7 +70,14 @@ function createTypeScriptModuleResolutionCacheKey(options: {
     typeScriptSemanticIdentity:
       options.context.typeScriptSemanticContext?.identity ?? null,
     vueSemanticIdentity: getVueSemanticIdentityId(options.context),
-  });
+  };
+}
+
+function createTypeScriptModuleResolutionCacheKey(options: {
+  compilerOptions: ts.CompilerOptions;
+  context: ResolvedImportContext;
+}): string {
+  return JSON.stringify(createBaseResolverCacheKeyFields(options));
 }
 
 function createResolverIdentityKey(options: {
@@ -76,17 +85,8 @@ function createResolverIdentityKey(options: {
   context: ResolvedImportContext;
 }): string {
   return JSON.stringify({
-    astroSemanticIdentity: getAstroSemanticIdentityId(options.context),
+    ...createBaseResolverCacheKeyFields(options),
     checkerPresets: options.context.checkerPresets,
-    compilerOptions: options.compilerOptions,
-    configPath: optionalString(options.context.configPath),
-    extensions: getResolverExtensions(options),
-    resolverConfigPath: optionalString(options.context.resolverConfigPath),
-    semanticFamily: optionalString(options.context.semanticFamily),
-    svelteSemanticIdentity: getSvelteSemanticIdentityId(options.context),
-    typeScriptSemanticIdentity:
-      options.context.typeScriptSemanticContext?.identity ?? null,
-    vueSemanticIdentity: getVueSemanticIdentityId(options.context),
   });
 }
 
@@ -129,6 +129,44 @@ export function cloneTypeScriptResolution(
   resolution: ResolvedCheckerModuleName | null,
 ): ResolvedCheckerModuleName | null {
   return resolution === null ? null : { ...resolution };
+}
+
+function cloneFrameworkFailure(
+  failure: FrameworkSemanticFailure | undefined,
+): FrameworkSemanticFailure | undefined {
+  return failure === undefined ? undefined : { ...failure };
+}
+
+export function cloneCanonicalImportResolutionEvidence(
+  evidence: CanonicalImportResolutionEvidence,
+  oxcResolvedFilePath: string | null = evidence.oxcResolvedFilePath,
+): CanonicalImportResolutionEvidence {
+  return {
+    eligibility: { ...evidence.eligibility },
+    oxcResolvedFilePath,
+    runtimeEvidence: {
+      ...evidence.runtimeEvidence,
+      runtime: { ...evidence.runtimeEvidence.runtime },
+    },
+    semanticEvidence:
+      evidence.semanticEvidence === undefined
+        ? undefined
+        : {
+            ...evidence.semanticEvidence,
+            sourceRecord: {
+              ...evidence.semanticEvidence.sourceRecord,
+              locator: { ...evidence.semanticEvidence.sourceRecord.locator },
+            },
+            target:
+              evidence.semanticEvidence.target === null
+                ? null
+                : { ...evidence.semanticEvidence.target },
+          },
+    semanticFailure: cloneFrameworkFailure(evidence.semanticFailure),
+    typeScriptResolution: cloneTypeScriptResolution(
+      evidence.typeScriptResolution,
+    ),
+  };
 }
 
 function createCanonicalFileName(fileName: string): string {

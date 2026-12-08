@@ -8,6 +8,7 @@ import type {
 } from '../framework-semantic/contracts';
 import { enumerateGeneratedSemanticDependencies } from '../framework-semantic/generated-dependencies';
 import {
+  createPreparationFailure as createFailure,
   mergePreparedDirectSourceRecords,
   mergePreparedRuntimeFacts,
   prepareResolvedFrameworkCandidates,
@@ -62,16 +63,6 @@ function createIdentity(options: {
     typeScriptPath: options.toolchain.typeScriptPath,
     typeScriptVersion: options.toolchain.typeScriptVersion,
   });
-}
-
-function createFailure(
-  reason: string,
-  stage: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'unsupported' }
-  >['stage'],
-): FrameworkSemanticDependencyPreparation {
-  return { kind: 'unsupported', reason, stage };
 }
 
 function getStructuralProgram(options: {

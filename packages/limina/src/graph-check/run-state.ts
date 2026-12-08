@@ -3,6 +3,7 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import {
   createFileOwnerLookup,
+  filterProjectInfoToActivatedRegion,
   type ProjectInfo,
 } from '#core/import-graph/context';
 import { createManagedOutputDeclarationLookup } from '../core/import-graph/managed-output-provider';
@@ -22,7 +23,6 @@ import {
   alignProjectOwnedFilesWithGeneratedGraph,
   createGeneratedGraphPathAliases,
   createGraphCheckManagedOutputProjectContexts,
-  filterProjectInfoToActivatedRegion,
 } from './check-context';
 import { collectExpectedReferences } from './expected-reference-collection';
 import type { GraphFinding } from './findings';
