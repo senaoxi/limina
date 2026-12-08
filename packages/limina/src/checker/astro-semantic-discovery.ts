@@ -174,6 +174,9 @@ function resolveOwnedPackageManifest(options: {
   packageName: string;
 }): string {
   const ownerManifest = getOwnerManifest(options);
+  if (ownerManifest.name === options.packageName) {
+    return normalizeAbsolutePath(options.ownerManifestPath);
+  }
   if (!isDeclaresDependency(ownerManifest, options.packageName)) {
     throw createMissingPackageError({
       ...options,
