@@ -1,10 +1,6 @@
-import { shouldUseColor } from '#utils/reporting';
 import { createElapsedTimer } from 'logaria/helper';
 import { LiminaStructuredError } from '../check-reporting/errors';
-import { formatCheckIssueHumanReport } from '../check-reporting/human';
 import {
-  appendCheckIssues,
-  completeCheckIssueSnapshot,
   createTaskFailureIssue,
   type LiminaCheckIssue,
 } from '../check-reporting/snapshot';
@@ -14,92 +10,44 @@ import {
   type RunPackageCheckOptions,
 } from '../package-check/runner';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
-
-interface PackageCommandTask {
-  fail(reason: string, details?: { error: unknown }): void;
-  pass(): void;
-}
+import {
+  type CommandTaskHandle,
+  completeCommandSnapshot,
+  createCommandFlowTask,
+  failCommandTask,
+  getStructuredErrorDetails,
+  isCommandReportDeferred,
+  logCommandIssueReport,
+  persistCommandIssues,
+  shouldClearCommandScreen,
+  shouldLogCommandSuccess,
+} from './command-shared';
 
 export interface PackageCommandContext {
   elapsed: ReturnType<typeof createElapsedTimer>;
   options: RunPackageCheckOptions;
   preflight: LiminaPreflightManager;
-  task: PackageCommandTask | undefined;
-}
-
-function isReportDeferred(options: RunPackageCheckOptions): boolean {
-  const report = options.report;
-  return report !== undefined && report.defer === true;
-}
-
-function isInteractiveFlow(options: RunPackageCheckOptions): boolean {
-  const flow = options.flow;
-  return flow !== undefined && flow.interactive;
-}
-
-function isSnapshotDeferred(options: RunPackageCheckOptions): boolean {
-  return options.deferSnapshot === true;
-}
-
-function shouldClearScreen(options: RunPackageCheckOptions): boolean {
-  return options.clearScreen === undefined || options.clearScreen;
-}
-
-function getFlowDepth(options: RunPackageCheckOptions): number {
-  return options.flowDepth === undefined ? 0 : options.flowDepth;
-}
-
-function createPackageTask(
-  options: RunPackageCheckOptions,
-): PackageCommandTask | undefined {
-  if (options.progress !== undefined) {
-    return undefined;
-  }
-
-  const flow = options.flow;
-  return flow === undefined
-    ? undefined
-    : flow.start('package check', { depth: getFlowDepth(options) });
-}
-
-function logPackageStart(options: RunPackageCheckOptions): void {
-  if (!isReportDeferred(options)) {
-    PackageLogger.info('package check started');
-  }
+  task: CommandTaskHandle | undefined;
 }
 
 export function createPackageCommandContext(
   options: RunPackageCheckOptions,
 ): PackageCommandContext {
-  const context = {
+  const context: PackageCommandContext = {
     elapsed: createElapsedTimer(),
     options,
     preflight: resolvePreflight(options.config, options),
-    task: createPackageTask(options),
+    task: createCommandFlowTask(options, 'package check'),
   };
 
-  if (shouldClearScreen(options)) {
+  if (shouldClearCommandScreen(options)) {
     clearCliScreen();
   }
 
-  logPackageStart(options);
-  return context;
-}
-
-function getSinglePackageName(
-  options: RunPackageCheckOptions,
-): string | undefined {
-  const packageNames = options.packageNames;
-
-  if (packageNames === undefined) {
-    return undefined;
+  if (!isCommandReportDeferred(options)) {
+    PackageLogger.info('package check started');
   }
-
-  return packageNames.length === 1 ? packageNames[0] : undefined;
-}
-
-function getPackageTool(options: RunPackageCheckOptions): string {
-  return options.tool === undefined ? 'all' : options.tool;
+  return context;
 }
 
 function createPackageFailureIssue(options: {
@@ -108,164 +56,33 @@ function createPackageFailureIssue(options: {
   fix: string;
   reason: string;
 }): LiminaCheckIssue {
+  const packageNames = options.commandOptions.packageNames;
   return createTaskFailureIssue({
     code: 'LIMINA_PACKAGE_CHECK_FAILED',
     detailLines: options.detailLines,
     filePath: options.commandOptions.config.configPath,
     fix: options.fix,
-    packageName: getSinglePackageName(options.commandOptions),
+    packageName: packageNames?.length === 1 ? packageNames[0] : undefined,
     reason: options.reason,
     rootDir: options.commandOptions.config.rootDir,
     task: 'package:check',
     title: 'Package check failed',
-    tool: getPackageTool(options.commandOptions),
+    tool: options.commandOptions.tool ?? 'all',
   });
 }
 
-function createUnstructuredResultIssue(
-  options: RunPackageCheckOptions,
-): LiminaCheckIssue {
-  return createPackageFailureIssue({
-    commandOptions: options,
-    fix: 'Inspect the package check report above, then rerun `limina package check` or the package pipeline.',
-    reason:
-      'Package check found package manifest, publint, ATTW, or published boundary failures.',
-  });
-}
-
-function createUnexpectedErrorIssue(
-  error: unknown,
-  options: RunPackageCheckOptions,
-): LiminaCheckIssue {
-  const errorMessage = formatErrorMessage(error);
-
-  return createPackageFailureIssue({
-    commandOptions: options,
-    detailLines: [errorMessage],
-    fix: 'Inspect the package check error above, then rerun `limina package check` or the package pipeline.',
-    reason: `Package check failed: ${errorMessage}.`,
-  });
-}
-
-function createPackageCheckErrorIssues(
-  error: unknown,
-  options: RunPackageCheckOptions,
-): readonly LiminaCheckIssue[] {
-  return error instanceof LiminaStructuredError
-    ? error.issues
-    : [createUnexpectedErrorIssue(error, options)];
-}
-
-function selectResultIssues(
-  issues: readonly LiminaCheckIssue[],
-  options: RunPackageCheckOptions,
-): readonly LiminaCheckIssue[] {
-  return issues.length > 0 ? issues : [createUnstructuredResultIssue(options)];
-}
-
-function appendDeferredIssues(
-  target: LiminaCheckIssue[] | undefined,
-  issues: readonly LiminaCheckIssue[],
-): void {
-  if (target !== undefined) {
-    target.push(...issues);
-  }
-}
-
-async function persistPackageIssues(
+function logPackageReport(
   context: PackageCommandContext,
   issues: readonly LiminaCheckIssue[],
-): Promise<void> {
-  if (isSnapshotDeferred(context.options)) {
-    appendDeferredIssues(context.options.issues, issues);
-    return;
-  }
-
-  await appendCheckIssues({
-    artifactNamespace: context.preflight.artifactNamespace,
+): void {
+  logCommandIssueReport({
+    command: 'limina package check',
+    commandOptions: context.options,
+    elapsed: context.elapsed(),
     issues,
-    rootDir: context.options.config.rootDir,
+    log: (message, elapsed) => PackageLogger.error(message, elapsed),
+    title: 'Package check summary',
   });
-}
-
-function getReportCommand(options: RunPackageCheckOptions): string {
-  const report = options.report;
-  const command = report === undefined ? undefined : report.command;
-  return command === undefined ? 'limina package check' : command;
-}
-
-function getReportVerbose(
-  options: RunPackageCheckOptions,
-): boolean | undefined {
-  const report = options.report;
-  return report === undefined ? undefined : report.verbose;
-}
-
-function logIssueReport(
-  context: PackageCommandContext,
-  issues: readonly LiminaCheckIssue[],
-): void {
-  if (isReportDeferred(context.options)) {
-    return;
-  }
-
-  PackageLogger.error(
-    formatCheckIssueHumanReport({
-      color: shouldUseColor(),
-      command: getReportCommand(context.options),
-      issues,
-      title: 'Package check summary',
-      verbose: getReportVerbose(context.options),
-    }),
-    context.elapsed(),
-  );
-}
-
-function shouldLogSuccess(options: RunPackageCheckOptions): boolean {
-  return [!isReportDeferred(options), !isInteractiveFlow(options)].every(
-    Boolean,
-  );
-}
-
-function passTask(task: PackageCommandTask | undefined): void {
-  task?.pass();
-}
-
-function failTask(
-  task: PackageCommandTask | undefined,
-  reason: string,
-  details?: { error: unknown },
-): void {
-  task?.fail(reason, details);
-}
-
-async function isHandlePassedPackageCheck(
-  context: PackageCommandContext,
-): Promise<true> {
-  if (!isSnapshotDeferred(context.options)) {
-    await completeCheckIssueSnapshot({
-      artifactNamespace: context.preflight.artifactNamespace,
-      rootDir: context.options.config.rootDir,
-    });
-  }
-
-  if (shouldLogSuccess(context.options)) {
-    PackageLogger.success('package check finished', context.elapsed());
-  }
-
-  passTask(context.task);
-  return true;
-}
-
-async function isHandleFailedPackageCheck(
-  context: PackageCommandContext,
-  issues: readonly LiminaCheckIssue[],
-): Promise<false> {
-  const reportIssues = selectResultIssues(issues, context.options);
-  await persistPackageIssues(context, reportIssues);
-  logIssueReport(context, reportIssues);
-  failTask(context.task, 'package check finished with failures');
-  return false;
 }
 
 export async function isExecutePackageCommand(
@@ -277,13 +94,56 @@ export async function isExecutePackageCommand(
     issues,
     preflight: context.preflight,
   });
-  return isPassed
-    ? isHandlePassedPackageCheck(context)
-    : isHandleFailedPackageCheck(context, issues);
+
+  if (isPassed) {
+    await completeCommandSnapshot({
+      artifactNamespace: context.preflight.artifactNamespace,
+      commandOptions: context.options,
+      rootDir: context.options.config.rootDir,
+    });
+    if (shouldLogCommandSuccess(context.options)) {
+      PackageLogger.success('package check finished', context.elapsed());
+    }
+    context.task?.pass();
+    return true;
+  }
+
+  const reportIssues =
+    issues.length > 0
+      ? issues
+      : [
+          createPackageFailureIssue({
+            commandOptions: context.options,
+            fix: 'Inspect the package check report above, then rerun `limina package check` or the package pipeline.',
+            reason:
+              'Package check found package manifest, publint, ATTW, or published boundary failures.',
+          }),
+        ];
+  await persistCommandIssues({
+    artifactNamespace: context.preflight.artifactNamespace,
+    commandOptions: context.options,
+    issues: reportIssues,
+    rootDir: context.options.config.rootDir,
+  });
+  logPackageReport(context, reportIssues);
+  failCommandTask(context.task, 'package check finished with failures');
+  return false;
 }
 
-function getErrorDetails(error: unknown): { error: unknown } | undefined {
-  return error instanceof LiminaStructuredError ? undefined : { error };
+function createPackageCheckErrorIssues(
+  error: unknown,
+  options: RunPackageCheckOptions,
+): readonly LiminaCheckIssue[] {
+  if (error instanceof LiminaStructuredError) return error.issues;
+  const errorMessage = formatErrorMessage(error);
+  return [
+    createPackageFailureIssue({
+      commandOptions: options,
+      detailLines: [errorMessage],
+      fix: 'Inspect the package check error above, then rerun `limina package check` or the package pipeline.',
+      reason: `Package check failed: ${errorMessage}.`,
+    }),
+  ];
 }
 
 export async function handlePackageCommandError(
@@ -291,8 +151,17 @@ export async function handlePackageCommandError(
   error: unknown,
 ): Promise<never> {
   const issues = createPackageCheckErrorIssues(error, context.options);
-  await persistPackageIssues(context, issues);
-  logIssueReport(context, issues);
-  failTask(context.task, 'package check failed', getErrorDetails(error));
+  await persistCommandIssues({
+    artifactNamespace: context.preflight.artifactNamespace,
+    commandOptions: context.options,
+    issues,
+    rootDir: context.options.config.rootDir,
+  });
+  logPackageReport(context, issues);
+  failCommandTask(
+    context.task,
+    'package check failed',
+    getStructuredErrorDetails(error),
+  );
   throw error;
 }

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { EpochInputs } from '../../core/analysis-cache/epoch-inputs';
 import {
   type ExecutionInputScope,
   graphExecutionInputScope,
@@ -6,21 +7,58 @@ import {
 } from '../../core/analysis-cache/execution-inputs';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
 import type { LiminaPreflightManager } from '../../preflight';
+import { isDeclarationInputFile } from '../output/plan';
 import type { TypecheckTarget } from '../targets';
-import {
-  hasConflict,
-  type Reservation,
-  resolveOutputs,
-} from './input-reservation';
 import { ExecutionInputValidation } from './input-validation';
-import {
-  observeManagedOutput,
-  protectedInputPaths,
-} from './output-observation';
 import {
   collectExecutionReferenceClosure,
   type ExecutionReferenceClosure,
 } from './reference-closure';
+
+interface Reservation {
+  reads: ExecutionInputScope;
+  writes: ReadonlySet<string>;
+}
+
+async function resolveOutputs(
+  outputs: ReadonlySet<string> | (() => Promise<ReadonlySet<string>>),
+): Promise<ReadonlySet<string>> {
+  return typeof outputs === 'function' ? await outputs() : outputs;
+}
+
+function hasConflict(active: Reservation, pending: Reservation): boolean {
+  return (
+    pending.reads.hasAffectedOutput(active.writes) ||
+    active.reads.hasAffectedOutput(pending.writes) ||
+    !pending.writes.isDisjointFrom(active.writes)
+  );
+}
+
+/**
+A completed managed write has a new output receipt, never a rebased input proof.
+*/
+function observeManagedOutput(file: string): EpochInputs {
+  return EpochInputs.managedOutput(file);
+}
+
+function protectedInputPaths(graph: PreparedTsconfigGraph): Set<string> {
+  const roots = graph.governedSources
+    .values()
+    .flatMap((units) => units.values())
+    .flatMap((unit) => [
+      unit.configPath,
+      ...unit.ownedFileNames.filter((file) => !isDeclarationInputFile(file)),
+    ]);
+  const contexts = graph.outputDeclarationCopies
+    .values()
+    .flatMap((sources) => sources.values());
+  const copies = contexts.flatMap((items) =>
+    items.flatMap((context) =>
+      context.fileNames.filter(isDeclarationInputFile),
+    ),
+  );
+  return new Set([...roots, ...copies]);
+}
 
 /**
 Invocation-local reservations coordinate existing input proofs and managed output producers.

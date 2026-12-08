@@ -294,4 +294,20 @@ export function createGeneratedOutputSolutionConfig(options: {
   return createGeneratedSolutionConfig(options);
 }
 
-export { createCheckerBuildConfig } from './checker-build-config';
+export function createCheckerBuildConfig(options: {
+  checkerName: string;
+  entryPath: string;
+  references: string[];
+  rootDir: string;
+}): Record<string, unknown> {
+  return {
+    $schema: createLiminaTsconfigSchemaPath(options.rootDir, options.entryPath),
+    files: [],
+    references: options.references
+      .sort(compareCodeUnits)
+      .map((referencePath) => ({
+        path: createRelativePath(options.entryPath, referencePath),
+      })),
+    liminaOptions: { generated: true, checker: options.checkerName },
+  };
+}

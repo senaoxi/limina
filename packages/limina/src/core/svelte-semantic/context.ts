@@ -12,16 +12,18 @@ import {
   profileContextScope,
 } from '../analysis-profile';
 import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
+import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
-import type { SvelteDependencyPreparation } from './dependency';
-import { prepareSvelteSemanticDependencies } from './dependency';
 import {
   createBoundedProgram,
   nativeSvelteRequestRoots,
   observeSvelteNativeComponentRequests,
 } from './generated-script';
-import type { SvelteComponentBasePreparation } from './preparation';
+import {
+  prepareSvelteSemanticDependencies,
+  type SvelteComponentBasePreparation,
+} from './preparation';
 import {
   svelteCompilerOptions,
   svelteSemanticOptions,
@@ -33,6 +35,8 @@ import {
 } from './toolchain';
 import type { SvelteTransformCache } from './transform';
 import type { SvelteSemanticProject } from './types';
+
+type SvelteDependencyPreparation = FrameworkSemanticDependencyPreparation;
 
 interface PreparedFile {
   preparation: SvelteDependencyPreparation;

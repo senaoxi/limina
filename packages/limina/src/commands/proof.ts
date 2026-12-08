@@ -3,9 +3,9 @@ import { withPreflight } from '../preflight/resolve';
 import type { RunProofCheckOptions } from '../proof/runner';
 import {
   createProofCommandContext,
+  handleProofCommandError,
   isExecuteProofCommand,
 } from './proof-command';
-import { handleProofCommandError } from './proof-command-error';
 
 export type { RunProofCheckOptions } from '../proof/runner';
 
