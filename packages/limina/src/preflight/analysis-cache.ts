@@ -296,10 +296,15 @@ export class AnalysisCacheController {
     this.#managedOutputs.set(path, observation);
   }
 
+  get lastPublishStorageFailed(): boolean {
+    return this.#store.lastWriteFailed;
+  }
+
   /**
   Called after execution, outside retry; completed commands are never replayed.
   */
   async publish(assertOwner?: () => void): Promise<void> {
+    this.#store.lastWriteFailed = false;
     const epoch = this.cache;
     const assertEpoch = () => {
       this.#assertEpoch(epoch);

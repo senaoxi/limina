@@ -138,8 +138,12 @@ async function publishAnalysisCacheObserved(
     throw error;
   }
   const durationMs = Math.max(0, performance.now() - startedAt);
-  cacheNode?.pass(undefined, { elapsedTimeMs: durationMs });
-  options.checkRunRecorder?.recordCachePublish(durationMs);
+  if (options.preflight.lastAnalysisCacheStorageFailed) {
+    cacheNode?.skip('storage write failed');
+  } else {
+    cacheNode?.pass(undefined, { elapsedTimeMs: durationMs });
+    options.checkRunRecorder?.recordCachePublish(durationMs);
+  }
 }
 
 async function runExecutionPlanWithController(

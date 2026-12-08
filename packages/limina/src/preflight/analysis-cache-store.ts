@@ -32,6 +32,7 @@ import {
 } from '../utils/mutation/cross-process-lease';
 import {
   AnalysisCacheBlocks,
+  CacheStorageWriteError,
   readAnalysisCacheFile,
 } from './analysis-cache-blocks';
 import { AnalysisSnapshotDecoder } from './analysis-cache-decode';
@@ -63,6 +64,7 @@ export class AnalysisCacheStore {
   readonly #blocks: AnalysisCacheBlocks;
   admissionDecision?: string;
   candidateOrigin: CacheOrigin = 'unknown';
+  lastWriteFailed = false;
   readonly path: string;
   readonly identity: string;
   constructor(options: CacheStoreOptions) {
@@ -118,42 +120,59 @@ export class AnalysisCacheStore {
     let rejection: string | undefined;
     let isCommitted = false;
     let bookkeeping: string | undefined;
+    let writtenPaths: readonly string[] = [];
+    this.lastWriteFailed = false;
     try {
-      const { index, writtenBytes } = await this.#blocks.write(snapshot);
-      await writeJsonAtomically(this.#options.namespace, this.path, index, {
-        observePayloadWrite: snapshotWriteObserver('write-index'),
-        serialize: () => {
-          encoded = JSON.stringify(index);
-          return encoded;
-        },
-        rename: async (from, to) => {
-          try {
-            await assertPublicationCurrent(assertCurrent);
-          } catch (error) {
-            rejection = 'publication-observation-failed';
-            throw error;
-          }
-          if (!this.#isBaselineCurrent()) {
-            rejection = this.#hasBaseline
-              ? 'baseline-changed-before-replacement'
-              : 'baseline-unreadable-before-replacement';
-            throw new Error(
-              'Analysis snapshot revision changed before publication.',
-            );
-          }
-          assertEpoch?.();
-          renameSync(from, to);
-          isCommitted = true;
-          if (profile !== undefined && start !== undefined)
-            recordSnapshotPublication(
-              profile,
-              performance.now() - start,
-              Buffer.byteLength(encoded) + 1 + writtenBytes,
-            );
-          this.#recordPublication('published');
-          bookkeeping = profile?.start('snapshot.post-commit-bookkeeping');
-        },
-      });
+      const written = await this.#blocks.write(snapshot);
+      const { index, writtenBytes } = written;
+      writtenPaths = written.writtenPaths;
+      try {
+        await writeJsonAtomically(this.#options.namespace, this.path, index, {
+          observePayloadWrite: snapshotWriteObserver('write-index'),
+          serialize: () => {
+            encoded = JSON.stringify(index);
+            return encoded;
+          },
+          rename: async (from, to) => {
+            try {
+              await assertPublicationCurrent(assertCurrent);
+            } catch (error) {
+              rejection = 'publication-observation-failed';
+              throw error;
+            }
+            if (!this.#isBaselineCurrent()) {
+              rejection = this.#hasBaseline
+                ? 'baseline-changed-before-replacement'
+                : 'baseline-unreadable-before-replacement';
+              throw new Error(
+                'Analysis snapshot revision changed before publication.',
+              );
+            }
+            assertEpoch?.();
+            renameSync(from, to);
+            isCommitted = true;
+            if (profile !== undefined && start !== undefined)
+              recordSnapshotPublication(
+                profile,
+                performance.now() - start,
+                Buffer.byteLength(encoded) + 1 + writtenBytes,
+              );
+            this.#recordPublication('published');
+            bookkeeping = profile?.start('snapshot.post-commit-bookkeeping');
+          },
+        });
+      } catch (error) {
+        if (
+          !isCommitted &&
+          rejection === undefined &&
+          error instanceof Error &&
+          'code' in error &&
+          typeof error.code === 'string'
+        ) {
+          throw new CacheStorageWriteError(error as Error & { code: string });
+        }
+        throw error;
+      }
       this.#publishedIndex = Buffer.from(`${encoded}\n`);
       this.#baseline = physicalRevision(this.#publishedIndex);
       this.#storedRevision = snapshot.header.revision;
@@ -198,6 +217,7 @@ export class AnalysisCacheStore {
           'post-commit-bookkeeping-failed',
         );
       if (!isCommitted) {
+        this.#blocks.rollbackWrittenBlocks(writtenPaths);
         this.#recordPublication(
           'failed',
           rejection ??
@@ -207,6 +227,7 @@ export class AnalysisCacheStore {
         );
       }
       if (!isStorageError(error)) throw error;
+      if (!isCommitted) this.lastWriteFailed = true;
       this.#record({
         name: 'analysis-cache',
         kind: 'write-failure',
@@ -510,7 +531,7 @@ function physicalRevision(bytes: Buffer | undefined): string | undefined {
     : createHash('sha256').update(bytes).digest('hex');
 }
 function isStorageError(error: unknown): boolean {
-  return error instanceof Error && 'code' in error;
+  return error instanceof CacheStorageWriteError;
 }
 
 function isAbsent(error: unknown): boolean {
