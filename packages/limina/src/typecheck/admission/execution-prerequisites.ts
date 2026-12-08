@@ -153,6 +153,12 @@ async function collectPrerequisites(
   options: BuildOptions,
   admission: ExecutionAdmission,
 ): Promise<ExecutionPrerequisites> {
+  if (options.targets.length <= 1) {
+    return {
+      dependencies: [],
+      preparations: new Map(),
+    };
+  }
   const producers = await producerOutputs(options, admission);
   const outputs: Outputs = new Map(
     [...producers].map(([target, proof]) => [target, proof.outputs]),

@@ -23,13 +23,14 @@ import type {
   ResolutionRecord,
 } from './contracts';
 
-function hasBoundPathSelections(snapshot: NativeEvidenceSnapshot): boolean {
+function hasBoundPathSelections(
+  snapshot: NativeEvidenceSnapshot,
+  index: BoundedEvidenceIndex,
+): boolean {
   return snapshot.requests
     .filter((request) => request.channel === 'path-directive')
     .every((request) => {
-      const resolution = snapshot.resolutions.find(
-        (candidate) => candidate.requestId === request.id,
-      );
+      const resolution = index.resolutions.get(request.id);
       if (resolution?.pathSelection === undefined) return false;
       if (resolution.pathSelection.state !== 'selected') {
         return resolution.target === null;
@@ -113,7 +114,7 @@ function hasConsistentBoundedProof(
     context.authority.phase !== record.project.analysisBinding?.phase ||
     (record.complete && !hasCompletedCollection(record)) ||
     !hasCompleteResolutions(record) ||
-    !hasBoundPathSelections(snapshot) ||
+    !hasBoundPathSelections(snapshot, index) ||
     context.id !==
       nativeFingerprint([
         context.inputs,

@@ -498,6 +498,7 @@ export class NativeContextRecords {
       record,
       importers,
       cache,
+      { skipExecutionInputs: true },
     );
   }
 

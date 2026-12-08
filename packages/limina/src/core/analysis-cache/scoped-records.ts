@@ -24,6 +24,7 @@ import {
 } from './project-row-page';
 import { registerAnalysisRecordScan } from './record-iteration';
 import { storedHashIndex } from './stored-key-index';
+import type { StoredSourceScopeSummary } from './stored-scope-summary';
 
 const groups = ['queries', 'importers', 'contexts', 'projects'] as const;
 abstract class RowBinding {
@@ -561,6 +562,61 @@ export class ScopedAnalysisRecords {
     for (const context of this.#contexts.values())
       this.#publishedScopes.add(context.scope);
     this.#publishedScopes.add(null);
+  }
+
+  matchesPreviousScope(
+    scope: string,
+    summary: StoredSourceScopeSummary,
+  ): boolean {
+    const previous = this.#previous;
+    if (previous === undefined) return false;
+    if (!this.#scopeIndex) this.scopes();
+    const bucket = this.#scopeIndex!.get(scope);
+    if (bucket === undefined) return false;
+    for (const group of groups) {
+      const expected = summary.keys[group];
+      const keys = bucket.get(group) ?? [];
+      if (keys.length !== expected.size) return false;
+      const compact = this.#compact.get(group);
+      const priorTable = previous[group] as Record<string, ProjectRow>;
+      for (const key of keys) {
+        let id: string;
+        let slot: Binding | undefined;
+        if (typeof key === 'number') {
+          slot = compact!.get(key);
+          id = compact!.index.key(key);
+        } else {
+          id = key;
+          slot = this.#slot(group, id);
+        }
+        if (
+          !(slot instanceof PreviousScope) ||
+          slot.table !== priorTable ||
+          !expected.has(id)
+        )
+          return false;
+      }
+    }
+    return true;
+  }
+
+  allGroupMatchesPrevious(group: ProjectGroup, scope: string | null): boolean {
+    const previous = this.#previous;
+    if (previous === undefined) return false;
+    if (!this.#scopeIndex) this.scopes();
+    const keys = this.#scopeIndex!.get(scope)?.get(group) ?? [];
+    if (keys.length === 0) return true;
+    const compact = this.#compact.get(group);
+    const priorTable = previous[group] as Record<string, ProjectRow>;
+    for (const key of keys) {
+      const id = typeof key === 'number' ? compact!.index.key(key) : key;
+      const slot =
+        typeof key === 'number' ? compact!.get(key) : this.#slot(group, id);
+      if (slot instanceof PreviousScope && slot.table === priorTable) continue;
+      if (!isAnalysisRecord(priorTable, id, this.#peek(group, id, false)))
+        return false;
+    }
+    return true;
   }
 
   scopes(): Iterable<string | null> {

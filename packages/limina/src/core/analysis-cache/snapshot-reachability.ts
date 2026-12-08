@@ -1,5 +1,6 @@
 import { compareCodeUnits } from '#utils/collections';
-import type { InputDependency } from './contracts';
+import { isAnalysisRecord } from './analysis-record-origin';
+import type { AnalysisSnapshot, InputDependency } from './contracts';
 import { analysisHash } from './identity';
 import {
   moduleProjectionScope,
@@ -10,11 +11,16 @@ import type { InvocationAnchors } from './project-row-page';
 import { analysisRecordEntries } from './record-iteration';
 import {
   emptyRecords,
+  type ReusableSourceBlock,
   snapshotGroups,
   type SnapshotLedgerExclude,
   type SnapshotRecordGroups,
   type SnapshotScopes,
 } from './snapshot-shards';
+import {
+  storedSourceScopeSummaries,
+  type StoredSourceScopeSummary,
+} from './stored-scope-summary';
 
 type Scope = string | null;
 type Group = keyof SnapshotRecordGroups;
@@ -80,7 +86,28 @@ export function currentSnapshotScopes(
       referenced.add(id);
   }
 
+  const previousSummaries = storedSourceScopeSummaries(cache.previous);
+  const untouchedScopes = new Map<string, StoredSourceScopeSummary>();
+
   for (const scope of cache.currentRecordScopes()) {
+    const summary =
+      scope === null ? undefined : previousSummaries?.scopes.get(scope);
+    if (
+      scope !== null &&
+      summary !== undefined &&
+      cache.matchesPreviousScope(scope, summary)
+    ) {
+      untouchedScopes.set(scope, summary);
+      const keys = scopeKeys(scopes, scope);
+      keys.contexts = [...summary.keys.contexts];
+      keys.projects = [...summary.keys.projects];
+      keys.importers = [...summary.keys.importers];
+      keys.queries = [...summary.keys.queries];
+      addIds(used, keys.queries);
+      addIds(members, summary.members);
+      addIds(referenced, summary.referencedInputs);
+      continue;
+    }
     const current = cache.currentScopeRecords(scope);
     const keys = scopeKeys(scopes, scope);
     const contexts = current.contexts;
@@ -139,6 +166,157 @@ export function currentSnapshotScopes(
     },
     resolveFile(file) {
       return cache.files[file];
+    },
+    checkUnchangedScope(
+      scope: string,
+      previous: AnalysisSnapshot,
+    ): Readonly<Record<Group, number>> | null | undefined {
+      if (!untouchedScopes.has(scope)) return undefined;
+      const keys = scopes.get(scope) ?? {};
+      const sourceConfigIds = keys.sourceConfigs ?? [];
+      for (const id of sourceConfigIds) {
+        if (!isAnalysisRecord(previous.sourceConfigs, id, sourceConfigs[id]))
+          return null;
+      }
+      const vueContextIds = keys.vueContexts ?? [];
+      for (const id of vueContextIds) {
+        if (!isAnalysisRecord(previous.vueContexts, id, cache.vue.records[id]))
+          return null;
+      }
+      const runtimeQueryIds = keys.runtimeQueries ?? [];
+      for (const id of runtimeQueryIds) {
+        if (
+          !isAnalysisRecord(
+            previous.runtimeQueries,
+            id,
+            cache.runtimeQueries[id],
+          )
+        )
+          return null;
+      }
+      const moduleProjectionIds = keys.moduleProjections ?? [];
+      for (const id of moduleProjectionIds) {
+        if (
+          !isAnalysisRecord(
+            previous.moduleProjections,
+            id,
+            readModuleProjection(cache.moduleProjections, id),
+          )
+        )
+          return null;
+      }
+      return {
+        inputs: 0,
+        files: 0,
+        contexts: keys.contexts?.length ?? 0,
+        projects: keys.projects?.length ?? 0,
+        importers: keys.importers?.length ?? 0,
+        queries: keys.queries?.length ?? 0,
+        sourceConfigs: sourceConfigIds.length,
+        vueContexts: vueContextIds.length,
+        runtimeQueries: runtimeQueryIds.length,
+        moduleProjections: moduleProjectionIds.length,
+      };
+    },
+    readProjScope(scope: string): SnapshotRecordGroups {
+      const keys = scopes.get(scope) ?? {};
+      const records = emptyRecords();
+      records.runtimeQueries = select(
+        cache.runtimeQueries,
+        keys.runtimeQueries,
+      );
+      records.moduleProjections = Object.fromEntries(
+        (keys.moduleProjections ?? []).map((id) => [
+          id,
+          readModuleProjection(cache.moduleProjections, id)!,
+        ]),
+      );
+      return records;
+    },
+    readUntouchedSrcBlock(scope: string): ReusableSourceBlock | undefined {
+      const summary = untouchedScopes.get(scope);
+      const previous = cache.previous;
+      if (
+        summary === undefined ||
+        previous === undefined ||
+        previousSummaries === undefined ||
+        summary.block === undefined ||
+        summary.vueContextIds.length > 0
+      )
+        return undefined;
+      const keys = scopes.get(scope) ?? {};
+      if ((keys.vueContexts?.length ?? 0) > 0) return undefined;
+      const sourceConfigIds = keys.sourceConfigs ?? [];
+      if (sourceConfigIds.length !== summary.sourceConfigIds.length)
+        return undefined;
+      for (const id of sourceConfigIds) {
+        if (
+          !summary.sourceConfigIds.includes(id) ||
+          !isAnalysisRecord(previous.sourceConfigs, id, sourceConfigs[id])
+        )
+          return undefined;
+      }
+      const expectedInputs = new Set<string>();
+      const paths = new Set<string>();
+      for (const id of summary.referencedInputs) {
+        const input = cache.inputs.records[id];
+        if (input === undefined) continue;
+        if (
+          !summary.shardInputs.has(id) ||
+          !isAnalysisRecord(previous.inputs, id, input)
+        )
+          return undefined;
+        expectedInputs.add(id);
+        paths.add(input.path);
+      }
+      const expectedFiles = new Set<string>();
+      for (const member of summary.members) {
+        const file = cache.files[member];
+        if (file !== undefined) {
+          if (
+            !summary.shardFiles.has(member) ||
+            !isAnalysisRecord(previous.files, member, file)
+          )
+            return undefined;
+          expectedFiles.add(member);
+        }
+        for (const kind of ['content', 'binding'] as const) {
+          const id = JSON.stringify(['physical', kind, member]);
+          const input = cache.inputs.records[id];
+          if (input === undefined) continue;
+          if (
+            !summary.shardInputs.has(id) ||
+            !isAnalysisRecord(previous.inputs, id, input)
+          )
+            return undefined;
+          expectedInputs.add(id);
+        }
+      }
+      for (const filePath of paths) {
+        const bindingId = JSON.stringify(['physical', 'binding', filePath]);
+        if (expectedInputs.has(bindingId)) continue;
+        const binding = cache.inputs.records[bindingId];
+        if (binding === undefined) continue;
+        if (
+          !summary.shardInputs.has(bindingId) ||
+          !isAnalysisRecord(previous.inputs, bindingId, binding)
+        )
+          return undefined;
+        expectedInputs.add(bindingId);
+      }
+      if (
+        expectedInputs.size !== summary.shardInputs.size ||
+        expectedFiles.size !== summary.shardFiles.size
+      )
+        return undefined;
+      const bytes = previousSummaries.readBlockBytes(summary.block.digest);
+      if (bytes === undefined || bytes.length !== summary.block.bytes)
+        return undefined;
+      return {
+        block: { reference: summary.block, bytes },
+        emittedInputs: summary.shardInputs,
+        emittedFiles: summary.shardFiles,
+      };
     },
     readScope(scope, exclude?: SnapshotLedgerExclude) {
       const keys = scopes.get(scope) ?? {};

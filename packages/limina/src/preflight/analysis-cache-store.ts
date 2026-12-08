@@ -5,7 +5,6 @@ import path from 'pathe';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
 import { currentProfile } from '../application/analysis/observability';
 import { writeJsonAtomically } from '../check-reporting/atomic-writer';
-import { isAnalysisRecord } from '../core/analysis-cache/analysis-record-origin';
 import {
   AnalysisInputDriftError,
   type AnalysisSnapshot,
@@ -432,9 +431,7 @@ export class AnalysisCacheStore {
       analysisHash(prior.header.packageScopes) ===
         analysisHash(cache.packageScopes) &&
       Iterator.from(cache.currentRecordScopes()).every((scope) =>
-        Object.entries(cache.currentScopeRecords(scope).contexts).every(
-          ([id, context]) => isAnalysisRecord(prior.contexts, id, context),
-        ),
+        cache.allContextsMatchPrevious(scope),
       ) &&
       Iterator.from(analysisRecordEntries(prior.inputs)).every(
         ([inputId, input]) =>

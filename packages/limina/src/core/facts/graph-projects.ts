@@ -8,10 +8,14 @@ import type { ProjectInfo } from '../import-graph/project-types';
 import { createParsedProjectSemanticContext } from '../project-dependencies/context';
 import type { ProjectDependencyCollection } from '../project-dependencies/contracts';
 import { createUnitByProjectPath } from '../project-dependencies/project-alignment';
-import { archiveNativeProjectContext } from '../project-dependencies/provider';
+import {
+  archiveNativeProjectContext,
+  withScopedBorrowedNativeContexts,
+} from '../project-dependencies/provider';
 import { createWorkspaceSourceBoundaryFromProjects } from '../typescript-semantic';
 import type { WorkspaceLookupIndex } from '../workspace/lookup';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
+import { GeneratedLeafProjectionIndex } from './generated-leaf-projection';
 import { prepareRuntimeProjectFacts } from './governance';
 import { planRuleSubscriptions } from './subscription';
 
@@ -66,22 +70,65 @@ export async function visitGraphProjectDependencies(
     },
     generatedGraph.sourceConfigCoverage,
   );
+  const leafProjection = new GeneratedLeafProjectionIndex(
+    generatedGraph,
+    projects,
+  );
+  const requiresOwnership =
+    leafProjection.isAdmitted &&
+    projects.some((project) => {
+      const unit = unitByProjectPath.get(project.configPath);
+      return (
+        unit !== undefined &&
+        unit.semanticAuthority.family === 'typescript' &&
+        'dtsConfigPath' in unit.buildProjection &&
+        unit.buildProjection.dtsConfigPath === project.configPath
+      );
+    });
+  const ownership = requiresOwnership
+    ? await providers.ownership.getOwnershipProjection()
+    : undefined;
   async function visitProject(project: ProjectInfo): Promise<void> {
     const owner = workspaceLookup.findOwnerForFile(project.configPath);
     const packageRootDirectory = owner?.directory ?? options.rootDir;
     const unit = unitByProjectPath.get(project.configPath);
+    const declarationContext = createParsedProjectSemanticContext({
+      authority: requireGraphAuthority(project),
+      packageRootDir: packageRootDirectory,
+      project,
+      workspaceSourceBoundary,
+    });
     const declarationRequest = {
       compilationObligationScope: 'generated-declaration-project-v1' as const,
-      context: createParsedProjectSemanticContext({
-        authority: requireGraphAuthority(project),
-        packageRootDir: packageRootDirectory,
-        project,
-        workspaceSourceBoundary,
-      }),
+      context: declarationContext,
       importAnalysis: providers.imports.context,
       managedOutputLookup: options.managedOutputLookup,
     };
-    const declaration =
+    const reusableSource = leafProjection.prepareSourceReuse({
+      declarationContext,
+      facts: providers.facts,
+      importAnalysis: providers.imports.context,
+      managedOutputLookup: options.managedOutputLookup,
+      ownership,
+      project,
+      projectDependencies: providers.projectDependencies,
+      unit,
+    });
+    let isReusedSource = false;
+    let declaration: ProjectDependencyCollection | undefined;
+    if (reusableSource !== undefined) {
+      const sourceDeclaration =
+        providers.facts.prepareSemanticProjectDependencies(
+          reusableSource.sourceRequest,
+        );
+      declaration = leafProjection.projectSourceDeclaration({
+        project,
+        sourceDeclaration,
+        transitiveReferences: reusableSource.transitiveReferences,
+      });
+      isReusedSource = declaration !== undefined;
+    }
+    declaration ??=
       providers.facts.prepareSemanticProjectDependencies(declarationRequest);
     assertGraphCollection(declaration);
     const runtime = await prepareRuntimeProjectFacts({
@@ -98,6 +145,7 @@ export async function visitGraphProjectDependencies(
       visit({ declaration: declarationFacts, project, runtime });
     } finally {
       if (
+        !isReusedSource &&
         unit !== undefined &&
         'dtsConfigPath' in unit.buildProjection &&
         unit.buildProjection.dtsConfigPath === project.configPath &&
@@ -112,14 +160,23 @@ export async function visitGraphProjectDependencies(
       }
     }
   }
-  for (const project of projects) {
-    try {
-      await visitProject(project);
-    } finally {
-      // Yield between projects so WeakRefs release and parallel tasks stay responsive.
-      await setImmediate();
+  const runProjects = async () => {
+    for (const project of projects) {
+      try {
+        await withScopedBorrowedNativeContexts(
+          providers.projectDependencies,
+          () => visitProject(project),
+        );
+      } finally {
+        // Yield between projects so WeakRefs release and parallel tasks stay responsive.
+        await setImmediate();
+      }
     }
-  }
+  };
+  const configReads = providers.projectDependencies.analysisCache?.configReads;
+  await (configReads === undefined
+    ? runProjects()
+    : configReads.run(runProjects));
 }
 
 export async function* prepareDependencyGraphProjects(options: {

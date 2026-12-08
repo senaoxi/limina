@@ -46,11 +46,13 @@ export function restoredDependencyContext(
   context: NativeContextRecord,
   importers: Record<string, ImporterRecord>,
   cache: NativeAnalysisCache,
+  options?: { readonly skipExecutionInputs?: boolean },
 ): TypeScriptSemanticDependencyContext {
   const facts = storedContextFacts(identity, context, importers, (file) =>
     cache.readFileDependencyFacts(file),
   );
-  restoreExecutionInputs(context, facts.nativeEvidence, cache);
+  if (options?.skipExecutionInputs !== true)
+    restoreExecutionInputs(context, facts.nativeEvidence, cache);
   if (context.complete) retainQualifiedNativeContext(facts);
   return facts;
 }
