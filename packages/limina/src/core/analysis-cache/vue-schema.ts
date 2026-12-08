@@ -13,7 +13,6 @@ import { typeEnvironmentSchema } from './environment-schema';
 import { occurrenceSchema } from './occurrence-schema';
 import { isDecodedRecord } from './record-table';
 import {
-  countOwnKeys,
   isFiniteNumber,
   isValidOccurrence,
   isValidResolutionOrigin,
@@ -360,14 +359,16 @@ function isFastEvidenceQuery(data: unknown): boolean {
   if (!isPlainRecord(data)) return false;
   switch (data.kind) {
     case 'missing': {
-      return countOwnKeys(data) === 1;
+      return Object.keys(data).length === 1;
     }
     case 'checker-source': {
-      return countOwnKeys(data) === 2 && typeof data.filePath === 'string';
+      return (
+        Object.keys(data).length === 2 && typeof data.filePath === 'string'
+      );
     }
     case 'ambient': {
       if (
-        countOwnKeys(data) !== 3 ||
+        Object.keys(data).length !== 3 ||
         typeof data.modulePattern !== 'string' ||
         !Array.isArray(data.declarationFilePaths)
       )
@@ -380,7 +381,7 @@ function isFastEvidenceQuery(data: unknown): boolean {
     case 'concrete-declaration': {
       const expectedKeys = data.managedSource === undefined ? 2 : 3;
       if (
-        countOwnKeys(data) !== expectedKeys ||
+        Object.keys(data).length !== expectedKeys ||
         typeof data.filePath !== 'string'
       )
         return false;
@@ -388,7 +389,7 @@ function isFastEvidenceQuery(data: unknown): boolean {
         const managed = data.managedSource;
         if (
           !isPlainRecord(managed) ||
-          countOwnKeys(managed) !== 5 ||
+          Object.keys(managed).length !== 5 ||
           !Array.isArray(managed.checkerNames) ||
           typeof managed.declarationFilePath !== 'string' ||
           typeof managed.mappedSourceFilePath !== 'string' ||
@@ -411,7 +412,7 @@ function isFastEvidenceQuery(data: unknown): boolean {
 function isFastRuntimeResolutionQuery(data: unknown): boolean {
   return (
     isPlainRecord(data) &&
-    countOwnKeys(data) === 2 &&
+    Object.keys(data).length === 2 &&
     ['default', 'import', 'require'].includes(data.resolutionMode as string) &&
     isFastVueTarget(data.target)
   );
@@ -421,7 +422,7 @@ function isFastRuntimeSourceSyntaxQuery(data: unknown): boolean {
   if (!isPlainRecord(data)) return false;
   if (data.mode === 'compiler-source') {
     const expectedKeys = data.overrides === undefined ? 1 : 2;
-    if (countOwnKeys(data) !== expectedKeys) return false;
+    if (Object.keys(data).length !== expectedKeys) return false;
     if (data.overrides === undefined) return true;
     if (!Array.isArray(data.overrides)) return false;
     for (const override of data.overrides) {
@@ -438,7 +439,7 @@ function isFastRuntimeSourceSyntaxQuery(data: unknown): boolean {
   }
   return (
     data.mode === 'explicit' &&
-    countOwnKeys(data) === 2 &&
+    Object.keys(data).length === 2 &&
     isFastOccurrenceArray(data.records)
   );
 }
@@ -464,7 +465,7 @@ function isFastTypeEnvironmentEntriesQuery(data: unknown): boolean {
       if (!isValidResolutionOrigin(entry.origin)) return false;
       expectedKeys += 1;
     }
-    if (countOwnKeys(entry) !== expectedKeys) return false;
+    if (Object.keys(entry).length !== expectedKeys) return false;
     if (
       kind !== 'root' &&
       !hasDeclarationReceipt({
