@@ -1,6 +1,7 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import { resolvePhysicalPath } from '#utils/physical-file-identity';
+import { createHash } from 'node:crypto';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import { nativeFingerprint } from './native-file-identity';
@@ -51,15 +52,19 @@ export function createWorkspaceSourceBoundary(
   return {
     sourceConfigCoverage,
     governance,
-    identity: JSON.stringify({
-      adapterVersion: 'workspace-source-boundary-v2',
-      coverage: coverageIdentity(sourceConfigCoverage),
-      membership: sortedIdentities.map((file) => [
-        file,
-        governance?.membership.get(file) ?? [],
-      ]),
-      fileNames: sortedIdentities,
-    }),
+    identity: `workspace-source-boundary-v2:${createHash('sha256')
+      .update(
+        JSON.stringify({
+          adapterVersion: 'workspace-source-boundary-v2',
+          coverage: coverageIdentity(sourceConfigCoverage),
+          membership: sortedIdentities.map((file) => [
+            file,
+            governance?.membership.get(file) ?? [],
+          ]),
+          fileNames: sortedIdentities,
+        }),
+      )
+      .digest('hex')}`,
     has(fileName: string): boolean {
       return getCachedPathIdentities(fileName).some((identity) =>
         identities.has(identity),

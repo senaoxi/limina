@@ -1057,3 +1057,45 @@ it('replays async observations concurrently while preserving receipt-order drift
   await expect(drifted).rejects.toThrow(first);
   expect(ancestorReads()).toBe(2);
 });
+
+it('reuses physical configStamp on unmodified observedResolutionHost reads while catching same-mtime rewrites and strictConfigContents', async () => {
+  const f = fixture();
+  mkdirSync(f.file('pkg'), { recursive: true });
+  const target = f.file('pkg/index.ts');
+  const alt = f.file('pkg/alt.ts');
+  const link = f.file('pkg/link.ts');
+  writeFileSync(target, VALUE_ONE);
+  writeFileSync(alt, VALUE_ONE);
+  symlinkSync(target, link);
+
+  const host = observedResolutionHost(ts, f.file('pkg/tsconfig.json'));
+  const inputs = new EpochInputs();
+  const observed = inputs.run(() => ({
+    target: host.readFile!(target),
+    link: host.readFile!(link),
+  }));
+  expect(observed).toEqual({ target: VALUE_ONE, link: VALUE_ONE });
+
+  const readSpy = syncSpy(vi.spyOn(fs, 'readFileSync'));
+  await inputs.assertStable();
+  expect(countCallsForPath(readSpy.mock.calls, target)).toBe(0);
+  expect(countCallsForPath(readSpy.mock.calls, link)).toBe(0);
+
+  await inputs.assertStable(
+    undefined,
+    new EpochInputReplay({ strictConfigContents: true }),
+  );
+  expect(countCallsForPath(readSpy.mock.calls, target)).toBeGreaterThan(0);
+
+  // Same-size rewrite preserving mtime still triggers drift (ctime/strict check).
+  writePreservingMtime(target, VALUE_TWO);
+  await expectDrift(inputs, AnalysisInputDriftError);
+
+  // Restore original content, then retarget the symlink to another file.
+  writeFileSync(target, VALUE_ONE);
+  const linkInputs = new EpochInputs();
+  linkInputs.run(() => host.readFile!(link));
+  rmSync(link);
+  symlinkSync(alt, link);
+  await expectDrift(linkInputs, AnalysisInputDriftError);
+});

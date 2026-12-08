@@ -43,6 +43,7 @@ const nativePhysicalObservations = new WeakMap<
 >();
 const physicalRecords = new WeakMap<Observation, DiscoveryRecord>();
 const resolutionProbes = new WeakSet<object>();
+const defaultTypeScriptReadFile = ts.sys.readFile;
 
 export function releasePhysicalObservationMemos(inputs: AnalysisInputs): void {
   resolutionObservations.delete(inputs);
@@ -79,12 +80,22 @@ function canStampRead(
   | { kind: 'file-digest'; path: string } {
   return canStampText(descriptor) || descriptor?.kind === 'file-digest';
 }
+function canStampPhysicalContent(
+  descriptor: AnalysisRead['descriptor'],
+): boolean {
+  return (
+    canStampRead(descriptor) ||
+    (descriptor?.kind === 'typescript-content' &&
+      ts.sys.readFile === defaultTypeScriptReadFile)
+  );
+}
 function hasSameConfigStamp(left: AnalysisRead, right: AnalysisRead): boolean {
   return (
     left.key === right.key &&
     left.descriptor?.kind === right.descriptor?.kind &&
     (left.descriptor === undefined ||
-      (canStampRead(left.descriptor) && canStampRead(right.descriptor))) &&
+      (canStampPhysicalContent(left.descriptor) &&
+        canStampPhysicalContent(right.descriptor))) &&
     left.path === right.path &&
     left.replayReader === undefined &&
     right.replayReader === undefined &&
@@ -689,11 +700,14 @@ export class EpochInputReplay {
       observations === this.#observed ? this.#reads.get(key) : undefined;
     if (pending !== undefined) return pending;
     if (
-      descriptor === undefined &&
       configStamp !== undefined &&
       !this.#strictConfigContents &&
       !input.virtual &&
-      input.replayReader === undefined
+      input.replayReader === undefined &&
+      (descriptor === undefined ||
+        (descriptor.kind === 'typescript-content' &&
+          descriptor.path === path &&
+          ts.sys.readFile === defaultTypeScriptReadFile))
     ) {
       const currentStamp = configFileStamp(path);
       if (currentStamp !== undefined && currentStamp === configStamp) {

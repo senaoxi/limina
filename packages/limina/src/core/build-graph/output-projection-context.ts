@@ -22,6 +22,11 @@ export function createStagedOutputView(
   return { files: staged, identity: configInputIdentity(staged) };
 }
 
+const cachedOutputBoundary = new WeakMap<
+  ReadonlyMap<string, SourceProject>,
+  ReturnType<typeof createWorkspaceSourceBoundaryFromProjects>
+>();
+
 /**
  * Generated configs supply compiler inputs, never new Source Config Coverage.
  * Observe the complete staged config set before the transaction is published.
@@ -45,11 +50,15 @@ export function outputSemanticProject(
       : parseVueOutputConfig(vue, configPath, virtualFiles);
   if (parsed === undefined || parsed.errors.length > 0)
     throw new Error(`Cannot parse staged output configuration: ${configPath}`);
-  const workspaceSourceBoundary = createWorkspaceSourceBoundaryFromProjects(
-    new Set(owners.values()),
-    undefined,
-    state.sourceConfigCoverage,
-  );
+  let workspaceSourceBoundary = cachedOutputBoundary.get(owners);
+  if (workspaceSourceBoundary === undefined) {
+    workspaceSourceBoundary = createWorkspaceSourceBoundaryFromProjects(
+      new Set(owners.values()),
+      undefined,
+      state.sourceConfigCoverage,
+    );
+    cachedOutputBoundary.set(owners, workspaceSourceBoundary);
+  }
   const stagedOutputIdentity =
     project.semanticAuthority.family === 'typescript'
       ? analysisHash({

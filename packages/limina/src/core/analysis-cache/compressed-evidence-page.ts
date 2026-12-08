@@ -49,7 +49,7 @@ export function compressEvidenceBytes(
       compression === 'zstd'
         ? zstdCompressSync(raw, {
             params: {
-              [constants.ZSTD_c_compressionLevel]: 1,
+              [constants.ZSTD_c_compressionLevel]: 3,
             },
           })
         : deflateRawSync(raw, { level: 1 });

@@ -47,6 +47,10 @@ export class BoundedResolutionQueries {
     Map<ts.ResolvedProjectReference | undefined, string[]>
   >();
   readonly #sources = new WeakMap<ts.SourceFile, string>();
+  readonly #sourceOrigins = new WeakMap<
+    ts.SourceFile,
+    { readonly kind: 'source'; readonly version: string }
+  >();
   readonly #options = new WeakMap<ts.CompilerOptions, string>();
   readonly ids: Set<string> = new Set<string>();
   constructor(cache: NativeAnalysisCache, project: TypeScriptSemanticProject) {
@@ -80,9 +84,13 @@ export class BoundedResolutionQueries {
   #origin(request: CallbackRequest): BoundedQueryOrigin {
     if (request.channel === 'library')
       return { kind: 'library', libraryFileName: request.libraryFileName };
-    return request.source === undefined
-      ? { kind: 'compiler' }
-      : { kind: 'source', version: this.#sourceVersion(request.source) };
+    if (request.source === undefined) return { kind: 'compiler' };
+    let origin = this.#sourceOrigins.get(request.source);
+    if (origin === undefined) {
+      origin = { kind: 'source', version: this.#sourceVersion(request.source) };
+      this.#sourceOrigins.set(request.source, origin);
+    }
+    return origin;
   }
   #configPaths(request: CallbackRequest): string[] {
     const byRedirect =

@@ -111,7 +111,7 @@ Native 建图通过有界 Program 取得编译器的完整请求清单。每份�
 
 [内部工作流开关](../../../packages/limina/src/utils/workflow-mode.ts)默认为 `active`，保留 `legacy` 和 `shadow`。大仓验收尚未完成。移除回退路径前，`--max-old-space-size=1024` 下冷暖跑的完整输出须与大堆基准一致，须记录 512 和 1024 MiB 下各阶段峰值，暖跑耗时回退不得超过 15%，私有暂存不得超过 1 GiB，故障回收对照也须通过。
 
-Occurrence 快照保留 workspace boundary identity 的 SHA-256 摘要，并以不可变 boundary 对象为键在 WeakMap 中记忆。原始 identity 包含完整路径清单；每个 occurrence/cache clone 都深拷贝该清单，会使内存随 workspace 大小与 import 数量的乘积增长，并曾在仓库验证中耗尽默认 4 GiB 堆。有界快照回归使用 10,000 个 workspace 路径；成员集合不同仍会同时改变 boundary 摘要和 project identity。WeakMap 不会延长已释放 boundary 的生命周期。
+[WorkspaceSourceBoundary](../../../packages/limina/src/core/typescript-semantic/workspace-source-boundary.ts) 将规范化的成员归属、覆盖范围与路径清单直接哈希为定长 SHA-256 身份（`workspace-source-boundary-v2:<hex>`），occurrence 快照亦以不可变 boundary 对象为键在 WeakMap 中记忆其摘要。此前将原始路径清单直接写入每个上下文、分片或缓存副本会使体量随工作区规模与项目／导入数量乘积增长；成员集合不同仍会同时改变 boundary 摘要和 project identity，且 WeakMap 不会延长已释放 boundary 的生命周期。[预算测试](../../../packages/limina/src/__tests__/evidence-budget.spec.ts)覆盖定长摘要的确定性与成员变化敏感性。
 
 [FileOwnerLookup](../../../packages/limina/src/core/build-graph/file-owner-lookup.ts)在当前 analysis/provider 生命周期内持有 compiler-key 索引。新 generation 与 replan 从实际输入拼写重新建立索引。它只提供成员关系，不提供物理 freshness 或文件系统监听；绑定与版本证据独立校验，包括 symlink retarget。
 
@@ -125,7 +125,7 @@ Vue compiler request 回执属于单个语义 context/generation。面向 Progra
 
 [Epoch 重放](../../../packages/limina/src/core/analysis-cache/epoch-inputs.ts)对每次重放的读值及其当前物理绑定计算一次 observation。回执比较与紧接的登记使用同一个 observation，之间没有 await 或用户回调。登记仍拒绝与已有 observation 的冲突。独立重放与最终稳定性边界都会重新读取并校验输入。执行前置检查只可在[受管执行准入](#受管-checker-的执行准入)定义的明确只读阶段内复用 observation；副作用始终要求重新校验。[生命周期回归](../../../packages/limina/src/__tests__/analysis-cache-lifecycle.spec.ts)覆盖同步／异步重放、后续内容变化及已有观测冲突。此修改仅消除单次校验步骤内的重复计算，不增加保留状态，也不改变持久化回执身份。
 
-每次 `EpochInputs.run` 都为有界收集创建新的物理绑定重放，只在该次分析内共享首次观测。独立稳定性检查、发布和执行重放重新读取。嵌套收集器还共享同一次同步读取通知的值与绑定指纹；分发完成或抛错后立即丢弃这些派生值，即使调用者随后复用同一个通知对象，也不会复用旧值。异步 continuation 不保留该分发作用域。[输入重放回归](../../../packages/limina/src/__tests__/execution-input-replay.spec.ts)保护绑定读取量、每个订阅者的回执，以及后续重定向拒绝。
+每次 `EpochInputs.run` 都为有界收集创建新的物理绑定重放，只在该次分析内共享首次观测。独立稳定性检查、发布和执行重放重新读取。嵌套收集器还共享同一次同步读取通知的值与绑定指纹；分发完成或抛错后立即丢弃这些派生值，即使调用者随后复用同一个通知对象，也不会复用旧值。异步 continuation 不保留该分发作用域。当 `ts.sys.readFile` 为默认物理读取器且未启用 `strictConfigContents` 时，物理 `typescript-content` 重放可在同一次调用内依据一致的物理绑定与 `configStamp`（`dev`/`ino`/`size`/`mtimeMs`/`ctimeMs`）复用先前的内容摘要与版本，任何元数据变化或符号链接重定向均回退完整内容哈希。[输入重放回归](../../../packages/limina/src/__tests__/execution-input-replay.spec.ts)保护绑定读取量、`configStamp` 复用与失效、每个订阅者的回执，以及后续重定向拒绝。
 
 [规范化证据指纹](../../../packages/limina/src/core/typescript-semantic/native-file-identity.ts)在一次同步 Program 观测内复用私有发布的不可变 Native 数据的字段排序。多个新数组里的同一份证据可以复用该结果，观测返回或抛错时释放排序缓存。JSON 表示与 SHA-256 身份保持不变；可变对象或调用者自行冻结的对象不获得这份 memo。Weak key 不延长证据生命周期。[Native context 回归](../../../packages/limina/src/__tests__/native-context-incremental.spec.ts)保留键顺序等价、数组顺序、可变替换和恢复证据拒绝。
 
