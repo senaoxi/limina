@@ -235,4 +235,71 @@ describe('checker entry selection across activated islands', () => {
       toPortablePath(externalConfigPath),
     ]);
   });
+
+  it('auto selection matches activated leading-dot packages relative to package root while rejecting nested dot directories', async () => {
+    const fixture = await createFixture();
+    const files = [
+      '.meta-updater/tsconfig.json',
+      '.meta-updater/sub/tsconfig.json',
+      '.meta-updater/.cache/tsconfig.json',
+    ];
+    for (const relativePath of files) {
+      const filePath = path.join(fixture.rootDir, relativePath);
+      await mkdir(path.dirname(filePath), { recursive: true });
+      await writeFile(filePath, '{}\n');
+    }
+
+    const metaRoot = path.join(fixture.rootDir, '.meta-updater');
+    const packageARoot = path.join(fixture.rootDir, 'packages/a');
+    const candidates = [
+      path.join(fixture.rootDir, '.meta-updater/tsconfig.json'),
+      path.join(fixture.rootDir, '.meta-updater/sub/tsconfig.json'),
+      path.join(fixture.rootDir, '.meta-updater/.cache/tsconfig.json'),
+      path.join(fixture.rootDir, 'packages/a/tsconfig.json'),
+    ];
+    const packageRootByConfigPath = new Map<string, string>([
+      [candidates[0]!, metaRoot],
+      [candidates[1]!, metaRoot],
+      [candidates[2]!, metaRoot],
+      [candidates[3]!, packageARoot],
+    ]);
+    const packageRootForPath = (configPath: string) =>
+      packageRootByConfigPath.get(configPath);
+
+    const autoSelection = await resolveCheckerEntrySelection(
+      {
+        config: fixture.config,
+        packageRootForPath,
+        sourceConfigPaths: candidates,
+      },
+      {
+        checkerName: 'tsgo',
+        exclude: [],
+        include: ['**/tsconfig.json'],
+        matchRelativeToPackageRoot: true,
+      },
+    );
+    expect(autoSelection.effectiveEntryPaths).toEqual(
+      [candidates[0]!, candidates[1]!, candidates[3]!]
+        .map(toPortablePath)
+        .sort((left, right) => left.localeCompare(right)),
+    );
+
+    const excludedSelection = await resolveCheckerEntrySelection(
+      {
+        config: fixture.config,
+        packageRootForPath,
+        sourceConfigPaths: candidates,
+      },
+      {
+        checkerName: 'tsgo',
+        exclude: ['.meta-updater/**'],
+        include: ['**/tsconfig.json'],
+        matchRelativeToPackageRoot: true,
+      },
+    );
+    expect(excludedSelection.effectiveEntryPaths).toEqual([
+      toPortablePath(candidates[3]!),
+    ]);
+  });
 });
