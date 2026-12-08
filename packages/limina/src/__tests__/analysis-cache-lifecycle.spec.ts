@@ -49,13 +49,21 @@ afterEach(() => {
   for (const root of roots.splice(0))
     rmSync(root, { recursive: true, force: true });
 });
-function fixture() {
+
+function createFixture(initialFiles: Record<string, string | Buffer> = {}) {
   const temporary = mkdtempSync(path.join(tmpdir(), 'limina-cache-lifecycle-'));
   const rootDirectory = realpathSync(temporary);
   roots.push(rootDirectory);
   const file = createFixturePathResolver(rootDirectory);
-  writeFileSync(file('package.json'), '{"name":"fixture","private":true}');
-  writeFileSync(file('limina.config.mjs'), 'export default {};');
+  const write = (relativePath: string, content: string | Buffer) => {
+    const target = file(relativePath);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  };
+  write('package.json', '{"name":"fixture","private":true}');
+  write('limina.config.mjs', 'export default {};');
+  for (const [relativePath, content] of Object.entries(initialFiles))
+    write(relativePath, content);
   const config = withFixtureGovernanceRoot({
     rootDir: rootDirectory,
     configPath: file('limina.config.mjs'),
@@ -64,17 +72,81 @@ function fixture() {
     rootDir: rootDirectory,
     generation: 0,
   });
-  return { path: file, rootDir: rootDirectory, config, namespace };
+  const store = (identity = 'fixture') =>
+    new AnalysisCacheStore({
+      namespace,
+      identity,
+      configPath: config.configPath,
+      configVersion: 'fixture-config',
+    });
+  const cache = (identity = 'fixture') =>
+    new NativeAnalysisCache(identity, undefined, 'fixture-config');
+  const seedStore = async (identity = 'fixture') => {
+    const seeded = store(identity);
+    seeded.read();
+    await seeded.publish(cache(identity));
+    return seeded;
+  };
+  const observer = () => {
+    const profile = new AnalysisObserver('cache test', performance.now());
+    profile.setRoot(rootDirectory);
+    return profile;
+  };
+  return {
+    path: file,
+    rootDir: rootDirectory,
+    config,
+    namespace,
+    write,
+    store,
+    cache,
+    seedStore,
+    observer,
+    controller: (overrideConfig = config) =>
+      new AnalysisCacheController(overrideConfig, namespace),
+    indexFiles: () =>
+      glob('.limina/cache/**/index.liminainfo', { cwd: rootDirectory }),
+  };
+}
+
+function observeFile(filePath: string): string {
+  return readAnalysisInput(filePath, () => readFileSync(filePath, 'utf8'));
+}
+
+function analyzeController<Result>(
+  controller: AnalysisCacheController,
+  analyze: () => Promise<Result>,
+  refresh: () => void = () => controller.refresh(),
+): Promise<Result> {
+  return controller.analyze({ refresh, analyze });
+}
+
+function storedSnapshot(store: AnalysisCacheStore) {
+  return parseAnalysisSnapshot(
+    readStoredAnalysisSnapshot(store.path),
+    store.identity,
+  );
+}
+
+async function withPreflightManager<Result>(
+  manager: LiminaPreflightManager,
+  run: (manager: LiminaPreflightManager) => Promise<Result>,
+): Promise<Result> {
+  try {
+    return await run(manager);
+  } finally {
+    manager.dispose();
+  }
 }
 
 describe('glob discovery freshness', () => {
   function input(
-    f: ReturnType<typeof fixture>,
+    workspace: ReturnType<typeof createFixture>,
     value: string[],
     kind: 'glob' | 'ts-directory' = 'glob',
   ): AnalysisRead {
     return {
-      path: f.rootDir,
+      path: workspace.rootDir,
       key: 'workspace-glob',
       descriptor:
         kind === 'glob'
@@ -83,14 +155,14 @@ describe('glob discovery freshness', () => {
               patterns: ['packages/*'],
               options: {
                 absolute: true,
-                cwd: f.rootDir,
+                cwd: workspace.rootDir,
                 onlyDirectories: true,
                 ignore: [],
               },
             }
           : {
               kind: 'ts-directory',
-              arguments: [f.rootDir, null, null, null, null],
+              arguments: [workspace.rootDir, null, null, null, null],
             },
       value,
       read: () => value,
@@ -98,61 +170,58 @@ describe('glob discovery freshness', () => {
   }
 
   it('accepts reordered glob results during observation and final validation without mutating the reader', async () => {
-    const f = fixture();
-    const first = [f.path('packages/b'), f.path('packages/a')];
+    const workspace = createFixture();
+    const first = [workspace.path('packages/b'), workspace.path('packages/a')];
     const next = first.toReversed();
     const epoch = new EpochInputs();
     epoch.run(() =>
-      observeAnalysisRead({ ...input(f, first), read: () => next }),
+      observeAnalysisRead({ ...input(workspace, first), read: () => next }),
     );
     await expect(epoch.assertStable()).resolves.toBeUndefined();
     expect(() =>
-      epoch.run(() => observeAnalysisRead(input(f, next))),
+      epoch.run(() => observeAnalysisRead(input(workspace, next))),
     ).not.toThrow();
-    expect(first).toEqual([f.path('packages/b'), f.path('packages/a')]);
+    expect(first).toEqual([
+      workspace.path('packages/b'),
+      workspace.path('packages/a'),
+    ]);
   });
 
   it('replays unordered persisted glob membership and still rejects added directories', async () => {
-    const f = fixture();
-    mkdirSync(f.path('packages/a'), { recursive: true });
-    mkdirSync(f.path('packages/b'), { recursive: true });
+    const workspace = createFixture();
+    mkdirSync(workspace.path('packages/a'), { recursive: true });
+    mkdirSync(workspace.path('packages/b'), { recursive: true });
     const epoch = new EpochInputs();
     const current = await glob('packages/*', {
       absolute: true,
-      cwd: f.rootDir,
+      cwd: workspace.rootDir,
       onlyDirectories: true,
       ignore: [],
     });
-    epoch.run(() => observeAnalysisRead(input(f, current.toReversed())));
+    epoch.run(() =>
+      observeAnalysisRead(input(workspace, current.toReversed())),
+    );
     const saved = epoch.snapshot()!;
     await expect(new EpochInputs().validate(saved)).resolves.toBe(true);
-    mkdirSync(f.path('packages/c'), { recursive: true });
+    mkdirSync(workspace.path('packages/c'), { recursive: true });
     await expect(new EpochInputs().validate(saved)).resolves.toBe(false);
   });
 
   it('retains ordered non-glob observations and rejects removed glob members', async () => {
-    const f = fixture();
-    const first = [f.path('a.ts'), f.path('b.ts')];
-    const ordered = new EpochInputs();
-    ordered.run(() =>
-      observeAnalysisRead({
-        ...input(f, first, 'ts-directory'),
-        read: () => first.toReversed(),
-      }),
-    );
-    await expect(ordered.assertStable()).rejects.toThrow(
-      'Analysis input changed during analysis',
-    );
-    const membership = new EpochInputs();
-    membership.run(() =>
-      observeAnalysisRead({
-        ...input(f, first),
-        read: () => first.slice(0, 1),
-      }),
-    );
-    await expect(membership.assertStable()).rejects.toThrow(
-      'Analysis input changed during analysis',
-    );
+    const workspace = createFixture();
+    const first = [workspace.path('a.ts'), workspace.path('b.ts')];
+    for (const [kind, read] of [
+      ['ts-directory', () => first.toReversed()],
+      ['glob', () => first.slice(0, 1)],
+    ] as const) {
+      const epoch = new EpochInputs();
+      epoch.run(() =>
+        observeAnalysisRead({ ...input(workspace, first, kind), read }),
+      );
+      await expect(epoch.assertStable()).rejects.toThrow(
+        'Analysis input changed during analysis',
+      );
+    }
   });
 });
 
@@ -160,14 +229,13 @@ describe('replayed input freshness', () => {
   it.each(['synchronous', 'asynchronous'] as const)(
     'retains %s replay observations and rejects changes and conflicting live inputs',
     async (mode) => {
-      const f = fixture();
-      const file = f.path('input.ts');
-      writeFileSync(file, 'export const value = 1;');
+      const workspace = createFixture({
+        'input.ts': 'export const value = 1;',
+      });
+      const file = workspace.path('input.ts');
       const original = new EpochInputs();
       const observe = (epoch: EpochInputs) =>
-        epoch.run(() =>
-          readAnalysisInput(file, () => readFileSync(file, 'utf8')),
-        );
+        epoch.run(() => observeFile(file));
       observe(original);
       const saved = original.snapshot()!;
       const canReplay = async (epoch: EpochInputs) =>
@@ -176,14 +244,14 @@ describe('replayed input freshness', () => {
           : epoch.validate(saved);
       const restored = new EpochInputs();
       expect(await canReplay(restored)).toBe(true);
-      writeFileSync(file, 'export const value = 2;');
+      workspace.write('input.ts', 'export const value = 2;');
       await expect(restored.assertStable()).rejects.toThrow(
         'Analysis input changed during analysis',
       );
       expect(await canReplay(new EpochInputs())).toBe(false);
       const conflicting = new EpochInputs();
       observe(conflicting);
-      writeFileSync(file, 'export const value = 1;');
+      workspace.write('input.ts', 'export const value = 1;');
       await expect(canReplay(conflicting)).rejects.toThrow(
         'Analysis input changed during analysis',
       );
@@ -192,7 +260,12 @@ describe('replayed input freshness', () => {
 });
 
 describe('analysis transaction and publication', () => {
-  it.each([
+  it.each<{
+    analysisCache: boolean | 'read-only';
+    inputKind: string;
+    cache: boolean | undefined;
+    force: boolean;
+  }>([
     ...([true, false, 'read-only'] as const).flatMap((analysisCache) =>
       ['module', 'declared', 'governance'].map((inputKind) => ({
         analysisCache,
@@ -212,41 +285,31 @@ describe('analysis transaction and publication', () => {
   ])(
     'rejects $inputKind drift with caller $analysisCache, cache $cache and force $force',
     async ({ analysisCache, inputKind, cache, force }) => {
-      const f = fixture();
-      writeFileSync(
-        f.path('policy.mjs'),
-        'export default {pipelines: { first: [] }};',
-      );
-      writeFileSync(
-        f.path('limina.config.mjs'),
-        `import config from './policy.mjs'; export default {...config,${
+      const workspace = createFixture({
+        'policy.mjs': 'export default {pipelines: { first: [] }};',
+        'limina.config.mjs': `import config from './policy.mjs'; export default {...config,${
           inputKind === 'declared'
             ? "cache:{dependencies:['./rules.json']}"
             : `cache:${String(cache)}`
         }};`,
-      );
-      writeFileSync(f.path('rules.json'), '{}');
-      const driftPath = f.path(
-        inputKind === 'module'
-          ? 'policy.mjs'
-          : inputKind === 'declared'
-            ? 'rules.json'
-            : 'package.json',
-      );
-      const driftContent =
-        inputKind === 'governance'
-          ? '{"name":"changed","private":true}'
-          : 'export default {pipelines: { second: [] }};';
+        'rules.json': '{}',
+      });
+      const [driftFile, driftContent] = {
+        module: ['policy.mjs', 'export default {pipelines: { second: [] }};'],
+        declared: ['rules.json', 'export default {pipelines: { second: [] }};'],
+        governance: ['package.json', '{"name":"changed","private":true}'],
+      }[inputKind as 'module' | 'declared' | 'governance'];
+      const driftPath = workspace.path(driftFile);
       const loader = new URL('../config/loader.ts', import.meta.url).href;
       const preflight = new URL('../preflight/manager.ts', import.meta.url)
         .href;
-      writeFileSync(
-        f.path('runner.mjs'),
+      workspace.write(
+        'runner.mjs',
         `
 import {loadConfig} from ${JSON.stringify(loader)};
 import {LiminaPreflightManager} from ${JSON.stringify(preflight)};
 import {writeFileSync} from 'node:fs';
-const config = await loadConfig(${JSON.stringify({ configPath: f.config.configPath, cwd: f.rootDir })});
+const config = await loadConfig(${JSON.stringify({ configPath: workspace.config.configPath, cwd: workspace.rootDir })});
 const manager = new LiminaPreflightManager({config, analysisCache: ${JSON.stringify(analysisCache)}, forceAnalysisCache:${force}});
 try {
   await manager.ensureGeneratedGraph();
@@ -262,7 +325,7 @@ try {
         [
           '--import',
           pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
-          f.path('runner.mjs'),
+          workspace.path('runner.mjs'),
         ],
         { encoding: 'utf8' },
       );
@@ -273,65 +336,55 @@ try {
     },
   );
 
+  function parseAndObserveStrict(
+    workspace: ReturnType<typeof createFixture>,
+    controller: AnalysisCacheController,
+  ) {
+    const parsed = parseProjectConfigWithExtensions(
+      {
+        configPath: workspace.path('tsconfig.json'),
+        projectRootDir: workspace.rootDir,
+      },
+      [],
+    );
+    controller.cache.inputs.observeConfig(parsed.configClosure);
+    return parsed.options.strict;
+  }
+
   it('accepts the decoded TypeScript closure through UTF-8 and UTF-16 BOMs', async () => {
-    const f = fixture();
-    writeFileSync(f.path('a.ts'), 'export {};');
-    writeFileSync(
-      f.path('tsconfig.json'),
-      '\u{FEFF}{"extends":"./middle.json"}',
-    );
-    writeFileSync(
-      f.path('middle.json'),
-      Buffer.from('\u{FEFF}{"extends":"./base.json"}', 'utf16le'),
-    );
-    writeFileSync(
-      f.path('base.json'),
-      Buffer.from(
+    const workspace = createFixture({
+      'a.ts': 'export {};',
+      'tsconfig.json': '\u{FEFF}{"extends":"./middle.json"}',
+      'middle.json': Buffer.from(
+        '\u{FEFF}{"extends":"./base.json"}',
+        'utf16le',
+      ),
+      'base.json': Buffer.from(
         '\u{FEFF}{"compilerOptions":{"strict":true}}',
         'utf16le',
       ).swap16(),
-    );
-    const controller = new AnalysisCacheController(f.config, f.namespace);
-    const result = await controller.analyze({
-      refresh: () => controller.refresh(),
-      analyze: async () => {
-        const parsed = parseProjectConfigWithExtensions(
-          { configPath: f.path('tsconfig.json'), projectRootDir: f.rootDir },
-          [],
-        );
-        controller.cache.inputs.observeConfig(parsed.configClosure);
-        return parsed.options.strict;
-      },
     });
+    const controller = workspace.controller();
+    const result = await analyzeController(controller, async () =>
+      parseAndObserveStrict(workspace, controller),
+    );
     expect(result).toBe(true);
     await controller.publish();
   });
 
   it('reparses effective configuration after drift and discards the old epoch', async () => {
-    const f = fixture();
-    writeFileSync(
-      f.path('tsconfig.json'),
-      '{"compilerOptions":{"strict":false}}',
-    );
-    const controller = new AnalysisCacheController(f.config, f.namespace);
-    writeFileSync(f.path('a.ts'), 'export {};');
+    const workspace = createFixture({
+      'tsconfig.json': '{"compilerOptions":{"strict":false}}',
+      'a.ts': 'export {};',
+    });
+    const controller = workspace.controller();
     let attempts = 0;
-    const result = await controller.analyze({
-      refresh: () => controller.refresh(),
-      analyze: async () => {
-        attempts += 1;
-        const parsed = parseProjectConfigWithExtensions(
-          { configPath: f.path('tsconfig.json'), projectRootDir: f.rootDir },
-          [],
-        );
-        controller.cache.inputs.observeConfig(parsed.configClosure);
-        if (attempts === 1)
-          writeFileSync(
-            f.path('tsconfig.json'),
-            '{"compilerOptions":{"strict":true}}',
-          );
-        return parsed.options.strict;
-      },
+    const result = await analyzeController(controller, async () => {
+      attempts += 1;
+      const strict = parseAndObserveStrict(workspace, controller);
+      if (attempts === 1)
+        workspace.write('tsconfig.json', '{"compilerOptions":{"strict":true}}');
+      return strict;
     });
     expect(result).toBe(true);
     expect(attempts).toBe(2);
@@ -339,133 +392,90 @@ try {
   });
 
   it('stops on Limina configuration drift and a new invocation loads the new binding', async () => {
-    const f = fixture();
-    const controller = new AnalysisCacheController(f.config, f.namespace);
+    const workspace = createFixture();
+    const controller = workspace.controller();
     let retries = 0;
     await expect(
-      controller.analyze({
-        refresh: () => {
-          retries += 1;
-          controller.refresh();
-        },
-        analyze: async () => {
-          writeFileSync(
-            f.path('limina.config.mjs'),
+      analyzeController(
+        controller,
+        async () => {
+          workspace.write(
+            'limina.config.mjs',
             'export default {pipelines:{changed:[]}};',
           );
         },
-      }),
+        () => {
+          retries += 1;
+          controller.refresh();
+        },
+      ),
     ).rejects.toThrow('Run the command again');
     expect(retries).toBe(0);
     const config = await loadConfig({
-      configPath: f.config.configPath,
-      cwd: f.rootDir,
+      configPath: workspace.config.configPath,
+      cwd: workspace.rootDir,
     });
     expect(config.pipelines).toHaveProperty('changed');
-    const next = new AnalysisCacheController(config, f.namespace);
+    const next = workspace.controller(config);
     await expect(
-      next.analyze({
-        refresh: () => next.refresh(),
-        analyze: async () => config.pipelines,
-      }),
+      analyzeController(next, async () => config.pipelines),
     ).resolves.toHaveProperty('changed');
   });
 
   it('bounds repeated drift and rejects a result from a replaced epoch', async () => {
-    const f = fixture();
-    writeFileSync(f.path('input'), '0');
-    const controller = new AnalysisCacheController(f.config, f.namespace);
+    const workspace = createFixture({ input: '0' });
+    const controller = workspace.controller();
     let attempts = 0;
     await expect(
-      controller.analyze({
-        refresh: () => controller.refresh(),
-        analyze: async () => {
-          readAnalysisInput(f.path('input'), () =>
-            readFileSync(f.path('input'), 'utf8'),
-          );
-          writeFileSync(f.path('input'), String(++attempts));
-        },
+      analyzeController(controller, async () => {
+        observeFile(workspace.path('input'));
+        workspace.write('input', String(++attempts));
       }),
     ).rejects.toThrow('Analysis input changed');
     expect(attempts).toBe(2);
     const waiting = Promise.withResolvers<void>();
-    const late = controller.analyze({
-      refresh: () => controller.refresh(),
-      analyze: () => waiting.promise,
-    });
+    const late = analyzeController(controller, () => waiting.promise);
     controller.refresh();
     waiting.resolve();
     await expect(late).rejects.toThrow('epoch was replaced');
   });
 
   it('preserves a newer snapshot revision and treats corrupted JSON as a miss', async () => {
-    const f = fixture();
-    const options = {
-      namespace: f.namespace,
-      identity: 'fixture',
-      configPath: f.config.configPath,
-      configVersion: 'fixture-config',
-    };
-    const first = new AnalysisCacheStore(options);
-    const stale = new AnalysisCacheStore(options);
+    const workspace = createFixture();
+    const first = workspace.store();
+    const stale = workspace.store();
     expect(first.read()).toBeUndefined();
     expect(stale.read()).toBeUndefined();
-    await first.publish(
-      new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-    );
+    await first.publish(workspace.cache());
     const published = readFileSync(first.path, 'utf8');
-    await stale.publish(
-      new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-    );
+    await stale.publish(workspace.cache());
     expect(readFileSync(first.path, 'utf8')).toBe(published);
     writeFileSync(first.path, '{broken');
     expect(first.read()).toBeUndefined();
-    await first.publish(
-      new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-    );
+    await first.publish(workspace.cache());
     expect(storedSnapshot(first)).toBeDefined();
     expect(first.read()).toBeUndefined();
   });
 
   it('refreshes a snapshot after reading its physical baseline without restoring the model', async () => {
-    const f = fixture();
-    const options = {
-      namespace: f.namespace,
-      identity: 'fixture',
-      configPath: f.config.configPath,
-      configVersion: 'fixture-config',
-    };
-    const store = new AnalysisCacheStore(options);
-    store.read();
-    await store.publish(
-      new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-    );
+    const workspace = createFixture();
+    const store = await workspace.seedStore();
     const previous = readFileSync(store.path);
-    const refreshing = new AnalysisCacheStore(options);
+    const refreshing = workspace.store();
     expect(refreshing.read({ restore: false })).toBeUndefined();
     expect(readFileSync(store.path)).toEqual(previous);
-    await refreshing.publish(
-      new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-    );
+    await refreshing.publish(workspace.cache());
     expect(readFileSync(store.path)).not.toEqual(previous);
     expect(storedSnapshot(refreshing)).toBeDefined();
   });
 
   it('does not publish after an observed runtime or discovery input changes', async () => {
-    const f = fixture();
-    const controller = new AnalysisCacheController(f.config, f.namespace);
-    const directory = f.path('resources');
-    mkdirSync(directory);
-    writeFileSync(f.path('resources', 'style.css'), 'old');
-    await controller.analyze({
-      refresh: () => controller.refresh(),
-      analyze: async () => {
-        readAnalysisInput(f.path('resources', 'style.css'), () =>
-          readFileSync(f.path('resources', 'style.css'), 'utf8'),
-        );
-      },
+    const workspace = createFixture({ 'resources/style.css': 'old' });
+    const controller = workspace.controller();
+    await analyzeController(controller, async () => {
+      observeFile(workspace.path('resources', 'style.css'));
     });
-    writeFileSync(f.path('resources', 'style.css'), 'new');
+    workspace.write('resources/style.css', 'new');
     await expect(controller.publish()).rejects.toThrow(
       'Analysis input changed',
     );
@@ -473,19 +483,16 @@ try {
 });
 
 it('does not replay a completed command or execution task when graph analysis retries', async () => {
-  const f = fixture();
-  writeFileSync(f.path('a.ts'), 'before');
+  const workspace = createFixture({ 'a.ts': 'before' });
   let analyses = 0;
   let taskRuns = 0;
   const preflight: LiminaPreflightManager = new LiminaPreflightManager({
-    config: f.config,
+    config: workspace.config,
     analysisCache: true,
     generatedGraphProvider: async () => {
       analyses += 1;
-      readAnalysisInput(f.path('a.ts'), () =>
-        readFileSync(f.path('a.ts'), 'utf8'),
-      );
-      if (analyses === 1) writeFileSync(f.path('a.ts'), 'after');
+      observeFile(workspace.path('a.ts'));
+      if (analyses === 1) workspace.write('a.ts', 'after');
       return {
         changed: false,
         artifactPlan: createEmptyFixtureArtifactPlan(
@@ -508,7 +515,7 @@ it('does not replay a completed command or execution task when graph analysis re
       execFileSync(process.execPath, [
         '-e',
         'require("node:fs").appendFileSync(process.argv[1], "run\\n")',
-        f.path('count'),
+        workspace.path('count'),
       ]);
       return { status: 'passed', issues: [] };
     },
@@ -529,71 +536,58 @@ it('does not replay a completed command or execution task when graph analysis re
       return { status: 'passed', issues: [] };
     },
   };
-  try {
+  await withPreflightManager(preflight, async () => {
     const result = await runExecutionTasks({
       command: 'limina check fixture',
-      rootDir: f.rootDir,
+      rootDir: workspace.rootDir,
       preflight,
       tasks: [command, analyze],
     });
     expect(result.passed).toBe(true);
     expect(analyses).toBe(2);
     expect(taskRuns).toBe(1);
-    expect(readFileSync(f.path('count'), 'utf8')).toBe('run\n');
-  } finally {
-    preflight.dispose();
-  }
+    expect(readFileSync(workspace.path('count'), 'utf8')).toBe('run\n');
+  });
 });
 
 it('validates changed publication once per write boundary', async () => {
-  const f = fixture();
-  writeFileSync(
-    f.path('package-lock.json'),
-    '{"lockfileVersion":3,"packages":{"":{}}}',
-  );
-  const input = f.path('input');
-  writeFileSync(input, 'stable');
-  const controller = new AnalysisCacheController(f.config, f.namespace);
+  const workspace = createFixture({
+    'package-lock.json': '{"lockfileVersion":3,"packages":{"":{}}}',
+    input: 'stable',
+  });
+  const input = workspace.path('input');
+  const controller = workspace.controller();
   let reads = 0;
-  await controller.analyze({
-    refresh: () => controller.refresh(),
-    analyze: async () => {
-      readAnalysisInput(input, () => {
-        reads += 1;
-        return readFileSync(input, 'utf8');
-      });
-    },
+  await analyzeController(controller, async () => {
+    readAnalysisInput(input, () => {
+      reads += 1;
+      return readFileSync(input, 'utf8');
+    });
   });
   reads = 0;
   await controller.publish();
   expect(reads).toBe(2);
-  writeFileSync(input, 'drift');
+  workspace.write('input', 'drift');
   await expect(controller.publish()).rejects.toThrow('Analysis input changed');
-  writeFileSync(input, 'stable');
+  workspace.write('input', 'stable');
 });
 
 it('does not mark a new epoch analyzed when input revalidation overlaps refresh', async () => {
-  const f = fixture();
-  const input = f.path('input');
-  writeFileSync(input, 'stable');
-  const controller = new AnalysisCacheController(f.config, f.namespace);
+  const workspace = createFixture({ input: 'stable' });
+  const input = workspace.path('input');
+  const controller = workspace.controller();
   let isRevalidating = false;
   await expect(
-    controller.analyze({
-      refresh: () => controller.refresh(),
-      analyze: async () => {
-        readAnalysisInput(input, () => {
-          if (isRevalidating) queueMicrotask(() => controller.refresh());
-          return readFileSync(input, 'utf8');
-        });
-        isRevalidating = true;
-      },
+    analyzeController(controller, async () => {
+      readAnalysisInput(input, () => {
+        if (isRevalidating) queueMicrotask(() => controller.refresh());
+        return readFileSync(input, 'utf8');
+      });
+      isRevalidating = true;
     }),
   ).rejects.toThrow('Analysis epoch was replaced');
   await controller.publish();
-  expect(
-    await glob('.limina/cache/**/index.liminainfo', { cwd: f.rootDir }),
-  ).toEqual([]);
+  expect(await workspace.indexFiles()).toEqual([]);
 });
 
 it.each([
@@ -601,56 +595,42 @@ it.each([
   ['reusable', 'dispose'],
   ['cli', 'advance'],
   ['cli', 'dispose'],
-])(
+] as const)(
   'rejects a pending index publication across %s manager %s',
   async (owner, action) => {
-    const f = fixture();
-    writeFileSync(
-      f.path('tsconfig.json'),
-      '{"include":["*.ts"],"compilerOptions":{"types":[],"noLib":true}}',
-    );
-    writeFileSync(f.path('entry.ts'), 'export {};');
-    const options = { analysisCache: true, config: f.config };
+    const workspace = createFixture({
+      'tsconfig.json':
+        '{"include":["*.ts"],"compilerOptions":{"types":[],"noLib":true}}',
+      'entry.ts': 'export {};',
+    });
+    const options = { analysisCache: true, config: workspace.config };
     const manager =
       owner === 'cli'
         ? LiminaPreflightManager.forCliCheck(options)
         : new LiminaPreflightManager(options);
-    try {
+    await withPreflightManager(manager, async () => {
       await manager.ensureGeneratedGraph();
       const pending = manager.publishAnalysisCache();
       if (action === 'dispose') manager.dispose();
       else {
         createPreflightGenerationController(manager).startNextGeneration();
-        writeFileSync(f.path('added.ts'), 'export {};');
+        workspace.write('added.ts', 'export {};');
       }
       await expect(pending).rejects.toThrow(
         action === 'dispose' ? 'disposed' : 'Analysis epoch was replaced',
       );
-      expect(
-        await glob('.limina/cache/**/index.liminainfo', { cwd: f.rootDir }),
-      ).toEqual([]);
-    } finally {
-      manager.dispose();
-    }
+      expect(await workspace.indexFiles()).toEqual([]);
+    });
   },
 );
 
 it('preserves the previous index when its writer loses ownership during final validation', async () => {
-  const f = fixture();
-  const store = new AnalysisCacheStore({
-    namespace: f.namespace,
-    identity: 'fixture',
-    configPath: f.config.configPath,
-    configVersion: 'fixture-config',
-  });
-  store.read();
-  await store.publish(
-    new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-  );
+  const workspace = createFixture();
+  const store = await workspace.seedStore();
   const previous = readFileSync(store.path);
-  const next = new NativeAnalysisCache('fixture', undefined, 'fixture-config');
-  writeFileSync(f.path('input'), 'new');
-  next.inputs.observe(f.path('input'), 'content');
+  const next = workspace.cache();
+  workspace.write('input', 'new');
+  next.inputs.observe(workspace.path('input'), 'content');
   const owner = new AbortController();
   let validations = 0;
   await expect(
@@ -667,16 +647,10 @@ it('preserves the previous index when its writer loses ownership during final va
 });
 
 it('rejects drift after temporary snapshot serialization and before atomic replacement', async () => {
-  const f = fixture();
-  const store = new AnalysisCacheStore({
-    namespace: f.namespace,
-    identity: 'fixture',
-    configPath: f.config.configPath,
-    configVersion: 'fixture-config',
-  });
-  const cache = new NativeAnalysisCache('fixture', undefined, 'fixture-config');
-  writeFileSync(f.path('input'), 'first');
-  cache.inputs.observe(f.path('input'), 'content');
+  const workspace = createFixture({ input: 'first' });
+  const store = workspace.store();
+  const cache = workspace.cache();
+  cache.inputs.observe(workspace.path('input'), 'content');
   let validations = 0;
   await expect(
     store.publish(cache, () => {
@@ -689,75 +663,57 @@ it('rejects drift after temporary snapshot serialization and before atomic repla
 });
 
 it('distinguishes content and existence observations of the same manifest', async () => {
-  const f = fixture();
-  const controller = new AnalysisCacheController(f.config, f.namespace);
+  const workspace = createFixture();
+  const controller = workspace.controller();
   let retries = 0;
-  const result = await controller.analyze({
-    refresh: () => {
+  const result = await analyzeController(
+    controller,
+    async () => ({
+      manifest: readJsonFile(workspace.path('package.json')),
+      target: resolveExistingFilePath(workspace.path('package.json')),
+    }),
+    () => {
       retries += 1;
       controller.refresh();
     },
-    analyze: async () => ({
-      manifest: readJsonFile(f.path('package.json')),
-      target: resolveExistingFilePath(f.path('package.json')),
-    }),
-  });
+  );
   expect(result).toEqual({
     manifest: { name: 'fixture', private: true },
-    target: f.path('package.json'),
+    target: workspace.path('package.json'),
   });
   expect(retries).toBe(0);
   await controller.publish();
 });
 
 it('rejects governance changes during config evaluation and the creation of a nearer root', async () => {
-  const f = fixture();
-  writeFileSync(
-    f.path('limina.config.mjs'),
-    `import {writeFileSync} from 'node:fs';
+  const workspace = createFixture({
+    'limina.config.mjs': `import {writeFileSync} from 'node:fs';
 writeFileSync(new URL('./package.json',import.meta.url),'${JSON.stringify({ name: 'changed', private: true })}');
 export default {};`,
-  );
+  });
   await expect(
     loadConfig({
-      configPath: f.config.configPath,
-      cwd: f.rootDir,
+      configPath: workspace.config.configPath,
+      cwd: workspace.rootDir,
     }),
   ).rejects.toThrow('Run the command again');
-  mkdirSync(f.path('nested'));
-  writeFileSync(f.path('nested/limina.config.mjs'), 'export default {};');
+  workspace.write('nested/limina.config.mjs', 'export default {};');
   const nested = await loadConfig({
-    configPath: f.path('nested/limina.config.mjs'),
-    cwd: f.rootDir,
+    configPath: workspace.path('nested/limina.config.mjs'),
+    cwd: workspace.rootDir,
   });
-  const controller = new AnalysisCacheController(nested, f.namespace);
-  writeFileSync(
-    f.path('nested/package.json'),
-    '{"name":"nearer","private":true}',
+  const controller = workspace.controller(nested);
+  workspace.write('nested/package.json', '{"name":"nearer","private":true}');
+  await expect(analyzeController(controller, async () => {})).rejects.toThrow(
+    'Run the command again',
   );
-  await expect(
-    controller.analyze({
-      refresh: () => controller.refresh(),
-      analyze: async () => {},
-    }),
-  ).rejects.toThrow('Run the command again');
 });
 
 it.each(['previous-schema', 'incompatible', 'corrupt', 'forced'] as const)(
   'keeps a physical CAS baseline for %s snapshots',
   async (baseline) => {
-    const f = fixture();
-    const options = {
-      namespace: f.namespace,
-      configPath: f.config.configPath,
-      configVersion: 'fixture-config',
-      identity: 'old-tools',
-    };
-    const seed = new AnalysisCacheStore(options);
-    seed.read();
-    await seed.publish(
-      new NativeAnalysisCache('old-tools', undefined, 'fixture-config'),
-    );
+    const workspace = createFixture();
+    const seed = await workspace.seedStore('old-tools');
     if (baseline === 'corrupt') writeFileSync(seed.path, '{broken');
     else if (baseline === 'previous-schema') {
       const obsolete = JSON.parse(readFileSync(seed.path, 'utf8'));
@@ -768,28 +724,15 @@ it.each(['previous-schema', 'incompatible', 'corrupt', 'forced'] as const)(
     }
     const staleIdentity =
       baseline === 'incompatible' ? 'new-tools' : 'old-tools';
-    const stale = new AnalysisCacheStore({
-      ...options,
-      identity: staleIdentity,
-    });
-    const profile = new AnalysisObserver('cache test', performance.now());
-    profile.setRoot(f.rootDir);
+    const stale = workspace.store(staleIdentity);
+    const profile = workspace.observer();
     runWithProfile(profile, () => {
       expect(stale.read({ restore: baseline !== 'forced' })).toBeUndefined();
     });
-    const current = new AnalysisCacheStore({
-      ...options,
-      identity: 'other-tools',
-    });
-    current.read();
-    await current.publish(
-      new NativeAnalysisCache('other-tools', undefined, 'fixture-config'),
-    );
+    await workspace.seedStore('other-tools');
     const published = readFileSync(seed.path, 'utf8');
     await runWithProfile(profile, () =>
-      stale.publish(
-        new NativeAnalysisCache(staleIdentity, undefined, 'fixture-config'),
-      ),
+      stale.publish(workspace.cache(staleIdentity)),
     );
     expect(readFileSync(seed.path, 'utf8')).toBe(published);
     expect(profile.snapshot().decisions).toEqual(
@@ -826,57 +769,44 @@ it.each(['previous-schema', 'incompatible', 'corrupt', 'forced'] as const)(
 );
 
 it('propagates a late observation failure even when it has a filesystem error code', async () => {
-  const f = fixture();
-  const store = new AnalysisCacheStore({
-    namespace: f.namespace,
-    configPath: f.config.configPath,
-    configVersion: 'fixture-config',
-    identity: 'fixture',
-  });
+  const workspace = createFixture();
+  const store = workspace.store();
   store.read();
   let checks = 0;
   await expect(
-    store.publish(
-      new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-      () => {
-        checks += 1;
-        if (checks === 2)
-          throw Object.assign(new Error('observed module became unreadable'), {
-            code: 'EACCES',
-          });
-      },
-    ),
+    store.publish(workspace.cache(), () => {
+      checks += 1;
+      if (checks === 2)
+        throw Object.assign(new Error('observed module became unreadable'), {
+          code: 'EACCES',
+        });
+    }),
   ).rejects.toThrow('observed module became unreadable');
   expect(checks).toBe(2);
   expect(store.read()).toBeUndefined();
 });
 
 it('retains the publication outcome when releasing the lease fails after index replacement', async () => {
-  const f = fixture();
-  const store = new AnalysisCacheStore({
-    namespace: f.namespace,
-    configPath: f.config.configPath,
-    configVersion: 'fixture-config',
-    identity: 'fixture',
-  });
-  const profile = new AnalysisObserver('cache test', performance.now());
-  profile.setRoot(f.rootDir);
+  const workspace = createFixture();
+  const store = workspace.store();
+  const profile = workspace.observer();
   store.read();
   let checks = 0;
-  const lease = path.join(f.namespace.canonicalRootDir, '.state', 'leases');
+  const lease = path.join(
+    workspace.namespace.canonicalRootDir,
+    '.state',
+    'leases',
+  );
   await expect(
     runWithProfile(profile, () =>
-      store.publish(
-        new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-        async () => {
-          if (++checks !== 2) return;
-          const [entry] = await glob('analysis-*/writer/owner-*.json', {
-            cwd: lease,
-          });
-          expect(entry).toBeDefined();
-          rmSync(path.join(lease, entry!));
-        },
-      ),
+      store.publish(workspace.cache(), async () => {
+        if (++checks !== 2) return;
+        const [entry] = await glob('analysis-*/writer/owner-*.json', {
+          cwd: lease,
+        });
+        expect(entry).toBeDefined();
+        rmSync(path.join(lease, entry!));
+      }),
     ),
   ).rejects.toThrow(/lease ownership changed before release/);
   const report = profile.snapshot();
@@ -893,32 +823,19 @@ it('retains the publication outcome when releasing the lease fails after index r
       reason: 'lease-release-failed',
     }),
   );
-  expect(
-    parseAnalysisSnapshot(readStoredAnalysisSnapshot(store.path), 'fixture'),
-  ).toBeDefined();
+  expect(storedSnapshot(store)).toBeDefined();
 });
 
 it('does not equate physically different corrupt snapshot bytes after UTF-8 replacement', async () => {
-  const f = fixture();
-  const store = new AnalysisCacheStore({
-    namespace: f.namespace,
-    configPath: f.config.configPath,
-    configVersion: 'fixture-config',
-    identity: 'fixture',
-  });
-  store.read();
-  await store.publish(
-    new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-  );
+  const workspace = createFixture();
+  const store = await workspace.seedStore();
   const before = Buffer.from([0xff]);
   const after = Buffer.from([0xfe]);
   expect(before.toString('utf8')).toBe(after.toString('utf8'));
   writeFileSync(store.path, before);
   expect(store.read()).toBeUndefined();
   writeFileSync(store.path, after);
-  await store.publish(
-    new NativeAnalysisCache('fixture', undefined, 'fixture-config'),
-  );
+  await store.publish(workspace.cache());
   expect(readFileSync(store.path)).toEqual(after);
 });
 
@@ -929,17 +846,21 @@ it('rejects incompatible root metadata before reading ordinary model fields', ()
     'second',
   ).snapshot();
   expect(parseAnalysisSnapshot(snapshot, 'fixture', 'second')).toBeDefined();
-  const unconsumed = Object.defineProperty(
-    { header: snapshot.header },
-    'inputs',
-    {
+  const guarded = (root: Record<string, unknown>, message: string) =>
+    Object.defineProperty(root, 'inputs', {
       get: () => {
-        throw new Error('Old scope records must not be consumed.');
+        throw new Error(message);
       },
-    },
-  );
+    });
   expect(
-    parseAnalysisSnapshot(unconsumed, 'fixture', 'different'),
+    parseAnalysisSnapshot(
+      guarded(
+        { header: snapshot.header },
+        'Old scope records must not be consumed.',
+      ),
+      'fixture',
+      'different',
+    ),
   ).toBeUndefined();
   for (const configModules of [
     undefined,
@@ -953,28 +874,18 @@ it('rejects incompatible root metadata before reading ordinary model fields', ()
       complete: true,
       otherUnknownReasons: ['custom-loader-unobserved'],
     },
-  ]) {
-    const blocked = Object.defineProperty(
-      { header: snapshot.header, configModules },
-      'inputs',
-      {
-        get: () => {
-          throw new Error(
-            'Incomplete config must reject before adopting ordinary inputs.',
-          );
-        },
-      },
-    );
-    expect(parseAnalysisSnapshot(blocked, 'fixture', 'second')).toBeUndefined();
-  }
+  ])
+    expect(
+      parseAnalysisSnapshot(
+        guarded(
+          { header: snapshot.header, configModules },
+          'Incomplete config must reject before adopting ordinary inputs.',
+        ),
+        'fixture',
+        'second',
+      ),
+    ).toBeUndefined();
 });
-
-function storedSnapshot(store: AnalysisCacheStore) {
-  return parseAnalysisSnapshot(
-    readStoredAnalysisSnapshot(store.path),
-    store.identity,
-  );
-}
 
 it.skipIf(
   process.env.LIMINA_WORKFLOW === 'legacy' ||
@@ -982,9 +893,9 @@ it.skipIf(
 )(
   'retires uncached evidence at the last read of each command generation',
   () => {
-    const f = fixture();
+    const workspace = createFixture();
     const manager = new LiminaPreflightManager({
-      config: { ...f.config, cache: false },
+      config: { ...workspace.config, cache: false },
       analysisCache: true,
     });
     const controller = createPreflightGenerationController(manager);

@@ -4,13 +4,24 @@ import {
   summarizeProfile,
 } from '../application/analysis/observability-summary';
 import type {
+  CacheCause,
   CacheFact,
+  ContextRecord,
+  DecisionRecord,
   GraphFields,
+  Interval,
+  ProfileScope,
   WorkEnd,
   WorkRecord,
 } from '../application/analysis/observability-types';
 
-const empty: Parameters<typeof summarizeProfile>[0] = {
+type SummaryInput = Parameters<typeof summarizeProfile>[0];
+type AdoptionOrigin = Extract<
+  CacheFact,
+  { outcome: 'adopted'; stage: 'adoption' }
+>['origin'];
+
+const empty: SummaryInput = {
   work: [],
   graphs: [],
   projects: [],
@@ -22,32 +33,152 @@ const empty: Parameters<typeof summarizeProfile>[0] = {
   dropped: 0,
 };
 
-function graph(
+const createInput = (overrides: Partial<SummaryInput> = {}): SummaryInput => ({
+  ...empty,
+  ...overrides,
+});
+const summarize = (overrides: Partial<SummaryInput> = {}) =>
+  summarizeProfile(createInput(overrides));
+const modeOf = (base: SummaryInput, overrides: Partial<SummaryInput> = {}) =>
+  summarizeProfile({ ...base, ...overrides }).mode;
+
+const graph = (
   id: string,
   source: 'computed' | 'restored',
-): GraphFields & { id: string } {
-  return {
-    id,
-    result: id,
-    purpose: 'complete',
-    source,
-    producer: `${id}-producer`,
-    prepared: [
-      { gate: 'core', atUs: 30 },
-      { gate: 'preflight', atUs: 34 },
-    ],
-  };
-}
+  overrides?: Partial<GraphFields>,
+): GraphFields & { id: string } => ({
+  id,
+  result: id,
+  purpose: 'complete',
+  source,
+  producer: `${id}-producer`,
+  prepared: [
+    { gate: 'core', atUs: 30 },
+    { gate: 'preflight', atUs: 34 },
+  ],
+  ...overrides,
+});
 
-function producer(id: string, end: 'computed' | 'restored'): WorkRecord {
-  return {
-    id: `${id}-producer`,
-    scope: ['graph', id],
-    op: 'graph.prepare.core',
-    end,
-    time: [1, 30],
-  };
-}
+const producer = (
+  id: string,
+  end: 'computed' | 'restored',
+  parent?: string,
+): WorkRecord => ({
+  id: `${id}-producer`,
+  scope: ['graph', id],
+  op: 'graph.prepare.core',
+  end,
+  time: [1, 30],
+  ...(parent !== undefined && { parent }),
+});
+
+const work = (
+  id: string,
+  scope: ProfileScope,
+  operation: string,
+  end: 'computed' | 'performed' | 'restored',
+  time: Interval,
+  extra?: { parent?: string; pass?: number },
+): WorkRecord => ({
+  id,
+  scope,
+  op: operation,
+  end,
+  time,
+  ...extra,
+});
+
+const failed = (
+  id: string,
+  scope: ProfileScope,
+  operation: string,
+  time: Interval,
+  reason: string,
+  extra?: { parent?: string; pass?: number },
+): WorkRecord => ({
+  id,
+  scope,
+  op: operation,
+  end: 'failed',
+  time,
+  reason,
+  ...extra,
+});
+
+const contextRecord = (
+  id: string,
+  overrides?: Partial<Omit<ContextRecord, 'id'>>,
+): ContextRecord => ({
+  id,
+  project: 'p',
+  providerRun: 'v',
+  provider: 'native',
+  checker: 'tsc',
+  role: 'locked',
+  ...overrides,
+});
+
+const adopted = (
+  id: string,
+  workId: string,
+  layer: string,
+  extra?: {
+    basis?: readonly string[];
+    origin?: AdoptionOrigin;
+    subject?: string;
+  },
+): Extract<DecisionRecord, { outcome: 'adopted'; stage: 'adoption' }> => ({
+  id,
+  work: workId,
+  layer,
+  stage: 'adoption',
+  outcome: 'adopted',
+  origin: extra?.origin ?? 'prior-disk',
+  ...(extra?.basis !== undefined && { basis: extra.basis }),
+  ...(extra?.subject !== undefined && { subject: extra.subject }),
+});
+
+const absent = (id: string, code: string): DecisionRecord => ({
+  id,
+  work: 'command',
+  layer: 'analysis-snapshot',
+  stage: 'lookup',
+  outcome: 'absent',
+  causes: [{ code }],
+});
+
+const admission = (
+  id: string,
+  workId: string,
+  layer: string,
+  outcome: 'bypassed' | 'rejected',
+  code: string,
+  basis?: readonly string[],
+): DecisionRecord => ({
+  id,
+  work: workId,
+  layer,
+  stage: 'admission',
+  outcome,
+  causes: [{ code }],
+  ...(basis !== undefined && { basis }),
+});
+
+const notAdopted = (
+  id: string,
+  workId: string,
+  layer: string,
+  cause: CacheCause,
+): DecisionRecord => ({
+  id,
+  work: workId,
+  layer,
+  stage: 'adoption',
+  outcome: 'not-adopted',
+  causes: [cause],
+});
+
+const snapshotDisk = adopted('disk', 'command', 'analysis-snapshot');
 
 describe('analysis observability evidence', () => {
   it('rejects contradictory cache decisions and ready/joined terminal records', () => {
@@ -105,73 +236,37 @@ describe('analysis observability evidence', () => {
       ]),
     ).toBe(13);
     const scope = ['context', 'ctx'] as const;
-    const work: WorkRecord[] = [
-      {
-        id: 'parent',
-        scope: ['project', 'p'],
-        op: 'validation',
-        end: 'performed',
-        time: [0, 30],
-      },
-      {
-        id: 'a',
-        parent: 'parent',
-        scope,
-        op: 'native',
-        end: 'computed',
-        time: [1, 12],
-      },
-      {
-        id: 'b',
-        parent: 'parent',
-        scope,
-        op: 'native',
-        end: 'computed',
-        time: [8, 15],
-      },
-      {
-        id: 'observer',
-        parent: 'parent',
-        scope,
-        op: 'profile.sample',
-        end: 'performed',
-        time: [19, 21],
-      },
-      {
-        id: 'join',
-        parent: 'parent',
-        scope,
-        op: 'acquire',
-        end: 'shared',
-        reuse: 'joined',
-        producer: { work: 'a' },
-        time: [8, 17],
-      },
-      {
-        id: 'ready',
-        parent: 'parent',
-        scope,
-        op: 'acquire',
-        end: 'shared',
-        reuse: 'ready',
-        producer: { work: 'a' },
-        atUs: 25,
-      },
-    ];
-    const result = summarizeProfile({
-      ...empty,
-      work,
-      projects: [{ id: 'p', path: 'pkg/tsconfig.json' }],
-      contexts: [
+    const result = summarize({
+      work: [
+        work('parent', ['project', 'p'], 'validation', 'performed', [0, 30]),
+        work('a', scope, 'native', 'computed', [1, 12], { parent: 'parent' }),
+        work('b', scope, 'native', 'computed', [8, 15], { parent: 'parent' }),
+        work('observer', scope, 'profile.sample', 'performed', [19, 21], {
+          parent: 'parent',
+        }),
         {
-          id: 'ctx',
-          project: 'p',
-          provider: 'native',
-          providerRun: 'v',
-          role: 'locked',
-          checker: 'tsc',
+          id: 'join',
+          parent: 'parent',
+          scope,
+          op: 'acquire',
+          end: 'shared',
+          reuse: 'joined',
+          producer: { work: 'a' },
+          time: [8, 17],
+        },
+        {
+          id: 'ready',
+          parent: 'parent',
+          scope,
+          op: 'acquire',
+          end: 'shared',
+          reuse: 'ready',
+          producer: { work: 'a' },
+          atUs: 25,
         },
       ],
+      projects: [{ id: 'p', path: 'pkg/tsconfig.json' }],
+      contexts: [contextRecord('ctx')],
     });
     expect(result.projectRows[0]).toMatchObject({
       workUnionUs: 30,
@@ -188,24 +283,14 @@ describe('analysis observability evidence', () => {
   });
 
   it('does not turn truncated or unmeasured work into zero', () => {
-    const input = {
-      ...empty,
+    const summary = summarize({
       projects: [
         { id: 'p', path: 'tsconfig.json' },
         { id: 'q', path: 'q.json' },
       ],
-      work: [
-        {
-          id: 'a',
-          scope: ['project', 'p'],
-          op: 'check',
-          end: 'computed',
-          time: [1, 7],
-        },
-      ] as WorkRecord[],
+      work: [work('a', ['project', 'p'], 'check', 'computed', [1, 7])],
       dropped: 1,
-    };
-    const summary = summarizeProfile(input);
+    });
     expect(summary.projectRows[0]).toMatchObject({
       state: 'partial',
       workUnionUs: null,
@@ -220,41 +305,35 @@ describe('analysis observability evidence', () => {
   });
 
   it('preserves preparation gates, materialization and later ready delivery independently', () => {
-    const result = graph('g', 'restored');
-    const summary = summarizeProfile({
-      ...empty,
+    const graphScope = ['graph', 'g'] as const;
+    const summary = summarize({
       work: [
         producer('g', 'restored'),
-        {
-          id: 'apply',
-          scope: ['graph', 'g'],
-          op: 'graph.materialize',
-          end: 'performed',
-          time: [12, 41],
-        },
-        {
-          id: 'retire',
-          parent: 'apply',
-          scope: ['graph', 'g'],
-          op: 'graph.apply.artifacts',
-          end: 'performed',
-          time: [35, 37],
-        },
-        {
-          id: 'apply-selected',
-          parent: 'apply',
-          scope: ['graph', 'g'],
-          op: 'graph.apply.artifacts',
-          end: 'performed',
-          time: [39, 40],
-        },
+        work('apply', graphScope, 'graph.materialize', 'performed', [12, 41]),
+        work(
+          'retire',
+          graphScope,
+          'graph.apply.artifacts',
+          'performed',
+          [35, 37],
+          {
+            parent: 'apply',
+          },
+        ),
+        work(
+          'apply-selected',
+          graphScope,
+          'graph.apply.artifacts',
+          'performed',
+          [39, 40],
+          { parent: 'apply' },
+        ),
       ],
       graphs: [
-        {
-          ...result,
+        graph('g', 'restored', {
           applied: { work: 'apply', plan: 'p', atUs: 40 },
           receipt: { id: 's', slot: 'slot', view: 'view', atUs: 42 },
-        },
+        }),
         {
           id: 'g-core',
           purpose: 'complete',
@@ -295,151 +374,88 @@ describe('analysis observability evidence', () => {
       requestDeliveryUs: 2,
     });
     expect(
-      summarizeProfile({ ...empty, graphs: [graph('read', 'computed')] })
+      summarize({ graphs: [graph('read', 'computed')] })
         .firstCompleteReceiptCommittedUs,
     ).toBeNull();
   });
 
   it('classifies completed work from its own producer and upstream decisions', () => {
-    const input: Parameters<typeof summarizeProfile>[0] = {
-      ...empty,
+    const input = createInput({
       graphs: [graph('g', 'restored')],
       work: [producer('g', 'restored')],
       decisions: [
-        {
-          id: 'disk',
-          work: 'command',
-          layer: 'analysis-snapshot',
-          stage: 'adoption',
-          outcome: 'adopted',
-          origin: 'prior-disk',
-        },
-        {
-          id: 'hit',
-          work: 'g-producer',
-          layer: 'analysis-graph',
-          stage: 'adoption',
-          outcome: 'adopted',
-          origin: 'prior-disk',
-          basis: ['disk'],
-        },
+        snapshotDisk,
+        adopted('hit', 'g-producer', 'analysis-graph', { basis: ['disk'] }),
       ],
-    };
-    expect(summarizeProfile(input).mode).toBe('warm');
-    expect(
-      summarizeProfile({ ...input, decisions: [input.decisions[0]!] }).mode,
-    ).toBe('unavailable');
-    const incremental: typeof input = {
-      ...input,
+    });
+    expect(modeOf(input)).toBe('warm');
+    expect(modeOf(input, { decisions: [snapshotDisk] })).toBe('unavailable');
+
+    const incremental = createInput({
       graphs: [graph('g', 'computed')],
       work: [producer('g', 'computed')],
       decisions: [
-        input.decisions[0]!,
-        {
-          id: 'miss',
-          work: 'g-producer',
-          layer: 'analysis-graph',
-          stage: 'admission',
-          outcome: 'rejected',
-          causes: [{ code: 'changed' }],
-          basis: ['disk'],
-        },
+        snapshotDisk,
+        admission(
+          'miss',
+          'g-producer',
+          'analysis-graph',
+          'rejected',
+          'changed',
+          ['disk'],
+        ),
       ],
-    };
-    expect(summarizeProfile(incremental).mode).toBe('incremental');
+    });
+    expect(modeOf(incremental)).toBe('incremental');
     expect(
-      summarizeProfile({
-        ...incremental,
+      modeOf(incremental, {
         graphs: [...incremental.graphs, graph('h', 'restored')],
         work: [...incremental.work, producer('h', 'restored')],
         decisions: [
           ...incremental.decisions,
-          {
-            id: 'hit',
-            work: 'h-producer',
-            layer: 'analysis-graph',
-            stage: 'adoption',
-            outcome: 'adopted',
-            origin: 'prior-disk',
-            basis: ['disk'],
-          },
+          adopted('hit', 'h-producer', 'analysis-graph', { basis: ['disk'] }),
         ],
-      }).mode,
+      }),
     ).toBe('mixed');
     expect(
-      summarizeProfile({
-        ...incremental,
-        decisions: [
-          {
-            id: 'empty',
-            work: 'command',
-            layer: 'analysis-snapshot',
-            stage: 'lookup',
-            outcome: 'absent',
-            causes: [{ code: 'no-index' }],
-          },
-        ],
-      }).mode,
+      modeOf(incremental, { decisions: [absent('empty', 'no-index')] }),
     ).toBe('cold');
-    expect(summarizeProfile(empty).mode).toBe('not-applicable');
+    expect(modeOf(empty)).toBe('not-applicable');
   });
 
   it('classifies managed graph bypass from the exact context it consumes', () => {
-    const disk = {
-      id: 'disk',
-      work: 'command',
-      layer: 'analysis-snapshot',
-      stage: 'adoption',
-      outcome: 'adopted',
-      origin: 'prior-disk',
-    } as const;
-    const skip = {
-      id: 'skip',
-      work: 'g-producer',
-      layer: 'analysis-graph',
-      stage: 'admission',
-      outcome: 'bypassed',
-      causes: [{ code: 'producer-build-plan' }],
+    const skip = admission(
+      'skip',
+      'g-producer',
+      'analysis-graph',
+      'bypassed',
+      'producer-build-plan',
+      ['disk'],
+    );
+    const prior = adopted('earlier-context', 'routing', 'native-context', {
       basis: ['disk'],
-    } as const;
-    const prior = {
-      ...disk,
-      id: 'earlier-context',
-      work: 'routing',
-      layer: 'native-context',
       subject: 'tsconfig.json',
-      basis: ['disk'],
-    };
-    const reuse = {
-      ...prior,
-      id: 'context-use',
-      work: 'g-producer',
+    });
+    const reuse = adopted('context-use', 'g-producer', 'native-context', {
       origin: 'invocation-memory',
-      basis: undefined,
-    } as const;
-    const input = {
-      ...empty,
-      graphs: [{ ...graph('g', 'computed'), purpose: 'producer-build' }],
+      subject: 'tsconfig.json',
+    });
+    const input = createInput({
+      graphs: [graph('g', 'computed', { purpose: 'producer-build' })],
       work: [
-        {
-          id: 'command',
-          op: 'command',
-          scope: ['invocation'],
-          end: 'performed',
-          time: [0, 35],
-        },
-        {
-          id: 'routing',
-          parent: 'command',
-          op: 'checker-ownership-discovery',
-          scope: ['invocation'],
-          end: 'performed',
-          time: [1, 4],
-        },
-        { ...producer('g', 'computed'), parent: 'command' },
+        work('command', ['invocation'], 'command', 'performed', [0, 35]),
+        work(
+          'routing',
+          ['invocation'],
+          'checker-ownership-discovery',
+          'performed',
+          [1, 4],
+          { parent: 'command' },
+        ),
+        producer('g', 'computed', 'command'),
       ],
-      decisions: [disk, skip, prior],
-    } satisfies Parameters<typeof summarizeProfile>[0];
+      decisions: [snapshotDisk, skip, prior],
+    });
     expect(
       summarizeProfile({ ...input, decisions: [...input.decisions, reuse] })
         .graphModes,
@@ -454,74 +470,55 @@ describe('analysis observability evidence', () => {
       { mode: 'incremental', basis: ['skip', 'g-producer', 'context-use'] },
     ]);
 
-    const absent = {
-      id: 'empty',
-      work: 'command',
-      layer: 'analysis-snapshot',
-      stage: 'lookup',
-      outcome: 'absent',
-      causes: [{ code: 'no-index' }],
-    } as const;
+    const emptyLookup = absent('empty', 'no-index');
     expect(
-      summarizeProfile({
-        ...input,
-        decisions: [disk, prior, absent, { ...skip, basis: [absent.id] }],
-      }).mode,
+      modeOf(input, {
+        decisions: [
+          snapshotDisk,
+          prior,
+          emptyLookup,
+          { ...skip, basis: [emptyLookup.id] },
+        ],
+      }),
     ).toBe('cold');
-    for (const cachePolicy of ['forced', 'disabled'])
+    for (const cachePolicy of ['forced', 'disabled']) {
       expect(
-        summarizeProfile({
-          ...input,
+        modeOf(input, {
           cachePolicy,
           decisions: [{ ...skip, basis: undefined }],
-        }).mode,
+        }),
       ).toBe('cold');
+    }
   });
 
   it('classifies current graph preparation from semantic context reuse and Program work', () => {
-    const candidate = {
-      id: 'candidate-program',
-      parent: 'g-producer',
-      op: 'native-program-create',
-      scope: ['context', 'candidate'],
-      end: 'computed',
-      time: [1, 2],
-    } as const;
-    const input: Parameters<typeof summarizeProfile>[0] = {
-      ...empty,
+    const candidate = work(
+      'candidate-program',
+      ['context', 'candidate'],
+      'native-program-create',
+      'computed',
+      [1, 2],
+      { parent: 'g-producer' },
+    );
+    const input = createInput({
       graphs: [graph('g', 'computed')],
       work: [producer('g', 'computed'), candidate],
       projects: [{ id: 'a', path: 'tsconfig.json' }],
       contexts: [
-        {
-          id: 'candidate',
+        contextRecord('candidate', {
           project: 'a',
           providerRun: 'initial',
-          checker: 'tsc',
           provider: 'typescript',
           role: 'declaration-candidate',
-        },
+        }),
       ],
       decisions: [
-        {
-          id: 'disk',
-          work: 'command',
-          layer: 'analysis-snapshot',
-          stage: 'adoption',
-          outcome: 'adopted',
-          origin: 'prior-disk',
-        },
-        {
-          id: 'context',
-          work: 'g-producer',
-          layer: 'native-context',
-          stage: 'adoption',
-          outcome: 'adopted',
-          origin: 'prior-disk',
+        snapshotDisk,
+        adopted('context', 'g-producer', 'native-context', {
           subject: 'tsconfig.json',
-        },
+        }),
       ],
-    };
+    });
     const warm = summarizeProfile(input);
     expect(warm.mode).toBe('warm');
     expect(warm.projectRows[0]).toMatchObject({
@@ -534,140 +531,100 @@ describe('analysis observability evidence', () => {
         ...input,
         work: [
           producer('g', 'computed'),
-          { ...candidate, end: 'failed', reason: 'compiler-failed' },
+          failed(
+            'candidate-program',
+            ['context', 'candidate'],
+            'native-program-create',
+            [1, 2],
+            'compiler-failed',
+            { parent: 'g-producer' },
+          ),
         ],
       }).projectRows[0]?.state,
     ).toBe('failed');
     expect(
-      summarizeProfile({
-        ...input,
+      modeOf(input, {
         work: [
           producer('g', 'computed'),
-          { ...candidate, scope: ['project', 'a'] },
+          { ...candidate, scope: ['project', 'a'] as const },
         ],
-      }).mode,
+      }),
     ).toBe('incremental');
-    expect(
-      summarizeProfile({ ...input, decisions: [input.decisions[0]!] }).mode,
-    ).toBe('unavailable');
+    expect(modeOf(input, { decisions: [snapshotDisk] })).toBe('unavailable');
   });
 
   it('classifies a complete context rebuild after prior snapshot admission', () => {
-    const input: Parameters<typeof summarizeProfile>[0] = {
-      ...empty,
+    const input = createInput({
       graphs: [graph('g', 'computed')],
       work: [
         producer('g', 'computed'),
-        {
-          id: 'current-program',
-          parent: 'g-producer',
-          op: 'native-program-create',
-          scope: ['project', 'a'],
-          end: 'computed',
-          time: [1, 2],
-        },
+        work(
+          'current-program',
+          ['project', 'a'],
+          'native-program-create',
+          'computed',
+          [1, 2],
+          { parent: 'g-producer' },
+        ),
       ],
       decisions: [
-        {
-          id: 'snapshot',
-          work: 'command',
-          layer: 'analysis-snapshot',
-          stage: 'adoption',
-          outcome: 'adopted',
-          origin: 'prior-disk',
-        },
-        {
-          id: 'rebuild',
-          work: 'current-program',
-          layer: 'native-context',
-          stage: 'adoption',
-          outcome: 'not-adopted',
-          causes: [{ code: 'context-dirty' }],
-        },
+        adopted('snapshot', 'command', 'analysis-snapshot'),
+        notAdopted('rebuild', 'current-program', 'native-context', {
+          code: 'context-dirty',
+        }),
       ],
-    };
+    });
     expect(summarizeProfile(input)).toMatchObject({
       mode: 'cold',
       graphModes: [
         { mode: 'cold', basis: ['rebuild', 'g-producer', 'current-program'] },
       ],
     });
-    expect(
-      summarizeProfile({ ...input, hasOmittedSemanticAdoption: true }).mode,
-    ).toBe('unavailable');
+    expect(modeOf(input, { hasOmittedSemanticAdoption: true })).toBe(
+      'unavailable',
+    );
     expect(summarizeProfile({ ...input, dropped: 1 }).graphModes[0]?.mode).toBe(
       'unavailable',
     );
-    const reused = {
-      id: 'resolution',
-      work: 'current-program',
-      layer: 'native-resolution',
-      stage: 'adoption',
-      outcome: 'adopted',
-    } as const;
-    const earlierDisk = {
-      ...reused,
-      id: 'earlier-resolution',
-      work: 'command',
-      origin: 'prior-disk',
-    } as const;
+    const earlierDisk = adopted(
+      'earlier-resolution',
+      'command',
+      'native-resolution',
+    );
+    const resolution = (origin: AdoptionOrigin) =>
+      adopted('resolution', 'current-program', 'native-resolution', { origin });
     for (const origin of ['unknown', 'invocation-memory'] as const) {
       expect(
-        summarizeProfile({
-          ...input,
-          decisions: [...input.decisions, earlierDisk, { ...reused, origin }],
-        }).mode,
+        modeOf(input, {
+          decisions: [...input.decisions, earlierDisk, resolution(origin)],
+        }),
       ).toBe('unavailable');
     }
     expect(
-      summarizeProfile({
-        ...input,
-        decisions: [...input.decisions, { ...reused, origin: 'prior-disk' }],
-      }).mode,
+      modeOf(input, {
+        decisions: [...input.decisions, resolution('prior-disk')],
+      }),
     ).toBe('incremental');
   });
 
   it('keeps a cold invocation cold across a provider handoff from memory', () => {
-    const refreshed = {
-      id: 'handoff',
-      work: 'command',
-      layer: 'analysis-snapshot',
-      stage: 'adoption',
-      outcome: 'adopted',
-      origin: 'invocation-memory',
+    const refreshed = adopted('handoff', 'command', 'analysis-snapshot', {
       basis: ['initial-rejection'],
-    } as const;
-    const input: Parameters<typeof summarizeProfile>[0] = {
-      ...empty,
+      origin: 'invocation-memory',
+    });
+    const input = createInput({
       graphs: [graph('g', 'computed'), graph('h', 'computed')],
       work: [producer('g', 'computed'), producer('h', 'computed')],
       decisions: [
-        {
-          id: 'missing',
-          work: 'command',
-          layer: 'analysis-snapshot',
-          stage: 'lookup',
-          outcome: 'absent',
-          causes: [{ code: 'no-physical-baseline' }],
-        },
-        {
-          id: 'initial-rejection',
-          work: 'command',
-          layer: 'analysis-snapshot',
-          stage: 'adoption',
-          outcome: 'not-adopted',
-          causes: [{ decision: 'missing' }],
-        },
-        {
-          id: 'context-use',
-          work: 'h-producer',
-          layer: 'native-context',
-          stage: 'adoption',
-          outcome: 'adopted',
+        absent('missing', 'no-physical-baseline'),
+        notAdopted('initial-rejection', 'command', 'analysis-snapshot', {
+          decision: 'missing',
+        }),
+        adopted('context-use', 'h-producer', 'native-context', {
           origin: 'invocation-memory',
-        },
+        }),
       ],
-    };
+    });
     expect(
       summarizeProfile({ ...input, decisions: [...input.decisions, refreshed] })
         .graphModes,
@@ -676,20 +633,16 @@ describe('analysis observability evidence', () => {
       { mode: 'cold', basis: ['missing', 'h-producer'] },
     ]);
     expect(
-      summarizeProfile({
-        ...input,
+      modeOf(input, {
         decisions: [...input.decisions, { ...refreshed, origin: 'prior-disk' }],
-      }).mode,
+      }),
     ).toBe('unavailable');
   });
 
   it('only exposes an outer complete graph once its requested gate succeeds', () => {
-    const core = graph('g', 'computed');
-    core.prepared = [{ gate: 'core', atUs: 30 }];
-    const base = {
-      ...empty,
+    const summary = summarize({
       graphs: [
-        core,
+        graph('g', 'computed', { prepared: [{ gate: 'core', atUs: 30 }] }),
         {
           id: 'read',
           purpose: 'complete',
@@ -698,45 +651,31 @@ describe('analysis observability evidence', () => {
         },
       ],
       work: [
-        { ...producer('g', 'computed'), parent: 'request' },
-        {
-          id: 'request',
-          scope: ['graph', 'read'],
-          op: 'graph.request',
-          end: 'failed',
-          time: [0, 31],
-          reason: 'input-drift',
-        },
+        producer('g', 'computed', 'request'),
+        failed(
+          'request',
+          ['graph', 'read'],
+          'graph.request',
+          [0, 31],
+          'input-drift',
+        ),
       ],
-    } satisfies Parameters<typeof summarizeProfile>[0];
-    const summary = summarizeProfile(base);
+    });
     expect(summary.firstCompleteGraphPrepared).toBeNull();
     expect(summary.graphRows[0]?.prepared).toEqual({ gate: 'core', atUs: 30 });
   });
 
   it('retains failed program passes and measured zero for a skipped operation', () => {
     const scope = ['project', 'p'] as const;
-    const result = summarizeProfile({
-      ...empty,
+    const result = summarize({
       projects: [{ id: 'p', path: 'a.json' }],
       work: [
-        {
-          id: 'a',
-          scope,
-          op: 'native-program-create',
-          end: 'performed',
-          time: [1, 3],
+        work('a', scope, 'native-program-create', 'performed', [1, 3], {
           pass: 1,
-        },
-        {
-          id: 'b',
-          scope,
-          op: 'native-program-create',
-          end: 'failed',
-          time: [4, 5],
-          reason: 'compile',
+        }),
+        failed('b', scope, 'native-program-create', [4, 5], 'compile', {
           pass: 2,
-        },
+        }),
         {
           id: 's',
           scope,
@@ -765,103 +704,64 @@ describe('analysis observability evidence', () => {
       },
     ]);
   });
+
   it('keeps a terminal context failure at project level and separates a successful retry', () => {
-    const input: Parameters<typeof summarizeProfile>[0] = {
-      ...empty,
+    const input = createInput({
       projects: [{ id: 'p', path: 'tsconfig.json' }],
-      contexts: ['a', 'b'].map((id) => ({
-        id,
-        project: 'p',
-        providerRun: 'v',
-        provider: 'native',
-        checker: 'tsc',
-        role: 'locked',
-      })),
+      contexts: ['a', 'b'].map((id) => contextRecord(id)),
       work: [
-        {
-          id: 'old',
-          scope: ['context', 'a'],
-          op: 'semantic',
-          end: 'failed',
-          time: [1, 4],
-          reason: 'drift',
-        },
-        {
-          id: 'ok',
-          scope: ['context', 'b'],
-          op: 'semantic',
-          end: 'computed',
-          time: [4, 7],
-        },
+        failed('old', ['context', 'a'], 'semantic', [1, 4], 'drift'),
+        work('ok', ['context', 'b'], 'semantic', 'computed', [4, 7]),
       ],
-    };
-    const failed = summarizeProfile(input);
-    expect(failed.projectRows[0]).toMatchObject({
-      state: 'failed',
-      failedAttempts: 1,
-      workUnionUs: 6,
     });
-    expect(failed.contextRows.map((row) => row.state)).toEqual([
-      'failed',
-      'rebuilt',
-    ]);
-    const retried = summarizeProfile({
-      ...input,
-      links: [{ kind: 'retry-of', from: 'ok', to: 'old' }],
-    });
-    expect(retried.projectRows[0]).toMatchObject({
-      state: 'rebuilt',
-      failedAttempts: 1,
-      workUnionUs: 6,
-    });
-    expect(retried.contextRows.map((row) => row.state)).toEqual([
-      'failed',
-      'rebuilt',
-    ]);
+    for (const [summary, expectedState] of [
+      [summarizeProfile(input), 'failed'],
+      [
+        summarizeProfile({
+          ...input,
+          links: [{ kind: 'retry-of', from: 'ok', to: 'old' }],
+        }),
+        'rebuilt',
+      ],
+    ] as const) {
+      expect(summary.projectRows[0]).toMatchObject({
+        state: expectedState,
+        failedAttempts: 1,
+        workUnionUs: 6,
+      });
+      expect(summary.contextRows.map((row) => row.state)).toEqual([
+        'failed',
+        'rebuilt',
+      ]);
+    }
   });
 
   it('distinguishes an observed failed wait from a graph join without a resume', () => {
-    const input: Parameters<typeof summarizeProfile>[0] = {
-      ...empty,
+    const input = createInput({
       projects: [{ id: 'p', path: 'tsconfig.json' }],
-      contexts: [
-        {
-          id: 'c',
-          project: 'p',
-          providerRun: 'v',
-          checker: 'tsc',
-          provider: 'native',
-          role: 'locked',
-        },
-      ],
+      contexts: [contextRecord('c')],
       work: [
-        {
-          id: 'producer',
-          scope: ['graph', 'g'],
-          op: 'prepare',
-          end: 'failed',
-          time: [3, 9],
-          reason: 'invalid',
-        },
-        {
-          id: 'wait',
-          scope: ['context', 'c'],
-          op: 'graph.wait.preparation',
-          end: 'failed',
-          time: [4, 10],
-          reason: 'shared-producer-failed',
-        },
-        {
-          id: 'forward',
-          parent: 'wait',
-          scope: ['graph', 'request'],
-          op: 'graph.request',
-          end: 'performed',
-          time: [4, 6],
-        },
+        failed('producer', ['graph', 'g'], 'prepare', [3, 9], 'invalid'),
+        failed(
+          'wait',
+          ['context', 'c'],
+          'graph.wait.preparation',
+          [4, 10],
+          'shared-producer-failed',
+        ),
+        work(
+          'forward',
+          ['graph', 'request'],
+          'graph.request',
+          'performed',
+          [4, 6],
+          {
+            parent: 'wait',
+          },
+        ),
       ],
       links: [{ kind: 'waits-for', from: 'wait', to: 'producer' }],
-    };
+    });
     expect(summarizeProfile(input).projectRows[0]).toMatchObject({
       workUnionUs: 0,
       sharedWaitUs: 6,
@@ -873,13 +773,8 @@ describe('analysis observability evidence', () => {
         { kind: 'waits-for', from: 'forward', to: 'producer' },
       ],
     });
-    expect(incomplete.contextRows[0]).toMatchObject({
-      workUnionUs: 0,
-      sharedWaitUs: null,
-    });
-    expect(incomplete.projectRows[0]).toMatchObject({
-      workUnionUs: 0,
-      sharedWaitUs: null,
-    });
+    for (const row of [incomplete.contextRows[0], incomplete.projectRows[0]]) {
+      expect(row).toMatchObject({ workUnionUs: 0, sharedWaitUs: null });
+    }
   });
 });
