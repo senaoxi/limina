@@ -37,8 +37,37 @@ const ANSI_PATTERN = new RegExp(
   'gu',
 );
 
+type CheckRunTask = LiminaCheckRunSummary['tasks'][number];
+type CheckerTargetItem = Extract<
+  NonNullable<CheckRunTask['checkItems']>[number],
+  { itemKind: 'checker-target' }
+>;
+
 function stripAnsi(value: string): string {
   return value.replaceAll(ANSI_PATTERN, '');
+}
+
+function normalizeBoxOutput(value: string): string {
+  return value.replaceAll(/\s*│\s*/gu, ' ').replaceAll(/\s+/gu, ' ');
+}
+
+function artifactNamespace(rootDirectory: string) {
+  return createLiminaArtifactNamespace({
+    generation: 0,
+    rootDir: rootDirectory,
+  });
+}
+
+async function withTemporaryDirectory<T>(
+  run: (rootDirectory: string) => Promise<T>,
+  prefix = 'limina-snapshot-',
+): Promise<T> {
+  const rootDirectory = await mkdtemp(path.join(tmpdir(), prefix));
+  try {
+    return await run(rootDirectory);
+  } finally {
+    await rm(rootDirectory, { force: true, recursive: true });
+  }
 }
 
 function createSnapshot(
@@ -54,7 +83,8 @@ function createSnapshot(
 }
 
 function createCheckSnapshot(
-  issues: CheckIssueSnapshot['issues'],
+  issues: CheckIssueSnapshot['issues'] = [],
+  overrides: Partial<CheckIssueSnapshot> = {},
 ): CheckIssueSnapshot {
   return {
     command: 'limina check',
@@ -62,7 +92,100 @@ function createCheckSnapshot(
     issues,
     status: 'completed',
     version: CHECK_ISSUE_SNAPSHOT_VERSION,
+    ...overrides,
   };
+}
+
+function writeCheckSnapshot(
+  rootDirectory: string,
+  snapshot: CheckIssueSnapshot,
+): Promise<void> {
+  return writeCheckIssueSnapshotOnly(
+    artifactNamespace(rootDirectory),
+    snapshot,
+  );
+}
+
+async function writeRawCheckSnapshot(
+  rootDirectory: string,
+  snapshot: unknown,
+): Promise<void> {
+  const snapshotPath = getCheckIssueSnapshotPath(rootDirectory);
+  await mkdir(path.dirname(snapshotPath), { recursive: true });
+  await writeFile(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`);
+}
+
+async function expectRawCheckSnapshotRejected(
+  rootDirectory: string,
+  snapshot: unknown,
+): Promise<void> {
+  await writeRawCheckSnapshot(rootDirectory, snapshot);
+  await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
+}
+
+async function expectRejectedRawSnapshot(
+  createSnapshotInput: (rootDirectory: string) => unknown,
+): Promise<void> {
+  await withTemporaryDirectory(async (rootDirectory) => {
+    await expectRawCheckSnapshotRejected(
+      rootDirectory,
+      createSnapshotInput(rootDirectory),
+    );
+  });
+}
+
+async function expectRejectedWriterSnapshot(
+  createSnapshotInput: (rootDirectory: string) => CheckIssueSnapshot,
+  expectedError?: string,
+): Promise<void> {
+  await withTemporaryDirectory(async (rootDirectory) => {
+    const assertion = expect(
+      writeCheckSnapshot(rootDirectory, createSnapshotInput(rootDirectory)),
+    ).rejects;
+    await (expectedError
+      ? assertion.toThrow(expectedError)
+      : assertion.toThrow());
+    await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
+  });
+}
+
+function createOverriddenSourceIssueSnapshot(
+  rootDirectory: string,
+  code: string,
+  task: string,
+): CheckIssueSnapshot {
+  const issue = createLiminaCheckIssue({
+    code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
+    rootDir: rootDirectory,
+    task: 'source:check',
+  });
+  return {
+    ...createCheckSnapshot([issue]),
+    issues: [{ ...issue, code, task }],
+  } as unknown as CheckIssueSnapshot;
+}
+
+function expectContainsAll(
+  output: string,
+  expectedSnippets: readonly string[],
+): void {
+  for (const snippet of expectedSnippets) {
+    expect(output).toContain(snippet);
+  }
+}
+
+function parseJsonInventory<T>(snapshot: CheckIssueSnapshot): T {
+  return JSON.parse(
+    formatCheckIssueSnapshotInventory({ format: 'json', snapshot }),
+  ) as T;
+}
+
+function parseNdjsonInventory(
+  snapshot: CheckIssueSnapshot,
+): CheckIssueSnapshot['issues'] {
+  return formatCheckIssueSnapshotInventory({ format: 'ndjson', snapshot })
+    .split('\n')
+    .map((line) => JSON.parse(line) as CheckIssueSnapshot['issues'][number]);
 }
 
 function formatHumanInventory(options: {
@@ -104,29 +227,45 @@ function formatHumanInventory(options: {
   });
 }
 
-async function writeRawCheckSnapshot(
-  rootDirectory: string,
-  snapshot: unknown,
-): Promise<void> {
-  const snapshotPath = getCheckIssueSnapshotPath(rootDirectory);
-  await mkdir(path.dirname(snapshotPath), { recursive: true });
-  await writeFile(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`);
+function formatPlainHumanInventory(
+  options: Parameters<typeof formatHumanInventory>[0],
+): string {
+  return stripAnsi(formatHumanInventory(options));
+}
+
+function createCompletedTask(
+  overrides: Partial<CheckRunTask> = {},
+): CheckRunTask {
+  return {
+    completedAt: '2026-06-20T00:00:01.000Z',
+    durationMs: 1000,
+    generation: 0,
+    id: 'task:proof',
+    issueTask: 'proof:check',
+    kind: 'task',
+    label: 'proof:check',
+    startedAt: '2026-06-20T00:00:00.000Z',
+    state: 'passed',
+    ...overrides,
+  };
+}
+
+function createPlannedTask(
+  id: string,
+  issueTask: CheckRunTask['issueTask'],
+): CheckRunTask {
+  return {
+    generation: 0,
+    id,
+    issueTask,
+    kind: 'task',
+    label: issueTask,
+    state: 'planned',
+  };
 }
 
 function createCompletedRun(
-  tasks: LiminaCheckRunSummary['tasks'] = [
-    {
-      completedAt: '2026-06-20T00:00:01.000Z',
-      durationMs: 1000,
-      generation: 0,
-      id: 'task:proof',
-      issueTask: 'proof:check',
-      kind: 'task',
-      label: 'proof:check',
-      startedAt: '2026-06-20T00:00:00.000Z',
-      state: 'passed',
-    },
-  ],
+  tasks: LiminaCheckRunSummary['tasks'] = [createCompletedTask()],
   result: LiminaCheckRunSummary['result'] = 'passed',
 ): LiminaCheckRunSummary {
   return {
@@ -138,6 +277,14 @@ function createCompletedRun(
     startedAt: '2026-06-20T00:00:00.000Z',
     tasks,
   };
+}
+
+function buildRun(
+  base: LiminaCheckRunSummary,
+  mutate: (run: LiminaCheckRunSummary) => void,
+): LiminaCheckRunSummary {
+  mutate(base);
+  return base;
 }
 
 function createCheckerCompletedRun(): {
@@ -153,7 +300,7 @@ function createCheckerCompletedRun(): {
     ids,
     run: createCompletedRun(
       [
-        {
+        createCompletedTask({
           checkItems: [
             {
               id: ids.rootA,
@@ -178,36 +325,35 @@ function createCheckerCompletedRun(): {
               status: 'blocked',
             },
           ],
-          completedAt: '2026-06-20T00:00:01.000Z',
-          durationMs: 1000,
-          generation: 0,
           id: 'task:checker-build',
           issueTask: 'checker:build',
-          kind: 'task',
           label: 'checker:build',
-          startedAt: '2026-06-20T00:00:00.000Z',
           state: 'failed',
-        },
+        }),
       ],
       'failed',
     ),
   };
 }
 
+function getCheckerTargetItems(
+  run: LiminaCheckRunSummary,
+): CheckerTargetItem[] {
+  return (run.tasks[0]!.checkItems ?? []).filter(
+    (item): item is CheckerTargetItem => item.itemKind === 'checker-target',
+  );
+}
+
 function createBlockedRun(
   syntheticState: 'blocked' | 'skipped' = 'blocked',
 ): LiminaCheckRunSummary {
-  const failedTask = {
-    completedAt: '2026-06-20T00:00:01.000Z',
-    durationMs: 1000,
-    generation: 0,
+  const failedTask = createCompletedTask({
     id: 'task:command',
-    issueTask: 'command' as const,
-    kind: 'command' as const,
+    issueTask: 'command',
+    kind: 'command',
     label: 'failed command',
-    startedAt: '2026-06-20T00:00:00.000Z',
-    state: 'failed' as const,
-  };
+    state: 'failed',
+  });
   return {
     ...createCompletedRun(
       [
@@ -232,11 +378,7 @@ function createBlockedRun(
 
 describe('source issue snapshots', () => {
   it('keeps version 1 readable without promoting it to a check snapshot', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-
-    try {
+    await withTemporaryDirectory(async (rootDirectory) => {
       await writeSourceIssueSnapshotOnly(
         artifactNamespace(rootDirectory),
         createSnapshot([
@@ -260,35 +402,27 @@ describe('source issue snapshots', () => {
         version: SOURCE_ISSUE_SNAPSHOT_VERSION,
       });
       await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 });
 
 describe('check issue snapshots', () => {
   it('writes and reads canonical codes while preserving external rule codes', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-    const issue = createLiminaCheckIssue({
-      code: LIMINA_CHECK_ISSUE_CODES.packagePublint,
-      external: {
-        code: 'EXPORT_MISSING',
-        message: 'Package export is missing.',
-        tool: 'publint',
-      },
-      reason: 'Publint reported a package export problem.',
-      rootDir: rootDirectory,
-      task: 'package:check',
-      title: 'Publint package issue',
-    });
+    await withTemporaryDirectory(async (rootDirectory) => {
+      const issue = createLiminaCheckIssue({
+        code: LIMINA_CHECK_ISSUE_CODES.packagePublint,
+        external: {
+          code: 'EXPORT_MISSING',
+          message: 'Package export is missing.',
+          tool: 'publint',
+        },
+        reason: 'Publint reported a package export problem.',
+        rootDir: rootDirectory,
+        task: 'package:check',
+        title: 'Publint package issue',
+      });
 
-    try {
-      await writeCheckIssueSnapshotOnly(
-        artifactNamespace(rootDirectory),
-        createCheckSnapshot([issue]),
-      );
+      await writeCheckSnapshot(rootDirectory, createCheckSnapshot([issue]));
 
       await expect(
         readCheckIssueSnapshot(rootDirectory),
@@ -301,9 +435,7 @@ describe('check issue snapshots', () => {
           },
         ],
       });
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 
   it.each([
@@ -315,39 +447,24 @@ describe('check issue snapshots', () => {
   ] as const)(
     'keeps the retired $retiredCode readable',
     async ({ activeCode, retiredCode, task }) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-snapshot-'),
-      );
-      const issue = createLiminaCheckIssue({
-        code: activeCode,
-        rootDir: rootDirectory,
-        task,
-      });
+      await withTemporaryDirectory(async (rootDirectory) => {
+        const issue = createLiminaCheckIssue({
+          code: activeCode,
+          rootDir: rootDirectory,
+          task,
+        });
 
-      try {
         await writeRawCheckSnapshot(
           rootDirectory,
-          createCheckSnapshot([
-            {
-              ...issue,
-              code: retiredCode,
-            },
-          ]),
+          createCheckSnapshot([{ ...issue, code: retiredCode }]),
         );
 
         await expect(
           readCheckIssueSnapshot(rootDirectory),
         ).resolves.toMatchObject({
-          issues: [
-            {
-              code: retiredCode,
-              task,
-            },
-          ],
+          issues: [{ code: retiredCode, task }],
         });
-      } finally {
-        await rm(rootDirectory, { force: true, recursive: true });
-      }
+      });
     },
   );
 
@@ -362,25 +479,9 @@ describe('check issue snapshots', () => {
   ] as const)(
     'rejects %s codes from the current reader',
     async (_name, code, task) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-snapshot-'),
+      await expectRejectedRawSnapshot((rootDirectory) =>
+        createOverriddenSourceIssueSnapshot(rootDirectory, code, task),
       );
-      const issue = createLiminaCheckIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
-        rootDir: rootDirectory,
-        task: 'source:check',
-      });
-
-      try {
-        await writeRawCheckSnapshot(rootDirectory, {
-          ...createCheckSnapshot([issue]),
-          issues: [{ ...issue, code, task }],
-        });
-
-        await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-      } finally {
-        await rm(rootDirectory, { force: true, recursive: true });
-      }
     },
   );
 
@@ -396,71 +497,30 @@ describe('check issue snapshots', () => {
   ] as const)(
     'rejects %s codes from the current writer',
     async (_name, code, task) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-snapshot-'),
+      await expectRejectedWriterSnapshot((rootDirectory) =>
+        createOverriddenSourceIssueSnapshot(rootDirectory, code, task),
       );
-      const canonicalIssue = createLiminaCheckIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
-        rootDir: rootDirectory,
-        task: 'source:check',
-      });
-
-      try {
-        const invalidSnapshot = {
-          ...createCheckSnapshot([canonicalIssue]),
-          issues: [{ ...canonicalIssue, code, task }],
-        } as unknown as CheckIssueSnapshot;
-
-        await expect(
-          writeCheckIssueSnapshotOnly(
-            artifactNamespace(rootDirectory),
-            invalidSnapshot,
-          ),
-        ).rejects.toThrow();
-        await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-      } finally {
-        await rm(rootDirectory, { force: true, recursive: true });
-      }
     },
   );
 
   it('names the supported version when the writer rejects an old wire model', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
+    await expectRejectedWriterSnapshot(
+      () =>
+        ({
+          ...createCheckSnapshot(),
+          version: CHECK_ISSUE_SNAPSHOT_VERSION - 1,
+        }) as unknown as CheckIssueSnapshot,
+      `Invalid v${CHECK_ISSUE_SNAPSHOT_VERSION} check snapshot wire model.`,
     );
-    try {
-      const snapshot = {
-        ...createCheckSnapshot([]),
-        version: CHECK_ISSUE_SNAPSHOT_VERSION - 1,
-      } as unknown as CheckIssueSnapshot;
-      await expect(
-        writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), snapshot),
-      ).rejects.toThrow(
-        `Invalid v${CHECK_ISSUE_SNAPSHOT_VERSION} check snapshot wire model.`,
-      );
-      await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
   });
 
   it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, CHECK_ISSUE_SNAPSHOT_VERSION + 1])(
     'returns null for check snapshot version %i',
     async (version) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-snapshot-'),
-      );
-
-      try {
-        await writeRawCheckSnapshot(rootDirectory, {
-          ...createCheckSnapshot([]),
-          version,
-        });
-
-        await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-      } finally {
-        await rm(rootDirectory, { force: true, recursive: true });
-      }
+      await expectRejectedRawSnapshot(() => ({
+        ...createCheckSnapshot(),
+        version,
+      }));
     },
   );
 
@@ -488,206 +548,148 @@ describe('check issue snapshots', () => {
       },
     ],
   ] as const)('rejects current v7 completed when %s', async (_name, mutate) => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-    const run = createCompletedRun();
-    mutate(run);
-
-    try {
-      await writeRawCheckSnapshot(rootDirectory, {
-        ...createCheckSnapshot([]),
-        run,
-      });
-      await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    const run = buildRun(createCompletedRun(), mutate);
+    await expectRejectedRawSnapshot(() => createCheckSnapshot([], { run }));
   });
 
   it('accepts check-owned snapshots and rejects standalone completed snapshots', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-
-    try {
-      await writeRawCheckSnapshot(rootDirectory, {
-        ...createCheckSnapshot([]),
-        run: {
-          command: 'limina check',
-          createdAt: '2026-06-20T00:00:00.000Z',
-          result: 'not-run',
-          tasks: [
-            {
-              generation: 0,
-              id: 'task:proof',
-              issueTask: 'proof:check',
-              kind: 'task',
-              label: 'proof:check',
-              state: 'planned',
-            },
-          ],
-        },
-        status: 'not-run',
-      });
+    await withTemporaryDirectory(async (rootDirectory) => {
+      await writeRawCheckSnapshot(
+        rootDirectory,
+        createCheckSnapshot([], {
+          run: {
+            command: 'limina check',
+            createdAt: '2026-06-20T00:00:00.000Z',
+            result: 'not-run',
+            tasks: [createPlannedTask('task:proof', 'proof:check')],
+          },
+          status: 'not-run',
+        }),
+      );
       await expect(
         readCheckIssueSnapshot(rootDirectory),
       ).resolves.toMatchObject({
         run: { result: 'not-run', tasks: [{ state: 'planned' }] },
       });
 
-      await writeRawCheckSnapshot(rootDirectory, {
-        ...createCheckSnapshot([]),
-        command: 'limina source check',
-      });
-      await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-
-      await writeRawCheckSnapshot(rootDirectory, {
-        ...createCheckSnapshot([]),
-        run: {
-          command: 'limina check',
-          createdAt: '2026-06-20T00:00:00.000Z',
-          result: 'failed',
-          tasks: [
-            {
-              generation: 0,
-              id: 'legacy-v5:forged',
-              issueTask: 'proof:check',
-              kind: 'task',
-              label: 'proof:check',
-              state: 'failed',
-            },
-          ],
-        },
-      });
-      await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+      await expectRawCheckSnapshotRejected(
+        rootDirectory,
+        createCheckSnapshot([], { command: 'limina source check' }),
+      );
+      await expectRawCheckSnapshotRejected(
+        rootDirectory,
+        createCheckSnapshot([], {
+          run: {
+            command: 'limina check',
+            createdAt: '2026-06-20T00:00:00.000Z',
+            result: 'failed',
+            tasks: [
+              {
+                generation: 0,
+                id: 'legacy-v5:forged',
+                issueTask: 'proof:check',
+                kind: 'task',
+                label: 'proof:check',
+                state: 'failed',
+              },
+            ],
+          },
+        }),
+      );
+    });
   });
 
   it('rejects invalid current writer models before replacing the snapshot', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
+    const invalidRun = buildRun(createCompletedRun(), (run) => {
+      delete run.tasks[0]!.completedAt;
+    });
+    await expectRejectedWriterSnapshot(
+      () => createCheckSnapshot([], { run: invalidRun }),
+      'Invalid completed check run summary',
     );
-    const invalidRun = createCompletedRun();
-    delete invalidRun.tasks[0]!.completedAt;
-
-    try {
-      await expect(
-        writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), {
-          ...createCheckSnapshot([]),
-          run: invalidRun,
-        }),
-      ).rejects.toThrow('Invalid completed check run summary');
-      await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
   });
 
   it.each([
     [
       'passed run carries a blocker',
-      () => {
-        const run = createCompletedRun();
-        run.blockedBy = { id: run.tasks[0]!.id, label: run.tasks[0]!.label };
-        return run;
-      },
+      () =>
+        buildRun(createCompletedRun(), (run) => {
+          run.blockedBy = { id: run.tasks[0]!.id, label: run.tasks[0]!.label };
+        }),
     ],
     [
       'failed run has no failed task',
-      () => {
-        const run = createCompletedRun();
-        run.result = 'failed';
-        return run;
-      },
+      () =>
+        buildRun(createCompletedRun(), (run) => {
+          run.result = 'failed';
+        }),
     ],
     [
       'failed run contains a blocked task',
-      () => {
-        const run = createBlockedRun();
-        run.result = 'failed';
-        delete run.blockedBy;
-        return run;
-      },
+      () =>
+        buildRun(createBlockedRun(), (run) => {
+          run.result = 'failed';
+          delete run.blockedBy;
+        }),
     ],
     [
       'failed run carries a blocker',
-      () => {
-        const run = createCompletedRun();
-        run.tasks[0]!.state = 'failed';
-        run.result = 'failed';
-        run.blockedBy = { id: run.tasks[0]!.id, label: run.tasks[0]!.label };
-        return run;
-      },
+      () =>
+        buildRun(createCompletedRun(), (run) => {
+          run.tasks[0]!.state = 'failed';
+          run.result = 'failed';
+          run.blockedBy = { id: run.tasks[0]!.id, label: run.tasks[0]!.label };
+        }),
     ],
     [
       'blocked run has no synthetic task',
-      () => {
-        const run = createCompletedRun();
-        run.tasks[0]!.state = 'failed';
-        run.result = 'blocked';
-        run.blockedBy = { id: run.tasks[0]!.id, label: run.tasks[0]!.label };
-        return run;
-      },
+      () =>
+        buildRun(createCompletedRun(), (run) => {
+          run.tasks[0]!.state = 'failed';
+          run.result = 'blocked';
+          run.blockedBy = { id: run.tasks[0]!.id, label: run.tasks[0]!.label };
+        }),
     ],
     [
       'blocked run is missing run blocker',
-      () => {
-        const run = createBlockedRun('skipped');
-        delete run.blockedBy;
-        return run;
-      },
+      () =>
+        buildRun(createBlockedRun('skipped'), (run) => {
+          delete run.blockedBy;
+        }),
     ],
     [
       'run blocker is unknown',
-      () => {
-        const run = createBlockedRun();
-        run.blockedBy = { id: 'task:missing', label: 'missing' };
-        return run;
-      },
+      () =>
+        buildRun(createBlockedRun(), (run) => {
+          run.blockedBy = { id: 'task:missing', label: 'missing' };
+        }),
     ],
     [
       'run blocker label is stale',
-      () => {
-        const run = createBlockedRun();
-        run.blockedBy = { ...run.blockedBy!, label: 'wrong label' };
-        return run;
-      },
+      () =>
+        buildRun(createBlockedRun(), (run) => {
+          run.blockedBy = { ...run.blockedBy!, label: 'wrong label' };
+        }),
     ],
     [
       'task ids are duplicated',
-      () => {
-        const run = createBlockedRun();
-        run.tasks[1]!.id = run.tasks[0]!.id;
-        return run;
-      },
+      () =>
+        buildRun(createBlockedRun(), (run) => {
+          run.tasks[1]!.id = run.tasks[0]!.id;
+        }),
     ],
     [
       'task generation is invalid',
-      () => {
-        const run = createCompletedRun();
-        run.tasks[0]!.generation = -1;
-        return run;
-      },
+      () =>
+        buildRun(createCompletedRun(), (run) => {
+          run.tasks[0]!.generation = -1;
+        }),
     ],
   ] as const)(
     'rejects completed run semantics when %s',
     async (_name, createRun) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-snapshot-'),
-      );
-
-      try {
-        await writeRawCheckSnapshot(rootDirectory, {
-          ...createCheckSnapshot([]),
-          run: createRun(),
-        });
-        await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-      } finally {
-        await rm(rootDirectory, { force: true, recursive: true });
-      }
+      const run = createRun();
+      await expectRejectedRawSnapshot(() => createCheckSnapshot([], { run }));
     },
   );
 
@@ -695,44 +697,24 @@ describe('check issue snapshots', () => {
     ['passed', createCompletedRun()],
     [
       'failed',
-      (() => {
-        const run = createCompletedRun();
-        run.result = 'failed';
-        run.tasks[0]!.state = 'failed';
-        return run;
-      })(),
+      createCompletedRun([createCompletedTask({ state: 'failed' })], 'failed'),
     ],
     ['blocked', createBlockedRun()],
     ['skipped', createBlockedRun('skipped')],
   ] as const)('accepts a valid %s completed model', async (_name, run) => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-
-    try {
-      await writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), {
-        ...createCheckSnapshot([]),
-        run,
-      });
+    await withTemporaryDirectory(async (rootDirectory) => {
+      await writeCheckSnapshot(rootDirectory, createCheckSnapshot([], { run }));
       await expect(
         readCheckIssueSnapshot(rootDirectory),
       ).resolves.not.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 
   it('accepts canonical checker target roots within one task occurrence', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-    const { run } = createCheckerCompletedRun();
+    await withTemporaryDirectory(async (rootDirectory) => {
+      const { run } = createCheckerCompletedRun();
 
-    try {
-      await writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), {
-        ...createCheckSnapshot([]),
-        run,
-      });
+      await writeCheckSnapshot(rootDirectory, createCheckSnapshot([], { run }));
       await expect(
         readCheckIssueSnapshot(rootDirectory),
       ).resolves.toMatchObject({
@@ -753,156 +735,106 @@ describe('check issue snapshots', () => {
           ],
         },
       });
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 
-  it.each([
+  it.each<
+    readonly [
+      string,
+      (items: {
+        consumer: CheckerTargetItem;
+        rootA: CheckerTargetItem;
+        rootB: CheckerTargetItem;
+      }) => void,
+    ]
+  >([
     [
       'duplicate target id',
-      (run: LiminaCheckRunSummary) => {
-        const items = run.tasks[0]!.checkItems!;
-        if (
-          items[0]!.itemKind === 'checker-target' &&
-          items[1]!.itemKind === 'checker-target'
-        ) {
-          items[1]!.id = items[0]!.id;
-        }
+      ({ rootA, rootB }) => {
+        rootB.id = rootA.id;
       },
     ],
     [
       'malformed target id',
-      (run: LiminaCheckRunSummary) => {
-        const item = run.tasks[0]!.checkItems![0]!;
-        if (item.itemKind === 'checker-target') {
-          item.id = 'task:not-a-checker-id';
-        }
+      ({ rootA }) => {
+        rootA.id = 'task:not-a-checker-id';
       },
     ],
     [
       'unknown blocker',
-      (run: LiminaCheckRunSummary) => {
-        const consumer = run.tasks[0]!.checkItems![2]!;
-        if (consumer.itemKind === 'checker-target') {
-          consumer.blockedBy = [
-            { id: createCheckerTargetId(['missing']), name: 'missing' },
-          ];
-        }
+      ({ consumer }) => {
+        consumer.blockedBy = [
+          { id: createCheckerTargetId(['missing']), name: 'missing' },
+        ];
       },
     ],
     [
       'self blocker',
-      (run: LiminaCheckRunSummary) => {
-        const consumer = run.tasks[0]!.checkItems![2]!;
-        if (consumer.itemKind === 'checker-target') {
-          consumer.blockedBy = [{ id: consumer.id, name: consumer.name }];
-        }
+      ({ consumer }) => {
+        consumer.blockedBy = [{ id: consumer.id, name: consumer.name }];
       },
     ],
     [
       'passed root',
-      (run: LiminaCheckRunSummary) => {
-        run.tasks[0]!.checkItems![0]!.status = 'passed';
+      ({ rootA }) => {
+        rootA.status = 'passed';
       },
     ],
     [
       'blocked root',
-      (run: LiminaCheckRunSummary) => {
-        const items = run.tasks[0]!.checkItems!;
-        const root = items[0]!;
-        const blocker = items[1]!;
-        if (
-          !(
-            root.itemKind === 'checker-target' &&
-            blocker.itemKind === 'checker-target'
-          )
-        ) {
-          return;
-        }
-
-        root.status = 'blocked';
-        root.blockedBy = [{ id: blocker.id, name: blocker.name }];
+      ({ rootA, rootB }) => {
+        rootA.status = 'blocked';
+        rootA.blockedBy = [{ id: rootB.id, name: rootB.name }];
       },
     ],
     [
       'skipped root',
-      (run: LiminaCheckRunSummary) => {
-        run.tasks[0]!.checkItems![0]!.status = 'skipped';
+      ({ rootA }) => {
+        rootA.status = 'skipped';
       },
     ],
     [
       'blocker name mismatch',
-      (run: LiminaCheckRunSummary) => {
-        const consumer = run.tasks[0]!.checkItems![2]!;
-        if (consumer.itemKind === 'checker-target') {
-          consumer.blockedBy = [
-            { ...consumer.blockedBy![0]!, name: 'wrong name' },
-            consumer.blockedBy![1]!,
-          ];
-        }
+      ({ consumer }) => {
+        consumer.blockedBy = [
+          { ...consumer.blockedBy![0]!, name: 'wrong name' },
+          consumer.blockedBy![1]!,
+        ];
       },
     ],
     [
       'duplicate blocker root',
-      (run: LiminaCheckRunSummary) => {
-        const consumer = run.tasks[0]!.checkItems![2]!;
-        if (consumer.itemKind === 'checker-target') {
-          consumer.blockedBy = [
-            consumer.blockedBy![0]!,
-            consumer.blockedBy![0]!,
-          ];
-        }
+      ({ consumer }) => {
+        consumer.blockedBy = [consumer.blockedBy![0]!, consumer.blockedBy![0]!];
       },
     ],
     [
       'noncanonical blocker order',
-      (run: LiminaCheckRunSummary) => {
-        const consumer = run.tasks[0]!.checkItems![2]!;
-        if (consumer.itemKind === 'checker-target') {
-          consumer.blockedBy = consumer.blockedBy!.toReversed();
-        }
+      ({ consumer }) => {
+        consumer.blockedBy = consumer.blockedBy!.toReversed();
       },
     ],
-  ] as const)(
-    'rejects checker target relation with %s',
-    async (_name, mutate) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-snapshot-'),
-      );
-      const { run } = createCheckerCompletedRun();
-      mutate(run);
+  ])('rejects checker target relation with %s', async (_name, mutate) => {
+    const { run } = createCheckerCompletedRun();
+    const [rootA, rootB, consumer] = getCheckerTargetItems(run);
+    mutate({ consumer: consumer!, rootA: rootA!, rootB: rootB! });
 
-      try {
-        await writeRawCheckSnapshot(rootDirectory, {
-          ...createCheckSnapshot([]),
-          run,
-        });
-        await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-      } finally {
-        await rm(rootDirectory, { force: true, recursive: true });
-      }
-    },
-  );
+    await expectRejectedRawSnapshot(() => createCheckSnapshot([], { run }));
+  });
 
   it.each([45, undefined, -1, NaN, Infinity])(
     'validates optional command timing %s in the persisted checker target',
     async (commandDurationMs) => {
-      const rootDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-command-timing-'),
-      );
-      const { run } = createCheckerCompletedRun();
-      const item = run.tasks[0]!.checkItems![0]!;
-      if (item.itemKind !== 'checker-target')
-        throw new Error('Expected checker item.');
-      item.durationMs = 123;
-      item.commandDurationMs = commandDurationMs;
-      try {
+      await withTemporaryDirectory(async (rootDirectory) => {
+        const { run } = createCheckerCompletedRun();
+        const item = getCheckerTargetItems(run)[0];
+        if (!item) throw new Error('Expected checker item.');
+        item.durationMs = 123;
+        item.commandDurationMs = commandDurationMs;
+
+        const snapshotInput = createCheckSnapshot([], { run });
         if (commandDurationMs === undefined || commandDurationMs === 45) {
-          await writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), {
-            ...createCheckSnapshot([]),
-            run,
-          });
+          await writeCheckSnapshot(rootDirectory, snapshotInput);
           const snapshot = await readCheckIssueSnapshot(rootDirectory);
           expect(snapshot?.run?.tasks[0]?.checkItems?.[0]).toMatchObject({
             durationMs: 123,
@@ -910,113 +842,91 @@ describe('check issue snapshots', () => {
           });
         } else {
           await expect(
-            writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), {
-              ...createCheckSnapshot([]),
-              run,
-            }),
+            writeCheckSnapshot(rootDirectory, snapshotInput),
           ).rejects.toThrow();
         }
-      } finally {
-        await rm(rootDirectory, { recursive: true, force: true });
-      }
+      }, 'limina-command-timing-');
     },
   );
 
   it('allows the same checker target id in different execution task occurrences', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-    const repeatedId = createCheckerTargetId(['repeated']);
-    const tasks = ['task:first', 'task:second'].map((id, index) => ({
-      checkItems: [
-        {
-          id: repeatedId,
-          itemKind: 'checker-target' as const,
-          name: 'repeated target',
-          status: 'passed' as const,
-        },
-      ],
-      completedAt: `2026-06-20T00:00:0${index + 1}.000Z`,
-      durationMs: 1000,
-      generation: 0,
-      id,
-      issueTask: 'checker:build' as const,
-      kind: 'task' as const,
-      label: `checker build ${index + 1}`,
-      startedAt: `2026-06-20T00:00:0${index}.000Z`,
-      state: 'passed' as const,
-    }));
+    await withTemporaryDirectory(async (rootDirectory) => {
+      const repeatedId = createCheckerTargetId(['repeated']);
+      const tasks = ['task:first', 'task:second'].map((id, index) =>
+        createCompletedTask({
+          checkItems: [
+            {
+              id: repeatedId,
+              itemKind: 'checker-target',
+              name: 'repeated target',
+              status: 'passed',
+            },
+          ],
+          completedAt: `2026-06-20T00:00:0${index + 1}.000Z`,
+          id,
+          issueTask: 'checker:build',
+          label: `checker build ${index + 1}`,
+          startedAt: `2026-06-20T00:00:0${index}.000Z`,
+        }),
+      );
 
-    try {
-      await writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), {
-        ...createCheckSnapshot([]),
-        run: createCompletedRun(tasks),
-      });
+      await writeCheckSnapshot(
+        rootDirectory,
+        createCheckSnapshot([], { run: createCompletedRun(tasks) }),
+      );
       await expect(
         readCheckIssueSnapshot(rootDirectory),
       ).resolves.not.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 
   it('validates v11 phase items, reused checker targets, domain units, and cache publish duration', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-v11-'),
-    );
-    const reusedId = createCheckerTargetId(['reused-producer']);
-    const validRun = {
-      ...createCompletedRun([
-        {
-          checkItems: [
-            {
-              durationMs: 120,
-              itemKind: 'phase' as const,
-              name: 'prepare graph check inputs',
-              status: 'passed' as const,
-            },
-            {
-              checksPassed: 1,
-              checksTotal: 1,
-              durationMs: 1,
-              issues: 0,
-              itemKind: 'check' as const,
-              name: 'source graph routes',
-              status: 'passed' as const,
-              unit: 'projects' as const,
-            },
-            {
-              checksPassed: 0,
-              checksTotal: 0,
-              id: reusedId,
-              issues: 0,
-              itemKind: 'checker-target' as const,
-              name: 'reused tsc checker entry',
-              status: 'reused' as const,
-              unit: 'entries' as const,
-            },
-          ],
-          checksPassed: 1,
-          checksTotal: 1,
-          completedAt: '2026-06-20T00:00:01.000Z',
-          durationMs: 1000,
-          generation: 0,
-          id: 'task:v11',
-          issueTask: 'graph:check' as const,
-          kind: 'task' as const,
-          label: 'graph:check',
-          startedAt: '2026-06-20T00:00:00.000Z',
-          state: 'passed' as const,
-        },
-      ]),
-      cachePublishDurationMs: 42.5,
-    };
-
-    try {
-      await writeCheckIssueSnapshotOnly(artifactNamespace(rootDirectory), {
-        ...createCheckSnapshot([]),
-        run: validRun,
+    await withTemporaryDirectory(async (rootDirectory) => {
+      const reusedId = createCheckerTargetId(['reused-producer']);
+      const baseTask = createCompletedTask({
+        checkItems: [
+          {
+            durationMs: 120,
+            itemKind: 'phase',
+            name: 'prepare graph check inputs',
+            status: 'passed',
+          },
+          {
+            checksPassed: 1,
+            checksTotal: 1,
+            durationMs: 1,
+            issues: 0,
+            itemKind: 'check',
+            name: 'source graph routes',
+            status: 'passed',
+            unit: 'projects',
+          },
+          {
+            checksPassed: 0,
+            checksTotal: 0,
+            id: reusedId,
+            issues: 0,
+            itemKind: 'checker-target',
+            name: 'reused tsc checker entry',
+            status: 'reused',
+            unit: 'entries',
+          },
+        ],
+        checksPassed: 1,
+        checksTotal: 1,
+        id: 'task:v11',
+        issueTask: 'graph:check',
+        label: 'graph:check',
       });
+      const validRun = {
+        ...createCompletedRun([baseTask]),
+        cachePublishDurationMs: 42.5,
+      };
+
+      await writeCheckSnapshot(
+        rootDirectory,
+        createCheckSnapshot([], { run: validRun }),
+      );
       const restored = await readCheckIssueSnapshot(rootDirectory);
       expect(restored?.run?.cachePublishDurationMs).toBe(42.5);
       expect(restored?.run?.tasks[0]?.checkItems).toMatchObject([
@@ -1039,13 +949,12 @@ describe('check issue snapshots', () => {
         },
       ]);
 
-      const invalidPhaseSnapshot = {
-        ...createCheckSnapshot([]),
-        run: {
+      const invalidRuns = [
+        {
           ...validRun,
           tasks: [
             {
-              ...validRun.tasks[0]!,
+              ...baseTask,
               checkItems: [
                 {
                   checksTotal: 1,
@@ -1058,21 +967,11 @@ describe('check issue snapshots', () => {
             },
           ],
         },
-      } as unknown as CheckIssueSnapshot;
-      await expect(
-        writeCheckIssueSnapshotOnly(
-          artifactNamespace(rootDirectory),
-          invalidPhaseSnapshot,
-        ),
-      ).rejects.toThrow();
-
-      const invalidUnitSnapshot = {
-        ...createCheckSnapshot([]),
-        run: {
+        {
           ...validRun,
           tasks: [
             {
-              ...validRun.tasks[0]!,
+              ...baseTask,
               checkItems: [
                 {
                   checksPassed: 1,
@@ -1087,67 +986,38 @@ describe('check issue snapshots', () => {
             },
           ],
         },
-      } as unknown as CheckIssueSnapshot;
-      await expect(
-        writeCheckIssueSnapshotOnly(
-          artifactNamespace(rootDirectory),
-          invalidUnitSnapshot,
-        ),
-      ).rejects.toThrow();
+        { ...validRun, cachePublishDurationMs: -1 },
+      ];
 
-      const invalidCachePublishSnapshot = {
-        ...createCheckSnapshot([]),
-        run: {
-          ...validRun,
-          cachePublishDurationMs: -1,
-        },
-      } as unknown as CheckIssueSnapshot;
-      await expect(
-        writeCheckIssueSnapshotOnly(
-          artifactNamespace(rootDirectory),
-          invalidCachePublishSnapshot,
-        ),
-      ).rejects.toThrow();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+      for (const invalidRun of invalidRuns) {
+        await expect(
+          writeCheckSnapshot(rootDirectory, {
+            ...createCheckSnapshot(),
+            run: invalidRun,
+          } as unknown as CheckIssueSnapshot),
+        ).rejects.toThrow();
+      }
+    }, 'limina-snapshot-v11-');
   });
 
   it('keeps task ids and checker target ids in separate identity spaces', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
     const { ids, run } = createCheckerCompletedRun();
     run.tasks[0]!.id = ids.rootA;
 
-    try {
-      await writeRawCheckSnapshot(rootDirectory, {
-        ...createCheckSnapshot([]),
-        run,
-      });
-      await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    await expectRejectedRawSnapshot(() => createCheckSnapshot([], { run }));
   });
 
   it('normalizes builder paths, derives scope, and creates stable ids', () => {
-    const issue = createLiminaCheckIssue({
+    const issueInput = {
       code: 'LIMINA_GRAPH_REFERENCE_MISSING',
       filePath: '/repo/packages/app/src/index.ts:12:3',
       reason: 'missing ref',
       rootDir: '/repo',
       task: 'graph:check',
       title: 'Missing project reference',
-    });
-    const sameIssue = createLiminaCheckIssue({
-      code: 'LIMINA_GRAPH_REFERENCE_MISSING',
-      filePath: '/repo/packages/app/src/index.ts:12:3',
-      reason: 'missing ref',
-      rootDir: '/repo',
-      task: 'graph:check',
-      title: 'Missing project reference',
-    });
+    } as const;
+    const issue = createLiminaCheckIssue(issueInput);
+    const sameIssue = createLiminaCheckIssue(issueInput);
 
     expect(issue.filePath).toBe('packages/app/src/index.ts');
     expect(issue.scope).toBe('packages/app/src');
@@ -1156,46 +1026,38 @@ describe('check issue snapshots', () => {
   });
 
   it('returns null for missing and corrupt check snapshots', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-
-    try {
+    await withTemporaryDirectory(async (rootDirectory) => {
       await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
 
       const snapshotPath = getCheckIssueSnapshotPath(rootDirectory);
       await mkdir(path.dirname(snapshotPath), { recursive: true });
       await writeFile(snapshotPath, '{not valid json\n');
       await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 
   it('preserves run metadata and existing issues across append and complete writes', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-snapshot-'),
-    );
-    const firstIssue = createLiminaCheckIssue({
-      code: 'LIMINA_GRAPH_REFERENCE_MISSING',
-      filePath: 'packages/app/src/index.ts',
-      reason: 'missing ref',
-      rootDir: rootDirectory,
-      task: 'graph:check',
-      title: 'Missing project reference',
-    });
-    const secondIssue = createLiminaCheckIssue({
-      code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
-      filePath: 'packages/app/src/internal.ts',
-      reason: 'not covered',
-      rootDir: rootDirectory,
-      task: 'proof:check',
-      title: 'Uncovered source file',
-    });
+    await withTemporaryDirectory(async (rootDirectory) => {
+      const namespace = artifactNamespace(rootDirectory);
+      const firstIssue = createLiminaCheckIssue({
+        code: 'LIMINA_GRAPH_REFERENCE_MISSING',
+        filePath: 'packages/app/src/index.ts',
+        reason: 'missing ref',
+        rootDir: rootDirectory,
+        task: 'graph:check',
+        title: 'Missing project reference',
+      });
+      const secondIssue = createLiminaCheckIssue({
+        code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
+        filePath: 'packages/app/src/internal.ts',
+        reason: 'not covered',
+        rootDir: rootDirectory,
+        task: 'proof:check',
+        title: 'Uncovered source file',
+      });
 
-    try {
       await writeNotRunCheckIssueSnapshot({
-        artifactNamespace: artifactNamespace(rootDirectory),
+        artifactNamespace: namespace,
         command: 'limina check',
         rootDir: rootDirectory,
         run: {
@@ -1203,57 +1065,31 @@ describe('check issue snapshots', () => {
           createdAt: '2026-06-20T00:00:00.000Z',
           result: 'not-run',
           tasks: [
-            {
-              id: 'graph',
-              generation: 0,
-              issueTask: 'graph:check',
-              kind: 'task',
-              label: 'graph:check',
-              state: 'planned',
-            },
-            {
-              id: 'proof',
-              generation: 0,
-              issueTask: 'proof:check',
-              kind: 'task',
-              label: 'proof:check',
-              state: 'planned',
-            },
+            createPlannedTask('graph', 'graph:check'),
+            createPlannedTask('proof', 'proof:check'),
           ],
         },
       });
 
       await appendCheckIssues({
-        artifactNamespace: artifactNamespace(rootDirectory),
+        artifactNamespace: namespace,
         issues: [firstIssue],
         rootDir: rootDirectory,
       });
 
       expect(await readCheckIssueSnapshot(rootDirectory)).toMatchObject({
-        issues: [
-          {
-            code: 'LIMINA_GRAPH_REFERENCE_MISSING',
-          },
-        ],
+        issues: [{ code: 'LIMINA_GRAPH_REFERENCE_MISSING' }],
         run: {
           result: 'not-run',
           tasks: [
-            {
-              kind: 'task',
-              label: 'graph:check',
-              state: 'planned',
-            },
-            {
-              kind: 'task',
-              label: 'proof:check',
-              state: 'planned',
-            },
+            { kind: 'task', label: 'graph:check', state: 'planned' },
+            { kind: 'task', label: 'proof:check', state: 'planned' },
           ],
         },
       });
 
       await completeCheckIssueSnapshot({
-        artifactNamespace: artifactNamespace(rootDirectory),
+        artifactNamespace: namespace,
         rootDir: rootDirectory,
         run: {
           blockedBy: { id: 'graph', label: 'graph:check' },
@@ -1264,17 +1100,12 @@ describe('check issue snapshots', () => {
           result: 'blocked',
           startedAt: '2026-06-20T00:00:00.000Z',
           tasks: [
-            {
-              completedAt: '2026-06-20T00:00:01.000Z',
-              durationMs: 1000,
-              generation: 0,
+            createCompletedTask({
               id: 'graph',
               issueTask: 'graph:check',
-              kind: 'task',
               label: 'graph:check',
-              startedAt: '2026-06-20T00:00:00.000Z',
               state: 'failed',
-            },
+            }),
             {
               generation: 0,
               id: 'proof',
@@ -1288,41 +1119,29 @@ describe('check issue snapshots', () => {
         },
       });
       await appendCheckIssues({
-        artifactNamespace: artifactNamespace(rootDirectory),
+        artifactNamespace: namespace,
         issues: [secondIssue],
         rootDir: rootDirectory,
       });
 
       expect(await readCheckIssueSnapshot(rootDirectory)).toMatchObject({
         issues: [
-          {
-            code: 'LIMINA_GRAPH_REFERENCE_MISSING',
-          },
-          {
-            code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
-          },
+          { code: 'LIMINA_GRAPH_REFERENCE_MISSING' },
+          { code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE' },
         ],
         run: {
           result: 'blocked',
           tasks: [
-            {
-              label: 'graph:check',
-              state: 'failed',
-            },
-            {
-              label: 'proof:check',
-              state: 'skipped',
-            },
+            { label: 'graph:check', state: 'failed' },
+            { label: 'proof:check', state: 'skipped' },
           ],
         },
       });
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 
   it('formats the default run summary across tasks', () => {
-    const output = formatHumanInventory({
+    const plainOutput = formatPlainHumanInventory({
       snapshot: createCheckSnapshot([
         {
           code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
@@ -1360,20 +1179,21 @@ describe('check issue snapshots', () => {
         },
       ]),
     });
-    const plainOutput = stripAnsi(output);
 
-    expect(plainOutput).toContain('Limina check issue summary');
-    expect(plainOutput).toContain('Status: completed');
-    expect(plainOutput).toContain('Matched: 4 / 4 issues');
-    expect(plainOutput).toContain('Issue overview:');
-    expect(plainOutput).toContain('Tasks: package:check (2)');
-    expect(plainOutput).toContain('Packages: @example/app (2)');
-    expect(plainOutput).toContain('Top rules:');
-    expect(plainOutput).toContain('2  LIMINA_PACKAGE_CHECK_FAILED');
-    expect(plainOutput).toContain('Next commands:');
-    expect(plainOutput).toContain('limina check --issues --limit 20');
-    expect(plainOutput).toContain('limina check --issues --task package:check');
-    expect(plainOutput).toContain('LIMINA_PACKAGE_CHECK_FAILED');
+    expectContainsAll(plainOutput, [
+      'Limina check issue summary',
+      'Status: completed',
+      'Matched: 4 / 4 issues',
+      'Issue overview:',
+      'Tasks: package:check (2)',
+      'Packages: @example/app (2)',
+      'Top rules:',
+      '2  LIMINA_PACKAGE_CHECK_FAILED',
+      'Next commands:',
+      'limina check --issues --limit 20',
+      'limina check --issues --task package:check',
+      'LIMINA_PACKAGE_CHECK_FAILED',
+    ]);
   });
 
   it('formats empty and filtered unified snapshots', () => {
@@ -1382,29 +1202,24 @@ describe('check issue snapshots', () => {
     );
     expect(
       formatHumanInventory({
-        snapshot: {
-          ...createCheckSnapshot([]),
-          status: 'not-run',
-        },
+        snapshot: createCheckSnapshot([], { status: 'not-run' }),
       }),
     ).toContain('No completed check issue snapshot is available');
 
-    const emptyOutput = formatHumanInventory({
-      snapshot: createCheckSnapshot([]),
+    const plainEmptyOutput = formatPlainHumanInventory({
+      snapshot: createCheckSnapshot(),
     });
-    const plainEmptyOutput = stripAnsi(emptyOutput);
+    expectContainsAll(plainEmptyOutput, [
+      'Limina check issue summary',
+      'Matched: 0 / 0 issues',
+      'Tasks: (none)',
+      'Packages: (none)',
+      'Top rules:',
+      '(none)',
+    ]);
 
-    expect(plainEmptyOutput).toContain('Limina check issue summary');
-    expect(plainEmptyOutput).toContain('Matched: 0 / 0 issues');
-    expect(plainEmptyOutput).toContain('Tasks: (none)');
-    expect(plainEmptyOutput).toContain('Packages: (none)');
-    expect(plainEmptyOutput).toContain('Top rules:');
-    expect(plainEmptyOutput).toContain('(none)');
-
-    const filteredOutput = formatHumanInventory({
-      filters: {
-        tasks: ['proof:check'],
-      },
+    const plainFilteredOutput = formatPlainHumanInventory({
+      filters: { tasks: ['proof:check'] },
       snapshot: createCheckSnapshot([
         {
           code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
@@ -1423,104 +1238,98 @@ describe('check issue snapshots', () => {
         },
       ]),
     });
-    const plainFilteredOutput = stripAnsi(filteredOutput);
 
-    expect(plainFilteredOutput).toContain('Limina check issue summary');
-    expect(plainFilteredOutput).toContain('Filters:');
-    expect(plainFilteredOutput).toContain('task: proof:check');
-    expect(plainFilteredOutput).toContain('Matched: 1 / 2 issues');
-    expect(plainFilteredOutput).toContain('Tasks: proof:check (1)');
+    expectContainsAll(plainFilteredOutput, [
+      'Limina check issue summary',
+      'Filters:',
+      'task: proof:check',
+      'Matched: 1 / 2 issues',
+      'Tasks: proof:check (1)',
+    ]);
     expect(plainFilteredOutput).not.toContain('package:check');
   });
 
   it('colors issue inventory summary titles like live check summaries', () => {
     const passedOutput = formatHumanInventory({
-      snapshot: {
-        ...createCheckSnapshot([]),
-        run: createCompletedRun(),
-      },
+      snapshot: createCheckSnapshot([], { run: createCompletedRun() }),
     });
     const failedOutput = formatHumanInventory({
-      snapshot: {
-        ...createCheckSnapshot([
+      snapshot: createCheckSnapshot(
+        [
           {
             code: 'LIMINA_SOURCE_UNCOVERED_FILE',
             reason: 'source file is not covered',
             task: 'source:check',
             title: 'Uncovered source file',
           },
-        ]),
-        run: createCompletedRun([], 'failed'),
-      },
+        ],
+        { run: createCompletedRun([], 'failed') },
+      ),
     });
 
     expect(passedOutput).toContain(
       `${ANSI_ESCAPE}[32m╭ Limina check issue summary`,
     );
-    expect(failedOutput).toContain(
+    expectContainsAll(failedOutput, [
       `${ANSI_ESCAPE}[31m╭ Limina check issue summary`,
-    );
-    expect(failedOutput).toContain(
       `${ANSI_ESCAPE}[35mIssue overview:${ANSI_ESCAPE}[0m`,
-    );
-    expect(failedOutput).toContain(
       `${ANSI_ESCAPE}[34mTop rules:${ANSI_ESCAPE}[0m`,
-    );
-    expect(failedOutput).toContain(
       `${ANSI_ESCAPE}[36mPrimary blockers:${ANSI_ESCAPE}[0m`,
-    );
-    expect(failedOutput).toContain(
       `${ANSI_ESCAPE}[36mNext commands:${ANSI_ESCAPE}[0m`,
-    );
+    ]);
   });
 
   it('omits ANSI from detailed issue inventory output when color is disabled', () => {
     const output = formatHumanInventory({
       color: false,
-      snapshot: {
-        ...createCheckSnapshot([
+      snapshot: createCheckSnapshot(
+        [
           {
             code: 'LIMINA_SOURCE_UNCOVERED_FILE',
             reason: 'source file is not covered',
             task: 'source:check',
             title: 'Uncovered source file',
           },
-        ]),
-        run: createCompletedRun([], 'failed'),
-      },
+        ],
+        { run: createCompletedRun([], 'failed') },
+      ),
       view: 'detailed',
     });
 
     expect(output).not.toMatch(ANSI_PATTERN);
-    expect(output).toContain('Limina check issue summary');
-    expect(output).toContain('Uncovered source file');
+    expectContainsAll(output, [
+      'Limina check issue summary',
+      'Uncovered source file',
+    ]);
   });
 
   it('filters internal preparation failures by graph:materialize issue task', () => {
-    const output = formatHumanInventory({
+    const snapshot = createCheckSnapshot([
+      createLiminaCheckIssue({
+        code: 'LIMINA_GRAPH_MATERIALIZE_FAILED',
+        reason: 'generated artifacts could not be written',
+        rootDir: '/repo',
+        task: 'graph:materialize',
+        title: 'Graph materialization failed',
+      }),
+      createLiminaCheckIssue({
+        code: 'LIMINA_GRAPH_PREPARE_FAILED',
+        reason: 'explicit graph prepare failed',
+        rootDir: '/repo',
+        task: 'graph:prepare',
+        title: 'Graph prepare failed',
+      }),
+    ]);
+    const plainOutput = formatPlainHumanInventory({
       filters: { tasks: ['graph:materialize'] },
-      snapshot: createCheckSnapshot([
-        createLiminaCheckIssue({
-          code: 'LIMINA_GRAPH_MATERIALIZE_FAILED',
-          reason: 'generated artifacts could not be written',
-          rootDir: '/repo',
-          task: 'graph:materialize',
-          title: 'Graph materialization failed',
-        }),
-        createLiminaCheckIssue({
-          code: 'LIMINA_GRAPH_PREPARE_FAILED',
-          reason: 'explicit graph prepare failed',
-          rootDir: '/repo',
-          task: 'graph:prepare',
-          title: 'Graph prepare failed',
-        }),
-      ]),
+      snapshot,
     });
-    const plainOutput = stripAnsi(output);
 
-    expect(plainOutput).toContain('task: graph:materialize');
-    expect(plainOutput).toContain('Matched: 1 / 2 issues');
-    expect(plainOutput).toContain('LIMINA_GRAPH_MATERIALIZE_FAILED');
+    expectContainsAll(plainOutput, [
+      'task: graph:materialize',
+      'Matched: 1 / 2 issues',
+      'LIMINA_GRAPH_MATERIALIZE_FAILED',
+    ]);
     expect(plainOutput).not.toContain('LIMINA_GRAPH_PREPARE_FAILED');
   });
 
@@ -1546,35 +1355,28 @@ describe('check issue snapshots', () => {
       verifyCommands: ['limina package check'],
     });
     const snapshot = createCheckSnapshot([issue]);
-    const details = formatHumanInventory({
-      snapshot,
-      verbose: true,
-    });
-    const json = JSON.parse(
-      formatCheckIssueSnapshotInventory({
-        format: 'json',
-        snapshot,
-      }),
-    ) as {
+    const plainDetails = formatPlainHumanInventory({ snapshot, verbose: true });
+    const json = parseJsonInventory<{
       issueCount: number;
       issues: CheckIssueSnapshot['issues'];
       overview: { issueCount: number };
       run?: CheckIssueSnapshot['run'];
       topBlockers: { code: string }[];
-    };
+    }>(snapshot);
     const ndjson = formatCheckIssueSnapshotInventory({
       format: 'ndjson',
       snapshot,
     });
-    const plainDetails = stripAnsi(details);
 
-    expect(plainDetails).toContain('Package export is invalid.');
-    expect(plainDetails).toContain('external:');
-    expect(plainDetails).toContain('code: EXPORT_MISSING');
-    expect(plainDetails).toContain('fix steps:');
-    expect(plainDetails).toContain('verify:');
-    expect(plainDetails).toContain('Fix package exports.');
-    expect(plainDetails).toContain('limina package check');
+    expectContainsAll(plainDetails, [
+      'Package export is invalid.',
+      'external:',
+      'code: EXPORT_MISSING',
+      'fix steps:',
+      'verify:',
+      'Fix package exports.',
+      'limina package check',
+    ]);
     expect(json.issueCount).toBe(1);
     expect(json.overview.issueCount).toBe(1);
     expect(json.issues[0]?.id).toBe(issue.id);
@@ -1604,11 +1406,7 @@ describe('check issue snapshots', () => {
       ndjson: string;
     } => {
       const ordered = sortCollectedIssues([
-        {
-          issues,
-          taskId: 'source',
-          taskOrder: 0,
-        },
+        { issues, taskId: 'source', taskOrder: 0 },
       ]);
       const snapshot = createCheckSnapshot(ordered);
       return {
@@ -1622,10 +1420,7 @@ describe('check issue snapshots', () => {
         ids: ordered
           .map((issue) => issue.id)
           .filter((id): id is string => id !== undefined),
-        json: formatCheckIssueSnapshotInventory({
-          format: 'json',
-          snapshot,
-        }),
+        json: formatCheckIssueSnapshotInventory({ format: 'json', snapshot }),
         ndjson: formatCheckIssueSnapshotInventory({
           format: 'ndjson',
           snapshot,
@@ -1652,21 +1447,17 @@ describe('check issue snapshots', () => {
       expect(baseline.human.indexOf('z.ts')).toBeLessThan(
         baseline.human.indexOf('ä.ts'),
       );
-      expect(
-        (
-          JSON.parse(baseline.json) as {
-            issues: CheckIssueSnapshot['issues'];
-          }
-        ).issues.map((issue) => issue.id),
-      ).toEqual(baseline.ids);
-      expect(
-        baseline.ndjson
-          .split('\n')
-          .map(
-            (line) =>
-              (JSON.parse(line) as CheckIssueSnapshot['issues'][number]).id,
-          ),
-      ).toEqual(baseline.ids);
+      const parsedJson = JSON.parse(baseline.json) as {
+        issues: CheckIssueSnapshot['issues'];
+      };
+      expect(parsedJson.issues.map((issue) => issue.id)).toEqual(baseline.ids);
+      const ndjsonIds = baseline.ndjson
+        .split('\n')
+        .map(
+          (line) =>
+            (JSON.parse(line) as CheckIssueSnapshot['issues'][number]).id,
+        );
+      expect(ndjsonIds).toEqual(baseline.ids);
     } finally {
       localeCompare.mockRestore();
     }
@@ -1685,15 +1476,10 @@ describe('check issue snapshots', () => {
       }),
     ];
     const snapshot = createCheckSnapshot(issues);
-    const json = JSON.parse(
-      formatCheckIssueSnapshotInventory({ format: 'json', snapshot }),
-    ) as { issues: CheckIssueSnapshot['issues'] };
-    const ndjson = formatCheckIssueSnapshotInventory({
-      format: 'ndjson',
+    const json = parseJsonInventory<{ issues: CheckIssueSnapshot['issues'] }>(
       snapshot,
-    })
-      .split('\n')
-      .map((line) => JSON.parse(line) as CheckIssueSnapshot['issues'][number]);
+    );
+    const ndjson = parseNdjsonInventory(snapshot);
 
     expect(json.issues.map((issue) => issue.code)).toEqual(
       issues.map((issue) => issue.code),
@@ -1736,20 +1522,12 @@ describe('check issue snapshots', () => {
       },
     ];
     const run = createCompletedRun([], 'failed');
-    const snapshot: CheckIssueSnapshot = {
-      command: 'limina check',
+    const snapshot = createCheckSnapshot(issues, {
       createdAt: '2026-07-17T00:00:00.000Z',
-      issues,
       run,
-      status: 'completed',
-      version: CHECK_ISSUE_SNAPSHOT_VERSION,
-    };
+    });
 
-    expect(
-      JSON.parse(
-        formatCheckIssueSnapshotInventory({ format: 'json', snapshot }),
-      ),
-    ).toEqual({
+    expect(parseJsonInventory(snapshot)).toEqual({
       command: 'limina check',
       createdAt: '2026-07-17T00:00:00.000Z',
       filters: {},
@@ -1812,11 +1590,7 @@ describe('check issue snapshots', () => {
       ],
       version: CHECK_ISSUE_SNAPSHOT_VERSION,
     });
-    expect(
-      formatCheckIssueSnapshotInventory({ format: 'ndjson', snapshot })
-        .split('\n')
-        .map((line) => JSON.parse(line)),
-    ).toEqual(issues);
+    expect(parseNdjsonInventory(snapshot)).toEqual(issues);
   });
 
   it('does not mutate snapshots or issue ids across human inventory views', () => {
@@ -1888,20 +1662,19 @@ describe('check issue snapshots', () => {
           limitExplicit: false,
           verbose: false,
         },
-        snapshot: {
-          ...createCheckSnapshot([issue]),
+        snapshot: createCheckSnapshot([issue], {
           command: 'recorded command --must-not-be-used-for-query-building',
-        },
+        }),
       }),
     );
-    const normalized = output
-      .replaceAll(/\s*│\s*/gu, ' ')
-      .replaceAll(/\s+/gu, ' ');
+    const normalized = normalizeBoxOutput(output);
 
-    expect(output).toContain(`Invocation: ${invocationId}`);
-    expect(output).toContain('Kind: standalone-invocation');
-    expect(output).toContain('Result: failed');
-    expect(output).toContain('Completed: 2026-07-17T00:00:01.000Z');
+    expectContainsAll(output, [
+      `Invocation: ${invocationId}`,
+      'Kind: standalone-invocation',
+      'Result: failed',
+      'Completed: 2026-07-17T00:00:01.000Z',
+    ]);
     expect(normalized).toContain(
       `limina check --issues --invocation ${invocationId}`,
     );
@@ -1934,7 +1707,7 @@ describe('check issue snapshots', () => {
         tool: 'publint',
       }),
     ]);
-    const output = formatHumanInventory({
+    const plainOutput = formatPlainHumanInventory({
       filters: {
         checkerNames: ['tsc'],
         files: ['.limina/checkers/tsc/tsconfig.json'],
@@ -1946,14 +1719,15 @@ describe('check issue snapshots', () => {
       rootDir: '/repo',
       snapshot,
     });
-    const plainOutput = stripAnsi(output);
 
-    expect(plainOutput).toContain('Limina check issue summary');
-    expect(plainOutput).toContain('Filters:');
-    expect(plainOutput).toContain('task: checker:build');
-    expect(plainOutput).toContain('Matched: 1 / 2 issues');
-    expect(plainOutput).toContain('Tasks: checker:build (1)');
-    expect(plainOutput).toContain('1  LIMINA_CHECKER_BUILD_FAILED');
+    expectContainsAll(plainOutput, [
+      'Limina check issue summary',
+      'Filters:',
+      'task: checker:build',
+      'Matched: 1 / 2 issues',
+      'Tasks: checker:build (1)',
+      '1  LIMINA_CHECKER_BUILD_FAILED',
+    ]);
     expect(plainOutput).not.toContain('@example/lib');
   });
 
@@ -1970,46 +1744,32 @@ describe('check issue snapshots', () => {
         title: 'Checker build failed',
       }),
     ]);
-    const output = stripAnsi(
-      formatHumanInventory({
-        filters: {
-          checkerNames: ['vue'],
-          packageNames: ['@example/missing'],
-          rules: ['LIMINA_GRAPH_CHECK_FAILED'],
-          tasks: ['proof:check'],
-        },
-        rootDir: '/repo',
-        snapshot,
-      }),
-    );
-    const normalizedOutput = output
-      .replaceAll(/\s*│\s*/gu, ' ')
-      .replaceAll(/\s+/gu, ' ');
+    const output = formatPlainHumanInventory({
+      filters: {
+        checkerNames: ['vue'],
+        packageNames: ['@example/missing'],
+        rules: ['LIMINA_GRAPH_CHECK_FAILED'],
+        tasks: ['proof:check'],
+      },
+      rootDir: '/repo',
+      snapshot,
+    });
+    const normalizedOutput = normalizeBoxOutput(output);
 
-    expect(output).toContain('Matched: 0 / 1 issues');
-    expect(output).not.toContain('Showing 0');
-    expect(output).toContain('Filter diagnostics:');
-    expect(output).toContain(
+    expectContainsAll(output, [
+      'Matched: 0 / 1 issues',
+      'Filter diagnostics:',
       'task "proof:check" has no issues in the last snapshot.',
-    );
-    expect(normalizedOutput).toContain('--task --help');
-    expect(output).toContain(
       'package "@example/missing" has no issues in the last snapshot.',
-    );
-    expect(normalizedOutput).toContain('--package --help');
-    expect(output).toContain(
       'Supported rule "LIMINA_GRAPH_CHECK_FAILED" is absent from the last snapshot.',
-    );
-    expect(normalizedOutput).toContain('--rule --help');
-    expect(output).toContain(
       'checker "vue" has no issues in the last snapshot.',
-    );
-    expect(normalizedOutput).toContain('--checker --help');
+    ]);
+    expect(output).not.toContain('Showing 0');
+    expectContainsAll(normalizedOutput, [
+      '--task --help',
+      '--package --help',
+      '--rule --help',
+      '--checker --help',
+    ]);
   });
 });
-function artifactNamespace(rootDirectory: string) {
-  return createLiminaArtifactNamespace({
-    generation: 0,
-    rootDir: rootDirectory,
-  });
-}

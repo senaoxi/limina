@@ -11,7 +11,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
@@ -24,31 +24,86 @@ import {
   toPortableRelativePath,
 } from './helpers/path';
 
+type PackageEntry = readonly [relativeDirectory: string, name: string];
+
+interface ValidationFixture {
+  config: ResolvedLiminaConfig;
+  path: (...segments: string[]) => string;
+  rootDir: string;
+}
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()!();
+  }
+});
+
+const emptyWorkspaceYaml = 'packages: []\n';
+const defaultConfigModule = 'export default {};\n';
+
 function json(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
+
+function privateManifest(name: string): string {
+  return json({ name, private: true });
+}
+
+function outputsTsconfig(outDirectory: string): string {
+  return json({ liminaOptions: { outputs: { outDir: outDirectory } } });
+}
+
+const privateAppFiles: Record<string, string> = {
+  'packages/app/package.json': privateManifest('@fixture/app'),
+};
+
+const overlapFixtureFiles: Record<string, string> = {
+  'packages/parent/fixture/package.json': privateManifest('@fixture/fixture'),
+  'packages/parent/fixture/pnpm-workspace.yaml': emptyWorkspaceYaml,
+  'packages/parent/package.json': privateManifest('@fixture/parent'),
+};
 
 async function writeText(filePath: string, content: string): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, content);
 }
 
-async function createFixture(files: Record<string, string> = {}): Promise<{
-  cleanup: () => Promise<void>;
-  config: ResolvedLiminaConfig;
-  path: (...segments: string[]) => string;
-  rootDir: string;
-}> {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-workspace-validation-'),
+async function writeFiles(
+  baseDirectory: string,
+  files: Record<string, string>,
+): Promise<void> {
+  for (const [relativePath, content] of Object.entries(files)) {
+    await writeText(path.join(baseDirectory, relativePath), content);
+  }
+}
+
+async function createTemporaryDirectory(prefix: string): Promise<string> {
+  const temporaryPath = await mkdtemp(path.join(tmpdir(), prefix));
+  const rootDirectory = await realpath(temporaryPath);
+  cleanups.push(() => rm(rootDirectory, { force: true, recursive: true }));
+  return rootDirectory;
+}
+
+function createGovernanceConfig(rootDirectory: string): ResolvedLiminaConfig {
+  return withFixtureGovernanceRoot({
+    configPath: path.join(rootDirectory, 'limina.config.mjs'),
+    rootDir: rootDirectory,
+  });
+}
+
+async function createFixture(
+  files: Record<string, string> = {},
+): Promise<ValidationFixture> {
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-workspace-validation-',
   );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
   const fixturePath = createFixturePathResolver(rootDirectory);
-  const allFiles = {
-    'limina.config.mjs': `export default {};
-`,
-    'package.json': json({ name: 'fixture-root', private: true }),
-    'pnpm-workspace.yaml': 'packages: []\n',
+  const allFiles: Record<string, string> = {
+    'limina.config.mjs': defaultConfigModule,
+    'package.json': privateManifest('fixture-root'),
+    'pnpm-workspace.yaml': emptyWorkspaceYaml,
     ...files,
   };
   for (const [relativePath, content] of Object.entries(allFiles)) {
@@ -56,7 +111,6 @@ async function createFixture(files: Record<string, string> = {}): Promise<{
   }
 
   return {
-    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     config: withFixtureGovernanceRoot({
       configPath: fixturePath('limina.config.mjs'),
       rootDir: rootDirectory,
@@ -66,227 +120,254 @@ async function createFixture(files: Record<string, string> = {}): Promise<{
   };
 }
 
+async function createAliasedPackageFixture(): Promise<ValidationFixture> {
+  const fixture = await createFixture({
+    'packages/real/package.json': privateManifest('@fixture/real'),
+  });
+  await symlink(fixture.path('packages/real'), fixture.path('packages/alias'));
+  return fixture;
+}
+
+async function createExcludedOverlapOutputFixture(
+  extraFiles: Record<string, string> = {},
+): Promise<ValidationFixture> {
+  const fixture = await createFixture({
+    ...overlapFixtureFiles,
+    ...extraFiles,
+  });
+  setPackageOutput(fixture.config, 'packages/parent/fixture');
+  excludeWorkspacePackages(
+    fixture.config,
+    ['packages/parent/fixture'],
+    'The nested workspace is checked separately.',
+  );
+  return fixture;
+}
+
+async function createExternalOutputContainer(prefix: string): Promise<{
+  container: string;
+  packageRoot: string;
+  repoRoot: string;
+}> {
+  const container = await createTemporaryDirectory(prefix);
+  const repoRoot = path.join(container, 'repo');
+  const packageRoot = path.join(repoRoot, 'packages/a');
+  await writeFiles(repoRoot, {
+    'limina.config.mjs': defaultConfigModule,
+    'package.json': privateManifest('@fixture/root'),
+    'packages/a/package.json': privateManifest('@fixture/a'),
+    'packages/a/tsconfig.json': outputsTsconfig('../../../artifacts/a'),
+    'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+  });
+  return { container, packageRoot, repoRoot };
+}
+
 function workspacePackage(directory: string, name: string): WorkspacePackage {
-  return {
-    directory,
-    manifest: { name, private: true },
-    name,
+  return { directory, manifest: { name, private: true }, name };
+}
+
+function validateFixture(
+  fixture: ValidationFixture,
+  packages: readonly PackageEntry[] = [['packages/app', '@fixture/app']],
+) {
+  return collectValidatedWorkspaceContext({
+    config: fixture.config,
+    rawPackages: packages.map(([relativeDirectory, name]) =>
+      workspacePackage(fixture.path(relativeDirectory), name),
+    ),
+  });
+}
+
+function setPackageOutput(
+  config: ResolvedLiminaConfig,
+  outDirectory: string,
+): void {
+  config.package = {
+    entries: [{ checks: [], name: '@fixture/output', outDir: outDirectory }],
   };
+}
+
+function excludeWorkspacePackages(
+  config: ResolvedLiminaConfig,
+  include: string[],
+  reason: string,
+): void {
+  (config.scope ??= {}).regions = {
+    exclude: [{ include, kind: 'workspace-package', reason }],
+  };
+}
+
+async function expectValidationIssue(
+  validation: Promise<unknown>,
+  issue: Record<string, unknown>,
+): Promise<void> {
+  await expect(validation).rejects.toMatchObject({
+    issues: [expect.objectContaining(issue)],
+  });
+}
+
+function expectOutputAuthority(
+  context: Awaited<ReturnType<typeof collectValidatedWorkspaceContext>>,
+  sourceConfigPath: string,
+  expected: {
+    logicalEntryKind?: string;
+    logicalMutationRoot?: string;
+    outputRoot: string;
+    trustedBaseLogicalPath: string;
+  },
+): void {
+  const capability = context.outputMutationAuthorities?.get(
+    toPortablePath(sourceConfigPath),
+  );
+
+  expect(toPortablePath(capability?.outputRoot ?? '')).toBe(
+    toPortablePath(expected.outputRoot),
+  );
+  if (expected.logicalMutationRoot !== undefined) {
+    expect(
+      toPortablePath(capability?.authority.logicalMutationRoot ?? ''),
+    ).toBe(toPortablePath(expected.logicalMutationRoot));
+  }
+  expect(
+    toPortablePath(capability?.authority.trustedBaseLogicalPath ?? ''),
+  ).toBe(toPortablePath(expected.trustedBaseLogicalPath));
+  if (expected.logicalEntryKind !== undefined) {
+    expect(capability?.authority.trustedBaseIdentity.logicalEntry.kind).toBe(
+      expected.logicalEntryKind,
+    );
+  }
 }
 
 describe('validated workspace context', () => {
   it('blocks lexical package aliases with the same canonical identity', async () => {
-    const fixture = await createFixture({
-      'packages/real/package.json': json({
-        name: '@fixture/real',
-        private: true,
-      }),
-    });
-    await symlink(
-      fixture.path('packages/real'),
-      fixture.path('packages/alias'),
-    );
+    const fixture = await createAliasedPackageFixture();
 
-    try {
-      const validation = collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/real'), '@fixture/real'),
-          workspacePackage(fixture.path('packages/alias'), '@fixture/alias'),
-        ],
-      });
-      await expect(validation).rejects.toMatchObject({
-        issues: [
-          expect.objectContaining({
-            code: 'LIMINA_WORKSPACE_PACKAGE_IDENTITY_CONFLICT',
-            filePath: 'packages/real/package.json',
-          }),
-        ],
-      });
-    } finally {
-      await fixture.cleanup();
-    }
+    await expectValidationIssue(
+      validateFixture(fixture, [
+        ['packages/real', '@fixture/real'],
+        ['packages/alias', '@fixture/alias'],
+      ]),
+      {
+        code: 'LIMINA_WORKSPACE_PACKAGE_IDENTITY_CONFLICT',
+        filePath: 'packages/real/package.json',
+      },
+    );
   });
 
   it('validates canonical identity after lexical package exclusion', async () => {
-    const fixture = await createFixture({
-      'packages/real/package.json': json({
-        name: '@fixture/real',
-        private: true,
-      }),
-    });
-    await symlink(
-      fixture.path('packages/real'),
-      fixture.path('packages/alias'),
+    const fixture = await createAliasedPackageFixture();
+    excludeWorkspacePackages(
+      fixture.config,
+      ['packages/alias'],
+      'The alias is not a separate package owner.',
     );
-    (fixture.config.scope ??= {}).regions = {
-      exclude: [
-        {
-          include: ['packages/alias'],
-          kind: 'workspace-package',
-          reason: 'The alias is not a separate package owner.',
-        },
-      ],
-    };
 
-    try {
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/real'), '@fixture/real'),
-          workspacePackage(fixture.path('packages/alias'), '@fixture/alias'),
-        ],
-      });
+    const context = await validateFixture(fixture, [
+      ['packages/real', '@fixture/real'],
+      ['packages/alias', '@fixture/alias'],
+    ]);
 
-      expect(context.rawPackages).toHaveLength(2);
-      expect(
-        context.packages.map((workspacePackage) => workspacePackage.name),
-      ).toEqual(['@fixture/real']);
-      expect(context.packageIdentities).toEqual([
-        expect.objectContaining({ displayDirectory: 'packages/real' }),
-      ]);
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(context.rawPackages).toHaveLength(2);
+    expect(context.packages.map((packageEntry) => packageEntry.name)).toEqual([
+      '@fixture/real',
+    ]);
+    expect(context.packageIdentities).toEqual([
+      expect.objectContaining({ displayDirectory: 'packages/real' }),
+    ]);
   });
 
   it('keeps config-relative parent selectors for external package exclusions', async () => {
     const fixture = await createFixture();
-    const externalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-external-package-'),
+    const externalRoot = await createTemporaryDirectory(
+      'limina-external-package-',
     );
-    const externalRoot = await realpath(externalRootTemporaryPath);
     await writeText(
       path.join(externalRoot, 'package.json'),
-      json({ name: '@fixture/external', private: true }),
+      privateManifest('@fixture/external'),
     );
-    (fixture.config.scope ??= {}).regions = {
-      exclude: [
-        {
-          include: [toPortableRelativePath(fixture.rootDir, externalRoot)],
-          kind: 'workspace-package',
-          reason: 'The external package is checked separately.',
-        },
-      ],
-    };
+    excludeWorkspacePackages(
+      fixture.config,
+      [toPortableRelativePath(fixture.rootDir, externalRoot)],
+      'The external package is checked separately.',
+    );
 
-    try {
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [workspacePackage(externalRoot, '@fixture/external')],
-      });
+    const context = await collectValidatedWorkspaceContext({
+      config: fixture.config,
+      rawPackages: [workspacePackage(externalRoot, '@fixture/external')],
+    });
 
-      expect(context.rawPackages).toHaveLength(1);
-      expect(context.packages).toEqual([]);
-    } finally {
-      await Promise.all([
-        fixture.cleanup(),
-        rm(externalRoot, { force: true, recursive: true }),
-      ]);
-    }
+    expect(context.rawPackages).toHaveLength(1);
+    expect(context.packages).toEqual([]);
   });
 
   it('uses canonical identity for owner lookup while preserving lexical package display', async () => {
     const fixture = await createFixture();
-    const physicalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-physical-package-'),
+    const physicalRoot = await createTemporaryDirectory(
+      'limina-physical-package-',
     );
-    const physicalRoot = await realpath(physicalRootTemporaryPath);
-    await writeText(
-      path.join(physicalRoot, 'package.json'),
-      json({ name: '@fixture/external', private: true }),
-    );
-    await writeText(path.join(physicalRoot, 'src/index.ts'), 'export {};\n');
+    await writeFiles(physicalRoot, {
+      'package.json': privateManifest('@fixture/external'),
+      'src/index.ts': 'export {};\n',
+    });
     await mkdir(fixture.path('packages'), { recursive: true });
     await symlink(physicalRoot, fixture.path('packages/external'));
 
-    try {
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(
-            fixture.path('packages/external'),
-            '@fixture/external',
-          ),
-        ],
-      });
-      const pathIndex = new WorkspaceRegionPathIndex(context);
+    const context = await validateFixture(fixture, [
+      ['packages/external', '@fixture/external'],
+    ]);
+    const pathIndex = new WorkspaceRegionPathIndex(context);
 
-      expect(context.packageIdentities[0]?.displayDirectory).toBe(
-        'packages/external',
-      );
-      expect(
-        pathIndex.findPackageForPath(path.join(physicalRoot, 'src/index.ts'))
-          ?.name,
-      ).toBe('@fixture/external');
-    } finally {
-      await Promise.all([
-        fixture.cleanup(),
-        rm(physicalRoot, { force: true, recursive: true }),
-      ]);
-    }
+    expect(context.packageIdentities[0]?.displayDirectory).toBe(
+      'packages/external',
+    );
+    expect(
+      pathIndex.findPackageForPath(path.join(physicalRoot, 'src/index.ts'))
+        ?.name,
+    ).toBe('@fixture/external');
   });
 
   it('memoizes projected canonical paths and positive and negative region lookups', async () => {
-    const fixture = await createFixture({
-      'packages/app/package.json': json({
-        name: '@fixture/app',
-        private: true,
-      }),
-    });
+    const fixture = await createFixture(privateAppFiles);
+    const context = await validateFixture(fixture);
+    const metrics = createTestMetricsRecorder();
+    const pathIndex = new WorkspaceRegionPathIndex(context, metrics);
+    const packageFile = fixture.path('packages/app/src/index.ts');
+    const outsideFile = path.join(fixture.rootDir, '..', 'outside.ts');
 
-    try {
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-        ],
-      });
-      const metrics = createTestMetricsRecorder();
-      const pathIndex = new WorkspaceRegionPathIndex(context, metrics);
-      const packageFile = fixture.path('packages/app/src/index.ts');
-      const outsideFile = path.join(fixture.rootDir, '..', 'outside.ts');
+    expect(pathIndex.findPackageForPath(packageFile)?.name).toBe(
+      '@fixture/app',
+    );
+    expect(pathIndex.findBoundaryForPath(packageFile)).toBeNull();
+    expect(pathIndex.findPackageForPath(packageFile)?.name).toBe(
+      '@fixture/app',
+    );
+    expect(pathIndex.findBoundaryForPath(packageFile)).toBeNull();
+    expect(pathIndex.findPackageForPath(outsideFile)).toBeNull();
+    expect(pathIndex.findPackageForPath(outsideFile)).toBeNull();
 
-      expect(pathIndex.findPackageForPath(packageFile)?.name).toBe(
-        '@fixture/app',
-      );
-      expect(pathIndex.findBoundaryForPath(packageFile)).toBeNull();
-      expect(pathIndex.findPackageForPath(packageFile)?.name).toBe(
-        '@fixture/app',
-      );
-      expect(pathIndex.findBoundaryForPath(packageFile)).toBeNull();
-      expect(pathIndex.findPackageForPath(outsideFile)).toBeNull();
-      expect(pathIndex.findPackageForPath(outsideFile)).toBeNull();
+    const snapshot = metrics.snapshot();
+    const metricCount = (name: string, kind?: string): number =>
+      snapshot.find(
+        (metric) =>
+          metric.name === name && (kind === undefined || metric.kind === kind),
+      )?.count ?? 0;
 
-      const snapshot = metrics.snapshot();
-      const metricCount = (name: string, kind?: string): number =>
-        snapshot.find(
-          (metric) =>
-            metric.name === name &&
-            (kind === undefined || metric.kind === kind),
-        )?.count ?? 0;
-
-      expect(metricCount('canonical-path')).toBe(
-        metricCount('canonical-path-cache-miss'),
-      );
-      expect(metricCount('canonical-path-cache-hit')).toBe(0);
-      expect(
-        metricCount('provider-cache-hit', 'package-boundary'),
-      ).toBeGreaterThan(0);
-      expect(metricCount('provider-cache-miss', 'package-boundary')).toBe(2);
-      expect(metricCount('workspace-negative-lookup')).toBeGreaterThan(0);
-      expect(
-        metricCount('workspace-path-classification-miss', 'package-boundary'),
-      ).toBe(2);
-      expect(
-        metricCount('workspace-path-classification-hit', 'package-boundary'),
-      ).toBe(4);
-      expect(metricCount('workspace-path-trie-segment-visit')).toBeGreaterThan(
-        2,
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(metricCount('canonical-path')).toBe(
+      metricCount('canonical-path-cache-miss'),
+    );
+    expect(metricCount('canonical-path-cache-hit')).toBe(0);
+    expect(
+      metricCount('provider-cache-hit', 'package-boundary'),
+    ).toBeGreaterThan(0);
+    expect(metricCount('provider-cache-miss', 'package-boundary')).toBe(2);
+    expect(metricCount('workspace-negative-lookup')).toBeGreaterThan(0);
+    expect(
+      metricCount('workspace-path-classification-miss', 'package-boundary'),
+    ).toBe(2);
+    expect(
+      metricCount('workspace-path-classification-hit', 'package-boundary'),
+    ).toBe(4);
+    expect(metricCount('workspace-path-trie-segment-visit')).toBeGreaterThan(2);
   });
 
   it.each([
@@ -298,224 +379,90 @@ describe('validated workspace context', () => {
   ])(
     'rejects a package output rooted at the %s',
     async (_label, outDirectory) => {
-      const fixture = await createFixture({
-        'packages/app/package.json': json({
-          name: '@fixture/app',
-          private: true,
-        }),
-      });
-      fixture.config.package = {
-        entries: [
-          { checks: [], name: '@fixture/output', outDir: outDirectory },
-        ],
-      };
+      const fixture = await createFixture(privateAppFiles);
+      setPackageOutput(fixture.config, outDirectory);
 
-      try {
-        const validation = collectValidatedWorkspaceContext({
-          config: fixture.config,
-          rawPackages: [
-            workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-          ],
-        });
-        await expect(validation).rejects.toMatchObject({
-          issues: [
-            expect.objectContaining({
-              code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
-              task: 'workspace:validate',
-            }),
-          ],
-        });
-      } finally {
-        await fixture.cleanup();
-      }
+      await expectValidationIssue(validateFixture(fixture), {
+        code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
+        task: 'workspace:validate',
+      });
     },
   );
 
   it.each(['packages/app/dist', '../shared/dist'])(
     'accepts a dedicated package artifact output at %s',
     async (outDirectory) => {
-      const fixture = await createFixture({
-        'packages/app/package.json': json({
-          name: '@fixture/app',
-          private: true,
-        }),
-      });
-      fixture.config.package = {
-        entries: [
-          { checks: [], name: '@fixture/output', outDir: outDirectory },
-        ],
-      };
+      const fixture = await createFixture(privateAppFiles);
+      setPackageOutput(fixture.config, outDirectory);
+      const context = await validateFixture(fixture);
 
-      try {
-        const context = await collectValidatedWorkspaceContext({
-          config: fixture.config,
-          rawPackages: [
-            workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-          ],
-        });
-
-        expect(context.outputRoots).toEqual([fixture.path(outDirectory)]);
-      } finally {
-        await fixture.cleanup();
-      }
+      expect(context.outputRoots).toEqual([fixture.path(outDirectory)]);
     },
   );
 
   it('allows an output at an excluded overlap boundary without an active descendant', async () => {
-    const fixture = await createFixture({
-      'packages/parent/fixture/package.json': json({
-        name: '@fixture/fixture',
-        private: true,
-      }),
-      'packages/parent/fixture/pnpm-workspace.yaml': 'packages: []\n',
-      'packages/parent/package.json': json({
-        name: '@fixture/parent',
-        private: true,
-      }),
-    });
-    fixture.config.package = {
-      entries: [
-        {
-          checks: [],
-          name: '@fixture/output',
-          outDir: 'packages/parent/fixture',
-        },
-      ],
-    };
-    (fixture.config.scope ??= {}).regions = {
-      exclude: [
-        {
-          include: ['packages/parent/fixture'],
-          kind: 'workspace-package',
-          reason: 'The nested workspace is checked separately.',
-        },
-      ],
-    };
+    const fixture = await createExcludedOverlapOutputFixture();
+    const context = await validateFixture(fixture, [
+      ['packages/parent', '@fixture/parent'],
+      ['packages/parent/fixture', '@fixture/fixture'],
+    ]);
 
-    try {
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/parent'), '@fixture/parent'),
-          workspacePackage(
-            fixture.path('packages/parent/fixture'),
-            '@fixture/fixture',
-          ),
-        ],
-      });
-
-      expect(
-        context.packages.map((workspacePackage) => workspacePackage.name),
-      ).toEqual(['@fixture/parent']);
-      expect(context.outputRoots).toEqual([
-        fixture.path('packages/parent/fixture'),
-      ]);
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(context.packages.map((packageEntry) => packageEntry.name)).toEqual([
+      '@fixture/parent',
+    ]);
+    expect(context.outputRoots).toEqual([
+      fixture.path('packages/parent/fixture'),
+    ]);
   });
 
   it('rejects an output containing an active descendant of an excluded overlap', async () => {
-    const fixture = await createFixture({
-      'packages/parent/fixture/nested/package.json': json({
-        name: '@fixture/nested',
-        private: true,
-      }),
-      'packages/parent/fixture/package.json': json({
-        name: '@fixture/fixture',
-        private: true,
-      }),
-      'packages/parent/fixture/pnpm-workspace.yaml': 'packages: []\n',
-      'packages/parent/package.json': json({
-        name: '@fixture/parent',
-        private: true,
-      }),
+    const fixture = await createExcludedOverlapOutputFixture({
+      'packages/parent/fixture/nested/package.json':
+        privateManifest('@fixture/nested'),
     });
-    fixture.config.package = {
-      entries: [
-        {
-          checks: [],
-          name: '@fixture/output',
-          outDir: 'packages/parent/fixture',
-        },
-      ],
-    };
-    (fixture.config.scope ??= {}).regions = {
-      exclude: [
-        {
-          include: ['packages/parent/fixture'],
-          kind: 'workspace-package',
-          reason: 'The nested workspace is checked separately.',
-        },
-      ],
-    };
 
-    try {
-      const validation = collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/parent'), '@fixture/parent'),
-          workspacePackage(
-            fixture.path('packages/parent/fixture'),
-            '@fixture/fixture',
-          ),
-          workspacePackage(
-            fixture.path('packages/parent/fixture/nested'),
-            '@fixture/nested',
-          ),
-        ],
-      });
-      await expect(validation).rejects.toMatchObject({
-        issues: [
-          expect.objectContaining({
-            code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
-            reason:
-              'The output root equals or contains an activated package root.',
-          }),
-        ],
-      });
-    } finally {
-      await fixture.cleanup();
-    }
+    await expectValidationIssue(
+      validateFixture(fixture, [
+        ['packages/parent', '@fixture/parent'],
+        ['packages/parent/fixture', '@fixture/fixture'],
+        ['packages/parent/fixture/nested', '@fixture/nested'],
+      ]),
+      {
+        code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
+        reason: 'The output root equals or contains an activated package root.',
+      },
+    );
   });
 
   it.each([
     ['package.json', { name: 'nested' }, 'package-scope'],
     ['package.json', { workspaces: [] }, 'workspace-root'],
-    ['pnpm-workspace.yaml', 'packages: []\n', 'workspace-root'],
+    ['pnpm-workspace.yaml', emptyWorkspaceYaml, 'workspace-root'],
   ])('retains the boundary of linked %s (%j)', async (name, data, kind) => {
     const fixture = await createFixture({
       'descriptor-data': typeof data === 'string' ? data : json(data),
-      'packages/app/package.json': json({ name: '@fixture/app' }),
-      'packages/app/nested/value.ts': 'export const value = 1;',
       'packages/app/nested/tsconfig.json': json({ files: ['value.ts'] }),
+      'packages/app/nested/value.ts': 'export const value = 1;',
+      'packages/app/package.json': json({ name: '@fixture/app' }),
     });
-    try {
-      await symlink(
-        fixture.path('descriptor-data'),
-        fixture.path('packages/app/nested', name),
-      );
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-        ],
-      });
-      expect(context.boundaries).toEqual([
-        expect.objectContaining({
-          kind,
-          rootDir: fixture.path('packages/app/nested'),
-        }),
-      ]);
-      expect(context.sourceConfigPaths).toEqual([]);
-      expect(
-        new WorkspaceRegionPathIndex(context).classifyPath(
-          fixture.path('packages/app/nested/value.ts'),
-        ),
-      ).toMatchObject({ package: null, boundary: { kind } });
-    } finally {
-      await fixture.cleanup();
-    }
+    await symlink(
+      fixture.path('descriptor-data'),
+      fixture.path('packages/app/nested', name),
+    );
+    const context = await validateFixture(fixture);
+
+    expect(context.boundaries).toEqual([
+      expect.objectContaining({
+        kind,
+        rootDir: fixture.path('packages/app/nested'),
+      }),
+    ]);
+    expect(context.sourceConfigPaths).toEqual([]);
+    expect(
+      new WorkspaceRegionPathIndex(context).classifyPath(
+        fixture.path('packages/app/nested/value.ts'),
+      ),
+    ).toMatchObject({ boundary: { kind }, package: null });
   });
 
   it('does not admit linked configs or traverse directory aliases', async () => {
@@ -525,506 +472,235 @@ describe('validated workspace context', () => {
       'packages/app/package.json': json({ name: '@fixture/app' }),
       'packages/app/value.ts': 'export const value = 1;',
     });
-    try {
-      await symlink(
-        fixture.path('config-data'),
-        fixture.path('packages/app/tsconfig.json'),
-      );
-      await symlink(
-        fixture.path('outside'),
-        fixture.path('packages/app/alias'),
-        'dir',
-      );
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-        ],
-      });
-      expect(context.sourceConfigPaths).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
+    await symlink(
+      fixture.path('config-data'),
+      fixture.path('packages/app/tsconfig.json'),
+    );
+    await symlink(
+      fixture.path('outside'),
+      fixture.path('packages/app/alias'),
+      'dir',
+    );
+    const context = await validateFixture(fixture);
+
+    expect(context.sourceConfigPaths).toEqual([]);
   });
 
   it.each(['missing', 'directory'])(
     'rejects a descriptor linked to a %s target',
     async (target) => {
       const fixture = await createFixture({
-        'packages/app/package.json': json({ name: '@fixture/app' }),
         'packages/app/nested/value.ts': 'export const value = 1;',
+        'packages/app/package.json': json({ name: '@fixture/app' }),
       });
-      try {
-        await symlink(
-          fixture.path(target === 'missing' ? 'missing' : 'packages/app'),
-          fixture.path('packages/app/nested/package.json'),
-        );
-        const validation = collectValidatedWorkspaceContext({
-          config: fixture.config,
-          rawPackages: [
-            workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-          ],
-        });
-        await expect(validation).rejects.toThrow();
-      } finally {
-        await fixture.cleanup();
-      }
+      await symlink(
+        fixture.path(target === 'missing' ? 'missing' : 'packages/app'),
+        fixture.path('packages/app/nested/package.json'),
+      );
+
+      await expect(validateFixture(fixture)).rejects.toThrow();
     },
   );
 
   it('never reads tsconfig output declarations behind a nested workspace boundary', async () => {
     const fixture = await createFixture({
-      'packages/app/fixture/pnpm-workspace.yaml': 'packages: []\n',
-      'packages/app/fixture/tsconfig.json': json({
-        liminaOptions: { outputs: { outDir: '../../..' } },
-      }),
-      'packages/app/package.json': json({
-        name: '@fixture/app',
-        private: true,
-      }),
+      ...privateAppFiles,
+      'packages/app/fixture/pnpm-workspace.yaml': emptyWorkspaceYaml,
+      'packages/app/fixture/tsconfig.json': outputsTsconfig('../../..'),
     });
+    const context = await validateFixture(fixture);
 
-    try {
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-        ],
-      });
-
-      expect(context.sourceConfigPaths).toEqual([]);
-      expect(context.boundaries).toEqual([
-        expect.objectContaining({
-          kind: 'workspace-root',
-          rootDir: fixture.path('packages/app/fixture'),
-        }),
-      ]);
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(context.sourceConfigPaths).toEqual([]);
+    expect(context.boundaries).toEqual([
+      expect.objectContaining({
+        kind: 'workspace-root',
+        rootDir: fixture.path('packages/app/fixture'),
+      }),
+    ]);
   });
 
   it('never reads tsconfig output declarations inside unconditional package output', async () => {
     const fixture = await createFixture({
-      'packages/app/generated/tsconfig.json': json({
-        liminaOptions: { outputs: { outDir: '../../..' } },
-      }),
-      'packages/app/package.json': json({
-        name: '@fixture/app',
-        private: true,
-      }),
+      ...privateAppFiles,
+      'packages/app/generated/tsconfig.json': outputsTsconfig('../../..'),
     });
-    fixture.config.package = {
-      entries: [
-        {
-          checks: [],
-          name: '@fixture/output',
-          outDir: 'packages/app/generated',
-        },
-      ],
-    };
+    setPackageOutput(fixture.config, 'packages/app/generated');
+    const context = await validateFixture(fixture);
 
-    try {
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-        ],
-      });
-
-      expect(context.sourceConfigPaths).toEqual([]);
-      expect(context.outputRoots).toEqual([
-        fixture.path('packages/app/generated'),
-      ]);
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(context.sourceConfigPaths).toEqual([]);
+    expect(context.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
   });
 
   it('excludes package descriptors when their link or target is inside an output', async () => {
     const fixture = await createFixture({
-      'packages/app/package.json': json({ name: '@fixture/app' }),
-      'packages/app/tsconfig.json': json({
-        liminaOptions: { outputs: { outDir: './dist' } },
-      }),
-      'packages/app/dist/..artifacts/manifest': json({ name: 'generated' }),
       'packages/app/dist-next/manifest': json({ name: 'source' }),
       'packages/app/dist-other/package.json': json({ name: 'sibling' }),
+      'packages/app/dist/..artifacts/manifest': json({ name: 'generated' }),
+      'packages/app/package.json': json({ name: '@fixture/app' }),
+      'packages/app/tsconfig.json': outputsTsconfig('./dist'),
     });
-    try {
-      const generated = fixture.path('packages/app/dist/..artifacts/manifest');
-      const source = fixture.path('packages/app/dist-next/manifest');
-      await symlink(source, fixture.path('packages/app/dist/package.json'));
-      await symlink(
-        generated,
-        fixture.path('packages/app/dist-next/package.json'),
-      );
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-        ],
-      });
-      expect(context.boundaries.map((boundary) => boundary.rootDir)).toEqual([
-        fixture.path('packages/app/dist-other'),
-      ]);
-    } finally {
-      await fixture.cleanup();
-    }
+    await symlink(
+      fixture.path('packages/app/dist-next/manifest'),
+      fixture.path('packages/app/dist/package.json'),
+    );
+    await symlink(
+      fixture.path('packages/app/dist/..artifacts/manifest'),
+      fixture.path('packages/app/dist-next/package.json'),
+    );
+    const context = await validateFixture(fixture);
+
+    expect(context.boundaries.map((boundary) => boundary.rootDir)).toEqual([
+      fixture.path('packages/app/dist-other'),
+    ]);
   });
 
   it('rejects a mechanically discovered output parent symlink', async () => {
     const fixture = await createFixture();
-    const physicalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-output-physical-package-'),
+    const physicalRoot = await createTemporaryDirectory(
+      'limina-output-physical-package-',
     );
-    const physicalRoot = await realpath(physicalRootTemporaryPath);
-    await writeText(
-      path.join(physicalRoot, 'package.json'),
-      json({ name: '@fixture/external', private: true }),
-    );
-    await writeText(
-      path.join(physicalRoot, 'generated/tsconfig.json'),
-      json({ compilerOptions: { noEmit: true } }),
-    );
+    await writeFiles(physicalRoot, {
+      'generated/tsconfig.json': json({ compilerOptions: { noEmit: true } }),
+      'package.json': privateManifest('@fixture/external'),
+    });
     await symlink(physicalRoot, fixture.path('alias'));
-    fixture.config.package = {
-      entries: [
-        {
-          checks: [],
-          name: '@fixture/output',
-          outDir: 'alias/generated',
-        },
-      ],
-    };
+    setPackageOutput(fixture.config, 'alias/generated');
 
-    try {
-      await expect(
-        collectValidatedWorkspaceContext({
-          config: fixture.config,
-          rawPackages: [workspacePackage(physicalRoot, '@fixture/external')],
-        }),
-      ).rejects.toMatchObject({
-        issues: [
-          expect.objectContaining({
-            code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
-          }),
-        ],
-      });
-    } finally {
-      await Promise.all([
-        fixture.cleanup(),
-        rm(physicalRoot, { force: true, recursive: true }),
-      ]);
-    }
+    await expectValidationIssue(
+      collectValidatedWorkspaceContext({
+        config: fixture.config,
+        rawPackages: [workspacePackage(physicalRoot, '@fixture/external')],
+      }),
+      { code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID' },
+    );
   });
 
   it('authenticates a package-local output through a symlinked workspace root', async () => {
-    const containerTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-symlinked-workspace-'),
+    const container = await createTemporaryDirectory(
+      'limina-symlinked-workspace-',
     );
-    const container = await realpath(containerTemporaryPath);
     const physicalRoot = path.join(container, 'workspace');
     const logicalRoot = path.join(container, 'workspace-link');
-    await writeText(
-      path.join(physicalRoot, 'package.json'),
-      json({ name: '@fixture/root', private: true }),
-    );
-    await writeText(
-      path.join(physicalRoot, 'pnpm-workspace.yaml'),
-      'packages: []\n',
-    );
-    await writeText(
-      path.join(physicalRoot, 'limina.config.mjs'),
-      `export default {};
-`,
-    );
-    await writeText(
-      path.join(physicalRoot, 'tsconfig.json'),
-      json({ liminaOptions: { outputs: { outDir: './dist' } } }),
-    );
+    await writeFiles(physicalRoot, {
+      'limina.config.mjs': defaultConfigModule,
+      'package.json': privateManifest('@fixture/root'),
+      'pnpm-workspace.yaml': emptyWorkspaceYaml,
+      'tsconfig.json': outputsTsconfig('./dist'),
+    });
     await symlink(physicalRoot, logicalRoot);
 
-    try {
-      const sourceConfigPath = path.join(logicalRoot, 'tsconfig.json');
-      const context = await collectValidatedWorkspaceContext({
-        config: withFixtureGovernanceRoot({
-          configPath: path.join(logicalRoot, 'limina.config.mjs'),
-          rootDir: logicalRoot,
-        }),
-        rawPackages: [workspacePackage(logicalRoot, '@fixture/root')],
-      });
-      const capability = context.outputMutationAuthorities?.get(
-        toPortablePath(sourceConfigPath),
-      );
+    const context = await collectValidatedWorkspaceContext({
+      config: createGovernanceConfig(logicalRoot),
+      rawPackages: [workspacePackage(logicalRoot, '@fixture/root')],
+    });
 
-      expect(toPortablePath(capability?.outputRoot ?? '')).toBe(
-        toPortablePath(path.join(logicalRoot, 'dist')),
-      );
-      expect(
-        toPortablePath(capability?.authority.trustedBaseLogicalPath ?? ''),
-      ).toBe(toPortablePath(logicalRoot));
-      expect(capability?.authority.trustedBaseIdentity.logicalEntry.kind).toBe(
-        'symlink',
-      );
-    } finally {
-      await rm(container, { force: true, recursive: true });
-    }
+    expectOutputAuthority(context, path.join(logicalRoot, 'tsconfig.json'), {
+      logicalEntryKind: 'symlink',
+      outputRoot: path.join(logicalRoot, 'dist'),
+      trustedBaseLogicalPath: logicalRoot,
+    });
   });
 
   it('authenticates output below a symlinked activated package root', async () => {
     const fixture = await createFixture();
     const physicalPackage = fixture.path('physical/app');
     const logicalPackage = fixture.path('packages/app');
-    await writeText(
-      path.join(physicalPackage, 'package.json'),
-      json({ name: '@fixture/app', private: true }),
-    );
-    await writeText(
-      path.join(physicalPackage, 'tsconfig.json'),
-      json({ liminaOptions: { outputs: { outDir: './dist' } } }),
-    );
+    await writeFiles(physicalPackage, {
+      'package.json': privateManifest('@fixture/app'),
+      'tsconfig.json': outputsTsconfig('./dist'),
+    });
     await mkdir(path.dirname(logicalPackage), { recursive: true });
     await symlink(physicalPackage, logicalPackage);
 
-    try {
-      const sourceConfigPath = path.join(logicalPackage, 'tsconfig.json');
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [workspacePackage(logicalPackage, '@fixture/app')],
-      });
-      const capability = context.outputMutationAuthorities?.get(
-        toPortablePath(sourceConfigPath),
-      );
+    const context = await validateFixture(fixture);
 
-      expect(toPortablePath(capability?.outputRoot ?? '')).toBe(
-        toPortablePath(path.join(logicalPackage, 'dist')),
-      );
-      expect(
-        toPortablePath(capability?.authority.trustedBaseLogicalPath ?? ''),
-      ).toBe(toPortablePath(logicalPackage));
-      expect(capability?.authority.trustedBaseIdentity.logicalEntry.kind).toBe(
-        'symlink',
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+    expectOutputAuthority(context, path.join(logicalPackage, 'tsconfig.json'), {
+      logicalEntryKind: 'symlink',
+      outputRoot: path.join(logicalPackage, 'dist'),
+      trustedBaseLogicalPath: logicalPackage,
+    });
   });
 
   it('signs an exact authority for a missing external output under ordinary parents', async () => {
-    const containerTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-external-output-'),
-    );
-    const container = await realpath(containerTemporaryPath);
-    const repoRoot = path.join(container, 'repo');
-    const packageRoot = path.join(repoRoot, 'packages/a');
-    await writeText(
-      path.join(repoRoot, 'package.json'),
-      json({ name: '@fixture/root', private: true }),
-    );
-    await writeText(
-      path.join(repoRoot, 'pnpm-workspace.yaml'),
-      'packages:\n  - packages/*\n',
-    );
-    await writeText(
-      path.join(repoRoot, 'limina.config.mjs'),
-      `export default {};
-`,
-    );
-    await writeText(
-      path.join(packageRoot, 'package.json'),
-      json({ name: '@fixture/a', private: true }),
-    );
-    await writeText(
-      path.join(packageRoot, 'tsconfig.json'),
-      json({
-        liminaOptions: { outputs: { outDir: '../../../artifacts/a' } },
-      }),
-    );
+    const { container, packageRoot, repoRoot } =
+      await createExternalOutputContainer('limina-external-output-');
+    const outputRoot = path.join(container, 'artifacts/a');
+    const context = await collectValidatedWorkspaceContext({
+      config: createGovernanceConfig(repoRoot),
+      rawPackages: [workspacePackage(packageRoot, '@fixture/a')],
+    });
 
-    try {
-      const sourceConfigPath = path.join(packageRoot, 'tsconfig.json');
-      const outputRoot = path.join(container, 'artifacts/a');
-      const context = await collectValidatedWorkspaceContext({
-        config: withFixtureGovernanceRoot({
-          configPath: path.join(repoRoot, 'limina.config.mjs'),
-          rootDir: repoRoot,
-        }),
-        rawPackages: [workspacePackage(packageRoot, '@fixture/a')],
-      });
-      const capability = context.outputMutationAuthorities?.get(
-        toPortablePath(sourceConfigPath),
-      );
-
-      expect(toPortablePath(capability?.outputRoot ?? '')).toBe(
-        toPortablePath(outputRoot),
-      );
-      expect(
-        toPortablePath(capability?.authority.logicalMutationRoot ?? ''),
-      ).toBe(toPortablePath(outputRoot));
-      expect(
-        toPortablePath(capability?.authority.trustedBaseLogicalPath ?? ''),
-      ).toBe(toPortablePath(container));
-    } finally {
-      await rm(container, { force: true, recursive: true });
-    }
+    expectOutputAuthority(context, path.join(packageRoot, 'tsconfig.json'), {
+      logicalMutationRoot: outputRoot,
+      outputRoot,
+      trustedBaseLogicalPath: container,
+    });
   });
 
   it('does not sign an external output authority through an existing parent symlink', async () => {
-    const containerTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-external-output-link-'),
-    );
-    const container = await realpath(containerTemporaryPath);
-    const repoRoot = path.join(container, 'repo');
-    const packageRoot = path.join(repoRoot, 'packages/a');
+    const { container, packageRoot, repoRoot } =
+      await createExternalOutputContainer('limina-external-output-link-');
     const externalRoot = path.join(container, 'external');
     const markerPath = path.join(externalRoot, 'marker.txt');
     await writeText(markerPath, 'external marker\n');
-    await writeText(
-      path.join(repoRoot, 'package.json'),
-      json({ name: '@fixture/root', private: true }),
-    );
-    await writeText(
-      path.join(repoRoot, 'pnpm-workspace.yaml'),
-      'packages:\n  - packages/*\n',
-    );
-    await writeText(
-      path.join(repoRoot, 'limina.config.mjs'),
-      `export default {};
-`,
-    );
-    await writeText(
-      path.join(packageRoot, 'package.json'),
-      json({ name: '@fixture/a', private: true }),
-    );
-    await writeText(
-      path.join(packageRoot, 'tsconfig.json'),
-      json({
-        liminaOptions: { outputs: { outDir: '../../../artifacts/a' } },
-      }),
-    );
     await symlink(externalRoot, path.join(container, 'artifacts'));
 
-    try {
-      const validation = collectValidatedWorkspaceContext({
-        config: withFixtureGovernanceRoot({
-          configPath: path.join(repoRoot, 'limina.config.mjs'),
-          rootDir: repoRoot,
-        }),
+    await expectValidationIssue(
+      collectValidatedWorkspaceContext({
+        config: createGovernanceConfig(repoRoot),
         rawPackages: [workspacePackage(packageRoot, '@fixture/a')],
-      });
-      await expect(validation).rejects.toMatchObject({
-        issues: [
-          expect.objectContaining({
-            code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
-          }),
-        ],
-      });
-      await expect(readFile(markerPath, 'utf8')).resolves.toBe(
-        'external marker\n',
-      );
-    } finally {
-      await rm(container, { force: true, recursive: true });
-    }
+      }),
+      { code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID' },
+    );
+    await expect(readFile(markerPath, 'utf8')).resolves.toBe(
+      'external marker\n',
+    );
   });
 
   it('applies cross-island outputs in one workspace-global fixed point', async () => {
     const fixture = await createFixture({
-      'packages/a/package.json': json({ name: '@fixture/a', private: true }),
-      'packages/a/tsconfig.json': json({
-        liminaOptions: { outputs: { outDir: '../b/generated' } },
-      }),
-      'packages/b/generated/pnpm-workspace.yaml': 'packages: []\n',
-      'packages/b/package.json': json({ name: '@fixture/b', private: true }),
+      'packages/a/package.json': privateManifest('@fixture/a'),
+      'packages/a/tsconfig.json': outputsTsconfig('../b/generated'),
+      'packages/b/generated/pnpm-workspace.yaml': emptyWorkspaceYaml,
+      'packages/b/package.json': privateManifest('@fixture/b'),
     });
+    const context = await validateFixture(fixture, [
+      ['packages/a', '@fixture/a'],
+      ['packages/b', '@fixture/b'],
+    ]);
+    const expectedBoundaries = expect.arrayContaining([
+      expect.objectContaining({
+        path: fixture.path('packages/b/generated/pnpm-workspace.yaml'),
+      }),
+    ]);
 
-    try {
-      const context = await collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/a'), '@fixture/a'),
-          workspacePackage(fixture.path('packages/b'), '@fixture/b'),
-        ],
-      });
-
-      expect(context.outputRoots).toEqual([
-        fixture.path('packages/b/generated'),
-      ]);
-      expect(context.sourceConfigPaths).toEqual([
-        fixture.path('packages/a/tsconfig.json'),
-      ]);
-      const expectedBoundaries = expect.arrayContaining([
-        expect.objectContaining({
-          path: fixture.path('packages/b/generated/pnpm-workspace.yaml'),
-        }),
-      ]);
-      expect(context.descriptorCandidates).not.toEqual(expectedBoundaries);
-      expect(context.boundaries).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(context.outputRoots).toEqual([fixture.path('packages/b/generated')]);
+    expect(context.sourceConfigPaths).toEqual([
+      fixture.path('packages/a/tsconfig.json'),
+    ]);
+    expect(context.descriptorCandidates).not.toEqual(expectedBoundaries);
+    expect(context.boundaries).toEqual([]);
   });
 
-  it('reports a self-output visibility cycle', async () => {
-    const fixture = await createFixture({
-      'packages/app/config/tsconfig.json': json({
-        liminaOptions: { outputs: { outDir: '.' } },
-      }),
-      'packages/app/package.json': json({
-        name: '@fixture/app',
-        private: true,
-      }),
+  it.each([
+    [
+      'self-output',
+      { 'packages/app/config/tsconfig.json': outputsTsconfig('.') },
+    ],
+    [
+      'mutual-output',
+      {
+        'packages/app/a/tsconfig.json': outputsTsconfig('../b'),
+        'packages/app/b/tsconfig.json': outputsTsconfig('../a'),
+      },
+    ],
+  ])('reports a %s visibility cycle', async (_kind, files) => {
+    const fixture = await createFixture({ ...privateAppFiles, ...files });
+
+    await expectValidationIssue(validateFixture(fixture), {
+      code: 'LIMINA_WORKSPACE_OUTPUT_CYCLE',
     });
-
-    try {
-      const validation = collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-        ],
-      });
-      await expect(validation).rejects.toMatchObject({
-        issues: [
-          expect.objectContaining({
-            code: 'LIMINA_WORKSPACE_OUTPUT_CYCLE',
-          }),
-        ],
-      });
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('reports a mutual-output visibility cycle', async () => {
-    const fixture = await createFixture({
-      'packages/app/a/tsconfig.json': json({
-        liminaOptions: { outputs: { outDir: '../b' } },
-      }),
-      'packages/app/b/tsconfig.json': json({
-        liminaOptions: { outputs: { outDir: '../a' } },
-      }),
-      'packages/app/package.json': json({
-        name: '@fixture/app',
-        private: true,
-      }),
-    });
-
-    try {
-      const validation = collectValidatedWorkspaceContext({
-        config: fixture.config,
-        rawPackages: [
-          workspacePackage(fixture.path('packages/app'), '@fixture/app'),
-        ],
-      });
-      await expect(validation).rejects.toMatchObject({
-        issues: [
-          expect.objectContaining({
-            code: 'LIMINA_WORKSPACE_OUTPUT_CYCLE',
-          }),
-        ],
-      });
-    } finally {
-      await fixture.cleanup();
-    }
   });
 });

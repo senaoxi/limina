@@ -44,6 +44,30 @@ import { createPreflightGenerationController } from './helpers/preflight-generat
 
 const requireFromTest = createRequire(import.meta.url);
 
+const DEFAULT_CHECKERS: ResolvedCheckerConfig[] = [
+  { exclude: [], extensions: ['.ts'], include: [], name: 'tsgo' },
+  { exclude: [], extensions: ['.ts', '.vue'], include: [], name: 'vue-tsc' },
+  { exclude: [], extensions: ['.ts'], include: [], name: 'tsc' },
+];
+
+type PreflightManagerOptions = Omit<
+  ConstructorParameters<typeof LiminaPreflightManager>[0],
+  'config'
+>;
+
+interface PreflightFixture {
+  config: ResolvedLiminaConfig;
+  createManager: (options?: PreflightManagerOptions) => LiminaPreflightManager;
+  createNamespace: (
+    generation?: number,
+    rootDirectory?: string,
+  ) => LiminaArtifactNamespace;
+  materializeCompetingGraph: (generation?: number) => Promise<void>;
+  onCleanup: (cleanup: () => void) => void;
+  path: (...segments: string[]) => string;
+  rootDir: string;
+}
+
 vi.mock('../core/build-graph/materializer', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../core/build-graph/materializer')>();
@@ -59,7 +83,6 @@ function createConfig(rootDirectory: string): ResolvedLiminaConfig {
   const fixturePath = createFixturePathResolver(rootDirectory);
   return withFixtureGovernanceRoot({
     configPath: fixturePath('limina.config.mjs'),
-    rootDir: rootDirectory,
     package: {
       entries: [
         {
@@ -69,6 +92,7 @@ function createConfig(rootDirectory: string): ResolvedLiminaConfig {
         },
       ],
     },
+    rootDir: rootDirectory,
   });
 }
 
@@ -77,10 +101,63 @@ function createGraph(
   artifactPlan: ArtifactPlan = createEmptyFixtureArtifactPlan(namespace),
 ): GeneratedTsconfigGraphResult {
   return {
-    purpose: 'complete',
     artifactPlan,
     changed: artifactPlan.changes.length > 0,
+    purpose: 'complete',
   } as GeneratedTsconfigGraphResult;
+}
+
+function createCheckedGraph(
+  namespace: LiminaArtifactNamespace,
+  checkerEntries: Map<string, string>,
+  checkers: ResolvedCheckerConfig[] = DEFAULT_CHECKERS,
+): GeneratedTsconfigGraphResult {
+  return {
+    ...createGraph(namespace),
+    checkerEntries,
+    checkers,
+    generatedFiles: new Map<string, string>(),
+  } as GeneratedTsconfigGraphResult;
+}
+
+function createSingleConfigArtifactPlan(
+  namespace: LiminaArtifactNamespace,
+  filePath: string,
+  content: string,
+): Promise<ArtifactPlan> {
+  return createFixtureMaterializationPlan(namespace, [
+    {
+      artifact: {
+        content,
+        kind: 'generated-config',
+        origin: { domain: 'test' },
+        path: filePath,
+      },
+      status: 'create',
+    },
+  ]);
+}
+
+function createFrameworkAmbiguities(
+  fixturePath: (...segments: string[]) => string,
+) {
+  return [
+    {
+      checkers: ['astro', 'svelte-check'] as const,
+      sourceConfigPath: fixturePath('packages/pkg/tsconfig.json'),
+    },
+  ];
+}
+
+function spyOnFrameworkAmbiguities(
+  manager: LiminaPreflightManager,
+  value: ReturnType<
+    LiminaPreflightManager['providers']['buildGraph']['getFrameworkInferenceAmbiguities']
+  >,
+) {
+  return vi
+    .spyOn(manager.providers.buildGraph, 'getFrameworkInferenceAmbiguities')
+    .mockReturnValue(value);
 }
 
 function deferred<T>() {
@@ -102,114 +179,143 @@ function createFakeCore(options: {
   } as unknown as AnalysisProviderSet;
 }
 
-async function createFixture(): Promise<{
-  cleanup: () => Promise<void>;
-  config: ResolvedLiminaConfig;
-  path: (...segments: string[]) => string;
-  rootDir: string;
-}> {
-  const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-preflight-'));
+function startNextGeneration(manager: LiminaPreflightManager): void {
+  createPreflightGenerationController(manager).startNextGeneration();
+}
 
-  await writeFile(
-    path.join(rootDirectory, 'limina.config.mjs'),
-    `export default {};
-`,
-  );
-  await writeFile(
-    path.join(rootDirectory, 'package.json'),
-    '{"name":"root","private":true}\n',
-  );
-  await writeFile(
-    path.join(rootDirectory, 'pnpm-workspace.yaml'),
-    'packages:\n  - packages/*\n',
-  );
+function createObserver(label = 'graph prepare'): AnalysisObserver {
+  return new AnalysisObserver(label, performance.now());
+}
+
+async function withFixture(
+  run: (fixture: PreflightFixture) => Promise<void>,
+): Promise<void> {
+  const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-preflight-'));
   await mkdir(path.join(rootDirectory, 'packages/pkg'), { recursive: true });
-  await writeFile(
-    path.join(rootDirectory, 'packages/pkg/package.json'),
-    '{"name":"@fixture/pkg","private":true}\n',
-  );
-  const vueTscManifest = requireFromTest.resolve('vue-tsc/package.json');
   await mkdir(path.join(rootDirectory, 'node_modules'), { recursive: true });
+  await Promise.all([
+    writeFile(
+      path.join(rootDirectory, 'limina.config.mjs'),
+      'export default {};\n',
+    ),
+    writeFile(
+      path.join(rootDirectory, 'package.json'),
+      '{"name":"root","private":true}\n',
+    ),
+    writeFile(
+      path.join(rootDirectory, 'pnpm-workspace.yaml'),
+      'packages:\n  - packages/*\n',
+    ),
+    writeFile(
+      path.join(rootDirectory, 'packages/pkg/package.json'),
+      '{"name":"@fixture/pkg","private":true}\n',
+    ),
+  ]);
+  const vueTscManifest = requireFromTest.resolve('vue-tsc/package.json');
   await symlink(
     path.dirname(vueTscManifest),
     path.join(rootDirectory, 'node_modules/vue-tsc'),
     'junction',
   );
 
-  return {
-    cleanup: async () => {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    },
-    config: createConfig(rootDirectory),
-    path: createFixturePathResolver(rootDirectory),
-    rootDir: rootDirectory,
+  const config = createConfig(rootDirectory);
+  const cleanups: (() => void)[] = [];
+  const createNamespace = (generation = 0, targetDirectory = rootDirectory) =>
+    createLiminaArtifactNamespace({
+      generation,
+      rootDir: targetDirectory,
+    });
+  const onCleanup = (cleanup: () => void) => {
+    cleanups.push(cleanup);
   };
+
+  try {
+    await run({
+      config,
+      createManager: (options = {}) => {
+        const manager = new LiminaPreflightManager({
+          config,
+          ...options,
+        });
+        onCleanup(() => {
+          manager.dispose();
+        });
+        return manager;
+      },
+      createNamespace,
+      materializeCompetingGraph: async (generation = 0) => {
+        const competingNamespace = createNamespace(generation);
+        const competingProviders = createAnalysisProviders(
+          config,
+          competingNamespace,
+        );
+        onCleanup(() => {
+          competingProviders.dispose?.();
+        });
+        await competingProviders.workspace.getValidatedContext();
+        const competingGraph = await competingProviders.buildGraph.getGraph();
+        await materializeGeneratedArtifactPlan(
+          competingNamespace,
+          competingGraph.artifactPlan,
+        );
+      },
+      onCleanup,
+      path: createFixturePathResolver(rootDirectory),
+      rootDir: rootDirectory,
+    });
+  } finally {
+    for (const cleanup of cleanups.toReversed()) {
+      cleanup();
+    }
+    await rm(rootDirectory, { force: true, recursive: true });
+  }
 }
 
 describe('LiminaPreflightManager', () => {
   it.each([false, true])(
     'retains converged inference diagnostics after graph completion (failure: %s)',
     async (fails) => {
-      const fixture = await createFixture();
-      const ambiguities = [
-        {
-          sourceConfigPath: fixture.path('packages/pkg/tsconfig.json'),
-          checkers: ['astro', 'svelte-check'] as const,
-        },
-      ];
-      const failure = new Error('locked semantic failure');
-      const manager: LiminaPreflightManager = new LiminaPreflightManager({
-        config: fixture.config,
-        generatedGraphProvider: async () => {
-          vi.spyOn(
-            manager.providers.buildGraph,
-            'getFrameworkInferenceAmbiguities',
-          ).mockReturnValue(ambiguities);
-          if (fails) throw failure;
-          return createGraph(manager.artifactNamespace);
-        },
-      });
-      try {
-        if (fails)
+      await withFixture(async (fixture) => {
+        const ambiguities = createFrameworkAmbiguities(fixture.path);
+        const failure = new Error('locked semantic failure');
+        const manager: LiminaPreflightManager = fixture.createManager({
+          generatedGraphProvider: async () => {
+            spyOnFrameworkAmbiguities(manager, ambiguities);
+            if (fails) throw failure;
+            return createGraph(manager.artifactNamespace);
+          },
+        });
+
+        if (fails) {
           await expect(manager.ensureGeneratedGraph()).rejects.toBe(failure);
-        else await manager.ensureGeneratedGraph();
+        } else {
+          await manager.ensureGeneratedGraph();
+        }
         expect(manager.getFrameworkInferenceAmbiguities()).toEqual(ambiguities);
-        createPreflightGenerationController(manager).startNextGeneration();
+        startNextGeneration(manager);
         expect(manager.getFrameworkInferenceAmbiguities()).toEqual([]);
-      } finally {
-        manager.dispose();
-        await fixture.cleanup();
-      }
+      });
     },
   );
 
   it('preserves diagnostics across an early managed refresh failure but replaces a completed empty result', async () => {
-    const fixture = await createFixture();
-    const ambiguities = [
-      {
-        sourceConfigPath: fixture.path('packages/pkg/tsconfig.json'),
-        checkers: ['astro', 'svelte-check'] as const,
-      },
-    ];
-    const manager: LiminaPreflightManager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: async () => {
-        vi.spyOn(
-          manager.providers.buildGraph,
-          'getFrameworkInferenceAmbiguities',
-        ).mockReturnValue(ambiguities);
-        return createGraph(manager.artifactNamespace);
-      },
-    });
-    const failure = new Error('managed refresh failed');
-    const materialize = vi.spyOn(
-      LiminaPreflightManager.prototype,
-      'ensureExecutionArtifactsMaterialized',
-    );
-    try {
+    await withFixture(async (fixture) => {
+      const ambiguities = createFrameworkAmbiguities(fixture.path);
+      const manager: LiminaPreflightManager = fixture.createManager({
+        generatedGraphProvider: async () => {
+          spyOnFrameworkAmbiguities(manager, ambiguities);
+          return createGraph(manager.artifactNamespace);
+        },
+      });
+      const failure = new Error('managed refresh failed');
+      const materialize = vi.spyOn(
+        LiminaPreflightManager.prototype,
+        'ensureExecutionArtifactsMaterialized',
+      );
+      fixture.onCleanup(() => {
+        materialize.mockRestore();
+      });
+
       await manager.ensureGeneratedGraph();
       materialize.mockRejectedValueOnce(failure);
       await expect(manager.refreshAfterManagedOutputs()).rejects.toBe(failure);
@@ -217,10 +323,7 @@ describe('LiminaPreflightManager', () => {
       materialize.mockImplementationOnce(async function (
         this: LiminaPreflightManager,
       ) {
-        vi.spyOn(
-          this.providers.buildGraph,
-          'getFrameworkInferenceAmbiguities',
-        ).mockReturnValue([]);
+        spyOnFrameworkAmbiguities(this, []);
         vi.spyOn(this.providers.buildGraph, 'getGraph').mockResolvedValue(
           createGraph(this.artifactNamespace),
         );
@@ -229,59 +332,40 @@ describe('LiminaPreflightManager', () => {
       });
       await expect(manager.refreshAfterManagedOutputs()).rejects.toBe(failure);
       expect(manager.getFrameworkInferenceAmbiguities()).toEqual([]);
-    } finally {
-      materialize.mockRestore();
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('discards diagnostics from a rejected analysis attempt before retrying', async () => {
-    const fixture = await createFixture();
-    const retryFailure = new Error('retry failed before inference completed');
-    let attempts = 0;
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      analysisCache: true,
-      generatedGraphProvider: async () => {
-        attempts += 1;
-        if (attempts > 1) throw retryFailure;
-        vi.spyOn(
-          manager.providers.buildGraph,
-          'getFrameworkInferenceAmbiguities',
-        ).mockReturnValue([
-          {
-            sourceConfigPath: fixture.path('packages/pkg/tsconfig.json'),
-            checkers: ['astro', 'svelte-check'],
-          },
-        ]);
-        throw new AnalysisInputDriftError('fixture input drift');
-      },
-    });
-    try {
+    await withFixture(async (fixture) => {
+      const retryFailure = new Error('retry failed before inference completed');
+      let attempts = 0;
+      const manager = fixture.createManager({
+        analysisCache: true,
+        generatedGraphProvider: async () => {
+          attempts += 1;
+          if (attempts > 1) throw retryFailure;
+          spyOnFrameworkAmbiguities(
+            manager,
+            createFrameworkAmbiguities(fixture.path),
+          );
+          throw new AnalysisInputDriftError('fixture input drift');
+        },
+      });
+
       await expect(manager.ensureGeneratedGraph()).rejects.toBe(retryFailure);
       expect(attempts).toBe(2);
       expect(manager.getFrameworkInferenceAmbiguities()).toEqual([]);
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('caches generated graph promises within a generation', async () => {
-    const fixture = await createFixture();
-    const namespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    let graph = createGraph(namespace);
-    const getGraph = vi.fn(async () => graph);
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: getGraph,
-    });
+    await withFixture(async (fixture) => {
+      let graph = createGraph(fixture.createNamespace());
+      const getGraph = vi.fn(async () => graph);
+      const manager = fixture.createManager({
+        generatedGraphProvider: getGraph,
+      });
 
-    try {
       const [first, second] = await Promise.all([
         manager.ensureGeneratedGraph(),
         manager.ensureGeneratedGraph(),
@@ -291,99 +375,72 @@ describe('LiminaPreflightManager', () => {
       expect(second).toBe(graph);
       expect(getGraph).toHaveBeenCalledTimes(1);
 
-      createPreflightGenerationController(manager).startNextGeneration();
+      startNextGeneration(manager);
       graph = createGraph(manager.artifactNamespace);
       await expect(manager.ensureGeneratedGraph()).resolves.toBe(graph);
 
       expect(getGraph).toHaveBeenCalledTimes(2);
       expect(manager.run.generation).toBe('1');
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('uses a generatedGraphProvider before core graph access', async () => {
-    const fixture = await createFixture();
-    const namespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    const graph = createGraph(namespace);
-    const provider = vi.fn(async () => graph);
-    const getGraph = vi.fn(async () => {
-      throw new Error('core graph should not be used');
-    });
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      providers: createFakeCore({
-        config: fixture.config,
-        getGraph,
-        namespace,
-      }),
-      generatedGraphProvider: provider,
-    });
+    await withFixture(async (fixture) => {
+      const namespace = fixture.createNamespace();
+      const graph = createGraph(namespace);
+      const provider = vi.fn(async () => graph);
+      const getGraph = vi.fn(async () => {
+        throw new Error('core graph should not be used');
+      });
+      const manager = fixture.createManager({
+        generatedGraphProvider: provider,
+        providers: createFakeCore({
+          config: fixture.config,
+          getGraph,
+          namespace,
+        }),
+      });
 
-    try {
       await expect(manager.ensureGeneratedGraph()).resolves.toBe(graph);
       await expect(manager.ensureGeneratedGraph()).resolves.toBe(graph);
 
       expect(provider).toHaveBeenCalledTimes(1);
       expect(getGraph).not.toHaveBeenCalled();
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('deduplicates in-flight materialization and caches one successful receipt', async () => {
-    const fixture = await createFixture();
-    const namespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    const generatedPath = fixture.path('.limina', 'generated.json');
-    const graph = createGraph(
-      namespace,
-      await createFixtureMaterializationPlan(namespace, [
-        {
-          artifact: {
-            content: '{}\n',
-            kind: 'generated-config',
-            origin: { domain: 'test' },
-            path: generatedPath,
-          },
-          status: 'create',
-        },
-      ]),
-    );
-    const graphReady = deferred<GeneratedTsconfigGraphResult>();
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: () => graphReady.promise,
-      providers: createFakeCore({
-        config: fixture.config,
+    await withFixture(async (fixture) => {
+      const namespace = fixture.createNamespace();
+      const generatedPath = fixture.path('.limina', 'generated.json');
+      const graph = createGraph(
         namespace,
-      }),
-    });
-    const output: string[] = [];
-    const flow = createLiminaCheckFlowReporter({
-      env: { CI: 'true' },
-      output: {
-        write: (line) => {
-          output.push(line);
-        },
-      },
-    });
-    const progress = createTaskProgressReporter(flow.tree('graph prepare'));
-    const materialize = () =>
-      measureGraphMaterialization({
-        materialize: (onAccess) =>
-          manager.ensureGeneratedArtifactsMaterialized(onAccess),
-        progress,
-        purpose: 'complete',
+        await createSingleConfigArtifactPlan(namespace, generatedPath, '{}\n'),
+      );
+      const graphReady = deferred<GeneratedTsconfigGraphResult>();
+      const manager = fixture.createManager({
+        generatedGraphProvider: () => graphReady.promise,
+        providers: createFakeCore({ config: fixture.config, namespace }),
       });
+      const output: string[] = [];
+      const flow = createLiminaCheckFlowReporter({
+        env: { CI: 'true' },
+        output: {
+          write: (line) => {
+            output.push(line);
+          },
+        },
+      });
+      const progress = createTaskProgressReporter(flow.tree('graph prepare'));
+      const materialize = () =>
+        measureGraphMaterialization({
+          materialize: (onAccess) =>
+            manager.ensureGeneratedArtifactsMaterialized(onAccess),
+          progress,
+          purpose: 'complete',
+        });
 
-    try {
-      const profile = new AnalysisObserver('graph prepare', performance.now());
+      const profile = createObserver();
       const receipts = await runWithProfile(profile, async () => {
         const prepared = manager.ensureGeneratedGraph();
         expect(manager.ensureGeneratedGraph()).toBe(prepared);
@@ -449,8 +506,8 @@ describe('LiminaPreflightManager', () => {
       }
       expect(snapshot.work).toContainEqual(
         expect.objectContaining({
-          op: 'graph.wait.preparation',
           end: 'shared',
+          op: 'graph.wait.preparation',
           reuse: 'joined',
         }),
       );
@@ -475,26 +532,23 @@ describe('LiminaPreflightManager', () => {
         )
         .map(({ kind }) => kind);
       expect(relations).toEqual(['uses-result', 'uses-result']);
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('does not describe a rejected memoized graph as a ready shared result', async () => {
-    const fixture = await createFixture();
-    const failure = new Error('Rejected graph');
-    const graphReady = deferred<GeneratedTsconfigGraphResult>();
-    const providerStarted = deferred<void>();
-    const getGraph = vi.fn(() => {
-      providerStarted.resolve();
-      return graphReady.promise;
-    });
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: getGraph,
-    });
-    try {
-      const profile = new AnalysisObserver('graph check', performance.now());
+    await withFixture(async (fixture) => {
+      const failure = new Error('Rejected graph');
+      const graphReady = deferred<GeneratedTsconfigGraphResult>();
+      const providerStarted = deferred<void>();
+      const getGraph = vi.fn(() => {
+        providerStarted.resolve();
+        return graphReady.promise;
+      });
+      const manager = fixture.createManager({
+        generatedGraphProvider: getGraph,
+      });
+
+      const profile = createObserver('graph check');
       await runWithProfile(profile, async () => {
         const results = Promise.allSettled([
           manager.ensureGeneratedGraph(),
@@ -505,8 +559,8 @@ describe('LiminaPreflightManager', () => {
         graphReady.reject(failure);
         expect(await results).toEqual(
           Array.from({ length: 3 }, () => ({
-            status: 'rejected',
             reason: failure,
+            status: 'rejected',
           })),
         );
         await expect(manager.ensureGeneratedGraph()).rejects.toBe(failure);
@@ -535,65 +589,39 @@ describe('LiminaPreflightManager', () => {
       for (const wait of failedWaits) {
         expect(wait.time?.[0]).toBeLessThan(wait.time?.[1] ?? -1);
         expect(snapshot.links).toContainEqual(
-          expect.objectContaining({
-            kind: 'waits-for',
-            from: wait.id,
-          }),
+          expect.objectContaining({ from: wait.id, kind: 'waits-for' }),
         );
       }
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('withholds aggregate application and a receipt when an auxiliary fails after the root writes', async () => {
-    const fixture = await createFixture();
-    const namespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    const scope = fixture.path('packages/pkg');
-    const auxiliaryNamespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: scope,
-    });
-    const otherNamespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: scope,
-    });
-    const file = fixture.path('.limina', 'generated.json');
-    const graph = createGraph(
-      namespace,
-      await createFixtureMaterializationPlan(namespace, [
+    await withFixture(async (fixture) => {
+      const namespace = fixture.createNamespace();
+      const scope = fixture.path('packages/pkg');
+      const auxiliaryNamespace = fixture.createNamespace(0, scope);
+      const otherNamespace = fixture.createNamespace(0, scope);
+      const file = fixture.path('.limina', 'generated.json');
+      const graph = createGraph(
+        namespace,
+        await createSingleConfigArtifactPlan(namespace, file, '{}\n'),
+      );
+      graph.auxiliaryArtifacts = [
         {
-          artifact: {
-            content: '{}\n',
-            kind: 'generated-config',
-            origin: { domain: 'test' },
-            path: file,
+          namespace: auxiliaryNamespace,
+          plan: createEmptyFixtureArtifactPlan(otherNamespace),
+          replan: async () => {
+            throw new Error('Unexpected auxiliary replan');
           },
-          status: 'create',
+          retiring: false,
         },
-      ]),
-    );
-    graph.auxiliaryArtifacts = [
-      {
-        namespace: auxiliaryNamespace,
-        plan: createEmptyFixtureArtifactPlan(otherNamespace),
-        retiring: false,
-        replan: async () => {
-          throw new Error('Unexpected auxiliary replan');
-        },
-      },
-    ];
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: async () => graph,
-      providers: createFakeCore({ config: fixture.config, namespace }),
-    });
-    try {
-      const profile = new AnalysisObserver('graph prepare', performance.now());
+      ];
+      const manager = fixture.createManager({
+        generatedGraphProvider: async () => graph,
+        providers: createFakeCore({ config: fixture.config, namespace }),
+      });
+
+      const profile = createObserver();
       await runWithProfile(profile, () =>
         expect(manager.ensureGeneratedArtifactsMaterialized()).rejects.toThrow(
           'different preflight generation',
@@ -602,8 +630,8 @@ describe('LiminaPreflightManager', () => {
       expect(await readFile(file, 'utf8')).toBe('{}\n');
       const snapshot = profile.snapshot();
       expect(snapshot.summary.firstCompleteGraphPrepared).toMatchObject({
-        gate: 'preflight',
         atUs: expect.any(Number),
+        gate: 'preflight',
       });
       expect(
         snapshot.graphs.some(
@@ -611,23 +639,23 @@ describe('LiminaPreflightManager', () => {
         ),
       ).toBe(false);
       expect(manager.getMaterializedGraph()).toBeUndefined();
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('records the managed receipt only when the active manager adopts its materialized view', async () => {
-    const fixture = await createFixture();
-    const manager = new LiminaPreflightManager({ config: fixture.config });
-    const profile = new AnalysisObserver('checker build', performance.now());
-    const materialize =
-      LiminaPreflightManager.prototype.ensureExecutionArtifactsMaterialized;
-    const staged = vi.spyOn(
-      LiminaPreflightManager.prototype,
-      'ensureExecutionArtifactsMaterialized',
-    );
-    try {
+    await withFixture(async (fixture) => {
+      const manager = fixture.createManager();
+      const profile = createObserver('checker build');
+      const materialize =
+        LiminaPreflightManager.prototype.ensureExecutionArtifactsMaterialized;
+      const staged = vi.spyOn(
+        LiminaPreflightManager.prototype,
+        'ensureExecutionArtifactsMaterialized',
+      );
+      fixture.onCleanup(() => {
+        staged.mockRestore();
+      });
+
       await runWithProfile(profile, async () => {
         const initial = await manager.ensureGeneratedArtifactsMaterialized();
         staged.mockImplementationOnce(async function (
@@ -660,61 +688,53 @@ describe('LiminaPreflightManager', () => {
           profile.identity(refreshed.graph, 'graph'),
         ]);
         expect(receipts[0]?.receipt?.view).not.toBe(receipts[1]?.receipt?.view);
-        for (const receipt of receipts)
+        for (const receipt of receipts) {
           expect(
             snapshot.providerRuns.find(({ id }) => id === receipt.providerRun)
               ?.view,
           ).toBe(receipt.receipt?.view);
+        }
       });
       expect(staged).toHaveBeenCalledOnce();
-    } finally {
-      staged.mockRestore();
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('replaces Vue input text on provider-only replan and reads materialized inputs', async () => {
-    const fixture = await createFixture();
-    const configPath = fixture.path('packages/pkg/tsconfig.json');
-    const sourcePath = fixture.path('packages/pkg/App.vue');
-    await writeFile(
-      configPath,
-      JSON.stringify({
-        compilerOptions: {
-          module: 'ESNext',
-          moduleResolution: 'Bundler',
-          types: [],
-        },
-        include: ['*.vue'],
-      }),
-    );
-    await writeFile(
-      sourcePath,
-      '<script setup lang="ts">const value = "before"</script>',
-    );
-    const manager = new LiminaPreflightManager({ config: fixture.config });
-    const competingNamespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    const competingProviders = createAnalysisProviders(
-      fixture.config,
-      competingNamespace,
-    );
-    const acquire = (providers: AnalysisProviderSet) => {
-      const parsed = parseCheckerProjectConfigForContext({
-        cache: providers.projectConfigs,
+    await withFixture(async (fixture) => {
+      const configPath = fixture.path('packages/pkg/tsconfig.json');
+      const sourcePath = fixture.path('packages/pkg/App.vue');
+      await writeFile(
         configPath,
-        context: { checkerPresets: ['vue-tsc'], extensions: [] },
-        projectRootDir: fixture.rootDir,
-      });
-      if (parsed.vueSemanticIdentity === undefined)
-        throw new Error('Missing Vue identity');
-      return providers.vueSemanticContexts.acquire(parsed.vueSemanticIdentity);
-    };
-    try {
-      const profile = new AnalysisObserver('graph prepare', performance.now());
+        JSON.stringify({
+          compilerOptions: {
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            types: [],
+          },
+          include: ['*.vue'],
+        }),
+      );
+      await writeFile(
+        sourcePath,
+        '<script setup lang="ts">const value = "before"</script>',
+      );
+      const manager = fixture.createManager();
+      const acquire = (providers: AnalysisProviderSet) => {
+        const parsed = parseCheckerProjectConfigForContext({
+          cache: providers.projectConfigs,
+          configPath,
+          context: { checkerPresets: ['vue-tsc'], extensions: [] },
+          projectRootDir: fixture.rootDir,
+        });
+        if (parsed.vueSemanticIdentity === undefined) {
+          throw new Error('Missing Vue identity');
+        }
+        return providers.vueSemanticContexts.acquire(
+          parsed.vueSemanticIdentity,
+        );
+      };
+
+      const profile = createObserver();
       const graph = await runWithProfile(profile, () =>
         manager.ensureGeneratedGraph(),
       );
@@ -724,12 +744,8 @@ describe('LiminaPreflightManager', () => {
       expect(source?.getText(0, source.getLength())).toContain('"before"');
       const generatedPath = graph.generatedFiles.keys().next().value!;
       expect(first.language.scripts.get(generatedPath)).toBeUndefined();
-      await competingProviders.workspace.getValidatedContext();
-      const competingGraph = await competingProviders.buildGraph.getGraph();
-      await materializeGeneratedArtifactPlan(
-        competingNamespace,
-        competingGraph.artifactPlan,
-      );
+
+      await fixture.materializeCompetingGraph(0);
       await writeFile(
         sourcePath,
         '<script setup lang="ts">const value = "after"</script>',
@@ -764,8 +780,8 @@ describe('LiminaPreflightManager', () => {
         (row) => row.requestGate === 'preflight' && row.result === replacement,
       )?.producer;
       expect(snapshot.links).toContainEqual({
-        kind: 'supersedes',
         from: replacementProducer,
+        kind: 'supersedes',
         to: originalProducer,
       });
       const committed = snapshot.graphs.find(({ id }) => id === replacement);
@@ -773,37 +789,26 @@ describe('LiminaPreflightManager', () => {
         ({ gate }) => gate === 'preflight',
       );
       const applyElapsed = snapshot.summary.graphRows.find(
-        ({ graph }) => graph === replacement,
+        ({ graph: rowGraph }) => rowGraph === replacement,
       )?.artifactsApplyElapsedUs;
       expect(applyElapsed).toBeGreaterThanOrEqual(0);
       expect(applyElapsed).toBeLessThanOrEqual(
         (committed?.applied?.atUs ?? 0) - (ready?.atUs ?? Infinity),
       );
-    } finally {
-      manager.dispose();
-      competingProviders.dispose?.();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('rebuilds region events and canonical projection on provider-only materialization replan', async () => {
-    const fixture = await createFixture();
-    const manager = new LiminaPreflightManager({ config: fixture.config });
-    const competingNamespace = createLiminaArtifactNamespace({
-      generation: 99,
-      rootDir: fixture.rootDir,
-    });
-    const competingProviders = createAnalysisProviders(
-      fixture.config,
-      competingNamespace,
-    );
-    try {
+    await withFixture(async (fixture) => {
+      const manager = fixture.createManager();
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
       await mkdir(fixture.path('packages/pkg/live'), { recursive: true });
       await mkdir(fixture.path('packages/pkg/blocked'), { recursive: true });
       await symlink(
         fixture.path('packages/pkg/live'),
         fixture.path('alias'),
-        process.platform === 'win32' ? 'junction' : 'dir',
+        linkType,
       );
       const initialIndex = await manager.ensureWorkspacePathIndex();
       const aliasPath = fixture.path('alias/missing.ts');
@@ -811,18 +816,13 @@ describe('LiminaPreflightManager', () => {
       expect(before.package?.name).toBe('@fixture/pkg');
       const initialProviders = manager.providers;
       await manager.ensureGeneratedGraph();
-      await competingProviders.workspace.getValidatedContext();
-      const competingGraph = await competingProviders.buildGraph.getGraph();
-      await materializeGeneratedArtifactPlan(
-        competingNamespace,
-        competingGraph.artifactPlan,
-      );
+      await fixture.materializeCompetingGraph(99);
 
       await rm(fixture.path('alias'));
       await symlink(
         fixture.path('packages/pkg/blocked'),
         fixture.path('alias'),
-        process.platform === 'win32' ? 'junction' : 'dir',
+        linkType,
       );
       await writeFile(
         fixture.path('packages/pkg/blocked/package.json'),
@@ -846,48 +846,27 @@ describe('LiminaPreflightManager', () => {
         ).canonicalPath,
       );
       expect(initialIndex.classifyPath(aliasPath)).toBe(before);
-    } finally {
-      manager.dispose();
-      competingProviders.dispose?.();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('hands an in-flight materialization slot across provider-only replan but not a new command generation', async () => {
-    const fixture = await createFixture();
-    let manager!: LiminaPreflightManager;
-    const replanStarted = deferred<void>();
-    const releaseReplan = deferred<void>();
-    const generatedGraphProvider = vi.fn(async () => {
-      const graph = await manager.providers.buildGraph.getGraph();
-      if (generatedGraphProvider.mock.calls.length === 2) {
-        replanStarted.resolve();
-        await releaseReplan.promise;
-      }
-      return graph;
-    });
-    manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider,
-    });
-    const initialNamespace = manager.artifactNamespace;
-    const initialGraph = await manager.ensureGeneratedGraph();
-    const competingNamespace = createLiminaArtifactNamespace({
-      generation: 99,
-      rootDir: fixture.rootDir,
-    });
-    const competingProviders = createAnalysisProviders(
-      fixture.config,
-      competingNamespace,
-    );
+    await withFixture(async (fixture) => {
+      let manager!: LiminaPreflightManager;
+      const replanStarted = deferred<void>();
+      const releaseReplan = deferred<void>();
+      const generatedGraphProvider = vi.fn(async () => {
+        const graph = await manager.providers.buildGraph.getGraph();
+        if (generatedGraphProvider.mock.calls.length === 2) {
+          replanStarted.resolve();
+          await releaseReplan.promise;
+        }
+        return graph;
+      });
+      manager = fixture.createManager({ generatedGraphProvider });
+      const initialNamespace = manager.artifactNamespace;
+      const initialGraph = await manager.ensureGeneratedGraph();
 
-    try {
-      await competingProviders.workspace.getValidatedContext();
-      const competingGraph = await competingProviders.buildGraph.getGraph();
-      await materializeGeneratedArtifactPlan(
-        competingNamespace,
-        competingGraph.artifactPlan,
-      );
+      await fixture.materializeCompetingGraph(99);
       vi.mocked(materializeGeneratedArtifactPlan).mockClear();
 
       const preparation = manager.ensureGeneratedArtifactsMaterialized();
@@ -951,102 +930,71 @@ describe('LiminaPreflightManager', () => {
       ]);
       expect(materializeGeneratedArtifactPlan).toHaveBeenCalledTimes(1);
 
-      createPreflightGenerationController(manager).startNextGeneration();
+      startNextGeneration(manager);
       const nextGenerationReceipt =
         await manager.ensureGeneratedArtifactsMaterialized();
       expect(nextGenerationReceipt).not.toBe(preparationReceipt);
       expect(nextGenerationReceipt.generation).toBe(1);
       expect(generatedGraphProvider).toHaveBeenCalledTimes(3);
       expect(materializeGeneratedArtifactPlan).toHaveBeenCalledTimes(2);
-    } finally {
-      competingProviders.dispose();
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('clears a failed materialization slot so a later call can retry', async () => {
-    const fixture = await createFixture();
-    const namespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    const collisionPath = fixture.path('.limina', 'collision.json');
-    await mkdir(collisionPath, { recursive: true });
-    const graph = createGraph(
-      namespace,
-      await createFixtureMaterializationPlan(namespace, [
-        {
-          artifact: {
-            content: 'first',
-            kind: 'generated-config',
-            origin: { domain: 'test' },
-            path: collisionPath,
-          },
-          status: 'create',
-        },
-      ]),
-    );
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: async () => graph,
-      providers: createFakeCore({
-        config: fixture.config,
+    await withFixture(async (fixture) => {
+      const namespace = fixture.createNamespace();
+      const collisionPath = fixture.path('.limina', 'collision.json');
+      await mkdir(collisionPath, { recursive: true });
+      const graph = createGraph(
         namespace,
-      }),
-    });
+        await createSingleConfigArtifactPlan(namespace, collisionPath, 'first'),
+      );
+      const manager = fixture.createManager({
+        generatedGraphProvider: async () => graph,
+        providers: createFakeCore({ config: fixture.config, namespace }),
+      });
 
-    try {
       await expect(
         manager.ensureGeneratedArtifactsMaterialized(),
       ).rejects.toBeDefined();
       const generatedPath = fixture.path('.limina', 'generated.json');
       (
         graph as { artifactPlan: GeneratedTsconfigGraphResult['artifactPlan'] }
-      ).artifactPlan = await createFixtureMaterializationPlan(namespace, [
-        {
-          artifact: {
-            content: 'second',
-            kind: 'generated-config',
-            origin: { domain: 'test' },
-            path: generatedPath,
-          },
-          status: 'create',
-        },
-      ]);
+      ).artifactPlan = await createSingleConfigArtifactPlan(
+        namespace,
+        generatedPath,
+        'second',
+      );
       await expect(
         manager.ensureGeneratedArtifactsMaterialized(),
       ).resolves.toMatchObject({ generation: 0 });
       expect(await readFile(generatedPath, 'utf8')).toBe('second');
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('does not let old generation rejection or resolution replace the new slot', async () => {
-    const fixture = await createFixture();
-    const oldGraph = deferred<GeneratedTsconfigGraphResult>();
-    const newGraph = deferred<GeneratedTsconfigGraphResult>();
-    const provider = vi
-      .fn<() => Promise<GeneratedTsconfigGraphResult>>()
-      .mockReturnValueOnce(oldGraph.promise)
-      .mockReturnValueOnce(newGraph.promise);
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: provider,
-    });
-
-    try {
-      const oldReceipt = manager.ensureGeneratedArtifactsMaterialized();
-      await vi.waitFor(() => {
-        expect(provider).toHaveBeenCalledTimes(1);
+    await withFixture(async (fixture) => {
+      const oldGraph = deferred<GeneratedTsconfigGraphResult>();
+      const newGraph = deferred<GeneratedTsconfigGraphResult>();
+      const provider = vi
+        .fn<() => Promise<GeneratedTsconfigGraphResult>>()
+        .mockReturnValueOnce(oldGraph.promise)
+        .mockReturnValueOnce(newGraph.promise);
+      const manager = fixture.createManager({
+        generatedGraphProvider: provider,
       });
-      createPreflightGenerationController(manager).startNextGeneration();
+
+      const waitForCalls = (count: number) =>
+        vi.waitFor(() => {
+          expect(provider).toHaveBeenCalledTimes(count);
+        });
+
+      const oldReceipt = manager.ensureGeneratedArtifactsMaterialized();
+      await waitForCalls(1);
+      startNextGeneration(manager);
       const generationOneNamespace = manager.artifactNamespace;
       const newReceipt = manager.ensureGeneratedArtifactsMaterialized();
-      await vi.waitFor(() => {
-        expect(provider).toHaveBeenCalledTimes(2);
-      });
+      await waitForCalls(2);
       newGraph.resolve(createGraph(generationOneNamespace));
       await expect(newReceipt).resolves.toMatchObject({ generation: 1 });
       oldGraph.reject(new Error('old generation failed'));
@@ -1055,9 +1003,9 @@ describe('LiminaPreflightManager', () => {
         manager.ensureGeneratedArtifactsMaterialized(),
       ).resolves.toMatchObject({ generation: 1 });
 
-      const profile = new AnalysisObserver('graph prepare', performance.now());
+      const profile = createObserver();
       await runWithProfile(profile, async () => {
-        createPreflightGenerationController(manager).startNextGeneration();
+        startNextGeneration(manager);
         const generationTwoNamespace = manager.artifactNamespace;
         const lateOld = deferred<GeneratedTsconfigGraphResult>();
         const latest = deferred<GeneratedTsconfigGraphResult>();
@@ -1065,26 +1013,23 @@ describe('LiminaPreflightManager', () => {
           .mockReturnValueOnce(lateOld.promise)
           .mockReturnValueOnce(latest.promise);
         const generationTwo = manager.ensureGeneratedArtifactsMaterialized();
-        await vi.waitFor(() => {
-          expect(provider).toHaveBeenCalledTimes(3);
-        });
-        createPreflightGenerationController(manager).startNextGeneration();
+        await waitForCalls(3);
+        startNextGeneration(manager);
         const generationThreeNamespace = manager.artifactNamespace;
         const generationThree = manager.ensureGeneratedArtifactsMaterialized();
-        await vi.waitFor(() => {
-          expect(provider).toHaveBeenCalledTimes(4);
-        });
+        await waitForCalls(4);
         const currentGraph = createGraph(generationThreeNamespace);
         latest.resolve(currentGraph);
         await expect(generationThree).resolves.toMatchObject({ generation: 3 });
         const staleGraph = createGraph(generationTwoNamespace);
         lateOld.resolve(staleGraph);
-        if (workflowMode() === 'active')
+        if (workflowMode() === 'active') {
           await expect(generationTwo).rejects.toThrow(
             'Graph inputs changed before preparation completed',
           );
-        else
+        } else {
           await expect(generationTwo).resolves.toMatchObject({ generation: 2 });
+        }
         await expect(
           manager.ensureGeneratedArtifactsMaterialized(),
         ).resolves.toMatchObject({ generation: 3 });
@@ -1107,26 +1052,23 @@ describe('LiminaPreflightManager', () => {
           ).toBe('superseded');
         }
       });
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it.runIf(workflowMode() === 'active')(
     'preserves the original input drift error from a superseded graph',
     async () => {
-      const fixture = await createFixture();
-      const oldGraph = deferred<GeneratedTsconfigGraphResult>();
-      const provider = vi.fn(() => oldGraph.promise);
-      const manager = new LiminaPreflightManager({
-        analysisCache: 'read-only',
-        config: fixture.config,
-        generatedGraphProvider: provider,
-      });
-      try {
+      await withFixture(async (fixture) => {
+        const oldGraph = deferred<GeneratedTsconfigGraphResult>();
+        const provider = vi.fn(() => oldGraph.promise);
+        const manager = fixture.createManager({
+          analysisCache: 'read-only',
+          generatedGraphProvider: provider,
+        });
+
         const oldReceipt = manager.ensureGeneratedArtifactsMaterialized();
         await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(1));
-        createPreflightGenerationController(manager).startNextGeneration();
+        startNextGeneration(manager);
         const currentToken = manager.run.snapshotToken;
         const failure = new AnalysisInputDriftError(fixture.rootDir);
         oldGraph.reject(failure);
@@ -1134,32 +1076,26 @@ describe('LiminaPreflightManager', () => {
         await expect(oldReceipt).rejects.toBe(failure);
         expect(provider).toHaveBeenCalledTimes(1);
         expect(manager.run.snapshotToken).toBe(currentToken);
-      } finally {
-        manager.dispose();
-        await fixture.cleanup();
-      }
+      });
     },
   );
 
   it('creates package entry plans without reading the generated graph', async () => {
-    const fixture = await createFixture();
-    const namespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    const getGraph = vi.fn(async () => {
-      throw new Error('package selection should not read the generated graph');
-    });
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      providers: createFakeCore({
-        config: fixture.config,
-        getGraph,
-        namespace,
-      }),
-    });
+    await withFixture(async (fixture) => {
+      const namespace = fixture.createNamespace();
+      const getGraph = vi.fn(async () => {
+        throw new Error(
+          'package selection should not read the generated graph',
+        );
+      });
+      const manager = fixture.createManager({
+        providers: createFakeCore({
+          config: fixture.config,
+          getGraph,
+          namespace,
+        }),
+      });
 
-    try {
       const options = {
         cwd: fixture.rootDir,
         packageNames: ['@fixture/pkg'],
@@ -1173,80 +1109,51 @@ describe('LiminaPreflightManager', () => {
       expect(first.entries).toHaveLength(1);
       expect(first.entries[0]?.label).toBe('@fixture/pkg');
       expect(getGraph).not.toHaveBeenCalled();
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('shares one route traversal per normalized checker entry root while preserving projections', async () => {
-    const fixture = await createFixture();
-    const namespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    const rootConfigPath = path.join(
-      fixture.rootDir,
-      '.limina/tsconfig.shared.build.json',
-    );
-    const rootConfigAlias = `${path.dirname(rootConfigPath)}${path.sep}.${path.sep}${path.basename(rootConfigPath)}`;
-    const projectConfigPath = path.join(
-      fixture.rootDir,
-      '.limina/tsconfig.shared.dts.json',
-    );
-    await mkdir(path.dirname(rootConfigPath), { recursive: true });
-    await writeFile(
-      rootConfigPath,
-      JSON.stringify({
-        files: [],
-        references: [{ path: './tsconfig.shared.dts.json' }],
-      }),
-    );
-    await writeFile(projectConfigPath, JSON.stringify({ files: [] }));
-    const checkers: ResolvedCheckerConfig[] = [
-      {
-        exclude: [],
-        extensions: ['.ts'],
-        include: [],
-        name: 'tsgo',
-      },
-      {
-        exclude: [],
-        extensions: ['.ts', '.vue'],
-        include: [],
-        name: 'vue-tsc',
-      },
-      {
-        exclude: [],
-        extensions: ['.ts'],
-        include: [],
-        name: 'tsc',
-      },
-    ];
-    const graph = {
-      ...createGraph(namespace),
-      checkerEntries: new Map([
-        ['tsgo', rootConfigPath],
-        ['vue-tsc', rootConfigAlias],
-        ['tsc', rootConfigPath],
-      ]),
-      checkers,
-      generatedFiles: new Map<string, string>(),
-    } as GeneratedTsconfigGraphResult;
-    const metrics = createTestMetricsRecorder();
-    const customProviders = createFakeCore({
-      config: fixture.config,
-      namespace,
-    });
-    const dispose = vi.fn();
-    customProviders.dispose = dispose;
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: vi.fn(async () => graph),
-      metrics,
-      providers: customProviders,
-    });
+    await withFixture(async (fixture) => {
+      const namespace = fixture.createNamespace();
+      const rootConfigPath = path.join(
+        fixture.rootDir,
+        '.limina/tsconfig.shared.build.json',
+      );
+      const rootConfigAlias = `${path.dirname(rootConfigPath)}${path.sep}.${path.sep}${path.basename(rootConfigPath)}`;
+      const projectConfigPath = path.join(
+        fixture.rootDir,
+        '.limina/tsconfig.shared.dts.json',
+      );
+      await mkdir(path.dirname(rootConfigPath), { recursive: true });
+      await writeFile(
+        rootConfigPath,
+        JSON.stringify({
+          files: [],
+          references: [{ path: './tsconfig.shared.dts.json' }],
+        }),
+      );
+      await writeFile(projectConfigPath, JSON.stringify({ files: [] }));
+      const graph = createCheckedGraph(
+        namespace,
+        new Map([
+          ['tsgo', rootConfigPath],
+          ['vue-tsc', rootConfigAlias],
+          ['tsc', rootConfigPath],
+        ]),
+      );
+      const metrics = createTestMetricsRecorder();
+      const customProviders = createFakeCore({
+        config: fixture.config,
+        namespace,
+      });
+      const dispose = vi.fn();
+      customProviders.dispose = dispose;
+      const manager = fixture.createManager({
+        generatedGraphProvider: vi.fn(async () => graph),
+        metrics,
+        providers: customProviders,
+      });
 
-    try {
       const [graphRoutes, entryRoutes, sourceExtensions] = await Promise.all([
         manager.ensureGraphProjectRoutes(),
         manager.ensureCheckerEntryProjectRoutes(),
@@ -1281,19 +1188,17 @@ describe('LiminaPreflightManager', () => {
       const countMetric = (name: string, kind: string): number | undefined =>
         snapshot.find((metric) => metric.name === name && metric.kind === kind)
           ?.count;
-      expect(countMetric('checker-route-projection', 'checker-snapshot')).toBe(
-        3,
-      );
-      expect(countMetric('checker-route-projection', 'unique-entry-root')).toBe(
-        1,
-      );
-      expect(countMetric('checker-route-traversal', 'traversal')).toBe(1);
-      expect(countMetric('checker-route-traversal', 'cache-hit')).toBe(2);
-      expect(countMetric('checker-route-projection', 'graph-route')).toBe(1);
-      expect(countMetric('checker-route-projection', 'entry-route')).toBe(1);
-      expect(countMetric('checker-route-projection', 'source-extension')).toBe(
-        1,
-      );
+      for (const [name, kind, expectedCount] of [
+        ['checker-route-projection', 'checker-snapshot', 3],
+        ['checker-route-projection', 'unique-entry-root', 1],
+        ['checker-route-traversal', 'traversal', 1],
+        ['checker-route-traversal', 'cache-hit', 2],
+        ['checker-route-projection', 'graph-route', 1],
+        ['checker-route-projection', 'entry-route', 1],
+        ['checker-route-projection', 'source-extension', 1],
+      ] as const) {
+        expect(countMetric(name, kind)).toBe(expectedCount);
+      }
       expect(
         countMetric('checker-route-traversal', 'traversal') ?? 0,
       ).toBeLessThanOrEqual(
@@ -1301,64 +1206,30 @@ describe('LiminaPreflightManager', () => {
       );
 
       const providers = manager.providers;
-      expect(() =>
-        createPreflightGenerationController(manager).startNextGeneration(),
-      ).toThrow(
+      expect(() => startNextGeneration(manager)).toThrow(
         'Custom analysis providers support generation 0 only and cannot advance.',
       );
       expect(manager.providers).toBe(providers);
       expect(manager.run.generation).toBe('0');
       expect(dispose).not.toHaveBeenCalled();
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('preserves projection-specific missing-entry diagnostics', async () => {
-    const fixture = await createFixture();
-    const namespace = createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: fixture.rootDir,
-    });
-    const checkers: ResolvedCheckerConfig[] = [
-      {
-        exclude: [],
-        extensions: ['.ts'],
-        include: [],
-        name: 'tsgo',
-      },
-      {
-        exclude: [],
-        extensions: ['.ts', '.vue'],
-        include: [],
-        name: 'vue-tsc',
-      },
-      {
-        exclude: [],
-        extensions: ['.ts'],
-        include: [],
-        name: 'tsc',
-      },
-    ];
-    const graph = {
-      ...createGraph(namespace),
-      checkerEntries: new Map([
-        ['vue-tsc', fixture.path('.limina', 'missing-vue.build.json')],
-        ['tsc', fixture.path('.limina', 'missing-tsc.build.json')],
-      ]),
-      checkers,
-      generatedFiles: new Map<string, string>(),
-    } as GeneratedTsconfigGraphResult;
-    const manager = new LiminaPreflightManager({
-      config: fixture.config,
-      generatedGraphProvider: vi.fn(async () => graph),
-      providers: createFakeCore({
-        config: fixture.config,
+    await withFixture(async (fixture) => {
+      const namespace = fixture.createNamespace();
+      const graph = createCheckedGraph(
         namespace,
-      }),
-    });
+        new Map([
+          ['vue-tsc', fixture.path('.limina', 'missing-vue.build.json')],
+          ['tsc', fixture.path('.limina', 'missing-tsc.build.json')],
+        ]),
+      );
+      const manager = fixture.createManager({
+        generatedGraphProvider: vi.fn(async () => graph),
+        providers: createFakeCore({ config: fixture.config, namespace }),
+      });
 
-    try {
       const graphRoutes = await manager.ensureGraphProjectRoutes();
       const entryRoutes = await manager.ensureCheckerEntryProjectRoutes();
       const sourceExtensions =
@@ -1398,8 +1269,6 @@ describe('LiminaPreflightManager', () => {
         ].join('\n'),
       ]);
       expect(sourceExtensions.problems).toEqual(graphRoutes.problems);
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 });
