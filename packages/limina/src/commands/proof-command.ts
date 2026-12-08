@@ -1,80 +1,49 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { createElapsedTimer } from 'logaria/helper';
+import { LiminaStructuredError } from '../check-reporting/errors';
 import {
   appendTaskFailureIssueIfMissing,
-  completeCheckIssueSnapshot,
   createTaskFailureIssue,
   type LiminaCheckIssue,
 } from '../check-reporting/snapshot';
-import { clearCliScreen, ProofLogger } from '../logger';
+import { clearCliScreen, formatErrorMessage, ProofLogger } from '../logger';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
 import { withTaskReadView } from '../preflight/task-read-view';
 import {
   isRunProofCheckImpl,
   type RunProofCheckOptions,
 } from '../proof/runner';
-
-export interface ProofCommandTask {
-  fail(reason: string, details?: { error: unknown }): void;
-  pass(): void;
-}
+import {
+  type CommandTaskHandle,
+  completeCommandSnapshot,
+  createCommandFlowTask,
+  failCommandTask,
+  getStructuredErrorDetails,
+  isCommandReportDeferred,
+  isCommandSnapshotDeferred,
+  logCommandIssueReport,
+  persistCommandIssues,
+  shouldClearCommandScreen,
+  shouldLogCommandSuccess,
+} from './command-shared';
 
 export interface ProofCommandContext {
   config: ResolvedLiminaConfig;
   elapsed: ReturnType<typeof createElapsedTimer>;
   options: RunProofCheckOptions;
   preflight: LiminaPreflightManager;
-  task: ProofCommandTask | undefined;
-}
-
-function isReportDeferred(options: RunProofCheckOptions): boolean {
-  const report = options.report;
-  return report !== undefined && report.defer === true;
-}
-
-function isInteractiveFlow(options: RunProofCheckOptions): boolean {
-  const flow = options.flow;
-  return flow !== undefined && flow.interactive;
-}
-
-function isSnapshotDeferred(options: RunProofCheckOptions): boolean {
-  return options.deferSnapshot === true;
-}
-
-function shouldClearScreen(options: RunProofCheckOptions): boolean {
-  return options.clearScreen === undefined || options.clearScreen;
-}
-
-function getFlowDepth(options: RunProofCheckOptions): number {
-  return options.flowDepth === undefined ? 0 : options.flowDepth;
-}
-
-function createProofTask(
-  options: RunProofCheckOptions,
-): ProofCommandTask | undefined {
-  if (options.progress !== undefined) {
-    return undefined;
-  }
-
-  const flow = options.flow;
-  return flow === undefined
-    ? undefined
-    : flow.start('proof check', { depth: getFlowDepth(options) });
-}
-
-function shouldLogStart(options: RunProofCheckOptions): boolean {
-  return options.flow === undefined;
+  task: CommandTaskHandle | undefined;
 }
 
 export function createProofCommandContext(
   config: ResolvedLiminaConfig,
   options: RunProofCheckOptions,
 ): ProofCommandContext {
-  if (shouldClearScreen(options)) {
+  if (shouldClearCommandScreen(options)) {
     clearCliScreen();
   }
 
-  if (shouldLogStart(options)) {
+  if (options.flow === undefined) {
     ProofLogger.info('proof check started');
   }
 
@@ -83,22 +52,8 @@ export function createProofCommandContext(
     elapsed: createElapsedTimer(),
     options,
     preflight: resolvePreflight(config, options),
-    task: createProofTask(options),
+    task: createCommandFlowTask(options, 'proof check'),
   };
-}
-
-function shouldLogSuccess(options: RunProofCheckOptions): boolean {
-  return [!isReportDeferred(options), !isInteractiveFlow(options)].every(
-    Boolean,
-  );
-}
-
-function passTask(task: ProofCommandTask | undefined): void {
-  task?.pass();
-}
-
-function failTask(task: ProofCommandTask | undefined, reason: string): void {
-  task?.fail(reason);
 }
 
 function createProofFailureIssue(options: {
@@ -119,34 +74,21 @@ function createProofFailureIssue(options: {
   });
 }
 
-function createResultFailureIssue(
-  config: ResolvedLiminaConfig,
-): LiminaCheckIssue {
-  return createProofFailureIssue({
-    config,
-    fix: 'Inspect the proof check report above, then adjust checker coverage, scope.source, or proof.allowlist.',
-    reason:
-      'Proof check found source coverage or checker graph proof violations.',
-  });
-}
-
-function appendIssue(
-  target: LiminaCheckIssue[] | undefined,
-  issue: LiminaCheckIssue,
-): void {
-  target?.push(issue);
-}
-
 async function recordFailedResult(
   context: ProofCommandContext,
   issues: readonly LiminaCheckIssue[],
   assertCurrent?: () => void,
 ): Promise<void> {
-  const issue = createResultFailureIssue(context.config);
+  const issue = createProofFailureIssue({
+    config: context.config,
+    fix: 'Inspect the proof check report above, then adjust checker coverage, scope.source, or proof.allowlist.',
+    reason:
+      'Proof check found source coverage or checker graph proof violations.',
+  });
 
-  if (isSnapshotDeferred(context.options)) {
+  if (isCommandSnapshotDeferred(context.options)) {
     if (issues.length === 0) {
-      appendIssue(context.options.issues, issue);
+      context.options.issues?.push(issue);
     }
     return;
   }
@@ -157,56 +99,6 @@ async function recordFailedResult(
     issue,
     rootDir: context.config.rootDir,
   });
-}
-
-function shouldLogFailedResult(options: RunProofCheckOptions): boolean {
-  return [!isReportDeferred(options), options.flow === undefined].every(
-    Boolean,
-  );
-}
-
-async function completeProofSnapshot(
-  context: ProofCommandContext,
-  assertCurrent?: () => void,
-): Promise<void> {
-  if (isSnapshotDeferred(context.options)) {
-    return;
-  }
-
-  await completeCheckIssueSnapshot({
-    artifactNamespace: context.preflight.artifactNamespace,
-    assertCurrent,
-    rootDir: context.config.rootDir,
-  });
-}
-
-async function isHandlePassedProofCheck(
-  context: ProofCommandContext,
-  assertCurrent?: () => void,
-): Promise<true> {
-  await completeProofSnapshot(context, assertCurrent);
-
-  if (shouldLogSuccess(context.options)) {
-    ProofLogger.success('proof check finished', context.elapsed());
-  }
-
-  passTask(context.task);
-  return true;
-}
-
-async function isHandleFailedProofCheck(
-  context: ProofCommandContext,
-  issues: readonly LiminaCheckIssue[],
-  assertCurrent?: () => void,
-): Promise<false> {
-  await recordFailedResult(context, issues, assertCurrent);
-
-  if (shouldLogFailedResult(context.options)) {
-    ProofLogger.error('proof check finished with failures', context.elapsed());
-  }
-
-  failTask(context.task, 'proof check finished with failures');
-  return false;
 }
 
 export async function isExecuteProofCommand(
@@ -221,7 +113,7 @@ export async function isExecuteProofCommand(
         deferSnapshot: context.options.deferSnapshot,
         generatedGraphProvider: context.options.generatedGraphProvider,
         issues,
-        logSuccess: shouldLogSuccess(context.options),
+        logSuccess: shouldLogCommandSuccess(context.options),
         onStats: context.options.onStats,
         preflight: context.preflight,
         progress: context.options.progress,
@@ -232,8 +124,71 @@ export async function isExecuteProofCommand(
     );
 
     readView?.assertCurrent();
-    return isPassed
-      ? isHandlePassedProofCheck(context, readView?.publicationGuard)
-      : isHandleFailedProofCheck(context, issues, readView?.publicationGuard);
+    if (isPassed) {
+      await completeCommandSnapshot({
+        artifactNamespace: context.preflight.artifactNamespace,
+        assertCurrent: readView?.publicationGuard,
+        commandOptions: context.options,
+        rootDir: context.config.rootDir,
+      });
+      if (shouldLogCommandSuccess(context.options)) {
+        ProofLogger.success('proof check finished', context.elapsed());
+      }
+      context.task?.pass();
+      return true;
+    }
+
+    await recordFailedResult(context, issues, readView?.publicationGuard);
+    if (
+      !isCommandReportDeferred(context.options) &&
+      context.options.flow === undefined
+    ) {
+      ProofLogger.error(
+        'proof check finished with failures',
+        context.elapsed(),
+      );
+    }
+    failCommandTask(context.task, 'proof check finished with failures');
+    return false;
   });
+}
+
+export async function handleProofCommandError(
+  context: ProofCommandContext,
+  error: unknown,
+): Promise<never> {
+  const errorMessage = formatErrorMessage(error);
+  const issues =
+    error instanceof LiminaStructuredError
+      ? error.issues
+      : [
+          createProofFailureIssue({
+            config: context.config,
+            detailLines: [errorMessage],
+            fix: 'Inspect the proof check error above, then rerun `limina proof check` or `limina check`.',
+            reason: `Proof check failed: ${errorMessage}.`,
+          }),
+        ];
+  await persistCommandIssues({
+    artifactNamespace: context.preflight.artifactNamespace,
+    commandOptions: context.options,
+    issues,
+    rootDir: context.config.rootDir,
+  });
+  if (!(error instanceof LiminaStructuredError)) {
+    logCommandIssueReport({
+      command: 'limina proof check',
+      commandOptions: context.options,
+      elapsed: context.elapsed(),
+      issues,
+      log: (message, elapsed) => ProofLogger.error(message, elapsed),
+      title: 'Proof check summary',
+    });
+  }
+  failCommandTask(
+    context.task,
+    'proof check failed',
+    getStructuredErrorDetails(error),
+  );
+  throw error;
 }

@@ -10,8 +10,22 @@ import {
   formatIssueDetailLines,
   isStructuredGraphPrepareIssue,
 } from './issue-details';
-import { appendOptionalField, appendOptionalSection } from './lines';
 import type { IssueGroup } from './types';
+
+function appendOptionalField(
+  lines: string[],
+  label: string,
+  value: string | undefined,
+): void {
+  if (value !== undefined) lines.push(`${label}: ${value}`);
+}
+
+function appendOptionalSection(
+  lines: string[],
+  section: readonly string[],
+): void {
+  if (section.length > 0) lines.push('', ...section);
+}
 
 function formatFixSteps(steps: readonly string[]): string[] {
   return [
