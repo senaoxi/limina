@@ -32,7 +32,7 @@
 
 **阶段资格：**[上下文合同](../../../packages/limina/src/domain/analysis/native-context.ts)将观察绑定到 TypeScript 实现、host、roots、选项、引用、输入、epoch 和 collection。评估编译义务需要来自对应上下文的证据。物理候选、Program 成员和依赖事实均不参与选择语义权威。
 
-**物理边界：**Bounded Host 接纳真实实现 roots，以及具有当前源配置成员资格的声明 roots。共享声明仍分别作为各项目的独立输入。外部受管声明在创建 SourceFile 前物理截断，保留进入声明的请求与解析结果。生成上下文显式携带源配置身份。候选验证为已选择声明授予独立的 bounded 加载资格，其观察不回写源码分析事实，也不生成消费者的编译边。非 root 实现保持有界。未受治理声明（包括第三方声明）保留消费者上下文请求；受治理声明只有候选验证通过后才能完成委派。恢复已安装的声明事实时，必须验证类型根、解析观测和物理路径绑定。完整 Program 仍仅作测试 Oracle。
+**物理边界：**Bounded Host 接纳真实实现 roots，以及具有当前源配置成员资格的声明 roots。共享声明仍分别作为各项目的独立输入。外部受管声明在创建 SourceFile 前物理截断，保留进入声明的请求与解析结果。生成上下文显式携带源配置身份。候选验证为已选择声明授予独立的 bounded 加载资格，其观察不回写源码分析事实，也不生成消费者的编译边。非 root 实现保持有界。仓内未受治理声明与已校验规范路径跳出 `node_modules` 的符号链接保留消费者上下文加载；普通有界 Native Program（`type-evidence` 与 `declarationContextValidation` 之外）跳过编译器内置 `lib.*.d.ts` 以及词法路径和已校验规范路径均位于 `node_modules` 内且完整 Coverage 为零的非根未受管声明加载，同时保留首跳请求、原始解析、Coverage 证明与 `libReplacement` 替换库；受治理声明只有候选验证通过后才能完成委派。恢复已安装的声明事实时，必须验证类型根、解析观测和物理路径绑定。完整 Program 仍仅作测试 Oracle。
 
 Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版本变化的默认值。省略选项不能把已选择的 JSON 输入变成已证明不存在；未证明的 JSON emit 保留 unknown，并按候选影响执行准入。Native adapter 身份使旧选择回执失效。
 

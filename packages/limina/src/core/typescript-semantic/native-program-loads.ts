@@ -1,7 +1,10 @@
-import { normalizeAbsolutePath } from '#utils/path';
+import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
+import { readPhysicalFileBinding } from '#utils/physical-file-identity';
 import path from 'node:path';
 import type ts from 'typescript';
+import { observePathRead } from '../analysis-cache/physical-probe';
 import type { ProjectReferenceRedirect } from '../dependency-semantics';
+import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import type { TypeScriptSemanticProject } from './contracts';
 import { nativeFingerprint } from './native-file-identity';
 import type { NativeHostFailures } from './native-host-failures';
@@ -34,6 +37,7 @@ export class NativeProgramLoads {
   readonly #candidates = new Set<string>();
   readonly #redirects = new Map<string, NativeReferenceObservation>();
   readonly #skipBuiltInLibraries: boolean;
+  readonly #skipExternalDeclarations: boolean;
   readonly #defaultLibraryDirectory: string;
   readonly #defaultLibraryDirectoryKey: string;
   #referenceProgram: ts.Program | undefined;
@@ -51,6 +55,7 @@ export class NativeProgramLoads {
     frontier: NativeProgramFrontier;
     failures: NativeHostFailures;
     skipBuiltInLibraries?: boolean;
+    skipExternalDeclarations?: boolean;
   }) {
     const { project, observationRootNames, compiler, frontier, failures } =
       input;
@@ -59,6 +64,7 @@ export class NativeProgramLoads {
     this.frontier = frontier;
     this.failures = failures;
     this.#skipBuiltInLibraries = input.skipBuiltInLibraries === true;
+    this.#skipExternalDeclarations = input.skipExternalDeclarations === true;
     this.#defaultLibraryDirectory = normalizeAbsolutePath(
       path.dirname(compiler.getDefaultLibFilePath(project.options)),
     );
@@ -119,6 +125,30 @@ export class NativeProgramLoads {
       !this.frontier.isProjectRoot(attempt.file.lexicalPath) &&
       attempt.coverage.members.length === 0 &&
       attempt.coverage.completeness === 'complete'
+    );
+  }
+
+  private isSkippedExternalDeclaration(file: string): boolean {
+    if (!this.#skipExternalDeclarations) return false;
+    const target = normalizeAbsolutePath(file);
+    if (!isDeclarationFile(target) || !isInsideNodeModules(target))
+      return false;
+    // Always consult Source Config Coverage and physical identity before
+    // skipping an external declaration: symlinked workspace packages and
+    // in-repo unmanaged declarations whose realpath leaves node_modules remain
+    // expanded, and any governed declaration still hits the coverage frontier.
+    const attempt = this.frontier.inspect(target);
+    if (
+      this.frontier.isProjectRoot(attempt.file.lexicalPath) ||
+      attempt.coverage.members.length > 0 ||
+      attempt.coverage.completeness !== 'complete'
+    )
+      return false;
+    const binding = observePathRead(target, 'file-binding', () =>
+      readPhysicalFileBinding(target),
+    );
+    return (
+      binding.state === 'verified' && isInsideNodeModules(binding.canonicalPath)
     );
   }
 
@@ -194,6 +224,14 @@ export class NativeProgramLoads {
     );
   }
 
+  private grantAdmitted(file: string | undefined): void {
+    if (file === undefined) return;
+    const target = normalizeAbsolutePath(file);
+    if (!this.canGrant(target)) return;
+    this.#grants.set(this.frontier.fileKey(target), target);
+    this.#revision++;
+  }
+
   get references(): ReadonlyMap<string, NativeReferenceObservation> {
     return this.#redirects;
   }
@@ -221,11 +259,8 @@ export class NativeProgramLoads {
   }
 
   grant(file: string | undefined): void {
-    if (file === undefined) return;
-    const target = normalizeAbsolutePath(file);
-    if (!this.canGrant(target)) return;
-    this.#grants.set(this.frontier.fileKey(target), target);
-    this.#revision++;
+    if (file === undefined || this.isSkippedExternalDeclaration(file)) return;
+    this.grantAdmitted(file);
   }
 
   grantLibrary(file: string | undefined, isExternalLibrary?: boolean): void {
@@ -234,11 +269,11 @@ export class NativeProgramLoads {
       this.isSkippedBuiltInLibrary(file, isExternalLibrary)
     )
       return;
-    this.grant(file);
+    this.grantAdmitted(file);
   }
 
   resolved(file: string | undefined): void {
-    if (file === undefined) return;
+    if (file === undefined || this.isSkippedExternalDeclaration(file)) return;
     const redirect = this.redirect(file);
     this.grantRedirect(file, redirect);
   }

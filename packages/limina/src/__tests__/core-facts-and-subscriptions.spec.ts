@@ -403,10 +403,15 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         dependencies: { dep: '1.0.0' },
       }),
       'packages/a/tsconfig.json': createTsconfig(['src/*.ts']),
-      'packages/a/src/index.ts': 'export type { T } from "dep";',
+      'packages/a/src/index.ts': [
+        'export type { T } from "dep";',
+        'export type { Local } from "../../../unmanaged/dep/index";',
+      ].join('\n'),
       'node_modules/dep/package.json': '{"name":"dep","types":"index.d.ts"}',
       'node_modules/dep/index.d.ts': 'export type { T } from "./detail";',
       'node_modules/dep/detail.d.ts': 'export type T = number;',
+      'unmanaged/dep/index.d.ts': 'export type { Local } from "./detail";',
+      'unmanaged/dep/detail.d.ts': 'export type Local = string;',
     });
     await withProviders(fixture.config, undefined, async (providers) => {
       const graph = await providers.buildGraph.getGraph();
@@ -421,11 +426,16 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       const relations = proof.relations.filter(
         (row) => row.kind === 'declaration-consumption',
       );
-      expect(rows.map((row) => row.file.lexicalPath)).toEqual(
+      const lexicalPaths = rows.map((row) => row.file.lexicalPath);
+      expect(lexicalPaths).toEqual(
         expect.arrayContaining([
           fixture.path('node_modules/dep/index.d.ts'),
-          fixture.path('node_modules/dep/detail.d.ts'),
+          fixture.path('unmanaged/dep/index.d.ts'),
+          fixture.path('unmanaged/dep/detail.d.ts'),
         ]),
+      );
+      expect(lexicalPaths).not.toContain(
+        fixture.path('node_modules/dep/detail.d.ts'),
       );
       expect(rows).toHaveLength(relations.length);
       for (const [index, row] of rows.entries()) {
@@ -448,18 +458,14 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         'export type { Value } from "../../b/src/api";',
       'packages/b/package.json': packageJson('@example/b', {
         type: 'module',
-        dependencies: { 'external-value': '1.0.0' },
       }),
       'packages/b/tsconfig.json': outputProjectionTsconfig,
       'packages/b/src/index.ts': 'export {};',
-      'packages/b/src/api.d.ts': 'export type { Value } from "external-value";',
-      'node_modules/external-value/package.json': packageJson(
-        'external-value',
-        { version: '1.0.0', types: 'index.d.ts' },
-      ),
-      'node_modules/external-value/index.d.ts':
+      'packages/b/src/api.d.ts':
+        'export type { Value } from "../../../unmanaged/external-value/index";',
+      'unmanaged/external-value/index.d.ts':
         'export type { Value } from "./detail";',
-      'node_modules/external-value/detail.d.ts':
+      'unmanaged/external-value/detail.d.ts':
         'import type { Some } from "ambient-name"; export type Value = Some;',
       'packages/b/src/ambient.d.ts':
         'declare module "ambient-name" { export type Some = number; }',
@@ -492,10 +498,10 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
           (row) => row.sourceConfig === owner,
         )!;
         const origins = evidence.requestOrigins;
-        const target = fixture.path('node_modules/external-value/detail.d.ts');
+        const target = fixture.path('unmanaged/external-value/detail.d.ts');
         expect(origins).toContainEqual(
           expect.objectContaining({
-            file: fixture.path('node_modules/external-value/index.d.ts'),
+            file: fixture.path('unmanaged/external-value/index.d.ts'),
             specifier: './detail',
             binding: expect.objectContaining({ target }),
           }),
@@ -505,7 +511,11 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         expect(evidence.requestOrigins).toBe(origins);
         const facts = graph.ownershipPlan.dependencyFacts;
         expect(facts.map(({ importRecord }) => importRecord.specifier)).toEqual(
-          ['../../b/src/api', 'external-value', 'ambient-name'],
+          [
+            '../../b/src/api',
+            '../../../unmanaged/external-value/index',
+            'ambient-name',
+          ],
         );
         expect(facts[2]!.supplementalDiscovery?.state).toBe('unresolved');
         expect(facts[2]).toHaveProperty('supplementalCoverage', undefined);
@@ -1565,11 +1575,11 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         ts.getDefaultLibFilePath(project.options),
       ),
     ).toBeUndefined();
-    const externalLibrary = withParents.program.getSourceFile(
-      fixture.path('packages/a/node_modules/ext-pkg/index.d.ts'),
-    );
-    expect(externalLibrary).toBeDefined();
-    expect(externalLibrary!.endOfFileToken.parent).toBeUndefined();
+    expect(
+      withParents.program.getSourceFile(
+        fixture.path('packages/a/node_modules/ext-pkg/index.d.ts'),
+      ),
+    ).toBeUndefined();
 
     const typeEvidenceWithParents = new NativeObservationAdapter({
       ...inputs,
@@ -1581,6 +1591,11 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     );
     expect(defaultLibrary).toBeDefined();
     expect(defaultLibrary!.endOfFileToken.parent).toBeUndefined();
+    const externalLibrary = typeEvidenceWithParents.program.getSourceFile(
+      fixture.path('packages/a/node_modules/ext-pkg/index.d.ts'),
+    );
+    expect(externalLibrary).toBeDefined();
+    expect(externalLibrary!.endOfFileToken.parent).toBeUndefined();
 
     const facts = extractFileDependencyFacts(
       indexFile,

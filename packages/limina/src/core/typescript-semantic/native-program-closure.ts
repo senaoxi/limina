@@ -58,6 +58,9 @@ export function createBoundedProgramClosure(
     frontier,
     failures: { contextId: context.id, failures },
     skipBuiltInLibraries: options.profileRole !== 'type-evidence',
+    skipExternalDeclarations:
+      options.profileRole !== 'type-evidence' &&
+      project.declarationContextValidation === undefined,
   });
   let requests: NativeProgramRequests;
   let program: NativeObservedProgram;

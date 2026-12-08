@@ -1943,8 +1943,8 @@ it('does not transfer a declaration root grant to its physical alias', async () 
   });
 });
 
-describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
-  it('skips bundled compiler lib.*.d.ts in ordinary bounded Programs while preserving library requests, @types, and type-evidence loading', async () => {
+describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bounded Native Programs', () => {
+  it('skips bundled compiler lib.*.d.ts and unmanaged node_modules @types in ordinary bounded Programs while preserving requests and type-evidence loading', async () => {
     const { fixture, project, coverage, adapter } = await setup({
       'tsconfig.json': projectConfig(['src/index.ts', 'src/local.ts'], {
         lib: ['ES2022'],
@@ -1966,13 +1966,14 @@ describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
     );
     const isBundledCompilerLibrary = (fileName: string) =>
       normalizeAbsolutePath(fileName).startsWith(`${defaultLibraryDirectory}/`);
+    const ambientEntry = fixture.path(
+      'node_modules/@types/ambient-pkg/index.d.ts',
+    );
 
     const ordinarySourceFiles = getNormalizedSourceFiles(adapter);
     expect(ordinarySourceFiles.filter(isBundledCompilerLibrary)).toEqual([]);
     expect(adapter.program.getCompilerOptions().noLib).toBeUndefined();
-    expect(ordinarySourceFiles).toContain(
-      fixture.path('node_modules/@types/ambient-pkg/index.d.ts'),
-    );
+    expect(ordinarySourceFiles).not.toContain(ambientEntry);
     expect(adapter.snapshot.failures).toEqual([]);
     expect(nativeCollectionStatus(adapter.snapshot)).toMatchObject({
       execution: 'completed',
@@ -1984,6 +1985,7 @@ describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
       .map((request) => request.specifier);
     expect(librarySpecifiers).toContain('lib.es2022.d.ts');
     expect(librarySpecifiers).toContain('es2022.array');
+    expect(hasResolutionTarget(adapter.snapshot, ambientEntry)).toBe(true);
     expect(
       hasResolutionTarget(adapter.snapshot, fixture.path('src/local.ts')),
     ).toBe(true);
@@ -1998,6 +2000,108 @@ describe('built-in lib.*.d.ts skipping in bounded Native Programs', () => {
     expect(
       typeEvidenceSourceFiles.filter(isBundledCompilerLibrary).length,
     ).toBeGreaterThan(0);
+    expect(typeEvidenceSourceFiles).toContain(ambientEntry);
+  });
+
+  it('skips transitive unmanaged node_modules .d.ts loading while preserving in-repo unmanaged declarations, external symlinks, and type-evidence loading', async () => {
+    const fixture = await createManagedFixture({
+      'tsconfig.json': projectConfig(['src/index.ts'], {
+        noLib: true,
+        preserveSymlinks: true,
+        types: [],
+      }),
+      'src/index.ts': [
+        "import type { Deep } from 'third-party-pkg';",
+        "import type { Bridge } from '../unmanaged/bridge.js';",
+        "import type { Linked } from 'linked-workspace-pkg';",
+        'export type Combined = [Deep, Bridge, Linked];',
+      ].join('\n'),
+      'node_modules/third-party-pkg/package.json':
+        typesPackageManifest('third-party-pkg'),
+      'node_modules/third-party-pkg/index.d.ts':
+        "export type { Deep } from './internal.js';\n",
+      'node_modules/third-party-pkg/internal.d.ts':
+        'export type Deep = string;\n',
+      'unmanaged/bridge.d.ts': "export type { Bridge } from './inner.js';\n",
+      'unmanaged/inner.d.ts': 'export type Bridge = number;\n',
+      'linked-real/package.json': typesPackageManifest('linked-workspace-pkg'),
+      'linked-real/index.d.ts': "export type { Linked } from './leaf.js';\n",
+      'linked-real/leaf.d.ts': 'export type Linked = boolean;\n',
+    });
+    await symlink(
+      fixture.path('linked-real'),
+      fixture.path('node_modules/linked-workspace-pkg'),
+      'junction',
+    );
+    const parsed = fixture.parse();
+    const coverage = collectCoverage(fixture, ['tsconfig.json'], {
+      discovery: 'closed',
+    });
+    const project = {
+      compilationObligationScope: 'generated-declaration-project-v1' as const,
+      configPath: fixture.path('tsconfig.json'),
+      fileNames: parsed.fileNames,
+      options: parsed.options,
+      projectReferences: parsed.projectReferences,
+      workspaceSourceBoundary: createWorkspaceSourceBoundary(parsed.fileNames),
+    };
+    const context = createNativeObservationContext({
+      project,
+      coverage,
+      epoch: '1',
+      collectionId: 'pending-1',
+      sourceVersion: '1',
+      typescriptVersion: ts.version,
+      typescriptImplementation: 'fixture-installed-typescript',
+      toolchain: 'fixture-toolchain',
+      authority: {
+        family: 'typescript',
+        phase: 'locked',
+        selectionEvidenceIds: ['test:locked'],
+      },
+    });
+    const adapter = new NativeObservationAdapter({
+      project,
+      coverage,
+      context,
+    });
+    const loadedFiles = getNormalizedSourceFiles(adapter);
+    const thirdPartyIndex = fixture.path(
+      'node_modules/third-party-pkg/index.d.ts',
+    );
+    const thirdPartyInternal = fixture.path(
+      'node_modules/third-party-pkg/internal.d.ts',
+    );
+    expect(loadedFiles).not.toContain(thirdPartyIndex);
+    expect(loadedFiles).not.toContain(thirdPartyInternal);
+    expect(hasResolutionTarget(adapter.snapshot, thirdPartyIndex)).toBe(true);
+    expect(hasResolutionTarget(adapter.snapshot, thirdPartyInternal)).toBe(
+      false,
+    );
+    expect(loadedFiles).toContain(fixture.path('unmanaged/bridge.d.ts'));
+    expect(loadedFiles).toContain(fixture.path('unmanaged/inner.d.ts'));
+    expect(loadedFiles).toContain(
+      fixture.path('node_modules/linked-workspace-pkg/index.d.ts'),
+    );
+    expect(loadedFiles).toContain(
+      fixture.path('node_modules/linked-workspace-pkg/leaf.d.ts'),
+    );
+    expect(adapter.snapshot.failures).toEqual([]);
+    expect(nativeCollectionStatus(adapter.snapshot)).toMatchObject({
+      execution: 'completed',
+      traversal: 'complete-within-boundary',
+      compilationRelations: 'determined',
+    });
+
+    const typeEvidence = new NativeObservationAdapter({
+      project,
+      coverage,
+      context,
+      profileRole: 'type-evidence',
+    });
+    const typeEvidenceFiles = getNormalizedSourceFiles(typeEvidence);
+    expect(typeEvidenceFiles).toContain(thirdPartyIndex);
+    expect(typeEvidenceFiles).toContain(thirdPartyInternal);
   });
 
   it('retains @typescript/lib-* replacements and workspace-covered lib.*.d.ts files in bounded Programs', async () => {
