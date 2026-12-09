@@ -8,6 +8,7 @@ import {
 } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
+import { normalizeSlashes } from '#utils/path';
 import { pathLinkBindings } from '#utils/path-binding';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
@@ -143,8 +144,13 @@ function globMembership(value: unknown): unknown {
 }
 function observedValue(input: AnalysisRead): unknown {
   // Enumeration order is not membership; ordered configuration reads stay exact.
-  return input.descriptor?.kind === 'glob'
-    ? globMembership(input.value)
+  if (input.descriptor?.kind === 'glob') return globMembership(input.value);
+  // Before materialization, ts.sys.realpath returns the portable input path on ENOENT,
+  // whereas Windows native realpath returns backslashes once the file exists; TypeScript
+  // normalizes host.realpath separators before consuming the resolved path.
+  return input.descriptor?.kind === 'staged-realpath' &&
+    typeof input.value === 'string'
+    ? normalizeSlashes(input.value)
     : input.value;
 }
 function observation(input: AnalysisRead): Observation {
