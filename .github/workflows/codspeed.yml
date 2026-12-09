@@ -218,6 +218,57 @@ jobs:
             ${{ runner.temp }}/pnpm-build-walltime/*/*/verify-build-outputs.json
             ${{ runner.temp }}/pnpm-build-walltime/*/*/child.log
 
+  typescript-walltime:
+    name: TypeScript check walltime (CodSpeed)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Checkout TypeScript benchmark fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: senaoxi/TypeScript
+          ref: benchmark/limina
+          path: .typescript-benchmark-fixture
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+      - name: Cache TypeScript benchmark npm cache
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0
+        with:
+          key: ${{ runner.os }}-typescript-fixture-npm-${{ hashFiles('.typescript-benchmark-fixture/package-lock.json') }}
+          path: ~/.npm
+          restore-keys: |
+            ${{ runner.os }}-typescript-fixture-npm-
+      - name: Prepare TypeScript benchmark fixture outside checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv .typescript-benchmark-fixture "$RUNNER_TEMP/typescript-fixture"
+          npm --prefix "$RUNNER_TEMP/typescript-fixture" ci --ignore-scripts
+          node "$RUNNER_TEMP/typescript-fixture/scripts/processDiagnosticMessages.mjs" "$RUNNER_TEMP/typescript-fixture/src/compiler/diagnosticMessages.json"
+      - run: pnpm run build
+      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
+        env:
+          CODSPEED_PROFILER_ENABLED: "false"
+        with:
+          mode: walltime
+          run: pnpm run bench:typescript --walltime --suite all --fixture "$RUNNER_TEMP/typescript-fixture" --output "$RUNNER_TEMP/typescript-walltime"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: typescript-walltime
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/typescript-walltime/*/environment.json
+            ${{ runner.temp }}/typescript-walltime/*/summary.json
+            ${{ runner.temp }}/typescript-walltime/*/*/child.log
+
   cli-baseline:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04

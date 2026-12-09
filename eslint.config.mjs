@@ -35,6 +35,7 @@ export default defineConfig([
       'packages/limina/bench/cli-benchmark.ts',
       'packages/limina/bench/analysis-profile/**',
       'packages/limina/bench/pnpm/**',
+      'packages/limina/bench/typescript/**',
       'packages/limina/bench/vue-incremental/**',
       'packages/limina/integration/**',
       'smoke/**',
