@@ -22,7 +22,10 @@ import {
   addSourceImportOutsideActivatedRegionProblem,
 } from './import-boundary-findings';
 import { addPackageImportProblem } from './package-import-validator';
-import type { CompiledImportAuthorityAllowRule } from './source-types';
+import type {
+  CompiledImportAuthorityAllowRule,
+  CompiledRuntimeModuleRules,
+} from './source-types';
 
 interface ImportRecordOptions {
   config: ResolvedLiminaConfig;
@@ -35,6 +38,7 @@ interface ImportRecordOptions {
   findings: SourceFinding[];
   project: ProjectInfo;
   rootPackage: WorkspacePackage | null;
+  runtimeModuleRules: CompiledRuntimeModuleRules;
   workspaceLookup: WorkspaceLookupIndex;
   resolvedFilePath: string | null;
 }
@@ -206,6 +210,7 @@ function addBareImportIfNeeded(options: {
     findings: options.base.findings,
     resolvedFilePath: options.resolvedFilePath,
     rootPackage: options.base.rootPackage,
+    runtimeModuleRules: options.base.runtimeModuleRules,
     workspaceLookup: options.base.workspaceLookup,
   });
 }

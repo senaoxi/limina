@@ -181,7 +181,7 @@ Limina 会确定如何解释每份源码配置，以及由哪个检查器运行�
 
 ### 裸包导入需要授权
 
-裸包导入，例如 `import pMap from 'p-map'`，需要能被当前源码归属方的 `package.json` 解释。Limina 还支持通过 `source.importAuthority.allow` 增加有限的授权来源：按源码归属方分组的授权可以让匹配导入读取工作区根清单中的指定依赖声明。
+裸包导入，例如 `import pMap from 'p-map'`，需要能被当前源码归属方的 `package.json` 解释。Node.js 内置模块与未解析的运行时协议模块默认作为宿主运行时环境模块放行，可通过 [`source.runtimeModules`](./config/source-checks.md#runtimemodules) 扩展或替换。Limina 还支持通过 `source.importAuthority.allow` 增加有限的授权来源：按源码归属方分组的授权可以让匹配导入读取工作区根清单中的指定依赖声明。
 
 只为需要例外的源码归属方和导入配置授权。
 

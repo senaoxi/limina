@@ -17,6 +17,7 @@ import { resolveKnipCliPath } from './knip';
 import { isFinishSourceCheck } from './result-reporting';
 import { createSourceCheckState, type SourceCheckState } from './run-state';
 import type { RunSourceCheckImplOptions } from './runner-types';
+import { compileRuntimeModuleRules } from './runtime-modules';
 import { addSourceImportProblems } from './source-import-validation';
 import { addSourceProjectOwnerProblems } from './source-projects';
 import { addTsconfigGovernanceProblems } from './tsconfig-governance';
@@ -153,6 +154,7 @@ async function runSourceImportAuthorityPhase(
     config: state.config,
     findings: state.findings,
   });
+  const runtimeModuleRules = compileRuntimeModuleRules(state.config);
 
   addImportAuthorityOwnerConfigProblems({
     checks: state.checks,
@@ -171,6 +173,7 @@ async function runSourceImportAuthorityPhase(
       pathIndex: state.workspacePathIndex,
       findings: state.findings,
       rootPackage: state.rootPackage,
+      runtimeModuleRules,
       workspaceLookup: state.workspaceLookup,
     }),
   );

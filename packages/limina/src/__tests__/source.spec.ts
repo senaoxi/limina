@@ -1037,6 +1037,204 @@ describe('runSourceCheck package authority', () => {
     );
   });
 
+  it('extends default runtime modules with "..." while allowing custom unresolved and @types-backed host modules', async () => {
+    await withFixture(
+      {
+        ...createPackageFixture({
+          source: [
+            "import { readFileSync } from 'node:fs';",
+            "import 'cloudflare:workers';",
+            "import * as vscode from 'vscode';",
+            "import * as hostSdk from 'my-host-sdk';",
+            'export const values = [readFileSync, vscode, hostSdk];',
+            '',
+          ].join('\n'),
+        }),
+        'app/node_modules/@types/vscode/package.json': stringifyConfig({
+          name: '@types/vscode',
+          types: 'index.d.ts',
+        }),
+        'app/node_modules/@types/vscode/index.d.ts':
+          'export const version: string;\n',
+      },
+      async (fixture) => {
+        await expect(isRunSourceCheck(fixture.config)).resolves.toBe(true);
+      },
+      {
+        source: {
+          knip: false,
+          runtimeModules: ['...', 'vscode', 'my-host-*'],
+        },
+      },
+    );
+  });
+
+  it('replaces default runtime modules when "..." is omitted and supports glob matching across protocol subpaths', async () => {
+    await withFixture(
+      createPackageFixture({
+        source: [
+          "import { readFileSync } from 'node:fs';",
+          "import { readFile } from 'node:fs/promises';",
+          "import fs from 'fs';",
+          "import 'cloudflare:workers';",
+          'export const values = [readFileSync, readFile, fs];',
+          '',
+        ].join('\n'),
+      }),
+      async (fixture) => {
+        const sourceIssues: SourceCheckIssue[] = [];
+        await expect(
+          isRunSourceCheck(fixture.config, {
+            ...DEFERRED_REPORT,
+            sourceIssues,
+          }),
+        ).resolves.toBe(false);
+        expect(sourceIssues.map((issue) => issue.code)).toEqual([
+          'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+          'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+        ]);
+        expect(
+          sourceIssues.map((issue) =>
+            issue.facts?.kind === 'bare-package-import'
+              ? issue.facts.specifier
+              : undefined,
+          ),
+        ).toEqual(['fs', 'cloudflare:workers']);
+      },
+      {
+        source: {
+          knip: false,
+          runtimeModules: ['node:*'],
+        },
+      },
+    );
+  });
+
+  it('disables default runtime module exemptions with an empty runtimeModules array while preserving virtual modules', async () => {
+    await withFixture(
+      createPackageFixture({
+        source: [
+          "import { readFileSync } from 'node:fs';",
+          "import 'cloudflare:workers';",
+          "import 'virtual:group-icons.css';",
+          "import 'astro:assets';",
+          "import '$app/stores';",
+          'export const value = readFileSync;',
+          '',
+        ].join('\n'),
+      }),
+      async (fixture) => {
+        const sourceIssues: SourceCheckIssue[] = [];
+        await expect(
+          isRunSourceCheck(fixture.config, {
+            ...DEFERRED_REPORT,
+            sourceIssues,
+          }),
+        ).resolves.toBe(false);
+        expect(
+          sourceIssues.map((issue) =>
+            issue.facts?.kind === 'bare-package-import'
+              ? issue.facts.specifier
+              : undefined,
+          ),
+        ).toEqual(['node:fs', 'cloudflare:workers']);
+      },
+      {
+        source: {
+          knip: false,
+          runtimeModules: [],
+        },
+      },
+    );
+  });
+
+  it('does not let source.runtimeModules bypass undeclared third-party runtime packages or workspace packages', async () => {
+    await withFixture(
+      {
+        ...createWorkspaceRootFiles(['app', 'packages/*']),
+        'app/package.json': stringifyConfig({
+          name: '@example/app',
+          type: 'module',
+        }),
+        'app/tsconfig.json': stringifyConfig({
+          compilerOptions: {
+            allowJs: true,
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            noEmit: true,
+            paths: {
+              '@example/internal': ['../packages/internal/src/index.ts'],
+              'mapped-runtime': ['./node_modules/other-impl/index.js'],
+              'root-host': ['../shared/host.d.ts'],
+            },
+          },
+          include: ['src/**/*.ts'],
+        }),
+        'app/src/index.ts': [
+          "import { z } from 'zod';",
+          "import { internalValue } from '@example/internal';",
+          "import { runtimeImpl } from 'mapped-runtime';",
+          "import { rootHost } from 'root-host';",
+          'export const values = [z, internalValue, runtimeImpl, rootHost];',
+          '',
+        ].join('\n'),
+        'app/node_modules/zod/package.json': stringifyConfig({
+          name: 'zod',
+          types: 'index.d.ts',
+        }),
+        'app/node_modules/zod/index.d.ts': 'export const z: unknown;\n',
+        'app/node_modules/other-impl/package.json': stringifyConfig({
+          name: 'other-impl',
+          main: 'index.js',
+        }),
+        'app/node_modules/other-impl/index.js':
+          'export const runtimeImpl = 1;\n',
+        'packages/internal/package.json': stringifyConfig({
+          name: '@example/internal',
+          type: 'module',
+        }),
+        'packages/internal/src/index.ts': 'export const internalValue = 1;\n',
+        'packages/internal/tsconfig.json': typecheckConfig(['src/**/*.ts']),
+        'shared/host.d.ts': 'export declare const rootHost: number;\n',
+        'pnpm-workspace.yaml': APP_PACKAGES_WORKSPACE_YAML,
+      },
+      async (fixture) => {
+        const sourceIssues: SourceCheckIssue[] = [];
+        await expect(
+          isRunSourceCheck(fixture.config, {
+            ...DEFERRED_REPORT,
+            sourceIssues,
+          }),
+        ).resolves.toBe(false);
+        expect(sourceIssues.map((issue) => issue.code)).toEqual([
+          'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+          'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+          'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+          'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+        ]);
+        expect(
+          sourceIssues.map((issue) =>
+            issue.facts?.kind === 'bare-package-import'
+              ? issue.facts.specifier
+              : undefined,
+          ),
+        ).toEqual(['zod', '@example/internal', 'mapped-runtime', 'root-host']);
+      },
+      {
+        source: {
+          knip: false,
+          runtimeModules: [
+            '...',
+            'zod',
+            '@example/*',
+            'mapped-runtime',
+            'root-host',
+          ],
+        },
+      },
+    );
+  });
+
   it('does not grant ordinary import or dependency authority through ambient declarations', async () => {
     await withFixture(
       {

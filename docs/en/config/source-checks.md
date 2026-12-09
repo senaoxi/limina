@@ -9,6 +9,7 @@ Omitting `source` still runs base Source Check. `source: { knip: false }` runs a
 | Field                                      | Purpose                                                                      | When omitted                                                            |
 | ------------------------------------------ | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | `source.importAuthority`                   | Grant selected source access to dependencies declared by the governance root | Bare package dependencies must be declared by the source-owning package |
+| `source.runtimeModules`                    | Configure runtime environment modules exempt from bare package authorization | Node.js built-ins and unresolved runtime protocol modules               |
 | `source.forbidCrossPackageRelativeImports` | Restrict relative imports to one package scope                               | `false`                                                                 |
 | `source.knip`                              | Check unused workspace dependencies and unused source modules                | Disabled; enabling it requires `knip` to be installed                   |
 
@@ -38,7 +39,7 @@ Specifiers remain exact: `./foo.svg?raw` and `./foo.svg#fragment` are not stripp
 
 Source import authorization is strict by default: the validated source owner manifest must declare the package in `dependencies`, `devDependencies`, `peerDependencies`, or `optionalDependencies`. An owner-keyed grant can let that same source owner use dependency declarations from the governance root `package.json` for selected packages. The root manifest must declare the package in one of the same dependency sections.
 
-Here, “source import” includes static imports, type imports, re-exports, literal dynamic imports and supported CommonJS calls collected by Limina. `Node` builtins, virtual modules, `URL` / `data` / `file` specifiers, and specifiers found only in comments are not treated as ordinary bare package dependencies.
+Here, “source import” includes static imports, type imports, re-exports, literal dynamic imports and supported CommonJS calls collected by Limina. Virtual modules, `URL` / `data` / `file` specifiers, specifiers found only in comments, and matched [`source.runtimeModules`](#runtimemodules) are not treated as ordinary bare package dependencies.
 
 For example, `packages/create-app` is a workspace package named `@example/create-app`. It contains template source to check under `templates/react`. The workspace root's `package.json` declares `react` and `react-dom`, but the package's own manifest does not. In the root Limina config, grant those templates access to the root dependency declarations. If you already have a config, merge `importAuthority` into `source`:
 
@@ -79,6 +80,52 @@ interface SourceImportAuthorityWorkspaceRootGrant {
 `workspaceRootDependencies` is not a direct import allowlist. It names package keys whose declarations may be read from the workspace root manifest when the owner grant and `include` scope match. Limina still requires the root manifest to declare the package. If an intermediate workspace package between the source owner and the root declares that same dependency, the root grant cannot bypass that declaration.
 
 For imports used at runtime by the source owner, prefer declaring the dependency in that owner's manifest.
+
+## runtimeModules
+
+- **Type:** `string[]`
+- **Default:** omitted (uses the default runtime environment module set)
+
+`source.runtimeModules` configures host-provided runtime environment modules that are exempt from bare package `package.json` dependency authorization during `source:check`. Matched imports pass authorization directly without requiring a matching `@types/*` package or runtime dependency entry in `package.json`.
+
+Omitting `source.runtimeModules` uses the default set. Providing an explicit array replaces that default set. Include `'...'` (at most once) to keep the default set and add custom modules, or set `runtimeModules: []` to disable the default runtime module exemptions altogether.
+
+::: details Default `runtimeModules` set
+
+- **Node.js built-in modules:** specifiers recognized by the active Node.js runtime's `node:module` `isBuiltin()` check (for example `node:fs`, `fs`, `node:fs/promises`, and prefix-only built-ins such as `node:test`, which matches only with the `node:` prefix).
+- **Unresolved runtime protocol modules:** specifiers matching `/^[a-zA-Z][a-zA-Z0-9+.-]*:/` (for example `cloudflare:workers` or `bun:sqlite`) when module resolution finds no physical file.
+
+:::
+
+For example, in a VS Code extension workspace that keeps the default runtime modules and also imports the host-injected `vscode` module:
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    runtimeModules: ['...', 'vscode'],
+  },
+});
+```
+
+To replace the default set so only `node:`-prefixed built-ins are allowed (rejecting bare `fs` and other protocol modules):
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    runtimeModules: ['node:*'],
+  },
+});
+```
+
+Entries must be non-empty positive bare or protocol module specifier strings (or `'...'`). Glob patterns match the full import specifier, and `*` crosses `/` so `node:*` matches both `node:fs` and `node:fs/promises`, whereas an exact entry such as `'vscode'` matches only `'vscode'` (use `'vscode/**'` to match both `'vscode'` and its subpaths). Negative patterns (`!`), relative or absolute paths, `#imports`, `URL` / `data` / `file` specifiers, duplicate `'...'`, and wildcard-only patterns such as `'*'` or `'**/*'` are rejected at config load time.
+
+Configured `runtimeModules` entries apply only when module resolution yields no physical file or resolves to a declaration file from a separate type package (such as `node_modules/@types/vscode/index.d.ts`). They never bypass governance boundaries, workspace packages, or installed runtime packages in `node_modules` (for example an undeclared `zod` package that bundles `.d.ts` files).
+
+Bundler and framework virtual modules (`virtual:*`, `\0*`, `astro:*`, `$app/*`, `$env/*`, `$service-worker`), `URL` / `data` / `file` specifiers, and comment-only specifiers remain excluded from bare package authorization independently of `source.runtimeModules`. `source.runtimeModules` does not affect TypeScript project-reference derivation, [`graph.rules`](./graph-rules.md) dependency denials (such as forbidding `node:*` in browser-labeled projects), [`package.entries[].boundary`](./package-checks.md), or compiler type checking.
 
 ## Relative imports
 

@@ -24,6 +24,11 @@ export interface CompiledImportAuthorityAllowRule {
   reason: string;
 }
 
+export interface CompiledRuntimeModuleRules {
+  readonly usesDefaultRules: boolean;
+  matchesConfigured(specifier: string): boolean;
+}
+
 export interface PackageImportValidationOptions {
   config: ResolvedLiminaConfig;
   findings: SourceFinding[];

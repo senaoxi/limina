@@ -13,6 +13,7 @@ import {
 } from '#utils/module-specifier';
 import { isTypeOnlyImportRecord } from '../core/import-analysis/records';
 import { isKnownFrameworkVirtualSpecifier } from '../core/import-analysis/virtual-modules';
+import { isDeclarationFile } from '../core/import-graph/declaration-classifier';
 import type { ResolvedPackageTarget } from '../core/packages/owners';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { isNodeBuiltinSpecifier } from '../graph-check/rules';
@@ -20,7 +21,10 @@ import type { SourceFinding } from './findings';
 import { addPackageImportAuthorizationProblem } from './import-authorization-finding';
 import { resolvePackageImportAuthorization } from './import-authorization-resolution';
 import { addResolvedPackageWithoutNameProblem } from './package-import-target-findings';
-import type { CompiledImportAuthorityAllowRule } from './source-types';
+import type {
+  CompiledImportAuthorityAllowRule,
+  CompiledRuntimeModuleRules,
+} from './source-types';
 
 interface BareImportOptions {
   config: ResolvedLiminaConfig;
@@ -30,6 +34,7 @@ interface BareImportOptions {
   packages: WorkspacePackage[];
   findings: SourceFinding[];
   rootPackage: WorkspacePackage | null;
+  runtimeModuleRules: CompiledRuntimeModuleRules;
 }
 
 interface PackageAuthorityTarget {
@@ -56,7 +61,6 @@ export function shouldSkipBarePackageAuthorization(
     isKnownFrameworkVirtualSpecifier(importRecord.specifier),
     !isBarePackageSpecifier(importRecord.specifier),
     isCommentDependency(importRecord),
-    isNodeBuiltinSpecifier(importRecord.specifier),
   ];
 
   return predicates.includes(true);
@@ -258,13 +262,42 @@ function isProcessOwnedTarget(options: {
   return true;
 }
 
+function isConfiguredRuntimeDeclarationArtifact(options: {
+  base: BareImportOptions;
+  fallbackPackageName: string;
+  resolvedFilePath: string;
+  target: Extract<ResolvedPackageTarget, { kind: 'artifact-package' }>;
+}): boolean {
+  const resolvedPackageName = options.target.packageInfo.name;
+  return (
+    options.base.runtimeModuleRules.matchesConfigured(
+      options.base.importRecord.specifier,
+    ) &&
+    isDeclarationFile(options.resolvedFilePath) &&
+    resolvedPackageName !== undefined &&
+    resolvedPackageName !== options.fallbackPackageName
+  );
+}
+
 function isProcessArtifactTarget(options: {
   base: BareImportOptions;
+  fallbackPackageName: string;
   resolvedFilePath: string;
   target: ResolvedPackageTarget;
 }): boolean {
   if (options.target.kind !== 'artifact-package') {
     return false;
+  }
+
+  if (
+    isConfiguredRuntimeDeclarationArtifact({
+      base: options.base,
+      fallbackPackageName: options.fallbackPackageName,
+      resolvedFilePath: options.resolvedFilePath,
+      target: options.target,
+    })
+  ) {
+    return true;
   }
 
   handleArtifactTarget({
@@ -275,16 +308,36 @@ function isProcessArtifactTarget(options: {
   return true;
 }
 
-function isProcessResolvedTarget(options: {
+function isProcessUnownedRuntimeDeclaration(options: {
   base: BareImportOptions;
   resolvedFilePath: string;
   target: ResolvedPackageTarget;
 }): boolean {
-  return isProcessOwnedTarget(options) || isProcessArtifactTarget(options);
+  return (
+    options.target.kind === 'unowned' &&
+    options.base.runtimeModuleRules.matchesConfigured(
+      options.base.importRecord.specifier,
+    ) &&
+    isDeclarationFile(options.resolvedFilePath)
+  );
+}
+
+function isProcessResolvedTarget(options: {
+  base: BareImportOptions;
+  fallbackPackageName: string;
+  resolvedFilePath: string;
+  target: ResolvedPackageTarget;
+}): boolean {
+  return (
+    isProcessOwnedTarget(options) ||
+    isProcessArtifactTarget(options) ||
+    isProcessUnownedRuntimeDeclaration(options)
+  );
 }
 
 function isProcessResolvedBareImport(options: {
   base: BareImportOptions;
+  fallbackPackageName: string;
   resolvedFilePath: string | null;
   workspaceLookup: WorkspaceLookupIndex;
 }): boolean {
@@ -298,6 +351,7 @@ function isProcessResolvedBareImport(options: {
   });
   return isProcessResolvedTarget({
     base: options.base,
+    fallbackPackageName: options.fallbackPackageName,
     resolvedFilePath: options.resolvedFilePath,
     target,
   });
@@ -321,6 +375,29 @@ function shouldIgnoreSelfImport(options: {
   return options.owner.name === options.fallbackPackageName;
 }
 
+function isUnresolvedRuntimeModule(options: {
+  resolvedFilePath: string | null;
+  runtimeModuleRules: CompiledRuntimeModuleRules;
+  specifier: string;
+}): boolean {
+  return (
+    options.resolvedFilePath === null &&
+    (options.runtimeModuleRules.matchesConfigured(options.specifier) ||
+      (options.runtimeModuleRules.usesDefaultRules &&
+        isProtocolModuleSpecifier(options.specifier)))
+  );
+}
+
+function isDefaultNodeBuiltin(options: {
+  runtimeModuleRules: CompiledRuntimeModuleRules;
+  specifier: string;
+}): boolean {
+  return (
+    options.runtimeModuleRules.usesDefaultRules &&
+    isNodeBuiltinSpecifier(options.specifier)
+  );
+}
+
 export function addBarePackageImportProblems(
   options: BareImportOptions & {
     fallbackPackageName: string;
@@ -329,19 +406,22 @@ export function addBarePackageImportProblems(
   },
 ): void {
   if (
+    isDefaultNodeBuiltin({
+      runtimeModuleRules: options.runtimeModuleRules,
+      specifier: options.importRecord.specifier,
+    }) ||
     shouldIgnoreSelfImport(options) ||
     isProcessResolvedBareImport({
       base: options,
+      fallbackPackageName: options.fallbackPackageName,
       resolvedFilePath: options.resolvedFilePath,
       workspaceLookup: options.workspaceLookup,
+    }) ||
+    isUnresolvedRuntimeModule({
+      resolvedFilePath: options.resolvedFilePath,
+      runtimeModuleRules: options.runtimeModuleRules,
+      specifier: options.importRecord.specifier,
     })
-  ) {
-    return;
-  }
-
-  if (
-    options.resolvedFilePath === null &&
-    isProtocolModuleSpecifier(options.importRecord.specifier)
   ) {
     return;
   }
