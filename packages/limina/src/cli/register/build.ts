@@ -1,4 +1,6 @@
+import { planCapabilitySubscriptions } from '#core';
 import type { cac } from 'cac';
+import { currentProfile } from '../../application/analysis/observability';
 import type { LiminaCheckIssue } from '../../check-reporting/snapshot';
 import { runBuild } from '../../commands/typecheck';
 import { LiminaPreflightManager } from '../../preflight';
@@ -34,7 +36,18 @@ async function isExecuteBuild(options: {
     options.flags,
     'build',
   );
-  const preflight = new LiminaPreflightManager({ config });
+  const isRaw = options.flags.raw === true;
+  const watch = getBuildWatchFlag(options.flags);
+  currentProfile()?.setPolicy(
+    isRaw || config.cache === false ? 'disabled' : 'read-only',
+  );
+  const preflight = new LiminaPreflightManager({
+    config,
+    ...(!isRaw && {
+      analysisCache: 'read-only',
+      subscriptionPlan: planCapabilitySubscriptions(['checker:build']),
+    }),
+  });
   const issues: LiminaCheckIssue[] = [];
   options.registerSession({
     command: 'limina build',
@@ -60,7 +73,7 @@ async function isExecuteBuild(options: {
       command: 'limina build',
       verbose: options.flags.verbose,
     },
-    watch: getBuildWatchFlag(options.flags),
+    watch,
   });
   return result.passed;
 }

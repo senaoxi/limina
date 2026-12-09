@@ -3,9 +3,12 @@ import {
   observeAnalysisRead,
   withAnalysisReads,
 } from '#utils/analysis-input';
+import { configFileStamp } from '#utils/config-file-stamp';
 import { pathBinding, PathBindingReplay } from '#utils/path-binding';
 import { workflowMode } from '#utils/workflow-mode';
+import fs from 'node:fs';
 import { mkdir, rename, symlink, unlink, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
@@ -14,10 +17,12 @@ import {
 } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
+import { nativeContextInputs } from '../core/typescript-semantic/native-context-inputs';
 import { observeNativeHostInputs } from '../core/typescript-semantic/native-host-inputs';
 import { NativeIdentityObservations } from '../core/typescript-semantic/native-identity-observations';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../core/typescript-semantic/virtual-resolution-host';
+import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -432,4 +437,61 @@ it('isolates staged directory inventories from replaced keys and planned outputs
   expect(planned.directoryExists!(path('third'))).toBe(true);
   expect(planned.fileExists(path('third/b.d.ts'))).toBe(false);
   expect(createHost().directoryExists!(path('third'))).toBe(false);
+});
+
+it('reuses the stamped TypeScript implementation across uncached contexts without duplicating reads', async () => {
+  const { path: fixturePath } = await setup();
+  const entry = fixturePath('src/index.ts');
+  const configPath = fixturePath('tsconfig.json');
+  await mkdir(fixturePath('src'), { recursive: true });
+  await writeFile(entry, 'export const answer = 42;\n');
+  const typeScriptPath = createRequire(import.meta.url).resolve('typescript');
+  const project = {
+    configPath,
+    fileNames: [entry],
+    options: {},
+    workspaceSourceBoundary: createWorkspaceSourceBoundary([entry]),
+  };
+  const reads = vi.spyOn(fs, 'readFileSync');
+  const countTypeScriptReads = () =>
+    reads.mock.calls.filter(([file]) => file === typeScriptPath).length;
+  const collectUncached = () => {
+    const scope = new EpochInputs();
+    const result = scope.collect(() => nativeContextInputs(project));
+    const published: AnalysisRead[] = [];
+    withAnalysisReads(
+      (input) => {
+        published.push(input);
+      },
+      () => scope.publish(),
+    );
+    const implementationRead = published.find(
+      (input) => input.path === typeScriptPath,
+    );
+    return {
+      fingerprint: result.context.inputs.typescriptImplementation,
+      implementationRead,
+      scope,
+    };
+  };
+
+  const first = collectUncached();
+  const afterFirst = countTypeScriptReads();
+  const rest = Array.from({ length: 4 }, () => collectUncached());
+  const afterRest = countTypeScriptReads();
+
+  expect(first.implementationRead).toBeDefined();
+  if (configFileStamp(typeScriptPath) !== undefined) {
+    expect(afterRest - afterFirst).toBe(0);
+    for (const run of rest) {
+      expect(run.fingerprint).toBe(first.fingerprint);
+      expect(run.implementationRead).toBe(first.implementationRead);
+    }
+  }
+  const replay = new EpochInputReplay();
+  for (const run of [first, ...rest]) {
+    await expect(
+      run.scope.assertStable(undefined, replay),
+    ).resolves.toBeUndefined();
+  }
 });

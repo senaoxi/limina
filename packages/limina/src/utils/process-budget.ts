@@ -15,7 +15,7 @@ function sample() {
   const selected = new Map(groups);
   execFile(
     '/bin/ps',
-    ['-axo', 'pgid=,rss='],
+    ['-eo', 'pgid=,rss='],
     { timeout: 1000 },
     (error, output) => {
       const sizes = new Map<number, number>();
@@ -23,8 +23,9 @@ function sample() {
         for (const line of output.split('\n')) {
           const [group, rss] = line.trim().split(/\s+/u, 2);
           const pid = Number(group);
-          if (selected.has(pid))
-            sizes.set(pid, (sizes.get(pid) ?? 0) + Number(rss) * 1024);
+          const bytes = Math.floor(Number(rss)) * 1024;
+          if (selected.has(pid) && Number.isSafeInteger(bytes) && bytes >= 0)
+            sizes.set(pid, (sizes.get(pid) ?? 0) + bytes);
         }
       for (const [pid, report] of selected)
         if (groups.get(pid) === report)
