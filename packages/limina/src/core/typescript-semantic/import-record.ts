@@ -10,6 +10,7 @@ const MODULE_KINDS = new Set<ImportRecordKind>([
   'commonjs',
   'dynamic',
   'export',
+  'export-type',
   'import-equals',
   'import-type',
   'jsdoc-import',

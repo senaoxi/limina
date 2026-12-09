@@ -8,6 +8,7 @@ import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import { existsSync } from 'node:fs';
 import path from 'pathe';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
+import { isTypeOnlyImportRecord } from '../core/import-analysis/records';
 import { createSourceDiagnosticFinding } from './finding-utilities';
 import type {
   SourceFinding,
@@ -53,11 +54,17 @@ function isSeparateTypePackage(options: {
 
 function createTypeDeclarationFix(options: {
   dependencySpecifier?: string;
+  importRecord: ImportRecord;
+  ownerManifestPath: string;
   packageName: string;
 }): string {
-  return isSeparateTypePackage(options)
-    ? ` "${options.dependencySpecifier}" only supplies declarations and does not authorize "${options.packageName}".`
-    : '';
+  if (!isSeparateTypePackage(options)) {
+    return '';
+  }
+
+  return isTypeOnlyImportRecord(options.importRecord)
+    ? ` Or declare "${options.dependencySpecifier}" in ${options.ownerManifestPath} for this type-only import.`
+    : ` "${options.dependencySpecifier}" only supplies declarations and does not authorize "${options.packageName}".`;
 }
 
 function createIntermediateAuthorityFix(
@@ -72,6 +79,7 @@ function formatPackageImportAuthorizationFix(options: {
   authorization: PackageImportAuthorizationResolution;
   config: ResolvedLiminaConfig;
   dependencySpecifier?: string;
+  importRecord: ImportRecord;
   owner: PackageOwner;
   ownerIdentity: string;
   packageName: string;
@@ -86,7 +94,12 @@ function formatPackageImportAuthorizationFix(options: {
     `Declare "${options.packageName}" in ${ownerManifestPath} dependencies, devDependencies, peerDependencies, or optionalDependencies.`,
     rootAuthorityFix,
     createIntermediateAuthorityFix(options.authorization),
-    createTypeDeclarationFix(options),
+    createTypeDeclarationFix({
+      dependencySpecifier: options.dependencySpecifier,
+      importRecord: options.importRecord,
+      ownerManifestPath,
+      packageName: options.packageName,
+    }),
   ]
     .filter(Boolean)
     .join(' ');
@@ -199,6 +212,7 @@ function createAuthorizationPresentation(
     authorization: options.authorization,
     config: options.config,
     dependencySpecifier: options.dependencySpecifier,
+    importRecord: options.importRecord,
     owner: options.owner,
     ownerIdentity,
     packageName: options.packageName,

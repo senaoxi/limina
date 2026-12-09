@@ -4,6 +4,10 @@ import type {
   ImportRecord,
   ImportRecordKind,
 } from '../import-analysis/records';
+import {
+  getExportDeclarationKind,
+  getImportDeclarationKind,
+} from '../import-analysis/typescript-node-collectors';
 import { retainSourceSpecifier } from './source-file-literals';
 
 /**
@@ -38,9 +42,11 @@ function literalKind(
     return parent.expression.kind === compiler.SyntaxKind.ImportKeyword
       ? 'dynamic'
       : 'commonjs';
+  if (compiler.isImportDeclaration(parent))
+    return getImportDeclarationKind(parent, compiler);
+  if (compiler.isExportDeclaration(parent))
+    return getExportDeclarationKind(parent, compiler);
   const kinds = new Map<number, ImportRecordKind>([
-    [compiler.SyntaxKind.ImportDeclaration, 'static'],
-    [compiler.SyntaxKind.ExportDeclaration, 'export'],
     [compiler.SyntaxKind.ExternalModuleReference, 'import-equals'],
     [compiler.SyntaxKind.LiteralType, 'import-type'],
     [compiler.SyntaxKind.JSDocImportTag, 'jsdoc-import'],

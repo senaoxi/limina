@@ -1338,6 +1338,69 @@ describe('runSourceCheck package authority', () => {
       stripErrors: true,
     },
     {
+      contains: ['package: bundled', 'Declare "bundled" in app/package.json'],
+      files: () => ({
+        ...createPackageFixture({
+          manifest: { devDependencies: { '@types/bundled': '^1.0.0' } },
+          source:
+            "import type { BundledValue } from 'bundled';\nexport type Value = BundledValue;\n",
+        }),
+        'app/node_modules/bundled/index.d.ts':
+          'export interface BundledValue { ok: boolean }\n',
+        'app/node_modules/bundled/package.json': stringifyConfig({
+          name: 'bundled',
+          types: './index.d.ts',
+        }),
+        'app/node_modules/@types/bundled/index.d.ts':
+          'export interface BundledValue { ok: boolean }\n',
+        'app/node_modules/@types/bundled/package.json': stringifyConfig({
+          name: '@types/bundled',
+          types: './index.d.ts',
+        }),
+      }),
+      name: 'rejects type-only imports resolved to bundled declarations of an undeclared runtime package even when @types is declared',
+      normalizeWhitespace: true,
+      stripErrors: true,
+    },
+    {
+      contains: [
+        'package: hast',
+        'resolved dependency specifier: @types/hast',
+        'Or declare "@types/hast" in app/package.json for this type-only import.',
+      ],
+      files: () => ({
+        ...createPackageFixture({
+          manifest: {},
+          source:
+            "import type { Element } from 'hast';\nexport type Node = Element;\n",
+        }),
+        'app/node_modules/@types/hast/index.d.ts':
+          'export interface Element { tagName: string }\n',
+        'app/node_modules/@types/hast/package.json': stringifyConfig({
+          name: '@types/hast',
+          types: './index.d.ts',
+        }),
+      }),
+      name: 'suggests declaring @types when an unauthorized type-only import resolves to an undeclared @types package',
+      normalizeWhitespace: true,
+      stripErrors: true,
+    },
+    {
+      contains: [
+        'package: undeclared-pkg',
+        'Declare "undeclared-pkg" in app/package.json',
+      ],
+      files: () =>
+        createPackageFixture({
+          manifest: {},
+          source:
+            "import 'undeclared-pkg/sub:path';\nexport const value = 1;\n",
+        }),
+      name: 'still checks bare package subpaths containing colons',
+      normalizeWhitespace: true,
+      stripErrors: true,
+    },
+    {
       contains: [
         'Resolved package import has no package name  1 issue',
         'resolved package.json: app/node_modules/unnamed-pkg/package.json',
@@ -1783,6 +1846,76 @@ describe('runSourceCheck package authority', () => {
       expected: true,
       files: () => ({
         ...createPackageFixture({
+          manifest: {
+            dependencies: { etag: '^1.0.0' },
+            devDependencies: { '@types/etag': '^1.0.0' },
+          },
+          source:
+            "import etag from 'etag';\nimport type { Options } from 'etag';\nexport const value = (options?: Options) => etag('body', options);\n",
+        }),
+        'app/node_modules/@types/etag/index.d.ts':
+          'export interface Options { weak?: boolean }\ndeclare function etag(value: string, options?: Options): string;\nexport default etag;\n',
+        'app/node_modules/@types/etag/package.json': stringifyConfig({
+          name: '@types/etag',
+          types: './index.d.ts',
+        }),
+      }),
+      name: 'authorizes both runtime and type-only imports when runtime and @types packages are both declared',
+    },
+    {
+      expected: true,
+      files: () => ({
+        ...createPackageFixture({
+          manifest: {
+            devDependencies: {
+              '@types/hast': '^1.0.0',
+              '@types/scope__pkg': '^1.0.0',
+              '@types/unist': '^1.0.0',
+            },
+          },
+          source: [
+            "import type { Element } from 'hast';",
+            "import { type ScopedToken } from '@scope/pkg';",
+            "export type { Node } from 'unist';",
+            'export type Combined = [Element, ScopedToken];',
+            '',
+          ].join('\n'),
+        }),
+        'app/node_modules/@types/hast/index.d.ts':
+          'export interface Element { tagName: string }\n',
+        'app/node_modules/@types/hast/package.json': stringifyConfig({
+          name: '@types/hast',
+          types: './index.d.ts',
+        }),
+        'app/node_modules/@types/scope__pkg/index.d.ts':
+          'export interface ScopedToken { kind: string }\n',
+        'app/node_modules/@types/scope__pkg/package.json': stringifyConfig({
+          name: '@types/scope__pkg',
+          types: './index.d.ts',
+        }),
+        'app/node_modules/@types/unist/index.d.ts':
+          'export interface Node { type: string }\n',
+        'app/node_modules/@types/unist/package.json': stringifyConfig({
+          name: '@types/unist',
+          types: './index.d.ts',
+        }),
+      }),
+      name: 'authorizes type-only imports and exports via declared @types packages',
+    },
+    {
+      expected: true,
+      files: () =>
+        createPackageFixture({
+          manifest: { devDependencies: { '@types/markdown-it': '^14.0.0' } },
+          source:
+            "import type * as Token from 'markdown-it/lib/token';\nexport type T = Token;\n",
+        }),
+      name: 'authorizes unresolved type-only imports via declared @types packages',
+    },
+    {
+      expected: true,
+      files: () => ({
+        ...createPackageFixture({
           manifest: { dependencies: { execa: 'npm:safe-execa@0.3.0' } },
           source:
             "import type { ExecaResult } from 'execa';\nexport type T = ExecaResult;\n",
@@ -1998,6 +2131,20 @@ describe('runSourceCheck package authority', () => {
             "import 'virtual:group-icons.css';\nexport const ok = true;\n",
         }),
       name: 'allows bundler virtual module imports',
+    },
+    {
+      expected: true,
+      files: () =>
+        createPackageFixture({
+          source: [
+            "import 'astro:assets';",
+            "import 'cloudflare:workers';",
+            "import '$app/stores';",
+            'export const ok = true;',
+            '',
+          ].join('\n'),
+        }),
+      name: 'allows framework virtual and unresolved runtime protocol module imports',
     },
     {
       expected: true,
