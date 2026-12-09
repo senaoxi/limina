@@ -2,6 +2,7 @@ export type ImportRecordKind =
   | 'static'
   | 'module-augmentation'
   | 'export'
+  | 'export-type'
   | 'dynamic'
   | 'import-type'
   | 'commonjs'
@@ -57,6 +58,18 @@ export interface ImportRecord {
 
 export interface CollectedImportRecord extends ImportRecord {
   pos: number;
+}
+
+const TYPE_ONLY_IMPORT_RECORD_KINDS: ReadonlySet<ImportRecordKind> = new Set([
+  'import-type',
+  'export-type',
+  'vue-generic-type',
+]);
+
+export function isTypeOnlyImportRecord(
+  record: Pick<ImportRecord, 'kind'>,
+): boolean {
+  return TYPE_ONLY_IMPORT_RECORD_KINDS.has(record.kind);
 }
 
 export function freezeOwnedImportRecord(record: ImportRecord): ImportRecord {

@@ -356,6 +356,24 @@ describe('import analysis', () => {
       ],
     },
     {
+      name: 'distinguishes type-only export-from declarations from value re-exports',
+      filePath: 'src/reexports.ts',
+      sourceLines: [
+        "export type { Node } from './types';",
+        "export type * from './all-types';",
+        "export { type Alpha, type Beta } from './inline-types';",
+        "export { type Gamma, value } from './mixed';",
+        "export * from './values';",
+      ],
+      expected: [
+        { kind: 'export-type', line: 1, specifier: './types' },
+        { kind: 'export-type', line: 2, specifier: './all-types' },
+        { kind: 'export-type', line: 3, specifier: './inline-types' },
+        { kind: 'export', line: 4, specifier: './mixed' },
+        { kind: 'export', line: 5, specifier: './values' },
+      ],
+    },
+    {
       name: 'collects CommonJS, require.resolve, import-equals, and literal template dependencies',
       filePath: 'src/commonjs.ts',
       sourceLines: [

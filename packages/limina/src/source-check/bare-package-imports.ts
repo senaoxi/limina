@@ -7,9 +7,12 @@ import {
 } from '#core/workspace/actions';
 import {
   isBarePackageSpecifier,
+  isProtocolModuleSpecifier,
   isUrlOrDataOrFileSpecifier,
   isVirtualModuleSpecifier,
 } from '#utils/module-specifier';
+import { isTypeOnlyImportRecord } from '../core/import-analysis/records';
+import { isKnownFrameworkVirtualSpecifier } from '../core/import-analysis/virtual-modules';
 import type { ResolvedPackageTarget } from '../core/packages/owners';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { isNodeBuiltinSpecifier } from '../graph-check/rules';
@@ -50,12 +53,32 @@ export function shouldSkipBarePackageAuthorization(
   const predicates = [
     isUrlOrDataOrFileSpecifier(importRecord.specifier),
     isVirtualModuleSpecifier(importRecord.specifier),
+    isKnownFrameworkVirtualSpecifier(importRecord.specifier),
     !isBarePackageSpecifier(importRecord.specifier),
     isCommentDependency(importRecord),
     isNodeBuiltinSpecifier(importRecord.specifier),
   ];
 
   return predicates.includes(true);
+}
+
+function getDefinitelyTypedPackageName(packageName: string): string | null {
+  if (packageName.startsWith('@types/')) {
+    return null;
+  }
+
+  if (!packageName.startsWith('@')) {
+    return `@types/${packageName}`;
+  }
+
+  const slashIndex = packageName.indexOf('/');
+  if (slashIndex <= 1 || slashIndex === packageName.length - 1) {
+    return null;
+  }
+
+  const scope = packageName.slice(1, slashIndex);
+  const name = packageName.slice(slashIndex + 1);
+  return `@types/${scope}__${name}`;
 }
 
 function getBarePackageImportAuthorityTarget(options: {
@@ -84,8 +107,46 @@ function getResolvedPackageNameDiagnostic(
     : resolvedName;
 }
 
+function isAuthorizedViaDefinitelyTyped(options: {
+  authorityTarget: PackageAuthorityTarget;
+  base: BareImportOptions;
+  resolvedFilePath: string | null;
+}): boolean {
+  if (!isTypeOnlyImportRecord(options.base.importRecord)) {
+    return false;
+  }
+
+  const definitelyTypedPackageName = getDefinitelyTypedPackageName(
+    options.authorityTarget.requestedPackageName,
+  );
+  if (definitelyTypedPackageName === null) {
+    return false;
+  }
+
+  // Only accept @types/* when TS actually resolved declarations from that
+  // @types/* package (or failed to resolve any physical file). If TS resolved
+  // bundled .d.ts from an undeclared runtime package, keep reporting it.
+  const canUseDefinitelyTyped =
+    options.authorityTarget.resolvedPackageName ===
+      definitelyTypedPackageName || options.resolvedFilePath === null;
+  if (!canUseDefinitelyTyped) {
+    return false;
+  }
+
+  return resolvePackageImportAuthorization({
+    config: options.base.config,
+    importAuthorityAllowRules: options.base.importAuthorityAllowRules,
+    importRecord: options.base.importRecord,
+    owner: options.base.owner,
+    packageName: definitelyTypedPackageName,
+    packages: options.base.packages,
+    rootPackage: options.base.rootPackage,
+  }).authorized;
+}
+
 function addUnauthorizedBarePackage(options: {
   base: BareImportOptions;
+  resolvedFilePath: string | null;
   resolvedPackageName?: string;
   workspacePackage: WorkspacePackage | null;
 }): void {
@@ -102,7 +163,14 @@ function addUnauthorizedBarePackage(options: {
     packages: options.base.packages,
     rootPackage: options.base.rootPackage,
   });
-  if (authorization.authorized) {
+  if (
+    authorization.authorized ||
+    isAuthorizedViaDefinitelyTyped({
+      authorityTarget,
+      base: options.base,
+      resolvedFilePath: options.resolvedFilePath,
+    })
+  ) {
     return;
   }
 
@@ -120,6 +188,7 @@ function addUnauthorizedBarePackage(options: {
 
 function handleOtherOwnerTarget(options: {
   base: BareImportOptions;
+  resolvedFilePath: string;
   target: Extract<ResolvedPackageTarget, { kind: 'other-owner' }>;
 }): void {
   const resolvedPackageName =
@@ -137,6 +206,7 @@ function handleOtherOwnerTarget(options: {
 
   addUnauthorizedBarePackage({
     base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
     resolvedPackageName,
     workspacePackage: options.target.workspacePackage,
   });
@@ -144,6 +214,7 @@ function handleOtherOwnerTarget(options: {
 
 function handleArtifactTarget(options: {
   base: BareImportOptions;
+  resolvedFilePath: string;
   target: Extract<ResolvedPackageTarget, { kind: 'artifact-package' }>;
 }): void {
   const resolvedPackageName = options.target.packageInfo.name;
@@ -160,6 +231,7 @@ function handleArtifactTarget(options: {
 
   addUnauthorizedBarePackage({
     base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
     resolvedPackageName,
     workspacePackage: null,
   });
@@ -167,6 +239,7 @@ function handleArtifactTarget(options: {
 
 function isProcessOwnedTarget(options: {
   base: BareImportOptions;
+  resolvedFilePath: string;
   target: ResolvedPackageTarget;
 }): boolean {
   if (options.target.kind === 'current-owner') {
@@ -177,24 +250,34 @@ function isProcessOwnedTarget(options: {
     return false;
   }
 
-  handleOtherOwnerTarget({ base: options.base, target: options.target });
+  handleOtherOwnerTarget({
+    base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
+    target: options.target,
+  });
   return true;
 }
 
 function isProcessArtifactTarget(options: {
   base: BareImportOptions;
+  resolvedFilePath: string;
   target: ResolvedPackageTarget;
 }): boolean {
   if (options.target.kind !== 'artifact-package') {
     return false;
   }
 
-  handleArtifactTarget({ base: options.base, target: options.target });
+  handleArtifactTarget({
+    base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
+    target: options.target,
+  });
   return true;
 }
 
 function isProcessResolvedTarget(options: {
   base: BareImportOptions;
+  resolvedFilePath: string;
   target: ResolvedPackageTarget;
 }): boolean {
   return isProcessOwnedTarget(options) || isProcessArtifactTarget(options);
@@ -213,7 +296,11 @@ function isProcessResolvedBareImport(options: {
     owner: options.base.owner,
     resolvedFilePath: options.resolvedFilePath,
   });
-  return isProcessResolvedTarget({ base: options.base, target });
+  return isProcessResolvedTarget({
+    base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
+    target,
+  });
 }
 
 function findWorkspacePackage(
@@ -252,12 +339,20 @@ export function addBarePackageImportProblems(
     return;
   }
 
+  if (
+    options.resolvedFilePath === null &&
+    isProtocolModuleSpecifier(options.importRecord.specifier)
+  ) {
+    return;
+  }
+
   const workspacePackage = findWorkspacePackage(
     options.packages,
     options.fallbackPackageName,
   );
   addUnauthorizedBarePackage({
     base: options,
+    resolvedFilePath: options.resolvedFilePath,
     workspacePackage,
   });
 }
