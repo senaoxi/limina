@@ -510,10 +510,9 @@ it('reuses bindings within bounded analysis and observes them afresh at stabilit
     }
   });
 
-  const readsPerRound = process.platform === 'win32' ? 2 : 1;
-  expect(canonical.mock.calls).toHaveLength(readsPerRound);
+  expect(canonical.mock.calls).toHaveLength(1);
   await expect(inputs.assertStable()).resolves.toBeUndefined();
-  expect(canonical.mock.calls).toHaveLength(readsPerRound * 2);
+  expect(canonical.mock.calls).toHaveLength(2);
 
   f.retargetView();
   await expectDrift(inputs);
@@ -1000,6 +999,60 @@ it('replays a staged package through materialization and rejects a later link', 
   renameSync(directory, placed);
   symlinkSync(placed, directory, 'junction');
   await expectDrift(restored, AnalysisInputDriftError);
+});
+
+it('normalizes separators for materialized staged-realpath while rejecting case or target changes', async () => {
+  const f = fixture();
+  const importer = f.file('a/value.ts');
+  const directory = f.file('a/node_modules/dep');
+  const manifest = f.file('a/node_modules/dep/package.json');
+  const target = f.file('a/node_modules/dep/index.d.ts');
+  const staged = new Map([
+    [manifest, '{"name":"dep","types":"index.d.ts"}'],
+    [target, 'export declare const value: 1;'],
+  ]);
+  const host = withVirtualResolutionFiles(
+    observedResolutionHost(ts, f.file('a/tsconfig.json')),
+    staged,
+    [],
+    { observeStaged: true },
+  );
+  const inputs = new EpochInputs();
+  const result = inputs.run(() =>
+    ts.resolveModuleName(
+      'dep',
+      importer,
+      { moduleResolution: ts.ModuleResolutionKind.NodeNext },
+      host,
+    ),
+  );
+  expect(result.resolvedModule?.resolvedFileName).toBe(target);
+
+  const receipt = inputs.snapshot({ physicalOnly: true })!;
+  mkdirSync(directory, { recursive: true });
+  for (const [file, text] of staged) writeFileSync(file, text);
+
+  const original = ts.sys.realpath!;
+  let returnedTarget = target.replaceAll('/', '\\');
+  vi.spyOn(ts.sys, 'realpath').mockImplementation((file) =>
+    file === target ? returnedTarget : original(file),
+  );
+
+  await expect(inputs.assertStable()).resolves.toBeUndefined();
+  const restored = new EpochInputs();
+  expect(restored.validateSynchronous(receipt)).toBe(true);
+  await expect(restored.assertStable()).resolves.toBeUndefined();
+  expect(await new EpochInputs().validate(receipt)).toBe(true);
+
+  for (const drifted of [
+    target.replace('/dep/', '/DEP/').replaceAll('/', '\\'),
+    f.file('b/dep/index.d.ts').replaceAll('/', '\\'),
+  ]) {
+    returnedTarget = drifted;
+    expect(new EpochInputs().validateSynchronous(receipt)).toBe(false);
+    expect(await new EpochInputs().validate(receipt)).toBe(false);
+    await expectDrift(inputs, AnalysisInputDriftError);
+  }
 });
 
 it('replays async observations concurrently while preserving receipt-order drift reporting and per-round bindings', async () => {
