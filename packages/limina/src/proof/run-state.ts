@@ -26,7 +26,7 @@ import {
   collectProofReportIssues,
   formatProofFindingReport,
 } from './finding-utilities';
-import type { ProofFinding } from './findings';
+import { isBlockingProofFinding, type ProofFinding } from './findings';
 import {
   type CheckerCoverageTarget,
   PROOF_PROGRESS_ITEM_NAMES,
@@ -101,10 +101,36 @@ function logFailure(state: ProofRunState, issues: LiminaCheckIssue[]): void {
   );
 }
 
+export function hasBlockingProofFindings(state: ProofRunState): boolean {
+  return state.findings.some(isBlockingProofFinding);
+}
+
+export async function publishProofWarnings(
+  state: ProofRunState,
+): Promise<void> {
+  if (state.findings.length === 0) {
+    return;
+  }
+
+  const issues = await collectFindings(state);
+  if (state.options.report?.defer === true) {
+    return;
+  }
+
+  ProofLogger.warn(
+    formatProofFindingReport({
+      config: state.config,
+      findings: state.findings,
+      issues,
+      report: state.options.report,
+    }),
+  );
+}
+
 export async function isFinishProofPhase(
   state: ProofRunState,
 ): Promise<boolean> {
-  if (state.findings.length === 0) {
+  if (!hasBlockingProofFindings(state)) {
     return true;
   }
 
@@ -128,7 +154,7 @@ export async function createProofRunState(
   const findings: ProofFinding[] = [];
   const checks = createCheckCounter();
   const checkItems = createCheckItemAccumulator(
-    () => findings.length,
+    () => findings.filter(isBlockingProofFinding).length,
     () => checks.value,
     { plannedItems: PROOF_PROGRESS_ITEM_NAMES, progress: options.progress },
   );

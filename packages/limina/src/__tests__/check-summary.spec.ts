@@ -234,6 +234,58 @@ describe('check run summary reporting', () => {
     }
   });
 
+  it('renders advisory proof warnings separately without marking proof:check as failing', () => {
+    const warning = createLiminaCheckIssue({
+      code: CODES.proofDefaultTsconfigInvalid,
+      detailLines: [
+        'config: packages/pkg/tsconfig.src.json',
+        'default: packages/pkg/tsconfig.json',
+      ],
+      filePath: '/repo/packages/pkg/tsconfig.src.json',
+      fix: 'Optionally merge this single config into tsconfig.json to simplify the directory layout.',
+      packageName: '@example/pkg',
+      reason:
+        'directories with only one type environment can make tsconfig.json the leaf entry instead of wrapping a single named config.',
+      rootDir: '/repo',
+      severity: 'warning',
+      task: 'proof:check',
+      title:
+        'Single typecheck environment can use default tsconfig.json directly',
+    });
+    const proofTask = taskSummary('proof:check', 'proof:check', {
+      checkItems: [
+        checkItem('project routes and configs', 2, {
+          durationMs: 20,
+          unit: 'configs',
+        }),
+      ],
+      durationMs: 25,
+    });
+    const { plain } = renderSummary({
+      issues: [warning],
+      run: createRun({
+        result: 'passed',
+        tasks: [proofTask],
+      }),
+    });
+    const [beforeWarnings, warningSection] = plain.split('Warnings:', 2);
+
+    expect(beforeWarnings).toContain('✓ proof:check');
+    expect(beforeWarnings).not.toContain('1 issue');
+    expect(beforeWarnings).not.toContain(
+      'Single typecheck environment can use default tsconfig.json directly',
+    );
+    expectText(warningSection ?? '', {
+      contains: [
+        'Single typecheck environment can use default tsconfig.json directly:',
+        'packages/pkg/tsconfig.src.json',
+        'config: packages/pkg/tsconfig.src.json',
+        'default: packages/pkg/tsconfig.json',
+        'Optionally merge this single config into tsconfig.json to simplify the directory',
+      ],
+    });
+  });
+
   it('creates issue overview counts for result and impact fields', () => {
     const overview = createIssueOverview([
       createIssue({
