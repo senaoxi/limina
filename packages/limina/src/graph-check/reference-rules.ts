@@ -113,7 +113,12 @@ function validateResolvedReference(options: {
     });
     return;
   }
-  if (paths.some((file) => !isDtsProjectConfig(file))) {
+  if (
+    paths.some(
+      (file) =>
+        !isDtsProjectConfig(file, options.normalizedOptions.config.rootDir),
+    )
+  ) {
     addInvalidPathFinding({
       ...options,
       reason: `${options.normalizedOptions.ruleKind}.refs path must point to a tsconfig*.dts.json declaration leaf.`,

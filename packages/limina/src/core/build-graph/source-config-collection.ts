@@ -5,7 +5,7 @@ import type {
 import {
   collectReferencePathInfosFromConfigObject,
   isLiminaSolutionConfig,
-  isOrdinarySourceTypecheckConfigPath,
+  isOrdinaryTypecheckConfigPath,
   type JsonObject,
   readJsonConfig,
   validateUserMaintainedLiminaTsconfigMetadata,
@@ -158,13 +158,9 @@ function registerSourceConfig(options: ConfigVisit): string {
   return packageRootDirectory;
 }
 
-function isCollectibleReference(
-  referencePath: string,
-  rootDirectory: string,
-): boolean {
+function isCollectibleReference(referencePath: string): boolean {
   return (
-    existsSync(referencePath) &&
-    isOrdinarySourceTypecheckConfigPath(referencePath, rootDirectory)
+    existsSync(referencePath) && isOrdinaryTypecheckConfigPath(referencePath)
   );
 }
 
@@ -200,12 +196,7 @@ function collectSolutionReference(options: {
   referencePath: string;
   referenceSourceConfigPaths: string[];
 }): void {
-  if (
-    !isCollectibleReference(
-      options.referencePath,
-      options.context.config.rootDir,
-    )
-  ) {
+  if (!isCollectibleReference(options.referencePath)) {
     const { collection, config, onInvalidReference, problems } =
       options.context;
     collection.incompleteTopology = true;

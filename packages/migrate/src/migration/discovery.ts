@@ -1,7 +1,6 @@
 import { LiminaStructuredError } from 'limina/internal/check-reporting/errors';
 import { TypeScriptConfigInputError } from 'limina/internal/checker/project-base';
 import type { ResolvedLiminaInputs } from 'limina/internal/config/runner';
-import { isOrdinarySourceTypecheckConfigPath } from 'limina/internal/core/tsconfig/actions';
 import { TsconfigInputError } from 'limina/internal/core/tsconfig/config-paths';
 import { collectRawWorkspacePackages } from 'limina/internal/core/workspace/actions';
 import {
@@ -51,9 +50,7 @@ export async function discover(
     return [
       ...(await collectValidatedWorkspaceContext({ config, rawPackages }))
         .sourceConfigPaths,
-    ].filter((file) =>
-      isOrdinarySourceTypecheckConfigPath(file, config.rootDir),
-    );
+    ];
   } catch (error) {
     assertRecoverableOutputFailure(error);
     const snapshot = await collectWorkspaceInputSnapshot({
@@ -77,11 +74,7 @@ export async function discover(
         candidates: snapshot.islands.universe,
       }),
     })
-      .candidates.filter(
-        (candidate) =>
-          candidate.kind === 'tsconfig' &&
-          isOrdinarySourceTypecheckConfigPath(candidate.path, config.rootDir),
-      )
+      .candidates.filter((candidate) => candidate.kind === 'tsconfig')
       .map((candidate) => candidate.path)
       .sort((left, right) => Number(left > right) - Number(left < right));
   }

@@ -1,3 +1,4 @@
+import { tsconfigNamePattern } from '#core/tsconfig/actions';
 import { normalizeAbsolutePath } from '#utils/path';
 import type { Dirent } from 'node:fs';
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
@@ -46,7 +47,6 @@ async function readDirectoryOrNull(
   }
 }
 
-const tsconfigNamePattern = /^tsconfig(?:\.[^.]+)*\.json$/u;
 const skippedWalkDirectories = new Set(['.git', '.limina', 'node_modules']);
 
 function isBoundaryDescriptorName(name: string): boolean {

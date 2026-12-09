@@ -17,9 +17,7 @@ const removedRootLiminaMetadataError = [
 
 const dtsConfigFilePattern = /^tsconfig(?:\..+)?\.dts\.json$/u;
 const buildGraphConfigFilePattern = /^tsconfig(?:\..+)?\.build\.json$/u;
-const baseConfigFilePattern = /^tsconfig(?:\..+)?\.base\.json$/u;
-const checkConfigFilePattern = /^tsconfig(?:\..+)?\.check\.json$/u;
-const tsconfigFilePattern = /^tsconfig(?:\..+)?\.json$/u;
+export const tsconfigNamePattern: RegExp = /^tsconfig(?:\.[^.]+)*\.json$/u;
 // eslint-disable-next-line regexp/no-useless-assertions -- Empty extension sets must match no paths.
 const neverMatchingPattern = new RegExp(String.fromCodePoint(97, 94), 'u');
 const liminaTsconfigSchemaPath = [
@@ -153,8 +151,14 @@ export function resolveReferencePath(
   );
 }
 
-export function isDtsConfigPath(configPath: string): boolean {
-  return dtsConfigFilePattern.test(path.basename(configPath));
+export function isDtsConfigPath(
+  configPath: string,
+  rootDirectory: string,
+): boolean {
+  return (
+    isLiminaArtifactPath(configPath, rootDirectory) &&
+    dtsConfigFilePattern.test(path.basename(configPath))
+  );
 }
 
 function readSourceConfigValue(configObject: JsonObject): unknown {
@@ -181,33 +185,16 @@ export function getDtsCompanionConfigPath(dtsConfigPath: string): string {
   );
 }
 
-export function isBuildGraphConfigPath(configPath: string): boolean {
-  return buildGraphConfigFilePattern.test(path.basename(configPath));
-}
-
-function isMatchesReservedTypeScriptConfig(fileName: string): boolean {
-  return [
-    dtsConfigFilePattern,
-    buildGraphConfigFilePattern,
-    baseConfigFilePattern,
-    checkConfigFilePattern,
-  ].some((pattern) => pattern.test(fileName));
-}
-
-export function isOrdinaryTypecheckConfigPath(configPath: string): boolean {
-  const fileName = path.basename(configPath);
-  return (
-    tsconfigFilePattern.test(fileName) &&
-    !isMatchesReservedTypeScriptConfig(fileName)
-  );
-}
-
-export function isOrdinarySourceTypecheckConfigPath(
+export function isBuildGraphConfigPath(
   configPath: string,
   rootDirectory: string,
 ): boolean {
   return (
-    isOrdinaryTypecheckConfigPath(configPath) &&
-    !isLiminaArtifactPath(configPath, rootDirectory)
+    isLiminaArtifactPath(configPath, rootDirectory) &&
+    buildGraphConfigFilePattern.test(path.basename(configPath))
   );
+}
+
+export function isOrdinaryTypecheckConfigPath(configPath: string): boolean {
+  return tsconfigNamePattern.test(path.basename(configPath));
 }

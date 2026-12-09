@@ -6,7 +6,7 @@ import {
   parseProject,
 } from '#core/import-graph/context';
 import { compareCodeUnits } from '#utils/collections';
-import { normalizeAbsolutePath } from '#utils/path';
+import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import { workflowMode } from '#utils/workflow-mode';
 import { readAstroTestToolchain } from '@limina/gates/test-support/astro-toolchain';
 import { execFile } from 'node:child_process';
@@ -4144,36 +4144,47 @@ export default component;
     );
   });
 
-  it('reports missing and unsupported solution membership targets', async () => {
+  it('reports missing, non-tsconfig, and out-of-region solution membership targets', async () => {
     const leaf = json({
       compilerOptions: { noLib: true, types: [] },
       files: ['src/index.ts'],
     });
     await withFixture(
       {
+        '.limina/artifacts/tsconfig.dts.json': leaf,
         'packages/app/src/index.ts': 'export const value = 1;\n',
         'packages/app/tsconfig.json': solutionConfig([
           './tsconfig.lib.json',
           './missing',
           './project.json',
-          './tsconfig.build.json',
+          '../../.limina/artifacts/tsconfig.dts.json',
         ]),
         'packages/app/tsconfig.lib.json': leaf,
         'packages/app/project.json': leaf,
-        'packages/app/tsconfig.build.json': leaf,
       },
       async (fixture) => {
         const expectedIssues = [
-          'packages/app/missing/tsconfig.json',
-          'packages/app/project.json',
-          'packages/app/tsconfig.build.json',
-        ].map((target) =>
           expect.objectContaining({
             code: 'LIMINA_GRAPH_PREPARE_FAILED',
             filePath: 'packages/app/tsconfig.json',
-            title: expect.stringContaining(target),
+            title: expect.stringContaining(
+              'packages/app/missing/tsconfig.json',
+            ),
           }),
-        );
+          expect.objectContaining({
+            code: 'LIMINA_GRAPH_PREPARE_FAILED',
+            filePath: 'packages/app/tsconfig.json',
+            title: expect.stringContaining('packages/app/project.json'),
+          }),
+          expect.objectContaining({
+            code: 'LIMINA_GRAPH_PREPARE_FAILED',
+            detailLines: expect.arrayContaining([
+              expect.stringContaining('.limina/artifacts/tsconfig.dts.json'),
+            ]),
+            title:
+              'Referenced checker source config is outside activated workspace package regions',
+          }),
+        ];
 
         await expect(
           prepareGeneratedTsconfigGraph({
@@ -4187,6 +4198,62 @@ export default component;
           issues: expect.arrayContaining(expectedIssues),
         });
         expect(existsSync(fixture.path('.limina/tsconfig'))).toBe(false);
+      },
+    );
+  });
+
+  it('governs user-authored named source leaves using build, dts, base, and check suffixes', async () => {
+    const leaf = (file: string) =>
+      json({
+        compilerOptions: {
+          ...STANDARD_COMPILER_OPTIONS,
+          noLib: true,
+          types: [],
+        },
+        files: [file],
+      });
+    await withFixture(
+      {
+        'packages/app/src/build.ts': 'export const build = 1;\n',
+        'packages/app/src/dts.ts': 'export const dts = 2;\n',
+        'packages/app/src/base.ts': 'export const base = 3;\n',
+        'packages/app/src/check.ts': 'export const check = 4;\n',
+        'packages/app/tsconfig.build.json': leaf('src/build.ts'),
+        'packages/app/tsconfig.dts.json': leaf('src/dts.ts'),
+        'packages/app/tsconfig.base.json': leaf('src/base.ts'),
+        'packages/app/tsconfig.check.json': leaf('src/check.ts'),
+        'packages/app/tsconfig.json': solutionConfig([
+          './tsconfig.build.json',
+          './tsconfig.dts.json',
+          './tsconfig.base.json',
+          './tsconfig.check.json',
+        ]),
+      },
+      async (fixture) => {
+        const result = await prepareGeneratedTsconfigGraph(fixture.config);
+        const tscSources = result.sourceToDts.get('tsc');
+        expect(
+          [...(tscSources?.keys() ?? [])]
+            .map((item) => toRelativePath(fixture.rootDir, item))
+            .sort(compareCodeUnits),
+        ).toEqual([
+          'packages/app/tsconfig.base.json',
+          'packages/app/tsconfig.build.json',
+          'packages/app/tsconfig.check.json',
+          'packages/app/tsconfig.dts.json',
+        ]);
+        const buildDtsPath = tscSources?.get(
+          fixture.path('packages/app/tsconfig.build.json'),
+        );
+        const dtsDtsPath = tscSources?.get(
+          fixture.path('packages/app/tsconfig.dts.json'),
+        );
+        expect(toRelativePath(fixture.rootDir, buildDtsPath!)).toBe(
+          '.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.build.dts.json',
+        );
+        expect(toRelativePath(fixture.rootDir, dtsDtsPath!)).toBe(
+          '.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.dts.dts.json',
+        );
       },
     );
   });
@@ -8856,25 +8923,46 @@ export default className;
       name: 'self reference',
     },
     {
-      expected:
-        'implicitRefs path must point to an ordinary source tsconfig*.json file',
+      expected: 'implicitRefs path must point to a tsconfig*.json file',
       files: {
         'packages/app/tsconfig.json': json({
           liminaOptions: {
             implicitRefs: [
               {
-                path: '../core/tsconfig.lib.dts.json',
+                path: '../core/project.json',
                 reason: 'Loaded dynamically.',
               },
             ],
           },
           include: ['src/**/*.ts'],
         }),
-        'packages/core/tsconfig.lib.dts.json': json({
+        'packages/core/project.json': json({
           files: [],
         }),
       },
-      name: 'reserved target',
+      name: 'non-tsconfig target',
+    },
+    {
+      expected:
+        'Unable to map Limina implicit reference to a generated declaration project',
+      files: {
+        '.limina/tsconfig/checkers/tsc/projects/packages/core/tsconfig.dts.json':
+          json({
+            files: [],
+          }),
+        'packages/app/tsconfig.json': json({
+          liminaOptions: {
+            implicitRefs: [
+              {
+                path: '../../.limina/tsconfig/checkers/tsc/projects/packages/core/tsconfig.dts.json',
+                reason: 'Loaded dynamically.',
+              },
+            ],
+          },
+          include: ['src/**/*.ts'],
+        }),
+      },
+      name: 'out-of-region generated target',
     },
     {
       expected:

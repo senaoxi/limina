@@ -26,5 +26,6 @@ export async function addTsconfigGovernanceProblems(options: {
     governanceUnitsByFile: collection.governanceUnitsByFile,
     projectFileSetsByConfigPath: collection.projectFileSetsByConfigPath,
     projectConfigCache: options.projectConfigCache,
+    workspaceLookup: options.workspaceLookup,
   });
 }

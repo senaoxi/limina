@@ -64,8 +64,14 @@ function validateUserConfig(
   });
 }
 
-function isGraphRouteConfig(configPath: string): boolean {
-  return isBuildGraphConfigPath(configPath) || isDtsConfigPath(configPath);
+function isGraphRouteConfig(
+  configPath: string,
+  rootDirectory: string,
+): boolean {
+  return (
+    isBuildGraphConfigPath(configPath, rootDirectory) ||
+    isDtsConfigPath(configPath, rootDirectory)
+  );
 }
 
 function addInvalidRootProblem(
@@ -95,10 +101,10 @@ function validateRootConfig(
   state: GraphRouteState,
 ): void {
   validateUserConfig(rootConfigPath, options);
-  if (!isGraphRouteConfig(rootConfigPath)) {
+  if (!isGraphRouteConfig(rootConfigPath, options.rootDir)) {
     addInvalidRootProblem(rootConfigPath, options, state);
   }
-  if (!isDtsConfigPath(rootConfigPath)) {
+  if (!isDtsConfigPath(rootConfigPath, options.rootDir)) {
     return;
   }
 
@@ -195,7 +201,7 @@ function processRouteEntry(
     return;
   }
   validateUserConfig(entry.projectPath, options);
-  if (!isGraphRouteConfig(entry.projectPath)) {
+  if (!isGraphRouteConfig(entry.projectPath, options.rootDir)) {
     addInvalidReferenceProblem(entry, options, state);
     return;
   }

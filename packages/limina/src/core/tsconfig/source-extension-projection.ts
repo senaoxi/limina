@@ -122,7 +122,7 @@ function projectRouteExtensions(options: {
   state: SourceExtensionState;
 }): void {
   for (const projectPath of options.route.projectPaths) {
-    if (!isDtsConfigPath(projectPath)) {
+    if (!isDtsConfigPath(projectPath, options.config.rootDir)) {
       continue;
     }
     mergeProjectContext({

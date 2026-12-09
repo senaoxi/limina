@@ -520,23 +520,36 @@ function createSharedDeclarationGraphFiles(options: {
 }): Record<string, string> {
   return {
     '.limina/tsconfig.typescript.build.json': solutionConfig([
-      '../packages/pkg/tsconfig.lib.dts.json',
-      '../packages/pkg/tsconfig.test.dts.json',
+      './tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.lib.dts.json',
+      './tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.test.dts.json',
     ]),
     'packages/pkg/src/lib.ts': 'export const lib = 1;\n',
     'packages/pkg/test/index.ts': 'export const test = 1;\n',
     ...options.extraFiles,
-    'packages/pkg/tsconfig.lib.dts.json': dtsConfig('./tsconfig.lib.json', {
-      extra: { liminaOptions: { sourceConfig: './tsconfig.lib.json' } },
-      outDir: './.tsbuild/lib',
-      tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-    }),
+    '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.lib.dts.json':
+      dtsConfig('../../../../../../../packages/pkg/tsconfig.lib.json', {
+        extra: {
+          liminaOptions: {
+            sourceConfig: '../../../../../../../packages/pkg/tsconfig.lib.json',
+          },
+        },
+        outDir: './.tsbuild/lib',
+        rootDir: '../../../../../../../packages/pkg',
+        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+      }),
     'packages/pkg/tsconfig.lib.json': tsConfig(options.libInclude),
-    'packages/pkg/tsconfig.test.dts.json': dtsConfig('./tsconfig.test.json', {
-      extra: { liminaOptions: { sourceConfig: './tsconfig.test.json' } },
-      outDir: './.tsbuild/test',
-      tsBuildInfoFile: './.tsbuild/test.tsbuildinfo',
-    }),
+    '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.test.dts.json':
+      dtsConfig('../../../../../../../packages/pkg/tsconfig.test.json', {
+        extra: {
+          liminaOptions: {
+            sourceConfig:
+              '../../../../../../../packages/pkg/tsconfig.test.json',
+          },
+        },
+        outDir: './.tsbuild/test',
+        rootDir: '../../../../../../../packages/pkg',
+        tsBuildInfoFile: './.tsbuild/test.tsbuildinfo',
+      }),
     'packages/pkg/tsconfig.test.json': tsConfig(options.testInclude),
     'packages/pkg/tsconfig.json': solutionConfig([
       './tsconfig.lib.json',
@@ -980,14 +993,15 @@ describe('runProofCheck dts config semantics', () => {
     await withFixture(
       createPassingFiles({
         '.limina/tsconfig.typescript.build.json': solutionConfig([
-          '../packages/pkg/tsconfig.dts.json',
+          './tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.dts.json',
         ]),
-        'packages/pkg/tsconfig.dts.json': JSON.stringify({
-          extends: './tsconfig.dts.base.json',
-          liminaOptions: {
-            sourceConfig: './tsconfig.json',
-          },
-        }),
+        '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.dts.json':
+          JSON.stringify({
+            extends: '../../../../../../../packages/pkg/tsconfig.dts.base.json',
+            liminaOptions: {
+              sourceConfig: '../../../../../../../packages/pkg/tsconfig.json',
+            },
+          }),
         'packages/pkg/tsconfig.dts.base.json': JSON.stringify({
           extends: './tsconfig.json',
           limina: 'runtime',
@@ -1052,31 +1066,35 @@ describe('runProofCheck dts config semantics', () => {
     await withFixture(
       {
         '.limina/tsconfig.typescript.build.json': solutionConfig([
-          '../packages/pkg/tsconfig.alpha.dts.json',
-          '../packages/pkg/tsconfig.beta.dts.json',
+          './tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.alpha.dts.json',
+          './tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.beta.dts.json',
         ]),
         'packages/pkg/src/shared.ts': 'export const value = 1;\n',
-        'packages/pkg/tsconfig.alpha.dts.json': dtsConfig(
-          './tsconfig.alpha.json',
-          {
+        '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.alpha.dts.json':
+          dtsConfig('../../../../../../../packages/pkg/tsconfig.alpha.json', {
             extra: {
-              liminaOptions: { sourceConfig: './tsconfig.alpha.json' },
+              liminaOptions: {
+                sourceConfig:
+                  '../../../../../../../packages/pkg/tsconfig.alpha.json',
+              },
             },
             outDir: './.tsbuild/alpha',
+            rootDir: '../../../../../../../packages/pkg',
             tsBuildInfoFile: './.tsbuild/alpha.tsbuildinfo',
-          },
-        ),
+          }),
         'packages/pkg/tsconfig.alpha.json': tsConfig(['src/shared.ts']),
-        'packages/pkg/tsconfig.beta.dts.json': dtsConfig(
-          './tsconfig.beta.json',
-          {
+        '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.beta.dts.json':
+          dtsConfig('../../../../../../../packages/pkg/tsconfig.beta.json', {
             extra: {
-              liminaOptions: { sourceConfig: './tsconfig.beta.json' },
+              liminaOptions: {
+                sourceConfig:
+                  '../../../../../../../packages/pkg/tsconfig.beta.json',
+              },
             },
             outDir: './.tsbuild/beta',
+            rootDir: '../../../../../../../packages/pkg',
             tsBuildInfoFile: './.tsbuild/beta.tsbuildinfo',
-          },
-        ),
+          }),
         'packages/pkg/tsconfig.beta.json': tsConfig(['src/shared.ts']),
         'packages/pkg/tsconfig.json': solutionConfig([
           './tsconfig.alpha.json',
@@ -1102,8 +1120,12 @@ describe('runProofCheck dts config semantics', () => {
             checkerNames: ['tsc'],
             checkerPreset: 'tsc',
             declarationProjectPaths: [
-              fixture.path('packages/pkg/tsconfig.alpha.dts.json'),
-              fixture.path('packages/pkg/tsconfig.beta.dts.json'),
+              fixture.path(
+                '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.alpha.dts.json',
+              ),
+              fixture.path(
+                '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.beta.dts.json',
+              ),
             ],
             graphEntryPaths: [
               fixture.path('.limina/tsconfig.typescript.build.json'),
@@ -2815,6 +2837,38 @@ describe('runProofCheck dts config semantics', () => {
           { itemKind: 'check', name: 'proof allowlist', unit: 'rules' },
           { itemKind: 'check', name: 'source coverage', unit: 'files' },
         ]);
+      },
+    );
+  });
+
+  it('accepts user-authored tsconfig.build.json and tsconfig.dts.json leaves', async () => {
+    await withFixture(
+      {
+        'packages/pkg/package.json': JSON.stringify({
+          name: '@fixture/pkg',
+          type: 'module',
+        }),
+        'packages/pkg/src/build.ts': 'export const build = 1;\n',
+        'packages/pkg/src/dts.ts': 'export const dts = 2;\n',
+        'packages/pkg/tsconfig.build.json': tsConfig(['src/build.ts'], {
+          withLib: false,
+        }),
+        'packages/pkg/tsconfig.dts.json': tsConfig(['src/dts.ts'], {
+          withLib: false,
+        }),
+        'packages/pkg/tsconfig.json': solutionConfig([
+          './tsconfig.build.json',
+          './tsconfig.dts.json',
+        ]),
+        'tsconfig.json': solutionConfig(['./packages/pkg/tsconfig.json']),
+      },
+      async (fixture) => {
+        await expect(
+          isRunProofCheck(fixture.config, {
+            deferSnapshot: true,
+            report: { defer: true },
+          }),
+        ).resolves.toBe(true);
       },
     );
   });

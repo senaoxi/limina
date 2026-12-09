@@ -31,6 +31,10 @@ export class WorkspaceLookupRegion {
     return !this.isOutsideGovernedRegion(filePath);
   }
 
+  isSourceConfigPath(filePath: string): boolean {
+    return this.#pathIndex.isSourceConfigPath(normalizeAbsolutePath(filePath));
+  }
+
   isOutsideGovernedRegion(
     filePath: string,
     classification?: WorkspacePathClassification,

@@ -201,7 +201,9 @@ export async function createProofRunState(
     checks,
     checkItems,
     config,
-    dtsConfigPaths: entryProjectPaths.filter(isDtsConfigPath),
+    dtsConfigPaths: entryProjectPaths.filter((configPath) =>
+      isDtsConfigPath(configPath, config.rootDir),
+    ),
     entryProjectPaths,
     entryRoutes,
     findings,

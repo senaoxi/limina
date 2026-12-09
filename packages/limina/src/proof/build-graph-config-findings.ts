@@ -17,8 +17,14 @@ import {
 } from './finding-utilities';
 import type { ProofFinding } from './findings';
 
-function isBuildReferenceTarget(configPath: string): boolean {
-  return isBuildGraphConfigPath(configPath) || isDtsConfigPath(configPath);
+function isBuildReferenceTarget(
+  configPath: string,
+  rootDirectory: string,
+): boolean {
+  return (
+    isBuildGraphConfigPath(configPath, rootDirectory) ||
+    isDtsConfigPath(configPath, rootDirectory)
+  );
 }
 
 function addManagedBoundaryFinding(options: {
@@ -133,7 +139,10 @@ function validateBuildGraphConfig(options: {
   const invalidReferences = collectReferenceEntries(
     options.configPath,
     configObject.references,
-  ).filter((entry) => !isBuildReferenceTarget(entry.resolvedPath));
+  ).filter(
+    (entry) =>
+      !isBuildReferenceTarget(entry.resolvedPath, options.config.rootDir),
+  );
 
   for (const entry of invalidReferences) {
     addInvalidReferenceFinding({ ...options, entry });

@@ -171,7 +171,7 @@ export function addDtsOptionProblems(
 ): void {
   const [config, project, findings, checks, checkerName] = arguments_;
 
-  if (!isDtsProjectConfig(project.configPath)) {
+  if (!isDtsProjectConfig(project.configPath, config.rootDir)) {
     return;
   }
 

@@ -9,8 +9,10 @@ import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { InvocationConfigReads } from '../core/analysis-cache/invocation-config-reads';
 import {
+  isBuildGraphConfigPath,
+  isDtsConfigPath,
   isLiminaArtifactPath,
-  isOrdinarySourceTypecheckConfigPath,
+  isOrdinaryTypecheckConfigPath,
 } from '../core/tsconfig/actions';
 import {
   readJsonConfigFile,
@@ -24,42 +26,66 @@ const nestedWorkspaceRoot =
 describe('workspace-relative Limina artifact paths', () => {
   it('does not treat an ancestor .limina directory as the workspace artifact namespace', () => {
     const sourceConfigPath = `${nestedWorkspaceRoot}/tsconfig.json`;
+    const userDtsConfigPath = `${nestedWorkspaceRoot}/packages/app/tsconfig.dts.json`;
+    const userBuildConfigPath = `${nestedWorkspaceRoot}/packages/app/tsconfig.build.json`;
 
     expect(isLiminaArtifactPath(sourceConfigPath, nestedWorkspaceRoot)).toBe(
       false,
     );
+    expect(isOrdinaryTypecheckConfigPath(sourceConfigPath)).toBe(true);
+    expect(isOrdinaryTypecheckConfigPath(userDtsConfigPath)).toBe(true);
+    expect(isOrdinaryTypecheckConfigPath(userBuildConfigPath)).toBe(true);
+    expect(isDtsConfigPath(userDtsConfigPath, nestedWorkspaceRoot)).toBe(false);
     expect(
-      isOrdinarySourceTypecheckConfigPath(
-        sourceConfigPath,
-        nestedWorkspaceRoot,
-      ),
-    ).toBe(true);
-  });
-
-  it('still rejects configs inside the nested workspace artifact namespace', () => {
-    const generatedConfigPath = `${nestedWorkspaceRoot}/.limina/tsconfig/generated.json`;
-
-    expect(isLiminaArtifactPath(generatedConfigPath, nestedWorkspaceRoot)).toBe(
-      true,
-    );
-    expect(
-      isOrdinarySourceTypecheckConfigPath(
-        generatedConfigPath,
-        nestedWorkspaceRoot,
-      ),
+      isBuildGraphConfigPath(userBuildConfigPath, nestedWorkspaceRoot),
     ).toBe(false);
   });
 
-  it('keeps sibling external source configs eligible', () => {
-    const externalConfigPath =
-      '/workspace/.limina/integration/limina-integration-fixture/external/shared/tsconfig.json';
+  it('recognizes generated dts and build configs only inside the workspace artifact namespace', () => {
+    const generatedDtsPath = `${nestedWorkspaceRoot}/.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.dts.dts.json`;
+    const generatedBuildPath = `${nestedWorkspaceRoot}/.limina/tsconfig/checkers/tsc/tsconfig.build.json`;
 
+    expect(isLiminaArtifactPath(generatedDtsPath, nestedWorkspaceRoot)).toBe(
+      true,
+    );
+    expect(isDtsConfigPath(generatedDtsPath, nestedWorkspaceRoot)).toBe(true);
+    expect(isBuildGraphConfigPath(generatedDtsPath, nestedWorkspaceRoot)).toBe(
+      false,
+    );
     expect(
-      isOrdinarySourceTypecheckConfigPath(
-        externalConfigPath,
-        nestedWorkspaceRoot,
+      isBuildGraphConfigPath(generatedBuildPath, nestedWorkspaceRoot),
+    ).toBe(true);
+    expect(isDtsConfigPath(generatedBuildPath, nestedWorkspaceRoot)).toBe(
+      false,
+    );
+  });
+
+  it('accepts multi-segment tsconfig names and rejects empty segments', () => {
+    expect(
+      isOrdinaryTypecheckConfigPath(
+        `${nestedWorkspaceRoot}/packages/app/tsconfig.base.json`,
       ),
     ).toBe(true);
+    expect(
+      isOrdinaryTypecheckConfigPath(
+        `${nestedWorkspaceRoot}/packages/app/tsconfig.check.json`,
+      ),
+    ).toBe(true);
+    expect(
+      isOrdinaryTypecheckConfigPath(
+        `${nestedWorkspaceRoot}/packages/app/tsconfig.app.node.json`,
+      ),
+    ).toBe(true);
+    expect(
+      isOrdinaryTypecheckConfigPath(
+        `${nestedWorkspaceRoot}/packages/app/tsconfig..json`,
+      ),
+    ).toBe(false);
+    expect(
+      isOrdinaryTypecheckConfigPath(
+        `${nestedWorkspaceRoot}/packages/app/tsconfig...json`,
+      ),
+    ).toBe(false);
   });
 });
 
