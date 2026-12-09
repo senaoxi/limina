@@ -159,16 +159,26 @@ function createSourceAdmission(key, rootNames, coverage) {
     names.push(member);
     memberKeys.set(key(member.lexicalPath), names);
   }
-  return file => {
-    if (!isDeclaration(file)) return roots.has(key(file));
-    const matched = memberKeys.get(key(file)) ?? [];
-    let physical;
-    try { const actual = stat(file, { bigint: true }); physical = actual.dev + ':' + actual.ino; }
-    catch { return false; }
-    if (matched.some(member => !currentIdentity(member) || member.physical.canonicalId !== physical)) return false;
-    if (roots.has(key(file))) return enumerations.some(entries => entries.length === 1 && entries[0].state === 'enumerated' && entries[0].configId === input.sourceConfig && entries[0].members.some(member => key(member.lexicalPath) === key(file) && currentIdentity(member)));
-    if (!complete) return false;
-    return matched.length === 0 || declarations.has(key(file));
+  return {
+    allow: file => {
+      if (!isDeclaration(file)) return roots.has(key(file));
+      const matched = memberKeys.get(key(file)) ?? [];
+      let physical;
+      try { const actual = stat(file, { bigint: true }); physical = actual.dev + ':' + actual.ino; }
+      catch { return false; }
+      if (matched.some(member => !currentIdentity(member) || member.physical.canonicalId !== physical)) return false;
+      if (roots.has(key(file))) return enumerations.some(entries => entries.length === 1 && entries[0].state === 'enumerated' && entries[0].configId === input.sourceConfig && entries[0].members.some(member => key(member.lexicalPath) === key(file) && currentIdentity(member)));
+      if (!complete) return false;
+      return matched.length === 0 || declarations.has(key(file));
+    },
+    hasGovernedMember: file => {
+      const matched = memberKeys.get(key(file)) ?? [];
+      if (matched.length === 0) return false;
+      let physical;
+      try { const actual = stat(file, { bigint: true }); physical = actual.dev + ':' + actual.ino; }
+      catch { return false; }
+      return matched.some(member => currentIdentity(member) && member.physical.canonicalId === physical);
+    },
   };
 }
 const proxy = fromVue('@volar/typescript/lib/node/proxyCreateProgram');
@@ -180,9 +190,10 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
   const host = options.host;
   const key = file => ts.toPath(file, host.getCurrentDirectory(), host.getCanonicalFileName);
   const configs = new Set(input.configs.map(key));
-  const canLoadSource = input.coverage === undefined
+  const admission = input.coverage === undefined
     ? undefined
     : createSourceAdmission(key, options.rootNames, input.coverage);
+  const canLoadSource = admission?.allow;
   const callbacks = new Map();
   const effective = new Map();
   // runTsc exposes private compiler bindings through an eval-backed Proxy.
@@ -288,7 +299,8 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
       ((occurrence.literal.flags & 16777216) !== 0 && !ts.isInJSFile(occurrence.literal))
     )) return 'none';
     if (isDeclaration(file)) return 'declaration';
-    if (target?.isExternalLibraryImport || program.isSourceFileFromExternalLibrary(source)) return 'none';
+    const governedTarget = admission?.hasGovernedMember(file) === true || readReference(file) !== undefined;
+    if (!governedTarget && (target?.isExternalLibraryImport || program.isSourceFileFromExternalLibrary(source))) return 'none';
     if (file.endsWith('.json')) return 'json-membership';
     const javascript = /\.(?:jsx?|[cm]js)$/i.test(file);
     if (javascript && program.getCompilerOptions().noEmitForJsFiles) return 'none';

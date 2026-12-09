@@ -185,7 +185,14 @@ describe('host type directive authority with independent Checker execution', () 
         const graph = await prepareAndMaterializeGeneratedTsconfigGraph(
           fixture.config,
         );
-        expect(graph.dependencyEdges).toEqual([]);
+        expect(
+          graph.dependencyEdges.map((edge) => [
+            edge.fromConfigPath,
+            edge.toConfigPath,
+          ]),
+        ).toEqual([
+          [fixture.path('a/tsconfig.json'), fixture.path('c/tsconfig.v6.json')],
+        ]);
         expect(
           graph.dependencyAnalysis?.nativeEvidence
             ?.map(observed)

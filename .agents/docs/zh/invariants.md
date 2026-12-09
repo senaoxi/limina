@@ -55,7 +55,7 @@
 
 宿主 Compiler API 负责模块／类型解析和编译关系，包括已完成的未命中及外部库 absence proof。选择 tsgo 改变执行器，不改变这些事实。配置投影、类型输入回执、JSON membership 和声明／引用验证保留宿主语义合同；跨版本解析等价不再是准入前提。[语义边界](./semantics.md)区分可用执行器与语义保证。
 
-删除 Checker 兼容性检查时必须保留外部库 absence：它仍是 Native Compilation Obligation 事实，也是独立[受管增量安全机制](./lifecycle.md#受管-checker-的执行准入)的输入。消费者可以需要重新类型检查，而不需要新增 Project Reference。[Checker 执行回归](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)和[增量进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)分别保护这两个合同。
+外部库 absence（`compiler-external-library-input-is-not-emitted-by-consumer` 与 `compiler-external-library-path-input-is-not-emitted-by-consumer`）仅适用于未受管目标（Source Config Coverage 成员为空且无已观察的 reference config）。当外部库导入或外部声明解析到受管 workspace 实现文件（例如 `preserveSymlinks: false` 下经由 `node_modules` 软链指向的 workspace 源码包，或逃逸 `../node_modules/../` 的路径）时，Limina 建立常规 Compilation Obligation 并推导 Project Reference 边（与 `tsgo` 在受管目标上的行为一致，并通过引用验证／SCC 暴露由此形成的循环引用）。受管 build-info 失效仅在预计受管输出缺失时删除 `.tsbuildinfo`，非受管声明与外部输入的 `.tsbuildinfo` 增量复用交还给 Checker 自身负责。[Checker 执行回归](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)和[增量进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)分别保护这两个合同。
 
 **公共声明责任**：Native 与 Vue 采用同一套 Coverage、上下文选择、消费者保留／委派边界及候选验证规则；宿主仅执行经 Checker 资格化的加载许可。仓内及规范路径跳出 `node_modules` 的未归属声明保留真实消费者环境，不授权非根实现展开；普通有界 Native Program 跳过词法路径与已校验规范路径均位于 `node_modules` 内的未归属声明加载。Vue 候选证据来自实际 `vue-tsc` Compiler 路径，不能替换成 Language Service Map。拒绝加载后仍保留原始解析成功事实，拒绝不能证明编译义务不存在。详见[声明治理](./semantics.md#受管声明的配置上下文)。
 

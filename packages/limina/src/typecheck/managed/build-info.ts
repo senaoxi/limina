@@ -36,12 +36,9 @@ function findBuildInfoBoundaryTarget(options: {
 function isStaleBuildInfo(options: {
   buildInfoPath: string;
   outputPaths: readonly string[];
-  requiresFullCheck?: boolean;
 }): boolean {
   return (
-    existsSync(options.buildInfoPath) &&
-    (options.requiresFullCheck === true ||
-      hasMissingOutput(options.outputPaths))
+    existsSync(options.buildInfoPath) && hasMissingOutput(options.outputPaths)
   );
 }
 
@@ -53,7 +50,6 @@ function getStaleBuildInfoPath(
   return isStaleBuildInfo({
     buildInfoPath,
     outputPaths: buildState.outputPaths,
-    requiresFullCheck: buildState.requiresFullCheck,
   })
     ? buildInfoPath
     : undefined;

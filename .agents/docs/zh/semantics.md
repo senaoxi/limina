@@ -257,12 +257,12 @@ Managed-output lookup 可解释明确管理的输出，但不能将声明消费�
 
 有界证据针对 TypeScript 6.0.3 与 `@typescript/native-preview` 7.0.0-dev.20260707.2，不代表所有 v7 版本：
 
-- `../node_modules/../b/index` 这样的相对请求可以选择同一实现，却产生不同的加载和 emit 行为。TypeScript 的原始 `isExternalLibraryImport` 标记反映原路径组成部分；[固定版本的 Native resolver](https://github.com/microsoft/typescript-go/blob/9977d6d38fcc78de8ae71770f3aa08256e6cc861/internal/module/resolver.go)检查解析后的路径。这项源码差异与真实 Checker 诊断是独立观察，不能将 Native Program 成员状态报告成无法取得的请求级标记。根据 roots 和 references 的不同，宿主不要求额外引用的场景可能由 tsgo 报告 composite 文件列表或根目录诊断。
+- `../node_modules/../b/index` 这样的相对请求，以及 `preserveSymlinks: false` 下经由 `node_modules` 软链指向 `.ts` 的 workspace 源码包，都会解析到受管 workspace 实现文件。TypeScript 的原始 `isExternalLibraryImport` 标记反映原始路径中的 `node_modules` 片段；[固定版本的 Native resolver](https://github.com/microsoft/typescript-go/blob/9977d6d38fcc78de8ae71770f3aa08256e6cc861/internal/module/resolver.go)则检查解析后的路径。当解析到的实现目标归属于受管 Source Config（Coverage 存在成员或已有观察到的 reference config）时，Limina 在 Native TypeScript 与 Vue 中均不再套用外部库 absence，而是推导常规 Compilation Obligation 和 Project Reference 边，使受管 workspace 源码导入与 `tsgo` 保持一致，并通过 SCC／引用验证暴露循环引用。未受管的外部库目标（例如留在 `node_modules` 内的第三方实现，或 `preserveSymlinks: true` 下停留在 `node_modules` 内的符号链接别名）继续保留外部库 absence。
 - `typesVersions` 或 `types@>=6.1` 可以在这两个编译器版本下选择不同类型分支，包括宿主未匹配的分支。这可能改变类型诊断或实现输入。等价分支与显式 custom condition 是对照条件，不是通用兼容性证明。
 
 [外部输入回归](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)执行选定 Checker，不加载 `@typescript/native-preview/unstable/sync`。启动前不再进行跨版本外部输入准入或 Native preview API 证明。观察器元数据缺失或不同不能改写图，也不能单独拒绝 tsgo。真实诊断和退出状态仍由 Checker 负责；精确 Checker identity、声明依赖约束、配置投影及通用执行准入继续生效。这尤其不授予 tsgo 新的声明上下文委派能力。
 
-外部库 absence proof 仍是宿主编译事实，与已移除的兼容性机制独立。它可以否定消费者的 emit 义务，却不能证明消费者的增量类型检查仍然有效。因此，带有该证明的消费者继续需要既有[受管 build-info 失效机制](./lifecycle.md#受管-checker-的执行准入)。新增推导引用或删除 absence evidence 都不能替代这项机制。
+非受管声明与外部输入的 `.tsbuildinfo` 增量复用交还给 Checker 自身（`tsc -b` / `tsgo -b`）决定；Limina 仅在预计受管输出缺失时使 `.tsbuildinfo` 失效（详见[受管 Checker 的执行准入](./lifecycle.md#受管-checker-的执行准入)）。
 
 未来接入 v7 的前提是稳定的原生 Compiler API 能提供所需证据。届时使用独立 Semantic Adapter 和 Limina evidence DTO，不将 v7 强转为 `typeof ts`，也不要求共享内部 API。Adapter 选择必须绑定用户指定 Checker、实际安装工具链的依赖解析上下文和 Compiler API 身份，不能假设 workspace 根编译器就是实际工具链。独立编译单元届时可以使用不同 adapter；跨版本声明依赖必须另有兼容性合同，并保持 Checker identity、provider 和 reference 约束。本次不实现 v7 adapter 或多版本声明合同。
 

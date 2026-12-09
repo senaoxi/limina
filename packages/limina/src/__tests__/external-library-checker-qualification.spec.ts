@@ -247,6 +247,11 @@ async function createCacheCheckerFixture(isCompatible: boolean) {
   const packageManager = 'pnpm@12.10.1';
   try {
     if (isCompatible) await addNormalDependency(fixture);
+    else
+      await writeFixtureFiles(fixture, {
+        'a/index.ts':
+          'import { value } from "../node_modules/../b/index"; export const result: string = value;',
+      });
     const url = (name: string) =>
       new URL(`../${name}.ts`, import.meta.url).href;
     const runner = fixture.path('cache-runner.mjs');
@@ -444,12 +449,19 @@ function expectRestoredContexts(run: CacheRunnerResult) {
 }
 
 describe('external-library semantic authority and Checker execution', () => {
-  it('retains the host Reference Graph independently of tsgo execution', async () => {
+  it('generates declaration-provider references for governed targets reached via external-library paths', async () => {
     await withFixture('path', async (fixture) => {
       const graph = await prepareAndMaterializeGeneratedTsconfigGraph(
         fixture.config,
       );
-      expect(graph.dependencyEdges).toEqual([]);
+      expect(
+        graph.dependencyEdges.map((edge) => [
+          edge.fromConfigPath,
+          edge.toConfigPath,
+        ]),
+      ).toEqual([
+        [fixture.path('a/tsconfig.json'), fixture.path('b/tsconfig.json')],
+      ]);
       expect(graph.sourceToDts.get('tsgo')?.size).toBe(3);
     });
   });
@@ -500,7 +512,7 @@ describe('external-library semantic authority and Checker execution', () => {
     });
   });
 
-  it('runs tsgo for an implementation introduced only by the output library', async () => {
+  it('rejects an uncovered governed implementation introduced only by the output library', async () => {
     await withFixture('path', async (fixture) => {
       const outputCompilerOptions = {
         target: 'ES2020',
@@ -518,14 +530,8 @@ describe('external-library semantic authority and Checker execution', () => {
         'es2022',
         "import '../../../../b/index';",
       );
-      const declarations = await managedBuild(fixture, 'tsgo', ['a']);
-      expect(declarations.result.passed).toBe(true);
-      const output = await managedBuild(fixture, 'tsgo', ['a'], true);
-      expect(output.started).toEqual([fixture.path('a/tsconfig.json')]);
-      expectNoAdmissionRejection(output.result);
-      expect(output.result.passed).toBe(false);
-      expect(output.result.failedTargets[0]?.exitCode).toEqual(
-        expect.any(Number),
+      await expect(managedBuild(fixture, 'tsgo', ['a'], true)).rejects.toThrow(
+        /Output projection capability is incomplete: an output dependency is not covered by existing output references/u,
       );
       // The identical source succeeds when it has no output projection.
       await writeFile(
@@ -540,29 +546,40 @@ describe('external-library semantic authority and Checker execution', () => {
   });
 
   it.each<Variant>(['path', 'nodenext', 'library', 'source-lib'])(
-    'reports the real tsgo failure without rewriting graph evidence: %s',
+    'infers references for governed external-library inputs so tsgo builds cleanly: %s',
     async (variant) => {
       await withFixture(variant, async (fixture) => {
         const outcome = await managedBuild(fixture);
-        expect(outcome.graph.dependencyEdges).toEqual([]);
+        expect(
+          outcome.graph.dependencyEdges.map((edge) => [
+            edge.fromConfigPath,
+            edge.toConfigPath,
+          ]),
+        ).toEqual([
+          [fixture.path('a/tsconfig.json'), fixture.path('b/tsconfig.json')],
+        ]);
         expect(outcome.result.results).toHaveLength(2);
-        expectAdmittedBuild(outcome, false);
-        expect(outcome.result.failedTargets[0]?.exitCode).toEqual(
-          expect.any(Number),
-        );
-        expect(outcome.result.failedTargets[0]?.exitCode).not.toBe(0);
+        expectCleanBuild(outcome);
+        build(fixture.root, outcome.graph.checkerEntries.get('tsgo')!);
       });
     },
   );
 
   it.each<Variant>(['path', 'library'])(
-    'preserves explicit prerequisites while executing tsgo: %s',
+    'preserves explicit prerequisites alongside inferred governed edges while executing tsgo: %s',
     async (variant) => {
       await withFixture(
         variant,
         async (fixture) => {
           const { graph, result, started } = await managedBuild(fixture);
-          expect(graph.dependencyEdges).toEqual([]);
+          expect(
+            graph.dependencyEdges.map((edge) => [
+              edge.fromConfigPath,
+              edge.toConfigPath,
+            ]),
+          ).toEqual([
+            [fixture.path('a/tsconfig.json'), fixture.path('b/tsconfig.json')],
+          ]);
           expectCandidateReference(graph, fixture, 'a', 'b');
           expect(started).toHaveLength(2);
           expect(result.passed).toBe(true);
@@ -575,7 +592,7 @@ describe('external-library semantic authority and Checker execution', () => {
   );
 
   it.each([true, false])(
-    'preserves host implicit JSX evidence during tsgo execution (escaping: %s)',
+    'infers references for governed implicit JSX targets during tsgo execution (escaping: %s)',
     async (isEscaping) => {
       await withFixture('path', async (fixture) => {
         await writeFixtureFiles(fixture, {
@@ -591,13 +608,13 @@ describe('external-library semantic authority and Checker execution', () => {
             'export namespace JSX { export interface IntrinsicElements { div: {} } } export function jsx() { return 1; } export const jsxs = jsx;',
           'b/tsconfig.json': tsconfigJson({}, ['index.ts', 'jsx-runtime.ts']),
         });
-        expectAdmittedBuild(await managedBuild(fixture), !isEscaping);
+        expectCleanBuild(await managedBuild(fixture));
       });
     },
   );
 
   it.each([true, false])(
-    'preserves inherited host external status through a declaration (escaping: %s)',
+    'infers references for governed targets reached through an uncovered declaration (escaping: %s)',
     async (isEscaping) => {
       await withFixture('path', async (fixture) => {
         const prefix = isEscaping ? '../node_modules/../b' : '../b';
@@ -605,17 +622,24 @@ describe('external-library semantic authority and Checker execution', () => {
           'a/index.ts': `import type {Value} from "${prefix}/types"; export const result: Value = {n:1};`,
           'b/types.d.ts': 'export type {Value} from "./index";',
         });
-        expectAdmittedBuild(await managedBuild(fixture), !isEscaping);
+        expectCleanBuild(await managedBuild(fixture));
       });
     },
   );
 
-  it('retains TypeScript external-library semantics', async () => {
+  it('builds governed external-library references with tsc as well', async () => {
     await withFixture(
       'path',
       async (fixture) => {
         const { graph, result, started } = await managedBuild(fixture, 'tsc');
-        expect(graph.dependencyEdges).toEqual([]);
+        expect(
+          graph.dependencyEdges.map((edge) => [
+            edge.fromConfigPath,
+            edge.toConfigPath,
+          ]),
+        ).toEqual([
+          [fixture.path('a/tsconfig.json'), fixture.path('b/tsconfig.json')],
+        ]);
         expect(result.passed).toBe(true);
         expect(started).toHaveLength(2);
       },
@@ -635,16 +659,15 @@ describe('external-library semantic authority and Checker execution', () => {
     },
   );
 
-  it('executes the actual reference closure and reports its Checker failure', async () => {
+  it('rejects a reference cycle formed between an inferred governed external edge and an explicit implicitRef', async () => {
     await withFixture('path', async (fixture) => {
       await writeFile(
         fixture.path('b/tsconfig.json'),
         tsconfigJson({}, ['index.ts'], implicitReference('../a/tsconfig.json')),
       );
-      const outcome = await managedBuild(fixture, 'tsgo', ['b', 'c']);
-      expectCandidateReference(outcome.graph, fixture, 'b', 'a');
-      expectAdmittedBuild(outcome, false);
-      expect(outcome.result.failedTargets[0]?.exitCode).not.toBe(0);
+      await expect(managedBuild(fixture, 'tsgo', ['b', 'c'])).rejects.toThrow(
+        /Generated project reference cycle/u,
+      );
     });
   });
 

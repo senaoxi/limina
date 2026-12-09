@@ -7,7 +7,6 @@ import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import type { TypecheckTarget } from '../targets';
 import { collectLeafClassifications, collectTargetLeafConfigs } from './config';
 import { getCheckerImplementationFingerprint, hashValue } from './identity';
-import { collectIncrementalInputs } from './incremental-inputs';
 import { proveLeafMutation } from './leaf';
 import {
   type ConfigDependencyIdentity,
@@ -203,12 +202,6 @@ export async function proveManagedCheckerMutationContext(options: {
       );
     return { configPath, classification };
   });
-  const incrementalInputs = collectIncrementalInputs(
-    options.generatedGraph,
-    new Set(
-      leaves.map(({ classification }) => classification.sourceConfigPath),
-    ),
-  );
   const leafProofs = await Promise.all(
     leaves.map(({ configPath, classification }) => {
       return proveLeafMutation({
@@ -224,9 +217,6 @@ export async function proveManagedCheckerMutationContext(options: {
                 .map((output) => output.outputFile)
             : undefined,
         projectRootDir: options.projectRootDir,
-        incrementalInputs: incrementalInputs.get(
-          classification.sourceConfigPath,
-        ),
         workspaceContext: options.workspaceContext,
       });
     }),

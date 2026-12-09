@@ -7,7 +7,6 @@ import { assessRelations } from './native-compilation-assessment';
 import { moduleRequests, plainModules } from './native-module-requests';
 import {
   declarationInputs,
-  incrementalInputs,
   unresolvedRequests,
 } from './native-request-selection';
 
@@ -28,7 +27,6 @@ interface NativePageQueries {
   readonly moduleRequests: Bound<typeof moduleRequests>;
   readonly plainModules: Bound<typeof plainModules>;
   readonly declarationInputs: Bound<typeof declarationInputs>;
-  readonly incrementalInputs: Bound<typeof incrementalInputs>;
   readonly unresolvedRequests: Bound<typeof unresolvedRequests>;
 }
 
@@ -78,9 +76,6 @@ export function nativePageQueries(
     },
     declarationInputs(seeds: ReadonlySet<string>) {
       return declarationInputs(read('projection'), seeds);
-    },
-    incrementalInputs(context: string) {
-      return incrementalInputs(read('execution'), context);
     },
     unresolvedRequests(contexts: ReadonlyMap<string, NativeEvidenceContext>) {
       return unresolvedRequests(read('execution'), contexts);

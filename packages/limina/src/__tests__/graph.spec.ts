@@ -3027,7 +3027,7 @@ describe('runGraphCheck graph rules', () => {
 
   it.each([
     { specifier: '../../internal/src/index', passed: false },
-    { specifier: '@example/internal', passed: true },
+    { specifier: '@example/internal', passed: false },
   ])(
     'applies Vue deny.refs to compilation obligations for $specifier',
     async ({ specifier, passed }) => {
@@ -3040,8 +3040,8 @@ describe('runGraphCheck graph rules', () => {
         async (fixture) => {
           await linkInternalPackage(fixture.rootDir);
 
-          // A package source is an external-library input, not a consumer emit
-          // obligation. The relative import requires a real project reference.
+          // Both direct relative imports and workspace package-source symlinks
+          // resolving to governed source files produce project references.
           await expect(isRunGraphCheck(fixture.config)).resolves.toBe(passed);
         },
         {
