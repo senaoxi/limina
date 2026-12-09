@@ -4,7 +4,6 @@ import {
   stat,
   symlink,
   unlink,
-  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -59,23 +58,30 @@ async function directCompilerFailure(prepared: PreparedFixture) {
 }
 
 describe('source package incremental checking', () => {
-  it('rejects a changed external source type after a successful cold and warm check', async () => {
+  it('generates a reference edge for a governed workspace source package and catches type changes incrementally', async () => {
     const prepared = await fixture();
     try {
       expectLiminaSuccess(await runFixtureLimina(prepared, ['check']));
       const libraryInfo = prepared.path(
         'repo/.limina/tsbuildinfo/checkers/tsc/packages/lib/tsconfig.json.tsbuildinfo',
       );
-      const unchangedInfo = await stat(libraryInfo);
+      const appInfo = prepared.path(
+        'repo/.limina/tsbuildinfo/checkers/tsc/packages/app/tsconfig.json.tsbuildinfo',
+      );
+      const unchangedLibraryInfo = await stat(libraryInfo);
+      const unchangedAppInfo = await stat(appInfo);
       expectLiminaSuccess(await runFixtureLimina(prepared, ['check']));
-      expect((await stat(libraryInfo)).mtimeMs).toBe(unchangedInfo.mtimeMs);
+      expect((await stat(libraryInfo)).mtimeMs).toBe(
+        unchangedLibraryInfo.mtimeMs,
+      );
+      expect((await stat(appInfo)).mtimeMs).toBe(unchangedAppInfo.mtimeMs);
       const generatedPath = prepared.path(
         'repo/.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.dts.json',
       );
       const config = JSON.parse(await readFile(generatedPath, 'utf8')) as {
-        references: unknown[];
+        references: { path: string }[];
       };
-      expect(config.references).toEqual([]);
+      expect(config.references).toEqual([{ path: '../lib/tsconfig.dts.json' }]);
       await writeFile(
         prepared.path('repo/packages/lib/src/index.ts'),
         'export const label: number = 42;\n',
@@ -103,7 +109,7 @@ describe('source package incremental checking', () => {
     }
   });
 
-  it('checks a transitive source change with unchanged mtime under analysis force', async () => {
+  it('catches transitive source changes inside a governed workspace source package incrementally', async () => {
     const prepared = await fixture();
     try {
       const leaf = prepared.path('repo/packages/lib/src/value.ts');
@@ -113,17 +119,15 @@ describe('source package incremental checking', () => {
         "export { label } from './value.js';\n",
       );
       expectLiminaSuccess(await runFixtureLimina(prepared, ['check']));
-      const before = await stat(leaf);
       await writeFile(leaf, 'export const label: number = 42;\n');
-      await utimes(leaf, before.atime, before.mtime);
-      await expectTypeFailure(prepared, ['check', '--force']);
+      await expectTypeFailure(prepared, ['check']);
       await directCompilerFailure(prepared);
     } finally {
       await prepared.cleanup();
     }
   });
 
-  it('rechecks an installed non-root declaration after its type changes or disappears', async () => {
+  it('preserves build-info on warm runs with unmanaged node_modules declarations and invalidates when managed outputs are missing', async () => {
     const prepared = await fixture();
     try {
       const directory = prepared.path(
@@ -151,9 +155,19 @@ describe('source package incremental checking', () => {
       expectLiminaSuccess(
         await runFixtureLimina(prepared, ['checker', 'build']),
       );
-      const before = await stat(declaration);
+      const appInfo = prepared.path(
+        'repo/.limina/tsbuildinfo/checkers/tsc/packages/app/tsconfig.json.tsbuildinfo',
+      );
+      const appOutput = prepared.path(
+        'repo/.limina/dts/checkers/tsc/packages/app/tsconfig.json/index.d.ts',
+      );
+      const beforeWarm = await stat(appInfo);
+      expectLiminaSuccess(
+        await runFixtureLimina(prepared, ['checker', 'build']),
+      );
+      expect((await stat(appInfo)).mtimeMs).toBe(beforeWarm.mtimeMs);
       await writeFile(declaration, 'export declare const label: number;');
-      await utimes(declaration, before.atime, before.mtime);
+      await unlink(appOutput);
       const changed = await expectTypeFailure(prepared, ['checker', 'build']);
       expect(changed.stdout + changed.stderr).toContain('TS2322');
       await writeFile(declaration, 'export declare const label: string;');
@@ -161,6 +175,7 @@ describe('source package incremental checking', () => {
         await runFixtureLimina(prepared, ['checker', 'build']),
       );
       await unlink(declaration);
+      await unlink(appOutput);
       const missing = await expectTypeFailure(prepared, ['checker', 'build']);
       expect(missing.stdout + missing.stderr).toContain('TS2307');
     } finally {
@@ -168,20 +183,25 @@ describe('source package incremental checking', () => {
     }
   });
 
-  it('rechecks source inputs for managed user-output builds too', async () => {
+  it('rechecks governed workspace source references for managed user-output builds too', async () => {
     const prepared = await fixture();
     try {
-      const configPath = prepared.path('repo/packages/app/tsconfig.json');
-      const parsed = ts.readConfigFile(configPath, ts.sys.readFile);
-      expect(parsed.error).toBeUndefined();
-      const config = parsed.config as object;
-      await writeFile(
-        configPath,
-        JSON.stringify({
-          ...config,
-          liminaOptions: { outputs: { rootDir: './src', outDir: './dist' } },
-        }),
+      const appConfigPath = prepared.path('repo/packages/app/tsconfig.json');
+      const libraryConfigPath = prepared.path(
+        'repo/packages/lib/tsconfig.json',
       );
+      for (const configPath of [appConfigPath, libraryConfigPath]) {
+        const parsed = ts.readConfigFile(configPath, ts.sys.readFile);
+        expect(parsed.error).toBeUndefined();
+        const config = parsed.config as object;
+        await writeFile(
+          configPath,
+          JSON.stringify({
+            ...config,
+            liminaOptions: { outputs: { rootDir: './src', outDir: './dist' } },
+          }),
+        );
+      }
       const arguments_ = ['build', 'packages/app/tsconfig.json'];
       expectLiminaSuccess(await runFixtureLimina(prepared, arguments_));
       await writeFile(

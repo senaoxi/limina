@@ -7,7 +7,7 @@ import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { type DataNode, encodeData } from './data-codec';
 import { analysisHash } from './identity';
 
-export const VUE_ANALYSIS_ADAPTER = 'vue-3.2.4-v19-scoped-coverage';
+export const VUE_ANALYSIS_ADAPTER = 'vue-3.2.4-v20-governed-external-target';
 
 function hasPlugins(plugins: unknown): boolean {
   return plugins !== undefined && hasPluginEntries(plugins);

@@ -572,10 +572,18 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     const before = observe(project).context;
     write('dirty.ts', 'import "helper"; export const edited = 1;');
     const shard = observe(project, [file('dirty.ts')]);
-    const record = shard.context.getImportRecords(file('helper/index.ts'))[0]!;
+    const helperPath = file('helper/index.ts');
+    const helperSource = shard.adapter.program.getSourceFile(helperPath)!;
+    const record = shard.context.getImportRecords(helperPath)[0]!;
+    expect(
+      shard.adapter.program.isSourceFileFromExternalLibrary(helperSource),
+    ).toBe(true);
     expect(
       shard.context.getDependencyFact(record).referenceRequirement,
-    ).toBeNull();
+    ).toEqual({
+      kind: 'compiler-membership',
+      targetFileName: file('producer.ts'),
+    });
     const assembled = composeNativeContext({
       adapter: shard.adapter,
       observed: shard.context,

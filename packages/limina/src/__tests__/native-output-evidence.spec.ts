@@ -48,6 +48,7 @@ import {
   nativeAnalysisContexts,
   nativeAnalysisInputReceipt,
   nativeQueries,
+  nativeSummary,
   requiresNativeObligationCheck,
 } from '../core/build-graph/native-analysis-payload';
 import { createGeneratedGraphPreparationState } from '../core/build-graph/prepare-state';
@@ -75,7 +76,6 @@ import {
   isPublishedNativeData,
 } from '../domain/analysis/native-evidence-freeze';
 import { LiminaPreflightManager } from '../preflight/manager';
-import { collectIncrementalInputs } from '../typecheck/managed/incremental-inputs';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
@@ -313,8 +313,11 @@ it.runIf(workflowMode() === 'active')(
       const held = await reader.reserveAndVerifyPages(request);
       scope.dispose();
       const isAccepted = reader.withSyncEvidence(held, (view) => {
-        const inputs = nativeQueries.incrementalInputs(entry, page.contextId);
-        expect(inputs.declarations).toEqual([`${config}.d.ts`]);
+        const hasObligations = nativeQueries.hasObligations(
+          entry,
+          new Set([config]),
+        );
+        expect(hasObligations).toBe(false);
         return view.matches(page, entry);
       });
       expect(isAccepted).toBe(true);
@@ -322,7 +325,7 @@ it.runIf(workflowMode() === 'active')(
         /closed/iu,
       );
       expect(() =>
-        nativeQueries.incrementalInputs(entry, page.contextId),
+        nativeQueries.hasObligations(entry, new Set([config])),
       ).toThrow(/scope/iu);
     } finally {
       scope.dispose();
@@ -355,10 +358,12 @@ it('keeps publication local to the validated objects without changing their data
 
 it('publishes a stable immutable output proof with its original bindings', () => {
   const output = '/workspace/generated/output.json';
-  const { snapshot, result, entry } = retainOutput(output);
-  const graph = { dependencyAnalysis: result } as PreparedTsconfigGraph;
-  const beforePublication = collectIncrementalInputs(graph, new Set([output]));
-  expect(beforePublication.get(output)?.declarations.size).toBe(1);
+  const { snapshot, entry } = retainOutput(output);
+  const hasObligationsBefore = nativeSummary.hasObligations(
+    entry,
+    new Set([output]),
+  );
+  expect(hasObligationsBefore).toBe(false);
 
   if (!('snapshot' in entry)) {
     expect(entry).not.toHaveProperty('referenceProjection');
@@ -366,8 +371,8 @@ it('publishes a stable immutable output proof with its original bindings', () =>
     expect(nativeAnalysisInputReceipt(entry)).toBe(
       nativeContextInputReceipt(snapshot),
     );
-    expect(collectIncrementalInputs(graph, new Set([output]))).toEqual(
-      beforePublication,
+    expect(nativeSummary.hasObligations(entry, new Set([output]))).toBe(
+      hasObligationsBefore,
     );
     return;
   }
@@ -389,14 +394,14 @@ it('publishes a stable immutable output proof with its original bindings', () =>
     nativeContextInputReceipt(snapshot),
   );
   expect(projection.observedRelations).toBe(published.relations);
-  expect(collectIncrementalInputs(graph, new Set([output]))).toEqual(
-    beforePublication,
+  expect(nativeSummary.hasObligations(entry, new Set([output]))).toBe(
+    hasObligationsBefore,
   );
   expect(entry.snapshot.requests[0]).toBe(request);
   expect(entry.referenceProjection).toBe(projection);
 });
 
-it('reads incremental input proofs only for sources of the selected checker leaves', () => {
+it('reads summary proofs without reopening unrelated transient archives', () => {
   const result = analysis();
   const scopes = ['/workspace/app.json', '/workspace/tests.json'].map(
     (config) => {
@@ -415,13 +420,10 @@ it('reads incremental input proofs only for sources of the selected checker leav
     },
   );
   result.nativeEvidence = scopes.map(({ entry }) => entry);
-  const graph = { dependencyAnalysis: result } as PreparedTsconfigGraph;
   const [app, tests] = scopes;
-  const inputs = collectIncrementalInputs(graph, new Set([tests!.config]));
-  expect(inputs.get(tests!.config)?.declarations).toEqual(
-    new Set([`${tests!.config}.d.ts`]),
-  );
-  expect(inputs.has(app!.config)).toBe(false);
+  expect(
+    nativeSummary.hasObligations(tests!.entry, new Set([tests!.config])),
+  ).toBe(false);
   expect(app!.read).not.toHaveBeenCalled();
   if (workflowMode() === 'active') expect(tests!.read).not.toHaveBeenCalled();
   else expect(tests!.read).toHaveBeenCalledOnce();

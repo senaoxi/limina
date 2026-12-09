@@ -4,10 +4,7 @@ import { compilerFileKey } from '../typescript-semantic/compiler-coverage';
 import type { CompilationInputs } from './compilation-prerequisite';
 import { assessRelations } from './native-compilation-assessment';
 import { inactiveObligationIds } from './native-evidence-queries';
-import {
-  incrementalInputs,
-  unresolvedRequests,
-} from './native-request-selection';
+import { unresolvedRequests } from './native-request-selection';
 
 // The synchronous graph pass needs the requests of possible obligations.
 // None of the Program's traversal, relation or completeness tables survive here.
@@ -40,10 +37,6 @@ function compilationInputs(
 export class NativeAnalysisIndex {
   readonly #compilation: CompilationInputs;
   readonly #consumers: ReadonlySet<string>;
-  readonly #incremental = new Map<
-    string,
-    ReturnType<typeof incrementalInputs>
-  >();
   readonly #missing: Parameters<typeof unresolvedRequests>[0];
   readonly #failures: readonly string[];
   readonly #observed: boolean;
@@ -53,12 +46,6 @@ export class NativeAnalysisIndex {
     this.#consumers = new Set(
       snapshot.obligations.map((row) => row.consumerConfigId),
     );
-    for (const context of snapshot.contexts)
-      if (context.authority.phase === 'locked')
-        this.#incremental.set(
-          context.id,
-          incrementalInputs(snapshot, context.id),
-        );
     const missing = new Set(
       snapshot.resolutions
         .filter((row) => row.state === 'unresolved')
@@ -95,12 +82,6 @@ export class NativeAnalysisIndex {
 
   hasObligations(configs: ReadonlySet<string>): boolean {
     return this.#consumers.values().some((config) => configs.has(config));
-  }
-
-  incrementalInputs(context: string): ReturnType<typeof incrementalInputs> {
-    const inputs = this.#incremental.get(context);
-    if (!inputs) throw new Error('Unknown incremental input context.');
-    return inputs;
   }
 
   unresolvedRequests(

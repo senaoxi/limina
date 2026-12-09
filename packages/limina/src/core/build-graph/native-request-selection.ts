@@ -4,65 +4,9 @@ import {
 } from '../../domain/analysis/native-context';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
-import { compilerFileKey } from '../typescript-semantic/compiler-coverage';
 
 type Read = NativeEvidenceSnapshot['resolutions'][number];
 type Request = NativeEvidenceSnapshot['requests'][number];
-
-function isUnresolvedInput(request: Request, read: Read): boolean {
-  // A package may have removed its last declaration since the previous build.
-  return (
-    read.state === 'unresolved' &&
-    request.channel !== 'library' &&
-    read.pathSelection?.state !== 'disabled'
-  );
-}
-
-function declarationInput(request: Request, read: Read): string | undefined {
-  if (read.compilerLoad !== 'loaded' && read.compilerLoad !== 'attempted')
-    return undefined;
-  // The compiler's bundled libraries are qualified by its toolchain. Library
-  // replacement packages, module imports and type directives are user inputs.
-  if (request.channel === 'library' && read.externalLibrary !== true)
-    return undefined;
-  const file = read.target?.lexicalPath;
-  return file !== undefined && isDeclarationFile(file)
-    ? compilerFileKey(file)
-    : undefined;
-}
-
-export function incrementalInputs(
-  snapshot: NativeEvidenceSnapshot,
-  contextId: string,
-): {
-  readonly requiresFullCheck: boolean;
-  readonly declarations: readonly string[];
-} {
-  const inputs = { requiresFullCheck: false, declarations: new Set<string>() };
-  const requests = new Map(
-    snapshot.requests
-      .filter((request) => request.consumerContextId === contextId)
-      .map((request) => [request.id, request]),
-  );
-  inputs.requiresFullCheck ||= snapshot.obligations.some(
-    (obligation) =>
-      obligation.consumerContextId === contextId &&
-      obligation.existence.state === 'absent' &&
-      obligation.existence.proof.ruleOrObservation ===
-        'compiler-external-library-input-is-not-emitted-by-consumer',
-  );
-  for (const read of snapshot.resolutions) {
-    const request = requests.get(read.requestId);
-    if (!request) continue;
-    if (isUnresolvedInput(request, read)) inputs.requiresFullCheck = true;
-    const file = declarationInput(request, read);
-    if (file !== undefined) inputs.declarations.add(file);
-  }
-  return Object.freeze({
-    requiresFullCheck: inputs.requiresFullCheck,
-    declarations: Object.freeze([...inputs.declarations]),
-  });
-}
 
 export function declarationInputs(
   snapshot: NativeEvidenceSnapshot,

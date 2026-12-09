@@ -13,10 +13,6 @@ import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import { parseConfigWithDependencyProof } from './config';
 import { hashValue } from './identity';
 import {
-  type IncrementalInputs,
-  requiresFullCheck,
-} from './incremental-inputs';
-import {
   addBuildInfoTarget,
   addOutputMutationTargets,
   assertProjectionInside,
@@ -156,7 +152,6 @@ function createEffectiveOptionsFingerprint(
 function createBuildStateProof(options: {
   classification: ManagedLeafClassification;
   outputPaths: string[];
-  requiresFullCheck: boolean;
   tsBuildInfoFile: string | undefined;
 }): ManagedLeafMutationProof['buildStateProof'] {
   if (options.tsBuildInfoFile === undefined) {
@@ -164,7 +159,6 @@ function createBuildStateProof(options: {
   }
   return {
     outputPaths: options.outputPaths,
-    requiresFullCheck: options.requiresFullCheck,
     tsBuildInfoPath: options.tsBuildInfoFile,
   };
 }
@@ -175,14 +169,12 @@ function createLeafResult(options: {
   outputPaths: string[];
   preparation: LeafPreparation;
   projection: ManagedOutputProjection;
-  requiresFullCheck: boolean;
   tsBuildInfoFile: string | undefined;
 }): ManagedLeafMutationProof {
   return {
     buildStateProof: createBuildStateProof({
       classification: options.classification,
       outputPaths: options.outputPaths,
-      requiresFullCheck: options.requiresFullCheck,
       tsBuildInfoFile: options.tsBuildInfoFile,
     }),
     configDependencies: [...options.preparation.configDependencies],
@@ -207,7 +199,6 @@ export async function proveLeafMutation(options: {
   configPath: string;
   parsedProof?: ParsedConfigProof;
   projectRootDir: string;
-  incrementalInputs: IncrementalInputs | undefined;
   workspaceContext: ValidatedWorkspaceContext;
 }): Promise<ManagedLeafMutationProof> {
   const preparation = prepareLeafProject(options);
@@ -264,10 +255,6 @@ export async function proveLeafMutation(options: {
     outputPaths,
     preparation,
     projection,
-    requiresFullCheck: requiresFullCheck(
-      options.incrementalInputs,
-      preparation.parsed.fileNames,
-    ),
     tsBuildInfoFile,
   });
 }

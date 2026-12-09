@@ -7663,7 +7663,7 @@ export default component;
   });
 
   it.each([false, true])(
-    'does not admit governed workspace source through node_modules with preserveSymlinks=%s',
+    'projects governed workspace source through node_modules when preserveSymlinks=false and keeps preserveSymlinks=true uncovered (preserveSymlinks=%s)',
     async (preserveSymlinks) => {
       await withFixture(
         {
@@ -7730,6 +7730,12 @@ export default component;
           const appConfigPath = normalizeAbsolutePath(
             path.join(fixture.rootDir, 'packages/app/tsconfig.json'),
           );
+          const providerConfigPath = normalizeAbsolutePath(
+            path.join(fixture.rootDir, 'packages/provider/tsconfig.json'),
+          );
+          const providerSourcePath = normalizeAbsolutePath(
+            path.join(fixture.rootDir, 'packages/provider/src/index.ts'),
+          );
           const facts = result.ownershipPlan.dependencyFacts.filter(
             (fact) => fact.consumerConfigPath === appConfigPath,
           );
@@ -7738,13 +7744,36 @@ export default component;
             facts.find(
               (fact) => fact.importRecord.specifier === '@example/provider',
             ),
-          ).toMatchObject({
-            physicalTargetProvenance: null,
-            typeEvidenceKind: 'unobserved',
-            referenceRequirement: null,
-            nativeEvidence: { obligation: { existence: { state: 'absent' } } },
-          });
-          expect(result.dependencyEdges).toEqual([]);
+          ).toMatchObject(
+            preserveSymlinks
+              ? {
+                  physicalTargetProvenance: null,
+                  typeEvidenceKind: 'unobserved',
+                  referenceRequirement: null,
+                  nativeEvidence: {
+                    obligation: { existence: { state: 'absent' } },
+                  },
+                }
+              : {
+                  physicalTargetProvenance: 'checker-source',
+                  typeEvidenceKind: 'unobserved',
+                  referenceRequirement: {
+                    kind: 'compiler-membership',
+                    targetFileName: providerSourcePath,
+                  },
+                  nativeEvidence: {
+                    obligation: { existence: { state: 'present' } },
+                  },
+                },
+          );
+          expect(
+            result.dependencyEdges.map((edge) => [
+              edge.fromConfigPath,
+              edge.toConfigPath,
+            ]),
+          ).toEqual(
+            preserveSymlinks ? [] : [[appConfigPath, providerConfigPath]],
+          );
           expect(
             facts.filter(
               (fact) => fact.importRecord.specifier === 'virtual-foreign',
@@ -9313,9 +9342,13 @@ describe('reference graph repair compiler differentials', () => {
           (edge) =>
             edge.fromConfigPath === fixture.path('packages/a/tsconfig.json'),
         );
-        expect(edges.map((edge) => edge.toConfigPath)).toEqual(
-          governed ? [fixture.path('packages/bridge/tsconfig.json')] : [],
-        );
+        expect(edges.map((edge) => edge.toConfigPath)).toEqual([
+          fixture.path(
+            governed
+              ? 'packages/bridge/tsconfig.json'
+              : 'packages/b/tsconfig.json',
+          ),
+        ]);
         expect(
           edges.every((edge) => edge.kind === 'declaration-provider'),
         ).toBe(true);
@@ -9623,23 +9656,23 @@ describe('ambient references and compiler membership', () => {
             'packages/b',
             '@repair/b',
           );
+          if (!isMembership) {
+            await expect(
+              prepareGeneratedTsconfigGraph(fixture.config),
+            ).rejects.toThrow(/Generated project reference cycle/u);
+            return;
+          }
           const generated = await prepareGeneratedTsconfigGraph(fixture.config);
           const pair = [
-            fixturePath(`packages/${isMembership ? 'a' : 'b'}/tsconfig.json`),
-            fixturePath(`packages/${isMembership ? 'b' : 'a'}/tsconfig.json`),
+            fixturePath('packages/a/tsconfig.json'),
+            fixturePath('packages/b/tsconfig.json'),
           ];
           expect(
             generated.dependencyEdges.map((edge) => [
               edge.fromConfigPath,
               edge.toConfigPath,
             ]),
-          ).toEqual(
-            variant === 'augmentation'
-              ? [pair, pair]
-              : isMembership
-                ? [pair]
-                : [pair],
-          );
+          ).toEqual(variant === 'augmentation' ? [pair, pair] : [pair]);
           const facts = generated.ownershipPlan.dependencyFacts.filter(
             (fact) =>
               fact.consumerConfigPath ===
@@ -10677,7 +10710,21 @@ describe('ambient references and compiler membership', () => {
           const generated = graph.sourceToDts
             .get('tsc')!
             .get(fixture.path('a/tsconfig.json'))!;
-          expect(graph.dependencyEdges).toEqual([]);
+          expect(
+            graph.dependencyEdges.map((edge) => [
+              edge.fromConfigPath,
+              edge.toConfigPath,
+            ]),
+          ).toEqual(
+            variant === 'physical'
+              ? []
+              : [
+                  [
+                    fixture.path('a/tsconfig.json'),
+                    fixture.path('b/tsconfig.json'),
+                  ],
+                ],
+          );
           const parsed = parseProject(fixture.config, generated);
           const program = ts.createProgram({
             rootNames: parsed.fileNames,
@@ -11419,7 +11466,7 @@ describe('ambient references and compiler membership', () => {
   );
 
   it.each([false, true])(
-    'keeps replacement library artifacts outside governance: explicit lib=%s',
+    'governs workspace implementations reached through replacement libraries: explicit lib=%s',
     async (explicitLibrary) => {
       await withFixture(
         {
@@ -11459,8 +11506,26 @@ describe('ambient references and compiler membership', () => {
           'packages/b/src/index.ts': 'export interface Value { value: number }',
         },
         async (fixture) => {
+          if (!explicitLibrary) {
+            await expect(
+              prepareGeneratedTsconfigGraph(fixture.config),
+            ).rejects.toThrow(
+              /Output projection capability is incomplete: an output dependency is not covered by existing output references/u,
+            );
+            return;
+          }
           const graph = await prepareGeneratedTsconfigGraph(fixture.config);
-          expect(graph.dependencyEdges).toEqual([]);
+          expect(
+            graph.dependencyEdges.map((edge) => [
+              edge.fromConfigPath,
+              edge.toConfigPath,
+            ]),
+          ).toEqual([
+            [
+              fixture.path('packages/a/tsconfig.json'),
+              fixture.path('packages/b/tsconfig.json'),
+            ],
+          ]);
           const source = fixture.path('packages/a/tsconfig.json');
           const output = graph.configToOutputBuild
             .get('tsc')!
@@ -11470,7 +11535,6 @@ describe('ambient references and compiler membership', () => {
             rootNames: parsed.fileNames,
             options: parsed.options,
           });
-          // A public artifact boundary changes governance, not compiler inputs.
           expect(
             program.getSourceFile(fixture.path('packages/b/src/index.ts')),
           ).toBeDefined();

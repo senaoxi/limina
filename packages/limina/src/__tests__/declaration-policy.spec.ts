@@ -167,9 +167,7 @@ describe('Coverage-bounded declaration traversal', () => {
       );
       expect(result.members).not.toContain(f.path('c.ts'));
       expect(result.members).not.toContain(f.path('d.ts'));
-      expect(result.targets).toEqual(
-        !covered && route === 'local' ? [f.path('c.ts')] : [],
-      );
+      expect(result.targets).toEqual(covered ? [] : [f.path('c.ts')]);
       if (covered)
         expect(
           result.evidence.coverage.find(
@@ -204,7 +202,7 @@ describe('Coverage-bounded declaration traversal', () => {
   );
 
   it.each(['types', 'typings', 'main', 'index', 'typesVersions', 'exports'])(
-    'retains the uncovered %s package declaration without fabricating an implementation obligation',
+    'retains the uncovered %s package declaration and records its governed implementation obligation',
     async (entry) => {
       const f = await fixture();
       f.write('a.ts', 'export type { Value } from "@closure/b";');
@@ -219,7 +217,7 @@ describe('Coverage-bounded declaration traversal', () => {
       else if (entry !== 'index') manifest[entry] = './index.d.ts';
       f.write('b/package.json', JSON.stringify(manifest));
       const result = collect(f.project({ covered: false }));
-      expect(result.targets).toEqual([]);
+      expect(result.targets).toEqual([f.path('c.ts')]);
       expect(result.closure.links[0]).toMatchObject({
         target: f.path('b/index.d.ts'),
         expansion: true,

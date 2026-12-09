@@ -581,8 +581,6 @@ export const nativeSummary: Pick<NativeQueries, keyof NativeAnalysisIndex> =
     hasObligations: (entry, configs) => indexed(entry).hasObligations(configs),
     inactiveObligations: (entry, ids) =>
       indexed(entry).inactiveObligations(ids),
-    incrementalInputs: (entry, context) =>
-      indexed(entry).incrementalInputs(context),
     unresolvedRequests: (entry, contexts) =>
       indexed(entry).unresolvedRequests(contexts),
     assess: (entry, candidate, result) =>
@@ -592,18 +590,18 @@ export const nativeSummary: Pick<NativeQueries, keyof NativeAnalysisIndex> =
 export const nativeQueries: Pick<
   NativeQueries,
   | 'hasObservedPartition'
+  | 'hasObligations'
   | 'inactiveRequests'
-  | 'incrementalInputs'
   | 'moduleRequests'
   | 'plainModules'
   | 'declarationInputs'
 > = Object.freeze({
   hasObservedPartition: (entry) =>
     queryNativeEvidence(entry).hasObservedPartition(),
+  hasObligations: (entry, configs) =>
+    queryNativeEvidence(entry).hasObligations(configs),
   inactiveRequests: (entry, ids) =>
     queryNativeEvidence(entry).inactiveRequests(ids),
-  incrementalInputs: (entry, context) =>
-    queryNativeEvidence(entry).incrementalInputs(context),
   moduleRequests: (entry, context, inactive) =>
     queryNativeEvidence(entry).moduleRequests(context, inactive),
   plainModules: (entry, roots, options, inactive) =>

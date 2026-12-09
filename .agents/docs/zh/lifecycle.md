@@ -143,7 +143,7 @@ Vue 声明闭包投影仅在一次[支撑贡献收集](../../../packages/limina/
 
 ## 原生持久化分析缓存
 
-[分析事实适配器](../../../packages/limina/src/core/analysis-cache/contracts.ts)使用 `analysis-facts-v2` 与 snapshot schema 21，[存储](../../../packages/limina/src/core/analysis-cache/snapshot-shards.ts)使用 `analysis-v2` 目录和 storage version 6。Runtime-only 的 TypeScript 模块解析持久化在按 `configPath` 作用域分片（位于 `proj` 子分片）的独立 `runtimeQueries` 表中，其失效集合（`runtimeResolutionDirty`）与 Native `semanticDirty`、`importers` 和 `contexts` 严格隔离；查询通过 `resolveModuleWithOrigin` 附带声明 `resolutionOrigin` 回执，确保 `.d.ts`/`.d.cts` 目标具备暖命中资格，同时 Checker 专属扩展回退（`.vue`/`.svelte`/`.astro`）在缓存的 TypeScript 未命中结果之外执行，保证新增或删除框架文件即时可见。遇到不兼容的 header 或存储版本时执行冷分析。Native 与 Vue context 绑定 Compiler Host 的目录、大小写策略与 `toPath` 身份。恢复事实由当前 Coverage、物理绑定及输入校验取得资格。当前生成候选由适用的 Checker 校验。
+[分析事实适配器](../../../packages/limina/src/core/analysis-cache/contracts.ts)使用 `analysis-facts-v3` 与 snapshot schema 21，[存储](../../../packages/limina/src/core/analysis-cache/snapshot-shards.ts)使用 `analysis-v2` 目录和 storage version 6。Runtime-only 的 TypeScript 模块解析持久化在按 `configPath` 作用域分片（位于 `proj` 子分片）的独立 `runtimeQueries` 表中，其失效集合（`runtimeResolutionDirty`）与 Native `semanticDirty`、`importers` 和 `contexts` 严格隔离；查询通过 `resolveModuleWithOrigin` 附带声明 `resolutionOrigin` 回执，确保 `.d.ts`/`.d.cts` 目标具备暖命中资格，同时 Checker 专属扩展回退（`.vue`/`.svelte`/`.astro`）在缓存的 TypeScript 未命中结果之外执行，保证新增或删除框架文件即时可见。遇到不兼容的 header 或存储版本时执行冷分析。Native 与 Vue context 绑定 Compiler Host 的目录、大小写策略与 `toPath` 身份。恢复事实由当前 Coverage、物理绑定及输入校验取得资格。当前生成候选由适用的 Checker 校验。
 
 Native／Vue snapshot 将声明解析 receipt、结果与类型环境入口一起保存。Adapter identity 使旧解释失效，缺失或不兼容的必要 receipt 触发重新分析。每次收集按当前根 membership 与入口可达性决定治理投影，包括无 membership 的负向判断。Manifest 内容、symlink 绑定、有效 types／typeRoots、声明内容和失败候选仍属于观察输入。引用推导在每次建图时根据当前请求与声明归属生成边。
 
@@ -349,9 +349,7 @@ Holder 发布的 rename 返回 `EEXIST` 或 `ENOTEMPTY` 时已经证明发生争
 
 执行准入不比较宿主 TypeScript 与 tsgo 的输入集合、版本化类型分支或外部库排除关系。Reservation 和 permit 不再使用 Native preview observer 或其专属异步重放。通用图／输入重放、精确 Checker identity、声明责任、artifact lease 和副作用边界检查保持完整。缓存恢复合格的宿主事实，不恢复执行许可。工具身份保留 tsgo 包、启动入口／执行文件、平台二进制及宿主编译器，不再扫描未使用的 Native observer JavaScript。详见[语义权威](./semantics.md)。
 
-受管 Checker 根据冻结的 Native 请求证据和实际生成的 leaf 根集决定是否复用 build-info。外部实现输入、已加载或尝试加载的非根声明，以及尚未解析的非库请求，都可能使已有增量结果过期。包删除最后一个声明后，请求仍在，而当前 Program 已没有可供比较的声明路径。编译器自带库属于工具链，真实解析到的替换包按声明输入处理。
-
-这一策略进入受管 mutation proof。执行授权后，只对命中的 leaf 删除已认证的 build-info，覆盖内部声明和用户输出构建。输入未变的命中 leaf 也重新检查；无关 leaf 保留增量。编译义务、Project References 和用户检查选项各自由原有责任方决定。[增量输入判定](../../../packages/limina/src/typecheck/managed/incremental-inputs.ts) · [独立进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)
+受管 Checker 执行仅在对应 leaf 的预计受管输出在磁盘上缺失时删除已认证的 `.tsbuildinfo`（[build-info 失效](../../../packages/limina/src/typecheck/managed/build-info.ts)）。非受管声明、未解析请求以及外部 `node_modules` 输入的 `.tsbuildinfo` 增量复用交由 Checker 自身（`tsc -b` / `tsgo -b`）决定。`preserveSymlinks: false` 下经由 `node_modules` 软链到达的受管 workspace 源码包会生成正式的 Project References，使内部声明构建和用户输出构建的增量重编通过引用图原生传递。[独立进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)
 
 [引用闭包](../../../packages/limina/src/typecheck/admission/reference-closure.ts) 从本次命令的实际配置开始。生成声明／输出配置的 alias 保留源配置与 Checker 身份。实际引用（包括传递 `implicitRefs`）决定可达性，依赖调度边不能替代它。solution 与 wrapper 只提供可达性，不满足声明义务，也不引入容器标签政策。Astro 源码命令继续使用自身 source config 和能力 context。Svelte 命令保留原始源码身份，消费已准入的检查配置及其完整 Project References。仅有 schedule 不选择额外进程。[纯引用治理](../../../packages/limina/src/graph-check/reference-governance.ts) 复用既有规则规范化、标签匹配、alias 与 finding，只裁定该执行范围内适用的 `deny.refs`。规则规范化认识所有合法 Checker 映射，匹配仍针对当前边；无关的合法跨 Checker 规则目标不是 unavailable 映射。
 

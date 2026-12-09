@@ -1,8 +1,10 @@
 import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
+import { deriveNativeCoverage } from '../../domain/analysis/native-coverage';
 import type { CompilationObligationProof } from '../dependency-semantics';
 import { rangeIdentity } from '../framework-semantic/generated-dependencies';
 import type { ImportRecord } from '../import-analysis/records';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
+import { observeNativeFileIdentity } from '../typescript-semantic/native-file-identity';
 import { nativeTargetEligibility } from '../typescript-semantic/native-module-impact';
 import { selectNativePath } from '../typescript-semantic/native-path-selection';
 import {
@@ -103,6 +105,15 @@ export function vueDirectiveObligation(
   if (receipt.selection.state === 'unavailable') return proof;
   const fileKey = vueCompilerPathPolicy(context.identity).key;
   const targetKey = target === null ? null : fileKey(target);
+  const coverage = context.identity.declarationLoading?.coverage;
+  const isGovernedExternalTarget = () =>
+    target !== null &&
+    coverage !== undefined &&
+    deriveNativeCoverage(
+      coverage,
+      observeNativeFileIdentity(target, coverage.inputVersion),
+      fileKey,
+    ).members.length > 0;
   const hasAbsence = [
     options.noResolve,
     target === null,
@@ -110,7 +121,8 @@ export function vueDirectiveObligation(
     target !== null && isDeclarationFile(target),
     targetKey !== null &&
       program.getRootFileNames().some((root) => fileKey(root) === targetKey),
-    program.isSourceFileFromExternalLibrary(source),
+    program.isSourceFileFromExternalLibrary(source) &&
+      !isGovernedExternalTarget(),
   ].some(Boolean);
   if (hasAbsence)
     return {
