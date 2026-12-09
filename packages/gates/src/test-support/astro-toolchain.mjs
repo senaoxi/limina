@@ -58,12 +58,34 @@ function installedManifest(request, name, packageName = name) {
 export function readAstroTestToolchain(ownerRequire, astroPackage = 'astro') {
   const checkManifest = installedManifest(ownerRequire, '@astrojs/check');
   const checkRequire = createRequire(checkManifest);
-  const serverManifest = checkRequire.resolve(
-    '@astrojs/language-server/package.json',
+  const serverManifest = installedManifest(
+    checkRequire,
+    '@astrojs/language-server',
   );
   const serverRequire = createRequire(serverManifest);
-  const kitManifest = serverRequire.resolve('@volar/kit/package.json');
+  const serverManifestJson =
+    /** @type {{ dependencies?: Record<string, string> }} */ (
+      JSON.parse(readFileSync(serverManifest, 'utf8'))
+    );
+  const kitManifest = installedManifest(serverRequire, '@volar/kit');
   const kitRequire = createRequire(kitManifest);
+  /**
+   * @type {Record<string, string>}
+   */
+  const transformOverride = Object.hasOwn(
+    serverManifestJson.dependencies ?? {},
+    '@astrojs/astro2tsx',
+  )
+    ? {
+        '@astrojs/language-server>@astrojs/astro2tsx': readVersion(
+          installedManifest(serverRequire, '@astrojs/astro2tsx'),
+        ),
+      }
+    : {
+        '@astrojs/language-server>@astrojs/compiler': readVersion(
+          installedManifest(serverRequire, '@astrojs/compiler'),
+        ),
+      };
 
   return {
     dependencies: {
@@ -75,15 +97,13 @@ export function readAstroTestToolchain(ownerRequire, astroPackage = 'astro') {
     },
     overrides: {
       '@astrojs/check>@astrojs/language-server': readVersion(serverManifest),
-      '@astrojs/language-server>@astrojs/compiler': readVersion(
-        serverRequire.resolve('@astrojs/compiler/package.json'),
-      ),
+      ...transformOverride,
       '@astrojs/language-server>@volar/language-core': readVersion(
-        serverRequire.resolve('@volar/language-core/package.json'),
+        installedManifest(serverRequire, '@volar/language-core'),
       ),
       '@astrojs/language-server>@volar/kit': readVersion(kitManifest),
       '@volar/kit>@volar/typescript': readVersion(
-        kitRequire.resolve('@volar/typescript/package.json'),
+        installedManifest(kitRequire, '@volar/typescript'),
       ),
     },
   };

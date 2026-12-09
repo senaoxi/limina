@@ -25,6 +25,7 @@ import {
 import { isRunSourceCheck } from '../commands/source';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import { readFrameworkTools } from '../core/analysis-cache/framework-tools';
 import { AstroSemanticContextManager } from '../core/astro-semantic/context';
 import { prepareAstroSemanticDependencies } from '../core/astro-semantic/preparation';
 import { LiminaDependencyError } from '../dependency-contract';
@@ -34,21 +35,32 @@ import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 interface ToolchainFixtureOptions {
+  astro2tsxBackend?: boolean;
+  astro2tsxDynamicImport?: boolean;
+  astro2tsxVersion?: string;
+  brokenAstro2Tsx?: boolean;
   brokenAstroCore?: boolean;
   brokenCompilerSync?: boolean;
+  declareBothTransforms?: boolean;
   declareCheck?: boolean;
   declareLanguageServer?: boolean;
+  declareTransform?: boolean;
+  languageServerVersion?: string;
   missingAstroCore?: boolean;
+  selfContainedTypeScript?: boolean;
   selfHostedAstro?: boolean;
   versionlessLeaf?: boolean;
+  volarVersion?: string;
 }
 
 interface ManifestOptions {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   exports?: Record<string, string>;
+  main?: string;
   name: string;
   peerDependencies?: Record<string, string>;
+  type?: 'commonjs' | 'module';
   version?: string;
 }
 
@@ -72,6 +84,17 @@ const baseAdapterVersions = {
   ...pinnedAdapterVersions,
   leafTypeScript: '6.0.3',
   typeScript: '6.0.3',
+} as const;
+const astro2TsxBaseAdapterVersions = {
+  astro: '7.3.2',
+  astro2tsx: '0.1.6',
+  check: '0.9.12',
+  languageCore: '2.4.33',
+  languageServer: '2.17.3',
+  leafTypeScript: '6.0.3',
+  typeScript: '6.0.3',
+  volarKit: '2.4.33',
+  volarTypeScript: '2.4.33',
 } as const;
 
 const disposers: (() => void)[] = [];
@@ -210,7 +233,18 @@ function countReadCalls(
 
 async function createToolchainFixture(options: ToolchainFixtureOptions = {}) {
   const fixture = await createTemporaryFixtureRoot('limina-astro-toolchain-');
-  const typeScriptShimSource = `module.exports = require(${JSON.stringify(requireFromTest.resolve('typescript'))});\n`;
+  const isAstro2TsxBackend = options.astro2tsxBackend === true;
+  const checkVersion = isAstro2TsxBackend ? '0.9.12' : '0.9.10';
+  const languageServerVersion =
+    options.languageServerVersion ??
+    (isAstro2TsxBackend ? '2.17.3' : '2.16.13');
+  const astro2tsxVersion = options.astro2tsxVersion ?? '0.1.6';
+  const volarVersion =
+    options.volarVersion ?? (isAstro2TsxBackend ? '2.4.33' : '2.4.28');
+  const typeScriptShimSource =
+    options.selfContainedTypeScript === true
+      ? 'module.exports = { createModuleResolutionCache() {}, createSourceFile() {}, getModeForUsageLocation() {}, parseJsonSourceFileConfigFileContent() {}, readJsonConfigFile() {}, sys: { readFile() {} } };\n'
+      : `module.exports = require(${JSON.stringify(requireFromTest.resolve('typescript'))});\n`;
   const typeScriptManifest: ManifestOptions = {
     name: 'typescript',
     version: '6.0.3',
@@ -218,13 +252,30 @@ async function createToolchainFixture(options: ToolchainFixtureOptions = {}) {
   const checkDirectory = 'node_modules/@astrojs/check';
   const languageServerDirectory = `${checkDirectory}/node_modules/@astrojs/language-server`;
   const kitDirectory = `${languageServerDirectory}/node_modules/@volar/kit`;
+  const astro2tsxDirectory = `${languageServerDirectory}/node_modules/@astrojs/astro2tsx`;
+  const wasmRuntimeDirectory = `${astro2tsxDirectory}/node_modules/@napi-rs/wasm-runtime`;
+  const languageServerDependencies: Record<string, string> = {
+    ...(options.declareTransform !== false &&
+      (isAstro2TsxBackend || options.declareBothTransforms === true) && {
+        '@astrojs/astro2tsx': astro2tsxVersion,
+      }),
+    ...(options.declareTransform !== false &&
+      (!isAstro2TsxBackend || options.declareBothTransforms === true) && {
+        '@astrojs/compiler': '2.13.1',
+      }),
+    '@volar/kit': volarVersion,
+    '@volar/language-core': volarVersion,
+    'vscode-uri': isAstro2TsxBackend ? '3.2.0' : '3.1.0',
+  };
   await writeFixtureFiles(fixture.path, {
     'package.json': manifest({
       dependencies: {
         ...(options.selfHostedAstro !== true && { astro: '7.3.2' }),
-        ...(options.declareCheck !== false && { '@astrojs/check': '0.9.10' }),
+        ...(options.declareCheck !== false && {
+          '@astrojs/check': checkVersion,
+        }),
         ...(options.declareLanguageServer === false && {
-          '@astrojs/language-server': '2.16.13',
+          '@astrojs/language-server': languageServerVersion,
         }),
         typescript: '6.0.3',
       },
@@ -251,10 +302,10 @@ async function createToolchainFixture(options: ToolchainFixtureOptions = {}) {
       dependencies:
         options.declareLanguageServer === false
           ? {}
-          : { '@astrojs/language-server': '2.16.13' },
+          : { '@astrojs/language-server': languageServerVersion },
       name: '@astrojs/check',
       peerDependencies: { typescript: '^5.0.0 || ^6.0.0' },
-      version: '0.9.10',
+      version: checkVersion,
     }),
     ...createPackageFiles(
       `${checkDirectory}/node_modules/typescript`,
@@ -262,14 +313,9 @@ async function createToolchainFixture(options: ToolchainFixtureOptions = {}) {
       typeScriptShimSource,
     ),
     ...createPackageFiles(languageServerDirectory, {
-      dependencies: {
-        '@astrojs/compiler': '2.13.1',
-        '@volar/kit': '2.4.28',
-        '@volar/language-core': '2.4.28',
-        'vscode-uri': '3.1.0',
-      },
+      dependencies: languageServerDependencies,
       name: '@astrojs/language-server',
-      version: '2.16.13',
+      version: languageServerVersion,
     }),
     ...(options.missingAstroCore !== true && {
       [`${languageServerDirectory}/dist/core/index.js`]:
@@ -279,32 +325,60 @@ async function createToolchainFixture(options: ToolchainFixtureOptions = {}) {
     }),
     [`${languageServerDirectory}/dist/core/vue.js`]: `module.exports = { getVueLanguagePlugin() { return ${languagePluginBody}; } };\n`,
     [`${languageServerDirectory}/dist/core/svelte.js`]: `module.exports = { getSvelteLanguagePlugin() { return ${languagePluginBody}; } };\n`,
-    ...createPackageFiles(
-      `${languageServerDirectory}/node_modules/@astrojs/compiler`,
-      {
-        exports: { '.': './index.cjs', './sync': './sync.cjs' },
-        name: '@astrojs/compiler',
-        version: '2.13.1',
-      },
-    ),
-    [`${languageServerDirectory}/node_modules/@astrojs/compiler/sync.cjs`]:
-      options.brokenCompilerSync === true
-        ? 'module.exports = {};\n'
-        : 'module.exports = { convertToTSX() {} };\n',
+    ...((!isAstro2TsxBackend || options.declareBothTransforms === true) && {
+      ...createPackageFiles(
+        `${languageServerDirectory}/node_modules/@astrojs/compiler`,
+        {
+          exports: { '.': './index.cjs', './sync': './sync.cjs' },
+          name: '@astrojs/compiler',
+          version: '2.13.1',
+        },
+      ),
+      [`${languageServerDirectory}/node_modules/@astrojs/compiler/sync.cjs`]:
+        options.brokenCompilerSync === true
+          ? 'module.exports = {};\n'
+          : 'module.exports = { convertToTSX() {} };\n',
+    }),
+    ...((isAstro2TsxBackend || options.declareBothTransforms === true) && {
+      [`${astro2tsxDirectory}/package.json`]: manifest({
+        dependencies: { '@napi-rs/wasm-runtime': '1.2.7' },
+        main: 'index.js',
+        name: '@astrojs/astro2tsx',
+        type: 'module',
+        version: astro2tsxVersion,
+      }),
+      [`${astro2tsxDirectory}/index.js`]:
+        options.brokenAstro2Tsx === true
+          ? 'export const other = 1;\n'
+          : options.astro2tsxDynamicImport === true
+            ? 'export async function load() { return import("@napi-rs/wasm-runtime"); }\nexport function convertToTsx() { return {}; }\n'
+            : 'import { runtimeMarker } from "@napi-rs/wasm-runtime";\nexport function convertToTsx() { return { runtimeMarker }; }\n',
+      [`${astro2tsxDirectory}/astro2tsx.wasm32-wasi.wasm`]: 'fake-wasm',
+      [`${wasmRuntimeDirectory}/package.json`]: manifest({
+        exports: { '.': './runtime.js' },
+        main: 'runtime.js',
+        name: '@napi-rs/wasm-runtime',
+        type: 'module',
+        version: '1.2.7',
+      }),
+      [`${wasmRuntimeDirectory}/runtime.js`]:
+        'export { marker as runtimeMarker } from "./helper.js";\n',
+      [`${wasmRuntimeDirectory}/helper.js`]: 'export const marker = 1;\n',
+    }),
     ...createPackageFiles(
       `${languageServerDirectory}/node_modules/@volar/language-core`,
       {
         exports: { '.': './index.cjs' },
         name: '@volar/language-core',
-        version: '2.4.28',
+        version: volarVersion,
       },
       'module.exports = { createLanguage() {}, forEachEmbeddedCode() {} };\n',
     ),
     ...createPackageFiles(kitDirectory, {
-      dependencies: { '@volar/typescript': '2.4.28' },
+      dependencies: { '@volar/typescript': volarVersion },
       name: '@volar/kit',
       peerDependencies: { typescript: '*' },
-      version: '2.4.28',
+      version: volarVersion,
     }),
     ...createPackageFiles(
       `${kitDirectory}/node_modules/typescript`,
@@ -313,12 +387,16 @@ async function createToolchainFixture(options: ToolchainFixtureOptions = {}) {
     ),
     ...createPackageFiles(
       `${kitDirectory}/node_modules/@volar/typescript`,
-      { name: '@volar/typescript', version: '2.4.28' },
+      { name: '@volar/typescript', version: volarVersion },
       'module.exports = { createLanguageServiceHost() {} };\n',
     ),
     ...createPackageFiles(
       `${languageServerDirectory}/node_modules/vscode-uri`,
-      { name: 'vscode-uri', version: '3.1.0' },
+      {
+        ...(isAstro2TsxBackend && { exports: { '.': './index.cjs' } }),
+        name: 'vscode-uri',
+        version: isAstro2TsxBackend ? '3.2.0' : '3.1.0',
+      },
       'module.exports = { URI: { file(value) { return { fsPath: value, path: value, toString() { return value; } }; } } };\n',
     ),
   });
@@ -615,15 +693,18 @@ describe('Astro semantic toolchain', () => {
 
   it('treats Astro 7.0.0 as a floor and checks each split TypeScript version against the declared range', () => {
     const cases: readonly [
-      Partial<Record<keyof typeof baseAdapterVersions, string>>,
+      Partial<
+        Record<keyof typeof baseAdapterVersions | 'kitTypeScript', string>
+      >,
       'supported' | 'unsupported',
     ][] = [
       [{}, 'supported'],
+      [{ astro: '6.9.9' }, 'unsupported'],
       [{ astro: '8.0.0' }, 'unsupported'],
-      [{ languageServer: '2.16.12' }, 'unsupported'],
       [{ leafTypeScript: '5.9.3' }, 'supported'],
       [{ leafTypeScript: '5.3.3' }, 'unsupported'],
       [{ typeScript: '6.1.0' }, 'unsupported'],
+      [{ kitTypeScript: '6.1.0' }, 'unsupported'],
     ];
     for (const [overrides, expectedKind] of cases) {
       expect(
@@ -659,17 +740,92 @@ describe('Astro semantic toolchain', () => {
     },
   );
 
-  it.each([
-    ['languageServer', '2.16.12'],
-    ['compiler', '2.13.0'],
-    ['languageCore', '2.4.27'],
-    ['volarKit', '2.4.27'],
-    ['volarTypeScript', '2.4.27'],
-  ] as const)('rejects an unsupported exact %s tuple member', (key, value) => {
+  it('accepts indirect Astro toolchain versions without pinning them and requires an unambiguous transform backend', () => {
     expect(
-      resolveAstroSemanticAdapter({ ...baseAdapterVersions, [key]: value })
-        .kind,
+      resolveAstroSemanticAdapter({
+        ...baseAdapterVersions,
+        compiler: '2.13.0',
+        languageCore: '2.4.27',
+        languageServer: '2.16.12',
+        volarKit: '2.4.27',
+        volarTypeScript: '2.4.27',
+      }),
+    ).toEqual({
+      family: 'astro-7-check-0.9',
+      kind: 'supported',
+    });
+    expect(resolveAstroSemanticAdapter(astro2TsxBaseAdapterVersions)).toEqual({
+      family: 'astro-7-check-0.9-astro2tsx',
+      kind: 'supported',
+    });
+    expect(
+      resolveAstroSemanticAdapter({
+        ...astro2TsxBaseAdapterVersions,
+        astro2tsx: '0.2.0',
+        languageCore: '2.5.0',
+        languageServer: '2.18.0',
+        volarKit: '2.5.0',
+        volarTypeScript: '2.5.0',
+      }),
+    ).toEqual({
+      family: 'astro-7-check-0.9-astro2tsx',
+      kind: 'supported',
+    });
+    expect(
+      resolveAstroSemanticAdapter({
+        ...astro2TsxBaseAdapterVersions,
+        compiler: '2.13.1',
+      }).kind,
     ).toBe('unsupported');
+    expect(
+      resolveAstroSemanticAdapter({
+        ...astro2TsxBaseAdapterVersions,
+        astro2tsx: undefined,
+      }).kind,
+    ).toBe('unsupported');
+  });
+
+  it('resolves @astrojs/language-server 2.17.x with ESM @astrojs/astro2tsx and tracks its cache closure', async () => {
+    const fixture = await createToolchainFixture({
+      astro2tsxBackend: true,
+      selfContainedTypeScript: true,
+    });
+    const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
+    expect(toolchain.adapter).toEqual({
+      family: 'astro-7-check-0.9-astro2tsx',
+      kind: 'supported',
+    });
+    expect(toolchain.versions.astro2tsx).toBe('0.1.6');
+    expect(toolchain.versions.compiler).toBeUndefined();
+    expect(toolchain.paths.astro2tsx).toContain(
+      toPortablePath(path.join('@astrojs', 'astro2tsx', 'package.json')),
+    );
+    expect(toolchain.paths.compiler).toBeUndefined();
+
+    const tools = readFrameworkTools('astro', fixture.rootDir);
+    expect(tools).toBeDefined();
+    expect(tools!.isCurrent()).toBe(true);
+    const portableFiles = tools!.files.map((file) => toPortablePath(file));
+    expect(portableFiles).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('astro2tsx.wasm32-wasi.wasm'),
+        expect.stringContaining('@astrojs/astro2tsx/index.js'),
+        expect.stringContaining('@napi-rs/wasm-runtime/runtime.js'),
+        expect.stringContaining('@napi-rs/wasm-runtime/helper.js'),
+      ]),
+    );
+  });
+
+  it('fails closed in framework tool fingerprinting when ESM @astrojs/astro2tsx uses dynamic import', async () => {
+    const fixture = await createToolchainFixture({
+      astro2tsxBackend: true,
+      astro2tsxDynamicImport: true,
+      selfContainedTypeScript: true,
+    });
+    expect(resolveAstroSemanticToolchain(fixture.rootDir).adapter.kind).toBe(
+      'supported',
+    );
+    expect(readFrameworkTools('astro', fixture.rootDir)).toBeUndefined();
   });
 
   it('resolves every package from its declared owner scope and accepts different TypeScript paths', async () => {
@@ -737,6 +893,18 @@ describe('Astro semantic toolchain', () => {
         [
           { brokenCompilerSync: true },
           /LS-owned @astrojs\/compiler\/sync does not expose/u,
+        ],
+        [
+          { astro2tsxBackend: true, brokenAstro2Tsx: true },
+          /LS-owned @astrojs\/astro2tsx does not expose/u,
+        ],
+        [
+          { astro2tsxBackend: true, declareTransform: false },
+          /neither @astrojs\/astro2tsx nor @astrojs\/compiler is declared by the owner scope/u,
+        ],
+        [
+          { astro2tsxBackend: true, declareBothTransforms: true },
+          /Unsupported Astro semantic toolchain:/u,
         ],
       ],
     ],
