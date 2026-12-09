@@ -7,6 +7,7 @@ import { parseProject } from '#core/import-graph/context';
 import { compareCodeUnits, uniqueValues } from '#utils/collections';
 import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
+import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { CheckCounter } from '../execution/stats';
 import { createSourceDiagnosticFinding } from './finding-utilities';
 import type { SourceFinding } from './findings';
@@ -65,6 +66,7 @@ function addOwnershipResolutionFinding(options: {
   findings: SourceFinding[];
   getProjectFileSet: (configPath: string) => Set<string>;
   units: Map<string, GovernanceUnit>;
+  workspaceLookup: WorkspaceLookupIndex;
 }): void {
   const ownerRootDirectory = options.units.values().toArray()[0]!.owner
     .directory;
@@ -73,6 +75,7 @@ function addOwnershipResolutionFinding(options: {
     fileName: options.fileName,
     getProjectFileSet: options.getProjectFileSet,
     ownerRootDir: ownerRootDirectory,
+    workspaceLookup: options.workspaceLookup,
   });
   if (resolution.status === 'matched') {
     return;
@@ -210,6 +213,7 @@ function addFileGovernanceFindings(options: {
   findings: SourceFinding[];
   getProjectFileSet: (configPath: string) => Set<string>;
   units: Map<string, GovernanceUnit>;
+  workspaceLookup: WorkspaceLookupIndex;
 }): void {
   options.checks.add();
   addOwnershipResolutionFinding(options);
@@ -225,6 +229,7 @@ export function addGovernanceOverlapFindings(options: {
   governanceUnitsByFile: GovernanceUnitsByFile;
   projectFileSetsByConfigPath: Map<string, Set<string>>;
   projectConfigCache?: CheckerProjectConfigCache;
+  workspaceLookup: WorkspaceLookupIndex;
 }): void {
   const getProjectFileSet = createProjectFileSetReader({
     cache: options.projectFileSetsByConfigPath,
@@ -247,6 +252,7 @@ export function addGovernanceOverlapFindings(options: {
       findings: options.findings,
       getProjectFileSet,
       units,
+      workspaceLookup: options.workspaceLookup,
     });
   }
 }

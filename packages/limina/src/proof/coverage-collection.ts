@@ -88,14 +88,18 @@ function createGraphCoverageEntries(options: {
   virtualFiles: ReadonlyMap<string, string>;
 }): CoverageEntry[] {
   return options.graphRoutes.flatMap((route) =>
-    route.projectPaths.filter(isDtsConfigPath).flatMap((graphProjectPath) =>
-      createGraphProjectCoverageEntries({
-        config: options.config,
-        graphProjectPath,
-        route,
-        virtualFiles: options.virtualFiles,
-      }),
-    ),
+    route.projectPaths
+      .filter((graphProjectPath) =>
+        isDtsConfigPath(graphProjectPath, options.config.rootDir),
+      )
+      .flatMap((graphProjectPath) =>
+        createGraphProjectCoverageEntries({
+          config: options.config,
+          graphProjectPath,
+          route,
+          virtualFiles: options.virtualFiles,
+        }),
+      ),
   );
 }
 
@@ -203,16 +207,20 @@ function createCheckerCoverageEntries(options: {
 }): CoverageEntry[] {
   const vueIdentities = buildVueIdentitiesByDtsConfig(options.generatedGraph);
   return options.checkerTargets.flatMap((target) =>
-    target.coverageConfigPaths.filter(isDtsConfigPath).flatMap((configPath) =>
-      createCheckerProjectCoverageEntries({
-        config: options.config,
-        configPath,
-        projectConfigCache: options.projectConfigCache,
-        target,
-        virtualFiles: options.virtualFiles,
-        vueSemanticIdentity: vueIdentities.get(configPath),
-      }),
-    ),
+    target.coverageConfigPaths
+      .filter((configPath) =>
+        isDtsConfigPath(configPath, options.config.rootDir),
+      )
+      .flatMap((configPath) =>
+        createCheckerProjectCoverageEntries({
+          config: options.config,
+          configPath,
+          projectConfigCache: options.projectConfigCache,
+          target,
+          virtualFiles: options.virtualFiles,
+          vueSemanticIdentity: vueIdentities.get(configPath),
+        }),
+      ),
   );
 }
 

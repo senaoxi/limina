@@ -1,6 +1,6 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import {
-  isOrdinarySourceTypecheckConfigPath,
+  isOrdinaryTypecheckConfigPath,
   readJsonConfig,
 } from '#core/tsconfig/actions';
 import { normalizeAbsolutePath } from '#utils/path';
@@ -191,7 +191,7 @@ export function createDeclarationContextPolicy(input: {
         state: 'invalid',
         reason: 'external declaration outside managed source coverage',
       };
-    if (!isOrdinarySourceTypecheckConfigPath(configPath, input.config.rootDir))
+    if (!isOrdinaryTypecheckConfigPath(configPath))
       return { state: 'invalid', reason: 'not an ordinary Source Config path' };
     if (!inRegion(configPath))
       return { state: 'invalid', reason: 'outside the activated Regions' };

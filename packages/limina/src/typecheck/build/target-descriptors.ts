@@ -5,7 +5,7 @@ import type {
   GeneratedOutputDeclarationCopyContext,
   PreparedTsconfigGraph,
 } from '#core/build-graph/runner';
-import { isOrdinarySourceTypecheckConfigPath } from '#core/tsconfig/actions';
+import { isOrdinaryTypecheckConfigPath } from '#core/tsconfig/actions';
 
 export interface BuildTargetDescriptor {
   buildModule: GeneratedBuildModule;
@@ -121,18 +121,12 @@ function collectManagedOutputBuildTargets(options: {
 export function getManagedBuildTargets(options: {
   allCheckers: readonly ResolvedCheckerConfig[];
   generatedGraph: PreparedTsconfigGraph;
-  rootDir: string;
   sourceConfigPath: string;
 }): {
   declarationTargets: BuildTargetDescriptor[];
   outputTargets: BuildTargetDescriptor[];
 } {
-  if (
-    !isOrdinarySourceTypecheckConfigPath(
-      options.sourceConfigPath,
-      options.rootDir,
-    )
-  ) {
+  if (!isOrdinaryTypecheckConfigPath(options.sourceConfigPath)) {
     return { declarationTargets: [], outputTargets: [] };
   }
   return {

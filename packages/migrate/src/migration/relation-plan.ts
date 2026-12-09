@@ -7,7 +7,7 @@ import type { ReferencePathInfo } from 'limina/internal/core/tsconfig/action-typ
 import type { JsonObject } from 'limina/internal/core/tsconfig/actions';
 import {
   collectReferencePathInfosFromConfigObject,
-  isOrdinarySourceTypecheckConfigPath,
+  isOrdinaryTypecheckConfigPath,
   resolveReferencePath,
 } from 'limina/internal/core/tsconfig/actions';
 import type { LiminaArtifactNamespace } from 'limina/internal/domain/artifacts/namespace';
@@ -90,7 +90,7 @@ function classifyUnretained(
     [file === target, 'self reference'],
     [plan.state.isolated.has(target), 'isolated target'],
     [
-      !isOrdinarySourceTypecheckConfigPath(target, plan.state.config.rootDir),
+      !isOrdinaryTypecheckConfigPath(target),
       'not an ordinary source/solution config',
     ],
     [!plan.state.paths.includes(target), 'outside activated config topology'],

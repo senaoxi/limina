@@ -202,7 +202,6 @@ async function resolveManagedBuildTarget(options: {
   const managed = getManagedBuildTargets({
     allCheckers,
     generatedGraph,
-    rootDir: options.request.config.rootDir,
     sourceConfigPath: options.sourceConfigPath,
   });
   const buildCapableDeclarationTargets =

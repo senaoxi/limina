@@ -104,7 +104,10 @@ export function parseProjectCoverage(options: {
     projectRootDir: options.config.rootDir,
     virtualFiles: options.virtualFiles,
   });
-  const coverageParsed = isDtsConfigPath(options.configPath)
+  const coverageParsed = isDtsConfigPath(
+    options.configPath,
+    options.config.rootDir,
+  )
     ? parseCheckerProjectConfigForContext({
         cache: options.projectConfigCache,
         configPath: getProofCompanionConfigPath(
@@ -133,14 +136,17 @@ interface RouteProjectContext {
 
 function createRouteProjectContexts(
   route: CheckerGraphProjectRoute,
+  rootDirectory: string,
 ): RouteProjectContext[] {
-  return route.projectPaths.filter(isDtsConfigPath).map((projectPath) => ({
-    context: {
-      checkerPresets: [route.checkerPreset],
-      extensions: normalizeExtensions(route.extensions),
-    },
-    projectPath,
-  }));
+  return route.projectPaths
+    .filter((projectPath) => isDtsConfigPath(projectPath, rootDirectory))
+    .map((projectPath) => ({
+      context: {
+        checkerPresets: [route.checkerPreset],
+        extensions: normalizeExtensions(route.extensions),
+      },
+      projectPath,
+    }));
 }
 
 function mergeProjectContext(
@@ -232,10 +238,13 @@ function createGovernedProjectContexts(
 
 export function collectProjectContextsByPath(
   routes: CheckerGraphProjectRoute[],
+  rootDirectory: string,
   generatedGraph?: GeneratedTsconfigGraphResult,
 ): Map<string, CheckerProjectParseContext> {
   const contexts = [
-    ...routes.flatMap(createRouteProjectContexts),
+    ...routes.flatMap((route) =>
+      createRouteProjectContexts(route, rootDirectory),
+    ),
     ...createGovernedProjectContexts(generatedGraph),
   ];
   const contextsByPath = new Map<string, CheckerProjectParseContext>();

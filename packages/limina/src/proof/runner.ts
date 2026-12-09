@@ -119,6 +119,7 @@ function addProjectConfigFindings(state: ProofRunState): void {
   const governedSources = createUnitByProjectPath(state.generatedGraph);
   const projectContexts = collectProjectContextsByPath(
     state.entryRoutes,
+    state.config.rootDir,
     state.generatedGraph,
   );
   const solutionConfigPaths = collectSolutionConfigPaths(state.generatedGraph);
@@ -144,8 +145,8 @@ function addProjectConfigFindings(state: ProofRunState): void {
     workspaceLookup: state.workspaceLookup,
   });
   addBuildGraphConfigFindings({
-    buildGraphConfigPaths: state.entryProjectPaths.filter(
-      isBuildGraphConfigPath,
+    buildGraphConfigPaths: state.entryProjectPaths.filter((configPath) =>
+      isBuildGraphConfigPath(configPath, state.config.rootDir),
     ),
     config: state.config,
     findings: state.findings,

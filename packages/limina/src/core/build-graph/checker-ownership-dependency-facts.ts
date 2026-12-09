@@ -278,7 +278,7 @@ export async function collectCheckerDependencyFacts(options: {
       config: options.config,
       coverage: caches.sourceConfigCoverage,
       units: options.discovery.plan.typeConfigs.keys(),
-      inRegion: (path) => regions.isInsideActivatedRegion(path),
+      inRegion: (path) => regions.isSourceConfigPath(path),
     });
   caches.supplementalAssessments = [];
   captureSourceWorkRequirements(caches, options.discovery.plan);

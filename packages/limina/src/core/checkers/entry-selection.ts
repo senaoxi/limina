@@ -8,7 +8,7 @@ import {
   toRelativePath,
 } from '#utils/path';
 import rawPicomatch from 'picomatch';
-import { isDefaultSourceTsconfigPath } from '../build-graph/generated/config-readers';
+import { isDefaultTsconfigPath } from '../build-graph/generated/config-readers';
 import {
   expandTinyglobbyPattern,
   normalizeTinyglobbyPattern,
@@ -180,7 +180,7 @@ function assertValidEntryPaths(options: {
   rootDir: string;
 }): void {
   const invalidEntryPaths = options.entryPaths.filter(
-    (configPath) => !isDefaultSourceTsconfigPath(configPath, options.rootDir),
+    (configPath) => !isDefaultTsconfigPath(configPath),
   );
 
   if (invalidEntryPaths.length > 0) {

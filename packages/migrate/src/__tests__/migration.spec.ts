@@ -825,19 +825,15 @@ describe('runMigration', () => {
       ['tsconfig.json'],
     );
     const basePath = path.join(fixture.rootDir, 'tsconfig.base.json');
+    const midPath = path.join(fixture.rootDir, 'tsconfig.mid.json');
     const baseBefore = await readFile(basePath);
+    const midBefore = await readFile(midPath);
 
     await expect(runMigration(config)).resolves.toMatchObject({
-      modifiedFiles: [
-        fixture.path('tsconfig.json'),
-        fixture.path('tsconfig.mid.json'),
-      ],
+      modifiedFiles: [fixture.path('tsconfig.json')],
     });
     await expect(readFile(basePath)).resolves.toEqual(baseBefore);
-    await expect(fixture.readJson('tsconfig.mid.json')).resolves.toEqual({
-      $schema: rootSchemaPath,
-      extends: './tsconfig.base.json',
-    });
+    await expect(readFile(midPath)).resolves.toEqual(midBefore);
     await expect(fixture.readJson('tsconfig.json')).resolves.toEqual({
       $schema: rootSchemaPath,
       compilerOptions: { outDir: './dist' },
@@ -1110,6 +1106,55 @@ describe('runMigration', () => {
       rootDir: './src',
     });
     expect(ignored).toHaveProperty('$schema', nestedPackageSchemaPath);
+  });
+
+  it('migrates referenced named leaves including build/dts/check/base suffixes while ignoring unreferenced configs', async () => {
+    const { config, fixture } = await createCommittedTscFixture(
+      {
+        'packages/app/src/build.ts': 'export const build = 1;\n',
+        'packages/app/src/dts.ts': 'export const dts = 1;\n',
+        'packages/app/tsconfig.base.json': json({
+          compilerOptions: { strict: true },
+        }),
+        'packages/app/tsconfig.build.json': json({
+          extends: './tsconfig.base.json',
+          include: ['src/build.ts'],
+        }),
+        'packages/app/tsconfig.dts.json': json({
+          extends: './tsconfig.base.json',
+          include: ['src/dts.ts'],
+        }),
+        'packages/app/tsconfig.json': solutionTsconfig([
+          './tsconfig.build.json',
+          './tsconfig.dts.json',
+        ]),
+        'packages/isolated/tsconfig.solution.json': solutionTsconfig([
+          '../app/tsconfig.build.json',
+        ]),
+      },
+      ['packages/app/tsconfig.json'],
+    );
+    const baseBefore = await readFile(
+      fixture.path('packages/app/tsconfig.base.json'),
+    );
+    const isolatedBefore = await readFile(
+      fixture.path('packages/isolated/tsconfig.solution.json'),
+    );
+
+    await expect(runMigration(config)).resolves.toMatchObject({
+      checkerEntryCount: 1,
+      modifiedFiles: [
+        fixture.path('packages/app/tsconfig.build.json'),
+        fixture.path('packages/app/tsconfig.dts.json'),
+        fixture.path('packages/app/tsconfig.json'),
+      ],
+    });
+    await expect(
+      readFile(fixture.path('packages/app/tsconfig.base.json')),
+    ).resolves.toEqual(baseBefore);
+    await expect(
+      readFile(fixture.path('packages/isolated/tsconfig.solution.json')),
+    ).resolves.toEqual(isolatedBefore);
   });
 
   it('does not diagnose reserved or unreachable named configs', async () => {

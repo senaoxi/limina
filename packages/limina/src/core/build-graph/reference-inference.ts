@@ -134,8 +134,7 @@ export function createReferenceInference(options: {
         config: options.config,
         coverage: caches.sourceConfigCoverage,
         units: contextProjects.values().map((project) => project.configPath),
-        inRegion: (path) =>
-          options.activatedRegions.isInsideActivatedRegion(path),
+        inRegion: (path) => options.activatedRegions.isSourceConfigPath(path),
       });
     const context: ReferenceImportContext = {
       svelteConsumerView: options.svelteConsumerView,

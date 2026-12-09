@@ -2435,6 +2435,26 @@ describe('runSourceCheck package authority', () => {
     {
       expected: true,
       files: () => ({
+        ...createWorkspaceRootFiles(['app']),
+        'app/package.json': stringifyConfig({
+          exports: { '.': './src/build.ts' },
+          name: '@example/app',
+          type: 'module',
+        }),
+        'app/src/build.ts': "export const buildValue = 'ok';\n",
+        'app/src/dts.ts': "export const dtsValue = 'ok';\n",
+        'app/tsconfig.build.json': typecheckConfig(['src/build.ts']),
+        'app/tsconfig.dts.json': typecheckConfig(['src/dts.ts']),
+        'app/tsconfig.json': solutionConfig([
+          './tsconfig.build.json',
+          './tsconfig.dts.json',
+        ]),
+      }),
+      name: 'accepts user-authored tsconfig.build.json and tsconfig.dts.json leaves without confusing them with generated artifacts',
+    },
+    {
+      expected: true,
+      files: () => ({
         ...createPackageFixture({
           source: "export const value = 'checked';\n",
         }),

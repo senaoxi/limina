@@ -106,15 +106,19 @@ function collectOwnerEntries(options: {
   virtualFiles: ReadonlyMap<string, string>;
 }): OwnerEntry[] {
   return options.graphRoutes.flatMap((route) =>
-    route.projectPaths.filter(isDtsConfigPath).flatMap((configPath) =>
-      createProjectOwnerEntries({
-        config: options.config,
-        configPath,
-        route,
-        sourceFiles: options.sourceFiles,
-        virtualFiles: options.virtualFiles,
-      }),
-    ),
+    route.projectPaths
+      .filter((configPath) =>
+        isDtsConfigPath(configPath, options.config.rootDir),
+      )
+      .flatMap((configPath) =>
+        createProjectOwnerEntries({
+          config: options.config,
+          configPath,
+          route,
+          sourceFiles: options.sourceFiles,
+          virtualFiles: options.virtualFiles,
+        }),
+      ),
   );
 }
 

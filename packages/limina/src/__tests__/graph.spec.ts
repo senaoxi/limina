@@ -346,7 +346,7 @@ function generatedDtsConfig(options: {
 
 function createManualGeneratedGraph(
   rootDirectory: string,
-  entryRelativePath = 'tsconfig.build.json',
+  entryRelativePath = '.limina/manual/tsconfig.build.json',
 ): GeneratedTsconfigGraphResult {
   const artifactNamespace = createLiminaArtifactNamespace({
     generation: 0,
@@ -544,17 +544,28 @@ function createManualWorkspacePackageFiles(options: {
 }): Record<string, string> {
   return {
     ...createWorkspacePackageFiles(options),
-    'packages/app/tsconfig.lib.dts.json': generatedDtsConfig({
-      include: ['src/**/*.ts'],
+    '.limina/manual/packages/app/tsconfig.lib.dts.json': generatedDtsConfig({
+      compilerOptions: {
+        rootDir: '../../../../packages/app',
+      },
+      include: ['../../../../packages/app/src/**/*.ts'],
       references: options.appReferences,
-      sourceConfig: './tsconfig.lib.json',
+      sourceConfig: '../../../../packages/app/tsconfig.lib.json',
       tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
     }),
-    'packages/internal/tsconfig.lib.dts.json': generatedDtsConfig({
-      include: ['src/**/*.ts'],
-      sourceConfig: './tsconfig.lib.json',
-      tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-    }),
+    '.limina/manual/packages/internal/tsconfig.lib.dts.json':
+      generatedDtsConfig({
+        compilerOptions: {
+          rootDir: '../../../../packages/internal',
+        },
+        include: ['../../../../packages/internal/src/**/*.ts'],
+        sourceConfig: '../../../../packages/internal/tsconfig.lib.json',
+        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+      }),
+    '.limina/manual/tsconfig.build.json': solutionConfig([
+      './packages/internal/tsconfig.lib.dts.json',
+      './packages/app/tsconfig.lib.dts.json',
+    ]),
   };
 }
 
@@ -813,17 +824,18 @@ describe('runGraphCheck checker entry', () => {
       await withFixture(
         {
           'app/src/index.ts': 'export const answer = 1;\n',
-          'app/tsconfig.lib.dts.json': generatedDtsConfig({
+          '.limina/manual/app/tsconfig.lib.dts.json': generatedDtsConfig({
             compilerOptions: {
               declarationDir: options.declarationDir,
               outDir: options.outDir,
+              rootDir: '../../../app',
             },
-            include: ['src/**/*.ts'],
-            sourceConfig: './tsconfig.lib.json',
+            include: ['../../../app/src/**/*.ts'],
+            sourceConfig: '../../../app/tsconfig.lib.json',
             tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
           }),
           'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-          'tsconfig.build.json': solutionConfig([
+          '.limina/manual/tsconfig.build.json': solutionConfig([
             './app/tsconfig.lib.dts.json',
           ]),
         },
@@ -1000,15 +1012,17 @@ describe('runGraphCheck checker entry', () => {
       await withFixture(
         {
           'app/src/index.ts': 'export const value = 1;\n',
-          'app/tsconfig.lib.dts.json': generatedDtsConfig({
-            compilerOptions: {
-              allowImportingTsExtensions: declarationAllow,
-              rewriteRelativeImportExtensions: false,
-            },
-            include: ['src/**/*.ts'],
-            sourceConfig: './tsconfig.lib.json',
-            tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-          }),
+          '.limina/tsconfig/checkers/tsc/projects/app/tsconfig.lib.dts.json':
+            generatedDtsConfig({
+              compilerOptions: {
+                allowImportingTsExtensions: declarationAllow,
+                rewriteRelativeImportExtensions: false,
+                rootDir: '../../../../../../app',
+              },
+              include: ['../../../../../../app/src/**/*.ts'],
+              sourceConfig: '../../../../../../app/tsconfig.lib.json',
+              tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+            }),
           'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts'], {
             allowImportingTsExtensions: sourceAllow,
             rewriteRelativeImportExtensions: sourceRewrite,
@@ -1020,7 +1034,9 @@ describe('runGraphCheck checker entry', () => {
             fixture.config,
             parseProject(
               fixture.config,
-              fixture.path('app/tsconfig.lib.dts.json'),
+              fixture.path(
+                '.limina/tsconfig/checkers/tsc/projects/app/tsconfig.lib.dts.json',
+              ),
             ),
             findings,
             createCheckCounter(),
@@ -1041,24 +1057,28 @@ describe('runGraphCheck checker entry', () => {
     await withFixture(
       {
         'app/src/index.ts': 'export const value = 1;\n',
-        'app/tsconfig.lib.dts.json': generatedDtsConfig({
-          compilerOptions: {
-            baseUrl: '.',
-            paths: {
-              '@example/shared': ['./src/first.ts', './src/second.ts'],
+        '.limina/tsconfig/checkers/tsc/projects/app/tsconfig.lib.dts.json':
+          generatedDtsConfig({
+            compilerOptions: {
+              baseUrl: '../../../../../../app',
+              paths: {
+                '@example/shared': ['./src/first.ts', './src/second.ts'],
+              },
+              rootDir: '../../../../../../app',
             },
-          },
-          include: ['src/**/*.ts'],
-          sourceConfig: './tsconfig.lib.json',
-          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-        }),
+            include: ['../../../../../../app/src/**/*.ts'],
+            sourceConfig: '../../../../../../app/tsconfig.lib.json',
+            tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+          }),
         'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts'], {
           baseUrl: '.',
           paths: {
             '@example/shared': ['./src/second.ts', './src/first.ts'],
           },
         }),
-        'tsconfig.build.json': solutionConfig(['./app/tsconfig.lib.dts.json']),
+        '.limina/tsconfig/checkers/tsc/tsconfig.build.json': solutionConfig([
+          './projects/app/tsconfig.lib.dts.json',
+        ]),
       },
       async (fixture) => {
         const findings: GraphFinding[] = [];
@@ -1066,7 +1086,9 @@ describe('runGraphCheck checker entry', () => {
           fixture.config,
           parseProject(
             fixture.config,
-            fixture.path('app/tsconfig.lib.dts.json'),
+            fixture.path(
+              '.limina/tsconfig/checkers/tsc/projects/app/tsconfig.lib.dts.json',
+            ),
           ),
           findings,
           createCheckCounter(),
@@ -1120,17 +1142,21 @@ describe('runGraphCheck checker entry', () => {
   });
 
   it('reports self-cycles in generated declaration references', async () => {
+    const selfDtsRelativePath = '.limina/manual/app/tsconfig.self.dts.json';
     await withFixture(
       {
         'app/self.ts': 'export const self = 1;\n',
-        'app/tsconfig.self.dts.json': generatedDtsConfig({
-          include: ['self.ts'],
+        [selfDtsRelativePath]: generatedDtsConfig({
+          compilerOptions: { rootDir: '../../../app' },
+          include: ['../../../app/self.ts'],
           references: ['./tsconfig.self.dts.json'],
-          sourceConfig: './tsconfig.self.json',
+          sourceConfig: '../../../app/tsconfig.self.json',
           tsBuildInfoFile: './.tsbuild/self.tsbuildinfo',
         }),
         'app/tsconfig.self.json': typecheckConfig(['self.ts']),
-        'tsconfig.build.json': solutionConfig(['./app/tsconfig.self.dts.json']),
+        '.limina/manual/tsconfig.build.json': solutionConfig([
+          './app/tsconfig.self.dts.json',
+        ]),
       },
       async (fixture) => {
         const { issues, passed } = await runGraphCheckWithIssues(
@@ -1148,42 +1174,48 @@ describe('runGraphCheck checker entry', () => {
 
         expect(passed).toBe(false);
         expect(cycleIssues).toHaveLength(1);
-        expect(cycleIssues[0]?.filePath).toBe('app/tsconfig.self.dts.json');
+        expect(cycleIssues[0]?.filePath).toBe(selfDtsRelativePath);
         expect(detailText).toContain(
-          'app/tsconfig.self.dts.json -> app/tsconfig.self.dts.json',
+          `${selfDtsRelativePath} -> ${selfDtsRelativePath}`,
         );
       },
     );
   });
 
   it('reports each generated reference SCC once', async () => {
+    const dtsA = '.limina/manual/app/tsconfig.a.dts.json';
+    const dtsB = '.limina/manual/app/tsconfig.b.dts.json';
+    const dtsC = '.limina/manual/app/tsconfig.c.dts.json';
     await withFixture(
       {
         'app/a.ts': 'export const a = 1;\n',
         'app/b.ts': 'export const b = 1;\n',
         'app/c.ts': 'export const c = 1;\n',
-        'app/tsconfig.a.dts.json': generatedDtsConfig({
-          include: ['a.ts'],
+        [dtsA]: generatedDtsConfig({
+          compilerOptions: { rootDir: '../../../app' },
+          include: ['../../../app/a.ts'],
           references: ['./tsconfig.b.dts.json', './tsconfig.c.dts.json'],
-          sourceConfig: './tsconfig.a.json',
+          sourceConfig: '../../../app/tsconfig.a.json',
           tsBuildInfoFile: './.tsbuild/a.tsbuildinfo',
         }),
         'app/tsconfig.a.json': typecheckConfig(['a.ts']),
-        'app/tsconfig.b.dts.json': generatedDtsConfig({
-          include: ['b.ts'],
+        [dtsB]: generatedDtsConfig({
+          compilerOptions: { rootDir: '../../../app' },
+          include: ['../../../app/b.ts'],
           references: ['./tsconfig.c.dts.json'],
-          sourceConfig: './tsconfig.b.json',
+          sourceConfig: '../../../app/tsconfig.b.json',
           tsBuildInfoFile: './.tsbuild/b.tsbuildinfo',
         }),
         'app/tsconfig.b.json': typecheckConfig(['b.ts']),
-        'app/tsconfig.c.dts.json': generatedDtsConfig({
-          include: ['c.ts'],
+        [dtsC]: generatedDtsConfig({
+          compilerOptions: { rootDir: '../../../app' },
+          include: ['../../../app/c.ts'],
           references: ['./tsconfig.a.dts.json'],
-          sourceConfig: './tsconfig.c.json',
+          sourceConfig: '../../../app/tsconfig.c.json',
           tsBuildInfoFile: './.tsbuild/c.tsbuildinfo',
         }),
         'app/tsconfig.c.json': typecheckConfig(['c.ts']),
-        'tsconfig.build.json': solutionConfig([
+        '.limina/manual/tsconfig.build.json': solutionConfig([
           './app/tsconfig.a.dts.json',
           './app/tsconfig.b.dts.json',
           './app/tsconfig.c.dts.json',
@@ -1206,12 +1238,12 @@ describe('runGraphCheck checker entry', () => {
         expect(passed).toBe(false);
         expect(cycleIssues).toHaveLength(1);
         for (const expectedText of [
-          'app/tsconfig.a.dts.json',
-          'app/tsconfig.b.dts.json',
-          'app/tsconfig.c.dts.json',
-          'app/tsconfig.a.dts.json -> app/tsconfig.b.dts.json',
-          'app/tsconfig.a.dts.json -> app/tsconfig.c.dts.json',
-          'app/tsconfig.c.dts.json -> app/tsconfig.a.dts.json',
+          dtsA,
+          dtsB,
+          dtsC,
+          `${dtsA} -> ${dtsB}`,
+          `${dtsA} -> ${dtsC}`,
+          `${dtsC} -> ${dtsA}`,
         ]) {
           expect(detailText).toContain(expectedText);
         }
@@ -1929,13 +1961,18 @@ describe('runGraphCheck checker entry', () => {
     });
     const generatedAppDtsRelativePath =
       '.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.lib.dts.json';
+    const generatedInternalDtsRelativePath =
+      '.limina/manual/packages/internal/tsconfig.lib.dts.json';
     files[generatedAppDtsRelativePath] = generatedDtsConfig({
-      include: ['../../../../../../packages/app/src/**/*.ts'],
-      sourceConfig: '../../../../../../packages/app/tsconfig.lib.json',
+      compilerOptions: {
+        rootDir: '../../../../../../../packages/app',
+      },
+      include: ['../../../../../../../packages/app/src/**/*.ts'],
+      sourceConfig: '../../../../../../../packages/app/tsconfig.lib.json',
       tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
     });
-    files['tsconfig.build.json'] = solutionConfig([
-      `./${generatedAppDtsRelativePath}`,
+    files['.limina/manual/tsconfig.build.json'] = solutionConfig([
+      `../../${generatedAppDtsRelativePath}`,
       './packages/internal/tsconfig.lib.dts.json',
     ]);
     await withFixture(files, async (fixture) => {
@@ -1954,7 +1991,7 @@ describe('runGraphCheck checker entry', () => {
         'packages/internal/tsconfig.lib.json',
       );
       const internalDtsConfigPath = fixture.path(
-        'packages/internal/tsconfig.lib.dts.json',
+        generatedInternalDtsRelativePath,
       );
       const unreachableInternalDtsConfigPath = fixture.path(
         '.limina/tsconfig/checkers/tsc/projects/packages/internal/tsconfig.lib.dts.json',

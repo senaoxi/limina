@@ -584,12 +584,19 @@ return {};};`,
     const fixture = await createFixture({
       [appConfig('a')]: solution('../shared/tsconfig.lib.json'),
       [appConfig('b')]: solution('../shared/tsconfig.lib.json'),
+      [appConfig('c')]: solution('./tsconfig.wrap.json'),
       [appFile('c/tsconfig.wrap.json')]: solution(
         '../shared/tsconfig.lib.json',
         '../good/tsconfig.json',
       ),
+      [appFile('orphan/tsconfig.wrap.json')]: solution(
+        '../shared/tsconfig.lib.json',
+      ),
       [appFile('shared/tsconfig.lib.json')]: '{ invalid',
     });
+    const orphanBefore = await fixture.readBytes(
+      appFile('orphan/tsconfig.wrap.json'),
+    );
 
     await fixture.runConsumable();
     for (const parent of ['a', 'b']) {
@@ -601,9 +608,12 @@ return {};};`,
     expect(
       recordsByKind(await fixture.report(), 'removed-membership'),
     ).toHaveLength(3);
+    expect((await fixture.read(appConfig('c'))).references).toEqual([
+      { path: '../good/tsconfig.json' },
+    ]);
     expect(
-      (await fixture.read(appFile('c/tsconfig.wrap.json'))).references,
-    ).toEqual([{ path: '../good/tsconfig.json' }]);
+      await fixture.readBytes(appFile('orphan/tsconfig.wrap.json')),
+    ).toEqual(orphanBefore);
     await fixture.expectFreshIdempotent();
   });
 

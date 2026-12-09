@@ -1,5 +1,4 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { isOrdinarySourceTypecheckConfigPath } from '#core/tsconfig/actions';
 import { toRelativePath } from '#utils/path';
 import { isPlainRecord } from '#utils/values';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
@@ -145,7 +144,7 @@ export function addSourceReferenceRoleFindings(options: {
   workspaceLookup: WorkspaceLookupIndex;
 }): void {
   const sourceConfigPaths = options.ordinaryConfigPaths.filter((configPath) =>
-    isOrdinarySourceTypecheckConfigPath(configPath, options.config.rootDir),
+    options.workspaceLookup.isSourceConfigPath(configPath),
   );
 
   for (const configPath of sourceConfigPaths) {

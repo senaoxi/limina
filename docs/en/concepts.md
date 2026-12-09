@@ -39,7 +39,7 @@ The sections below explain these configs, checkers, builds, and dependency graph
 
 ## Source Config
 
-A source config is a user-maintained ordinary `tsconfig*.json`, outside `.limina` and without the reserved `.build`, `.dts`, `.base`, or `.check` suffix. It defines the source file set and type-checking semantics, such as `lib`, `types`, `jsx`, `paths`, `customConditions`, and framework-specific settings.
+A source config is a user-maintained `tsconfig.json` or `tsconfig.*.json` file inside activated workspace regions (`.limina/` is outside regions and reserved for Limina's internal artifacts). Any valid `tsconfig` filename is permitted for user source leaves, including names ending in `.build.json`, `.dts.json`, `.base.json`, or `.check.json`. It defines the source file set and type-checking semantics, such as `lib`, `types`, `jsx`, `paths`, `customConditions`, and framework-specific settings.
 
 Limina determines source ownership from the files actually included by each config, rather than guessing from a nearby `tsconfig` or package name. If the same implementation file has multiple possible source configs, Limina reports an ownership conflict.
 
@@ -73,7 +73,7 @@ For example, suppose `packages/app` and `packages/contracts` are governed worksp
 }
 ```
 
-`implicitRefs.path` is relative to the source config declaring it and must point to an ordinary, declaration-capable source leaf reachable by the same checker. It cannot point to a generated `.limina` config, a build config, a base config, or itself. These relationships still need to pass graph rules; they do not add module-resolution capabilities.
+`implicitRefs.path` is relative to the source config declaring it and must point to a declaration-capable source leaf inside activated workspace regions and reachable by the same checker. It cannot point outside activated regions (including generated `.limina` configs), to a non-`tsconfig*.json` file, to an aggregator config, or to itself. These relationships still need to pass graph rules; they do not add module-resolution capabilities.
 
 :::
 
@@ -104,7 +104,7 @@ For ordinary TypeScript projects, the supported host Compiler API remains the gr
 
 For example, if a default `tsconfig.json` directly contains ordinary TypeScript source, automatic discovery can assign it to `tsc`. If it only references leaf configs, Limina recursively follows those memberships and determines each leaf's checker. Start with the defaults in most cases; see [Checker Configuration](./config/checkers.md) for configuration details.
 
-Entry selection is region-scoped. Named `include` fields only select default source `tsconfig.json` entries, while `auto.exclude` filters automatic root discovery. Do not list `tsconfig.lib.json`, `tsconfig.test.json`, `tsconfig.build.json`, or generated configs under `.limina` directly in a named checker scope. Ordinary named source configs such as `tsconfig.lib.json` and `tsconfig.test.json` enter Limina's managed scope only through `references` from a selected `tsconfig.json` entry. Reserved `tsconfig*.build.json`, `tsconfig*.dts.json`, `tsconfig*.base.json`, and `tsconfig*.check.json` are not managed source entries. Neither `auto.exclude` nor a named scope's `exclude` cuts an established references closure; an existing ordinary source config reached outside the activated regions is reported as a cross-region reference.
+Entry selection is region-scoped. Named `include` fields only select default source `tsconfig.json` entries, while `auto.exclude` filters automatic root discovery. Do not list named configs (such as `tsconfig.lib.json`, `tsconfig.test.json`, or `tsconfig.build.json`) or generated configs under `.limina` directly in a named checker scope. Named source configs inside activated regions enter Limina's managed scope only through `references` from a selected `tsconfig.json` entry; unreferenced shared configs (such as `tsconfig.base.json` used only through `extends`) remain outside the managed source closure. Neither `auto.exclude` nor a named scope's `exclude` cuts an established references closure; a reference targeting a config outside the activated regions (including `.limina` artifacts) is reported as an out-of-region or cross-region reference.
 
 Fixed checker identities have different roles:
 
