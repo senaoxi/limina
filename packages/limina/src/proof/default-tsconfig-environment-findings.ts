@@ -6,6 +6,7 @@ import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { readProofConfig } from './config-reader';
 import {
+  collectReferenceEntries,
   createProofDiagnosticFinding,
   getProofPackageIdentity,
 } from './finding-utilities';
@@ -171,6 +172,35 @@ function validateMultipleEnvironments(options: {
   }
 }
 
+function isMultiProjectAggregator(
+  config: ResolvedLiminaConfig,
+  defaultConfigPath: string,
+): boolean {
+  const configObject = readProofConfig(config, defaultConfigPath);
+  const referenceTargets = new Set(
+    collectReferenceEntries(defaultConfigPath, configObject.references).map(
+      (entry) => entry.resolvedPath,
+    ),
+  );
+
+  return referenceTargets.size > 1;
+}
+
+function validateSingleEnvironment(options: {
+  config: ResolvedLiminaConfig;
+  defaultConfigPath: string;
+  directory: string;
+  findings: ProofFinding[];
+  scopedConfigPath: string;
+  workspaceLookup: WorkspaceLookupIndex;
+}): void {
+  if (isMultiProjectAggregator(options.config, options.defaultConfigPath)) {
+    return;
+  }
+
+  addSingleEnvironmentFinding(options);
+}
+
 function getScopedConfigPaths(configPaths: string[]): string[] {
   return configPaths.filter(
     (configPath) => path.basename(configPath) !== 'tsconfig.json',
@@ -194,7 +224,7 @@ function selectEnvironmentValidation(
 
   if (scopedConfigPaths.length === 1) {
     return (options) =>
-      addSingleEnvironmentFinding({
+      validateSingleEnvironment({
         ...options,
         scopedConfigPath: scopedConfigPaths[0]!,
       });
