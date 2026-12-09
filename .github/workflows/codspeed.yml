@@ -63,6 +63,114 @@ jobs:
             ${{ runner.temp }}/vue-walltime/*/*/profile.json
             ${{ runner.temp }}/vue-walltime/*/*/child.log
 
+  pnpm-check-walltime:
+    name: pnpm check walltime (CodSpeed)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Checkout pnpm benchmark fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: senaoxi/pnpm
+          ref: main
+          path: .pnpm-benchmark-fixture
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+      - name: Cache pnpm benchmark fixture store
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0
+        with:
+          key: ${{ runner.os }}-pnpm-fixture-store-${{ hashFiles('.pnpm-benchmark-fixture/pnpm-lock.yaml') }}
+          path: ${{ env.PNPM_STORE_PATH }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-fixture-store-
+      - name: Prepare pnpm benchmark fixture outside checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv .pnpm-benchmark-fixture "$RUNNER_TEMP/pnpm-fixture"
+          pnpm --dir "$RUNNER_TEMP/pnpm-fixture" install --frozen-lockfile --ignore-scripts --pm-on-fail=ignore
+      - run: pnpm run build
+      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
+        env:
+          CODSPEED_PROFILER_ENABLED: "false"
+        with:
+          mode: walltime
+          run: pnpm run bench:pnpm --walltime --suite check --fixture "$RUNNER_TEMP/pnpm-fixture" --output "$RUNNER_TEMP/pnpm-check-walltime"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: pnpm-check-walltime
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/pnpm-check-walltime/*/environment.json
+            ${{ runner.temp }}/pnpm-check-walltime/*/summary.json
+            ${{ runner.temp }}/pnpm-check-walltime/*/*/child.log
+
+  pnpm-build-walltime:
+    name: pnpm build & output compliance (CodSpeed)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Checkout pnpm benchmark fixture
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: senaoxi/pnpm
+          ref: main
+          path: .pnpm-benchmark-fixture
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+      - name: Cache pnpm benchmark fixture store
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0
+        with:
+          key: ${{ runner.os }}-pnpm-fixture-store-${{ hashFiles('.pnpm-benchmark-fixture/pnpm-lock.yaml') }}
+          path: ${{ env.PNPM_STORE_PATH }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-fixture-store-
+      - name: Prepare pnpm benchmark fixture outside checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv .pnpm-benchmark-fixture "$RUNNER_TEMP/pnpm-fixture"
+          pnpm --dir "$RUNNER_TEMP/pnpm-fixture" install --frozen-lockfile --ignore-scripts --pm-on-fail=ignore
+      - run: pnpm run build
+      - name: Verify output compliance harness unit tests
+        run: pnpm run test:pnpm-outputs
+      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
+        env:
+          CODSPEED_PROFILER_ENABLED: "false"
+        with:
+          mode: walltime
+          run: pnpm run bench:pnpm --walltime --suite build --fixture "$RUNNER_TEMP/pnpm-fixture" --output "$RUNNER_TEMP/pnpm-build-walltime"
+      - name: Run pnpm output compliance integration test
+        env:
+          LIMINA_PNPM_FIXTURE: ${{ runner.temp }}/pnpm-fixture
+          LIMINA_PNPM_SKIP_BUILD: "1"
+        run: pnpm --filter limina exec vitest run --config vitest.integration.config.ts integration/tests/pnpm-output-compliance.spec.ts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: pnpm-build-walltime
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/pnpm-build-walltime/*/environment.json
+            ${{ runner.temp }}/pnpm-build-walltime/*/summary.json
+            ${{ runner.temp }}/pnpm-build-walltime/*/*/verify-build-outputs.json
+            ${{ runner.temp }}/pnpm-build-walltime/*/*/child.log
+
   cli-baseline:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
