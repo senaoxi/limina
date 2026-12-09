@@ -49,9 +49,6 @@ auditConfig:
     - GHSA-mh32-jxcr-mh9f
     - GHSA-r3h5-4585-7x3w
 
-    # minimatch has potential denial of service via globparts amplification.
-    - GHSA-g3hv-75wg-m249
-
 autoInstallPeers: false
 catalogMode: strict
 
@@ -138,13 +135,17 @@ catalogs:
   security-patches:
     ajv: 8.20.0
     brace-expansion: 5.0.12
+    cross-spawn: 7.1.2
     devalue: 5.9.3
     fast-uri: 3.1.9
     glob: 14.0.6
+    minimatch: 11.0.11
     moment: 2.31.0
     path-to-regexp: 8.4.2
     sharp: 0.35.5
+    tar: 8.1.5
     undici: 7.30.1
+    ws: 8.23.1
   security-patches-v6:
     path-to-regexp: 6.3.0
   test:
@@ -178,12 +179,14 @@ overrides:
   ajv@^8.0.0>fast-uri: catalog:security-patches
   astro@^7.0.0>devalue: catalog:security-patches
   astro@^7.0.0>sharp: catalog:security-patches
+  cross-spawn@^7.0.0: catalog:security-patches
   vite@^8.3.0: ^8.3.4
   js-yaml@^4.0.0: 4.3.2
   '@types/node': 22.18.0
   browserslist: 4.28.7
   lodash: 4.18.0
-  minimatch@^10.0.0: ^10.2.6
+  minimatch@^10.0.0: catalog:security-patches
+  minimatch@^11.0.0: catalog:security-patches
   minimatch@^11.0.0>brace-expansion: catalog:security-patches
   # Preserve the distinct major 6 and 8 APIs used by Vercel builders.
   path-to-regexp@6.1.0: catalog:security-patches-v6
@@ -198,7 +201,8 @@ overrides:
   shell-quote: catalog:dev
   postcss: ^8.5.23
   smol-toml: 1.9.0
-  tar: 7.5.22
+  tar: catalog:security-patches
+  ws@^8.0.0: catalog:security-patches
 
 packageExtensions:
   '@pnpm/manifest-utils@*':
