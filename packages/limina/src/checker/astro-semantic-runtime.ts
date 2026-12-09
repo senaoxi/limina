@@ -149,15 +149,27 @@ export function loadAstroSemanticRuntime(options: {
   assertTypeScriptRuntime(
     requireFromOwner(options.paths.check, runtimeModules)('typescript'),
   );
+  const adapter = resolveAstroSemanticAdapter(options.versions);
   const coreDirectory = path.join(
     path.dirname(options.paths.languageServer),
     'dist/core',
   );
-  assertRuntime({
-    label: 'LS-owned @astrojs/compiler/sync',
-    properties: ['convertToTSX'],
-    value: requireFromLanguageServer('@astrojs/compiler/sync'),
-  });
+  if (
+    adapter.kind === 'supported' &&
+    adapter.family === 'astro-7-check-0.9-astro2tsx'
+  ) {
+    assertRuntime({
+      label: 'LS-owned @astrojs/astro2tsx',
+      properties: ['convertToTsx'],
+      value: requireFromLanguageServer('@astrojs/astro2tsx'),
+    });
+  } else {
+    assertRuntime({
+      label: 'LS-owned @astrojs/compiler/sync',
+      properties: ['convertToTSX'],
+      value: requireFromLanguageServer('@astrojs/compiler/sync'),
+    });
+  }
   const astroCore = assertRuntime<AstroLanguageServerCoreRuntime>({
     label: '@astrojs/language-server core',
     properties: ['addAstroTypes', 'getAstroLanguagePlugin'],
@@ -202,7 +214,7 @@ export function loadAstroSemanticRuntime(options: {
     defaultTypeScriptReadFiles.set(tsModule.sys, tsModule.sys.readFile);
   return {
     runtimeModules,
-    adapter: resolveAstroSemanticAdapter(options.versions),
+    adapter,
     astroCore: {
       ...astroCore,
       getAstroLanguagePlugin: () => astroPlugin,

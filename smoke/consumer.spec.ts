@@ -124,6 +124,7 @@ function assertInstalledManifest(
     ]) {
       expect(section?.['oxc-parser']).toBeUndefined();
       expect(section?.['@astrojs/compiler']).toBeUndefined();
+      expect(section?.['@astrojs/astro2tsx']).toBeUndefined();
     }
     for (const section of [
       packageManifest.dependencies,
@@ -281,6 +282,90 @@ async function assertReleaseChecks(
   expect(invalidReleaseOutput).not.toContain('ReferenceError');
 }
 
+async function assertAstro217SemanticCheck(
+  fixture: ConsumerFixture,
+): Promise<void> {
+  const leafRequire = createRequire(
+    path.join(fixture.fixtureDir, 'app/package.json'),
+  );
+  const checkEntryPath = leafRequire.resolve('@astrojs/check');
+  const checkManifestPath = path.resolve(
+    path.dirname(checkEntryPath),
+    '../package.json',
+  );
+  const checkManifest = JSON.parse(
+    await readFile(checkManifestPath, 'utf8'),
+  ) as { version: string };
+  const checkRequire = createRequire(checkManifestPath);
+  const languageServerManifestPath = checkRequire.resolve(
+    '@astrojs/language-server/package.json',
+  );
+  const languageServerManifest = JSON.parse(
+    await readFile(languageServerManifestPath, 'utf8'),
+  ) as { dependencies?: Record<string, string>; version: string };
+  expect(checkManifest.version).toBe('0.9.12');
+  expect(languageServerManifest.version).toBe('2.17.3');
+  expect(
+    languageServerManifest.dependencies?.['@astrojs/astro2tsx'],
+  ).toBeDefined();
+  expect(
+    languageServerManifest.dependencies?.['@astrojs/compiler'],
+  ).toBeUndefined();
+
+  await writeFile(
+    path.join(fixture.fixtureDir, 'app/src/client.ts'),
+    'export const client = 1;\n',
+    'utf8',
+  );
+  await writeFile(
+    path.join(fixture.fixtureDir, 'app/src/Page.astro'),
+    [
+      '---',
+      "import { value } from './index.ts'",
+      '---',
+      '<h1>{value}</h1>',
+      "<script>import './client.ts';</script>",
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  const graphCheckResult = await runPnpm(
+    ['exec', 'limina', '--config', './limina.config.mjs', 'graph', 'check'],
+    { cwd: fixture.fixtureDir },
+  );
+  expect(graphCheckResult.stdout).toContain('limina graph passed');
+  const sourceCheckResult = await runPnpm(
+    ['exec', 'limina', '--config', './limina.config.mjs', 'source', 'check'],
+    { cwd: fixture.fixtureDir },
+  );
+  expect(sourceCheckResult.stdout).toContain('limina source passed');
+}
+
+async function runAstro217SmokeTest(): Promise<void> {
+  const manifest = assertDistributionArtifacts();
+  const packedDistribution = await packLiminaDistribution();
+  let fixture: ConsumerFixture | undefined;
+
+  try {
+    fixture = await createConsumerFixture({
+      astroSemanticFixture: true,
+      astroToolchain: {
+        checkVersion: '0.9.12',
+        overrides: {
+          '@astrojs/check>@astrojs/language-server': '2.17.3',
+        },
+        typeScriptVersion: '6.0.3',
+      },
+      manifest,
+      tarballPath: packedDistribution.tarballPath,
+    });
+    await assertAstro217SemanticCheck(fixture);
+  } finally {
+    await fixture?.cleanup();
+    await packedDistribution.cleanup();
+  }
+}
+
 describe('limina published package smoke', () => {
   it('checks the Astro semantic graph with the lowest supported check version and TypeScript 5', async () => {
     const manifest = assertDistributionArtifacts();
@@ -345,6 +430,11 @@ describe('limina published package smoke', () => {
       await packedDistribution.cleanup();
     }
   });
+
+  it(
+    'checks the Astro semantic graph with @astrojs/language-server 2.17.x and @astrojs/astro2tsx',
+    runAstro217SmokeTest,
+  );
 
   it('installs the packed package and exercises the public CLI surface', async () => {
     const manifest = assertDistributionArtifacts();

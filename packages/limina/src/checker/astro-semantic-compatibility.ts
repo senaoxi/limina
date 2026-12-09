@@ -6,6 +6,7 @@ import {
 } from '../dependency-contract';
 import type {
   AstroSemanticAdapter,
+  AstroSemanticAdapterFamily,
   AstroSemanticVersionTuple,
 } from './astro-semantic-types';
 
@@ -13,16 +14,15 @@ const ASTRO_RANGE = '>=7.0.0 <8.0.0';
 const CHECK_CONTRACT = externalCheckerDependencyContracts['@astrojs/check'];
 const TYPESCRIPT_CONTRACT = liminaRuntimeDependencyContracts.typescript;
 
-function isMatchesExactSemanticTuple(
+function resolveTransformFamily(
   tuple: AstroSemanticVersionTuple,
-): boolean {
-  return [
-    tuple.languageServer === '2.16.13',
-    tuple.compiler === '2.13.1',
-    tuple.languageCore === '2.4.28',
-    tuple.volarKit === '2.4.28',
-    tuple.volarTypeScript === '2.4.28',
-  ].every(Boolean);
+): AstroSemanticAdapterFamily | null {
+  if (tuple.compiler !== undefined && tuple.astro2tsx === undefined) {
+    return 'astro-7-check-0.9';
+  }
+  return tuple.astro2tsx !== undefined && tuple.compiler === undefined
+    ? 'astro-7-check-0.9-astro2tsx'
+    : null;
 }
 
 function isMatchesVersionRanges(tuple: AstroSemanticVersionTuple): boolean {
@@ -55,7 +55,12 @@ export function formatAstroSemanticVersionTuple(
     `astro ${tuple.astro}`,
     `@astrojs/check ${tuple.check}`,
     `@astrojs/language-server ${tuple.languageServer}`,
-    `@astrojs/compiler ${tuple.compiler}`,
+    ...(tuple.compiler === undefined
+      ? []
+      : [`@astrojs/compiler ${tuple.compiler}`]),
+    ...(tuple.astro2tsx === undefined
+      ? []
+      : [`@astrojs/astro2tsx ${tuple.astro2tsx}`]),
     `@volar/language-core ${tuple.languageCore}`,
     `@volar/kit ${tuple.volarKit}`,
     `@volar/typescript ${tuple.volarTypeScript}`,
@@ -70,9 +75,10 @@ export function formatAstroSemanticVersionTuple(
 export function resolveAstroSemanticAdapter(
   tuple: AstroSemanticVersionTuple,
 ): AstroSemanticAdapter {
-  if (isMatchesExactSemanticTuple(tuple) && isMatchesVersionRanges(tuple)) {
-    return { family: 'astro-7-check-0.9', kind: 'supported' };
-  }
+  const family = isMatchesVersionRanges(tuple)
+    ? resolveTransformFamily(tuple)
+    : null;
+  if (family !== null) return { family, kind: 'supported' };
   return {
     kind: 'unsupported',
     reason: `Unsupported Astro semantic toolchain: ${formatAstroSemanticVersionTuple(tuple)}.`,

@@ -145,18 +145,18 @@ function tsconfig(types: string[] = []): string {
 }
 
 describe('Vue resource type evidence', () => {
-  it('accepts only the approved version tuple', () => {
+  it('accepts supported vue-tsc and TypeScript peer versions regardless of indirect dependency versions', () => {
     expect(
-      ['2.4.10', '2.4.11', '2.4.14', '2.4.28', '2.4.29'].map(
+      ['2.4.10', '2.4.11', '2.4.14', '2.4.28', '2.4.29', '2.5.0'].map(
         (volarTypeScript) =>
           isSupportedVueTypeEvidenceVersionTuple({
-            languageCore: '2.2.0',
+            languageCore: '2.2.12',
             typeScript: '5.4.5',
             volarTypeScript,
             vueTsc: '2.2.0',
           }),
       ),
-    ).toEqual([false, true, true, true, false]);
+    ).toEqual([true, true, true, true, true, true]);
     expect(
       isSupportedVueTypeEvidenceVersionTuple({
         languageCore: '2.2.12',
@@ -175,12 +175,12 @@ describe('Vue resource type evidence', () => {
     ).toBe(true);
     expect(
       isSupportedVueTypeEvidenceVersionTuple({
-        languageCore: '3.2.4',
+        languageCore: '3.2.5',
         typeScript: '6.0.3',
-        volarTypeScript: '2.4.28',
+        volarTypeScript: '2.4.33',
         vueTsc: '3.2.4',
       }),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       isSupportedVueTypeEvidenceVersionTuple({
         languageCore: '2.1.2',

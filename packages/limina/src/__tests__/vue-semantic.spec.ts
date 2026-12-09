@@ -635,12 +635,21 @@ describe('Vue semantic architecture', () => {
     expectUnsupportedVueToolchainMessage(thrown);
   });
 
-  it('reports an incompatible version tuple as one vue-tsc toolchain failure', () => {
+  it('gates only direct peer versions and reports an incompatible vue-tsc peer tuple as one failure', () => {
+    expect(
+      resolveVueSemanticAdapter({
+        languageCore: '3.2.5',
+        typeScript: '6.0.3',
+        volarTypeScript: '2.4.31',
+        vueTsc: '3.2.4',
+      }),
+    ).toEqual({ family: 'vue-tsc-3.2', kind: 'supported' });
+
     const tuple = {
-      languageCore: '3.2.4',
+      languageCore: '3.2.5',
       typeScript: '6.0.3',
-      volarTypeScript: '2.4.26',
-      vueTsc: '3.2.4',
+      volarTypeScript: '2.4.27',
+      vueTsc: '3.2.5',
     };
 
     expect(resolveVueSemanticAdapter(tuple).kind).toBe('unsupported');
@@ -649,7 +658,7 @@ describe('Vue semantic architecture', () => {
       tuple,
     });
     expectUnsupportedVueToolchainMessage(error);
-    expect(String(error)).toContain('@volar/typescript 2.4.26');
+    expect(String(error)).toContain('vue-tsc 3.2.5');
   });
 
   it('uses one overlay-aware identity for profiles and Program options', async () => {
