@@ -39,20 +39,28 @@ Publish(w) == /\ lease = w /\ (writer[w].phase = "blocks" \/ (writer[w].phase="l
                  IN /\ disk' = IF ok THEN Packet(w,writer[w].seen,TRUE,TRUE,TRUE) ELSE disk
                     /\ lastCommit' = IF ok THEN [did |-> TRUE, base |-> writer[w].base, before |-> disk.id,
                          seen |-> writer[w].seen, at |-> input, backed |-> w \in blocks] ELSE lastCommit
-                    /\ writer' = [writer EXCEPT ![w].phase = IF ok THEN "committed" ELSE "closed"]
-                    /\ lease' = IF ok THEN w ELSE 0
-              /\ UNCHANGED <<input,blocks,reader,candidate,adopted>>
+                    /\ writer' = [writer EXCEPT ![w].phase = IF ok THEN "committed" ELSE "aborting"]
+              /\ UNCHANGED <<input,blocks,lease,reader,candidate,adopted>>
 \* One unlink at a time under the publishing lease. Old orphans may also be
 \* kept (grace period or failed cleanup). The active payload is never eligible.
 Sweep(w,b) == /\ lease=w /\ writer[w].phase="committed" /\ b \in blocks
               /\ (b # RecentOrphan \/ Fault="ignore-grace")
               /\ (b # disk.id \/ Fault="sweep-active") /\ blocks'=blocks \ {b}
               /\ UNCHANGED <<input,disk,lease,writer,reader,candidate,adopted,lastCommit>>
-Release(w) == /\ lease=w /\ writer[w].phase="committed" /\ lease'=0
+Release(w) == /\ lease=w /\ writer[w].phase \in {"committed","rolled-back"} /\ lease'=0
               /\ writer'=[writer EXCEPT ![w].phase="closed"]
               /\ UNCHANGED <<input,disk,blocks,reader,candidate,adopted,lastCommit>>
-Abandon(w) == /\ lease = w /\ writer[w].phase \in {"lease","blocks"} /\ lease' = 0 /\ writer' = [writer EXCEPT ![w].phase = "closed"]
-              /\ UNCHANGED <<input,disk,blocks,reader,candidate,adopted,lastCommit>>
+Abandon(w) == /\ lease=w /\ writer[w].phase \in {"lease","blocks"}
+              /\ writer'=[writer EXCEPT ![w].phase="aborting"]
+              /\ UNCHANGED <<input,disk,blocks,lease,reader,candidate,adopted,lastCommit>>
+\* A failed attempt may have reused an active block, but only new paths are
+\* owned by its best-effort rollback. The writer keeps the lease until cleanup.
+Rollback(w,cleaned) == /\ lease=w /\ writer[w].phase="aborting"
+                       /\ LET owned == IF Fault="rollback-reused" /\ w \in blocks
+                                       THEN {w,disk.id} ELSE {w}
+                          IN blocks'=IF cleaned THEN blocks \ owned ELSE blocks
+                       /\ writer'=[writer EXCEPT ![w].phase="rolled-back"]
+                       /\ UNCHANGED <<input,disk,lease,reader,candidate,adopted,lastCommit>>
 ReadIndex == /\ reader="new" /\ candidate'=disk /\ reader'="index"
              /\ UNCHANGED <<input,disk,blocks,lease,writer,adopted,lastCommit>>
 ReadBlocks == /\ reader="index"
@@ -79,7 +87,10 @@ ReplayRuntime(qualified) == /\ reader="runtime"
                             /\ UNCHANGED <<input,disk,blocks,lease,writer,candidate,lastCommit>>
 Finish == /\ reader \in {"hit","cold","done"} /\ \A w \in Ids : writer[w].phase = "closed"
           /\ UNCHANGED vars
-Next == Drift \/ ReadIndex \/ ReadBlocks \/ ReplayConfig \/ Reopen \/ (\E q \in BOOLEAN : ReplayRuntime(q)) \/ Finish \/ (\E w \in Ids : Open(w) \/ Retry(w) \/ Acquire(w) \/ Stage(w) \/ Publish(w) \/ (\E b \in blocks : Sweep(w,b)) \/ Release(w) \/ Abandon(w))
+Next == Drift \/ ReadIndex \/ ReadBlocks \/ ReplayConfig \/ Reopen \/ (\E q \in BOOLEAN : ReplayRuntime(q)) \/ Finish
+        \/ (\E w \in Ids : Open(w) \/ Retry(w) \/ Acquire(w) \/ Stage(w) \/ Publish(w)
+                         \/ (\E b \in blocks : Sweep(w,b)) \/ Release(w) \/ Abandon(w)
+                         \/ (\E cleaned \in BOOLEAN : Rollback(w,cleaned)))
 Spec == Init /\ [][Next]_vars
 Qualified(obs) == ScopeSelected /\ obs.backed /\ obs.data.content = obs.at /\ Policy \in {"write","readonly"}
 CurrentAdoption == LET obs == adopted.semantic IN ~obs.hit \/ (Qualified(obs) /\ obs.data.context /\ obs.data.inventory)
@@ -87,7 +98,7 @@ CurrentConfigAdoption == LET obs == adopted.config IN ~obs.hit \/ (Qualified(obs
 PhysicalCAS == ~lastCommit.did \/ lastCommit.base = lastCommit.before
 CurrentCommit == ~lastCommit.did \/ (lastCommit.seen = lastCommit.at /\ ~Scoped /\ Policy \in {"write","force"})
 IndexLast == ~lastCommit.did \/ lastCommit.backed
-ActiveBlockSurvives == ~lastCommit.did \/ ~lastCommit.backed \/ disk.id \in blocks
+ActiveBlockSurvives == (~lastCommit.did \/ lastCommit.backed) => disk.id \in blocks
 RecentBlockSurvives == RecentOrphan \in blocks
 RuntimeAdoption == ~adopted.runtimeHit \/ (ScopeSelected /\ adopted.runtimeQualified)
 NoScopedHit == ~(Scoped /\ adopted.semantic.hit)

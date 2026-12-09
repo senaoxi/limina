@@ -30,34 +30,39 @@
     "packages/limina/src/core/analysis-cache/epoch-inputs.ts": "publish()",
     "packages/limina/src/core/analysis-cache/execution-inputs.ts": "graphExecutionInputScope",
     "packages/limina/src/core/build-graph/types.ts": "ObservedCheckerSelection",
-    "packages/limina/src/__tests__/typecheck.spec.ts": "changed source inputs in the current Svelte consumer generation"
+    "packages/limina/src/__tests__/typecheck.spec.ts": "changed source inputs in the current Svelte consumer generation",
+    "packages/limina/src/core/build-graph/candidate-completeness-seal.ts": "isExecutionComplete",
+    "packages/limina/src/__tests__/active-completeness.spec.ts": "rechecks output compilation evidence before issuing a new execution permit"
   },
   "stateVariables": {
     "view": "Manager/provider/graph/input identity changes abstracted to a version.",
     "pc": "Each target has its own next stage; completed effects are historical.",
     "held": "One live target/stage permit, releases on callback return.",
     "effect": "Most recent protected effect, its basis and identity at the boundary.",
-    "membership,observed,graphInputs": "Live include-set version, original ownership observation and its handoff into complete graph input collection."
+    "membership,observed,graphInputs": "Live include-set version, original ownership observation and its handoff into complete graph input collection.",
+    "evidenceReady": "Qualification of the selected compilation scope. The independent target keeps its own receipts."
   },
   "initialState": "Ownership discovery has not yet captured the include set. Two targets start at mutation without a permit.",
   "actions": {
     "Issue": "packages/limina/src/typecheck/admission/execution-admission.ts::withAuthorizedTarget",
     "Release": "packages/limina/src/typecheck/admission/execution-admission.ts::withExecutionPermit",
-    "Consume": "packages/limina/src/typecheck/checker/managed-execution.ts::assertPermit",
+    "Consume": "packages/limina/src/typecheck/admission/execution-admission.ts::await this.#check(target, true)",
     "Finish": "packages/limina/src/typecheck/checker/managed-execution.ts::return launched.state",
     "Refresh": "packages/limina/src/typecheck/admission/input-coordinator.ts::#handoff",
     "ObserveOwnership": "packages/limina/src/core/facts/ownership.ts::inputs.collect",
     "PrepareGraph": "packages/limina/src/core/build-graph/prepare.ts::precomputedCheckerSelection?.inputs.publish()",
-    "ChangeMembership": "packages/limina/src/__tests__/typecheck.spec.ts::changed source inputs in the current Svelte consumer generation"
+    "ChangeMembership": "packages/limina/src/__tests__/typecheck.spec.ts::changed source inputs in the current Svelte consumer generation",
+    "LoseEvidence": "packages/limina/integration/formal/managed-cache.mjs::analysis.nativeEvidence = remaining"
   },
-  "assumptions": "Two-edge chain, applying the middle source label denies its provider edge. The independent target has no such label. Output-copy is a distinct output stage. The model trusts view identity. Concrete Svelte producer inputs and closure bindings are observed by the producer receipt regression. Full graph preparation can reuse finalized Core ownership. Framework closure inputs come from the governed source config. The membership profile isolates one relevant source-discovery input for the selected launch. It changes at most once, outside a live permit, while the execution view stays the same. Filesystem changes after the last validation and the physical spawn race are outside this property.",
+  "assumptions": "Two-edge chain, applying the middle source label denies its provider edge. The independent target has no such label. Output-copy is a distinct output stage. The model trusts view identity. Concrete Svelte producer inputs and closure bindings are observed by the producer receipt regression. Full graph preparation can reuse finalized Core ownership. Framework closure inputs come from the governed source config. The membership profile isolates one relevant source-discovery input for the selected launch. It changes at most once, outside a live permit, while the execution view stays the same. Filesystem changes after the last validation and the physical spawn race are outside this property. The active workflow separately checks compilation receipts at permit issue and consumption. The compilation profile allows the selected launch scope to lose an observed receipt before it consumes the permit. The oracle supplies scope qualification; page validation and auxiliary materialization are outside the model.",
   "safety": {
     "DeniedHasNoEffect": "No effect of a forbidden target at the event view.",
     "ScopedEffect": "Issued identity and stage match the actual effect.",
     "NoIndependentCompletion": "Reachability control for independent completion despite refusal.",
     "NoLateCopyRefusal": "Reachability control for refusing copy after legal launch.",
     "CurrentDiscoveryAtLaunch": "A selected launch uses the original discovery membership when the graph consumes precomputed ownership.",
-    "NoSameViewRefusal": "Reachability control for a refusal due to changed membership within the same view."
+    "NoSameViewRefusal": "Reachability control for a refusal due to changed membership within the same view.",
+    "CurrentCompilationEvidence": "A protected effect uses currently qualified compilation evidence for its own scope."
   },
   "liveness": "None: no caller or external-process completion guarantee.",
   "fairness": "None; terminal stuttering represents quiescence only.",
@@ -121,18 +126,26 @@
     "cover-same-view-refusal.cfg": {
       "breaks": ["NoSameViewRefusal"],
       "stable": false
+    },
+    "scoped-compilation.cfg": {
+      "breaks": [],
+      "stable": true
+    },
+    "mutation-skip-compilation-recheck.cfg": {
+      "breaks": ["CurrentCompilationEvidence"],
+      "stable": true
     }
   },
   "bounds": {
     "maxStates": 100000,
-    "dimensions": "2 targets, 1 intermediate, 1 provider, 1–2 view changes, one callback at a time. One source include-set observation, one subsequent complete graph and at most one membership edit.",
+    "dimensions": "2 targets, 1 intermediate, 1 provider, 1–2 view changes, one callback at a time. One source include-set observation, one subsequent complete graph and at most one membership edit. One selected compilation scope can lose evidence in the compilation profile.",
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
-  "counterexamples": "Mutants model stale admission or wrong effects. The implementation replay checks that a missing on-disk reference is repaired before admission. Cover profiles intentionally negate observable legal states.",
-  "empiricalVerification": "Run evidence/managed-cache/replay.mjs; execution-admission, execution-input-handoff and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner.",
+  "counterexamples": "Mutants model stale admission or wrong effects. The implementation replay checks that a missing on-disk reference is repaired before admission. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence.",
+  "empiricalVerification": "Run evidence/managed-cache/replay.mjs; execution-admission, execution-input-handoff and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target. Rechecking a live permit is distinct from refusing to issue a new one.",
   "driftReview": {
-    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
-    "sourceHash": "4c0e3a31cb779fad971b815abf71c7e9e863a2a39ef173545a1dfde27fe88718",
-    "modelHash": "76409b5ce9974557d1c0a75e675640f8042afa4a6181bbbc8e316c8e9c40cca0"
+    "baseline": "0c28927951e694ff53bbfcba788fd68188f38dd3",
+    "sourceHash": "d523d6d5ea2f5385e4212de26b3db03c86826f11e59b72f335b888d6f25f76d4",
+    "modelHash": "2b408d891f13109379223919c1dc139f3fc74f9faa88270ab6b843013b94a283"
   }
 }

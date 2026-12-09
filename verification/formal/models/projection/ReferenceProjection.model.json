@@ -12,7 +12,10 @@
     "pnpm-workspace.yaml": "typescript:",
     "packages/limina/src/core/build-graph.ts": "precomputedCheckerSelection",
     "packages/limina/src/core/facts/ownership.ts": "getOwnershipProjection",
-    "packages/limina/src/core/build-graph/generated-manifest-binding.ts": "assertGeneratedManifestBinding"
+    "packages/limina/src/core/build-graph/generated-manifest-binding.ts": "assertGeneratedManifestBinding",
+    "packages/limina/src/core/typescript-semantic/native-module-impact.ts": "isGovernedTarget",
+    "packages/limina/src/core/build-graph/topology-manifest.ts": "retainStagedTopology",
+    "packages/limina/src/__tests__/external-library-checker-qualification.spec.ts": "generates declaration-provider references for governed targets"
   },
   "stateVariables": {
     "shape": "Input family of staged config bytes, including malformed writes.",
@@ -21,11 +24,11 @@
   },
   "initialState": "Prepared graph; independently required A, B and output O.",
   "actions": {
-    "Stage": "packages/limina/src/core/build-graph/finish-prepared-graph.ts::validateStagedReferences",
+    "Stage": "packages/limina/src/core/build-graph/finish-prepared-graph.ts::await writeGeneratedGraphConfigs",
     "Validate": "packages/limina/src/core/build-graph/reference-validation.ts::validateReferences",
     "Finish": "packages/limina/src/core/build-graph/reference-validation.ts::state: diagnostics.length"
   },
-  "assumptions": "Each path binds one distinct managed config. Physical paths/compiler options not modeled. A check projection may reference a different checker; inbound check edges from declaration roots are not legal. The input is the staged full graph. A separately obtained ownership result does not grant admission. Config identity collisions and denied versus unavailable diagnostics have implementation tests.",
+  "assumptions": "Each path binds one distinct managed config. Physical paths/compiler options not modeled. A check projection may reference a different checker; inbound check edges from declaration roots are not legal. The input is the staged full graph. A separately obtained ownership result does not grant admission. Config identity collisions and denied versus unavailable diagnostics have implementation tests. Required projections are supplied by ownership and governed sources. The new upstream obligation for governed external-library imports changes these inputs. The model starts after inference and excludes evidence-seal verification and the persisted topology manifest.",
   "safety": {
     "Sound": "Malformed shapes cannot pass.",
     "CompleteControls": "Shared DAG and outbound check exceptions must pass."
@@ -64,10 +67,10 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "A self-consistent omission is still missing if required by source; scheduling can conceal the loss only in a mutant.",
-  "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files.",
+  "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files. Run external-library-checker-qualification.spec.ts for physical governed targets reached through node_modules or an escaping path and their generated references and cycle diagnostics.",
   "driftReview": {
-    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
-    "sourceHash": "4aff43a947b28d9217c0fd1e060a9e73bdbe8ed096750fd5bf958d1b052b87d0",
+    "baseline": "0c28927951e694ff53bbfcba788fd68188f38dd3",
+    "sourceHash": "dcc870422aeb52f93ff3facab10017e0f3a66d6a138ee35542f495624c2c6400",
     "modelHash": "fb529d0545c965a5ed9c82ae9df4ec8695e076430625fe99fab18e3f5e7c6283"
   }
 }

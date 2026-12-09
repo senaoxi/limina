@@ -19,10 +19,13 @@ import {
   writeStoredAnalysisSnapshot,
 } from '../../src/__tests__/helpers/analysis-snapshot.ts';
 import { loadConfig } from '../../src/config/loader.ts';
+import { nativeAnalysisContexts } from '../../src/core/build-graph/native-analysis-payload.ts';
 import { AnalysisCacheStore } from '../../src/preflight/analysis-cache-store.ts';
 import { LiminaPreflightManager } from '../../src/preflight/manager.ts';
+import { ExecutionAdmission } from '../../src/typecheck/admission/execution-admission.ts';
 import { executeCheckerBuildTargets } from '../../src/typecheck/checker/build-execution.ts';
 import { createCheckerTarget } from '../../src/typecheck/targets.ts';
+import { workflowMode } from '../../src/utils/workflow-mode.ts';
 
 // A fresh caller-owned directory keeps even failed replays inspectable.
 assert.ok(process.argv[2], 'provide a new output directory');
@@ -30,6 +33,48 @@ mkdirSync(process.argv[2]);
 const out = realpathSync.native(process.argv[2]);
 const temporary = mkdtempSync(path.join(tmpdir(), 'limina-bridge-'));
 const fixture = realpathSync.native(temporary);
+
+async function replayPermitAfterEvidenceLoss(manager, graph, target) {
+  const admission = new ExecutionAdmission(manager, graph, [target]);
+  const analysis = graph.dependencyAnalysis;
+  const issuedEvidence = analysis.nativeEvidence;
+  const remaining = issuedEvidence.filter((entry) =>
+    nativeAnalysisContexts(entry).every(
+      (context) => context.inputs.config !== target.sourceConfigPath,
+    ),
+  );
+  assert.ok(
+    remaining.length < issuedEvidence.length,
+    'selected source evidence must be present',
+  );
+  let wasIssued = false;
+  let didLaunch = false;
+  try {
+    const verdict = await admission.withAuthorizedTarget(
+      target,
+      'launch',
+      async (permit) => {
+        wasIssued = true;
+        analysis.nativeEvidence = remaining;
+        await admission.assertPermit(permit, target, 'launch');
+        didLaunch = true;
+      },
+    );
+    assert.equal(wasIssued, true);
+    assert.equal(didLaunch, false);
+    assert.equal(verdict.state, 'refused');
+    assert.equal(verdict.rejection.decision, 'unavailable');
+    assert.match(verdict.rejection.diagnostics[0].message, /compilation/iu);
+    return {
+      issued: wasIssued,
+      launched: didLaunch,
+      decision: verdict.rejection.decision,
+    };
+  } finally {
+    analysis.nativeEvidence = issuedEvidence;
+  }
+}
+
 async function replay() {
   cpSync(
     new URL(
@@ -48,7 +93,10 @@ async function replay() {
   // The fixture config is plain ESM; avoid involving a TypeScript config loader in the cache oracle.
   renameSync(file('limina.config.mts'), file('limina.config.mjs'));
   const reports = [];
-  async function launch(label, cacheBlockReadFilter) {
+  async function launch(
+    label,
+    { cacheBlockReadFilter, shouldReplayPermit } = {},
+  ) {
     const config = await loadConfig({ configPath: file('limina.config.mjs') });
     const events = [];
     const manager = new LiminaPreflightManager({
@@ -81,6 +129,10 @@ async function replay() {
         projectRootDir: fixture,
         sourceConfigPath: portable(name),
       });
+      const permitReplay =
+        shouldReplayPermit && workflowMode() === 'active'
+          ? await replayPermitAfterEvidenceLoss(manager, graph, target)
+          : undefined;
       const launched = [];
       const result = await executeCheckerBuildTargets({
         allCheckers: graph.checkers,
@@ -118,6 +170,7 @@ async function replay() {
         restoredContexts: metric('restoredContexts'),
         semanticPrograms: metric('semanticPrograms'),
         launched,
+        permitReplay,
         failures: result.failedTargets.map((t) => ({
           stage: t.admission?.stage,
           decision: t.admission?.decision,
@@ -148,12 +201,14 @@ async function replay() {
       (context) => context.project.configPath,
     ),
   );
-  const { record: included } = await launch('included-scopes', { scopes });
+  const { record: included } = await launch('included-scopes', {
+    cacheBlockReadFilter: { scopes },
+  });
   assert.ok(included.restoredContexts > 0);
   assert.equal(included.semanticPrograms, 0);
   assert.deepEqual(readFileSync(index), fullIndex);
   const { record: excluded } = await launch('excluded-scopes', {
-    scopes: new Set(),
+    cacheBlockReadFilter: { scopes: new Set() },
   });
   assert.equal(excluded.restoredContexts, 0);
   assert.ok(excluded.semanticPrograms > 0);
@@ -212,13 +267,15 @@ async function replay() {
   const config = JSON.parse(readFileSync(leafFile, 'utf8'));
   config.liminaOptions.graphRules = [];
   writeFileSync(leafFile, JSON.stringify(config));
-  const { record: allowed } = await launch('unselected-label');
+  const { record: allowed } = await launch('unselected-label', {
+    shouldReplayPermit: true,
+  });
   assert.equal(allowed.launched.length, 1);
   assert.deepEqual(allowed.failures, []);
   const beforeChange = readFileSync(index);
   appendFileSync(source, '\nexport const changed = 1;\n');
   const { record: partial } = await launch('changed-input-scoped', {
-    scopes: new Set(),
+    cacheBlockReadFilter: { scopes: new Set() },
   });
   assert.ok(partial.semanticPrograms > 0);
   assert.equal(partial.launched.length, 1);

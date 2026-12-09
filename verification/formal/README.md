@@ -7,25 +7,23 @@ From the repository root with a supported Node and Java, use an existing copy of
 ```sh
 RUN=$(mktemp -d)
 node verification/formal/run.mjs --check-map
-node verification/formal/run.mjs --suite pilot --out "$RUN/pilot"
 node verification/formal/evidence/runner/replay.mjs "$RUN/runner-controls"
-node verification/formal/run.mjs --suite phase1 --out "$RUN/phase1"
 node --import tsx verification/formal/evidence/managed-cache/replay.mjs "$RUN/bridge"
 node --import tsx verification/formal/evidence/epoch/replay.mjs "$RUN/epoch"
-node verification/formal/run.mjs --suite graph-ownership --out "$RUN/relations"
+node verification/formal/run.mjs --suite all --out "$RUN/all"
 ```
 
 The output path itself must **not** exist. Use `--suite admission` or `cache` for one domain, `all` for every profile, or `stable` for the small observation set. To reproduce a particular trace, e.g. `--suite admission --profile admission/mutation-old-graph.cfg --out "$RUN/stale-graph"`. The runner controls use a disposable copy with a bad JAR, changed verdict expectations, a forced deadline and an upstream source edit. Exit zero for a suite means every selected profile matched its declared verdict, including expected counterexamples. An unexpected pass, different violation, missing tool, unreviewed mapping, budget overrun or incomplete search fails the command.
 
-| Model                                                                    | Question and boundary                                                                                                                                                                                          |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [ReceiptSlot](models/receipt/ReceiptSlot.model.json)                     | Can late completion adopt or clear another slot’s receipt across command advances and same-command handoffs? Does not revoke what was returned to the historical caller.                                       |
-| [EpochValidation](models/epoch/EpochValidation.model.json)               | Can internal analysis return a detached epoch after the asynchronous check? Includes a known boundary and a proposed, model-only guard.                                                                        |
-| [ManagedAdmission](models/admission/ManagedAdmission.model.json)         | Can an old graph, wrong stage or wrong target authorize a protected effect? The oracle knows which source selected the deny policy. Independent progress and a later copy refusal have reachability witnesses. |
-| [AnalysisPublication](models/publication/AnalysisPublication.model.json) | Can an analysis retry run a command twice, or publish after input drift? Its supplied saved qualification is not evidence of correct decoding.                                                                 |
-| [CacheReopen](models/cache/CacheReopen.model.json)                       | Can cooperating writers replace newer bytes or a reader accept unqualified facts? Checks parsed config, semantic and runtime receipts, scope filters, index replacement and leased block reclamation.          |
-| [ReferenceProjection](models/projection/ReferenceProjection.model.json)  | Does a serialized small graph cover independently required leaves, bind targets and preserve exact checker rules? No compiler or path-resolution oracle.                                                       |
-| [OwnershipFreeze](models/ownership/OwnershipFreeze.model.json)           | Does ownership return with a workspace source boundary before graph preparation, and preserve frozen source and companion authority through execution coloring?                                                |
+| Model                                                                    | Question and boundary                                                                                                                                                                                              |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [ReceiptSlot](models/receipt/ReceiptSlot.model.json)                     | Can late completion adopt or clear another slot’s receipt across command advances and same-command handoffs? Does not revoke what was returned to the historical caller.                                           |
+| [EpochValidation](models/epoch/EpochValidation.model.json)               | Can internal analysis return an epoch replaced during validation? The current profile checks the final identity guard and the mutation recovers the historical counterexample.                                     |
+| [ManagedAdmission](models/admission/ManagedAdmission.model.json)         | Can an old graph, wrong scope or lost compilation receipt authorize a protected effect? The oracle knows which source selected the deny policy. Independent progress and late refusal have reachability witnesses. |
+| [AnalysisPublication](models/publication/AnalysisPublication.model.json) | Can an analysis retry run a command twice, or can a retired writer publish after the final await? Saved qualification is supplied by the caller.                                                                   |
+| [CacheReopen](models/cache/CacheReopen.model.json)                       | Can cooperating writers replace newer bytes, rollback delete an active block, or a reader accept unqualified facts? Includes scoped restore and leased block reclamation.                                          |
+| [ReferenceProjection](models/projection/ReferenceProjection.model.json)  | Does a serialized small graph cover independently required leaves, bind targets and preserve exact checker rules? No compiler or path-resolution oracle.                                                           |
+| [OwnershipFreeze](models/ownership/OwnershipFreeze.model.json)           | Does ownership return with current source work and a workspace source boundary, and preserve frozen source and companion authority through execution coloring?                                                     |
 
 ReceiptSlot, EpochValidation and AnalysisPublication are retained preflight experiment modules. Their historical source baseline is `6fe3edaa1305b7d4fcedb7e4dd4ff4f0d94efeac`; the per-model contract identifies the actual reviewed product revision. The restore and two-writer protocol deliberately lives outside the historical publication module. No model claims liveness or uses fairness. A terminal self-loop represents intentional quiescence; a no-deadlock verdict alone does not establish eventual completion. One reader, a bounded number of writers/replans, and finite graph shapes exclude other schedules.
 
