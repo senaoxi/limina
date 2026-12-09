@@ -1902,6 +1902,32 @@ describe('runProofCheck dts config semantics', () => {
     );
   });
 
+  it('allows a single named local config alongside a multi-project solution tsconfig.json', async () => {
+    await withFixture(
+      createPassingFiles({
+        'scripts/build.ts': 'export const built = true;\n',
+        'tsconfig.json': solutionConfig([
+          './tsconfig.root.json',
+          './packages/pkg/tsconfig.json',
+        ]),
+        'tsconfig.root.json': tsConfig(['scripts/**/*.ts'], {
+          withLib: false,
+        }),
+      }),
+      async (fixture) => {
+        const result = await collectTypedProofFindings(fixture.config);
+        const layoutFindings = result.findings.filter(
+          (finding) =>
+            finding.code ===
+            LIMINA_CHECK_ISSUE_CODES.proofDefaultTsconfigInvalid,
+        );
+
+        expect(layoutFindings).toEqual([]);
+        expect(result.passed).toBe(true);
+      },
+    );
+  });
+
   it('rejects incompatible declared constraints across nested solutions', async () => {
     await withFixture(
       {
