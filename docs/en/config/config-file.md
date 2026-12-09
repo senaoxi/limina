@@ -24,7 +24,7 @@ An exported `{}` schedules all five default tasks with default inputs and polici
 
 - `graph` requires `rules`. Use `rules: {}` when there are no additional rules.
 - `proof` requires `allowlist`. Use `allowlist: []` when there are no exceptions.
-- `source` requires at least one of `knip`, `declarations`, or `importAuthority`. `declarations` requires `ambient`, and `importAuthority` requires `allow`; their empty forms are `ambient: []` and `allow: {}`. The object form of `knip` requires `root` or `workspaces`.
+- `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
 
 The `graph`, `source`, and `proof` domains and their nested fields do not accept an explicit `undefined`. Omit a field when you want its default. Unknown fields, invalid types, and empty domains fail at loading. Checks report paths, ownership, and coverage problems that require examining the workspace.
 

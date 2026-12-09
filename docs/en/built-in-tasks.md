@@ -181,7 +181,7 @@ Ordinary relative imports, including type imports, literal CommonJS calls and tr
 
 ### Bare Package Imports Need Authorization
 
-A bare import such as `import pMap from 'p-map'` needs to be explained by the `package.json` of the current source owner. Limina also supports limited additional authorization through `source.importAuthority.allow`: owner-keyed grants can allow matching imports to read selected dependency declarations from the workspace root manifest.
+A bare import such as `import pMap from 'p-map'` needs to be explained by the `package.json` of the current source owner. Host-provided runtime environment modules such as Node.js built-ins and unresolved protocol modules are exempted by default and can be customized with [`source.runtimeModules`](./config/source-checks.md#runtimemodules). Limina also supports limited additional authorization through `source.importAuthority.allow`: owner-keyed grants can allow matching imports to read selected dependency declarations from the workspace root manifest.
 
 Limit these grants to the source owners and imports that need them.
 

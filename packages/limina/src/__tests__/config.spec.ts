@@ -611,6 +611,107 @@ describe('loadConfig', () => {
     );
   });
 
+  it.each([
+    {
+      error: /source\.runtimeModules must be a string array/u,
+      name: 'non-array runtimeModules',
+      runtimeModules: 'vscode',
+    },
+    {
+      error: /source\.runtimeModules entries must be non-empty strings/u,
+      name: 'empty string entry',
+      runtimeModules: [''],
+    },
+    {
+      error: /source\.runtimeModules entries must be non-empty strings/u,
+      name: 'non-string entry',
+      runtimeModules: [123],
+    },
+    {
+      error: /source\.runtimeModules may contain "\.\.\." at most once/u,
+      name: 'duplicate default token',
+      runtimeModules: ['...', '...'],
+    },
+    {
+      error:
+        /source\.runtimeModules entries must use positive module specifier patterns/u,
+      name: 'negated pattern',
+      runtimeModules: ['!node:fs'],
+    },
+    {
+      error:
+        /source\.runtimeModules entries must be bare or protocol module specifier patterns/u,
+      name: 'relative path pattern',
+      runtimeModules: ['./local'],
+    },
+    {
+      error:
+        /source\.runtimeModules entries must be bare or protocol module specifier patterns/u,
+      name: 'package import pattern',
+      runtimeModules: ['#internal'],
+    },
+    {
+      error:
+        /source\.runtimeModules entries must be bare or protocol module specifier patterns/u,
+      name: 'absolute path pattern',
+      runtimeModules: ['/abs/module'],
+    },
+    {
+      error:
+        /source\.runtimeModules entries must be bare or protocol module specifier patterns/u,
+      name: 'URL specifier pattern',
+      runtimeModules: ['https://example.com/*'],
+    },
+    {
+      error:
+        /source\.runtimeModules entries must not use wildcard-only patterns that match all packages/u,
+      name: 'wildcard-only star',
+      runtimeModules: ['*'],
+    },
+    {
+      error:
+        /source\.runtimeModules entries must not use wildcard-only patterns that match all packages/u,
+      name: 'wildcard-only globstar',
+      runtimeModules: ['**/*'],
+    },
+  ])(
+    'rejects invalid source runtimeModules config: $name',
+    async ({ error, runtimeModules }) => {
+      await expectInvalidLoadedConfig(
+        `export default ${stringifyConfig({ source: { runtimeModules } })}`,
+        error,
+      );
+    },
+  );
+
+  it.each([
+    { name: 'explicit empty list', runtimeModules: [] },
+    { name: 'default token only', runtimeModules: ['...'] },
+    {
+      name: 'default token with exact and glob patterns',
+      runtimeModules: ['...', 'vscode', 'cloudflare:*', '@host/*'],
+    },
+    {
+      name: 'explicit protocol glob replacing defaults',
+      runtimeModules: ['node:*'],
+    },
+  ])(
+    'loads valid source runtimeModules config: $name',
+    async ({ runtimeModules }) => {
+      await withConfigWorkspace(
+        {
+          'limina.config.mjs': `export default ${stringifyConfig({
+            source: { runtimeModules },
+          })}`,
+        },
+        async (rootDirectory) => {
+          const config = await loadConfig({ cwd: rootDirectory });
+          expect(config.source?.runtimeModules).toEqual(runtimeModules);
+        },
+      );
+    },
+  );
+
   it('loads owner-keyed source import authority config', async () => {
     await withConfigWorkspace(
       {

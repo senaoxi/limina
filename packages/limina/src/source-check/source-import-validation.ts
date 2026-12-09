@@ -14,6 +14,7 @@ import { addImportRecordProblems } from './import-record-validation';
 import { addResourceModuleProblems } from './resource-module-findings';
 import type {
   CompiledImportAuthorityAllowRule,
+  CompiledRuntimeModuleRules,
   SourceProjectEntry,
 } from './source-types';
 
@@ -25,6 +26,7 @@ interface SourceImportOptions {
   pathIndex: WorkspaceRegionPathIndex;
   findings: SourceFinding[];
   rootPackage: WorkspacePackage | null;
+  runtimeModuleRules: CompiledRuntimeModuleRules;
   workspaceLookup: WorkspaceLookupIndex;
 }
 
@@ -65,6 +67,7 @@ function processCollectedImport(options: {
     resolvedFilePath:
       'resolvedFilePath' in collected ? collected.resolvedFilePath : null,
     rootPackage: base.rootPackage,
+    runtimeModuleRules: base.runtimeModuleRules,
     workspaceLookup: base.workspaceLookup,
   });
 }
