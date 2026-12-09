@@ -25,10 +25,10 @@
     "Begin": "packages/limina/src/preflight/analysis-cache.ts::epoch.epoch.run",
     "IdentityCheck": "packages/limina/src/preflight/analysis-cache.ts::epoch !== this.cache",
     "ReplaceEpoch": "packages/limina/src/preflight/analysis-cache.ts::refresh():",
-    "FinishValidation": "packages/limina/src/preflight/analysis-cache.ts::return result",
+    "FinishValidation": "packages/limina/src/preflight/analysis-cache.ts::epoch.inputs.assertStable();\n    this.#assertEpoch(epoch);\n    this.#analyzed = true;",
     "Stay": "packages/limina/src/preflight/analysis-cache.ts::return result"
   },
-  "assumptions": "One stable observation; replacement is possible only at the configured caller boundary. Graph and standalone Core analysis use the same controller attempt. The replay calls the controller directly, with stable input and publication disabled.",
+  "assumptions": "One stable observation; replacement is possible only at the configured caller boundary. Graph and standalone Core analysis use the same controller attempt. After asynchronous validation, the epoch comparison and return are synchronous within the attempt. The replay calls the controller directly, with stable input and publication disabled.",
   "safety": {
     "TypeOK": "Phase and identity domains.",
     "AcceptedResultUsesActiveEpoch": "Stronger diagnostic property of the return, not a universal product contract."
@@ -45,12 +45,12 @@
       "stable": true
     },
     "epoch-validation-boundary.cfg": {
-      "breaks": ["AcceptedResultUsesActiveEpoch"],
+      "breaks": [],
       "stable": true
     },
-    "proposed-epoch-recheck.cfg": {
-      "breaks": [],
-      "stable": false
+    "mutation-skip-final-identity.cfg": {
+      "breaks": ["AcceptedResultUsesActiveEpoch"],
+      "stable": true
     }
   },
   "bounds": {
@@ -58,11 +58,11 @@
     "dimensions": "One attempt and one replacement, before or inside asynchronous validation.",
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
-  "counterexamples": "During validation: internal API can return old result. Proposed recheck is model-only.",
-  "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement on either side of the identity check. The internal return can be detached; publication and CLI consumption are separate boundaries.",
+  "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule.",
+  "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property.",
   "driftReview": {
-    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
-    "sourceHash": "deed655462bc96912fae4755171ba0ad345effe1706f6b091084741728c6f46f",
-    "modelHash": "76f69bd34f3fb73234dfaa2ac9e49fab15ef938aeb230d126ccac4a2afab82cc"
+    "baseline": "0c28927951e694ff53bbfcba788fd68188f38dd3",
+    "sourceHash": "5bcebfeb6fa8daa4aaa0f68f7132ce83ca919a90b7df4825cbfc2c852f37908d",
+    "modelHash": "c18826cd9513536248a83e18b1607ea4835c3673ea605e9e639daa36b8390e07"
   }
 }

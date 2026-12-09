@@ -55,12 +55,13 @@ for (const timing of ['serialized', 'before-identity', 'during-validation']) {
     assert.equal(await result, controller.cache);
     observations.push({ timing, result: 'returned active epoch' });
   } else {
+    const rejected = assert.rejects(result, /epoch was replaced/);
     await enter.promise;
     controller.refresh();
     resume.resolve();
-    assert.equal(await result, captured);
+    await rejected;
     assert.notEqual(captured, controller.cache);
-    observations.push({ timing, result: 'returned detached epoch' });
+    observations.push({ timing, result: 'rejected' });
   }
 }
 writeFileSync(

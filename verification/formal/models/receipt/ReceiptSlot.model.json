@@ -7,7 +7,8 @@
     "packages/limina/src/__tests__/preflight.spec.ts": "deduplicates in-flight materialization",
     ".agents/docs/lifecycle.md": "Execution",
     ".agents/docs/invariants.md": "I09",
-    "packages/limina/src/preflight/cache.ts": "this.materializationSlot = materializationSlot"
+    "packages/limina/src/preflight/cache.ts": "this.materializationSlot = materializationSlot",
+    "packages/limina/src/__tests__/producer-handoff-reuse.spec.ts": "continues the analysis cache epoch cleanly across unchanged handoff"
   },
   "stateVariables": {
     "g,slot,provider,refreshes": "Command generation, distinct complete-slot identity, provider generation, and slot-preserving refresh count.",
@@ -23,9 +24,9 @@
     "Success": "packages/limina/src/preflight/materialization.ts::options.slot.receipt = receipt",
     "Failure": "packages/limina/src/preflight/materialization.ts::clearFailedInFlight",
     "Stay": "packages/limina/src/preflight/materialization.ts::ensureMaterialization",
-    "ReplaceSlot": "packages/limina/src/preflight/manager.ts::this.#replaceProviderGeneration({ refreshReason: 'producer-handoff' })"
+    "ReplaceSlot": "packages/limina/src/preflight/manager.ts::#prepareConsumerPhase"
   },
-  "assumptions": "The active complete slot may be handed across a provider-only replan or Core retry, or replaced at the same command generation during producer handoff. Commit and clear run synchronously after await. Independent producer slots and private manager publication are outside this model.",
+  "assumptions": "The active complete slot may be handed across a provider-only replan or Core retry, or replaced at the same command generation during producer handoff. Commit and clear run synchronously after await. Independent producer slots and private manager publication are outside this model. Producer handoff replaces the complete slot even when it can retain the analysis cache epoch.",
   "safety": {
     "TypeOK": "Slot and request domains.",
     "ReceiptCurrentGeneration": "Stored receipt belongs to current generation.",
@@ -62,10 +63,10 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Late-receipt removes three guards together; never infer that each is necessary.",
-  "empiricalVerification": "Run preflight.spec.ts (in-flight materialization and replacement cases).",
+  "empiricalVerification": "Run preflight.spec.ts (in-flight materialization and replacement cases). Run producer-handoff-reuse.spec.ts for the real same-command handoff with an unchanged analysis epoch.",
   "driftReview": {
-    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
-    "sourceHash": "077b839bde92faac51c777eb441db9bf22b86f8eb796d7d824082462feba295e",
+    "baseline": "0c28927951e694ff53bbfcba788fd68188f38dd3",
+    "sourceHash": "a1a8c552e4954dba183d30288418e987c3b56e4cf337e76034f1cfaac223af35",
     "modelHash": "81edc03fc10a69ab23efac09c3764e20433751922417dc811d33af6ebbb583f9"
   }
 }

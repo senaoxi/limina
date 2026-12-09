@@ -6,6 +6,7 @@
 RUN=$(mktemp -d)
 node --import tsx verification/formal/evidence/managed-cache/replay.mjs "$RUN/implementation"
 node verification/formal/run.mjs --suite admission --profile admission/mutation-old-graph.cfg --out "$RUN/admission"
+node verification/formal/run.mjs --suite admission --profile admission/mutation-skip-compilation-recheck.cfg --out "$RUN/permit"
 node verification/formal/run.mjs --suite cache --profile cache/mutation-trust-envelope.cfg --out "$RUN/cache"
 ```
 
@@ -20,6 +21,8 @@ node verification/formal/run.mjs --suite cache --profile cache/mutation-trust-en
 | Deselect only the policy label                          | Same target reaches the recording runner.                                                                                        |
 
 After the allowed launch, the replay changes the consumer source. An empty scope filter must preserve the full index bytes. Repeating the same request with a full writer must replace them.
+
+Under the active workflow, the allowed case also obtains a launch permit, withdraws the target source's Native compilation evidence inside the permit callback, and verifies that the recheck refuses before launch. Restoring the evidence lets the same target reach the normal recording runner.
 
 The [selected raw TLC excerpt](old-graph.trace.txt) shows a hypothetical handoff that issues a view-1 permit using view-0 edges. The replay checks current graph derivation and materialization before the actual admission boundary. Each denied row requires zero launches. The detector checks the user-facing rejection. The full analysis cache suite also exercises repair across processes, and this replay uses fresh managers in one Node process.
 

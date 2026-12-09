@@ -1,10 +1,10 @@
 {
-  "scope": "Qualified adoption of semantic facts, runtime queries and parsed source configs, scoped reads, cooperative publication and post-commit block reclamation (I09–I11).",
+  "scope": "Qualified adoption of semantic facts, runtime queries and parsed source configs, scoped reads, cooperative publication, failed-write rollback and post-commit reclamation (I09–I11).",
   "sourceMapping": {
     "packages/limina/src/core/analysis-cache/physical-entry.ts": "physicalEntry",
     "packages/limina/src/core/analysis-cache/package-scopes.ts": "invalidatedPackageConfigs",
     "packages/limina/src/core/analysis-cache/resolution-queries.ts": "class ResolutionQueries",
-    "packages/limina/src/preflight/analysis-cache.ts": "#refreshedCache",
+    "packages/limina/src/preflight/analysis-cache.ts": "#openCache",
     "packages/limina/src/preflight/analysis-cache-store.ts": "physicalRevision",
     "verification/formal/evidence/managed-cache/replay.mjs": "runImplementationReplay('managed-cache')",
     "verification/formal/run-implementation.mjs": "spawnSync",
@@ -41,7 +41,10 @@
     "packages/limina/src/core/analysis-cache/snapshot-shards.ts": "const allowedScopes",
     "packages/limina/src/preflight/analysis-cache-blocks.ts": "activePaths.has(filePath)",
     "packages/limina/src/preflight/setup.ts": "cacheBlockReadFilter",
-    "packages/limina/src/__tests__/core-facts-and-subscriptions.spec.ts": "reclaims expired unreachable cache blocks"
+    "packages/limina/src/__tests__/core-facts-and-subscriptions.spec.ts": "reclaims expired unreachable cache blocks",
+    "packages/limina/src/core/analysis-cache/snapshot-paged-reader.ts": "openStoredAnalysisSnapshot",
+    "packages/limina/src/core/analysis-cache/native-context-rebind.ts": "rebindNativeContextToCoverage",
+    "packages/limina/src/core/analysis-cache/contracts.ts": "analysis-facts-v3"
   },
   "stateVariables": {
     "writer,lease": "Per-controller read baseline, observed input, phase, retry and cooperative writer lease.",
@@ -54,8 +57,9 @@
     "Open": "packages/limina/src/preflight/analysis-cache-store.ts::physicalRevision(bytes)",
     "Acquire": "packages/limina/src/preflight/analysis-cache-store.ts::#publishChanged",
     "Stage": "packages/limina/src/preflight/analysis-cache-store.ts::this.#blocks.write",
-    "Publish": "packages/limina/src/preflight/analysis-cache-store.ts::await rename",
-    "Abandon": "packages/limina/src/preflight/analysis-cache-store.ts::lease.release",
+    "Publish": "packages/limina/src/preflight/analysis-cache-store.ts::renameSync(from, to)",
+    "Abandon": "packages/limina/src/preflight/analysis-cache-store.ts::if (!isCommitted) {",
+    "Rollback": "packages/limina/src/preflight/analysis-cache-blocks.ts::rollbackWrittenBlocks",
     "Finish": "packages/limina/src/preflight/analysis-cache-store.ts::async publish",
     "Retry": "packages/limina/src/preflight/analysis-cache.ts::operations.refresh()",
     "Drift": "packages/limina/src/preflight/analysis-cache.ts::AnalysisInputDriftError",
@@ -67,7 +71,7 @@
     "Release": "packages/limina/src/preflight/analysis-cache-store.ts::await this.#releaseLease(lease)",
     "ReplayRuntime": "packages/limina/src/core/analysis-cache/native-cache.ts::this.#runtimeResolutions"
   },
-  "assumptions": "Physical digests are unique revisions, blocks are immutable, and writers cooperate. Context qualification, request inventory completeness and parsed-config replay are separate predicates. The config predicate includes the current parse request identity, semantic authority, package scope and the parser's observed inputs. For eligible Vue sources, the request includes the current Vue options, their config reads and the extension inputs to the TypeScript parser. Qualification also compares the raw-byte digests of config files read by Vue metadata resolution or the TypeScript parse. The oracle supplies filesystem, decoder and compiler facts, including live Vue metadata and current toolchain observations. The model checks each adoption against its own observation. A fresh parse may independently re-establish compatibility with semantic facts. A Vue directory enumeration can change while TypeScript still selects the same roots. Later generation and publication checks own use after an observation. One representative project block accompanies a valid shared pool and input ledger. A reader captures one index and decodes its selected bytes once. The runtime oracle supplies query-specific qualification. A sweep may remove any eligible orphan or retain it. Age, filesystem errors, digest collisions and external input changes after the final observation are outside the model.",
+  "assumptions": "Physical digests are unique revisions, blocks are immutable, and writers cooperate. Context qualification, request inventory completeness and parsed-config replay are separate predicates. The config predicate includes the current parse request identity, semantic authority, package scope and the parser's observed inputs. For eligible Vue sources, the request includes the current Vue options, their config reads and the extension inputs to the TypeScript parser. Qualification also compares the raw-byte digests of config files read by Vue metadata resolution or the TypeScript parse. The oracle supplies filesystem, decoder and compiler facts, including live Vue metadata and current toolchain observations. The model checks each adoption against its own observation. A fresh parse may independently re-establish compatibility with semantic facts. A Vue directory enumeration can change while TypeScript still selects the same roots. Later generation and publication checks own use after an observation. One representative project payload abstracts selected self-contained v6 src/proj shards and a valid shared ledger. The reader captures and qualifies selected bytes before any later use of retained compressed pages. Conflicting duplicate records, compressed-page eviction and legacy formats are outside this model. The rollback action removes only blocks created by the failed attempt, and cleanup may fail while leaving the index intact. The runtime oracle supplies query-specific qualification. A sweep may remove any eligible orphan or retain it. Exact grace timing, storage error classification, digest collisions and external input changes after the final observation are outside the model.",
   "safety": {
     "CurrentAdoption": "Restored semantic facts qualify against the reader observation.",
     "CurrentConfigAdoption": "A restored parsed-config projection qualifies independently against the current selection, parser and observed inputs.",
@@ -75,7 +79,7 @@
     "CurrentCommit": "Commit at matching input with write permission.",
     "IndexLast": "All indexed blocks exist at commit.",
     "NoPublishedHit": "Reachability control for warm use of newly published facts.",
-    "ActiveBlockSurvives": "A committed index backed at replacement keeps its active block during garbage collection.",
+    "ActiveBlockSurvives": "A backed committed index, including the initial baseline, keeps its active block during failed-write rollback and garbage collection.",
     "RuntimeAdoption": "Runtime-only query adoption requires its own valid query and input evidence within the selected scope.",
     "RecentBlockSurvives": "A representative orphan inside the grace window survives the sweep.",
     "NoScopedHit": "Reachability control for adoption of a selected project scope.",
@@ -157,6 +161,10 @@
       "breaks": ["ActiveBlockSurvives"],
       "stable": false
     },
+    "mutation-rollback-reused.cfg": {
+      "breaks": ["ActiveBlockSurvives"],
+      "stable": true
+    },
     "mutation-ignore-grace.cfg": {
       "breaks": ["RecentBlockSurvives"],
       "stable": false
@@ -179,11 +187,11 @@
     "dimensions": "1–2 writers, 2 input versions, 16 seed envelopes, 1 reader, 1 retry per writer. New profiles distinguish selected and omitted scope, independent runtime query qualification and activity under the writer lease. One orphan stays within the grace window throughout this run.",
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
-  "counterexamples": "Mutants discard one independent qualification. Physical faults outside cooperative lease and process crashes are not covered.",
-  "empiricalVerification": "Run evidence/managed-cache/replay.mjs, analysis-cache-{lifecycle,shards}, full-analysis-cache, and source-config-projection for current parser observation and fallback behavior. Run the Vue cases in analysis-observation.spec.ts for fresh-process source parse adoption, separate Vue output observation, and fallback when equal-size, equal-mtime inputs change. Run vue-analysis-cache.spec.ts for independent semantic context qualification after a lower-priority sibling appears, and for newly present preferred candidates that change resolution. Run the selective block read, runtime-only invalidation and expired active versus expired unreachable block cases in core-facts-and-subscriptions.spec.ts, and the scoped reopen in the managed-cache replay.",
+  "counterexamples": "Mutants discard one independent qualification or allow cleanup to delete a committed block. Commit fd099d97 made rollback best effort for paths created by the failed attempt. Physical faults outside the cooperative lease and process crashes are outside the model.",
+  "empiricalVerification": "Run evidence/managed-cache/replay.mjs, analysis-cache-{lifecycle,shards}, full-analysis-cache, and source-config-projection for current parser observation and fallback behavior. Run the Vue cases in analysis-observation.spec.ts for fresh-process source parse adoption, separate Vue output observation, and fallback when equal-size, equal-mtime inputs change. Run vue-analysis-cache.spec.ts for independent semantic context qualification after a lower-priority sibling appears, and for newly present preferred candidates that change resolution. Run the selective block read, runtime-only invalidation and expired active versus expired unreachable block cases in core-facts-and-subscriptions.spec.ts, and the scoped reopen in the managed-cache replay. The shard suite exercises rollback after a non-storage failure and a destination ENOSPC, comparing prior index bytes and the retained block set.",
   "driftReview": {
-    "baseline": "91d123b51c3a9341cc5d804ec564102cca6ba29c",
-    "sourceHash": "4f48018c8246c3236ad4cdac416af1ef6cf2f7dc5139ad4210e5e7f0c01ebd90",
-    "modelHash": "98029cbb223ff0fd72f4a096c86ef6b7b8170ca5a2595563c669676e81804763"
+    "baseline": "0c28927951e694ff53bbfcba788fd68188f38dd3",
+    "sourceHash": "f7289b79c23cc3e3813372220ac667997142222ad2d658a2b50aa016fdac00ce",
+    "modelHash": "d466f752c227c0684e5c51a0225f5f1363f0301d83a32954fe95e5dd3d310735"
   }
 }
