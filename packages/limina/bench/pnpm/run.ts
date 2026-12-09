@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
+import v8 from 'node:v8';
 import { runLimina } from '../../integration/helpers/run-limina';
 import type { CheckIssueSnapshot } from '../../src/check-reporting/snapshot/types';
 import { codeIdentity, physicalPath, writeJson } from '../cli-benchmark';
@@ -139,6 +141,114 @@ function createEntry(
     : { args: [cli], executable: process.execPath };
 }
 
+const FAILURE_LOG_TAIL_LINES = 80;
+const FAILURE_LOG_TAIL_CHARS = 8192;
+
+function formatLogTail(text: string): string {
+  const normalized = text.trimEnd();
+  if (normalized.length === 0) return '<empty>';
+  const tailLines = normalized
+    .split('\n')
+    .slice(-FAILURE_LOG_TAIL_LINES)
+    .join('\n');
+  return tailLines.length > FAILURE_LOG_TAIL_CHARS
+    ? `…\n${tailLines.slice(-FAILURE_LOG_TAIL_CHARS)}`
+    : tailLines;
+}
+
+function captureFailedCheckSnapshot(
+  fixtureRoot: string,
+  folder: string,
+): CheckIssueSnapshot | undefined {
+  const source = path.join(fixtureRoot, '.limina/check/last-run.json');
+  if (!existsSync(source)) return undefined;
+  try {
+    copyFileSync(source, path.join(folder, 'last-run.json'));
+    return JSON.parse(readFileSync(source, 'utf8')) as CheckIssueSnapshot;
+  } catch {
+    return undefined;
+  }
+}
+
+async function captureCheckerBuildDiagnostic(options: {
+  readonly fixtureRoot: string;
+  readonly folder: string;
+  readonly caseId: string;
+}): Promise<string> {
+  const diagnosticPath = path.join(
+    options.folder,
+    'checker-build-diagnostic.log',
+  );
+  const diagnostic = await runLimina({
+    args: ['checker', 'build'],
+    cwd: options.fixtureRoot,
+    entry: { args: [cli], executable: process.execPath },
+    env: {
+      ...childEnvironment,
+      CI: process.env.CI ?? 'true',
+      FORCE_COLOR: undefined,
+      NO_COLOR: '1',
+      NODE_OPTIONS: '',
+    },
+    fixtureName: `${options.caseId}-checker-build-diagnostic`,
+    inheritParentEnv: false,
+    timeout: 180_000,
+  });
+  const combined = [diagnostic.stdout, diagnostic.stderr]
+    .filter((part) => part.length > 0)
+    .join('\n');
+  writeFileSync(diagnosticPath, combined, 'utf8');
+  return [
+    `Diagnostic \`limina checker build\` (${String(diagnostic.signal ?? diagnostic.code)}; see ${diagnosticPath}):`,
+    formatLogTail(combined),
+  ].join('\n');
+}
+
+async function formatInvokeFailureMessage(options: {
+  readonly args: readonly string[];
+  readonly caseId: string;
+  readonly child: Awaited<ReturnType<typeof runLimina>>;
+  readonly fixtureRoot: string;
+  readonly folder: string;
+  readonly logPath: string;
+  readonly name: string;
+}): Promise<string> {
+  const logContent = existsSync(options.logPath)
+    ? readFileSync(options.logPath, 'utf8')
+    : [options.child.stdout, options.child.stderr].join('\n');
+  const sections = [
+    `${options.name} failed (${String(options.child.signal ?? options.child.code)}); see ${options.logPath}`,
+    `--- child.log tail ---\n${formatLogTail(logContent)}`,
+  ];
+  if (options.args[0] === 'check') {
+    const snapshot = captureFailedCheckSnapshot(
+      options.fixtureRoot,
+      options.folder,
+    );
+    if (snapshot !== undefined && snapshot.issues.length > 0) {
+      sections.push(
+        `--- last-run.json issues (${snapshot.issues.length}) ---\n${JSON.stringify(snapshot.issues.slice(0, 10), null, 2)}`,
+      );
+      if (
+        snapshot.issues.some(
+          (issue) => issue.code === 'LIMINA_CHECKER_BUILD_FAILED',
+        )
+      ) {
+        try {
+          sections.push(
+            `--- checker build diagnostic ---\n${await captureCheckerBuildDiagnostic(options)}`,
+          );
+        } catch (error) {
+          sections.push(
+            `--- checker build diagnostic failed ---\n${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
+  }
+  return sections.join('\n\n');
+}
+
 async function invokeLimina(options: {
   readonly args: readonly string[];
   readonly caseId: string;
@@ -162,8 +272,9 @@ async function invokeLimina(options: {
   const logPath = path.join(options.folder, 'child.log');
   const logFd = openSync(logPath, 'w');
   const start = performance.now();
+  let child: Awaited<ReturnType<typeof runLimina>>;
   try {
-    const child = await runLimina({
+    child = await runLimina({
       args: options.args,
       cwd: options.fixtureRoot,
       entry,
@@ -181,15 +292,24 @@ async function invokeLimina(options: {
       },
       timeout: 1_200_000,
     });
-    const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
-    assert.ok(
-      child.code === 0 && !child.timedOut,
-      `${options.name} failed (${String(child.signal ?? child.code)}); see ${logPath}`,
-    );
-    return { command, elapsedMs };
   } finally {
     closeSync(logFd);
   }
+  const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
+  if (child.code !== 0 || child.timedOut) {
+    assert.fail(
+      await formatInvokeFailureMessage({
+        args: options.args,
+        caseId: options.caseId,
+        child,
+        fixtureRoot: options.fixtureRoot,
+        folder: options.folder,
+        logPath,
+        name: options.name,
+      }),
+    );
+  }
+  return { command, elapsedMs };
 }
 
 function observeCheckSnapshot(
@@ -515,13 +635,17 @@ async function main(): Promise<void> {
 
   const environment = {
     codeHash: identity,
+    constrainedMemoryBytes: process.constrainedMemory(),
+    cpus: os.cpus().length,
     fixtureCommit: readGitHead(fixtureRoot),
     fixtureRef: `${PNPM_BENCHMARK_REPO}@${PNPM_BENCHMARK_REF}`,
     fixtureRoot,
+    heapSizeLimitBytes: v8.getHeapStatistics().heap_size_limit,
     instrument: isWalltime ? 'codspeed-walltime' : 'local-walltime',
     liminaVersion: readJsonVersion(path.join(distribution, 'package.json')),
     node: process.versions.node,
     platform: `${os.type()}-${os.release()}-${os.arch()}`,
+    totalMemoryBytes: os.totalmem(),
     tsgoVersion: readJsonVersion(
       path.join(
         fixtureRoot,

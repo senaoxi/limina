@@ -136,6 +136,8 @@ jobs:
             ${{ runner.temp }}/pnpm-check-walltime/*/environment.json
             ${{ runner.temp }}/pnpm-check-walltime/*/summary.json
             ${{ runner.temp }}/pnpm-check-walltime/*/*/child.log
+            ${{ runner.temp }}/pnpm-check-walltime/*/*/last-run.json
+            ${{ runner.temp }}/pnpm-check-walltime/*/*/checker-build-diagnostic.log
 
   pnpm-build-walltime:
     name: pnpm build & output compliance (CodSpeed)

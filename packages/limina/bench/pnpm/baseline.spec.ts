@@ -482,3 +482,78 @@ process.exit(99);
     }
   }
 });
+
+test('pnpm benchmark failure diagnostics surface child log tail and workflow uploads check artifacts', (t) => {
+  const workflow = parseYaml(
+    readFileSync(
+      new URL('../../../../.github/workflows/codspeed.yml', import.meta.url),
+      'utf8',
+    ),
+  ) as {
+    jobs: Record<
+      string,
+      { steps?: { uses?: string; with?: { path?: string } }[] }
+    >;
+  };
+  const uploadStep = workflow.jobs['pnpm-check-walltime']?.steps?.find((step) =>
+    step.uses?.startsWith('actions/upload-artifact@'),
+  );
+  assert.ok(
+    uploadStep?.with?.path,
+    'pnpm-check-walltime must upload benchmark artifacts',
+  );
+  assert.ok(
+    uploadStep.with.path.includes('last-run.json') &&
+      uploadStep.with.path.includes('checker-build-diagnostic.log'),
+    'pnpm-check-walltime must upload last-run.json and checker-build-diagnostic.log for failure diagnosis',
+  );
+
+  const work = mkdtempSync(path.join(tmpdir(), 'limina-pnpm-bench-fail-'));
+  t.after(() => rmSync(work, { force: true, recursive: true }));
+  const fixtureRoot = path.join(work, 'fixture');
+  const outputRoot = path.join(work, 'out');
+  mkdirSync(fixtureRoot, { recursive: true });
+  createSyntheticFixture(fixtureRoot);
+  writeFileSync(
+    path.join(fixtureRoot, 'package.json'),
+    JSON.stringify({ name: 'synthetic-pnpm-failure', private: true }),
+  );
+  writeFileSync(
+    path.join(fixtureRoot, 'limina.config.mts'),
+    "throw new Error('SYNTHETIC_PNPM_BENCH_FAILURE');\n",
+  );
+
+  const runScript = path.resolve(import.meta.dirname, 'run.ts');
+  let caught: { stderr?: string; status?: number } | undefined;
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        runScript,
+        '--cases',
+        'check-cold',
+        '--fixture',
+        fixtureRoot,
+        '--output',
+        outputRoot,
+      ],
+      {
+        cwd: path.resolve(import.meta.dirname, '../../../..'),
+        encoding: 'utf8',
+        stdio: 'pipe',
+      },
+    );
+  } catch (error) {
+    caught = error as { stderr?: string; status?: number };
+  }
+  assert.ok(caught, 'expected bench/pnpm/run.ts to fail on synthetic fixture');
+  assert.notEqual(caught.status, 0);
+  const stderr = caught.stderr ?? '';
+  assert.ok(
+    stderr.includes('--- child.log tail ---') &&
+      stderr.includes('SYNTHETIC_PNPM_BENCH_FAILURE'),
+    `expected failure output to include child.log tail and error marker; got:\n${stderr}`,
+  );
+});
