@@ -1869,13 +1869,54 @@ describe('runProofCheck dts config semantics', () => {
     },
   );
 
-  it('rejects single-environment directories that keep a scoped local config', async () => {
+  it('warns without failing when a single-environment directory wraps a named config in tsconfig.json', async () => {
     await withFixture(
       createPassingFiles({
         'packages/pkg/tsconfig.json': solutionConfig(['./tsconfig.lib.json']),
         'packages/pkg/tsconfig.lib.json': tsConfig(['src/**/*.ts'], {
           withLib: false,
         }),
+      }),
+      async (fixture) => {
+        const result = await collectTypedProofFindings(fixture.config);
+        const finding = requireProofFinding(
+          result.findings,
+          LIMINA_CHECK_ISSUE_CODES.proofDefaultTsconfigInvalid,
+        );
+
+        expect(result.passed).toBe(true);
+        expect(finding).toMatchObject({
+          code: LIMINA_CHECK_ISSUE_CODES.proofDefaultTsconfigInvalid,
+          facts: {
+            defaultConfigPath: fixture.path('packages/pkg/tsconfig.json'),
+            directoryPath: fixture.path('packages/pkg'),
+            environmentConfigPaths: [
+              fixture.path('packages/pkg/tsconfig.lib.json'),
+            ],
+            kind: 'environment-layout',
+            violation: 'single-environment-uses-named-config',
+          },
+          severity: 'warning',
+          task: 'proof:check',
+        });
+      },
+    );
+  });
+
+  it('rejects a single named local config when default tsconfig.json does not reference it', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/src/extra.ts': 'export const extra = 2;\n',
+        'packages/pkg/tsconfig.json': tsConfig(['src/index.ts'], {
+          withLib: false,
+        }),
+        'packages/pkg/tsconfig.extra.json': tsConfig(['src/extra.ts'], {
+          withLib: false,
+        }),
+        'tsconfig.json': solutionConfig([
+          './packages/pkg/tsconfig.json',
+          './packages/pkg/tsconfig.extra.json',
+        ]),
       }),
       async (fixture) => {
         const result = await collectTypedProofFindings(fixture.config);
@@ -1891,13 +1932,14 @@ describe('runProofCheck dts config semantics', () => {
             defaultConfigPath: fixture.path('packages/pkg/tsconfig.json'),
             directoryPath: fixture.path('packages/pkg'),
             environmentConfigPaths: [
-              fixture.path('packages/pkg/tsconfig.lib.json'),
+              fixture.path('packages/pkg/tsconfig.extra.json'),
             ],
             kind: 'environment-layout',
-            violation: 'single-environment-uses-named-config',
+            violation: 'multiple-environments-not-aggregated',
           },
           task: 'proof:check',
         });
+        expect(finding.severity).toBeUndefined();
       },
     );
   });

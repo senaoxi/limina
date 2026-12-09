@@ -808,6 +808,7 @@ describe('limina CLI', () => {
             }),
             'packages/pkg/src/index.ts':
               "import { value } from '@example/b';\nexport const appValue = value;\n",
+            'packages/pkg/uncovered.ts': 'export const uncovered = 1;\n',
             'packages/b/package.json': stringifyConfig({
               exports: { '.': './src/index.ts' },
               name: '@example/b',
@@ -1750,71 +1751,78 @@ describe('limina CLI', () => {
 
   it('hides checker build process output from the check command', async () => {
     await withCliBuildFixture(async ({ cliPath, rootDir }) => {
-      const secretError = 'SECRET_CHECKER_BUILD_FAILURE';
+      await withTemporaryDirectory(
+        'limina-checker-marker-',
+        async (markerDirectory) => {
+          const secretError = 'SECRET_CHECKER_BUILD_FAILURE';
+          const markerPath = path.join(markerDirectory, 'checker-started.txt');
 
-      // This numeric fixture observes process reporting, not library checking.
-      const projectPath = path.join(rootDir, 'packages/pkg/tsconfig.lib.json');
-      const project = JSON.parse(await readFile(projectPath, 'utf8'));
-      project.compilerOptions.noLib = true;
-      await writeText(projectPath, stringifyConfig(project));
-      await writeText(
-        path.join(rootDir, 'packages/pkg/package.json'),
-        stringifyConfig({
-          exports: { '.': './src/index.ts' },
-          name: '@example/pkg',
-          scripts: { build: 'limina build tsconfig.json' },
-          type: 'module',
-        }),
-      );
-      await writeBinShim(
-        rootDir,
-        'tsc',
-        [
-          "const { writeFileSync } = require('node:fs');",
-          "writeFileSync('checker-started.txt', 'started');",
-          `process.stderr.write(${JSON.stringify(`${secretError}\n`)});`,
-          'process.exit(2);',
-          '',
-        ].join('\n'),
-      );
+          // This numeric fixture observes process reporting, not library checking.
+          const projectPath = path.join(
+            rootDir,
+            'packages/pkg/tsconfig.lib.json',
+          );
+          const project = JSON.parse(await readFile(projectPath, 'utf8'));
+          project.compilerOptions.noLib = true;
+          await writeText(projectPath, stringifyConfig(project));
+          await writeText(
+            path.join(rootDir, 'packages/pkg/package.json'),
+            stringifyConfig({
+              exports: { '.': './src/index.ts' },
+              name: '@example/pkg',
+              scripts: { build: 'limina build tsconfig.json' },
+              type: 'module',
+            }),
+          );
+          await writeBinShim(
+            rootDir,
+            'tsc',
+            [
+              "const { writeFileSync } = require('node:fs');",
+              `writeFileSync(${JSON.stringify(markerPath)}, 'started');`,
+              `process.stderr.write(${JSON.stringify(`${secretError}\n`)});`,
+              'process.exit(2);',
+              '',
+            ].join('\n'),
+          );
 
-      let stdout: string;
-      let stderr: string;
-      try {
-        await runCli({ args: ['check'], cliPath, cwd: rootDir });
-        throw new Error('Expected limina check to fail.');
-      } catch (error) {
-        expect(error).toMatchObject({ code: 1 });
-        stdout =
-          typeof (error as { stdout?: unknown }).stdout === 'string'
-            ? (error as { stdout: string }).stdout
-            : '';
-        stderr =
-          typeof (error as { stderr?: unknown }).stderr === 'string'
-            ? (error as { stderr: string }).stderr
-            : '';
-      }
+          let stdout: string;
+          let stderr: string;
+          try {
+            await runCli({ args: ['check'], cliPath, cwd: rootDir });
+            throw new Error('Expected limina check to fail.');
+          } catch (error) {
+            expect(error).toMatchObject({ code: 1 });
+            stdout =
+              typeof (error as { stdout?: unknown }).stdout === 'string'
+                ? (error as { stdout: string }).stdout
+                : '';
+            stderr =
+              typeof (error as { stderr?: unknown }).stderr === 'string'
+                ? (error as { stderr: string }).stderr
+                : '';
+          }
 
-      expect(
-        await readFile(path.join(rootDir, 'checker-started.txt'), 'utf8'),
-      ).toBe('started');
-      expect(stdout).toContain('Limina check summary');
-      expect(stdout).toContain('checker:build');
-      expect(`${stdout}\n${stderr}`).not.toContain(secretError);
-      expect(`${stdout}\n${stderr}`).not.toContain(
-        `Checker build failed: ${secretError}`,
+          expect(await readFile(markerPath, 'utf8')).toBe('started');
+          expect(stdout).toContain('Limina check summary');
+          expect(stdout).toContain('checker:build');
+          expect(`${stdout}\n${stderr}`).not.toContain(secretError);
+          expect(`${stdout}\n${stderr}`).not.toContain(
+            `Checker build failed: ${secretError}`,
+          );
+          const snapshot = JSON.parse(
+            await readFile(
+              path.join(rootDir, '.limina/check/last-run.json'),
+              'utf8',
+            ),
+          ) as { issues: { code: string; fix?: string }[] };
+          const buildIssue = snapshot.issues.find(
+            (issue) => issue.code === 'LIMINA_CHECKER_BUILD_FAILED',
+          );
+          expect(buildIssue?.fix).toContain('Run `limina checker build`');
+          expect(buildIssue?.fix).not.toContain('output above');
+        },
       );
-      const snapshot = JSON.parse(
-        await readFile(
-          path.join(rootDir, '.limina/check/last-run.json'),
-          'utf8',
-        ),
-      ) as { issues: { code: string; fix?: string }[] };
-      const buildIssue = snapshot.issues.find(
-        (issue) => issue.code === 'LIMINA_CHECKER_BUILD_FAILED',
-      );
-      expect(buildIssue?.fix).toContain('Run `limina checker build`');
-      expect(buildIssue?.fix).not.toContain('output above');
     });
   }, 30_000);
 
@@ -2035,26 +2043,34 @@ describe('limina CLI', () => {
           'pnpm-workspace.yaml': 'packages:\n  - app\n',
           'package.json': stringifyConfig({ name: 'root', private: true }),
           'limina.config.mjs': moduleConfig({
-            scope: { checkers: { tsc: { include: ['app/tsconfig.json'] } } },
+            scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
             graph: { rules: {} },
             source: { knip: true },
             proof: { allowlist: [] },
           }),
+          'tsconfig.json': solutionConfig([
+            './app/tsconfig.json',
+            './app/tsconfig.extra.json',
+          ]),
           'app/package.json': stringifyConfig({
             exports: { '.': './src/index.ts' },
             name: '@example/app',
             scripts: { build: 'limina build tsconfig.json' },
             type: 'module',
           }),
+          'app/extra.d.ts': 'export {};\n',
           'app/src/index.ts': 'export const value = 1;\n',
           'app/src/theme/dead.ts': 'export const deadValue = 1;\n',
-          'app/tsconfig.lib.dts.json': stringifyConfig({
-            compilerOptions: buildCompilerOptions,
-            include: ['src/**/*.ts'],
-          }),
-          'app/tsconfig.json': solutionConfig(['./tsconfig.lib.json']),
-          'app/tsconfig.lib.json': libraryTsconfig({
+          'app/tsconfig.json': libraryTsconfig({
             extra: { liminaOptions: { outputs: {} } },
+          }),
+          'app/tsconfig.extra.json': stringifyConfig({
+            compilerOptions: {
+              ...buildCompilerOptions,
+              noEmit: true,
+            },
+            files: ['./extra.d.ts'],
+            liminaOptions: { outputs: {} },
           }),
         });
 

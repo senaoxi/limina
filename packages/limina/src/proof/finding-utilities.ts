@@ -8,6 +8,7 @@ import type {
   LiminaCheckIssue,
   LiminaCheckIssueEvidence,
   LiminaCheckIssueLocation,
+  LiminaCheckIssueSeverity,
 } from '../check-reporting/snapshot';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import {
@@ -127,6 +128,7 @@ export function createProofDiagnosticFinding<
   packageIdentity?: ProofPackageIdentity;
   reason: string;
   scope?: string;
+  severity?: LiminaCheckIssueSeverity;
   title: string;
 }): ProofFindingForCode<Code> {
   const packageIdentity = options.packageIdentity ?? {};
@@ -147,5 +149,6 @@ export function createProofDiagnosticFinding<
     },
     reason: options.reason,
     scope: options.scope,
+    severity: options.severity,
   } as Omit<ProofFindingForCode<Code>, 'task'>);
 }

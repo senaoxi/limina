@@ -40,7 +40,10 @@ function countIssuesByTask(
   issues: readonly LiminaCheckIssue[],
 ): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const issue of issues) incrementCount(counts, issue.task);
+  for (const issue of issues) {
+    if (issue.severity === 'warning' || issue.severity === 'info') continue;
+    incrementCount(counts, issue.task);
+  }
   return counts;
 }
 

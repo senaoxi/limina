@@ -7,6 +7,7 @@ import {
   createTaskFailureIssue,
   type LiminaCheckIssueEvidence,
   type LiminaCheckIssueLocation,
+  type LiminaCheckIssueSeverity,
 } from '../check-reporting/snapshot';
 import type { CoverageSource } from './coverage';
 import type { FrameworkGovernanceProofFacts } from './framework-governance-types';
@@ -226,6 +227,7 @@ interface ProofFindingBase<Code extends ProofSemanticIssueCode> {
   readonly presentation: ProofFindingPresentation;
   readonly reason: string;
   readonly scope?: string;
+  readonly severity?: LiminaCheckIssueSeverity;
   readonly task: 'proof:check';
 }
 
@@ -235,6 +237,10 @@ export type ProofFindingForCode<Code extends ProofSemanticIssueCode> =
 export type ProofFinding = {
   readonly [Code in ProofSemanticIssueCode]: ProofFindingForCode<Code>;
 }[ProofSemanticIssueCode];
+
+export function isBlockingProofFinding(finding: ProofFinding): boolean {
+  return finding.severity !== 'warning' && finding.severity !== 'info';
+}
 
 export function createProofFinding<Code extends ProofSemanticIssueCode>(
   finding: Omit<ProofFindingForCode<Code>, 'task'>,
@@ -262,6 +268,7 @@ export function createProofCheckIssueFromFinding(options: {
     reason: options.finding.reason,
     rootDir: options.rootDir,
     scope: options.finding.scope,
+    severity: options.finding.severity,
     task: options.finding.task,
     title: options.finding.presentation.title,
   });

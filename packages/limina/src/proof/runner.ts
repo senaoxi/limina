@@ -38,9 +38,11 @@ import {
 } from './graph-coverage-ownership';
 import {
   createProofRunState,
+  hasBlockingProofFindings,
   isFinishProofPhase,
   type ProofPhase,
   type ProofRunState,
+  publishProofWarnings,
 } from './run-state';
 import type { RunProofCheckImplOptions } from './runner-types';
 import {
@@ -307,6 +309,7 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
     return false;
   }
 
+  await publishProofWarnings(state);
   await state.readView?.commitInputs();
   state.readView?.assertCurrent();
   state.readView?.compare();
@@ -356,7 +359,7 @@ export async function isRunProofCheckImpl(
         options.progress,
         'prepare proof inputs',
         () => createProofRunState(config, { ...options, preflight }, borrow),
-        (prepared) => prepared.findings.length === 0,
+        (prepared) => !hasBlockingProofFindings(prepared),
         (phase) => {
           preparePhase = phase;
         },

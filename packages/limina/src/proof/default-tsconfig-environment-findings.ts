@@ -65,7 +65,7 @@ function addMissingDefaultFinding(options: {
   );
 }
 
-function addSingleEnvironmentFinding(options: {
+function addSingleEnvironmentSuggestion(options: {
   config: ResolvedLiminaConfig;
   defaultConfigPath: string;
   directory: string;
@@ -74,12 +74,10 @@ function addSingleEnvironmentFinding(options: {
   workspaceLookup: WorkspaceLookupIndex;
 }): void {
   const reason =
-    'directories with only one type environment should make tsconfig.json the leaf entry.';
+    'directories with only one type environment can make tsconfig.json the leaf entry instead of wrapping a single named config.';
   const detailLines = [
-    'Single typecheck environment should use default tsconfig.json:',
-    `  config: ${toRelativePath(options.config.rootDir, options.scopedConfigPath)}`,
-    `  default: ${toRelativePath(options.config.rootDir, options.defaultConfigPath)}`,
-    `  reason: ${reason}`,
+    `config: ${toRelativePath(options.config.rootDir, options.scopedConfigPath)}`,
+    `default: ${toRelativePath(options.config.rootDir, options.defaultConfigPath)}`,
   ];
 
   options.findings.push(
@@ -94,6 +92,7 @@ function addSingleEnvironmentFinding(options: {
         violation: 'single-environment-uses-named-config',
       },
       filePath: options.scopedConfigPath,
+      hint: 'Optionally merge this single config into tsconfig.json to simplify the directory layout.',
       locations: [
         { filePath: options.scopedConfigPath, label: 'named typecheck config' },
         { filePath: options.defaultConfigPath, label: 'default tsconfig' },
@@ -103,7 +102,9 @@ function addSingleEnvironmentFinding(options: {
         options.defaultConfigPath,
       ),
       reason,
-      title: 'Single typecheck environment should use default tsconfig.json',
+      severity: 'warning',
+      title:
+        'Single typecheck environment can use default tsconfig.json directly',
     }),
   );
 }
@@ -172,20 +173,6 @@ function validateMultipleEnvironments(options: {
   }
 }
 
-function isMultiProjectAggregator(
-  config: ResolvedLiminaConfig,
-  defaultConfigPath: string,
-): boolean {
-  const configObject = readProofConfig(config, defaultConfigPath);
-  const referenceTargets = new Set(
-    collectReferenceEntries(defaultConfigPath, configObject.references).map(
-      (entry) => entry.resolvedPath,
-    ),
-  );
-
-  return referenceTargets.size > 1;
-}
-
 function validateSingleEnvironment(options: {
   config: ResolvedLiminaConfig;
   defaultConfigPath: string;
@@ -194,11 +181,33 @@ function validateSingleEnvironment(options: {
   scopedConfigPath: string;
   workspaceLookup: WorkspaceLookupIndex;
 }): void {
-  if (isMultiProjectAggregator(options.config, options.defaultConfigPath)) {
+  const configObject = readProofConfig(
+    options.config,
+    options.defaultConfigPath,
+  );
+  const referenceTargets = new Set(
+    collectReferenceEntries(
+      options.defaultConfigPath,
+      configObject.references,
+    ).map((entry) => entry.resolvedPath),
+  );
+
+  if (referenceTargets.size > 1) {
     return;
   }
 
-  addSingleEnvironmentFinding(options);
+  if (
+    referenceTargets.size === 1 &&
+    referenceTargets.has(options.scopedConfigPath)
+  ) {
+    addSingleEnvironmentSuggestion(options);
+    return;
+  }
+
+  addMissingAggregatorFinding({
+    ...options,
+    scopedConfigPaths: [options.scopedConfigPath],
+  });
 }
 
 function getScopedConfigPaths(configPaths: string[]): string[] {
