@@ -2,6 +2,7 @@ import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1101,6 +1102,85 @@ it('restores source and both generated outputs after a managed artifact build', 
   expect(profile.decisions).toContainEqual(moduleProjectionDiskHit);
   expect(moduleProjectionResolverCalls(profile)).toBe(0);
   expect(readFileSync(declaration, 'utf8')).toBe(emitted);
+});
+
+it('restores valid analysis facts in standalone limina build without seeding or mutating the persistent snapshot', () => {
+  const workspace = fixture({
+    ...defaultFixtureFiles,
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        composite: true,
+        declaration: true,
+        target: 'ES2020',
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        lib: ['es5'],
+        types: [],
+        outDir: 'dist',
+      },
+      include: ['src/**/*.ts'],
+      liminaOptions: {
+        outputs: { target: 'ES2020', outDir: 'dist', rootDir: 'src' },
+      },
+    }),
+  });
+  mkdirSync(workspace.file('node_modules'), { recursive: true });
+  symlinkSync(
+    path.dirname(moduleRequire.resolve('typescript/package.json')),
+    workspace.file('node_modules/typescript'),
+    'junction',
+  );
+  const runStandaloneCli = (command: string, cliArguments: readonly string[]) =>
+    workspace.execute<{ exitCode: number; profile: AnalysisProfile }>(`
+import {executeCli} from ${JSON.stringify(moduleUrl('cli'))};
+process.chdir(${JSON.stringify(workspace.root)});
+const observer = new AnalysisObserver(${JSON.stringify(command)}, performance.now());
+observer.setRoot(${JSON.stringify(workspace.root)});
+await runWithProfile(observer, () => executeCli(['node', 'limina', ...${JSON.stringify(cliArguments)}]));
+const exitCode = Number(process.exitCode ?? 0);
+process.exitCode = 0;
+observer.stop(exitCode === 0);
+console.log(JSON.stringify({ exitCode, profile: observer.snapshot() }));
+`);
+
+  const coldBuild = runStandaloneCli('limina build', [
+    'build',
+    'tsconfig.json',
+  ]);
+  expect(coldBuild.exitCode).toBe(0);
+  expect(coldBuild.profile.invocation.cachePolicy).toBe('read-only');
+  expect(existsSync(workspace.file('dist/a.js'))).toBe(true);
+  expect(existsSync(workspace.store().path)).toBe(false);
+
+  const prepared = runStandaloneCli('limina graph prepare', [
+    'graph',
+    'prepare',
+  ]);
+  expect(prepared.exitCode).toBe(0);
+  const assertStoreUnchanged = workspace.captureStore();
+  rmSync(workspace.file('dist'), { recursive: true, force: true });
+
+  const warmBuild = runStandaloneCli('limina build', [
+    'build',
+    'tsconfig.json',
+  ]);
+  expect(warmBuild.exitCode).toBe(0);
+  expect(warmBuild.profile.invocation.cachePolicy).toBe('read-only');
+  expect(existsSync(workspace.file('dist/a.js'))).toBe(true);
+  expect(
+    warmBuild.profile.work.filter(
+      ({ end, op }) =>
+        op === 'native-program-create' &&
+        (end === 'computed' || end === 'performed'),
+    ),
+  ).toEqual([]);
+  expect(warmBuild.profile.decisions).toContainEqual(
+    expect.objectContaining({
+      layer: 'native-context',
+      origin: 'prior-disk',
+    }),
+  );
+  assertStoreUnchanged();
 });
 
 describe('persistent Native conditional self-references', () => {

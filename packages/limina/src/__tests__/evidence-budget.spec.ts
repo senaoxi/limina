@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -14,6 +15,7 @@ import {
   EvidenceBudgetError,
   reserveEvidenceBytes,
 } from '../utils/evidence-budget';
+import { reserveProcessTree } from '../utils/process-budget';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -284,3 +286,56 @@ it('hashes workspace source boundary identity into a fixed-size digest that chan
   expect(first.identity).toBe(same.identity);
   expect(first.identity).not.toBe(different.identity);
 });
+
+it.skipIf(process.platform === 'win32')(
+  'samples detached POSIX child process-group RSS via ps without falling back to the unsampled reservation',
+  async () => {
+    const usage = channel('limina:evidence-budget');
+    const observedProcessSizes: number[] = [];
+    let latestProcessPool = 0;
+    const observe = (event: unknown) => {
+      const value = event as { kind: string; bytes: number; process: number };
+      if (value.kind !== 'process') return;
+      observedProcessSizes.push(value.bytes);
+      latestProcessPool = value.process;
+    };
+    usage.subscribe(observe);
+    const budget = reserveProcessTree(undefined);
+    expect(budget).toBeDefined();
+    const child = spawn(
+      process.execPath,
+      ['-e', 'setTimeout(() => {}, 5000)'],
+      {
+        detached: true,
+        stdio: 'ignore',
+      },
+    );
+    const closed = new Promise<void>((resolve) =>
+      child.once('close', () => resolve()),
+    );
+    try {
+      budget!.onChild(child);
+      await vi.waitFor(
+        () => {
+          expect(observedProcessSizes.length).toBeGreaterThanOrEqual(2);
+        },
+        { interval: 50, timeout: 4000 },
+      );
+      expect(budget!.signal.aborted).toBe(false);
+      // A failed /bin/ps invocation falls back to the 512 MiB unsampled estimate.
+      expect(Math.max(...observedProcessSizes)).toBeLessThan(512 * 1024 ** 2);
+    } finally {
+      budget!.release();
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // Child group already exited.
+        }
+      }
+      await closed;
+      usage.unsubscribe(observe);
+    }
+    expect(latestProcessPool).toBe(0);
+  },
+);
