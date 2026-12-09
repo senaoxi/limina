@@ -144,8 +144,8 @@
   "counterexamples": "Mutants model stale admission or wrong effects. The implementation replay checks that a missing on-disk reference is repaired before admission. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence.",
   "empiricalVerification": "Run evidence/managed-cache/replay.mjs; execution-admission, execution-input-handoff and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target. Rechecking a live permit is distinct from refusing to issue a new one.",
   "driftReview": {
-    "baseline": "0c28927951e694ff53bbfcba788fd68188f38dd3",
-    "sourceHash": "d523d6d5ea2f5385e4212de26b3db03c86826f11e59b72f335b888d6f25f76d4",
+    "baseline": "59ee527a2b8c1a7283b27eaeb74d9bd5e71d345f",
+    "sourceHash": "002b46e56e6aa42afd749fb6d9ef210dd98a81201fdfa3fbd4a4482903325148",
     "modelHash": "2b408d891f13109379223919c1dc139f3fc74f9faa88270ab6b843013b94a283"
   }
 }

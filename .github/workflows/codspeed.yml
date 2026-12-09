@@ -4,6 +4,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -95,7 +96,30 @@ jobs:
         run: |
           set -euo pipefail
           mv .pnpm-benchmark-fixture "$RUNNER_TEMP/pnpm-fixture"
-          pnpm --dir "$RUNNER_TEMP/pnpm-fixture" install --frozen-lockfile --ignore-scripts --pm-on-fail=ignore
+          fixture_pm="$(node -p "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')).packageManager ?? ''" -- "$RUNNER_TEMP/pnpm-fixture/package.json")"
+          if [[ "$fixture_pm" != pnpm@* ]]; then
+            echo "Expected pnpm packageManager in $RUNNER_TEMP/pnpm-fixture/package.json, got: ${fixture_pm:-<missing>}" >&2
+            exit 1
+          fi
+          install_args=(install --frozen-lockfile --ignore-scripts)
+          if [[ -n "${PNPM_STORE_PATH:-}" ]]; then
+            install_args+=(--store-dir "$PNPM_STORE_PATH")
+          fi
+          if command -v corepack > /dev/null 2>&1; then
+            corepack prepare "$fixture_pm"
+            (
+              cd "$RUNNER_TEMP/pnpm-fixture"
+              corepack pnpm --version
+              corepack pnpm "${install_args[@]}"
+            )
+          else
+            fixture_pm_pkg="${fixture_pm%%+*}"
+            (
+              cd "$RUNNER_TEMP/pnpm-fixture"
+              npm exec --yes --package="$fixture_pm_pkg" -- pnpm --version
+              npm exec --yes --package="$fixture_pm_pkg" -- pnpm "${install_args[@]}"
+            )
+          fi
       - run: pnpm run build
       - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
         env:
@@ -145,7 +169,30 @@ jobs:
         run: |
           set -euo pipefail
           mv .pnpm-benchmark-fixture "$RUNNER_TEMP/pnpm-fixture"
-          pnpm --dir "$RUNNER_TEMP/pnpm-fixture" install --frozen-lockfile --ignore-scripts --pm-on-fail=ignore
+          fixture_pm="$(node -p "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')).packageManager ?? ''" -- "$RUNNER_TEMP/pnpm-fixture/package.json")"
+          if [[ "$fixture_pm" != pnpm@* ]]; then
+            echo "Expected pnpm packageManager in $RUNNER_TEMP/pnpm-fixture/package.json, got: ${fixture_pm:-<missing>}" >&2
+            exit 1
+          fi
+          install_args=(install --frozen-lockfile --ignore-scripts)
+          if [[ -n "${PNPM_STORE_PATH:-}" ]]; then
+            install_args+=(--store-dir "$PNPM_STORE_PATH")
+          fi
+          if command -v corepack > /dev/null 2>&1; then
+            corepack prepare "$fixture_pm"
+            (
+              cd "$RUNNER_TEMP/pnpm-fixture"
+              corepack pnpm --version
+              corepack pnpm "${install_args[@]}"
+            )
+          else
+            fixture_pm_pkg="${fixture_pm%%+*}"
+            (
+              cd "$RUNNER_TEMP/pnpm-fixture"
+              npm exec --yes --package="$fixture_pm_pkg" -- pnpm --version
+              npm exec --yes --package="$fixture_pm_pkg" -- pnpm "${install_args[@]}"
+            )
+          fi
       - run: pnpm run build
       - name: Verify output compliance harness unit tests
         run: pnpm run test:pnpm-outputs
