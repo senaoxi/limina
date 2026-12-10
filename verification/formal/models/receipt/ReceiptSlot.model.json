@@ -65,8 +65,8 @@
   "counterexamples": "Late-receipt removes three guards together; never infer that each is necessary.",
   "empiricalVerification": "Run preflight.spec.ts (in-flight materialization and replacement cases). Run producer-handoff-reuse.spec.ts for the real same-command handoff with an unchanged analysis epoch.",
   "driftReview": {
-    "baseline": "0c28927951e694ff53bbfcba788fd68188f38dd3",
-    "sourceHash": "a1a8c552e4954dba183d30288418e987c3b56e4cf337e76034f1cfaac223af35",
+    "baseline": "93106c6b38d2b31ae7c421e83c809c6e68c640a3",
+    "sourceHash": "442b0e4a50e2010b28bb991b371f801290e56c3cb6ec5d5a3d118b7c7165c5d9",
     "modelHash": "81edc03fc10a69ab23efac09c3764e20433751922417dc811d33af6ebbb583f9"
   }
 }
