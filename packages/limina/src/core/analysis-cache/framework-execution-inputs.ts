@@ -6,6 +6,7 @@ import {
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
+import { PathBindingReplay } from '#utils/path-binding';
 import path from 'pathe';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
@@ -66,11 +67,45 @@ interface FrameworkInput {
   project: SourceProject;
   analysis: ImportAnalysisContext;
 }
-function readContent(file: string): void {
-  preparePhysicalTypeScriptContentObservation(
-    file,
-    configFileStamp(file),
-  ).observe();
+interface StampedContentMemoEntry {
+  readonly configStamp: string;
+  observe(): void;
+}
+const stampedContentMemos = new WeakMap<
+  EpochInputs,
+  Map<string, StampedContentMemoEntry>
+>();
+
+function contentMemoForEpoch(
+  epoch: EpochInputs | undefined,
+): Map<string, StampedContentMemoEntry> | undefined {
+  if (epoch === undefined) return undefined;
+  let memo = stampedContentMemos.get(epoch);
+  if (memo === undefined) {
+    memo = new Map();
+    stampedContentMemos.set(epoch, memo);
+  }
+  return memo;
+}
+
+function readContent(
+  file: string,
+  memo?: Map<string, StampedContentMemoEntry>,
+): void {
+  const before = configFileStamp(file);
+  const cached = before === undefined ? undefined : memo?.get(file);
+  if (cached !== undefined && cached.configStamp === before) {
+    cached.observe();
+    return;
+  }
+  const observation = preparePhysicalTypeScriptContentObservation(file, before);
+  observation.observe();
+  if (memo !== undefined && observation.configStamp !== undefined) {
+    memo.set(file, {
+      configStamp: observation.configStamp,
+      observe: observation.observe,
+    });
+  }
 }
 function isFrameworkComponent(file: string): boolean {
   return /\.(?:svelte|astro)$/u.test(file);
@@ -81,10 +116,13 @@ function collectFrameworkImports(
   file: string,
   ownedFiles: ReadonlySet<string>,
   observeImport: (record: ImportRecord) => void,
+  alreadyRead: ReadonlySet<string>,
+  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
 ): string[] {
   const execution = input.project.executionConfig;
   const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
-  if (!virtualFiles?.has(file)) readContent(file);
+  if (!virtualFiles?.has(file) && !alreadyRead.has(file))
+    readContent(file, contentMemo);
   if (!isFrameworkComponent(file)) return [];
   if (
     input.cache !== undefined &&
@@ -118,6 +156,8 @@ function collectFrameworkClosure(
   input: FrameworkInput,
   roots: Set<string>,
   observeImport: (record: ImportRecord) => void,
+  alreadyRead: ReadonlySet<string>,
+  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
 ): void {
   const pending = [...roots];
   const ownedFiles = new Set(input.source.ownedFileNames);
@@ -131,6 +171,8 @@ function collectFrameworkClosure(
       file,
       ownedFiles,
       observeImport,
+      alreadyRead,
+      contentMemo,
     );
     addRoots(roots, targets);
     pending.push(...targets);
@@ -139,6 +181,8 @@ function collectFrameworkClosure(
 function collectConsumption(
   input: FrameworkInput,
   result: Pick<ReferenceGraphFacts, 'dependencies' | 'observations'>,
+  alreadyRead: ReadonlySet<string>,
+  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
 ): void {
   const execution = input.project.executionConfig;
   const options = execution?.options ?? input.project.options;
@@ -177,7 +221,28 @@ function collectConsumption(
   ]);
   for (const entry of [...result.dependencies, ...result.observations])
     if ('importRecord' in entry) observeImport(entry.importRecord);
-  collectFrameworkClosure(input, roots, observeImport);
+  collectFrameworkClosure(
+    input,
+    roots,
+    observeImport,
+    alreadyRead,
+    contentMemo,
+  );
+  const nonFrameworkRoots = [...roots].filter(
+    (file) => !/\.(?:svelte|astro|vue)$/u.test(file),
+  );
+  if (
+    (virtualFiles === undefined || virtualFiles.size === 0) &&
+    input.source.semanticAuthority.family === 'astro' &&
+    input.source.astroSemanticProject !== undefined &&
+    input.analysis.replayAstroProgramReads?.(
+      input.source.astroSemanticProject,
+      nonFrameworkRoots,
+      path.dirname(ts.getDefaultLibFilePath(options)),
+    )
+  ) {
+    return;
+  }
   const physicalHost = ts.createCompilerHost(options, true);
   observeNativeHostInputs(physicalHost, true);
   observePhysicalTypeScriptReads(physicalHost, virtualFiles);
@@ -199,9 +264,7 @@ function collectConsumption(
   });
   // Input-only Program: no Native facts, project references or execution targets are produced.
   const request = {
-    rootNames: [...roots].filter(
-      (file) => !/\.(?:svelte|astro|vue)$/u.test(file),
-    ),
+    rootNames: nonFrameworkRoots,
     options,
     host,
   };
@@ -282,26 +345,34 @@ export function collectFrameworkExecutionInputs<
   if (input.source.frameworkCapabilities.length === 0) return collect();
   const inputs = new EpochInputs();
   const tools = collectToolInputs(input);
+  const contentMemo = contentMemoForEpoch(input.cache?.epoch);
   let failure: Error | undefined;
-  const collection = inputs.collect(() => {
-    tools?.inputs?.publish();
-    for (const file of input.project.fileNames) readContent(file);
-    const result = collect();
-    try {
-      if (input.source.semanticAuthority.family === 'svelte') {
-        const membership = svelteSourceMembership(input.project.options);
-        if (membership === undefined)
-          throw new Error(
-            `Svelte source root observations are unavailable: ${input.project.configPath}`,
-          );
-        inputs.run(() => observeAnalysisRead(membership));
-      }
-      collectConsumption(input, result);
-    } catch (error) {
-      failure = asError(error);
-    }
-    return result;
-  });
+  const collection = new PathBindingReplay({ reuseLeafBindings: true }).run(
+    () =>
+      inputs.collect(() => {
+        tools?.inputs?.publish();
+        const alreadyRead = new Set<string>();
+        for (const file of input.project.fileNames) {
+          readContent(file, contentMemo);
+          alreadyRead.add(file);
+        }
+        const result = collect();
+        try {
+          if (input.source.semanticAuthority.family === 'svelte') {
+            const membership = svelteSourceMembership(input.project.options);
+            if (membership === undefined)
+              throw new Error(
+                `Svelte source root observations are unavailable: ${input.project.configPath}`,
+              );
+            inputs.run(() => observeAnalysisRead(membership));
+          }
+          collectConsumption(input, result, alreadyRead, contentMemo);
+        } catch (error) {
+          failure = asError(error);
+        }
+        return result;
+      }),
+  );
   scopes.set(input.source, failure ?? inputs);
   return collection;
 }

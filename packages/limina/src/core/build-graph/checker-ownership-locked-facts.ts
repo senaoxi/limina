@@ -131,7 +131,8 @@ export function collectLockedProjectFacts(options: {
     context,
     importAnalysis: options.importAnalysis,
     runtimeFileNames:
-      context.semanticAuthority.family === 'vue'
+      context.semanticAuthority.family === 'vue' ||
+      context.semanticAuthority.family === 'astro'
         ? context.fileNames.filter((file) => !isInsideNodeModules(file))
         : undefined,
   };

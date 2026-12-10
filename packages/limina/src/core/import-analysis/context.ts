@@ -1,4 +1,5 @@
 import { AstroSemanticContextManager } from '../astro-semantic/context';
+import { prewarmAstroRuntimeQueries } from '../astro-semantic/prewarm';
 import { SvelteSemanticContextManager } from '../svelte-semantic/context';
 import { VueSemanticContextManager } from '../vue-semantic/context';
 import { createVueDependencyObserver } from '../vue-semantic/dependency-observer';
@@ -67,6 +68,18 @@ export function createImportAnalysisContext(
     },
     observeSvelteNativeComponentRequests: (project) =>
       svelte.manager.acquire(project).observeNativeComponentRequests(),
+    prewarmAstroRuntimeQueries: (request) =>
+      prewarmAstroRuntimeQueries({ ...request, manager: astro.manager }),
+    replayAstroProgramReads: (
+      project,
+      rootFiles,
+      callerDefaultLibraryDirectory,
+    ) =>
+      astro.manager.replayProgramReads(
+        project,
+        rootFiles,
+        callerDefaultLibraryDirectory,
+      ),
     clearOxcResolverCaches: () => clearOxcResolverCaches(caches),
     collectImportsFromFile: source.collectImportsFromFile,
     dispose: () => {

@@ -17,13 +17,14 @@ import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import type { GovernanceRootBase } from '#utils/workspace-root';
+import path from 'pathe';
 import type ts from 'typescript';
 import {
   currentProfile,
   type ProfileScope,
 } from '../../application/analysis/observability';
 import { isUnpatchedTypeScriptReadFile } from '../../checker/astro-semantic-runtime';
-import type { EpochInputs } from '../analysis-cache/epoch-inputs';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import {
   observeWork,
   priorProfileContextScope,
@@ -31,12 +32,16 @@ import {
 } from '../analysis-profile';
 import { createBoundedLanguageServiceHost } from '../framework-semantic/bounded-host';
 import { FrameworkCompilerRequests } from '../framework-semantic/compiler-requests';
-import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
 import type { FrameworkRuntimeModuleResolver } from '../framework-semantic/runtime-dependencies';
 import { createVolarRuntimeResolution } from '../framework-semantic/volar-runtime-resolution';
 import type { ImportAnalysisMetricsRecorder } from '../import-analysis/types';
 import { observedCompilerSystem } from '../typescript-semantic/observed-resolution-host';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic/workspace-source-boundary';
+import {
+  type AstroPreparedEntry,
+  type AstroProgramReadsEntry,
+  AstroSemanticCacheStore,
+} from './cache';
 import type {
   AstroMaterializedServiceScript,
   AstroServiceScriptDescriptor,
@@ -62,10 +67,7 @@ interface SnapshotEntry {
   text: string;
 }
 
-export interface AstroPreparedEntry {
-  readonly preparation: FrameworkSemanticDependencyPreparation;
-  readonly reads: EpochInputs;
-}
+export type { AstroPreparedEntry } from './cache';
 
 export type AstroSemanticToolchainResolver = (
   packageRootDirectory: string,
@@ -76,6 +78,10 @@ export class AstroSemanticContext {
   readonly #snapshots = new Map<string, SnapshotEntry>();
   readonly #uriByFileName = new Map<string, AstroUri>();
   readonly #preparations = new Map<string, AstroPreparedEntry>();
+  readonly #contextReads = new EpochInputs();
+  readonly #onProgramCreated:
+    | ((entry: AstroProgramReadsEntry) => void)
+    | undefined;
   #languageService: ts.LanguageService | undefined;
   readonly #boundedHost: ReturnType<typeof createBoundedLanguageServiceHost>;
   readonly #getExtraServiceScript:
@@ -91,9 +97,11 @@ export class AstroSemanticContext {
   readonly project: AstroMaterializedProject;
   readonly toolchain: AstroSemanticToolchain;
   constructor(options: {
+    onProgramCreated?: (entry: AstroProgramReadsEntry) => void;
     project: AstroMaterializedProject;
     toolchain: AstroSemanticToolchain;
   }) {
+    this.#onProgramCreated = options.onProgramCreated;
     this.project = options.project;
     this.compilerRequests = new FrameworkCompilerRequests(
       options.toolchain.tsModule,
@@ -197,22 +205,35 @@ export class AstroSemanticContext {
   }
   #syncScript(id: AstroUri): void {
     const fileName = normalizeAbsolutePath(id.fsPath);
+    const syncReads =
+      this.#onProgramCreated === undefined ? undefined : new EpochInputs();
+    const readText = () =>
+      this.#snapshots.get(fileName)?.text ?? this.#readScriptText(fileName);
     // A context owns one input view; missing/throwing reads remain retryable.
     const text =
-      this.#snapshots.get(fileName)?.text ?? this.#readScriptText(fileName);
+      syncReads === undefined ? readText() : syncReads.collect(readText);
     if (text === undefined) {
       this.#deleteScript(id, fileName);
       return;
     }
-    if (/\.(?:svelte|vue)$/u.test(fileName)) {
-      // Astro resolves the editor integration relative to this physical component,
-      // outside the Compiler host. Its package lookups have no cross-process proof.
-      observeAnalysisRead({
-        key: JSON.stringify(['astro-editor-integration', fileName]),
-        path: fileName,
-        value: true,
-        read: () => true,
+    if (syncReads !== undefined) {
+      this.#contextReads.run(() => {
+        syncReads.publish();
       });
+    }
+    if (/\.(?:svelte|vue)$/u.test(fileName)) {
+      const editorRead = () => {
+        // Astro resolves the editor integration relative to this physical component,
+        // outside the Compiler host. Its package lookups have no cross-process proof.
+        observeAnalysisRead({
+          key: JSON.stringify(['astro-editor-integration', fileName]),
+          path: fileName,
+          value: true,
+          read: () => true,
+        });
+      };
+      if (this.#onProgramCreated === undefined) editorRead();
+      else this.#contextReads.collect(editorRead);
     }
     if (this.#hasCurrentSnapshot(fileName, text)) return;
     const snapshot = this.toolchain.tsModule.ScriptSnapshot.fromString(text);
@@ -225,7 +246,9 @@ export class AstroSemanticContext {
     let pass = 0;
     do {
       this.#boundedHost.begin();
-      const program =
+      const passNumber = ++pass;
+      const passReads = new EpochInputs();
+      const program = passReads.collect(() =>
         observer === undefined
           ? this.#requireProgram()
           : observeWork(
@@ -233,10 +256,35 @@ export class AstroSemanticContext {
               'astro-program-create',
               () => this.#requireProgram(),
               scope,
-              ++pass,
+              passNumber,
               'computed',
+            ),
+      );
+      if (!this.#boundedHost.needsRebuild()) {
+        if (this.#onProgramCreated !== undefined) {
+          const combined = new EpochInputs();
+          combined.run(() => {
+            this.#contextReads.publish();
+            passReads.publish();
+          });
+          const defaultLibraryFile =
+            this.toolchain.tsModule.getDefaultLibFilePath(
+              this.project.snapshot.compilerOptions,
             );
-      if (!this.#boundedHost.needsRebuild()) return program;
+          this.#onProgramCreated({
+            defaultLibDir: normalizeAbsolutePath(
+              path.dirname(defaultLibraryFile),
+            ),
+            loadedFiles: new Set(
+              program
+                .getSourceFiles()
+                .map((source) => normalizeAbsolutePath(source.fileName)),
+            ),
+            reads: combined,
+          });
+        }
+        return program;
+      }
       this.#disposeLanguageService();
     } while (true);
   }
@@ -353,6 +401,7 @@ export class AstroSemanticContextManager {
   readonly #contexts: AstroSemanticContext[] = [];
   readonly #maxCachedContexts = 4;
   #disposed = false;
+  readonly cache: AstroSemanticCacheStore = new AstroSemanticCacheStore();
   constructor(
     options: {
       metrics?: ImportAnalysisMetricsRecorder;
@@ -429,6 +478,50 @@ export class AstroSemanticContextManager {
       throw new Error('Astro semantic context manager was disposed.');
     }
   }
+  hasActiveContext(project: AstroSemanticProject): boolean {
+    this.#assertActive();
+    const root = normalizeAbsolutePath(project.seed.packageRootDir);
+    const toolchain = this.#toolchainByRoot.get(root);
+    return (
+      toolchain !== undefined &&
+      this.#contexts.some((candidate) =>
+        canReuseAstroContext({ active: candidate, project, toolchain }),
+      )
+    );
+  }
+  replayProgramReads(
+    project: AstroSemanticProject,
+    rootFiles: readonly string[],
+    callerDefaultLibraryDirectory?: string,
+  ): boolean {
+    this.#assertActive();
+    const entry = this.cache.getProgramReads(project.seed.id);
+    if (entry === undefined) return false;
+    const callerLibraryDirectory =
+      callerDefaultLibraryDirectory === undefined
+        ? undefined
+        : normalizeAbsolutePath(callerDefaultLibraryDirectory);
+    for (const file of rootFiles) {
+      const normalized = normalizeAbsolutePath(file);
+      if (entry.loadedFiles.has(normalized)) continue;
+      const baseName = path.basename(normalized);
+      const astroLibraryPath = normalizeAbsolutePath(
+        path.join(entry.defaultLibDir, baseName),
+      );
+      if (
+        callerLibraryDirectory !== undefined &&
+        normalizeAbsolutePath(path.dirname(normalized)) ===
+          callerLibraryDirectory &&
+        /^lib(?:\.[^/]+)?\.d\.ts$/u.test(baseName) &&
+        entry.loadedFiles.has(astroLibraryPath)
+      ) {
+        continue;
+      }
+      return false;
+    }
+    entry.reads.publish();
+    return true;
+  }
   acquire(project: AstroSemanticProject): AstroSemanticContext {
     this.#assertActive();
     const toolchain = this.#getToolchain(project.seed.packageRootDir);
@@ -452,6 +545,9 @@ export class AstroSemanticContextManager {
         );
         this.#evictStaleOrExcess(project);
         return new AstroSemanticContext({
+          onProgramCreated: (entry) => {
+            this.cache.setProgramReads(project.seed.id, entry);
+          },
           project: materializedProject,
           toolchain,
         });
@@ -471,5 +567,6 @@ export class AstroSemanticContextManager {
     this.#disposed = true;
     this.#disposeAll();
     this.#toolchainByRoot.clear();
+    this.cache.clear();
   }
 }

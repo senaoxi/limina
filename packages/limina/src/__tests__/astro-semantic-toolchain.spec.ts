@@ -27,7 +27,12 @@ import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { readFrameworkTools } from '../core/analysis-cache/framework-tools';
 import { AstroSemanticContextManager } from '../core/astro-semantic/context';
-import { prepareAstroSemanticDependencies } from '../core/astro-semantic/preparation';
+import {
+  prepareAstroSemanticDependencies,
+  prepareAstroSemanticDependenciesWithManager,
+} from '../core/astro-semantic/preparation';
+import { prewarmAstroRuntimeQueries } from '../core/astro-semantic/prewarm';
+import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { LiminaDependencyError } from '../dependency-contract';
 import { LiminaPreflightManager } from '../preflight/manager';
 import type { SourceCheckIssue } from '../source-check/report';
@@ -938,5 +943,131 @@ describe('Astro semantic toolchain', () => {
       }
     };
     expect(readIdentity(left.rootDir)).toBe(readIdentity(right.rootDir));
+  });
+
+  it('replays cached Astro preparations, prewarmed runtime facts, and program reads after LRU context eviction', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const metrics: string[] = [];
+    const manager = new AstroSemanticContextManager({
+      metrics: {
+        record(measurement) {
+          metrics.push(measurement.name);
+        },
+      },
+    });
+    disposers.push(() => manager.dispose());
+    const files: Record<string, string> = {};
+    const projectSpecs: {
+      component: string;
+      project: ReturnType<typeof createAstroSemanticProject>;
+      render: string;
+    }[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const render = fixture.path(`src/p${index}/render.ts`);
+      const component = fixture.path(`src/p${index}/Page.astro`);
+      files[`src/p${index}/render.ts`] = `export const value = ${index};\n`;
+      files[`src/p${index}/Page.astro`] = [
+        '---',
+        'import { value } from "./render";',
+        '---',
+        '<output>{value}</output>',
+      ].join('\n');
+      projectSpecs.push({
+        component,
+        render,
+        project: createAstroSemanticProject({
+          analysisGeneration: 0,
+          configPath: fixture.path(`tsconfig.p${index}.json`),
+          packageRootDir: fixture.rootDir,
+          projectFingerprint: `lru-eviction-${index}`,
+          readSnapshot: () => ({
+            checkerExtensions: ['.astro'],
+            compilerOptions: {
+              lib: ['lib.es5.d.ts'],
+              moduleResolution: ts.ModuleResolutionKind.Bundler,
+              types: [],
+            },
+            configClosure: [],
+            fileNames: [component, render],
+            projectReferences: undefined,
+          }),
+        }),
+      });
+    }
+    await writeFixtureFiles(fixture.path, files);
+    const boundary = createWorkspaceSourceBoundary(
+      projectSpecs.flatMap((spec) => [spec.component, spec.render]),
+    );
+    const first = projectSpecs[0]!;
+    const initial = prepareAstroSemanticDependenciesWithManager({
+      filePath: first.component,
+      manager,
+      project: first.project,
+      supportInputBoundary: boundary,
+    });
+    expect(initial.kind).toBe('supported');
+    prewarmAstroRuntimeQueries({
+      fileNames: [first.component, first.render],
+      manager,
+      project: first.project,
+      supportInputBoundary: boundary,
+    });
+    for (const spec of projectSpecs.slice(1)) {
+      const prepared = prepareAstroSemanticDependenciesWithManager({
+        filePath: spec.component,
+        manager,
+        project: spec.project,
+        supportInputBoundary: boundary,
+      });
+      expect(prepared.kind).toBe('supported');
+    }
+    expect(manager.hasActiveContext(first.project)).toBe(false);
+    const materializationsBeforeReplay = metrics.filter(
+      (name) => name === 'astro-context-materialize',
+    ).length;
+    expect(materializationsBeforeReplay).toBe(5);
+
+    const replayReads = new EpochInputs();
+    const replayed = replayReads.collect(() =>
+      prepareAstroSemanticDependenciesWithManager({
+        filePath: first.component,
+        includeRuntimeOnly: true,
+        manager,
+        project: first.project,
+        supportInputBoundary: boundary,
+      }),
+    );
+    expect(replayed.kind).toBe('supported');
+    expect(replayReads.hasReads).toBe(true);
+    if (replayed.kind === 'supported') {
+      expect(
+        replayed.facts.some(
+          (fact) =>
+            fact.importRecord.specifier === './render' &&
+            fact.target?.resolvedFileName === first.render,
+        ),
+      ).toBe(true);
+    }
+
+    const programReads = new EpochInputs();
+    const isCrossToolchainHit = programReads.collect(() =>
+      manager.replayProgramReads(
+        first.project,
+        [first.render, '/alternate-ts/lib/lib.es5.d.ts'],
+        '/alternate-ts/lib',
+      ),
+    );
+    expect(isCrossToolchainHit).toBe(true);
+    expect(programReads.hasReads).toBe(true);
+    expect(
+      manager.replayProgramReads(
+        first.project,
+        [first.render, fixture.path('src/p0/unloaded.ts')],
+        '/alternate-ts/lib',
+      ),
+    ).toBe(false);
+    expect(
+      metrics.filter((name) => name === 'astro-context-materialize'),
+    ).toHaveLength(materializationsBeforeReplay);
   });
 });
