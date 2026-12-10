@@ -1,8 +1,10 @@
-import { configFileStamp } from '#utils/config-file-stamp';
+import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
-import type ts from 'typescript';
+import ts from 'typescript';
 import { preparePhysicalTypeScriptContentObservation } from '../analysis-cache/epoch-inputs';
 import { observePathRead } from '../analysis-cache/physical-probe';
+
+const defaultTypeScriptReadFile = ts.sys.readFile;
 
 /**
 Every compiler input remains replayable, including negative resolution reads.
@@ -13,8 +15,31 @@ export function observeNativeHostInputs(
 ): void {
   const reader = shouldSharePhysicalProbes ? undefined : {};
   const readFile = host.readFile.bind(host);
-  host.readFile = (file) =>
-    observePathRead(file, 'typescript-content', () => readFile(file), reader);
+  host.readFile = (file) => {
+    if (
+      shouldSharePhysicalProbes &&
+      ts.sys.readFile === defaultTypeScriptReadFile
+    ) {
+      const { value, configStamp } = readStampedConfig(
+        file,
+        () => readFile(file),
+        configFileStamp(file),
+      );
+      return observePathRead(
+        file,
+        'typescript-content',
+        () => readFile(file),
+        reader,
+        { configStamp, value },
+      );
+    }
+    return observePathRead(
+      file,
+      'typescript-content',
+      () => readFile(file),
+      reader,
+    );
+  };
   const fileExists = host.fileExists.bind(host);
   host.fileExists = (file) =>
     observePathRead(file, 'file', () => fileExists(file), reader);

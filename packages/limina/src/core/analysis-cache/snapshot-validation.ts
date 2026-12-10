@@ -208,6 +208,16 @@ export function hasValidSnapshotRecords(
   return withNativeFingerprintRecords(() => {
     const decodeValues = new WeakMap<object, unknown>();
     return !(
+      hasBrokenInputs(snapshot, rows) ||
+      hasBrokenQueries(snapshot, rows) ||
+      hasBrokenSources(snapshot, rows) ||
+      hasBrokenFacts(rows) ||
+      Object.values(rows.queries).some(
+        (query) => !hasResolutionReceipt(query),
+      ) ||
+      Object.values(rows.runtimeQueries).some(
+        (query) => !hasResolutionReceipt(query),
+      ) ||
       Object.entries(rows.contexts).some(
         ([id, context]) =>
           !hasValidBoundedContext(context, snapshot.importers, {
@@ -216,16 +226,6 @@ export function hasValidSnapshotRecords(
             queries: snapshot.queries,
           }),
       ) ||
-      Object.values(rows.queries).some(
-        (query) => !hasResolutionReceipt(query),
-      ) ||
-      Object.values(rows.runtimeQueries).some(
-        (query) => !hasResolutionReceipt(query),
-      ) ||
-      hasBrokenInputs(snapshot, rows) ||
-      hasBrokenQueries(snapshot, rows) ||
-      hasBrokenSources(snapshot, rows) ||
-      hasBrokenFacts(rows) ||
       hasBrokenSyntax(snapshot, rows) ||
       Object.entries(rows.vueContexts).some(
         ([id, context]) => !isVueRecordValid(id, context, decodeValues),

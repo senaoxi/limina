@@ -405,6 +405,10 @@ export class AnalysisCacheStore {
     }
     await this.#publishChanged(cache, assertCurrent, assertEpoch);
   }
+  canReuseUnanalyzedBaseline(): boolean {
+    return this.#baseline !== undefined && this.#isBaselineCurrent();
+  }
+
   refresh(
     cache: NativeAnalysisCache,
     reason?: 'producer-handoff',

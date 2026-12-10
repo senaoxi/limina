@@ -920,3 +920,84 @@ it.skipIf(
     }
   },
 );
+
+it('reuses an unanalyzed snapshot baseline across refresh when unchanged and reloads when replaced on disk', async () => {
+  const workspace = createFixture({
+    'package-lock.json': '{"lockfileVersion":3,"packages":{"":{}}}',
+    input: 'initial',
+  });
+  const store = await workspace.seedStore();
+  expect(store.canReuseUnanalyzedBaseline()).toBe(true);
+  const observer = workspace.store();
+  expect(observer.canReuseUnanalyzedBaseline()).toBe(false);
+  expect(observer.read({ restore: false })).toBeUndefined();
+  expect(observer.canReuseUnanalyzedBaseline()).toBe(true);
+  writeFileSync(observer.path, '{replaced');
+  expect(observer.canReuseUnanalyzedBaseline()).toBe(false);
+  rmSync(observer.path, { force: true });
+
+  const loader = new URL('../config/loader.ts', import.meta.url).href;
+  const cacheModule = new URL('../preflight/analysis-cache.ts', import.meta.url)
+    .href;
+  const namespaceModule = new URL(
+    '../domain/artifacts/namespace.ts',
+    import.meta.url,
+  ).href;
+  workspace.write(
+    'runner.mjs',
+    `
+import { writeFileSync } from 'node:fs';
+import { loadConfig } from ${JSON.stringify(loader)};
+import { AnalysisCacheController } from ${JSON.stringify(cacheModule)};
+import { createLiminaArtifactNamespace } from ${JSON.stringify(namespaceModule)};
+const rootDir = ${JSON.stringify(workspace.rootDir)};
+const inputPath = ${JSON.stringify(workspace.path('input'))};
+const config = await loadConfig({ configPath: ${JSON.stringify(workspace.config.configPath)}, cwd: rootDir });
+const namespace = createLiminaArtifactNamespace({ rootDir, generation: 0 });
+const seed = new AnalysisCacheController(config, namespace);
+await seed.analyze({
+  refresh: () => seed.refresh(),
+  analyze: async () => { seed.cache.inputs.observe(inputPath, 'content'); },
+});
+await seed.publish();
+
+const controller = new AnalysisCacheController(config, namespace);
+const initialPrevious = controller.cache.previous;
+controller.refresh();
+const reusedSameInstance = controller.cache.previous === initialPrevious;
+
+writeFileSync(inputPath, 'updated');
+const next = new AnalysisCacheController(config, namespace);
+await next.analyze({
+  refresh: () => next.refresh(),
+  analyze: async () => { next.cache.inputs.observe(inputPath, 'content'); },
+});
+await next.publish();
+
+controller.refresh();
+const reloadedAfterChange =
+  controller.cache.previous !== undefined &&
+  controller.cache.previous !== initialPrevious &&
+  controller.cache.previous.header.revision !== initialPrevious?.header.revision;
+console.log(JSON.stringify({
+  hasInitial: initialPrevious !== undefined,
+  reusedSameInstance,
+  reloadedAfterChange,
+}));
+`,
+  );
+  const output = execFileSync(
+    process.execPath,
+    [
+      '--import',
+      pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
+      workspace.path('runner.mjs'),
+    ],
+    { encoding: 'utf8' },
+  );
+  expect(JSON.parse(output.trim())).toEqual({
+    hasInitial: true,
+    reusedSameInstance: true,
+    reloadedAfterChange: true,
+  });
+});
