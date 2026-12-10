@@ -1,4 +1,5 @@
 import type ts from 'typescript';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { decideReferenceRequirement } from '../dependency-semantics';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import { isTypeScriptSemanticSource } from '../project-dependencies/source-evidence';
@@ -7,6 +8,7 @@ import { compilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import { isDependencyContributionInput } from '../typescript-semantic/contribution-inputs';
 import {
   type DeclarationClosure,
+  type DeclarationEntry,
   projectDeclarationClosure,
 } from '../typescript-semantic/declaration-closure';
 import { createImportRecordIdentity } from '../typescript-semantic/import-record';
@@ -33,7 +35,38 @@ import {
   type ResolvedFrameworkCandidate,
 } from './prepared-type-evidence';
 
+export interface SupportContributionObserver {
+  onEnvironmentEntries?(
+    entries: readonly DeclarationEntry[],
+    reads: EpochInputs,
+    noResolve: boolean | undefined,
+  ): void;
+  onSupportFile?(
+    file: string,
+    entry: {
+      existsInProgram: boolean;
+      facts?: PreparedDependencyFact[];
+      isNonRootPhysicalTs: boolean;
+      reads: EpochInputs;
+    },
+  ): void;
+}
+
+export interface CachedSupportFileContribution {
+  readonly existsInProgram: boolean;
+  readonly facts?: PreparedDependencyFact[];
+  readonly isNonRootPhysicalTs: boolean;
+  readonly reads: EpochInputs;
+}
+
 interface SupportOptions {
+  cachedEnvironment?: {
+    readonly entries: readonly DeclarationEntry[];
+    readonly reads: EpochInputs;
+  };
+  cachedSupportFile?: (
+    file: string,
+  ) => CachedSupportFileContribution | undefined;
   configPath: string;
   entryFacts: readonly PreparedDependencyFact[];
   boundary: WorkspaceSourceBoundary;
@@ -41,6 +74,7 @@ interface SupportOptions {
   framework: FrameworkSemanticKind;
   identity: string;
   managedOutputLookup?: ManagedOutputDeclarationLookup;
+  observer?: SupportContributionObserver;
   program: ts.Program;
   rootNames: readonly string[];
   tsModule: typeof ts;
@@ -50,28 +84,30 @@ interface SupportOptions {
   ): Omit<ResolvedFrameworkCandidate, 'candidate'>;
 }
 
-function isSupportFile(options: SupportOptions, file: ts.SourceFile): boolean {
+function createSupportFileClassifier(options: SupportOptions) {
   const fileKey = compilerPathPolicy(
     options.tsModule,
     options.tsModule.createCompilerHost(options.program.getCompilerOptions()),
   ).key;
-  const key = fileKey(file.fileName);
-  return [
-    options.rootNames.every((root) => fileKey(root) !== key),
-    isTypeScriptSemanticSource(file.fileName),
+  const rootKeySet = new Set(options.rootNames.map(fileKey));
+  const compilerOptions = options.program.getCompilerOptions();
+  const isNonRootPhysical = (file: ts.SourceFile): boolean =>
+    !rootKeySet.has(fileKey(file.fileName)) &&
+    isTypeScriptSemanticSource(file.fileName) &&
     // Generated files need their adapter's source mapping, never a guessed owner.
-    options.tsModule.sys.fileExists(file.fileName),
+    options.tsModule.sys.fileExists(file.fileName);
+  const isContributionInput = (fileName: string): boolean =>
     isDependencyContributionInput(
       {
         configPath: '',
         fileNames: options.rootNames,
-        options: options.program.getCompilerOptions(),
+        options: compilerOptions,
         workspaceSourceBoundary: options.boundary,
       },
-      file.fileName,
+      fileName,
       fileKey,
-    ),
-  ].every(Boolean);
+    );
+  return { isContributionInput, isNonRootPhysical };
 }
 
 function sourceModuleFact(
@@ -211,12 +247,17 @@ function contributionFact(
       };
 }
 
-function hasSupportFile(
-  options: SupportOptions,
-  source: ts.SourceFile | undefined,
-): source is ts.SourceFile {
-  return source !== undefined && isSupportFile(options, source);
+function indexFactsByIdentity(
+  facts: readonly PreparedDependencyFact[],
+): Map<string, PreparedDependencyFact> {
+  const byIdentity = new Map<string, PreparedDependencyFact>();
+  for (const fact of facts) {
+    const id = createImportRecordIdentity(fact.importRecord);
+    if (!byIdentity.has(id)) byIdentity.set(id, fact);
+  }
+  return byIdentity;
 }
+
 // Project physical support through the shared policy.
 export function collectFrameworkSupportContributions(options: SupportOptions): {
   closure: DeclarationClosure;
@@ -226,28 +267,81 @@ export function collectFrameworkSupportContributions(options: SupportOptions): {
     options.entryFacts,
     (fact) => fact.importRecord.filePath,
   );
+  const factIndexByFile = new Map<
+    string,
+    Map<string, PreparedDependencyFact>
+  >();
   const entryFiles = new Set(byFile.keys());
+  const classifier = createSupportFileClassifier(options);
   const lookup = (file: string): PreparedDependencyFact[] => {
     const cached = byFile.get(file);
     if (cached) return cached;
-    const source = options.program.getSourceFile(file);
-    const facts = hasSupportFile(options, source)
-      ? enumerateGeneratedSemanticDependencies({
-          generatedFilePath: file,
-          sourceFile: source,
-          tsModule: options.tsModule,
-        }).flatMap((dependency) => contributionFact(options, dependency) ?? [])
-      : [];
+    const precomputed = options.cachedSupportFile?.(file);
+    if (precomputed !== undefined) {
+      if (!precomputed.existsInProgram) {
+        precomputed.reads.publish();
+        byFile.set(file, []);
+        return [];
+      }
+      const isSupport =
+        precomputed.isNonRootPhysicalTs && classifier.isContributionInput(file);
+      if (!isSupport) {
+        precomputed.reads.publish();
+        byFile.set(file, []);
+        return [];
+      }
+      if (precomputed.facts !== undefined) {
+        precomputed.reads.publish();
+        byFile.set(file, precomputed.facts);
+        return precomputed.facts;
+      }
+    }
+    const reads =
+      options.observer === undefined ? undefined : new EpochInputs();
+    const collect = (): PreparedDependencyFact[] => {
+      const source = options.program.getSourceFile(file);
+      const isNonRootPhysicalTs =
+        source !== undefined && classifier.isNonRootPhysical(source);
+      const isSupport =
+        isNonRootPhysicalTs && classifier.isContributionInput(source.fileName);
+      const facts = isSupport
+        ? enumerateGeneratedSemanticDependencies({
+            generatedFilePath: file,
+            sourceFile: source,
+            tsModule: options.tsModule,
+          }).flatMap(
+            (dependency) => contributionFact(options, dependency) ?? [],
+          )
+        : [];
+      if (reads !== undefined)
+        options.observer?.onSupportFile?.(file, {
+          existsInProgram: source !== undefined,
+          facts: isSupport ? facts : undefined,
+          isNonRootPhysicalTs,
+          reads,
+        });
+      return facts;
+    };
+    const facts = reads === undefined ? collect() : reads.collect(collect);
     byFile.set(file, facts);
     return facts;
   };
-  const closure = projectDeclarationClosure({
-    configPath: options.configPath,
-    entries: [
-      ...[...entryFiles].map((fileName) => ({
-        kind: 'root' as const,
-        fileName,
-      })),
+  const lookupFact = (
+    file: string,
+    record: PreparedDependencyFact['importRecord'],
+  ): PreparedDependencyFact => {
+    let index = factIndexByFile.get(file);
+    if (index === undefined) {
+      index = indexFactsByIdentity(lookup(file));
+      factIndexByFile.set(file, index);
+    }
+    return index.get(createImportRecordIdentity(record))!;
+  };
+  let environmentEntries: readonly DeclarationEntry[];
+  if (options.cachedEnvironment === undefined) {
+    const environmentReads =
+      options.observer === undefined ? undefined : new EpochInputs();
+    const collectEnvironment = (): DeclarationEntry[] => [
       ...collectFrameworkEnvironmentEntries({
         compiler: options.tsModule,
         host: options.resolutionHost,
@@ -260,23 +354,50 @@ export function collectFrameworkSupportContributions(options: SupportOptions): {
         host: options.resolutionHost,
         configPath: options.configPath,
       }),
+    ];
+    environmentEntries =
+      environmentReads === undefined
+        ? collectEnvironment()
+        : environmentReads.collect(collectEnvironment);
+    if (environmentReads !== undefined)
+      options.observer?.onEnvironmentEntries?.(
+        environmentEntries,
+        environmentReads,
+        options.program.getCompilerOptions().noResolve,
+      );
+  } else {
+    options.cachedEnvironment.reads.publish();
+    environmentEntries = options.cachedEnvironment.entries;
+  }
+  const closure = projectDeclarationClosure({
+    configPath: options.configPath,
+    entries: [
+      ...[...entryFiles].map((fileName) => ({
+        kind: 'root' as const,
+        fileName,
+      })),
+      ...environmentEntries,
     ],
     noResolve: options.program.getCompilerOptions().noResolve,
     boundary: options.boundary,
     managedOutputLookup: options.managedOutputLookup,
-    records: (file) =>
-      [
-        entryFiles.has(file),
-        options.program.getSourceFile(file) !== undefined,
-      ].some(Boolean)
+    records: (file) => {
+      const hasFile =
+        entryFiles.has(file) ||
+        options.program.getSourceFile(file) !== undefined;
+      if (!hasFile) {
+        options.observer?.onSupportFile?.(file, {
+          existsInProgram: false,
+          isNonRootPhysicalTs: false,
+          reads: new EpochInputs(),
+        });
+      }
+      return hasFile
         ? lookup(file).map((fact) => fact.importRecord)
-        : undefined,
+        : undefined;
+    },
     fact: (record) => {
-      const fact = lookup(record.filePath).find(
-        (item) =>
-          createImportRecordIdentity(item.importRecord) ===
-          createImportRecordIdentity(record),
-      )!;
+      const fact = lookupFact(record.filePath, record);
       const decision = decideReferenceRequirement(fact);
       return {
         ...fact,
@@ -289,13 +410,6 @@ export function collectFrameworkSupportContributions(options: SupportOptions): {
     closure,
     facts: closure.records
       .filter((record) => !entryFiles.has(record.filePath))
-      .map(
-        (record) =>
-          lookup(record.filePath).find(
-            (fact) =>
-              createImportRecordIdentity(fact.importRecord) ===
-              createImportRecordIdentity(record),
-          )!,
-      ),
+      .map((record) => lookupFact(record.filePath, record)),
   };
 }

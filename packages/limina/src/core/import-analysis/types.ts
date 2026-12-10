@@ -108,6 +108,19 @@ export interface ImportAnalysisContext {
     context: ImportResolveContextFields;
     filePath: string;
   }) => readonly ImportRecord[] | undefined;
+  prewarmAstroRuntimeQueries?: (options: {
+    dependencyTargets?: readonly string[];
+    fileNames?: readonly string[];
+    managedOutputLookup?: ManagedOutputDeclarationLookup;
+    project: AstroSemanticProject;
+    supportInputBoundary?: WorkspaceSourceBoundary;
+    supportRecords?: readonly ImportRecord[];
+  }) => void;
+  replayAstroProgramReads?: (
+    project: AstroSemanticProject,
+    rootFiles: readonly string[],
+    callerDefaultLibraryDirectory?: string,
+  ) => boolean;
   prewarmVueRuntimeQueries?: (options: {
     identity: VueProjectSemanticIdentity;
     fileNames: readonly string[];

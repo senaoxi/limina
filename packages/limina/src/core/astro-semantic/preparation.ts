@@ -1,3 +1,4 @@
+import type { AstroSemanticProject } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
@@ -14,7 +15,10 @@ import {
 } from '../framework-semantic/prepared-dependency';
 import { requiresReferenceStructure } from '../framework-semantic/prepared-type-evidence';
 import { collectGeneratedRuntimeFacts } from '../framework-semantic/runtime-dependencies';
-import { collectFrameworkSupportContributions } from '../framework-semantic/support-contributions';
+import {
+  collectFrameworkSupportContributions,
+  type SupportContributionObserver,
+} from '../framework-semantic/support-contributions';
 import { strictBackprojectVolarDependency } from '../framework-semantic/volar-backprojection';
 import type { ImportRecord } from '../import-analysis/records';
 import {
@@ -22,8 +26,14 @@ import {
   managedOutputLookupIdentity,
 } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
+import {
+  type AstroPreparedFileBase,
+  type AstroProjectSupportSnapshot,
+  replayAstroSupportContributions,
+} from './cache';
 import type {
   AstroSemanticContext,
+  AstroSemanticContextManager,
   AstroServiceScriptDescriptor,
 } from './context';
 import type { AstroSemanticCandidate } from './dependency';
@@ -196,11 +206,13 @@ function createSupportedPreparation(options: {
 }
 
 function prepareMappedServices(options: {
+  cachedSnapshot?: AstroProjectSupportSnapshot;
   supportInputBoundary?: WorkspaceSourceBoundary;
   candidates: readonly AstroSemanticCandidate[];
   context: AstroSemanticContext;
   directSourceRecords: ImportRecord[];
   managedOutputLookup?: ManagedOutputDeclarationLookup;
+  supportObserver?: SupportContributionObserver;
   unmapped: Extract<
     FrameworkSemanticDependencyPreparation,
     { kind: 'supported' }
@@ -239,6 +251,109 @@ function prepareMappedServices(options: {
     }),
     declarationClosure: support.closure,
   } as FrameworkSemanticDependencyPreparation;
+}
+
+function extractAstroBase(options: {
+  context: AstroSemanticContext;
+  filePath: string;
+}):
+  | PreparationFailure
+  | {
+      directSourceRecords: ImportRecord[];
+      entryFacts: PreparedDependencyFact[];
+      kind: 'supported';
+      unmapped: Extract<
+        FrameworkSemanticDependencyPreparation,
+        { kind: 'supported' }
+      >['unmapped'];
+    } {
+  const services = options.context.getServiceScriptDescriptors(
+    options.filePath,
+  );
+  if (services.length === 0) {
+    return createFailure(
+      'Astro semantic context did not materialize a primary or extra TypeScript service script.',
+      'service-script-materialization',
+    );
+  }
+  const sourceText = getSnapshotText(services[0]!.sourceScript.snapshot);
+  const directSourceRecords: ImportRecord[] = [];
+  const unmapped: Extract<
+    FrameworkSemanticDependencyPreparation,
+    { kind: 'supported' }
+  >['unmapped'] = [];
+  const mapped = collectServiceCandidates({
+    context: options.context,
+    directSourceRecords,
+    filePath: options.filePath,
+    includeRuntimeOnly: false,
+    services,
+    sourceText,
+    unmapped,
+  });
+  if (mapped.kind === 'unsupported') return mapped;
+  const direct = mergePreparedDirectSourceRecords(directSourceRecords);
+  if (direct.kind === 'unsupported') return direct;
+  const resolved = mapped.candidates.map((candidate) =>
+    resolveCandidate(options.context, candidate),
+  );
+  if (
+    resolved.some(
+      (item) =>
+        item.target === null && item.compilationObligation?.state === 'unknown',
+    )
+  )
+    return createFailure(
+      'Astro compiler request has no qualified resolution observation.',
+      'toolchain-compatibility',
+    );
+  const prepared = prepareResolvedFrameworkCandidates({
+    checkerName: 'astro',
+    framework: 'astro',
+    getProgram: () => getStructuralProgram(options.context, resolved),
+    resolved,
+    tsModule: options.context.toolchain.tsModule,
+  });
+  if (prepared.kind === 'unsupported') return prepared;
+  return {
+    directSourceRecords: direct.records,
+    entryFacts: prepared.facts,
+    kind: 'supported',
+    unmapped,
+  };
+}
+
+function extractAstroRuntimeFacts(options: {
+  context: AstroSemanticContext;
+  filePath: string;
+}):
+  | PreparationFailure
+  | { facts: PreparedDependencyFact[]; kind: 'supported' } {
+  const services = options.context.getServiceScriptDescriptors(
+    options.filePath,
+  );
+  if (services.length === 0) {
+    return createFailure(
+      'Astro semantic context did not materialize a primary or extra TypeScript service script.',
+      'service-script-materialization',
+    );
+  }
+  const sourceText = getSnapshotText(services[0]!.sourceScript.snapshot);
+  const mapped = collectServiceCandidates({
+    context: options.context,
+    directSourceRecords: [],
+    filePath: options.filePath,
+    includeRuntimeOnly: true,
+    services,
+    sourceText,
+    unmapped: [],
+  });
+  if (mapped.kind === 'unsupported') return mapped;
+  if (mapped.runtimeFacts.length === 0) return { facts: [], kind: 'supported' };
+  const merged = mergePreparedRuntimeFacts('astro', mapped.runtimeFacts);
+  return merged.kind === 'unsupported'
+    ? merged
+    : { facts: merged.facts, kind: 'supported' };
 }
 
 function prepareUnchecked(options: {
@@ -345,14 +460,359 @@ export function prepareAstroSemanticDependencies(options: {
   }
 }
 
+function createSupportSnapshotObserver(
+  manager: AstroSemanticContextManager,
+  projectId: string,
+  configPath: string,
+): SupportContributionObserver {
+  let snapshot = manager.cache.getSupportSnapshot(projectId);
+  return {
+    onEnvironmentEntries(entries, reads, noResolve) {
+      if (snapshot !== undefined) return;
+      snapshot = {
+        configPath,
+        environmentEntries: entries,
+        environmentReads: reads,
+        files: new Map(),
+        noResolve,
+      };
+      manager.cache.setSupportSnapshot(projectId, snapshot);
+    },
+    onSupportFile(file, entry) {
+      if (snapshot === undefined) return;
+      const existing = snapshot.files.get(file);
+      if (
+        existing === undefined ||
+        (existing.facts === undefined && entry.facts !== undefined)
+      ) {
+        snapshot.files.set(file, entry);
+      }
+    },
+  };
+}
+
+function replayPreparationFromCache(options: {
+  base: AstroPreparedFileBase;
+  includeRuntimeOnly: boolean;
+  managedOutputLookup?: ManagedOutputDeclarationLookup;
+  snapshot?: AstroProjectSupportSnapshot;
+  supportInputBoundary?: WorkspaceSourceBoundary;
+}):
+  | { preparation: FrameworkSemanticDependencyPreparation; reads: EpochInputs }
+  | undefined {
+  const { base, includeRuntimeOnly, supportInputBoundary } = options;
+  if (includeRuntimeOnly && base.runtimeFacts === undefined) return undefined;
+  const runtimeFacts = includeRuntimeOnly ? (base.runtimeFacts ?? []) : [];
+  if (supportInputBoundary === undefined) {
+    const reads = new EpochInputs();
+    reads.run(() => {
+      base.reads.publish();
+      if (includeRuntimeOnly) base.runtimeReads?.publish();
+    });
+    reads.publish();
+    return {
+      preparation: createSupportedPreparation({
+        directSourceRecords: base.directSourceRecords,
+        facts: [...base.entryFacts, ...runtimeFacts],
+        unmapped: base.unmapped,
+      }),
+      reads,
+    };
+  }
+  if (options.snapshot === undefined) return undefined;
+  const replayed = replayAstroSupportContributions({
+    boundary: supportInputBoundary,
+    entryFacts: base.entryFacts,
+    managedOutputLookup: options.managedOutputLookup,
+    snapshot: options.snapshot,
+  });
+  if (replayed === undefined) return undefined;
+  const reads = new EpochInputs();
+  reads.run(() => {
+    base.reads.publish();
+    for (const supportReads of replayed.reads) supportReads.publish();
+    if (includeRuntimeOnly) base.runtimeReads?.publish();
+  });
+  reads.publish();
+  return {
+    preparation: {
+      ...createSupportedPreparation({
+        directSourceRecords: base.directSourceRecords,
+        facts: [...base.entryFacts, ...replayed.facts, ...runtimeFacts],
+        unmapped: base.unmapped,
+      }),
+      declarationClosure: replayed.closure,
+    } as FrameworkSemanticDependencyPreparation,
+    reads,
+  };
+}
+
+function prepareLiveWithManager(options: {
+  context: AstroSemanticContext;
+  filePath: string;
+  includeRuntimeOnly: boolean;
+  managedOutputLookup?: ManagedOutputDeclarationLookup;
+  manager: AstroSemanticContextManager;
+  project: AstroSemanticProject;
+  supportInputBoundary?: WorkspaceSourceBoundary;
+}): FrameworkSemanticDependencyPreparation {
+  const projectId = options.project.seed.id;
+  const { context } = options;
+  let base = options.manager.cache.getBase(projectId, options.filePath);
+  if (base === undefined) {
+    const baseReads = new EpochInputs();
+    const extracted = baseReads.collect(() =>
+      extractAstroBase({ context, filePath: options.filePath }),
+    );
+    if (extracted.kind === 'unsupported') return extracted;
+    base = {
+      directSourceRecords: extracted.directSourceRecords,
+      entryFacts: extracted.entryFacts,
+      reads: baseReads,
+      unmapped: extracted.unmapped,
+    };
+    options.manager.cache.setBase(projectId, options.filePath, base);
+  } else {
+    base.reads.publish();
+  }
+  let runtimeFacts: PreparedDependencyFact[] = [];
+  if (options.includeRuntimeOnly) {
+    if (base.runtimeFacts === undefined) {
+      const runtimeReads = new EpochInputs();
+      const extractedRuntime = runtimeReads.collect(() =>
+        extractAstroRuntimeFacts({ context, filePath: options.filePath }),
+      );
+      if (extractedRuntime.kind === 'unsupported') return extractedRuntime;
+      base.runtimeFacts = extractedRuntime.facts;
+      base.runtimeReads = runtimeReads;
+    } else {
+      base.runtimeReads?.publish();
+    }
+    runtimeFacts = base.runtimeFacts;
+  }
+  const existingSnapshot = options.manager.cache.getSupportSnapshot(projectId);
+  if (
+    existingSnapshot !== undefined &&
+    options.supportInputBoundary !== undefined
+  ) {
+    const replayed = replayAstroSupportContributions({
+      boundary: options.supportInputBoundary,
+      entryFacts: base.entryFacts,
+      managedOutputLookup: options.managedOutputLookup,
+      snapshot: existingSnapshot,
+    });
+    if (replayed !== undefined) {
+      for (const supportReads of replayed.reads) supportReads.publish();
+      return {
+        ...createSupportedPreparation({
+          directSourceRecords: base.directSourceRecords,
+          facts: [...base.entryFacts, ...replayed.facts, ...runtimeFacts],
+          unmapped: base.unmapped,
+        }),
+        declarationClosure: replayed.closure,
+      } as FrameworkSemanticDependencyPreparation;
+    }
+  }
+  const support = supportContributions(
+    {
+      cachedSnapshot: existingSnapshot,
+      candidates: [],
+      context,
+      directSourceRecords: base.directSourceRecords,
+      managedOutputLookup: options.managedOutputLookup,
+      supportInputBoundary: options.supportInputBoundary,
+      supportObserver: createSupportSnapshotObserver(
+        options.manager,
+        projectId,
+        context.project.seed.configPath,
+      ),
+      unmapped: base.unmapped,
+    },
+    base.entryFacts,
+  );
+  return {
+    ...createSupportedPreparation({
+      directSourceRecords: base.directSourceRecords,
+      facts: [...base.entryFacts, ...support.facts, ...runtimeFacts],
+      unmapped: base.unmapped,
+    }),
+    declarationClosure: support.closure,
+  } as FrameworkSemanticDependencyPreparation;
+}
+
+export function prepareAstroSemanticDependenciesWithManager(options: {
+  supportInputBoundary?: WorkspaceSourceBoundary;
+  filePath: string;
+  includeRuntimeOnly?: boolean;
+  managedOutputLookup?: ManagedOutputDeclarationLookup;
+  manager: AstroSemanticContextManager;
+  project: AstroSemanticProject;
+}): FrameworkSemanticDependencyPreparation {
+  const projectId = options.project.seed.id;
+  const shouldIncludeRuntimeOnly = options.includeRuntimeOnly === true;
+  const cacheKey = preparationCacheKey(options);
+  if (cacheKey !== undefined) {
+    const cached = options.manager.cache.getPrepared(projectId, cacheKey);
+    if (cached !== undefined) {
+      cached.reads.publish();
+      return cached.preparation;
+    }
+  }
+  const base = options.manager.cache.getBase(projectId, options.filePath);
+  if (base !== undefined) {
+    const replayed = replayPreparationFromCache({
+      base,
+      includeRuntimeOnly: shouldIncludeRuntimeOnly,
+      managedOutputLookup: options.managedOutputLookup,
+      snapshot: options.manager.cache.getSupportSnapshot(projectId),
+      supportInputBoundary: options.supportInputBoundary,
+    });
+    if (replayed !== undefined) {
+      if (cacheKey !== undefined) {
+        options.manager.cache.setPrepared(projectId, cacheKey, replayed);
+      }
+      return replayed.preparation;
+    }
+  }
+  // Acquire outside the preparation catch so toolchain failures retain their stage.
+  const context = options.manager.acquire(options.project);
+  try {
+    const reads = new EpochInputs();
+    const preparation = reads.collect(() =>
+      prepareLiveWithManager({
+        ...options,
+        context,
+        includeRuntimeOnly: shouldIncludeRuntimeOnly,
+      }),
+    );
+    if (cacheKey !== undefined && preparation.kind === 'supported') {
+      options.manager.cache.setPrepared(projectId, cacheKey, {
+        preparation,
+        reads,
+      });
+    }
+    return preparation;
+  } catch (error) {
+    return createFailure(
+      `Astro semantic service-script preparation failed: ${formatError(error)}`,
+      'service-script-materialization',
+    );
+  }
+}
+
+export function prewarmAstroFileBase(options: {
+  context: AstroSemanticContext;
+  filePath: string;
+  manager: AstroSemanticContextManager;
+  project: AstroSemanticProject;
+}): AstroPreparedFileBase | undefined {
+  const projectId = options.project.seed.id;
+  const existing = options.manager.cache.getBase(projectId, options.filePath);
+  if (existing !== undefined) return existing;
+  const baseReads = new EpochInputs();
+  const extracted = baseReads.run(() =>
+    extractAstroBase({
+      context: options.context,
+      filePath: options.filePath,
+    }),
+  );
+  if (extracted.kind !== 'supported') return undefined;
+  const base: AstroPreparedFileBase = {
+    directSourceRecords: extracted.directSourceRecords,
+    entryFacts: extracted.entryFacts,
+    reads: baseReads,
+    unmapped: extracted.unmapped,
+  };
+  options.manager.cache.setBase(projectId, options.filePath, base);
+  return base;
+}
+
+export function prewarmAstroFileRuntime(options: {
+  context: AstroSemanticContext;
+  filePath: string;
+  manager: AstroSemanticContextManager;
+  project: AstroSemanticProject;
+}): AstroPreparedFileBase | undefined {
+  const base =
+    options.manager.cache.getBase(options.project.seed.id, options.filePath) ??
+    prewarmAstroFileBase(options);
+  if (base === undefined) return undefined;
+  if (base.runtimeFacts !== undefined) return base;
+  const runtimeReads = new EpochInputs();
+  const extracted = runtimeReads.run(() =>
+    extractAstroRuntimeFacts({
+      context: options.context,
+      filePath: options.filePath,
+    }),
+  );
+  if (extracted.kind !== 'supported') return base;
+  base.runtimeFacts = extracted.facts;
+  base.runtimeReads = runtimeReads;
+  return base;
+}
+
+export function prewarmAstroFileSupport(options: {
+  base: AstroPreparedFileBase;
+  context: AstroSemanticContext;
+  managedOutputLookup?: ManagedOutputDeclarationLookup;
+  manager: AstroSemanticContextManager;
+  project: AstroSemanticProject;
+  supportInputBoundary: WorkspaceSourceBoundary;
+}): void {
+  const projectId = options.project.seed.id;
+  const existingSnapshot = options.manager.cache.getSupportSnapshot(projectId);
+  if (existingSnapshot !== undefined) {
+    const replayed = replayAstroSupportContributions({
+      boundary: options.supportInputBoundary,
+      entryFacts: options.base.entryFacts,
+      managedOutputLookup: options.managedOutputLookup,
+      snapshot: existingSnapshot,
+    });
+    if (replayed !== undefined) return;
+  }
+  const reads = new EpochInputs();
+  reads.run(() => {
+    supportContributions(
+      {
+        cachedSnapshot: existingSnapshot,
+        candidates: [],
+        context: options.context,
+        directSourceRecords: options.base.directSourceRecords,
+        managedOutputLookup: options.managedOutputLookup,
+        supportInputBoundary: options.supportInputBoundary,
+        supportObserver: createSupportSnapshotObserver(
+          options.manager,
+          projectId,
+          options.context.project.seed.configPath,
+        ),
+        unmapped: options.base.unmapped,
+      },
+      options.base.entryFacts,
+    );
+  });
+}
+
 function supportContributions(
   options: Parameters<typeof prepareMappedServices>[0],
   entryFacts: PreparedDependencyFact[],
 ) {
   const boundary = options.supportInputBoundary;
   if (boundary === undefined) return { facts: [], closure: undefined };
-  const { context } = options;
+  const { cachedSnapshot, context } = options;
   return collectFrameworkSupportContributions({
+    cachedEnvironment:
+      cachedSnapshot === undefined
+        ? undefined
+        : {
+            entries: cachedSnapshot.environmentEntries,
+            reads: cachedSnapshot.environmentReads,
+          },
+    cachedSupportFile:
+      cachedSnapshot === undefined
+        ? undefined
+        : (file) =>
+            cachedSnapshot.files.get(file) ??
+            cachedSnapshot.files.get(normalizeAbsolutePath(file)),
     configPath: context.project.seed.configPath,
     entryFacts,
     boundary,
@@ -360,6 +820,7 @@ function supportContributions(
     framework: 'astro',
     identity: context.identity,
     managedOutputLookup: options.managedOutputLookup,
+    observer: options.supportObserver,
     program: context.program,
     rootNames: context.project.snapshot.fileNames,
     tsModule: context.toolchain.tsModule,

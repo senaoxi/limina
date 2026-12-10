@@ -174,13 +174,52 @@ function installTypeResolver(
     return results;
   };
 }
+function scanExplicitReferences(
+  file: string,
+  snapshot: ts.IScriptSnapshot,
+  admission: TypeScriptInclusionLedger,
+  tsModule: typeof ts,
+  scanned: Set<string>,
+): void {
+  if (scanned.has(file)) return;
+  scanned.add(file);
+  const text = snapshot.getText(0, snapshot.getLength());
+  if (!text.includes('///') || !/path\s*=/iu.test(text)) return;
+  const info = tsModule.preProcessFile(text, false, false);
+  for (const reference of info.referencedFiles) {
+    admission.addExplicitReference(
+      tsModule.resolveTripleslashReference(reference.fileName, file),
+    );
+  }
+}
+
 function readAdmittedSnapshot(
   raw: ts.LanguageServiceHost,
   admission: TypeScriptInclusionLedger,
   file: string,
+  onDemand?: {
+    noResolve: boolean;
+    scanned: Set<string>;
+    tsModule: typeof ts;
+  },
 ): ts.IScriptSnapshot | undefined {
-  if (admission.has(file) || admission.allowDefaultLib(file))
-    return raw.getScriptSnapshot(file);
+  if (admission.has(file) || admission.allowDefaultLib(file)) {
+    const snapshot = raw.getScriptSnapshot(file);
+    if (
+      snapshot !== undefined &&
+      onDemand !== undefined &&
+      !onDemand.noResolve
+    ) {
+      scanExplicitReferences(
+        file,
+        snapshot,
+        admission,
+        onDemand.tsModule,
+        onDemand.scanned,
+      );
+    }
+    return snapshot;
+  }
   admission.exclude(file);
   return undefined;
 }
@@ -220,7 +259,6 @@ export function createBoundedLanguageServiceHost(
   const admission = new TypeScriptInclusionLedger(project, tsModule);
   const host: ts.LanguageServiceHost = Object.create(raw);
   const resolver = raw.resolveModuleNameLiterals?.bind(raw);
-  host.getScriptSnapshot = (file) => readAdmittedSnapshot(raw, admission, file);
   host.resolveModuleNameLiterals = wrapModuleResolver(
     resolver,
     admission,
@@ -234,22 +272,44 @@ export function createBoundedLanguageServiceHost(
     options.observeType,
     tsModule,
   );
+  // When both module and type-directive resolver hooks are active and lib
+  // replacement is disabled, TypeScript's own Program creation drives every
+  // support admission live; readAdmittedSnapshot scans triple-slash path
+  // references on demand so a separate pre-pass AST walk is unnecessary.
+  const canAdmitOnDemand =
+    project.admissionMode !== 'root-facts' &&
+    project.options.libReplacement !== true &&
+    resolver !== undefined &&
+    host.resolveTypeReferenceDirectiveReferences !== undefined;
+  const onDemand = canAdmitOnDemand
+    ? {
+        noResolve: project.options.noResolve === true,
+        scanned: new Set<string>(),
+        tsModule,
+      }
+    : undefined;
+  host.getScriptSnapshot = (file) =>
+    readAdmittedSnapshot(raw, admission, file, onDemand);
   return {
     host,
     begin: (observe = runInputs) => {
       observe('seed-checker-inputs', () =>
         seedCheckerInputs(options, admission),
       );
-      observe('prepare-inputs', (measure) =>
-        prepareInputs(options, admission, resolver, measure),
-      );
+      if (!canAdmitOnDemand) {
+        observe('prepare-inputs', (measure) =>
+          prepareInputs(options, admission, resolver, measure),
+        );
+      }
       admission.beginProgram();
     },
     needsRebuild: (observe = runInputs) => {
       if (!admission.hasExcluded()) return false;
-      observe('rebuild-prepare-inputs', (measure) =>
-        prepareInputs(options, admission, resolver, measure),
-      );
+      if (!canAdmitOnDemand) {
+        observe('rebuild-prepare-inputs', (measure) =>
+          prepareInputs(options, admission, resolver, measure),
+        );
+      }
       return admission.needsProgramRebuild();
     },
   };

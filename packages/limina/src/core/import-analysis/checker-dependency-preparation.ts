@@ -1,4 +1,4 @@
-import { prepareAstroSemanticDependencies } from '../astro-semantic/preparation';
+import { prepareAstroSemanticDependenciesWithManager } from '../astro-semantic/preparation';
 import type {
   FrameworkSemanticDependencyPreparation,
   FrameworkSemanticFailureStage,
@@ -179,8 +179,9 @@ function runAstroPreparation(
   },
 ): FrameworkSemanticDependencyPreparation {
   try {
-    return prepareAstroSemanticDependencies({
-      context: options.manager.acquire(options.project),
+    return prepareAstroSemanticDependenciesWithManager({
+      manager: options.manager,
+      project: options.project,
       supportInputBoundary: options.supportInputBoundary,
       filePath: options.filePath,
       includeRuntimeOnly: options.includeRuntimeOnly,

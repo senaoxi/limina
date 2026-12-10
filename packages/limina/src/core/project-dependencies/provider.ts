@@ -369,35 +369,41 @@ function collectProjectDependenciesWithNewContext(options: {
   factsCacheKey: string;
   request: ProjectDependencyRequest;
 }): ProjectDependencyCollection {
-  const collection = createEmptyCollection();
-  const typeScriptSemanticContext = createCollectionContext(options.request);
-  const semanticRequest = {
-    ...options.request,
-    typeScriptSemanticContext,
-  };
-  try {
-    for (const fileName of options.request.context.fileNames) {
-      collectProjectDependencyFile({
-        collection,
-        fileName,
-        request: semanticRequest,
-      });
+  const run = (): ProjectDependencyCollection => {
+    const collection = createEmptyCollection();
+    const typeScriptSemanticContext = createCollectionContext(options.request);
+    const semanticRequest = {
+      ...options.request,
+      typeScriptSemanticContext,
+    };
+    try {
+      for (const fileName of options.request.context.fileNames) {
+        collectProjectDependencyFile({
+          collection,
+          fileName,
+          request: semanticRequest,
+        });
+      }
+      collectSupportContributions(collection, semanticRequest);
+      prewarmAstroProjectIfActive(semanticRequest, collection);
+      options.request.caches?.typeScriptSemanticFactsCache.set(
+        options.factsCacheKey,
+        typeScriptSemanticContext,
+      );
+      retainReusableCoverageBoundedContext(
+        options.request,
+        typeScriptSemanticContext,
+      );
+      registerNativeConfigContext(options.request, typeScriptSemanticContext);
+    } finally {
+      typeScriptSemanticContext.dispose();
     }
-    collectSupportContributions(collection, semanticRequest);
-    options.request.caches?.typeScriptSemanticFactsCache.set(
-      options.factsCacheKey,
-      typeScriptSemanticContext,
-    );
-    retainReusableCoverageBoundedContext(
-      options.request,
-      typeScriptSemanticContext,
-    );
-    registerNativeConfigContext(options.request, typeScriptSemanticContext);
-  } finally {
-    typeScriptSemanticContext.dispose();
-  }
-  deduplicateFailures(collection);
-  return collection;
+    deduplicateFailures(collection);
+    return collection;
+  };
+  return options.request.context.semanticAuthority.family === 'typescript'
+    ? run()
+    : new PathBindingReplay({ reuseLeafBindings: true }).run(run);
 }
 
 function collectProjectDependenciesWithContext(options: {
@@ -408,27 +414,37 @@ function collectProjectDependenciesWithContext(options: {
     ProjectDependencyRequest['typeScriptSemanticContext']
   >;
 }): ProjectDependencyCollection {
-  if (options.retainContext !== false) {
-    options.request.caches?.typeScriptSemanticFactsCache.set(
-      options.factsCacheKey,
-      options.typeScriptSemanticContext,
-    );
-    registerNativeConfigContext(
-      options.request,
-      options.typeScriptSemanticContext,
-    );
-  }
-  const collection = createEmptyCollection();
-  const request = {
-    ...options.request,
-    typeScriptSemanticContext: options.typeScriptSemanticContext,
+  const run = (): ProjectDependencyCollection => {
+    if (options.retainContext !== false) {
+      options.request.caches?.typeScriptSemanticFactsCache.set(
+        options.factsCacheKey,
+        options.typeScriptSemanticContext,
+      );
+      retainReusableCoverageBoundedContext(
+        options.request,
+        options.typeScriptSemanticContext,
+      );
+      registerNativeConfigContext(
+        options.request,
+        options.typeScriptSemanticContext,
+      );
+    }
+    const collection = createEmptyCollection();
+    const request = {
+      ...options.request,
+      typeScriptSemanticContext: options.typeScriptSemanticContext,
+    };
+    for (const fileName of request.context.fileNames) {
+      collectProjectDependencyFile({ collection, fileName, request });
+    }
+    collectSupportContributions(collection, request);
+    prewarmAstroProjectIfActive(request, collection);
+    deduplicateFailures(collection);
+    return collection;
   };
-  for (const fileName of request.context.fileNames) {
-    collectProjectDependencyFile({ collection, fileName, request });
-  }
-  collectSupportContributions(collection, request);
-  deduplicateFailures(collection);
-  return collection;
+  return options.request.context.semanticAuthority.family === 'typescript'
+    ? run()
+    : new PathBindingReplay({ reuseLeafBindings: true }).run(run);
 }
 
 function cachedCollectionContext(options: {
@@ -592,5 +608,42 @@ function collectVueDependencies(
     }
     deduplicateFailures(collection);
     return collection;
+  });
+}
+
+function prewarmAstroProjectIfActive(
+  request: ProjectDependencyRequest,
+  collection: ProjectDependencyCollection,
+): void {
+  const project = request.context.astroSemanticProject;
+  if (project === undefined || request.purpose === 'runtime-source') return;
+  const dependencyTargets = collection.dependencies.map(
+    (dependency) => dependency.resolvedFilePath,
+  );
+  const runtimeFileNames =
+    request.runtimeFileNames !== undefined &&
+    request.caches?.subscriptionPlan?.products.includes('runtime-only')
+      ? request.runtimeFileNames
+      : undefined;
+  const roots = new Set(request.context.fileNames);
+  const supportRecords =
+    runtimeFileNames === undefined
+      ? undefined
+      : collection.declarationClosure?.records.filter(
+          (record) => !roots.has(record.filePath),
+        );
+  if (
+    runtimeFileNames === undefined &&
+    dependencyTargets.length === 0 &&
+    (supportRecords === undefined || supportRecords.length === 0)
+  )
+    return;
+  request.importAnalysis.prewarmAstroRuntimeQueries?.({
+    dependencyTargets,
+    fileNames: runtimeFileNames,
+    managedOutputLookup: request.managedOutputLookup,
+    project,
+    supportInputBoundary: request.context.workspaceSourceBoundary,
+    supportRecords,
   });
 }
