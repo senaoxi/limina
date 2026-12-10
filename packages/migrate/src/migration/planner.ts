@@ -23,6 +23,7 @@ import {
   planningView,
 } from './planning-state';
 import { translateRelations } from './relation-plan';
+import { splitMixedSources } from './split-mixed';
 import type { MigrationWritePlanItem } from './transaction';
 
 export class MigrationPlanningError extends Error {
@@ -103,14 +104,21 @@ function applyPlannedExclusions(
   };
 }
 
-function planMembership(state: MigrationPlanningState): Set<string> {
+function planMembership(
+  state: MigrationPlanningState,
+  splitSolutions: ReadonlySet<string>,
+): Set<string> {
   try {
-    return rewriteMembership({
-      rootDir: state.config.rootDir,
-      targets: state.targets,
-      objects: state.objects,
-      records: state.records,
-    });
+    return new Set([
+      ...splitSolutions,
+      ...rewriteMembership({
+        rootDir: state.config.rootDir,
+        targets: state.targets,
+        objects: state.objects,
+        records: state.records,
+        splitSolutions,
+      }),
+    ]);
   } catch (error) {
     if (!(error instanceof MigrationInputError)) throw error;
     state.incomplete = true;
@@ -119,7 +127,7 @@ function planMembership(state: MigrationPlanningState): Set<string> {
       kind: 'membership-incomplete',
       message: error.message,
     });
-    return new Set();
+    return new Set(splitSolutions);
   }
 }
 
@@ -134,8 +142,11 @@ export async function createFrozenMigrationPlan(
     );
     await planningPhase(state, 'inventory', () => inventory(state));
     planExclusions(state);
+    const splitSolutions = await planningPhase(state, 'split-mixed', () =>
+      splitMixedSources(state),
+    );
     const membershipChanges = await planningPhase(state, 'membership', () =>
-      planMembership(state),
+      planMembership(state, splitSolutions),
     );
     await planningPhase(state, 'outputs', () => adoptOptionalOutputs(state));
     await planningPhase(state, 'dependency-comparison', () =>

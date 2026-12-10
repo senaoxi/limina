@@ -24,6 +24,7 @@ import {
   MigrationJsoncParseError,
 } from './jsonc-validation';
 import { type MigrationPlanningState, planningView } from './planning-state';
+import { isInsideOrSameDirectory } from './split-mixed';
 import { readMigrationTarget } from './targets';
 import { migrateTsconfigObject } from './transform';
 import type { MigrationTarget } from './types';
@@ -288,12 +289,17 @@ async function visitEntryClosure(options: {
       file,
       target.configObject,
     );
-    const childChecker = target.isTypeScriptSolution ? checkerName : undefined;
+    const baseDirectory = path.dirname(file);
+    const isDefaultConfig = isDefaultTsconfigPath(file);
     const nextTargets: [string, CheckerName | undefined][] = [
       ...references.map(
         ({ resolvedPath }): [string, CheckerName | undefined] => [
           resolvedPath,
-          childChecker,
+          target.isTypeScriptSolution ||
+          (isDefaultConfig &&
+            isInsideOrSameDirectory(baseDirectory, path.dirname(resolvedPath)))
+            ? checkerName
+            : undefined,
         ],
       ),
       ...collectImplicitReferenceTargets(file, target.configObject).map(

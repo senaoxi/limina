@@ -11,6 +11,7 @@ import type { DependencyAnalysisResult } from 'limina/internal/core/build-graph/
 import type { LiminaArtifactNamespace } from 'limina/internal/domain/artifacts/namespace';
 import { formatErrorMessage, MigrationLogger } from 'limina/internal/logger';
 import { readFile } from 'node:fs/promises';
+import path from 'pathe';
 import type { MigrationRecord } from './declarations';
 import { isExpectedInputFailure } from './discovery';
 import { collectMigrationWorktreeRoots } from './git';
@@ -299,12 +300,18 @@ interface ExecutionContext {
   rootBinding: string;
 }
 function verificationSource(
+  config: ResolvedLiminaInputs,
   plan: FrozenMigrationPlan,
   source: MigrationConfigSource,
 ): MigrationConfigSource {
+  if (config.configPath !== undefined) return source;
+  const isolationConfigPath = path.join(config.rootDir, 'limina.config.mjs');
   const created = plan.groups
     .flat()
-    .find((item) => item.operation === 'create');
+    .find(
+      (item) =>
+        item.operation === 'create' && item.configPath === isolationConfigPath,
+    );
   return created
     ? { kind: 'file', configPath: created.configPath, discovery: 'ancestor' }
     : source;
@@ -366,7 +373,7 @@ async function runApplied(
   reportWriteDecisions(context, { prepared, hardlinkPolicy, state });
   await assertWriteInputs(context, plan);
   await executeGroups({ prepared, hardlinkPolicy, state });
-  const source = verificationSource(plan, context.source);
+  const source = verificationSource(context.config, plan, context.source);
   const verification = await verifyMigrationFromDisk(
     context.config,
     plan.topology,

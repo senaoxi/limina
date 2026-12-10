@@ -26,6 +26,16 @@ function sourcePatch(
   state: MigrationPlanningState,
   file: string,
 ): MigrationWritePlanItem | undefined {
+  if (state.createdConfigs.has(file)) {
+    return {
+      operation: 'create',
+      configPath: file,
+      originalBytes: null,
+      originalContent: null,
+      nextContent: `${JSON.stringify(state.objects.get(file)!, null, 2)}\n`,
+      status: 'modified',
+    };
+  }
   return state.blockedTargets.has(file)
     ? undefined
     : readSourcePatch(state, file);
@@ -140,6 +150,7 @@ export async function freezePatches(
     ...new Set([
       ...topology.sources,
       ...topology.solutions,
+      ...state.createdConfigs.keys(),
       ...retainedCandidatePaths(state, topology, membershipChanges),
     ]),
   ];
