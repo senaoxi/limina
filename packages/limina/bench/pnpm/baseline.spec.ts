@@ -21,6 +21,8 @@ import {
   assertCompliantBuildOutputs,
   cleanBuildOutputs,
   type OutputBaseline,
+  PNPM_BENCHMARK_REF,
+  PNPM_BENCHMARK_REPO,
   PNPM_BUILD_TARGET,
   resolveBaselinePath,
   verifyBuildOutputs,
@@ -210,7 +212,7 @@ test(
   {
     skip:
       !liveFixture &&
-      'Set LIMINA_PNPM_FIXTURE to a senaoxi/pnpm checkout to run live output compliance verification.',
+      'Set LIMINA_PNPM_FIXTURE to a senaoxi/pnpm@benchmark/limina checkout to run live output compliance verification.',
   },
   async () => {
     assert.ok(liveFixture);
@@ -243,18 +245,44 @@ test(
   },
 );
 
-test('codspeed pnpm fixture jobs install using the fixture packageManager', (t) => {
+test('codspeed pnpm fixture jobs checkout benchmark/limina and install using the fixture packageManager', (t) => {
+  assert.equal(PNPM_BENCHMARK_REPO, 'senaoxi/pnpm');
+  assert.equal(PNPM_BENCHMARK_REF, 'benchmark/limina');
+
   const workflow = parseYaml(
     readFileSync(
       new URL('../../../../.github/workflows/codspeed.yml', import.meta.url),
       'utf8',
     ),
   ) as {
-    jobs: Record<string, { steps?: { name?: string; run?: string }[] }>;
+    jobs: Record<
+      string,
+      {
+        steps?: {
+          name?: string;
+          run?: string;
+          with?: Record<string, string>;
+        }[];
+      }
+    >;
   };
 
   const jobNames = ['pnpm-check-walltime', 'pnpm-build-walltime'] as const;
   for (const jobName of jobNames) {
+    const checkoutStep = workflow.jobs[jobName]?.steps?.find(
+      (entry) => entry.name === 'Checkout pnpm benchmark fixture',
+    );
+    assert.equal(
+      checkoutStep?.with?.repository,
+      PNPM_BENCHMARK_REPO,
+      `${jobName} must checkout ${PNPM_BENCHMARK_REPO}`,
+    );
+    assert.equal(
+      checkoutStep?.with?.ref,
+      PNPM_BENCHMARK_REF,
+      `${jobName} must checkout ${PNPM_BENCHMARK_REF}`,
+    );
+
     const step = workflow.jobs[jobName]?.steps?.find(
       (entry) =>
         entry.name === 'Prepare pnpm benchmark fixture outside checkout',
