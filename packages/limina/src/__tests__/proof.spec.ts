@@ -2149,7 +2149,6 @@ describe('runProofCheck dts config semantics', () => {
         'packages/app/src/component.vue': '<template><h1>Vue</h1></template>\n',
         'packages/app/src/index.ts': 'export const value = 1;\n',
         'packages/app/src/page.astro': '<h1>Astro</h1>\n',
-        'packages/app/.astro/types.d.ts': 'declare module "astro:content" {}\n',
         'packages/app/package.json': JSON.stringify({
           devDependencies: {
             ...readAstroTestToolchain(requireFromTest).dependencies,

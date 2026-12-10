@@ -237,9 +237,9 @@ Limina 准备生成图，再由所选检查器执行类型构建。
 
 ## `checker:typecheck`：执行框架检查器负责的叶子配置 {#checker-typecheck-执行-framework-owned-leaves}
 
-`checker:typecheck` 会按规范化的配置路径去重，执行最终由 `astro` 或 `svelte-check` 负责的每个类型配置。一个叶子配置只会执行 `astro check --noSync --root <leaf> --tsconfig <config>` 或 `svelte-check --workspace <leaf> --tsconfig <config>` 之一，不能同时成为两种检查器目标。聚合配置由 Limina 展开，不会作为依赖框架检查器递归能力的执行目标。这些任务不产出声明文件。
+`checker:typecheck` 会按规范化的配置路径去重，执行最终由 `astro` 或 `svelte-check` 负责的每个类型配置。一个叶子配置只会执行 `astro check --noSync --root <leaf> --tsconfig <config>`（当所属叶子包本身就是 `astro` 时为 `astro-check --root <leaf> --tsconfig <config>`）或 `svelte-check --workspace <leaf> --tsconfig <config>` 之一，不能同时成为两种检查器目标。聚合配置由 Limina 展开，不会作为依赖框架检查器递归能力的执行目标。这些任务不产出声明文件。
 
-框架目标会从所属叶子包解析依赖。Astro 要求 `astro`、`@astrojs/check`、`typescript` 和已存在的 `.astro/types.d.ts`；Svelte 要求 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，不会启用 Svelte 检查器缓存，并且这个命令不接受 `--watch`。源码配置、解析器依赖、框架生成类型或框架源码变化后，需要重新运行完整命令。
+框架目标会从所属叶子包解析依赖。Astro 要求 `astro`（或所属叶子包自身名为 `astro`）、`@astrojs/check` 和 `typescript`；Svelte 要求 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，不会启用 Svelte 检查器缓存，并且这个命令不接受 `--watch`。依赖 `.astro/types.d.ts` 等框架生成类型的项目应在检查前执行自己的同步步骤（例如配置为流水线命令步骤）。源码配置、解析器依赖、框架生成类型或框架源码变化后，需要重新运行完整命令。
 
 没有目标的结果产生前仍会执行工作区验证和生成产物物化，并取得校验修订版本的读租约。如果没有受管类型配置归 `astro` 或 `svelte-check` 所有，`checker:typecheck` 会记录 `disabled`（无适用工作）并正常退出，不执行检查器对等依赖预检或检查器；构建型检查器负责的配置仍由 `checker:build` 执行。
 

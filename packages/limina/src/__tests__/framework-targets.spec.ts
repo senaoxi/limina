@@ -88,7 +88,6 @@ async function createFixture() {
   await writeFiles(fixturePath, {
     'limina.config.mjs': 'export default {};\n',
     'package.json': '{"name":"fixture","private":true}\n',
-    'packages/a/.astro/types.d.ts': '/// <reference types="astro/client" />\n',
     'packages/a/package.json': '{"name":"@fixture/a","private":true}\n',
     'packages/a/tsconfig.json': '{"include":["src/**/*"]}\n',
     'packages/b/package.json': '{"name":"@fixture/b","private":true}\n',
@@ -455,6 +454,74 @@ describe('framework checker targets', () => {
     ) => Promise<PackageResolver | void> | PackageResolver | undefined;
   }
 
+  it('does not require Astro generated types in framework target preflight', async () => {
+    const fixture = await createFixture();
+    const failures = collectFrameworkTargetPreflightFailures({
+      resolvePackage: ({ packageName }) => packageName,
+      targets: [fixture.leafTarget('b', 'astro')],
+      workspaceRootDir: fixture.rootDir,
+    });
+
+    expect(failures).toEqual([]);
+  });
+
+  it('uses astro-check and self-hosted package resolution when the leaf package is astro itself', async () => {
+    const fixture = await createFixture();
+    const selfRoot = fixture.path('packages', 'astro');
+    const sourceConfigPath = fixture.path(
+      'packages',
+      'astro',
+      'components',
+      'tsconfig.json',
+    );
+    await writeFiles(fixture.path, {
+      'packages/astro/components/tsconfig.json': '{"include":["./*.astro"]}\n',
+      'packages/astro/package.json': '{"name":"astro","version":"7.0.0"}\n',
+    });
+    const target = createFrameworkCheckerTarget({
+      descriptor: {
+        family: 'astro',
+        packageRootDir: selfRoot,
+        sourceConfigPath,
+      },
+      workspaceRootDir: fixture.rootDir,
+    });
+
+    expect(target).toMatchObject({
+      args: ['--root', selfRoot, '--tsconfig', sourceConfigPath],
+      command: 'astro-check',
+      cwd: selfRoot,
+      dependencyRootDir: selfRoot,
+      executionRootDir: selfRoot,
+    });
+
+    const missingPeerFailures = collectFrameworkTargetPreflightFailures({
+      targets: [target],
+      workspaceRootDir: fixture.rootDir,
+    });
+    expect(missingPeerFailures).toHaveLength(1);
+    const missingProblems = missingPeerFailures[0]!.problems.join('\n');
+    expect(missingProblems).not.toContain('missing package: astro');
+    expectContainsAll(missingProblems, [
+      'missing package: @astrojs/check',
+      'missing package: typescript',
+    ]);
+
+    await writeFiles(fixture.path, {
+      'packages/astro/node_modules/@astrojs/check/package.json':
+        '{"name":"@astrojs/check","version":"0.9.12"}\n',
+      'packages/astro/node_modules/typescript/package.json':
+        '{"name":"typescript","version":"6.0.3"}\n',
+    });
+
+    expect(
+      collectFrameworkTargetPreflightFailures({
+        targets: [target],
+        workspaceRootDir: fixture.rootDir,
+      }),
+    ).toEqual([]);
+  });
+
   it.each<[string, PreflightFailureCase]>([
     [
       'reports an unsupported svelte-check from the leaf checker scope',
@@ -519,23 +586,6 @@ describe('framework checker targets', () => {
             'junction',
           );
         },
-      },
-    ],
-    [
-      'reports missing Astro generated types without running sync',
-      {
-        expectedFragments: [
-          'packages/b/.astro/types.d.ts',
-          'Limina never runs Astro sync automatically.',
-          'pnpm --dir packages/b exec astro sync',
-        ],
-        family: 'astro',
-        firstFailureOnly: true,
-        leaf: 'b',
-        setup:
-          () =>
-          ({ packageName }) =>
-            packageName,
       },
     ],
   ])(

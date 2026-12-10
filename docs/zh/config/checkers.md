@@ -179,7 +179,7 @@ Limina 会递归展开嵌套的聚合配置，并对重复到达的源码配置�
 使用框架检查器前，除了安装 Limina，还需要在对应的执行作用域提供检查器及其依赖。这里的执行作用域是 Limina 查找检查器依赖的包范围。缺少依赖时，可以参考错误信息给出的作用域。版本需要落在 Limina 支持的范围内。安装 Limina 不会替每个框架项目安装这些依赖。
 
 - **Vue：**在 `vue-tsc` 的构建执行作用域安装受支持的 `vue-tsc`。如果遇到工具链兼容问题，参见下方的 [Vue 说明](#vue-语义-import-分析)。
-- **Astro：**每个由 Astro 检查器负责的包需要 `astro`、`@astrojs/check` 和 `typescript`，以及事先生成好的 `.astro/types.d.ts`。Limina 运行的是 `astro check --noSync --root <leaf> --tsconfig <source-config>`，不会替项目执行 `astro sync`。如果缺少生成文件，请先在对应的 Astro 项目中运行项目使用的同步步骤。
+- **Astro：**每个由 Astro 检查器负责的包需要 `astro`（或所属叶子包自身名为 `astro`）、`@astrojs/check` 和 `typescript`。Limina 运行的是 `astro check --noSync --root <leaf> --tsconfig <source-config>`（当所属叶子包本身就是 `astro` 时为 `astro-check --root <leaf> --tsconfig <source-config>`），不会替项目执行 `astro sync`。如果项目依赖 `.astro/types.d.ts` 等生成类型，请先在检查前运行对应的同步步骤（例如配置为流水线命令步骤）。
 - **Svelte：**每个由 Svelte 检查器负责的包需要 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 运行 `svelte-check --workspace <leaf> --tsconfig <source-config>`，不会替项目执行 SvelteKit 同步，也不会启用增量模式、写入 `.svelte-check` 缓存或覆盖输出格式。
 
 `@astrojs/check`、`vue-tsc`、`svelte-check`、`svelte2tsx` 和 `@typescript/native-preview` 都是 Limina 的可选对等依赖。`typescript` 是必需的运行时对等依赖。框架依赖缺失时，Limina 会在启动对应检查器进程前报错。Astro 与 Svelte 的命令和运行时从负责源码配置的包解析。其他外部检查器从目标实际执行的作用域解析。
