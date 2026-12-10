@@ -28,7 +28,7 @@
     "FinishValidation": "packages/limina/src/preflight/analysis-cache.ts::epoch.inputs.assertStable();\n    this.#assertEpoch(epoch);\n    this.#analyzed = true;",
     "Stay": "packages/limina/src/preflight/analysis-cache.ts::return result"
   },
-  "assumptions": "One stable observation; replacement is possible only at the configured caller boundary. Graph and standalone Core analysis use the same controller attempt. After asynchronous validation, the epoch comparison and return are synchronous within the attempt. The replay calls the controller directly, with stable input and publication disabled.",
+  "assumptions": "One stable observation; replacement is possible only at the configured caller boundary. Graph and standalone Core analysis use the same controller attempt. Even if refresh reuses a decoded cache candidate, it constructs a new epoch. After asynchronous validation, the epoch comparison and return are synchronous within the attempt. The replay calls the controller directly, with stable input and publication disabled.",
   "safety": {
     "TypeOK": "Phase and identity domains.",
     "AcceptedResultUsesActiveEpoch": "Stronger diagnostic property of the return, not a universal product contract."
@@ -61,8 +61,8 @@
   "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule.",
   "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property.",
   "driftReview": {
-    "baseline": "7361fc30a42ef20e8e21257f6440a32a5b44a0e1",
-    "sourceHash": "3fa81b8328edde0b501f33f5b578cf387b076378d65437eeb43dbc1bb8e5fecd",
+    "baseline": "628881c46daf4d567f4d536f87adada141630571",
+    "sourceHash": "032b0f8f431a10e93ae3a01b1a3e7e516ae1fbdfbb25145f19a5aaf52c82c7c7",
     "modelHash": "c18826cd9513536248a83e18b1607ea4835c3673ea605e9e639daa36b8390e07"
   }
 }

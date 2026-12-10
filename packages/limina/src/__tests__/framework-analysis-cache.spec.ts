@@ -91,14 +91,18 @@ for (const { name, extension, packages, options } of checkers) {
       };
       const cold = run('cold');
       const warm = run('warm');
-      const executionInputPrograms = [
-        {
-          checker: name,
-          configPath: 'tsconfig.json',
-          provider: 'typescript',
-          role: 'execution-inputs',
-        },
-      ];
+      // The Astro semantic Program already observed this fixture's execution inputs.
+      const executionInputPrograms =
+        name === 'astro'
+          ? []
+          : [
+              {
+                checker: name,
+                configPath: 'tsconfig.json',
+                provider: 'typescript',
+                role: 'execution-inputs',
+              },
+            ];
       expect(cold.programCreates).toBeGreaterThan(0);
       expect(cold.restoredContexts).toBe(0);
       expect(cold.executionInputPrograms).toEqual(executionInputPrograms);

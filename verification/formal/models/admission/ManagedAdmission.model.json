@@ -3,6 +3,7 @@
   "sourceMapping": {
     "packages/limina/src/typecheck/admission/execution-admission.ts": "assertPermit",
     "packages/limina/src/typecheck/admission/input-coordinator.ts": "executionInputCoordinator",
+    "packages/limina/src/typecheck/admission/input-validation.ts": "async withFresh",
     "packages/limina/src/typecheck/managed-build-copy.ts": "output-copy",
     "packages/limina/src/typecheck/checker/managed-execution.ts": "executeAuthorizedBuild",
     "packages/limina/src/typecheck/admission/reference-closure.ts": "collectExecutionReferenceClosure",
@@ -29,6 +30,7 @@
     "packages/limina/src/core/build-graph.ts": "precomputedCheckerSelection",
     "packages/limina/src/core/analysis-cache/epoch-inputs.ts": "publish()",
     "packages/limina/src/core/analysis-cache/execution-inputs.ts": "graphExecutionInputScope",
+    "packages/limina/src/core/analysis-cache/framework-execution-inputs.ts": "collectFrameworkExecutionInputs",
     "packages/limina/src/core/build-graph/types.ts": "ObservedCheckerSelection",
     "packages/limina/src/__tests__/typecheck.spec.ts": "changed source inputs in the current Svelte consumer generation",
     "packages/limina/src/core/build-graph/candidate-completeness-seal.ts": "isExecutionComplete",
@@ -40,7 +42,8 @@
     "held": "One live target/stage permit, releases on callback return.",
     "effect": "Most recent protected effect, its basis and identity at the boundary.",
     "membership,observed,graphInputs": "Live include-set version, original ownership observation and its handoff into complete graph input collection.",
-    "evidenceReady": "Qualification of the selected compilation scope. The independent target keeps its own receipts."
+    "evidenceReady": "Qualification of the selected compilation scope. The independent target keeps its own receipts.",
+    "validation": "One in-flight fresh replay for the selected launch, with its captured revision, live protected input, result and read-only promotion event."
   },
   "initialState": "Ownership discovery has not yet captured the include set. Two targets start at mutation without a permit.",
   "actions": {
@@ -52,9 +55,13 @@
     "ObserveOwnership": "packages/limina/src/core/facts/ownership.ts::inputs.collect",
     "PrepareGraph": "packages/limina/src/core/build-graph/prepare.ts::precomputedCheckerSelection?.inputs.publish()",
     "ChangeMembership": "packages/limina/src/__tests__/typecheck.spec.ts::changed source inputs in the current Svelte consumer generation",
-    "LoseEvidence": "packages/limina/integration/formal/managed-cache.mjs::analysis.nativeEvidence = remaining"
+    "LoseEvidence": "packages/limina/integration/formal/managed-cache.mjs::analysis.nativeEvidence = remaining",
+    "ChangeValidationInput": "packages/limina/src/__tests__/execution-admission.spec.ts::rejects same-mtime source drift",
+    "BeginValidation": "packages/limina/src/typecheck/admission/input-validation.ts::const revision = this.#revision;",
+    "InvalidateValidation": "packages/limina/src/typecheck/admission/input-coordinator.ts::this.#writeBatch += 1;",
+    "FinishValidation": "packages/limina/src/typecheck/admission/input-validation.ts::this.#revision === revision"
   },
-  "assumptions": "Two-edge chain, applying the middle source label denies its provider edge. The independent target has no such label. Output-copy is a distinct output stage. The model trusts view identity. Concrete Svelte producer inputs and closure bindings are observed by the producer receipt regression. Full graph preparation can reuse finalized Core ownership. Framework closure inputs come from the governed source config. The membership profile isolates one relevant source-discovery input for the selected launch. It changes at most once, outside a live permit, while the execution view stays the same. Filesystem changes after the last validation and the physical spawn race are outside this property. The active workflow separately checks compilation receipts at permit issue and consumption. The compilation profile allows the selected launch scope to lose an observed receipt before it consumes the permit. The oracle supplies scope qualification; page validation and auxiliary materialization are outside the model.",
+  "assumptions": "Two-edge chain, applying the middle source label denies its provider edge. The independent target has no such label. Output-copy is a distinct output stage. The model trusts view identity. Concrete Svelte producer inputs and closure bindings are observed by the producer receipt regression. Full graph preparation can reuse finalized Core ownership. Framework closure inputs come from the governed source config; the oracle supplies their observations, including Astro Program read replay. The membership profile isolates one relevant source-discovery input for the selected launch. It changes at most once, outside a live permit, while the execution view stays the same. The active workflow separately checks compilation receipts at permit issue and consumption. The compilation profile allows the selected launch scope to lose an observed receipt before it consumes the permit. The validation profile has one selected launch inside the read-only phase. Its permit was issued with current inputs. One independent managed write may invalidate the revision during the fresh pass without changing the target's reserved input. Promotion describes the success of input validation before the separate materialized-input, governance and compilation checks. The launch samples the selected input at the end of the observation. Nested phases, overlapping fresh passes, changes after the last observation, physical spawn races, page validation and auxiliary materialization are outside the model.",
   "safety": {
     "DeniedHasNoEffect": "No effect of a forbidden target at the event view.",
     "ScopedEffect": "Issued identity and stage match the actual effect.",
@@ -62,7 +69,9 @@
     "NoLateCopyRefusal": "Reachability control for refusing copy after legal launch.",
     "CurrentDiscoveryAtLaunch": "A selected launch uses the original discovery membership when the graph consumes precomputed ownership.",
     "NoSameViewRefusal": "Reachability control for a refusal due to changed membership within the same view.",
-    "CurrentCompilationEvidence": "A protected effect uses currently qualified compilation evidence for its own scope."
+    "CurrentCompilationEvidence": "A protected effect uses currently qualified compilation evidence for its own scope.",
+    "FreshValidationInputs": "The selected launch uses the live input at its fresh validation boundary.",
+    "CurrentValidationPromotion": "Only a successful fresh input replay from the current revision can become the read-only baseline."
   },
   "liveness": "None: no caller or external-process completion guarantee.",
   "fairness": "None; terminal stuttering represents quiescence only.",
@@ -134,18 +143,34 @@
     "mutation-skip-compilation-recheck.cfg": {
       "breaks": ["CurrentCompilationEvidence"],
       "stable": true
+    },
+    "validation-current.cfg": {
+      "breaks": [],
+      "stable": true
+    },
+    "mutation-reuse-validation-replay.cfg": {
+      "breaks": ["FreshValidationInputs"],
+      "stable": true
+    },
+    "mutation-ignore-validation-revision.cfg": {
+      "breaks": ["CurrentValidationPromotion"],
+      "stable": false
+    },
+    "mutation-promote-failed-validation.cfg": {
+      "breaks": ["CurrentValidationPromotion"],
+      "stable": false
     }
   },
   "bounds": {
     "maxStates": 100000,
-    "dimensions": "2 targets, 1 intermediate, 1 provider, 1–2 view changes, one callback at a time. One source include-set observation, one subsequent complete graph and at most one membership edit. One selected compilation scope can lose evidence in the compilation profile.",
+    "dimensions": "2 targets, 1 intermediate, 1 provider, 1–2 view changes, one callback at a time. One source include-set observation, one subsequent complete graph and at most one membership edit. One selected compilation scope can lose evidence in the compilation profile. One selected launch replay, one input edit and one intervening invalidation in the validation profile.",
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
-  "counterexamples": "Mutants model stale admission or wrong effects. The implementation replay checks that a missing on-disk reference is repaired before admission. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence.",
-  "empiricalVerification": "Run evidence/managed-cache/replay.mjs; execution-admission, execution-input-handoff and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target. Rechecking a live permit is distinct from refusing to issue a new one.",
+  "counterexamples": "Mutants model stale admission or wrong effects. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence. Reusing the issue-time read skips a source edit. A failed replay or a replay overtaken by invalidation must leave the current read-only observations intact.",
+  "empiricalVerification": "Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for failed and successful promotion and same-mtime edits during mutation and launch. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target.",
   "driftReview": {
-    "baseline": "7361fc30a42ef20e8e21257f6440a32a5b44a0e1",
-    "sourceHash": "b6e7dc07d827744fdc7ab643cb8b48deb21bf44cf67b402e8497a0bc9df971e2",
-    "modelHash": "2b408d891f13109379223919c1dc139f3fc74f9faa88270ab6b843013b94a283"
+    "baseline": "628881c46daf4d567f4d536f87adada141630571",
+    "sourceHash": "38702b3da63a2c6dd1576e238dc145169d2699ed6ec94553e4b602d1d81c497e",
+    "modelHash": "0d8f1c9ef2ec22474ebc4e9c0d2e5f7785582cf8813b99b974167ea27d599619"
   }
 }

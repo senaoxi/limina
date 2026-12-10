@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import {
   appendFileSync,
   cpSync,
@@ -19,10 +20,13 @@ import {
   writeStoredAnalysisSnapshot,
 } from '../../src/__tests__/helpers/analysis-snapshot.ts';
 import { loadConfig } from '../../src/config/loader.ts';
+import { analysisRecordEntries } from '../../src/core/analysis-cache/record-iteration.ts';
 import { nativeAnalysisContexts } from '../../src/core/build-graph/native-analysis-payload.ts';
 import { AnalysisCacheStore } from '../../src/preflight/analysis-cache-store.ts';
+import { AnalysisCacheController } from '../../src/preflight/analysis-cache.ts';
 import { LiminaPreflightManager } from '../../src/preflight/manager.ts';
 import { ExecutionAdmission } from '../../src/typecheck/admission/execution-admission.ts';
+import { ExecutionInputValidation } from '../../src/typecheck/admission/input-validation.ts';
 import { executeCheckerBuildTargets } from '../../src/typecheck/checker/build-execution.ts';
 import { createCheckerTarget } from '../../src/typecheck/targets.ts';
 import { workflowMode } from '../../src/utils/workflow-mode.ts';
@@ -33,6 +37,102 @@ mkdirSync(process.argv[2]);
 const out = realpathSync.native(process.argv[2]);
 const temporary = mkdtempSync(path.join(tmpdir(), 'limina-bridge-'));
 const fixture = realpathSync.native(temporary);
+
+async function replayValidationPromotion() {
+  const validation = new ExecutionInputValidation();
+  return validation.run(async () => {
+    const initial = validation.read();
+    const completed = await validation.withFresh(async (replay) => replay);
+    assert.notEqual(completed, initial);
+    assert.equal(validation.read(), completed);
+
+    let failed;
+    await assert.rejects(
+      validation.withFresh(async (replay) => {
+        failed = replay;
+        throw new Error('input validation failed');
+      }),
+      /input validation failed/u,
+    );
+    assert.ok(failed);
+    assert.notEqual(validation.read(), failed);
+    assert.notEqual(validation.read(), completed);
+
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const pending = validation.withFresh(async (replay) => {
+      started.resolve(replay);
+      await resume.promise;
+    });
+    const overtaken = await started.promise;
+    validation.invalidate();
+    const next = validation.read();
+    resume.resolve();
+    await pending;
+    assert.notEqual(next, overtaken);
+    assert.equal(
+      validation.read(),
+      next,
+      'a late pass displaced the current replay',
+    );
+    return {
+      successfulPassPromoted: true,
+      failedPassDiscarded: true,
+      newerReplayPreserved: true,
+    };
+  });
+}
+
+function replayUnanalyzedRefresh(config, namespace, index, source) {
+  const controller = new AnalysisCacheController(config, namespace);
+  const previous = controller.cache.previous;
+  assert.ok(previous, 'expected a previously published snapshot');
+  const sourceInput = Array.from(analysisRecordEntries(previous.inputs)).find(
+    ([, input]) => input.path === source && input.kind === 'content',
+  );
+  assert.ok(sourceInput, 'expected a stored source observation');
+  const [inputId, { version: expectedVersion }] = sourceInput;
+  const dependency = { inputId, expectedVersion };
+  assert.equal(controller.cache.inputs.valid(dependency), true);
+
+  const indexBytes = readFileSync(index);
+  controller.refresh();
+  assert.equal(controller.cache.previous, previous);
+  const sourceBytes = readFileSync(source);
+  try {
+    appendFileSync(source, '\nexport const staleReplayControl = 1;\n');
+    controller.refresh();
+    assert.equal(controller.cache.previous, previous);
+    assert.equal(controller.cache.inputs.valid(dependency), false);
+    assert.deepEqual(readFileSync(index), indexBytes);
+  } finally {
+    writeFileSync(source, sourceBytes);
+  }
+
+  // Change the physical bytes without publishing a new semantic revision.
+  const replacement = JSON.stringify(
+    JSON.parse(indexBytes.toString('utf8')),
+    null,
+    2,
+  );
+  assert.notDeepEqual(Buffer.from(replacement), indexBytes);
+  try {
+    writeFileSync(index, replacement);
+    controller.refresh();
+    const reloaded = controller.cache.previous;
+    assert.ok(reloaded, 'expected a valid replacement snapshot');
+    assert.notEqual(reloaded, previous, 'refresh reused the replaced index');
+    assert.equal(reloaded.header.revision, previous.header.revision);
+    assert.equal(controller.cache.inputs.valid(dependency), true);
+  } finally {
+    writeFileSync(index, indexBytes);
+  }
+  return {
+    unchangedIndexReused: true,
+    staleSourceObservationRejected: true,
+    sameRevisionReplacementReloaded: true,
+  };
+}
 
 async function replayPermitAfterEvidenceLoss(manager, graph, target) {
   const admission = new ExecutionAdmission(manager, graph, [target]);
@@ -159,6 +259,17 @@ async function replay() {
         configPath: config.configPath,
         identity: 'path only',
       });
+      const refreshReplay = shouldReplayPermit
+        ? replayUnanalyzedRefresh(
+            config,
+            manager.artifactNamespace,
+            store.path,
+            portable('a.ts'),
+          )
+        : undefined;
+      const validationReplay = shouldReplayPermit
+        ? await replayValidationPromotion()
+        : undefined;
       const record = {
         label,
         owner: graph.manifest.ownership.configs.find((c) => c.config === name)
@@ -171,6 +282,8 @@ async function replay() {
         semanticPrograms: metric('semanticPrograms'),
         launched,
         permitReplay,
+        refreshReplay,
+        validationReplay,
         failures: result.failedTargets.map((t) => ({
           stage: t.admission?.stage,
           decision: t.admission?.decision,
