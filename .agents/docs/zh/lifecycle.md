@@ -101,6 +101,8 @@ Native 建图通过有界 Program 取得编译器的完整请求清单。每份�
 
 即使禁用持久缓存，[私有暂存区](../../../packages/limina/src/core/analysis-cache/evidence-spool.ts)仍可在工作区之外暂存压缩证据。正常清理须等最后一个[作用域持有者](../../../packages/limina/src/core/analysis-cache/evidence-scope.ts)退出且借用结束。[崩溃回收](../../../packages/limina/src/core/analysis-cache/evidence-spool-domain.ts)在暂存区所属的物理域内取得排他锁，隔离归档后再次核对已登记的持有者和归档身份。对异机、仍存活或无法核实的持有者保留其归档。禁止持读锁升级写锁，也禁止持写锁等待借用者。[回收测试](../../../packages/limina/src/__tests__/evidence-spool.spec.ts)
 
+暂存区获取写锁时会重试访问和共享错误。在 Windows 上，竞争进程可能在目录重命名失败后、后续检查之前释放写锁，因此以重命名的错误码决定是否重试。访问错误持续到获取期限结束时，将原始错误返回给调用者。清理回归在写锁目录不存在时注入 `EPERM`，检查归档和写锁均已清除。[写锁获取](../../../packages/limina/src/core/analysis-cache/evidence-spool-io.ts)、[暂存区测试](../../../packages/limina/src/__tests__/evidence-spool.spec.ts)
+
 [字节预算](../../../packages/limina/src/utils/evidence-budget.ts)覆盖 Program、借用、编解码、归并、诊断、缓冲区和子进程。[Knip 与 Checker 的预约额度](../../../packages/limina/src/utils/process-budget.ts)随 POSIX 进程组的 RSS 采样峰值增长（使用可移植的 `ps -eo pgid=,rss=`，并忽略非有限或负值 RSS 行）。Windows 使用固定额度。命名流水线中的自定义命令不在此预算内。采样可能漏掉峰值，预约额度也无法界定实际 RSS。暂存域最多预约 1 GiB 磁盘空间。不可分割的 Program 超出预算时必须失败，不能丢弃输入。[预算测试](../../../packages/limina/src/__tests__/evidence-budget.spec.ts)
 
 [v6 快照](../../../packages/limina/src/core/analysis-cache/snapshot-paged-reader.ts)打开后自行持有校验过的压缩二进制分片字节，以免并发发布者回收原始块。已接收的事实块超过磁盘预算的四分之三时，读者可在限额内把部分块留在内存中。按底层缓冲区的实际容量计费，直到最后一个作用域持有者退出或打开失败。后续读取仍核对存储摘要与作用域。[二进制分片容器](../../../packages/limina/src/core/analysis-cache/shard-container.ts)在 Node zstd 编解码（支持 Brotli／无压缩回退）周围预约字节预算，[流式记录载荷](../../../packages/limina/src/core/analysis-cache/record-payload.ts)继续服务于逐标量有界编码。完整压缩块和一份未压缩缓冲区仍须装得进预算。[回归测试](../../../packages/limina/src/__tests__/evidence-encoding.spec.ts)覆盖字节兼容性和预约失败。

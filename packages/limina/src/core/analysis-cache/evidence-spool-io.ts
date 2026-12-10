@@ -281,21 +281,6 @@ function retiredWriterFile(
   return undefined;
 }
 
-function isWriterPublished(stage: string, slot: string): boolean {
-  try {
-    renameSync(stage, slot);
-    return true;
-  } catch (error) {
-    if (hasCode(error, 'ENOTEMPTY', 'EEXIST')) return false;
-    if (
-      hasCode(error, 'EACCES', 'EPERM', 'EBUSY') &&
-      lstatSync(slot, { throwIfNoEntry: false }) !== undefined
-    )
-      return false;
-    throw error;
-  }
-}
-
 export function withSpoolWriter<T>(scope: SpoolDomain, use: () => T): T {
   if (privateDirectoryIdentity(scope.root) !== scope.identity)
     throw new Error('Private evidence domain was replaced.');
@@ -316,21 +301,35 @@ export function withSpoolWriter<T>(scope: SpoolDomain, use: () => T): T {
       privateFileOptions,
     );
     const deadline = performance.now() + 5000;
+    let ambiguousRenameError: unknown;
     do {
       const retired = retiredWriterFile(scope, slot);
       if (retired !== undefined) removeLeaseHolder(slot, retired ?? undefined);
-      isPublished = isWriterPublished(stage, slot);
-      if (isPublished) {
-        if (
-          privateDirectoryIdentity(scope.root) !== scope.identity ||
-          privateDirectoryIdentity(slot) !== writerIdentity
-        )
-          throw new Error('Private evidence writer identity changed.');
-        return use();
+      try {
+        renameSync(stage, slot);
+      } catch (error) {
+        // Windows can report EPERM for a competing writer that has already
+        // released the slot by the time we can inspect it.
+        if (hasCode(error, 'ENOTEMPTY', 'EEXIST'))
+          ambiguousRenameError = undefined;
+        else if (hasCode(error, 'EACCES', 'EPERM', 'EBUSY'))
+          ambiguousRenameError = error;
+        else throw error;
+        Atomics.wait(waitSlot, 0, 0, 10);
+        continue;
       }
-      Atomics.wait(waitSlot, 0, 0, 10);
+      isPublished = true;
+      if (
+        privateDirectoryIdentity(scope.root) !== scope.identity ||
+        privateDirectoryIdentity(slot) !== writerIdentity
+      )
+        throw new Error('Private evidence writer identity changed.');
+      return use();
     } while (performance.now() < deadline);
-    throw new Error('Timed out acquiring the private evidence writer.');
+    throw (
+      ambiguousRenameError ??
+      new Error('Timed out acquiring the private evidence writer.')
+    );
   } finally {
     removeLeaseHolder(isPublished ? slot : stage, ownerFile);
   }

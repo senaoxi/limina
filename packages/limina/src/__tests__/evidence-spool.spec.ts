@@ -200,6 +200,32 @@ describe('private evidence spool', () => {
     }
   });
 
+  it('disposes the archive after a transient writer rename failure', () => {
+    run(`import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { basename } from 'node:path';
+      const spool = new EvidenceSpool();
+      const shard = spool.write(Buffer.from('evidence to dispose'));
+      assert.equal(shard.read().toString(), 'evidence to dispose');
+      const rename = fs.renameSync;
+      let injected = false;
+      fs.renameSync = (source, target) => {
+        if (!injected && basename(source).startsWith('.lease-') &&
+          basename(target) === 'writer') {
+          assert.equal(fs.existsSync(target), false);
+          injected = true;
+          throw Object.assign(new Error('Writer rename was temporarily denied'), {
+            code: 'EPERM',
+          });
+        }
+        return rename(source, target);
+      };
+      syncBuiltinESMExports();
+      spool.dispose();
+      assert.equal(injected, true);`);
+    expect(readdirSync(privateDomain())).toEqual([]);
+  });
+
   it('publishes registration before archive visibility and recovers a killed writer', async () => {
     const child = await holdProcess(`import fs from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
