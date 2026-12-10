@@ -2204,6 +2204,47 @@ describe('runProofCheck dts config semantics', () => {
     );
   }, 120_000);
 
+  it('accepts an Astro-owned tsconfig with only TypeScript sources in framework capability coverage', async () => {
+    await withFixture(
+      {
+        'packages/app/src/index.ts': 'export const value = 1;\n',
+        'packages/app/package.json': JSON.stringify({
+          devDependencies: {
+            ...readAstroTestToolchain(requireFromTest).dependencies,
+          },
+          name: '@fixture/app',
+          private: true,
+        }),
+        'packages/app/tsconfig.json': JSON.stringify({
+          extends: 'astro/tsconfigs/strict',
+          include: ['src/**/*'],
+        }),
+      },
+      async (fixture) => {
+        for (const [installedName, packageName] of [
+          ['astro', 'astro'],
+          ['@astrojs/check', '@astrojs/check'],
+        ] as const) {
+          const targetPath = path.join(
+            fixture.rootDir,
+            'packages/app/node_modules',
+            packageName,
+          );
+          await mkdir(path.dirname(targetPath), { recursive: true });
+          await symlink(
+            resolveInstalledPackageRoot(installedName, packageName),
+            targetPath,
+            'junction',
+          );
+        }
+        const result = await collectTypedProofFindings(fixture.config);
+
+        expect(result.passed).toBe(true);
+        expect(result.findings).toEqual([]);
+      },
+    );
+  }, 120_000);
+
   it('expands source include default token exactly like omitted source include at runtime', async () => {
     await withFixture(
       createPassingFiles({
