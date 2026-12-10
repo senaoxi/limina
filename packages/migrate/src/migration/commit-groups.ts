@@ -6,6 +6,9 @@ import type { MigrationPlanningState } from './planning-state';
 import type { MigrationWritePlanItem } from './transaction';
 
 function solutionEdges(state: MigrationPlanningState): Map<string, string[]> {
+  const splitSolutions = new Set(
+    state.createdConfigs.values().map((item) => item.fromConfigPath),
+  );
   const targets = state.targets
     .values()
     .filter((target) => target.isTypeScriptSolution);
@@ -15,7 +18,9 @@ function solutionEdges(state: MigrationPlanningState): Map<string, string[]> {
       collectReferencePathInfosFromConfigObject(
         state.config.rootDir,
         target.configPath,
-        target.configObject,
+        splitSolutions.has(target.configPath)
+          ? (state.objects.get(target.configPath) ?? target.configObject)
+          : target.configObject,
       ).references.map((reference) => reference.resolvedPath),
     ]),
   );
@@ -90,6 +95,8 @@ export function createCommitGroups(
       groups,
       new Set(component.filter((file) => membershipChanges.has(file))),
     );
+  for (const [splitPath, { fromConfigPath }] of state.createdConfigs)
+    groups = joinGroups(groups, new Set([splitPath, fromConfigPath]));
   return coupleIsolation(state, { edges, groups, patches });
 }
 function coupleIsolation(

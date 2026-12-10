@@ -13,6 +13,7 @@ export interface MigrationPlanningState {
   objects: Map<string, JsonObject>;
   isolated: Map<string, string>;
   blockedTargets: Set<string>;
+  createdConfigs: Map<string, { fromConfigPath: string }>;
   records: MigrationRecord[];
   incomplete: boolean;
 }
@@ -31,6 +32,7 @@ export function createPlanningState(
     objects: new Map(),
     isolated: new Map(),
     blockedTargets: new Set(),
+    createdConfigs: new Map(),
     records: [],
     incomplete: false,
   };

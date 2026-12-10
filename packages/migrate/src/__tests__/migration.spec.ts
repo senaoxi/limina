@@ -889,7 +889,7 @@ describe('runMigration', () => {
     });
   });
 
-  it('treats a default config with effective sources and references as a leaf', async () => {
+  it('splits a default config with effective sources and downward references into a solution and source leaf', async () => {
     const { config, fixture } = await createCommittedTscFixture(
       appSolutionFiles(
         { include: ['src/**/*.ts'] },
@@ -901,22 +901,33 @@ describe('runMigration', () => {
     await expect(runMigration(config)).resolves.toMatchObject({
       checkerEntryCount: 1,
       modifiedFiles: [
+        fixture.path('packages/app/tsconfig.source.json'),
         fixture.path('packages/app/tsconfig.json'),
         fixture.path('packages/app/tsconfig.lib.json'),
       ],
     });
     await expect(
       fixture.readJson('packages/app/tsconfig.json'),
+    ).resolves.toEqual({
+      $schema: nestedPackageSchemaPath,
+      files: [],
+      references: [
+        { path: './tsconfig.source.json' },
+        { path: './tsconfig.lib.json' },
+      ],
+    });
+    await expect(
+      fixture.readJson('packages/app/tsconfig.source.json'),
     ).resolves.toMatchObject({ include: ['src/**/*.ts'] });
     await expect(
-      fixture.readText('packages/app/tsconfig.json'),
+      fixture.readText('packages/app/tsconfig.source.json'),
     ).resolves.not.toContain('references');
     await expect(
       fixture.readJson('packages/app/tsconfig.lib.json'),
     ).resolves.toMatchObject({ compilerOptions: { outDir: './dist' } });
   });
 
-  it('treats .vue inputs selected by a named Vue checker as leaf sources', async () => {
+  it('splits .vue inputs selected by a named Vue checker when the default config also has downward references', async () => {
     const fixture = await createFixture({
       'limina.config.mjs': `export default { scope: { checkers: { 'vue-tsc': { include: ['packages/app/tsconfig.json'] } } } };`,
       ...appSolutionFiles(
@@ -942,19 +953,30 @@ describe('runMigration', () => {
     await expect(runMigration(config)).resolves.toMatchObject({
       checkerEntryCount: 1,
       modifiedFiles: [
+        fixture.path('packages/app/tsconfig.source.json'),
         fixture.path('packages/app/tsconfig.json'),
         fixture.path('packages/app/tsconfig.lib.json'),
       ],
     });
     await expect(readFile(solutionPath)).resolves.not.toEqual(solutionBefore);
-    const migratedSolution = await fixture.readJson(
-      'packages/app/tsconfig.json',
+    await expect(
+      fixture.readJson('packages/app/tsconfig.json'),
+    ).resolves.toEqual({
+      $schema: nestedPackageSchemaPath,
+      files: [],
+      references: [
+        { path: './tsconfig.source.json' },
+        { path: './tsconfig.lib.json' },
+      ],
+    });
+    const migratedSource = await fixture.readJson(
+      'packages/app/tsconfig.source.json',
     );
-    expect(migratedSolution).toMatchObject({
+    expect(migratedSource).toMatchObject({
       compilerOptions: { declarationDir: './types' },
       include: ['src/**/*.vue'],
     });
-    expect(migratedSolution.references).toBeUndefined();
+    expect(migratedSource.references).toBeUndefined();
     await expect(
       fixture.readJson('packages/app/tsconfig.lib.json'),
     ).resolves.toEqual({
@@ -963,7 +985,7 @@ describe('runMigration', () => {
     });
   });
 
-  it('migrates a default leaf with effective sources and direct declarationDir', async () => {
+  it('splits a default config with effective sources, direct declarationDir, and downward references', async () => {
     const { config, fixture } = await createCommittedTscFixture(
       appSolutionFiles({
         compilerOptions: { declarationDir: './types' },
@@ -975,12 +997,23 @@ describe('runMigration', () => {
     await expect(runMigration(config)).resolves.toMatchObject({
       checkerEntryCount: 1,
       modifiedFiles: [
+        fixture.path('packages/app/tsconfig.source.json'),
         fixture.path('packages/app/tsconfig.json'),
         fixture.path('packages/app/tsconfig.lib.json'),
       ],
     });
     await expect(
       fixture.readJson('packages/app/tsconfig.json'),
+    ).resolves.toEqual({
+      $schema: nestedPackageSchemaPath,
+      files: [],
+      references: [
+        { path: './tsconfig.source.json' },
+        { path: './tsconfig.lib.json' },
+      ],
+    });
+    await expect(
+      fixture.readJson('packages/app/tsconfig.source.json'),
     ).resolves.toMatchObject({
       compilerOptions: { declarationDir: './types' },
       include: ['src/**/*.ts'],

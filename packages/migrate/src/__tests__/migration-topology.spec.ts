@@ -367,7 +367,7 @@ return {};};`,
     await fixture.expectNoChanges();
   });
 
-  it('expands source declarations through default and named solutions without requiring checker mapping', async () => {
+  it('removes source references targeting solutions without synthesizing implicitRefs while keeping the solution governed', async () => {
     const fixture = await createFixture({
       ...rootLeaf('client', {
         references: [
@@ -386,8 +386,8 @@ return {};};`,
     await fixture.runConsumable();
     const client = await fixture.read(appConfig('client'));
 
+    expect(client.references).toBeUndefined();
     expect(client.liminaOptions.implicitRefs).toEqual([
-      expect.objectContaining({ path: '../wrapper/tsconfig.lib.json' }),
       expect.objectContaining({ path: '../standalone/tsconfig.lib.json' }),
     ]);
     expect(
@@ -395,8 +395,15 @@ return {};};`,
     ).toBeDefined();
     const report = await fixture.report();
     expect(
-      findRecord(report, 'native-solution-expanded')?.details.members,
-    ).toEqual([fixture.path(appFile('wrapper/tsconfig.lib.json'))]);
+      findRecord(report, 'removed-source-to-solution-reference')?.details,
+    ).toMatchObject({
+      target: fixture.path(appConfig('wrapper')),
+    });
+    await fixture.expectReachable(
+      appConfig('wrapper'),
+      [appFile('wrapper/tsconfig.lib.json')],
+      report,
+    );
     await fixture.expectNoChanges();
   }, 60_000);
 
@@ -1045,4 +1052,176 @@ return {};};`,
     );
     expect(await fixture.readText(appFile('tsconfig.json'))).toBe('{ invalid');
   });
+
+  it('splits a mixed default tsconfig.json with downward references into pure solution and tsconfig.source.json', async () => {
+    const fixture = await createFixture({
+      [appFile('mixed/entry.ts')]: 'export const entry = 1;\n',
+      [appFile('mixed/build.ts')]: 'export const built = 1;\n',
+      [appFile('mixed/test.ts')]: 'export const tested = 1;\n',
+      [appConfig('mixed')]: json({
+        files: ['./entry.ts'],
+        references: [
+          { path: './tsconfig.build.json' },
+          { path: './tsconfig.test.json' },
+        ],
+      }),
+      [appFile('mixed/tsconfig.build.json')]: json({ files: ['./build.ts'] }),
+      [appFile('mixed/tsconfig.test.json')]: json({ files: ['./test.ts'] }),
+    });
+
+    await fixture.runConsumable();
+    const solutionConfig = await fixture.read(appConfig('mixed'));
+    const sourceConfig = await fixture.read(
+      appFile('mixed/tsconfig.source.json'),
+    );
+
+    expect(solutionConfig.files).toEqual([]);
+    expect(solutionConfig.references).toEqual([
+      { path: './tsconfig.source.json' },
+      { path: './tsconfig.build.json' },
+      { path: './tsconfig.test.json' },
+    ]);
+    expect(sourceConfig.files).toEqual(['./entry.ts']);
+    expect(sourceConfig.references).toBeUndefined();
+    expect(sourceConfig.liminaOptions).toBeUndefined();
+    const report = await fixture.report();
+    expect(findRecord(report, 'split-mixed-source')?.details).toMatchObject({
+      sourceConfigPath: fixture.path(appFile('mixed/tsconfig.source.json')),
+    });
+    await fixture.expectReachable(
+      appConfig('mixed'),
+      [
+        appFile('mixed/tsconfig.build.json'),
+        appFile('mixed/tsconfig.source.json'),
+        appFile('mixed/tsconfig.test.json'),
+      ],
+      report,
+    );
+    await fixture.expectNoChanges();
+  }, 60_000);
+
+  it('increments tsconfig.sourceN.json on naming collisions when splitting a mixed default tsconfig.json', async () => {
+    const fixture = await createFixture({
+      [appFile('collide/entry.ts')]: 'export const entry = 1;\n',
+      [appFile('collide/a.ts')]: 'export const a = 1;\n',
+      [appFile('collide/b.ts')]: 'export const b = 1;\n',
+      [appConfig('collide')]: json({
+        files: ['./entry.ts'],
+        references: [
+          { path: './tsconfig.source.json' },
+          { path: './tsconfig.source1.json' },
+        ],
+      }),
+      [appFile('collide/tsconfig.source.json')]: json({ files: ['./a.ts'] }),
+      [appFile('collide/tsconfig.source1.json')]: json({ files: ['./b.ts'] }),
+    });
+
+    await fixture.runConsumable();
+    const solutionConfig = await fixture.read(appConfig('collide'));
+    const generatedSource = await fixture.read(
+      appFile('collide/tsconfig.source2.json'),
+    );
+    const existingSource = await fixture.read(
+      appFile('collide/tsconfig.source.json'),
+    );
+    const existingSource1 = await fixture.read(
+      appFile('collide/tsconfig.source1.json'),
+    );
+
+    expect(solutionConfig.files).toEqual([]);
+    expect(solutionConfig.references).toEqual([
+      { path: './tsconfig.source2.json' },
+      { path: './tsconfig.source.json' },
+      { path: './tsconfig.source1.json' },
+    ]);
+    expect(generatedSource.files).toEqual(['./entry.ts']);
+    expect(existingSource.files).toEqual(['./a.ts']);
+    expect(existingSource1.files).toEqual(['./b.ts']);
+    await fixture.expectNoChanges();
+  }, 60_000);
+
+  it('does not split a default source tsconfig.json that only references outside directories', async () => {
+    const fixture = await createFixture({
+      ...rootLeaf('shared'),
+      ...rootLeaf('consumer', {
+        files: ['missing.ts'],
+        references: [{ path: '../shared/tsconfig.json' }],
+      }),
+    });
+
+    await fixture.runConsumable();
+    const consumer = await fixture.read(appConfig('consumer'));
+
+    const generatedSourcePath = fixture.path(
+      appFile('consumer/tsconfig.source.json'),
+    );
+    expect(fs.existsSync(generatedSourcePath)).toBe(false);
+    expect(consumer.files).toEqual(['missing.ts']);
+    expect(consumer.references).toBeUndefined();
+    expect(consumer.liminaOptions.implicitRefs).toEqual([
+      expect.objectContaining({ path: '../shared/tsconfig.json' }),
+    ]);
+    await fixture.expectNoChanges();
+  }, 60_000);
+
+  it('sees post-split mixed configs as solutions so callers drop references without creating invalid implicitRefs', async () => {
+    const fixture = await createFixture({
+      [appFile('mixed/entry.ts')]: 'export const entry = 1;\n',
+      [appFile('mixed/build.ts')]: 'export const built = 1;\n',
+      [appConfig('mixed')]: json({
+        files: ['./entry.ts'],
+        references: [{ path: './tsconfig.build.json' }],
+      }),
+      [appFile('mixed/tsconfig.build.json')]: json({ files: ['./build.ts'] }),
+      ...rootLeaf('caller', {
+        references: [{ path: '../mixed/tsconfig.json' }],
+      }),
+    });
+
+    await fixture.runConsumable();
+    const caller = await fixture.read(appConfig('caller'));
+    const report = await fixture.report();
+
+    expect(caller.references).toBeUndefined();
+    expect(caller.liminaOptions).toBeUndefined();
+    expect(
+      findRecord(report, 'removed-source-to-solution-reference')?.details,
+    ).toMatchObject({
+      target: fixture.path(appConfig('mixed')),
+    });
+    await fixture.expectNoChanges();
+  }, 60_000);
+
+  it('flattens downward named wrappers into the split solution while preserving external source references on tsconfig.source.json', async () => {
+    const fixture = await createFixture({
+      ...rootLeaf('ext'),
+      [appFile('pkg/extra.ts')]: 'export const extra = 1;\n',
+      [appFile('pkg/tsconfig.extra.json')]: json({ files: ['./extra.ts'] }),
+      [appFile('pkg/tsconfig.group.json')]: solution('./tsconfig.extra.json'),
+      [appConfig('pkg')]: json({
+        files: ['./missing-entry.ts'],
+        references: [
+          { path: './tsconfig.group.json' },
+          { path: '../ext/tsconfig.json' },
+        ],
+      }),
+    });
+
+    await fixture.runConsumable();
+    const solutionConfig = await fixture.read(appConfig('pkg'));
+    const sourceConfig = await fixture.read(
+      appFile('pkg/tsconfig.source.json'),
+    );
+
+    expect(solutionConfig.files).toEqual([]);
+    expect(solutionConfig.references).toEqual([
+      { path: './tsconfig.source.json' },
+      { path: './tsconfig.extra.json' },
+    ]);
+    expect(sourceConfig.references).toBeUndefined();
+    expect(sourceConfig.liminaOptions.implicitRefs).toEqual([
+      expect.objectContaining({ path: '../ext/tsconfig.json' }),
+    ]);
+    await fixture.expectNoChanges();
+  }, 60_000);
 });

@@ -14,6 +14,7 @@ interface MembershipOptions {
   targets: ReadonlyMap<string, MigrationTarget>;
   objects: Map<string, JsonObject>;
   records: MigrationRecord[];
+  splitSolutions?: ReadonlySet<string>;
 }
 interface MembershipState {
   options: MembershipOptions;
@@ -51,7 +52,9 @@ function isRetainedEdge(
 }
 
 function collectEdges(state: MembershipState, from: string): MembershipEdge[] {
-  const original = state.options.targets.get(from)!.configObject;
+  const original = state.options.splitSolutions?.has(from)
+    ? state.options.objects.get(from)!
+    : state.options.targets.get(from)!.configObject;
   const read = collectReferencePathInfosFromConfigObject(
     state.options.rootDir,
     from,

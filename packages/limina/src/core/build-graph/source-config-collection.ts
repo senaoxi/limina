@@ -158,9 +158,13 @@ function registerSourceConfig(options: ConfigVisit): string {
   return packageRootDirectory;
 }
 
-function isCollectibleReference(referencePath: string): boolean {
+function isCollectibleReference(
+  referencePath: string,
+  virtualFiles?: ReadonlyMap<string, string>,
+): boolean {
   return (
-    existsSync(referencePath) && isOrdinaryTypecheckConfigPath(referencePath)
+    (existsSync(referencePath) || virtualFiles?.has(referencePath) === true) &&
+    isOrdinaryTypecheckConfigPath(referencePath)
   );
 }
 
@@ -196,7 +200,12 @@ function collectSolutionReference(options: {
   referencePath: string;
   referenceSourceConfigPaths: string[];
 }): void {
-  if (!isCollectibleReference(options.referencePath)) {
+  if (
+    !isCollectibleReference(
+      options.referencePath,
+      options.context.config.virtualFiles,
+    )
+  ) {
     const { collection, config, onInvalidReference, problems } =
       options.context;
     collection.incompleteTopology = true;

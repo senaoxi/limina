@@ -156,9 +156,15 @@ function translateReference(
   file: string,
   reference: ReferencePathInfo,
 ): void {
-  const members = plan.solutionMembers.get(reference.resolvedPath);
-  if (members) {
-    expandSolutionReference(plan, file, { reference, members });
+  if (plan.solutionMembers.has(reference.resolvedPath)) {
+    plan.state.records.push({
+      configPath: file,
+      kind: 'removed-source-to-solution-reference',
+      original: reference.rawPath,
+      message:
+        'Removed source-to-solution native reference; static imports are inferred automatically and solution configs are not valid implicitRefs evidence.',
+      details: { target: reference.resolvedPath },
+    });
     return;
   }
   if (!isRetainedReference(plan, file, reference)) {
@@ -182,26 +188,6 @@ function isRetainedReference(
   return (
     file !== reference.resolvedPath && plan.retained.has(reference.resolvedPath)
   );
-}
-function expandSolutionReference(
-  plan: RelationPlan,
-  file: string,
-  declaration: { reference: ReferencePathInfo; members: ReadonlySet<string> },
-): void {
-  const { reference, members } = declaration;
-  const sortedMembers = [...members].sort(
-    (left, right) => Number(left > right) - Number(left < right),
-  );
-  plan.state.records.push({
-    configPath: file,
-    kind: 'native-solution-expanded',
-    original: reference.rawPath,
-    message:
-      'Expanded the solution declaration to retained source members; checker mapping remains a core analysis concern.',
-    details: { target: reference.resolvedPath, members: sortedMembers },
-  });
-  for (const member of sortedMembers)
-    translateReference(plan, file, { ...reference, resolvedPath: member });
 }
 
 function translateRetainedReference(
@@ -276,11 +262,15 @@ export async function translateRelations(
     message: analysisStatus(analysis),
     details: analysis,
   });
+  const splitSolutions = new Set(
+    state.createdConfigs.values().map((item) => item.fromConfigPath),
+  );
   const membership = createMembershipState({
     rootDir: state.config.rootDir,
     targets: state.targets,
     objects: state.objects,
     records: [],
+    splitSolutions,
   });
   const plan: RelationPlan = {
     state,
