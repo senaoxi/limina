@@ -75,18 +75,19 @@ async function collectPackageCandidates(
   context: ValidatedWorkspaceContext,
   packageDirectory: string,
 ): Promise<string[]> {
+  const ignore = [
+    '**/.git/**',
+    '**/.limina/**',
+    '**/node_modules/**',
+    ...new Set(collectStructuralIgnores(context, packageDirectory)),
+  ];
   const read = () =>
     glob('**/*', {
       absolute: true,
       cwd: packageDirectory,
       dot: true,
       followSymbolicLinks: false,
-      ignore: [
-        '**/.git/**',
-        '**/.limina/**',
-        '**/node_modules/**',
-        ...new Set(collectStructuralIgnores(context, packageDirectory)),
-      ],
+      ignore,
       onlyFiles: true,
     });
   const value = await read();
@@ -101,12 +102,7 @@ async function collectPackageCandidates(
         dot: true,
         followSymbolicLinks: false,
         onlyFiles: true,
-        ignore: [
-          '**/.git/**',
-          '**/.limina/**',
-          '**/node_modules/**',
-          ...new Set(collectStructuralIgnores(context, packageDirectory)),
-        ],
+        ignore,
       },
     },
     key: `candidates:${packageDirectory}`,

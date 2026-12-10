@@ -32,6 +32,7 @@ interface FingerprintRecordScope {
 const recordScopes: FingerprintRecordScope[] = [];
 
 export function withNativeFingerprintRecords<T>(collect: () => T): T {
+  if (recordScopes.length > 0) return collect();
   recordScopes.push({ digests: new WeakMap(), canonical: new WeakMap() });
   try {
     return collect();
@@ -40,8 +41,25 @@ export function withNativeFingerprintRecords<T>(collect: () => T): T {
   }
 }
 
+function isFlatPrimitiveArray(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  for (const item of value) {
+    if (
+      item !== null &&
+      typeof item !== 'string' &&
+      typeof item !== 'number' &&
+      typeof item !== 'boolean'
+    )
+      return false;
+  }
+  return true;
+}
+
 export function nativeFingerprint(value: unknown): string {
   if (typeof value === 'string') return analysisHash(value);
+  if (isFlatPrimitiveArray(value)) {
+    return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  }
   // Schema decoding may change object insertion order; ordered roots/references
   // still retain array order. A proof identity must survive a JSON round trip.
   const isImmutable = isImmutableFingerprintData(value);

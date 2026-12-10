@@ -3,6 +3,7 @@ import {
   reserveEvidenceBytes,
   residentSnapshotRoom,
 } from '#utils/evidence-budget';
+import { withNativeFingerprintRecords } from '../typescript-semantic/native-file-identity';
 import { readAnalysisRecord } from './analysis-record-origin';
 import {
   type CompressedEvidencePage,
@@ -276,7 +277,12 @@ export function openStoredAnalysisSnapshot(
   const startup = options?.captureStartup && new SnapshotStartupRecords();
   let isOpen = false;
   try {
-    if (!hasValidPages(blocks, pages, summaries, startup)) return undefined;
+    if (
+      !withNativeFingerprintRecords(() =>
+        hasValidPages(blocks, pages, summaries, startup),
+      )
+    )
+      return undefined;
     readStorage = undefined;
     const snapshot = markStoredSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),

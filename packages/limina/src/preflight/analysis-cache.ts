@@ -88,10 +88,22 @@ export class AnalysisCacheController {
       startup = value;
     };
     // A refresh after analysis must preserve the original writer's physical baseline.
-    const candidate =
-      previous !== undefined && this.#analyzed
-        ? this.#store.refresh(previous, reason, captureStartup)
-        : this.#store.read({ restore: !this.#force, captureStartup });
+    let candidate: ReturnType<AnalysisCacheStore['read']>;
+    if (previous !== undefined && this.#analyzed) {
+      candidate = this.#store.refresh(previous, reason, captureStartup);
+    } else if (
+      previous !== undefined &&
+      !this.#force &&
+      previous.previous !== undefined &&
+      this.#store.canReuseUnanalyzedBaseline()
+    ) {
+      candidate = previous.previous;
+    } else {
+      candidate = this.#store.read({
+        restore: !this.#force,
+        captureStartup,
+      });
+    }
     const stored = this.#storedImporters;
     if (
       startup === undefined &&

@@ -56,6 +56,7 @@ function pathRead(
   value: unknown,
   read: AnalysisRead['read'],
   replayReader?: object,
+  configStamp?: string,
 ): AnalysisRead {
   return {
     path: file,
@@ -64,6 +65,7 @@ function pathRead(
     value,
     read,
     ...(replayReader !== undefined && { replayReader }),
+    ...(configStamp !== undefined && { configStamp }),
   };
 }
 
@@ -93,8 +95,9 @@ export function observePathRead<T>(
   kind: PathReadKind,
   read: () => T,
   replayReader?: object,
+  precomputed?: { configStamp?: string; value: T },
 ): T {
-  const value = read();
+  const value = precomputed === undefined ? read() : precomputed.value;
   const input = pathRead(
     file,
     kind,
@@ -102,6 +105,7 @@ export function observePathRead<T>(
     value,
     read,
     replayReader,
+    precomputed?.configStamp,
   );
   const canShare =
     kind === 'file' ||
