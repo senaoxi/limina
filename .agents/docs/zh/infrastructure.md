@@ -96,6 +96,8 @@ Limina Unit 与 Validation Job 保留 90 分钟期限，不增加单例测试或
 
 Vue Walltime 作业在共享的 Ubuntu 24.04 runner 上运行，观察以 main 为目标的同仓 PR。推送到 main 后成功运行的结果提供对照基线。工作流允许该作业失败，未设置回退阈值，样本和 profile 保留 14 天。手动运行还会构建所选提交，将 CLI 样本和原始 profile 归档 14 天。详见[测量边界](./startup-performance.md#基准工作负载)。
 
+pnpm 和 TypeScript 的 Walltime 驱动将当前 Node 可执行文件的目录放在被计时 CLI 进程的 `PATH` 首位。这样可防止 CodSpeed 的外层 runner 与内层 `exec-harness` 递归查找 Node，也可避免编译器启动脚本在分析期间向 fixture 写入 V8 profiling 文件。TypeScript 基准使用 `--legacy-peer-deps` 安装锁定的 npm fixture，因为 fixture 锁定 Knip 5，而其 Limina 预览包声明可选的 Knip 6 支持。编译器基准不调用 Knip。仓库自身的 frozen 安装仍执行严格的 peer 校验。
+
 **依赖准入（2026-11-29）。** 本地 Tinybench 测量耗时。Limina 使用 `@codspeed/vitest-plugin@6.1.1` 标记 Vitest 回调的 CPU 仿真区间，省去自建适配器的维护。Limina 包通过 test catalog 将插件及其 Tinybench peer 声明为开发依赖。Tinybench 2.9.0 复用 Vitest 4.1.12 已安装的版本。插件及其传递依赖 `@codspeed/core@6.1.1` 的 npm 发布版本声明 Apache-2.0，均列有 [CodSpeed Node 项目](https://github.com/CodSpeedHQ/codspeed-node)的 SLSA v1 来源证明。[Tinybench 2.9.0](https://registry.npmjs.org/tinybench/2.9.0) 声明 MIT，未列出来源证明。核查时三个选定版本均未弃用。两个 CodSpeed 包均为上游当时的最新版，发布于 11 月 6 日。Tinybench 上游维护更新的主版本，因此应随 Vitest 一起复查已锁定的 peer。
 
 工作区锁文件新增 23 个包版本条目，其中 21 个声明 MIT。Core 引入 axios 1.21.1、form-data 4.0.6 和 stack-trace 1.0.0-pre2。VitePress 1.6.4 通过 @vueuse/integrations 12.8.2 新绑定了可选的 axios peer。`pnpm run docs:build` 通过。基线与候选的 `pnpm audit` 报告列出相同的安全公告编号。[Dependency Review](https://github.com/senaoxi/limina/actions/runs/46231067952/job/141246747617) 通过漏洞和许可证策略。Limina 未压缩构建产物从 4,428,115 增至 4,428,181 字节（+66 字节，0.0015%），增量全部来自清单中的开发依赖。发布的 JavaScript、声明和许可证文件逐字节一致。

@@ -14,7 +14,7 @@ pnpm 12 使用原生可执行文件，发布包中的 Node wrapper 继续作为 
 
 `typecheck`、`check` 和 `lint:packages` 从根目录调用 Limina CLI。`pnpm run check` 先为 Astro 示例生成类型，再运行默认流程。具名 `typecheck` 流水线使用 Checker Build 检查可生成声明的项目。[根配置](../../../limina.config.mts)为产品与工具作用域选择 `vue-tsc`，为 smoke 选择 `tsgo`。自动发现根据两个示例各自的源码配置选择 Astro 与 Svelte 检查器。
 
-CI 保留 Linux、macOS 和 Windows 的测试、构建与 smoke 职责，以及独立 Vue semantic matrix。required status 拒绝被跳过的验证任务。所有 Logaria 消费者均通过 dev catalog 使用 registry 0.0.4。setup action 使用 `pnpm install --frozen-lockfile` 安装锁定的依赖，不需要构建 Logaria 源码。Corepack 可用时继续使用；否则通过 npm 安装既有 `packageManager` 固定版本，覆盖不附带 Corepack 的 Node 发行版。2026-09-30 的替换证据和远程／平台限制保留在归档的 Logaria 报告中；[迁移历史](./migration.md#历史证据)说明如何从 Git 获取。历史证据不证明当前 checkout 已通过验收。
+CI 保留 Linux、macOS 和 Windows 的测试、构建与 smoke 职责，以及独立 Vue semantic matrix。required status 拒绝被跳过的验证任务。所有 Logaria 消费者均通过 dev catalog 使用 registry 0.0.4。setup action 使用 `pnpm install --frozen-lockfile` 安装锁定的依赖，不需要构建 Logaria 源码。Corepack 可用时继续使用；否则通过 npm 安装既有 `packageManager` 固定版本，覆盖不附带 Corepack 的 Node 发行版。使用 Corepack 时最多尝试三次准备并启动固定版本的 pnpm，两次重试分别等待五秒和十秒，以应对准备阶段和首次 `pnpm --version` 遇到的临时 registry 故障。冷启动 runner 会在首次执行 `pnpm --version` 时下载原生可执行文件。三次均失败时停止设置。2026-09-30 的替换证据和远程／平台限制保留在归档的 Logaria 报告中；[迁移历史](./migration.md#历史证据)说明如何从 Git 获取。历史证据不证明当前 checkout 已通过验收。
 
 ## Astro 测试基线与兼容性下限
 

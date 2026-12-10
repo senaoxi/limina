@@ -20,7 +20,13 @@ import { performance } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
 import { runLimina } from '../../integration/helpers/run-limina';
 import type { CheckIssueSnapshot } from '../../src/check-reporting/snapshot/types';
-import { codeIdentity, physicalPath, writeJson } from '../cli-benchmark';
+import {
+  codeIdentity,
+  createBenchmarkChildEnvironment,
+  createBenchmarkCliEntry,
+  physicalPath,
+  writeJson,
+} from '../cli-benchmark';
 
 const TYPESCRIPT_BENCHMARK_REPO = 'senaoxi/TypeScript';
 const TYPESCRIPT_BENCHMARK_REF = 'benchmark/limina';
@@ -58,12 +64,6 @@ const walltimeNames: Record<BenchmarkCase, string> = {
   'tsgo-edit-leaf': 'TypeScript check (tsgo, incremental leaf edit)',
   'tsgo-warm': 'TypeScript check (tsgo, warm)',
 };
-
-const childEnvironment = Object.fromEntries(
-  Object.entries(process.env).filter(
-    ([key]) => !key.startsWith('LIMINA_PROFILE'),
-  ),
-);
 
 interface CaseResult {
   readonly caseId: BenchmarkCase;
@@ -137,29 +137,6 @@ function liminaCheckArguments(mode: CheckerMode): readonly string[] {
   return mode === 'tsgo' ? ['check', '--mode', 'tsgo'] : ['check'];
 }
 
-function createEntry(
-  name: string,
-  isWalltime: boolean,
-): { readonly args: readonly string[]; readonly executable: string } {
-  return isWalltime
-    ? {
-        args: [
-          'exec-harness',
-          '--warmup-time',
-          '0s',
-          '--max-rounds',
-          '1',
-          '--name',
-          name,
-          '--',
-          process.execPath,
-          cli,
-        ],
-        executable: 'codspeed',
-      }
-    : { args: [cli], executable: process.execPath };
-}
-
 async function invokeLimina(options: {
   readonly args: readonly string[];
   readonly caseId: string;
@@ -172,7 +149,7 @@ async function invokeLimina(options: {
   readonly command: readonly string[];
   readonly elapsedMs: number;
 }> {
-  const entry = createEntry(options.name, options.isWalltime);
+  const entry = createBenchmarkCliEntry(cli, options.name, options.isWalltime);
   const command = [entry.executable, ...entry.args, ...options.args];
   if (options.dryRun) {
     process.stdout.write(`[dry-run] ${options.name}: ${command.join(' ')}\n`);
@@ -188,13 +165,7 @@ async function invokeLimina(options: {
       args: options.args,
       cwd: options.fixtureRoot,
       entry,
-      env: {
-        ...childEnvironment,
-        CI: process.env.CI ?? 'true',
-        FORCE_COLOR: undefined,
-        NO_COLOR: '1',
-        NODE_OPTIONS: '',
-      },
+      env: createBenchmarkChildEnvironment(),
       fixtureName: options.caseId,
       inheritParentEnv: false,
       onOutput: (chunk) => {

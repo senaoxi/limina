@@ -19,11 +19,20 @@ runs:
         package_manager="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).packageManager")"
         if command -v corepack > /dev/null 2>&1; then
           corepack enable
-          corepack prepare "$package_manager" --activate
+          for attempt in 1 2 3; do
+            if corepack prepare "$package_manager" --activate && pnpm --version; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then
+              exit 1
+            fi
+            echo "Retrying download of $package_manager" >&2
+            sleep "$((attempt * 5))"
+          done
         else
           npm install --global "$package_manager"
+          pnpm --version
         fi
-        pnpm --version
     - name: Resolve pnpm store path
       shell: bash
       run: 'set -euo pipefail

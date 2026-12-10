@@ -252,7 +252,8 @@ jobs:
         run: |
           set -euo pipefail
           mv .typescript-benchmark-fixture "$RUNNER_TEMP/typescript-fixture"
-          npm --prefix "$RUNNER_TEMP/typescript-fixture" ci --ignore-scripts
+          # The frozen fixture uses Knip 5, which its compiler benchmark does not run.
+          npm --prefix "$RUNNER_TEMP/typescript-fixture" ci --ignore-scripts --legacy-peer-deps
           node "$RUNNER_TEMP/typescript-fixture/scripts/processDiagnosticMessages.mjs" "$RUNNER_TEMP/typescript-fixture/src/compiler/diagnosticMessages.json"
       - run: pnpm run build
       - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
