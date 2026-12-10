@@ -22,7 +22,13 @@ import { parseArgs } from 'node:util';
 import v8 from 'node:v8';
 import { runLimina } from '../../integration/helpers/run-limina';
 import type { CheckIssueSnapshot } from '../../src/check-reporting/snapshot/types';
-import { codeIdentity, physicalPath, writeJson } from '../cli-benchmark';
+import {
+  codeIdentity,
+  createBenchmarkChildEnvironment,
+  createBenchmarkCliEntry,
+  physicalPath,
+  writeJson,
+} from '../cli-benchmark';
 import {
   assertCompliantBuildOutputs,
   cleanBuildOutputs,
@@ -61,12 +67,6 @@ const walltimeNames: Record<BenchmarkCase, string> = {
   'check-edit-leaf': 'pnpm check (incremental leaf edit)',
   'check-warm': 'pnpm check (warm)',
 };
-
-const childEnvironment = Object.fromEntries(
-  Object.entries(process.env).filter(
-    ([key]) => !key.startsWith('LIMINA_PROFILE'),
-  ),
-);
 
 interface CaseResult {
   readonly caseId: BenchmarkCase;
@@ -118,29 +118,6 @@ function removeStaleTypecheckConfig(fixtureRoot: string): void {
   }
 }
 
-function createEntry(
-  name: string,
-  isWalltime: boolean,
-): { readonly args: readonly string[]; readonly executable: string } {
-  return isWalltime
-    ? {
-        args: [
-          'exec-harness',
-          '--warmup-time',
-          '0s',
-          '--max-rounds',
-          '1',
-          '--name',
-          name,
-          '--',
-          process.execPath,
-          cli,
-        ],
-        executable: 'codspeed',
-      }
-    : { args: [cli], executable: process.execPath };
-}
-
 const FAILURE_LOG_TAIL_LINES = 80;
 const FAILURE_LOG_TAIL_CHARS = 8192;
 
@@ -183,13 +160,7 @@ async function captureCheckerBuildDiagnostic(options: {
     args: ['checker', 'build'],
     cwd: options.fixtureRoot,
     entry: { args: [cli], executable: process.execPath },
-    env: {
-      ...childEnvironment,
-      CI: process.env.CI ?? 'true',
-      FORCE_COLOR: undefined,
-      NO_COLOR: '1',
-      NODE_OPTIONS: '',
-    },
+    env: createBenchmarkChildEnvironment(),
     fixtureName: `${options.caseId}-checker-build-diagnostic`,
     inheritParentEnv: false,
     timeout: 180_000,
@@ -261,7 +232,7 @@ async function invokeLimina(options: {
   readonly command: readonly string[];
   readonly elapsedMs: number;
 }> {
-  const entry = createEntry(options.name, options.isWalltime);
+  const entry = createBenchmarkCliEntry(cli, options.name, options.isWalltime);
   const command = [entry.executable, ...entry.args, ...options.args];
   if (options.dryRun) {
     process.stdout.write(`[dry-run] ${options.name}: ${command.join(' ')}\n`);
@@ -278,13 +249,7 @@ async function invokeLimina(options: {
       args: options.args,
       cwd: options.fixtureRoot,
       entry,
-      env: {
-        ...childEnvironment,
-        CI: process.env.CI ?? 'true',
-        FORCE_COLOR: undefined,
-        NO_COLOR: '1',
-        NODE_OPTIONS: '',
-      },
+      env: createBenchmarkChildEnvironment(),
       fixtureName: options.caseId,
       inheritParentEnv: false,
       onOutput: (chunk) => {
