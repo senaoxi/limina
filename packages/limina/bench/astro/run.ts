@@ -60,8 +60,13 @@ function canonicalDirectory(directory: string): string {
 
 function createSanitizedAstroPath(rawPath: string | undefined): string {
   const nodeBinDirectory = canonicalDirectory(path.dirname(process.execPath));
-  const parentPackageManagerBin = process.env.npm_execpath
-    ? canonicalDirectory(path.dirname(process.env.npm_execpath))
+  const parentPackageManagerEntry =
+    process.env.npm_execpath ??
+    Object.entries(process.env).find(
+      ([key]) => key.toLowerCase() === 'npm_execpath',
+    )?.[1];
+  const parentPackageManagerBin = parentPackageManagerEntry
+    ? canonicalDirectory(path.dirname(parentPackageManagerEntry))
     : undefined;
   const repoRoot = canonicalDirectory(repo);
 
@@ -88,13 +93,15 @@ function createAstroChildEnvironment(): NodeJS.ProcessEnv {
   const base = createBenchmarkChildEnvironment();
   const pathKey = resolvePathKey(base);
   const sanitized = Object.fromEntries(
-    Object.entries(base).filter(
-      ([key]) =>
-        key !== 'INIT_CWD' &&
-        key !== 'PNPM_PACKAGE_NAME' &&
-        !key.startsWith('npm_') &&
-        !key.startsWith('pnpm_config_'),
-    ),
+    Object.entries(base).filter(([key]) => {
+      const name = key.toLowerCase();
+      return (
+        name !== 'init_cwd' &&
+        name !== 'pnpm_package_name' &&
+        !name.startsWith('npm_') &&
+        !name.startsWith('pnpm_config_')
+      );
+    }),
   );
   sanitized[pathKey] = createSanitizedAstroPath(base[pathKey]);
   sanitized.NODE_OPTIONS = astroChildNodeOptions;

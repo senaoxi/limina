@@ -409,6 +409,17 @@ test('astro benchmark runs check cases, restores leaf edit, and uploads failure 
     path.join(passFixture, 'package.json'),
     JSON.stringify({ name: 'synthetic-astro-pass', private: true }),
   );
+  const captureEnvironment = `
+const { writeFileSync } = require('node:fs');
+const leakedKeys = Object.keys(process.env).filter((key) =>
+  /^(?:INIT_CWD$|PNPM_PACKAGE_NAME$|NPM_|PNPM_CONFIG_)/i.test(key),
+);
+writeFileSync(${JSON.stringify(environmentCapturePath)}, JSON.stringify({
+  path: process.env.PATH ?? '',
+  nodeOptions: process.env.NODE_OPTIONS ?? '',
+  leakedKeys,
+}));
+`;
   writeFileSync(
     path.join(passFixture, 'limina.config.mjs'),
     `export default {
@@ -417,12 +428,7 @@ test('astro benchmark runs check cases, restores leaf edit, and uploads failure 
       {
         type: 'command',
         command: process.execPath,
-        args: [
-          '-e',
-          ${JSON.stringify(
-            `require('node:fs').writeFileSync(${JSON.stringify(environmentCapturePath)}, JSON.stringify({ path: process.env.PATH ?? '', nodeOptions: process.env.NODE_OPTIONS ?? '', leakedKeys: Object.keys(process.env).filter((key) => key === 'INIT_CWD' || key === 'PNPM_PACKAGE_NAME' || key.startsWith('npm_') || key.startsWith('pnpm_config_')) }));`,
-          )},
-        ],
+        args: ['-e', ${JSON.stringify(captureEnvironment)}],
       },
     ],
   },
@@ -430,6 +436,25 @@ test('astro benchmark runs check cases, restores leaf edit, and uploads failure 
   );
 
   const repoBin = path.join(repoRoot, 'node_modules/.bin');
+  const nodeBin = path.dirname(process.execPath);
+  const environmentOverrides = {
+    Init_Cwd: repoRoot,
+    PATH: [repoBin, parentPnpmBin, nodeBin, process.env.PATH]
+      .filter(Boolean)
+      .join(path.delimiter),
+    Pnpm_Package_Name: '@limina/monorepo',
+    npm_execpath: parentPnpmEntry,
+    PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: 'error',
+  };
+  // Node keeps the lexicographically first spelling of each key on Windows.
+  const overriddenKeys = new Set(
+    Object.keys(environmentOverrides).map((key) => key.toLowerCase()),
+  );
+  const inheritedEnvironment = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !overriddenKeys.has(key.toLowerCase()),
+    ),
+  );
   const passStdout = execFileSync(
     process.execPath,
     [
@@ -446,16 +471,7 @@ test('astro benchmark runs check cases, restores leaf edit, and uploads failure 
     {
       cwd: repoRoot,
       encoding: 'utf8',
-      env: {
-        ...process.env,
-        INIT_CWD: repoRoot,
-        PATH: [repoBin, parentPnpmBin, process.env.PATH]
-          .filter(Boolean)
-          .join(path.delimiter),
-        PNPM_PACKAGE_NAME: '@limina/monorepo',
-        npm_execpath: parentPnpmEntry,
-        pnpm_config_verify_deps_before_run: 'error',
-      },
+      env: { ...inheritedEnvironment, ...environmentOverrides },
       stdio: 'pipe',
     },
   );
@@ -484,6 +500,10 @@ test('astro benchmark runs check cases, restores leaf edit, and uploads failure 
     capturedPathEntries.has(parentPnpmBin),
     false,
     'astro child PATH must not include parent pnpm bin directory',
+  );
+  assert.ok(
+    capturedPathEntries.has(nodeBin),
+    'astro child PATH must keep Node',
   );
   const [runDirectoryLine, ...summaryLines] = passStdout.trim().split('\n');
   assert.ok(runDirectoryLine, 'expected output run directory line');
