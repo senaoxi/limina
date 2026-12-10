@@ -24,6 +24,7 @@ import {
 
 const confirmMock = vi.hoisted(() => vi.fn());
 const execFileMock = vi.hoisted(() => vi.fn());
+const spawnMock = vi.hoisted(() => vi.fn());
 const liminaPackageManifestPath = fileURLToPath(
   new URL('../../package.json', import.meta.url),
 );
@@ -36,6 +37,7 @@ vi.mock('@clack/prompts', () => ({
 
 vi.mock('node:child_process', () => ({
   execFile: execFileMock,
+  spawn: spawnMock,
 }));
 
 const EMPTY_PNPM_WORKSPACE = 'packages: []\n';
@@ -43,15 +45,7 @@ const PACKAGES_PNPM_WORKSPACE = 'packages:\n  - packages/*\n';
 
 const DEFAULT_LIMINA_CONFIG = `import { defineConfig } from 'limina';
 
-export default defineConfig({
-  scope: {
-    checkers: {
-      auto: {
-        exclude: [],
-      },
-    },
-  },
-});
+export default defineConfig({});
 `;
 
 const compilerOptions = {
@@ -119,6 +113,14 @@ async function writeText(filePath: string, text: string): Promise<void> {
 
 async function readJson<T>(filePath: string): Promise<T> {
   return JSON.parse(await readFile(filePath, 'utf8')) as T;
+}
+
+async function readLiminaPackageVersion(): Promise<string> {
+  const manifest = await readJson<{ version: string }>(
+    liminaPackageManifestPath,
+  );
+
+  return manifest.version;
 }
 
 async function readLiminaTypeScriptPeerRange(): Promise<string | undefined> {
@@ -189,19 +191,14 @@ function runInitInteractive(cwd: string, options: RunInitOptions = {}) {
   return runInit({ clearScreen: false, cwd, ...options });
 }
 
-function mockExecFileWithNpxResult(error: Error | null = null): void {
+function mockPnpmListResult(): void {
   execFileMock.mockImplementation(
     (
-      command: string,
+      _command: string,
       arguments_: string[],
       _options: unknown,
       callback: (error: Error | null, stdout: string) => void,
     ) => {
-      if (command === 'npx') {
-        callback(error, '');
-        return {};
-      }
-
       const isPnpmListCommand =
         arguments_.slice(-5).join('\0') ===
         'recursive\0list\0--depth\0-1\0--json';
@@ -217,20 +214,40 @@ function mockExecFileWithNpxResult(error: Error | null = null): void {
   );
 }
 
-function findNpxCall():
-  | [
-      command: string,
-      args: string[],
-      options: { cwd?: string },
-      callback: unknown,
-    ]
+function mockSkillSpawnResult(
+  outcome:
+    | { code: number | null; signal?: NodeJS.Signals | null }
+    | { error: Error } = { code: 0 },
+): void {
+  spawnMock.mockImplementation(() => {
+    const listeners = new Map<string, (...arguments_: unknown[]) => void>();
+    const child = {
+      kill: vi.fn(),
+      once(event: string, listener: (...arguments_: unknown[]) => void) {
+        listeners.set(event, listener);
+        return child;
+      },
+    };
+    queueMicrotask(() => {
+      if ('error' in outcome) {
+        listeners.get('error')?.(outcome.error);
+        return;
+      }
+
+      listeners.get('close')?.(outcome.code, outcome.signal ?? null);
+    });
+    return child;
+  });
+}
+
+function findSkillInstallCall():
+  | [command: string, args: string[], options: { cwd?: string; stdio?: string }]
   | undefined {
-  return execFileMock.mock.calls.find(([command]) => command === 'npx') as
+  return spawnMock.mock.calls[0] as
     | [
         command: string,
         args: string[],
-        options: { cwd?: string },
-        callback: unknown,
+        options: { cwd?: string; stdio?: string },
       ]
     | undefined;
 }
@@ -341,7 +358,9 @@ describe('runInit', () => {
   beforeEach(() => {
     confirmMock.mockReset();
     execFileMock.mockReset();
-    mockExecFileWithNpxResult();
+    spawnMock.mockReset();
+    mockPnpmListResult();
+    mockSkillSpawnResult();
   });
 
   afterEach(() => {
@@ -373,12 +392,13 @@ describe('runInit', () => {
   );
 
   it.each([
-    ['npm', 'npm run limina:build'],
-    ['yarn', 'yarn limina:build'],
-    ['bun', 'bun run limina:build'],
+    ['npm', 'npm run limina:build', 'npx limina check', 'npx --yes'],
+    ['yarn', 'yarn limina:build', 'yarn limina check', 'npx --yes'],
+    ['bun', 'bun run limina:build', 'bunx limina check', 'bunx'],
   ])(
     'initializes %s at the resolved root with manager-specific commands',
-    async (manager, buildCommand) => {
+    async (manager, buildCommand, checkCommand, dlxRunner) => {
+      const version = await readLiminaPackageVersion();
       await withFixture(
         {
           'package.json': stringifyConfig({
@@ -394,7 +414,9 @@ describe('runInit', () => {
           const result = await runInitYes(fixture.rootDir);
           expect(result).toMatchObject({
             buildCommand,
+            checkCommand,
             installCommand: `${manager} install`,
+            migrationPreviewCommand: `${dlxRunner} limina-migrate@${version} --dry-run --yes`,
             packageManager: manager,
             workspacePackageCount: 1,
           });
@@ -452,12 +474,84 @@ describe('runInit', () => {
   });
 
   it('initializes a single package without manager metadata', async () => {
+    const version = await readLiminaPackageVersion();
     await withFixture({ 'package.json': '{}\n' }, async (fixture) => {
       await expect(runInitYes(fixture.rootDir)).resolves.toMatchObject({
+        buildCommand: 'limina checker build',
+        checkCommand: 'limina check',
         installCommand: undefined,
+        migrationPreviewCommand: `npx --yes limina-migrate@${version} --dry-run --yes`,
         packageManager: undefined,
       });
     });
+  });
+
+  it('reports config coverage, check handoff, and limina-migrate preview guidance', async () => {
+    const version = await readLiminaPackageVersion();
+
+    await withFixture(
+      {
+        'package.json': ROOT_MODULE_MANIFEST,
+        'pnpm-workspace.yaml': EMPTY_PNPM_WORKSPACE,
+      },
+      async (fixture) => {
+        const success = vi
+          .spyOn(InitLogger, 'success')
+          .mockImplementation(() => {});
+        const info = vi.spyOn(InitLogger, 'info').mockImplementation(() => {});
+        await runInitYes(fixture.rootDir);
+
+        expect(success).toHaveBeenCalledWith(
+          'init updated 3 files (limina.config.mts, .gitignore, package.json) for 0 workspace packages.',
+          expect.anything(),
+        );
+        const messages = info.mock.calls.map(([message]) => message);
+        expect(messages).toContain(
+          'skill install skipped; run pnpm dlx skills add senaoxi/limina --skill limina to install it.',
+        );
+        expect(messages).toContain(
+          'deps: Limina dependencies were added to devDependencies.',
+        );
+        expect(messages).toContain(
+          "config: limina.config.mts enters default scope.source; cover it in an appropriate tsconfig or exclude it via scope.source.exclude (['...', 'limina.config.mts']).",
+        );
+        expect(messages).toContain(
+          'next: pnpm install && pnpm exec limina check (or pnpm limina:build for internal declarations)',
+        );
+        expect(messages).toContain(
+          `migration: after pnpm install, if existing source tsconfigs declare project references, preview first with pnpm dlx limina-migrate@${version} --dry-run --yes.`,
+        );
+        expect(messages.join('\n')).not.toContain('npx limina migration');
+      },
+    );
+
+    await withFixture(
+      {
+        'package.json': CONFIGURED_ROOT_MANIFEST,
+      },
+      async (fixture) => {
+        vi.restoreAllMocks();
+        const success = vi
+          .spyOn(InitLogger, 'success')
+          .mockImplementation(() => {});
+        const info = vi.spyOn(InitLogger, 'info').mockImplementation(() => {});
+        await runInitYes(fixture.rootDir);
+
+        expect(success).toHaveBeenCalledWith(
+          'init updated 2 files (limina.config.mts, .gitignore) for 0 workspace packages.',
+          expect.anything(),
+        );
+        const messages = info.mock.calls.map(([message]) => message);
+        expect(messages).toContain(
+          'next: run limina check (or the limina:build script for internal declarations).',
+        );
+        expect(messages).toContain(
+          `migration: if existing source tsconfigs declare project references, preview first with npx --yes limina-migrate@${version} --dry-run --yes.`,
+        );
+        expect(messages.join('\n')).not.toContain('install dependencies');
+        expect(messages.join('\n')).not.toContain('deps:');
+      },
+    );
   });
 
   it('bootstraps at cwd only when no manifest exists and never creates workspace syntax', async () => {
@@ -502,8 +596,7 @@ describe('runInit', () => {
         });
         expect(await fixture.exists('tsconfig.build.json')).toBe(true);
         const configText = await fixture.readText('limina.config.mts');
-        expect(configText).toContain('auto: {');
-        expect(configText).toContain('exclude: []');
+        expect(configText).toBe(DEFAULT_LIMINA_CONFIG);
       },
     );
   });
@@ -694,8 +787,7 @@ describe('runInit', () => {
           false,
         );
         const configText = await fixture.readText('limina.config.mts');
-        expect(configText).toContain('auto: {');
-        expect(configText).toContain('exclude: []');
+        expect(configText).toBe(DEFAULT_LIMINA_CONFIG);
         expect(configText).not.toContain('include:');
         expect(await fixture.readText('.gitignore')).toContain('.limina/');
       },
@@ -721,8 +813,7 @@ describe('runInit', () => {
       ).resolves.toBe(false);
 
       const configText = await fixture.readText('limina.config.mts');
-      expect(configText).toContain('auto: {');
-      expect(configText).toContain('exclude: []');
+      expect(configText).toBe(DEFAULT_LIMINA_CONFIG);
       expect(configText).not.toContain('include:');
       expect(configText).not.toContain('entry:');
       expect(await fixture.readText('.gitignore')).toContain('.limina/');
@@ -749,12 +840,19 @@ describe('runInit', () => {
         'limina.config.mts': DEFAULT_LIMINA_CONFIG,
       }),
       async (fixture) => {
+        const success = vi
+          .spyOn(InitLogger, 'success')
+          .mockImplementation(() => {});
         const result = await runInitYes(fixture.rootDir);
 
         expect(result.writtenFiles).toEqual([]);
         expect(result.removedPaths).toEqual([]);
         expect(result.skillInstallStatus).toBe('skipped');
-        expect(findNpxCall()).toBeUndefined();
+        expect(findSkillInstallCall()).toBeUndefined();
+        expect(success).toHaveBeenCalledWith(
+          'init completed (no files changed) for 0 workspace packages.',
+          expect.anything(),
+        );
       },
     );
   });
@@ -779,7 +877,7 @@ describe('runInit', () => {
           '  [skip] limina.config.mts (skipped: already up to date)\n',
           '  [skip] .gitignore (skipped: .limina/ already ignored)\n',
           '  [skip] package.json (skipped: script and dependencies already present)\n',
-          '  [skip] limina skill (skipped: --yes; run npx --yes skills add senaoxi/limina --skill limina)\n',
+          '  [skip] limina skill (skipped: --yes; run pnpm dlx skills add senaoxi/limina --skill limina)\n',
         ]) {
           expect(output).toContain(expectedLine);
         }
@@ -953,33 +1051,78 @@ describe('runInit', () => {
     );
   });
 
-  it('installs the Limina skill when the interactive prompt is accepted', async () => {
-    await withFixture(
-      createConfiguredWorkspaceFiles(),
-      async (fixture) => {
-        confirmMock.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
-        mockExecFileWithNpxResult();
-
-        const result = await runInitInteractive(fixture.rootDir);
-        const npxCall = findNpxCall();
-
-        expect(result.skillInstallStatus).toBe('installed');
-        expect(npxCall?.[0]).toBe('npx');
-        expect(npxCall?.[1]).toEqual([
-          '--yes',
-          'skills',
-          'add',
-          'senaoxi/limina',
-          '--skill',
-          'limina',
-        ]);
-        expect(toPortablePath(npxCall?.[2].cwd ?? '')).toBe(
-          toPortablePath(fixture.rootDir),
-        );
+  it.each<{
+    expectedArgs: string[];
+    expectedBin: string;
+    files: Record<string, string>;
+    label: string;
+  }>([
+    {
+      expectedArgs: [
+        'dlx',
+        'skills',
+        'add',
+        'senaoxi/limina',
+        '--skill',
+        'limina',
+      ],
+      expectedBin: 'pnpm',
+      files: createConfiguredWorkspaceFiles(),
+      label: 'pnpm workspace',
+    },
+    {
+      expectedArgs: ['skills', 'add', 'senaoxi/limina', '--skill', 'limina'],
+      expectedBin: 'bunx',
+      files: {
+        'package.json': stringifyConfig({
+          devDependencies: { limina: '^1.0.0', typescript: '^5.9.0' },
+          name: 'root',
+          packageManager: 'bun@1',
+          private: true,
+          scripts: { 'limina:build': 'limina checker build' },
+          type: 'module',
+          workspaces: [],
+        }),
       },
-      { tty: true },
-    );
-  });
+      label: 'bun workspace',
+    },
+    {
+      expectedArgs: [
+        '--yes',
+        'skills',
+        'add',
+        'senaoxi/limina',
+        '--skill',
+        'limina',
+      ],
+      expectedBin: 'npx',
+      files: { 'package.json': CONFIGURED_ROOT_MANIFEST },
+      label: 'single package without manager metadata',
+    },
+  ])(
+    'installs the Limina skill with the matching runner for $label',
+    async ({ expectedArgs, expectedBin, files }) => {
+      await withFixture(
+        files,
+        async (fixture) => {
+          confirmMock.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+          mockSkillSpawnResult();
+
+          const result = await runInitInteractive(fixture.rootDir);
+          const skillCall = findSkillInstallCall();
+
+          expect(result.skillInstallStatus).toBe('installed');
+          expect(skillCall?.[0]).toBe(expectedBin);
+          expect(skillCall?.[1]).toEqual(expectedArgs);
+          expect(skillCall?.[2].stdio).toBe('inherit');
+          expect(toPortablePath(skillCall?.[2].cwd ?? '')).toBe(
+            toPortablePath(fixture.rootDir),
+          );
+        },
+        { tty: true },
+      );
+    },
+  );
 
   it('does not install the Limina skill when the prompt is rejected', async () => {
     await withFixture(
@@ -990,29 +1133,48 @@ describe('runInit', () => {
         const result = await runInitInteractive(fixture.rootDir);
 
         expect(result.skillInstallStatus).toBe('skipped');
-        expect(findNpxCall()).toBeUndefined();
+        expect(findSkillInstallCall()).toBeUndefined();
       },
       { tty: true },
     );
   });
 
-  it('keeps init successful when Limina skill installation fails', async () => {
-    await withFixture(
-      createConfiguredWorkspaceFiles(),
-      async (fixture) => {
-        const warn = vi.spyOn(InitLogger, 'warn').mockImplementation(() => {});
-        confirmMock.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
-        mockExecFileWithNpxResult(new Error('network unavailable'));
+  it.each<{
+    label: string;
+    outcome: { code: number | null } | { error: Error };
+  }>([
+    {
+      label: 'spawn error',
+      outcome: { error: new Error('network unavailable') },
+    },
+    { label: 'non-zero exit code', outcome: { code: 1 } },
+  ])(
+    'keeps init successful when Limina skill installation fails ($label)',
+    async ({ outcome }) => {
+      await withFixture(
+        createConfiguredWorkspaceFiles(),
+        async (fixture) => {
+          const warn = vi
+            .spyOn(InitLogger, 'warn')
+            .mockImplementation(() => {});
+          confirmMock.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+          mockSkillSpawnResult(outcome);
 
-        const result = await runInitInteractive(fixture.rootDir);
+          const result = await runInitInteractive(fixture.rootDir);
 
-        expect(result.skillInstallStatus).toBe('failed');
-        expect(result.buildCommand).toBe('pnpm limina:build');
-        expect(warn).toHaveBeenCalledWith(
-          expect.stringContaining('limina skill install failed'),
-        );
-      },
-      { tty: true },
-    );
-  });
+          expect(result.skillInstallStatus).toBe('failed');
+          expect(result.buildCommand).toBe('pnpm limina:build');
+          expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining('limina skill install failed'),
+          );
+          expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining(
+              'retry: pnpm dlx skills add senaoxi/limina --skill limina',
+            ),
+          );
+        },
+        { tty: true },
+      );
+    },
+  );
 });

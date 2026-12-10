@@ -141,6 +141,7 @@ export function readLiminaPackageMetadata(): LiminaPackageMetadata {
   const manifest = readJsonFile<PackageManifest>(manifestPath);
   return {
     typescriptRange: getTypeScriptRange({ manifest, manifestPath }),
+    version: manifest.version,
     versionRange: getLiminaVersionRange(manifest),
   };
 }

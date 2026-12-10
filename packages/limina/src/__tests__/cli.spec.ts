@@ -3028,13 +3028,25 @@ describe('limina CLI', () => {
       expect(stdout).not.toContain('limina init');
       expect(stdout).not.toContain('limina init finished');
       expect(stdout).not.toContain('[start]');
+      expect(stdout).not.toContain('npx limina migration');
+      expect(stdout).toContain(
+        'init updated 3 files (limina.config.mts, .gitignore, package.json)',
+      );
+      expect(stdout).toContain(
+        'pnpm dlx skills add senaoxi/limina --skill limina',
+      );
+      expect(stdout).toContain('limina.config.mts enters default scope.source');
+      expect(stdout).toContain('pnpm exec limina check');
+      expect(stdout).toContain(
+        'after pnpm install, if existing source tsconfigs declare project references, preview first with pnpm dlx limina-migrate@',
+      );
       const generatedConfig = await readFile(
         path.join(rootDirectory, 'limina.config.mts'),
         'utf8',
       );
-      expect(generatedConfig).toContain('auto: {');
-      expect(generatedConfig).toContain('exclude: []');
-      expect(generatedConfig).not.toContain('include:');
+      expect(generatedConfig).toBe(
+        "import { defineConfig } from 'limina';\n\nexport default defineConfig({});\n",
+      );
       expect(
         await readFile(path.join(rootDirectory, '.gitignore'), 'utf8'),
       ).toContain('.limina/');
