@@ -9,6 +9,7 @@ import {
   requirements,
   stepName,
 } from './contract.ts';
+import type { Tuple } from './types.ts';
 
 interface Step {
   id?: string;
@@ -21,6 +22,7 @@ interface Step {
 }
 interface Job {
   name: string;
+  'runs-on'?: string;
   needs?: string[];
   if?: string;
   strategy?: { 'fail-fast': boolean; matrix: string };
@@ -144,6 +146,33 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
   assert.equal(JSON.parse(output.unit_matrix!).include.length, 10);
   assert.equal(JSON.parse(output.smoke_matrix!).include.length, 5);
   assert.equal(JSON.parse(output.native_matrix!).include.length, 7);
+  const macNode24: Tuple = {
+    key: 'darwin-24.15.0',
+    platform: 'darwin',
+    node: '24.15.0',
+    os: 'macos-15',
+  };
+  for (const [jobId, outputName] of [
+    ['native-build', 'native_matrix'],
+    ['platform-smoke', 'smoke_matrix'],
+  ] as const) {
+    const job = value.jobs[jobId]!;
+    assert.equal(job['runs-on'], '${{ matrix.os }}');
+    const matrixSources = {
+      plan: output[outputName],
+      fallback: /\|\| '([^']+)'\)/u.exec(job.strategy?.matrix ?? '')?.[1],
+    };
+    for (const [source, json] of Object.entries(matrixSources)) {
+      const label = `${jobId} ${source} matrix`;
+      assert.ok(json, label);
+      const matrix = JSON.parse(json) as { include: Tuple[] };
+      assert.deepEqual(
+        matrix.include.filter(({ key }) => key === macNode24.key),
+        [macNode24],
+        label,
+      );
+    }
+  }
   assert.ok(value.env.AFFECTED_CI?.includes("|| 'shadow'"));
 });
 it('pins local Git classification, isolates recovery concurrency and checks release receipts', () => {
