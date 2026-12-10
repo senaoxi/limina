@@ -1,13 +1,10 @@
-import { existsSync } from 'node:fs';
-
 import type {
   CheckerDependencyCategory,
   CheckerDependencyRequirement,
   CheckerPackageResolver,
 } from '#checkers';
 import { normalizeSlashes, toRelativePath } from '#utils/path';
-import path from 'pathe';
-import { resolveLeafInstalledPackageDirectory } from '../core/packages/leaf-package-resolution';
+import { resolveLeafPackageDirectory } from '../core/packages/leaf-package-resolution';
 import {
   findUnsupportedExternalCheckers,
   type UnsupportedExternalChecker,
@@ -19,7 +16,7 @@ function resolveFrameworkPackageFromRoot(options: {
   projectRootDir: string;
 }): string | undefined {
   return (
-    resolveLeafInstalledPackageDirectory({
+    resolveLeafPackageDirectory({
       packageName: options.packageName,
       packageRootDir: options.projectRootDir,
     }) ?? undefined
@@ -147,26 +144,6 @@ function formatUnsupportedExternalCheckers(options: {
   ].join('\n');
 }
 
-function formatMissingAstroTypes(options: {
-  target: TypecheckTarget;
-  workspaceRootDir: string;
-}): string {
-  const dependencyRootDirectory = options.target.dependencyRootDir!;
-  const generatedTypesPath = path.join(
-    dependencyRootDirectory,
-    '.astro/types.d.ts',
-  );
-  return [
-    'Astro generated types are missing:',
-    '  checker family: astro',
-    `  source config: ${relativePath(options.workspaceRootDir, options.target.sourceConfigPath!)}`,
-    `  leaf package root: ${relativePath(options.workspaceRootDir, dependencyRootDirectory)}`,
-    `  expected generated type: ${relativePath(options.workspaceRootDir, generatedTypesPath)}`,
-    'Limina never runs Astro sync automatically.',
-    `Fix: ${createLeafCommandPrefix(options.workspaceRootDir, dependencyRootDirectory)}exec astro sync`,
-  ].join('\n');
-}
-
 function findMissingRequirements(options: {
   resolvePackage: CheckerPackageResolver;
   target: TypecheckTarget;
@@ -218,28 +195,7 @@ function appendUnsupportedExternalCheckers(
   problems.push(formatUnsupportedExternalCheckers({ ...options, unsupported }));
 }
 
-function hasMissingAstroTypes(
-  options: Parameters<typeof collectTargetProblems>[0],
-): boolean {
-  return (
-    options.target.checkerFamily === 'astro' &&
-    !options.generatedTypeExists(
-      path.join(options.target.dependencyRootDir!, '.astro/types.d.ts'),
-    )
-  );
-}
-
-function appendMissingAstroTypes(
-  problems: string[],
-  options: Parameters<typeof collectTargetProblems>[0],
-): void {
-  if (hasMissingAstroTypes(options)) {
-    problems.push(formatMissingAstroTypes(options));
-  }
-}
-
 function collectTargetProblems(options: {
-  generatedTypeExists: (filePath: string) => boolean;
   resolvePackage: CheckerPackageResolver;
   target: TypecheckTarget;
   workspaceRootDir: string;
@@ -247,12 +203,10 @@ function collectTargetProblems(options: {
   const problems: string[] = [];
   appendMissingDependencies(problems, options);
   appendUnsupportedExternalCheckers(problems, options);
-  appendMissingAstroTypes(problems, options);
   return problems;
 }
 
 function createTargetFailure(options: {
-  generatedTypeExists: (filePath: string) => boolean;
   resolvePackage: CheckerPackageResolver;
   target: TypecheckTarget;
   workspaceRootDir: string;
@@ -270,17 +224,14 @@ function createTargetFailure(options: {
 }
 
 export function collectFrameworkTargetPreflightFailures(options: {
-  generatedTypeExists?: (filePath: string) => boolean;
   resolvePackage?: CheckerPackageResolver;
   targets: readonly TypecheckTarget[];
   workspaceRootDir: string;
 }): FrameworkTargetPreflightFailure[] {
-  const generatedTypeExists = options.generatedTypeExists ?? existsSync;
   const resolvePackage =
     options.resolvePackage ?? resolveFrameworkPackageFromRoot;
   return options.targets.flatMap((target) =>
     createTargetFailure({
-      generatedTypeExists,
       resolvePackage,
       target,
       workspaceRootDir: options.workspaceRootDir,

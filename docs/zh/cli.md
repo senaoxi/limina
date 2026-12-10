@@ -273,7 +273,7 @@ pnpm exec limina checker typecheck --verbose
 
 该命令消费 `graph prepare` 生成的归属计划。聚合配置由 Limina 递归展开；正确性不依赖外部框架检查器是否支持递归 TypeScript 项目引用。
 
-自动发现的 Astro 目标执行 `astro check --noSync --root <leaf> --tsconfig <source-config>`，要求叶子包内存在 `astro`、`@astrojs/check`、`typescript` 和 `.astro/types.d.ts`。自动发现的 Svelte 目标执行 `svelte-check --workspace <leaf> --tsconfig <source-config>`，要求叶子包安装 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，也不会启用 Svelte 增量缓存行为。
+自动发现的 Astro 目标执行 `astro check --noSync --root <leaf> --tsconfig <source-config>`（当所属叶子包本身就是 `astro` 时为 `astro-check --root <leaf> --tsconfig <source-config>`），要求叶子包内存在 `astro`（或自身名为 `astro`）、`@astrojs/check` 和 `typescript`。自动发现的 Svelte 目标执行 `svelte-check --workspace <leaf> --tsconfig <source-config>`，要求叶子包安装 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，也不会启用 Svelte 增量缓存行为。
 
 `checker typecheck` 不接受配置路径、`--preset` 或 `--watch`。框架目标不支持监听；源码配置、解析器包、框架生成类型或框架源码变化后，需要重新运行命令。执行器返回无目标的 `disabled`（无适用工作）结果前，仍会执行工作区验证和生成产物物化，并取得校验修订版本的读租约。如果没有框架检查器负责的叶子配置，执行器会记录 `disabled` 并正常退出，不执行检查器对等依赖预检或检查器。
 
@@ -445,7 +445,6 @@ JSONC 编辑保留无关文本、注释和换行符。受管字段存在重复�
 | `Unsupported Astro semantic toolchain`                                                  | 所属作用域的 Astro 检查工具版本组合或内部 API 形态不受支持     | 按文档对齐所属叶子包的版本组合；pnpm 存储目录或依赖提升后的物理路径无需相同         |
 | `Unsupported vue-tsc toolchain`                                                         | `vue-tsc` 安装的内部版本组合不完整或不兼容                     | 升级、降级或重装 `vue-tsc`，不要为 Limina 单独安装内部包                            |
 | `Missing framework checker dependencies`                                                | 叶子框架目标缺少命令或执行所需的运行时依赖                     | 在所属叶子包安装报告的 Astro 或 Svelte 依赖                                         |
-| `Astro generated types are missing`                                                     | 叶子包尚未生成 `.astro/types.d.ts`                             | 运行 `pnpm --dir <leaf> exec astro sync`；Limina 不会自动执行该命令                 |
 | `publint is not installed; skipping check` 或 `attw is not installed; skipping check`   | 已启用的可选包检查分析器未安装                                 | 持续集成要求这类覆盖时应安装对应分析器；单独发生跳过不会让命令以非零状态退出        |
 | `Missing Limina runtime dependency:`（`package: knip`）                                 | 已明确启用的 Knip 源码使用功能缺少 Limina 所需的运行时依赖     | 在运行 Limina 的工作区安装 `knip`，或将 `source.knip` 设为 `false`/省略以关闭该功能 |
 | `limina check --task, --checker, --format, --invocation, and --limit require --issues.` | 把快照查询选项用于重新检查命令                                 | 添加 `--issues`，或移除这些查询选项                                                 |
