@@ -34,6 +34,7 @@ export default defineConfig([
       'packages/migrate/*.{ts,mts,mjs}',
       'packages/limina/bench/cli-benchmark.ts',
       'packages/limina/bench/analysis-profile/**',
+      'packages/limina/bench/astro/**',
       'packages/limina/bench/pnpm/**',
       'packages/limina/bench/typescript/**',
       'packages/limina/bench/vue-incremental/**',
