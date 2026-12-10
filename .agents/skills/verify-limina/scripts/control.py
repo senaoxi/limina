@@ -83,7 +83,7 @@ def setup(parent, bare=False):
         })
         (work / "src").mkdir()
         (work / "src/index.ts").write_text("export const answer: number = 42;\n")
-        (work / ".gitignore").write_text("node_modules/\n.limina/\n")
+        (work / ".gitignore").write_text("node_modules/\n" if bare else "node_modules/\n.limina/\n")
         if not bare:
             (work / "limina.config.mjs").write_text("export default {};\n")
         modules = work / "node_modules"
@@ -172,9 +172,40 @@ def doctor(run):
     versions["migrate"] = subprocess.check_output(
         [NODE, str(ENTRIES["migrate"]), "--version"], cwd=work, text=True, timeout=20
     ).strip()
+    if not versions["migrate"].startswith(f"limina-migrate/{versions['limina']} "):
+        raise RuntimeError(f"Unexpected migration CLI version output: {versions['migrate']!r}")
     return {"ready": True, "versions": versions, "node": state["nodeVersion"],
             "typescript": state["typescript"],
-            "configPresent": any((work / name).is_file() for name in ("limina.config.mts", "limina.config.mjs"))}
+            "configPresent": any((work / name).is_file() for name in (
+                "limina.config.mts", "limina.config.mjs", "limina.config.ts", "limina.config.js"
+            ))}
+
+
+def is_issue_query_args(args):
+    global_value_flags = ("--config", "--config-loader", "--mode", "--profile-output")
+    query_value_flags = (
+        *global_value_flags,
+        "--task", "--package", "-p", "--checker", "--rule", "--file", "--scope",
+        "--format", "--invocation", "--limit",
+    )
+    index = 0
+    command = None
+    has_issues = False
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            break
+        if token in (global_value_flags if command is None else query_value_flags):
+            index += 2
+            continue
+        if token == "--issues":
+            has_issues = True
+            index += 1
+            continue
+        if command is None and not token.startswith("-"):
+            command = token
+        index += 1
+    return command == "check" and has_issues
 
 
 def drive(run, label, surface, args):
@@ -182,7 +213,7 @@ def drive(run, label, surface, args):
         raise ValueError("Use a unique lowercase/digit/hyphen evidence label")
     if surface not in ("limina", "migrate", "query") or not args:
         raise ValueError("Choose limina, migrate, or query and supply CLI arguments")
-    if surface == "query" and not (args[0] == "check" and "--issues" in args):
+    if surface == "query" and not is_issue_query_args(args):
         raise ValueError("Pipe transport is reserved for stored issue queries")
     health = doctor(run)
     run, work, _ = owned(run)
@@ -194,7 +225,7 @@ def drive(run, label, surface, args):
         write_json(evidence / "action.json", {
             "argv": command, "cwd": str(work), "doctor": health,
             "transport": "pipes" if surface == "query" else "PTY 100x80",
-            "terminalEnvironment": {key: os.environ.get(key) for key in ("CI", "TERM", "NO_COLOR", "FORCE_COLOR")},
+            "terminalEnvironment": {key: os.environ.get(key) for key in ("CI", "CODEX_CI", "TERM", "NO_COLOR", "FORCE_COLOR")},
         })
         snapshot(work, evidence / "before")
         try:
