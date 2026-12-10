@@ -23,6 +23,7 @@ import { sourceCompletenessSeal } from '../core/build-graph/source-completeness-
 import { identifier } from '../domain/shared/identifiers';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
+import { ExecutionInputValidation } from '../typecheck/admission/input-validation';
 import type { ExecutionPermit } from '../typecheck/admission/types';
 import { executeCheckerBuildTargets } from '../typecheck/checker/build-execution';
 import { ensureBuilt } from '../typecheck/checker/build-runner';
@@ -1082,4 +1083,30 @@ it('revokes Vue declaration receipts when the actual CLI entry changes', async (
   const renewed = new ExecutionAdmission(preflight, graph, [target]);
   expect((await counter.run(renewed)).status).toBe('admission-rejected');
   expect(counter.starts()).toBe(1);
+});
+
+it('promotes a successful fresh validation replay to the active read-only phase and leaves it invalidated on failure', async () => {
+  const validation = new ExecutionInputValidation();
+  await validation.run(async () => {
+    const initial = validation.read();
+    expect(validation.read()).toBe(initial);
+
+    let promoted: ReturnType<ExecutionInputValidation['read']> | undefined;
+    await validation.withFresh(async (replay) => {
+      expect(replay).not.toBe(initial);
+      promoted = replay;
+    });
+    expect(validation.read()).toBe(promoted);
+
+    await expect(
+      validation.withFresh(async (replay) => {
+        expect(replay).not.toBe(promoted);
+        throw new Error('drift');
+      }),
+    ).rejects.toThrow('drift');
+
+    const afterFailure = validation.read();
+    expect(afterFailure).not.toBe(promoted);
+    expect(afterFailure).not.toBe(initial);
+  });
 });

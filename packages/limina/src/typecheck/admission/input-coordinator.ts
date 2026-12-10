@@ -275,6 +275,25 @@ export class ExecutionInputCoordinator {
   #completeWrites(outputs: ReadonlySet<string>, hasWritten: boolean): void {
     if (hasWritten) this.#recordWrites(outputs);
   }
+  async #validateWithReplay(
+    target: TypecheckTarget,
+    shouldRefresh: boolean,
+    replay: ReturnType<ExecutionInputValidation['read']>,
+  ): Promise<ExecutionReferenceClosure> {
+    if (this.#graph === this.#original && this.#writes.size === 0) {
+      const { closure, inputs } = this.#scope(
+        target,
+        this.#graph,
+        shouldRefresh,
+      );
+      await inputs.assertStable(undefined, replay);
+      return closure;
+    }
+    await this.#baseline(target).assertStable(this.#writes, replay);
+    const { closure, inputs } = this.#scope(target, this.#graph, shouldRefresh);
+    await inputs.assertStable(undefined, replay);
+    return closure;
+  }
   isReserved(target: TypecheckTarget): boolean {
     const active = this.#active.get(target.id);
     return active !== undefined && this.#reservation.getStore() === active;
@@ -293,20 +312,11 @@ export class ExecutionInputCoordinator {
     target: TypecheckTarget,
     shouldRefresh = false,
   ): Promise<ExecutionReferenceClosure> {
-    const replay = this.#validation.read(shouldRefresh);
-    if (this.#graph === this.#original && this.#writes.size === 0) {
-      const { closure, inputs } = this.#scope(
-        target,
-        this.#graph,
-        shouldRefresh,
-      );
-      await inputs.assertStable(undefined, replay);
-      return closure;
-    }
-    await this.#baseline(target).assertStable(this.#writes, replay);
-    const { closure, inputs } = this.#scope(target, this.#graph, shouldRefresh);
-    await inputs.assertStable(undefined, replay);
-    return closure;
+    return shouldRefresh
+      ? this.#validation.withFresh((replay) =>
+          this.#validateWithReplay(target, true, replay),
+        )
+      : this.#validateWithReplay(target, false, this.#validation.read());
   }
   async withManagedWrites<T>(
     target: TypecheckTarget,
