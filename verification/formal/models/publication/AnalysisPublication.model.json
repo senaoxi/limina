@@ -42,7 +42,7 @@
     "ValidateFinal": "packages/limina/src/preflight/analysis-cache-store.ts::await assertPublicationCurrent(assertCurrent)",
     "RetireWriter": "packages/limina/src/preflight/analysis-cache.ts::assertOwner?.()"
   },
-  "assumptions": "OtherIndexWrite models a competing physical revision; CacheReopen owns cooperative lease order. SavedQualified is an input to the model. A block filter makes the invocation read-only. External inputs remain stable after the final observation; writer ownership and physical baseline can change before the synchronous check and rename. Only destination storage failure is modeled as a best-effort skip. CacheReopen checks block rollback and reclamation. One completed command precedes the dependent analysis. Concurrent independent pipeline tasks and deferred disposal are outside this ordering.",
+  "assumptions": "OtherIndexWrite models a competing physical revision. SavedQualified is an input to the model; CacheReopen checks the pre-analysis choice between reusing a decoded disk candidate and reading a replacement index. A block filter makes the invocation read-only. External inputs remain stable after the final observation; writer ownership and physical baseline can change before the synchronous check and rename. Only destination storage failure is modeled as a best-effort skip. CacheReopen checks cooperative lease order, block rollback and reclamation. One completed command precedes the dependent analysis. Concurrent independent pipeline tasks and deferred disposal are outside this ordering.",
   "safety": {
     "TypeOK": "Finite phase/counter domains.",
     "NoEffectReplay": "One command despite analysis retry.",
@@ -91,8 +91,8 @@
   "counterexamples": "Physical index bytes can change without changing their semantic content. A writer retired during the final await must not publish even when the input and index both match.",
   "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection.",
   "driftReview": {
-    "baseline": "7361fc30a42ef20e8e21257f6440a32a5b44a0e1",
-    "sourceHash": "346b72bcc0df21e10886aae409d1662493e9e1e58632035c88c65a6997aee802",
+    "baseline": "628881c46daf4d567f4d536f87adada141630571",
+    "sourceHash": "5aeb5c1863e67da083064f13a8a5eeaf0fff110a40a323d0984ea454dca5e399",
     "modelHash": "c650001388f6c2af237dd260432bef303fe7e4f381735e421d101869ec568e11"
   }
 }

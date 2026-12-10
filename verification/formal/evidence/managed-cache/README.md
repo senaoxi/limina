@@ -8,6 +8,8 @@ node --import tsx verification/formal/evidence/managed-cache/replay.mjs "$RUN/im
 node verification/formal/run.mjs --suite admission --profile admission/mutation-old-graph.cfg --out "$RUN/admission"
 node verification/formal/run.mjs --suite admission --profile admission/mutation-skip-compilation-recheck.cfg --out "$RUN/permit"
 node verification/formal/run.mjs --suite cache --profile cache/mutation-trust-envelope.cfg --out "$RUN/cache"
+node verification/formal/run.mjs --suite admission --profile admission/mutation-ignore-validation-revision.cfg --out "$RUN/superseded-validation"
+node verification/formal/run.mjs --suite cache --profile cache/mutation-reuse-replaced-baseline.cfg --out "$RUN/replaced-index"
 ```
 
 | Invocation in the same fixture                          | Required observation                                                                                                             |
@@ -23,6 +25,10 @@ node verification/formal/run.mjs --suite cache --profile cache/mutation-trust-en
 After the allowed launch, the replay changes the consumer source. An empty scope filter must preserve the full index bytes. Repeating the same request with a full writer must replace them.
 
 Under the active workflow, the allowed case also obtains a launch permit, withdraws the target source's Native compilation evidence inside the permit callback, and verifies that the recheck refuses before launch. Restoring the evidence lets the same target reach the normal recording runner.
+
+The allowed case reopens its published snapshot in a controller before running analysis. An unchanged index reuses the decoded candidate. A source edit under those same index bytes invalidates its input observation. Replacing the index with differently formatted bytes reloads the candidate while preserving its logical revision.
+
+A separate replay opens a read-only validation phase and holds a fresh validation pass at an await. It invalidates the phase and installs a new read before releasing the old pass. The current replay survives completion of the overtaken pass. The positive and rejected controls also check successful promotion and failure cleanup.
 
 The [selected raw TLC excerpt](old-graph.trace.txt) shows a hypothetical handoff that issues a view-1 permit using view-0 edges. The replay checks current graph derivation and materialization before the actual admission boundary. Each denied row requires zero launches. The detector checks the user-facing rejection. The full analysis cache suite also exercises repair across processes, and this replay uses fresh managers in one Node process.
 
