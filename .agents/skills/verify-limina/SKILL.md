@@ -45,11 +45,13 @@ configured project's full readiness check. Cleanup below applies after failures
 as well as success; there is no daemon to leave running.
 
 The seed bridges the checkout's built Limina and installed TypeScript via local
-`node_modules` links and a `tsc` executable link. It does not install a standalone
-consumer package, invoke a registry, or prove packaging completeness. Use the
-existing `pnpm run test:smoke` for packed-consumer validation. Build before setup;
-doctor detects subsequent distribution drift, not source edits omitted from a
-build. Rebuild and start a new run after source changes.
+`node_modules` links (`limina`, `typescript`, and `.bin/tsc`; `limina` resolves
+`typescript/bin/tsc` through Node module resolution rather than `.bin/tsc`). It
+does not install a standalone consumer package, invoke a registry, or prove
+packaging completeness. Use the existing `pnpm run test:smoke` for
+packed-consumer validation. Build before setup; doctor detects subsequent
+distribution drift, not source edits omitted from a build. Rebuild and start a
+new run after source changes.
 
 ## Doctor
 
@@ -59,7 +61,8 @@ python3 "$CONTROL" doctor "$RUN"
 
 This read-only check verifies workspace ownership, absence of a competing driver,
 Node identity, both built distributions' hashes, dependency link targets and
-TypeScript version, core help and migration version. Core `--version` currently
+TypeScript version, core help, matching migration CLI version, and presence of a
+default config (`limina.config.{mts,mjs,ts,js}`). Core `--version` currently
 prints nothing; use the built manifest plus hashes and working help. Missing
 config is expected only before init. Run doctor first whenever a drive looks off.
 
@@ -72,9 +75,14 @@ python3 "$CONTROL" drive "$RUN" issues query check --issues --format json
 
 Use a new lowercase evidence label per action. `limina` and `migrate` invoke the
 real built binaries in isolated PTYs; `query` captures stdout/stderr separately
-for machine-readable `check --issues` results. The helper returns the child's
-exit code, so expected failures must be handled explicitly in a script. A query
-exit code of zero is not a successful check: inspect its inventory and run result.
+for machine-readable `check --issues` results (including replay forms where
+leading global flags like `--config`, `--config-loader`, or `--mode` precede
+`check`). When driving PTY stdout commands whose output you parse directly (such
+as `limina graph export` without `--output`), set `CI=1`, `CODEX_CI=1`, or
+`TERM=dumb` so Limina does not emit interactive screen-clear padding and ANSI
+escapes. The helper returns the child's exit code, so expected failures must be
+handled explicitly in a script. A query exit code of zero is not a successful
+check: inspect its inventory and run result.
 
 Each run owns one workspace and refuses concurrent drives through `.busy`.
 Use separate `setup` results for simultaneous journeys. Never point the harness

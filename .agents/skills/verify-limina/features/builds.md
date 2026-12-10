@@ -19,7 +19,8 @@ checker work. These entry points do not have interchangeable output contracts.
 
 ## Driving it with control.py
 
-Preconditions: fresh configured seed and its real TypeScript executable bridge.
+Preconditions: fresh configured seed with its local `limina` and `typescript`
+bridges (`limina` invokes `typescript/bin/tsc` through Node module resolution).
 
 - **Build:** `python3 "$CONTROL" drive "$RUN" checker limina checker build`.
   Require exit 0 and a declaration under `.limina/dts` exporting
@@ -31,7 +32,8 @@ Preconditions: fresh configured seed and its real TypeScript executable bridge.
 - **Repair:** `printf 'export const answer: number = 42;\n' > "$WORK/src/index.ts"`.
   Run with label `checker-repaired`; require exit 0 and the declaration again.
 - **Framework entry:** `python3 "$CONTROL" drive "$RUN" framework limina checker typecheck`.
-  The seed has no framework targets: a disabled result is expected but does not
+  The seed has no framework targets: it still materializes `.limina/` artifacts
+  and then reports a disabled result (`no framework targets`), which does not
   prove framework checking. Add a real supported framework fixture first.
 - **Select the checker target.** On a fresh seed run
   `python3 "$CONTROL" drive "$RUN" explicit limina checker build tsconfig.json --preset tsc`.
@@ -46,7 +48,9 @@ Preconditions: fresh configured seed and its real TypeScript executable bridge.
   `"liminaOptions": {"outputs": {"rootDir": "./src", "outDir": "./dist"}}`
   at the top level of `tsconfig.json`. Run
   `python3 "$CONTROL" drive "$RUN" managed limina build tsconfig.json`.
-  Require exit 0, `dist/index.js` exporting `answer` and no `src/index.js`.
+  Require exit 0, `dist/index.js` exporting `answer`, `dist/index.d.ts`
+  exporting `answer: number`, and no `src/index.js` (managed builds also copy
+  local `.d.ts`/`.d.cts`/`.d.mts` inputs inside `rootDir` into `outDir`).
   See the [build contract](../../../../skills/limina/references/cli.md#build-targets)
   for supported targets.
 
