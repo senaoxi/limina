@@ -9,9 +9,7 @@ export const pnpmWorkspaceFileName = 'pnpm-workspace.yaml';
 export const liminaConfigFileName = 'limina.config.mts';
 export const liminaBuildScriptName = 'limina:build';
 export const liminaBuildScriptValue = 'limina checker build';
-export const liminaSkillInstallCommand = [
-  'npx',
-  '--yes',
+export const liminaSkillInstallArguments = [
   'skills',
   'add',
   'senaoxi/limina',
@@ -44,15 +42,7 @@ export function stringifyJson(value: unknown): string {
 export function createLiminaConfigContent(): string {
   return `import { defineConfig } from 'limina';
 
-export default defineConfig({
-  scope: {
-    checkers: {
-      auto: {
-        exclude: [],
-      },
-    },
-  },
-});
+export default defineConfig({});
 `;
 }
 

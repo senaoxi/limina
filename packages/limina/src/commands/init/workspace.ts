@@ -12,7 +12,11 @@ import {
   type SupportedPackageManager,
 } from '#utils/workspace-root';
 import { isConfirmAction } from './prompts';
-import { createInitConfig } from './shared';
+import {
+  createInitConfig,
+  formatCommand,
+  liminaSkillInstallArguments,
+} from './shared';
 import type { InitPromptOptions } from './types';
 
 export interface InitRootLocation {
@@ -84,10 +88,62 @@ export async function collectInitWorkspacePackages(
   );
 }
 
-export const initCommands: Record<SupportedPackageManager, { build: string }> =
+const defaultDlxRunner = ['npx', '--yes'] as const;
+
+export const initCommands: Record<
+  SupportedPackageManager,
   {
-    pnpm: { build: 'pnpm limina:build' },
-    npm: { build: 'npm run limina:build' },
-    yarn: { build: 'yarn limina:build' },
-    bun: { build: 'bun run limina:build' },
-  };
+    build: string;
+    check: string;
+    dlx: readonly [string, ...string[]];
+  }
+> = {
+  pnpm: {
+    build: 'pnpm limina:build',
+    check: 'pnpm exec limina check',
+    dlx: ['pnpm', 'dlx'],
+  },
+  npm: {
+    build: 'npm run limina:build',
+    check: 'npx limina check',
+    dlx: ['npx', '--yes'],
+  },
+  yarn: {
+    build: 'yarn limina:build',
+    check: 'yarn limina check',
+    dlx: ['npx', '--yes'],
+  },
+  bun: {
+    build: 'bun run limina:build',
+    check: 'bunx limina check',
+    dlx: ['bunx'],
+  },
+};
+
+export function getInitDlxRunner(
+  packageManager: SupportedPackageManager | undefined,
+): readonly [string, ...string[]] {
+  return packageManager === undefined
+    ? defaultDlxRunner
+    : initCommands[packageManager].dlx;
+}
+
+export function createSkillInstallCommand(
+  packageManager: SupportedPackageManager | undefined,
+): readonly [string, ...string[]] {
+  return [...getInitDlxRunner(packageManager), ...liminaSkillInstallArguments];
+}
+
+export function createMigrationPreviewCommand(
+  packageManager: SupportedPackageManager | undefined,
+  version: string | undefined,
+): string {
+  const packageSpecifier =
+    version === undefined ? 'limina-migrate' : `limina-migrate@${version}`;
+  return formatCommand([
+    ...getInitDlxRunner(packageManager),
+    packageSpecifier,
+    '--dry-run',
+    '--yes',
+  ]);
+}
