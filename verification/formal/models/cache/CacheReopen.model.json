@@ -190,8 +190,8 @@
   "counterexamples": "Mutants discard one independent qualification or allow cleanup to delete a committed block. Commit fd099d97 made rollback best effort for paths created by the failed attempt. Physical faults outside the cooperative lease and process crashes are outside the model.",
   "empiricalVerification": "Run evidence/managed-cache/replay.mjs, analysis-cache-{lifecycle,shards}, full-analysis-cache, and source-config-projection for current parser observation and fallback behavior. Run the Vue cases in analysis-observation.spec.ts for fresh-process source parse adoption, separate Vue output observation, and fallback when equal-size, equal-mtime inputs change. Run vue-analysis-cache.spec.ts for independent semantic context qualification after a lower-priority sibling appears, and for newly present preferred candidates that change resolution. Run the selective block read, runtime-only invalidation and expired active versus expired unreachable block cases in core-facts-and-subscriptions.spec.ts, and the scoped reopen in the managed-cache replay. The shard suite exercises rollback after a non-storage failure and a destination ENOSPC, comparing prior index bytes and the retained block set.",
   "driftReview": {
-    "baseline": "59ee527a2b8c1a7283b27eaeb74d9bd5e71d345f",
-    "sourceHash": "1fc3ba5dce73d4e92d73619f79f6ccb4410f5bf9e9cece342c978e8376b72c8f",
+    "baseline": "93106c6b38d2b31ae7c421e83c809c6e68c640a3",
+    "sourceHash": "0c659440636753329f0ce8ab2064a34b2d7a9b3ea462417497bf34a5d88a1a4f",
     "modelHash": "d466f752c227c0684e5c51a0225f5f1363f0301d83a32954fe95e5dd3d310735"
   }
 }
