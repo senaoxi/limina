@@ -26,6 +26,7 @@ function getFrameworkFamily(filePath: string): FrameworkFamily | undefined {
 function expectedFrameworkFamilies(
   unit: GovernedSourceUnit,
 ): FrameworkFamily[] {
+  if (unit.primaryCheckerName === 'astro') return ['astro'];
   if (unit.primaryCheckerName === 'svelte-check') return ['svelte'];
   return uniqueCodeUnitSortedStrings([
     ...(unit.frameworkPromotion?.checker === 'astro' ? ['astro'] : []),
