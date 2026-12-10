@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 
 export const PNPM_BENCHMARK_REPO = 'senaoxi/pnpm';
-export const PNPM_BENCHMARK_REF = 'main';
+export const PNPM_BENCHMARK_REF = 'benchmark/limina';
 export const PNPM_BUILD_TARGET = 'pnpm/tsconfig.json';
 export const BASELINE_RELATIVE_PATH =
   'benchmarks/limina/baseline/pnpm-origin-outputs.json';
