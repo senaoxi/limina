@@ -15,13 +15,14 @@ export function createBenchmarkCliEntry(
   cli: string,
   name: string,
   isWalltime: boolean,
+  basePath = process.env.PATH,
 ): { readonly args: readonly string[]; readonly executable: string } {
   if (!isWalltime) return { args: [cli], executable: process.execPath };
 
   // Set PATH inside exec-harness so compiler shims find the real Node before
   // CodSpeed's wrappers. The wrappers can recurse or write V8 profiling
   // files into the fixture while Limina is checking it.
-  const cliPath = [path.dirname(process.execPath), process.env.PATH]
+  const cliPath = [path.dirname(process.execPath), basePath]
     .filter(Boolean)
     .join(path.delimiter);
   return {
