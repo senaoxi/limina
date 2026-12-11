@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import { bindVirtualFileSources } from '../domain/artifacts/virtual-files';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import {
   createFixturePathResolver,
@@ -360,6 +361,75 @@ describe('checker project config parsing', () => {
       ).toEqual(['src/a.ts', 'src/z.ts', 'src/ä.ts']);
     } finally {
       localeCompare.mockRestore();
+      await fixture.cleanup();
+    }
+  });
+
+  it('observes in-place edits to inherited virtual configs in one cache', async () => {
+    const fixture = await createFixture({
+      'tsconfig.json': tsconfig({ extends: './base.json' }),
+    });
+    const base = fixture.path('base.json');
+    const config = (name: string) => tsconfig({ files: [name] });
+    const cache = new CheckerProjectConfigCache();
+    const parse = (virtualFiles: ReadonlyMap<string, string>) =>
+      parseCheckerProjectConfigForContext({
+        cache,
+        configPath: fixture.path('tsconfig.json'),
+        context: { checkerPresets: ['tsc'], extensions: [] },
+        projectRootDir: fixture.rootDir,
+        virtualFiles,
+      }).fileNames;
+
+    try {
+      const files = new Map([[base, config('a.ts')]]);
+      expect(parse(files)).toEqual([fixture.path('a.ts')]);
+      Map.prototype.set.call(files, base, config('b.ts'));
+      expect(parse(files)).toEqual([fixture.path('b.ts')]);
+
+      let current = config('a.ts');
+      const lazy = bindVirtualFileSources(
+        new Map([[base, '']]),
+        new Map([[base, { read: () => current }]]),
+      );
+      expect(parse(lazy)).toEqual([fixture.path('a.ts')]);
+      current = config('b.ts');
+      expect(parse(lazy)).toEqual([fixture.path('b.ts')]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('skips unrelated virtual source reads for uncached parsing', async () => {
+    const fixture = await createFixture({
+      'tsconfig.json': tsconfig({ files: ['entry.ts'] }),
+    });
+    const unused = fixture.path('unused.json');
+    const read = vi.fn(() => 'unused');
+    const virtualFiles = bindVirtualFileSources(
+      new Map([[unused, '']]),
+      new Map([[unused, { read }]]),
+    );
+    const options = {
+      configPath: fixture.path('tsconfig.json'),
+      context: { checkerPresets: [], extensions: [] },
+      projectRootDir: fixture.rootDir,
+      virtualFiles,
+    };
+    try {
+      const expected = [fixture.path('entry.ts')];
+      expect(parseCheckerProjectConfigForContext(options).fileNames).toEqual(
+        expected,
+      );
+      expect(read).not.toHaveBeenCalled();
+      expect(
+        parseCheckerProjectConfigForContext({
+          ...options,
+          cache: new CheckerProjectConfigCache(),
+        }).fileNames,
+      ).toEqual(expected);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
       await fixture.cleanup();
     }
   });

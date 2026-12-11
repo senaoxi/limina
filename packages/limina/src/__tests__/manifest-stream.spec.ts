@@ -1,3 +1,4 @@
+import { CheckerProjectConfigCache } from '#checkers';
 import { workflowMode } from '#utils/workflow-mode';
 import { createHash } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
@@ -12,7 +13,6 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createParsedProjectConfigCacheKey } from '../checker/context-cache-key';
 import {
   copyGeneratedFiles,
   stageGeneratedByteSource,
@@ -514,11 +514,12 @@ describe('generated v7 manifest stream', () => {
       const original = await prepare(f.edge(0));
       const sameBytes = await prepare(f.edge(0));
       const replacement = await prepare(f.edge(1));
+      const cache = new CheckerProjectConfigCache();
       const key = (
         virtualFiles: ReadonlyMap<string, string>,
         selectedConfig = configPath,
       ) =>
-        createParsedProjectConfigCacheKey({
+        cache.key({
           checkerPresets: ['tsc'],
           configPath: selectedConfig,
           extensions: ['.ts'],
