@@ -29,12 +29,14 @@ export interface PhysicalDirectoryListing {
   readonly isDir: boolean;
   readonly names: ReadonlySet<string>;
   foldedNames?: ReadonlySet<string>;
+  asciiNamesOnly?: boolean;
 }
 
 interface PhysicalRound {
   readonly reuseAbsentListings: boolean;
   paths: Map<string, string>;
   parentHits: Map<string, number>;
+  siblingCounts?: ReadonlyMap<string, number>;
   parents: Map<string, string>;
   listings: Map<string, PhysicalDirectoryListing | null>;
   identities: Map<string, PhysicalFileIdentity>;
@@ -66,7 +68,12 @@ function ensureFoldedNames(
 ): ReadonlySet<string> {
   if (listing.foldedNames !== undefined) return listing.foldedNames;
   const folded = new Set<string>();
-  for (const name of listing.names) folded.add(foldDirectoryName(name));
+  let hasOnlyAsciiNames = true;
+  for (const name of listing.names) {
+    folded.add(foldDirectoryName(name));
+    if (hasOnlyAsciiNames && !isAsciiName(name)) hasOnlyAsciiNames = false;
+  }
+  listing.asciiNamesOnly = hasOnlyAsciiNames;
   listing.foldedNames = folded;
   return folded;
 }
@@ -97,6 +104,17 @@ export class PhysicalFileReplay {
   run<T>(operation: () => T): T {
     return physicalRounds.run(this.#round, operation);
   }
+}
+
+export function preparePhysicalPathBatch(files: Iterable<string>): void {
+  const round = physicalRounds.getStore();
+  if (round === undefined || process.platform === 'win32') return;
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const parent = normalizedParentDirectory(file);
+    counts.set(parent, (counts.get(parent) ?? 0) + 1);
+  }
+  round.siblingCounts = counts;
 }
 
 function readListing(
@@ -158,7 +176,9 @@ export function isKnownAbsentInPhysicalReplay(file: string): boolean {
     base !== '..' &&
     isAsciiName(base) &&
     !listing.names.has(base) &&
-    !ensureFoldedNames(listing).has(base.toLowerCase())
+    !ensureFoldedNames(listing).has(base.toLowerCase()) &&
+    // Filesystem case folding can equate non-ASCII names with ASCII spellings.
+    listing.asciiNamesOnly === true
   );
 }
 
@@ -298,7 +318,11 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
   // Avoid expensive readdirSync on large lightly-queried directories;
   // amortize parent canonicalization + readdirSync once enough siblings are queried.
   const hits = round.parentHits.get(parent) ?? 0;
-  if (hits < PARENT_AMORTIZE_THRESHOLD) {
+  const nativeLookups =
+    (round.siblingCounts?.get(parent) ?? 0) >= PARENT_AMORTIZE_THRESHOLD
+      ? 1
+      : PARENT_AMORTIZE_THRESHOLD;
+  if (hits < nativeLookups) {
     round.parentHits.set(parent, hits + 1);
     const canonical = normalizeAbsolutePath(realpathSync.native(file));
     recordCanonicalPath(round, file, canonical, false);

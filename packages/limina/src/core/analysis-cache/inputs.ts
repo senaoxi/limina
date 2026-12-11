@@ -5,6 +5,7 @@ import {
   hasActivePathBindingReplay,
   PathBindingReplay,
 } from '#utils/path-binding';
+import { preparePhysicalPathBatch } from '#utils/physical-file-identity';
 import { workflowMode } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
 import { readAnalysisRecord } from './analysis-record-origin';
@@ -572,7 +573,17 @@ export class AnalysisInputs {
         reuseLeafBindings: true,
         reuseAbsentListings: true,
       }).run(() => {
-        for (const input of Object.values(this.records))
+        const inputs = Object.values(this.records);
+        preparePhysicalPathBatch(
+          inputs
+            .values()
+            .filter(
+              (input) =>
+                input.kind === 'binding' && !managedOutputs?.has(input.path),
+            )
+            .map((input) => input.path),
+        );
+        for (const input of inputs)
           if (!isManagedOutputInput(input, managedOutputs))
             this.#assertStoredInput(input);
       }),

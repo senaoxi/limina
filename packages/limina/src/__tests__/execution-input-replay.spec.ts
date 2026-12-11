@@ -573,6 +573,21 @@ it('preserves native canonical spelling and missing-path results in a shared rep
   expect(await new EpochInputs().validate(inputs.snapshot()!)).toBe(true);
 });
 
+it('preserves native Unicode lookup when checking a batch of sibling bindings', () => {
+  const f = fixture();
+  const inputs = createCache().inputs;
+  for (let index = 0; index < 12; index += 1) {
+    const file = f.file('view', `${index}.ts`);
+    writeFileSync(file, VALUE_ONE);
+    inputs.observe(file, 'binding');
+  }
+  writeFileSync(f.file('view/ſ.ts'), VALUE_ONE);
+  inputs.observe(f.file('view/s.ts'), 'binding');
+  expect(() => inputs.assertStable()).not.toThrow();
+  f.retargetView();
+  expect(() => inputs.assertStable()).toThrow(AnalysisInputDriftError);
+});
+
 it('reuses published framework source versions and detects undecodable bytes during the current analysis', async () => {
   const f = fixture();
   const file = f.file('Widget.svelte');
