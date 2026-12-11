@@ -43,7 +43,7 @@ import {
   recordFrameworkDependencyEdge,
 } from './framework-dependency-edge';
 import {
-  isFrameworkContribution,
+  createFrameworkContributionFilter,
   reportUnresolvedFrameworkImport,
 } from './framework-import-problems';
 import type { ReferenceImportContext } from './reference-import-types';
@@ -276,14 +276,23 @@ function processFrameworkDependencies(options: {
   frameworkFiles: ReadonlySet<string>;
   project: SourceProject;
 }): void {
+  const isFrameworkContribution = createFrameworkContributionFilter(
+    options.base.context,
+    options.frameworkFiles,
+    options.project,
+  );
   for (const projectDependency of options.dependencies) {
-    processFrameworkDependency({ ...options, projectDependency });
+    processFrameworkDependency({
+      ...options,
+      isFrameworkContribution,
+      projectDependency,
+    });
   }
 }
 
 function processFrameworkDependency(options: {
   base: FrameworkSourceOptions;
-  frameworkFiles: ReadonlySet<string>;
+  isFrameworkContribution: (dependency: ReferenceDependency) => boolean;
   project: SourceProject;
   projectDependency: ReferenceDependency;
 }): void {
@@ -316,8 +325,7 @@ function processFrameworkDependency(options: {
   }
   if (!hasFrameworkCompilationRequirement(options.projectDependency)) return;
   const fileName = options.projectDependency.importRecord.filePath;
-  if (!isFrameworkContribution({ ...options, context: options.base.context }))
-    return;
+  if (!options.isFrameworkContribution(options.projectDependency)) return;
   processFrameworkImport({
     ...options.base,
     fileName,
