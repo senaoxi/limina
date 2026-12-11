@@ -342,11 +342,12 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
     const modules = [...imports, ...(source.moduleAugmentations ?? []).filter(ts.isStringLiteral)];
     for (const [index, literal] of modules.entries()) {
       const mode = ts.getModeForUsageLocation(source, literal, settings);
-      const channel = literal.pos < 0 ? 'implicit' : 'module';
-      const receipt = callbacks.get(requestKey(source.fileName, literal.pos, channel, literal.text, mode));
+      const callbackChannel = literal.pos < 0 ? 'implicit' : 'module';
+      const augmentation = index >= imports.length;
+      const receipt = callbacks.get(requestKey(source.fileName, literal.pos, callbackChannel, literal.text, mode));
       const raw = receipt?.result ?? program.getResolvedModule?.(source, literal.text, mode);
-      add(literal.pos, channel, literal.text, mode, raw, raw?.resolvedModule, receipt, {
-        literal, augmentation: index >= imports.length, ambient: source.ambientModuleNames?.includes(literal.text),
+      add(literal.pos, augmentation ? 'augmentation' : callbackChannel, literal.text, mode, raw, raw?.resolvedModule, receipt, {
+        literal, augmentation, ambient: source.ambientModuleNames?.includes(literal.text),
       });
     }
     for (const reference of source.typeReferenceDirectives) {

@@ -13599,10 +13599,12 @@ describe('checker-neutral declaration governance', () => {
     'path',
     'automatic',
     'environment',
+    'augmentation',
   ])(
     'delegates %s declaration requests with an actual Vue build',
     async (kind) => {
       const isButton = kind === 'vue';
+      const isAugmentation = kind === 'augmentation';
       const compilerOptions = {
         composite: true,
         target: 'ES2022',
@@ -13638,7 +13640,9 @@ describe('checker-neutral declaration governance', () => {
                   ? 'import type { Model } from "../c/model"; declare global { type AuditModel = Model; }'
                   : kind === 'environment'
                     ? '/// <reference types="fixture-type" />\nexport type { Model } from "../c/model";'
-                    : 'export type { Model } from "../c/model";',
+                    : isAugmentation
+                      ? 'export interface Model { value: number }\ndeclare module "../c/model" { interface Model { augmented?: boolean } }'
+                      : 'export type { Model } from "../c/model";',
           'node_modules/@types/fixture-type/package.json': json({
             name: '@types/fixture-type',
             version: '1.0.0',
@@ -13675,7 +13679,7 @@ describe('checker-neutral declaration governance', () => {
             graph.dependencyEdges.some(
               (edge) => edge.fromConfigPath === b && edge.toConfigPath === c,
             ),
-          ).toBe(!isButton);
+          ).toBe(!isButton && !isAugmentation);
           const validation = graph.dependencyAnalysis!.declarationValidation!;
           expect(validation.state).toBe('admitted');
           const target = graph.sourceToDts.get('vue-tsc')!.get(a)!;
@@ -13717,6 +13721,19 @@ describe('checker-neutral declaration governance', () => {
               mapping.declarationOutput?.endsWith('/Button.vue.d.ts'),
             ).toBe(true);
             expect(existsSync(mapping.declarationOutput!)).toBe(true);
+          } else if (isAugmentation) {
+            expect(
+              receipt.requests.some(
+                (item) =>
+                  item.file === fixture.path(child) &&
+                  item.channel === 'augmentation' &&
+                  item.target === fixture.path('packages/c/model.ts') &&
+                  item.inputEffect === 'none' &&
+                  item.redirects.includes(
+                    graph.sourceToDts.get('vue-tsc')!.get(b)!,
+                  ),
+              ),
+            ).toBe(true);
           } else
             expect(
               receipt.requests.some(

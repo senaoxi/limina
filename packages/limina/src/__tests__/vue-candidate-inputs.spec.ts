@@ -253,19 +253,28 @@ it('observes local and external declaration request effects in the Vue compiler'
       declarations: [entry],
       requiresDelegationProof: false,
     });
-    const effects = observed.requests.map(({ file, target, inputEffect }) => [
-      file,
-      target,
-      inputEffect,
-    ]);
+    const effects = observed.requests.map(
+      ({ file, channel, target, inputEffect }) => [
+        file,
+        channel,
+        target,
+        inputEffect,
+      ],
+    );
     expect(effects).toEqual(
       expect.arrayContaining([
-        [entry, f.path('model.d.ts'), 'declaration'],
-        [entry, f.path('implementation.ts'), 'implementation-reference'],
-        [entry, f.path('payload.json'), 'json-membership'],
-        [entry, f.path('augmentation.ts'), 'none'],
+        [entry, 'module', f.path('model.d.ts'), 'declaration'],
+        [
+          entry,
+          'module',
+          f.path('implementation.ts'),
+          'implementation-reference',
+        ],
+        [entry, 'module', f.path('payload.json'), 'json-membership'],
+        [entry, 'augmentation', f.path('augmentation.ts'), 'none'],
         [
           f.path('node_modules/external-hop/index.d.ts'),
+          'module',
           f.path('implementation.ts'),
           'none',
         ],

@@ -190,7 +190,10 @@ function validateRequestRedirect(
   request: DeclarationCandidateRequest,
   expected: string,
 ): void {
-  if (request.resolutionState === 'ambient' && request.channel === 'module') {
+  if (
+    request.resolutionState === 'ambient' &&
+    (request.channel === 'module' || request.channel === 'augmentation')
+  ) {
     if (
       request.target !== null ||
       request.redirects.some((value) => value !== expected)
@@ -204,7 +207,7 @@ function validateRequestRedirect(
   }
   if (
     request.resolutionState !== 'suppressed' &&
-    ['module', 'type-directive'].includes(request.channel) &&
+    ['module', 'augmentation', 'type-directive'].includes(request.channel) &&
     !request.redirects.includes(expected)
   )
     throw unavailable(
