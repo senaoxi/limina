@@ -38,6 +38,7 @@ export default defineConfig([
       'packages/limina/bench/pnpm/**',
       'packages/limina/bench/typescript/**',
       'packages/limina/bench/vue-incremental/**',
+      'packages/limina/bench/xyflow/**',
       'packages/limina/integration/**',
       'smoke/**',
       'packages/limina/bin/**',
