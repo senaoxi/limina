@@ -43,23 +43,29 @@ export class ExecutionInputValidation {
   }
 
   /**
-   * Run a fresh validation pass that never reads prior cached observations;
-   * if it succeeds with no intervening invalidation, promote the newly
-   * observed replay as the current read-only baseline for subsequent readers.
+   * Run a fresh validation pass on a private replay that never reads prior
+   * cached observations. Concurrent read-only phases stay intact unless this
+   * pass detects drift (in which case the phase is invalidated); on success
+   * with no intervening invalidation, the freshly verified replay becomes the
+   * active read-only baseline.
    */
   async withFresh<T>(
     action: (replay: EpochInputReplay) => Promise<T>,
   ): Promise<T> {
-    this.invalidate();
     const revision = this.#revision;
     const replay = new EpochInputReplay();
-    const result = await action(replay);
-    const phase = this.#activePhase();
-    if (phase !== undefined && this.#revision === revision) {
-      phase.revision = revision;
-      phase.replay = replay;
+    try {
+      const result = await action(replay);
+      const phase = this.#activePhase();
+      if (phase !== undefined && this.#revision === revision) {
+        phase.revision = revision;
+        phase.replay = replay;
+      }
+      return result;
+    } catch (error) {
+      this.invalidate();
+      throw error;
     }
-    return result;
   }
 
   async run<T>(action: () => Promise<T>): Promise<T> {

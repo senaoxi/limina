@@ -1,7 +1,9 @@
 import {
   type AnalysisRead,
   deriveAnalysisRead,
+  dispatchAnalysisReadTo,
   observeAnalysisRead,
+  publishAnalysisReadBatch,
   readAnalysisInput,
   withAdditionalAnalysisReads,
   withAnalysisReads,
@@ -10,6 +12,7 @@ import { compareCodeUnits } from '#utils/collections';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import { normalizeSlashes } from '#utils/path';
 import { pathLinkBindings } from '#utils/path-binding';
+import { readReplayStat } from '#utils/physical-file-identity';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
@@ -44,7 +47,9 @@ const nativePhysicalObservations = new WeakMap<
 >();
 const physicalRecords = new WeakMap<Observation, DiscoveryRecord>();
 const resolutionProbes = new WeakSet<object>();
+const frozenCanonicalKeys = new WeakMap<AnalysisRead, string | null>();
 const defaultTypeScriptReadFile = ts.sys.readFile;
+const defaultTypeScriptFileExists = ts.sys.fileExists;
 
 export function releasePhysicalObservationMemos(inputs: AnalysisInputs): void {
   resolutionObservations.delete(inputs);
@@ -222,14 +227,18 @@ export function preparePhysicalTypeScriptContentObservation(
 } {
   const read = () => readPhysicalTypeScriptContent(path);
   const { value, configStamp } = readStampedConfig(path, read, before);
-  const input: AnalysisRead = {
+  const input: AnalysisRead = Object.freeze({
     path,
     key: physicalTypeScriptContentKey(path),
-    descriptor: { kind: 'typescript-content', path, reader: 'physical' },
+    descriptor: Object.freeze({
+      kind: 'typescript-content',
+      path,
+      reader: 'physical',
+    }),
     configStamp,
     value,
     read,
-  };
+  });
   let version: string | undefined;
   return {
     configStamp,
@@ -324,7 +333,9 @@ function readProbe(this: RestoredProbe): unknown {
 }
 
 function isCompilerFile(this: RestoredProbe): boolean {
-  return ts.sys.fileExists(this.path);
+  return ts.sys.fileExists === defaultTypeScriptFileExists
+    ? (readReplayStat(this.path)?.isFile() ?? false)
+    : ts.sys.fileExists(this.path);
 }
 
 class RestoredProbe implements Observation, AnalysisRead {
@@ -336,6 +347,7 @@ class RestoredProbe implements Observation, AnalysisRead {
   readonly key: string;
   readonly path: string;
   readonly value: unknown;
+  readonly configStamp?: string;
   readonly binding: string;
   readonly read: () => unknown;
   constructor(
@@ -353,7 +365,19 @@ class RestoredProbe implements Observation, AnalysisRead {
     this.path = physical?.input.path === path ? physical.input.path : path;
     this.descriptor = Object.freeze({ kind, path: this.path });
     this.read = isStrict && kind === 'file' ? isCompilerFile : readProbe;
-    this.value = this.read();
+    if (
+      kind === 'typescript-content' &&
+      !isStrict &&
+      ts.sys.readFile === defaultTypeScriptReadFile
+    ) {
+      const before = configFileStamp(this.path);
+      const stamped = readStampedConfig(this.path, () => this.read(), before);
+      this.value = stamped.value;
+      if (stamped.configStamp !== undefined)
+        this.configStamp = stamped.configStamp;
+    } else {
+      this.value = this.read();
+    }
     const binding = pathBindingHash(this.path, analysisHash);
     this.binding = physical?.binding === binding ? physical.binding : binding;
     this.#version = analysisHash(this.value);
@@ -399,11 +423,14 @@ function canonicalRecordKey(
     key === physicalTypeScriptContentKey(path)
   )
     return key;
-  return keys.length === 2 &&
-    (key === JSON.stringify([descriptor.kind, path]) ||
-      key === JSON.stringify(['physical', descriptor.kind, path]))
-    ? key
-    : undefined;
+  if (keys.length !== 2) return undefined;
+  return key.startsWith('["physical",')
+    ? key === JSON.stringify(['physical', descriptor.kind, path])
+      ? key
+      : undefined
+    : key === JSON.stringify([descriptor.kind, path])
+      ? key
+      : undefined;
 }
 
 function replaySignature(
@@ -511,6 +538,8 @@ export class EpochInputReplay {
   readonly #observed = new Map<ReplayKey, Observation>();
   readonly #strictFiles = new Map<ReplayKey, Observation>();
   readonly #sources = new Map<ReplayKey, Observation>();
+  readonly #stableObservations = new Set<Observation>();
+  readonly #stableEpochs = new Map<EpochInputs, number>();
   readonly #recordKeys = new Map<
     string,
     ReplayRecordIdentity | ReplayRecordIdentity[]
@@ -568,7 +597,25 @@ export class EpochInputReplay {
       return input.key;
     let key = this.#inputKeys.get(input);
     if (key === undefined) {
-      key = this.#recordKey(input);
+      const frozenKey =
+        workflowMode() === 'active' &&
+        Object.isFrozen(input) &&
+        (input.descriptor === undefined || Object.isFrozen(input.descriptor))
+          ? frozenCanonicalKeys.get(input)
+          : undefined;
+      if (frozenKey !== undefined && frozenKey !== null) {
+        key = frozenKey;
+      } else {
+        key = this.#recordKey(input);
+        if (
+          frozenKey === undefined &&
+          workflowMode() === 'active' &&
+          Object.isFrozen(input) &&
+          (input.descriptor === undefined || Object.isFrozen(input.descriptor))
+        ) {
+          frozenCanonicalKeys.set(input, typeof key === 'string' ? key : null);
+        }
+      }
       this.#inputKeys.set(input, key);
     }
     const { replayReader } = input;
@@ -600,6 +647,22 @@ export class EpochInputReplay {
       : this.#observed;
   }
 
+  isVerifiedStable(prior: Observation): boolean {
+    return this.#stableObservations.has(prior);
+  }
+
+  markVerifiedStable(prior: Observation): void {
+    this.#stableObservations.add(prior);
+  }
+
+  isStableEpoch(epoch: EpochInputs, revision: number): boolean {
+    return this.#stableEpochs.get(epoch) === revision;
+  }
+
+  markStableEpoch(epoch: EpochInputs, revision: number): void {
+    this.#stableEpochs.set(epoch, revision);
+  }
+
   runBindings<T>(operation: () => T): T {
     return this.#directories.isActive() && this.#bindings.isActive()
       ? operation()
@@ -609,6 +672,7 @@ export class EpochInputReplay {
   source(
     record: Pick<AnalysisRead, 'path' | 'key' | 'descriptor'>,
     inputs?: AnalysisInputs,
+    isBound = false,
   ): Observation | undefined {
     const { path, key, descriptor } = record;
     const isPhysicalTypeScript =
@@ -632,15 +696,17 @@ export class EpochInputReplay {
     if (existing !== undefined) return existing;
     if (descriptor.kind === 'source-digest') {
       const read = () => inputs.sourceDigest(path);
-      const result = this.runBindings(() =>
-        observation({ path, key, descriptor, read, value: read() }),
-      );
+      const capture = () =>
+        observation({ path, key, descriptor, read, value: read() });
+      const result = isBound ? capture() : this.runBindings(capture);
       this.#sources.set(observedKey, result);
       return result;
     }
     const version = inputs.sourceTextVersion(path, descriptor.kind);
     if (version === undefined) return undefined;
-    const binding = this.runBindings(() => pathBindingHash(path, analysisHash));
+    const binding = isBound
+      ? pathBindingHash(path, analysisHash)
+      : this.runBindings(() => pathBindingHash(path, analysisHash));
     const read = () => replaySynchronousDiscoveryRead(descriptor);
     const result: Observation = {
       sourceReceipt: true,
@@ -684,9 +750,14 @@ export class EpochInputReplay {
     input: AnalysisRead,
     receipt: { readonly version: string },
     currentConfigs?: ReadonlySet<string>,
+    isBound = false,
   ): Observation | Promise<Observation> {
     const { descriptor, key: inputKey, path, configStamp } = input;
     if (canStampRead(descriptor)) {
+      if (input.replayReader === undefined) {
+        const cached = this.#observed.get(this.#liveKey(input));
+        if (cached !== undefined) return cached;
+      }
       const record = {
         key: inputKey,
         path,
@@ -696,7 +767,7 @@ export class EpochInputReplay {
           return receipt.version;
         },
       };
-      return this.readSynchronous(record, currentConfigs)!;
+      return this.readSynchronous(record, currentConfigs, isBound)!;
     }
     const key = this.#liveKey(input);
     const observations = this.#observationsFor(input);
@@ -717,9 +788,9 @@ export class EpochInputReplay {
     ) {
       const currentStamp = configFileStamp(path);
       if (currentStamp !== undefined && currentStamp === configStamp) {
-        const binding = this.runBindings(() =>
-          pathBindingHash(path, analysisHash),
-        );
+        const binding = isBound
+          ? pathBindingHash(path, analysisHash)
+          : this.runBindings(() => pathBindingHash(path, analysisHash));
         const stamped: Observation = {
           get version() {
             return receipt.version;
@@ -740,15 +811,17 @@ export class EpochInputReplay {
         return stamped;
       }
     }
-    const raw = this.runBindings(() => input.read());
+    const raw = isBound ? input.read() : this.runBindings(() => input.read());
     if (isPromiseLike(raw)) {
       const promise = this.#finishAsyncRead(key, input, raw);
       this.#reads.set(key, promise);
       return promise;
     }
-    const current = this.runBindings(() =>
-      replayCurrentObservation(input, raw, receipt.version),
-    );
+    const current = isBound
+      ? replayCurrentObservation(input, raw, receipt.version)
+      : this.runBindings(() =>
+          replayCurrentObservation(input, raw, receipt.version),
+        );
     const result = isCurrentPhysicalProbe(input, receipt, current)
       ? receipt
       : current;
@@ -760,14 +833,16 @@ export class EpochInputReplay {
     input: AnalysisRead,
     receipt: { readonly version: string },
     currentConfigs?: ReadonlySet<string>,
+    isBound = false,
   ): Promise<Observation> {
-    const result = this.readDirect(input, receipt, currentConfigs);
+    const result = this.readDirect(input, receipt, currentConfigs, isBound);
     return isPromiseLike(result) ? result : Promise.resolve(result);
   }
 
   readSynchronous(
     record: ReplayRecord,
     currentConfigs?: ReadonlySet<string>,
+    isBound = false,
   ): Observation | undefined {
     const descriptor = record.descriptor;
     if (descriptor.kind === 'glob') return undefined;
@@ -785,15 +860,14 @@ export class EpochInputReplay {
         kind === 'directory' ||
         (kind === 'typescript-content' && descriptor.reader === undefined))
     ) {
-      const probe = this.runBindings(
-        () =>
-          new RestoredProbe(
-            record,
-            kind,
-            this.#strictConfigContents,
-            this.#physicalInputs,
-          ),
-      );
+      const createProbe = () =>
+        new RestoredProbe(
+          record,
+          kind,
+          this.#strictConfigContents,
+          this.#physicalInputs,
+        );
+      const probe = isBound ? createProbe() : this.runBindings(createProbe);
       observations.set(key, probe);
       return probe;
     }
@@ -801,7 +875,7 @@ export class EpochInputReplay {
       descriptor,
       this.#strictConfigContents,
     );
-    const current = this.runBindings(() =>
+    const readCurrent = () =>
       canStampRead(descriptor) && descriptor.path === record.path
         ? readStampedObservation(record, read, {
             hasCurrentMtimeProof:
@@ -814,8 +888,8 @@ export class EpochInputReplay {
             configStamp: undefined,
             value: read(),
             read,
-          }),
-    );
+          });
+    const current = isBound ? readCurrent() : this.runBindings(readCurrent);
     this.#observed.set(key, current);
     return current;
   }
@@ -921,6 +995,8 @@ export class EpochInputs {
     return receipts;
   }
   #reads: Map<string, Observation> | ReceiptSequence = new Map();
+  #revision = 0;
+  #publishedBatches?: WeakMap<EpochInputs, number>;
   #outputIndex?: OutputReadIndex;
   readonly #physicalInputs?: AnalysisInputs;
   constructor(inputs?: AnalysisInputs) {
@@ -937,6 +1013,7 @@ export class EpochInputs {
   }
   #setRead(key: string, next: Observation): void {
     this.#indexedReads().set(key, next);
+    this.#revision += 1;
     if (this.#outputIndex !== undefined)
       indexOutputRead(this.#outputIndex, next.input);
   }
@@ -969,6 +1046,7 @@ export class EpochInputs {
   #recordObservation(next: Observation): void {
     const { input } = next;
     const previous = this.#indexedReads().get(input.key);
+    if (previous === next) return;
     if (!isSameObservation(previous, next))
       throw new AnalysisInputDriftError(input.path);
     if (
@@ -993,13 +1071,21 @@ export class EpochInputs {
     record: DiscoveryRecord,
     replay: EpochInputReplay,
     currentConfigs?: ReadonlySet<string>,
+    isBound = false,
   ): boolean {
     const next =
-      replay.source(record, this.#physicalInputs) ??
-      replay.readSynchronous(record, currentConfigs);
+      replay.source(record, this.#physicalInputs, isBound) ??
+      replay.readSynchronous(record, currentConfigs, isBound);
     if (next === undefined || !isSameVersion(record, next)) return false;
     this.#recordObservation(next);
     return true;
+  }
+  #acceptPublishedBatch(source: object, emitToSelf: () => void): void {
+    if (source instanceof EpochInputs) {
+      this.append(source);
+      return;
+    }
+    emitToSelf();
   }
   bind(input: AnalysisRead, replay: EpochInputReplay): void {
     this.#recordObservation(replay.observe(input));
@@ -1049,7 +1135,12 @@ export class EpochInputs {
   run<T>(operation: () => T): T {
     return new DirectoryChildrenReplay().run(() =>
       new PathBindingReplay({ reuseLeafBindings: true }).run(() =>
-        withAnalysisReads((input) => this.#observe(input), operation),
+        withAnalysisReads(
+          (input) => this.#observe(input),
+          operation,
+          (source, emitToSelf) =>
+            this.#acceptPublishedBatch(source, emitToSelf),
+        ),
       ),
     );
   }
@@ -1057,12 +1148,20 @@ export class EpochInputs {
     return withAdditionalAnalysisReads(
       (input) => this.#observe(input),
       operation,
+      (source, emitToSelf) => this.#acceptPublishedBatch(source, emitToSelf),
     );
   }
   // Attach a fully validated receipt to every enclosing analysis scope.
   publish(): void {
-    for (const value of this.#reads.values())
-      observeAnalysisRead(value.input, { derive: captureObservation, value });
+    if (!this.hasReads) return;
+    publishAnalysisReadBatch(this, (observer) => {
+      for (const value of this.#reads.values()) {
+        dispatchAnalysisReadTo(observer, value.input, {
+          derive: captureObservation,
+          value,
+        });
+      }
+    });
   }
   configText(path: string): string | undefined {
     const key = JSON.stringify(['config-text', path]);
@@ -1095,7 +1194,15 @@ export class EpochInputs {
     return selected;
   }
   append(inputs: EpochInputs): void {
+    if (
+      inputs === this ||
+      !inputs.hasReads ||
+      this.#publishedBatches?.get(inputs) === inputs.#revision
+    )
+      return;
     for (const value of inputs.#reads.values()) this.#recordObservation(value);
+    this.#publishedBatches ??= new WeakMap();
+    this.#publishedBatches.set(inputs, inputs.#revision);
   }
   *governedSourceInputs(): Iterable<{ path: string; version: string }> {
     for (const observation of this.#reads.values()) {
@@ -1147,7 +1254,10 @@ export class EpochInputs {
     outputs?: ReadonlySet<string>,
     replay: EpochInputReplay = new EpochInputReplay(),
   ): Promise<void> {
+    const revision = this.#revision;
+    if (replay.isStableEpoch(this, revision)) return;
     await replay.runBindings(async () => {
+      let hasManagedException = false;
       let pending:
         | (
             | { readonly prior: Observation; readonly next: Observation }
@@ -1159,10 +1269,12 @@ export class EpochInputs {
           )[]
         | undefined;
       for (const prior of this.#reads.values()) {
+        if (replay.isVerifiedStable(prior)) continue;
         const qualified = prior.sourceReceipt
-          ? replay.source(prior.input, this.#physicalInputs)
+          ? replay.source(prior.input, this.#physicalInputs, true)
           : undefined;
-        const next = qualified ?? replay.readDirect(prior.input, prior);
+        const next =
+          qualified ?? replay.readDirect(prior.input, prior, undefined, true);
         if (isPromiseLike(next)) {
           pending ??= [];
           pending.push({
@@ -1172,14 +1284,31 @@ export class EpochInputs {
           });
           continue;
         }
-        if (pending === undefined) requireStable(prior, next, outputs);
-        else pending.push({ prior, next });
+        if (pending === undefined) {
+          if (isSameObservation(prior, next)) {
+            replay.markVerifiedStable(prior);
+          } else {
+            requireStable(prior, next, outputs);
+            hasManagedException = true;
+          }
+        } else pending.push({ prior, next });
       }
-      if (pending === undefined) return;
-      for (const entry of pending) {
-        const current =
-          'isAsync' in entry ? unwrapObservation(await entry.next) : entry.next;
-        requireStable(entry.prior, current, outputs);
+      if (pending !== undefined) {
+        for (const entry of pending) {
+          const current =
+            'isAsync' in entry
+              ? unwrapObservation(await entry.next)
+              : entry.next;
+          if (isSameObservation(entry.prior, current)) {
+            replay.markVerifiedStable(entry.prior);
+          } else {
+            requireStable(entry.prior, current, outputs);
+            hasManagedException = true;
+          }
+        }
+      }
+      if (!hasManagedException && this.#revision === revision) {
+        replay.markStableEpoch(this, revision);
       }
     });
   }
@@ -1258,14 +1387,15 @@ export class EpochInputs {
       for (const record of records) {
         const read = () => replayDiscoveryRead(record.descriptor);
         const next =
-          replay.source(record, this.#physicalInputs) ??
+          replay.source(record, this.#physicalInputs, true) ??
           (record.descriptor.kind === 'typescript-content'
-            ? replay.readSynchronous(record)
+            ? replay.readSynchronous(record, undefined, true)
             : undefined) ??
           (await replay.read(
             { ...record, value: undefined, read },
             record,
             currentConfigs,
+            true,
           ));
         if (!isSameVersion(record, next)) return false;
         this.#recordObservation(next);
@@ -1280,7 +1410,7 @@ export class EpochInputs {
   ): boolean {
     return replay.runBindings(() =>
       records.every((record) =>
-        this.#validateSynchronousRecord(record, replay, currentConfigs),
+        this.#validateSynchronousRecord(record, replay, currentConfigs, true),
       ),
     );
   }

@@ -4,12 +4,49 @@ import {
   readTypeScriptContentInput,
   typeScriptDirectoryDescriptor,
 } from '#utils/analysis-input';
+import { normalizeAbsolutePath } from '#utils/path';
+import {
+  readReplayStat,
+  resolvePhysicalPath,
+} from '#utils/physical-file-identity';
 import { readSourceConfigText } from '#utils/source-config-text';
 import path from 'node:path';
 import ts from 'typescript';
 import { observePathRead } from '../analysis-cache/physical-probe';
 
 const defaultTypeScriptReadFile = ts.sys.readFile;
+const defaultTypeScriptFileExists = ts.sys.fileExists;
+const defaultTypeScriptDirectoryExists = ts.sys.directoryExists;
+const defaultTypeScriptRealpath = ts.sys.realpath;
+
+function hasSystemFile(system: ts.System, file: string): boolean {
+  return system === ts.sys && system.fileExists === defaultTypeScriptFileExists
+    ? (readReplayStat(file)?.isFile() ?? false)
+    : system.fileExists(file);
+}
+
+function hasSystemDirectory(system: ts.System, file: string): boolean {
+  return system === ts.sys &&
+    system.directoryExists === defaultTypeScriptDirectoryExists
+    ? (readReplayStat(file)?.isDirectory() ?? false)
+    : system.directoryExists(file);
+}
+
+function readSystemRealpath(system: ts.System, file: string): string {
+  if (
+    system === ts.sys &&
+    system.realpath === defaultTypeScriptRealpath &&
+    process.platform !== 'win32' &&
+    file === normalizeAbsolutePath(file)
+  ) {
+    try {
+      return resolvePhysicalPath(file);
+    } catch {
+      return file;
+    }
+  }
+  return system.realpath!(file);
+}
 
 export function observedResolutionHost(
   compiler: typeof ts,
@@ -21,7 +58,7 @@ export function observedResolutionHost(
     ...system,
     getCurrentDirectory: () => path.dirname(configPath),
     fileExists: (file) =>
-      observePathRead(file, 'file', () => system.fileExists(file), reader),
+      observePathRead(file, 'file', () => hasSystemFile(system, file), reader),
     readFile: (file) =>
       readTypeScriptContentInput(
         file,
@@ -33,7 +70,7 @@ export function observedResolutionHost(
       observePathRead(
         file,
         'directory',
-        () => system.directoryExists(file),
+        () => hasSystemDirectory(system, file),
         reader,
       ),
     getDirectories: (file) =>
@@ -44,7 +81,12 @@ export function observedResolutionHost(
         reader,
       ),
     realpath: (file) =>
-      observePathRead(file, 'realpath', () => system.realpath!(file), reader),
+      observePathRead(
+        file,
+        'realpath',
+        () => readSystemRealpath(system, file),
+        reader,
+      ),
   };
 }
 

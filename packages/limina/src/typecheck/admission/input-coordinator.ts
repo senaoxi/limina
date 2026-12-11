@@ -91,8 +91,8 @@ export class ExecutionInputCoordinator {
     this.#original = graph;
     this.#snapshot = preflight.run.snapshotToken;
   }
-  #scope(target: TypecheckTarget, graph = this.#graph, shouldRefresh = false) {
-    if (!shouldRefresh && graph === this.#graph) {
+  #scope(target: TypecheckTarget, graph = this.#graph) {
+    if (graph === this.#graph) {
       const cached = this.#scopes.get(target.id);
       if (cached !== undefined) return cached;
     }
@@ -277,20 +277,15 @@ export class ExecutionInputCoordinator {
   }
   async #validateWithReplay(
     target: TypecheckTarget,
-    shouldRefresh: boolean,
     replay: ReturnType<ExecutionInputValidation['read']>,
   ): Promise<ExecutionReferenceClosure> {
     if (this.#graph === this.#original && this.#writes.size === 0) {
-      const { closure, inputs } = this.#scope(
-        target,
-        this.#graph,
-        shouldRefresh,
-      );
+      const { closure, inputs } = this.#scope(target, this.#graph);
       await inputs.assertStable(undefined, replay);
       return closure;
     }
     await this.#baseline(target).assertStable(this.#writes, replay);
-    const { closure, inputs } = this.#scope(target, this.#graph, shouldRefresh);
+    const { closure, inputs } = this.#scope(target, this.#graph);
     await inputs.assertStable(undefined, replay);
     return closure;
   }
@@ -314,9 +309,9 @@ export class ExecutionInputCoordinator {
   ): Promise<ExecutionReferenceClosure> {
     return shouldRefresh
       ? this.#validation.withFresh((replay) =>
-          this.#validateWithReplay(target, true, replay),
+          this.#validateWithReplay(target, replay),
         )
-      : this.#validateWithReplay(target, false, this.#validation.read());
+      : this.#validateWithReplay(target, this.#validation.read());
   }
   async withManagedWrites<T>(
     target: TypecheckTarget,

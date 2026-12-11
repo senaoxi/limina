@@ -1,12 +1,12 @@
 import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
 import {
-  isKnownAbsentInPhysicalReplay,
   PhysicalFileReplay,
+  readReplayLstat,
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
 import { workflowMode } from '#utils/workflow-mode';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { lstatSync, readlinkSync, type Stats } from 'node:fs';
+import { type BigIntStats, lstatSync, readlinkSync, type Stats } from 'node:fs';
 
 type LinkBindings = [string, string][];
 const emptyLinks = Object.freeze([]);
@@ -74,18 +74,20 @@ export function optionalLstat(file: string): Stats | undefined {
     throw error;
   }
 }
-export function entryKind(stat: Stats): string {
+export function entryKind(
+  stat: Pick<Stats, 'isSymbolicLink' | 'isDirectory' | 'isFile'>,
+): string {
   if (stat.isSymbolicLink()) return 'link';
   if (stat.isDirectory()) return 'directory';
   return stat.isFile() ? 'file' : 'other';
 }
 function recordLink(file: string, links: [string, string][]): void {
-  if (optionalLstat(file)?.isSymbolicLink())
+  if (readReplayLstat(file)?.isSymbolicLink())
     links.push([file, readlinkSync(file)]);
 }
 function pathLinkBindingsWithStat(
   file: string,
-  stat: Stats | undefined,
+  stat: BigIntStats | undefined,
 ): LinkBindings {
   const cursor = normalizeAbsolutePath(file);
   const parent = normalizedParentDirectory(cursor);
@@ -130,7 +132,7 @@ function collectParentBindings(file: string): LinkBindings {
 }
 function physicalBindingFromStat(
   file: string,
-  stat: Stats | undefined,
+  stat: BigIntStats | undefined,
 ): [string, string | null] {
   return stat === undefined
     ? ['missing', null]
@@ -156,9 +158,7 @@ export function pathBinding(file: string): unknown {
       emptyLinks,
     ]);
   if (previous !== undefined) return previous;
-  const stat = isKnownAbsentInPhysicalReplay(file)
-    ? undefined
-    : optionalLstat(file);
+  const stat = readReplayLstat(file);
   const physical = physicalBindingFromStat(file, stat);
   const links = pathLinkBindingsWithStat(file, stat);
   const value = [

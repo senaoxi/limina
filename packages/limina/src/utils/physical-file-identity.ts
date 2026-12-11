@@ -1,5 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import {
+  type BigIntStats,
+  lstatSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import path from 'pathe';
 import {
   normalizeAbsolutePath,
@@ -32,9 +38,11 @@ interface PhysicalRound {
   parents: Map<string, string>;
   listings: Map<string, PhysicalDirectoryListing | null>;
   identities: Map<string, PhysicalFileIdentity>;
+  lstats: Map<string, BigIntStats | null>;
+  stats: Map<string, BigIntStats | null>;
 }
 const physicalRounds = new AsyncLocalStorage<PhysicalRound>();
-const PARENT_AMORTIZE_THRESHOLD = 3;
+const PARENT_AMORTIZE_THRESHOLD = 8;
 const emptyDirectoryNames: ReadonlySet<string> = new Set();
 
 function isMissingDirectoryError(error: unknown): boolean {
@@ -77,6 +85,8 @@ export class PhysicalFileReplay {
       parents: new Map(),
       listings: new Map(),
       identities: new Map(),
+      lstats: new Map(),
+      stats: new Map(),
     };
   }
 
@@ -160,6 +170,92 @@ function parentNames(
   return listing?.isDir ? listing.names : null;
 }
 
+function rawLstatBigInt(file: string): BigIntStats | undefined {
+  try {
+    return lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  } catch (error) {
+    if (isMissingDirectoryError(error)) return undefined;
+    throw error;
+  }
+}
+
+function rawStatBigInt(file: string): BigIntStats | undefined {
+  try {
+    return statSync(file, { bigint: true, throwIfNoEntry: false });
+  } catch (error) {
+    if (isMissingDirectoryError(error)) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Share one `lstat` per path across a read-only `PhysicalFileReplay` round.
+ * Non-symlink entries also populate the round's `stat` table directly.
+ */
+export function readReplayLstat(file: string): BigIntStats | undefined {
+  const round = physicalRounds.getStore();
+  if (round === undefined) return rawLstatBigInt(file);
+  if (round.lstats.has(file)) return round.lstats.get(file) ?? undefined;
+  if (isKnownAbsentInPhysicalReplay(file)) {
+    round.lstats.set(file, null);
+    round.stats.set(file, null);
+    return undefined;
+  }
+  const stat = rawLstatBigInt(file);
+  round.lstats.set(file, stat ?? null);
+  if (stat === undefined) round.stats.set(file, null);
+  else if (!stat.isSymbolicLink()) round.stats.set(file, stat);
+  return stat;
+}
+
+/**
+ * Share one `stat` per path across a read-only `PhysicalFileReplay` round,
+ * reusing a non-symlink `lstat` when already observed.
+ */
+export function readReplayStat(file: string): BigIntStats | undefined {
+  const round = physicalRounds.getStore();
+  if (round === undefined) return rawStatBigInt(file);
+  if (round.stats.has(file)) return round.stats.get(file) ?? undefined;
+  const linkStat = readReplayLstat(file);
+  if (linkStat === undefined) return undefined;
+  if (!linkStat.isSymbolicLink()) return linkStat;
+  const targetStat = rawStatBigInt(file);
+  round.stats.set(file, targetStat ?? null);
+  return targetStat;
+}
+
+/**
+ * Propagate exact identity prefixes (`realpath(p) === p`) into the round's
+ * path and parent caches: if every component along `file` is neither a symlink
+ * nor differently cased on disk, the same holds for every ancestor prefix.
+ */
+function recordCanonicalPath(
+  round: PhysicalRound,
+  file: string,
+  canonical: string,
+  isLink: boolean,
+): void {
+  round.paths.set(file, canonical);
+  if (isLink) return;
+  if (canonical === file) {
+    let cursor = normalizedParentDirectory(file);
+    while (cursor !== file) {
+      const hasParent = round.parents.has(cursor);
+      if (!hasParent) round.parents.set(cursor, cursor);
+      if (!round.paths.has(cursor)) round.paths.set(cursor, cursor);
+      if (hasParent) break;
+      const next = normalizedParentDirectory(cursor);
+      if (next === cursor) break;
+      cursor = next;
+    }
+    return;
+  }
+  const parent = normalizedParentDirectory(file);
+  if (parent !== file && !round.parents.has(parent)) {
+    round.parents.set(parent, normalizedParentDirectory(canonical));
+  }
+}
+
 /**
 Native resolution remains authoritative for aliases and unknown spellings.
 */
@@ -167,7 +263,7 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
   const round = physicalRounds.getStore();
   if (round === undefined)
     return normalizeAbsolutePath(realpathSync.native(file));
-  const cached = round.paths.get(file);
+  const cached = round.paths.get(file) ?? round.parents.get(file);
   if (cached !== undefined) return cached;
   // Native resolution owns dot segments and trailing directory symlinks.
   if (process.platform === 'win32' || file !== normalizeAbsolutePath(file)) {
@@ -176,7 +272,9 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
     return canonical;
   }
   const parent = normalizedParentDirectory(file);
-  if (parent === file || (isLink ?? lstatSync(file).isSymbolicLink())) {
+  const isSymbolicLink =
+    isLink ?? readReplayLstat(file)?.isSymbolicLink() ?? true;
+  if (parent === file || isSymbolicLink) {
     const canonical = normalizeAbsolutePath(realpathSync.native(file));
     round.paths.set(file, canonical);
     return canonical;
@@ -184,7 +282,8 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
   // Reuse an already-cached parent directory listing + canonical parent
   // without issuing additional realpath or readdir syscalls.
   const existingListing = round.listings.get(parent);
-  const existingCanonicalParent = round.parents.get(parent);
+  const existingCanonicalParent =
+    round.parents.get(parent) ?? round.paths.get(parent);
   if (
     existingCanonicalParent !== undefined &&
     existingListing?.isDir === true
@@ -192,7 +291,7 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
     const base = normalizedBaseName(file);
     if (existingListing.names.has(base)) {
       const canonical = normalizedJoinChild(existingCanonicalParent, base);
-      round.paths.set(file, canonical);
+      recordCanonicalPath(round, file, canonical, false);
       return canonical;
     }
   }
@@ -202,27 +301,23 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
   if (hits < PARENT_AMORTIZE_THRESHOLD) {
     round.parentHits.set(parent, hits + 1);
     const canonical = normalizeAbsolutePath(realpathSync.native(file));
-    round.paths.set(file, canonical);
-    // Since `file` is not a symlink, dirname(realpath(file)) is realpath(parent).
-    if (!round.parents.has(parent)) {
-      round.parents.set(parent, normalizedParentDirectory(canonical));
-    }
+    recordCanonicalPath(round, file, canonical, false);
     return canonical;
   }
   const names = parentNames(parent, round);
   const base = normalizedBaseName(file);
   if (!names?.has(base)) {
     const canonical = normalizeAbsolutePath(realpathSync.native(file));
-    round.paths.set(file, canonical);
+    recordCanonicalPath(round, file, canonical, false);
     return canonical;
   }
-  let canonicalParent = round.parents.get(parent);
+  let canonicalParent = round.parents.get(parent) ?? round.paths.get(parent);
   if (canonicalParent === undefined) {
     canonicalParent = normalizeAbsolutePath(realpathSync.native(parent));
-    round.parents.set(parent, canonicalParent);
+    recordCanonicalPath(round, parent, canonicalParent, false);
   }
   const canonical = normalizedJoinChild(canonicalParent, base);
-  round.paths.set(file, canonical);
+  recordCanonicalPath(round, file, canonical, false);
   return canonical;
 }
 
@@ -283,14 +378,12 @@ export function readPhysicalFileIdentity(file: string): PhysicalFileIdentity {
 
 function observePhysicalFileIdentity(file: string): PhysicalFileIdentity {
   try {
-    const linkStat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    const linkStat = readReplayLstat(file);
     if (linkStat === undefined)
       return { state: 'unavailable', reason: 'ENOENT' };
     const isLink = linkStat.isSymbolicLink();
     const canonicalPath = resolvePhysicalPath(file, isLink);
-    const stat = isLink
-      ? statSync(canonicalPath, { bigint: true, throwIfNoEntry: false })
-      : linkStat;
+    const stat = isLink ? readReplayStat(canonicalPath) : linkStat;
     if (stat === undefined) return { state: 'unavailable', reason: 'ENOENT' };
     if (!isVerifiedFile(stat))
       return { state: 'unavailable', reason: 'unverified-file-identity' };

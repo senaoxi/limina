@@ -81,10 +81,20 @@ export function resolutionExecutionInput(
   const key = isCanonical
     ? inputId
     : JSON.stringify(['resolution-execution', kind, path]);
-  if (kind !== 'file' && kind !== 'directory') return { key, path, ...receipt };
+  if (kind !== 'file' && kind !== 'directory' && kind !== 'missing-child')
+    return { key, path, ...receipt };
   if (!isCanonical)
     return { key, path, descriptor: { kind, path }, ...receipt };
-  const input = pathRead(path, kind, key, receipt.value, receipt.read);
+  const input: AnalysisRead =
+    kind === 'missing-child'
+      ? {
+          path,
+          descriptor: { kind: 'missing-child', path },
+          key,
+          value: receipt.value,
+          read: receipt.read,
+        }
+      : pathRead(path, kind, key, receipt.value, receipt.read);
   // eslint-disable-next-line no-new -- Mark an owned resolution key without granting Native sharing.
   new PhysicalProbe(input, false);
   return input;
@@ -112,13 +122,17 @@ export function observePathRead<T>(
     kind === 'directory' ||
     (['file-binding', 'file-identity', 'typescript-content'].includes(kind) &&
       workflowMode() === 'active');
-  if (
-    replayReader === undefined &&
-    canShare &&
-    normalizeAbsolutePath(file) === file
-  )
-    // eslint-disable-next-line no-new -- Install a private field on the original input.
-    new PhysicalProbe(input, true);
+  if (replayReader === undefined && normalizeAbsolutePath(file) === file) {
+    if (canShare)
+      // eslint-disable-next-line no-new -- Install a private field on the original input.
+      new PhysicalProbe(input, true);
+    else if (
+      workflowMode() === 'active' &&
+      (kind === 'realpath' || kind === 'directories')
+    )
+      // eslint-disable-next-line no-new -- Mark canonical replay key without Native sharing.
+      new PhysicalProbe(input, false);
+  }
   observeAnalysisRead(input);
   return value;
 }
