@@ -20,7 +20,6 @@ import {
   createGeneratedSemanticScript,
   createSvelteSharedResolution,
   type GeneratedSemanticScript,
-  nativeSvelteRequestRoots,
   observeSvelteNativeComponentRequests,
   type SvelteBoundedProgram,
   type SvelteSharedResolution,
@@ -347,7 +346,6 @@ export class SvelteSemanticContext {
     const reads = new EpochInputs();
     this.#boundedProgram = reads.collect(() =>
       createBoundedProgram({
-        physicalRequestRoots: nativeSvelteRequestRoots(this.project),
         project: this.project,
         toolchain: this.toolchain,
       }),

@@ -18,6 +18,7 @@ import { createImportAnalysisContext } from '../core/import-analysis/context';
 import type { ImportRecord } from '../core/import-analysis/runner';
 import { SvelteSemanticContextManager } from '../core/svelte-semantic/context';
 import {
+  createBoundedProgram,
   createGeneratedSemanticScript,
   observeSvelteNativeComponentRequests,
 } from '../core/svelte-semantic/generated-script';
@@ -608,6 +609,73 @@ describe('Svelte public bounded semantic adapter', () => {
     expect(
       isSvelteTypeScriptSource('<script type="text/typescript"></script>'),
     ).toBe(false);
+  });
+});
+
+describe('Svelte bounded Program inputs', () => {
+  it('reads a transitive declaration once and propagates input drift', async () => {
+    const { project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    const main = file('main.ts');
+    const peer = file('peer.d.ts');
+    const text = 'export declare const peer: number;';
+    await writeFile(main, 'import "./peer.js"; import "./foreign.js";');
+    await writeFile(peer, text);
+    await writeFile(file('foreign.ts'), 'export {};');
+    const view = {
+      ...project,
+      fileNames: [main],
+      options: { ...project.options, noLib: true, types: [] },
+    };
+    const toolchain = createToolchain();
+    const collect = (onRead: () => void) =>
+      withAnalysisReads(
+        (input) => {
+          if (
+            input.path === peer &&
+            input.descriptor?.kind === 'typescript-content'
+          )
+            onRead();
+        },
+        () => createBoundedProgram({ project: view, toolchain }).program,
+      );
+    const read = vi.fn();
+    expect(collect(read).getSourceFile(peer)?.text).toBe(text);
+    expect(read).toHaveBeenCalledTimes(1);
+    const drift = new AnalysisInputDriftError(peer);
+    expect(() =>
+      collect(() => {
+        throw drift;
+      }),
+    ).toThrow(drift);
+  });
+
+  it('revisits a root granted support by a later reference without expanding unrelated implementations', async () => {
+    const { project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    await writeFile(
+      file('main.ts'),
+      'import "./owned.js"; import "./chain.js"; import "./foreign.js";',
+    );
+    await writeFile(file('owned.ts'), 'import "./later.js";');
+    await writeFile(file('chain.d.ts'), '/// <reference path="./owned.ts" />');
+    await writeFile(file('later.ts'), 'export {};');
+    await writeFile(file('foreign.ts'), 'export {};');
+    const { program, compilerRequests } = createBoundedProgram({
+      project: {
+        ...project,
+        fileNames: [file('main.ts'), file('owned.ts')],
+        options: { ...project.options, noLib: true, types: [] },
+      },
+      toolchain: createToolchain(),
+    });
+    expect(program.getSourceFile(file('later.ts'))).toBeDefined();
+    expect(program.getSourceFile(file('foreign.ts'))).toBeUndefined();
+    expect(
+      compilerRequests.moduleResolutions
+        .filter(({ literal }) => literal.text === './foreign.js')
+        .map(({ result }) => result.resolvedModule?.resolvedFileName),
+    ).toEqual([file('foreign.ts')]);
   });
 });
 
