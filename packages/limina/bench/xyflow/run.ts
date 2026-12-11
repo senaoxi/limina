@@ -448,6 +448,12 @@ async function main(): Promise<void> {
     tscVersion: readJsonVersion(
       path.join(fixtureRoot, 'node_modules/typescript/package.json'),
     ),
+    vueTscVersion: readJsonVersion(
+      path.join(fixtureRoot, 'node_modules/vue-tsc/package.json'),
+    ),
+    vueVersion: readJsonVersion(
+      path.join(fixtureRoot, 'packages/vue/node_modules/vue/package.json'),
+    ),
   };
   writeJson(path.join(runDirectory, 'environment.json'), environment);
 
