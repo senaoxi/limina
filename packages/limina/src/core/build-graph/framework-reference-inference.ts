@@ -6,9 +6,17 @@ import type { formatImportRecordLocation } from '#core/import-graph/context';
 import { formatImportRecordLocation as importLocation } from '#core/import-graph/context';
 import { uniqueCodeUnitSortedStrings } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
+import {
+  hasActivePathBindingReplay,
+  PathBindingReplay,
+} from '#utils/path-binding';
 import { currentProfile } from '../../application/analysis/observability';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { collectFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
+import {
+  DirectoryChildrenReplay,
+  hasActiveDirectoryChildrenReplay,
+} from '../analysis-cache/negative-probe';
 import { observeWork } from '../analysis-profile';
 import {
   readReferenceGraphFacts,
@@ -540,18 +548,29 @@ export function processFrameworkSourceReferences(options: {
 }): void {
   const observer = currentProfile();
   const schedulingContext = { ...options.context, analysis: undefined };
-  for (const source of options.governedSources) {
-    const context = isPromotedTypeScriptSource(source)
-      ? options.context
-      : schedulingContext;
-    const input = { ...options, source, context };
-    if (observer === undefined) processFrameworkSource(input);
-    else
-      observeWork(
-        observer,
-        'reference-analysis',
-        () => processFrameworkSource(input),
-        ['project', observer.project(source.configPath)],
-      );
-  }
+  const processAll = () => {
+    for (const source of options.governedSources) {
+      const context = isPromotedTypeScriptSource(source)
+        ? options.context
+        : schedulingContext;
+      const input = { ...options, source, context };
+      if (observer === undefined) processFrameworkSource(input);
+      else
+        observeWork(
+          observer,
+          'reference-analysis',
+          () => processFrameworkSource(input),
+          ['project', observer.project(source.configPath)],
+        );
+    }
+  };
+  const runWithBindings = () =>
+    hasActivePathBindingReplay(true)
+      ? processAll()
+      : new PathBindingReplay({
+          reuseLeafBindings: true,
+          reuseAbsentListings: true,
+        }).run(processAll);
+  if (hasActiveDirectoryChildrenReplay()) runWithBindings();
+  else new DirectoryChildrenReplay().run(runWithBindings);
 }

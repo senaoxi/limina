@@ -59,7 +59,19 @@ export interface AnalysisRead {
   read(): unknown | Promise<unknown>;
 }
 export type AnalysisReadObserver = (input: AnalysisRead) => void;
-const observations = new AsyncLocalStorage<AnalysisReadObserver>();
+export type AnalysisReadBatchObserver = (
+  source: object,
+  emitToSelf: () => void,
+) => void;
+
+interface AnalysisReadStore {
+  readonly invoke: AnalysisReadObserver;
+  readonly observer: AnalysisReadObserver;
+  readonly onPublishBatch: AnalysisReadBatchObserver | undefined;
+  readonly parent: AnalysisReadStore | undefined;
+}
+
+const observations = new AsyncLocalStorage<AnalysisReadStore>();
 
 interface ReadDispatch {
   input: AnalysisRead;
@@ -77,8 +89,17 @@ Scoped to a provider epoch; these callbacks are never persisted.
 export function withAnalysisReads<T>(
   observer: AnalysisReadObserver,
   operation: () => T,
+  onPublishBatch?: AnalysisReadBatchObserver,
 ): T {
-  return observations.run(observer, operation);
+  return observations.run(
+    {
+      invoke: observer,
+      observer,
+      onPublishBatch,
+      parent: undefined,
+    },
+    operation,
+  );
 }
 
 /**
@@ -87,20 +108,32 @@ Record a context's own subscriptions without hiding the enclosing transaction.
 export function withAdditionalAnalysisReads<T>(
   observer: AnalysisReadObserver,
   operation: () => T,
+  onPublishBatch?: AnalysisReadBatchObserver,
 ): T {
   const parent = observations.getStore();
-  return observations.run((input) => {
-    parent?.(input);
-    observer(input);
-  }, operation);
+  const invoke: AnalysisReadObserver =
+    parent === undefined
+      ? observer
+      : (input) => {
+          parent.invoke(input);
+          observer(input);
+        };
+  return observations.run(
+    {
+      invoke,
+      observer,
+      onPublishBatch,
+      parent,
+    },
+    operation,
+  );
 }
 
-export function observeAnalysisRead<T>(
+export function dispatchAnalysisReadTo<T>(
+  observer: AnalysisReadObserver,
   input: AnalysisRead,
   validated?: { derive: (input: AnalysisRead) => T; value: T },
 ): void {
-  const observer = observations.getStore();
-  if (observer === undefined) return;
   const derived = new Map<(input: AnalysisRead) => unknown, unknown>();
   if (validated !== undefined) derived.set(validated.derive, validated.value);
   dispatches.push({ input, derived });
@@ -108,6 +141,41 @@ export function observeAnalysisRead<T>(
     observer(input);
   } finally {
     dispatches.pop();
+  }
+}
+
+export function observeAnalysisRead<T>(
+  input: AnalysisRead,
+  validated?: { derive: (input: AnalysisRead) => T; value: T },
+): void {
+  const store = observations.getStore();
+  if (store === undefined) return;
+  dispatchAnalysisReadTo(store.invoke, input, validated);
+}
+
+export function publishAnalysisReadBatch(
+  source: object,
+  emitToObserver: (observer: AnalysisReadObserver) => void,
+): void {
+  const leaf = observations.getStore();
+  if (leaf === undefined) return;
+  const chain: AnalysisReadStore[] = [];
+  for (
+    let node: AnalysisReadStore | undefined = leaf;
+    node !== undefined;
+    node = node.parent
+  ) {
+    chain.push(node);
+  }
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    const node = chain[index]!;
+    if (node.onPublishBatch === undefined) {
+      emitToObserver(node.observer);
+    } else {
+      node.onPublishBatch(source, () => {
+        emitToObserver(node.observer);
+      });
+    }
   }
 }
 

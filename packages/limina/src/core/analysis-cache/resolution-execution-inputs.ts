@@ -1,6 +1,9 @@
 import type { AnalysisRead } from '#utils/analysis-input';
 import { hasActivePathBindingReplay } from '#utils/path-binding';
-import { resolvePhysicalPath } from '#utils/physical-file-identity';
+import {
+  readReplayStat,
+  resolvePhysicalPath,
+} from '#utils/physical-file-identity';
 import ts from 'typescript';
 import {
   AnalysisInputDriftError,
@@ -82,11 +85,11 @@ export function bindResolutionExecutionInputs(
 }
 
 function isFileAtPath(this: AnalysisRead): boolean {
-  return inputStat(this.path)?.isFile() ?? false;
+  return readReplayStat(this.path)?.isFile() ?? false;
 }
 
 function isDirectoryAtPath(this: AnalysisRead): boolean {
-  return inputStat(this.path)?.isDirectory() ?? false;
+  return readReplayStat(this.path)?.isDirectory() ?? false;
 }
 
 function executionReceipt(
@@ -124,7 +127,7 @@ function executionReceipt(
       return {
         value: version,
         read: () =>
-          analysisHash(inputStat(path) ? resolvePhysicalPath(path) : null),
+          analysisHash(readReplayStat(path) ? resolvePhysicalPath(path) : null),
       };
     }
     case 'manifest': {

@@ -12,6 +12,15 @@ import {
 } from '../workspace/validated-context';
 import { descriptorStamp } from '../workspace/validated/descriptor-stamp';
 
+function areDescriptorStampsCurrent(
+  stamps: ReadonlyMap<string, string | undefined>,
+): boolean {
+  for (const [file, stamp] of stamps) {
+    if (stamp === undefined || descriptorStamp(file) !== stamp) return false;
+  }
+  return true;
+}
+
 export async function getBuildGraphWorkspace(options: {
   config: ResolvedLiminaInputs;
   workspaceContext?: ValidatedWorkspaceContext;
@@ -30,13 +39,7 @@ export async function getBuildGraphWorkspace(options: {
     workspaceTopology: true,
     value: topology,
     read: () => {
-      if (
-        stamps !== undefined &&
-        [...stamps].every(
-          ([file, stamp]) =>
-            stamp !== undefined && descriptorStamp(file) === stamp,
-        )
-      )
+      if (stamps !== undefined && areDescriptorStampsCurrent(stamps))
         return topology;
       return withoutAnalysisReads(async () => {
         const refreshed = await collectValidatedWorkspaceContext({

@@ -1094,6 +1094,9 @@ it('promotes a successful fresh validation replay to the active read-only phase 
     let promoted: ReturnType<ExecutionInputValidation['read']> | undefined;
     await validation.withFresh(async (replay) => {
       expect(replay).not.toBe(initial);
+      // Concurrent read-only checks keep their active baseline while fresh
+      // validation is in flight; only drift or explicit writes invalidate it.
+      expect(validation.read()).toBe(initial);
       promoted = replay;
     });
     expect(validation.read()).toBe(promoted);

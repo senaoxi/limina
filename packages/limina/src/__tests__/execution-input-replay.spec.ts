@@ -3,6 +3,7 @@ import {
   readAnalysisFileDigest,
   readAnalysisInput,
   readTypeScriptConfigInput,
+  withAdditionalAnalysisReads,
   withAnalysisReads,
 } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
@@ -1151,4 +1152,128 @@ it('reuses physical configStamp on unmodified observedResolutionHost reads while
   rmSync(link);
   symlinkSync(alt, link);
   await expectDrift(linkInputs, AnalysisInputDriftError);
+});
+
+it('deduplicates repeated batch publishes across nested EpochInputs while preserving drift and mutations', () => {
+  const f = fixture();
+  const extra = f.file('extra.ts');
+  writeFileSync(extra, VALUE_TWO);
+
+  const source = new EpochInputs();
+  source.run(() => observeFileText(f.target));
+
+  const outer = new EpochInputs();
+  const inner = new EpochInputs();
+  const callbackPaths: string[] = [];
+
+  outer.run(() => {
+    inner.collect(() => {
+      withAdditionalAnalysisReads(
+        (input) => {
+          callbackPaths.push(input.path);
+        },
+        () => {
+          source.publish();
+          source.publish();
+        },
+      );
+    });
+  });
+
+  expect([...outer.paths]).toEqual([f.target]);
+  expect([...inner.paths]).toEqual([f.target]);
+  expect(callbackPaths).toEqual([f.target, f.target]);
+
+  // Adding a read to `source` bumps its revision so `outer` receives the new read.
+  source.run(() => observeFileText(extra));
+  outer.run(() => {
+    source.publish();
+  });
+  expect(outer.paths.has(extra)).toBe(true);
+
+  // Publishing a conflicting observation into `outer` still throws drift.
+  writeFileSync(f.target, VALUE_TWO);
+  const conflicting = new EpochInputs();
+  conflicting.run(() => observeFileText(f.target));
+  expect(() => {
+    outer.run(() => {
+      conflicting.publish();
+    });
+  }).toThrow(AnalysisInputDriftError);
+});
+
+it('reuses configStamp on restored typescript-content probes while catching rewrites and strictConfigContents', async () => {
+  const f = fixture();
+  const captured = new EpochInputs();
+  captured.run(() =>
+    readAnalysisInput(
+      f.target,
+      () => ts.sys.readFile(f.target),
+      'typescript-content',
+    ),
+  );
+  const receipt = captured.snapshot({ physicalOnly: true })!;
+  const restored = new EpochInputs();
+  expect(restored.validateSynchronous(receipt)).toBe(true);
+
+  const readSpy = syncSpy(vi.spyOn(fs, 'readFileSync'));
+  await restored.assertStable();
+  if (configFileStamp(f.target) !== undefined) {
+    expect(countCallsForPath(readSpy.mock.calls, f.target)).toBe(0);
+  }
+
+  await restored.assertStable(
+    undefined,
+    new EpochInputReplay({ strictConfigContents: true }),
+  );
+  expect(countCallsForPath(readSpy.mock.calls, f.target)).toBeGreaterThan(0);
+
+  writePreservingMtime(f.target, VALUE_TWO);
+  await expectDrift(restored, AnalysisInputDriftError);
+});
+
+it('deduplicates repeated assertStable checks within one replay round while revalidating after mutation or a fresh round', async () => {
+  const f = fixture();
+  const extra = f.file('extra.ts');
+  writeFileSync(extra, VALUE_ONE);
+
+  let targetReads = 0;
+  let extraReads = 0;
+  const epoch = new EpochInputs();
+  epoch.run(() => {
+    observeAnalysisRead({
+      key: JSON.stringify(['custom-target', f.target]),
+      path: f.target,
+      value: VALUE_ONE,
+      read: () => {
+        targetReads += 1;
+        return readFileSync(f.target, 'utf8');
+      },
+    });
+  });
+
+  const sharedReplay = new EpochInputReplay();
+  await epoch.assertStable(undefined, sharedReplay);
+  await epoch.assertStable(undefined, sharedReplay);
+  expect(targetReads).toBe(1);
+
+  // Appending a new read bumps the epoch revision, forcing revalidation in the same round.
+  epoch.run(() => {
+    observeAnalysisRead({
+      key: JSON.stringify(['custom-extra', extra]),
+      path: extra,
+      value: VALUE_ONE,
+      read: () => {
+        extraReads += 1;
+        return readFileSync(extra, 'utf8');
+      },
+    });
+  });
+  await epoch.assertStable(undefined, sharedReplay);
+  expect(targetReads).toBe(1);
+  expect(extraReads).toBe(1);
+
+  // A fresh replay round still reads live from disk and detects edits.
+  writeFileSync(extra, VALUE_TWO);
+  await expectDrift(epoch, AnalysisInputDriftError);
 });

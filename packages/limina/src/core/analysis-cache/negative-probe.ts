@@ -4,10 +4,14 @@ import {
   normalizedJoinChild,
   normalizedParentDirectory,
 } from '#utils/path';
-import { optionalLstat, pathBindingHash } from '#utils/path-binding';
-import { readPhysicalDirectoryListing } from '#utils/physical-file-identity';
+import { pathBindingHash } from '#utils/path-binding';
+import {
+  readPhysicalDirectoryListing,
+  readReplayLstat,
+  readReplayStat,
+} from '#utils/physical-file-identity';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { readdirSync, type Stats, statSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import ts from 'typescript';
 import { analysisHash } from './identity';
 
@@ -37,15 +41,6 @@ const DIRECTORY_READDIR_THRESHOLD = 4;
 function isMissingError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code;
   return code === 'ENOENT' || code === 'ENOTDIR';
-}
-
-function optionalStat(filePath: string): Stats | undefined {
-  try {
-    return statSync(filePath, { throwIfNoEntry: false });
-  } catch (error) {
-    if (isMissingError(error)) return undefined;
-    throw error;
-  }
 }
 
 function foldCaseName(name: string): string {
@@ -134,12 +129,13 @@ function probeEntryKind(
 ): 'dir' | 'non-dir' | 'missing' {
   const cached = round?.entryKinds.get(entryPath);
   if (cached !== undefined) return cached;
-  const stat = optionalLstat(entryPath);
+  const stat = readReplayLstat(entryPath);
   let kind: 'dir' | 'non-dir' | 'missing';
   if (stat === undefined) kind = 'missing';
   else if (
     stat.isDirectory() ||
-    (stat.isSymbolicLink() && (optionalStat(entryPath)?.isDirectory() ?? false))
+    (stat.isSymbolicLink() &&
+      (readReplayStat(entryPath)?.isDirectory() ?? false))
   )
     kind = 'dir';
   else kind = 'non-dir';
@@ -211,8 +207,8 @@ function inspectDirectoryChild(
     const cached = cachedDirectoryChildren(directory);
     if (cached !== undefined) return classifyDirectoryChild(cached, child);
   }
-  if (!optionalStat(directory)?.isDirectory()) return 'non-dir';
-  return optionalLstat(normalizedJoinChild(directory, child)) === undefined
+  if (!readReplayStat(directory)?.isDirectory()) return 'non-dir';
+  return readReplayLstat(normalizedJoinChild(directory, child)) === undefined
     ? 'absent'
     : 'present';
 }

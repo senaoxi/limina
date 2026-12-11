@@ -6,7 +6,11 @@ import {
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
-import { PathBindingReplay } from '#utils/path-binding';
+import {
+  hasActivePathBindingReplay,
+  PathBindingReplay,
+} from '#utils/path-binding';
+import { readReplayStat } from '#utils/physical-file-identity';
 import path from 'pathe';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
@@ -41,6 +45,12 @@ import {
   readFrameworkTools,
 } from './framework-tools';
 import type { NativeAnalysisCache } from './native-cache';
+import {
+  DirectoryChildrenReplay,
+  hasActiveDirectoryChildrenReplay,
+} from './negative-probe';
+
+const defaultTypeScriptFileExists = ts.sys.fileExists;
 
 interface QualifiedTools {
   tools: FrameworkTools;
@@ -127,7 +137,9 @@ function collectFrameworkImports(
   if (
     input.cache !== undefined &&
     !virtualFiles?.has(file) &&
-    ts.sys.fileExists(file)
+    (ts.sys.fileExists === defaultTypeScriptFileExists
+      ? (readReplayStat(file)?.isFile() ?? false)
+      : ts.sys.fileExists(file))
   ) {
     const { inputs } = input.cache;
     if (ownedFiles.has(file))
@@ -347,32 +359,40 @@ export function collectFrameworkExecutionInputs<
   const tools = collectToolInputs(input);
   const contentMemo = contentMemoForEpoch(input.cache?.epoch);
   let failure: Error | undefined;
-  const collection = new PathBindingReplay({ reuseLeafBindings: true }).run(
-    () =>
-      inputs.collect(() => {
-        tools?.inputs?.publish();
-        const alreadyRead = new Set<string>();
-        for (const file of input.project.fileNames) {
-          readContent(file, contentMemo);
-          alreadyRead.add(file);
+  const runCollect = () =>
+    inputs.collect(() => {
+      tools?.inputs?.publish();
+      const alreadyRead = new Set<string>();
+      for (const file of input.project.fileNames) {
+        readContent(file, contentMemo);
+        alreadyRead.add(file);
+      }
+      const result = collect();
+      try {
+        if (input.source.semanticAuthority.family === 'svelte') {
+          const membership = svelteSourceMembership(input.project.options);
+          if (membership === undefined)
+            throw new Error(
+              `Svelte source root observations are unavailable: ${input.project.configPath}`,
+            );
+          inputs.run(() => observeAnalysisRead(membership));
         }
-        const result = collect();
-        try {
-          if (input.source.semanticAuthority.family === 'svelte') {
-            const membership = svelteSourceMembership(input.project.options);
-            if (membership === undefined)
-              throw new Error(
-                `Svelte source root observations are unavailable: ${input.project.configPath}`,
-              );
-            inputs.run(() => observeAnalysisRead(membership));
-          }
-          collectConsumption(input, result, alreadyRead, contentMemo);
-        } catch (error) {
-          failure = asError(error);
-        }
-        return result;
-      }),
-  );
+        collectConsumption(input, result, alreadyRead, contentMemo);
+      } catch (error) {
+        failure = asError(error);
+      }
+      return result;
+    });
+  const runWithBindings = () =>
+    hasActivePathBindingReplay(true)
+      ? runCollect()
+      : new PathBindingReplay({
+          reuseLeafBindings: true,
+          reuseAbsentListings: true,
+        }).run(runCollect);
+  const collection = hasActiveDirectoryChildrenReplay()
+    ? runWithBindings()
+    : new DirectoryChildrenReplay().run(runWithBindings);
   scopes.set(input.source, failure ?? inputs);
   return collection;
 }
