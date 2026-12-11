@@ -2,11 +2,13 @@ import { isSourceKnipEnabled } from '#config/runner';
 import { observeAnalysisRead } from '#utils/analysis-input';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
+import { preparePhysicalPathBatch } from '#utils/physical-file-identity';
 import path from 'pathe';
 import { EpochInputReplay } from '../../core/analysis-cache/epoch-inputs';
 import { assertObservedGraphInputsStable } from '../../core/analysis-cache/execution-inputs';
 import type { SourceCheckState } from '../run-state';
 import { addKnipBackedSourceProblems } from './source-validation';
+import { collectOwnerSourceModuleSets } from './unused';
 
 type KnipSourcePhaseInput = Readonly<
   Pick<
@@ -17,10 +19,10 @@ type KnipSourcePhaseInput = Readonly<
     | 'findings'
     | 'generatedGraph'
     | 'options'
-    | 'ownerModuleSets'
     | 'packages'
     | 'readView'
     | 'sourceProjectEntries'
+    | 'workspaceLookup'
     | 'workspacePathIndex'
     | 'sourceIssues'
     | 'workspaceContext'
@@ -44,11 +46,14 @@ function knipInputDigest(file: string): string | undefined {
 
 function observeKnipInputs(state: KnipSourcePhaseInput): void {
   const root = state.workspaceContext.workspaceRootDir;
-  const paths = new Set([
-    ...state.sourceProjectEntries.flatMap((entry) => [
+  const paths = new Set(
+    state.sourceProjectEntries.flatMap((entry) => [
       entry.project.configPath,
       ...entry.fileNames,
     ]),
+  );
+  preparePhysicalPathBatch(paths);
+  for (const file of [
     ...state.workspaceContext.descriptorCandidates.map((entry) => entry.path),
     ...state.packages.flatMap((owner) => [
       path.join(owner.directory, 'package.json'),
@@ -62,7 +67,8 @@ function observeKnipInputs(state: KnipSourcePhaseInput): void {
       'bun.lock',
       'bun.lockb',
     ].map((file) => path.join(root, file)),
-  ]);
+  ])
+    paths.add(file);
   for (const file of paths) {
     const read = () => knipInputDigest(file);
     const before = configFileStamp(file);
@@ -120,7 +126,12 @@ export async function runKnipSourcePhase(
       findings: state.findings,
       generatedGraph: state.generatedGraph,
       knipRunner: state.options.knipRunner,
-      ownerModuleSets: state.ownerModuleSets,
+      ownerModuleSets: collectOwnerSourceModuleSets({
+        pathIndex: state.workspacePathIndex,
+        workspaceContext: state.workspaceContext,
+        sourceProjectEntries: state.sourceProjectEntries,
+        workspaceLookup: state.workspaceLookup,
+      }),
       sourceIssues: state.sourceIssues,
       workspaceDependencyDeclarations: state.workspaceDependencyDeclarations,
       workspacePackages: state.packages,

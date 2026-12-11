@@ -281,7 +281,7 @@ Native 生产入口不以独立 AST cache 或 Programless 扫描器作为编译�
 
 ## Source 阶段观测
 
-[Source phases](../../../packages/limina/src/source-check/phases.ts) 分离只读准备、Knip 执行/清理和只读 ownership/authority/reporting。Runner 在**现有整体 task 资源声明**下顺序执行。公开 task 仍是 `source:check`，最终 source 结果只发布一次。Knip 失败或清理错误仍阻止后续阶段发布成功。Phase wall 观测不授权其他读取方在 Knip 临时入口可见时并发扫描，也不削弱 manifest、repository、generated-file 或跨进程 lease 约束。
+[Source phases](../../../packages/limina/src/source-check/phases.ts) 分离只读准备、Knip 执行/清理和只读 ownership/authority/reporting。Runner 按同一份[资源声明](../../../packages/limina/src/pipeline/resources.ts)顺序执行各阶段。启用 Knip 或配置仍可变时，整个任务保留 manifest 与临时文件的写锁。冻结的配置未启用 Knip 时，Source 跳过按归属包构建模块集合的工作，对 manifest、生成文件和 Checker 缓存申请读锁，允许其他读取方并行，同时排除有冲突的写入。公开 task 仍是 `source:check`，最终 source 结果只发布一次。Knip 失败或清理错误仍阻止后续阶段发布成功。Phase wall 观测不授权其他读取方在 Knip 临时入口可见时并发扫描，也不削弱 manifest、repository、generated-file 或跨进程 lease 约束。
 
 [Vue 依赖收集](../../../packages/limina/src/core/project-dependencies/provider.ts)与[已取得资格的 Vue 回执绑定](../../../packages/limina/src/core/analysis-cache/vue-execution-inputs.ts)各自为一次同步只读批次创建新的 `PathBindingReplay`。依赖收集还在该批次内复用首次叶节点绑定和物理身份。回执绑定仍重新观察叶节点；两条路径的内容读取和回执比较继续实时执行。作用域在任何 await、物化、受管写入或进程启动前结束。准入与发布保留独立的新鲜校验。[准入回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)在启用和禁用缓存时均拒绝后续内容变化，以及指向同一 canonical declaration 的祖先链接改指。此复用不是文件系统原子快照。
 
