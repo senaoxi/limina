@@ -226,6 +226,157 @@ describe('private evidence spool', () => {
     expect(readdirSync(privateDomain())).toEqual([]);
   });
 
+  it('retries transient access errors when retiring an empty writer slot', () => {
+    run(`import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { tmpdir } from 'node:os';
+      import { basename, join } from 'node:path';
+      const spool = new EvidenceSpool();
+      const shard = spool.write(Buffer.from('evidence to dispose'));
+      assert.equal(shard.read().toString(), 'evidence to dispose');
+      const domain = join(
+        tmpdir(),
+        fs.readdirSync(tmpdir()).find((name) => name.startsWith('limina-evidence-')),
+      );
+      const writer = join(domain, 'writer');
+      fs.mkdirSync(writer, { mode: 0o700 });
+      const rmdir = fs.rmdirSync;
+      let injected = 0;
+      fs.rmdirSync = (target) => {
+        if (basename(target) === 'writer' && injected < 2) {
+          injected += 1;
+          if (injected === 2) rmdir(target);
+          throw Object.assign(new Error('Writer directory is delete-pending'), {
+            code: 'EPERM',
+          });
+        }
+        return rmdir(target);
+      };
+      syncBuiltinESMExports();
+      spool.dispose();
+      assert.equal(injected, 2);`);
+    expect(readdirSync(privateDomain())).toEqual([]);
+  });
+
+  it('propagates a persistent access error when retiring an empty writer slot', () => {
+    run(`import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { tmpdir } from 'node:os';
+      import { basename, join } from 'node:path';
+      import { performance } from 'node:perf_hooks';
+      const spool = new EvidenceSpool();
+      spool.write(Buffer.from('evidence to dispose'));
+      const domain = join(
+        tmpdir(),
+        fs.readdirSync(tmpdir()).find((name) => name.startsWith('limina-evidence-')),
+      );
+      const writer = join(domain, 'writer');
+      fs.mkdirSync(writer, { mode: 0o700 });
+      const rmdir = fs.rmdirSync;
+      const now = performance.now.bind(performance);
+      let attempts = 0;
+      performance.now = () => (attempts >= 2 ? now() + 10_000 : now());
+      fs.rmdirSync = (target) => {
+        if (basename(target) === 'writer') {
+          attempts += 1;
+          throw Object.assign(new Error('Writer directory is persistently denied'), {
+            code: 'EPERM',
+          });
+        }
+        return rmdir(target);
+      };
+      syncBuiltinESMExports();
+      assert.throws(() => spool.dispose(), { code: 'EPERM' });
+      assert.equal(attempts >= 2, true);
+      fs.rmdirSync = rmdir;
+      performance.now = now;
+      syncBuiltinESMExports();
+      assert.equal(
+        fs.readdirSync(domain).some((name) => name.startsWith('.lease-')),
+        false,
+      );
+      spool.dispose();`);
+    expect(readdirSync(privateDomain())).toEqual([]);
+  });
+
+  it('retries transient lease release errors without removing a replacement writer', () => {
+    run(`import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { tmpdir } from 'node:os';
+      import { basename, dirname, join } from 'node:path';
+      const first = new EvidenceSpool();
+      first.write(Buffer.from('release retry'));
+      const unlink = fs.unlinkSync;
+      const rmdir = fs.rmdirSync;
+      let unlinkInjected = false;
+      let rmdirInjected = 0;
+      fs.unlinkSync = (target) => {
+        if (!unlinkInjected && basename(dirname(target)) === 'writer' &&
+          basename(target).startsWith('owner-')) {
+          unlinkInjected = true;
+          throw Object.assign(new Error('Owner file temporarily locked'), {
+            code: 'EBUSY',
+          });
+        }
+        return unlink(target);
+      };
+      fs.rmdirSync = (target) => {
+        if (basename(target) === 'writer' && rmdirInjected < 2) {
+          rmdirInjected += 1;
+          throw Object.assign(
+            new Error(
+              rmdirInjected === 1
+                ? 'Writer release temporarily non-empty'
+                : 'Writer release temporarily denied',
+            ),
+            { code: rmdirInjected === 1 ? 'ENOTEMPTY' : 'EPERM' },
+          );
+        }
+        return rmdir(target);
+      };
+      syncBuiltinESMExports();
+      first.dispose();
+      assert.equal(unlinkInjected, true);
+      assert.equal(rmdirInjected, 2);
+
+      const second = new EvidenceSpool();
+      second.write(Buffer.from('replaced writer'));
+      let replaced = false;
+      let replacementIdentity = '';
+      fs.unlinkSync = unlink;
+      fs.rmdirSync = (target) => {
+        if (!replaced && basename(target) === 'writer') {
+          replaced = true;
+          const next = join(dirname(target), '.replacement-writer');
+          fs.mkdirSync(next, { mode: 0o700 });
+          const stat = fs.lstatSync(next, { bigint: true });
+          replacementIdentity = stat.dev + ':' + stat.ino + ':' + stat.birthtimeNs;
+          rmdir(target);
+          fs.renameSync(next, target);
+          throw Object.assign(new Error('Writer directory already replaced'), {
+            code: 'EPERM',
+          });
+        }
+        return rmdir(target);
+      };
+      syncBuiltinESMExports();
+      second.dispose();
+      assert.equal(replaced, true);
+      const domain = join(
+        tmpdir(),
+        fs.readdirSync(tmpdir()).find((name) => name.startsWith('limina-evidence-')),
+      );
+      const current = fs.lstatSync(join(domain, 'writer'), { bigint: true });
+      assert.equal(
+        current.dev + ':' + current.ino + ':' + current.birthtimeNs,
+        replacementIdentity,
+      );
+      fs.rmdirSync = rmdir;
+      syncBuiltinESMExports();
+      rmdir(join(domain, 'writer'));`);
+    expect(readdirSync(privateDomain())).toEqual([]);
+  });
+
   it('publishes registration before archive visibility and recovers a killed writer', async () => {
     const child = await holdProcess(`import fs from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';

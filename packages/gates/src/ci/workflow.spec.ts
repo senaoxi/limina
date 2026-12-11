@@ -146,15 +146,30 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
   assert.equal(JSON.parse(output.unit_matrix!).include.length, 10);
   assert.equal(JSON.parse(output.smoke_matrix!).include.length, 5);
   assert.equal(JSON.parse(output.native_matrix!).include.length, 7);
+  const macNode22: Tuple = {
+    key: 'darwin-22.22.3',
+    platform: 'darwin',
+    node: '22.22.3',
+    os: 'macos-15',
+  };
   const macNode24: Tuple = {
     key: 'darwin-24.15.0',
     platform: 'darwin',
     node: '24.15.0',
     os: 'macos-15',
   };
-  for (const [jobId, outputName] of [
-    ['native-build', 'native_matrix'],
-    ['platform-smoke', 'smoke_matrix'],
+  for (const [jobId, outputName, expected] of [
+    ['native-build', 'native_matrix', [macNode22, macNode24]],
+    [
+      'limina-unit',
+      'unit_matrix',
+      [
+        { ...macNode22, shard: '1-2' },
+        { ...macNode22, shard: '2-2' },
+      ],
+    ],
+    ['validation', 'validation_matrix', [macNode22]],
+    ['platform-smoke', 'smoke_matrix', [macNode24]],
   ] as const) {
     const job = value.jobs[jobId]!;
     assert.equal(job['runs-on'], '${{ matrix.os }}');
@@ -167,8 +182,8 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
       assert.ok(json, label);
       const matrix = JSON.parse(json) as { include: Tuple[] };
       assert.deepEqual(
-        matrix.include.filter(({ key }) => key === macNode24.key),
-        [macNode24],
+        matrix.include.filter(({ platform }) => platform === 'darwin'),
+        expected,
         label,
       );
     }

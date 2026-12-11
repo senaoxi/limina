@@ -60,7 +60,7 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 [Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)将共享声明的歧义选择、consumer reference 冲突和 owner reference 冲突分成使用新 fixture 的独立用例，每例最多准备两次 graph。原组合用例在 macOS CI 超过 30 秒。保留默认标准库、显式选择成功及实际生成映射的断言。引用顺序选错所有者时拒绝，隐式引用重复所选所有者时允许。保持原有单例时限。
 
-[CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)中的输出隐藏用例仅为数值导出 fixture 省略默认标准库。其编译器 shim 观察进程报告而非类型检查；无关的标准库发现增加了开销，该用例在 Windows CI 超时。断言退出状态和输出隐藏之前，检查 shim 的启动标记，防止较早的准备失败让测试误通过。保留真实的隔离 CLI、编译器进程及 30 秒时限。
+[CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)中的输出隐藏用例为数值导出 fixture 省略默认标准库。其编译器 shim 用于观察进程报告。断言退出状态和输出隐藏之前，检查 shim 的启动标记，防止较早的准备失败让测试误通过。保留真实的隔离 CLI 和编译器进程。精简后的 fixture 在 [Windows CI](https://github.com/senaoxi/limina/actions/runs/48818403608/job/150105639366) 仍超过 30 秒，因此该用例的时限为 60 秒。
 
 [CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)的内部运行目录用例也为数值导出设置 `noLib`。它们通过真实 CLI 检查 build-info 和声明目录中的链接在编译器 shim 启动前被拒绝。保留外部标记文件、目录内容断言及 30 秒时限。
 
@@ -68,7 +68,7 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 [Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)中的 Astro owner 路由用例将显式 Astro scope 与自动配置推断分成使用新 fixture 的独立用例，每例只准备一次 graph，并为纯文本和布尔导出项目省略默认标准库。原组合用例在 Windows CI 超过其 120 秒时限。每例保持 120 秒预算、真实的 Astro、Svelte 和 Vue 工具链、全部五条精确的 framework-schedule 与 declaration-provider 关系，以及 Astro 最终 owner；自动推断用例还保留来自配置的 authority 和零推断歧义断言。
 
-[外部库缓存测试](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)为执行器替换和 Native API 缺失分别使用新夹具。执行器用例先验证暖跑语义事实复用，再要求替换执行器后重新收集事实，并保留 tsgo 执行成功和失败的对照。API 缺失用例使用真实 tsgo 二进制文件构建并验证事实复用，期间修改未使用的观察器文件。每例在 30 秒时限内最多启动三个 runner。
+[外部库缓存测试](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)为执行器替换和 Native API 缺失分别使用新夹具。执行器用例先验证暖跑语义事实复用，再要求替换执行器后重新收集事实，并保留 tsgo 执行成功和失败的对照。API 缺失用例使用真实 tsgo 二进制文件构建并验证事实复用，期间修改未使用的观察器文件。每例最多启动三个 runner，时限为 60 秒，因为成功的执行器替换用例和 API 缺失用例在 [Windows CI](https://github.com/senaoxi/limina/actions/runs/48807667657/job/150073137459) 上超过了 30 秒。每个子进程仍受 20 秒超时限制。
 
 真实 HTTP timeout fixture 的客户端预算须容纳首次客户端初始化与进程调度，服务端延迟须大于该预算。[Metadata](../../../packages/limina/fixtures/detectors/release/registry-metadata-timeout/case.mts) 与 [tarball](../../../packages/limina/fixtures/detectors/release/registry-tarball-timeout/case.mts) timeout fixture 保留精确的请求次数与身份断言，以及包含配置预算的类型化 timeout evidence。同步调整两个时序输入时，仍保留刻意超时的条件；生产时限与 test runner deadline 保持独立。
 

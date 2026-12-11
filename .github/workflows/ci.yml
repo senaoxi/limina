@@ -435,7 +435,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.native_other == 'true' || needs.plan.outputs.mode == '') }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.native_matrix || '{"include":[{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-latest"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.native_matrix || '{"include":[{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
     env:
       CI_JOB: native-build
       CI_TUPLE: ${{ matrix.key }}
@@ -605,7 +605,7 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.unit_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"all"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"all"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"all"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-latest","shard":"1-2"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-latest","shard":"2-2"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"1-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"2-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"3-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"4-4"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.unit_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"all"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"all"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"all"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15","shard":"1-2"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15","shard":"2-2"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"1-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"2-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"3-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"4-4"}]}') }}
   validation:
     name: ${{ format('CI validation / {0} / {1}', matrix.key, 'all') }}
     runs-on: ${{ matrix.os }}
@@ -720,7 +720,7 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.validation_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-latest"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.validation_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"}]}') }}
   platform-smoke:
     name: ${{ format('CI platform-smoke / {0} / {1}', matrix.key, 'all') }}
     runs-on: ${{ matrix.os }}

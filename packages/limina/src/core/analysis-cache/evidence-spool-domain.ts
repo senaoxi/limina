@@ -18,6 +18,7 @@ import path from 'pathe';
 import { isRecord } from '../../utils/validation/record-schema';
 import {
   currentSpoolOwner,
+  hasCode,
   hashFile,
   isDeadOwner,
   isProcessOwner,
@@ -250,8 +251,15 @@ function treeBytes(root: string, blockBytes: number): number {
     if (stat === undefined) continue;
     const size = Math.max(Number(stat.size), Number(stat.blocks) * 512);
     bytes += chargeBytes(size, blockBytes);
-    if (stat.isDirectory())
-      pending.push(...readdirSync(entry).map((name) => path.join(entry, name)));
+    if (stat.isDirectory()) {
+      try {
+        pending.push(
+          ...readdirSync(entry).map((name) => path.join(entry, name)),
+        );
+      } catch (error) {
+        if (!hasCode(error, 'ENOENT')) throw error;
+      }
+    }
   }
   return bytes;
 }

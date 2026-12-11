@@ -835,6 +835,65 @@ it('paginates API evidence and fails closed on record limits, truncation and tim
   }
 });
 
+it('retries transient API pagination drift with fresh pages and still fails closed when persistent', async (context) => {
+  const token = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'local-fixture';
+  const pageOne = Array.from({ length: 100 }, (_, index) => ({
+    id: index + 1,
+  }));
+  try {
+    // Single-page overlap: total_count lags behind items during concurrent artifact upload.
+    const overlapping = new GitHub('example/ci');
+    let overlapCalls = 0;
+    context.mock.method(overlapping, 'response', async () => {
+      overlapCalls++;
+      return Response.json({
+        total_count: overlapCalls === 1 ? 2 : 3,
+        artifacts: [{ id: 1 }, { id: 2 }, { id: 3 }],
+      });
+    });
+    const recovered = await overlapping.artifacts(1);
+    assert.equal(recovered.length, 3);
+    assert.equal(overlapCalls, 2);
+
+    // Multi-page drift: total_count changes on page 2, then duplicate ID across pages, then consistent.
+    const drifting = new GitHub('example/ci');
+    const driftEndpoints: string[] = [];
+    let driftAttempt = 0;
+    context.mock.method(drifting, 'response', async (endpoint: string) => {
+      driftEndpoints.push(endpoint);
+      const isPageOne = endpoint.endsWith('page=1');
+      if (isPageOne) driftAttempt++;
+      if (isPageOne) {
+        return Response.json({ total_count: 101, artifacts: pageOne });
+      }
+      if (driftAttempt === 1) {
+        return Response.json({
+          total_count: 102,
+          artifacts: [{ id: 101 }, { id: 102 }],
+        });
+      }
+      return Response.json({
+        total_count: 101,
+        artifacts: [{ id: driftAttempt === 2 ? 100 : 101 }],
+      });
+    });
+    assert.equal((await drifting.artifacts(2)).length, 101);
+    assert.equal(driftAttempt, 3);
+    assert.equal(driftEndpoints.length, 6);
+
+    // Persistent overlap still fails closed once retries are exhausted.
+    const persistent = new GitHub('example/ci');
+    context.mock.method(persistent, 'response', async () =>
+      Response.json({ total_count: 1, artifacts: [{ id: 1 }, { id: 2 }] }),
+    );
+    await assert.rejects(persistent.artifacts(3), /Overlapping API pages/);
+  } finally {
+    if (token === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = token;
+  }
+});
+
 it('requires the gate-selected successful push attempt and its complete publication receipt', async (context) => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'affected-release-'));
   const previous = process.cwd();

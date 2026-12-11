@@ -60,6 +60,8 @@ docs 隐私审查从远程 main `8f8892f6a491adc2933bee1e438d19d166ad064b` 开�
 
 冻结计划逐项列出必需 Job、原生 tuple、shard 和 Step。Repository Gates 在 Linux 22 Bootstrap 私有工具后只执行一次 gates/format/lint，其 Bootstrap Artifact 供 Linux 22 Native Build 使用；其他原生 tuple 独立 Bootstrap。每个 Validation 环境分别运行根 Checker、产物检查、Migrate Unit、Tooling 和两套 Integration；显式检查取消状态、Setup 和 Artifact 前置条件，单个领域失败不阻断其他独立 Step。消费者等待 Native Matrix 完成后只准入自己的 producer，不以其他 tuple 的聚合成功为条件。精确相同的 OS/Node tuple 去重。Core 只有在规定的所有原生构建、Checker 和产物检查成功后才能推进。
 
+冻结计划与 Workflow 回退矩阵都为两个 macOS Node 版本使用 `macos-15` Arm64。在[这次 main push 运行](https://github.com/senaoxi/limina/actions/runs/48807667657/job/150063134230)中，`macos-latest` 未向 Node 22 构建分配托管 runner，导致 Validation 和 Limina Unit 无法取得必需制品。同轮使用 `macos-15` 的 Node 24 构建成功。固定镜像后仍覆盖两个 Node 版本和 Node 22 的两个单测分片，并按精确 tuple 核对制品。
+
 Migrate Unit 步骤使用 Vitest 的 `--silent=passed-only`，防止通过的负向用例将预期诊断输出给 `setup-node` 的问题匹配器并生成 TypeScript 错误标注。失败用例仍输出控制台诊断，步骤仍发布 JUnit 结果。
 
 [Filter](../../../.github/ci/filters.yml)按领域基线分类最终 Git 文件树差异，[Policy 与执行清单](../../../packages/gates/src/ci/contract.ts)决定验证影响。dorny/paths-filter v4.0.3 固定为 `ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d`，使用 Node 24、本地 Git（`token: ''`）、显式 base SHA、JSON 列表和 `some-with-excludes`。其 MIT 许可的发布入口只负责分类，不负责 Checkpoint。哈希、历史和证据复用 Node 内建能力、Git 与既有 GitHub REST API，不新增 npm 依赖、数据库、Tag 或共享 Checkpoint 文件。独立 NUL parser 对照 `git diff --no-renames --name-status -z` 审计 Action 输出。未知路径、基线树中的新目录、特殊 Git 条目、无效 UTF-8、输出缺失、控制合同变化或预算超限一律全量。本地 Node 24 发布入口实验发现：含 LF 的路径可能被较窄 Filter 匹配，却被 `all_files: '**'` 漏掉；独立集合审计拒绝该差异，不丢弃路径。
@@ -177,3 +179,5 @@ PR 标题通过仅处理 metadata 的 workflow 检查，不 checkout PR。模板
 发布回归还用成功、错误 SHA／branch／event、provenance 事件 SHA 不符、pending、失败／取消／skipped、缺失及查询失败响应执行实际精确 SHA Bash 门禁；获准 CLI 在包操作前拒绝不支持可信 dist-tag 的 npm 版本。本地 HTTP registry 覆盖部分上传／渠道推进后的恢复、tarball 证据保留、上传已被接受但客户端收到失败响应、收到成功响应但渠道缺失、不可变内容不一致，以及 beta 推进时保持 `latest`。这个夹具证明编排行为，不证明 npm 账户授权或真实 registry 发布。
 
 [历史 Windows CI 运行](https://github.com/senaoxi/limina/actions/runs/37103605023/job/111147752777)完成了两个产品的单测，随后组合发布恢复用例在 60 秒后超时。现在每种 registry 故障分别使用新的夹具和独立用例，保持相同的每例 60 秒预算及既有单条命令 45 秒时限。全部失败／恢复断言保留；不跳过 Windows 路径，也不增加 timeout。
+
+Windows Node 22 验证任务在第一次上传期间达到 45 秒时限，清理响应丢失用例随之中断。本地 HTTP registry 用例改用最小同版本 workspace，仍由真实 npm 打包和上传两个包，并在现有时限内检查 tarball 完整性、渠道状态与重试行为。打包消费者测试使用实际构建的产品 tarball。[CI 日志](https://github.com/senaoxi/limina/actions/runs/48781131340/job/149973015260) · [打包消费者测试辅助代码](../../../smoke/helpers.ts)
