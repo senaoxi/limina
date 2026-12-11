@@ -78,7 +78,7 @@ const EXPECTED_PEER_RANGES = {
   'svelte-check': '>=4.0.0 <5.0.0',
   tsx: '^4.9.0',
   typescript: '>=5.4.0 <5.10.0 || >=6.0.0 <6.1.0',
-  'vue-tsc': '>=2.2.0 <=2.2.12 || >=3.2.0 <=3.2.4',
+  'vue-tsc': '^2.2.0 || ^3.2.0',
 } as const;
 const CHECKER_INTERNAL_PACKAGES = [
   '@volar/typescript',

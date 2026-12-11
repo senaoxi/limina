@@ -237,8 +237,10 @@ The Vue adapter enforces version ranges only on its direct peer dependencies:
 
 | `vue-tsc` peer range | TypeScript peer range |
 | -------------------- | --------------------- |
-| `>=2.2.0 <=2.2.12`   | 5.4.x–5.9.x or 6.0.x  |
-| `>=3.2.0 <=3.2.4`    | 5.4.x–5.9.x or 6.0.x  |
+| `^2.2.0`             | 5.4.x–5.9.x or 6.0.x  |
+| `^3.2.0`             | 5.4.x–5.9.x or 6.0.x  |
+
+The runtime version check for `vue-tsc` (`^2.2.0 || ^3.2.0`) permits prereleases within the supported majors (such as `3.5.0-beta.1`) while rejecting next-major prereleases (such as `3.0.0-alpha.0` and `4.0.0-alpha.0`). The selected `vue-tsc` and `typescript` versions must also be compatible with each other.
 
 `@vue/language-core` and `@volar/typescript` are internal `vue-tsc` dependencies; you do not need to install them separately for Limina, and Limina does not pin their versions. Instead, Limina resolves them from `vue-tsc` and checks their runtime API shape:
 

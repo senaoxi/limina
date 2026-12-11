@@ -120,6 +120,32 @@ describe('dependency ownership contract', () => {
     ).toBe(false);
   });
 
+  it('checks vue-tsc versions against the caret peer range without admitting next-major prereleases', () => {
+    const contract = externalCheckerDependencyContracts['vue-tsc'];
+
+    for (const version of [
+      '2.2.0',
+      '2.2.12',
+      '2.3.0',
+      '3.2.0',
+      '3.2.4',
+      '3.4.1',
+      '3.5.0-beta.1',
+    ]) {
+      expect(isSupportedDependencyVersion({ contract, version })).toBe(true);
+    }
+
+    for (const version of [
+      '2.1.10',
+      '3.0.0-alpha.0',
+      '3.1.8',
+      '4.0.0-alpha.0',
+      '4.0.0',
+    ]) {
+      expect(isSupportedDependencyVersion({ contract, version })).toBe(false);
+    }
+  });
+
   it('reports missing runtime and external checker ownership separately', () => {
     const unavailablePackages = new Map<string, string>();
     const problems = collectMissingCheckerPeerDependencies({
@@ -143,7 +169,7 @@ describe('dependency ownership contract', () => {
       const manifestPath = await createPackageManifest({
         packageName: 'vue-tsc',
         rootDir: rootDirectory,
-        version: '3.3.0',
+        version: '4.0.0',
       });
       const problems = collectMissingCheckerPeerDependencies({
         checkers: [checker('vue-tsc')],
@@ -153,10 +179,8 @@ describe('dependency ownership contract', () => {
       const message = formatMissingCheckerPeerDependencies(problems);
 
       expect(message).toContain('Unsupported external checker:');
-      expect(message).toContain('installed 3.3.0');
-      expect(message).toContain(
-        'supported >=2.2.0 <=2.2.12 || >=3.2.0 <=3.2.4',
-      );
+      expect(message).toContain('installed 4.0.0');
+      expect(message).toContain('supported ^2.2.0 || ^3.2.0');
       expect(message).toContain('adjust vue-tsc');
     } finally {
       await rm(rootDirectory, { force: true, recursive: true });
@@ -180,7 +204,7 @@ describe('dependency ownership contract', () => {
       await createPackageManifest({
         packageName: 'vue-tsc',
         rootDir: rootDirectory,
-        version: '3.3.0',
+        version: '4.0.0',
       });
 
       expect(
@@ -197,7 +221,7 @@ describe('dependency ownership contract', () => {
       ).toMatchObject([
         {
           failureKind: 'unsupported',
-          installedVersion: '3.3.0',
+          installedVersion: '4.0.0',
           ownership: 'external-checker',
           packageName: 'vue-tsc',
           resolutionScope: rootDirectory,

@@ -644,12 +644,39 @@ describe('Vue semantic architecture', () => {
         vueTsc: '3.2.4',
       }),
     ).toEqual({ family: 'vue-tsc-3.2', kind: 'supported' });
+    expect(
+      resolveVueSemanticAdapter({
+        languageCore: '3.4.1',
+        typeScript: '6.0.3',
+        volarTypeScript: '2.4.33',
+        vueTsc: '3.4.1',
+      }),
+    ).toEqual({ family: 'vue-tsc-3.2', kind: 'supported' });
+    expect(
+      resolveVueSemanticAdapter({
+        languageCore: '2.3.0',
+        typeScript: '5.9.3',
+        volarTypeScript: '2.4.28',
+        vueTsc: '2.3.0',
+      }),
+    ).toEqual({ family: 'vue-tsc-2.2', kind: 'supported' });
+
+    for (const vueTsc of ['3.0.0-alpha.0', '3.1.8', '4.0.0-alpha.0']) {
+      expect(
+        resolveVueSemanticAdapter({
+          languageCore: vueTsc,
+          typeScript: '6.0.3',
+          volarTypeScript: '2.4.33',
+          vueTsc,
+        }).kind,
+      ).toBe('unsupported');
+    }
 
     const tuple = {
-      languageCore: '3.2.5',
+      languageCore: '4.0.0',
       typeScript: '6.0.3',
-      volarTypeScript: '2.4.27',
-      vueTsc: '3.2.5',
+      volarTypeScript: '2.4.33',
+      vueTsc: '4.0.0',
     };
 
     expect(resolveVueSemanticAdapter(tuple).kind).toBe('unsupported');
@@ -658,7 +685,7 @@ describe('Vue semantic architecture', () => {
       tuple,
     });
     expectUnsupportedVueToolchainMessage(error);
-    expect(String(error)).toContain('vue-tsc 3.2.5');
+    expect(String(error)).toContain('vue-tsc 4.0.0');
   });
 
   it('uses one overlay-aware identity for profiles and Program options', async () => {
