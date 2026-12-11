@@ -5,12 +5,11 @@ import { isPublishedNativeData } from '../../domain/analysis/native-evidence-fre
 import type { AnalysisSnapshot, InputDependency } from './contracts';
 import { cloneData } from './data-codec';
 import { shareValidatedDependency } from './dependency-schema';
-import { mapAnalysisRecords } from './record-payload';
 import { isDecodedRecord, ownDecodedRecord } from './record-table';
 
 const dependency = z.object({
-  inputId: z.string(),
   expectedVersion: z.string(),
+  inputId: z.string(),
 });
 const listIndex = z.number().int().nonnegative();
 const receiptBlock = z.array(listIndex).max(128);
@@ -238,6 +237,16 @@ export function cloneAnalysisSnapshot(
   shouldPreserveSharing = false,
 ): AnalysisSnapshot {
   const { header, configModules, ...records } = snapshot;
+  return {
+    ...structuredClone({ header, configModules }),
+    ...cloneAnalysisRecords(records, shouldPreserveSharing),
+  };
+}
+
+export function cloneAnalysisRecords(
+  records: Omit<AnalysisSnapshot, 'header' | 'configModules'>,
+  shouldPreserveSharing: boolean,
+): Omit<AnalysisSnapshot, 'header' | 'configModules'> {
   // Copy compact tagged values without serializing or compressing them. Receipt
   // parsing owns the tuples; opaque values and runtime identity order survive.
   const copies = shouldPreserveSharing
@@ -249,10 +258,10 @@ export function cloneAnalysisSnapshot(
     false,
     shouldPreserveSharing,
   );
-  return {
-    ...structuredClone({ header, configModules }),
-    ...decodeAnalysisRecords(encoded, false, shouldPreserveSharing),
-  } as AnalysisSnapshot;
+  return decodeAnalysisRecords(encoded, false, shouldPreserveSharing) as Omit<
+    AnalysisSnapshot,
+    'header' | 'configModules'
+  >;
 }
 function receiptList(
   value: unknown,
@@ -315,4 +324,27 @@ export function decodeAnalysisRecords(
     }),
   );
   return decoded;
+}
+
+function mapAnalysisRecords(
+  groups: Record<string, unknown>,
+  transform: (record: unknown) => unknown,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(groups).map(([key, records]) => [
+      key,
+      mapGroup(records, transform),
+    ]),
+  );
+}
+
+function mapGroup(
+  value: unknown,
+  transform: (record: unknown) => unknown,
+): unknown {
+  return isPlainRecord(value)
+    ? Object.fromEntries(
+        Object.entries(value).map(([key, record]) => [key, transform(record)]),
+      )
+    : value;
 }

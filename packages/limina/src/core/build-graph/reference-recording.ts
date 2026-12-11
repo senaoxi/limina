@@ -4,13 +4,13 @@ import { toRelativePath } from '#utils/path';
 import {
   getDtsConfigPathForSourcePath,
   getDtsProjectsForSourcePath,
+  getSourceProjectBuildEngine,
+  getSourceProjectPreset,
 } from './project-indexes';
 import {
-  formatAmbiguousCrossCheckerProviderProblem,
-  formatMissingCrossCheckerProviderProblem,
-  formatUnsafeCrossEngineProviderProblem,
-} from './provider-problems';
-import { selectProviderProject } from './provider-selection';
+  formatProviderCandidateLines,
+  selectProviderProject,
+} from './provider-selection';
 import type {
   ReferenceImportOptions,
   ReferenceTarget,
@@ -22,6 +22,71 @@ import type {
   SourceProject,
 } from './types';
 
+function formatMissingCrossCheckerProviderProblem(options: {
+  base: ReferenceImportOptions;
+  target: ReferenceTarget;
+  targetProjects: SourceProject[];
+}): string {
+  const { config } = options.base.context;
+  const { importRecord, project } = options.base;
+  return [
+    'Unable to resolve cross-checker declaration provider:',
+    `  from checker: ${project.checkerName}`,
+    `  from config: ${toRelativePath(config.rootDir, project.configPath)}`,
+    `  file: ${formatImportRecordLocation(config.rootDir, importRecord)}`,
+    `  imported specifier: ${importRecord.specifier}`,
+    `  resolved file: ${toRelativePath(config.rootDir, options.target.resolvedFilePath)}`,
+    `  candidate checker: ${options.targetProjects.map((targetProject) => targetProject.checkerName).join(', ')}`,
+    `  target config: ${toRelativePath(config.rootDir, options.target.targetSourceConfigPath)}`,
+    '  reason: cross-checker imports need a build-capable checker that owns the resolved file.',
+    '  fix: cover the target source config with a build-capable checker preset such as tsc, tsgo, or vue-tsc.',
+  ].join('\n');
+}
+
+function formatAmbiguousCrossCheckerProviderProblem(options: {
+  base: ReferenceImportOptions;
+  candidates: SourceProject[];
+  target: ReferenceTarget;
+}): string {
+  const { config } = options.base.context;
+  const { importRecord, project } = options.base;
+  return [
+    'Ambiguous cross-checker declaration provider:',
+    `  consumer checker: ${project.checkerName} (${getSourceProjectPreset(project)})`,
+    `  consumer config: ${toRelativePath(config.rootDir, project.configPath)}`,
+    `  target config: ${toRelativePath(config.rootDir, options.target.targetSourceConfigPath)}`,
+    `  file: ${formatImportRecordLocation(config.rootDir, importRecord)}`,
+    `  imported specifier: ${importRecord.specifier}`,
+    `  resolved file: ${toRelativePath(config.rootDir, options.target.resolvedFilePath)}`,
+    '  candidates:',
+    ...formatProviderCandidateLines(options.candidates),
+    '  reason: multiple build-capable provider checkers can own the resolved file, and Limina cannot choose a stable generated declaration provider.',
+    '  fix: make checker ownership unambiguous with scope.checkers.<checker>.include/exclude.',
+  ].join('\n');
+}
+
+function formatUnsafeCrossEngineProviderProblem(options: {
+  base: ReferenceImportOptions;
+  candidates: SourceProject[];
+  target: ReferenceTarget;
+}): string {
+  const { config } = options.base.context;
+  const { importRecord, project } = options.base;
+  return [
+    'Unsafe cross-engine declaration provider:',
+    `  consumer checker: ${project.checkerName} (${getSourceProjectPreset(project)}, engine: ${getSourceProjectBuildEngine(project)})`,
+    `  consumer config: ${toRelativePath(config.rootDir, project.configPath)}`,
+    `  target config: ${toRelativePath(config.rootDir, options.target.targetSourceConfigPath)}`,
+    '  provider candidates:',
+    ...formatProviderCandidateLines(options.candidates),
+    `  file: ${formatImportRecordLocation(config.rootDir, importRecord)}`,
+    `  imported specifier: ${importRecord.specifier}`,
+    `  resolved file: ${toRelativePath(config.rootDir, options.target.resolvedFilePath)}`,
+    '  reason: generated project references must not cross checker build-engine boundaries in V1 because they can make generated graph and cache ownership unstable.',
+    '  fix: make the target config owned by the consumer checker, choose one build checker owner, or split the dependency through an explicit declaration/artifact boundary.',
+  ].join('\n');
+}
+
 function addSelectionProblem(options: {
   base: ReferenceImportOptions;
   selection: Exclude<ProviderSelectionResult, { kind: 'selected' }>;
@@ -30,14 +95,7 @@ function addSelectionProblem(options: {
 }): void {
   if (options.selection.kind === 'missing') {
     options.base.context.problems.push(
-      formatMissingCrossCheckerProviderProblem({
-        config: options.base.context.config,
-        importRecord: options.base.importRecord,
-        project: options.base.project,
-        resolvedFilePath: options.target.resolvedFilePath,
-        targetProjects: options.targetProjects,
-        targetSourceConfigPath: options.target.targetSourceConfigPath,
-      }),
+      formatMissingCrossCheckerProviderProblem(options),
     );
     return;
   }
@@ -47,12 +105,9 @@ function addSelectionProblem(options: {
       : formatUnsafeCrossEngineProviderProblem;
   options.base.context.problems.push(
     formatter({
+      base: options.base,
       candidates: options.selection.candidates,
-      config: options.base.context.config,
-      importRecord: options.base.importRecord,
-      project: options.base.project,
-      resolvedFilePath: options.target.resolvedFilePath,
-      targetSourceConfigPath: options.target.targetSourceConfigPath,
+      target: options.target,
     }),
   );
 }

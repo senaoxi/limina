@@ -38,6 +38,7 @@ One already-owned process group, with no retry after a launch attempt.
 */
 export class CheckerProcessHost {
   readonly #child: ChildProcess;
+  readonly #onChild?: (child: ChildProcess) => void;
   readonly #releaseOwnership: () => void;
   readonly #onProtocolMessage: ((message: unknown) => void) | undefined;
   #cancel: (() => void) | undefined;
@@ -46,10 +47,13 @@ export class CheckerProcessHost {
   constructor(
     child: ChildProcess,
     onProtocolMessage?: (message: unknown) => void,
+    onChild?: (child: ChildProcess) => void,
   ) {
     this.#child = child;
     this.#releaseOwnership = ownChildProcessTree(child);
     this.#onProtocolMessage = onProtocolMessage;
+    this.#onChild = onChild;
+    onChild?.(child);
   }
 
   #run(
@@ -99,7 +103,10 @@ export class CheckerProcessHost {
           );
           // Cleanup can yield. Cancellation must be checked again by the direct owner.
           try {
-            measurement = await spawnAndMeasure(spec, { signal });
+            measurement = await spawnAndMeasure(spec, {
+              signal,
+              onChild: this.#onChild,
+            });
           } catch (error) {
             measurement = {
               status: 1,

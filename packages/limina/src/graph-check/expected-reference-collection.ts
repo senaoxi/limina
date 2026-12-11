@@ -1,4 +1,6 @@
+import type { AnalysisProviderSet } from '#core';
 import type { ImportRecord, ProjectInfo } from '#core/import-graph/context';
+import { visitGraphProjectDependencies } from '../core/facts/graph-projects';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../core/import-graph/declaration-reference-evidence';
 import type {
   ProjectDependency,
@@ -17,8 +19,8 @@ import {
 import type {
   ExpectedReferenceCollectionContext,
   ExpectedReferenceCollectionOptions,
-  ExpectedReferencesByProjectPath,
   GraphImportResolution,
+  PreparedReferenceExpectations,
 } from './reference-types';
 import { recordRuntimeDependencyGovernance } from './runtime-dependency-governance';
 
@@ -185,19 +187,30 @@ function collectExpectedDependencies(
   }
 }
 
-export function collectExpectedReferences(
-  options: ExpectedReferenceCollectionOptions,
-): ExpectedReferencesByProjectPath {
-  const context = createExpectedReferenceCollectionContext(options);
-
-  for (const {
-    declaration,
-    project,
-    runtime,
-  } of context.preparedProjectDependencies) {
-    recordRuntimeDependencyGovernance(context, project, runtime);
-    collectExpectedDependencies(context, project, declaration);
-  }
-
-  return context.expectedReferencesByProjectPath;
+export async function collectExpectedReferences(
+  options: Omit<ExpectedReferenceCollectionOptions, 'findings'>,
+  providers: AnalysisProviderSet,
+): Promise<PreparedReferenceExpectations> {
+  const context = createExpectedReferenceCollectionContext({
+    ...options,
+    findings: [],
+  });
+  let failure: { error: unknown } | undefined;
+  await visitGraphProjectDependencies(
+    { ...options, providers, rootDir: options.config.rootDir },
+    ({ declaration, project, runtime }) => {
+      if (failure !== undefined) return;
+      try {
+        recordRuntimeDependencyGovernance(context, project, runtime);
+        collectExpectedDependencies(context, project, declaration);
+      } catch (error) {
+        // Semantic preparation must finish before reporting a reference-check failure.
+        failure = { error };
+      }
+    },
+  );
+  return {
+    findings: context.findings,
+    result: failure ?? { expected: context.expectedReferencesByProjectPath },
+  };
 }

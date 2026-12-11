@@ -13,6 +13,7 @@ import {
 } from './shared';
 import { validateSourceImportAuthorityConfig } from './source-authority';
 import { validateSourceKnipConfig } from './source-knip';
+import { validateSourceRuntimeModulesConfig } from './source-runtime-modules';
 
 const liminaConfigKeys = new Set([
   'scope',
@@ -29,6 +30,7 @@ const sourceConfigKeys = new Set([
   'forbidCrossPackageRelativeImports',
   'importAuthority',
   'knip',
+  'runtimeModules',
 ]);
 const cacheConfigKeys = new Set<PropertyKey>(['dependencies']);
 
@@ -102,9 +104,10 @@ function validateSourceFields(
     addConfigIssue(
       context,
       ['source'],
-      'source config must declare knip, forbidCrossPackageRelativeImports, or importAuthority.',
+      'source config must declare knip, forbidCrossPackageRelativeImports, importAuthority, or runtimeModules.',
     );
   validateSourceImportAuthorityConfig(value.importAuthority, context);
+  validateSourceRuntimeModulesConfig(value.runtimeModules, context);
   if (
     value.forbidCrossPackageRelativeImports !== undefined &&
     typeof value.forbidCrossPackageRelativeImports !== 'boolean'

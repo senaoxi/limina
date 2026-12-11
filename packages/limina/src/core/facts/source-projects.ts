@@ -1,5 +1,6 @@
 import type { AnalysisProviderSet } from '#core';
 import { compareCodeUnits } from '#utils/collections';
+import { setImmediate } from 'node:timers/promises';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import type { GeneratedTsconfigGraphResult } from '../build-graph/types';
 import type { ProjectDependencyCollection } from '../project-dependencies/contracts';
@@ -26,17 +27,21 @@ export interface SourceGovernanceFacts {
   readonly projectFacts: ReadonlyMap<string, SourceProjectFacts>;
 }
 
-export async function prepareSourceProjectFacts(options: {
+interface SourceFactInputs {
   providers: AnalysisProviderSet;
   generatedGraph: GeneratedTsconfigGraphResult;
   graphRoute: CollectSourceGraphProjectExtensionsResult;
   workspaceLookup: WorkspaceLookupIndex;
   pathIndex: WorkspaceRegionPathIndex;
   rootDir: string;
-}): Promise<SourceGovernanceFacts> {
+}
+
+export function prepareSourceProjectEntries(
+  options: SourceFactInputs,
+): Promise<SourceProjectEntry[]> {
   const { providers, graphRoute, workspaceLookup } = options;
   providers.facts.requireProduct('resource');
-  const entries = await createSourceProjectEntries({
+  return createSourceProjectEntries({
     generatedGraph: options.generatedGraph,
     providers,
     workspaceLookup,
@@ -46,6 +51,19 @@ export async function prepareSourceProjectFacts(options: {
       .sort(compareCodeUnits),
     projectContextsByPath: graphRoute.projectContextsByPath,
   });
+}
+
+export type SourceFactConsumer = (
+  entry: SourceProjectEntry,
+  facts: SourceProjectFacts,
+) => void;
+
+export async function collectSourceProjectFacts(
+  options: SourceFactInputs,
+  entries: readonly SourceProjectEntry[],
+  consume: SourceFactConsumer,
+): Promise<void> {
+  const { providers, workspaceLookup } = options;
   const workspaceSourceBoundary = providers.facts.hasWorkspaceSourceBoundary()
     ? providers.facts.getWorkspaceSourceBoundary()
     : createWorkspaceSourceBoundaryFromProjects(entries, {
@@ -58,7 +76,6 @@ export async function prepareSourceProjectFacts(options: {
   );
   const unitByPath = createUnitByProjectPath(options.generatedGraph);
   const resourceCollector = new ResourceFactCollector(workspaceLookup);
-  const result = new Map<string, SourceProjectFacts>();
   try {
     for (const entry of entries) {
       const project = {
@@ -96,11 +113,22 @@ export async function prepareSourceProjectFacts(options: {
         checkerNames: entry.checkerNames,
         typeEvidence: providers.typeEvidence,
       });
-      result.set(project.configPath, { runtime, resources });
+      consume(entry, { runtime, resources });
       providers.typeEvidence.completeProject(governingProject.configPath);
+      await setImmediate();
     }
   } finally {
     resourceCollector.dispose();
   }
-  return { entries, projectFacts: result };
+}
+
+export async function prepareSourceProjectFacts(
+  options: SourceFactInputs,
+): Promise<SourceGovernanceFacts> {
+  const entries = await prepareSourceProjectEntries(options);
+  const projectFacts = new Map<string, SourceProjectFacts>();
+  await collectSourceProjectFacts(options, entries, ({ project }, facts) => {
+    projectFacts.set(project.configPath, facts);
+  });
+  return { entries, projectFacts };
 }

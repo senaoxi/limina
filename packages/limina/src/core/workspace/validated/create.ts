@@ -1,6 +1,8 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
+import { isOrdinaryTypecheckConfigPath } from '#core/tsconfig/actions';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
+import path from 'pathe';
 import { currentProfile } from '../../../application/analysis/observability';
 import { observeAsyncWork, observeWork } from '../../analysis-profile';
 import type { WorkspacePackage } from '../actions';
@@ -150,6 +152,56 @@ export async function collectValidatedWorkspaceContext(options: {
   });
 }
 
+function appendVirtualTsconfigDescriptors(options: {
+  candidates: readonly WorkspaceDescriptorCandidate[];
+  config: ResolvedLiminaInputs;
+}): WorkspaceDescriptorCandidate[] {
+  const virtualFiles = options.config.virtualFiles;
+  if (virtualFiles === undefined || virtualFiles.size === 0) {
+    return [...options.candidates];
+  }
+  const existingPaths = new Set(
+    options.candidates.map((candidate) => candidate.path),
+  );
+  const siblingByDirectory = new Map<string, WorkspaceDescriptorCandidate>();
+  for (const candidate of options.candidates) {
+    if (candidate.kind !== 'tsconfig') continue;
+    const directory = path.dirname(candidate.path);
+    if (!siblingByDirectory.has(directory)) {
+      siblingByDirectory.set(directory, candidate);
+    }
+  }
+  const appended: WorkspaceDescriptorCandidate[] = [];
+  for (const rawPath of virtualFiles.keys()) {
+    const normalized = normalizeAbsolutePath(rawPath);
+    if (
+      existingPaths.has(normalized) ||
+      !isOrdinaryTypecheckConfigPath(normalized)
+    ) {
+      continue;
+    }
+    const sibling = siblingByDirectory.get(path.dirname(normalized));
+    if (sibling === undefined) continue;
+    const fileName = path.basename(normalized);
+    const canonicalDirectory = path.dirname(sibling.canonicalPath);
+    const displayDirectory = path.dirname(sibling.displayPath);
+    appended.push({
+      canonicalPath: normalizeAbsolutePath(
+        path.join(canonicalDirectory, fileName),
+      ),
+      displayPath: normalizeAbsolutePath(path.join(displayDirectory, fileName)),
+      kind: 'tsconfig',
+      ownerDirectory: sibling.ownerDirectory,
+      path: normalized,
+      rootDir: sibling.rootDir,
+    });
+    existingPaths.add(normalized);
+  }
+  return appended.length === 0
+    ? [...options.candidates]
+    : [...options.candidates, ...appended];
+}
+
 // Internal projection of one discovery generation. Callers must retain its
 // config/region authority; output declarations and physical write authority
 // are validated again for each projection.
@@ -163,7 +215,10 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
   const governanceRoot = options.config.governanceRoot;
   const universe = excludeTsconfigDescriptors({
     config: options.config,
-    candidates: islands.universe,
+    candidates: appendVirtualTsconfigDescriptors({
+      candidates: islands.universe,
+      config: options.config,
+    }),
   });
   const declarations = await collectOutputDeclarations({
     activatedPackageRoots,

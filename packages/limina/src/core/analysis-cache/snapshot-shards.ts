@@ -1,36 +1,84 @@
 import { compareCodeUnits } from '#utils/collections';
+import { reserveEvidenceBytes } from '#utils/evidence-budget';
 import { isPlainRecord } from '#utils/values';
+import { workflowMode } from '#utils/workflow-mode';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import type { AnalysisSnapshot } from './contracts';
-import { packAnalysisRecord, unpackAnalysisRecord } from './record-payload';
-import { unpackRecordTable } from './record-table';
-import { packSharedRecordTables } from './shared-record-table';
+import type { FileDependencyFacts } from '../typescript-semantic/file-dependency-facts';
+import type {
+  AnalysisInput,
+  AnalysisSnapshot,
+  InputDependency,
+} from './contracts';
 import {
-  decodeAnalysisRecords,
-  encodeAnalysisRecords,
-} from './snapshot-receipts';
+  type AnalysisBlockKind,
+  decodeShardPayload,
+  encodeShardPayload,
+  SHARD_PAYLOAD_GROUPS,
+} from './shard-codec';
+import {
+  decodeShardContainer,
+  encodeShardContainer,
+  SHARD_STORAGE_VERSION,
+} from './shard-container';
 
-type Records = Omit<AnalysisSnapshot, 'header' | 'configModules'>;
+export type SnapshotRecordGroups = Omit<
+  AnalysisSnapshot,
+  'header' | 'configModules'
+>;
+type Records = SnapshotRecordGroups;
+export interface SnapshotLedgerExclude {
+  readonly inputs: ReadonlySet<string>;
+  readonly files: ReadonlySet<string>;
+}
+export interface ReusableSourceBlock {
+  readonly block: EncodedBlock;
+  readonly emittedInputs: Iterable<string>;
+  readonly emittedFiles: Iterable<string>;
+}
+// One synchronous capture. Read each project before the global ledger.
+export interface SnapshotScopes {
+  readonly projectScopes: readonly string[];
+  readScope(scope: string | null, exclude?: SnapshotLedgerExclude): Records;
+  resolveInput?(id: string): AnalysisInput | undefined;
+  resolveFile?(file: string): FileDependencyFacts | undefined;
+  readUntouchedSrcBlock?(scope: string): ReusableSourceBlock | undefined;
+  readProjScope?(scope: string): Records | undefined;
+  checkUnchangedScope?(
+    scope: string,
+    previous: AnalysisSnapshot,
+  ): Readonly<Record<Group, number>> | null | undefined;
+}
 type Group = keyof Records;
-const groups = Object.keys(emptyRecords()) as Group[];
-export const ANALYSIS_STORAGE = 5;
+export const snapshotGroups = [...SHARD_PAYLOAD_GROUPS] as Group[];
+export const ANALYSIS_STORAGE: typeof SHARD_STORAGE_VERSION =
+  SHARD_STORAGE_VERSION;
+
 export interface AnalysisBlockReference {
   scope: string | null;
-  kind: 'facts' | 'pool';
+  kind: AnalysisBlockKind;
   digest: string;
   bytes: number;
+}
+export interface EncodedBlock {
+  reference: AnalysisBlockReference;
+  bytes: Buffer;
 }
 interface AnalysisBlockStorage {
   version: typeof ANALYSIS_STORAGE;
   blocks: AnalysisBlockReference[];
 }
-const reference: z.ZodType<AnalysisBlockReference> = z.strictObject({
-  scope: z.string().nullable(),
-  kind: z.enum(['facts', 'pool']),
-  digest: z.string().regex(/^[a-f0-9]{64}$/),
-  bytes: z.number().int().positive(),
-});
+const reference: z.ZodType<AnalysisBlockReference> = z
+  .strictObject({
+    scope: z.string().nullable(),
+    kind: z.enum(['src', 'proj', 'ledger']),
+    digest: z.string().regex(/^[a-f0-9]{64}$/),
+    bytes: z.number().int().positive(),
+  })
+  .refine((entry) =>
+    entry.kind === 'ledger' ? entry.scope === null : entry.scope !== null,
+  );
 const storage: z.ZodType<AnalysisBlockStorage> = z.strictObject({
   version: z.literal(ANALYSIS_STORAGE),
   blocks: z.array(reference).min(1),
@@ -41,10 +89,26 @@ export interface AnalysisSnapshotIndex {
   storage: AnalysisBlockStorage;
 }
 
+const SHARED_EVIDENCE_GROUPS = new Set<Group>(['inputs', 'files']);
+const SRC_GROUPS = [
+  'contexts',
+  'projects',
+  'importers',
+  'queries',
+  'vueContexts',
+  'astroContexts',
+  'sourceConfigs',
+] as const;
+const PROJ_GROUPS = [
+  'moduleProjections',
+  'declarationCandidates',
+  'runtimeQueries',
+] as const;
+
 export function analysisBlockDigest(bytes: string | Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
-function emptyRecords(): Records {
+export function emptyRecords(): Records {
   return {
     inputs: {},
     files: {},
@@ -54,9 +118,147 @@ function emptyRecords(): Records {
     projects: {},
     contexts: {},
     vueContexts: {},
+    astroContexts: {},
     sourceConfigs: {},
+    moduleProjections: {},
+    declarationCandidates: {},
   };
 }
+
+function hasAnyGroup(records: Records, groups: readonly Group[]): boolean {
+  return groups.some((group) => Object.keys(records[group]).length > 0);
+}
+
+function addDependencies(
+  target: Set<string>,
+  dependencies: readonly InputDependency[] | undefined,
+): void {
+  if (!Array.isArray(dependencies)) return;
+  for (const dependency of dependencies)
+    if (typeof dependency?.inputId === 'string') target.add(dependency.inputId);
+}
+
+function collectSourceShardEvidence(
+  rows: Records,
+  resolveInput: (id: string) => AnalysisInput | undefined,
+  resolveFile: ((file: string) => FileDependencyFacts | undefined) | undefined,
+  emittedInputs: Set<string>,
+  emittedFiles: Set<string>,
+): void {
+  const inputIds = new Set<string>();
+  const members = new Set<string>();
+  for (const context of Object.values(rows.contexts)) {
+    if (!isPlainRecord(context)) continue;
+    addDependencies(inputIds, context.dependencies);
+    addDependencies(inputIds, context.environment?.dependencies);
+    addDependencies(inputIds, context.sharedEnvironment?.dependencies);
+    const nativeMembers = Array.isArray(context.native?.inventory?.members)
+      ? context.native.inventory.members
+      : [];
+    for (const member of nativeMembers) members.add(member);
+  }
+  for (const importer of Object.values(rows.importers)) {
+    if (!isPlainRecord(importer)) continue;
+    addDependencies(inputIds, importer.dependencies);
+  }
+  for (const query of Object.values(rows.queries)) {
+    if (!isPlainRecord(query)) continue;
+    addDependencies(inputIds, query.dependencies);
+  }
+  for (const project of Object.values(rows.projects)) {
+    if (!isPlainRecord(project)) continue;
+    const projectMembers = project.members ?? [];
+    for (const member of projectMembers) members.add(member);
+  }
+  for (const vue of Object.values(rows.vueContexts)) {
+    if (!isPlainRecord(vue)) continue;
+    addDependencies(inputIds, vue.dependencies);
+    addDependencies(inputIds, vue.environment?.dependencies);
+    const vueMembers = vue.members ?? [];
+    for (const member of vueMembers) members.add(member);
+    const moduleResolutions = Object.values(vue.moduleResolutions ?? {});
+    for (const resolution of moduleResolutions)
+      addDependencies(inputIds, resolution.dependencies);
+  }
+  populateShardEvidence(
+    rows,
+    inputIds,
+    members,
+    resolveInput,
+    resolveFile,
+    emittedInputs,
+    emittedFiles,
+  );
+}
+
+function collectProjShardEvidence(
+  rows: Records,
+  resolveInput: (id: string) => AnalysisInput | undefined,
+  emittedInputs: Set<string>,
+): void {
+  const inputIds = new Set<string>();
+  for (const query of Object.values(rows.runtimeQueries)) {
+    if (!isPlainRecord(query)) continue;
+    addDependencies(inputIds, query.dependencies);
+  }
+  populateShardEvidence(
+    rows,
+    inputIds,
+    new Set(),
+    resolveInput,
+    undefined,
+    emittedInputs,
+    new Set(),
+  );
+}
+
+function populateShardEvidence(
+  target: Records,
+  inputIds: ReadonlySet<string>,
+  members: ReadonlySet<string>,
+  resolveInput: (id: string) => AnalysisInput | undefined,
+  resolveFile: ((file: string) => FileDependencyFacts | undefined) | undefined,
+  emittedInputs: Set<string>,
+  emittedFiles: Set<string>,
+): void {
+  const paths = new Set<string>();
+  for (const id of inputIds) {
+    const input = resolveInput(id);
+    if (input === undefined) continue;
+    target.inputs[id] = input;
+    emittedInputs.add(id);
+    paths.add(input.path);
+  }
+  for (const member of members) {
+    const file = resolveFile?.(member);
+    if (file !== undefined) {
+      target.files[member] = file;
+      emittedFiles.add(member);
+    }
+    for (const kind of ['content', 'binding'] as const) {
+      const id = JSON.stringify(['physical', kind, member]);
+      const input = resolveInput(id);
+      if (input === undefined) {
+        continue;
+      }
+
+      target.inputs[id] = input;
+      emittedInputs.add(id);
+    }
+  }
+  for (const filePath of paths) {
+    const bindingId = JSON.stringify(['physical', 'binding', filePath]);
+    if (Object.hasOwn(target.inputs, bindingId)) continue;
+    const binding = resolveInput(bindingId);
+    if (binding === undefined) {
+      continue;
+    }
+
+    target.inputs[bindingId] = binding;
+    emittedInputs.add(bindingId);
+  }
+}
+
 function contextScope(snapshot: AnalysisSnapshot, id: string): string | null {
   return snapshot.contexts[id]?.project.configPath ?? null;
 }
@@ -70,7 +272,11 @@ function scopeReaders(
     contexts: (id) => contextScope(snapshot, id),
     projects: (id) => contextScope(snapshot, id),
     vueContexts: (id) => snapshot.vueContexts[id]!.project.configPath,
+    astroContexts: (id) => snapshot.astroContexts[id]?.configPath ?? id,
     sourceConfigs: (id) => id,
+    moduleProjections: (id) => snapshot.moduleProjections[id]!.sourceConfig,
+    declarationCandidates: (id) =>
+      snapshot.declarationCandidates[id]?.sourceConfig ?? id,
     queries: (id) => contextScope(snapshot, snapshot.queries[id]!.contextId),
     runtimeQueries: (id) => snapshot.runtimeQueries[id]!.contextId,
     importers: (id) =>
@@ -91,63 +297,246 @@ function blockRecords(
 function partition(snapshot: AnalysisSnapshot): Map<string | null, Records> {
   const blocks = new Map<string | null, Records>([[null, emptyRecords()]]);
   const readers = scopeReaders(snapshot);
-  for (const group of groups) {
-    const ids = Object.keys(snapshot[group]).sort(compareCodeUnits);
+  for (const group of snapshotGroups) {
+    const table = snapshot[group] ?? {};
+    const ids = Object.keys(table).sort(compareCodeUnits);
     for (const id of ids) {
       const target: Record<string, unknown> = blockRecords(
         blocks,
         readers[group](id),
       )[group];
-      target[id] = snapshot[group][id];
+      target[id] = table[id];
     }
   }
   return blocks;
 }
 
-export function* encodeAnalysisBlocks(
-  snapshot: AnalysisSnapshot,
-): Generator<{ reference: AnalysisBlockReference; text: string }> {
-  const entries = [...partition(snapshot)];
-  const packed = packSharedRecordTables(
-    entries.values().map(([, records]) => encodeAnalysisRecords(records)),
-  );
-  // Capture every scope before yielding control to asynchronous block storage.
-  yield encodeBlock('pool:context-facts-v1', 'pool', packed.shared);
-  for (const [index, [scope]] of entries.entries())
-    yield encodeBlock(scope, 'facts', packed.tables[index]);
-}
-
-function encodeBlock(
+function encodeShard(
   scope: string | null,
-  kind: AnalysisBlockReference['kind'],
-  value: unknown,
-) {
-  const text = `${JSON.stringify({
+  kind: AnalysisBlockKind,
+  records: Records,
+): EncodedBlock {
+  const payload = encodeShardPayload(
     scope,
     kind,
-    payload: packAnalysisRecord(value, 'json', 'brotli'),
-  })}\n`;
+    records as unknown as Record<string, Record<string, unknown>>,
+  );
+  const bytes = encodeShardContainer(payload);
   return {
     reference: {
       scope,
       kind,
-      digest: analysisBlockDigest(text),
-      bytes: Buffer.byteLength(text),
+      digest: analysisBlockDigest(bytes),
+      bytes: bytes.length,
     },
-    text,
+    bytes,
   };
+}
+
+function splitProjectShard(
+  rows: Records,
+  resolveInput: ((id: string) => AnalysisInput | undefined) | undefined,
+  resolveFile: ((file: string) => FileDependencyFacts | undefined) | undefined,
+  emittedInputs: Set<string>,
+  emittedFiles: Set<string>,
+): { src?: Records; proj?: Records } {
+  let source: Records | undefined;
+  let proj: Records | undefined;
+  const hasSource =
+    hasAnyGroup(rows, SRC_GROUPS) ||
+    Object.keys(rows.inputs).length > 0 ||
+    Object.keys(rows.files).length > 0;
+  if (hasSource) {
+    source = emptyRecords();
+    for (const group of SRC_GROUPS) source[group] = rows[group] as never;
+    source.inputs = { ...rows.inputs };
+    source.files = { ...rows.files };
+    if (resolveInput !== undefined)
+      collectSourceShardEvidence(
+        source,
+        resolveInput,
+        resolveFile,
+        emittedInputs,
+        emittedFiles,
+      );
+  }
+  if (hasAnyGroup(rows, PROJ_GROUPS)) {
+    proj = emptyRecords();
+    for (const group of PROJ_GROUPS) proj[group] = rows[group] as never;
+    if (resolveInput !== undefined)
+      collectProjShardEvidence(proj, resolveInput, emittedInputs);
+  }
+  return { src: source, proj };
+}
+
+function filterLedgerRecords(
+  ledger: Records,
+  emittedInputs: ReadonlySet<string>,
+  emittedFiles: ReadonlySet<string>,
+): Records {
+  if (emittedInputs.size === 0 && emittedFiles.size === 0) return ledger;
+  const ledgerNeededInputs = new Set<string>();
+  const ledgerNeededFiles = new Set<string>();
+  for (const query of Object.values(ledger.queries))
+    if (isPlainRecord(query))
+      addDependencies(ledgerNeededInputs, query.dependencies);
+  for (const query of Object.values(ledger.runtimeQueries))
+    if (isPlainRecord(query))
+      addDependencies(ledgerNeededInputs, query.dependencies);
+  for (const importer of Object.values(ledger.importers))
+    if (isPlainRecord(importer))
+      addDependencies(ledgerNeededInputs, importer.dependencies);
+  for (const context of Object.values(ledger.contexts)) {
+    if (!isPlainRecord(context)) continue;
+    addDependencies(ledgerNeededInputs, context.dependencies);
+    addDependencies(ledgerNeededInputs, context.environment?.dependencies);
+    addDependencies(
+      ledgerNeededInputs,
+      context.sharedEnvironment?.dependencies,
+    );
+    const nativeMembers = Array.isArray(context.native?.inventory?.members)
+      ? context.native.inventory.members
+      : [];
+    for (const member of nativeMembers) ledgerNeededFiles.add(member);
+  }
+  for (const vue of Object.values(ledger.vueContexts)) {
+    if (!isPlainRecord(vue)) continue;
+    addDependencies(ledgerNeededInputs, vue.dependencies);
+    addDependencies(ledgerNeededInputs, vue.environment?.dependencies);
+  }
+  const filtered: Records = {
+    ...ledger,
+    inputs: {},
+    files: {},
+  };
+  for (const id in ledger.inputs) {
+    if (
+      Object.hasOwn(ledger.inputs, id) &&
+      (ledgerNeededInputs.has(id) || !emittedInputs.has(id))
+    )
+      filtered.inputs[id] = ledger.inputs[id]!;
+  }
+  for (const file in ledger.files) {
+    if (
+      Object.hasOwn(ledger.files, file) &&
+      (ledgerNeededFiles.has(file) || !emittedFiles.has(file))
+    )
+      filtered.files[file] = ledger.files[file]!;
+  }
+  return filtered;
+}
+
+/**
+ * Encodes each project scope into self-contained `src` and optional `proj`
+ * shards, streaming one project at a time before emitting the lightweight
+ * global `ledger` shard. Returns captured items in `[ledger, ...projects]` order.
+ */
+export function captureProjectBlocks<T>(
+  source: SnapshotScopes,
+  capture: (block: EncodedBlock) => T,
+): T[] {
+  const emittedInputs = new Set<string>();
+  const emittedFiles = new Set<string>();
+  const capturedProjects: T[] = [];
+  for (const scope of source.projectScopes) {
+    const reused = source.readUntouchedSrcBlock?.(scope);
+    if (reused !== undefined) {
+      for (const id of reused.emittedInputs) emittedInputs.add(id);
+      for (const file of reused.emittedFiles) emittedFiles.add(file);
+      capturedProjects.push(capture(reused.block));
+      const projRows = source.readProjScope?.(scope);
+      if (projRows !== undefined && hasAnyGroup(projRows, PROJ_GROUPS)) {
+        const proj = emptyRecords();
+        for (const group of PROJ_GROUPS) proj[group] = projRows[group] as never;
+        if (source.resolveInput !== undefined)
+          collectProjShardEvidence(proj, source.resolveInput, emittedInputs);
+        capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+      }
+      continue;
+    }
+    const rows = source.readScope(scope);
+    const { src, proj } = splitProjectShard(
+      rows,
+      source.resolveInput,
+      source.resolveFile,
+      emittedInputs,
+      emittedFiles,
+    );
+    if (src !== undefined)
+      capturedProjects.push(capture(encodeShard(scope, 'src', src)));
+    if (proj !== undefined)
+      capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+  }
+  const ledger = filterLedgerRecords(
+    source.readScope(null, { inputs: emittedInputs, files: emittedFiles }),
+    emittedInputs,
+    emittedFiles,
+  );
+  const capturedLedger = capture(encodeShard(null, 'ledger', ledger));
+  return [capturedLedger, ...capturedProjects];
+}
+
+export function* encodeAnalysisBlocks(
+  snapshot: AnalysisSnapshot,
+): Generator<EncodedBlock> {
+  const recordsByScope = partition(snapshot);
+  const projectScopes = recordsByScope
+    .keys()
+    .filter((scope) => scope !== null)
+    .toArray();
+  yield* encodeScopedAnalysisBlocks({
+    projectScopes,
+    resolveInput: (id) => snapshot.inputs[id],
+    resolveFile: (file) => snapshot.files[file],
+    readScope(scope) {
+      const records = recordsByScope.get(scope)!;
+      recordsByScope.delete(scope);
+      return records;
+    },
+  });
+}
+
+export function* encodeScopedAnalysisBlocks(
+  source: SnapshotScopes,
+): Generator<EncodedBlock> {
+  const reservation =
+    workflowMode() === 'active' ? reserveEvidenceBytes('buffer', 0) : undefined;
+  let size = 0;
+  try {
+    const captured = captureProjectBlocks(source, (block) => {
+      size += block.bytes.length;
+      reservation?.resize(size);
+      return block;
+    });
+    for (const block of captured) {
+      yield block;
+      size -= block.bytes.length;
+      reservation?.resize(size);
+    }
+  } finally {
+    reservation?.release();
+  }
 }
 
 function requireRecord(value: unknown): Record<string, unknown> {
   if (!isPlainRecord(value)) throw new Error('Invalid analysis block record.');
   return value;
 }
+
 function addRecord(
+  group: Group,
   target: Record<string, unknown>,
   id: string,
   value: unknown,
 ): void {
-  if (Object.hasOwn(target, id)) throw new Error('Duplicate analysis record.');
+  if (Object.hasOwn(target, id)) {
+    if (SHARED_EVIDENCE_GROUPS.has(group)) {
+      if (!isDeepStrictEqual(target[id], value))
+        throw new Error('Conflicting analysis record.');
+      return;
+    }
+    throw new Error('Duplicate analysis record.');
+  }
   Object.defineProperty(target, id, {
     value,
     enumerable: true,
@@ -155,42 +544,31 @@ function addRecord(
     configurable: true,
   });
 }
+
 function mergeRecords(target: Records, source: Record<string, unknown>): void {
-  if (Object.keys(source).length !== groups.length)
+  if (Object.keys(source).length !== snapshotGroups.length)
     throw new Error('Unexpected analysis record groups.');
-  for (const group of groups) {
+  for (const group of snapshotGroups) {
     const entries = Object.entries(requireRecord(source[group]));
-    for (const [id, value] of entries) addRecord(target[group], id, value);
+    for (const [id, value] of entries)
+      addRecord(group, target[group], id, value);
   }
 }
-function readPayload(block: AnalysisBlockReference, bytes: Buffer): unknown {
+
+function readBlock(
+  block: AnalysisBlockReference,
+  bytes: Buffer,
+): Record<string, unknown> {
   const matches = [
     bytes.length === block.bytes,
     analysisBlockDigest(bytes) === block.digest,
   ];
   if (!matches.every(Boolean))
     throw new Error('Analysis block content changed.');
-  const parsed = requireRecord(JSON.parse(bytes.toString('utf8')));
-  if (parsed.scope !== block.scope)
-    throw new Error('Analysis block scope changed.');
-  if (parsed.kind !== block.kind)
-    throw new Error('Analysis block category changed.');
-  return unpackAnalysisRecord(parsed.payload);
+  const raw = decodeShardContainer(bytes);
+  return decodeShardPayload(raw, { scope: block.scope, kind: block.kind });
 }
-function readBlock(
-  block: AnalysisBlockReference,
-  bytes: Buffer,
-  shared: readonly unknown[],
-): Record<string, unknown> {
-  const table = requireRecord(
-    unpackRecordTable(readPayload(block, bytes), shared),
-  );
-  return decodeAnalysisRecords(table);
-}
-function addScope(scopes: Set<string | null>, scope: string | null): void {
-  if (scopes.has(scope)) throw new Error('Duplicate analysis scope.');
-  scopes.add(scope);
-}
+
 export interface AnalysisBlockReadFilter {
   readonly scopes?: ReadonlySet<string>;
 }
@@ -200,30 +578,67 @@ export function readAnalysisBlocks(
   read: (reference: AnalysisBlockReference) => Buffer,
   options?: { readonly filter?: AnalysisBlockReadFilter },
 ): unknown {
+  const source = analysisBlockReader(value, read, options);
+  const records = emptyRecords();
+  for (const block of source.facts) mergeRecords(records, source.read(block));
+  return {
+    header: source.root.header,
+    configModules: source.root.configModules,
+    ...records,
+  };
+}
+
+export interface AnalysisBlockReader {
+  readonly root: Record<string, unknown>;
+  readonly facts: readonly AnalysisBlockReference[];
+  read(reference: AnalysisBlockReference): Record<string, unknown>;
+}
+
+export function analysisBlockKey(block: AnalysisBlockReference): string | null {
+  return block.kind === 'ledger' ? null : `${block.kind}:${block.scope}`;
+}
+
+export function analysisBlockReader(
+  value: unknown,
+  read: (reference: AnalysisBlockReference) => Buffer,
+  options?: { readonly filter?: AnalysisBlockReadFilter },
+): AnalysisBlockReader {
   const root = requireRecord(value);
   const { blocks } = storage.parse(root.storage);
-  const scopes = new Set<string | null>();
-  for (const block of blocks) addScope(scopes, block.scope);
-  const pools = blocks.filter((block) => block.kind === 'pool');
-  if (pools.length !== 1)
-    throw new Error('Missing or duplicate shared record pool.');
-  const facts = blocks.filter((block) => block.kind === 'facts');
-  if (facts.every((block) => block.scope !== null))
-    throw new Error('Missing analysis input ledger.');
-  const [pool] = pools;
-  const shared = unpackRecordTable(readPayload(pool, read(pool)));
-  if (!Array.isArray(shared)) throw new Error('Invalid shared record pool.');
-  const allowedScopes = options?.filter?.scopes;
-  const records = emptyRecords();
-  for (const block of facts) {
-    if (
-      allowedScopes !== undefined &&
-      block.scope !== null &&
-      !allowedScopes.has(block.scope)
-    ) {
-      continue;
-    }
-    mergeRecords(records, readBlock(block, read(block), shared));
+  const keys = new Set<string | null>();
+  let ledgerCount = 0;
+  for (const block of blocks) {
+    const key = analysisBlockKey(block);
+    if (keys.has(key)) throw new Error('Duplicate analysis scope.');
+    keys.add(key);
+    if (block.kind === 'ledger') ledgerCount += 1;
   }
-  return { header: root.header, configModules: root.configModules, ...records };
+  if (ledgerCount !== 1) throw new Error('Missing analysis input ledger.');
+
+  function readReserved<T>(
+    block: AnalysisBlockReference,
+    decode: (bytes: Buffer) => T,
+  ): T {
+    const reservation =
+      workflowMode() === 'active'
+        ? reserveEvidenceBytes('buffer', block.bytes * 4)
+        : undefined;
+    try {
+      return decode(read(block));
+    } finally {
+      reservation?.release();
+    }
+  }
+
+  const allowedScopes = options?.filter?.scopes;
+  return {
+    root,
+    facts: blocks.filter(
+      ({ scope }) =>
+        allowedScopes === undefined ||
+        scope === null ||
+        allowedScopes.has(scope),
+    ),
+    read: (block) => readReserved(block, (bytes) => readBlock(block, bytes)),
+  };
 }

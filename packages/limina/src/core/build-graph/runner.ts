@@ -1,4 +1,3 @@
-export { resolveGeneratedGraphCheckers } from './checker-resolution';
 export {
   prepareGeneratedTsconfigGraph,
   prepareProducerBuildPlan,
@@ -7,6 +6,7 @@ export {
   collectGeneratedSourceConfigPaths,
   collectGovernedSourceConfigPaths,
 } from './result';
+export { hasGovernedSources } from './types';
 export type {
   FrameworkCapabilityDescriptor,
   GeneratedBuildModule,

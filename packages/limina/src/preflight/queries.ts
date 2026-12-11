@@ -111,6 +111,7 @@ export function loadAnalyzedGraph<T extends PreparedTsconfigGraph>(options: {
   source: Pick<LiminaPreflightManager, 'ensureWorkspaceValidated'>;
   getGraph: () => Promise<T>;
   providerRun: (profile: AnalysisObserver) => string;
+  canRetry?: () => boolean;
   refresh(): void;
 }): Promise<T> {
   const profile = currentProfile();
@@ -147,7 +148,11 @@ export function loadAnalyzedGraph<T extends PreparedTsconfigGraph>(options: {
   const result =
     options.cache === undefined
       ? analyzeWithoutCache(options.configObservation, analyze)
-      : options.cache.analyze({ analyze, refresh: options.refresh });
+      : options.cache.analyze({
+          analyze,
+          canRetry: options.canRetry,
+          refresh: options.refresh,
+        });
   if (profile === undefined) return result;
   (async () => {
     try {

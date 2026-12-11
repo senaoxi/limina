@@ -343,6 +343,8 @@ export class VueSemanticContext {
                 identity.declarationLoading,
                 identity.fileNames,
                 fileKey,
+                (file, decision) =>
+                  analysisTrace?.declarationLoadingDecision(file, decision),
               ),
         configPath: identity.configPath,
         fileNames: identity.fileNames,

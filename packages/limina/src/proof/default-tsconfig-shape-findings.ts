@@ -1,59 +1,27 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import {
-  isOrdinaryTypecheckConfigPath,
-  resolveReferencePath,
-} from '#core/tsconfig/actions';
 import { toRelativePath } from '#utils/path';
-import { isPlainRecord } from '#utils/values';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { readProofConfig } from './config-reader';
 import {
+  collectReferenceEntries,
+  type ConfigReferenceEntry,
   createProofDiagnosticFinding,
   getProofPackageIdentity,
 } from './finding-utilities';
 import type { ProofFinding } from './findings';
 
-interface ReferenceEntry {
-  configuredPath: string;
-  index: number;
-  resolvedPath: string;
-}
-
-function collectReferenceEntries(
-  configPath: string,
-  references: unknown,
-): ReferenceEntry[] {
-  if (!Array.isArray(references)) {
-    return [];
-  }
-
-  return references.flatMap((reference, index) => {
-    if (!isPlainRecord(reference) || typeof reference.path !== 'string') {
-      return [];
-    }
-
-    return [
-      {
-        configuredPath: reference.path,
-        index,
-        resolvedPath: resolveReferencePath(configPath, reference.path),
-      },
-    ];
-  });
-}
-
 function addInvalidReferenceFinding(options: {
   config: ResolvedLiminaConfig;
   configPath: string;
-  entry: ReferenceEntry;
+  entry: ConfigReferenceEntry;
   findings: ProofFinding[];
   workspaceLookup: WorkspaceLookupIndex;
 }): void {
   const reason =
-    'tsconfig.json is the default IDE/typecheck entry and must not reference declaration build graph configs.';
+    'tsconfig.json is the default IDE/typecheck entry and must reference only source configs inside the activated workspace regions.';
   const detailLines = [
-    'Default tsconfig.json references a non-typecheck config:',
+    'Default tsconfig.json references a config outside activated workspace regions:',
     `  config: ${toRelativePath(options.config.rootDir, options.configPath)}`,
     `  field: references[${options.entry.index}].path`,
     `  reference: ${options.entry.configuredPath}`,
@@ -82,7 +50,8 @@ function addInvalidReferenceFinding(options: {
         options.configPath,
       ),
       reason,
-      title: 'Default tsconfig.json references a non-typecheck config',
+      title:
+        'Default tsconfig.json references a config outside activated workspace regions',
     }),
   );
 }
@@ -102,7 +71,9 @@ function validateDefaultTsconfig(options: {
   const invalidReferences = collectReferenceEntries(
     options.configPath,
     configObject.references,
-  ).filter((entry) => !isOrdinaryTypecheckConfigPath(entry.resolvedPath));
+  ).filter(
+    (entry) => !options.workspaceLookup.isSourceConfigPath(entry.resolvedPath),
+  );
 
   for (const entry of invalidReferences) {
     addInvalidReferenceFinding({ ...options, entry });

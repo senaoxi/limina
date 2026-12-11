@@ -85,14 +85,19 @@ export function projectNativeModuleObligation(
       artifact: { state: 'unknown', reason: 'no-proven-producer' },
     };
   const reference = input.reference;
-  const configId = targetConfig(
-    input.frontier.inspect(target.resolvedFileName).coverage,
-    reference,
-  );
+  const coverage = input.frontier.inspect(target.resolvedFileName).coverage;
+  const configId = targetConfig(coverage, reference);
+  const isGovernedTarget =
+    coverage.members.length > 0 ||
+    (reference?.state === 'observed' &&
+      reference.referenceConfig !== undefined);
   return {
     ...identity,
     targetConfigId: configId,
-    existence: existence(input, absent ?? resolvedImpact(input, target)),
+    existence: existence(
+      input,
+      absent ?? resolvedImpact(input, target, isGovernedTarget),
+    ),
     structure: structure(input, configId, reference),
     artifact: artifact(
       reference?.state === 'observed' ? reference.redirect : undefined,
@@ -130,6 +135,7 @@ function unresolvedImpact(input: ModuleProjection): NativeModuleImpact {
 function resolvedImpact(
   input: ModuleProjection,
   target: ts.ResolvedModuleFull,
+  isGovernedTarget: boolean,
 ): NativeModuleImpact {
   const { premises } = input;
   const impact = evaluateModuleImpact({
@@ -141,6 +147,7 @@ function resolvedImpact(
     sourceIsExternal: premises.sourceIsExternal,
     sourceIsDeclaration: premises.sourceIsDeclaration,
     excludedDocumentation: premises.excludedDocumentation,
+    isGovernedTarget: () => isGovernedTarget,
   });
   if (impact.state !== 'present') return impact;
   if (premises.sourceLoadGap !== undefined)

@@ -134,7 +134,7 @@ export function createMigrationCli(): ReturnType<typeof cac> {
   );
   cli.option(
     '--dry-run',
-    'Show the complete frozen write plan without migration-controlled file writes',
+    'Summarize planned writes without migration-controlled file writes',
   );
   cli
     .command('', 'Migrate TypeScript configs into Limina governance')

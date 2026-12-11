@@ -1,16 +1,8 @@
 import fs, { realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative } from 'pathe';
+import { dirname, join } from 'pathe';
 
 export function slash(p: string): string {
   return p.replaceAll('\\', '/');
-}
-
-/**
-Check whether `child` is inside (or equal to) `parent` using path segments.
-*/
-export function isSubpath(parent: string, child: string): boolean {
-  const related = relative(parent, child);
-  return related === '' || (!related.startsWith('..') && !isAbsolute(related));
 }
 
 const WORKSPACE_ROOT_FILES = ['pnpm-workspace.yaml', 'lerna.json'];
@@ -52,48 +44,6 @@ function isWorkspaceRoot(direction: string): boolean {
   );
 }
 
-const packageRootCache = new Map<string, string | undefined>();
-
-/**
- * Walks `startDir` upward and returns the first directory satisfying `matches`,
- * or `undefined` if the filesystem root is reached without a hit. Every path
- * visited during the walk is recorded in `cache` with the resulting answer, so
- * subsequent queries starting anywhere along that chain are O(1).
- */
-function walkUpWithCache(
-  startDirectory: string,
-  cache: Map<string, string | undefined>,
-  isMatches: (direction: string) => boolean,
-): string | undefined {
-  const resolved = realpathSync(startDirectory);
-  if (cache.has(resolved)) return cache.get(resolved);
-
-  const visited: string[] = [];
-  let direction = resolved;
-  while (true) {
-    // mid-walk cache hit: every dir we've passed shares the cached answer
-    if (cache.has(direction)) {
-      const cached = cache.get(direction);
-      for (const v of visited) cache.set(v, cached);
-      return cached;
-    }
-    visited.push(direction);
-
-    if (isMatches(direction)) {
-      for (const v of visited) cache.set(v, direction);
-      return direction;
-    }
-
-    const parent = dirname(direction);
-    if (parent === direction) {
-      // fs root reached without a match — record "no result" for the whole chain
-      for (const v of visited) cache.set(v, undefined);
-      return undefined;
-    }
-    direction = parent;
-  }
-}
-
 const workspaceRootCache: { value: string | undefined | null } = {
   value: null,
 };
@@ -121,21 +71,4 @@ export function findMonorepoRoot(startDirectory: string): string | undefined {
     }
     direction = parent;
   }
-}
-
-/**
- * Walks up from `startDir` and returns the nearest directory containing a
- * `package.json`, or `undefined` if none is found up to the filesystem root.
- * Results are cached per visited directory.
- */
-export function findNearestPackageRoot(
-  startDirectory: string,
-): string | undefined {
-  return walkUpWithCache(startDirectory, packageRootCache, (direction) =>
-    fs.existsSync(join(direction, 'package.json')),
-  );
-}
-
-export function getProjectRoot(): string {
-  return findNearestPackageRoot(process.cwd()) ?? process.cwd();
 }

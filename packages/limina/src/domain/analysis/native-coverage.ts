@@ -3,10 +3,15 @@
  * selection/solution traversal, before parsing its members. Neither extends
  * inputs nor generated configs become source configs by being read.
  */
-import { publishedCoverageMembers } from './native-coverage-members';
-import { freezeNativeData } from './native-evidence-freeze';
-
-type MemberView = ReturnType<typeof publishedCoverageMembers>;
+import {
+  coverageCandidates,
+  hasVerifiedIdentity,
+} from './native-coverage-members';
+import {
+  freezeNativeData,
+  freezeOwnedNativeData,
+  isPublishedNativeData,
+} from './native-evidence-freeze';
 
 export interface NativeFileIdentity {
   readonly lexicalPath: string;
@@ -76,87 +81,73 @@ export interface NativeCoverage {
   readonly state: 'uncovered' | 'unavailable' | 'unique' | 'ambiguous';
 }
 
-function hasVerifiedIdentity(
-  file: NativeFileIdentity,
-  version: string,
+/**
+Compiler-key membership precedes physical binding validation in every config.
+*/
+export function deriveNativeCoverage(
+  index: SourceConfigCoverageIndex,
+  target: NativeFileIdentity,
+  fileKey: (file: string) => string,
+): NativeCoverage {
+  const { inputVersion, universe } = index;
+  const { universeGaps, candidates } = coverageCandidates(
+    index,
+    target,
+    fileKey,
+  );
+  const isTargetCurrent = hasVerifiedIdentity(target, inputVersion);
+  const gaps = [...universeGaps];
+  if (!isTargetCurrent) gaps.push('target-identity-unavailable');
+  const members: SourceConfigMember[] = [];
+  for (const { config, matches } of candidates) {
+    gaps.push(...config.gaps);
+    const { enumeration } = config;
+    if (enumeration === undefined) continue;
+    if (enumeration.state === 'failed') {
+      if (!hasProvenExclusion(enumeration.impact, target))
+        gaps.push(enumeration.failureId);
+      continue;
+    }
+    if (matches.some((member) => hasConflictingIdentity(member, target)))
+      gaps.push('lexical-identity-conflict');
+    if (
+      isTargetCurrent &&
+      matches.some(
+        (member) =>
+          hasVerifiedIdentity(member, inputVersion) &&
+          !hasConflictingIdentity(member, target),
+      )
+    ) {
+      members.push({
+        configId: enumeration.configId,
+        membershipEvidenceId: enumeration.evidenceId,
+        match: 'lexical',
+      });
+    }
+  }
+  return freezeOwnedNativeData({
+    universeId: universe.id,
+    indexRevision: universe.revision,
+    inputVersion,
+    target: isPublishedNativeData(target) ? target : freezeNativeData(target),
+    members,
+    completeness: gaps.length === 0 ? 'complete' : 'incomplete',
+    gaps,
+    state: gaps.includes('lexical-identity-conflict')
+      ? 'unavailable'
+      : coverageState(members.length, gaps.length === 0),
+  });
+}
+
+function hasProvenExclusion(
+  impact: Extract<SourceConfigEnumeration, { state: 'failed' }>['impact'],
+  target: NativeFileIdentity,
 ): boolean {
   return (
-    file.physical.state === 'verified' && file.physical.inputVersion === version
+    impact.kind === 'proven-exclusion' &&
+    target.physical.state === 'verified' &&
+    impact.excludedCanonicalIds.includes(target.physical.canonicalId)
   );
-}
-
-function enumerationGaps(
-  config: SourceConfigEnumeration,
-  target: NativeFileIdentity,
-): string[] {
-  if (config.state === 'enumerated')
-    return config.complete ? [] : ['member-enumeration-open'];
-  return failedConfigGaps(config, target);
-}
-
-function failedConfigGaps(
-  config: Extract<SourceConfigEnumeration, { state: 'failed' }>,
-  target: NativeFileIdentity,
-) {
-  return config.impact.kind === 'unbounded'
-    ? [config.failureId]
-    : exclusionGaps(
-        config.impact.excludedCanonicalIds,
-        target,
-        config.failureId,
-      );
-}
-
-function exclusionGaps(
-  excluded: readonly string[],
-  target: NativeFileIdentity,
-  failure: string,
-) {
-  if (target.physical.state !== 'verified') return [failure];
-  return excluded.includes(target.physical.canonicalId) ? [] : [failure];
-}
-
-function inspectConfig(
-  config: SourceConfigEnumeration,
-  index: SourceConfigCoverageIndex,
-  view: MemberView,
-) {
-  if (config.state === 'failed') return [];
-  const isComplete =
-    view?.hasCurrentIdentities ??
-    config.members.every((file) =>
-      hasVerifiedIdentity(file, index.inputVersion),
-    );
-  return isComplete ? [] : ['member-identity-unavailable'];
-}
-
-function collectMember(
-  config: SourceConfigEnumeration,
-  target: NativeFileIdentity,
-  version: string,
-  view: MemberView,
-  fileKey: (file: string) => string,
-) {
-  if (config.state !== 'enumerated') return [];
-  const member =
-    view === undefined
-      ? config.members.find(
-          (file) =>
-            fileKey(file.lexicalPath) === fileKey(target.lexicalPath) &&
-            hasVerifiedIdentity(file, version) &&
-            hasVerifiedIdentity(target, version) &&
-            !hasConflictingIdentity(file, target),
-        )
-      : view.compilerMatch(target, fileKey);
-  return member
-    ? [
-        {
-          configId: config.configId,
-          membershipEvidenceId: config.evidenceId,
-          match: 'lexical' as const,
-        },
-      ]
-    : [];
 }
 
 function hasConflictingIdentity(
@@ -170,23 +161,6 @@ function hasConflictingIdentity(
   );
 }
 
-function identityConflictGaps(
-  config: SourceConfigEnumeration,
-  target: NativeFileIdentity,
-  view: MemberView,
-  fileKey: (file: string) => string,
-): string[] {
-  if (config.state !== 'enumerated') return [];
-  const hasConflict =
-    view?.hasConflict(target, fileKey) ??
-    config.members.some(
-      (member) =>
-        fileKey(member.lexicalPath) === fileKey(target.lexicalPath) &&
-        hasConflictingIdentity(member, target),
-    );
-  return hasConflict ? ['lexical-identity-conflict'] : [];
-}
-
 function coverageState(
   count: number,
   isComplete: boolean,
@@ -194,92 +168,4 @@ function coverageState(
   if (count > 1) return 'ambiguous';
   const singleState = (['uncovered', 'unique'] as const)[count]!;
   return isComplete ? singleState : 'unavailable';
-}
-
-function universeGaps(index: SourceConfigCoverageIndex): string[] {
-  const ids = index.universe.sourceConfigIds;
-  const gaps = discoveryGaps(index);
-  if (new Set(ids).size !== ids.length) gaps.push('duplicate-universe-member');
-  return gaps;
-}
-
-function discoveryGaps(index: SourceConfigCoverageIndex): string[] {
-  if (index.universe.inputVersion !== index.inputVersion)
-    return ['universe-input-drift'];
-  return index.universe.discovery === 'closed' ? [] : ['discovery-open'];
-}
-
-function currentConfigurations(
-  index: SourceConfigCoverageIndex,
-  configId: string,
-) {
-  return index.universe.inputVersion === index.inputVersion
-    ? index.configurations.filter(
-        (config) =>
-          config.configId === configId &&
-          config.inputVersion === index.inputVersion,
-      )
-    : [];
-}
-
-/**
-Compiler-key membership precedes physical binding validation in every config.
-*/
-export function deriveNativeCoverage(
-  index: SourceConfigCoverageIndex,
-  target: NativeFileIdentity,
-  fileKey: (file: string) => string,
-): NativeCoverage {
-  const ids = new Set(index.universe.sourceConfigIds).values().toArray();
-  const observations = ids.map((id) =>
-    observeConfig(index, target, id, fileKey),
-  );
-  const gaps = [
-    ...universeGaps(index),
-    ...targetIdentityGaps(target, index.inputVersion),
-    ...observations.flatMap((observation) => observation.gaps),
-  ];
-  const members = observations.flatMap((observation) => observation.members);
-  return freezeNativeData({
-    universeId: index.universe.id,
-    indexRevision: index.universe.revision,
-    inputVersion: index.inputVersion,
-    target,
-    members,
-    completeness: gaps.length === 0 ? 'complete' : 'incomplete',
-    gaps,
-    state: gaps.includes('lexical-identity-conflict')
-      ? 'unavailable'
-      : coverageState(members.length, gaps.length === 0),
-  });
-}
-
-function targetIdentityGaps(
-  target: NativeFileIdentity,
-  version: string,
-): string[] {
-  return hasVerifiedIdentity(target, version)
-    ? []
-    : ['target-identity-unavailable'];
-}
-
-function observeConfig(
-  index: SourceConfigCoverageIndex,
-  target: NativeFileIdentity,
-  id: string,
-  fileKey: (file: string) => string,
-) {
-  const configs = currentConfigurations(index, id);
-  if (configs.length !== 1)
-    return { gaps: [`config-unavailable:${id}`], members: [] };
-  const config = configs[0]!;
-  const view = publishedCoverageMembers(config);
-  return {
-    gaps: [
-      ...inspectConfig(config, index, view),
-      ...enumerationGaps(config, target),
-      ...identityConflictGaps(config, target, view, fileKey),
-    ],
-    members: collectMember(config, target, index.inputVersion, view, fileKey),
-  };
 }

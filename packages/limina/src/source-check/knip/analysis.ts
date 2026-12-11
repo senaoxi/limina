@@ -1,5 +1,6 @@
 import { isNamedWorkspacePackage } from '#core/workspace/actions';
 import type { JSONReport } from 'knip';
+import { joinTaskReads } from '../../core/promise';
 import { runKnipCli } from './cli';
 import { createKnipConfigForSourceAnalysis } from './config';
 import {
@@ -87,12 +88,10 @@ async function runAnalysisGroups(options: {
   include: KnipSourceIssueType[];
   runner: KnipCliRunner;
 }): Promise<JSONReport> {
-  const reports = await Promise.all(
-    options.analysisGroups.map((analysisGroup) =>
-      runAnalysisGroup({ ...options, analysisGroup }),
-    ),
+  const pending = options.analysisGroups.map((analysisGroup) =>
+    runAnalysisGroup({ ...options, analysisGroup }),
   );
-  return mergeKnipReports(reports);
+  return mergeKnipReports(await joinTaskReads(pending));
 }
 
 async function runWithTemporaryConfig(options: {

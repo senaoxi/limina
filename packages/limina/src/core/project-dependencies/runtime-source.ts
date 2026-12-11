@@ -4,7 +4,10 @@ import type {
   ProjectDependencyRequest,
 } from './contracts';
 import { getProjectSemanticCacheIdentity } from './identity';
-import { collectProjectDependencyFile } from './preparation';
+import {
+  collectProjectDependencyFile,
+  prewarmSvelteProjectFiles,
+} from './preparation';
 import {
   lookupSharedNativeContext,
   nativeConfigContextKey,
@@ -47,7 +50,7 @@ export function collectRuntimeProjectDependencies(
     failures: [],
     observations: [],
   };
-  const sharedNativeContext = lookupSharedNativeContext(input) ?? undefined;
+  const shared = lookupSharedNativeContext(input);
   const runtimeFileNames = input.runtimeFileNames ?? input.context.fileNames;
   const request = withDeclarationLoading({
     ...input,
@@ -56,8 +59,8 @@ export function collectRuntimeProjectDependencies(
   });
   const resolver = getSharedRuntimeResolver(request);
   try {
-    const native = resolver?.getNativeContext(sharedNativeContext);
-    if (native !== undefined && sharedNativeContext === undefined)
+    const native = resolver?.getNativeContext(shared?.context);
+    if (native !== undefined && shared === undefined)
       registerNativeConfigContext(request, native);
     const collectFiles = () => {
       const vueIdentity =
@@ -74,6 +77,7 @@ export function collectRuntimeProjectDependencies(
             : request.importAnalysis.restoreVueGraphFacts?.(vueIdentity),
         projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(request),
       };
+      prewarmSvelteProjectFiles(semanticRequest, runtimeFileNames);
       for (const fileName of runtimeFileNames)
         collectProjectDependencyFile({
           collection,
@@ -88,6 +92,8 @@ export function collectRuntimeProjectDependencies(
     }
   } finally {
     resolver?.releaseProgram();
+    if (shared?.isArchived)
+      resolver?.releaseNativeContext((context) => context === shared.context);
   }
   return {
     dependencies: collection.dependencies.map((dependency) => ({

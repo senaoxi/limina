@@ -1,5 +1,8 @@
 import ts from 'typescript';
-import type { ImportRecord } from '../import-analysis/records';
+import {
+  freezeOwnedImportRecord,
+  type ImportRecord,
+} from '../import-analysis/records';
 import {
   collectTypeScriptSourceFileImports,
   getSourceFileKind,
@@ -9,6 +12,7 @@ import {
   potentialAugmentations,
   requestEligibility,
 } from './request-eligibility';
+import { retainSourceSpecifier } from './source-file-literals';
 
 /**
 No options, resolution result, redirect, AST or consumer identity lives here.
@@ -39,6 +43,18 @@ export type FileDependencyFactsReader = (
   text: string,
   sourceFile?: ts.SourceFile,
 ) => FileDependencyFacts;
+
+export function freezeOwnedFileDependencyFacts(
+  facts: FileDependencyFacts,
+): FileDependencyFacts {
+  for (const request of facts.requests) {
+    freezeOwnedImportRecord(request.occurrence);
+    Object.freeze(request);
+  }
+  Object.freeze(facts.requests);
+  Object.freeze(facts.libraries);
+  return Object.freeze(facts);
+}
 
 function attributesOf(
   node: ts.Node | undefined,
@@ -196,6 +212,9 @@ function extractFactsFromNormalizedSourceFile(
       externalModuleOnly: true,
     })),
   );
+  for (const { occurrence } of requests) {
+    occurrence.specifier = retainSourceSpecifier(occurrence.specifier, file);
+  }
   return {
     version: 1,
     compilerVersion: ts.version,
@@ -206,7 +225,9 @@ function extractFactsFromNormalizedSourceFile(
     containsJsx: canContainJsx(file, scriptKind) && hasJsx(file),
     noDefaultLib: file.hasNoDefaultLib,
     requests,
-    libraries: file.libReferenceDirectives.map((item) => item.fileName),
+    libraries: file.libReferenceDirectives.map((item) =>
+      retainSourceSpecifier(item.fileName, file),
+    ),
     jsxRuntime: jsxRuntime(file),
   };
 }

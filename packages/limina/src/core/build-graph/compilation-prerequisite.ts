@@ -25,6 +25,11 @@ export {
   bindExecutionCompilationProjection,
 } from './compilation-projection';
 
+export type CompilationInputs = Pick<
+  NativeEvidenceSnapshot,
+  'contexts' | 'obligations' | 'requests' | 'resolutions' | 'coverage'
+>;
+
 export type CompilationRelation =
   | 'declaration-reference'
   | 'framework-schedule';
@@ -41,7 +46,7 @@ export function shouldUseDeclarationProvider(
   );
 }
 export interface ProjectedCompilationPrerequisite {
-  readonly snapshot: NativeEvidenceSnapshot;
+  readonly snapshot: CompilationInputs;
   readonly obligation: NativeCompilationObligation;
   readonly context: NativeEvidenceContext;
   readonly requests: NativeEvidenceSnapshot['requests'];
@@ -52,7 +57,7 @@ export interface ProjectedCompilationPrerequisite {
   readonly consumption: 'referenced-project' | 'source-input';
 }
 interface ProjectionInput {
-  snapshot: NativeEvidenceSnapshot;
+  snapshot: CompilationInputs;
   obligation: NativeCompilationObligation;
   candidate: CandidateBuildPlan;
 }
@@ -87,7 +92,7 @@ function qualifiedRequests(
     : undefined;
 }
 export function projectCompilationPrerequisite(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
   candidate: CandidateBuildPlan,
 ): ProjectedCompilationPrerequisite | undefined {
@@ -140,7 +145,7 @@ function hasSameTarget(
   ].every(Boolean);
 }
 function targetCoverage(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
 ): NativeCoverage[] {
   const targets = snapshot.resolutions
@@ -171,7 +176,7 @@ function frameworkRelation(
     : 'framework-schedule';
 }
 export function compilationRelationFor(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
   candidate: CandidateBuildPlan,
 ): CompilationRelation | undefined {
@@ -189,7 +194,7 @@ function projectionSource(
 }
 
 function coverageForRequest(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   requestId: string,
   coverage: readonly NativeCoverage[],
 ): NativeCoverage[] {

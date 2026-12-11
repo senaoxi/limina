@@ -50,7 +50,7 @@ function isUnresolvedGovernedSpecifier(
     [
       hasModuleSpecifierQueryOrFragment(specifier),
       isKnownFrameworkVirtualSpecifier(specifier),
-      isExplicitResourceSpecifier(specifier, extensions),
+      isExplicitResourceSpecifier(context, specifier, extensions),
     ].some(Boolean)
   )
     return false;
@@ -61,16 +61,36 @@ function isUnresolvedGovernedSpecifier(
   ].some(Boolean);
 }
 
+function resourceTargetPath(
+  context: ReferenceImportContext,
+  specifier: string,
+): string | null {
+  if (isRelativeOrAbsoluteSpecifier(specifier)) return specifier;
+  if (specifier.startsWith('$lib/')) return specifier.slice('$lib'.length);
+  if (isWorkspacePackageSpecifier(context, specifier)) {
+    const packageName = getPackageRootSpecifier(specifier);
+    if (
+      specifier.length > packageName.length &&
+      specifier[packageName.length] === '/'
+    ) {
+      return specifier.slice(packageName.length);
+    }
+  }
+  return null;
+}
+
 function isExplicitResourceSpecifier(
+  context: ReferenceImportContext,
   specifier: string,
   extensions: readonly string[],
 ): boolean {
+  const target = resourceTargetPath(context, specifier);
+  if (target === null) return false;
   return [
-    isRelativeOrAbsoluteSpecifier(specifier),
-    getPlainSpecifierExtension(specifier) !== null,
-    !isNativeTypeScriptProjectInput(specifier),
+    getPlainSpecifierExtension(target) !== null,
+    !isNativeTypeScriptProjectInput(target),
     ['.astro', '.svelte', '.vue', '.json', ...extensions].every(
-      (extension) => !specifier.toLowerCase().endsWith(extension.toLowerCase()),
+      (extension) => !target.toLowerCase().endsWith(extension.toLowerCase()),
     ),
   ].every(Boolean);
 }

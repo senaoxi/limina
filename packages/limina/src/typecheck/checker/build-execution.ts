@@ -1,7 +1,9 @@
 import type { ResolvedCheckerConfig } from '#config/runner';
 import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
+import type { ExecutionPhaseItemSnapshot } from '../../check-reporting/snapshot';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import { measureTaskProgress } from '../../execution/progress';
+import { createPhaseItemStats } from '../../execution/stats';
 import { TypecheckLogger } from '../../logger';
 import type { LiminaPreflightManager } from '../../preflight';
 import { acquireCrossProcessWriteLease } from '../../utils/mutation/cross-process-lease';
@@ -17,6 +19,8 @@ import {
   collectFailedCheckerTargets,
   createCheckerTargetFlow,
   formatFailedTargetSummaryReport,
+  type MeasuredPhaseInterval,
+  measureUnionDurationMs,
   resolveTypecheckRunner,
   shouldLogCheckReport,
 } from '../runner-shared';
@@ -92,6 +96,9 @@ async function executeBuildTargets(
     options.targets,
   );
   const runner = resolveTypecheckRunner(options.runnerOptions);
+  const phases: ExecutionPhaseItemSnapshot[] = [];
+  const admissionIntervals: MeasuredPhaseInterval[] = [];
+  const deliveryIntervals: MeasuredPhaseInterval[] = [];
   const prerequisites =
     options.targets.length === 0
       ? await proveExecutionPrerequisites(options, admission)
@@ -99,6 +106,10 @@ async function executeBuildTargets(
           options.runnerOptions.progress,
           'check build prerequisites',
           () => proveExecutionPrerequisites(options, admission),
+          undefined,
+          (phase) => {
+            phases.push(phase);
+          },
         );
   const taskFlow = createCheckerTargetFlow({
     flow: options.runnerOptions.flow,
@@ -128,16 +139,20 @@ async function executeBuildTargets(
         const result = await executeAuthorizedBuild(
           {
             ...options,
+            onAdmissionInterval: (interval) => {
+              admissionIntervals.push(interval);
+            },
             preparation: prerequisites.preparations.get(target),
             progress,
           },
           admission,
           target,
         );
-        if (result.status === 0 && options.watch !== true)
-          deliveries.set(
-            target.id,
-            await measureTaskProgress(
+        if (result.status === 0 && options.watch !== true) {
+          const deliveryStartedAt = performance.now();
+          let hasDeliveryFailed = false;
+          try {
+            const delivery = await measureTaskProgress(
               progress,
               'publish build declarations',
               () =>
@@ -152,8 +167,20 @@ async function executeBuildTargets(
                   target,
                 ),
               isDeclarationDeliveryComplete,
-            ),
-          );
+            );
+            hasDeliveryFailed = !isDeclarationDeliveryComplete(delivery);
+            deliveries.set(target.id, delivery);
+          } catch (error) {
+            hasDeliveryFailed = true;
+            throw error;
+          } finally {
+            deliveryIntervals.push({
+              completedAt: performance.now(),
+              failed: hasDeliveryFailed,
+              startedAt: deliveryStartedAt,
+            });
+          }
+        }
         return result;
       },
       config: options.config,
@@ -163,11 +190,34 @@ async function executeBuildTargets(
       watch: options.watch,
     },
   );
+  if (admissionIntervals.length > 0) {
+    phases.push(
+      createPhaseItemStats({
+        durationMs: measureUnionDurationMs(admissionIntervals),
+        name: 'verify build inputs',
+        status: admissionIntervals.some((interval) => interval.failed)
+          ? 'failed'
+          : 'passed',
+      }),
+    );
+  }
+  if (deliveryIntervals.length > 0) {
+    phases.push(
+      createPhaseItemStats({
+        durationMs: measureUnionDurationMs(deliveryIntervals),
+        name: 'publish build declarations',
+        status: deliveryIntervals.some((interval) => interval.failed)
+          ? 'failed'
+          : 'passed',
+      }),
+    );
+  }
   return summarizeBuildExecution({
     admission,
     targets: options.targets,
     completions,
     deliveries,
+    phases,
   });
 }
 function isDeclarationDeliveryComplete(
@@ -183,6 +233,7 @@ function summarizeBuildExecution(input: {
     CheckerTargetId,
     Awaited<ReturnType<typeof copySuccessfulBuildTarget>>
   >;
+  phases: readonly ExecutionPhaseItemSnapshot[];
 }): CheckerBuildExecutionResult {
   const { completions, deliveries, admission } = input;
   const results = completions.filter(
@@ -226,6 +277,7 @@ function summarizeBuildExecution(input: {
       failedResults.length === 0 &&
       refused.length === 0 &&
       copyErrors.length === 0,
+    phases: input.phases,
     results,
     targetOutcomes: [
       ...createTargetOutcomes({ results, targets: input.targets }),

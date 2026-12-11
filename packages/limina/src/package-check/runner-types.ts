@@ -80,13 +80,3 @@ export interface RunPackageCheckEntryOptions {
   progressItem?: TaskProgressItem;
   rawEntry: PackageEntry;
 }
-
-export interface ToolCheckContext {
-  flow?: LiminaFlowReporter;
-  flowDepth?: number;
-  issueSink?: LiminaCheckIssue[];
-  label: string;
-  packageManifestPath: string;
-  packageName?: string;
-  rootDir: string;
-}

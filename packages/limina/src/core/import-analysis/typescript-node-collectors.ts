@@ -44,7 +44,7 @@ function isNamedBindingOnlyClause(
   );
 }
 
-function getImportKind(
+export function getImportDeclarationKind(
   node: ts.ImportDeclaration,
   tsModule: typeof ts,
 ): ImportRecordKind {
@@ -52,6 +52,28 @@ function getImportKind(
   return clause === undefined
     ? 'static'
     : getImportClauseKind(clause, tsModule);
+}
+
+function hasOnlyTypeExportElements(
+  bindings: ts.NamedExportBindings,
+  tsModule: typeof ts,
+): boolean {
+  return (
+    tsModule.isNamedExports(bindings) &&
+    bindings.elements.length > 0 &&
+    bindings.elements.every((element) => element.isTypeOnly)
+  );
+}
+
+export function getExportDeclarationKind(
+  node: ts.ExportDeclaration,
+  tsModule: typeof ts,
+): ImportRecordKind {
+  if (node.isTypeOnly) return 'export-type';
+  return node.exportClause !== undefined &&
+    hasOnlyTypeExportElements(node.exportClause, tsModule)
+    ? 'export-type'
+    : 'export';
 }
 
 function getImportClauseKind(
@@ -81,7 +103,7 @@ function collectImportDeclaration(
   if (!tsModule.isImportDeclaration(node)) return;
   addNodeSpecifier({
     add,
-    kind: getImportKind(node, tsModule),
+    kind: getImportDeclarationKind(node, tsModule),
     node: node.moduleSpecifier,
     tsModule,
   });
@@ -95,7 +117,7 @@ function collectExportDeclaration(
   if (!tsModule.isExportDeclaration(node)) return;
   addNodeSpecifier({
     add,
-    kind: 'export',
+    kind: getExportDeclarationKind(node, tsModule),
     node: node.moduleSpecifier,
     tsModule,
   });

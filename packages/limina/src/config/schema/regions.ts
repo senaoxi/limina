@@ -178,7 +178,7 @@ function isInvalidExactTsconfigPath(value: unknown): boolean {
   return (
     typeof value === 'string' &&
     (/[*?{}]/u.test(value) ||
-      !/(?:^|[\\/])tsconfig(?:\.[^\\/]+)?\.json$/u.test(value))
+      !/(?:^|[\\/])tsconfig(?:\.[^.\\/]+)*\.json$/u.test(value))
   );
 }
 function validateExactTsconfigSelectors(options: {

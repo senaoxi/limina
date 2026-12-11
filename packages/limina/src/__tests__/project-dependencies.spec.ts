@@ -11,10 +11,8 @@ import {
   projectDependencyCreatesSourceEdge,
   type ProjectDependencyPreparation,
   type ProjectSemanticContext,
-  withProjectDependencyReplay,
 } from '#core/project-dependencies/runner';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -33,10 +31,31 @@ import {
   createWorkspaceSourceBoundaryFromProjects,
 } from '../core/typescript-semantic';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
-import { createFixturePathResolver, toPortablePath } from './helpers/path';
+import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
-const temporaryRoots: string[] = [];
+const cleanups: (() => void | Promise<void>)[] = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) {
+    await cleanup();
+  }
+});
+
+async function createFixture(files: Record<string, string>) {
+  const fixture = await createSemanticRepairFixture(files);
+  cleanups.push(fixture.cleanup);
+  return fixture;
+}
+
+function trackImportAnalysis<Analysis extends ImportAnalysisContext>(
+  analysis: Analysis,
+): Analysis {
+  cleanups.push(() => {
+    analysis.dispose?.();
+  });
+  return analysis;
+}
 
 function createRecord(filePath: string, specifier: string): ImportRecord {
   return {
@@ -179,43 +198,125 @@ function withPreparedFact(fact: PreparedDependencyFact): {
   const resolveOxcImport = vi.fn(() => {
     throw new Error('locked framework facts must not use Oxc rescue');
   });
+  const context = trackImportAnalysis({
+    ...base,
+    collectCheckerSupportInputs: () =>
+      fact.target === null
+        ? []
+        : [{ filePath: fact.target.resolvedFileName, records: [] }],
+    collectCheckerTypeEnvironmentEntries: () => [],
+    prepareCheckerSemanticDependencies: vi.fn(() => ({
+      directSourceRecords: [],
+      facts: [fact],
+      kind: 'supported' as const,
+      unmapped: [],
+    })),
+    resolveCheckerImportEvidence,
+    resolveOxcImport,
+  });
   return {
-    context: {
-      ...base,
-      collectCheckerSupportInputs: () =>
-        fact.target === null
-          ? []
-          : [{ filePath: fact.target.resolvedFileName, records: [] }],
-      collectCheckerTypeEnvironmentEntries: () => [],
-      prepareCheckerSemanticDependencies: vi.fn(() => ({
-        directSourceRecords: [],
-        facts: [fact],
-        kind: 'supported' as const,
-        unmapped: [],
-      })),
-      resolveCheckerImportEvidence,
-      resolveOxcImport,
-    },
+    context,
     resolveCheckerImportEvidence,
     resolveOxcImport,
   };
 }
 
-afterEach(async () => {
-  await Promise.all(
-    temporaryRoots
-      .splice(0)
-      .map((rootDirectory) =>
-        rm(rootDirectory, { force: true, recursive: true }),
-      ),
-  );
-});
+async function setupTypeScriptFixture(
+  files: Record<string, string>,
+  entryFile = 'index.ts',
+) {
+  const fixture = await createFixture(files);
+  const sourceFile = fixture.path(entryFile);
+  const context = createSemanticContext({
+    family: 'typescript',
+    fileName: sourceFile,
+    rootDir: fixture.root,
+  });
+  const importAnalysis = trackImportAnalysis(createImportAnalysisContext());
+  return {
+    caches: createProjectDependencyCaches(),
+    context,
+    fixture,
+    importAnalysis,
+    sourceFile,
+  };
+}
+
+function collectVueFact(options: {
+  caches?: ReturnType<typeof createProjectDependencyCaches>;
+  fact: PreparedDependencyFact;
+  fileName: string;
+  rootDirectory: string;
+}) {
+  const analysis = withPreparedFact(options.fact);
+  const request = {
+    ...(options.caches && { caches: options.caches }),
+    context: createSemanticContext({
+      family: 'vue',
+      fileName: options.fileName,
+      rootDir: options.rootDirectory,
+    }),
+    importAnalysis: analysis.context,
+  };
+  return {
+    analysis,
+    collection: collectProjectDependencies(request),
+    request,
+  };
+}
+
+function expectNoFallbackResolution(
+  analysis: ReturnType<typeof withPreparedFact>,
+): void {
+  expect(analysis.resolveCheckerImportEvidence).not.toHaveBeenCalled();
+  expect(analysis.resolveOxcImport).not.toHaveBeenCalled();
+}
+
+function extractImportLiteralRecord(source: ts.SourceFile, specifier: string) {
+  const statement = source.statements[0] as ts.ImportDeclaration;
+  const literal = statement.moduleSpecifier as ts.StringLiteral;
+  const record: ImportRecord = {
+    ...createRecord(source.fileName, specifier),
+    locator: {
+      occurrence: 0,
+      sourceStart: literal.getStart(source),
+      sourceEnd: literal.getEnd(),
+    },
+  };
+  return { literal, record };
+}
+
+function collectSinglePreparedFact(options: {
+  fact: PreparedDependencyFact;
+  fileName: string;
+  importAnalysis: ImportAnalysisContext;
+  rootDirectory: string;
+}): ProjectDependencyCollection {
+  const collection: ProjectDependencyCollection = {
+    dependencies: [],
+    failures: [],
+    observations: [],
+  };
+  collectPreparedProjectDependencyFact({
+    collection,
+    fact: options.fact,
+    request: {
+      context: createSemanticContext({
+        family: 'vue',
+        fileName: options.fileName,
+        rootDir: options.rootDirectory,
+      }),
+      importAnalysis: options.importAnalysis,
+    },
+  });
+  return collection;
+}
 
 describe('project dependency authority', () => {
   it.each(['astro', 'svelte'] as const)(
     'restores the physical TypeScript companion under %s authority',
     async (family) => {
-      const fixture = await createSemanticRepairFixture({
+      const fixture = await createFixture({
         'tsconfig.json': '{"files":["companion.ts","target.ts"]}',
         'companion.ts': 'import { value } from "./target"; export { value };',
         'target.ts': 'export const value = 1;',
@@ -251,40 +352,37 @@ describe('project dependency authority', () => {
           importAnalysis.dispose?.();
         }
       };
-      try {
-        const seed = new NativeAnalysisCache('fixture', undefined, 'config');
-        const original = collect(seed);
-        const prior = seed.snapshot();
-        const warm = new NativeAnalysisCache('fixture', prior, 'config');
-        const restored = collect(warm);
-        expect(warm.metrics.restoredContexts).toBe(1);
-        const records = Object.values(prior.contexts);
-        expect(records).toHaveLength(1);
-        expect(new Set(records[0]?.native?.inventory.members)).toEqual(
-          new Set([companion, target]),
-        );
-        expect(restored.failures.map((item) => item.stage)).toEqual(
-          original.failures.map((item) => item.stage),
-        );
-        expect(
-          restored.dependencies.map((item) => item.resolvedFilePath),
-        ).toEqual(original.dependencies.map((item) => item.resolvedFilePath));
 
-        context.virtualFiles = new Map([[context.configPath, '{}']]);
-        const overlay = new NativeAnalysisCache('fixture', prior, 'config');
-        collect(overlay);
-        expect(overlay.metrics.restoredContexts ?? 0).toBe(0);
-        expect(overlay.metrics[`fallback-${family}`]).toBeGreaterThan(0);
+      const seed = new NativeAnalysisCache('fixture', undefined, 'config');
+      const original = collect(seed);
+      const prior = seed.snapshot();
+      const warm = new NativeAnalysisCache('fixture', prior, 'config');
+      const restored = collect(warm);
+      expect(warm.metrics.restoredContexts).toBe(1);
+      const records = Object.values(prior.contexts);
+      expect(records).toHaveLength(1);
+      expect(new Set(records[0]?.native?.inventory.members)).toEqual(
+        new Set([companion, target]),
+      );
+      expect(restored.failures.map((item) => item.stage)).toEqual(
+        original.failures.map((item) => item.stage),
+      );
+      expect(
+        restored.dependencies.map((item) => item.resolvedFilePath),
+      ).toEqual(original.dependencies.map((item) => item.resolvedFilePath));
 
-        delete context.virtualFiles;
-        await writeFile(companion, 'export const changed = true;');
-        const changed = new NativeAnalysisCache('fixture', prior, 'config');
-        collect(changed);
-        expect(changed.metrics.restoredContexts ?? 0).toBe(0);
-        expect(changed.metrics.semanticPrograms).toBe(1);
-      } finally {
-        await fixture.cleanup();
-      }
+      context.virtualFiles = new Map([[context.configPath, '{}']]);
+      const overlay = new NativeAnalysisCache('fixture', prior, 'config');
+      collect(overlay);
+      expect(overlay.metrics.restoredContexts ?? 0).toBe(0);
+      expect(overlay.metrics[`fallback-${family}`]).toBeGreaterThan(0);
+
+      delete context.virtualFiles;
+      await writeFile(companion, 'export const changed = true;');
+      const changed = new NativeAnalysisCache('fixture', prior, 'config');
+      collect(changed);
+      expect(changed.metrics.restoredContexts ?? 0).toBe(0);
+      expect(changed.metrics.semanticPrograms).toBe(1);
     },
   );
 
@@ -300,32 +398,25 @@ describe('project dependency authority', () => {
         state === 'missing'
           ? undefined
           : { ...fact.compilationObligation!, state };
-      const analysis = withPreparedFact(fact);
-      try {
-        const collection = collectProjectDependencies({
-          context: createSemanticContext({
-            family: 'vue',
-            fileName: file('App.vue'),
-            rootDir: file(),
-          }),
-          importAnalysis: analysis.context,
-        });
-        if (state === 'absent') {
-          expect(collection.failures).toEqual([]);
-          expect(collection.dependencies).toMatchObject([
-            { referenceRequirement: null },
-          ]);
-        } else {
-          expect(collection.dependencies).toEqual([]);
-          expect(collection.failures).toMatchObject([
-            { decision: { state: 'pending', need: 'compilation-obligation' } },
-          ]);
-        }
-      } finally {
-        analysis.context.dispose?.();
+      const { collection } = collectVueFact({
+        fact,
+        fileName: file('App.vue'),
+        rootDirectory: file(),
+      });
+      if (state === 'absent') {
+        expect(collection.failures).toEqual([]);
+        expect(collection.dependencies).toMatchObject([
+          { referenceRequirement: null },
+        ]);
+      } else {
+        expect(collection.dependencies).toEqual([]);
+        expect(collection.failures).toMatchObject([
+          { decision: { state: 'pending', need: 'compilation-obligation' } },
+        ]);
       }
     },
   );
+
   it('keeps the first closure fact per occurrence within each Vue collection', () => {
     const fixturePath = createFixturePathResolver('/workspace/vue-occurrences');
     const sourceFile = fixturePath('App.vue');
@@ -344,70 +435,54 @@ describe('project dependency authority', () => {
         createFact({ record: second, target: distinct }),
       ];
       const prepared = withPreparedFact(facts[0]!);
-      const context = createSemanticContext({
-        family: 'vue',
-        fileName: sourceFile,
-        rootDir: fixturePath(),
+      const collection = collectProjectDependencies({
+        context: createSemanticContext({
+          family: 'vue',
+          fileName: sourceFile,
+          rootDir: fixturePath(),
+        }),
+        importAnalysis: {
+          ...prepared.context,
+          prepareCheckerSemanticDependencies: () => ({
+            directSourceRecords: [],
+            facts,
+            kind: 'supported',
+            unmapped: [],
+          }),
+        },
       });
-      try {
-        const collection = collectProjectDependencies({
-          context,
-          importAnalysis: {
-            ...prepared.context,
-            prepareCheckerSemanticDependencies: () => ({
-              directSourceRecords: [],
-              facts,
-              kind: 'supported',
-              unmapped: [],
-            }),
-          },
-        });
-        expect(collection.failures).toEqual([]);
-        expect(collection.dependencies).toHaveLength(3);
-        expect(
-          collection.declarationClosure?.links.map((link) => link.target),
-        ).toEqual([
-          target.resolvedFileName,
-          target.resolvedFileName,
-          distinct.resolvedFileName,
-        ]);
-        expect(
-          collection.declarationClosure?.requirements.map((entry) => ({
-            target: entry.requirement.targetFileName,
-            occurrence: entry.occurrence.locator.occurrence,
-          })),
-        ).toEqual([
-          { target: target.resolvedFileName, occurrence: 0 },
-          { target: distinct.resolvedFileName, occurrence: 1 },
-        ]);
-        expect(prepared.resolveCheckerImportEvidence).not.toHaveBeenCalled();
-      } finally {
-        prepared.context.dispose?.();
-      }
+      expect(collection.failures).toEqual([]);
+      expect(collection.dependencies).toHaveLength(3);
+      expect(
+        collection.declarationClosure?.links.map((link) => link.target),
+      ).toEqual([
+        target.resolvedFileName,
+        target.resolvedFileName,
+        distinct.resolvedFileName,
+      ]);
+      expect(
+        collection.declarationClosure?.requirements.map((entry) => ({
+          target: entry.requirement.targetFileName,
+          occurrence: entry.occurrence.locator.occurrence,
+        })),
+      ).toEqual([
+        { target: target.resolvedFileName, occurrence: 0 },
+        { target: distinct.resolvedFileName, occurrence: 1 },
+      ]);
+      expect(prepared.resolveCheckerImportEvidence).not.toHaveBeenCalled();
     }
   });
 
   it('uses runtime source resolution without creating Native compilation obligations', async () => {
-    const temporaryRoot = await mkdtemp(
-      path.join(tmpdir(), 'limina-project-deps-'),
-    );
-    temporaryRoots.push(temporaryRoot);
-    const fixturePath = createFixturePathResolver(temporaryRoot);
-    const rootDirectory = fixturePath();
-    const sourceFile = fixturePath('index.ts');
-    const targetFile = fixturePath('target.ts');
-    await writeFile(sourceFile, "import './target';\n", 'utf8');
-    await writeFile(targetFile, 'export const target = true;\n', 'utf8');
-    const base = createImportAnalysisContext();
-    const resolveOxcImport = vi.fn(base.resolveOxcImport);
+    const { context, fixture, importAnalysis } = await setupTypeScriptFixture({
+      'index.ts': "import './target';\n",
+      'target.ts': 'export const target = true;\n',
+    });
+    const resolveOxcImport = vi.fn(importAnalysis.resolveOxcImport);
 
     const collection = collectRuntimeProjectDependencies({
-      context: createSemanticContext({
-        family: 'typescript',
-        fileName: sourceFile,
-        rootDir: rootDirectory,
-      }),
-      importAnalysis: { ...base, resolveOxcImport },
+      context,
+      importAnalysis: { ...importAnalysis, resolveOxcImport },
     });
 
     expect(collection.failures).toEqual([]);
@@ -415,7 +490,7 @@ describe('project dependency authority', () => {
       {
         importRecord: { specifier: './target' },
         provenance: 'direct-source',
-        resolvedFilePath: targetFile,
+        resolvedFilePath: fixture.path('target.ts'),
         targetKind: 'source',
         typeEvidence: undefined,
         referenceRequirement: null,
@@ -428,101 +503,85 @@ describe('project dependency authority', () => {
   });
 
   it('isolates runtime syntax across physical text changes, virtual inputs, and callers', async () => {
-    const fixture = await createSemanticRepairFixture({
+    const {
+      caches,
+      context,
+      fixture,
+      importAnalysis,
+      sourceFile: source,
+    } = await setupTypeScriptFixture({
       'index.ts': "import './first';\n",
       'first.ts': 'export {};',
       'second.ts': 'export {};',
       'overlay.ts': 'export {};',
     });
-    const source = fixture.path('index.ts');
-    const caches = createProjectDependencyCaches();
-    const importAnalysis = createImportAnalysisContext();
-    const context = createSemanticContext({
-      family: 'typescript',
-      fileName: source,
-      rootDir: fixture.root,
-    });
     const collect = (
-      config: string,
+      configName: string,
       virtualFiles?: ReadonlyMap<string, string>,
     ) =>
       collectRuntimeProjectDependencies({
         caches,
-        context: { ...context, configPath: fixture.path(config), virtualFiles },
+        context: {
+          ...context,
+          configPath: fixture.path(configName),
+          virtualFiles,
+        },
         importAnalysis,
       });
-    try {
-      const first = collect('first.json');
-      expect(first.dependencies).toMatchObject([
-        { importRecord: { specifier: './first', locator: { sourceStart: 7 } } },
-      ]);
-      first.dependencies[0]!.importRecord.locator.sourceStart = -1;
-      expect(collect('other.json').dependencies).toMatchObject([
-        { importRecord: { specifier: './first', locator: { sourceStart: 7 } } },
-      ]);
 
-      const overlay = collect(
-        'overlay.json',
-        new Map([[source, "import './overlay';\n"]]),
-      );
-      expect(overlay.dependencies).toMatchObject([
-        { resolvedFilePath: fixture.path('overlay.ts') },
-      ]);
+    const first = collect('first.json');
+    expect(first.dependencies).toMatchObject([
+      { importRecord: { specifier: './first', locator: { sourceStart: 7 } } },
+    ]);
+    first.dependencies[0]!.importRecord.locator.sourceStart = -1;
+    expect(collect('other.json').dependencies).toMatchObject([
+      { importRecord: { specifier: './first', locator: { sourceStart: 7 } } },
+    ]);
 
-      await writeFile(source, "\nimport './second';\n");
-      expect(collect('updated.json').dependencies).toMatchObject([
-        { importRecord: { specifier: './second', line: 2 } },
-      ]);
-    } finally {
-      importAnalysis.dispose?.();
-      await fixture.cleanup();
-    }
+    const overlay = collect(
+      'overlay.json',
+      new Map([[source, "import './overlay';\n"]]),
+    );
+    expect(overlay.dependencies).toMatchObject([
+      { resolvedFilePath: fixture.path('overlay.ts') },
+    ]);
+
+    await writeFile(source, "\nimport './second';\n");
+    expect(collect('updated.json').dependencies).toMatchObject([
+      { importRecord: { specifier: './second', line: 2 } },
+    ]);
   });
 
   it('uses the admitted triple-slash path target without module reinterpretation', async () => {
-    const temporaryRoot = await mkdtemp(
-      path.join(tmpdir(), 'limina-project-deps-triple-'),
-    );
-    temporaryRoots.push(temporaryRoot);
-    const fixturePath = createFixturePathResolver(temporaryRoot);
-    const rootDirectory = fixturePath();
-    const sourceFile = fixturePath('index.ts');
-    const targetFile = fixturePath('env.d.ts');
-    await writeFile(
-      sourceFile,
-      '/// <reference path="./env.d.ts" />\nexport {};\n',
-      'utf8',
-    );
-    await writeFile(targetFile, 'declare const environment: true;\n', 'utf8');
-    const base = createImportAnalysisContext();
+    const {
+      context,
+      fixture,
+      importAnalysis: base,
+    } = await setupTypeScriptFixture({
+      'index.ts': '/// <reference path="./env.d.ts" />\nexport {};\n',
+      'env.d.ts': 'declare const environment: true;\n',
+    });
     const channels: string[] = [];
     const importAnalysis = {
       ...base,
       resolveCheckerImportEvidence: vi.fn(
         (
-          ...arguments_: Parameters<
+          ...callArguments: Parameters<
             ImportAnalysisContext['resolveCheckerImportEvidence']
           >
         ) => {
-          const record = arguments_[0];
-          const context = arguments_[3];
-          const semanticContext = Array.isArray(context)
+          const record = callArguments[0];
+          const resolverContext = callArguments[3];
+          const semanticContext = Array.isArray(resolverContext)
             ? undefined
-            : context?.typeScriptSemanticContext;
+            : resolverContext?.typeScriptSemanticContext;
           channels.push(semanticContext!.resolveImportRecord(record).channel);
-          return base.resolveCheckerImportEvidence(...arguments_);
+          return base.resolveCheckerImportEvidence(...callArguments);
         },
       ),
     } satisfies ImportAnalysisContext;
 
-    const collection = collectProjectDependencies({
-      context: createSemanticContext({
-        family: 'typescript',
-        fileName: sourceFile,
-        rootDir: rootDirectory,
-      }),
-      importAnalysis,
-    });
+    const collection = collectProjectDependencies({ context, importAnalysis });
 
     expect(collection.failures).toEqual([]);
     expect(collection.dependencies).toMatchObject([
@@ -530,7 +589,7 @@ describe('project dependency authority', () => {
         importRecord: { kind: 'triple-slash-path' },
         provenance: 'direct-source',
         resolutionMode: 'default',
-        resolvedFilePath: targetFile,
+        resolvedFilePath: fixture.path('env.d.ts'),
         targetKind: 'declaration',
       },
     ]);
@@ -538,116 +597,66 @@ describe('project dependency authority', () => {
   });
 
   it('uses occurrence-specific NodeNext modes in locked dependency collection', async () => {
-    const temporaryDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-project-deps-nodenext-'),
-    );
-    const temporaryRoot = await realpath(temporaryDirectory);
-    temporaryRoots.push(temporaryRoot);
-    const fixturePath = createFixturePathResolver(temporaryRoot);
-    const rootDirectory = fixturePath();
-    const sourceFile = fixturePath('index.mts');
-    await mkdir(fixturePath('node_modules/dual'), { recursive: true });
-    await writeFile(
-      sourceFile,
-      [
-        "import imported from 'dual';",
-        "import required = require('dual');",
-        'void imported;',
-        'void required;',
-        '',
-      ].join('\n'),
-      'utf8',
-    );
-    await writeFile(
-      fixturePath('node_modules/dual/package.json'),
-      JSON.stringify({
-        exports: {
-          '.': {
-            import: { default: './import.js', types: './import.d.mts' },
-            require: { default: './require.cjs', types: './require.d.cts' },
+    const { context, fixture, importAnalysis } = await setupTypeScriptFixture(
+      {
+        'index.mts': [
+          "import imported from 'dual';",
+          "import required = require('dual');",
+          'void imported;',
+          'void required;',
+          '',
+        ].join('\n'),
+        'node_modules/dual/package.json': JSON.stringify({
+          exports: {
+            '.': {
+              import: { default: './import.js', types: './import.d.mts' },
+              require: { default: './require.cjs', types: './require.d.cts' },
+            },
           },
-        },
-        name: 'dual',
-        type: 'module',
-        version: '1.0.0',
-      }),
-      'utf8',
+          name: 'dual',
+          type: 'module',
+          version: '1.0.0',
+        }),
+        'node_modules/dual/import.d.mts':
+          'declare const value: "import"; export default value;\n',
+        'node_modules/dual/import.js': 'export default "import";\n',
+        'node_modules/dual/require.d.cts':
+          'declare const value: "require"; export = value;\n',
+        'node_modules/dual/require.cjs': 'module.exports = "require";\n',
+      },
+      'index.mts',
     );
-    await writeFile(
-      fixturePath('node_modules/dual/import.d.mts'),
-      'declare const value: "import"; export default value;\n',
-      'utf8',
-    );
-    await writeFile(
-      fixturePath('node_modules/dual/import.js'),
-      'export default "import";\n',
-      'utf8',
-    );
-    await writeFile(
-      fixturePath('node_modules/dual/require.d.cts'),
-      'declare const value: "require"; export = value;\n',
-      'utf8',
-    );
-    await writeFile(
-      fixturePath('node_modules/dual/require.cjs'),
-      'module.exports = "require";\n',
-      'utf8',
-    );
-    const context = createSemanticContext({
-      family: 'typescript',
-      fileName: sourceFile,
-      rootDir: rootDirectory,
-    });
     context.compilerOptions = {
       module: ts.ModuleKind.NodeNext,
       moduleResolution: ts.ModuleResolutionKind.NodeNext,
       target: ts.ScriptTarget.ES2023,
     };
 
-    const collection = collectProjectDependencies({
-      context,
-      importAnalysis: createImportAnalysisContext(),
-    });
+    const collection = collectProjectDependencies({ context, importAnalysis });
 
     expect(collection.failures).toEqual([]);
     expect(collection.dependencies).toMatchObject([
       {
         importRecord: { kind: 'static', specifier: 'dual' },
         resolutionMode: 'import',
-        resolvedFilePath: toPortablePath(
-          fixturePath('node_modules/dual/import.d.mts'),
-        ),
+        resolvedFilePath: fixture.path('node_modules/dual/import.d.mts'),
       },
       {
         importRecord: { kind: 'import-equals', specifier: 'dual' },
         resolutionMode: 'require',
-        resolvedFilePath: toPortablePath(
-          fixturePath('node_modules/dual/require.d.cts'),
-        ),
+        resolvedFilePath: fixture.path('node_modules/dual/require.d.cts'),
       },
     ]);
   });
 
   it('isolates admission-sensitive snapshots and does not rescue checker misses with workspace exports', async () => {
-    const temporaryDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-project-deps-cache-'),
-    );
-    const temporaryRoot = await realpath(temporaryDirectory);
-    temporaryRoots.push(temporaryRoot);
-    const fixturePath = createFixturePathResolver(temporaryRoot);
-    const sourceFile = fixturePath('index.ts');
-    const firstTarget = fixturePath('first.d.ts');
-    const secondTarget = fixturePath('second.d.ts');
-    await writeFile(sourceFile, "import 'workspace-package';\n", 'utf8');
-    await writeFile(firstTarget, 'export declare const first: true;\n');
-    await writeFile(secondTarget, 'export declare const second: true;\n');
-    const caches = createProjectDependencyCaches();
-    const context = createSemanticContext({
-      family: 'typescript',
-      fileName: sourceFile,
-      rootDir: temporaryRoot,
-    });
-    const importAnalysis = createImportAnalysisContext();
+    const { caches, context, fixture, importAnalysis, sourceFile } =
+      await setupTypeScriptFixture({
+        'index.ts': "import 'workspace-package';\n",
+        'first.d.ts': 'export declare const first: true;\n',
+        'second.d.ts': 'export declare const second: true;\n',
+      });
+    const secondTarget = fixture.path('second.d.ts');
 
     const first = collectProjectDependencies({
       caches,
@@ -698,7 +707,17 @@ describe('project dependency authority', () => {
     expect(first.observations).toMatchObject([{ kind: 'missing' }]);
   });
 
-  it.each([
+  const ambientTypeEvidence = {
+    kind: 'ambient' as const,
+    modulePattern: 'dep',
+    declarationFilePaths: ['/virtual/env.d.ts'],
+  };
+  it.each<{
+    evidence: PreparedDependencyFact['typeEvidence'];
+    membership: PreparedDependencyFact['compilerMembership'];
+    need: string | undefined;
+    requirement: string | null | undefined;
+  }>([
     {
       evidence: undefined,
       membership: undefined,
@@ -706,38 +725,26 @@ describe('project dependency authority', () => {
       need: 'type-evidence',
     },
     {
-      evidence: { kind: 'missing' as const },
+      evidence: { kind: 'missing' },
       membership: undefined,
       requirement: 'source-semantic',
       need: undefined,
     },
     {
-      evidence: {
-        kind: 'ambient' as const,
-        modulePattern: 'dep',
-        declarationFilePaths: ['/virtual/env.d.ts'],
-      },
+      evidence: ambientTypeEvidence,
       membership: undefined,
       requirement: undefined,
       need: 'compiler-membership',
     },
     {
-      evidence: {
-        kind: 'ambient' as const,
-        modulePattern: 'dep',
-        declarationFilePaths: ['/virtual/env.d.ts'],
-      },
-      membership: 'covered' as const,
+      evidence: ambientTypeEvidence,
+      membership: 'covered',
       requirement: null,
       need: undefined,
     },
     {
-      evidence: {
-        kind: 'ambient' as const,
-        modulePattern: 'dep',
-        declarationFilePaths: ['/virtual/env.d.ts'],
-      },
-      membership: 'not-covered' as const,
+      evidence: ambientTypeEvidence,
+      membership: 'not-covered',
       requirement: 'compiler-membership',
       need: undefined,
     },
@@ -752,14 +759,10 @@ describe('project dependency authority', () => {
       });
       fact.typeEvidence = evidence;
       fact.compilerMembership = membership;
-      const analysis = withPreparedFact(fact);
-      const collection = collectProjectDependencies({
-        context: createSemanticContext({
-          family: 'vue',
-          fileName: source,
-          rootDir: '/virtual/decision',
-        }),
-        importAnalysis: analysis.context,
+      const { collection } = collectVueFact({
+        fact,
+        fileName: source,
+        rootDirectory: '/virtual/decision',
       });
       expect(collection.failures).toEqual([]);
       expect(collection.dependencies[0]?.referenceRequirement).toEqual({
@@ -767,13 +770,11 @@ describe('project dependency authority', () => {
         targetFileName: target,
       });
       expect(collection.dependencies[0]?.resolvedFilePath).toBe(target);
-      analysis.context.dispose?.();
     },
   );
 
   it('consumes a prepared source target without framework re-resolution', () => {
     const fixturePath = createFixturePathResolver('/virtual/mapped-vue');
-    const rootDirectory = fixturePath();
     const sourceFile = fixturePath('App.vue');
     const targetFile = fixturePath('target.ts');
     const record = createRecord(sourceFile, './target.ts');
@@ -781,15 +782,10 @@ describe('project dependency authority', () => {
       ...createFact({ record, target: createTarget(targetFile) }),
       importRecord: record,
     };
-    const analysis = withPreparedFact(fact);
-
-    const collection = collectProjectDependencies({
-      context: createSemanticContext({
-        family: 'vue',
-        fileName: sourceFile,
-        rootDir: rootDirectory,
-      }),
-      importAnalysis: analysis.context,
+    const { analysis, collection } = collectVueFact({
+      fact,
+      fileName: sourceFile,
+      rootDirectory: fixturePath(),
     });
 
     expect(collection.failures).toEqual([]);
@@ -808,32 +804,26 @@ describe('project dependency authority', () => {
         typeEvidence: { filePath: targetFile, kind: 'checker-source' },
       },
     ]);
-    expect(analysis.resolveCheckerImportEvidence).not.toHaveBeenCalled();
-    expect(analysis.resolveOxcImport).not.toHaveBeenCalled();
+    expectNoFallbackResolution(analysis);
   });
 
   it('classifies target-null ambient evidence as a semantic-only observation', () => {
-    const rootDirectory = '/virtual/ambient-vue';
-    const sourceFile = path.join(rootDirectory, 'App.vue');
+    const fixturePath = createFixturePathResolver('/virtual/ambient-vue');
+    const sourceFile = fixturePath('App.vue');
     const fact = createFact({
       record: createRecord(sourceFile, './theme.css'),
       semanticSpecifier: './theme.css',
       target: null,
       typeEvidence: {
-        declarationFilePaths: [path.join(rootDirectory, 'env.d.ts')],
+        declarationFilePaths: [fixturePath('env.d.ts')],
         kind: 'ambient',
         modulePattern: '*.css',
       },
     });
-    const analysis = withPreparedFact(fact);
-
-    const collection = collectProjectDependencies({
-      context: createSemanticContext({
-        family: 'vue',
-        fileName: sourceFile,
-        rootDir: rootDirectory,
-      }),
-      importAnalysis: analysis.context,
+    const { analysis, collection } = collectVueFact({
+      fact,
+      fileName: sourceFile,
+      rootDirectory: fixturePath(),
     });
 
     expect(collection.dependencies).toEqual([]);
@@ -847,33 +837,22 @@ describe('project dependency authority', () => {
         typeEvidence: { kind: 'ambient', modulePattern: '*.css' },
       },
     ]);
-    expect(analysis.resolveCheckerImportEvidence).not.toHaveBeenCalled();
-    expect(analysis.resolveOxcImport).not.toHaveBeenCalled();
+    expectNoFallbackResolution(analysis);
   });
 
   it('keeps an existing resource missing without checker type evidence', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-resource-miss-'),
-    );
-    temporaryRoots.push(rootDirectory);
-    const sourceFile = path.join(rootDirectory, 'App.vue');
-    await mkdir(rootDirectory, { recursive: true });
-    await writeFile(path.join(rootDirectory, 'theme.css'), '.app {}\n', 'utf8');
+    const fixture = await createFixture({ 'theme.css': '.app {}\n' });
+    const sourceFile = fixture.path('App.vue');
     const fact = createFact({
       record: createRecord(sourceFile, './theme.css'),
       semanticSpecifier: './theme.css',
       target: null,
       typeEvidence: { kind: 'missing' },
     });
-    const analysis = withPreparedFact(fact);
-
-    const collection = collectProjectDependencies({
-      context: createSemanticContext({
-        family: 'vue',
-        fileName: sourceFile,
-        rootDir: rootDirectory,
-      }),
-      importAnalysis: analysis.context,
+    const { analysis, collection } = collectVueFact({
+      fact,
+      fileName: sourceFile,
+      rootDirectory: fixture.root,
     });
 
     expect(collection.dependencies).toEqual([]);
@@ -881,109 +860,77 @@ describe('project dependency authority', () => {
     expect(collection.observations).toMatchObject([
       { importRecord: { specifier: './theme.css' }, kind: 'missing' },
     ]);
-    expect(analysis.resolveCheckerImportEvidence).not.toHaveBeenCalled();
-    expect(analysis.resolveOxcImport).not.toHaveBeenCalled();
+    expectNoFallbackResolution(analysis);
   });
 
   it('retains a resolved mapped dependency without asking the Program for type evidence', async () => {
-    const fixture = await createSemanticRepairFixture({
+    const fixture = await createFixture({
       'main.ts': 'import { value } from "./target";',
       'target.ts': 'export const value = 1;',
     });
-    try {
-      const fileName = fixture.path('main.ts');
-      const source = ts.createSourceFile(
-        fileName,
-        'import { value } from "./target";',
-        ts.ScriptTarget.Latest,
-        true,
-      );
-      const literal = (source.statements[0] as ts.ImportDeclaration)
-        .moduleSpecifier as ts.StringLiteral;
-      const record = {
-        ...createRecord(fileName, './target'),
-        locator: {
-          occurrence: 0,
-          sourceStart: literal.getStart(source),
-          sourceEnd: literal.getEnd(),
+    const fileName = fixture.path('main.ts');
+    const source = ts.createSourceFile(
+      fileName,
+      'import { value } from "./target";',
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    const { literal, record } = extractImportLiteralRecord(source, './target');
+    const target = createTarget(fixture.path('target.ts'));
+    const preparation = prepareResolvedFrameworkCandidates({
+      checkerName: 'vue-tsc',
+      framework: 'vue',
+      tsModule: ts,
+      program: ts.createProgram({
+        rootNames: [],
+        options: { noLib: true, types: [] },
+      }),
+      resolved: [
+        {
+          compilationObligation: compilerProof(record, target.resolvedFileName),
+          target,
+          resolutionMode: 'import',
+          candidate: {
+            containingSourceFile: source,
+            literal,
+            framework: 'vue',
+            identityId: 'unavailable-literal-context',
+            provenance: 'strict-source-map',
+            semanticSpecifier: './target',
+            sourceRecord: record,
+          },
         },
-      };
-      const target = createTarget(fixture.path('target.ts'));
-      const preparation = prepareResolvedFrameworkCandidates({
-        checkerName: 'vue-tsc',
-        framework: 'vue',
-        tsModule: ts,
-        program: ts.createProgram({
-          rootNames: [],
-          options: { noLib: true, types: [] },
-        }),
-        resolved: [
-          {
-            compilationObligation: compilerProof(
-              record,
-              target.resolvedFileName,
-            ),
-            target,
-            resolutionMode: 'import',
-            candidate: {
-              containingSourceFile: source,
-              literal,
-              framework: 'vue',
-              identityId: 'unavailable-literal-context',
-              provenance: 'strict-source-map',
-              semanticSpecifier: './target',
-              sourceRecord: record,
-            },
-          },
-        ],
-      });
-      expect(preparation.kind).toBe('supported');
-      if (preparation.kind !== 'supported') throw new Error(preparation.reason);
-      expect(
-        parseVueQuery('preparation', {
-          ...preparation,
-          directSourceRecords: [],
-          unmapped: [],
-        }),
-      ).toBeDefined();
-      const analysis = withPreparedFact(preparation.facts[0]!);
-      const collection: ProjectDependencyCollection = {
-        dependencies: [],
-        failures: [],
-        observations: [],
-      };
-      try {
-        collectPreparedProjectDependencyFact({
-          collection,
-          fact: preparation.facts[0]!,
-          request: {
-            context: createSemanticContext({
-              family: 'vue',
-              fileName,
-              rootDir: fixture.root,
-            }),
-            importAnalysis: analysis.context,
-          },
-        });
-        expect(collection.failures).toEqual([]);
-        expect(collection.dependencies).toMatchObject([
-          {
-            referenceRequirement: {
-              kind: 'source-semantic',
-              targetFileName: target.resolvedFileName,
-            },
-          },
-        ]);
-      } finally {
-        analysis.context.dispose?.();
-      }
-    } finally {
-      await fixture.cleanup();
-    }
+      ],
+    });
+    expect(preparation.kind).toBe('supported');
+    if (preparation.kind !== 'supported') throw new Error(preparation.reason);
+    expect(
+      parseVueQuery('preparation', {
+        ...preparation,
+        directSourceRecords: [],
+        unmapped: [],
+      }),
+    ).toBeDefined();
+    const analysis = withPreparedFact(preparation.facts[0]!);
+    const collection = collectSinglePreparedFact({
+      fact: preparation.facts[0]!,
+      fileName,
+      importAnalysis: analysis.context,
+      rootDirectory: fixture.root,
+    });
+    expect(collection.failures).toEqual([]);
+    expect(collection.dependencies).toMatchObject([
+      {
+        referenceRequirement: {
+          kind: 'source-semantic',
+          targetFileName: target.resolvedFileName,
+        },
+      },
+    ]);
   });
 
   it('accepts a different declaration provider proven by the original checker Program', async () => {
-    const fixture = await createSemanticRepairFixture({
+    const fixture = await createFixture({
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
           module: 'ESNext',
@@ -1007,98 +954,72 @@ describe('project dependency authority', () => {
       }),
       'b/value.ts': 'export const value = 1;',
     });
-    const importAnalysis = createImportAnalysisContext();
-    try {
-      expect(
-        ts
-          .createSolutionBuilder(
-            ts.createSolutionBuilderHost(ts.sys),
-            [fixture.path('b/tsconfig.json')],
-            {},
-          )
-          .build(),
-      ).toBe(0);
-      const parsed = fixture.parse();
-      const program = ts.createProgram({
-        rootNames: parsed.fileNames,
-        options: parsed.options,
-        projectReferences: parsed.projectReferences,
-      });
-      const source = program.getSourceFile(fixture.path('main.ts'))!;
-      const statement = source.statements[0] as ts.ImportDeclaration;
-      const literal = statement.moduleSpecifier as ts.StringLiteral;
-      const record = {
-        ...createRecord(source.fileName, 'dep'),
-        locator: {
-          occurrence: 0,
-          sourceStart: literal.getStart(source),
-          sourceEnd: literal.getEnd(),
+    const importAnalysis = trackImportAnalysis(createImportAnalysisContext());
+    expect(
+      ts
+        .createSolutionBuilder(
+          ts.createSolutionBuilderHost(ts.sys),
+          [fixture.path('b/tsconfig.json')],
+          {},
+        )
+        .build(),
+    ).toBe(0);
+    const parsed = fixture.parse();
+    const program = ts.createProgram({
+      rootNames: parsed.fileNames,
+      options: parsed.options,
+      projectReferences: parsed.projectReferences,
+    });
+    const source = program.getSourceFile(fixture.path('main.ts'))!;
+    const { literal, record } = extractImportLiteralRecord(source, 'dep');
+    const fact = createPreparedFact({
+      checkerName: 'vue-tsc',
+      managedOutputLookup: undefined,
+      program,
+      tsModule: ts,
+      resolved: {
+        compilationObligation: {
+          ...compilerProof(record, fixture.path('b/value.ts')),
+          state: 'absent',
+          reason: 'original-project-reference-satisfies-input',
         },
-      };
-      const fact = createPreparedFact({
-        checkerName: 'vue-tsc',
-        managedOutputLookup: undefined,
-        program,
-        tsModule: ts,
-        resolved: {
-          compilationObligation: {
-            ...compilerProof(record, fixture.path('b/value.ts')),
-            state: 'absent',
-            reason: 'original-project-reference-satisfies-input',
-          },
-          resolutionMode: 'import',
-          target: createTarget(fixture.path('b/value.ts')),
-          candidate: {
-            framework: 'vue',
-            identityId: 'original-reference-context',
-            provenance: 'direct-source',
-            sourceRecord: record,
-            containingSourceFile: source,
-            literal,
-            semanticSpecifier: 'dep',
-          },
+        resolutionMode: 'import',
+        target: createTarget(fixture.path('b/value.ts')),
+        candidate: {
+          framework: 'vue',
+          identityId: 'original-reference-context',
+          provenance: 'direct-source',
+          sourceRecord: record,
+          containingSourceFile: source,
+          literal,
+          semanticSpecifier: 'dep',
         },
-      });
-      expect(fact.redirect).toMatchObject({
-        originalTarget: fixture.path('b/value.ts'),
-        declarationTarget: fixture.path('b/out/value.d.ts'),
-        availability: 'present',
-      });
-      expect(fact.typeEvidence).toBeUndefined();
-      const collection: ProjectDependencyCollection = {
-        dependencies: [],
-        observations: [],
-        failures: [],
-      };
-      collectPreparedProjectDependencyFact({
-        collection,
-        fact,
-        request: {
-          context: createSemanticContext({
-            family: 'vue',
-            fileName: source.fileName,
-            rootDir: fixture.root,
-          }),
-          importAnalysis,
-        },
-      });
-      expect(collection.failures).toEqual([]);
-      expect(collection.dependencies).toMatchObject([
-        {
-          resolvedFilePath: fixture.path('b/value.ts'),
-          referenceRequirement: null,
-          typeEvidence: fact.typeEvidence,
-        },
-      ]);
-    } finally {
-      importAnalysis.dispose?.();
-      await fixture.cleanup();
-    }
+      },
+    });
+    expect(fact.redirect).toMatchObject({
+      originalTarget: fixture.path('b/value.ts'),
+      declarationTarget: fixture.path('b/out/value.d.ts'),
+      availability: 'present',
+    });
+    expect(fact.typeEvidence).toBeUndefined();
+    const collection = collectSinglePreparedFact({
+      fact,
+      fileName: source.fileName,
+      importAnalysis,
+      rootDirectory: fixture.root,
+    });
+    expect(collection.failures).toEqual([]);
+    expect(collection.dependencies).toMatchObject([
+      {
+        resolvedFilePath: fixture.path('b/value.ts'),
+        referenceRequirement: null,
+        typeEvidence: fact.typeEvidence,
+      },
+    ]);
   });
 
   it('does not replace a resolved target with an unrelated optional type provider', () => {
     const file = createFixturePathResolver('/virtual/mismatch-vue');
-    const rootDirectory = file();
     const sourceFile = file('App.vue');
     const fact = createFact({
       record: createRecord(sourceFile, './target'),
@@ -1108,15 +1029,10 @@ describe('project dependency authority', () => {
         kind: 'checker-source',
       },
     });
-    const analysis = withPreparedFact(fact);
-
-    const collection = collectProjectDependencies({
-      context: createSemanticContext({
-        family: 'vue',
-        fileName: sourceFile,
-        rootDir: rootDirectory,
-      }),
-      importAnalysis: analysis.context,
+    const { analysis, collection } = collectVueFact({
+      fact,
+      fileName: sourceFile,
+      rootDirectory: file(),
     });
 
     expect(collection.dependencies).toMatchObject([
@@ -1129,57 +1045,47 @@ describe('project dependency authority', () => {
       },
     ]);
     expect(collection.failures).toEqual([]);
-    expect(analysis.resolveCheckerImportEvidence).not.toHaveBeenCalled();
-    expect(analysis.resolveOxcImport).not.toHaveBeenCalled();
+    expectNoFallbackResolution(analysis);
   });
 
-  it.each([
+  it.each<{
+    evidenceKind: 'checker-source' | 'concrete-declaration';
+    fileName: string;
+    name: string;
+    resolvedBy?: ResolvedCheckerModuleName['resolvedBy'];
+  }>([
     {
-      evidence: {
-        filePath: '/virtual/mismatch-kind-vue/target.ts',
-        kind: 'concrete-declaration' as const,
-      },
       name: 'source target with declaration evidence',
-      target: createTarget('/virtual/mismatch-kind-vue/target.ts'),
+      fileName: 'target.ts',
+      evidenceKind: 'concrete-declaration',
     },
     {
-      evidence: {
-        filePath: '/virtual/mismatch-kind-vue/target.d.ts',
-        kind: 'checker-source' as const,
-      },
       name: 'declaration target with source evidence',
-      target: createTarget('/virtual/mismatch-kind-vue/target.d.ts'),
+      fileName: 'target.d.ts',
+      evidenceKind: 'checker-source',
     },
     {
-      evidence: {
-        filePath: '/virtual/mismatch-kind-vue/target.d.mts',
-        kind: 'checker-source' as const,
-      },
       name: '.d.mts target with source evidence',
-      target: createTarget(
-        '/virtual/mismatch-kind-vue/target.d.mts',
-        'typescript',
-      ),
+      fileName: 'target.d.mts',
+      evidenceKind: 'checker-source',
+      resolvedBy: 'typescript',
     },
   ])(
     'uses the structural target for $name at the same path',
-    ({ evidence, target }) => {
+    ({ evidenceKind, fileName, resolvedBy }) => {
       const rootDirectory = '/virtual/mismatch-kind-vue';
       const sourceFile = `${rootDirectory}/App.vue`;
+      const targetPath = `${rootDirectory}/${fileName}`;
+      const target = createTarget(targetPath, resolvedBy);
       const fact = createFact({
         record: createRecord(sourceFile, './target'),
         target,
-        typeEvidence: evidence,
+        typeEvidence: { filePath: targetPath, kind: evidenceKind },
       });
-      const analysis = withPreparedFact(fact);
-
-      const collection = collectProjectDependencies({
-        context: createSemanticContext({
-          family: 'vue',
-          fileName: sourceFile,
-          rootDir: rootDirectory,
-        }),
-        importAnalysis: analysis.context,
+      const { analysis, collection } = collectVueFact({
+        fact,
+        fileName: sourceFile,
+        rootDirectory,
       });
 
       expect(collection.dependencies).toMatchObject([
@@ -1195,8 +1101,7 @@ describe('project dependency authority', () => {
       ]);
       expect(collection.observations).toEqual([]);
       expect(collection.failures).toEqual([]);
-      expect(analysis.resolveCheckerImportEvidence).not.toHaveBeenCalled();
-      expect(analysis.resolveOxcImport).not.toHaveBeenCalled();
+      expectNoFallbackResolution(analysis);
     },
   );
 
@@ -1277,17 +1182,13 @@ describe('project dependency authority', () => {
   });
 
   it('preserves competing runtime/native candidates without rescuing a framework checker miss', async () => {
-    const temporaryDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-framework-miss-'),
-    );
-    const temporaryRoot = await realpath(temporaryDirectory);
-    temporaryRoots.push(temporaryRoot);
-    const fixturePath = createFixturePathResolver(temporaryRoot);
-    const sourceFile = fixturePath('consumer.mts');
-    const targetFile = fixturePath('candidate.ts');
-    await writeFile(sourceFile, "import 'pkg/broken';\n");
-    await writeFile(targetFile, 'export {};\n');
-    const base = createImportAnalysisContext();
+    const fixture = await createFixture({
+      'consumer.mts': "import 'pkg/broken';\n",
+      'candidate.ts': 'export {};\n',
+    });
+    const sourceFile = fixture.path('consumer.mts');
+    const targetFile = fixture.path('candidate.ts');
+    const base = trackImportAnalysis(createImportAnalysisContext());
     const caches = createProjectDependencyCaches();
     const resolveCheckerImportEvidence = vi.fn((record: ImportRecord) => ({
       eligibility: { kind: 'eligible' as const },
@@ -1314,7 +1215,7 @@ describe('project dependency authority', () => {
     const context = createSemanticContext({
       family: 'vue',
       fileName: sourceFile,
-      rootDir: temporaryRoot,
+      rootDir: fixture.root,
     });
     context.vueSemanticIdentity = undefined;
     const request = {
@@ -1328,57 +1229,46 @@ describe('project dependency authority', () => {
         resolveCheckerImportEvidence,
       },
     };
-    try {
-      const first = collectProjectDependencies(request);
-      const cached = collectProjectDependencies(request);
-      expect(first.dependencies).toEqual([]);
-      expect(cached).toEqual(first);
-      expect(resolveCheckerImportEvidence).toHaveBeenCalledTimes(1);
-      expect(first.failures).toEqual([]);
-      expect(first.observations).toMatchObject([
-        {
-          evidence: {
-            occurrence: { specifier: 'pkg/broken', filePath: sourceFile },
-            checker: {
-              kind: 'direct',
-              target: null,
-              typeScriptResolution: { resolvedFileName: targetFile },
-              semantic: { identityId: 'consumer-vue', target: null },
-            },
-            runtime: {
-              runtime: { kind: 'file', authority: 'oxc', filePath: targetFile },
-            },
+    const first = collectProjectDependencies(request);
+    const cached = collectProjectDependencies(request);
+    expect(first.dependencies).toEqual([]);
+    expect(cached).toEqual(first);
+    expect(resolveCheckerImportEvidence).toHaveBeenCalledTimes(1);
+    expect(first.failures).toEqual([]);
+    expect(first.observations).toMatchObject([
+      {
+        evidence: {
+          occurrence: { specifier: 'pkg/broken', filePath: sourceFile },
+          checker: {
+            kind: 'direct',
+            target: null,
+            typeScriptResolution: { resolvedFileName: targetFile },
+            semantic: { identityId: 'consumer-vue', target: null },
+          },
+          runtime: {
+            runtime: { kind: 'file', authority: 'oxc', filePath: targetFile },
           },
         },
-      ]);
-    } finally {
-      base.dispose?.();
-    }
+      },
+    ]);
   });
 
   it.each(['local', 'persistent'] as const)(
-    'preserves runtime evidence separately from a native checker miss in the %s replay',
+    'preserves runtime evidence separately from a native checker miss with the %s cache',
     async (mode) => {
-      const temporaryDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-observation-evidence-'),
-      );
-      const temporaryRoot = await realpath(temporaryDirectory);
-      temporaryRoots.push(temporaryRoot);
-      const fixturePath = createFixturePathResolver(temporaryRoot);
-      const sourceFile = fixturePath('index.ts');
-      const resourceFile = fixturePath('theme.css');
-      await writeFile(sourceFile, "import './theme.css';\n");
-      await writeFile(resourceFile, '.theme {}\n');
-      const context = createSemanticContext({
-        family: 'typescript',
-        fileName: sourceFile,
-        rootDir: temporaryRoot,
+      const {
+        context,
+        fixture,
+        importAnalysis: base,
+      } = await setupTypeScriptFixture({
+        'index.ts': "import './theme.css';\n",
+        'theme.css': '.theme {}\n',
       });
+      const resourceFile = fixture.path('theme.css');
       const isPersistent = mode === 'persistent';
       const caches = createProjectDependencyCaches(
         isPersistent ? new NativeAnalysisCache('fixture') : undefined,
       );
-      const base = createImportAnalysisContext();
       const resolveCheckerImportEvidence = vi.fn(
         base.resolveCheckerImportEvidence,
       );
@@ -1387,17 +1277,17 @@ describe('project dependency authority', () => {
         caches,
         importAnalysis: { ...base, resolveCheckerImportEvidence },
       };
-      const [first, cached] = withProjectDependencyReplay(caches, () => [
-        collectProjectDependencies(request),
-        collectProjectDependencies(request),
-      ]);
-      expect(resolveCheckerImportEvidence).toHaveBeenCalledTimes(1);
+      const first = collectProjectDependencies(request);
+      const cached = collectProjectDependencies(request);
+      expect(resolveCheckerImportEvidence).toHaveBeenCalledTimes(
+        isPersistent ? 2 : 1,
+      );
       expect(first.dependencies).toEqual([]);
       expect(first.observations).toMatchObject([
         {
           kind: 'resource',
           evidence: {
-            context: { generation: 1, packageRootDir: fixturePath() },
+            context: { generation: 1, packageRootDir: fixture.path() },
             checker: {
               kind: 'native',
               fact: { admission: 'unresolved', resolution: { target: null } },
@@ -1426,7 +1316,7 @@ describe('project dependency authority', () => {
       cached.observations.pop();
       expect(collectProjectDependencies(request)).toEqual(first);
       expect(resolveCheckerImportEvidence).toHaveBeenCalledTimes(
-        isPersistent ? 2 : 1,
+        isPersistent ? 3 : 1,
       );
       expect(caches.projectDependencyCache.size).toBe(isPersistent ? 0 : 1);
     },
@@ -1441,17 +1331,16 @@ describe('project dependency authority', () => {
       semanticSpecifier: './theme.css',
       target: createTarget(targetFile, 'typescript'),
     });
-    const analysis = withPreparedFact(fact);
-    const request = {
-      context: createSemanticContext({
-        family: 'vue',
-        fileName: sourceFile,
-        rootDir: fixturePath(),
-      }),
+    const {
+      analysis,
+      collection: first,
+      request,
+    } = collectVueFact({
       caches: createProjectDependencyCaches(),
-      importAnalysis: analysis.context,
-    };
-    const first = collectProjectDependencies(request);
+      fact,
+      fileName: sourceFile,
+      rootDirectory: fixturePath(),
+    });
     fact.target!.resolvedFileName = fixturePath('changed.css');
     const cached = collectProjectDependencies(request);
     expect(first.dependencies).toEqual([]);
@@ -1473,8 +1362,7 @@ describe('project dependency authority', () => {
       },
     ]);
     expect(cached.observations[0]!.evidence.runtime).toBeUndefined();
-    expect(analysis.resolveCheckerImportEvidence).not.toHaveBeenCalled();
-    expect(analysis.resolveOxcImport).not.toHaveBeenCalled();
+    expectNoFallbackResolution(analysis);
   });
 
   it.each([
@@ -1488,81 +1376,54 @@ describe('project dependency authority', () => {
   ] as const)(
     'isolates compiler and runtime evidence when %s changes',
     async (dimension) => {
-      const temporaryDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-evidence-identity-'),
-      );
-      const temporaryRoot = await realpath(temporaryDirectory);
-      temporaryRoots.push(temporaryRoot);
-      const fixturePath = createFixturePathResolver(temporaryRoot);
-      const sourceFile = fixturePath('index.ts');
-      await writeFile(sourceFile, "import './absent';\n");
-      const context = createSemanticContext({
-        family: 'typescript',
-        fileName: sourceFile,
-        rootDir: temporaryRoot,
+      const { context, fixture, sourceFile } = await setupTypeScriptFixture({
+        'index.ts': "import './absent';\n",
       });
-      const changed = { ...context };
-      switch (dimension) {
-        case 'generation': {
-          changed.generation = 2;
-          break;
-        }
-        case 'extensions': {
-          changed.extensions = ['.custom'];
-          break;
-        }
-        case 'packageRootDir': {
-          changed.packageRootDir = fixturePath('nested');
-          break;
-        }
-        case 'conditions': {
-          changed.compilerOptions = {
+      const overrides: Record<
+        typeof dimension,
+        Partial<ProjectSemanticContext>
+      > = {
+        generation: { generation: 2 },
+        extensions: { extensions: ['.custom'] },
+        packageRootDir: { packageRootDir: fixture.path('nested') },
+        conditions: {
+          compilerOptions: {
             ...context.compilerOptions,
             customConditions: ['development'],
-          };
-          break;
-        }
-        case 'virtualFiles': {
-          changed.virtualFiles = new Map([
+          },
+        },
+        virtualFiles: {
+          virtualFiles: new Map([
             [context.configPath, '{"compilerOptions":{"strict":true}}'],
-          ]);
-          break;
-        }
-        case 'packageRoots': {
-          changed.packageRootByFileName = new Map([
-            [sourceFile, fixturePath('nested')],
-          ]);
-          break;
-        }
-        case 'workspaceBoundary': {
-          changed.workspaceSourceBoundary = createWorkspaceSourceBoundary([
+          ]),
+        },
+        packageRoots: {
+          packageRootByFileName: new Map([
+            [sourceFile, fixture.path('nested')],
+          ]),
+        },
+        workspaceBoundary: {
+          workspaceSourceBoundary: createWorkspaceSourceBoundary([
             sourceFile,
-            fixturePath('another-project.ts'),
-          ]);
-          // No default
-          break;
-        }
-      }
+            fixture.path('another-project.ts'),
+          ]),
+        },
+      };
+      const changed = { ...context, ...overrides[dimension] };
       for (const collect of [
         collectProjectDependencies,
         collectRuntimeProjectDependencies,
       ]) {
         const caches = createProjectDependencyCaches();
-        const importAnalysis = createImportAnalysisContext();
-        const first = collect({
-          context,
-          caches,
-          importAnalysis,
-        });
-        const second = collect({
-          context: changed,
-          caches,
-          importAnalysis,
-        });
+        const importAnalysis = trackImportAnalysis(
+          createImportAnalysisContext(),
+        );
+        const first = collect({ context, caches, importAnalysis });
+        const second = collect({ context: changed, caches, importAnalysis });
         expect(first.observations[0]!.evidence.context.identity).not.toBe(
           second.observations[0]!.evidence.context.identity,
         );
-        if (dimension === 'workspaceBoundary')
+        if (dimension === 'workspaceBoundary') {
           expect(
             first.observations[0]!.evidence.context
               .workspaceSourceBoundaryIdentity,
@@ -1570,6 +1431,7 @@ describe('project dependency authority', () => {
             second.observations[0]!.evidence.context
               .workspaceSourceBoundaryIdentity,
           );
+        }
         expect(caches.projectDependencyCache.size).toBe(
           collect === collectProjectDependencies ? 2 : 0,
         );

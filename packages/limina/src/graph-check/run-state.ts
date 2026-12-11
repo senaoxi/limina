@@ -3,17 +3,11 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import {
   createFileOwnerLookup,
+  filterProjectInfoToActivatedRegion,
   type ProjectInfo,
 } from '#core/import-graph/context';
-import type { WorkspacePackage } from '#core/workspace/actions';
-import {
-  type PreparedGraphProjectDependencies,
-  prepareGraphProjectDependencies,
-} from '../core/facts/graph-projects';
-import {
-  createManagedOutputDeclarationLookup,
-  type ManagedOutputDeclarationLookup,
-} from '../core/import-graph/managed-output-provider';
+import { createManagedOutputDeclarationLookup } from '../core/import-graph/managed-output-provider';
+import { joinTaskReads } from '../core/promise';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import {
   type CheckCounter,
@@ -21,14 +15,19 @@ import {
   createCheckItemAccumulator,
 } from '../execution/stats';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import type {
+  CaptureTaskReadView,
+  TaskReadView,
+} from '../preflight/task-read-view';
 import {
   alignProjectOwnedFilesWithGeneratedGraph,
   createGeneratedGraphPathAliases,
   createGraphCheckManagedOutputProjectContexts,
-  filterProjectInfoToActivatedRegion,
 } from './check-context';
+import { collectExpectedReferences } from './expected-reference-collection';
 import type { GraphFinding } from './findings';
 import { createGeneratedProjectCheckerNamesByPath } from './generated-project-paths';
+import type { PreparedReferenceExpectations } from './reference-types';
 import { type NormalizedGraphRules, normalizeGraphRules } from './rules';
 import {
   GRAPH_CHECK_ITEM_NAMES,
@@ -39,17 +38,15 @@ export interface GraphCheckState {
   checks: CheckCounter;
   checkItems: ReturnType<typeof createCheckItemAccumulator>;
   config: ResolvedLiminaConfig;
-  fileOwnerLookup: Map<string, string[]>;
   findings: GraphFinding[];
   generatedGraph: GeneratedTsconfigGraphResult;
   graphRoute: Awaited<
     ReturnType<LiminaPreflightManager['ensureSourceGraphProjectExtensions']>
   >;
   graphRules: NormalizedGraphRules;
-  managedOutputLookup: ManagedOutputDeclarationLookup;
   options: RunGraphCheckImplOptions;
-  packages: WorkspacePackage[];
-  preparedProjectDependencies: readonly PreparedGraphProjectDependencies[];
+  readView: TaskReadView | undefined;
+  referenceExpectations: PreparedReferenceExpectations;
   projectCheckerNamesByPath: Map<string, string>;
   projectConfigCache: CheckerProjectConfigCache;
   projectPaths: string[];
@@ -59,14 +56,14 @@ export interface GraphCheckState {
 }
 
 async function collectProjects(options: {
-  preflight: LiminaPreflightManager;
+  providers: LiminaPreflightManager['providers'];
   projectPaths: string[];
   graphRoute: GraphCheckState['graphRoute'];
   workspaceLookup: WorkspaceLookupIndex;
 }): Promise<ProjectInfo[]> {
-  const projects = await Promise.all(
-    options.projectPaths.map((projectPath) =>
-      options.preflight.providers.tsconfig.getProject(
+  const projects = await joinTaskReads(
+    options.projectPaths.map(async (projectPath) =>
+      options.providers.tsconfig.getProject(
         projectPath,
         options.graphRoute.projectContextsByPath.get(projectPath),
       ),
@@ -81,6 +78,7 @@ async function collectProjects(options: {
 export async function createGraphCheckState(
   config: ResolvedLiminaConfig,
   options: RunGraphCheckImplOptions,
+  capture?: CaptureTaskReadView,
 ): Promise<GraphCheckState> {
   const findings: GraphFinding[] = [];
   const checks = createCheckCounter();
@@ -90,18 +88,21 @@ export async function createGraphCheckState(
     { plannedItems: GRAPH_CHECK_ITEM_NAMES, progress: options.progress },
   );
   const preflight = resolvePreflight(config, options, 'graph:check');
-  const generatedGraph = await preflight.ensureGeneratedGraph();
-  const graphRoute = await preflight.ensureSourceGraphProjectExtensions();
+  const readView = capture?.(preflight);
+  const reads = readView?.queries ?? preflight;
+  const generatedGraph = await reads.ensureGeneratedGraph();
+  readView?.assertCurrent();
+  const graphRoute = await reads.ensureSourceGraphProjectExtensions();
   const projectPaths = graphRoute.projectExtensionsByPath
     .keys()
     .toArray()
     .sort((left, right) => Number(left > right) - Number(left < right));
-  const workspaceLookup = await preflight.ensureWorkspaceLookupIndex();
+  const workspaceLookup = await reads.ensureWorkspaceLookupIndex();
   const projects = alignProjectOwnedFilesWithGeneratedGraph({
     generatedGraph,
     projects: await collectProjects({
       graphRoute,
-      preflight,
+      providers: reads.providers,
       projectPaths,
       workspaceLookup,
     }),
@@ -111,7 +112,7 @@ export async function createGraphCheckState(
   );
   const projectCheckerNamesByPath =
     createGeneratedProjectCheckerNamesByPath(generatedGraph);
-  const packages = await preflight.ensureWorkspacePackages();
+  const packages = await reads.ensureWorkspacePackages();
   const graphRules = normalizeGraphRules({
     config,
     include: { deps: true, refs: true },
@@ -128,30 +129,48 @@ export async function createGraphCheckState(
       projects,
     }),
   );
-  const preparedProjectDependencies = await prepareGraphProjectDependencies({
-    generatedGraph,
-    managedOutputLookup,
-    projects,
-    providers: preflight.providers,
-    rootDir: config.rootDir,
-    workspaceLookup,
-  });
+  const providers = reads.providers;
+  const referenceExpectations = await collectExpectedReferences(
+    {
+      config,
+      fileOwnerLookup: createFileOwnerLookup(projects),
+      generatedGraph,
+      graphRules,
+      managedOutputLookup,
+      packages,
+      projectCheckerNamesByPath,
+      projectPaths,
+      projects,
+      projectsByPath,
+      workspaceLookup,
+    },
+    providers,
+  );
+  readView?.assertCurrent();
+  const projectConfigCache =
+    readView?.queries === undefined
+      ? reads.providers.projectConfigs
+      : readView.projectConfigs;
+  readView?.observe('generatedGraph', generatedGraph);
+  readView?.observe('sourceGraphProjectExtensions', graphRoute);
+  readView?.observe('workspaceLookup', workspaceLookup);
+  readView?.observe('workspacePackages', packages);
+  readView?.observeProviders(providers);
+  readView?.observeProjectConfigs(projectConfigCache);
 
   return {
     checks,
     checkItems,
     config,
-    fileOwnerLookup: createFileOwnerLookup(projects),
     findings,
     generatedGraph,
     graphRoute,
     graphRules,
-    managedOutputLookup,
     options,
-    packages,
-    preparedProjectDependencies,
+    readView,
+    referenceExpectations,
     projectCheckerNamesByPath,
-    projectConfigCache: preflight.providers.projectConfigs,
+    projectConfigCache,
     projectPaths,
     projects,
     projectsByPath,

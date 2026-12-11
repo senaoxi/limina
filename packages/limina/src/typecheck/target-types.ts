@@ -45,6 +45,7 @@ export interface TypecheckTarget {
 export interface TypecheckTargetResult {
   sourceConfigPath?: string;
   blockedBy?: readonly CheckerTargetId[];
+  checkerName?: string;
   configPath: string;
   commandDurationMs?: number;
   durationMs: number;

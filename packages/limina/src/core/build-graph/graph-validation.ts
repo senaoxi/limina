@@ -3,24 +3,25 @@ import type {
   ResolvedCheckerConfig,
   ResolvedLiminaInputs,
 } from '#config/runner';
+import { appendRecords } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { createProjectDependencyCaches } from '../project-dependencies/cache';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { finishAnalysisOutcome } from './analysis-outcome';
 import {
-  addFrameworkOutputProblems,
-  synchronizeProjectionSolutionReferences,
-} from './build-projections';
-import {
   assertGeneratedGraphAdmission,
   createCandidateBuildPlan,
 } from './candidate-build-plan';
 import { compareDependencyEdges } from './dependency-edge-order';
+import { archiveAnalysisDiagnostics } from './diagnostic-budget';
+import { readOutputOptions } from './generated/config-readers';
 import {
   addDuplicateCheckerOwnershipProblems,
   addOverlappingCheckerEntryProblems,
 } from './generated/validation';
+import { mergeManifestEdges } from './manifest-edge-merge';
 import { mergeNativeAnalysis } from './native-analysis-evidence';
 import { createCheckerOutputGraph } from './output-graph';
 import type { GeneratedGraphPreparationState } from './prepare-state';
@@ -28,9 +29,13 @@ import { getCheckerProjects } from './prepare-state';
 import { createSourceProjectsByDtsPath } from './project-indexes';
 import { addOutputBuildOwnerCollisionProblems } from './provider-selection';
 import { createReferenceInference } from './reference-inference';
+import { bindSourceCompleteness } from './source-completeness-seal';
 import { createEmptySourceConfigCollection } from './source-config-collection';
 import { addActivatedRegionSourceProjectProblems } from './source-projects';
-import type { PrepareGeneratedTsconfigGraphOptions } from './types';
+import type {
+  GovernedSourceUnit,
+  PrepareGeneratedTsconfigGraphOptions,
+} from './types';
 function getAllProjects(
   state: GeneratedGraphPreparationState,
 ): ReturnType<typeof getCheckerProjects> {
@@ -161,19 +166,65 @@ function addInferredReferences(options: {
       projects: getCheckerProjects({ checker, state: options.state }),
     });
     mergeNativeAnalysis(options.state.dependencyAnalysis, collection.analysis);
-    options.state.problems.push(...collection.problems);
-    options.state.dependencyEdges.push(...collection.dependencyEdges);
+    appendRecords(options.state.problems, collection.problems);
+    appendRecords(options.state.dependencyEdges, collection.dependencyEdges);
   }
+}
+
+function formatFrameworkOutputProblem(options: {
+  config: ResolvedLiminaInputs;
+  unit: GovernedSourceUnit;
+}): string {
+  const families = options.unit.frameworkCapabilities
+    .map((capability) => capability.family)
+    .join(', ');
+  return [
+    'Framework source configs cannot declare Limina application outputs:',
+    `  config: ${toRelativePath(options.config.rootDir, options.unit.configPath)}`,
+    `  capabilities: ${families}`,
+    '  field: liminaOptions.outputs',
+    '  reason: Limina only projects TypeScript declaration builds and does not build Astro or Svelte applications.',
+    '  fix: remove liminaOptions.outputs and run the framework application build with its owning framework tool.',
+  ].join('\n');
+}
+
+function addFrameworkOutputProblems(options: {
+  config: ResolvedLiminaInputs;
+  governedSources: readonly GovernedSourceUnit[];
+  problems: string[];
+}): void {
+  options.problems.push(
+    ...options.governedSources.flatMap((unit) => {
+      if (unit.frameworkCapabilities.length === 0) return [];
+      const output = readOutputOptions(options.config, unit.configPath);
+      return output.outputs === null
+        ? []
+        : [formatFrameworkOutputProblem({ config: options.config, unit })];
+    }),
+  );
 }
 
 function synchronizeBuildProjectionSolutions(
   state: GeneratedGraphPreparationState,
 ): void {
   for (const [checkerName, governedSources] of state.governedSourcesByChecker) {
-    synchronizeProjectionSolutionReferences({
-      governedSources,
-      solutions: state.solutionsByChecker.get(checkerName) ?? [],
-    });
+    const unitByBuildPath = new Map(
+      governedSources.flatMap((unit) => {
+        const projection = unit.buildProjection;
+        return 'buildConfigPath' in projection
+          ? [[projection.buildConfigPath, unit] as const]
+          : [];
+      }),
+    );
+    const solutions = state.solutionsByChecker.get(checkerName) ?? [];
+    for (const solution of solutions) {
+      const unit = unitByBuildPath.get(solution.buildConfigPath);
+      if (unit === undefined) continue;
+      const projection = unit.buildProjection;
+      solution.references = new Set(
+        'dtsConfigPath' in projection ? [projection.dtsConfigPath] : [],
+      );
+    }
   }
 }
 
@@ -276,7 +327,9 @@ export function analyzeAndCompleteGeneratedGraph(options: {
   synchronizeBuildProjectionSolutions(options.state);
   addDeclarationCheckerInvariantProblems(options);
   addCheckerOutputGraphs({ ...options, allProjects });
-  options.state.dependencyEdges.sort(compareDependencyEdges);
+  if (workflowMode() === 'active')
+    mergeManifestEdges(options.state.dependencyEdges);
+  else options.state.dependencyEdges.sort(compareDependencyEdges);
   const { dependencyAnalysis: analysis } = options.state;
   analysis.candidate = createCandidateBuildPlan(
     options.state.purpose === 'producer-build'
@@ -299,7 +352,7 @@ export function analyzeAndCompleteGeneratedGraph(options: {
         `Selected source config is missing from the build candidate: ${configPath}`,
       );
   }
-  analysis.diagnostics.push(...options.state.problems);
+  appendRecords(analysis.diagnostics, options.state.problems);
   analysis.diagnostics = [...new Set(analysis.diagnostics)];
   finishAnalysisOutcome(
     analysis,
@@ -310,6 +363,9 @@ export function analyzeAndCompleteGeneratedGraph(options: {
       diagnostics: [...options.state.problems],
     },
   );
+  bindSourceCompleteness(analysis, options.projectDependencyCaches);
+  if (analysis.complete && options.state.problems.length === 0)
+    archiveAnalysisDiagnostics(analysis);
 }
 
 export function validateAndCompleteGeneratedGraph(

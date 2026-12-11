@@ -7,6 +7,7 @@ import type ts from 'typescript';
 import type { CompilationObligationProof } from '../dependency-semantics';
 import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
 import {
+  createPreparationFailure as createFailure,
   mergePreparedDirectSourceRecords,
   mergePreparedRuntimeFacts,
   prepareResolvedFrameworkCandidates,
@@ -28,16 +29,6 @@ interface ResolvedVueCandidate {
   candidate: VueCandidate;
   resolutionMode: string;
   target: ResolvedCheckerModuleName | null;
-}
-
-function createFailure(
-  reason: string,
-  stage: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'unsupported' }
-  >['stage'],
-): Extract<FrameworkSemanticDependencyPreparation, { kind: 'unsupported' }> {
-  return { kind: 'unsupported', reason, stage };
 }
 
 function getSnapshotText(snapshot: ts.IScriptSnapshot | undefined): string {

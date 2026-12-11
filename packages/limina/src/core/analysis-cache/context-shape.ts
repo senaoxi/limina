@@ -7,17 +7,38 @@ export function isCurrentContextShape(
   project: TypeScriptSemanticProject,
   candidate: { record: NativeContextRecord; state: ProjectRecord },
 ): boolean {
+  return (
+    isCurrentContextShapeWithoutCoverage(project, candidate) &&
+    hasCurrentCoverage(project, candidate.record)
+  );
+}
+export function isCurrentContextShapeWithoutCoverage(
+  project: TypeScriptSemanticProject,
+  candidate: { record: NativeContextRecord; state: ProjectRecord },
+): boolean {
   const roots = getEffectiveImporterRoots(project).filter(
     isNativeTypeScriptProjectInput,
   );
   return [
     analysisHash(roots) === analysisHash(candidate.state.roots),
-    hasCurrentCoverage(project, candidate.record),
+    (project.admissionMode === 'coverage-bounded') ===
+      (candidate.record.native !== undefined),
+    hasCurrentStagedOutput(project, candidate.record),
     candidate.record.boundary.every(
       ([file, allowed]) =>
         project.workspaceSourceBoundary.has(file) === allowed,
     ),
   ].every(Boolean);
+}
+export function hasCurrentStagedOutput(
+  project: TypeScriptSemanticProject,
+  record: NativeContextRecord,
+): boolean {
+  const staged = record.native?.stagedOutput;
+  return project.stagedOutputIdentity === undefined
+    ? staged === undefined
+    : staged?.identity === project.stagedOutputIdentity &&
+        staged.files.every((file) => project.virtualFiles?.has(file));
 }
 function hasCurrentCoverage(
   project: TypeScriptSemanticProject,

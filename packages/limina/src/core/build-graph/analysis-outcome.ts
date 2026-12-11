@@ -1,3 +1,4 @@
+import { workflowMode } from '#utils/workflow-mode';
 import {
   type CoreCollection,
   summarizeCoreCollection,
@@ -6,13 +7,19 @@ import type { NativeCollectionStatus } from '../../domain/analysis/native-collec
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import { candidateAdmission } from './analysis-admission';
+import { collectionGeneration } from './collection-generation';
 import { bindCurrentCompilationContexts } from './compilation-prerequisite';
 import { bindSupplementalCompilationContexts } from './compilation-projection';
+import { bindEvidenceOwner } from './evidence-reader';
 import {
   effectiveNativeCollection,
   type NativeAnalysisEvidence,
-  retainNativeAnalysis,
 } from './native-analysis-evidence';
+import {
+  nativeAnalysisContexts,
+  nativeEvidenceEntries,
+  nativeSummary,
+} from './native-analysis-payload';
 import type { DependencyAnalysisResult } from './types';
 
 export interface AnalysisOutcome {
@@ -42,27 +49,24 @@ export function finishAnalysisOutcome(
   governance: AnalysisOutcome['governance'],
 ): void {
   retainCollectedEvidence(analysis, caches);
-  analysis.supplementalAssessments = caches.supplementalAssessments ?? [];
-  bindSupplementalCompilationContexts(
-    analysis.candidate,
-    analysis.supplementalAssessments,
-  );
-  analysis.complete &&= analysis.supplementalAssessments.every(
-    (item) => summarizeCompilationObligation(item.obligation) !== 'unknown',
-  );
+  const supplements = caches.supplementalAssessments;
+  analysis.supplementalAssessments = supplements;
+  if (supplements !== undefined) {
+    bindSupplementalCompilationContexts(analysis.candidate, supplements);
+    analysis.complete &&= supplements.every(
+      (item) => summarizeCompilationObligation(item.obligation) !== 'unknown',
+    );
+  }
   if (caches.nativeObservations !== undefined)
     bindCurrentCompilationContexts(
       analysis.candidate,
-      caches.nativeObservations
-        .values()
-        .flatMap((snapshot) => snapshot.contexts)
-        .toArray(),
+      caches.nativeObservations.contexts().toArray(),
     );
   const core = collectionSummary(analysis, caches);
   const graphTransaction = transactionSummary(analysis, caches, governance);
   const observations = coreObservations(analysis, core);
   const statuses = observations.map((item) =>
-    effectiveNativeCollection(analysis, item.snapshot, item.collection),
+    effectiveNativeCollection(analysis, item, item.collection),
   );
   const compilationRelations = relationSummary(analysis, core, statuses);
   const facts = { core, governance, graphTransaction };
@@ -80,17 +84,24 @@ function retainCollectedEvidence(
   analysis: DependencyAnalysisResult,
   caches: ProjectDependencyCaches,
 ): void {
-  const snapshots = new Set(caches.nativeObservations?.values());
-  for (const snapshot of snapshots) retainNativeAnalysis(analysis, snapshot);
+  caches.nativeObservations?.retainIn(analysis);
+  if (workflowMode() === 'active' && analysis.nativeEvidence) {
+    const owner = collectionGeneration(caches);
+    for (const entry of analysis.nativeEvidence)
+      bindEvidenceOwner(entry, owner);
+  }
   retainCoreFacts(analysis, caches);
 }
 function retainCoreFacts(
   analysis: DependencyAnalysisResult,
   caches: ProjectDependencyCaches,
 ): void {
-  const facts = caches.coreCollectionRun?.facts ?? [];
+  const facts = caches.coreCollectionRun?.facts;
+  if (!facts?.length) return;
   const keys = new Set(analysis.facts.map(relationKey));
-  analysis.facts.push(...facts.filter((fact) => !keys.has(relationKey(fact))));
+  for (const fact of facts) {
+    if (!keys.has(relationKey(fact))) analysis.facts.push(fact);
+  }
 }
 function relationKey(fact: DependencyAnalysisResult['facts'][number]): string {
   return JSON.stringify([
@@ -160,8 +171,10 @@ function coreObservations(
   core: CoreCollection,
 ): NativeAnalysisEvidence[] {
   const ids = new Set(core.entries.map((entry) => entry.configPath));
-  return (analysis.nativeEvidence ?? []).filter((item) =>
-    item.snapshot.contexts.some((context) => ids.has(context.inputs.config)),
+  return nativeEvidenceEntries(analysis).filter((item) =>
+    nativeAnalysisContexts(item).some((context) =>
+      ids.has(context.inputs.config),
+    ),
   );
 }
 function executionSummary(
@@ -172,8 +185,8 @@ function executionSummary(
   const hasCompletedProject = core.entries.some(
     (entry) => entry.execution === 'completed',
   );
-  const hasObservedPartition = observations.some(({ snapshot }) =>
-    snapshot.completeness.some((partition) => partition.state !== 'gap'),
+  const hasObservedPartition = observations.some((entry) =>
+    nativeSummary.hasObservedPartition(entry),
   );
   return hasCompletedProject || hasObservedPartition ? 'partial' : 'failed';
 }

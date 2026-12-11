@@ -1,6 +1,6 @@
-import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import type { NativeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type { CandidateBuildPlan } from './analysis-admission';
+import type { CompilationInputs } from './compilation-prerequisite';
 import {
   projectCompilationPrerequisite,
   type ProjectedCompilationPrerequisite,
@@ -101,7 +101,7 @@ function hasBoundReference(
     : references.some((reference) => hasMatchingReference(reference, binding));
 }
 export function hasProjectedCompilationReference(
-  snapshot: NativeEvidenceSnapshot,
+  snapshot: CompilationInputs,
   obligation: NativeCompilationObligation,
   candidate: CandidateBuildPlan,
 ): boolean {

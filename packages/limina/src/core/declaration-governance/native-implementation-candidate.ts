@@ -5,13 +5,13 @@ import { currentProfile } from '../../application/analysis/observability';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { observedConfigSystem } from '../typescript-semantic/observed-resolution-host';
+import { reserveProgram } from '../typescript-semantic/program-budget';
 import { observeNativeReferenceMapping } from '../typescript-semantic/reference-redirect';
 import type {
   DeclarationCandidateInput,
   DeclarationCandidateObservation,
 } from './candidate';
 import { DeclarationObservationUnavailable } from './candidate';
-import { proveNativeImplementationMappings } from './native-implementation-proof';
 
 const require = createRequire(import.meta.url);
 
@@ -21,22 +21,7 @@ const require = createRequire(import.meta.url);
 export function observeNativeImplementationCandidate(
   input: DeclarationCandidateInput,
 ): DeclarationCandidateObservation {
-  const proof = proveNativeImplementationMappings(input);
   const observer = currentProfile();
-  if (proof !== undefined) {
-    input.metrics?.record({
-      name: 'declaration-candidate',
-      kind: 'compiler-membership',
-      count: 1,
-    });
-    if (observer !== undefined)
-      observer.notRun(
-        'native-program-create',
-        ['project', observer.project(input.sourceConfig)],
-        'compiler-membership-proof',
-      );
-    return observation(input, proof);
-  }
   const system = observedConfigSystem(ts, input.generatedConfig);
   const host = ts.createCompilerHost(input.parsed.options);
   host.readFile = (file) =>
@@ -75,37 +60,42 @@ export function observeNativeImplementationCandidate(
     provider: 'typescript',
     role: 'implementation-reference',
   });
-  const program = observeWork(
-    observer,
-    'native-program-create',
-    () =>
-      ts.createProgram({
-        rootNames: input.parsed.fileNames,
-        options: input.parsed.options,
-        projectReferences: input.parsed.projectReferences,
-        host,
+  const budget = reserveProgram(input.parsed.fileNames, undefined, true);
+  try {
+    const program = observeWork(
+      observer,
+      'native-program-create',
+      () =>
+        ts.createProgram({
+          rootNames: input.parsed.fileNames,
+          options: input.parsed.options,
+          projectReferences: input.parsed.projectReferences,
+          host,
+        }),
+      scope,
+      1,
+    );
+    input.metrics?.record({
+      name: 'bounded-program-create',
+      kind: 'implementation-reference',
+      count: 1,
+      durationMs: performance.now() - start,
+    });
+    return observation(
+      input,
+      (input.referenceInputs ?? []).map((file) => {
+        const mapping = observeNativeReferenceMapping(program, file, ts);
+        return {
+          file,
+          referenceConfig: mapping.referenceConfig ?? null,
+          declarationOutput: mapping.declarationOutput ?? null,
+          qualified: mapping.qualified,
+        };
       }),
-    scope,
-    1,
-  );
-  input.metrics?.record({
-    name: 'bounded-program-create',
-    kind: 'implementation-reference',
-    count: 1,
-    durationMs: performance.now() - start,
-  });
-  return observation(
-    input,
-    (input.referenceInputs ?? []).map((file) => {
-      const mapping = observeNativeReferenceMapping(program, file, ts);
-      return {
-        file,
-        referenceConfig: mapping.referenceConfig ?? null,
-        declarationOutput: mapping.declarationOutput ?? null,
-        qualified: mapping.qualified,
-      };
-    }),
-  );
+    );
+  } finally {
+    budget?.release();
+  }
 }
 
 function observation(

@@ -7,11 +7,11 @@ import type {
   SpawnSyncOptions,
 } from 'node:child_process';
 import type { CheckIssueReportOptions } from '../check-reporting/human';
-import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import type {
-  RunExecutionPlanOptions,
-  RunExecutionResult,
-} from '../execution/executor';
+  ExecutionPhaseItemSnapshot,
+  LiminaCheckIssue,
+} from '../check-reporting/snapshot';
+import type { RunExecutionPlanOptions } from '../execution/executor';
 import type { TaskProgressReporter } from '../execution/progress';
 import type {
   CheckRunRecorder,
@@ -79,6 +79,7 @@ export interface BuiltinTaskResult {
 }
 
 export interface CheckerTaskStatsInput {
+  phases?: readonly ExecutionPhaseItemSnapshot[];
   targetOutcomes?: readonly CheckerTargetOutcome[];
   reusedTargetResults?: readonly TypecheckTargetResult[];
   disabled?: boolean;
@@ -89,5 +90,3 @@ export interface CheckerTaskStatsInput {
   rootConfigPaths: readonly string[];
   targetResults: readonly TypecheckTargetResult[];
 }
-
-export type PipelineExecutionResult = RunExecutionResult;

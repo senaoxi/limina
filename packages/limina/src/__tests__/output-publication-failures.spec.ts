@@ -1,10 +1,8 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { expect, it, vi } from 'vitest';
-import {
-  copyOutputDeclarationInputs,
-  createOutputDeclarationCopyPlan,
-} from '../typecheck/output-declarations';
+import { copyOutputDeclarationInputs } from '../typecheck/output/copy';
+import { createOutputDeclarationCopyPlan } from '../typecheck/output/plan';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const fault = vi.hoisted(() => ({

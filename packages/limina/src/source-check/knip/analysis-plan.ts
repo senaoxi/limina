@@ -2,6 +2,7 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import { uniqueCodeUnitSortedStrings as uniqueSortedStrings } from '#utils/collections';
+import { toRelativePath } from '#utils/path';
 import type { WorkspaceDependencyDeclaration } from '../../core/packages/authority';
 import type { PackageOwnerIdentity } from '../../core/workspace/owner-identity';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
@@ -9,12 +10,15 @@ import type { SourceFinding } from '../findings';
 import type { KnipOwnerProject, KnipSourceAnalysisGroup } from '../knip';
 import { collectUnusedDependencyIgnore } from './dependency-ignore';
 import { collectGeneratedArtifactSourceEntryPatterns } from './generated-entries';
-import { createKnipOwnerProjects } from './owner-projects';
 import {
   createKnipSourceAnalysisGroups,
   type SourceKnipWorkspaceConfigRecord,
 } from './routing';
-import type { OwnerSourceModuleSet } from './unused';
+import {
+  collectManifestSourceEntryPatterns,
+  createOwnerSourceFileKey,
+  type OwnerSourceModuleSet,
+} from './unused';
 import { collectUnusedModuleConfig } from './unused/config';
 
 export interface KnipAnalysisPlan {
@@ -66,6 +70,68 @@ function createEntryPatternsByOwnerIdentity(options: {
       ];
     }),
   );
+}
+
+function getOwnerEntryPatterns(options: {
+  entryPatternsByOwnerIdentity: Map<PackageOwnerIdentity, string[]>;
+  moduleSet: OwnerSourceModuleSet;
+}): string[] {
+  const ownerIdentity = options.moduleSet.ownerIdentity;
+
+  return uniqueSortedStrings([
+    ...(options.entryPatternsByOwnerIdentity.get(ownerIdentity) ?? []),
+    ...collectManifestSourceEntryPatterns(options.moduleSet),
+  ]);
+}
+
+function getIgnoredProjectFiles(options: {
+  ignoredModuleKeys: Set<string>;
+  moduleSet: OwnerSourceModuleSet;
+}): string[] {
+  const ownerIdentity = options.moduleSet.ownerIdentity;
+
+  return options.moduleSet.files
+    .filter((filePath) =>
+      options.ignoredModuleKeys.has(
+        createOwnerSourceFileKey(ownerIdentity, filePath),
+      ),
+    )
+    .map((filePath) =>
+      toRelativePath(options.moduleSet.owner.directory, filePath),
+    )
+    .sort((left, right) => Number(left > right) - Number(left < right));
+}
+
+function getProjectFiles(options: {
+  includeFiles: boolean;
+  moduleSet: OwnerSourceModuleSet;
+}): string[] {
+  return options.includeFiles
+    ? options.moduleSet.files
+        .map((filePath) =>
+          toRelativePath(options.moduleSet.owner.directory, filePath),
+        )
+        .sort((left, right) => Number(left > right) - Number(left < right))
+    : [];
+}
+
+function getVirtualEntryFiles(moduleSet: OwnerSourceModuleSet): string[] {
+  return moduleSet.checkUnusedFiles ? [] : moduleSet.files;
+}
+
+function createKnipOwnerProjects(options: {
+  entryPatternsByOwnerIdentity: Map<PackageOwnerIdentity, string[]>;
+  ignoredModuleKeys: Set<string>;
+  includeFiles: boolean;
+  ownerModuleSets: OwnerSourceModuleSet[];
+}): KnipOwnerProject[] {
+  return options.ownerModuleSets.map((moduleSet) => ({
+    directory: moduleSet.owner.directory,
+    entryFiles: getOwnerEntryPatterns({ ...options, moduleSet }),
+    ignoreFiles: getIgnoredProjectFiles({ ...options, moduleSet }),
+    projectFiles: getProjectFiles({ ...options, moduleSet }),
+    virtualEntrySourceFiles: getVirtualEntryFiles(moduleSet),
+  }));
 }
 
 export function createKnipAnalysisPlan(options: {

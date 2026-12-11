@@ -20,8 +20,6 @@ export function prepareGovernedRuntime(options: {
   unit: GovernedSourceUnit;
 }): ProjectDependencyCollection {
   const { facts, unit } = options;
-  const existing = facts.getGovernedRuntime(unit);
-  if (existing !== undefined) return existing;
   const frozen = options.ownership.frozenProjectsByConfigPath.get(
     unit.configPath,
   );
@@ -36,24 +34,26 @@ export function prepareGovernedRuntime(options: {
         ? facts.getLockedWorkspaceSourceBoundary()
         : facts.getWorkspaceSourceBoundary(),
   });
-  const collection = facts.prepareRuntimeProjectDependencies({
-    runtimeFileNames: unit.ownedFileNames,
-    context: {
-      ...context,
-      astroSemanticProject:
-        unit.astroSemanticProject ?? context.astroSemanticProject,
-      svelteSemanticProject:
-        unit.svelteSemanticProject ?? context.svelteSemanticProject,
-      ...(execution !== undefined && {
-        compilerOptions: execution.options,
-        references: execution.references,
-        resolverConfigPath: execution.configPath,
-        virtualFiles: execution.virtualFiles,
-      }),
+  return facts.prepareRuntimeProjectDependencies(
+    {
+      runtimeFileNames: unit.ownedFileNames,
+      context: {
+        ...context,
+        astroSemanticProject:
+          unit.astroSemanticProject ?? context.astroSemanticProject,
+        svelteSemanticProject:
+          unit.svelteSemanticProject ?? context.svelteSemanticProject,
+        ...(execution !== undefined && {
+          compilerOptions: execution.options,
+          references: execution.references,
+          resolverConfigPath: execution.configPath,
+          virtualFiles: execution.virtualFiles,
+        }),
+      },
+      importAnalysis: options.importAnalysis,
     },
-    importAnalysis: options.importAnalysis,
-  });
-  return facts.publishGovernedRuntime(unit, collection);
+    unit,
+  );
 }
 
 export async function prepareRuntimeProjectFacts(options: {

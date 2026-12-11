@@ -104,7 +104,7 @@ Each named checker `include` selects ordinary source-level `tsconfig.json` entri
 - the generated manifest;
 - generated configs used by source usage analysis.
 
-Generated declaration build configs inherit from their corresponding source configs and write options suitable for declaration builds, such as `composite`, `incremental`, `declaration`, `emitDeclarationOnly`, `noEmit: false`, `rootDir`, `outDir`, `declarationDir`, and `tsBuildInfoFile`. The generated `outDir` and `declarationDir` are always the same Limina-managed root.
+Generated declaration build configs inherit from their corresponding source configs and write options suitable for declaration builds, such as `composite`, `incremental`, `declaration`, `emitDeclarationOnly`, `noEmit: false`, `rootDir`, `outDir`, `declarationDir`, and `tsBuildInfoFile`. The internal build preserves the effective source `outDir` for module resolution and writes declarations and build information to separate managed paths under `.limina`. Run `limina build <config>` to produce the artifacts configured in `liminaOptions.outputs`.
 
 Limina derives eligible `references` from source compiler relationships, managed declaration contexts, and explicit configuration, then validates the generated graph through check tasks.
 
@@ -181,7 +181,7 @@ Ordinary relative imports, including type imports, literal CommonJS calls and tr
 
 ### Bare Package Imports Need Authorization
 
-A bare import such as `import pMap from 'p-map'` needs to be explained by the `package.json` of the current source owner. Limina also supports limited additional authorization through `source.importAuthority.allow`: owner-keyed grants can allow matching imports to read selected dependency declarations from the workspace root manifest.
+A bare import such as `import pMap from 'p-map'` needs to be explained by the `package.json` of the current source owner. Host-provided runtime environment modules such as Node.js built-ins and unresolved protocol modules are exempted by default and can be customized with [`source.runtimeModules`](./config/source-checks.md#runtimemodules). Limina also supports limited additional authorization through `source.importAuthority.allow`: owner-keyed grants can allow matching imports to read selected dependency declarations from the workspace root manifest.
 
 Limit these grants to the source owners and imports that need them.
 
@@ -237,9 +237,9 @@ Before running, Limina checks whether `peer dependency` packages required by con
 
 ## checker:typecheck: Run Framework-Owned Leaves
 
-`checker:typecheck` runs each type config whose final owner is `astro` or `svelte-check`, deduplicated by normalized config path. A leaf executes exactly one of `astro check --noSync --root <leaf> --tsconfig <config>` or `svelte-check --workspace <leaf> --tsconfig <config>`; it cannot be targeted by both checkers. Solution configs are expanded by Limina and are not passed to framework checkers as recursive execution targets. These tasks do not emit declaration files.
+`checker:typecheck` runs each type config whose final owner is `astro` or `svelte-check`, deduplicated by normalized config path. A leaf executes exactly one of `astro check --noSync --root <leaf> --tsconfig <config>` (or `astro-check --root <leaf> --tsconfig <config>` when the owning leaf package is `astro` itself) or `svelte-check --workspace <leaf> --tsconfig <config>`; it cannot be targeted by both checkers. Solution configs are expanded by Limina and are not passed to framework checkers as recursive execution targets. These tasks do not emit declaration files.
 
-Framework targets resolve their dependencies from the leaf package. Astro requires `astro`, `@astrojs/check`, `typescript`, and an existing `.astro/types.d.ts`; Svelte requires `svelte-check`, `svelte2tsx`, `svelte`, and `typescript`. Limina never runs `astro sync`, never enables a Svelte checker cache, and does not accept `--watch` for this command. Rerun the whole command after source config, parser dependency, generated type, or framework source changes.
+Framework targets resolve their dependencies from the leaf package. Astro requires `astro` (or the leaf package itself when its name is `astro`), `@astrojs/check`, and `typescript`; Svelte requires `svelte-check`, `svelte2tsx`, `svelte`, and `typescript`. Limina never runs `astro sync`, never enables a Svelte checker cache, and does not accept `--watch` for this command. Projects that depend on generated framework types such as `.astro/types.d.ts` should run their sync step before checking (for example, as a pipeline command step). Rerun the whole command after source config, parser dependency, generated type, or framework source changes.
 
 Workspace validation and generated-artifact materialization, including the revision read lease, happen before the no-target result. If no managed type config belongs to `astro` or `svelte-check`, `checker:typecheck` is recorded as disabled and exits successfully without checker peer preflight or execution; build-capable owners remain the responsibility of `checker:build`.
 

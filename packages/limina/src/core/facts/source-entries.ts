@@ -6,8 +6,10 @@ import type {
   GeneratedTsconfigGraphResult,
   GovernedSourceUnit,
 } from '../build-graph/types';
+import { filterProjectInfoToActivatedRegion } from '../import-graph/project-lookup';
 import type { ProjectInfo } from '../import-graph/project-types';
 import { createUnitByProjectPath } from '../project-dependencies/project-alignment';
+import { joinTaskReads } from '../promise';
 import type { WorkspaceLookupIndex } from '../workspace/lookup';
 
 export interface SourceProjectEntry {
@@ -15,21 +17,6 @@ export interface SourceProjectEntry {
   companionFileNames: string[];
   fileNames: string[];
   project: ProjectInfo;
-}
-
-function filterProjectInfoToActivatedRegion(
-  project: ProjectInfo,
-  workspaceLookup: WorkspaceLookupIndex,
-): ProjectInfo {
-  return {
-    ...project,
-    fileNames: project.fileNames.filter((fileName) =>
-      workspaceLookup.isInsideActivatedRegion(fileName),
-    ),
-    ownedFileNames: project.ownedFileNames.filter((fileName) =>
-      workspaceLookup.isInsideActivatedRegion(fileName),
-    ),
-  };
 }
 
 function addCheckerName(
@@ -183,7 +170,7 @@ export async function createSourceProjectEntries(options: {
   const checkerNames = createGeneratedProjectCheckerNamesByPath(
     options.generatedGraph,
   );
-  return Promise.all(
+  return joinTaskReads(
     options.projectPaths.map((projectPath) =>
       createSourceProjectEntry({
         ...options,

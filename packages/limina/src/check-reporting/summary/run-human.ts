@@ -33,6 +33,12 @@ function isGetVerbose(value: boolean | undefined): boolean {
   return value === true;
 }
 
+function isAdvisoryWarning(
+  issue: CheckRunSummaryHumanOptions['issues'][number],
+): boolean {
+  return issue.severity === 'warning' || isFrameworkInferenceWarning(issue);
+}
+
 function selectPrimaryBlockers(options: {
   issues: CheckRunSummaryHumanOptions['issues'];
   verbose: boolean;
@@ -41,15 +47,15 @@ function selectPrimaryBlockers(options: {
     ? options.issues.length
     : DEFAULT_PRIMARY_BLOCKER_LIMIT;
   return selectHumanPrimaryBlockers(
-    options.issues.filter((issue) => !isFrameworkInferenceWarning(issue)),
+    options.issues.filter((issue) => !isAdvisoryWarning(issue)),
     limit,
   );
 }
 
-function formatInferenceWarnings(
+function formatAdvisoryWarnings(
   issues: CheckRunSummaryHumanOptions['issues'],
 ): string[] {
-  const warnings = issues.filter(isFrameworkInferenceWarning);
+  const warnings = issues.filter(isAdvisoryWarning);
   if (warnings.length === 0) return [];
   return [
     'Warnings:',
@@ -160,6 +166,12 @@ function formatIssueSections(options: {
   ];
 }
 
+function formatRunDurationLine(durationMs: number | undefined): string {
+  return durationMs === undefined
+    ? 'Duration: (not recorded)'
+    : `Duration: ${formatDuration(durationMs)} (wall)`;
+}
+
 function createRunSummaryLines(options: {
   failedTask: FailedTaskSelection | null;
   nextCommands: ReturnType<typeof createCheckRunNextCommands>;
@@ -172,7 +184,7 @@ function createRunSummaryLines(options: {
   return [
     `Command: ${options.request.run.command}`,
     `Config: ${formatConfigPath(options.request.run, options.request.rootDir)}`,
-    `Duration: ${formatDuration(options.request.run.durationMs)}`,
+    formatRunDurationLine(options.request.run.durationMs),
     ...formatRunExecutionLines({
       issueCount: options.overview.issueCount,
       run: options.request.run,
@@ -184,7 +196,6 @@ function createRunSummaryLines(options: {
       run: options.request.run,
       verbose: options.verbose,
     }),
-    'Validation units:',
     ...formatTaskStatsLines({
       issues: options.request.issues,
       run: options.request.run,
@@ -196,7 +207,7 @@ function createRunSummaryLines(options: {
       primaryBlockers: options.primaryBlockers,
       verbose: options.verbose,
     }),
-    ...formatInferenceWarnings(options.request.issues),
+    ...formatAdvisoryWarnings(options.request.issues),
   ];
 }
 

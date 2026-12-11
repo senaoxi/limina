@@ -1,16 +1,15 @@
-import { plural } from '#utils/reporting';
+import {
+  getReportBlockContentWidth,
+  plural,
+  REPORT_BLOCK_MIN_WIDTH,
+  wrapReportLine,
+} from '#utils/reporting';
 import boxen from 'boxen';
 import {
   type CheckSummaryBlockColor,
   colorSummaryBlockBorder,
   colorSummaryLabel,
 } from './reporting-colors';
-import {
-  CHECK_SUMMARY_BLOCK_MIN_WIDTH,
-  getBlockContentWidth,
-  splitDetailBlocks,
-  wrapDetailLine,
-} from './reporting-wrap';
 
 interface CheckSummaryBlockOptions {
   borderColor?: CheckSummaryBlockColor;
@@ -18,6 +17,21 @@ interface CheckSummaryBlockOptions {
   colorLine?: (line: string) => string;
   lines: readonly string[];
   title: string;
+}
+
+function splitDetailBlocks(
+  details: string | readonly string[] | undefined,
+): string[][] {
+  if (details === undefined || details === '') {
+    return [];
+  }
+
+  return typeof details === 'string'
+    ? details
+        .split(/\n{2,}/u)
+        .map((block) => block.split('\n'))
+        .filter((lines) => lines.some((line) => line.trim().length > 0))
+    : [[...details]];
 }
 
 function renderBox(options: {
@@ -29,14 +43,14 @@ function renderBox(options: {
     borderStyle: options.borderStyle,
     padding: { left: 1, right: 1 },
     title: options.title,
-    width: CHECK_SUMMARY_BLOCK_MIN_WIDTH,
+    width: REPORT_BLOCK_MIN_WIDTH,
   }).split('\n');
 }
 
 export function formatCheckDetailBlock(lines: readonly string[]): string[] {
-  const contentWidth = getBlockContentWidth(CHECK_SUMMARY_BLOCK_MIN_WIDTH);
+  const contentWidth = getReportBlockContentWidth(REPORT_BLOCK_MIN_WIDTH);
   const wrappedLines = lines.flatMap((line) =>
-    wrapDetailLine(line, contentWidth),
+    wrapReportLine(line, contentWidth),
   );
   return renderBox({ borderStyle: 'single', lines: wrappedLines });
 }
@@ -81,9 +95,9 @@ function applyBorderColor(
 export function formatCheckSummaryBlock(
   options: CheckSummaryBlockOptions,
 ): string[] {
-  const contentWidth = getBlockContentWidth(CHECK_SUMMARY_BLOCK_MIN_WIDTH);
+  const contentWidth = getReportBlockContentWidth(REPORT_BLOCK_MIN_WIDTH);
   const wrappedLines = options.lines.flatMap((line) =>
-    wrapDetailLine(line, contentWidth),
+    wrapReportLine(line, contentWidth),
   );
   const labeledLines = applyLabelColors(
     wrappedLines,

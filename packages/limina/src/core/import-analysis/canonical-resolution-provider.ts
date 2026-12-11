@@ -1,4 +1,3 @@
-import type { FrameworkSemanticFailure } from '../framework-semantic/contracts';
 import { resolveAstroSemanticPair } from './astro-pair-resolution';
 import type { ImportRecord } from './records';
 import type { ProviderDependencies } from './resolution-provider-types';
@@ -6,7 +5,7 @@ import {
   resolveOxcResult,
   resolveTypeScriptResult,
 } from './resolution-results';
-import { cloneTypeScriptResolution } from './resolver-caches';
+import { cloneCanonicalImportResolutionEvidence } from './resolver-caches';
 import { classifyImportRuntimeEvidence } from './runtime-evidence';
 import {
   classifyAstroSemanticEligibility,
@@ -64,43 +63,6 @@ function createCanonicalCacheKey(options: {
   });
 }
 
-function cloneFrameworkFailure(
-  failure: FrameworkSemanticFailure | undefined,
-): FrameworkSemanticFailure | undefined {
-  return failure === undefined ? undefined : { ...failure };
-}
-
-function cloneCanonicalEvidence(
-  evidence: CanonicalImportResolutionEvidence,
-): CanonicalImportResolutionEvidence {
-  return {
-    eligibility: { ...evidence.eligibility },
-    oxcResolvedFilePath: evidence.oxcResolvedFilePath,
-    runtimeEvidence: {
-      ...evidence.runtimeEvidence,
-      runtime: { ...evidence.runtimeEvidence.runtime },
-    },
-    semanticEvidence:
-      evidence.semanticEvidence === undefined
-        ? undefined
-        : {
-            ...evidence.semanticEvidence,
-            sourceRecord: {
-              ...evidence.semanticEvidence.sourceRecord,
-              locator: { ...evidence.semanticEvidence.sourceRecord.locator },
-            },
-            target:
-              evidence.semanticEvidence.target === null
-                ? null
-                : { ...evidence.semanticEvidence.target },
-          },
-    semanticFailure: cloneFrameworkFailure(evidence.semanticFailure),
-    typeScriptResolution: cloneTypeScriptResolution(
-      evidence.typeScriptResolution,
-    ),
-  };
-}
-
 function recordAstroSemanticCache(options: {
   hit: boolean;
   metrics: ImportAnalysisMetricsRecorder | undefined;
@@ -127,7 +89,10 @@ function resolveNonAstroPair(options: {
       typescript:
         semanticContext === undefined
           ? resolveTypeScriptResult(options.dependencies, options.request)
-          : semanticContext.resolveImportRecord(options.importRecord).target,
+          : (
+              semanticContext.readImportResolution?.(options.importRecord) ??
+              semanticContext.resolveImportRecord(options.importRecord)
+            ).target,
     };
   }
   return resolveVueSemanticPair({
@@ -160,7 +125,7 @@ function readCanonicalCache(options: {
     hit: true,
     metrics: options.dependencies.metrics,
   });
-  return cloneCanonicalEvidence(cached);
+  return cloneCanonicalImportResolutionEvidence(cached);
 }
 
 function resolveEligiblePair(options: {
@@ -232,6 +197,6 @@ export function createCanonicalResolver(
       request,
     });
     dependencies.caches.canonicalResolutionIndex.set(cacheKey, evidence);
-    return cloneCanonicalEvidence(evidence);
+    return cloneCanonicalImportResolutionEvidence(evidence);
   };
 }

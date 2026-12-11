@@ -17,8 +17,11 @@ import path from 'pathe';
 import { readProjectGraphRules } from './project-labels';
 import type { ProjectInfo } from './project-types';
 
-export function isDtsProjectConfig(configPath: string): boolean {
-  return isDtsConfigPath(configPath);
+export function isDtsProjectConfig(
+  configPath: string,
+  rootDirectory: string,
+): boolean {
+  return isDtsConfigPath(configPath, rootDirectory);
 }
 
 export function getTypecheckConfigPath(dtsConfigPath: string): string {
@@ -64,12 +67,13 @@ function parseGeneratedSourceConfig(
 
 function getProjectResolverConfigPath(
   configPath: string,
+  rootDirectory: string,
   virtualFiles: ReadonlyMap<string, string> | undefined,
 ): string {
   const virtualContent = getVirtualContent(virtualFiles, configPath);
 
   if (virtualContent === undefined) {
-    return isDtsProjectConfig(configPath)
+    return isDtsProjectConfig(configPath, rootDirectory)
       ? getTypecheckConfigPath(configPath)
       : configPath;
   }
@@ -165,11 +169,12 @@ function getParsedProjectOptions(options: {
   ownedParsed: ReturnType<typeof parseCheckerProjectConfigForContext>;
   parsed: ReturnType<typeof parseCheckerProjectConfigForContext>;
   resolverConfigPath: string;
+  rootDir: string;
 }): ProjectInfo['options'] {
   if (options.resolverConfigPath === options.normalizedConfigPath) {
     return options.parsed.options;
   }
-  return isDtsProjectConfig(options.normalizedConfigPath)
+  return isDtsProjectConfig(options.normalizedConfigPath, options.rootDir)
     ? options.parsed.options
     : options.ownedParsed.options;
 }
@@ -205,6 +210,7 @@ export function parseProject(
   });
   const resolverConfigPath = getProjectResolverConfigPath(
     normalizedConfigPath,
+    config.rootDir,
     virtualFiles,
   );
   const ownedParsed = resolveOwnedParsedProject({
@@ -244,6 +250,7 @@ export function parseProject(
       ownedParsed,
       parsed,
       resolverConfigPath,
+      rootDir: config.rootDir,
     }),
     references: new Set(
       getProjectReferencePaths({ config, configPath, virtualFiles }),

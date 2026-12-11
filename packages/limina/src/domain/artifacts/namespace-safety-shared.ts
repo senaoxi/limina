@@ -1,13 +1,17 @@
+import { isNormalizedPosixAbsolutePath } from '#utils/path';
 import type { Stats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import path from 'pathe';
 import {
   ArtifactNamespaceContainmentError,
   assertArtifactPathLexicallyContained,
+  assertLiminaArtifactNamespace,
   isArtifactPathInsideOrEqual,
   type LiminaArtifactNamespace,
   normalizeArtifactAbsolutePath,
 } from './namespace-core';
+
+const isWindows = process.platform === 'win32';
 
 export type ArtifactPathSafetyRole =
   | 'parent-directory'
@@ -97,8 +101,41 @@ export function assertProjectedCanonicalContainment(
   namespace: LiminaArtifactNamespace,
   targetPath: string,
 ): string {
-  assertArtifactPathLexicallyContained(namespace, targetPath);
+  assertLiminaArtifactNamespace(namespace);
   const normalizedTarget = normalizeArtifactAbsolutePath(targetPath);
+  if (
+    !isWindows &&
+    isNormalizedPosixAbsolutePath(normalizedTarget) &&
+    isNormalizedPosixAbsolutePath(namespace.rootDir) &&
+    isNormalizedPosixAbsolutePath(namespace.canonicalRootDir)
+  ) {
+    if (!isArtifactPathInsideOrEqual(namespace.rootDir, normalizedTarget)) {
+      throw new ArtifactNamespaceContainmentError(
+        `Generated-artifact path escapes the trusted namespace: ${targetPath}.`,
+      );
+    }
+    const relative =
+      normalizedTarget === namespace.rootDir
+        ? ''
+        : namespace.rootDir === '/'
+          ? normalizedTarget.slice(1)
+          : normalizedTarget.slice(namespace.rootDir.length + 1);
+    const canonicalTarget =
+      relative.length === 0
+        ? namespace.canonicalRootDir
+        : namespace.canonicalRootDir === '/'
+          ? `/${relative}`
+          : `${namespace.canonicalRootDir}/${relative}`;
+    if (
+      !isArtifactPathInsideOrEqual(namespace.canonicalRootDir, canonicalTarget)
+    ) {
+      throw new ArtifactNamespaceContainmentError(
+        `Generated-artifact path escapes the canonical namespace: ${targetPath}.`,
+      );
+    }
+    return normalizedTarget;
+  }
+  assertArtifactPathLexicallyContained(namespace, normalizedTarget);
   const projectedCanonicalTarget = path.join(
     namespace.canonicalRootDir,
     path.relative(namespace.rootDir, normalizedTarget),
@@ -122,6 +159,21 @@ export function getRelativeSegments(
   namespace: LiminaArtifactNamespace,
   targetPath: string,
 ): string[] {
+  if (
+    !isWindows &&
+    isNormalizedPosixAbsolutePath(namespace.rootDir) &&
+    isNormalizedPosixAbsolutePath(targetPath)
+  ) {
+    if (targetPath === namespace.rootDir) return [];
+    if (namespace.rootDir === '/') return targetPath.slice(1).split('/');
+    if (
+      targetPath.length > namespace.rootDir.length &&
+      targetPath.codePointAt(namespace.rootDir.length) === 47 &&
+      targetPath.startsWith(namespace.rootDir)
+    ) {
+      return targetPath.slice(namespace.rootDir.length + 1).split('/');
+    }
+  }
   const relative = path.relative(namespace.rootDir, targetPath);
   return relative === '' ? [] : relative.split(path.sep);
 }

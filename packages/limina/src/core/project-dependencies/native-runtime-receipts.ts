@@ -26,11 +26,26 @@ type RuntimeResolution = Pick<
   'resolvedModule' | 'runtimeMode'
 >;
 type LiveRuntimeReceipt = { result: RuntimeResolution } | { failure: string };
+export type NativeRuntimeReceiptMemo = ReadonlyMap<string, LiveRuntimeReceipt>;
 
 const liveReceipts = new WeakMap<
   TypeScriptSemanticDependencyContext,
-  ReadonlyMap<string, LiveRuntimeReceipt>
+  NativeRuntimeReceiptMemo
 >();
+
+export function nativeRuntimeReceiptMemo(
+  context: TypeScriptSemanticDependencyContext,
+): NativeRuntimeReceiptMemo | undefined {
+  const memo = liveReceipts.get(context);
+  return memo?.size ? memo : undefined;
+}
+
+export function bindNativeRuntimeReceiptMemo(
+  context: TypeScriptSemanticDependencyContext,
+  memo: NativeRuntimeReceiptMemo | undefined,
+): void {
+  if (memo !== undefined) liveReceipts.set(context, memo);
+}
 
 export class NativeRuntimeReceipts {
   readonly #cache: NativeAnalysisCache | undefined;

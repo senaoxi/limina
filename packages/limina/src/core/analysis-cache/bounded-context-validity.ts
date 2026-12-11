@@ -1,14 +1,20 @@
+import { isDeepStrictEqual } from 'node:util';
 import { nativeCollectionStatus } from '../../domain/analysis/native-collection';
 import type { NativeEvidenceContext } from '../../domain/analysis/native-context';
-import type { NativeResolution } from '../../domain/analysis/native-evidence';
-import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
+import type {
+  NativeEvidenceSnapshot,
+  NativeResolution,
+} from '../../domain/analysis/native-evidence';
+import {
+  type NativeCompilationObligation,
+  summarizeCompilationObligation,
+} from '../../domain/analysis/native-obligation';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
 import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { BoundedEvidenceIndex } from './bounded-evidence-index';
 import { hasCompleteBoundedInventory } from './bounded-inventory-validity';
-import { hasBoundObligations } from './bounded-obligation-validity';
 import { hasBoundCompilerObservations } from './bounded-observation-validity';
 import { hasBoundedQueryReceipts } from './bounded-query-receipts';
 import type {
@@ -17,7 +23,30 @@ import type {
   ProjectRecord,
   ResolutionRecord,
 } from './contracts';
-import { hasBoundPathSelections } from './native-path-validity';
+
+function hasBoundPathSelections(
+  snapshot: NativeEvidenceSnapshot,
+  index: BoundedEvidenceIndex,
+): boolean {
+  return snapshot.requests
+    .filter((request) => request.channel === 'path-directive')
+    .every((request) => {
+      const resolution = index.resolutions.get(request.id);
+      if (resolution?.pathSelection === undefined) return false;
+      if (resolution.pathSelection.state !== 'selected') {
+        return resolution.target === null;
+      }
+      const firstPresent = resolution.pathSelection.candidates.find(
+        (candidate) => candidate.present,
+      );
+      return (
+        firstPresent !== undefined &&
+        resolution.state === 'resolved' &&
+        firstPresent.lexicalPath === resolution.pathSelection.logicalTarget &&
+        firstPresent.physicalPath === resolution.target?.lexicalPath
+      );
+    });
+}
 
 /**
 Storage checksums protect bytes; these joins protect their context meaning.
@@ -75,34 +104,47 @@ function hasValidBoundedProof(
   );
 }
 
+function isSameNativeValue(left: unknown, right: unknown): boolean {
+  return (
+    left === right ||
+    isDeepStrictEqual(left, right) ||
+    nativeFingerprint(left) === nativeFingerprint(right)
+  );
+}
+
 function hasConsistentBoundedProof(
   record: NativeContextRecord,
   index: BoundedEvidenceIndex,
 ): boolean {
   const snapshot = record.native!.snapshot;
   const context = snapshot.contexts[0]!;
-  const contextFingerprint = nativeFingerprint(context);
-  return [
-    record.project.admissionMode === 'coverage-bounded',
-    hasBoundPathSelections(snapshot),
-    !record.complete || hasCompletedCollection(record),
-    hasCompleteResolutions(record),
-    context.id ===
+  if (
+    record.project.admissionMode !== 'coverage-bounded' ||
+    context.authority.phase !== record.project.analysisBinding?.phase ||
+    (record.complete && !hasCompletedCollection(record)) ||
+    !hasCompleteResolutions(record) ||
+    !hasBoundPathSelections(snapshot, index) ||
+    context.id !==
       nativeFingerprint([
         context.inputs,
         context.epoch,
         context.collectionId,
         context.authority,
-      ]),
-    context.authority.phase === record.project.analysisBinding?.phase,
-    hasMatchingProjectInputs(record, context),
+      ]) ||
+    !hasMatchingProjectInputs(record, context)
+  )
+    return false;
+  let contextFingerprint: string | undefined;
+  return (
     snapshot.requests.every(
       (request) =>
         request.consumerContextId === context.id &&
-        nativeFingerprint(request.origin.context) === contextFingerprint,
-    ),
-    hasBoundObligations(record, context, index),
-  ].every(Boolean);
+        (request.origin.context === context ||
+          isDeepStrictEqual(request.origin.context, context) ||
+          nativeFingerprint(request.origin.context) ===
+            (contextFingerprint ??= nativeFingerprint(context))),
+    ) && hasBoundObligations(record, context, index)
+  );
 }
 
 function hasCompletedCollection(record: NativeContextRecord): boolean {
@@ -198,14 +240,13 @@ function hasMatchingFactEvidence(
   const { evidence, request, resolution, fact } = input;
   const expectedCoverage =
     resolution.target === null ? null : index.coverage(resolution.target);
-  return [
-    nativeFingerprint(request.origin) === nativeFingerprint(evidence.origin),
-    hasMatchingResolvedTarget(resolution, fact),
-    nativeFingerprint(evidence.coverage) ===
-      nativeFingerprint(expectedCoverage),
-    hasMatchingObligation(index, evidence),
-    hasProvenReferenceRequirement(fact),
-  ].every(Boolean);
+  return (
+    hasMatchingResolvedTarget(resolution, fact) &&
+    isSameNativeValue(request.origin, evidence.origin) &&
+    isSameNativeValue(evidence.coverage, expectedCoverage) &&
+    hasMatchingObligation(index, evidence) &&
+    hasProvenReferenceRequirement(fact)
+  );
 }
 
 function hasProvenReferenceRequirement(fact: NativeDependencyFact): boolean {
@@ -213,17 +254,13 @@ function hasProvenReferenceRequirement(fact: NativeDependencyFact): boolean {
   const isRequired =
     obligation !== null &&
     summarizeCompilationObligation(obligation) === 'required';
-  const expected = isRequired ? requiredReference(fact) : null;
+  if (!isRequired) return fact.referenceRequirement === null;
+  const requirement = fact.referenceRequirement;
   return (
-    nativeFingerprint(fact.referenceRequirement) === nativeFingerprint(expected)
+    requirement !== null &&
+    requirement.kind === 'compiler-membership' &&
+    requirement.targetFileName === fact.resolution.target?.resolvedFileName
   );
-}
-
-function requiredReference(fact: NativeDependencyFact) {
-  return {
-    kind: 'compiler-membership',
-    targetFileName: fact.resolution.target?.resolvedFileName,
-  };
 }
 
 function hasMatchingResolvedTarget(
@@ -244,5 +281,80 @@ function hasMatchingObligation(
   evidence: NonNullable<NativeDependencyFact['nativeEvidence']>,
 ): boolean {
   const expected = index.obligations.get(evidence.requestId) ?? null;
-  return nativeFingerprint(expected) === nativeFingerprint(evidence.obligation);
+  return isSameNativeValue(expected, evidence.obligation);
+}
+
+function hasBoundObligations(
+  record: NativeContextRecord,
+  context: NativeEvidenceContext,
+  index: BoundedEvidenceIndex,
+): boolean {
+  const { obligations, requests } = record.native!.snapshot;
+  const ids = obligations.flatMap((obligation) => obligation.requestIds);
+  return (
+    ids.length === requests.length &&
+    new Set(ids).size === ids.length &&
+    obligations.every((obligation) =>
+      hasBoundObligation({ record, index }, context, obligation),
+    )
+  );
+}
+
+function hasBoundObligation(
+  input: { record: NativeContextRecord; index: BoundedEvidenceIndex },
+  context: NativeEvidenceContext,
+  obligation: NativeCompilationObligation,
+): boolean {
+  const { record, index } = input;
+  // This adapter emits one audited occurrence per obligation. Generic compiler
+  // observation identities belong to a different producer provenance contract.
+  if (obligation.requestIds.length !== 1) return false;
+  const requestId = obligation.requestIds[0]!;
+  return [
+    index.requests.get(requestId)?.consumerContextId === context.id,
+    obligation.id === nativeFingerprint(['compilation-obligation', requestId]),
+    obligation.consumerContextId === context.id,
+    obligation.consumerConfigId === context.inputs.config,
+    obligation.rawReferenceFingerprint === context.inputs.rawReferences,
+    hasBoundExistence(obligation),
+    hasBoundTarget(record, obligation, index),
+  ].every(Boolean);
+}
+
+function hasBoundTarget(
+  record: NativeContextRecord,
+  obligation: NativeCompilationObligation,
+  index: BoundedEvidenceIndex,
+): boolean {
+  // A compiler Reference Map endpoint can legitimately differ from Coverage.
+  // Without references, a claimed endpoint must come from this resolution.
+  return (
+    [
+      obligation.targetConfigId === null,
+      (record.project.projectReferences ?? []).length > 0,
+    ].some(Boolean) || hasCoveredTarget(obligation, index)
+  );
+}
+
+function hasCoveredTarget(
+  obligation: NativeCompilationObligation,
+  index: BoundedEvidenceIndex,
+): boolean {
+  const resolution = index.resolutions.get(obligation.requestIds[0]!);
+  if (resolution?.target == null) return false;
+  const coverage = index.coverage(resolution.target);
+  return (
+    coverage.state === 'unique' &&
+    coverage.members[0]!.configId === obligation.targetConfigId
+  );
+}
+
+function hasBoundExistence(obligation: NativeCompilationObligation): boolean {
+  const existence = obligation.existence;
+  if (existence.state === 'unknown') return true;
+  return [
+    existence.proof.kind === 'audited-rule',
+    existence.proof.evidenceId === obligation.requestIds[0],
+    existence.proof.contextId === obligation.consumerContextId,
+  ].every(Boolean);
 }

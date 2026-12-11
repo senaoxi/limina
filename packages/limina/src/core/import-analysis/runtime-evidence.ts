@@ -163,21 +163,30 @@ function firstEvidence(
 function createRuntimeContext(
   options: ClassifyImportRuntimeEvidenceOptions,
 ): RuntimeClassificationContext {
+  // When oxc already resolved a concrete runtime file, checkedPath is never
+  // read (only missing runtime evidence reports checkedPath); skip the extra
+  // filesystem existence probe.
+  if (options.oxcResolvedFilePath !== null) {
+    return {
+      checkedPath: undefined,
+      compilerOptions: options.compilerOptions,
+      extensions: options.extensions,
+      oxcResolvedFilePath: options.oxcResolvedFilePath,
+      runtimeFilePath: options.oxcResolvedFilePath,
+      specifier: options.specifier,
+    };
+  }
   const relativeRuntime = resolveRelativeRuntimeFile({
     containingFile: options.containingFile,
     specifier: options.specifier,
   });
-  const runtimeFilePath =
-    options.oxcResolvedFilePath === null
-      ? (relativeRuntime.filePath ?? null)
-      : options.oxcResolvedFilePath;
 
   return {
     checkedPath: relativeRuntime.checkedPath,
     compilerOptions: options.compilerOptions,
     extensions: options.extensions,
-    oxcResolvedFilePath: options.oxcResolvedFilePath,
-    runtimeFilePath,
+    oxcResolvedFilePath: null,
+    runtimeFilePath: relativeRuntime.filePath ?? null,
     specifier: options.specifier,
   };
 }

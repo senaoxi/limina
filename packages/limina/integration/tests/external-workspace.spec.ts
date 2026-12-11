@@ -40,7 +40,7 @@ interface DependencyGraphDocument {
 
 interface GeneratedDtsConfig {
   compilerOptions: {
-    outDir: string;
+    declarationDir: string;
     tsBuildInfoFile: string;
   };
   extends: string[];
@@ -231,18 +231,16 @@ describe('external workspace public CLI integration', () => {
       ),
     ).toEqual(new Set([preparedFixture.path('external/shared/src/index.ts')]));
 
-    const externalOutDirectory = resolveGeneratedPath(
+    expect(externalConfig.compilerOptions).not.toHaveProperty('outDir');
+    const externalDeclarationDirectory = resolveGeneratedPath(
       externalProject.generatedConfigPath,
-      externalConfig.compilerOptions.outDir,
+      externalConfig.compilerOptions.declarationDir,
     );
     const externalTsBuildInfoPath = resolveGeneratedPath(
       externalProject.generatedConfigPath,
       externalConfig.compilerOptions.tsBuildInfoFile,
     );
-    expectPathInside(
-      preparedFixture.path('repo/.limina/dts'),
-      externalOutDirectory,
-    );
+    expect(externalDeclarationDirectory).toBe(externalProject.declarationDir);
     expectPathInside(
       preparedFixture.path('repo/.limina/tsbuildinfo'),
       externalTsBuildInfoPath,

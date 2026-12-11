@@ -1,4 +1,8 @@
 import { toRelativePath } from '#utils/path';
+import type {
+  CheckerTargetCheckItemSnapshot,
+  LiminaCheckItemUnit,
+} from '../check-reporting/snapshot';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
 import { createCheckItemStats } from '../execution/stats';
 import type { TypecheckTargetResult } from '../typecheck/targets';
@@ -24,7 +28,9 @@ function createPreflightStats(
           ? 'framework checker entries'
           : 'checker dependency preflight',
         total,
+        unit: 'checks',
       }),
+      ...(result.phases ?? []),
     ],
     passed: 0,
     total,
@@ -34,14 +40,18 @@ function createPreflightStats(
 export function formatCheckerEntryName(
   projectRootDirectory: string,
   configPath: string,
+  checkerName?: string,
 ): string {
   const relativePath = toRelativePath(projectRootDirectory, configPath);
   const checkerEntryMatch = /^\.limina\/tsconfig\/checkers\/([^/]+)\//u.exec(
     relativePath,
   );
-  return checkerEntryMatch === null
+  if (checkerEntryMatch !== null) {
+    return `${checkerEntryMatch[1]} checker entry`;
+  }
+  return checkerName === undefined
     ? relativePath
-    : `${checkerEntryMatch[1]} checker entry`;
+    : `${checkerName}: ${relativePath}`;
 }
 
 function createTargetNameMap(
@@ -53,6 +63,7 @@ function createTargetNameMap(
       formatCheckerEntryName(
         result.projectRootDir,
         targetResult.sourceConfigPath ?? targetResult.configPath,
+        targetResult.checkerName,
       ),
     ]),
   );
@@ -100,15 +111,18 @@ function createTargetStatsItem(options: {
   projectRootDir: string;
   targetNamesById: ReadonlyMap<string, string>;
   targetResult: TypecheckTargetResult;
-}): NonNullable<LiminaCheckRunTaskStats['items']>[number] {
+  unit: LiminaCheckItemUnit;
+}): CheckerTargetCheckItemSnapshot {
   const item = createCheckItemStats({
     durationMs: options.targetResult.durationMs,
     issues: options.targetResult.status === 0 ? 0 : 1,
     name: formatCheckerEntryName(
       options.projectRootDir,
       options.targetResult.sourceConfigPath ?? options.targetResult.configPath,
+      options.targetResult.checkerName,
     ),
     total: 1,
+    unit: options.unit,
   });
   return {
     ...item,
@@ -127,19 +141,37 @@ function countPassedTargets(
   return targetResults.filter((target) => target.status === 0).length;
 }
 
+function inferCheckerTargetUnit(
+  result: CheckerTaskStatsInput,
+): 'entries' | 'targets' {
+  return result.rootConfigPaths.every((configPath) =>
+    /^\.limina\/tsconfig\/checkers\/[^/]+\//u.test(
+      toRelativePath(result.projectRootDir, configPath),
+    ),
+  )
+    ? 'entries'
+    : 'targets';
+}
+
 export function createCheckerTaskStats(
   result: CheckerTaskStatsInput,
+  options?: { unit?: 'entries' | 'targets' },
 ): LiminaCheckRunTaskStats {
   if (result.disabled === true) {
     throw new Error('Disabled checker tasks do not produce statistics.');
   }
   if (result.rootConfigPaths.length === 0) return createPreflightStats(result);
+  const unit = options?.unit ?? inferCheckerTargetUnit(result);
   const targetNamesById = createTargetNameMap(result);
   for (const target of result.failedTargets)
     if (target.id !== undefined)
       targetNamesById.set(
         target.id,
-        formatCheckerEntryName(result.projectRootDir, target.configPath),
+        formatCheckerEntryName(
+          result.projectRootDir,
+          target.configPath,
+          target.checkerName,
+        ),
       );
   const notRun = (result.targetOutcomes ?? []).filter(
     (outcome) =>
@@ -151,6 +183,7 @@ export function createCheckerTaskStats(
         ...createCheckItemStats({
           name: targetNamesById.get(outcome.id) ?? outcome.id,
           total: 0,
+          unit,
         }),
         id: outcome.id,
         itemKind: 'checker-target' as const,
@@ -167,20 +200,23 @@ export function createCheckerTaskStats(
       })),
       ...(result.reusedTargetResults ?? []).map((target) => ({
         ...createCheckItemStats({
-          name: `reused ${formatCheckerEntryName(result.projectRootDir, target.sourceConfigPath ?? target.configPath)}`,
+          name: `reused ${formatCheckerEntryName(result.projectRootDir, target.sourceConfigPath ?? target.configPath, target.checkerName)}`,
           total: 0,
+          unit: 'entries' as const,
         }),
         id: target.id,
         itemKind: 'checker-target' as const,
-        status: 'skipped' as const,
+        status: 'reused' as const,
       })),
       ...result.targetResults.map((targetResult) =>
         createTargetStatsItem({
           projectRootDir: result.projectRootDir,
           targetNamesById,
           targetResult,
+          unit,
         }),
       ),
+      ...(result.phases ?? []),
     ],
     passed: countPassedTargets(result.targetResults),
     total: result.targetResults.length,
@@ -199,6 +235,7 @@ export function createCommandTaskStats(options: {
         issues: options.passed ? 0 : 1,
         name: 'command execution',
         total: 1,
+        unit: 'commands',
       }),
     ],
     passed,

@@ -506,7 +506,13 @@ function registerPackageMetadata(
   packageCheckMocks.registryPackages.set(packageName, metadata);
 }
 
-async function createWorkspaceDependencyReleaseFixture(): Promise<{
+async function createWorkspaceDependencyReleaseFixture(options?: {
+  aManifest?: Record<string, unknown>;
+  aOutputManifest?: Record<string, unknown>;
+  bManifest?: Record<string, unknown>;
+  bOutputManifest?: Record<string, unknown>;
+}): Promise<{
+  dependencyOutDir: string;
   outDir: string;
   rootDir: string;
 }> {
@@ -514,23 +520,106 @@ async function createWorkspaceDependencyReleaseFixture(): Promise<{
   const outDirectory = await createWorkspacePackage(
     rootDirectory,
     '@example/a',
-    {
-      dependencies: {
-        '@example/b': 'workspace:*',
-      },
-    },
-    {
-      dependencies: {
-        '@example/b': '^1.0.0',
-      },
-    },
+    options?.aManifest ?? { dependencies: { '@example/b': 'workspace:*' } },
+    options?.aOutputManifest ?? { dependencies: { '@example/b': '^1.0.0' } },
+  );
+  const dependencyOutDirectory = await createWorkspacePackage(
+    rootDirectory,
+    '@example/b',
+    options?.bManifest ?? { version: '1.0.0' },
+    options?.bOutputManifest ?? options?.bManifest ?? { version: '1.0.0' },
   );
 
-  await createWorkspacePackage(rootDirectory, '@example/b', {
-    version: '1.0.0',
-  });
+  return {
+    dependencyOutDir: dependencyOutDirectory,
+    outDir: outDirectory,
+    rootDir: rootDirectory,
+  };
+}
 
-  return { outDir: outDirectory, rootDir: rootDirectory };
+async function withWorkspaceRoot<T>(
+  run: (rootDirectory: string) => Promise<T>,
+): Promise<T> {
+  const rootDirectory = await createWorkspaceRoot();
+  try {
+    return await run(rootDirectory);
+  } finally {
+    await rm(rootDirectory, { force: true, recursive: true });
+  }
+}
+
+async function withOutputPackage<T>(
+  files: Record<string, string>,
+  run: (package_: { outDir: string; rootDir: string }) => Promise<T>,
+  manifest: Record<string, unknown> = {},
+  options: { includePublicMetadata?: boolean } = {},
+): Promise<T> {
+  const package_ = await createOutputPackage(files, manifest, options);
+  try {
+    return await run(package_);
+  } finally {
+    await package_.cleanup();
+  }
+}
+
+async function withDependencyReleaseFixture<T>(
+  run: (fixture: {
+    dependencyOutDir: string;
+    outDir: string;
+    rootDir: string;
+  }) => Promise<T>,
+  options?: Parameters<typeof createWorkspaceDependencyReleaseFixture>[0],
+): Promise<T> {
+  const fixture = await createWorkspaceDependencyReleaseFixture(options);
+  try {
+    return await run(fixture);
+  } finally {
+    await rm(fixture.rootDir, { force: true, recursive: true });
+  }
+}
+
+function runSingleReleaseCheck(
+  rootDirectory: string,
+  outDirectory: string,
+  options: {
+    checks?: ('attw' | 'boundary' | 'publint')[];
+    cwd?: string;
+    deferSnapshot?: boolean;
+    issues?: LiminaCheckIssue[];
+    packageNames?: string[];
+    release?: ResolvedLiminaConfig['release'];
+    report?: { defer?: boolean };
+  } = {},
+) {
+  const entry = {
+    ...(options.checks !== undefined && { checks: options.checks }),
+    name: '@example/a',
+    outDir: outDirectory,
+  };
+  return runReleaseCheck({
+    config: createConfig(rootDirectory, [entry], { release: options.release }),
+    ...(options.cwd === undefined
+      ? { packageNames: options.packageNames ?? ['@example/a'] }
+      : { cwd: options.cwd }),
+    ...(options.deferSnapshot !== undefined && {
+      deferSnapshot: options.deferSnapshot,
+    }),
+    ...(options.issues !== undefined && { issues: options.issues }),
+    ...(options.report !== undefined && { report: options.report }),
+  });
+}
+
+async function withReleaseErrorSpy<T>(
+  run: (errorSpy: ReturnType<typeof vi.spyOn>) => Promise<T>,
+): Promise<T> {
+  const errorSpy = vi
+    .spyOn(ReleaseLogger, 'error')
+    .mockImplementation(() => {});
+  try {
+    return await run(errorSpy);
+  } finally {
+    errorSpy.mockRestore();
+  }
 }
 
 function createConfig(
@@ -693,44 +782,42 @@ beforeEach(() => {
 
 describe('packOutputTarball', () => {
   it('removes the destination and preserves the original pack error', async () => {
-    const fixture = await createOutputPackage({
-      'index.d.ts': 'export declare const value: number;\n',
-      'index.js': 'export const value = 1;\n',
-    });
-    const packError = new Error('pack failed');
-    packageCheckMocks.packError = packError;
-
-    try {
-      await expect(packOutputTarball(fixture.outDir)).rejects.toBe(packError);
-      const destination = packageCheckMocks.packDestinations[0];
-      expect(destination).toBeDefined();
-      await expect(access(destination!)).rejects.toMatchObject({
-        code: 'ENOENT',
-      });
-    } finally {
-      await fixture.cleanup();
-    }
+    await withOutputPackage(
+      {
+        'index.d.ts': 'export declare const value: number;\n',
+        'index.js': 'export const value = 1;\n',
+      },
+      async (fixture) => {
+        const packError = new Error('pack failed');
+        packageCheckMocks.packError = packError;
+        await expect(packOutputTarball(fixture.outDir)).rejects.toBe(packError);
+        const destination = packageCheckMocks.packDestinations[0];
+        expect(destination).toBeDefined();
+        await expect(access(destination!)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      },
+    );
   });
 
   it('removes the destination and preserves the tarball read error', async () => {
-    const fixture = await createOutputPackage({
-      'index.d.ts': 'export declare const value: number;\n',
-      'index.js': 'export const value = 1;\n',
-    });
-    packageCheckMocks.packReturnsMissingTarball = true;
-
-    try {
-      await expect(packOutputTarball(fixture.outDir)).rejects.toMatchObject({
-        code: 'ENOENT',
-      });
-      const destination = packageCheckMocks.packDestinations[0];
-      expect(destination).toBeDefined();
-      await expect(access(destination!)).rejects.toMatchObject({
-        code: 'ENOENT',
-      });
-    } finally {
-      await fixture.cleanup();
-    }
+    await withOutputPackage(
+      {
+        'index.d.ts': 'export declare const value: number;\n',
+        'index.js': 'export const value = 1;\n',
+      },
+      async (fixture) => {
+        packageCheckMocks.packReturnsMissingTarball = true;
+        await expect(packOutputTarball(fixture.outDir)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+        const destination = packageCheckMocks.packDestinations[0];
+        expect(destination).toBeDefined();
+        await expect(access(destination!)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      },
+    );
   });
 });
 
@@ -747,14 +834,11 @@ describe('typed Release finding producers', () => {
   ] as const)(
     'emits $configField failures directly instead of classifying registry text',
     async ({ configField, contentHash }) => {
-      const { outDir, rootDir } =
-        await createWorkspaceDependencyReleaseFixture();
-      registerPublishedPackage('@example/b', '1.0.0');
-      const config = createConfig(rootDir, [{ name: '@example/a', outDir }], {
-        release: { contentHash },
-      });
-
-      try {
+      await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '1.0.0');
+        const config = createConfig(rootDir, [{ name: '@example/a', outDir }], {
+          release: { contentHash },
+        });
         const findings = await collectReleaseConsistencyFindings({
           config,
           label: '@example/a',
@@ -780,78 +864,71 @@ describe('typed Release finding producers', () => {
           importerName: '@example/a',
           kind: 'config-invalid',
         });
-      } finally {
-        await rm(rootDir, { force: true, recursive: true });
-      }
+      });
     },
   );
 
   it('emits changed, local-only, and remote-only content hash facts with hashes', async () => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const dependencyOutDirectory = path.join(rootDir, 'packages/b/dist');
-    await writeText(
-      path.join(dependencyOutDirectory, 'index.js'),
-      'export const value = 2;\n',
-    );
-    await writeText(
-      path.join(dependencyOutDirectory, 'local-only.js'),
-      'export const local = true;\n',
-    );
-    registerPublishedPackage('@example/b', '1.0.0', {
-      files: {
-        'remote-only.js': 'export const remote = true;\n',
+    await withDependencyReleaseFixture(
+      async ({ dependencyOutDir, outDir, rootDir }) => {
+        await writeText(
+          path.join(dependencyOutDir, 'index.js'),
+          'export const value = 2;\n',
+        );
+        await writeText(
+          path.join(dependencyOutDir, 'local-only.js'),
+          'export const local = true;\n',
+        );
+        registerPublishedPackage('@example/b', '1.0.0', {
+          files: { 'remote-only.js': 'export const remote = true;\n' },
+        });
+
+        const findings = await collectReleaseConsistencyFindings({
+          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
+          label: '@example/a',
+          outDir,
+        });
+        const finding = findings.find(
+          (item) => item.code === 'LIMINA_RELEASE_CONTENT_HASH',
+        );
+
+        expect(finding).toBeDefined();
+        expect(finding?.reason).toBe('content-diff');
+        if (
+          finding?.code !== 'LIMINA_RELEASE_CONTENT_HASH' ||
+          finding.facts.kind !== 'content-diff'
+        ) {
+          throw new Error('expected a typed content-diff finding');
+        }
+
+        expect(finding.facts.diffs.map((diff) => diff.kind)).toEqual([
+          'local-only',
+          'remote-only',
+          'changed',
+        ]);
+        const expectedDiffs = [
+          expect.objectContaining({
+            kind: 'changed',
+            localHash: expect.stringMatching(/^[\da-f]{64}$/u),
+            relativePath: 'index.js',
+            remoteHash: expect.stringMatching(/^[\da-f]{64}$/u),
+          }),
+          expect.objectContaining({
+            kind: 'local-only',
+            localHash: expect.stringMatching(/^[\da-f]{64}$/u),
+            relativePath: 'local-only.js',
+          }),
+          expect.objectContaining({
+            kind: 'remote-only',
+            relativePath: 'remote-only.js',
+            remoteHash: expect.stringMatching(/^[\da-f]{64}$/u),
+          }),
+        ];
+        expect(finding.facts.diffs).toEqual(
+          expect.arrayContaining(expectedDiffs),
+        );
       },
-    });
-
-    try {
-      const findings = await collectReleaseConsistencyFindings({
-        config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-        label: '@example/a',
-        outDir,
-      });
-      const finding = findings.find(
-        (item) => item.code === 'LIMINA_RELEASE_CONTENT_HASH',
-      );
-
-      expect(finding).toBeDefined();
-      expect(finding?.reason).toBe('content-diff');
-
-      if (
-        finding?.code !== 'LIMINA_RELEASE_CONTENT_HASH' ||
-        finding.facts.kind !== 'content-diff'
-      ) {
-        throw new Error('expected a typed content-diff finding');
-      }
-
-      expect(finding.facts.diffs.map((diff) => diff.kind)).toEqual([
-        'local-only',
-        'remote-only',
-        'changed',
-      ]);
-      const expectedDiffs = [
-        expect.objectContaining({
-          kind: 'changed',
-          localHash: expect.stringMatching(/^[\da-f]{64}$/u),
-          relativePath: 'index.js',
-          remoteHash: expect.stringMatching(/^[\da-f]{64}$/u),
-        }),
-        expect.objectContaining({
-          kind: 'local-only',
-          localHash: expect.stringMatching(/^[\da-f]{64}$/u),
-          relativePath: 'local-only.js',
-        }),
-        expect.objectContaining({
-          kind: 'remote-only',
-          relativePath: 'remote-only.js',
-          remoteHash: expect.stringMatching(/^[\da-f]{64}$/u),
-        }),
-      ];
-      expect(finding.facts.diffs).toEqual(
-        expect.arrayContaining(expectedDiffs),
-      );
-    } finally {
-      await rm(rootDir, { force: true, recursive: true });
-    }
+    );
   });
 
   it.each([
@@ -881,27 +958,17 @@ describe('typed Release finding producers', () => {
     },
     {
       expectedReason: 'metadata-invalid-object',
-      response: {
-        body: [],
-        status: 200,
-        statusText: 'OK',
-      },
+      response: { body: [], status: 200, statusText: 'OK' },
     },
     {
       expectedReason: 'metadata-http-status',
-      response: {
-        status: 503,
-        statusText: 'Service Unavailable',
-      },
+      response: { status: 503, statusText: 'Service Unavailable' },
     },
   ])(
     'maps registry metadata failures to $expectedReason findings',
     async ({ expectedReason, response }) => {
-      const { outDir, rootDir } =
-        await createWorkspaceDependencyReleaseFixture();
-      packageCheckMocks.registryResponses.set('@example/b', response);
-
-      try {
+      await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+        packageCheckMocks.registryResponses.set('@example/b', response);
         const findings = await collectReleaseConsistencyFindings({
           config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
           label: '@example/a',
@@ -923,60 +990,51 @@ describe('typed Release finding producers', () => {
           kind: expectedReason,
           registryUrl: 'https://registry.npmjs.org/%40example%2Fb',
         });
-      } finally {
-        await rm(rootDir, { force: true, recursive: true });
-      }
+      });
     },
   );
 
   it('maps an aborted metadata request to a typed timeout finding', async () => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const controller = new AbortController();
-    controller.abort(new Error('metadata timeout'));
-    const timeoutSpy = vi
-      .spyOn(AbortSignal, 'timeout')
-      .mockReturnValue(controller.signal);
-    packageCheckMocks.registryResponses.set('@example/b', {
-      fetchError: new Error('metadata timeout'),
-      status: 0,
-      statusText: '',
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      const controller = new AbortController();
+      controller.abort(new Error('metadata timeout'));
+      const timeoutSpy = vi
+        .spyOn(AbortSignal, 'timeout')
+        .mockReturnValue(controller.signal);
+      packageCheckMocks.registryResponses.set('@example/b', {
+        fetchError: new Error('metadata timeout'),
+        status: 0,
+        statusText: '',
+      });
+
+      try {
+        const findings = await collectReleaseConsistencyFindings({
+          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
+          label: '@example/a',
+          outDir,
+        });
+        const finding = findings.find(
+          (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
+        );
+        expect(finding).toMatchObject({
+          code: 'LIMINA_RELEASE_REGISTRY',
+          reason: 'metadata-timeout',
+        });
+        expect(finding?.facts).toMatchObject({
+          kind: 'metadata-timeout',
+          timeoutMs: 30_000,
+        });
+      } finally {
+        timeoutSpy.mockRestore();
+      }
     });
-
-    try {
-      const findings = await collectReleaseConsistencyFindings({
-        config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-        label: '@example/a',
-        outDir,
-      });
-      const finding = findings.find(
-        (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
-      );
-
-      expect(finding).toMatchObject({
-        code: 'LIMINA_RELEASE_REGISTRY',
-        reason: 'metadata-timeout',
-      });
-      expect(finding?.facts).toMatchObject({
-        kind: 'metadata-timeout',
-        timeoutMs: 30_000,
-      });
-    } finally {
-      timeoutSpy.mockRestore();
-      await rm(rootDir, { force: true, recursive: true });
-    }
   });
 
   it.each([
-    {
-      expectedReason: 'package-not-found',
-      register: () => {},
-    },
+    { expectedReason: 'package-not-found', register: () => {} },
     {
       expectedReason: 'dist-tag-missing',
-      register: () =>
-        registerPackageMetadata('@example/b', {
-          versions: {},
-        }),
+      register: () => registerPackageMetadata('@example/b', { versions: {} }),
     },
     {
       expectedReason: 'version-missing',
@@ -1017,11 +1075,8 @@ describe('typed Release finding producers', () => {
   ])(
     'maps registry artifact metadata to $expectedReason findings',
     async ({ expectedReason, register }) => {
-      const { outDir, rootDir } =
-        await createWorkspaceDependencyReleaseFixture();
-      register();
-
-      try {
+      await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+        register();
         const findings = await collectReleaseConsistencyFindings({
           config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
           label: '@example/a',
@@ -1055,33 +1110,27 @@ describe('typed Release finding producers', () => {
             registryIntegrity: createIntegrity('different tarball'),
           });
         }
-      } finally {
-        await rm(rootDir, { force: true, recursive: true });
-      }
+      });
     },
   );
 
   it('retains expected and actual shasum facts when registry shasum verification fails', async () => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const expectedShasum = createShasum('different tarball');
-    const actualShasum = createShasum('published tarball @example/b@1.0.0');
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      const expectedShasum = createShasum('different tarball');
+      const actualShasum = createShasum('published tarball @example/b@1.0.0');
+      registerPublishedPackage('@example/b', '1.0.0', {
+        includeIntegrity: false,
+        shasum: expectedShasum,
+      });
 
-    registerPublishedPackage('@example/b', '1.0.0', {
-      includeIntegrity: false,
-      shasum: expectedShasum,
-    });
-
-    try {
       const findings = await collectReleaseConsistencyFindings({
         config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
         label: '@example/a',
         outDir,
       });
-      const finding = findings.find(
-        (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
-      );
-
-      expect(finding).toMatchObject({
+      expect(
+        findings.find((item) => item.code === 'LIMINA_RELEASE_REGISTRY'),
+      ).toMatchObject({
         code: 'LIMINA_RELEASE_REGISTRY',
         facts: {
           actualShasum,
@@ -1092,9 +1141,7 @@ describe('typed Release finding producers', () => {
         },
         reason: 'integrity-mismatch',
       });
-    } finally {
-      await rm(rootDir, { force: true, recursive: true });
-    }
+    });
   });
 
   it.each([
@@ -1105,139 +1152,110 @@ describe('typed Release finding producers', () => {
   ] as const)(
     'maps registry tarball failures to %s findings',
     async (expectedReason) => {
-      const { outDir, rootDir } =
-        await createWorkspaceDependencyReleaseFixture();
-      const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
-      let timeoutSpy: ReturnType<typeof vi.spyOn> | undefined;
+      await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+        const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
+        let timeoutSpy: ReturnType<typeof vi.spyOn> | undefined;
 
-      registerPublishedPackage('@example/b', '1.0.0', {
-        registerTarball: false,
-      });
-
-      if (expectedReason === 'tarball-timeout') {
-        const controller = new AbortController();
-        controller.abort(new Error('tarball timeout'));
-        timeoutSpy = vi
-          .spyOn(AbortSignal, 'timeout')
-          .mockReturnValue(controller.signal);
-      }
-
-      vi.mocked(fetch).mockImplementation(async (input, init) => {
-        if (!String(input).endsWith('.tgz')) {
-          return defaultFetch(input, init);
+        registerPublishedPackage('@example/b', '1.0.0', {
+          registerTarball: false,
+        });
+        if (expectedReason === 'tarball-timeout') {
+          const controller = new AbortController();
+          controller.abort(new Error('tarball timeout'));
+          timeoutSpy = vi
+            .spyOn(AbortSignal, 'timeout')
+            .mockReturnValue(controller.signal);
         }
 
-        if (expectedReason === 'tarball-http-status') {
-          return new Response(null, { status: 502, statusText: 'Bad Gateway' });
-        }
-
-        if (expectedReason === 'tarball-body-read') {
-          return new Response(
-            new ReadableStream<Uint8Array>({
-              start(controller) {
-                controller.error(new Error('tarball body interrupted'));
-              },
-            }),
-            { statusText: 'OK' },
+        vi.mocked(fetch).mockImplementation(async (input, init) => {
+          if (!String(input).endsWith('.tgz')) return defaultFetch(input, init);
+          if (expectedReason === 'tarball-http-status') {
+            return new Response(null, {
+              status: 502,
+              statusText: 'Bad Gateway',
+            });
+          }
+          if (expectedReason === 'tarball-body-read') {
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.error(new Error('tarball body interrupted'));
+                },
+              }),
+              { statusText: 'OK' },
+            );
+          }
+          throw new Error(
+            expectedReason === 'tarball-timeout'
+              ? 'tarball timeout'
+              : 'tarball request failed',
           );
+        });
+
+        try {
+          const findings = await collectReleaseConsistencyFindings({
+            config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
+            label: '@example/a',
+            outDir,
+          });
+          const finding = findings.find(
+            (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
+          );
+          expect(finding).toMatchObject({
+            code: 'LIMINA_RELEASE_REGISTRY',
+            packageName: '@example/b',
+            reason: expectedReason,
+            task: 'release:check',
+          });
+          expect(finding?.facts).toMatchObject({
+            dependencyName: '@example/b',
+            kind: expectedReason,
+            requestedVersion: '1.0.0',
+            tarballUrl:
+              'https://registry.npmjs.org/%40example%2Fb/-/example-b-1.0.0.tgz',
+          });
+        } finally {
+          timeoutSpy?.mockRestore();
         }
-
-        throw new Error(
-          expectedReason === 'tarball-timeout'
-            ? 'tarball timeout'
-            : 'tarball request failed',
-        );
       });
-
-      try {
-        const findings = await collectReleaseConsistencyFindings({
-          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-          label: '@example/a',
-          outDir,
-        });
-        const finding = findings.find(
-          (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
-        );
-
-        expect(finding).toMatchObject({
-          code: 'LIMINA_RELEASE_REGISTRY',
-          packageName: '@example/b',
-          reason: expectedReason,
-          task: 'release:check',
-        });
-        expect(finding?.facts).toMatchObject({
-          dependencyName: '@example/b',
-          kind: expectedReason,
-          requestedVersion: '1.0.0',
-          tarballUrl:
-            'https://registry.npmjs.org/%40example%2Fb/-/example-b-1.0.0.tgz',
-        });
-      } finally {
-        timeoutSpy?.mockRestore();
-        await rm(rootDir, { force: true, recursive: true });
-      }
     },
   );
 
   it('emits typed packed-manifest facts for private dependencies and range mismatches', async () => {
-    const privateRootDirectory = await createWorkspaceRoot();
-    const rangeRootDirectory = await createWorkspaceRoot();
-
-    try {
-      const privateOutDirectory = await createWorkspacePackage(
-        privateRootDirectory,
-        '@example/a',
-        { dependencies: { '@example/b': 'workspace:*' } },
-        { dependencies: { '@example/b': '^1.0.0' } },
-      );
-      await createWorkspacePackage(privateRootDirectory, '@example/b', {
-        private: true,
-      });
-      const privateFindings = await collectReleaseConsistencyFindings({
-        config: createConfig(privateRootDirectory, [
-          { name: '@example/a', outDir: privateOutDirectory },
-        ]),
-        label: '@example/a',
-        outDir: privateOutDirectory,
-      });
-
-      const privateManifestPath = normalizeAbsolutePath(
-        path.join(privateRootDirectory, 'packages/b/package.json'),
-      );
-      const expectedPrivateFindings = [
-        expect.objectContaining({
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        const privateFindings = await collectReleaseConsistencyFindings({
+          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
+          label: '@example/a',
+          outDir,
+        });
+        const privateManifestPath = normalizeAbsolutePath(
+          path.join(rootDir, 'packages/b/package.json'),
+        );
+        const expectedPrivateFinding = expect.objectContaining({
           code: 'LIMINA_RELEASE_PACKED_MANIFEST',
           facts: expect.objectContaining({
             dependencyName: '@example/b',
             kind: 'source-private-dependency',
             targetManifestPath: privateManifestPath,
           }),
-        }),
-      ];
-      expect(privateFindings).toEqual(
-        expect.arrayContaining(expectedPrivateFindings),
-      );
+        });
+        expect(privateFindings).toEqual(
+          expect.arrayContaining([expectedPrivateFinding]),
+        );
+      },
+      { bManifest: { private: true } },
+    );
 
-      const rangeOutDirectory = await createWorkspacePackage(
-        rangeRootDirectory,
-        '@example/a',
-        { dependencies: { '@example/b': 'workspace:*' } },
-        { dependencies: { '@example/b': '^2.0.0' } },
-      );
-      await createWorkspacePackage(rangeRootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
-      registerPublishedPackage('@example/b', '1.0.0');
-      const rangeFindings = await collectReleaseConsistencyFindings({
-        config: createConfig(rangeRootDirectory, [
-          { name: '@example/a', outDir: rangeOutDirectory },
-        ]),
-        label: '@example/a',
-        outDir: rangeOutDirectory,
-      });
-
-      const expectedRangeFindings = [
-        expect.objectContaining({
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '1.0.0');
+        const rangeFindings = await collectReleaseConsistencyFindings({
+          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
+          label: '@example/a',
+          outDir,
+        });
+        const expectedRangeFinding = expect.objectContaining({
           code: 'LIMINA_RELEASE_PACKED_MANIFEST',
           facts: expect.objectContaining({
             actualRange: '^2.0.0',
@@ -1245,42 +1263,25 @@ describe('typed Release finding producers', () => {
             expectedVersion: '1.0.0',
             kind: 'packed-dependency-range-mismatch',
           }),
-        }),
-      ];
-      expect(rangeFindings).toEqual(
-        expect.arrayContaining(expectedRangeFindings),
-      );
-    } finally {
-      await rm(privateRootDirectory, { force: true, recursive: true });
-      await rm(rangeRootDirectory, { force: true, recursive: true });
-    }
+        });
+        expect(rangeFindings).toEqual(
+          expect.arrayContaining([expectedRangeFinding]),
+        );
+      },
+      { aOutputManifest: { dependencies: { '@example/b': '^2.0.0' } } },
+    );
   });
 
   it('emits packed-dependency-missing facts from the packed manifest producer', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        { dependencies: { '@example/b': 'workspace:*' } },
-        { dependencies: {} },
-      );
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      const findings = await collectReleaseConsistencyFindings({
-        config: createConfig(rootDirectory, [
-          { name: '@example/a', outDir: outDirectory },
-        ]),
-        label: '@example/a',
-        outDir: outDirectory,
-      });
-
-      const expectedFindings = [
-        expect.objectContaining({
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '1.0.0');
+        const findings = await collectReleaseConsistencyFindings({
+          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
+          label: '@example/a',
+          outDir,
+        });
+        const expectedMissingFinding = expect.objectContaining({
           code: 'LIMINA_RELEASE_PACKED_MANIFEST',
           facts: expect.objectContaining({
             dependencyName: '@example/b',
@@ -1288,98 +1289,59 @@ describe('typed Release finding producers', () => {
             packedManifestPath: 'package.tgz#package.json',
             sectionName: 'dependencies',
           }),
-        }),
-      ];
-      expect(findings).toEqual(expect.arrayContaining(expectedFindings));
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+        });
+        expect(findings).toEqual(
+          expect.arrayContaining([expectedMissingFinding]),
+        );
+      },
+      { aOutputManifest: { dependencies: {} } },
+    );
   });
 
   it('adapts command-owned output-manifest and private-output findings without parsing text', async () => {
-    const localRootDirectory = await createWorkspaceRoot();
-    const privateRootDirectory = await createWorkspaceRoot();
-
-    try {
-      const localOutDirectory = await createWorkspacePackage(
-        localRootDirectory,
-        '@example/a',
-        {},
-        { devDependencies: { '@example/dev': 'file:../dev' } },
-      );
-      const localIssues: LiminaCheckIssue[] = [];
-      await expect(
-        runReleaseCheck({
-          config: createConfig(localRootDirectory, [
-            { name: '@example/a', outDir: localOutDirectory },
-          ]),
-          deferSnapshot: true,
-          issues: localIssues,
-          packageNames: ['@example/a'],
-          report: { defer: true },
-        }),
-      ).resolves.toBe(false);
-      expect(localIssues).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            code: 'LIMINA_RELEASE_PACKED_MANIFEST',
-            filePath: 'packages/a/dist/package.json',
-            packageManifestPath: 'packages/a/dist/package.json',
-            packageName: '@example/a',
-            task: 'release:check',
+    for (const { expectedCode, outputManifest } of [
+      {
+        expectedCode: 'LIMINA_RELEASE_PACKED_MANIFEST',
+        outputManifest: { devDependencies: { '@example/dev': 'file:../dev' } },
+      },
+      {
+        expectedCode: 'LIMINA_RELEASE_TARBALL_HYGIENE',
+        outputManifest: { private: true },
+      },
+    ] as const) {
+      await withWorkspaceRoot(async (rootDirectory) => {
+        const outDirectory = await createWorkspacePackage(
+          rootDirectory,
+          '@example/a',
+          {},
+          outputManifest,
+        );
+        const issues: LiminaCheckIssue[] = [];
+        await expect(
+          runSingleReleaseCheck(rootDirectory, outDirectory, {
+            deferSnapshot: true,
+            issues,
+            report: { defer: true },
           }),
-        ]),
-      );
-      expect(
-        localIssues.every(
-          (issue) => issue.code === 'LIMINA_RELEASE_PACKED_MANIFEST',
-        ),
-      ).toBe(true);
-
-      const privateOutDirectory = await createWorkspacePackage(
-        privateRootDirectory,
-        '@example/a',
-        {},
-        { private: true },
-      );
-      const privateIssues: LiminaCheckIssue[] = [];
-      await expect(
-        runReleaseCheck({
-          config: createConfig(privateRootDirectory, [
-            { name: '@example/a', outDir: privateOutDirectory },
+        ).resolves.toBe(false);
+        expect(issues).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              code: expectedCode,
+              filePath: 'packages/a/dist/package.json',
+              packageManifestPath: 'packages/a/dist/package.json',
+              packageName: '@example/a',
+              task: 'release:check',
+            }),
           ]),
-          deferSnapshot: true,
-          issues: privateIssues,
-          packageNames: ['@example/a'],
-          report: { defer: true },
-        }),
-      ).resolves.toBe(false);
-      expect(privateIssues).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            code: 'LIMINA_RELEASE_TARBALL_HYGIENE',
-            filePath: 'packages/a/dist/package.json',
-            packageManifestPath: 'packages/a/dist/package.json',
-            packageName: '@example/a',
-            task: 'release:check',
-          }),
-        ]),
-      );
-      expect(
-        privateIssues.every(
-          (issue) => issue.code === 'LIMINA_RELEASE_TARBALL_HYGIENE',
-        ),
-      ).toBe(true);
-    } finally {
-      await rm(localRootDirectory, { force: true, recursive: true });
-      await rm(privateRootDirectory, { force: true, recursive: true });
+        );
+        expect(issues.every((issue) => issue.code === expectedCode)).toBe(true);
+      });
     }
   });
 
   it('emits packed-manifest and tarball-hygiene facts from their detectors', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
@@ -1401,9 +1363,7 @@ describe('typed Release finding producers', () => {
         config: createConfig(
           rootDirectory,
           [{ name: '@example/a', outDir: outDirectory }],
-          {
-            release: { npmPackageJsonLint: true },
-          },
+          { release: { npmPackageJsonLint: true } },
         ),
         label: '@example/a',
         outDir: outDirectory,
@@ -1453,105 +1413,91 @@ describe('typed Release finding producers', () => {
         }),
       ];
       expect(findings).toEqual(expect.arrayContaining(expectedFindings));
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 });
 
 describe('auditPublishedPackageBoundaries', () => {
   it('resolves published relative requests from the importing artifact for ESM and CommonJS', async () => {
-    const package_ = await createOutputPackage({
-      'chunks/entry.mjs': [
-        "import '../internal.js';",
-        "export * from '../../outside.js';",
-        "await import('./%2e%2e/%2e%2e/private.js?raw');",
-      ].join('\n'),
-      'chunks/redirect/package.json': '{"main":"../../../escaped.cjs"}',
-      '../escaped.cjs': 'module.exports = 1;',
-      'chunks/entry.cjs': [
-        "require('../internal.js');",
-        "require('../../secret.cjs');",
-        "require('./redirect');",
-        "(function(require) { require('../../shadowed.cjs'); })(() => {});",
-      ].join('\n'),
-    });
-    try {
-      const issues = await auditPublishedPackageBoundaries({
-        outDir: package_.outDir,
-      });
-      expect(issues.map(({ specifier }) => specifier)).toEqual(
-        expect.arrayContaining([
-          '../../outside.js',
-          '../../secret.cjs',
-          './redirect',
-          './%2e%2e/%2e%2e/private.js?raw',
-        ]),
-      );
-      expect(issues).toHaveLength(4);
-      expect(
-        issues.every(({ message }) =>
-          message.includes('escapes the published package root'),
-        ),
-      ).toBe(true);
-    } finally {
-      await package_.cleanup();
-    }
+    await withOutputPackage(
+      {
+        'chunks/entry.mjs': [
+          "import '../internal.js';",
+          "export * from '../../outside.js';",
+          "await import('./%2e%2e/%2e%2e/private.js?raw');",
+        ].join('\n'),
+        'chunks/redirect/package.json': '{"main":"../../../escaped.cjs"}',
+        '../escaped.cjs': 'module.exports = 1;',
+        'chunks/entry.cjs': [
+          "require('../internal.js');",
+          "require('../../secret.cjs');",
+          "require('./redirect');",
+          "(function(require) { require('../../shadowed.cjs'); })(() => {});",
+        ].join('\n'),
+      },
+      async (package_) => {
+        const issues = await auditPublishedPackageBoundaries({
+          outDir: package_.outDir,
+        });
+        expect(issues.map(({ specifier }) => specifier)).toEqual(
+          expect.arrayContaining([
+            '../../outside.js',
+            '../../secret.cjs',
+            './redirect',
+            './%2e%2e/%2e%2e/private.js?raw',
+          ]),
+        );
+        expect(issues).toHaveLength(4);
+        expect(
+          issues.every(({ message }) =>
+            message.includes('escapes the published package root'),
+          ),
+        ).toBe(true);
+      },
+    );
   });
 
   it('audits literal dynamic imports and reexports without treating template globs as packages', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': [
-        "import('@example/missing-dynamic');",
-        "export * from '@example/missing-star';",
-        'import(`@example/${name}`);',
-        'console.log(import.meta.url);',
-      ].join('\n'),
-    });
-
-    try {
-      const violations = await auditPublishedPackageBoundaries({
-        outDir: package_.outDir,
-      });
-
-      expect(violations.map((violation) => violation.specifier)).toEqual([
-        '@example/missing-dynamic',
-        '@example/missing-star',
-      ]);
-    } finally {
-      await package_.cleanup();
-    }
+    await withOutputPackage(
+      {
+        'index.js': [
+          "import('@example/missing-dynamic');",
+          "export * from '@example/missing-star';",
+          'import(`@example/${name}`);',
+          'console.log(import.meta.url);',
+        ].join('\n'),
+      },
+      async (package_) => {
+        const violations = await auditPublishedPackageBoundaries({
+          outDir: package_.outDir,
+        });
+        expect(violations.map((violation) => violation.specifier)).toEqual([
+          '@example/missing-dynamic',
+          '@example/missing-star',
+        ]);
+      },
+    );
   });
 
   it('allows self exports, declared dependencies, relative imports, and node builtins in node output', async () => {
-    const package_ = await createOutputPackage(
+    await withOutputPackage(
       {
         'index.js': "import '@example/dep';\nimport './local.js';\n",
         'local.js': 'export const value = 1;\n',
         'node/index.js': "import 'node:fs';\nexport const value = 1;\n",
         'self.js': "import '@example/pkg/feature';\n",
       },
-      {
-        exports: {
-          '.': './index.js',
-          './feature': './self.js',
-        },
+      async (package_) => {
+        await expect(
+          auditPublishedPackageBoundaries({ outDir: package_.outDir }),
+        ).resolves.toEqual([]);
       },
+      { exports: { '.': './index.js', './feature': './self.js' } },
     );
-
-    try {
-      await expect(
-        auditPublishedPackageBoundaries({
-          outDir: package_.outDir,
-        }),
-      ).resolves.toEqual([]);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it('matches self-import authority from complete exports keys instead of targets', async () => {
-    const package_ = await createOutputPackage(
+    await withOutputPackage(
       {
         'feature/good.js': 'export const good = true;\n',
         'index.js': [
@@ -1561,75 +1507,57 @@ describe('auditPublishedPackageBoundaries', () => {
           "import '@example/pkg/feature/bad.json';",
         ].join('\n'),
       },
+      async (package_) => {
+        const violations = await auditPublishedPackageBoundaries({
+          outDir: package_.outDir,
+        });
+        expect(violations.map((violation) => violation.specifier)).toEqual([
+          '@example/pkg',
+          '@example/pkg/feature/bad.json',
+        ]);
+      },
       {
         exports: {
           './exact': null,
-          './feature/*.js': {
-            default: './feature/*.js',
-            node: null,
-          },
+          './feature/*.js': { default: './feature/*.js', node: null },
         },
       },
     );
-
-    try {
-      const violations = await auditPublishedPackageBoundaries({
-        outDir: package_.outDir,
-      });
-
-      expect(violations.map((violation) => violation.specifier)).toEqual([
-        '@example/pkg',
-        '@example/pkg/feature/bad.json',
-      ]);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it('keeps bare self-import compatibility when exports is absent', async () => {
-    const package_ = await createOutputPackage(
-      {
-        'index.js': "import '@example/pkg';\n",
+    await withOutputPackage(
+      { 'index.js': "import '@example/pkg';\n" },
+      async (package_) => {
+        await expect(
+          auditPublishedPackageBoundaries({ outDir: package_.outDir }),
+        ).resolves.toEqual([]);
       },
-      {
-        exports: undefined,
-      },
+      { exports: undefined },
     );
-
-    try {
-      await expect(
-        auditPublishedPackageBoundaries({
-          outDir: package_.outDir,
-        }),
-      ).resolves.toEqual([]);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it('reports browser node builtins, undeclared dependencies, and unexported self imports', async () => {
-    const package_ = await createOutputPackage({
-      'index.js':
-        "import 'node:fs';\nimport '@example/missing';\nimport '@example/pkg/private';\n",
-    });
-
-    try {
-      const violations = await auditPublishedPackageBoundaries({
-        outDir: package_.outDir,
-      });
-
-      expect(violations.map((violation) => violation.specifier)).toEqual([
-        '@example/missing',
-        '@example/pkg/private',
-        'node:fs',
-      ]);
-    } finally {
-      await package_.cleanup();
-    }
+    await withOutputPackage(
+      {
+        'index.js':
+          "import 'node:fs';\nimport '@example/missing';\nimport '@example/pkg/private';\n",
+      },
+      async (package_) => {
+        const violations = await auditPublishedPackageBoundaries({
+          outDir: package_.outDir,
+        });
+        expect(violations.map((violation) => violation.specifier)).toEqual([
+          '@example/missing',
+          '@example/pkg/private',
+          'node:fs',
+        ]);
+      },
+    );
   });
 
   it('validates exact, pattern, conditional, builtin, local, and dependency package imports from the published manifest', async () => {
-    const package_ = await createOutputPackage(
+    await withOutputPackage(
       {
         'browser.js': 'export const browser = true;\n',
         'default.js': 'export const fallback = true;\n',
@@ -1656,14 +1584,24 @@ describe('auditPublishedPackageBoundaries', () => {
         'internal.js': 'export const internal = true;\n',
         'node/index.js': "import '#builtin';\n",
       },
+      async (package_) => {
+        const violations = await auditPublishedPackageBoundaries({
+          outDir: package_.outDir,
+        });
+        expect(violations.map((violation) => violation.specifier)).toEqual([
+          '#blocked',
+          '#conditional-bad',
+          '#escape',
+          '#missing-dependency',
+          '#unknown',
+          '@example/direct-missing',
+        ]);
+      },
       {
         imports: {
           '#blocked': null,
           '#builtin': 'node:fs',
-          '#conditional': {
-            browser: './browser.js',
-            default: './default.js',
-          },
+          '#conditional': { browser: './browser.js', default: './default.js' },
           '#conditional-bad': {
             default: './default.js',
             node: '@example/undeclared-conditional',
@@ -1676,33 +1614,14 @@ describe('auditPublishedPackageBoundaries', () => {
         },
       },
     );
-
-    try {
-      const violations = await auditPublishedPackageBoundaries({
-        outDir: package_.outDir,
-      });
-
-      expect(violations.map((violation) => violation.specifier)).toEqual([
-        '#blocked',
-        '#conditional-bad',
-        '#escape',
-        '#missing-dependency',
-        '#unknown',
-        '@example/direct-missing',
-      ]);
-    } finally {
-      await package_.cleanup();
-    }
   });
 });
 
 describe('runPackageCheck and runReleaseCheck', () => {
   it('records package boundary file paths relative to the config root', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-    const outDirectory = path.join(rootDirectory, 'packages/pkg/dist');
-    const issues: LiminaCheckIssue[] = [];
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
+      const outDirectory = path.join(rootDirectory, 'packages/pkg/dist');
+      const issues: LiminaCheckIssue[] = [];
       await writeText(
         path.join(outDirectory, 'package.json'),
         JSON.stringify({
@@ -1735,9 +1654,7 @@ describe('runPackageCheck and runReleaseCheck', () => {
         expect.objectContaining({
           filePath: 'packages/pkg/dist/browser/index.js',
           locations: expect.arrayContaining([
-            {
-              filePath: 'packages/pkg/dist/browser/index.js',
-            },
+            { filePath: 'packages/pkg/dist/browser/index.js' },
           ]),
         }),
       );
@@ -1777,124 +1694,100 @@ describe('runPackageCheck and runReleaseCheck', () => {
       expect(JSON.parse(ndjson)).toMatchObject({
         filePath: 'packages/pkg/dist/browser/index.js',
       });
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    });
   });
 
   it('reports package entry and sub-check states to the flow reporter', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-    const { chunks, flow } = createFlow();
-    let stats: LiminaCheckRunTaskStats | undefined;
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (package_) => {
+        await withWorkspaceRoot(async (rootDirectory) => {
+          const { chunks, flow } = createFlow();
+          let stats: LiminaCheckRunTaskStats | undefined;
 
-    try {
-      await expect(
-        runPackageCheck({
-          clearScreen: false,
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              outDir: package_.outDir,
-              name: '@example/valid',
-            },
-          ]),
-          flow,
-          onStats: (nextStats) => {
-            stats = nextStats;
-          },
-        }),
-      ).resolves.toBe(true);
+          await expect(
+            runPackageCheck({
+              clearScreen: false,
+              config: createConfig(rootDirectory, [
+                {
+                  checks: ['boundary'],
+                  outDir: package_.outDir,
+                  name: '@example/valid',
+                },
+              ]),
+              flow,
+              onStats: (nextStats) => {
+                stats = nextStats;
+              },
+            }),
+          ).resolves.toBe(true);
 
-      expect(
-        chunks.some((chunk) => chunk.includes('[start] package check')),
-      ).toBe(true);
-      expect(
-        chunks.some((chunk) =>
-          chunk.includes('[start] package entry: @example/valid'),
-        ),
-      ).toBe(true);
-      expect(
-        chunks.some((chunk) =>
-          chunk.includes('[pass] package boundary: @example/valid'),
-        ),
-      ).toBe(true);
-      expect(stats).toMatchObject({
-        items: [
-          {
-            name: '@example/valid (boundary)',
-            status: 'passed',
-          },
-        ],
-        passed: 1,
-        total: 1,
-      });
-    } finally {
-      await package_.cleanup();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+          expect(
+            chunks.some((chunk) => chunk.includes('[start] package check')),
+          ).toBe(true);
+          expect(
+            chunks.some((chunk) =>
+              chunk.includes('[start] package entry: @example/valid'),
+            ),
+          ).toBe(true);
+          expect(
+            chunks.some((chunk) =>
+              chunk.includes('[pass] package boundary: @example/valid'),
+            ),
+          ).toBe(true);
+          expect(stats).toMatchObject({
+            items: [{ name: '@example/valid (boundary)', status: 'passed' }],
+            passed: 1,
+            total: 1,
+          });
+        });
+      },
+    );
   });
 
   it('does not read generated graph during package checks', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-    const config = createConfig(rootDirectory, [
-      {
-        checks: ['boundary'],
-        name: '@example/valid',
-        outDir: package_.outDir,
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (package_) => {
+        await withWorkspaceRoot(async (rootDirectory) => {
+          const config = createConfig(rootDirectory, [
+            {
+              checks: ['boundary'],
+              name: '@example/valid',
+              outDir: package_.outDir,
+            },
+          ]);
+          const getGraph = vi.fn(async () => {
+            throw new Error('package check should not read generated graph');
+          });
+          await expect(
+            runPackageCheck({
+              clearScreen: false,
+              config,
+              preflight: createGraphRejectingPreflight(config, getGraph),
+            }),
+          ).resolves.toBe(true);
+          expect(getGraph).not.toHaveBeenCalled();
+        });
       },
-    ]);
-    const getGraph = vi.fn(async () => {
-      throw new Error('package check should not read generated graph');
-    });
-
-    try {
-      await expect(
-        runPackageCheck({
-          clearScreen: false,
-          config,
-          preflight: createGraphRejectingPreflight(config, getGraph),
-        }),
-      ).resolves.toBe(true);
-
-      expect(getGraph).not.toHaveBeenCalled();
-    } finally {
-      await package_.cleanup();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    );
   });
 
   it('does not read generated graph during release checks', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-    const outDirectory = await createWorkspacePackage(
-      rootDirectory,
-      '@example/a',
-      {},
-    );
-    const config = createConfig(rootDirectory, [
-      {
-        checks: ['boundary'],
-        name: '@example/a',
-        outDir: outDirectory,
-      },
-    ]);
-    const getGraph = vi.fn(async () => {
-      throw new Error('release check should not read generated graph');
-    });
-    let stats: LiminaCheckRunTaskStats | undefined;
+    await withWorkspaceRoot(async (rootDirectory) => {
+      const outDirectory = await createWorkspacePackage(
+        rootDirectory,
+        '@example/a',
+        {},
+      );
+      const config = createConfig(rootDirectory, [
+        { checks: ['boundary'], name: '@example/a', outDir: outDirectory },
+      ]);
+      const getGraph = vi.fn(async () => {
+        throw new Error('release check should not read generated graph');
+      });
+      let stats: LiminaCheckRunTaskStats | undefined;
 
-    try {
       await expect(
         runReleaseCheck({
           clearScreen: false,
@@ -1909,112 +1802,63 @@ describe('runPackageCheck and runReleaseCheck', () => {
 
       expect(getGraph).not.toHaveBeenCalled();
       expect(stats).toMatchObject({
-        items: [
-          {
-            name: '@example/a',
-            status: 'passed',
-          },
-        ],
+        items: [{ name: '@example/a', status: 'passed' }],
         passed: 1,
         total: 1,
       });
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('reuses the preflight activated package index for release consistency', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-    const outDirectory = await createWorkspacePackage(
-      rootDirectory,
-      '@example/a',
-      {
-        dependencies: {
-          '@example/b': 'workspace:*',
-        },
-      },
-      {
-        dependencies: {
-          '@example/b': '^1.0.0',
-        },
-      },
-    );
-    await createWorkspacePackage(rootDirectory, '@example/b', {});
-    const config = createConfig(rootDirectory, [
-      {
-        checks: ['boundary'],
-        name: '@example/a',
-        outDir: outDirectory,
-      },
-    ]);
-    const preflight = createGraphRejectingPreflight(config, async () => {
-      throw new Error('release check should not read generated graph');
-    });
-    const activatedPackages = await preflight.ensureWorkspacePackages();
-    vi.spyOn(preflight, 'ensureWorkspacePackages').mockResolvedValue(
-      activatedPackages.map((workspacePackage) =>
-        workspacePackage.name === '@example/b'
-          ? {
-              ...workspacePackage,
-              manifest: { ...workspacePackage.manifest, private: true },
-            }
-          : workspacePackage,
-      ),
-    );
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
-
-    try {
-      await expect(
-        runReleaseCheck({
-          clearScreen: false,
-          config,
-          packageNames: ['@example/a'],
-          preflight,
-        }),
-      ).resolves.toBe(false);
-
-      expect(errorSpy.mock.calls.join('\n')).toContain(
-        '@example/a -> @example/b [dependencies] (workspace:*): publishable packages cannot depend on a private workspace package',
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      const config = createConfig(rootDir, [
+        { checks: ['boundary'], name: '@example/a', outDir },
+      ]);
+      const preflight = createGraphRejectingPreflight(config, async () => {
+        throw new Error('release check should not read generated graph');
       });
-    }
+      const activatedPackages = await preflight.ensureWorkspacePackages();
+      vi.spyOn(preflight, 'ensureWorkspacePackages').mockResolvedValue(
+        activatedPackages.map((workspacePackage) =>
+          workspacePackage.name === '@example/b'
+            ? {
+                ...workspacePackage,
+                manifest: { ...workspacePackage.manifest, private: true },
+              }
+            : workspacePackage,
+        ),
+      );
+      await withReleaseErrorSpy(async (errorSpy) => {
+        await expect(
+          runReleaseCheck({
+            clearScreen: false,
+            config,
+            packageNames: ['@example/a'],
+            preflight,
+          }),
+        ).resolves.toBe(false);
+        expect(errorSpy.mock.calls.join('\n')).toContain(
+          '@example/a -> @example/b [dependencies] (workspace:*): publishable packages cannot depend on a private workspace package',
+        );
+      });
+    });
   });
 
   it('fails before metadata checks when the output package.json is missing', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-    const outDirectory = path.join(rootDirectory, 'output', 'missing');
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              outDir: outDirectory,
-              name: '@example/pkg',
-            },
-          ]),
-        }),
-      ).resolves.toBe(false);
+    await withWorkspaceRoot(async (rootDirectory) => {
+      const missingOutDirectory = path.join(rootDirectory, 'output', 'missing');
+      const config = createConfig(rootDirectory, [
+        {
+          outDir: missingOutDirectory,
+          name: '@example/pkg',
+        },
+      ]);
+      await expect(runPackageCheck({ config })).resolves.toBe(false);
 
       expect(packageCheckMocks.packCalls).toEqual([]);
       expect(packageCheckMocks.publintCalls).toHaveLength(0);
       expect(packageCheckMocks.attwRuns).toBe(0);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it.each([
@@ -2036,9 +1880,41 @@ describe('runPackageCheck and runReleaseCheck', () => {
   ])(
     'checks declaration structure without duplicating publint: $label',
     async ({ exports, passes }) => {
-      const package_ = await createOutputPackage({}, { exports });
-      try {
-        const issues: LiminaCheckIssue[] = [];
+      await withOutputPackage(
+        {},
+        async (package_) => {
+          const issues: LiminaCheckIssue[] = [];
+          await expect(
+            runPackageCheck({
+              config: createConfig(package_.rootDir, [
+                {
+                  checks: ['boundary'],
+                  outDir: package_.outDir,
+                  name: '@example/pkg',
+                },
+              ]),
+              deferSnapshot: true,
+              issues,
+              report: { defer: true },
+            }),
+          ).resolves.toBe(passes);
+          expect(packageCheckMocks.publintCalls).toEqual([]);
+          expect(packageCheckMocks.attwRuns).toBe(0);
+          if (!passes) {
+            expect(JSON.stringify(issues)).toContain(
+              'mixes export subpaths and conditions',
+            );
+          }
+        },
+        { exports },
+      );
+    },
+  );
+
+  it('rejects output package manifests without names', async () => {
+    await withOutputPackage(
+      { 'index.js': 'export const value = 1;\n' },
+      async (package_) => {
         await expect(
           runPackageCheck({
             config: createConfig(package_.rootDir, [
@@ -2048,567 +1924,251 @@ describe('runPackageCheck and runReleaseCheck', () => {
                 name: '@example/pkg',
               },
             ]),
-            deferSnapshot: true,
-            issues,
-            report: { defer: true },
           }),
-        ).resolves.toBe(passes);
-        expect(packageCheckMocks.publintCalls).toEqual([]);
-        expect(packageCheckMocks.attwRuns).toBe(0);
-        if (!passes) {
-          expect(JSON.stringify(issues)).toContain(
-            'mixes export subpaths and conditions',
-          );
-        }
-      } finally {
-        await package_.cleanup();
-      }
-    },
-  );
-
-  it('rejects output package manifests without names', async () => {
-    const package_ = await createOutputPackage(
-      {
-        'index.js': 'export const value = 1;\n',
+        ).resolves.toBe(false);
+        expect(packageCheckMocks.packCalls).toEqual([]);
       },
-      {
-        name: '',
-      },
+      { name: '' },
     );
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              checks: ['boundary'],
-              outDir: package_.outDir,
-              name: '@example/pkg',
-            },
-          ]),
-        }),
-      ).resolves.toBe(false);
-
-      expect(packageCheckMocks.packCalls).toEqual([]);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it('does not run release metadata validation during package checks', async () => {
-    const package_ = await createOutputPackage(
-      {
-        'index.js': "import '@example/dep';\n",
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (package_) => {
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              { outDir: package_.outDir, name: '@example/pkg' },
+            ]),
+          }),
+        ).resolves.toBe(true);
+        expect(packageCheckMocks.packCalls).toEqual([package_.outDir]);
+        expect(packageCheckMocks.publintCalls).toHaveLength(1);
+        expect(packageCheckMocks.attwRuns).toBe(1);
       },
       {},
-      {
-        includePublicMetadata: false,
-      },
+      { includePublicMetadata: false },
     );
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              outDir: package_.outDir,
-              name: '@example/pkg',
-            },
-          ]),
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.packCalls).toEqual([package_.outDir]);
-      expect(packageCheckMocks.publintCalls).toHaveLength(1);
-      expect(packageCheckMocks.attwRuns).toBe(1);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it('does not treat private package outputs as package check release failures', async () => {
-    const package_ = await createOutputPackage(
-      {
-        'index.js': "import '@example/dep';\n",
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (package_) => {
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              {
+                checks: ['boundary'],
+                outDir: package_.outDir,
+                name: '@example/pkg',
+              },
+            ]),
+          }),
+        ).resolves.toBe(true);
       },
-      {
-        private: true,
-      },
-      {
-        includePublicMetadata: false,
-      },
+      { private: true },
+      { includePublicMetadata: false },
     );
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              checks: ['boundary'],
-              outDir: package_.outDir,
-              name: '@example/pkg',
-            },
-          ]),
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it('rejects pnpm-local output manifest dependency specifiers', async () => {
-    const package_ = await createOutputPackage(
-      {
-        'index.js': 'export const value = 1;\n',
+    await withOutputPackage(
+      { 'index.js': 'export const value = 1;\n' },
+      async (package_) => {
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              {
+                checks: ['boundary'],
+                name: '@example/pkg',
+                outDir: package_.outDir,
+              },
+            ]),
+          }),
+        ).resolves.toBe(false);
       },
-      {
-        devDependencies: {
-          '@example/dev': 'catalog:dev',
-        },
-      },
+      { devDependencies: { '@example/dev': 'catalog:dev' } },
     );
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              checks: ['boundary'],
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it('runs a single selected package tool without release metadata validation', async () => {
-    const package_ = await createOutputPackage(
-      {
-        'index.js': "import '@example/dep';\n",
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (package_) => {
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              { outDir: package_.outDir, name: '@example/pkg' },
+            ]),
+            tool: 'publint',
+          }),
+        ).resolves.toBe(true);
+        expect(packageCheckMocks.packCalls).toEqual([package_.outDir]);
+        expect(packageCheckMocks.publintCalls).toHaveLength(1);
+        expect(packageCheckMocks.attwRuns).toBe(0);
       },
       {},
-      {
-        includePublicMetadata: false,
-      },
+      { includePublicMetadata: false },
     );
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              outDir: package_.outDir,
-              name: '@example/pkg',
-            },
-          ]),
-          tool: 'publint',
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.packCalls).toEqual([package_.outDir]);
-      expect(packageCheckMocks.publintCalls).toHaveLength(1);
-      expect(packageCheckMocks.attwRuns).toBe(0);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it('fails when a publishable package depends on a private workspace package', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        private: true,
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+      },
+      { bManifest: { private: true } },
+    );
   });
 
   it('allows unrelated nameless workspace packages during release checks', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
         {},
       );
-
       await writeText(
         path.join(rootDirectory, 'packages/fixture/package.json'),
-        JSON.stringify({
-          private: true,
-        }),
+        JSON.stringify({ private: true }),
       );
       await writeText(
         path.join(rootDirectory, 'packages/fixture/src/index.ts'),
         'export const fixtureValue = 1;\n',
       );
-
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
+        runSingleReleaseCheck(rootDirectory, outDirectory, {
+          checks: ['boundary'],
         }),
       ).resolves.toBe(true);
-
       expect(packageCheckMocks.packCalls).toEqual([outDirectory]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('fails when a publishable source manifest uses link in publish dependencies', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'link:../b/dist',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
+        { dependencies: { '@example/b': 'link:../b/dist' } },
+        { dependencies: { '@example/b': '^1.0.0' } },
       );
-
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
+        runSingleReleaseCheck(rootDirectory, outDirectory, {
+          checks: ['boundary'],
         }),
       ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('fails release checks for private package outputs', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'link:../b/dist',
-          },
-        },
-        {
-          private: true,
-        },
+        { dependencies: { '@example/b': 'link:../b/dist' } },
+        { private: true },
       );
-
-      await rm(path.join(outDirectory, 'README.md'), {
-        force: true,
-      });
-      await rm(path.join(outDirectory, 'LICENSE.md'), {
-        force: true,
-      });
-
+      await rm(path.join(outDirectory, 'README.md'), { force: true });
+      await rm(path.join(outDirectory, 'LICENSE.md'), { force: true });
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
+        runSingleReleaseCheck(rootDirectory, outDirectory, {
+          checks: ['boundary'],
         }),
       ).resolves.toBe(false);
-
       expect(packageCheckMocks.packCalls).toEqual([]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
-  it('fails release checks when the tarball is missing README.md or LICENSE.md', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+  it.each([
+    {
+      expected: false,
+      mutate: async (outDirectory: string) => {
+        await rm(path.join(outDirectory, 'README.md'), { force: true });
+        await rm(path.join(outDirectory, 'LICENSE.md'), { force: true });
+      },
+      name: 'fails release checks when the tarball is missing README.md or LICENSE.md',
+    },
+    {
+      expected: false,
+      mutate: async (outDirectory: string) => {
+        await writeText(path.join(outDirectory, 'index.js.map'), '{}\n');
+      },
+      name: 'fails release checks when the tarball contains source map files',
+    },
+    {
+      expected: false,
+      mutate: async (outDirectory: string) => {
+        await writeText(
+          path.join(outDirectory, 'index.js'),
+          'export const value = 1;\n//# sourceMappingURL=index.js.map\n',
+        );
+      },
+      name: 'fails release checks when JavaScript has line sourceMappingURL comments',
+    },
+    {
+      expected: false,
+      mutate: async (outDirectory: string) => {
+        await writeText(
+          path.join(outDirectory, 'index.mjs'),
+          'export const value = 1;\n/*# sourceMappingURL=index.mjs.map */\n',
+        );
+      },
+      name: 'fails release checks when JavaScript has block sourceMappingURL comments',
+    },
+    {
+      expected: true,
+      mutate: async (outDirectory: string) => {
+        await writeText(
+          path.join(outDirectory, 'index.cjs'),
+          [
+            "const line = '//# sourceMappingURL=line.js.map';",
+            'const block = "/*# sourceMappingURL=block.js.map */";',
+            'const template = `\\n//# sourceMappingURL=template.js.map`;',
+            'const regexp = /\\/\\/# sourceMappingURL=regexp\\.js\\.map/;',
+            'module.exports = { block, line, regexp, template };',
+            '',
+          ].join('\n'),
+        );
+      },
+      name: 'allows sourceMappingURL text in JavaScript literals',
+    },
+    {
+      expected: false,
+      mutate: async (outDirectory: string) => {
+        await writeText(
+          path.join(outDirectory, 'index.js'),
+          'export const = ;\n//# sourceMappingURL=index.js.map\n',
+        );
+      },
+      name: 'fails release checks when malformed JavaScript contains a sourceMappingURL comment',
+    },
+  ])('$name', async ({ expected, mutate }) => {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
         {},
       );
-
-      await rm(path.join(outDirectory, 'README.md'), {
-        force: true,
-      });
-      await rm(path.join(outDirectory, 'LICENSE.md'), {
-        force: true,
-      });
-
+      await mutate(outDirectory);
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('fails release checks when the tarball contains source map files', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-
-      await writeText(path.join(outDirectory, 'index.js.map'), '{}\n');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('fails release checks when JavaScript has line sourceMappingURL comments', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-
-      await writeText(
-        path.join(outDirectory, 'index.js'),
-        'export const value = 1;\n//# sourceMappingURL=index.js.map\n',
-      );
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('fails release checks when JavaScript has block sourceMappingURL comments', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-
-      await writeText(
-        path.join(outDirectory, 'index.mjs'),
-        'export const value = 1;\n/*# sourceMappingURL=index.mjs.map */\n',
-      );
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('allows sourceMappingURL text in JavaScript literals', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-
-      await writeText(
-        path.join(outDirectory, 'index.cjs'),
-        [
-          "const line = '//# sourceMappingURL=line.js.map';",
-          'const block = "/*# sourceMappingURL=block.js.map */";',
-          'const template = `\\n//# sourceMappingURL=template.js.map`;',
-          'const regexp = /\\/\\/# sourceMappingURL=regexp\\.js\\.map/;',
-          'module.exports = { block, line, regexp, template };',
-          '',
-        ].join('\n'),
-      );
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('fails release checks when malformed JavaScript contains a sourceMappingURL comment', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-
-      await writeText(
-        path.join(outDirectory, 'index.js'),
-        'export const = ;\n//# sourceMappingURL=index.js.map\n',
-      );
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+        runSingleReleaseCheck(rootDirectory, outDirectory),
+      ).resolves.toBe(expected);
+    });
   });
 
   it('fails explicitly when malformed JavaScript prevents reliable comment analysis', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-    const issues: LiminaCheckIssue[] = [];
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
+      const issues: LiminaCheckIssue[] = [];
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
         {},
       );
-
       await writeText(
         path.join(outDirectory, 'index.cjs'),
         [
@@ -2621,249 +2181,114 @@ describe('runPackageCheck and runReleaseCheck', () => {
           '',
         ].join('\n'),
       );
-
       await expect(
-        runReleaseCheck({
-          issues,
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
+        runSingleReleaseCheck(rootDirectory, outDirectory, { issues }),
       ).resolves.toBe(false);
       expect(
         issues.some((issue) =>
           issue.reason.includes('JavaScript parsing failed'),
         ),
       ).toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
-  it('does not run npm-package-json-lint when the release integration is omitted', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-
-      packageCheckMocks.packedManifestOverrides.set(outDirectory, {
+  it.each([
+    {
+      expected: true,
+      name: 'does not run npm-package-json-lint when the release integration is omitted',
+      override: {
         dependencies: {},
-        exports: {
-          '.': './index.js',
-        },
+        exports: { '.': './index.js' },
         name: '@example/a',
         version: '1.0.0',
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('fails release checks when the enabled npm-package-json-lint defaults find a problem', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-
-      packageCheckMocks.packedManifestOverrides.set(outDirectory, {
+      },
+      release: undefined,
+    },
+    {
+      expected: false,
+      name: 'fails release checks when the enabled npm-package-json-lint defaults find a problem',
+      override: {
         dependencies: {},
-        exports: {
-          '.': './index.js',
-        },
+        exports: { '.': './index.js' },
         name: '@example/a',
         version: '1.0.0',
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                npmPackageJsonLint: true,
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('merges npm-package-json-lint rule overrides over Limina defaults', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-
-      packageCheckMocks.packedManifestOverrides.set(outDirectory, {
+      },
+      release: { npmPackageJsonLint: true } as ResolvedLiminaConfig['release'],
+    },
+    {
+      expected: true,
+      name: 'merges npm-package-json-lint rule overrides over Limina defaults',
+      override: {
         dependencies: {},
-        exports: {
-          '.': './index.js',
-        },
+        exports: { '.': './index.js' },
         license: 'MIT',
         name: '@example/a',
         version: '1.0.0',
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                npmPackageJsonLint: {
-                  rules: {
-                    'require-types': 'off',
-                  },
-                },
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('lints the packed manifest instead of the output manifest', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+      },
+      release: {
+        npmPackageJsonLint: { rules: { 'require-types': 'off' } },
+      } as ResolvedLiminaConfig['release'],
+    },
+  ])('$name', async ({ expected, override, release }) => {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
         {},
       );
+      packageCheckMocks.packedManifestOverrides.set(outDirectory, override);
+      await expect(
+        runSingleReleaseCheck(rootDirectory, outDirectory, { release }),
+      ).resolves.toBe(expected);
+    });
+  });
 
+  it('lints the packed manifest instead of the output manifest', async () => {
+    await withWorkspaceRoot(async (rootDirectory) => {
+      const outDirectory = await createWorkspacePackage(
+        rootDirectory,
+        '@example/a',
+        {},
+      );
       await writeText(
         path.join(outDirectory, 'package.json'),
         JSON.stringify({
           dependencies: {},
-          exports: {
-            '.': './index.js',
-          },
+          exports: { '.': './index.js' },
           name: '@example/a',
           version: '1.0.0',
         }),
       );
       packageCheckMocks.packedManifestOverrides.set(outDirectory, {
         dependencies: {},
-        exports: {
-          '.': './index.js',
-        },
+        exports: { '.': './index.js' },
         license: 'MIT',
         name: '@example/a',
         types: './index.d.ts',
         version: '1.0.0',
       });
-
       await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                npmPackageJsonLint: true,
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
+        runSingleReleaseCheck(rootDirectory, outDirectory, {
+          release: { npmPackageJsonLint: true },
         }),
       ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('accepts source manifests that expose source entries while release manifests expose artifacts', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
         {
-          exports: {
-            '.': './src/index.ts',
-            './feature': './src/feature.ts',
-          },
+          exports: { '.': './src/index.ts', './feature': './src/feature.ts' },
           types: './src/index.ts',
         },
         {
-          exports: {
-            '.': './index.js',
-            './feature': './feature.js',
-          },
+          exports: { '.': './index.js', './feature': './feature.js' },
           types: './index.d.ts',
         },
       );
-
       await writeText(
         path.join(rootDirectory, 'packages/a/src/feature.ts'),
         'export const feature = 1;\n',
@@ -2876,305 +2301,113 @@ describe('runPackageCheck and runReleaseCheck', () => {
         path.join(outDirectory, 'feature.js'),
         'export const feature = 1;\n',
       );
-
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
+        runSingleReleaseCheck(rootDirectory, outDirectory),
       ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('ignores workspace and link specifiers in source devDependencies', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(true);
+      },
+      {
+        aManifest: {
           devDependencies: {
             '@example/b': 'workspace:*',
             '@example/c': 'link:../c/dist',
           },
         },
-        {},
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        private: true,
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+        aOutputManifest: {},
+        bManifest: { private: true },
+      },
+    );
   });
 
   it('fails when the packed manifest leaks workspace or link specifiers', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '1.0.0');
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+      },
+      {
+        aOutputManifest: {
           dependencies: {
             '@example/b': 'workspace:*',
             '@example/c': 'link:../c/dist',
           },
         },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      },
+    );
   });
 
   it('fails release checks when the packed manifest leaks local specifiers in devDependencies', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
         {},
       );
-
       packageCheckMocks.packedManifestOverrides.set(outDirectory, {
-        devDependencies: {
-          '@example/dev': 'file:../dev',
-        },
-        exports: {
-          '.': './index.js',
-        },
+        devDependencies: { '@example/dev': 'file:../dev' },
+        exports: { '.': './index.js' },
         license: 'MIT',
         name: '@example/a',
         types: './index.d.ts',
         version: '1.0.0',
       });
-
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
+        runSingleReleaseCheck(rootDirectory, outDirectory, {
+          checks: ['boundary'],
         }),
       ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('fails when a workspace dependency version is not published', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
-
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
+        runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
       ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('passes when workspace dependency source changes do not change packed package output', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
       await writeText(
-        path.join(rootDirectory, 'packages/b/src/index.ts'),
+        path.join(rootDir, 'packages/b/src/index.ts'),
         'export const sourceOnly = 2;\n',
       );
       registerPublishedPackage('@example/b', '1.0.0');
-
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
+        runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
       ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('uses the configured release contentHash dist-tag baseline', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.1.0',
-      });
-      registerPublishedPackage('@example/b', '1.1.0', {
-        distTags: {
-          beta: '1.1.0',
-        },
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                contentHash: {
-                  baselineTag: 'beta',
-                },
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '1.1.0', {
+          distTags: { beta: '1.1.0' },
+        });
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, {
+            checks: ['boundary'],
+            release: { contentHash: { baselineTag: 'beta' } },
+          }),
+        ).resolves.toBe(true);
+      },
+      { bManifest: { version: '1.1.0' } },
+    );
   });
 
   it('passes ignored dependency bundle differences and calls ignore with release context', async () => {
-    const rootDirectory = await createWorkspaceRoot();
     const ignore = vi.fn(
       (arguments_: { dependencyName: string; importerName: string }) =>
         arguments_.importerName === '@example/a' &&
@@ -3182,722 +2415,300 @@ describe('runPackageCheck and runReleaseCheck', () => {
           ? ['client/**']
           : [],
     );
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-      const dependencyOutDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-      );
-
-      await writeText(
-        path.join(dependencyOutDirectory, 'client/runtime.js'),
-        'export const runtime = "local";\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0', {
-        files: {
-          'client/runtime.js': 'export const runtime = "remote";\n',
-        },
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                contentHash: {
-                  ignore,
-                },
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-
-      expect(ignore).toHaveBeenCalledWith({
-        dependencyName: '@example/b',
-        importerName: '@example/a',
-      });
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withDependencyReleaseFixture(
+      async ({ dependencyOutDir, outDir, rootDir }) => {
+        await writeText(
+          path.join(dependencyOutDir, 'client/runtime.js'),
+          'export const runtime = "local";\n',
+        );
+        registerPublishedPackage('@example/b', '1.0.0', {
+          files: { 'client/runtime.js': 'export const runtime = "remote";\n' },
+        });
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, {
+            checks: ['boundary'],
+            release: { contentHash: { ignore } },
+          }),
+        ).resolves.toBe(true);
+        expect(ignore).toHaveBeenCalledWith({
+          dependencyName: '@example/b',
+          importerName: '@example/a',
+        });
+      },
+    );
   });
 
   it('prints the baseline version and ignored contentHash diff counts', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const rootDirectory = await createWorkspaceRoot();
-
     try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-      const dependencyOutDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-      );
-
-      await writeText(
-        path.join(dependencyOutDirectory, 'ignored/local-only.js'),
-        'export const side = "local";\n',
-      );
-      await writeText(
-        path.join(dependencyOutDirectory, 'ignored/changed.js'),
-        'export const side = "local";\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0', {
-        files: {
-          'ignored/changed.js': 'export const side = "remote";\n',
-          'ignored/remote-only.js': 'export const side = "remote";\n',
-        },
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                contentHash: {
-                  ignore: ['ignored/**'],
-                },
-              },
+      await withDependencyReleaseFixture(
+        async ({ dependencyOutDir, outDir, rootDir }) => {
+          await writeText(
+            path.join(dependencyOutDir, 'ignored/local-only.js'),
+            'export const side = "local";\n',
+          );
+          await writeText(
+            path.join(dependencyOutDir, 'ignored/changed.js'),
+            'export const side = "local";\n',
+          );
+          registerPublishedPackage('@example/b', '1.0.0', {
+            files: {
+              'ignored/changed.js': 'export const side = "remote";\n',
+              'ignored/remote-only.js': 'export const side = "remote";\n',
             },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
+          });
 
-      const output = stripAnsi(
-        logSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n'),
+          await expect(
+            runSingleReleaseCheck(rootDir, outDir, {
+              checks: ['boundary'],
+              release: { contentHash: { ignore: ['ignored/**'] } },
+            }),
+          ).resolves.toBe(true);
+
+          const output = stripAnsi(
+            logSpy.mock.calls
+              .map((call) => call.map(String).join(' '))
+              .join('\n'),
+          );
+          expect(output).toContain(
+            '[release-check] PASS @example/a -> @example/b',
+          );
+          expect(output).toContain('Baseline: npm latest -> @example/b@1.0.0');
+          expect(output).toContain('Local: @example/b@1.0.0');
+          expect(output).toContain('Ignored contentHash diffs:');
+          expect(output).toContain('user "ignored/**":');
+          expect(output).toContain('local-only: 1');
+          expect(output).toContain('remote-only: 1');
+          expect(output).toContain('changed: 1');
+        },
       );
-
-      expect(output).toContain('[release-check] PASS @example/a -> @example/b');
-      expect(output).toContain('Baseline: npm latest -> @example/b@1.0.0');
-      expect(output).toContain('Local: @example/b@1.0.0');
-      expect(output).toContain('Ignored contentHash diffs:');
-      expect(output).toContain('user "ignored/**":');
-      expect(output).toContain('local-only: 1');
-      expect(output).toContain('remote-only: 1');
-      expect(output).toContain('changed: 1');
     } finally {
       logSpy.mockRestore();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
     }
   });
 
-  it('does not ignore dependency README, docs, and examples by default', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
+  it.each([
+    {
+      expected: false,
+      files: {
+        'README.md': '# New docs\n',
+        'docs/guide.md': '# Guide\n',
+        'examples/basic.js': 'export const example = true;\n',
+      },
+      name: 'does not ignore dependency README, docs, and examples by default',
+      release: undefined,
+    },
+    {
+      expected: true,
+      files: {
+        'README.md': '# New docs\n',
+        'docs/guide.md': '# Guide\n',
+        'examples/basic.js': 'export const example = true;\n',
+      },
+      name: 'uses builtin contentHash ignores when builtinIgnore is enabled without a user ignore',
+      release: {
+        contentHash: { builtinIgnore: true },
+      } as ResolvedLiminaConfig['release'],
+    },
+    {
+      expected: true,
+      files: { 'README.md': '# New docs\n' },
+      name: 'uses builtin contentHash ignores when ignore returns undefined',
+      release: {
+        contentHash: {
+          builtinIgnore: true,
+          ignore: (): string[] | undefined => undefined,
         },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-      const dependencyOutDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-      );
-
-      await writeText(
-        path.join(dependencyOutDirectory, 'README.md'),
-        '# New docs\n',
-      );
-      await writeText(
-        path.join(dependencyOutDirectory, 'docs/guide.md'),
-        '# Guide\n',
-      );
-      await writeText(
-        path.join(dependencyOutDirectory, 'examples/basic.js'),
-        'export const example = true;\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('uses builtin contentHash ignores when builtinIgnore is enabled without a user ignore', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-      const dependencyOutDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-      );
-
-      await writeText(
-        path.join(dependencyOutDirectory, 'README.md'),
-        '# New docs\n',
-      );
-      await writeText(
-        path.join(dependencyOutDirectory, 'docs/guide.md'),
-        '# Guide\n',
-      );
-      await writeText(
-        path.join(dependencyOutDirectory, 'examples/basic.js'),
-        'export const example = true;\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                contentHash: {
-                  builtinIgnore: true,
-                },
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('uses builtin contentHash ignores when ignore returns undefined', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-      const dependencyOutDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-      );
-
-      await writeText(
-        path.join(dependencyOutDirectory, 'README.md'),
-        '# New docs\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                contentHash: {
-                  builtinIgnore: true,
-                  ignore: (): string[] | undefined => undefined,
-                },
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('does not use builtin contentHash ignores when ignore returns an empty array', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-      const dependencyOutDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-      );
-
-      await writeText(
-        path.join(dependencyOutDirectory, 'README.md'),
-        '# New docs\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                contentHash: {
-                  builtinIgnore: true,
-                  ignore: () => [],
-                },
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      } as ResolvedLiminaConfig['release'],
+    },
+    {
+      expected: false,
+      files: { 'README.md': '# New docs\n' },
+      name: 'does not use builtin contentHash ignores when ignore returns an empty array',
+      release: {
+        contentHash: { builtinIgnore: true, ignore: () => [] },
+      } as ResolvedLiminaConfig['release'],
+    },
+  ])('$name', async ({ expected, files, release }) => {
+    await withDependencyReleaseFixture(
+      async ({ dependencyOutDir, outDir, rootDir }) => {
+        for (const [relativePath, content] of Object.entries(files)) {
+          await writeText(path.join(dependencyOutDir, relativePath), content);
+        }
+        registerPublishedPackage('@example/b', '1.0.0');
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, {
+            checks: ['boundary'],
+            release,
+          }),
+        ).resolves.toBe(expected);
+      },
+    );
   });
 
   it('fails when dependency package.json differs from npm latest', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-        {
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '1.0.0');
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+      },
+      {
+        bManifest: { version: '1.0.0' },
+        bOutputManifest: {
           description: 'changed delivered manifest',
           version: '1.0.0',
         },
-      );
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      },
+    );
   });
 
   it('prints release-relevant contentHash diff file names when dependency output differs', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const rootDirectory = await createWorkspaceRoot();
-
     try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-      const dependencyOutDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-      );
-
-      await writeText(
-        path.join(dependencyOutDirectory, 'dist/shared/dep-abc.js'),
-        'export const dep = "local";\n',
-      );
-      await writeText(
-        path.join(dependencyOutDirectory, 'index.js'),
-        'export const value = "local";\n',
-      );
-      await writeText(
-        path.join(dependencyOutDirectory, 'index.d.ts'),
-        'export declare const value: "local";\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0', {
-        files: {
-          'dist/shared/dep-cba.js': 'export const dep = "remote";\n',
-          'index.d.ts': 'export declare const value: "remote";\n',
-          'index.js': 'export const value = "remote";\n',
-        },
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
+      await withDependencyReleaseFixture(
+        async ({ dependencyOutDir, outDir, rootDir }) => {
+          await writeText(
+            path.join(dependencyOutDir, 'dist/shared/dep-abc.js'),
+            'export const dep = "local";\n',
+          );
+          await writeText(
+            path.join(dependencyOutDir, 'index.js'),
+            'export const value = "local";\n',
+          );
+          await writeText(
+            path.join(dependencyOutDir, 'index.d.ts'),
+            'export declare const value: "local";\n',
+          );
+          registerPublishedPackage('@example/b', '1.0.0', {
+            files: {
+              'dist/shared/dep-cba.js': 'export const dep = "remote";\n',
+              'index.d.ts': 'export declare const value: "remote";\n',
+              'index.js': 'export const value = "remote";\n',
             },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
+          });
 
-      const output = stripAnsi(
-        [...logSpy.mock.calls, ...errorSpy.mock.calls]
-          .map((call) => call.map(String).join(' '))
-          .join('\n'),
+          await expect(
+            runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+          ).resolves.toBe(false);
+
+          const output = stripAnsi(
+            [...logSpy.mock.calls, ...errorSpy.mock.calls]
+              .map((call) => call.map(String).join(' '))
+              .join('\n'),
+          );
+          expect(output).toContain(
+            '[release-check] FAIL @example/a -> @example/b',
+          );
+          expect(output).toContain('Baseline: npm latest -> @example/b@1.0.0');
+          expect(output).toContain('Release-relevant diffs:');
+          expect(output).toContain('local-only:');
+          expect(output).toContain('dist/shared/dep-abc.js');
+          expect(output).toContain('remote-only:');
+          expect(output).toContain('dist/shared/dep-cba.js');
+          expect(output).toContain('changed:');
+          expect(output).toContain('index.d.ts');
+          expect(output).toContain('index.js');
+        },
       );
-
-      expect(output).toContain('[release-check] FAIL @example/a -> @example/b');
-      expect(output).toContain('Baseline: npm latest -> @example/b@1.0.0');
-      expect(output).toContain('Release-relevant diffs:');
-      expect(output).toContain('local-only:');
-      expect(output).toContain('dist/shared/dep-abc.js');
-      expect(output).toContain('remote-only:');
-      expect(output).toContain('dist/shared/dep-cba.js');
-      expect(output).toContain('changed:');
-      expect(output).toContain('index.d.ts');
-      expect(output).toContain('index.js');
     } finally {
       logSpy.mockRestore();
       errorSpy.mockRestore();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
     }
   });
 
   it('passes when dependency package.json differences match a user contentHash ignore glob', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-        {
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '1.0.0');
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, {
+            checks: ['boundary'],
+            release: { contentHash: { ignore: ['package.json'] } },
+          }),
+        ).resolves.toBe(true);
+      },
+      {
+        bManifest: { version: '1.0.0' },
+        bOutputManifest: {
           description: 'ignored delivered manifest change',
           version: '1.0.0',
         },
-      );
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                contentHash: {
-                  ignore: ['package.json'],
-                },
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      },
+    );
   });
 
   it('adds a workspace dependency to publish order when registry metadata returns 404', async () => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
-
-    try {
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDir, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-
-      const errorText = errorSpy.mock.calls.join('\n');
-
-      expect(errorText).toContain(
-        '@example/b is not published to the npm registry',
-      );
-      expect(errorText).toContain(
-        'Suggested publish order: @example/b -> @example/a',
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await rm(rootDir, {
-        force: true,
-        recursive: true,
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      await withReleaseErrorSpy(async (errorSpy) => {
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+        const errorText = errorSpy.mock.calls.join('\n');
+        expect(errorText).toContain(
+          '@example/b is not published to the npm registry',
+        );
+        expect(errorText).toContain(
+          'Suggested publish order: @example/b -> @example/a',
+        );
       });
-    }
+    });
   });
 
   it('aborts registry metadata requests after 30 seconds', async () => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
-    const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
-    const { promise: requestStarted, resolve: markRequestStarted } =
-      Promise.withResolvers<void>();
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      await withReleaseErrorSpy(async (errorSpy) => {
+        const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
+        const { promise: requestStarted, resolve: markRequestStarted } =
+          Promise.withResolvers<void>();
 
-    vi.useFakeTimers();
-    const timeoutSpy = vi
-      .spyOn(AbortSignal, 'timeout')
-      .mockImplementation((delay) => {
-        const controller = new AbortController();
+        vi.useFakeTimers();
+        const timeoutSpy = vi
+          .spyOn(AbortSignal, 'timeout')
+          .mockImplementation((delay) => {
+            const controller = new AbortController();
+            setTimeout(
+              () => controller.abort(new Error('registry request timed out')),
+              delay,
+            );
+            return controller.signal;
+          });
+        vi.mocked(fetch).mockImplementation(async (input, init) => {
+          if (String(input) === 'https://registry.npmjs.org/%40example%2Fb') {
+            markRequestStarted();
+            return waitForAbort(init?.signal);
+          }
+          return defaultFetch(input, init);
+        });
 
-        setTimeout(
-          () => controller.abort(new Error('registry request timed out')),
-          delay,
-        );
-        return controller.signal;
-      });
-    vi.mocked(fetch).mockImplementation(async (input, init) => {
-      if (String(input) === 'https://registry.npmjs.org/%40example%2Fb') {
-        markRequestStarted();
-        return waitForAbort(init?.signal);
-      }
-
-      return defaultFetch(input, init);
-    });
-
-    try {
-      const resultPromise = runReleaseCheck({
-        config: createConfig(rootDir, [
-          {
+        try {
+          const resultPromise = runSingleReleaseCheck(rootDir, outDir, {
             checks: ['boundary'],
-            name: '@example/a',
-            outDir,
-          },
-        ]),
-        packageNames: ['@example/a'],
-      });
-      let isSettled = false;
+          });
+          let isSettled = false;
+          const settlementPromise = (async () => {
+            await resultPromise;
+            isSettled = true;
+          })();
+          await requestStarted;
 
-      const settlementPromise = (async () => {
-        await resultPromise;
-        isSettled = true;
-      })();
-      await requestStarted;
-
-      expect(timeoutSpy).toHaveBeenCalledWith(30_000);
-      await vi.advanceTimersByTimeAsync(29_999);
-      expect(isSettled).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      await expect(resultPromise).resolves.toBe(false);
-      await settlementPromise;
-      expect(errorSpy.mock.calls.join('\n')).toContain(
-        'npm registry metadata request for @example/b from https://registry.npmjs.org/%40example%2Fb timed out after 30 seconds',
-      );
-    } finally {
-      timeoutSpy.mockRestore();
-      vi.useRealTimers();
-      errorSpy.mockRestore();
-      await rm(rootDir, {
-        force: true,
-        recursive: true,
+          expect(timeoutSpy).toHaveBeenCalledWith(30_000);
+          await vi.advanceTimersByTimeAsync(29_999);
+          expect(isSettled).toBe(false);
+          await vi.advanceTimersByTimeAsync(1);
+          await expect(resultPromise).resolves.toBe(false);
+          await settlementPromise;
+          expect(errorSpy.mock.calls.join('\n')).toContain(
+            'npm registry metadata request for @example/b from https://registry.npmjs.org/%40example%2Fb timed out after 30 seconds',
+          );
+        } finally {
+          timeoutSpy.mockRestore();
+          vi.useRealTimers();
+        }
       });
-    }
+    });
   });
 
   it.each([
@@ -3909,41 +2720,20 @@ describe('runPackageCheck and runReleaseCheck', () => {
   ])(
     'reports registry HTTP %s without inferring publish order',
     async (status, statusText) => {
-      const { outDir, rootDir } =
-        await createWorkspaceDependencyReleaseFixture();
-      const errorSpy = vi
-        .spyOn(ReleaseLogger, 'error')
-        .mockImplementation(() => {});
-      packageCheckMocks.registryResponses.set('@example/b', {
-        status,
-        statusText,
-      });
-
-      try {
-        await expect(
-          runReleaseCheck({
-            config: createConfig(rootDir, [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir,
-              },
-            ]),
-            packageNames: ['@example/a'],
-          }),
-        ).resolves.toBe(false);
-
-        const errorText = errorSpy.mock.calls.join('\n');
-
-        expect(errorText).toContain(`${status} ${statusText}`);
-        expect(errorText).not.toContain('Suggested publish order:');
-      } finally {
-        errorSpy.mockRestore();
-        await rm(rootDir, {
-          force: true,
-          recursive: true,
+      await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+        await withReleaseErrorSpy(async (errorSpy) => {
+          packageCheckMocks.registryResponses.set('@example/b', {
+            status,
+            statusText,
+          });
+          await expect(
+            runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+          ).resolves.toBe(false);
+          const errorText = errorSpy.mock.calls.join('\n');
+          expect(errorText).toContain(`${status} ${statusText}`);
+          expect(errorText).not.toContain('Suggested publish order:');
         });
-      }
+      });
     },
   );
 
@@ -3977,374 +2767,165 @@ describe('runPackageCheck and runReleaseCheck', () => {
     ],
     [
       'non-object metadata',
-      {
-        body: [],
-        status: 200,
-        statusText: 'OK',
-      },
+      { body: [], status: 200, statusText: 'OK' },
       'registry metadata response must be a JSON object',
     ],
   ])(
     'reports %s without inferring publish order',
     async (_label, response, expectedMessage) => {
-      const { outDir, rootDir } =
-        await createWorkspaceDependencyReleaseFixture();
-      const errorSpy = vi
-        .spyOn(ReleaseLogger, 'error')
-        .mockImplementation(() => {});
-      packageCheckMocks.registryResponses.set('@example/b', response);
-
-      try {
-        await expect(
-          runReleaseCheck({
-            config: createConfig(rootDir, [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir,
-              },
-            ]),
-            packageNames: ['@example/a'],
-          }),
-        ).resolves.toBe(false);
-
-        const errorText = errorSpy.mock.calls.join('\n');
-
-        expect(errorText).toContain(expectedMessage);
-        expect(errorText).not.toContain('Suggested publish order:');
-      } finally {
-        errorSpy.mockRestore();
-        await rm(rootDir, {
-          force: true,
-          recursive: true,
+      await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+        await withReleaseErrorSpy(async (errorSpy) => {
+          packageCheckMocks.registryResponses.set('@example/b', response);
+          await expect(
+            runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+          ).resolves.toBe(false);
+          const errorText = errorSpy.mock.calls.join('\n');
+          expect(errorText).toContain(expectedMessage);
+          expect(errorText).not.toContain('Suggested publish order:');
         });
-      }
+      });
     },
   );
 
   it('fails when workspace dependency registry metadata has no latest dist-tag', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      await withReleaseErrorSpy(async (errorSpy) => {
+        registerPackageMetadata('@example/b', { versions: {} });
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+        expect(errorSpy.mock.calls.join('\n')).not.toContain(
+          'Suggested publish order:',
+        );
       });
-      registerPackageMetadata('@example/b', {
-        versions: {},
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-
-      expect(errorSpy.mock.calls.join('\n')).not.toContain(
-        'Suggested publish order:',
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
-  it('fails when the configured release contentHash dist-tag is missing', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
-      registerPublishedPackage('@example/b', '1.0.0');
-
+  it.each([
+    {
+      name: 'fails when the configured release contentHash dist-tag is missing',
+      register: () => registerPublishedPackage('@example/b', '1.0.0'),
+      release: {
+        contentHash: { baselineTag: 'beta' },
+      } as ResolvedLiminaConfig['release'],
+    },
+    {
+      name: 'fails when workspace dependency latest metadata has no tarball URL',
+      register: () =>
+        registerPublishedPackage('@example/b', '1.0.0', {
+          includeTarballUrl: false,
+        }),
+      release: undefined,
+    },
+    {
+      name: 'fails when workspace dependency latest tarball cannot be downloaded',
+      register: () =>
+        registerPublishedPackage('@example/b', '1.0.0', {
+          registerTarball: false,
+        }),
+      release: undefined,
+    },
+  ])('$name', async ({ register, release }) => {
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      register();
       await expect(
-        runReleaseCheck({
-          config: createConfig(
-            rootDirectory,
-            [
-              {
-                checks: ['boundary'],
-                name: '@example/a',
-                outDir: outDirectory,
-              },
-            ],
-            {
-              release: {
-                contentHash: {
-                  baselineTag: 'beta',
-                },
-              },
-            },
-          ),
-          packageNames: ['@example/a'],
+        runSingleReleaseCheck(rootDir, outDir, {
+          checks: ['boundary'],
+          release,
         }),
       ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('fails when workspace dependency latest metadata has no tarball URL', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
-      registerPublishedPackage('@example/b', '1.0.0', {
-        includeTarballUrl: false,
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('fails when workspace dependency latest tarball cannot be downloaded', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
-      registerPublishedPackage('@example/b', '1.0.0', {
-        registerTarball: false,
-      });
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('aborts a slow registry tarball body after 120 seconds', async () => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
-    const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
-    const { promise: bodyStarted, resolve: markBodyStarted } =
-      Promise.withResolvers<void>();
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      await withReleaseErrorSpy(async (errorSpy) => {
+        const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
+        const { promise: bodyStarted, resolve: markBodyStarted } =
+          Promise.withResolvers<void>();
 
-    registerPublishedPackage('@example/b', '1.0.0');
-    vi.useFakeTimers();
-    const timeoutSpy = vi
-      .spyOn(AbortSignal, 'timeout')
-      .mockImplementation((delay) => {
-        const controller = new AbortController();
+        registerPublishedPackage('@example/b', '1.0.0');
+        vi.useFakeTimers();
+        const timeoutSpy = vi
+          .spyOn(AbortSignal, 'timeout')
+          .mockImplementation((delay) => {
+            const controller = new AbortController();
+            setTimeout(
+              () => controller.abort(new Error('registry request timed out')),
+              delay,
+            );
+            return controller.signal;
+          });
+        vi.mocked(fetch).mockImplementation(async (input, init) => {
+          if (String(input).endsWith('.tgz')) {
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                async pull() {
+                  markBodyStarted();
+                  await waitForAbort(init?.signal);
+                },
+              }),
+              { statusText: 'OK' },
+            );
+          }
+          return defaultFetch(input, init);
+        });
 
-        setTimeout(
-          () => controller.abort(new Error('registry request timed out')),
-          delay,
-        );
-        return controller.signal;
-      });
-    vi.mocked(fetch).mockImplementation(async (input, init) => {
-      if (String(input).endsWith('.tgz')) {
-        return new Response(
-          new ReadableStream<Uint8Array>({
-            async pull() {
-              markBodyStarted();
-              await waitForAbort(init?.signal);
-            },
-          }),
-          { statusText: 'OK' },
-        );
-      }
-
-      return defaultFetch(input, init);
-    });
-
-    try {
-      const resultPromise = runReleaseCheck({
-        config: createConfig(rootDir, [
-          {
+        try {
+          const resultPromise = runSingleReleaseCheck(rootDir, outDir, {
             checks: ['boundary'],
-            name: '@example/a',
-            outDir,
-          },
-        ]),
-        packageNames: ['@example/a'],
-      });
-      let isSettled = false;
+          });
+          let isSettled = false;
+          const settlementPromise = (async () => {
+            await resultPromise;
+            isSettled = true;
+          })();
+          await bodyStarted;
 
-      const settlementPromise = (async () => {
-        await resultPromise;
-        isSettled = true;
-      })();
-      await bodyStarted;
-
-      expect(timeoutSpy).toHaveBeenCalledWith(120_000);
-      await vi.advanceTimersByTimeAsync(119_999);
-      expect(isSettled).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      await expect(resultPromise).resolves.toBe(false);
-      await settlementPromise;
-      expect(errorSpy.mock.calls.join('\n')).toContain(
-        'npm tarball request for https://registry.npmjs.org/%40example%2Fb/-/example-b-1.0.0.tgz timed out after 120 seconds',
-      );
-    } finally {
-      timeoutSpy.mockRestore();
-      vi.useRealTimers();
-      errorSpy.mockRestore();
-      await rm(rootDir, {
-        force: true,
-        recursive: true,
+          expect(timeoutSpy).toHaveBeenCalledWith(120_000);
+          await vi.advanceTimersByTimeAsync(119_999);
+          expect(isSettled).toBe(false);
+          await vi.advanceTimersByTimeAsync(1);
+          await expect(resultPromise).resolves.toBe(false);
+          await settlementPromise;
+          expect(errorSpy.mock.calls.join('\n')).toContain(
+            'npm tarball request for https://registry.npmjs.org/%40example%2Fb/-/example-b-1.0.0.tgz timed out after 120 seconds',
+          );
+        } finally {
+          timeoutSpy.mockRestore();
+          vi.useRealTimers();
+        }
       });
-    }
+    });
   });
 
   it('reports registry tarball body read failures separately', async () => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
-    const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      await withReleaseErrorSpy(async (errorSpy) => {
+        const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
+        registerPublishedPackage('@example/b', '1.0.0');
+        vi.mocked(fetch).mockImplementation(async (input, init) => {
+          if (String(input).endsWith('.tgz')) {
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.error(new Error('tarball body interrupted'));
+                },
+              }),
+              { statusText: 'OK' },
+            );
+          }
+          return defaultFetch(input, init);
+        });
 
-    registerPublishedPackage('@example/b', '1.0.0');
-    vi.mocked(fetch).mockImplementation(async (input, init) => {
-      if (String(input).endsWith('.tgz')) {
-        return new Response(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              controller.error(new Error('tarball body interrupted'));
-            },
-          }),
-          { statusText: 'OK' },
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+        expect(errorSpy.mock.calls.join('\n')).toContain(
+          'unable to read npm tarball response body for https://registry.npmjs.org/%40example%2Fb/-/example-b-1.0.0.tgz: tarball body interrupted',
         );
-      }
-
-      return defaultFetch(input, init);
-    });
-
-    try {
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDir, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-      expect(errorSpy.mock.calls.join('\n')).toContain(
-        'unable to read npm tarball response body for https://registry.npmjs.org/%40example%2Fb/-/example-b-1.0.0.tgz: tarball body interrupted',
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await rm(rootDir, {
-        force: true,
-        recursive: true,
       });
-    }
+    });
   });
 
   it.each([
@@ -4352,9 +2933,7 @@ describe('runPackageCheck and runReleaseCheck', () => {
       expectedMessage:
         '@example/b@1.0.0 registry metadata has no dist.integrity or dist.shasum',
       name: 'missing integrity metadata',
-      registration: {
-        includeIntegrity: false,
-      },
+      registration: { includeIntegrity: false },
     },
     {
       expectedMessage:
@@ -4375,77 +2954,39 @@ describe('runPackageCheck and runReleaseCheck', () => {
       },
     },
   ])('fails before unpacking when $name is received', async (testCase) => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
-
-    registerPublishedPackage('@example/b', '1.0.0', testCase.registration);
-
-    try {
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDir, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-      expect(errorSpy.mock.calls.join('\n')).toContain(
-        testCase.expectedMessage,
-      );
-      expect(packageCheckMocks.unpackCalls).not.toContain(
-        'published tarball @example/b@1.0.0',
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await rm(rootDir, {
-        force: true,
-        recursive: true,
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      await withReleaseErrorSpy(async (errorSpy) => {
+        registerPublishedPackage('@example/b', '1.0.0', testCase.registration);
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+        expect(errorSpy.mock.calls.join('\n')).toContain(
+          testCase.expectedMessage,
+        );
+        expect(packageCheckMocks.unpackCalls).not.toContain(
+          'published tarball @example/b@1.0.0',
+        );
       });
-    }
+    });
   });
 
   it('fails before unpacking when registry tarball integrity does not match', async () => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
-
-    registerPublishedPackage('@example/b', '1.0.0', {
-      integrity: createIntegrity('different tarball'),
-    });
-
-    try {
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDir, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-      expect(errorSpy.mock.calls.join('\n')).toContain(
-        'npm tarball integrity mismatch for @example/b@1.0.0 from https://registry.npmjs.org/%40example%2Fb/-/example-b-1.0.0.tgz',
-      );
-      expect(packageCheckMocks.unpackCalls).not.toContain(
-        'published tarball @example/b@1.0.0',
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await rm(rootDir, {
-        force: true,
-        recursive: true,
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      await withReleaseErrorSpy(async (errorSpy) => {
+        registerPublishedPackage('@example/b', '1.0.0', {
+          integrity: createIntegrity('different tarball'),
+        });
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+        expect(errorSpy.mock.calls.join('\n')).toContain(
+          'npm tarball integrity mismatch for @example/b@1.0.0 from https://registry.npmjs.org/%40example%2Fb/-/example-b-1.0.0.tgz',
+        );
+        expect(packageCheckMocks.unpackCalls).not.toContain(
+          'published tarball @example/b@1.0.0',
+        );
       });
-    }
+    });
   });
 
   it.each([
@@ -4475,327 +3016,126 @@ describe('runPackageCheck and runReleaseCheck', () => {
       },
     },
   ])('accepts registry tarballs with $name', async (testCase) => {
-    const { outDir, rootDir } = await createWorkspaceDependencyReleaseFixture();
-
-    registerPublishedPackage('@example/b', '1.0.0', testCase.registration);
-
-    try {
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
+      registerPublishedPackage('@example/b', '1.0.0', testCase.registration);
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDir, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
+        runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
       ).resolves.toBe(true);
       expect(packageCheckMocks.unpackCalls).toContain(
         'published tarball @example/b@1.0.0',
       );
-    } finally {
-      await rm(rootDir, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('does not run release dependency verification during package checks', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.0.0',
-      });
-
+    await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
       await expect(
         runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
+          config: createConfig(rootDir, [
+            { checks: ['boundary'], name: '@example/a', outDir },
           ]),
         }),
       ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('fails when a workspace dependency local package output differs from npm latest', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      const dependencyOutDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          version: '1.0.0',
-        },
-      );
-      await writeText(
-        path.join(dependencyOutDirectory, 'index.js'),
-        'export const value = 2;\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withDependencyReleaseFixture(
+      async ({ dependencyOutDir, outDir, rootDir }) => {
+        await writeText(
+          path.join(dependencyOutDir, 'index.js'),
+          'export const value = 2;\n',
+        );
+        registerPublishedPackage('@example/b', '1.0.0');
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+      },
+    );
   });
 
   it('fails when the packed dependency range does not cover the workspace package version', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '2.0.0',
-      });
-      registerPublishedPackage('@example/b', '2.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '2.0.0');
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(false);
+      },
+      { bManifest: { version: '2.0.0' } },
+    );
   });
 
   it('passes when workspace dependencies are published and packed ranges cover them', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.2.0',
-          },
-        },
-      );
-
-      await createWorkspacePackage(rootDirectory, '@example/b', {
-        version: '1.2.0',
-      });
-      registerPublishedPackage('@example/b', '1.2.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    await withDependencyReleaseFixture(
+      async ({ outDir, rootDir }) => {
+        registerPublishedPackage('@example/b', '1.2.0');
+        await expect(
+          runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+        ).resolves.toBe(true);
+      },
+      {
+        aOutputManifest: { dependencies: { '@example/b': '^1.2.0' } },
+        bManifest: { version: '1.2.0' },
+      },
+    );
   });
 
   it('reports recursive workspace dependency publish order', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-    const errorSpy = vi
-      .spyOn(ReleaseLogger, 'error')
-      .mockImplementation(() => {});
+    await withDependencyReleaseFixture(
+      async ({ dependencyOutDir, outDir, rootDir }) => {
+        await withReleaseErrorSpy(async (errorSpy) => {
+          const dependencyOutDirectoryC = await createWorkspacePackage(
+            rootDir,
+            '@example/c',
+            { version: '1.0.0' },
+          );
+          await writeText(
+            path.join(dependencyOutDir, 'index.js'),
+            'export const value = 2;\n',
+          );
+          await writeText(
+            path.join(dependencyOutDirectoryC, 'index.js'),
+            'export const value = 2;\n',
+          );
+          registerPublishedPackage('@example/b', '1.0.0');
+          registerPublishedPackage('@example/c', '1.0.0');
 
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {
-          dependencies: {
-            '@example/b': 'workspace:*',
-          },
-        },
-        {
-          dependencies: {
-            '@example/b': '^1.0.0',
-          },
-        },
-      );
-
-      const dependencyOutDirectoryB = await createWorkspacePackage(
-        rootDirectory,
-        '@example/b',
-        {
-          dependencies: {
-            '@example/c': 'workspace:*',
-          },
+          await expect(
+            runSingleReleaseCheck(rootDir, outDir, { checks: ['boundary'] }),
+          ).resolves.toBe(false);
+          expect(errorSpy.mock.calls.join('\n')).toContain(
+            'Suggested publish order: @example/c -> @example/b -> @example/a',
+          );
+        });
+      },
+      {
+        bManifest: {
+          dependencies: { '@example/c': 'workspace:*' },
           version: '1.0.0',
         },
-      );
-      const dependencyOutDirectoryC = await createWorkspacePackage(
-        rootDirectory,
-        '@example/c',
-        {
-          version: '1.0.0',
-        },
-      );
-      await writeText(
-        path.join(dependencyOutDirectoryB, 'index.js'),
-        'export const value = 2;\n',
-      );
-      await writeText(
-        path.join(dependencyOutDirectoryC, 'index.js'),
-        'export const value = 2;\n',
-      );
-      registerPublishedPackage('@example/b', '1.0.0');
-      registerPublishedPackage('@example/c', '1.0.0');
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          packageNames: ['@example/a'],
-        }),
-      ).resolves.toBe(false);
-
-      expect(errorSpy.mock.calls.join('\n')).toContain(
-        'Suggested publish order: @example/c -> @example/b -> @example/a',
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+      },
+    );
   });
 
   it('uses the activated package index for release checks from cwd', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
         {},
       );
-      const cwd = path.join(rootDirectory, 'packages/a/src/nested');
-
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          cwd,
+        runSingleReleaseCheck(rootDirectory, outDirectory, {
+          cwd: path.join(rootDirectory, 'packages/a/src/nested'),
         }),
       ).resolves.toBe(true);
-
       expect(packageCheckMocks.packCalls).toEqual([outDirectory]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('excludes overlap package cwd authority but keeps explicit release entries', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
@@ -4803,10 +3143,7 @@ describe('runPackageCheck and runReleaseCheck', () => {
       );
       const packageRoot = path.join(rootDirectory, 'packages/a');
       const config = createConfig(rootDirectory, [
-        {
-          name: '@example/a',
-          outDir: outDirectory,
-        },
+        { name: '@example/a', outDir: outDirectory },
       ]);
       (config.scope ??= {}).regions = {
         exclude: [
@@ -4823,100 +3160,45 @@ describe('runPackageCheck and runReleaseCheck', () => {
       );
 
       await expect(
-        runReleaseCheck({
-          config,
-          cwd: path.join(packageRoot, 'src'),
-        }),
+        runReleaseCheck({ config, cwd: path.join(packageRoot, 'src') }),
       ).rejects.toThrow(/No activated workspace package/u);
       await expect(
-        runReleaseCheck({
-          config,
-          packageNames: ['@example/a'],
-        }),
+        runReleaseCheck({ config, packageNames: ['@example/a'] }),
       ).resolves.toBe(true);
-
       expect(packageCheckMocks.packCalls).toEqual([outDirectory]);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
-  it('fails release checks when cwd is not in a named activated package', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+  it.each([
+    {
+      dir: 'packages/nameless',
+      expected: /No activated workspace package|has no package name/iu,
+      manifest: {},
+      name: 'fails release checks when cwd is not in a named activated package',
+    },
+    {
+      dir: 'packages/missing',
+      expected: /does not match a configured package entry/u,
+      manifest: { name: '@example/missing' },
+      name: 'fails release checks when the activated cwd package has no entry',
+    },
+  ])('$name', async ({ dir, expected, manifest }) => {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectory = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
         {},
       );
-      const cwd = path.join(rootDirectory, 'packages/nameless');
-
-      await writeText(path.join(cwd, 'package.json'), JSON.stringify({}));
-
+      const cwd = path.join(rootDirectory, dir);
+      await writeText(path.join(cwd, 'package.json'), JSON.stringify(manifest));
       await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          cwd,
-        }),
-      ).rejects.toThrow(/No activated workspace package|has no package name/iu);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('fails release checks when the activated cwd package has no entry', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      const outDirectory = await createWorkspacePackage(
-        rootDirectory,
-        '@example/a',
-        {},
-      );
-      const cwd = path.join(rootDirectory, 'packages/missing');
-
-      await writeText(
-        path.join(cwd, 'package.json'),
-        JSON.stringify({
-          name: '@example/missing',
-        }),
-      );
-
-      await expect(
-        runReleaseCheck({
-          config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectory,
-            },
-          ]),
-          cwd,
-        }),
-      ).rejects.toThrow(/does not match a configured package entry/u);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+        runSingleReleaseCheck(rootDirectory, outDirectory, { cwd }),
+      ).rejects.toThrow(expected);
+    });
   });
 
   it('runs explicit release check packages in order and deduplicates them', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       const outDirectoryA = await createWorkspacePackage(
         rootDirectory,
         '@example/a',
@@ -4927,23 +3209,15 @@ describe('runPackageCheck and runReleaseCheck', () => {
         '@example/b',
         {},
       );
-
       await expect(
         runReleaseCheck({
           config: createConfig(rootDirectory, [
-            {
-              name: '@example/a',
-              outDir: outDirectoryA,
-            },
-            {
-              name: '@example/b',
-              outDir: outDirectoryB,
-            },
+            { name: '@example/a', outDir: outDirectoryA },
+            { name: '@example/b', outDir: outDirectoryB },
           ]),
           packageNames: ['@example/a', '@example/b', '@example/a'],
         }),
       ).resolves.toBe(true);
-
       expect(packageCheckMocks.packCalls).toHaveLength(2);
       expect(
         [...packageCheckMocks.packCalls].sort(
@@ -4954,92 +3228,90 @@ describe('runPackageCheck and runReleaseCheck', () => {
           (left, right) => Number(left > right) - Number(left < right),
         ),
       );
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
+    });
   });
 
   it('selects every independently configured artifact entry with an explicit package name', async () => {
-    const firstArtifact = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const secondArtifact = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['publint'],
-              name: '@example/artifact',
-              outDir: firstArtifact.outDir,
-            },
-            {
-              checks: ['publint'],
-              name: '@example/artifact',
-              outDir: secondArtifact.outDir,
-            },
-          ]),
-          packageNames: ['@example/artifact'],
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.packCalls).toEqual(
-        expect.arrayContaining([firstArtifact.outDir, secondArtifact.outDir]),
-      );
-      expect(packageCheckMocks.packCalls).toHaveLength(2);
-    } finally {
-      await firstArtifact.cleanup();
-      await secondArtifact.cleanup();
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (firstArtifact) => {
+        await withOutputPackage(
+          { 'index.js': "import '@example/dep';\n" },
+          async (secondArtifact) => {
+            await withWorkspaceRoot(async (rootDirectory) => {
+              await expect(
+                runPackageCheck({
+                  config: createConfig(rootDirectory, [
+                    {
+                      checks: ['publint'],
+                      name: '@example/artifact',
+                      outDir: firstArtifact.outDir,
+                    },
+                    {
+                      checks: ['publint'],
+                      name: '@example/artifact',
+                      outDir: secondArtifact.outDir,
+                    },
+                  ]),
+                  packageNames: ['@example/artifact'],
+                }),
+              ).resolves.toBe(true);
+              expect(packageCheckMocks.packCalls).toEqual(
+                expect.arrayContaining([
+                  firstArtifact.outDir,
+                  secondArtifact.outDir,
+                ]),
+              );
+              expect(packageCheckMocks.packCalls).toHaveLength(2);
+            });
+          },
+        );
+      },
+    );
   });
 
   it('selects multiple artifact entries for one activated cwd package', async () => {
-    const firstArtifact = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const secondArtifact = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      await createWorkspacePackage(rootDirectory, '@example/source', {});
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['publint'],
-              name: '@example/source',
-              outDir: firstArtifact.outDir,
-            },
-            {
-              checks: ['publint'],
-              name: '@example/source',
-              outDir: secondArtifact.outDir,
-            },
-          ]),
-          cwd: path.join(rootDirectory, 'packages/source/src'),
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.packCalls).toEqual(
-        expect.arrayContaining([firstArtifact.outDir, secondArtifact.outDir]),
-      );
-      expect(packageCheckMocks.packCalls).toHaveLength(2);
-    } finally {
-      await firstArtifact.cleanup();
-      await secondArtifact.cleanup();
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (firstArtifact) => {
+        await withOutputPackage(
+          { 'index.js': "import '@example/dep';\n" },
+          async (secondArtifact) => {
+            await withWorkspaceRoot(async (rootDirectory) => {
+              await createWorkspacePackage(
+                rootDirectory,
+                '@example/source',
+                {},
+              );
+              await expect(
+                runPackageCheck({
+                  config: createConfig(rootDirectory, [
+                    {
+                      checks: ['publint'],
+                      name: '@example/source',
+                      outDir: firstArtifact.outDir,
+                    },
+                    {
+                      checks: ['publint'],
+                      name: '@example/source',
+                      outDir: secondArtifact.outDir,
+                    },
+                  ]),
+                  cwd: path.join(rootDirectory, 'packages/source/src'),
+                }),
+              ).resolves.toBe(true);
+              expect(packageCheckMocks.packCalls).toEqual(
+                expect.arrayContaining([
+                  firstArtifact.outDir,
+                  secondArtifact.outDir,
+                ]),
+              );
+              expect(packageCheckMocks.packCalls).toHaveLength(2);
+            });
+          },
+        );
+      },
+    );
   });
 
   it('selects an external activated package and its external output from cwd', async () => {
@@ -5047,11 +3319,11 @@ describe('runPackageCheck and runReleaseCheck', () => {
       path.join(tmpdir(), 'limina-package-external-'),
     );
     const rootDirectory = path.join(parentDirectory, 'repo');
-    await writeText(path.join(rootDirectory, 'package.json'), '{}');
     const packageDirectory = path.join(parentDirectory, 'external', 'pkg');
     const outDirectory = path.join(packageDirectory, 'dist');
 
     try {
+      await writeText(path.join(rootDirectory, 'package.json'), '{}');
       await writeText(
         path.join(rootDirectory, 'pnpm-workspace.yaml'),
         'packages:\n  - ../external/*\n',
@@ -5089,7 +3361,6 @@ describe('runPackageCheck and runReleaseCheck', () => {
           cwd: path.join(packageDirectory, 'src'),
         }),
       ).resolves.toBe(true);
-
       expect(packageCheckMocks.packCalls).toEqual([outDirectory]);
     } finally {
       await rm(parentDirectory, { force: true, recursive: true });
@@ -5097,10 +3368,8 @@ describe('runPackageCheck and runReleaseCheck', () => {
   });
 
   it('allows explicit artifact selection when the private root package has a different name', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-    const outDirectory = path.join(rootDirectory, 'dist');
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
+      const outDirectory = path.join(rootDirectory, 'dist');
       await writeText(
         path.join(rootDirectory, 'package.json'),
         JSON.stringify({ name: '@example/root', private: true }),
@@ -5121,63 +3390,17 @@ describe('runPackageCheck and runReleaseCheck', () => {
       await expect(
         runPackageCheck({
           config: createConfig(rootDirectory, [
-            {
-              checks: ['publint'],
-              name: '@example/artifact',
-              outDir: 'dist',
-            },
+            { checks: ['publint'], name: '@example/artifact', outDir: 'dist' },
           ]),
           packageNames: ['@example/artifact'],
         }),
       ).resolves.toBe(true);
-
       expect(packageCheckMocks.packCalls).toEqual([outDirectory]);
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
-  });
-
-  it('filters configured entries by package name', async () => {
-    const validPackage = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
     });
-    const invalidPackage = await createOutputPackage({
-      'index.js': "import 'node:fs';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              outDir: validPackage.outDir,
-              name: '@example/valid',
-            },
-            {
-              checks: ['boundary'],
-              outDir: invalidPackage.outDir,
-              name: '@example/invalid',
-            },
-          ]),
-          packageNames: ['@example/valid'],
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await validPackage.cleanup();
-      await invalidPackage.cleanup();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
   });
 
   it('fails when an explicit package entry is not configured', async () => {
-    const rootDirectory = await createWorkspaceRoot();
-
-    try {
+    await withWorkspaceRoot(async (rootDirectory) => {
       await expect(
         runPackageCheck({
           config: createConfig(rootDirectory, [
@@ -5190,681 +3413,469 @@ describe('runPackageCheck and runReleaseCheck', () => {
           packageNames: ['@example/missing'],
         }),
       ).rejects.toThrow(/No package entry named "@example\/missing"/u);
-    } finally {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('uses the activated cwd package when it matches a configured entry', async () => {
-    const validPackage = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
     });
-    const invalidPackage = await createOutputPackage({
-      'index.js': "import 'node:fs';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-    const cwd = path.join(rootDirectory, 'packages/valid');
-
-    try {
-      await writeText(
-        path.join(cwd, 'package.json'),
-        JSON.stringify({
-          name: '@example/valid',
-        }),
-      );
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/valid',
-              outDir: validPackage.outDir,
-            },
-            {
-              checks: ['boundary'],
-              name: '@example/invalid',
-              outDir: invalidPackage.outDir,
-            },
-          ]),
-          cwd,
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await validPackage.cleanup();
-      await invalidPackage.cleanup();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('uses the activated package index for nested cwd paths', async () => {
-    const validPackage = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const invalidPackage = await createOutputPackage({
-      'index.js': "import 'node:fs';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-    const packageDirectory = path.join(rootDirectory, 'packages/valid');
-    const cwd = path.join(packageDirectory, 'src/nested');
-
-    try {
-      await writeText(
-        path.join(packageDirectory, 'package.json'),
-        JSON.stringify({
-          name: '@example/valid',
-        }),
-      );
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/valid',
-              outDir: validPackage.outDir,
-            },
-            {
-              checks: ['boundary'],
-              name: '@example/invalid',
-              outDir: invalidPackage.outDir,
-            },
-          ]),
-          cwd,
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await validPackage.cleanup();
-      await invalidPackage.cleanup();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('runs all entries when cwd package.json name is not configured', async () => {
-    const validPackage = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const invalidPackage = await createOutputPackage({
-      'index.js': "import 'node:fs';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-    const cwd = path.join(rootDirectory, 'packages/other');
-
-    try {
-      await writeText(
-        path.join(cwd, 'package.json'),
-        JSON.stringify({
-          name: '@example/other',
-        }),
-      );
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/valid',
-              outDir: validPackage.outDir,
-            },
-            {
-              checks: ['boundary'],
-              name: '@example/invalid',
-              outDir: invalidPackage.outDir,
-            },
-          ]),
-          cwd,
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await validPackage.cleanup();
-      await invalidPackage.cleanup();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('runs all entries when cwd package.json is absent', async () => {
-    const validPackage = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const invalidPackage = await createOutputPackage({
-      'index.js': "import 'node:fs';\n",
-    });
-    const rootDirectory = await createWorkspaceRoot();
-    const cwd = path.join(rootDirectory, 'packages/missing-manifest');
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/valid',
-              outDir: validPackage.outDir,
-            },
-            {
-              checks: ['boundary'],
-              name: '@example/invalid',
-              outDir: invalidPackage.outDir,
-            },
-          ]),
-          cwd,
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await validPackage.cleanup();
-      await invalidPackage.cleanup();
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('does not search beyond the workspace root for cwd package.json', async () => {
-    const validPackage = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    const invalidPackage = await createOutputPackage({
-      'index.js': "import 'node:fs';\n",
-    });
-    const parentDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-package-parent-'),
-    );
-    const rootDirectory = path.join(parentDirectory, 'repo');
-    const cwd = path.join(rootDirectory, 'packages/missing-manifest');
-
-    try {
-      await writeText(
-        path.join(rootDirectory, 'pnpm-workspace.yaml'),
-        'packages:\n  - packages/*\n',
-      );
-      await writeText(
-        path.join(parentDirectory, 'package.json'),
-        JSON.stringify({
-          name: '@example/valid',
-        }),
-      );
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(rootDirectory, [
-            {
-              checks: ['boundary'],
-              name: '@example/valid',
-              outDir: validPackage.outDir,
-            },
-            {
-              checks: ['boundary'],
-              name: '@example/invalid',
-              outDir: invalidPackage.outDir,
-            },
-          ]),
-          cwd,
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await validPackage.cleanup();
-      await invalidPackage.cleanup();
-      await rm(parentDirectory, {
-        force: true,
-        recursive: true,
-      });
-    }
-  });
-
-  it('runs all package checks by default', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              outDir: package_.outDir,
-              name: '@example/pkg',
-            },
-          ]),
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.packCalls).toEqual([package_.outDir]);
-      expect(packageCheckMocks.publintCalls).toHaveLength(1);
-      expect(packageCheckMocks.attwRuns).toBe(1);
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('runs only the selected tool', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': "import 'node:fs';\n",
-    });
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              outDir: package_.outDir,
-              name: '@example/pkg',
-            },
-          ]),
-          tool: 'publint',
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.packCalls).toEqual([package_.outDir]);
-      expect(packageCheckMocks.publintCalls).toHaveLength(1);
-      expect(packageCheckMocks.attwRuns).toBe(0);
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('allows publint and attw to be disabled with boolean config', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              attw: false,
-              name: '@example/pkg',
-              outDir: package_.outDir,
-              publint: false,
-            },
-          ]),
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.packCalls).toEqual([]);
-      expect(packageCheckMocks.publintCalls).toHaveLength(0);
-      expect(packageCheckMocks.attwRuns).toBe(0);
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('allows publint and attw boolean true to re-enable checks omitted by checks', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              attw: true,
-              checks: ['boundary'],
-              name: '@example/pkg',
-              outDir: package_.outDir,
-              publint: true,
-            },
-          ]),
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.packCalls).toEqual([package_.outDir]);
-      expect(packageCheckMocks.publintCalls).toHaveLength(1);
-      expect(packageCheckMocks.attwRuns).toBe(1);
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('passes publint object config to publint', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': 'export const value = 1;\n',
-    });
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              name: '@example/pkg',
-              outDir: package_.outDir,
-              publint: {
-                level: 'error',
-                strict: false,
-              },
-            },
-          ]),
-          tool: 'publint',
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.publintCalls[0]).toMatchObject({
-        level: 'error',
-        strict: false,
-      });
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('keeps arbitrary publint rule codes and messages external to the Limina code', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': 'export const value = 1;\n',
-    });
-    const issues: LiminaCheckIssue[] = [];
-
-    try {
-      packageCheckMocks.publintRenderedMessages.set(
-        'EXPORTS_MODULE_SHOULD_PRECEDE_TYPES',
-        'first rendered wording',
-      );
-      packageCheckMocks.publintRenderedMessages.set(
-        'FUTURE_PUBLINT_RULE',
-        'changed future wording',
-      );
-      packageCheckMocks.publintMessages = [
-        {
-          code: 'EXPORTS_MODULE_SHOULD_PRECEDE_TYPES',
-          type: 'error',
-        },
-        {
-          code: 'FUTURE_PUBLINT_RULE',
-          type: 'error',
-        },
-      ];
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-          deferSnapshot: true,
-          issues,
-          report: { defer: true },
-          tool: 'publint',
-        }),
-      ).resolves.toBe(false);
-
-      expect(issues).toHaveLength(2);
-      expect(
-        issues.map((issue) => ({
-          code: issue.code,
-          external: issue.external,
-          packageManifestPath: issue.packageManifestPath,
-          packageName: issue.packageName,
-          task: issue.task,
-        })),
-      ).toEqual([
-        {
-          code: 'LIMINA_PACKAGE_PUBLINT',
-          external: {
-            code: 'EXPORTS_MODULE_SHOULD_PRECEDE_TYPES',
-            message: 'first rendered wording',
-            tool: 'publint',
-          },
-          packageManifestPath: 'output/package/package.json',
-          packageName: '@example/pkg',
-          task: 'package:check',
-        },
-        {
-          code: 'LIMINA_PACKAGE_PUBLINT',
-          external: {
-            code: 'FUTURE_PUBLINT_RULE',
-            message: 'changed future wording',
-            tool: 'publint',
-          },
-          packageManifestPath: 'output/package/package.json',
-          packageName: '@example/pkg',
-          task: 'package:check',
-        },
-      ]);
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('keeps current and future ATTW rule codes in external.code', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': 'export const value = 1;\n',
-    });
-    const issues: LiminaCheckIssue[] = [];
-
-    try {
-      packageCheckMocks.attwProblems = [
-        {
-          implementationFileName: 'index.js',
-          kind: 'FalseCJS',
-          typesFileName: 'index.d.ts',
-        },
-        {
-          kind: 'FutureAttwRule',
-        },
-      ];
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-          deferSnapshot: true,
-          issues,
-          report: { defer: true },
-          tool: 'attw',
-        }),
-      ).resolves.toBe(false);
-
-      expect(issues).toHaveLength(2);
-      expect(
-        issues.map((issue) => ({
-          code: issue.code,
-          externalCode: issue.external?.code,
-          packageManifestPath: issue.packageManifestPath,
-          packageName: issue.packageName,
-          task: issue.task,
-        })),
-      ).toEqual([
-        {
-          code: 'LIMINA_PACKAGE_ATTW',
-          externalCode: 'false-cjs',
-          packageManifestPath: 'output/package/package.json',
-          packageName: '@example/pkg',
-          task: 'package:check',
-        },
-        {
-          code: 'LIMINA_PACKAGE_ATTW',
-          externalCode: 'FutureAttwRule',
-          packageManifestPath: 'output/package/package.json',
-          packageName: '@example/pkg',
-          task: 'package:check',
-        },
-      ]);
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('passes attw object config to checkPackage and ignores configured rules', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': 'export const value = 1;\n',
-    });
-
-    try {
-      packageCheckMocks.attwProblems = [
-        {
-          implementationFileName: 'index.js',
-          kind: 'FalseCJS',
-          typesFileName: 'index.d.ts',
-        },
-      ];
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              attw: {
-                entrypoints: ['.'],
-                entrypointsLegacy: true,
-                excludeEntrypoints: ['./internal'],
-                ignoreRules: ['false-cjs'],
-                includeEntrypoints: ['./feature'],
-                profile: 'strict',
-              },
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-          tool: 'attw',
-        }),
-      ).resolves.toBe(true);
-
-      expect(packageCheckMocks.attwCheckOptions[0]).toEqual({
-        entrypoints: ['.'],
-        entrypointsLegacy: true,
-        excludeEntrypoints: ['./internal'],
-        includeEntrypoints: ['./feature'],
-      });
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('treats attw problems as warnings when attw.level is warn', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': 'export const value = 1;\n',
-    });
-
-    try {
-      packageCheckMocks.attwProblems = [
-        {
-          entrypoint: '.',
-          kind: 'NoResolution',
-          resolutionKind: 'node10',
-        },
-      ];
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              attw: {
-                level: 'warn',
-                profile: 'strict',
-              },
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-          tool: 'attw',
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await package_.cleanup();
-    }
-  });
-
-  it('prints the filtered checks in the package check plan', async () => {
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const package_ = await createOutputPackage({
-      'index.js': "import 'node:fs';\n",
-    });
-
-    try {
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-          tool: 'publint',
-        }),
-      ).resolves.toBe(true);
-
-      const output = logSpy.mock.calls
-        .map((call) => call.map(String).join(' '))
-        .join('\n');
-
-      expect(output).toContain('Package check plan:');
-      expect(output).toContain('outDir: output/package');
-      expect(output).toContain('checks: publint');
-    } finally {
-      logSpy.mockRestore();
-      await package_.cleanup();
-    }
-  });
-
-  it('applies the default and overridden ATTW profile', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': 'export const value = 1;\n',
-    });
-    const node16CjsProblem = {
-      entrypoint: '.',
-      kind: 'NoResolution',
-      resolutionKind: 'node16-cjs',
-    };
-
-    try {
-      packageCheckMocks.attwProblems = [node16CjsProblem];
-
-      await expect(
-        runPackageCheck({
-          config: createConfig(package_.rootDir, [
-            {
-              outDir: package_.outDir,
-              name: '@example/pkg',
-            },
-          ]),
-          tool: 'attw',
-        }),
-      ).resolves.toBe(true);
-
-      await expect(
-        runPackageCheck({
-          attwProfile: 'strict',
-          config: createConfig(package_.rootDir, [
-            {
-              outDir: package_.outDir,
-              name: '@example/pkg',
-            },
-          ]),
-          tool: 'attw',
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      await package_.cleanup();
-    }
   });
 
   it.each([
     {
-      ignored: [] as string[],
-      profile: 'strict' as const,
+      expected: true,
+      name: 'filters configured entries by package name',
+      runOptions: () => ({ packageNames: ['@example/valid'] }),
     },
     {
-      ignored: ['node10'] as string[],
-      profile: 'node16' as const,
+      expected: true,
+      manifestPath: 'packages/valid/package.json',
+      manifest: { name: '@example/valid' },
+      name: 'uses the activated cwd package when it matches a configured entry',
+      runOptions: (rootDirectory: string) => ({
+        cwd: path.join(rootDirectory, 'packages/valid'),
+      }),
     },
+    {
+      expected: true,
+      manifestPath: 'packages/valid/package.json',
+      manifest: { name: '@example/valid' },
+      name: 'uses the activated package index for nested cwd paths',
+      runOptions: (rootDirectory: string) => ({
+        cwd: path.join(rootDirectory, 'packages/valid/src/nested'),
+      }),
+    },
+    {
+      expected: false,
+      manifestPath: 'packages/other/package.json',
+      manifest: { name: '@example/other' },
+      name: 'runs all entries when cwd package.json name is not configured',
+      runOptions: (rootDirectory: string) => ({
+        cwd: path.join(rootDirectory, 'packages/other'),
+      }),
+    },
+    {
+      expected: false,
+      name: 'runs all entries when cwd package.json is absent',
+      runOptions: (rootDirectory: string) => ({
+        cwd: path.join(rootDirectory, 'packages/missing-manifest'),
+      }),
+    },
+  ])('$name', async ({ expected, manifest, manifestPath, runOptions }) => {
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (validPackage) => {
+        await withOutputPackage(
+          { 'index.js': "import 'node:fs';\n" },
+          async (invalidPackage) => {
+            await withWorkspaceRoot(async (rootDirectory) => {
+              if (manifestPath !== undefined && manifest !== undefined) {
+                await writeText(
+                  path.join(rootDirectory, manifestPath),
+                  JSON.stringify(manifest),
+                );
+              }
+              await expect(
+                runPackageCheck({
+                  config: createConfig(rootDirectory, [
+                    {
+                      checks: ['boundary'],
+                      name: '@example/valid',
+                      outDir: validPackage.outDir,
+                    },
+                    {
+                      checks: ['boundary'],
+                      name: '@example/invalid',
+                      outDir: invalidPackage.outDir,
+                    },
+                  ]),
+                  ...runOptions(rootDirectory),
+                }),
+              ).resolves.toBe(expected);
+            });
+          },
+        );
+      },
+    );
+  });
+
+  it('does not search beyond the workspace root for cwd package.json', async () => {
+    await withOutputPackage(
+      { 'index.js': "import '@example/dep';\n" },
+      async (validPackage) => {
+        await withOutputPackage(
+          { 'index.js': "import 'node:fs';\n" },
+          async (invalidPackage) => {
+            const parentDirectory = await mkdtemp(
+              path.join(tmpdir(), 'limina-package-parent-'),
+            );
+            const rootDirectory = path.join(parentDirectory, 'repo');
+            try {
+              await writeText(
+                path.join(rootDirectory, 'pnpm-workspace.yaml'),
+                'packages:\n  - packages/*\n',
+              );
+              await writeText(
+                path.join(parentDirectory, 'package.json'),
+                JSON.stringify({ name: '@example/valid' }),
+              );
+              await expect(
+                runPackageCheck({
+                  config: createConfig(rootDirectory, [
+                    {
+                      checks: ['boundary'],
+                      name: '@example/valid',
+                      outDir: validPackage.outDir,
+                    },
+                    {
+                      checks: ['boundary'],
+                      name: '@example/invalid',
+                      outDir: invalidPackage.outDir,
+                    },
+                  ]),
+                  cwd: path.join(rootDirectory, 'packages/missing-manifest'),
+                }),
+              ).resolves.toBe(false);
+            } finally {
+              await rm(parentDirectory, { force: true, recursive: true });
+            }
+          },
+        );
+      },
+    );
+  });
+
+  it.each([
+    {
+      entryOverrides: {},
+      expectedAttw: 1,
+      expectedPack: true,
+      expectedPublint: 1,
+      indexSource: "import '@example/dep';\n",
+      name: 'runs all package checks by default',
+      tool: undefined,
+    },
+    {
+      entryOverrides: {},
+      expectedAttw: 0,
+      expectedPack: true,
+      expectedPublint: 1,
+      indexSource: "import 'node:fs';\n",
+      name: 'runs only the selected tool',
+      tool: 'publint' as const,
+    },
+    {
+      entryOverrides: { attw: false, publint: false },
+      expectedAttw: 0,
+      expectedPack: false,
+      expectedPublint: 0,
+      indexSource: "import '@example/dep';\n",
+      name: 'allows publint and attw to be disabled with boolean config',
+      tool: undefined,
+    },
+    {
+      entryOverrides: {
+        attw: true,
+        checks: ['boundary'] as ('attw' | 'boundary' | 'publint')[],
+        publint: true,
+      },
+      expectedAttw: 1,
+      expectedPack: true,
+      expectedPublint: 1,
+      indexSource: "import '@example/dep';\n",
+      name: 'allows publint and attw boolean true to re-enable checks omitted by checks',
+      tool: undefined,
+    },
+  ])(
+    '$name',
+    async ({
+      entryOverrides,
+      expectedAttw,
+      expectedPack,
+      expectedPublint,
+      indexSource,
+      tool,
+    }) => {
+      await withOutputPackage({ 'index.js': indexSource }, async (package_) => {
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              {
+                ...entryOverrides,
+                name: '@example/pkg',
+                outDir: package_.outDir,
+              },
+            ]),
+            ...(tool !== undefined && { tool }),
+          }),
+        ).resolves.toBe(true);
+        expect(packageCheckMocks.packCalls).toEqual(
+          expectedPack ? [package_.outDir] : [],
+        );
+        expect(packageCheckMocks.publintCalls).toHaveLength(expectedPublint);
+        expect(packageCheckMocks.attwRuns).toBe(expectedAttw);
+      });
+    },
+  );
+
+  it('passes publint object config to publint', async () => {
+    await withOutputPackage(
+      { 'index.js': 'export const value = 1;\n' },
+      async (package_) => {
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              {
+                name: '@example/pkg',
+                outDir: package_.outDir,
+                publint: { level: 'error', strict: false },
+              },
+            ]),
+            tool: 'publint',
+          }),
+        ).resolves.toBe(true);
+        expect(packageCheckMocks.publintCalls[0]).toMatchObject({
+          level: 'error',
+          strict: false,
+        });
+      },
+    );
+  });
+
+  it('keeps arbitrary publint rule codes and messages external to the Limina code', async () => {
+    await withOutputPackage(
+      { 'index.js': 'export const value = 1;\n' },
+      async (package_) => {
+        const issues: LiminaCheckIssue[] = [];
+        packageCheckMocks.publintRenderedMessages.set(
+          'EXPORTS_MODULE_SHOULD_PRECEDE_TYPES',
+          'first rendered wording',
+        );
+        packageCheckMocks.publintRenderedMessages.set(
+          'FUTURE_PUBLINT_RULE',
+          'changed future wording',
+        );
+        packageCheckMocks.publintMessages = [
+          { code: 'EXPORTS_MODULE_SHOULD_PRECEDE_TYPES', type: 'error' },
+          { code: 'FUTURE_PUBLINT_RULE', type: 'error' },
+        ];
+
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              { name: '@example/pkg', outDir: package_.outDir },
+            ]),
+            deferSnapshot: true,
+            issues,
+            report: { defer: true },
+            tool: 'publint',
+          }),
+        ).resolves.toBe(false);
+
+        expect(issues).toHaveLength(2);
+        expect(
+          issues.map((issue) => ({
+            code: issue.code,
+            external: issue.external,
+            packageManifestPath: issue.packageManifestPath,
+            packageName: issue.packageName,
+            task: issue.task,
+          })),
+        ).toEqual([
+          {
+            code: 'LIMINA_PACKAGE_PUBLINT',
+            external: {
+              code: 'EXPORTS_MODULE_SHOULD_PRECEDE_TYPES',
+              message: 'first rendered wording',
+              tool: 'publint',
+            },
+            packageManifestPath: 'output/package/package.json',
+            packageName: '@example/pkg',
+            task: 'package:check',
+          },
+          {
+            code: 'LIMINA_PACKAGE_PUBLINT',
+            external: {
+              code: 'FUTURE_PUBLINT_RULE',
+              message: 'changed future wording',
+              tool: 'publint',
+            },
+            packageManifestPath: 'output/package/package.json',
+            packageName: '@example/pkg',
+            task: 'package:check',
+          },
+        ]);
+      },
+    );
+  });
+
+  it('keeps current and future ATTW rule codes in external.code', async () => {
+    await withOutputPackage(
+      { 'index.js': 'export const value = 1;\n' },
+      async (package_) => {
+        const issues: LiminaCheckIssue[] = [];
+        packageCheckMocks.attwProblems = [
+          {
+            implementationFileName: 'index.js',
+            kind: 'FalseCJS',
+            typesFileName: 'index.d.ts',
+          },
+          { kind: 'FutureAttwRule' },
+        ];
+
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              { name: '@example/pkg', outDir: package_.outDir },
+            ]),
+            deferSnapshot: true,
+            issues,
+            report: { defer: true },
+            tool: 'attw',
+          }),
+        ).resolves.toBe(false);
+
+        expect(issues).toHaveLength(2);
+        expect(
+          issues.map((issue) => ({
+            code: issue.code,
+            externalCode: issue.external?.code,
+            packageManifestPath: issue.packageManifestPath,
+            packageName: issue.packageName,
+            task: issue.task,
+          })),
+        ).toEqual([
+          {
+            code: 'LIMINA_PACKAGE_ATTW',
+            externalCode: 'false-cjs',
+            packageManifestPath: 'output/package/package.json',
+            packageName: '@example/pkg',
+            task: 'package:check',
+          },
+          {
+            code: 'LIMINA_PACKAGE_ATTW',
+            externalCode: 'FutureAttwRule',
+            packageManifestPath: 'output/package/package.json',
+            packageName: '@example/pkg',
+            task: 'package:check',
+          },
+        ]);
+      },
+    );
+  });
+
+  it('passes attw object config to checkPackage and ignores configured rules', async () => {
+    await withOutputPackage(
+      { 'index.js': 'export const value = 1;\n' },
+      async (package_) => {
+        packageCheckMocks.attwProblems = [
+          {
+            implementationFileName: 'index.js',
+            kind: 'FalseCJS',
+            typesFileName: 'index.d.ts',
+          },
+        ];
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              {
+                attw: {
+                  entrypoints: ['.'],
+                  entrypointsLegacy: true,
+                  excludeEntrypoints: ['./internal'],
+                  ignoreRules: ['false-cjs'],
+                  includeEntrypoints: ['./feature'],
+                  profile: 'strict',
+                },
+                name: '@example/pkg',
+                outDir: package_.outDir,
+              },
+            ]),
+            tool: 'attw',
+          }),
+        ).resolves.toBe(true);
+        expect(packageCheckMocks.attwCheckOptions[0]).toEqual({
+          entrypoints: ['.'],
+          entrypointsLegacy: true,
+          excludeEntrypoints: ['./internal'],
+          includeEntrypoints: ['./feature'],
+        });
+      },
+    );
+  });
+
+  it('treats attw problems as warnings when attw.level is warn', async () => {
+    await withOutputPackage(
+      { 'index.js': 'export const value = 1;\n' },
+      async (package_) => {
+        packageCheckMocks.attwProblems = [
+          { entrypoint: '.', kind: 'NoResolution', resolutionKind: 'node10' },
+        ];
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              {
+                attw: { level: 'warn', profile: 'strict' },
+                name: '@example/pkg',
+                outDir: package_.outDir,
+              },
+            ]),
+            tool: 'attw',
+          }),
+        ).resolves.toBe(true);
+      },
+    );
+  });
+
+  it('prints the filtered checks in the package check plan', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await withOutputPackage(
+        { 'index.js': "import 'node:fs';\n" },
+        async (package_) => {
+          await expect(
+            runPackageCheck({
+              config: createConfig(package_.rootDir, [
+                { name: '@example/pkg', outDir: package_.outDir },
+              ]),
+              tool: 'publint',
+            }),
+          ).resolves.toBe(true);
+          const output = logSpy.mock.calls
+            .map((call) => call.map(String).join(' '))
+            .join('\n');
+          expect(output).toContain('Package check plan:');
+          expect(output).toContain('outDir: output/package');
+          expect(output).toContain('checks: publint');
+        },
+      );
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('applies the default and overridden ATTW profile', async () => {
+    await withOutputPackage(
+      { 'index.js': 'export const value = 1;\n' },
+      async (package_) => {
+        packageCheckMocks.attwProblems = [
+          {
+            entrypoint: '.',
+            kind: 'NoResolution',
+            resolutionKind: 'node16-cjs',
+          },
+        ];
+        const config = createConfig(package_.rootDir, [
+          { outDir: package_.outDir, name: '@example/pkg' },
+        ]);
+        await expect(runPackageCheck({ config, tool: 'attw' })).resolves.toBe(
+          true,
+        );
+        await expect(
+          runPackageCheck({ attwProfile: 'strict', config, tool: 'attw' }),
+        ).resolves.toBe(false);
+      },
+    );
+  });
+
+  it.each([
+    { ignored: [] as string[], profile: 'strict' as const },
+    { ignored: ['node10'] as string[], profile: 'node16' as const },
     {
       ignored: ['node10', 'node16-cjs'] as string[],
       profile: 'esm-only' as const,
@@ -5872,184 +3883,116 @@ describe('runPackageCheck and runReleaseCheck', () => {
   ])(
     'filters the complete ATTW resolution matrix for $profile',
     async ({ ignored, profile }) => {
-      const package_ = await createOutputPackage({
-        'index.js': 'export const value = 1;\n',
-      });
-      const resolutionKinds = [
-        'node10',
-        'node16-cjs',
-        'node16-esm',
-        'bundler',
-        'future-resolution',
-      ];
-      try {
-        for (const resolutionKind of resolutionKinds) {
-          packageCheckMocks.attwProblems = [
-            {
-              entrypoint: '.',
-              kind: 'NoResolution',
-              resolutionKind,
-            },
-          ];
-
-          await expect(
-            runPackageCheck({
-              config: createConfig(package_.rootDir, [
-                {
-                  attw: { profile },
-                  name: '@example/pkg',
-                  outDir: package_.outDir,
-                },
-              ]),
-              tool: 'attw',
-            }),
-          ).resolves.toBe(ignored.includes(resolutionKind));
-        }
-      } finally {
-        await package_.cleanup();
-      }
+      await withOutputPackage(
+        { 'index.js': 'export const value = 1;\n' },
+        async (package_) => {
+          for (const resolutionKind of [
+            'node10',
+            'node16-cjs',
+            'node16-esm',
+            'bundler',
+            'future-resolution',
+          ]) {
+            packageCheckMocks.attwProblems = [
+              { entrypoint: '.', kind: 'NoResolution', resolutionKind },
+            ];
+            await expect(
+              runPackageCheck({
+                config: createConfig(package_.rootDir, [
+                  {
+                    attw: { profile },
+                    name: '@example/pkg',
+                    outDir: package_.outDir,
+                  },
+                ]),
+                tool: 'attw',
+              }),
+            ).resolves.toBe(ignored.includes(resolutionKind));
+          }
+        },
+      );
     },
   );
 
-  it('skips a missing publint peer only when publint is enabled', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    let stats: LiminaCheckRunTaskStats | undefined;
-
-    try {
-      vi.resetModules();
-      vi.doMock('../package-check/peer-tools', async () => {
-        const actual = await vi.importActual<
-          typeof import('../package-check/peer-tools')
-        >('../package-check/peer-tools');
-        const { LiminaOptionalToolMissingError } = await import(
-          '../execution/tools'
-        );
-        return {
-          ...actual,
-          loadPublintPeer: async () => {
-            throw new LiminaOptionalToolMissingError({
-              command: 'package check',
-              packageName: 'publint',
-              toolName: 'publint',
-              error: new Error('fixture package is absent'),
+  it.each([
+    {
+      loaderName: 'loadPublintPeer',
+      packageName: 'publint',
+      tool: 'publint' as const,
+    },
+    {
+      loaderName: 'loadAttwPeer',
+      packageName: '@arethetypeswrong/core',
+      tool: 'attw' as const,
+    },
+  ])(
+    'skips a missing $tool peer only when $tool is enabled',
+    async ({ loaderName, packageName, tool }) => {
+      await withOutputPackage(
+        { 'index.js': "import '@example/dep';\n" },
+        async (package_) => {
+          let stats: LiminaCheckRunTaskStats | undefined;
+          try {
+            vi.resetModules();
+            vi.doMock('../package-check/peer-tools', async () => {
+              const actual = await vi.importActual<
+                typeof import('../package-check/peer-tools')
+              >('../package-check/peer-tools');
+              const { LiminaOptionalToolMissingError } = await import(
+                '../execution/tools'
+              );
+              return {
+                ...actual,
+                [loaderName]: async () => {
+                  throw new LiminaOptionalToolMissingError({
+                    command: 'package check',
+                    packageName,
+                    toolName: tool,
+                    error: new Error('fixture package is absent'),
+                  });
+                },
+              };
             });
-          },
-        };
-      });
 
-      const { isRunPackageCheck: runPackageCheckWithMissingPublint } =
-        await import('../commands/package');
+            const { isRunPackageCheck: runPackageCheckWithMissingPeer } =
+              await import('../commands/package');
 
-      await expect(
-        runPackageCheckWithMissingPublint({
-          config: createConfig(package_.rootDir, [
-            {
-              checks: ['boundary'],
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-        }),
-      ).resolves.toBe(true);
+            await expect(
+              runPackageCheckWithMissingPeer({
+                config: createConfig(package_.rootDir, [
+                  {
+                    checks: ['boundary'],
+                    name: '@example/pkg',
+                    outDir: package_.outDir,
+                  },
+                ]),
+              }),
+            ).resolves.toBe(true);
 
-      await expect(
-        runPackageCheckWithMissingPublint({
-          config: createConfig(package_.rootDir, [
-            {
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-          onStats: (nextStats) => {
-            stats = nextStats;
-          },
-          tool: 'publint',
-        }),
-      ).resolves.toBe(true);
+            await expect(
+              runPackageCheckWithMissingPeer({
+                config: createConfig(package_.rootDir, [
+                  { name: '@example/pkg', outDir: package_.outDir },
+                ]),
+                onStats: (nextStats) => {
+                  stats = nextStats;
+                },
+                tool,
+              }),
+            ).resolves.toBe(true);
 
-      expect(stats?.items?.[0]).toMatchObject({
-        checksPassed: 0,
-        checksTotal: 0,
-        issues: 0,
-        status: 'skipped',
-      });
-    } finally {
-      vi.doUnmock('../package-check/peer-tools');
-      vi.resetModules();
-      await package_.cleanup();
-    }
-  });
-
-  it('skips a missing attw peer only when attw is enabled', async () => {
-    const package_ = await createOutputPackage({
-      'index.js': "import '@example/dep';\n",
-    });
-    let stats: LiminaCheckRunTaskStats | undefined;
-
-    try {
-      vi.resetModules();
-      vi.doMock('../package-check/peer-tools', async () => {
-        const actual = await vi.importActual<
-          typeof import('../package-check/peer-tools')
-        >('../package-check/peer-tools');
-        const { LiminaOptionalToolMissingError } = await import(
-          '../execution/tools'
-        );
-        return {
-          ...actual,
-          loadAttwPeer: async () => {
-            throw new LiminaOptionalToolMissingError({
-              command: 'package check',
-              packageName: '@arethetypeswrong/core',
-              toolName: 'attw',
-              error: new Error('fixture package is absent'),
+            expect(stats?.items?.[0]).toMatchObject({
+              checksPassed: 0,
+              checksTotal: 0,
+              issues: 0,
+              status: 'skipped',
             });
-          },
-        };
-      });
-
-      const { isRunPackageCheck: runPackageCheckWithMissingAttw } =
-        await import('../commands/package');
-
-      await expect(
-        runPackageCheckWithMissingAttw({
-          config: createConfig(package_.rootDir, [
-            {
-              checks: ['boundary'],
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-        }),
-      ).resolves.toBe(true);
-
-      await expect(
-        runPackageCheckWithMissingAttw({
-          config: createConfig(package_.rootDir, [
-            {
-              name: '@example/pkg',
-              outDir: package_.outDir,
-            },
-          ]),
-          onStats: (nextStats) => {
-            stats = nextStats;
-          },
-          tool: 'attw',
-        }),
-      ).resolves.toBe(true);
-
-      expect(stats?.items?.[0]).toMatchObject({
-        checksPassed: 0,
-        checksTotal: 0,
-        issues: 0,
-        status: 'skipped',
-      });
-    } finally {
-      vi.doUnmock('../package-check/peer-tools');
-      vi.resetModules();
-      await package_.cleanup();
-    }
-  });
+          } finally {
+            vi.doUnmock('../package-check/peer-tools');
+            vi.resetModules();
+          }
+        },
+      );
+    },
+  );
 });

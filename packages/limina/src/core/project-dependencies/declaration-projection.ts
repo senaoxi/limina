@@ -6,6 +6,12 @@ import type {
 } from './contracts';
 import { createProjectDependencyFailure } from './failure';
 
+function appendItems<T>(target: T[], items: readonly T[]): void {
+  for (const item of items) {
+    target.push(item);
+  }
+}
+
 export function addDeclarationProjection(
   collection: ProjectDependencyCollection,
   request: ProjectDependencyRequest,
@@ -29,21 +35,29 @@ function mergeProjection(
   closure: DeclarationClosure,
 ): void {
   const previous = collection.declarationClosure;
-  if (previous === undefined)
-    collection.declarationClosure = structuredClone(closure);
-  else {
+  if (previous === undefined) {
+    collection.declarationClosure = {
+      consumer: closure.consumer,
+      entryStates: [...closure.entryStates],
+      entries: [...closure.entries],
+      links: [...closure.links],
+      records: [...closure.records],
+      requirements: [...closure.requirements],
+      incomplete: [...closure.incomplete],
+    };
+  } else {
     const offset = previous.entries.length;
-    previous.entryStates.push(...structuredClone(closure.entryStates));
-    previous.entries.push(...structuredClone(closure.entries));
-    previous.links.push(
-      ...closure.links.map((link) => ({
-        ...structuredClone(link),
+    appendItems(previous.entryStates, closure.entryStates);
+    appendItems(previous.entries, closure.entries);
+    for (const link of closure.links) {
+      previous.links.push({
+        ...link,
         entry: link.entry + offset,
-      })),
-    );
-    previous.records.push(...structuredClone(closure.records));
-    previous.requirements.push(...structuredClone(closure.requirements));
-    previous.incomplete.push(...structuredClone(closure.incomplete));
+      });
+    }
+    appendItems(previous.records, closure.records);
+    appendItems(previous.requirements, closure.requirements);
+    appendItems(previous.incomplete, closure.incomplete);
   }
 }
 

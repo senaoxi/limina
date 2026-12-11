@@ -2,6 +2,7 @@ import {
   presortedDecodedMap,
   type SourceMapSegment,
 } from '@jridgewell/trace-mapping';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -9,10 +10,18 @@ import path from 'node:path';
 import { svelte2tsx } from 'svelte2tsx';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  AnalysisObserver,
+  runWithProfile,
+} from '../application/analysis/observability';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import type { ImportRecord } from '../core/import-analysis/runner';
 import { SvelteSemanticContextManager } from '../core/svelte-semantic/context';
-import { createGeneratedSemanticScript } from '../core/svelte-semantic/generated-script';
+import {
+  createGeneratedSemanticScript,
+  observeSvelteNativeComponentRequests,
+} from '../core/svelte-semantic/generated-script';
+import { createSvelteModuleTarget } from '../core/svelte-semantic/module-resolution';
 import { prepareSvelteSemanticDependencies } from '../core/svelte-semantic/preparation';
 import { mapGeneratedRange } from '../core/svelte-semantic/source-mapping';
 import { isSvelteTypeScriptSource } from '../core/svelte-semantic/source-records';
@@ -21,6 +30,12 @@ import {
   SVELTE_SEMANTIC_ADAPTER_VERSION,
   type SvelteSemanticProject,
 } from '../core/svelte-semantic/types';
+import {
+  bindVirtualFileSources,
+  copyVirtualFiles,
+} from '../domain/artifacts/virtual-files';
+import { withAnalysisReads } from '../utils/analysis-input';
+import { AnalysisInputDriftError } from '../utils/analysis-input-drift';
 import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -416,6 +431,157 @@ describe('Svelte public bounded semantic adapter', () => {
     }
   });
 
+  it('shares one bounded Program across prewarmed Svelte components while isolating broken siblings', async () => {
+    const { appPath, project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    await linkSvelteToolchain(project.packageRootDir);
+    const childPath = file('Child.svelte');
+    const leafPath = file('Leaf.svelte');
+    const brokenPath = file('Broken.svelte');
+    const helperPath = file('helper.ts');
+    await writeFile(helperPath, 'export const value = 1;\n');
+    await writeFile(
+      appPath,
+      '<script lang="ts">import Child from "./Child.svelte";</script><Child />',
+    );
+    await writeFile(
+      childPath,
+      '<script lang="ts">import Leaf from "./Leaf.svelte";</script><Leaf />',
+    );
+    await writeFile(
+      leafPath,
+      '<script lang="ts">import { value } from "./helper.js";</script><p>{value}</p>',
+    );
+    await writeFile(brokenPath, '<syntax-error>\n');
+    const manager = new SvelteSemanticContextManager();
+    try {
+      const context = manager.acquire({
+        ...project,
+        fileNames: [appPath, childPath, leafPath, brokenPath, helperPath],
+        options: {
+          ...project.options,
+          noLib: true,
+          types: [],
+        },
+      });
+      const observer = new AnalysisObserver(
+        'svelte-prewarm',
+        performance.now(),
+      );
+      const { appResult, childResult, leafResult } = runWithProfile(
+        observer,
+        () => {
+          context.prewarmComponents([appPath, childPath, leafPath, brokenPath]);
+          return {
+            appResult: context.prepare(appPath),
+            childResult: context.prepare(childPath),
+            leafResult: context.prepare(leafPath),
+          };
+        },
+      );
+      observer.stop(true);
+      const programCreates = observer
+        .snapshot()
+        .work.filter((entry) => entry.op === 'svelte-program-create');
+      expect(programCreates).toHaveLength(1);
+      expect(appResult.kind).toBe('supported');
+      expect(childResult.kind).toBe('supported');
+      expect(leafResult.kind).toBe('supported');
+      if (
+        appResult.kind !== 'supported' ||
+        childResult.kind !== 'supported' ||
+        leafResult.kind !== 'supported'
+      ) {
+        throw new Error('Expected healthy components to prepare cleanly.');
+      }
+      expect(
+        appResult.facts.find(
+          (fact) => fact.importRecord.specifier === './Child.svelte',
+        )?.target?.resolvedFileName,
+      ).toBe(childPath);
+      expect(
+        childResult.facts.find(
+          (fact) => fact.importRecord.specifier === './Leaf.svelte',
+        )?.target?.resolvedFileName,
+      ).toBe(leafPath);
+      expect(
+        leafResult.facts.find(
+          (fact) => fact.importRecord.specifier === './helper.js',
+        )?.target?.resolvedFileName,
+      ).toBe(helperPath);
+
+      const brokenResult = context.prepare(brokenPath);
+      expect(brokenResult).toMatchObject({
+        kind: 'unsupported',
+        stage: 'service-script-materialization',
+      });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('retains Svelte overlay priority and invalidation without reading a staged manifest', async () => {
+    const { appPath, project } = await createProject();
+    await linkSvelteToolchain(project.packageRootDir);
+    const file = createFixturePathResolver(project.packageRootDir);
+    const manifest = file('.limina', 'manifest.json');
+    const manifestText = '{"version":7}\n';
+    const read = vi.fn(() => manifestText);
+    const digest = createHash('sha256').update(manifestText).digest('hex');
+    const component =
+      '<script lang="ts">import Child from "./Child.svelte";</script><Child />';
+    const staged = bindVirtualFileSources(
+      new Map([
+        [appPath, component],
+        [manifest, ''],
+      ]),
+      new Map([[manifest, { read, digest }]]),
+    );
+    const base = new Map([
+      [appPath, '<p>base</p>'],
+      [manifest, '{"version":6}'],
+    ]);
+    const view = copyVirtualFiles(base, staged);
+    const manager = new SvelteSemanticContextManager();
+    try {
+      const acquire = (virtualFiles: ReadonlyMap<string, string>) =>
+        manager.acquire({
+          ...project,
+          options: { ...project.options, noLib: true, types: [] },
+          virtualFiles,
+        });
+      const context = acquire(view);
+      const result = context.prepare(appPath);
+      if (result.kind !== 'supported') throw new Error(result.reason);
+      expect(
+        result.facts.find(
+          (fact) => fact.importRecord.specifier === './Child.svelte',
+        )?.target?.resolvedFileName,
+      ).toBe(file('Child.svelte'));
+      const cloned = copyVirtualFiles(view);
+      const isReused = acquire(cloned) === context;
+      expect(isReused).toBe(true);
+      cloned.set(appPath, '<p>replacement</p>');
+      const updated = acquire(cloned);
+      const isReplaced = updated !== context;
+      expect(isReplaced).toBe(true);
+      expect(updated.prepare(appPath)).toMatchObject({
+        kind: 'supported',
+        facts: [],
+      });
+      expect(read).not.toHaveBeenCalled();
+
+      const ordinary = copyVirtualFiles(staged, base);
+      expect(ordinary.get(manifest)).toBe('{"version":6}');
+      expect(ordinary.get(appPath)).toBe('<p>base</p>');
+      expect(read).not.toHaveBeenCalled();
+      expect(view.get(manifest)).toBe(manifestText);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it('keeps an unresolved resource request without querying ambient TypeChecker evidence', async () => {
     const fixture = await createProject({ ambientCss: true });
     const preparation = prepareSvelteSemanticDependencies({
@@ -446,6 +612,115 @@ describe('Svelte public bounded semantic adapter', () => {
 });
 
 describe('Svelte occurrence-specific conditional exports', () => {
+  it('binds physical TSX and CommonJS root occurrences to their Svelte component branches', async () => {
+    const { project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    const app = file('entry.tsx');
+    const commonjs = file('other.cjs');
+    await writeFile(
+      file('package.json'),
+      JSON.stringify({
+        name: 'components',
+        type: 'module',
+        exports: { import: './App.svelte', require: './Child.svelte' },
+      }),
+    );
+    await writeFile(
+      app,
+      [
+        'import type A from "components";',
+        'import type B from "components" with { "resolution-mode": "require" };',
+        'export const element = <p />;',
+      ].join('\n'),
+    );
+    await writeFile(commonjs, 'module.exports = require("components");');
+    const toolchain = createToolchain();
+    const view = {
+      ...project,
+      fileNames: [...project.fileNames, app, commonjs],
+      options: {
+        ...project.options,
+        allowArbitraryExtensions: true,
+        jsx: ts.JsxEmit.Preserve,
+        noLib: true,
+        types: [],
+      },
+    };
+    const collect = (virtualFiles?: ReadonlyMap<string, string>) =>
+      observeSvelteNativeComponentRequests(
+        { ...view, virtualFiles },
+        toolchain,
+      ).map(({ record, mode, raw }) => [
+        record.filePath,
+        record.line,
+        mode,
+        createSvelteModuleTarget(raw?.resolvedModule, toolchain.tsModule)
+          ?.resolvedFileName,
+      ]);
+    const expected = [
+      [app, 1, ts.ModuleKind.ESNext, file('App.svelte')],
+      [app, 2, ts.ModuleKind.CommonJS, file('Child.svelte')],
+      [commonjs, 1, ts.ModuleKind.CommonJS, file('Child.svelte')],
+    ];
+    expect(collect()).toEqual(expected);
+    expect(collect(new Map([[app, 'import "staged-only";']]))).toEqual(
+      expected,
+    );
+  });
+
+  it('rejects a missing physical root even when the execution view has staged text', async () => {
+    const { project } = await createProject();
+    const missing = createFixturePathResolver(project.packageRootDir)(
+      'missing.ts',
+    );
+    expect(() =>
+      observeSvelteNativeComponentRequests(
+        {
+          ...project,
+          fileNames: [missing],
+          options: { ...project.options, noLib: true, types: [] },
+          virtualFiles: new Map([[missing, 'export {};']]),
+        },
+        createToolchain(),
+      ),
+    ).toThrow();
+  });
+
+  it('propagates a rejected physical root read instead of collecting empty source', async () => {
+    const { project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir)('entry.ts');
+    await writeFile(file, 'import "./Child.svelte";');
+    const view = {
+      ...project,
+      fileNames: [file],
+      options: { ...project.options, noLib: true, types: [] },
+    };
+    const toolchain = createToolchain();
+    const drift = new AnalysisInputDriftError(file);
+    const collect = (rejectRead?: number) => {
+      let reads = 0;
+      const requests = withAnalysisReads(
+        (input) => {
+          if (
+            input.path === file &&
+            input.descriptor?.kind === 'typescript-content'
+          ) {
+            if (++reads === rejectRead) throw drift;
+          }
+        },
+        () => observeSvelteNativeComponentRequests(view, toolchain),
+      );
+      return { reads, requests };
+    };
+    const control = collect();
+    expect(control.requests.map(({ record }) => record.specifier)).toEqual([
+      './Child.svelte',
+    ]);
+    expect(control.reads).toBeGreaterThan(0);
+    for (let read = 1; read <= control.reads; read++)
+      expect(() => collect(read)).toThrow(drift);
+  });
+
   it.each(['nodenext-static', 'node16-dynamic', 'bundler-require'])(
     'agrees with the generated TypeScript Program: %s',
     async (variant) => {

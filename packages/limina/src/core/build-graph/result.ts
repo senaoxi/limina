@@ -4,6 +4,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import type { ArtifactPlan } from '../../domain/artifacts/plan';
 import { retainFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
+import { copyGeneratedFiles } from './artifact-writer';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import {
   resolveGeneratedKnipPackageConfigs,
@@ -182,6 +183,10 @@ function cloneGovernedSource(unit: GovernedSourceUnit): GovernedSourceUnit {
     frameworkCapabilities: unit.frameworkCapabilities.map((capability) => ({
       ...capability,
     })),
+    frameworkPromotion:
+      unit.frameworkPromotion === undefined
+        ? undefined
+        : { ...unit.frameworkPromotion },
     ownedFileNames: [...unit.ownedFileNames],
   };
   retainFrameworkExecutionInputs(unit, published);
@@ -205,6 +210,7 @@ function createGovernedSourceMap(
 export function createResult(options: {
   artifactPlan: ArtifactPlan;
   changed: boolean;
+  dependencyEdges?: PreparedTsconfigGraph['dependencyEdges'];
   checkers: ResolvedCheckerConfig[];
   generatedFiles: ReadonlyMap<string, string>;
   governedSourcesByChecker: ReadonlyMap<string, readonly GovernedSourceUnit[]>;
@@ -242,10 +248,13 @@ export function createResult(options: {
       rootDir: options.rootDir,
     }),
     governedSources: createGovernedSourceMap(options.governedSourcesByChecker),
-    dependencyEdges: createDependencyEdges(options),
+    dependencyEdges: options.dependencyEdges ?? createDependencyEdges(options),
     manifest: options.manifest,
     ownershipPlan: options.ownershipPlan,
-    generatedFiles: new Map(options.generatedFiles),
+    generatedFiles: copyGeneratedFiles(
+      options.generatedFiles,
+      options.artifactPlan,
+    ),
   };
 }
 

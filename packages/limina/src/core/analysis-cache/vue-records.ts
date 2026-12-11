@@ -1,11 +1,20 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { clonePlainValue } from '#utils/values';
+import { projectCacheResolved } from '#utils/workflow-notifications';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeContextRestore } from '../analysis-profile';
 import type { ImportRecord } from '../import-analysis/records';
 import { vueProfileConfigPath } from '../vue-semantic/output-identity';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type { NativeAnalysisCache } from './native-cache';
-import { recordCacheHit, recordCacheMiss } from './profile-decisions';
+import {
+  type CacheDecisionReference,
+  keepCacheDecision,
+  recordCacheHit,
+  recordCacheMiss,
+} from './profile-decisions';
 import { QueryTrace } from './query-trace';
+import { analysisRecordEntries } from './record-iteration';
 import type {
   VueContextRecord,
   VueQuery,
@@ -42,16 +51,26 @@ export class VueAnalysisRecords {
     string,
     { record: VueContextRecord; identity: VueProjectSemanticIdentity }
   >();
-  readonly #previousModuleContexts = new Map<string, VueContextRecord>();
+  readonly #adoptionDecisions = new Map<string, CacheDecisionReference>();
+  readonly #previousModuleContexts: ReadonlyMap<string, string>;
   readonly #graphFacts = new WeakMap<VueContextRecord, VueGraphFacts>();
   readonly #memo = new VueAnalysisMemo();
   readonly records: Record<string, VueContextRecord> = {};
   readonly cache: NativeAnalysisCache;
-  constructor(cache: NativeAnalysisCache) {
+  constructor(
+    cache: NativeAnalysisCache,
+    previousModuleContexts?: ReadonlyMap<string, string>,
+  ) {
     this.cache = cache;
     const previous = cache.previous?.vueContexts ?? {};
-    for (const record of Object.values(previous))
-      this.#previousModuleContexts.set(record.moduleContextId, record);
+    this.#previousModuleContexts =
+      previousModuleContexts ??
+      new Map(
+        analysisRecordEntries(previous).map(([id, record]) => [
+          record.moduleContextId,
+          id,
+        ]),
+      );
   }
 
   #qualify(identity: VueProjectSemanticIdentity): boolean {
@@ -86,7 +105,7 @@ export class VueAnalysisRecords {
         areConfigsCurrent &&
         !this.#invalidatedSources.has(sourceConfig(identity))
           ? (this.#previous(id) ??
-            this.#previousModuleContexts.get(vueModuleContextId(identity)))
+            this.#previousModuleRecord(vueModuleContextId(identity)))
           : undefined;
       state = new VueRecordState(identity, this.cache, restored, previous);
       this.#states.set(id, state);
@@ -102,8 +121,15 @@ export class VueAnalysisRecords {
     return state;
   }
 
+  #previousModuleRecord(id: string): VueContextRecord | undefined {
+    const row = this.#previousModuleContexts.get(id);
+    return row === undefined
+      ? undefined
+      : readAnalysisRecord(this.cache.previous?.vueContexts, row);
+  }
+
   #previous(id: string): VueContextRecord | undefined {
-    const record = this.cache.previous?.vueContexts[id];
+    const record = readAnalysisRecord(this.cache.previous?.vueContexts, id);
     return (
       this.records[id] ??
       (record === undefined ||
@@ -134,7 +160,12 @@ export class VueAnalysisRecords {
     if (bound !== undefined && bound.record === record) {
       appendVueExecutionInputs(bound.identity, identity);
     } else {
-      bindVueExecutionInputs(identity, this.cache.inputs, record.dependencies);
+      bindVueExecutionInputs(
+        identity,
+        this.cache.inputs,
+        record.dependencies,
+        this.cache.configReads.replay(),
+      );
       this.#boundContexts.set(id, { record, identity });
     }
     this.#executionIdentities.add(identity);
@@ -176,15 +207,18 @@ export class VueAnalysisRecords {
     this.cache.inputs.consume(record.dependencies);
     this.cache.inputs.consumeNative();
     this.cache.increment('restoredVueContexts');
-    recordCacheHit(
-      'vue-context',
+    const origin =
       this.records[id] === record
         ? 'invocation-memory'
-        : this.cache.previousOrigin,
-      sourceConfig(identity),
+        : this.cache.previousOrigin;
+    const config = sourceConfig(identity);
+    const adopted = keepCacheDecision(
+      recordCacheHit('vue-context', origin, config),
     );
+    if (adopted !== undefined) this.#adoptionDecisions.set(config, adopted);
     this.records[id] = record;
     this.#qualified.add(id);
+    if (origin === 'prior-disk') projectCacheResolved(identity.configPath, id);
     return record;
   }
 
@@ -205,11 +239,14 @@ export class VueAnalysisRecords {
   #read<K extends VueQueryKind>(
     query: VueQuery<K>,
     key: string,
+    isReadonly = false,
   ): VueQueryResults[K] | undefined {
     if (this.cache.inputs.toolchainChanged) return undefined;
     const context = this.#context(query.identity);
     const record = context?.queries[key];
-    const restored = this.#memo.decode(query.kind, record);
+    const restored = isReadonly
+      ? this.#memo.read(query.kind, record)
+      : this.#memo.decode(query.kind, record);
     if (restored === undefined) {
       recordCacheMiss(
         'vue-query',
@@ -224,7 +261,9 @@ export class VueAnalysisRecords {
     } else {
       const id = this.#memo.contextId(query.identity);
       const origin =
-        this.cache.previous?.vueContexts[id]?.queries[key] === record
+        readAnalysisRecord(this.cache.previous?.vueContexts, id)?.queries[
+          key
+        ] === record
           ? this.cache.previousOrigin
           : 'invocation-memory';
       recordCacheHit('vue-query', origin, sourceConfig(query.identity));
@@ -348,6 +387,7 @@ export class VueAnalysisRecords {
         return result;
       },
       source: (file) => (isCurrent() ? facts.source(file) : undefined),
+      readSource: (file) => (isCurrent() ? facts.readSource(file) : undefined),
       runtimeSource: (file) =>
         isCurrent() ? facts.runtimeSource(file) : undefined,
       support: () => (isCurrent() ? facts.support(isCurrent) : undefined),
@@ -392,15 +432,16 @@ export class VueAnalysisRecords {
     if (resolved === undefined) return undefined;
     const id = this.#memo.contextId(identity);
     const origin =
-      this.cache.previous?.vueContexts[id]?.queries[key] === entry
+      readAnalysisRecord(this.cache.previous?.vueContexts, id)?.queries[key] ===
+      entry
         ? this.cache.previousOrigin
         : 'invocation-memory';
     recordCacheHit('vue-query', origin, sourceConfig(identity));
     this.cache.increment('vueQueryHits');
     return {
-      ...structuredClone(resolved),
+      ...clonePlainValue(resolved),
       provenance: 'direct-source',
-      sourceRecord: structuredClone(record),
+      sourceRecord: clonePlainValue(record),
     };
   }
 
@@ -415,10 +456,27 @@ export class VueAnalysisRecords {
     return restored;
   }
 
+  readQuery<K extends VueQueryKind>(
+    query: VueQuery<K>,
+  ): VueQueryResults[K] | undefined {
+    if (!this.supports(query.identity)) return query.collect();
+    const key = vueQueryKey(query.kind, query.request);
+    const restored = this.#read(query, key, true);
+    if (restored === undefined) return this.#collect(query, key);
+    this.cache.increment('vueQueryHits');
+    return restored;
+  }
+
+  adoptionDecision(configPath: string): CacheDecisionReference | undefined {
+    return this.#adoptionDecisions.get(configPath);
+  }
+
   capture(): void {
     this.#memo.assertStable();
     for (const [id, state] of this.#states) {
-      this.records[id] = state.capture(this.cache.previous?.vueContexts[id]);
+      this.records[id] = state.capture(
+        readAnalysisRecord(this.cache.previous?.vueContexts, id),
+      );
       this.cache.inputs.consume(this.records[id].dependencies);
     }
   }

@@ -1,5 +1,7 @@
+import { tsconfigNamePattern } from '#core/tsconfig/actions';
 import { normalizeAbsolutePath } from '#utils/path';
-import { lstat, opendir, realpath, stat } from 'node:fs/promises';
+import type { Dirent } from 'node:fs';
+import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import path from 'pathe';
 import { descriptorStamp } from '../descriptor-stamp';
 import { createDescriptorCandidate, isMissingFsError } from '../shared';
@@ -25,40 +27,61 @@ async function isCrossesChildPackageBoundary(
   directory: string,
 ): Promise<boolean> {
   return (
-    hasChildPackageRoot({ childRoots: context.childRoots, directory }) ||
-    context.canonicalChildRoots.has(
-      normalizeAbsolutePath(await realpath(directory)),
-    )
+    (context.childRoots.length > 0 &&
+      hasChildPackageRoot({ childRoots: context.childRoots, directory })) ||
+    (context.canonicalChildRoots.size > 0 &&
+      context.canonicalChildRoots.has(
+        normalizeAbsolutePath(await realpath(directory)),
+      ))
   );
 }
 
-async function openDirectoryOrNull(directory: string) {
+async function readDirectoryOrNull(
+  directory: string,
+): Promise<Dirent[] | null> {
   try {
-    return await opendir(directory);
+    return await readdir(directory, { withFileTypes: true });
   } catch (error) {
     if (isMissingFsError(error)) return null;
     throw error;
   }
 }
 
-const tsconfigNamePattern = /^tsconfig(?:\.[^.]+)*\.json$/u;
+const skippedWalkDirectories = new Set(['.git', '.limina', 'node_modules']);
 
 function isBoundaryDescriptorName(name: string): boolean {
   return name === 'package.json' || name === 'pnpm-workspace.yaml';
 }
 
+function isKnownDirentKind(entry: Dirent): boolean {
+  return (
+    entry.isFile() ||
+    entry.isDirectory() ||
+    entry.isBlockDevice() ||
+    entry.isCharacterDevice() ||
+    entry.isFIFO() ||
+    entry.isSocket()
+  );
+}
+
 async function addDirectoryEntry(
   names: DirectoryEntries,
   directory: string,
-  entry: { isSymbolicLink(): boolean; name: string },
+  entry: Dirent,
 ): Promise<void> {
-  const entryPath = path.join(directory, entry.name);
   if (entry.isSymbolicLink()) {
     if (!isBoundaryDescriptorName(entry.name)) return;
-    names.set(entry.name, await readDescriptorTarget(entryPath));
+    names.set(
+      entry.name,
+      await readDescriptorTarget(path.join(directory, entry.name)),
+    );
     return;
   }
-  names.set(entry.name, await lstat(entryPath));
+  if (isKnownDirentKind(entry)) {
+    names.set(entry.name, entry);
+    return;
+  }
+  names.set(entry.name, await lstat(path.join(directory, entry.name)));
 }
 
 async function readDescriptorTarget(
@@ -74,10 +97,10 @@ async function readDescriptorTarget(
 async function readDirectoryEntries(
   directory: string,
 ): Promise<DirectoryEntries | null> {
-  const entries = await openDirectoryOrNull(directory);
+  const entries = await readDirectoryOrNull(directory);
   if (entries === null) return null;
   const names: DirectoryEntries = new Map();
-  for await (const entry of entries) {
+  for (const entry of entries) {
     await addDirectoryEntry(names, directory, entry);
   }
   return names;
@@ -113,10 +136,7 @@ function isWalkableDirectory(
   name: string,
   stats: DirectoryEntryStats,
 ): boolean {
-  return (
-    stats.isDirectory() &&
-    !new Set(['.git', '.limina', 'node_modules']).has(name)
-  );
+  return stats.isDirectory() && !skippedWalkDirectories.has(name);
 }
 
 async function walkChildren(options: {

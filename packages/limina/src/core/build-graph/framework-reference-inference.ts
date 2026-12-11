@@ -1,20 +1,40 @@
-import { isBuildCapablePreset } from '#checkers';
+import {
+  isBuildCapablePreset,
+  isNativeTypeScriptProjectInput,
+} from '#checkers';
 import type { formatImportRecordLocation } from '#core/import-graph/context';
 import { formatImportRecordLocation as importLocation } from '#core/import-graph/context';
 import { uniqueCodeUnitSortedStrings } from '#utils/collections';
+import { toRelativePath } from '#utils/path';
+import {
+  hasActivePathBindingReplay,
+  PathBindingReplay,
+} from '#utils/path-binding';
 import { currentProfile } from '../../application/analysis/observability';
+import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { collectFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
+import {
+  DirectoryChildrenReplay,
+  hasActiveDirectoryChildrenReplay,
+} from '../analysis-cache/negative-probe';
 import { observeWork } from '../analysis-profile';
 import {
   readReferenceGraphFacts,
   type ReferenceDependency,
   type ReferenceGraphFacts,
 } from '../project-dependencies/reference-facts';
+import {
+  activeReferencePurposeIndexes,
+  compareIndexedDependencies,
+  observeReferencePurposeParity,
+} from '../project-dependencies/reference-purpose-index';
 import { createSourceProjectSemanticContext } from '../project-dependencies/runner';
 import { observeSvelteNativeComponentRequests } from '../svelte-semantic/generated-script';
 import { createSvelteModuleTarget } from '../svelte-semantic/module-resolution';
 import { resolveSvelteSemanticToolchain } from '../svelte-semantic/toolchain';
+import { qualifiedNativeDependencyTarget } from '../typescript-semantic/native-fact-qualification';
 import { shouldUseDeclarationProvider } from './compilation-prerequisite';
+import { recordSvelteHandoffWork } from './endpoint-work';
 import {
   addAmbiguousFrameworkSourceOwnerProblem,
   addMissingFrameworkBuildOwnerProblem,
@@ -26,18 +46,43 @@ import {
   isFrameworkContribution,
   reportUnresolvedFrameworkImport,
 } from './framework-import-problems';
-import { nativeFrameworkTarget } from './native-framework-target';
 import type { ReferenceImportContext } from './reference-import-types';
 import {
   processDeclarationProviderImport,
+  recordReferenceGovernance,
   referenceDeclarationScope,
 } from './reference-imports';
+import { recordReferenceSourceWork } from './source-completeness-seal';
 import type { GovernedSourceUnit, SourceProject } from './types';
 
 type FrameworkImportRecord = Parameters<typeof formatImportRecordLocation>[1];
 
+function nativeFrameworkTarget(
+  options: {
+    source: { configPath: string };
+    projectDependency: ReferenceDependency;
+  },
+  evidence: NonNullable<
+    NonNullable<ReferenceDependency['nativeFact']>['nativeEvidence']
+  >,
+): {
+  targetConfigPath: string;
+  resolution: { filePath: string; owners: string[] };
+} | null {
+  const targetConfigPath = qualifiedNativeDependencyTarget(evidence);
+  return [null, options.source.configPath].includes(targetConfigPath)
+    ? null
+    : {
+        targetConfigPath: targetConfigPath!,
+        resolution: {
+          filePath: options.projectDependency.resolvedFilePath,
+          owners: [targetConfigPath!],
+        },
+      };
+}
+
 interface FrameworkImportOptions {
-  buildCheckerByConfigPath: ReadonlyMap<string, string>;
+  ownerSourceByConfigPath: ReadonlyMap<string, GovernedSourceUnit>;
   context: ReferenceImportContext;
   fileName: string;
   importRecord: FrameworkImportRecord;
@@ -132,25 +177,66 @@ function recordFrameworkSchedulingDependency(
   importOptions: FrameworkImportOptions,
   target: FrameworkImportTarget,
 ): void {
-  const targetCheckerName = importOptions.buildCheckerByConfigPath.get(
+  const provider = importOptions.ownerSourceByConfigPath.get(
     target.targetConfigPath,
   );
-  if (targetCheckerName === undefined) {
+  if (provider === undefined) {
     addMissingFrameworkBuildOwnerProblem({
       ...importOptions,
       targetConfigPath: target.targetConfigPath,
     });
     return;
   }
+  if (!isValidPromotedSchedule(importOptions, provider, target)) return;
   recordFrameworkDependencyEdge(
     importOptions.context,
     createFrameworkDependencyEdge({
       ...importOptions,
       resolvedFilePath: target.resolution.filePath,
-      targetCheckerName,
+      targetCheckerName: provider.primaryCheckerName,
       targetConfigPath: target.targetConfigPath,
     }),
   );
+}
+
+function isValidPromotedSchedule(
+  options: FrameworkImportOptions,
+  provider: GovernedSourceUnit,
+  target: FrameworkImportTarget,
+): boolean {
+  const isPromotedConsumer =
+    options.source.frameworkPromotion !== undefined &&
+    !isBuildCapablePreset(options.source.frameworkPromotion.checker);
+  const isPromotedProvider =
+    provider.frameworkPromotion !== undefined &&
+    !isBuildCapablePreset(provider.frameworkPromotion.checker);
+  if (!isPromotedConsumer && !isPromotedProvider) return true;
+  const { projectDependency: request, context, importRecord } = options;
+  const obligation = request.nativeFact?.nativeEvidence?.obligation;
+  if (
+    importRecord.kind === 'module-augmentation' ||
+    importRecord.kind === 'require-resolve' ||
+    (obligation &&
+      summarizeCompilationObligation(obligation) === 'not-required')
+  )
+    return false;
+  const isNativeSchedule = [
+    request.targetKind === 'source',
+    isNativeTypeScriptProjectInput(target.resolution.filePath),
+    hasFrameworkCompilationRequirement(request),
+    !isPromotedConsumer || request.nativeFact?.nativeEvidence !== undefined,
+  ].every(Boolean);
+  if (isNativeSchedule) return true;
+  const location = importLocation(context.config.rootDir, importRecord);
+  const from = toRelativePath(
+    context.config.rootDir,
+    options.source.configPath,
+  );
+  const to = toRelativePath(context.config.rootDir, provider.configPath);
+  context.problems.push(
+    `Unable to retain a source schedule after framework promotion: ${from} -> ${to} (${location} imports ${importRecord.specifier}).`,
+  );
+  return false;
 }
 
 function processFrameworkImport(options: FrameworkImportOptions): void {
@@ -178,7 +264,7 @@ function getFrameworkSourceFileNames(
 }
 
 interface FrameworkSourceOptions {
-  buildCheckerByConfigPath: ReadonlyMap<string, string>;
+  ownerSourceByConfigPath: ReadonlyMap<string, GovernedSourceUnit>;
   context: ReferenceImportContext;
   primaryProjectsByConfigPath: ReadonlyMap<string, SourceProject>;
   source: GovernedSourceUnit;
@@ -204,6 +290,7 @@ function processFrameworkDependency(options: {
   if (
     options.base.context.svelteConsumerView !== undefined &&
     options.base.source.primaryCheckerName === 'svelte-check' &&
+    options.base.source.frameworkPromotion?.checker !== 'svelte-check' &&
     options.projectDependency.targetKind === 'source' &&
     !options.project.options.noResolve
   ) {
@@ -295,10 +382,11 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
         const toolchain = resolveSvelteSemanticToolchain(
           semantic.packageRootDir,
         );
-        for (const request of observeSvelteNativeComponentRequests(
-          semantic,
-          toolchain,
-        )) {
+        const componentRequests =
+          options.context.importAnalysis.observeSvelteNativeComponentRequests?.(
+            semantic,
+          ) ?? observeSvelteNativeComponentRequests(semantic, toolchain);
+        for (const request of componentRequests) {
           const target = createSvelteModuleTarget(
             request.raw?.resolvedModule,
             toolchain.tsModule,
@@ -320,7 +408,8 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
                 importRecord: request.record,
                 resolvedFilePath: target.resolvedFileName,
                 targetCheckerName:
-                  options.buildCheckerByConfigPath.get(targetConfigPath)!,
+                  options.ownerSourceByConfigPath.get(targetConfigPath)!
+                    .primaryCheckerName,
                 targetConfigPath,
               }),
             );
@@ -339,11 +428,40 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
       });
     },
   );
+  recordSvelteHandoffWork(
+    options.context.projectDependencyCaches,
+    options.context.svelteConsumerView,
+    options.source.configPath,
+    options.source.checkConfigPath,
+    collection.nativeEvidence,
+  );
+  if (options.source.checkConfigPath === undefined)
+    recordReferenceSourceWork(
+      options.context.projectDependencyCaches,
+      options.source.configPath,
+      collection.nativeEvidence,
+      collection.archivedEvidence,
+    );
   const scope = referenceDeclarationScope(options.context, project, collection);
+  const indexes = activeReferencePurposeIndexes(collection);
   const isActiveSource = (entry: { importRecord: { filePath: string } }) =>
     scope.isActiveSource(entry.importRecord.filePath);
-  if (options.source.primaryCheckerName === 'svelte-check') {
-    for (const dependency of collection.dependencies) {
+  if (isPromotedTypeScriptSource(options.source)) {
+    const audit =
+      indexes?.audit.dependencies.map((row) => row.value) ??
+      collection.dependencies;
+    recordReferenceGovernance(
+      { context: options.context, project },
+      collection,
+      scope,
+      audit.filter(isActiveSource),
+    );
+  }
+  if (options.source.checkConfigPath !== undefined) {
+    const indexedDependencies =
+      indexes?.audit.dependencies.map((row) => row.value) ??
+      collection.dependencies;
+    for (const dependency of indexedDependencies) {
       if (
         dependency.targetKind !== 'declaration' ||
         !isActiveSource(dependency)
@@ -372,41 +490,87 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
       options.context.dependencyEdgesByKey.set(JSON.stringify(edge), edge);
     }
   }
+  const hasConsumerView =
+    options.context.svelteConsumerView !== undefined &&
+    options.source.frameworkPromotion?.checker !== 'svelte-check';
+  const candidates = hasConsumerView
+    ? indexes?.scheduleCandidate.consumerView
+    : indexes?.scheduleCandidate.sourceProjection;
+  const dependencies = (
+    candidates?.map((row) => row.value) ??
+    (hasConsumerView ? collection.dependencies : collection.referenceInputs)
+  ).filter(isActiveSource);
+  observeReferencePurposeParity(collection, (indexes) =>
+    compareIndexedDependencies(
+      'framework-schedule-candidates',
+      dependencies,
+      hasConsumerView
+        ? indexes.scheduleCandidate.consumerView
+        : indexes.scheduleCandidate.sourceProjection,
+      isActiveSource,
+    ),
+  );
   processFrameworkDependencies({
     base: options,
-    dependencies: (options.context.svelteConsumerView === undefined
-      ? collection.referenceInputs
-      : collection.dependencies
-    ).filter(isActiveSource),
+    dependencies,
     frameworkFiles,
     project,
   });
+  if (
+    options.source.frameworkPromotion !== undefined &&
+    options.source.semanticAuthority.family === 'typescript'
+  )
+    return;
   processFrameworkObservations({
     context: options.context,
     frameworkFiles,
-    observations: collection.observations.filter(
-      (item) => item.kind !== 'missing' || isActiveSource(item),
-    ),
+    observations: (
+      indexes?.audit.observations.map((row) => row.value) ??
+      collection.observations
+    ).filter((item) => item.kind !== 'missing' || isActiveSource(item)),
     source: options.source,
   });
 }
 
+function isPromotedTypeScriptSource(source: GovernedSourceUnit): boolean {
+  return (
+    source.frameworkPromotion !== undefined &&
+    !isBuildCapablePreset(source.frameworkPromotion.checker) &&
+    source.semanticAuthority.family === 'typescript'
+  );
+}
+
 export function processFrameworkSourceReferences(options: {
-  buildCheckerByConfigPath: ReadonlyMap<string, string>;
+  ownerSourceByConfigPath: ReadonlyMap<string, GovernedSourceUnit>;
   context: ReferenceImportContext;
   governedSources: readonly GovernedSourceUnit[];
   primaryProjectsByConfigPath: ReadonlyMap<string, SourceProject>;
 }): void {
   const observer = currentProfile();
-  for (const source of options.governedSources) {
-    const input = { ...options, source };
-    if (observer === undefined) processFrameworkSource(input);
-    else
-      observeWork(
-        observer,
-        'reference-analysis',
-        () => processFrameworkSource(input),
-        ['project', observer.project(source.configPath)],
-      );
-  }
+  const schedulingContext = { ...options.context, analysis: undefined };
+  const processAll = () => {
+    for (const source of options.governedSources) {
+      const context = isPromotedTypeScriptSource(source)
+        ? options.context
+        : schedulingContext;
+      const input = { ...options, source, context };
+      if (observer === undefined) processFrameworkSource(input);
+      else
+        observeWork(
+          observer,
+          'reference-analysis',
+          () => processFrameworkSource(input),
+          ['project', observer.project(source.configPath)],
+        );
+    }
+  };
+  const runWithBindings = () =>
+    hasActivePathBindingReplay(true)
+      ? processAll()
+      : new PathBindingReplay({
+          reuseLeafBindings: true,
+          reuseAbsentListings: true,
+        }).run(processAll);
+  if (hasActiveDirectoryChildrenReplay()) runWithBindings();
+  else new DirectoryChildrenReplay().run(runWithBindings);
 }

@@ -119,6 +119,20 @@ function requireFromOwner(
   };
 }
 
+const defaultTypeScriptReadFiles = new WeakMap<
+  ts.System,
+  ts.System['readFile']
+>();
+
+export function isUnpatchedTypeScriptReadFile(system: ts.System): boolean {
+  const original = defaultTypeScriptReadFiles.get(system);
+  return (
+    original !== undefined &&
+    system.readFile === original &&
+    !('mock' in system.readFile)
+  );
+}
+
 export function loadAstroSemanticRuntime(options: {
   paths: LoadedAstroSemanticToolchain['paths'];
   versions: LoadedAstroSemanticToolchain['versions'];
@@ -135,15 +149,27 @@ export function loadAstroSemanticRuntime(options: {
   assertTypeScriptRuntime(
     requireFromOwner(options.paths.check, runtimeModules)('typescript'),
   );
+  const adapter = resolveAstroSemanticAdapter(options.versions);
   const coreDirectory = path.join(
     path.dirname(options.paths.languageServer),
     'dist/core',
   );
-  assertRuntime({
-    label: 'LS-owned @astrojs/compiler/sync',
-    properties: ['convertToTSX'],
-    value: requireFromLanguageServer('@astrojs/compiler/sync'),
-  });
+  if (
+    adapter.kind === 'supported' &&
+    adapter.family === 'astro-7-check-0.9-astro2tsx'
+  ) {
+    assertRuntime({
+      label: 'LS-owned @astrojs/astro2tsx',
+      properties: ['convertToTsx'],
+      value: requireFromLanguageServer('@astrojs/astro2tsx'),
+    });
+  } else {
+    assertRuntime({
+      label: 'LS-owned @astrojs/compiler/sync',
+      properties: ['convertToTSX'],
+      value: requireFromLanguageServer('@astrojs/compiler/sync'),
+    });
+  }
   const astroCore = assertRuntime<AstroLanguageServerCoreRuntime>({
     label: '@astrojs/language-server core',
     properties: ['addAstroTypes', 'getAstroLanguagePlugin'],
@@ -179,9 +205,16 @@ export function loadAstroSemanticRuntime(options: {
     label: '@astrojs/language-server Svelte plugin',
     value: svelteModule.getSvelteLanguagePlugin(),
   });
+  const tsModule = assertTypeScriptRuntime(requireFromVolarKit('typescript'));
+  if (
+    !defaultTypeScriptReadFiles.has(tsModule.sys) &&
+    typeof tsModule.sys.readFile === 'function' &&
+    !('mock' in tsModule.sys.readFile)
+  )
+    defaultTypeScriptReadFiles.set(tsModule.sys, tsModule.sys.readFile);
   return {
     runtimeModules,
-    adapter: resolveAstroSemanticAdapter(options.versions),
+    adapter,
     astroCore: {
       ...astroCore,
       getAstroLanguagePlugin: () => astroPlugin,
@@ -199,7 +232,7 @@ export function loadAstroSemanticRuntime(options: {
     sveltePlugin: {
       getLanguagePlugin: () => sveltePlugin,
     } satisfies AstroFrameworkPluginRuntime,
-    tsModule: assertTypeScriptRuntime(requireFromVolarKit('typescript')),
+    tsModule,
     versions: options.versions,
     volarTypeScript: assertRuntime<AstroVolarTypeScriptRuntime>({
       label: '@volar/typescript',

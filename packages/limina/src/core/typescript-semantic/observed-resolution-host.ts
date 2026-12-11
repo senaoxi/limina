@@ -4,24 +4,48 @@ import {
   readTypeScriptContentInput,
   typeScriptDirectoryDescriptor,
 } from '#utils/analysis-input';
+import { normalizeAbsolutePath } from '#utils/path';
+import {
+  readReplayStat,
+  resolvePhysicalPath,
+} from '#utils/physical-file-identity';
 import { readSourceConfigText } from '#utils/source-config-text';
 import path from 'node:path';
-import type ts from 'typescript';
+import ts from 'typescript';
+import { observePathRead } from '../analysis-cache/physical-probe';
 
-function observe<T>(
-  kind: 'directory' | 'directories' | 'realpath',
-  file: string,
-  read: () => T,
-): T {
-  const value = read();
-  observeAnalysisRead({
-    path: file,
-    key: JSON.stringify([kind, file]),
-    descriptor: { kind, path: file },
-    value,
-    read,
-  });
-  return value;
+const defaultTypeScriptReadFile = ts.sys.readFile;
+const defaultTypeScriptFileExists = ts.sys.fileExists;
+const defaultTypeScriptDirectoryExists = ts.sys.directoryExists;
+const defaultTypeScriptRealpath = ts.sys.realpath;
+
+function hasSystemFile(system: ts.System, file: string): boolean {
+  return system === ts.sys && system.fileExists === defaultTypeScriptFileExists
+    ? (readReplayStat(file)?.isFile() ?? false)
+    : system.fileExists(file);
+}
+
+function hasSystemDirectory(system: ts.System, file: string): boolean {
+  return system === ts.sys &&
+    system.directoryExists === defaultTypeScriptDirectoryExists
+    ? (readReplayStat(file)?.isDirectory() ?? false)
+    : system.directoryExists(file);
+}
+
+function readSystemRealpath(system: ts.System, file: string): string {
+  if (
+    system === ts.sys &&
+    system.realpath === defaultTypeScriptRealpath &&
+    process.platform !== 'win32' &&
+    file === normalizeAbsolutePath(file)
+  ) {
+    try {
+      return resolvePhysicalPath(file);
+    } catch {
+      return file;
+    }
+  }
+  return system.realpath!(file);
 }
 
 export function observedResolutionHost(
@@ -29,17 +53,40 @@ export function observedResolutionHost(
   configPath: string,
   system: ts.System = compiler.sys,
 ): ts.ModuleResolutionHost {
+  const reader = system === ts.sys ? undefined : system;
   return {
     ...system,
     getCurrentDirectory: () => path.dirname(configPath),
     fileExists: (file) =>
-      readAnalysisInput(file, () => system.fileExists(file), 'file'),
-    readFile: (file) => readTypeScriptContentInput(file, system),
+      observePathRead(file, 'file', () => hasSystemFile(system, file), reader),
+    readFile: (file) =>
+      readTypeScriptContentInput(
+        file,
+        system,
+        system === ts.sys,
+        system === ts.sys && system.readFile === defaultTypeScriptReadFile,
+      ),
     directoryExists: (file) =>
-      observe('directory', file, () => system.directoryExists(file)),
+      observePathRead(
+        file,
+        'directory',
+        () => hasSystemDirectory(system, file),
+        reader,
+      ),
     getDirectories: (file) =>
-      observe('directories', file, () => system.getDirectories(file)),
-    realpath: (file) => observe('realpath', file, () => system.realpath!(file)),
+      observePathRead(
+        file,
+        'directories',
+        () => system.getDirectories(file),
+        reader,
+      ),
+    realpath: (file) =>
+      observePathRead(
+        file,
+        'realpath',
+        () => readSystemRealpath(system, file),
+        reader,
+      ),
   };
 }
 

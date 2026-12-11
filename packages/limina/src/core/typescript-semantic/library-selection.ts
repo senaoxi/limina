@@ -1,6 +1,6 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
-import type ts from 'typescript';
+import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { analysisHash } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
@@ -27,7 +27,30 @@ export interface LibrarySelectionInput {
   libReplacement: boolean | undefined;
   cache?: NativeAnalysisCache;
   files?: ReadonlyMap<string, string>;
+  preparationCatalog?: true;
   profile?: { sourceConfigPath: string; checker: string };
+}
+
+interface LibraryCatalogApi {
+  getLibraryNameFromLibFileName(fileName: string): string;
+  getInferredLibraryNameResolveFrom(
+    options: ts.CompilerOptions,
+    currentDirectory: string,
+    fileName: string,
+  ): string;
+  combinePaths(directory: string, fileName: string): string;
+}
+
+function preparationLibraryCatalog(
+  compiler: typeof ts,
+): LibraryCatalogApi | undefined {
+  if (compiler !== ts || compiler.version !== '6.0.3') return undefined;
+  const api = compiler as typeof ts & Partial<LibraryCatalogApi>;
+  return typeof api.getLibraryNameFromLibFileName === 'function' &&
+    typeof api.getInferredLibraryNameResolveFrom === 'function' &&
+    typeof api.combinePaths === 'function'
+    ? (api as LibraryCatalogApi)
+    : undefined;
 }
 
 function resolveLibrary(
@@ -80,14 +103,13 @@ export function collectLibrarySelections(
   input: LibrarySelectionInput,
 ): LibrarySelection[] {
   const { compiler, configPath } = input;
-  const probe = path.join(path.dirname(configPath), '__library_selection__.ts');
+  const libraryFiles = nativeLibraryFileNames(compiler);
   const options: ts.CompilerOptions = {
     configFilePath: configPath,
     libReplacement: input.libReplacement,
-    lib: nativeLibraryFileNames(compiler),
+    lib: libraryFiles,
     types: [],
   };
-  const names = new Map<string, string>();
   // Source reads establish freshness. Candidate reads are revalidated against
   // staged/materialized bindings, not retained as pre-materialization FS facts.
   const host = withVirtualResolutionFiles(
@@ -99,9 +121,43 @@ export function collectLibrarySelections(
         },
     input.files,
   );
+  const baseHost = { ...compiler.createCompilerHost(options), ...host };
+  const catalog = input.preparationCatalog
+    ? preparationLibraryCatalog(compiler)
+    : undefined;
+  if (catalog !== undefined && baseHost.getDefaultLibLocation) {
+    // TS 6.0.3 calls resolveLibrary only when replacement is enabled.
+    if (!options.libReplacement) return [];
+    const directory = baseHost.getDefaultLibLocation();
+    const cwd = baseHost.getCurrentDirectory();
+    return libraryFiles.map((fileName) => {
+      const libraryName = catalog.getLibraryNameFromLibFileName(fileName);
+      const from = catalog.getInferredLibraryNameResolveFrom(
+        options,
+        cwd,
+        fileName,
+      );
+      const { resolvedModule } = resolveLibrary(input, host, [
+        libraryName,
+        from,
+        options,
+        fileName,
+      ]);
+      return {
+        fileName,
+        libraryName,
+        target: normalizeAbsolutePath(
+          resolvedModule?.resolvedFileName ??
+            catalog.combinePaths(directory, fileName),
+        ),
+        replacement: resolvedModule !== undefined,
+      };
+    });
+  }
+  const names = new Map<string, string>();
+  const probe = path.join(path.dirname(configPath), '__library_selection__.ts');
   const compilerHost: NativeLibraryHost = {
-    ...compiler.createCompilerHost(options),
-    ...host,
+    ...baseHost,
     useCaseSensitiveFileNames: () => compiler.sys.useCaseSensitiveFileNames,
     getSourceFile: (file) =>
       file === probe

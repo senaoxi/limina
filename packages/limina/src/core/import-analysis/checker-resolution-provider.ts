@@ -1,11 +1,18 @@
+import {
+  resolveCheckerSourceModuleName,
+  type ResolvedCheckerModuleName,
+} from '#checkers';
+import { workflowMode } from '#utils/workflow-mode';
+import { serialize } from 'node:v8';
 import { hasVueOccurrenceResolution } from '../analysis-cache/vue-graph-facts';
 import { createFrameworkSemanticFailure } from '../framework-semantic/contracts';
 import { resolveSvelteSemanticImport } from '../svelte-semantic/resolution';
+import { NativeDependencyContext } from '../typescript-semantic/native-dependency-context';
 import { resolveAstroSemanticPair } from './astro-pair-resolution';
-import { cloneCheckerResolutionEvidence } from './checker-resolution-clone';
-import { resolveNativeTypeScriptTarget } from './native-typescript-target';
 import type { ImportRecord } from './records';
 import type { ProviderDependencies } from './resolution-provider-types';
+import { resolveTypeScriptResult } from './resolution-results';
+import { cloneCanonicalImportResolutionEvidence } from './resolver-caches';
 import { classifyImportRuntimeEvidence } from './runtime-evidence';
 import { classifyAstroSemanticEligibility } from './semantic-eligibility';
 import type {
@@ -32,10 +39,36 @@ function createCacheKey(options: {
     domain: options.importRecord.domain,
     kind: options.importRecord.kind,
     locator: options.importRecord.locator,
-    resolverIdentity: options.request.resolverIdentity,
     semanticFamily: options.request.context.semanticFamily ?? 'typescript',
     specifier: options.importRecord.specifier,
   });
+}
+
+function resolveCheckerSourceTarget(
+  request: NormalizedModuleResolutionRequest,
+): ResolvedCheckerModuleName | null {
+  return resolveCheckerSourceModuleName({
+    compilerOptions: request.compilerOptions,
+    containingFile: request.containingFile,
+    extensions: request.context.extensions,
+    specifier: request.specifier,
+  });
+}
+
+function resolveNativeTypeScriptTarget(options: {
+  dependencies: ProviderDependencies;
+  importRecord: ImportRecord;
+  request: NormalizedModuleResolutionRequest;
+}): ResolvedCheckerModuleName | null {
+  const semanticContext = options.request.context.typeScriptSemanticContext;
+  if (semanticContext === undefined) {
+    return resolveTypeScriptResult(options.dependencies, options.request);
+  }
+  const target = (
+    semanticContext.readImportResolution?.(options.importRecord) ??
+    semanticContext.resolveImportRecord(options.importRecord)
+  ).target;
+  return target === null ? resolveCheckerSourceTarget(options.request) : target;
 }
 
 function resolveTypeScriptPair(options: {
@@ -231,18 +264,6 @@ function resolveCheckerPair(options: CheckerPairOptions): ModuleResolutionPair {
   return CHECKER_PAIR_RESOLVERS[family](options);
 }
 
-function createEvidence(options: {
-  dependencies: ProviderDependencies;
-  importRecord: ImportRecord;
-  request: NormalizedModuleResolutionRequest;
-}): CanonicalImportResolutionEvidence {
-  return lockedCheckerEvidence(
-    resolveCheckerPair(options),
-    options.request,
-    options.importRecord,
-  );
-}
-
 export function lockedCheckerEvidence(
   pair: ModuleResolutionPair,
   request: {
@@ -272,9 +293,53 @@ export function lockedCheckerEvidence(
   };
 }
 
+const maxSharedTargets = 4096;
+const unresolvedPair = Object.freeze({ oxc: null, typescript: null });
+
+function shareNativePair(
+  targets: Map<string, ModuleResolutionPair>,
+  request: NormalizedModuleResolutionRequest,
+  pair: ModuleResolutionPair,
+): ModuleResolutionPair {
+  const {
+    typeScriptSemanticContext,
+    semanticFamily,
+    configPath,
+    resolverConfigPath,
+  } = request.context;
+  if (
+    semanticFamily !== 'typescript' ||
+    configPath === resolverConfigPath ||
+    !(typeScriptSemanticContext instanceof NativeDependencyContext) ||
+    workflowMode() !== 'active'
+  )
+    return pair;
+  const proof = typeScriptSemanticContext.nativeEvidence.contexts[0];
+  if (
+    proof?.authority.phase !== 'locked' ||
+    proof.authority.family !== 'typescript' ||
+    proof.inputs.config !== configPath ||
+    proof.inputs.sourceConfig !== resolverConfigPath
+  )
+    return pair;
+  const target = pair.typescript;
+  if (target === null) return unresolvedPair;
+  if (target.resolvedBy !== 'typescript') return pair;
+  const prior = targets.get(target.resolvedFileName);
+  if (prior && serialize(target).equals(serialize(prior.typescript)))
+    return prior;
+  const copy = structuredClone(target);
+  if (copy.resolutionOrigin) Object.freeze(copy.resolutionOrigin);
+  const shared = Object.freeze({ oxc: null, typescript: Object.freeze(copy) });
+  if (prior === undefined && targets.size < maxSharedTargets)
+    targets.set(copy.resolvedFileName, shared);
+  return shared;
+}
+
 export function createCheckerSemanticResolver(
   dependencies: ProviderDependencies,
 ): ImportAnalysisContext['resolveCheckerImportEvidence'] {
+  const targets = new Map<string, ModuleResolutionPair>();
   return (...arguments_) => {
     const [importRecord, containingFile, compilerOptions, context] = arguments_;
     const request = dependencies.requests.getRequest(
@@ -284,29 +349,29 @@ export function createCheckerSemanticResolver(
       context,
     );
     const cacheKey = createCacheKey({ importRecord, request });
-    const cached = dependencies.caches.checkerResolutionIndex.get(cacheKey);
-    if (cached !== undefined)
-      return refreshRuntimeEvidence(cached, request, importRecord);
-    const evidence = createEvidence({ dependencies, importRecord, request });
-    dependencies.caches.checkerResolutionIndex.set(cacheKey, evidence);
-    return cloneCheckerResolutionEvidence(evidence);
-  };
-}
-
-function refreshRuntimeEvidence(
-  evidence: CanonicalImportResolutionEvidence,
-  request: NormalizedModuleResolutionRequest,
-  importRecord: ImportRecord,
-): CanonicalImportResolutionEvidence {
-  return {
-    ...cloneCheckerResolutionEvidence(evidence),
-    runtimeEvidence: classifyImportRuntimeEvidence({
-      compilerOptions: request.compilerOptions,
-      containingFile: request.containingFile,
-      extensions: request.context.extensions,
-      specifier: importRecord.specifier,
-      oxcResolvedFilePath: null,
-      typeScriptResolution: evidence.typeScriptResolution,
-    }),
+    const index = dependencies.caches.checkerResolutionIndex;
+    let occurrences = index.get(request.resolverIdentity);
+    if (occurrences === undefined) {
+      occurrences = Object.create(null) as Record<string, ModuleResolutionPair>;
+      index.set(request.resolverIdentity, occurrences);
+    }
+    let pair = occurrences[cacheKey];
+    if (pair === undefined) {
+      pair = shareNativePair(
+        targets,
+        request,
+        resolveCheckerPair({ dependencies, importRecord, request }),
+      );
+      occurrences[cacheKey] = pair;
+    }
+    // Runtime evidence observes the current filesystem on every read.
+    const evidence = cloneCanonicalImportResolutionEvidence(
+      lockedCheckerEvidence(pair, request, importRecord),
+      null,
+    );
+    const target = evidence.typeScriptResolution;
+    if (target?.resolutionOrigin && Object.isFrozen(pair))
+      target.resolutionOrigin = { ...target.resolutionOrigin };
+    return evidence;
   };
 }

@@ -1,9 +1,16 @@
+import {
+  type EvidenceReservation,
+  reserveEvidenceBytes,
+} from '#utils/evidence-budget';
 import { normalizeAbsolutePath } from '#utils/path';
-import { execFile } from 'node:child_process';
+import { reserveProcessTree } from '#utils/process-budget';
+import { workflowMode } from '#utils/workflow-mode';
+import { type ChildProcess, execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'pathe';
 import { LiminaOptionalToolMissingError } from '../../execution/tools';
+import { spawnAndMeasure } from '../../typecheck/host-protocol';
 import type { KnipCliInvocation, KnipCliRunner } from './types';
 
 const requireFromLimina = createRequire(import.meta.url);
@@ -100,10 +107,62 @@ function createKnipFailure(options: {
   return new Error(lines.join('\n'));
 }
 
+const maxBuffer = 64 * 1024 ** 2;
+
+async function runOwnedKnip(
+  arguments_: string[],
+  cwd: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  const output = reserveEvidenceBytes('buffer', 2 * maxBuffer);
+  let tree: ReturnType<typeof reserveProcessTree>;
+  try {
+    const controller = new AbortController();
+    tree = reserveProcessTree(controller.signal);
+    const streams = { stdout: '', stderr: '' };
+    const result = await spawnAndMeasure(
+      {
+        command: process.execPath,
+        args: arguments_,
+        cwd,
+        env: environment,
+        stdio: 'pipe',
+        shell: false,
+      },
+      {
+        signal: tree?.signal ?? controller.signal,
+        onChild(child) {
+          tree?.onChild(child);
+          captureOutput(child, streams, output, controller);
+        },
+      },
+    );
+    if (result.error !== undefined || result.status !== 0) {
+      const error =
+        result.error ??
+        new Error(
+          `Command failed: ${process.execPath} ${arguments_.join(' ')}\n${streams.stderr}`,
+        );
+      throw createKnipFailure({
+        args: arguments_,
+        error,
+        stderr: streams.stderr,
+      });
+    }
+    return streams.stdout;
+  } finally {
+    tree?.release();
+    output.release();
+  }
+}
+
 export const runKnipCli: KnipCliRunner = (
   options: KnipCliInvocation,
 ): Promise<string> => {
   const arguments_ = createKnipArguments(options);
+  const environment = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' };
+  if (workflowMode() === 'active')
+    return runOwnedKnip(arguments_, options.rootDir, environment);
   return new Promise((resolve, reject) => {
     execFile(
       process.execPath,
@@ -111,12 +170,8 @@ export const runKnipCli: KnipCliRunner = (
       {
         cwd: options.rootDir,
         encoding: 'utf8',
-        env: {
-          ...process.env,
-          FORCE_COLOR: '0',
-          NO_COLOR: '1',
-        },
-        maxBuffer: 64 * 1024 * 1024,
+        env: environment,
+        maxBuffer,
       },
       (error, stdout, stderr) => {
         if (error !== null) {
@@ -129,3 +184,33 @@ export const runKnipCli: KnipCliRunner = (
     );
   });
 };
+
+function captureOutput(
+  child: ChildProcess,
+  streams: { stdout: string; stderr: string },
+  output: EvidenceReservation,
+  controller: AbortController,
+): void {
+  for (const name of ['stdout', 'stderr'] as const) {
+    let bytes = 0;
+    const stream = child[name]!;
+    stream.setEncoding('utf8');
+    stream.on('error', (error) => controller.abort(error));
+    stream.on('data', (chunk: string) => {
+      if (controller.signal.aborted) return;
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > maxBuffer) {
+        controller.abort(new Error(`${name} maxBuffer length exceeded`));
+        return;
+      }
+      try {
+        const size =
+          4 * (streams.stdout.length + streams.stderr.length + chunk.length);
+        if (size > 2 * maxBuffer) output.resize(size);
+        streams[name] += chunk;
+      } catch (error) {
+        controller.abort(error);
+      }
+    });
+  }
+}

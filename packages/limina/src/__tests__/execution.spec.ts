@@ -38,7 +38,12 @@ import { ResourceLockSet, type ResourceRequest } from '../execution/resources';
 import { createCheckRunRecorder } from '../execution/run-recorder';
 import { transitionTask } from '../execution/state-store';
 import { createCheckItemStats } from '../execution/stats';
-import type { ExecutionTask, ExecutionTaskOutcome } from '../execution/tasks';
+import type {
+  ExecutionTask,
+  ExecutionTaskOutcome,
+  TaskLifecycleEvent,
+  TaskLifecycleState,
+} from '../execution/tasks';
 import { taskId } from '../execution/tasks';
 import { LiminaFlowReporter } from '../flow';
 import { LiminaPreflightManager } from '../preflight';
@@ -53,16 +58,67 @@ import { createPreflightGenerationController } from './helpers/preflight-generat
 
 const execFileAsync = promisify(execFile);
 const green = (message: string): string => `\u{1B}[32m${message}\u{1B}[0m`;
+const UNUSED_SOURCE_CHECK_ISSUE = expect.objectContaining({
+  code: SOURCE_ISSUE_CODES.unusedModule,
+  task: 'source:check',
+});
 
-function createIssue(overrides: Partial<LiminaCheckIssue>): LiminaCheckIssue {
-  return {
-    code: 'TEST',
-    reason: 'reason',
-    task: 'graph:check',
-    title: 'Issue',
-    ...overrides,
-  };
+interface TaskOptions {
+  after?: readonly string[];
+  delayMs?: number;
+  failPolicy?: ExecutionTask['failPolicy'];
+  generation?: number;
+  invalidatesPreflight?: boolean;
+  issueTask?: ExecutionTask['issueTask'];
+  issues?: readonly LiminaCheckIssue[];
+  kind?: ExecutionTask['kind'];
+  label?: string;
+  onRun?: () => void;
+  order?: number;
+  passed?: boolean;
+  requiresSuccessOf?: readonly string[];
+  resources?: ResourceRequest;
+  run?: ExecutionTask['run'];
 }
+
+interface ExecuteOptions {
+  checkRunRecorder?: ReturnType<typeof createCheckRunRecorder>;
+  command?: string;
+  flow?: LiminaFlowReporter;
+  preflight?: LiminaPreflightManager;
+  record?: boolean;
+  snapshotWriters?: Parameters<typeof runExecutionTasks>[0]['snapshotWriters'];
+}
+
+interface RootContext {
+  execute: (
+    tasks: ExecutionTask[],
+    options?: ExecuteOptions,
+  ) => ReturnType<typeof runExecutionTasks>;
+  preflight: () => LiminaPreflightManager;
+  readCheck: () => ReturnType<typeof readCheckIssueSnapshot>;
+  readSource: () => ReturnType<typeof readSourceIssueSnapshot>;
+  record: (
+    tasks: ExecutionTask[],
+    command?: string,
+  ) => ReturnType<typeof createCheckRunRecorder>;
+  rootDirectory: string;
+}
+
+const delay = (milliseconds: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
+
+const createIssue = (
+  overrides: Partial<LiminaCheckIssue>,
+): LiminaCheckIssue => ({
+  code: 'TEST',
+  reason: 'reason',
+  task: 'graph:check',
+  title: 'Issue',
+  ...overrides,
+});
 
 function createConfig(
   execution: ResolvedLiminaConfig['concurrency'] = {},
@@ -81,22 +137,6 @@ function createConfig(
   };
 }
 
-async function withTemporaryRoot<T>(
-  run: (rootDirectory: string) => Promise<T>,
-): Promise<T> {
-  const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-execution-'));
-  await writeFile(path.join(rootDirectory, 'package.json'), '{}\n');
-
-  try {
-    return await run(rootDirectory);
-  } finally {
-    await rm(rootDirectory, {
-      force: true,
-      recursive: true,
-    });
-  }
-}
-
 function createPreflight(rootDirectory: string): LiminaPreflightManager {
   return new LiminaPreflightManager({
     config: withFixtureGovernanceRoot(
@@ -107,7 +147,7 @@ function createPreflight(rootDirectory: string): LiminaPreflightManager {
   });
 }
 
-function createBufferedTtyFlow(): {
+function createBufferedFlow(isInteractive = true): {
   chunks: string[];
   flow: LiminaFlowReporter;
 } {
@@ -116,113 +156,203 @@ function createBufferedTtyFlow(): {
   return {
     chunks,
     flow: new LiminaFlowReporter({
-      env: {},
-      forceTty: true,
+      env: isInteractive ? {} : { CI: 'true' },
+      ...(isInteractive && { forceTty: true }),
       output: {
         write: (message) => {
           chunks.push(message);
         },
       },
-      stdout: {
-        columns: 80,
-        isTTY: true,
-      },
+      stdout: isInteractive ? { columns: 80, isTTY: true } : { isTTY: false },
     }),
   };
 }
 
-function createTask(options: {
-  after?: readonly string[];
-  delayMs?: number;
-  failPolicy?: ExecutionTask['failPolicy'];
-  generation?: number;
-  id: string;
-  issues?: readonly LiminaCheckIssue[];
-  onRun?: () => void;
-  order: number;
-  passed?: boolean;
-  resources?: ResourceRequest;
-  invalidatesPreflight?: boolean;
-}): ExecutionTask {
+function createTask(id: string, options: TaskOptions = {}): ExecutionTask {
   return {
     after: options.after?.map(taskId),
     failPolicy: options.failPolicy ?? 'continue',
     generation: options.generation ?? 0,
-    id: taskId(options.id),
+    id: taskId(id),
     invalidatesPreflight: options.invalidatesPreflight,
-    issueTask: 'graph:check',
-    kind: 'task',
-    label: options.id,
-    order: options.order,
+    issueTask: options.issueTask ?? 'graph:check',
+    kind: options.kind ?? 'task',
+    label: options.label ?? id,
+    order: options.order ?? 0,
+    ...(options.requiresSuccessOf && {
+      requiresSuccessOf: options.requiresSuccessOf.map(taskId),
+    }),
     resources: options.resources ?? {},
-    run: async () => {
-      options.onRun?.();
-      if (options.delayMs) {
-        await new Promise((resolve) => {
-          setTimeout(resolve, options.delayMs);
-        });
-      }
-
-      return {
-        issues: options.issues ?? [],
-        status: options.passed === false ? 'failed' : 'passed',
-      };
-    },
+    run:
+      options.run ??
+      (async () => {
+        options.onRun?.();
+        if (options.delayMs) await delay(options.delayMs);
+        return {
+          issues: options.issues ?? [],
+          status: options.passed === false ? 'failed' : 'passed',
+        };
+      }),
   };
 }
 
-function asAdvancementCommand(task: ExecutionTask): ExecutionTask {
-  task.failPolicy = 'stop-pipeline';
-  task.invalidatesPreflight = true;
-  task.issueTask = 'command';
-  task.kind = 'command';
-  return task;
+const ordered = (...tasks: ExecutionTask[]): ExecutionTask[] =>
+  tasks.map((entry, order) => ({ ...entry, order }));
+
+const commandTask = (id: string, options: TaskOptions = {}): ExecutionTask =>
+  createTask(id, {
+    failPolicy: 'stop-pipeline',
+    issueTask: 'command',
+    kind: 'command',
+    ...options,
+  });
+
+const advanceCommand = (id: string, options: TaskOptions = {}): ExecutionTask =>
+  commandTask(id, { invalidatesPreflight: true, ...options });
+
+function sourceTask(
+  options: TaskOptions & {
+    id?: string;
+    sourceIssues?: readonly SourceCheckIssue[];
+  } = {},
+): ExecutionTask {
+  const { id = 'source', sourceIssues, ...taskOptions } = options;
+
+  return createTask(id, {
+    issueTask: 'source:check',
+    label: 'source:check',
+    ...(sourceIssues !== undefined && {
+      run: async () => ({
+        issues: [],
+        sourceSnapshot: { issues: sourceIssues, status: 'completed' },
+        status: sourceIssues.length === 0 ? 'passed' : 'failed',
+      }),
+    }),
+    ...taskOptions,
+  });
+}
+
+function unusedSourceFinding(
+  rootDirectory: string,
+  relativeFilePath = 'src/unused.ts',
+): SourceCheckIssue {
+  const joinPath = rootDirectory === '/workspace' ? path.posix.join : path.join;
+
+  return createSourceUnusedModuleFinding({
+    externalCode: 'files',
+    filePath: joinPath(rootDirectory, relativeFilePath),
+    ownerDirectory: rootDirectory,
+    ownerName: '@fixture/pkg',
+    packageJsonPath: joinPath(rootDirectory, 'package.json'),
+  });
+}
+
+async function runInTemporaryRoot<T>(
+  run: (context: RootContext) => Promise<T>,
+): Promise<T> {
+  const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-execution-'));
+  await writeFile(path.join(rootDirectory, 'package.json'), '{}\n');
+
+  const record = (tasks: ExecutionTask[], command = 'limina check') =>
+    createCheckRunRecorder({
+      command,
+      plannedTasks: tasks,
+      rootDir: rootDirectory,
+    });
+  const execute = (tasks: ExecutionTask[], options: ExecuteOptions = {}) => {
+    const command = options.command ?? 'limina check';
+    const checkRunRecorder =
+      options.checkRunRecorder ??
+      (options.record ? record(tasks, command) : undefined);
+
+    return runExecutionTasks({
+      ...(checkRunRecorder && { checkRunRecorder }),
+      command,
+      ...(options.flow && { flow: options.flow }),
+      preflight: options.preflight ?? createPreflight(rootDirectory),
+      rootDir: rootDirectory,
+      ...(options.snapshotWriters && {
+        snapshotWriters: options.snapshotWriters,
+      }),
+      tasks,
+    });
+  };
+
+  try {
+    return await run({
+      execute,
+      preflight: () => createPreflight(rootDirectory),
+      readCheck: () => readCheckIssueSnapshot(rootDirectory),
+      readSource: () => readSourceIssueSnapshot(rootDirectory),
+      record,
+      rootDirectory,
+    });
+  } finally {
+    await rm(rootDirectory, { force: true, recursive: true });
+  }
+}
+
+const withRoot = (run: (context: RootContext) => Promise<void>) => () =>
+  runInTemporaryRoot(run);
+
+async function seedNotRunCheckSnapshot(rootDirectory: string): Promise<void> {
+  await writeNotRunCheckIssueSnapshot({
+    artifactNamespace: createLiminaArtifactNamespace({
+      generation: 0,
+      rootDir: rootDirectory,
+    }),
+    command: 'limina check',
+    rootDir: rootDirectory,
+  });
+}
+
+function interceptProject(
+  recorder: ReturnType<typeof createCheckRunRecorder>,
+  beforeProject: ReturnType<typeof createCheckRunRecorder>['project'],
+): void {
+  const originalProject = recorder.project;
+  recorder.project = (identity, event) => {
+    beforeProject(identity, event);
+    originalProject(identity, event);
+  };
 }
 
 describe('validateExecutionPlan', () => {
-  function validate(tasks: ExecutionTask[]): void {
+  const validate = (tasks: ExecutionTask[]): void =>
     validateExecutionPlan({ tasks, userTaskCount: tasks.length });
-  }
 
   it('accepts generation zero and a valid continuous multi-generation plan', () => {
-    expect(() =>
-      validate([createTask({ id: 'only', order: 0 })]),
-    ).not.toThrow();
+    expect(() => validate([createTask('only')])).not.toThrow();
 
-    const first = createTask({ id: 'first', order: 0 });
-    const command = asAdvancementCommand(
-      createTask({ after: ['first'], id: 'command', order: 1 }),
+    const plan = ordered(
+      createTask('first'),
+      advanceCommand('command', { after: ['first'] }),
+      createTask('next', { after: ['command'], generation: 1 }),
     );
-    const next = createTask({
-      after: ['command'],
-      generation: 1,
-      id: 'next',
-      order: 2,
-    });
-    expect(() => validate([first, command, next])).not.toThrow();
+    expect(() => validate(plan)).not.toThrow();
   });
 
   it.each([
     [
       'does not start at zero',
-      [createTask({ generation: 1, id: 'a', order: 0 })],
+      ordered(createTask('a', { generation: 1 })),
       /start at 0/u,
     ],
     [
       'contains a generation gap',
-      [
-        asAdvancementCommand(createTask({ id: 'command', order: 0 })),
-        createTask({ generation: 2, id: 'later', order: 1 }),
-      ],
+      ordered(
+        advanceCommand('command'),
+        createTask('later', { generation: 2 }),
+      ),
       /continuous/u,
     ],
     [
       'rolls generation backward by order',
-      [
-        createTask({ id: 'zero', order: 0 }),
-        createTask({ generation: 1, id: 'one', order: 1 }),
-        createTask({ generation: 0, id: 'back', order: 2 }),
-      ],
+      ordered(
+        createTask('zero'),
+        createTask('one', { generation: 1 }),
+        createTask('back', { generation: 0 }),
+      ),
       /must not decrease/u,
     ],
   ] as const)('rejects a plan that %s', (_name, tasks, problem) => {
@@ -230,73 +360,58 @@ describe('validateExecutionPlan', () => {
   });
 
   it('rejects dependencies on a future generation', () => {
-    const current = createTask({ id: 'current', order: 0 });
-    const future = createTask({ generation: 1, id: 'future', order: 1 });
-    current.requiresSuccessOf = [future.id];
-    expect(() => validate([current, future])).toThrow('future generation');
+    const plan = ordered(
+      createTask('current', { requiresSuccessOf: ['future'] }),
+      createTask('future', { generation: 1 }),
+    );
+    expect(() => validate(plan)).toThrow('future generation');
   });
 
   it('rejects missing, duplicate, and malformed advancement boundaries', () => {
-    const missing = [
-      createTask({ id: 'zero', order: 0 }),
-      createTask({ generation: 1, id: 'one', order: 1 }),
+    const cases: [ExecutionTask[], string][] = [
+      [
+        ordered(createTask('zero'), createTask('one', { generation: 1 })),
+        'exactly one advancement',
+      ],
+      [
+        ordered(advanceCommand('c1'), advanceCommand('c2')),
+        'multiple advancement commands',
+      ],
+      [
+        [createTask('not-command', { invalidatesPreflight: true })],
+        'stop-pipeline command',
+      ],
+      [
+        [
+          commandTask('not-stopping', {
+            failPolicy: 'continue',
+            invalidatesPreflight: true,
+          }),
+        ],
+        'stop-pipeline command',
+      ],
+      [
+        ordered(advanceCommand('early'), createTask('tail')),
+        'final task in its generation',
+      ],
     ];
-    expect(() => validate(missing)).toThrow('exactly one advancement');
 
-    const firstCommand = asAdvancementCommand(
-      createTask({ id: 'c1', order: 0 }),
-    );
-    const secondCommand = asAdvancementCommand(
-      createTask({ id: 'c2', order: 1 }),
-    );
-    expect(() => validate([firstCommand, secondCommand])).toThrow(
-      'multiple advancement commands',
-    );
-
-    const notCommand = createTask({
-      id: 'not-command',
-      invalidatesPreflight: true,
-      order: 0,
-    });
-    expect(() => validate([notCommand])).toThrow('stop-pipeline command');
-
-    const notStopping = createTask({
-      id: 'not-stopping',
-      invalidatesPreflight: true,
-      order: 0,
-    });
-    notStopping.kind = 'command';
-    notStopping.issueTask = 'command';
-    expect(() => validate([notStopping])).toThrow('stop-pipeline command');
-
-    const earlyCommand = asAdvancementCommand(
-      createTask({ id: 'early', order: 0 }),
-    );
-    const sameGenerationTail = createTask({ id: 'tail', order: 1 });
-    expect(() => validate([earlyCommand, sameGenerationTail])).toThrow(
-      'final task in its generation',
-    );
+    for (const [tasks, expectedMessage] of cases) {
+      expect(() => validate(tasks)).toThrow(expectedMessage);
+    }
   });
 });
 
 describe('runPool', () => {
   it('returns an empty array for empty input', async () => {
     await expect(
-      runPool({
-        concurrency: 2,
-        items: [],
-        run: (item) => item,
-      }),
+      runPool({ concurrency: 2, items: [], run: (item) => item }),
     ).resolves.toEqual([]);
   });
 
   it('rejects invalid concurrency', async () => {
     await expect(
-      runPool({
-        concurrency: 0,
-        items: [1],
-        run: (item) => item,
-      }),
+      runPool({ concurrency: 0, items: [1], run: (item) => item }),
     ).rejects.toThrow(/concurrency/u);
   });
 
@@ -310,9 +425,7 @@ describe('runPool', () => {
       run: async (item) => {
         activeCount += 1;
         maxActiveCount = Math.max(maxActiveCount, activeCount);
-        await new Promise((resolve) => {
-          setTimeout(resolve, 10);
-        });
+        await delay(10);
         activeCount -= 1;
         return item;
       },
@@ -327,9 +440,7 @@ describe('runPool', () => {
         concurrency: 3,
         items: [30, 10, 20],
         run: async (item, index) => {
-          await new Promise((resolve) => {
-            setTimeout(resolve, item);
-          });
+          await delay(item);
           return index;
         },
       }),
@@ -355,10 +466,7 @@ describe('runPool', () => {
         items: [1, 2],
         onError: (item) => item * 10,
         run: (item) => {
-          if (item === 2) {
-            throw new Error('failed');
-          }
-
+          if (item === 2) throw new Error('failed');
           return item;
         },
       }),
@@ -383,10 +491,7 @@ describe('runPool', () => {
           events.push(`start:${item}`);
         },
         run: async (item) => {
-          if (item === 1) {
-            throw new Error('failed');
-          }
-
+          if (item === 1) throw new Error('failed');
           return item * 2;
         },
       }),
@@ -483,30 +588,23 @@ describe('runPool fatal lifetime', () => {
 describe('ResourceLockSet', () => {
   it('allows read/read sharing', () => {
     const locks = new ResourceLockSet();
-
     locks.acquire('a', { read: ['graph'] });
-
     expect(locks.canAcquire({ read: ['graph'] })).toBe(true);
   });
 
   it('conflicts read/write and write/write', () => {
     const locks = new ResourceLockSet();
-
     locks.acquire('a', { read: ['graph'] });
-
     expect(locks.canAcquire({ write: ['graph'] })).toBe(false);
 
     locks.release('a');
     locks.acquire('b', { write: ['graph'] });
-
     expect(locks.canAcquire({ write: ['graph'] })).toBe(false);
   });
 
   it('conflicts exclusive resources with all access kinds', () => {
     const locks = new ResourceLockSet();
-
     locks.acquire('a', { exclusive: ['workspace'] });
-
     expect(locks.canAcquire({ read: ['workspace'] })).toBe(false);
     expect(locks.canAcquire({ write: ['workspace'] })).toBe(false);
     expect(locks.canAcquire({ exclusive: ['workspace'] })).toBe(false);
@@ -514,10 +612,8 @@ describe('ResourceLockSet', () => {
 
   it('release removes locks', () => {
     const locks = new ResourceLockSet();
-
     locks.acquire('a', { write: ['graph'] });
     locks.release('a');
-
     expect(locks.canAcquire({ read: ['graph'] })).toBe(true);
   });
 });
@@ -527,11 +623,7 @@ describe('sortCollectedIssues', () => {
     const sorted = sortCollectedIssues([
       {
         issues: [
-          createIssue({
-            code: 'B',
-            reason: 'z',
-            title: 'late',
-          }),
+          createIssue({ code: 'B', reason: 'z', title: 'late' }),
           createIssue({
             code: 'A',
             filePath: 'b.ts',
@@ -550,11 +642,7 @@ describe('sortCollectedIssues', () => {
       },
       {
         issues: [
-          createIssue({
-            code: 'Z',
-            reason: 'first task',
-            title: 'early',
-          }),
+          createIssue({ code: 'Z', reason: 'first task', title: 'early' }),
         ],
         taskId: 'first',
         taskOrder: 0,
@@ -601,30 +689,15 @@ describe('sortCollectedIssues', () => {
 
 describe('execution concurrency resolution', () => {
   it('resolves conservative auto defaults', () => {
-    const config = createConfig();
-    const parallelism = () => 8;
+    const shared = {
+      availableParallelism: () => 8,
+      config: createConfig(),
+      itemCount: 10,
+    };
 
-    expect(
-      resolveTaskConcurrency({
-        availableParallelism: parallelism,
-        config,
-        itemCount: 10,
-      }),
-    ).toBe(4);
-    expect(
-      resolveCheckerBuildConcurrency({
-        availableParallelism: parallelism,
-        config,
-        itemCount: 10,
-      }),
-    ).toBe(8);
-    expect(
-      resolvePackageEntryConcurrency({
-        availableParallelism: parallelism,
-        config,
-        itemCount: 10,
-      }),
-    ).toBe(4);
+    expect(resolveTaskConcurrency(shared)).toBe(4);
+    expect(resolveCheckerBuildConcurrency(shared)).toBe(8);
+    expect(resolvePackageEntryConcurrency(shared)).toBe(4);
   });
 
   it('clamps explicit concurrency to the item count', () => {
@@ -634,119 +707,81 @@ describe('execution concurrency resolution', () => {
       tasks: 10,
     });
 
-    expect(
-      resolveTaskConcurrency({
-        config,
-        itemCount: 3,
-      }),
-    ).toBe(3);
-    expect(
-      resolveCheckerTypecheckConcurrency({
-        config,
-        itemCount: 2,
-      }),
-    ).toBe(2);
-    expect(
-      resolveReleaseEntryConcurrency({
-        config,
-        itemCount: 1,
-      }),
-    ).toBe(1);
+    expect(resolveTaskConcurrency({ config, itemCount: 3 })).toBe(3);
+    expect(resolveCheckerTypecheckConcurrency({ config, itemCount: 2 })).toBe(
+      2,
+    );
+    expect(resolveReleaseEntryConcurrency({ config, itemCount: 1 })).toBe(1);
   });
 });
 
 describe('runExecutionTasks', () => {
-  it('does not publish an attempt when execution plan validation fails', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const task = createTask({ id: 'duplicate', order: 0 });
-
-      await expect(
-        runExecutionTasks({
-          command: 'limina check',
-          preflight: createPreflight(rootDirectory),
-          rootDir: rootDirectory,
-          tasks: [task, { ...task }],
-        }),
-      ).rejects.toThrow();
+  it(
+    'does not publish an attempt when execution plan validation fails',
+    withRoot(async ({ execute, rootDirectory }) => {
+      const duplicate = createTask('duplicate');
+      await expect(execute([duplicate, { ...duplicate }])).rejects.toThrow();
       await expect(
         access(getCheckAttemptPaths(rootDirectory).latestAttempt),
       ).rejects.toMatchObject({ code: 'ENOENT' });
-    });
-  });
+    }),
+  );
 
-  it('does not create scheduler context or start tasks when attempt publication fails', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it(
+    'does not create scheduler context or start tasks when attempt publication fails',
+    withRoot(async ({ execute, rootDirectory }) => {
       const paths = getCheckAttemptPaths(rootDirectory);
       await mkdir(paths.checkDir, { recursive: true });
       await writeFile(paths.latestAttempt, '{broken\n');
       let isRan = false;
-
-      await expect(
-        runExecutionTasks({
-          command: 'limina check',
-          preflight: createPreflight(rootDirectory),
-          rootDir: rootDirectory,
-          tasks: [
-            createTask({
-              id: 'must-not-run',
-              onRun: () => {
-                isRan = true;
-              },
-              order: 0,
-            }),
-          ],
-        }),
-      ).rejects.toThrow('cannot be allocated safely');
-      expect(isRan).toBe(false);
-    });
-  });
-
-  it('renders task tree progress without replaying completed stats items', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const { chunks, flow } = createBufferedTtyFlow();
-
-      await runExecutionTasks({
-        command: 'limina check',
-        flow,
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [
-          {
-            failPolicy: 'continue',
-            generation: 0,
-            id: taskId('graph'),
-            issueTask: 'graph:check',
-            kind: 'task',
-            label: 'graph check',
-            order: 0,
-            resources: {},
-            run: async (context) => {
-              const item = context.progress?.startItem('source graph routes');
-
-              item?.pass(undefined, { elapsedTimeMs: 5 });
-
-              return {
-                issues: [],
-                stats: {
-                  items: [
-                    createCheckItemStats({
-                      name: 'stats replay should stay hidden',
-                      total: 1,
-                    }),
-                  ],
-                  passed: 1,
-                  total: 1,
-                },
-                status: 'passed',
-              };
-            },
+      const tasks = [
+        createTask('must-not-run', {
+          onRun: () => {
+            isRan = true;
           },
-          createTask({ id: 'source', order: 1 }),
-        ],
-      });
+        }),
+      ];
+
+      await expect(execute(tasks)).rejects.toThrow(
+        'cannot be allocated safely',
+      );
+      expect(isRan).toBe(false);
+    }),
+  );
+
+  it(
+    'renders task tree progress without replaying completed stats items',
+    withRoot(async ({ execute }) => {
+      const { chunks, flow } = createBufferedFlow();
+      const tasks = ordered(
+        createTask('graph', {
+          label: 'graph check',
+          run: async (context) => {
+            const item = context.progress?.startItem('source graph routes');
+            item?.pass(undefined, { elapsedTimeMs: 5 });
+
+            return {
+              issues: [],
+              stats: {
+                items: [
+                  createCheckItemStats({
+                    name: 'stats replay should stay hidden',
+                    total: 1,
+                  }),
+                ],
+                passed: 1,
+                total: 1,
+              },
+              status: 'passed',
+            };
+          },
+        }),
+        createTask('source'),
+      );
+
+      await execute(tasks, { flow });
 
       const output = chunks.join('');
-
       expect(output).toContain('◇    graph check\n');
       expect(output).toContain('◇    source\n');
       expect(output).toContain(
@@ -754,35 +789,46 @@ describe('runExecutionTasks', () => {
       );
       expect(output).toMatch(/graph check \((?:<?\d+ms|\d+\.\d+s) total\)/u);
       expect(output).not.toContain('stats replay should stay hidden');
-    });
-  });
+    }),
+  );
 
-  it('marks blocked tree tasks as skipped with blocked-by context', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const { chunks, flow } = createBufferedTtyFlow();
+  it(
+    'marks blocked tree tasks as skipped with blocked-by context',
+    withRoot(async ({ execute }) => {
+      const { chunks, flow } = createBufferedFlow();
+      const tasks = ordered(
+        createTask('a', { failPolicy: 'stop-pipeline', passed: false }),
+        createTask('b', { after: ['a'] }),
+      );
 
-      await runExecutionTasks({
-        command: 'limina check demo',
-        flow,
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [
-          createTask({
-            failPolicy: 'stop-pipeline',
-            id: 'a',
-            order: 0,
-            passed: false,
-          }),
-          createTask({ after: ['a'], id: 'b', order: 1 }),
-        ],
-      });
-
+      await execute(tasks, { command: 'limina check demo', flow });
       expect(chunks.join('')).toContain('◇    b (skipped after "a" failed)\n');
-    });
-  });
+    }),
+  );
 
-  it('runs independent tasks concurrently', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it.each<
+    readonly [
+      string,
+      {
+        assertPassed?: boolean;
+        expectedMaxActive: number;
+        resources?: [ResourceRequest, ResourceRequest];
+      },
+    ]
+  >([
+    [
+      'runs independent tasks concurrently',
+      { assertPassed: true, expectedMaxActive: 2 },
+    ],
+    [
+      'waits for conflicting resources',
+      {
+        expectedMaxActive: 1,
+        resources: [{ write: ['graph'] }, { read: ['graph'] }],
+      },
+    ],
+  ])('%s', async (_name, { assertPassed, expectedMaxActive, resources }) => {
+    await runInTemporaryRoot(async ({ execute }) => {
       let activeCount = 0;
       let maxActiveCount = 0;
       const onRun = () => {
@@ -792,140 +838,85 @@ describe('runExecutionTasks', () => {
           activeCount -= 1;
         }, 15);
       };
+      const tasks = ordered(
+        createTask('a', {
+          delayMs: 20,
+          onRun,
+          ...(resources && { resources: resources[0] }),
+        }),
+        createTask('b', {
+          delayMs: 20,
+          onRun,
+          ...(resources && { resources: resources[1] }),
+        }),
+      );
+      const result = await execute(tasks);
 
-      const result = await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [
-          createTask({ delayMs: 20, id: 'a', onRun, order: 0 }),
-          createTask({ delayMs: 20, id: 'b', onRun, order: 1 }),
-        ],
-      });
-
-      expect(result.passed).toBe(true);
-      expect(maxActiveCount).toBe(2);
+      if (assertPassed) expect(result.passed).toBe(true);
+      expect(maxActiveCount).toBe(expectedMaxActive);
     });
   });
 
-  it('waits for dependencies', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it(
+    'waits for dependencies',
+    withRoot(async ({ execute }) => {
       const calls: string[] = [];
+      const tasks = ordered(
+        createTask('a', {
+          delayMs: 10,
+          onRun: () => {
+            calls.push('a');
+          },
+        }),
+        createTask('b', {
+          after: ['a'],
+          onRun: () => {
+            calls.push('b');
+          },
+        }),
+      );
 
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [
-          createTask({
-            delayMs: 10,
-            id: 'a',
-            onRun: () => {
-              calls.push('a');
-            },
-            order: 0,
-          }),
-          createTask({
-            after: ['a'],
-            id: 'b',
-            onRun: () => {
-              calls.push('b');
-            },
-            order: 1,
-          }),
-        ],
-      });
-
+      await execute(tasks);
       expect(calls).toEqual(['a', 'b']);
-    });
-  });
+    }),
+  );
 
-  it('waits for conflicting resources', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      let activeCount = 0;
-      let maxActiveCount = 0;
-      const onRun = () => {
-        activeCount += 1;
-        maxActiveCount = Math.max(maxActiveCount, activeCount);
-        setTimeout(() => {
-          activeCount -= 1;
-        }, 15);
-      };
-
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [
-          createTask({
-            delayMs: 20,
-            id: 'a',
-            onRun,
-            order: 0,
-            resources: { write: ['graph'] },
-          }),
-          createTask({
-            delayMs: 20,
-            id: 'b',
-            onRun,
-            order: 1,
-            resources: { read: ['graph'] },
-          }),
-        ],
-      });
-
-      expect(maxActiveCount).toBe(1);
-    });
-  });
-
-  it('continues independent tasks after a continue-policy failure', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const result = await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [
-          createTask({ id: 'a', order: 0, passed: false }),
-          createTask({ id: 'b', order: 1 }),
-        ],
-      });
+  it(
+    'continues independent tasks after a continue-policy failure',
+    withRoot(async ({ execute }) => {
+      const result = await execute(
+        ordered(createTask('a', { passed: false }), createTask('b')),
+      );
 
       expect(result.passed).toBe(false);
-      expect(result.results.map((taskResult) => taskResult.status)).toEqual([
+      expect(result.results.map((entry) => entry.status)).toEqual([
         'failed',
         'passed',
       ]);
-    });
-  });
+    }),
+  );
 
-  it('blocks only requiresSuccessOf consumers after dependency failure', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it(
+    'blocks only requiresSuccessOf consumers after dependency failure',
+    withRoot(async ({ execute }) => {
       let isAfterRan = false;
       let isRequiredRan = false;
-      const failed = createTask({ id: 'failed', order: 0, passed: false });
-      const after = createTask({
-        after: ['failed'],
-        id: 'after',
-        onRun: () => {
-          isAfterRan = true;
-        },
-        order: 1,
-      });
-      const required = createTask({
-        id: 'required',
-        onRun: () => {
-          isRequiredRan = true;
-        },
-        order: 2,
-      });
-      required.requiresSuccessOf = [failed.id];
-
-      const result = await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [failed, after, required],
-      });
+      const tasks = ordered(
+        createTask('failed', { passed: false }),
+        createTask('after', {
+          after: ['failed'],
+          onRun: () => {
+            isAfterRan = true;
+          },
+        }),
+        createTask('required', {
+          onRun: () => {
+            isRequiredRan = true;
+          },
+          requiresSuccessOf: ['failed'],
+        }),
+      );
+      const result = await execute(tasks);
 
       expect(isAfterRan).toBe(true);
       expect(isRequiredRan).toBe(false);
@@ -934,83 +925,51 @@ describe('runExecutionTasks', () => {
         'passed',
         'blocked',
       ]);
-    });
-  });
+    }),
+  );
 
-  it('preserves the original failed root through transitive dependency blocks', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const failed = createTask({ id: 'a', order: 0, passed: false });
-      const blocked = createTask({ id: 'b', order: 1 });
-      blocked.requiresSuccessOf = [failed.id];
-      const transitive = createTask({ id: 'c', order: 2 });
-      transitive.requiresSuccessOf = [blocked.id];
-      const tasks = [failed, blocked, transitive];
-      const recorder = createCheckRunRecorder({
-        command: 'limina check',
-        plannedTasks: tasks,
-        rootDir: rootDirectory,
-      });
+  it(
+    'preserves the original failed root through transitive dependency blocks',
+    withRoot(async ({ execute, readCheck }) => {
+      const failed = createTask('a', { passed: false });
+      const tasks = ordered(
+        failed,
+        createTask('b', { requiresSuccessOf: ['a'] }),
+        createTask('c', { requiresSuccessOf: ['b'] }),
+      );
 
-      await runExecutionTasks({
-        checkRunRecorder: recorder,
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks,
-      });
-      const snapshot = await readCheckIssueSnapshot(rootDirectory);
+      await execute(tasks, { record: true });
+      const snapshot = await readCheck();
+      const expectedBlocker = { id: failed.id, label: failed.label };
+
       expect(
         snapshot?.run?.tasks.slice(1).map((task) => task.blockedBy),
-      ).toEqual([
-        { id: failed.id, label: failed.label },
-        { id: failed.id, label: failed.label },
-      ]);
-      expect(snapshot?.run?.blockedBy).toEqual({
-        id: failed.id,
-        label: failed.label,
-      });
-    });
-  });
+      ).toEqual([expectedBlocker, expectedBlocker]);
+      expect(snapshot?.run?.blockedBy).toEqual(expectedBlocker);
+    }),
+  );
 
-  it('selects the first failed dependency in plan order regardless of timing', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const first = createTask({
-        delayMs: 20,
-        id: 'first',
-        order: 0,
-        passed: false,
-      });
-      const second = createTask({ id: 'second', order: 1, passed: false });
-      const consumer = createTask({ id: 'consumer', order: 2 });
-      consumer.requiresSuccessOf = [second.id, first.id];
-      const tasks = [first, second, consumer];
-      const recorder = createCheckRunRecorder({
-        command: 'limina check',
-        plannedTasks: tasks,
-        rootDir: rootDirectory,
-      });
+  it(
+    'selects the first failed dependency in plan order regardless of timing',
+    withRoot(async ({ execute, readCheck }) => {
+      const first = createTask('first', { delayMs: 20, passed: false });
+      const tasks = ordered(
+        first,
+        createTask('second', { passed: false }),
+        createTask('consumer', { requiresSuccessOf: ['second', 'first'] }),
+      );
 
-      await runExecutionTasks({
-        checkRunRecorder: recorder,
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks,
-      });
-      expect(
-        (await readCheckIssueSnapshot(rootDirectory))?.run?.tasks[2],
-      ).toMatchObject({
+      await execute(tasks, { record: true });
+      expect((await readCheck())?.run?.tasks[2]).toMatchObject({
         blockedBy: { id: first.id, label: first.label },
         state: 'blocked',
       });
-    });
-  });
+    }),
+  );
 
   it('uses a skipped dependency root cause without parsing its reason', () => {
-    const failedCommand = asAdvancementCommand(
-      createTask({ id: 'command', order: 0 }),
-    );
-    const skipped = createTask({ id: 'skipped', order: 1 });
+    const failedCommand = advanceCommand('command');
+    const skipped = createTask('skipped', { order: 1 });
     const outcome: ExecutionTaskOutcome = {
       causedBy: { id: failedCommand.id, label: failedCommand.label },
       reason: 'arbitrary localized text',
@@ -1034,15 +993,17 @@ describe('runExecutionTasks', () => {
     ).toThrow('missing its root cause');
   });
 
-  it('classifies materializer rejection and blocks every segment consumer', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const materializer = createTask({ id: 'materializer', order: 0 });
-      materializer.issueTask = 'graph:materialize';
-      materializer.kind = 'preparation';
-      materializer.label = 'graph:materialize';
-      materializer.run = async () => {
-        throw new Error('disk rejected generated artifacts');
-      };
+  it(
+    'classifies materializer rejection and blocks every segment consumer',
+    withRoot(async ({ execute, readCheck }) => {
+      const materializer = createTask('materializer', {
+        issueTask: 'graph:materialize',
+        kind: 'preparation',
+        label: 'graph:materialize',
+        run: async () => {
+          throw new Error('disk rejected generated artifacts');
+        },
+      });
       const consumerNames = [
         'graph:check',
         'source:check',
@@ -1052,32 +1013,19 @@ describe('runExecutionTasks', () => {
         'checker:typecheck',
       ] as const;
       const consumerRuns = consumerNames.map(() => vi.fn());
-      const consumers = consumerNames.map((issueTask, index) => {
-        const consumer = createTask({
-          id: `consumer-${index}`,
-          onRun: consumerRuns[index],
-          order: index + 1,
-        });
-        consumer.issueTask = issueTask;
-        consumer.label = issueTask;
-        consumer.requiresSuccessOf = [materializer.id];
-        return consumer;
-      });
-      const tasks = [materializer, ...consumers];
-      const recorder = createCheckRunRecorder({
-        command: 'limina check',
-        plannedTasks: tasks,
-        rootDir: rootDirectory,
-      });
-
-      const result = await runExecutionTasks({
-        checkRunRecorder: recorder,
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks,
-      });
-      const snapshot = await readCheckIssueSnapshot(rootDirectory);
+      const tasks = ordered(
+        materializer,
+        ...consumerNames.map((issueTask, index) =>
+          createTask(`consumer-${index}`, {
+            issueTask,
+            label: issueTask,
+            onRun: consumerRuns[index],
+            requiresSuccessOf: ['materializer'],
+          }),
+        ),
+      );
+      const result = await execute(tasks, { record: true });
+      const snapshot = await readCheck();
 
       expect(result.results.map((entry) => entry.status)).toEqual([
         'failed',
@@ -1094,45 +1042,36 @@ describe('runExecutionTasks', () => {
       const blockedTasks = snapshot?.run?.tasks.slice(1) ?? [];
       for (const task of blockedTasks) {
         expect(task).toMatchObject({
-          blockedBy: {
-            id: materializer.id,
-            label: materializer.label,
-          },
+          blockedBy: { id: materializer.id, label: materializer.label },
           state: 'blocked',
         });
       }
-    });
-  });
+    }),
+  );
 
-  it('keeps a workspace validation failure authoritative when its snapshot write fails', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const validation = createTask({
-        id: 'workspace-validation',
+  it(
+    'keeps a workspace validation failure authoritative when its snapshot write fails',
+    withRoot(async ({ execute }) => {
+      const validation = createTask('workspace-validation', {
+        issueTask: 'workspace:validate',
         issues: [
           createIssue({
             code: 'LIMINA_WORKSPACE_REGION_OVERLAP',
             task: 'workspace:validate',
           }),
         ],
-        order: 0,
+        kind: 'preparation',
+        label: 'workspace:validate',
         passed: false,
       });
-      validation.issueTask = 'workspace:validate';
-      validation.kind = 'preparation';
-      validation.label = 'workspace:validate';
-      const { chunks, flow } = createBufferedTtyFlow();
+      const { chunks, flow } = createBufferedFlow();
       const writeCheck = vi.fn(async () => {
         throw new Error('snapshot storage unavailable');
       });
       const writeSource = vi.fn(async () => {});
-
-      const result = await runExecutionTasks({
-        command: 'limina check',
+      const result = await execute([validation], {
         flow,
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
         snapshotWriters: { writeCheck, writeSource },
-        tasks: [validation],
       });
 
       expect(result.passed).toBe(false);
@@ -1147,146 +1086,105 @@ describe('runExecutionTasks', () => {
       expect(chunks.join('')).toContain(
         'the original check failure remains authoritative',
       );
-    });
-  });
+    }),
+  );
 
-  it('joins already running work before returning a stop-policy result', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it(
+    'joins already running work before returning a stop-policy result',
+    withRoot(async ({ execute }) => {
       let isJoined = false;
-      const longRunning = createTask({
-        delayMs: 30,
-        id: 'running',
-        onRun: () => {
-          setTimeout(() => {
-            isJoined = true;
-          }, 25);
-        },
-        order: 0,
-      });
-      const command = createTask({
-        failPolicy: 'stop-pipeline',
-        id: 'command',
-        order: 1,
-        passed: false,
-      });
-      command.kind = 'command';
-      command.issueTask = 'command';
+      const tasks = ordered(
+        createTask('running', {
+          delayMs: 30,
+          onRun: () => {
+            setTimeout(() => {
+              isJoined = true;
+            }, 25);
+          },
+        }),
+        commandTask('command', { passed: false }),
+      );
 
-      await runExecutionTasks({
-        command: 'limina check demo',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [longRunning, command],
-      });
+      await execute(tasks, { command: 'limina check demo' });
       expect(isJoined).toBe(true);
-    });
-  });
+    }),
+  );
 
-  it('keeps a runner behind the start gate until projections succeed', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it(
+    'keeps a runner behind the start gate until projections succeed',
+    withRoot(async ({ execute, record }) => {
       let isRunnerStarted = false;
-      const task = createTask({
-        id: 'gated',
+      const task = createTask('gated', {
         onRun: () => {
           isRunnerStarted = true;
         },
-        order: 0,
       });
-      const recorder = createCheckRunRecorder({
-        command: 'limina check',
-        plannedTasks: [task],
-        rootDir: rootDirectory,
-      });
-      const originalProject = recorder.project;
-      recorder.project = (identity, event) => {
+      const recorder = record([task]);
+      interceptProject(recorder, (_identity, event) => {
         if (event.type === 'start') expect(isRunnerStarted).toBe(false);
-        originalProject(identity, event);
-      };
-
-      await runExecutionTasks({
-        checkRunRecorder: recorder,
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [task],
       });
-      expect(isRunnerStarted).toBe(true);
-    });
-  });
 
-  it('aborts an unstarted runner and joins existing work on recorder projection failure', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+      await execute([task], { checkRunRecorder: recorder });
+      expect(isRunnerStarted).toBe(true);
+    }),
+  );
+
+  it(
+    'aborts an unstarted runner and joins existing work on recorder projection failure',
+    withRoot(async ({ execute, readCheck, record }) => {
       let isFirstJoined = false;
       let isSecondStarted = false;
-      const first = createTask({
-        delayMs: 30,
-        id: 'first',
-        onRun: () => {
-          setTimeout(() => {
-            isFirstJoined = true;
-          }, 25);
-        },
-        order: 0,
-      });
-      const second = createTask({
-        id: 'second',
+      const second = createTask('second', {
         onRun: () => {
           isSecondStarted = true;
         },
-        order: 1,
       });
-      const recorder = createCheckRunRecorder({
-        command: 'limina check',
-        plannedTasks: [first, second],
-        rootDir: rootDirectory,
-      });
-      const originalProject = recorder.project;
-      recorder.project = (identity, event) => {
+      const tasks = ordered(
+        createTask('first', {
+          delayMs: 30,
+          onRun: () => {
+            setTimeout(() => {
+              isFirstJoined = true;
+            }, 25);
+          },
+        }),
+        second,
+      );
+      const recorder = record(tasks);
+      interceptProject(recorder, (identity, event) => {
         if (identity.id === second.id && event.type === 'start') {
           throw new Error('recorder start projection failed');
         }
-        originalProject(identity, event);
-      };
+      });
 
       await expect(
-        runExecutionTasks({
-          checkRunRecorder: recorder,
-          command: 'limina check',
-          preflight: createPreflight(rootDirectory),
-          rootDir: rootDirectory,
-          tasks: [first, second],
-        }),
+        execute(tasks, { checkRunRecorder: recorder }),
       ).rejects.toThrow('recorder start projection failed');
       expect(isFirstJoined).toBe(true);
       expect(isSecondStarted).toBe(false);
-      expect(await readCheckIssueSnapshot(rootDirectory)).toBeNull();
+      expect(await readCheck()).toBeNull();
       expect(
         recorder
           .getRunSummary()
           .tasks.some((entry) => entry.state === 'running'),
       ).toBe(false);
-    });
-  });
+    }),
+  );
 
-  it('does not lose or start a runner when flow start projection fails', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it(
+    'does not lose or start a runner when flow start projection fails',
+    withRoot(async ({ execute, readCheck }) => {
       let isRunnerStarted = false;
       let isCleanupFailed = false;
-      const task = createTask({
-        id: 'flow-failure',
+      const task = createTask('flow-failure', {
         onRun: () => {
           isRunnerStarted = true;
         },
-        order: 0,
       });
       const node = {
         block() {},
-        child() {
-          return node;
-        },
-        children() {
-          return [];
-        },
+        child: () => node,
+        children: () => [],
         fail() {
           isCleanupFailed = true;
         },
@@ -1298,47 +1196,29 @@ describe('runExecutionTasks', () => {
       };
       const flow = { tree: () => node } as unknown as LiminaFlowReporter;
 
-      await expect(
-        runExecutionTasks({
-          command: 'limina check',
-          flow,
-          preflight: createPreflight(rootDirectory),
-          rootDir: rootDirectory,
-          tasks: [task],
-        }),
-      ).rejects.toThrow('flow start projection failed');
+      await expect(execute([task], { flow })).rejects.toThrow(
+        'flow start projection failed',
+      );
       expect(isRunnerStarted).toBe(false);
       expect(isCleanupFailed).toBe(true);
-      expect(await readCheckIssueSnapshot(rootDirectory)).toBeNull();
-    });
-  });
+      expect(await readCheck()).toBeNull();
+    }),
+  );
 
-  it('blocks remaining ordered work after a block-policy failure', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const tasks = [
-        createTask({
-          failPolicy: 'stop-pipeline',
-          id: 'a',
-          order: 0,
-          passed: false,
-        }),
-        createTask({ after: ['a'], id: 'b', order: 1 }),
-      ];
-      const recorder = createCheckRunRecorder({
+  it(
+    'blocks remaining ordered work after a block-policy failure',
+    withRoot(async ({ execute, readCheck }) => {
+      const tasks = ordered(
+        createTask('a', { failPolicy: 'stop-pipeline', passed: false }),
+        createTask('b', { after: ['a'] }),
+      );
+      const result = await execute(tasks, {
         command: 'limina check demo',
-        plannedTasks: tasks,
-        rootDir: rootDirectory,
+        record: true,
       });
-      const result = await runExecutionTasks({
-        checkRunRecorder: recorder,
-        command: 'limina check demo',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks,
-      });
-      const snapshot = await readCheckIssueSnapshot(rootDirectory);
+      const snapshot = await readCheck();
 
-      expect(result.results.map((taskResult) => taskResult.status)).toEqual([
+      expect(result.results.map((entry) => entry.status)).toEqual([
         'failed',
         'skipped',
       ]);
@@ -1347,150 +1227,92 @@ describe('runExecutionTasks', () => {
         'failed',
         'skipped',
       ]);
-    });
-  });
+    }),
+  );
 
-  it('starts a new generation after repository-mutating tasks finish', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const preflight = createPreflight(rootDirectory);
-      const command = createTask({
-        id: 'a',
-        invalidatesPreflight: true,
-        order: 0,
-      });
-      command.failPolicy = 'stop-pipeline';
-      command.kind = 'command';
-      await runExecutionTasks({
-        command: 'limina check',
+  it(
+    'starts a new generation after repository-mutating tasks finish',
+    withRoot(async ({ execute, preflight: buildPreflight }) => {
+      const preflight = buildPreflight();
+      await execute([advanceCommand('a', { issueTask: 'graph:check' })], {
         preflight,
-        rootDir: rootDirectory,
-        tasks: [command],
       });
-
       expect(preflight.run.generation).toBe('1');
-    });
-  });
+    }),
+  );
 
-  it('rejects runtime generation drift before lock acquisition or runner start', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const preflight = createPreflight(rootDirectory);
-      createPreflightGenerationController(preflight).startNextGeneration();
-      let isRunnerStarted = false;
-      const task = createTask({
-        id: 'stale',
-        onRun: () => {
-          isRunnerStarted = true;
-        },
-        order: 0,
-        resources: { write: ['repository'] },
-      });
-      const recorder = createCheckRunRecorder({
-        command: 'limina check',
-        plannedTasks: [task],
-        rootDir: rootDirectory,
-      });
-      const acquire = vi.spyOn(ResourceLockSet.prototype, 'acquire');
+  it(
+    'rejects runtime generation drift before lock acquisition or runner start',
+    withRoot(
+      async ({ execute, preflight: buildPreflight, readCheck, record }) => {
+        const preflight = buildPreflight();
+        createPreflightGenerationController(preflight).startNextGeneration();
+        let isRunnerStarted = false;
+        const task = createTask('stale', {
+          onRun: () => {
+            isRunnerStarted = true;
+          },
+          resources: { write: ['repository'] },
+        });
+        const recorder = record([task]);
+        const acquire = vi.spyOn(ResourceLockSet.prototype, 'acquire');
 
-      try {
-        await expect(
-          runExecutionTasks({
-            checkRunRecorder: recorder,
-            command: 'limina check',
-            preflight,
-            rootDir: rootDirectory,
-            tasks: [task],
-          }),
-        ).rejects.toThrow('active repository generation is 1');
-        expect(isRunnerStarted).toBe(false);
-        expect(acquire).not.toHaveBeenCalled();
-        expect(recorder.getRunSummary().tasks[0]?.state).toBe('planned');
-        expect(preflight.run.generation).toBe('1');
-        expect(await readCheckIssueSnapshot(rootDirectory)).toBeNull();
-      } finally {
-        acquire.mockRestore();
-      }
-    });
-  });
+        try {
+          await expect(
+            execute([task], { checkRunRecorder: recorder, preflight }),
+          ).rejects.toThrow('active repository generation is 1');
+          expect(isRunnerStarted).toBe(false);
+          expect(acquire).not.toHaveBeenCalled();
+          expect(recorder.getRunSummary().tasks[0]?.state).toBe('planned');
+          expect(preflight.run.generation).toBe('1');
+          expect(await readCheck()).toBeNull();
+        } finally {
+          acquire.mockRestore();
+        }
+      },
+    ),
+  );
 
-  it('writes deterministic issue order by task order', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [
-          createTask({
-            id: 'a',
-            issues: [
-              createIssue({
-                code: LIMINA_CHECK_ISSUE_CODES.graphWorkspaceImportUnresolved,
-              }),
-            ],
-            order: 0,
-            passed: false,
-          }),
-          createTask({
-            id: 'b',
-            issues: [
-              createIssue({
-                code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
-              }),
-            ],
-            order: 1,
-            passed: false,
-          }),
-        ],
-      });
-      const snapshot = await readCheckIssueSnapshot(rootDirectory);
-
-      expect(snapshot?.issues.map((issue) => issue.code)).toEqual([
+  it(
+    'writes deterministic issue order by task order',
+    withRoot(async ({ execute, readCheck }) => {
+      const tasks = ordered(
+        createTask('a', {
+          issues: [
+            createIssue({
+              code: LIMINA_CHECK_ISSUE_CODES.graphWorkspaceImportUnresolved,
+            }),
+          ],
+          passed: false,
+        }),
+        createTask('b', {
+          issues: [
+            createIssue({
+              code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
+            }),
+          ],
+          passed: false,
+        }),
+      );
+      await execute(tasks);
+      expect((await readCheck())?.issues.map((issue) => issue.code)).toEqual([
         LIMINA_CHECK_ISSUE_CODES.graphWorkspaceImportUnresolved,
         LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
       ]);
-    });
-  });
+    }),
+  );
 
   it.each([
     { issues: [] as SourceCheckIssue[], label: 'empty' },
-    {
-      issues: [
-        createSourceUnusedModuleFinding({
-          externalCode: 'files',
-          filePath: '/workspace/src/unused.ts',
-          ownerDirectory: '/workspace',
-          ownerName: '@fixture/pkg',
-          packageJsonPath: '/workspace/package.json',
-        }),
-      ],
-      label: 'non-empty',
-    },
+    { issues: [unusedSourceFinding('/workspace')], label: 'non-empty' },
   ])('writes an authoritative $label source snapshot', async ({ issues }) => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const source = createTask({ id: 'source', order: 0 });
-      source.issueTask = 'source:check';
-      source.label = 'source:check';
-      source.run = async () => ({
-        issues: [],
-        sourceSnapshot: { issues, status: 'completed' },
-        status: issues.length === 0 ? 'passed' : 'failed',
-      });
-
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [source],
-      });
-      expect(await readSourceIssueSnapshot(rootDirectory)).toMatchObject({
-        issues: issues.map((issue) => ({
-          code: issue.code,
-          ownerName: issue.ownerName,
-        })),
+    await runInTemporaryRoot(async ({ execute, readCheck, readSource }) => {
+      await execute([sourceTask({ sourceIssues: issues })]);
+      expect(await readSource()).toMatchObject({
+        issues: issues.map(({ code, ownerName }) => ({ code, ownerName })),
         status: 'completed',
       });
-      expect(
-        (await readCheckIssueSnapshot(rootDirectory))?.issues,
-      ).toHaveLength(issues.length);
+      expect((await readCheck())?.issues).toHaveLength(issues.length);
     });
   });
 
@@ -1500,183 +1322,127 @@ describe('runExecutionTasks', () => {
   ])(
     'invalidates source inventory after a $label terminal command while preserving issues',
     async ({ commandPassed }) => {
-      await withTemporaryRoot(async (rootDirectory) => {
-        const sourceIssue: SourceCheckIssue = createSourceUnusedModuleFinding({
-          externalCode: 'files',
-          filePath: path.join(rootDirectory, 'src/old-generation.ts'),
-          ownerDirectory: rootDirectory,
-          ownerName: '@fixture/pkg',
-          packageJsonPath: path.join(rootDirectory, 'package.json'),
-        });
-        const source = createTask({ id: 'source', order: 0 });
-        source.issueTask = 'source:check';
-        source.label = 'source:check';
-        source.run = async () => ({
-          issues: [],
-          sourceSnapshot: { issues: [sourceIssue], status: 'completed' },
-          status: 'failed',
-        });
-        const command = asAdvancementCommand(
-          createTask({
-            after: ['source'],
-            id: 'command',
-            order: 1,
-            passed: commandPassed,
-          }),
-        );
-        const preflight = createPreflight(rootDirectory);
+      await runInTemporaryRoot(
+        async ({
+          execute,
+          preflight: buildPreflight,
+          readCheck,
+          readSource,
+          rootDirectory,
+        }) => {
+          const preflight = buildPreflight();
+          const sourceIssue = unusedSourceFinding(
+            rootDirectory,
+            'src/old-generation.ts',
+          );
+          await execute(
+            ordered(
+              sourceTask({ sourceIssues: [sourceIssue] }),
+              advanceCommand('command', {
+                after: ['source'],
+                passed: commandPassed,
+              }),
+            ),
+            { preflight },
+          );
 
-        await runExecutionTasks({
-          command: 'limina check',
-          preflight,
-          rootDir: rootDirectory,
-          tasks: [source, command],
-        });
-
-        expect(preflight.run.generation).toBe('1');
-        expect(await readSourceIssueSnapshot(rootDirectory)).toMatchObject({
-          issues: [],
-          status: 'not-run',
-        });
-        expect((await readCheckIssueSnapshot(rootDirectory))?.issues).toEqual([
-          expect.objectContaining({
-            code: SOURCE_ISSUE_CODES.unusedModule,
-            task: 'source:check',
-          }),
-        ]);
-      });
+          expect(preflight.run.generation).toBe('1');
+          expect(await readSource()).toMatchObject({
+            issues: [],
+            status: 'not-run',
+          });
+          expect((await readCheck())?.issues).toEqual([
+            UNUSED_SOURCE_CHECK_ISSUE,
+          ]);
+        },
+      );
     },
   );
 
-  it('commits only the last source occurrence when it matches final generation', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const oldIssue: SourceCheckIssue = createSourceUnusedModuleFinding({
-        externalCode: 'files',
-        filePath: path.join(rootDirectory, 'src/old-generation.ts'),
-        ownerDirectory: rootDirectory,
-        ownerName: '@fixture/pkg',
-        packageJsonPath: path.join(rootDirectory, 'package.json'),
-      });
-      const firstSource = createTask({ id: 'source-0', order: 0 });
-      firstSource.issueTask = 'source:check';
-      firstSource.label = 'source:check';
-      firstSource.run = async () => ({
-        issues: [],
-        sourceSnapshot: { issues: [oldIssue], status: 'completed' },
-        status: 'failed',
-      });
-      const command = asAdvancementCommand(
-        createTask({ after: ['source-0'], id: 'command', order: 1 }),
+  it(
+    'commits only the last source occurrence when it matches final generation',
+    withRoot(
+      async ({
+        execute,
+        preflight: buildPreflight,
+        readCheck,
+        readSource,
+        rootDirectory,
+      }) => {
+        const preflight = buildPreflight();
+        const oldIssue = unusedSourceFinding(
+          rootDirectory,
+          'src/old-generation.ts',
+        );
+        await execute(
+          ordered(
+            sourceTask({ id: 'source-0', sourceIssues: [oldIssue] }),
+            advanceCommand('command', { after: ['source-0'] }),
+            sourceTask({
+              after: ['command'],
+              generation: 1,
+              id: 'source-1',
+              sourceIssues: [],
+            }),
+          ),
+          { preflight },
+        );
+
+        expect(preflight.run.generation).toBe('1');
+        expect(await readSource()).toMatchObject({
+          issues: [],
+          status: 'completed',
+        });
+        expect((await readCheck())?.issues).toEqual([
+          UNUSED_SOURCE_CHECK_ISSUE,
+        ]);
+      },
+    ),
+  );
+
+  it(
+    'keeps final-generation source authority across non-invalidating work',
+    withRoot(async ({ execute, readSource }) => {
+      await execute(
+        ordered(
+          sourceTask({ sourceIssues: [] }),
+          createTask('proof', { after: ['source'] }),
+        ),
       );
-      const finalSource = createTask({
-        after: ['command'],
-        generation: 1,
-        id: 'source-1',
-        order: 2,
-      });
-      finalSource.issueTask = 'source:check';
-      finalSource.label = 'source:check';
-      finalSource.run = async () => ({
-        issues: [],
-        sourceSnapshot: { issues: [], status: 'completed' },
-        status: 'passed',
-      });
-      const preflight = createPreflight(rootDirectory);
+      expect(await readSource()).toMatchObject({ status: 'completed' });
+    }),
+  );
 
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight,
-        rootDir: rootDirectory,
-        tasks: [firstSource, command, finalSource],
-      });
-
-      expect(preflight.run.generation).toBe('1');
-      expect(await readSourceIssueSnapshot(rootDirectory)).toMatchObject({
-        issues: [],
-        status: 'completed',
-      });
-      expect((await readCheckIssueSnapshot(rootDirectory))?.issues).toEqual([
-        expect.objectContaining({
-          code: SOURCE_ISSUE_CODES.unusedModule,
-          task: 'source:check',
-        }),
-      ]);
-    });
-  });
-
-  it('keeps final-generation source authority across non-invalidating work', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const source = createTask({ id: 'source', order: 0 });
-      source.issueTask = 'source:check';
-      source.label = 'source:check';
-      source.run = async () => ({
-        issues: [],
-        sourceSnapshot: { issues: [], status: 'completed' },
-        status: 'passed',
-      });
-
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [
-          source,
-          createTask({ after: ['source'], id: 'proof', order: 1 }),
-        ],
-      });
-
-      expect(await readSourceIssueSnapshot(rootDirectory)).toMatchObject({
-        status: 'completed',
-      });
-    });
-  });
-
-  it('writes not-run when source analysis fails before producing authority', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const source = createTask({ id: 'source', order: 0, passed: false });
-      source.issueTask = 'source:check';
-      source.label = 'source:check';
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [source],
-      });
-      expect(await readSourceIssueSnapshot(rootDirectory)).toMatchObject({
-        issues: [],
+  it.each<
+    readonly [string, () => ExecutionTask[], { checkEmptyIssues?: boolean }]
+  >([
+    [
+      'writes not-run when source analysis fails before producing authority',
+      () => [sourceTask({ passed: false })],
+      { checkEmptyIssues: true },
+    ],
+    [
+      'writes not-run when a source task is skipped by stop policy',
+      () =>
+        ordered(
+          commandTask('command', { passed: false }),
+          sourceTask({ after: ['command'] }),
+        ),
+      {},
+    ],
+  ])('%s', async (_name, createTasks, { checkEmptyIssues }) => {
+    await runInTemporaryRoot(async ({ execute, readSource }) => {
+      await execute(createTasks());
+      expect(await readSource()).toMatchObject({
+        ...(checkEmptyIssues && { issues: [] }),
         status: 'not-run',
       });
     });
   });
 
-  it('writes not-run when a source task is skipped by stop policy', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const command = createTask({
-        failPolicy: 'stop-pipeline',
-        id: 'command',
-        order: 0,
-        passed: false,
-      });
-      command.kind = 'command';
-      command.issueTask = 'command';
-      const source = createTask({ after: ['command'], id: 'source', order: 1 });
-      source.issueTask = 'source:check';
-      source.label = 'source:check';
-
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [command, source],
-      });
-      expect(await readSourceIssueSnapshot(rootDirectory)).toMatchObject({
-        status: 'not-run',
-      });
-    });
-  });
-
-  it('does not touch an existing source snapshot when the plan has no source task', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it(
+    'does not touch an existing source snapshot when the plan has no source task',
+    withRoot(async ({ execute, readSource, rootDirectory }) => {
       await writeSourceIssueSnapshotOnly(
         createLiminaArtifactNamespace({
           generation: 0,
@@ -1695,89 +1461,42 @@ describe('runExecutionTasks', () => {
           version: 2,
         },
       );
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [createTask({ id: 'graph', order: 0 })],
-      });
-      expect(await readSourceIssueSnapshot(rootDirectory)).toMatchObject({
+      await execute([createTask('graph')]);
+      expect(await readSource()).toMatchObject({
         command: 'previous',
         issues: [{ ownerName: '@fixture/old' }],
       });
-    });
-  });
+    }),
+  );
 
-  it('does not commit completed check state when the source writer fails', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const source = createTask({ id: 'source', order: 0 });
-      source.issueTask = 'source:check';
-      source.label = 'source:check';
-      source.run = async () => ({
-        issues: [],
-        sourceSnapshot: { issues: [], status: 'completed' },
-        status: 'passed',
-      });
-      await writeNotRunCheckIssueSnapshot({
-        artifactNamespace: createLiminaArtifactNamespace({
-          generation: 0,
-          rootDir: rootDirectory,
-        }),
-        command: 'limina check',
-        rootDir: rootDirectory,
-      });
-      await rm(getSourceIssueSnapshotPath(rootDirectory), {
-        force: true,
-        recursive: true,
-      });
-      await mkdir(getSourceIssueSnapshotPath(rootDirectory), {
-        recursive: true,
-      });
+  it(
+    'does not commit completed check state when the source writer fails',
+    withRoot(async ({ execute, readCheck, rootDirectory }) => {
+      await seedNotRunCheckSnapshot(rootDirectory);
+      const sourcePath = getSourceIssueSnapshotPath(rootDirectory);
+      await rm(sourcePath, { force: true, recursive: true });
+      await mkdir(sourcePath, { recursive: true });
 
-      await expect(
-        runExecutionTasks({
-          command: 'limina check',
-          preflight: createPreflight(rootDirectory),
-          rootDir: rootDirectory,
-          tasks: [source],
-        }),
-      ).rejects.toBeDefined();
-      expect(await readCheckIssueSnapshot(rootDirectory)).toMatchObject({
-        status: 'not-run',
-      });
-    });
-  });
+      const tasks = [sourceTask({ sourceIssues: [] })];
+      await expect(execute(tasks)).rejects.toBeDefined();
+      expect(await readCheck()).toMatchObject({ status: 'not-run' });
+    }),
+  );
 
-  it('keeps the source snapshot when the following check write fails', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const sourceIssue: SourceCheckIssue = createSourceUnusedModuleFinding({
-        externalCode: 'files',
-        filePath: path.join(rootDirectory, 'src/unused.ts'),
-        ownerDirectory: rootDirectory,
-        ownerName: '@fixture/pkg',
-        packageJsonPath: path.join(rootDirectory, 'package.json'),
-      });
-      const source = createTask({ id: 'source', order: 0 });
-      source.issueTask = 'source:check';
-      source.label = 'source:check';
-      source.run = async () => ({
-        issues: [],
-        sourceSnapshot: { issues: [sourceIssue], status: 'completed' },
-        status: 'failed',
+  it(
+    'keeps the source snapshot when the following check write fails',
+    withRoot(async ({ execute, readCheck, readSource, rootDirectory }) => {
+      const source = sourceTask({
+        sourceIssues: [unusedSourceFinding(rootDirectory)],
       });
       const writeCheck = vi.fn(async () => {
         throw new Error('injected check snapshot write failure');
       });
-
-      const executionResult = await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
+      const executionResult = await execute([source], {
         snapshotWriters: {
           writeCheck,
           writeSource: writeSourceIssueSnapshotOnly,
         },
-        tasks: [source],
       });
 
       expect(executionResult.passed).toBe(false);
@@ -1785,18 +1504,14 @@ describe('runExecutionTasks', () => {
       await expect(
         access(getSourceIssueSnapshotPath(rootDirectory)),
       ).resolves.toBe(undefined);
-      await expect(readCheckIssueSnapshot(rootDirectory)).resolves.toBeNull();
+      await expect(readCheck()).resolves.toBeNull();
       await expect(
         queryLatestCheckAttempt(rootDirectory),
-      ).resolves.toMatchObject({
-        snapshot: null,
-        state: 'persistence-failed',
-      });
+      ).resolves.toMatchObject({ snapshot: null, state: 'persistence-failed' });
 
       await writeFile(
         path.join(rootDirectory, 'limina.config.mjs'),
-        `export default {};
-`,
+        'export default {};\n',
       );
       await writeFile(
         path.join(rootDirectory, 'pnpm-workspace.yaml'),
@@ -1815,10 +1530,7 @@ describe('runExecutionTasks', () => {
             'check',
             '--issues',
           ],
-          {
-            cwd: rootDirectory,
-            env: { ...process.env, CI: 'true' },
-          },
+          { cwd: rootDirectory, env: { ...process.env, CI: 'true' } },
         ),
       ).rejects.toMatchObject({
         code: 1,
@@ -1826,45 +1538,24 @@ describe('runExecutionTasks', () => {
           'latest check attempt could not persist',
         ),
       });
-      await expect(
-        readSourceIssueSnapshot(rootDirectory),
-      ).resolves.toMatchObject({
+      await expect(readSource()).resolves.toMatchObject({
         issues: [
-          {
-            code: SOURCE_ISSUE_CODES.unusedModule,
-            ownerName: '@fixture/pkg',
-          },
+          { code: SOURCE_ISSUE_CODES.unusedModule, ownerName: '@fixture/pkg' },
         ],
         status: 'completed',
         version: 2,
       });
-    });
-  }, 40_000);
+    }),
+    40_000,
+  );
 
-  it('keeps check not-run until the authoritative source write settles', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
-      const source = createTask({ id: 'source', order: 0 });
-      source.issueTask = 'source:check';
-      source.label = 'source:check';
-      source.run = async () => ({
-        issues: [],
-        sourceSnapshot: { issues: [], status: 'completed' },
-        status: 'passed',
-      });
-      await writeNotRunCheckIssueSnapshot({
-        artifactNamespace: createLiminaArtifactNamespace({
-          generation: 0,
-          rootDir: rootDirectory,
-        }),
-        command: 'limina check',
-        rootDir: rootDirectory,
-      });
+  it(
+    'keeps check not-run until the authoritative source write settles',
+    withRoot(async ({ execute, readCheck, rootDirectory }) => {
+      await seedNotRunCheckSnapshot(rootDirectory);
       const writes: string[] = [];
 
-      await runExecutionTasks({
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
+      await execute([sourceTask({ sourceIssues: [] })], {
         snapshotWriters: {
           async writeCheck(namespace, snapshot) {
             writes.push(`check:${snapshot.status}`);
@@ -1873,36 +1564,26 @@ describe('runExecutionTasks', () => {
           async writeSource(namespace, snapshot) {
             writes.push(`source:${snapshot.status}`);
             await writeSourceIssueSnapshotOnly(namespace, snapshot);
-            expect(await readCheckIssueSnapshot(rootDirectory)).toMatchObject({
-              status: 'not-run',
-            });
+            expect(await readCheck()).toMatchObject({ status: 'not-run' });
           },
         },
-        tasks: [source],
       });
 
       expect(writes).toEqual(['source:completed', 'check:completed']);
-      expect(await readCheckIssueSnapshot(rootDirectory)).toMatchObject({
-        status: 'completed',
-      });
-    });
-  });
+      expect(await readCheck()).toMatchObject({ status: 'completed' });
+    }),
+  );
 });
 
 describe('checker target snapshot projection', () => {
-  it('preserves CheckerTargetId and root blocker identity inside one execution task', async () => {
-    await withTemporaryRoot(async (rootDirectory) => {
+  it(
+    'preserves CheckerTargetId and root blocker identity inside one execution task',
+    withRoot(async ({ execute, readCheck }) => {
       const providerId = createCheckerTargetId(['test', 'provider']);
       const consumerId = createCheckerTargetId(['test', 'consumer']);
-      const task: ExecutionTask = {
-        failPolicy: 'continue',
-        generation: 0,
-        id: taskId('execution:checker-build'),
+      const task = createTask('execution:checker-build', {
         issueTask: 'checker:build',
-        kind: 'task',
         label: 'checker:build',
-        order: 0,
-        resources: {},
         run: async () => ({
           issues: [],
           stats: {
@@ -1934,22 +1615,11 @@ describe('checker target snapshot projection', () => {
           },
           status: 'failed',
         }),
-      };
-      const recorder = createCheckRunRecorder({
-        command: 'limina check',
-        plannedTasks: [task],
-        rootDir: rootDirectory,
       });
 
-      await runExecutionTasks({
-        checkRunRecorder: recorder,
-        command: 'limina check',
-        preflight: createPreflight(rootDirectory),
-        rootDir: rootDirectory,
-        tasks: [task],
-      });
+      await execute([task], { record: true });
 
-      const snapshot = await readCheckIssueSnapshot(rootDirectory);
+      const snapshot = await readCheck();
       expect(snapshot?.run?.tasks).toHaveLength(1);
       expect(snapshot?.run?.tasks[0]?.id).toBe(task.id);
       expect(snapshot?.run?.tasks[0]?.checkItems?.[1]).toMatchObject({
@@ -1957,41 +1627,82 @@ describe('checker target snapshot projection', () => {
         id: consumerId,
         status: 'blocked',
       });
-    });
-  });
+    }),
+  );
+
+  it(
+    'emits a live flow node and records cachePublishDurationMs when analysis cache is enabled',
+    withRoot(async ({ execute, readCheck, rootDirectory }) => {
+      const config = withFixtureGovernanceRoot(
+        createConfig({ tasks: 4 }, rootDirectory),
+      );
+      const preflight = LiminaPreflightManager.forCliCheck({
+        analysisCache: true,
+        config,
+      });
+      const { chunks, flow } = createBufferedFlow(false);
+      const task = createTask('execution:noop', { label: 'graph:check' });
+
+      try {
+        await execute([task], { flow, preflight, record: true });
+        await flow.close();
+
+        const snapshot = await readCheck();
+        expect(snapshot?.run?.cachePublishDurationMs).toBeGreaterThanOrEqual(0);
+        expect(chunks.join('')).toMatch(
+          /\[pass\] publish analysis cache \((?:<\d+ms|\d+ms|\d+\.\d+s)\)/u,
+        );
+      } finally {
+        preflight.dispose();
+      }
+    }),
+  );
 });
 
 describe('execution task lifecycle guard', () => {
   it('accepts only the declared planned/running terminal transitions', () => {
-    expect(
-      transitionTask('planned', {
-        startedAt: '2026-07-14T00:00:00.000Z',
-        type: 'start',
-      }),
-    ).toBe('running');
-    expect(
-      transitionTask('running', {
-        completedAt: '2026-07-14T00:00:01.000Z',
-        durationMs: 1000,
-        type: 'pass',
-      }),
-    ).toBe('passed');
-    expect(
-      transitionTask('running', {
-        completedAt: '2026-07-14T00:00:01.000Z',
-        durationMs: 1000,
-        type: 'fail',
-      }),
-    ).toBe('failed');
-    expect(
-      transitionTask('planned', {
-        blockedBy: { id: taskId('provider'), label: 'provider' },
-        type: 'block',
-      }),
-    ).toBe('blocked');
-    expect(
-      transitionTask('planned', { reason: 'stop policy', type: 'skip' }),
-    ).toBe('skipped');
+    const validTransitions: [
+      TaskLifecycleState,
+      TaskLifecycleEvent,
+      TaskLifecycleState,
+    ][] = [
+      [
+        'planned',
+        { startedAt: '2026-07-14T00:00:00.000Z', type: 'start' },
+        'running',
+      ],
+      [
+        'running',
+        {
+          completedAt: '2026-07-14T00:00:01.000Z',
+          durationMs: 1000,
+          type: 'pass',
+        },
+        'passed',
+      ],
+      [
+        'running',
+        {
+          completedAt: '2026-07-14T00:00:01.000Z',
+          durationMs: 1000,
+          type: 'fail',
+        },
+        'failed',
+      ],
+      [
+        'planned',
+        {
+          blockedBy: { id: taskId('provider'), label: 'provider' },
+          type: 'block',
+        },
+        'blocked',
+      ],
+      ['planned', { reason: 'stop policy', type: 'skip' }, 'skipped'],
+    ];
+
+    for (const [from, event, expected] of validTransitions) {
+      expect(transitionTask(from, event)).toBe(expected);
+    }
   });
 
   it('rejects running to blocked and every terminal restart', () => {

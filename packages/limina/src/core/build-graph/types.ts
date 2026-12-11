@@ -29,6 +29,7 @@ import type { SourceConfigCandidate } from './auto-checker-types';
 import type {
   CheckerOwnershipPlan,
   LockedSemanticAuthority,
+  TypeConfigOwnershipState,
 } from './checker-ownership-types';
 import type {
   GeneratedKnipPackageConfig,
@@ -153,6 +154,7 @@ export type PreparedTsconfigGraph =
 
 export interface PrepareGeneratedTsconfigGraphOptions {
   coreAnalysisWork?: string;
+  retainCoreRelations?: boolean;
   precomputedCheckerSelection?: ObservedCheckerSelection;
   producerBuildReceipt?: ProducerBuildReceipt;
   artifactNamespace: LiminaArtifactNamespace;
@@ -171,6 +173,7 @@ export interface SourceProjectExecutionConfig {
 }
 
 export interface SourceProject {
+  analysisGeneration?: number;
   executionConfig?: SourceProjectExecutionConfig;
   outputProjections?: OutputProjectionReceipt[];
   typeInputProjections?: TypeInputProjectionReceipt[];
@@ -182,6 +185,7 @@ export interface SourceProject {
   context: CheckerProjectParseContext;
   dtsConfigPath: string;
   fileNames: string[];
+  frameworkPromotion?: TypeConfigOwnershipState['frameworkPromotion'];
   graphRules: string[];
   ownedFileNames: string[];
   outputConfigPath: string;
@@ -190,6 +194,7 @@ export interface SourceProject {
   packageRootDir: string;
   options: ts.CompilerOptions;
   references: Set<string>;
+  selectedDeclarationReferences?: Set<string>;
   sourceConfigReferences: readonly ts.ProjectReference[];
   readSvelteSourceConfig?: SvelteSemanticProject['readSourceConfig'];
   semanticAuthority: LockedSemanticAuthority;
@@ -231,6 +236,7 @@ export interface GovernedSourceUnit {
   declarationFileNames: string[];
   declarationReferences: Set<string>;
   frameworkCapabilities: FrameworkCapabilityDescriptor[];
+  frameworkPromotion?: TypeConfigOwnershipState['frameworkPromotion'];
   ownedFileNames: string[];
   packageRootDir: string;
   primaryCheckerName: ResolvedCheckerConfig['name'];
@@ -406,4 +412,16 @@ export interface AutoScope {
   entryConfigPath: string;
   frameworkEvidence: AutoFrameworkEvidence[];
   candidates: SourceConfigCandidate[];
+}
+
+export function hasGovernedSources(
+  generatedGraph: GeneratedTsconfigGraphResult | undefined,
+): generatedGraph is GeneratedTsconfigGraphResult {
+  return (
+    generatedGraph !== undefined &&
+    generatedGraph.governedSources instanceof Map &&
+    generatedGraph.governedSources
+      .values()
+      .some((governedSources) => governedSources.size > 0)
+  );
 }

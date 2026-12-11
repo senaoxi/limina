@@ -5,7 +5,6 @@ import { captureBoundedContext } from '../analysis-cache/bounded-context-capture
 import type { BoundedObservationPlan } from '../analysis-cache/bounded-observation-plan';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { retainContextExecutionInputs } from '../analysis-cache/execution-inputs';
-import { analysisHash } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { recordCacheHit } from '../analysis-cache/profile-decisions';
 import {
@@ -26,10 +25,15 @@ import { failedNativeDependencyContext } from './native-context-failure';
 import { nativeContextInputs } from './native-context-inputs';
 import { NativeDependencyContext } from './native-dependency-context';
 import {
+  nativeSourceTextVersion,
+  withNativeFingerprintRecords,
+} from './native-file-identity';
+import {
   NativeObservationAdapter,
   type NativeProgramObservationOptions,
 } from './native-observation-adapter';
 import { nativeObservationFailureKind } from './native-observation-failure';
+import { reserveProgram } from './program-budget';
 import type { CaptureNativeRuntimeModuleQuery } from './runtime-module-queries';
 
 type CollectedContext = TypeScriptSemanticDependencyContext & {
@@ -100,7 +104,13 @@ export function createNativeDependencyContext(
       return failedNativeDependencyContext(input, error);
     }
   });
-  const ids = input.queries?.ids;
+  const ids =
+    input.queries?.ids ??
+    (input.captureStagedOutput ? new Set<string>() : undefined);
+  const stagedFiles =
+    input.project.stagedOutputIdentity === undefined
+      ? undefined
+      : reads.stagedFiles();
   const record =
     ids &&
     cache &&
@@ -109,7 +119,8 @@ export function createNativeDependencyContext(
       context,
       cache,
       queryIds: ids,
-      discovery: reads.snapshot(),
+      discovery: reads.snapshot({ physicalOnly: input.captureStagedOutput }),
+      stagedFiles,
     });
   retainContextExecutionInputs(
     context.nativeEvidence,
@@ -117,6 +128,7 @@ export function createNativeDependencyContext(
     reads,
     ids &&
       cache && { cache, ids, environment: record?.environment.dependencies },
+    stagedFiles,
   );
   return context;
 }
@@ -127,17 +139,28 @@ function createProgramSyntaxReader(
   shouldCollectFileDependencyFacts: boolean,
 ): FileDependencyFactsReader | undefined {
   if (cache !== undefined) {
-    return (file: string, text: string, sourceFile?: ts.SourceFile) =>
-      cache.readFileSyntax(
+    return (file: string, text: string, sourceFile?: ts.SourceFile) => {
+      const project = input.project;
+      const hasPhysicalWitness =
+        input.queries !== undefined ||
+        (project.stagedOutputIdentity !== undefined &&
+          !project.virtualFiles?.has(file));
+      return cache.captureFileSyntax(
         file,
         text,
-        input.queries && input.project,
+        hasPhysicalWitness ? project : undefined,
         sourceFile,
       );
+    };
   }
   return shouldCollectFileDependencyFacts
     ? (file: string, text: string, sourceFile?: ts.SourceFile) =>
-        extractFileDependencyFacts(file, text, analysisHash(text), sourceFile)
+        extractFileDependencyFacts(
+          file,
+          text,
+          nativeSourceTextVersion(text, sourceFile),
+          sourceFile,
+        )
     : undefined;
 }
 
@@ -156,17 +179,35 @@ function observeProgram(
     });
     cache.recordProgram();
   }
-  const adapter = new NativeObservationAdapter({
-    ...input,
-    collectSyntaxParents:
-      cache !== undefined || shouldCollectFileDependencyFacts,
+  return withNativeFingerprintRecords(() => {
+    const budget = reserveProgram(
+      input.observationRootNames ?? input.project.fileNames,
+      input.project.virtualFiles,
+    );
+    try {
+      const adapter = new NativeObservationAdapter(
+        {
+          ...input,
+          collectSyntaxParents:
+            cache !== undefined || shouldCollectFileDependencyFacts,
+        },
+        undefined,
+        budget,
+      );
+      const context = new NativeDependencyContext(
+        input,
+        adapter,
+        createProgramSyntaxReader(
+          input,
+          cache,
+          shouldCollectFileDependencyFacts,
+        ),
+      );
+      return { adapter, context };
+    } finally {
+      budget?.release();
+    }
   });
-  const context = new NativeDependencyContext(
-    input,
-    adapter,
-    createProgramSyntaxReader(input, cache, shouldCollectFileDependencyFacts),
-  );
-  return { adapter, context };
 }
 
 function observeChangedImporters(

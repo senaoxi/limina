@@ -262,7 +262,7 @@ function createWorkspaceReferenceContext(options: {
   projectsByPath: Map<string, ProjectInfo>;
   workspaceLookup: WorkspaceLookupIndex;
 }): WorkspaceReferenceContext | null {
-  if (!isDtsProjectConfig(options.project.configPath)) {
+  if (!isDtsProjectConfig(options.project.configPath, options.config.rootDir)) {
     return null;
   }
 

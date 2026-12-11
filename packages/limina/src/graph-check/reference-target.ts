@@ -1,6 +1,8 @@
 import {
   findTargetProject,
   formatImportRecordLocation,
+  type ImportRecord,
+  type ProjectInfo,
   shouldResolveThroughGraph,
 } from '#core/import-graph/context';
 import { toRelativePath } from '#utils/path';
@@ -8,19 +10,43 @@ import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { isDeclarationFile as isDeclarationFileFamily } from '../core/import-graph/declaration-classifier';
 import { isAddBuildArtifactImportProblem } from './artifact-import-findings';
 import {
+  createGraphImportEvidence,
   createGraphImportFact,
+  createGraphImportLocation,
   getProjectCheckerName,
+  GRAPH_CHECK_DEFAULT_REASON,
 } from './finding-utilities';
 import type { GraphTargetUnreachableFinding } from './findings';
 import { getPreferredGeneratedTargetProjectPath } from './generated-project-paths';
 import { addDeniedReferenceImportProblem } from './import-access-denied';
 import type { ImportTargetOptions } from './import-target-types';
 import { addUnmappedWorkspaceImportProblem } from './outside-graph-findings';
-import { addExpectedReference } from './reference-expectations';
+import type {
+  ExpectedReferencesByProjectPath,
+  ReferenceExpectation,
+} from './reference-types';
 import { getDeniedRefRule as getDeniedReferenceRule } from './rules';
 
-const GRAPH_CHECK_DEFAULT_REASON =
-  'Graph check found architecture, dependency, resolver, or config violations.';
+function addExpectedReference(options: {
+  expectedReferencesByProjectPath: ExpectedReferencesByProjectPath;
+  importRecord: ImportRecord;
+  project: ProjectInfo;
+  targetProjectPath: string;
+}): void {
+  const expectedReferences =
+    options.expectedReferencesByProjectPath.get(options.project.configPath) ??
+    new Map<string, ReferenceExpectation>();
+  options.expectedReferencesByProjectPath.set(
+    options.project.configPath,
+    expectedReferences,
+  );
+  const expectation = expectedReferences.get(options.targetProjectPath) ?? {
+    importRecords: [],
+    targetProjectPath: options.targetProjectPath,
+  };
+  expectation.importRecords.push(options.importRecord);
+  expectedReferences.set(options.targetProjectPath, expectation);
+}
 
 type ReferenceTargetOptions = ImportTargetOptions;
 
@@ -128,15 +154,7 @@ function addUnreachableTargetFinding(options: ExpectedTargetOptions): void {
     ),
     code: LIMINA_CHECK_ISSUE_CODES.graphTargetUnreachable,
     evidence: [
-      {
-        label: 'import',
-        lines: [
-          `file: ${options.importRecord.filePath}`,
-          `line: ${options.importRecord.line}`,
-          `kind: ${options.importRecord.kind}`,
-        ],
-        value: options.importRecord.specifier,
-      },
+      createGraphImportEvidence(options.importRecord),
       { label: 'expected graph project', value: options.targetProjectPath },
     ],
     facts: {
@@ -146,11 +164,7 @@ function addUnreachableTargetFinding(options: ExpectedTargetOptions): void {
     },
     filePath: options.importRecord.filePath,
     locations: [
-      {
-        filePath: options.importRecord.filePath,
-        label: 'import',
-        line: options.importRecord.line,
-      },
+      createGraphImportLocation(options.importRecord),
       { filePath: options.project.configPath, label: 'importing project' },
       {
         filePath: options.targetProjectPath,

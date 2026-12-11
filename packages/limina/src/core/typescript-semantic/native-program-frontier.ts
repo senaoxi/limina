@@ -12,6 +12,7 @@ import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { deriveCompilerCoverage } from './compiler-coverage';
 import { nativeCompilerPathPolicy } from './compiler-path-key';
 import type { TypeScriptSemanticProject } from './contracts';
+import { nativeCoverageMemo } from './native-coverage-memo';
 import { NativeIdentityObservations } from './native-identity-observations';
 
 export interface NativeSourceAttempt {
@@ -25,10 +26,11 @@ export interface NativeSourceAttempt {
  * reference outputs or support importers bypass Source Config Coverage.
  */
 export class NativeProgramFrontier {
-  readonly #roots: Set<string>;
   readonly #observations = new Map<string, NativeSourceAttempt>();
   readonly #attempts = new Map<string, NativeSourceAttempt>();
+  readonly #coverageMemo: ReturnType<typeof nativeCoverageMemo>;
   readonly fileKey: (file: string) => string;
+  readonly isProjectRoot: (file: string) => boolean;
   readonly identities: NativeIdentityObservations;
   readonly configId: string;
   readonly index: SourceConfigCoverageIndex;
@@ -41,16 +43,18 @@ export class NativeProgramFrontier {
     validation?: TypeScriptSemanticProject['declarationContextValidation'],
     fileKey: (file: string) => string = nativeCompilerPathPolicy().key,
   ) {
-    this.identities = new NativeIdentityObservations(index.inputVersion);
+    const coverageMemo = nativeCoverageMemo(index, fileKey);
+    this.#coverageMemo = coverageMemo;
+    this.identities = new NativeIdentityObservations(
+      index.inputVersion,
+      coverageMemo?.publish.bind(coverageMemo),
+    );
     this.configId = configId;
     this.index = index;
     this.validation = validation;
     this.fileKey = fileKey;
-    this.#roots = new Set(roots.map(fileKey));
-  }
-
-  isProjectRoot(file: string): boolean {
-    return this.#roots.has(this.fileKey(file));
+    const rootKeys = new Set(roots.map(fileKey));
+    this.isProjectRoot = (file) => rootKeys.has(fileKey(file));
   }
 
   inspect(fileName: string): NativeSourceAttempt {
@@ -58,7 +62,10 @@ export class NativeProgramFrontier {
     const prior = this.#observations.get(path);
     if (prior !== undefined) return prior;
     const file = this.identities.read(path);
-    const coverage = deriveCompilerCoverage(this.index, file, this.fileKey);
+    const coverage =
+      this.#coverageMemo === undefined
+        ? deriveCompilerCoverage(this.index, file, this.fileKey)
+        : this.#coverageMemo.get(file);
     const observation = {
       file,
       coverage,

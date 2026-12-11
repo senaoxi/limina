@@ -1,4 +1,5 @@
 import { AstroSemanticContextManager } from '../astro-semantic/context';
+import { prewarmAstroRuntimeQueries } from '../astro-semantic/prewarm';
 import { SvelteSemanticContextManager } from '../svelte-semantic/context';
 import { VueSemanticContextManager } from '../vue-semantic/context';
 import { createVueDependencyObserver } from '../vue-semantic/dependency-observer';
@@ -65,6 +66,28 @@ export function createImportAnalysisContext(
       });
       return discoverSupplementalTarget(request);
     },
+    observeSvelteNativeComponentRequests: (project) =>
+      svelte.manager.acquire(project).observeNativeComponentRequests(),
+    prewarmSvelteComponents: ({ fileNames, project }) => {
+      try {
+        svelte.manager.acquire(project).prewarmComponents(fileNames);
+      } catch {
+        // Defer toolchain acquisition failures to prepareCheckerSemanticDependencies
+        // so each file reports the classified semantic failure stage.
+      }
+    },
+    prewarmAstroRuntimeQueries: (request) =>
+      prewarmAstroRuntimeQueries({ ...request, manager: astro.manager }),
+    replayAstroProgramReads: (
+      project,
+      rootFiles,
+      callerDefaultLibraryDirectory,
+    ) =>
+      astro.manager.replayProgramReads(
+        project,
+        rootFiles,
+        callerDefaultLibraryDirectory,
+      ),
     clearOxcResolverCaches: () => clearOxcResolverCaches(caches),
     collectImportsFromFile: source.collectImportsFromFile,
     dispose: () => {

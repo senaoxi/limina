@@ -4,22 +4,37 @@ import {
   readAnalysisFileDigest,
   readAnalysisInput,
 } from '#utils/analysis-input';
+import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  hasActivePathBindingReplay,
+  PathBindingReplay,
+} from '#utils/path-binding';
+import { readReplayStat } from '#utils/physical-file-identity';
+import path from 'pathe';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { svelteSourceMembership } from '../../checker/svelte-source-membership';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import type {
+  FrameworkCapabilityDescriptor,
   GovernedSourceUnit,
   PreparedTsconfigGraph,
   SourceProject,
 } from '../build-graph/types';
+import type { ImportRecord } from '../import-analysis/records';
 import type { ImportAnalysisContext } from '../import-analysis/types';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
-import { observeNativeHostInputs } from '../typescript-semantic/native-host-inputs';
+import {
+  observeNativeHostInputs,
+  observePhysicalTypeScriptReads,
+} from '../typescript-semantic/native-host-inputs';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
-import { EpochInputs } from './epoch-inputs';
+import {
+  EpochInputs,
+  preparePhysicalTypeScriptContentObservation,
+} from './epoch-inputs';
 import {
   collectFrameworkConfigInputs,
   type FrameworkConfigLoads,
@@ -30,6 +45,12 @@ import {
   readFrameworkTools,
 } from './framework-tools';
 import type { NativeAnalysisCache } from './native-cache';
+import {
+  DirectoryChildrenReplay,
+  hasActiveDirectoryChildrenReplay,
+} from './negative-probe';
+
+const defaultTypeScriptFileExists = ts.sys.fileExists;
 
 interface QualifiedTools {
   tools: FrameworkTools;
@@ -56,26 +77,45 @@ interface FrameworkInput {
   project: SourceProject;
   analysis: ImportAnalysisContext;
 }
-function readContent(file: string): void {
-  readAnalysisInput(file, () => ts.sys.readFile(file), 'typescript-content');
+interface StampedContentMemoEntry {
+  readonly configStamp: string;
+  observe(): void;
 }
-function resolveRecord(
-  input: FrameworkInput,
-  record: { specifier: string; filePath: string },
+const stampedContentMemos = new WeakMap<
+  EpochInputs,
+  Map<string, StampedContentMemoEntry>
+>();
+
+function contentMemoForEpoch(
+  epoch: EpochInputs | undefined,
+): Map<string, StampedContentMemoEntry> | undefined {
+  if (epoch === undefined) return undefined;
+  let memo = stampedContentMemos.get(epoch);
+  if (memo === undefined) {
+    memo = new Map();
+    stampedContentMemos.set(epoch, memo);
+  }
+  return memo;
+}
+
+function readContent(
+  file: string,
+  memo?: Map<string, StampedContentMemoEntry>,
 ): void {
-  const execution = input.project.executionConfig;
-  ts.resolveModuleName(
-    record.specifier,
-    record.filePath,
-    execution?.options ?? input.project.options,
-    withVirtualResolutionFiles(
-      observedResolutionHost(
-        ts,
-        execution?.configPath ?? input.project.configPath,
-      ),
-      execution?.virtualFiles ?? input.project.virtualFiles,
-    ),
-  );
+  const before = configFileStamp(file);
+  const cached = before === undefined ? undefined : memo?.get(file);
+  if (cached !== undefined && cached.configStamp === before) {
+    cached.observe();
+    return;
+  }
+  const observation = preparePhysicalTypeScriptContentObservation(file, before);
+  observation.observe();
+  if (memo !== undefined && observation.configStamp !== undefined) {
+    memo.set(file, {
+      configStamp: observation.configStamp,
+      observe: observation.observe,
+    });
+  }
 }
 function isFrameworkComponent(file: string): boolean {
   return /\.(?:svelte|astro)$/u.test(file);
@@ -85,15 +125,21 @@ function collectFrameworkImports(
   input: FrameworkInput,
   file: string,
   ownedFiles: ReadonlySet<string>,
+  observeImport: (record: ImportRecord) => void,
+  alreadyRead: ReadonlySet<string>,
+  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
 ): string[] {
   const execution = input.project.executionConfig;
   const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
-  if (!virtualFiles?.has(file)) readContent(file);
+  if (!virtualFiles?.has(file) && !alreadyRead.has(file))
+    readContent(file, contentMemo);
   if (!isFrameworkComponent(file)) return [];
   if (
     input.cache !== undefined &&
     !virtualFiles?.has(file) &&
-    ts.sys.fileExists(file)
+    (ts.sys.fileExists === defaultTypeScriptFileExists
+      ? (readReplayStat(file)?.isFile() ?? false)
+      : ts.sys.fileExists(file))
   ) {
     const { inputs } = input.cache;
     if (ownedFiles.has(file))
@@ -114,13 +160,16 @@ function collectFrameworkImports(
   });
   if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
   return preparation.facts.flatMap((fact) => {
-    resolveRecord(input, fact.importRecord);
+    observeImport(fact.importRecord);
     return fact.target === null ? [] : [fact.target.resolvedFileName];
   });
 }
 function collectFrameworkClosure(
   input: FrameworkInput,
   roots: Set<string>,
+  observeImport: (record: ImportRecord) => void,
+  alreadyRead: ReadonlySet<string>,
+  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
 ): void {
   const pending = [...roots];
   const ownedFiles = new Set(input.source.ownedFileNames);
@@ -129,7 +178,14 @@ function collectFrameworkClosure(
     const file = pending.shift()!;
     if (visited.has(file)) continue;
     visited.add(file);
-    const targets = collectFrameworkImports(input, file, ownedFiles);
+    const targets = collectFrameworkImports(
+      input,
+      file,
+      ownedFiles,
+      observeImport,
+      alreadyRead,
+      contentMemo,
+    );
     addRoots(roots, targets);
     pending.push(...targets);
   }
@@ -137,19 +193,71 @@ function collectFrameworkClosure(
 function collectConsumption(
   input: FrameworkInput,
   result: Pick<ReferenceGraphFacts, 'dependencies' | 'observations'>,
+  alreadyRead: ReadonlySet<string>,
+  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
 ): void {
+  const execution = input.project.executionConfig;
+  const options = execution?.options ?? input.project.options;
+  const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
+  const resolverConfigPath = execution?.configPath ?? input.project.configPath;
+  let resolutionHost: ts.ModuleResolutionHost | undefined;
+  let resolutionCache: ts.ModuleResolutionCache | undefined;
+  const seenImports = new Set<string>();
+  const observeImport = (record: ImportRecord) => {
+    const importKey = `${record.filePath}\0${record.specifier}`;
+    if (seenImports.has(importKey)) return;
+    seenImports.add(importKey);
+    if (resolutionHost === undefined) {
+      resolutionHost = withVirtualResolutionFiles(
+        observedResolutionHost(ts, resolverConfigPath),
+        virtualFiles,
+      );
+      resolutionCache = ts.createModuleResolutionCache(
+        path.dirname(resolverConfigPath),
+        (fileName) =>
+          ts.sys.useCaseSensitiveFileNames ? fileName : fileName.toLowerCase(),
+        options,
+      );
+    }
+    ts.resolveModuleName(
+      record.specifier,
+      record.filePath,
+      options,
+      resolutionHost,
+      resolutionCache,
+    );
+  };
   const roots = new Set([
     ...input.project.fileNames,
     ...result.dependencies.map((dependency) => dependency.resolvedFilePath),
   ]);
   for (const entry of [...result.dependencies, ...result.observations])
-    if ('importRecord' in entry) resolveRecord(input, entry.importRecord);
-  collectFrameworkClosure(input, roots);
-  const execution = input.project.executionConfig;
-  const options = execution?.options ?? input.project.options;
-  const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
+    if ('importRecord' in entry) observeImport(entry.importRecord);
+  collectFrameworkClosure(
+    input,
+    roots,
+    observeImport,
+    alreadyRead,
+    contentMemo,
+  );
+  const nonFrameworkRoots = [...roots].filter(
+    (file) => !/\.(?:svelte|astro|vue)$/u.test(file),
+  );
+  if (
+    (virtualFiles === undefined || virtualFiles.size === 0) &&
+    input.source.semanticAuthority.family === 'astro' &&
+    input.source.astroSemanticProject !== undefined &&
+    input.analysis.replayAstroProgramReads?.(
+      input.source.astroSemanticProject,
+      nonFrameworkRoots,
+      path.dirname(ts.getDefaultLibFilePath(options)),
+    )
+  ) {
+    return;
+  }
   const physicalHost = ts.createCompilerHost(options, true);
-  observeNativeHostInputs(physicalHost);
+  observeNativeHostInputs(physicalHost, true);
+  observePhysicalTypeScriptReads(physicalHost, virtualFiles);
   const host = withVirtualResolutionFiles(physicalHost, virtualFiles);
   const original = host.getSourceFile.bind(host);
   host.getSourceFile = (...arguments_) => {
@@ -168,9 +276,7 @@ function collectConsumption(
   });
   // Input-only Program: no Native facts, project references or execution targets are produced.
   const request = {
-    rootNames: [...roots].filter(
-      (file) => !/\.(?:svelte|astro|vue)$/u.test(file),
-    ),
+    rootNames: nonFrameworkRoots,
     options,
     host,
   };
@@ -181,14 +287,25 @@ function collectConsumption(
     scope,
   );
 }
-function frameworkCapability(source: GovernedSourceUnit) {
+function frameworkCapability(
+  source: GovernedSourceUnit,
+): FrameworkCapabilityDescriptor | undefined {
   const [capability] = source.frameworkCapabilities;
+  if (capability === undefined || source.frameworkCapabilities.length !== 1)
+    return undefined;
+  const promotedChecker = source.frameworkPromotion?.checker;
+  if (
+    (promotedChecker === 'svelte-check' && capability.family === 'svelte') ||
+    (promotedChecker === 'astro' && capability.family === 'astro')
+  )
+    return capability.packageRootDir === source.packageRootDir
+      ? capability
+      : undefined;
   const projectRoot =
     source.astroSemanticProject?.seed.packageRootDir ??
     source.svelteSemanticProject?.packageRootDir;
-  return source.frameworkCapabilities.length === 1 &&
-    capability?.packageRootDir === projectRoot &&
-    capability?.family === source.semanticAuthority.family
+  return capability.packageRootDir === projectRoot &&
+    capability.family === source.semanticAuthority.family
     ? capability
     : undefined;
 }
@@ -240,26 +357,42 @@ export function collectFrameworkExecutionInputs<
   if (input.source.frameworkCapabilities.length === 0) return collect();
   const inputs = new EpochInputs();
   const tools = collectToolInputs(input);
+  const contentMemo = contentMemoForEpoch(input.cache?.epoch);
   let failure: Error | undefined;
-  const collection = inputs.collect(() => {
-    tools?.inputs?.publish();
-    for (const file of input.project.fileNames) readContent(file);
-    const result = collect();
-    try {
-      if (input.source.semanticAuthority.family === 'svelte') {
-        const membership = svelteSourceMembership(input.project.options);
-        if (membership === undefined)
-          throw new Error(
-            `Svelte source root observations are unavailable: ${input.project.configPath}`,
-          );
-        inputs.run(() => observeAnalysisRead(membership));
+  const runCollect = () =>
+    inputs.collect(() => {
+      tools?.inputs?.publish();
+      const alreadyRead = new Set<string>();
+      for (const file of input.project.fileNames) {
+        readContent(file, contentMemo);
+        alreadyRead.add(file);
       }
-      collectConsumption(input, result);
-    } catch (error) {
-      failure = asError(error);
-    }
-    return result;
-  });
+      const result = collect();
+      try {
+        if (input.source.semanticAuthority.family === 'svelte') {
+          const membership = svelteSourceMembership(input.project.options);
+          if (membership === undefined)
+            throw new Error(
+              `Svelte source root observations are unavailable: ${input.project.configPath}`,
+            );
+          inputs.run(() => observeAnalysisRead(membership));
+        }
+        collectConsumption(input, result, alreadyRead, contentMemo);
+      } catch (error) {
+        failure = asError(error);
+      }
+      return result;
+    });
+  const runWithBindings = () =>
+    hasActivePathBindingReplay(true)
+      ? runCollect()
+      : new PathBindingReplay({
+          reuseLeafBindings: true,
+          reuseAbsentListings: true,
+        }).run(runCollect);
+  const collection = hasActiveDirectoryChildrenReplay()
+    ? runWithBindings()
+    : new DirectoryChildrenReplay().run(runWithBindings);
   scopes.set(input.source, failure ?? inputs);
   return collection;
 }

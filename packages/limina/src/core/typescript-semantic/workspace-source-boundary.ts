@@ -1,14 +1,17 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
-import { existsSync, realpathSync } from 'node:fs';
+import { resolvePhysicalPath } from '#utils/physical-file-identity';
+import { createHash } from 'node:crypto';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import { nativeFingerprint } from './native-file-identity';
 
 function getRealPath(fileName: string): string {
-  return normalizeAbsolutePath(
-    existsSync(fileName) ? realpathSync.native(fileName) : fileName,
-  );
+  try {
+    return resolvePhysicalPath(fileName);
+  } catch {
+    return normalizeAbsolutePath(fileName);
+  }
 }
 
 function getPathIdentities(fileName: string): string[] {
@@ -49,21 +52,42 @@ export function createWorkspaceSourceBoundary(
   return {
     sourceConfigCoverage,
     governance,
-    identity: JSON.stringify({
-      adapterVersion: 'workspace-source-boundary-v2',
-      coverage: coverageIdentity(sourceConfigCoverage),
-      membership: sortedIdentities.map((file) => [
-        file,
-        governance?.membership.get(file) ?? [],
-      ]),
-      fileNames: sortedIdentities,
-    }),
+    identity: computeBoundaryIdentity(
+      sortedIdentities,
+      governance,
+      sourceConfigCoverage,
+    ),
     has(fileName: string): boolean {
       return getCachedPathIdentities(fileName).some((identity) =>
         identities.has(identity),
       );
     },
   };
+}
+
+function computeBoundaryIdentity(
+  sortedIdentities: readonly string[],
+  governance: WorkspaceSourceBoundary['governance'],
+  sourceConfigCoverage: SourceConfigCoverageIndex | undefined,
+): string {
+  const hash = createHash('sha256');
+  hash.update('workspace-source-boundary-v3\0');
+  const coverage = coverageIdentity(sourceConfigCoverage);
+  hash.update(coverage === null ? '\0' : `1:${coverage}\0`);
+  for (const file of sortedIdentities) {
+    hash.update(`${file.length}:${file}\0`);
+    const owners = governance?.membership.get(file);
+    if (owners !== undefined && owners.length > 0) {
+      hash.update(`${owners.length}:`);
+      for (const owner of owners) {
+        hash.update(`${owner.length}:${owner},`);
+      }
+    } else {
+      hash.update('0:');
+    }
+    hash.update('\n');
+  }
+  return `workspace-source-boundary-v3:${hash.digest('hex')}`;
 }
 
 function coverageIdentity(index: SourceConfigCoverageIndex | undefined) {

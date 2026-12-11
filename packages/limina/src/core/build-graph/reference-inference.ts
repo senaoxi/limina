@@ -2,7 +2,6 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import {
   createProjectDependencyCaches,
   type ProjectDependencyCaches,
-  withProjectDependencyReplay,
 } from '../project-dependencies/runner';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic';
 import { withVueDeclarationLoading } from '../vue-semantic/loading-identity';
@@ -78,11 +77,8 @@ export function createReferenceInference(options: {
     })),
   );
   const dtsProjectsBySourcePath = createDtsProjectsBySourcePath(ownerProjects);
-  const buildCheckerByConfigPath = new Map(
-    ownerGovernedSources.map((unit) => [
-      unit.configPath,
-      unit.primaryCheckerName,
-    ]),
+  const ownerSourceByConfigPath = new Map(
+    ownerGovernedSources.map((unit) => [unit.configPath, unit]),
   );
   const workspaceFileNames = [
     ...ownerProjects.flatMap((project) => project.fileNames),
@@ -138,8 +134,7 @@ export function createReferenceInference(options: {
         config: options.config,
         coverage: caches.sourceConfigCoverage,
         units: contextProjects.values().map((project) => project.configPath),
-        inRegion: (path) =>
-          options.activatedRegions.isInsideActivatedRegion(path),
+        inRegion: (path) => options.activatedRegions.isSourceConfigPath(path),
       });
     const context: ReferenceImportContext = {
       svelteConsumerView: options.svelteConsumerView,
@@ -162,17 +157,14 @@ export function createReferenceInference(options: {
         caches.sourceConfigCoverage,
       ),
     };
-    withProjectDependencyReplay(caches, () => {
-      processReferenceImports({ context, governedSources, projects });
-      context.analysis = undefined;
-      processFrameworkSourceReferences({
-        buildCheckerByConfigPath,
-        context,
-        governedSources,
-        primaryProjectsByConfigPath: new Map(
-          primaryProjects.map((project) => [project.configPath, project]),
-        ),
-      });
+    processReferenceImports({ context, governedSources, projects });
+    processFrameworkSourceReferences({
+      ownerSourceByConfigPath,
+      context,
+      governedSources,
+      primaryProjectsByConfigPath: new Map(
+        primaryProjects.map((project) => [project.configPath, project]),
+      ),
     });
     return {
       analysis,

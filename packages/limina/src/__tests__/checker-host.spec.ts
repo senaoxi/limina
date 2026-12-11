@@ -24,9 +24,58 @@ import {
 } from '../typecheck/targets';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 
-function createSleepTarget(sleepMs: number, name: string): TypecheckTarget {
+const processHostSourceUrl = new URL(
+  '../typecheck/process-host.ts',
+  import.meta.url,
+).href;
+const tsxLoaderUrl = pathToFileURL(
+  createRequire(import.meta.url).resolve('tsx'),
+).href;
+const directoryCleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  delete process.env.LIMINA_CHECKER_HOST;
+  await disposeCheckerProcessHostForTesting();
+  await Promise.all(directoryCleanups.splice(0).map((cleanup) => cleanup()));
+});
+
+async function createTemporaryDirectory(prefix: string): Promise<string> {
+  const rootDirectory = await mkdtemp(path.join(tmpdir(), prefix));
+  directoryCleanups.push(() =>
+    rm(rootDirectory, { force: true, recursive: true }),
+  );
+  return rootDirectory;
+}
+
+function createTsxDriverArguments(driver: string): string[] {
+  return ['--import', tsxLoaderUrl, '--input-type=module', '-e', driver];
+}
+
+function spawnTsxParent(driver: string, environment?: NodeJS.ProcessEnv) {
+  const parent = spawn(process.execPath, createTsxDriverArguments(driver), {
+    stdio: 'ignore',
+    ...(environment !== undefined && { env: environment }),
+  });
+  const closed = new Promise<void>((resolve) => {
+    parent.once('close', () => resolve());
+  });
+  const stopParent = async () => {
+    if (parent.exitCode === null && parent.signalCode === null) {
+      parent.kill('SIGKILL');
+    }
+    await closed;
+  };
+  return { closed, parent, stopParent };
+}
+
+async function writeText(filePath: string, text: string): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, text);
+}
+
+function createScriptTarget(name: string, script: string): TypecheckTarget {
   return {
-    args: ['-e', `setTimeout(() => process.exit(0), ${sleepMs});`],
+    args: ['-e', script],
     command: process.execPath,
     configPath: `/virtual/${name}/tsconfig.json`,
     cwd: process.cwd(),
@@ -34,11 +83,18 @@ function createSleepTarget(sleepMs: number, name: string): TypecheckTarget {
   };
 }
 
-function createPoolConfig(): ResolvedLiminaConfig {
+function createSleepTarget(sleepMs: number, name: string): TypecheckTarget {
+  return createScriptTarget(
+    name,
+    `setTimeout(() => process.exit(0), ${sleepMs});`,
+  );
+}
+
+function createPoolConfig(checkerBuild = 2): ResolvedLiminaConfig {
   return withFixtureGovernanceRoot({
+    concurrency: { checkerBuild },
     configPath: '/virtual/limina.config.mjs',
     rootDir: '/virtual',
-    concurrency: { checkerBuild: 2 },
   });
 }
 
@@ -46,7 +102,6 @@ function blockMainThread(durationMs: number): void {
   const blocker = new Int32Array(
     new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
   );
-
   // Block this event loop without burning a CPU core, so the checker host and
   // its child processes remain schedulable on constrained CI runners.
   Atomics.wait(blocker, 0, 0, durationMs);
@@ -58,11 +113,16 @@ async function waitForMacrotasks(durationMs: number): Promise<void> {
   });
 }
 
-async function waitForFile(filePath: string): Promise<void> {
+async function waitUntil(isReady: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (existsSync(filePath)) return;
+    if (isReady()) return;
     await waitForMacrotasks(20);
   }
+}
+
+async function waitForFile(filePath: string): Promise<void> {
+  await waitUntil(() => existsSync(filePath));
+  if (existsSync(filePath)) return;
   throw new Error(`Timed out waiting for ${filePath}.`);
 }
 
@@ -88,137 +148,144 @@ function isProcessExecuting(pid: number): boolean {
   return state.status === 0 && !state.stdout.trimStart().startsWith('Z');
 }
 
-afterEach(async () => {
-  delete process.env.LIMINA_CHECKER_HOST;
-  await disposeCheckerProcessHostForTesting();
-});
+function forceKillProcessGroup(groupLeaderPid: number): void {
+  try {
+    process.kill(-groupLeaderPid, 'SIGKILL');
+  } catch {
+    // already exited
+  }
+}
+
+function sortLexically(values: readonly string[]): string[] {
+  return [...values].sort(
+    (left, right) => Number(left > right) - Number(left < right),
+  );
+}
+
+async function runProtocolProbe(entryScript: string) {
+  const onDegraded = vi.fn();
+  const result = await runCheckerHostProtocolProbeForTesting({
+    entry: { args: ['-e', entryScript], command: process.execPath },
+    onDegraded,
+    spec: {
+      args: ['-e', 'process.exit(7)'],
+      command: process.execPath,
+      cwd: process.cwd(),
+      env: process.env,
+      shell: false,
+      stdio: 'ignore',
+    },
+  });
+  return { onDegraded, result };
+}
 
 describe('createDefaultRunner duration measurement', () => {
   it('executes the package sibling host bundle instead of consumer cwd candidates', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-host-authority-'),
+    const rootDirectory = await createTemporaryDirectory(
+      'limina-host-authority-',
     );
     const packageDirectory = path.join(rootDirectory, 'node_modules/limina');
     const consumerDirectory = path.join(rootDirectory, 'consumer');
     const safeMarker = path.join(rootDirectory, 'safe-marker');
     const unsafeMarker = path.join(rootDirectory, 'unsafe-marker');
+    const unsafeSource =
+      "import { writeFileSync } from 'node:fs'; writeFileSync(process.env.UNSAFE_MARKER, 'unsafe');\n";
 
-    try {
-      await mkdir(path.join(packageDirectory, 'dist/typecheck'), {
-        recursive: true,
-      });
-      await mkdir(path.join(consumerDirectory, 'src/typecheck'), {
-        recursive: true,
-      });
-      await mkdir(path.join(consumerDirectory, 'dist'), { recursive: true });
-      await writeFile(
+    await Promise.all([
+      mkdir(path.join(packageDirectory, 'dist/typecheck'), { recursive: true }),
+      writeText(
         path.join(packageDirectory, 'dist/checker-host-process.js'),
         "import { writeFileSync } from 'node:fs'; writeFileSync(process.env.SAFE_MARKER, 'safe');\n",
-      );
-      const unsafeSource =
-        "import { writeFileSync } from 'node:fs'; writeFileSync(process.env.UNSAFE_MARKER, 'unsafe');\n";
-
-      await writeFile(
+      ),
+      writeText(
         path.join(consumerDirectory, 'src/typecheck/host-process.ts'),
         unsafeSource,
-      );
-      await writeFile(
+      ),
+      writeText(
         path.join(consumerDirectory, 'dist/checker-host-process.js'),
         unsafeSource,
-      );
+      ),
+    ]);
 
-      const entry = resolveCheckerHostEntryForTesting(
-        pathToFileURL(
-          path.join(packageDirectory, 'dist/typecheck/process-host.js'),
-        ).href,
-      );
-
-      expect(entry).toBeDefined();
-      const result = spawnSync(entry!.command, entry!.args, {
-        cwd: consumerDirectory,
-        env: {
-          ...process.env,
-          SAFE_MARKER: safeMarker,
-          UNSAFE_MARKER: unsafeMarker,
-        },
-      });
-
-      expect(result.status).toBe(0);
-      await expect(readFile(safeMarker, 'utf8')).resolves.toBe('safe');
-      expect(existsSync(unsafeMarker)).toBe(false);
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    const entry = resolveCheckerHostEntryForTesting(
+      pathToFileURL(
+        path.join(packageDirectory, 'dist/typecheck/process-host.js'),
+      ).href,
+    );
+    expect(entry).toBeDefined();
+    const result = spawnSync(entry!.command, entry!.args, {
+      cwd: consumerDirectory,
+      env: {
+        ...process.env,
+        SAFE_MARKER: safeMarker,
+        UNSAFE_MARKER: unsafeMarker,
+      },
+    });
+    expect(result.status).toBe(0);
+    await expect(readFile(safeMarker, 'utf8')).resolves.toBe('safe');
+    expect(existsSync(unsafeMarker)).toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')(
     'separates independent command timing from the full blocked-main lifetime',
     async () => {
-      const root = await mkdtemp(path.join(tmpdir(), 'limina-host-timing-'));
-      const release = path.join(root, 'release');
+      const rootDirectory = await createTemporaryDirectory(
+        'limina-host-timing-',
+      );
+      const release = path.join(rootDirectory, 'release');
       const runner = createDefaultRunner({ stdio: 'ignore' });
-      const target = (name: string, sleepMs: number): TypecheckTarget => ({
-        ...createSleepTarget(sleepMs, name),
-        args: [
-          '-e',
-          `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(path.join(root, name))}, 'started'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) { clearInterval(timer); setTimeout(() => {}, ${sleepMs}); } }, 5);`,
-        ],
-      });
-      try {
-        const short = Promise.resolve(runner(target('short', 150)));
-        const long = Promise.resolve(runner(target('long', 600)));
-        await Promise.all(
-          ['short', 'long'].map((name) => waitForFile(path.join(root, name))),
+      const target = (name: string, sleepMs: number) =>
+        createScriptTarget(
+          name,
+          `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(path.join(rootDirectory, name))}, 'started'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) { clearInterval(timer); setTimeout(() => {}, ${sleepMs}); } }, 5);`,
         );
-        await writeFile(release, 'go');
-        blockMainThread(1500);
-        const [shortResult, longResult] = await Promise.all([short, long]);
-        expect(shortResult.status).toBe(0);
-        expect(longResult.status).toBe(0);
-        expect(
-          longResult.commandDurationMs! - shortResult.commandDurationMs!,
-        ).toBeGreaterThan(225);
-        expect(shortResult.durationMs).toBeGreaterThanOrEqual(1500);
-        expect(longResult.durationMs).toBeGreaterThanOrEqual(1500);
-        expect(shortResult.durationMs!).toBeGreaterThan(
-          shortResult.commandDurationMs!,
-        );
-      } finally {
-        await disposeCheckerProcessHostForTesting();
-        await rm(root, { recursive: true, force: true });
-      }
+      const short = Promise.resolve(runner(target('short', 150)));
+      const long = Promise.resolve(runner(target('long', 600)));
+      await Promise.all(
+        ['short', 'long'].map((name) =>
+          waitForFile(path.join(rootDirectory, name)),
+        ),
+      );
+      await writeFile(release, 'go');
+      blockMainThread(1500);
+      const [shortResult, longResult] = await Promise.all([short, long]);
+      expect(shortResult.status).toBe(0);
+      expect(longResult.status).toBe(0);
+      expect(
+        longResult.commandDurationMs! - shortResult.commandDurationMs!,
+      ).toBeGreaterThan(225);
+      expect(shortResult.durationMs).toBeGreaterThanOrEqual(1500);
+      expect(longResult.durationMs).toBeGreaterThanOrEqual(1500);
+      expect(shortResult.durationMs!).toBeGreaterThan(
+        shortResult.commandDurationMs!,
+      );
     },
   );
 
   it.each([undefined, 'off'])(
     'preserves inherited stdin with host mode %s',
     (hostMode) => {
-      const source = new URL('../typecheck/process-host.ts', import.meta.url)
-        .href;
-      const loader = pathToFileURL(
-        createRequire(import.meta.url).resolve('tsx'),
-      ).href;
       const command =
         "const fs = require('node:fs'); process.stdout.write(JSON.stringify({ input: fs.readFileSync(0, 'utf8'), arg: process.argv[1], token: process.env.STDIN_TOKEN })); process.stderr.write('checker-stderr'); process.exit(7);";
-      const driver = `const { runCheckerSpawnMeasured } = await import(${JSON.stringify(source)}); const result = await runCheckerSpawnMeasured({command:process.execPath,args:['-e',${JSON.stringify(command)},'two words'],cwd:process.cwd(),env:process.env,shell:false,stdio:'inherit'}); process.exitCode=result.status;`;
+      const driver = `const { runCheckerSpawnMeasured } = await import(${JSON.stringify(processHostSourceUrl)}); const result = await runCheckerSpawnMeasured({command:process.execPath,args:['-e',${JSON.stringify(command)},'two words'],cwd:process.cwd(),env:process.env,shell:false,stdio:'inherit'}); process.exitCode=result.status;`;
       const result = spawnSync(
         process.execPath,
-        ['--import', loader, '--input-type=module', '-e', driver],
+        createTsxDriverArguments(driver),
         {
           encoding: 'utf8',
-          input: 'exact stdin\n',
           env: {
             ...process.env,
             LIMINA_CHECKER_HOST: hostMode,
             STDIN_TOKEN: 'preserved',
           },
+          input: 'exact stdin\n',
           timeout: 10_000,
         },
       );
       expect(result.status).toBe(7);
       expect(JSON.parse(result.stdout)).toEqual({
-        input: 'exact stdin\n',
         arg: 'two words',
+        input: 'exact stdin\n',
         token: 'preserved',
       });
       expect(result.stderr).toBe('checker-stderr');
@@ -227,15 +294,11 @@ describe('createDefaultRunner duration measurement', () => {
 
   it('propagates spawn errors with a measured duration', async () => {
     const runner = createDefaultRunner({ stdio: 'ignore' });
-
     const result = await runner({
+      ...createSleepTarget(0, 'missing'),
       args: [],
       command: path.join(process.cwd(), 'limina-missing-command-xyz'),
-      configPath: '/virtual/missing/tsconfig.json',
-      cwd: process.cwd(),
-      id: createCheckerTargetId(['test', 'missing']),
     });
-
     expect(result.status).toBe(1);
     expect(result.error?.message).toContain('ENOENT');
     expect(result.durationMs).toBeDefined();
@@ -254,58 +317,43 @@ describe('createDefaultRunner duration measurement', () => {
     await waitForMacrotasks(100);
     controller.abort(new Error('cancel checker target'));
     const result = await resultPromise;
-
     expect(result.status).toBe(1);
     expect(result.error?.message).toBe('cancel checker target');
     expect(performance.now() - startedAt).toBeLessThan(3000);
   });
 
   it('waits for a stubborn checker process tree to exit before resolving cancellation', async () => {
-    const rootDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-host-cancellation-'),
+    const rootDirectory = await createTemporaryDirectory(
+      'limina-host-cancellation-',
     );
     const pidPath = path.join(rootDirectory, 'checker.pid');
+    const controller = new AbortController();
+    const runner = createDefaultRunner({ stdio: 'ignore' });
+    const target = createScriptTarget(
+      'stubborn',
+      [
+        `require('node:fs').writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));`,
+        "process.on('SIGTERM', () => undefined);",
+        'setInterval(() => undefined, 1000);',
+      ].join(''),
+    );
+    const resultPromise = Promise.resolve(
+      runner(target, { signal: controller.signal }),
+    );
+    await waitForFile(pidPath);
+    const pid = Number(await readFile(pidPath, 'utf8'));
 
-    try {
-      const controller = new AbortController();
-      const runner = createDefaultRunner({ stdio: 'ignore' });
-      const target: TypecheckTarget = {
-        args: [
-          '-e',
-          [
-            `require('node:fs').writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));`,
-            "process.on('SIGTERM', () => undefined);",
-            'setInterval(() => undefined, 1000);',
-          ].join(''),
-        ],
-        command: process.execPath,
-        configPath: '/virtual/stubborn/tsconfig.json',
-        cwd: process.cwd(),
-        id: createCheckerTargetId(['test', 'stubborn']),
-      };
-      const resultPromise = Promise.resolve(
-        runner(target, { signal: controller.signal }),
-      );
-      await waitForFile(pidPath);
-      const pid = Number(await readFile(pidPath, 'utf8'));
-
-      controller.abort(new Error('cancel stubborn checker'));
-      const result = await resultPromise;
-
-      expect(result.error?.message).toBe('cancel stubborn checker');
-      expect(result.status).toBe(1);
-      expect(isProcessRunning(pid)).toBe(false);
-    } finally {
-      await rm(rootDirectory, { force: true, recursive: true });
-    }
+    controller.abort(new Error('cancel stubborn checker'));
+    const result = await resultPromise;
+    expect(result.error?.message).toBe('cancel stubborn checker');
+    expect(result.status).toBe(1);
+    expect(isProcessRunning(pid)).toBe(false);
   });
 
   it('runs inline with a single degradation notice when LIMINA_CHECKER_HOST=off', async () => {
     process.env.LIMINA_CHECKER_HOST = 'off';
-
     const onDegraded = vi.fn();
     const runner = createDefaultRunner({ onDegraded, stdio: 'ignore' });
-
     const firstResult = await runner(createSleepTarget(60, 'off-first'));
     const secondResult = await runner(createSleepTarget(60, 'off-second'));
 
@@ -321,16 +369,20 @@ describe('createDefaultRunner duration measurement', () => {
     .each(['existing', 'once', 'dynamic', 'prepend-once'])(
     'defers native signal ownership to a %s custom handler',
     async (mode) => {
-      const root = await mkdtemp(path.join(tmpdir(), 'limina-custom-signal-'));
-      const pidPath = path.join(root, 'pid');
-      const readyPath = path.join(root, 'ready');
-      const handledPath = path.join(root, 'handled');
-      const finishPath = path.join(root, 'finish');
-      const source = new URL('../typecheck/process-host.ts', import.meta.url)
-        .href;
-      const loader = pathToFileURL(
-        createRequire(import.meta.url).resolve('tsx'),
-      ).href;
+      const rootDirectory = await createTemporaryDirectory(
+        'limina-custom-signal-',
+      );
+      const [pidPath, readyPath, handledPath, finishPath] = [
+        'pid',
+        'ready',
+        'handled',
+        'finish',
+      ].map((name) => path.join(rootDirectory, name)) as [
+        string,
+        string,
+        string,
+        string,
+      ];
       const childCode = `require('node:fs').writeFileSync(${JSON.stringify(pidPath)},String(process.pid));setInterval(()=>{},1000);`;
       const registration =
         mode === 'prepend-once'
@@ -339,15 +391,8 @@ describe('createDefaultRunner duration measurement', () => {
             ? 'once'
             : 'on';
       const register = `process.${registration}('SIGTERM',custom);`;
-      const driver = `const fs=await import('node:fs');const{setTimeout:delay}=await import('node:timers/promises');const { runCheckerSpawnMeasured } = await import(${JSON.stringify(source)});const custom=()=>fs.writeFileSync(${JSON.stringify(handledPath)},'handled');${mode === 'existing' || mode === 'once' ? register : ''}const controller=new AbortController();const pending=runCheckerSpawnMeasured({command:process.execPath,args:['-e',${JSON.stringify(childCode)}],cwd:process.cwd(),env:process.env,shell:false,stdio:'ignore'},{signal:controller.signal});while(!fs.existsSync(${JSON.stringify(pidPath)}))await delay(5);${mode === 'dynamic' || mode === 'prepend-once' ? register : ''}fs.writeFileSync(${JSON.stringify(readyPath)},'ready');while(!fs.existsSync(${JSON.stringify(finishPath)}))await delay(5);controller.abort();await pending;process.removeListener('SIGTERM',custom);`;
-      const parent = spawn(
-        process.execPath,
-        ['--import', loader, '--input-type=module', '-e', driver],
-        { stdio: 'ignore' },
-      );
-      const closed = new Promise<void>((resolve) =>
-        parent.once('close', () => resolve()),
-      );
+      const driver = `const fs=await import('node:fs');const{setTimeout:delay}=await import('node:timers/promises');const { runCheckerSpawnMeasured } = await import(${JSON.stringify(processHostSourceUrl)});const custom=()=>fs.writeFileSync(${JSON.stringify(handledPath)},'handled');${mode === 'existing' || mode === 'once' ? register : ''}const controller=new AbortController();const pending=runCheckerSpawnMeasured({command:process.execPath,args:['-e',${JSON.stringify(childCode)}],cwd:process.cwd(),env:process.env,shell:false,stdio:'ignore'},{signal:controller.signal});while(!fs.existsSync(${JSON.stringify(pidPath)}))await delay(5);${mode === 'dynamic' || mode === 'prepend-once' ? register : ''}fs.writeFileSync(${JSON.stringify(readyPath)},'ready');while(!fs.existsSync(${JSON.stringify(finishPath)}))await delay(5);controller.abort();await pending;process.removeListener('SIGTERM',custom);`;
+      const { closed, parent, stopParent } = spawnTsxParent(driver);
       let pid: number | undefined;
       try {
         await waitForFile(readyPath);
@@ -357,26 +402,20 @@ describe('createDefaultRunner duration measurement', () => {
         expect(parent.exitCode).toBeNull();
         expect(parent.signalCode).toBeNull();
         expect(isProcessRunning(pid)).toBe(true);
-        if (mode === 'once' || mode === 'prepend-once') parent.kill('SIGTERM');
+        const isOnceMode = mode === 'once' || mode === 'prepend-once';
+        if (isOnceMode) parent.kill('SIGTERM');
         else await writeFile(finishPath, 'finish');
         await closed;
-        if (mode === 'once' || mode === 'prepend-once')
-          expect(parent.signalCode).toBe('SIGTERM');
+        if (isOnceMode) expect(parent.signalCode).toBe('SIGTERM');
         else expect(parent.exitCode).toBe(0);
-        for (
-          let attempt = 0;
-          attempt < 100 && isProcessRunning(pid);
-          attempt += 1
-        )
-          await waitForMacrotasks(20);
-        expect(isProcessRunning(pid)).toBe(false);
+        const trackedPid = pid;
+        await waitUntil(() => !isProcessRunning(trackedPid));
+        expect(isProcessRunning(trackedPid)).toBe(false);
       } finally {
-        if (parent.exitCode === null && parent.signalCode === null)
-          parent.kill('SIGKILL');
-        await closed;
-        if (pid !== undefined && isProcessRunning(pid))
+        await stopParent();
+        if (pid !== undefined && isProcessRunning(pid)) {
           process.kill(pid, 'SIGKILL');
-        await rm(root, { recursive: true, force: true });
+        }
       }
     },
   );
@@ -392,78 +431,66 @@ describe('createDefaultRunner duration measurement', () => {
   ])(
     'cleans its known group on main shutdown %s with host mode %s via %s',
     async (mode, hostMode, shutdown) => {
-      const root = await mkdtemp(path.join(tmpdir(), 'limina-main-exit-'));
-      const descendantMarker = path.join(root, 'descendant');
-      const groupMarker = path.join(root, 'group');
-      const blockedMarker = path.join(root, 'blocked');
-      const commandRelease = path.join(root, 'command-release');
-      const exitRelease = path.join(root, 'exit-release');
-      const source = new URL('../typecheck/process-host.ts', import.meta.url)
-        .href;
-      const loader = pathToFileURL(
-        createRequire(import.meta.url).resolve('tsx'),
-      ).href;
+      const rootDirectory = await createTemporaryDirectory('limina-main-exit-');
+      const [
+        descendantMarker,
+        groupMarker,
+        blockedMarker,
+        commandRelease,
+        exitRelease,
+      ] = [
+        'descendant',
+        'group',
+        'blocked',
+        'command-release',
+        'exit-release',
+      ].map((name) => path.join(rootDirectory, name)) as [
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
       const descendant = `process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(descendantMarker)},String(process.pid));setInterval(()=>{},1000);`;
       const command = `const fs=require('node:fs');require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(groupMarker)},JSON.stringify({pid:process.pid,host:process.ppid}));setInterval(()=>{if(${JSON.stringify(mode)}==='after-result'&&fs.existsSync(${JSON.stringify(commandRelease)}))process.exit(0);},5);`;
-      const driver = `const fs=await import('node:fs');const{setTimeout:delay}=await import('node:timers/promises');const { runCheckerSpawnMeasured } = await import(${JSON.stringify(source)});runCheckerSpawnMeasured({command:process.execPath,args:['-e',${JSON.stringify(command)}],cwd:process.cwd(),env:process.env,shell:false,stdio:'ignore'});while(!fs.existsSync(${JSON.stringify(descendantMarker)}))await delay(5);fs.writeFileSync(${JSON.stringify(blockedMarker)},'ready');while(!fs.existsSync(${JSON.stringify(exitRelease)}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);${shutdown === 'exit' ? 'process.exit(0);' : 'setInterval(()=>{},1000);'}`;
-      const parent = spawn(
-        process.execPath,
-        ['--import', loader, '--input-type=module', '-e', driver],
-        {
-          stdio: 'ignore',
-          env: { ...process.env, LIMINA_CHECKER_HOST: hostMode },
-        },
-      );
-      const closed = new Promise<void>((resolve) =>
-        parent.once('close', () => resolve()),
-      );
-      let group: { pid: number; host: number } | undefined;
+      const driver = `const fs=await import('node:fs');const{setTimeout:delay}=await import('node:timers/promises');const { runCheckerSpawnMeasured } = await import(${JSON.stringify(processHostSourceUrl)});runCheckerSpawnMeasured({command:process.execPath,args:['-e',${JSON.stringify(command)}],cwd:process.cwd(),env:process.env,shell:false,stdio:'ignore'});while(!fs.existsSync(${JSON.stringify(descendantMarker)}))await delay(5);fs.writeFileSync(${JSON.stringify(blockedMarker)},'ready');while(!fs.existsSync(${JSON.stringify(exitRelease)}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);${shutdown === 'exit' ? 'process.exit(0);' : 'setInterval(()=>{},1000);'}`;
+      const { closed, parent, stopParent } = spawnTsxParent(driver, {
+        ...process.env,
+        LIMINA_CHECKER_HOST: hostMode,
+      });
+      let group: { host: number; pid: number } | undefined;
       try {
         await waitForFile(blockedMarker);
         group = JSON.parse(await readFile(groupMarker, 'utf8')) as typeof group;
         const descendantPid = Number(await readFile(descendantMarker, 'utf8'));
+        const activeGroup = group!;
         if (mode === 'after-result') {
           await writeFile(commandRelease, 'go');
-          const completedLeader = hostMode === 'off' ? group!.pid : group!.host;
-          for (
-            let attempt = 0;
-            attempt < 100 && isProcessExecuting(completedLeader);
-            attempt += 1
-          )
-            await waitForMacrotasks(20);
+          const completedLeader =
+            hostMode === 'off' ? activeGroup.pid : activeGroup.host;
+          await waitUntil(() => !isProcessExecuting(completedLeader));
           expect(isProcessExecuting(completedLeader)).toBe(false);
           expect(isProcessRunning(descendantPid)).toBe(true);
         }
-        if (shutdown !== 'exit') parent.kill(shutdown as 'SIGINT' | 'SIGTERM');
+        if (shutdown !== 'exit') {
+          parent.kill(shutdown as 'SIGINT' | 'SIGTERM');
+        }
         await writeFile(exitRelease, 'exit');
         await closed;
         if (shutdown === 'exit') expect(parent.exitCode).toBe(0);
         else expect(parent.signalCode).toBe(shutdown);
-        for (
-          let attempt = 0;
-          attempt < 100 &&
-          (isProcessRunning(descendantPid) || isProcessRunning(group!.pid));
-          attempt += 1
-        )
-          await waitForMacrotasks(20);
+        await waitUntil(
+          () =>
+            !isProcessRunning(descendantPid) &&
+            !isProcessRunning(activeGroup.pid),
+        );
         expect(isProcessRunning(descendantPid)).toBe(false);
-        expect(isProcessRunning(group!.pid)).toBe(false);
+        expect(isProcessRunning(activeGroup.pid)).toBe(false);
       } finally {
-        if (parent.exitCode === null) parent.kill('SIGKILL');
-        await closed;
+        await stopParent();
         if (group !== undefined) {
-          try {
-            process.kill(
-              -(hostMode === 'off' ? group.pid : group.host),
-              'SIGKILL',
-            );
-          } catch {
-            /*
-            already exited
-            */
-          }
+          forceKillProcessGroup(hostMode === 'off' ? group.pid : group.host);
         }
-        await rm(root, { recursive: true, force: true });
       }
     },
   );
@@ -473,37 +500,34 @@ describe('createDefaultRunner duration measurement', () => {
     .each(['running', 'completed', 'cancelled'])(
     'never replays effects after losing a %s command supervisor',
     async (mode) => {
-      const root = await mkdtemp(path.join(tmpdir(), 'limina-host-loss-'));
-      const marker = path.join(root, 'ledger');
+      const rootDirectory = await createTemporaryDirectory('limina-host-loss-');
+      const marker = path.join(rootDirectory, 'ledger');
       const controller = new AbortController();
-      let pids: { pid: number; host: number } | undefined;
+      let pids: { host: number; pid: number } | undefined;
       try {
         const runner = createDefaultRunner({ stdio: 'ignore' });
+        const target = createScriptTarget(
+          mode,
+          `const fs = require('node:fs'); process.on('SIGTERM', () => {}); process.kill(process.ppid, 'SIGSTOP'); fs.appendFileSync(${JSON.stringify(marker)}, JSON.stringify({ pid: process.pid, host: process.ppid }) + '\\n'); ${mode === 'completed' ? 'process.exit(0)' : 'setInterval(() => {}, 1000)'}`,
+        );
         const pending = Promise.resolve(
-          runner(
-            {
-              ...createSleepTarget(0, mode),
-              args: [
-                '-e',
-                `const fs = require('node:fs'); process.on('SIGTERM', () => {}); process.kill(process.ppid, 'SIGSTOP'); fs.appendFileSync(${JSON.stringify(marker)}, JSON.stringify({ pid: process.pid, host: process.ppid }) + '\\n'); ${mode === 'completed' ? 'process.exit(0)' : 'setInterval(() => {}, 1000)'}`,
-              ],
-            },
-            { signal: controller.signal },
-          ),
+          runner(target, { signal: controller.signal }),
         );
         await waitForFile(marker);
         pids = JSON.parse(
           (await readFile(marker, 'utf8')).trim(),
         ) as typeof pids;
-        if (mode === 'cancelled')
+        if (mode === 'cancelled') {
           controller.abort(new Error('cancel lost supervisor'));
+        }
         process.kill(pids!.host, 'SIGKILL');
         const result = await pending;
         expect(result.status).toBe(1);
         expect(result.commandDurationMs).toBeUndefined();
         expect(result.durationMs).toBeGreaterThan(0);
-        if (mode === 'cancelled')
+        if (mode === 'cancelled') {
           expect(result.error?.message).toBe('cancel lost supervisor');
+        }
         expect(
           (await readFile(marker, 'utf8')).trim().split('\n'),
         ).toHaveLength(1);
@@ -511,16 +535,7 @@ describe('createDefaultRunner duration measurement', () => {
         expect(isProcessRunning(pids!.host)).toBe(false);
       } finally {
         await disposeCheckerProcessHostForTesting();
-        if (pids !== undefined) {
-          try {
-            process.kill(-pids.host, 'SIGKILL');
-          } catch {
-            /*
-            already gone
-            */
-          }
-        }
-        await rm(root, { recursive: true, force: true });
+        if (pids !== undefined) forceKillProcessGroup(pids.host);
       }
     },
   );
@@ -528,25 +543,9 @@ describe('createDefaultRunner duration measurement', () => {
   it.skipIf(process.platform === 'win32')(
     'falls back only before dispatch and retains the failed setup interval',
     async () => {
-      const onDegraded = vi.fn();
-      const result = await runCheckerHostProtocolProbeForTesting({
-        entry: {
-          command: process.execPath,
-          args: [
-            '-e',
-            "setTimeout(() => process.send('invalid'), 80); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);",
-          ],
-        },
-        onDegraded,
-        spec: {
-          command: process.execPath,
-          args: ['-e', 'process.exit(7)'],
-          cwd: process.cwd(),
-          env: process.env,
-          shell: false,
-          stdio: 'ignore',
-        },
-      });
+      const { onDegraded, result } = await runProtocolProbe(
+        "setTimeout(() => process.send('invalid'), 80); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);",
+      );
       expect(result.status).toBe(7);
       expect(result.commandDurationMs).toBeUndefined();
       expect(result.durationMs).toBeGreaterThanOrEqual(580);
@@ -557,25 +556,9 @@ describe('createDefaultRunner duration measurement', () => {
   it.skipIf(process.platform === 'win32')(
     'fails without replay after a malformed post-dispatch response',
     async () => {
-      const onDegraded = vi.fn();
-      const result = await runCheckerHostProtocolProbeForTesting({
-        entry: {
-          command: process.execPath,
-          args: [
-            '-e',
-            "process.on('message', () => process.send('invalid')); process.send({ type: 'ready' });",
-          ],
-        },
-        onDegraded,
-        spec: {
-          command: process.execPath,
-          args: ['-e', 'process.exit(7)'],
-          cwd: process.cwd(),
-          env: process.env,
-          shell: false,
-          stdio: 'ignore',
-        },
-      });
+      const { onDegraded, result } = await runProtocolProbe(
+        "process.on('message', () => process.send('invalid')); process.send({ type: 'ready' });",
+      );
       expect(result.status).toBe(1);
       expect(result.error?.message).toContain('invalid protocol');
       expect(result.commandDurationMs).toBeUndefined();
@@ -585,389 +568,325 @@ describe('createDefaultRunner duration measurement', () => {
 });
 
 describe('runBuildTargets duration reporting', () => {
-  it('prefers runner-reported durationMs over the pool wall-clock measurement', async () => {
-    const target = createSleepTarget(0, 'reported');
-    const runner = async (): Promise<TypecheckRunnerResult> => {
-      await waitForMacrotasks(40);
-
-      return {
-        configPath: target.configPath,
-        durationMs: 123,
-        commandDurationMs: 45,
-        status: 0,
-      };
-    };
-
-    const results = await runBuildTargets([target], [], runner, {
-      config: createPoolConfig(),
-    });
-
+  async function runDurationTarget(
+    name: string,
+    report: Partial<TypecheckRunnerResult> = {},
+  ) {
+    const target = createSleepTarget(0, name);
+    const results = await runBuildTargets(
+      [target],
+      [],
+      async () => {
+        await waitForMacrotasks(40);
+        return { configPath: target.configPath, status: 0, ...report };
+      },
+      { config: createPoolConfig() },
+    );
     expect(results).toHaveLength(1);
-    expect(results[0]).toMatchObject({
-      durationMs: 123,
+    const result = results[0]!;
+    if (typeof result.status !== 'number') {
+      throw new TypeError('Target did not execute.');
+    }
+    return { result, target };
+  }
+
+  it('prefers runner-reported durationMs over the pool wall-clock measurement', async () => {
+    const { result, target } = await runDurationTarget('reported', {
       commandDurationMs: 45,
+      durationMs: 123,
+    });
+    expect(result).toMatchObject({
+      commandDurationMs: 45,
+      durationMs: 123,
       status: 0,
     });
-    const result = results[0]!;
-    if (typeof result.status !== 'number')
-      throw new Error('Target did not execute.');
     expect(toCheckerTargetOutcome(target, result)).toMatchObject({
-      durationMs: 123,
       commandDurationMs: 45,
+      durationMs: 123,
       status: 'passed',
     });
     const stats = createCheckerTaskStats({
-      targetResults: [result],
-      rootConfigPaths: [target.configPath],
-      projectRootDir: '/virtual',
       failedTargets: [],
       passed: true,
+      projectRootDir: '/virtual',
+      rootConfigPaths: [target.configPath],
+      targetResults: [result],
     });
     expect(stats.items).toEqual([
       expect.objectContaining({
-        itemKind: 'checker-target',
-        durationMs: 123,
         commandDurationMs: 45,
+        durationMs: 123,
+        itemKind: 'checker-target',
       }),
     ]);
   });
 
   it('falls back to pool wall-clock measurement when the runner reports no duration', async () => {
-    const target = createSleepTarget(0, 'unreported');
-    const runner = async (): Promise<TypecheckRunnerResult> => {
-      await waitForMacrotasks(40);
-
-      return {
-        configPath: target.configPath,
-        status: 0,
-      };
-    };
-
-    const results = await runBuildTargets([target], [], runner, {
-      config: createPoolConfig(),
-    });
-
-    expect(results).toHaveLength(1);
-    const result = results[0]!;
-    if (typeof result.status !== 'number')
-      throw new Error('Checker did not execute.');
+    const { result } = await runDurationTarget('unreported');
     expect(result.durationMs).toBeGreaterThanOrEqual(35);
   });
 });
 
 describe('runBuildTargets provider blocking', () => {
-  function createBuildTarget(name: string): TypecheckTarget {
-    return {
-      ...createSleepTarget(0, name),
-      checkerName: name,
-      sourceConfigPath: `/virtual/${name}/source.json`,
-    };
-  }
+  const createBuildTarget = (name: string): TypecheckTarget => ({
+    ...createSleepTarget(0, name),
+    checkerName: name,
+    sourceConfigPath: `/virtual/${name}/source.json`,
+  });
 
-  function edge(from: string, to: string): GeneratedDependencyEdge {
-    return {
-      cacheReuse: 'non-reusable',
-      file: `/virtual/${from}/src.ts`,
-      fromChecker: from,
-      fromConfigPath: `/virtual/${from}/source.json`,
-      importedSpecifier: to,
-      kind: 'declaration-provider',
-      resolvedFilePath: `/virtual/${to}/dist.d.ts`,
-      toChecker: to,
-      toConfigPath: `/virtual/${to}/source.json`,
-    };
-  }
+  const createEdgeBase = (from: string, to: string) => ({
+    file: `/virtual/${from}/src.ts`,
+    fromChecker: from,
+    fromConfigPath: `/virtual/${from}/source.json`,
+    importedSpecifier: to,
+    resolvedFilePath: `/virtual/${to}/dist.d.ts`,
+    toChecker: to,
+    toConfigPath: `/virtual/${to}/source.json`,
+  });
 
-  function schedulingEdge(from: string, to: string): GeneratedDependencyEdge {
-    const declarationEdge = edge(from, to);
-    return {
-      file: declarationEdge.file,
-      fromChecker: declarationEdge.fromChecker,
-      fromConfigPath: declarationEdge.fromConfigPath,
-      importedSpecifier: declarationEdge.importedSpecifier,
-      kind: 'framework-schedule',
-      resolvedFilePath: declarationEdge.resolvedFilePath,
-      toChecker: declarationEdge.toChecker,
-      toConfigPath: declarationEdge.toConfigPath,
-    };
+  const edge = (from: string, to: string): GeneratedDependencyEdge => ({
+    ...createEdgeBase(from, to),
+    cacheReuse: 'non-reusable',
+    kind: 'declaration-provider',
+  });
+
+  const schedulingEdge = (
+    from: string,
+    to: string,
+  ): GeneratedDependencyEdge => ({
+    ...createEdgeBase(from, to),
+    kind: 'framework-schedule',
+  });
+
+  const sccPairEdges = [
+    schedulingEdge('first', 'second'),
+    schedulingEdge('second', 'first'),
+  ];
+  const sccConsumerEdges = [...sccPairEdges, edge('consumer', 'first')];
+
+  async function runBlockingScenario(options: {
+    concurrency?: number;
+    edges: GeneratedDependencyEdge[];
+    executeTarget?: (context: {
+      calls: string[];
+      idOf: (name: string) => string;
+    }) => NonNullable<Parameters<typeof runBuildTargets>[3]['executeTarget']>;
+    executionPrerequisites?: GeneratedDependencyEdge[];
+    failingTargets?: readonly string[];
+    onTargetStart?: (target: TypecheckTarget) => void;
+    targetNames: readonly string[];
+    watch?: boolean;
+  }) {
+    const targets = options.targetNames.map(createBuildTarget);
+    const targetsByName = new Map(
+      targets.map((target, index) => [options.targetNames[index]!, target]),
+    );
+    const idOf = (name: string) => targetsByName.get(name)!.id;
+    const failingIds = new Set((options.failingTargets ?? []).map(idOf));
+    const calls: string[] = [];
+    const results = await runBuildTargets(
+      targets,
+      options.edges,
+      async (target) => {
+        calls.push(target.id);
+        return {
+          configPath: target.configPath,
+          status: failingIds.has(target.id) ? 1 : 0,
+        };
+      },
+      {
+        config: createPoolConfig(options.concurrency),
+        ...(options.executeTarget !== undefined && {
+          executeTarget: options.executeTarget({ calls, idOf }),
+        }),
+        ...(options.executionPrerequisites !== undefined && {
+          executionPrerequisites: options.executionPrerequisites,
+        }),
+        ...(options.onTargetStart !== undefined && {
+          onTargetStart: options.onTargetStart,
+        }),
+        ...(options.watch !== undefined && { watch: options.watch }),
+      },
+    );
+    const resultOf = (name: string) =>
+      results.find((result) => result.id === idOf(name));
+    return { calls, idOf, resultOf, results };
   }
 
   it('does not turn a source schedule or declaration ordering edge into a process prerequisite', async () => {
-    const provider = createBuildTarget('provider');
-    const consumer = createBuildTarget('consumer');
     for (const relation of [
       edge('consumer', 'provider'),
       schedulingEdge('consumer', 'provider'),
     ]) {
-      const calls: string[] = [];
-      const results = await runBuildTargets(
-        [consumer, provider],
-        [relation],
-        async (target) => {
-          calls.push(target.id);
-          return {
-            configPath: target.configPath,
-            status: target.id === provider.id ? 1 : 0,
-          };
-        },
-        { config: createPoolConfig() },
-      );
-      expect(calls).toEqual([provider.id, consumer.id]);
-      expect(results.find((item) => item.id === consumer.id)).toMatchObject({
-        status: 0,
+      const { calls, idOf, resultOf } = await runBlockingScenario({
+        edges: [relation],
+        failingTargets: ['provider'],
+        targetNames: ['consumer', 'provider'],
       });
+      expect(calls).toEqual([idOf('provider'), idOf('consumer')]);
+      expect(resultOf('consumer')).toMatchObject({ status: 0 });
     }
   });
 
-  it('does not inherit a failed schedule sibling through a successful hard prerequisite', async () => {
-    const first = createBuildTarget('first');
-    const second = createBuildTarget('second');
-    const consumer = createBuildTarget('consumer');
-    const results = await runBuildTargets(
-      [first, second, consumer],
-      [
-        schedulingEdge('first', 'second'),
-        schedulingEdge('second', 'first'),
-        edge('consumer', 'first'),
-      ],
-      async (target) => ({
-        configPath: target.configPath,
-        status: target.id === second.id ? 1 : 0,
-      }),
-      {
-        config: createPoolConfig(),
-        executionPrerequisites: [edge('consumer', 'first')],
-      },
-    );
-    expect(results.find((item) => item.id === consumer.id)).toMatchObject({
-      status: 0,
-    });
-  });
+  interface BlockingOutcomeCase {
+    edges: GeneratedDependencyEdge[];
+    expectedCalled?: readonly string[];
+    expectedNotCalled?: readonly string[];
+    expectedResults: Record<
+      string,
+      { blockedBy?: readonly string[]; status?: 0 | 'blocked' }
+    >;
+    failingTargets: readonly string[];
+    prerequisites: GeneratedDependencyEdge[];
+    targetNames: readonly string[];
+  }
 
-  it('blocks direct and transitive consumers by root provider id', async () => {
-    const provider = createBuildTarget('provider');
-    const consumer = createBuildTarget('consumer');
-    const transitive = createBuildTarget('transitive');
-    const unrelated = createBuildTarget('unrelated');
-    const calls: string[] = [];
-    const results = await runBuildTargets(
-      [transitive, consumer, provider, unrelated],
-      [edge('consumer', 'provider'), edge('transitive', 'consumer')],
-      async (target) => {
-        calls.push(target.id);
-        return {
-          configPath: target.configPath,
-          status: target.id === provider.id ? 1 : 0,
-        };
-      },
+  it.each<[string, BlockingOutcomeCase]>([
+    [
+      'does not inherit a failed schedule sibling through a successful hard prerequisite',
       {
-        config: createPoolConfig(),
-        executionPrerequisites: [
+        edges: sccConsumerEdges,
+        expectedResults: { consumer: { status: 0 } },
+        failingTargets: ['second'],
+        prerequisites: [edge('consumer', 'first')],
+        targetNames: ['first', 'second', 'consumer'],
+      },
+    ],
+    [
+      'blocks direct and transitive consumers by root provider id',
+      {
+        edges: [edge('consumer', 'provider'), edge('transitive', 'consumer')],
+        expectedCalled: ['provider', 'unrelated'],
+        expectedNotCalled: ['consumer', 'transitive'],
+        expectedResults: {
+          consumer: { blockedBy: ['provider'], status: 'blocked' },
+          transitive: { blockedBy: ['provider'], status: 'blocked' },
+        },
+        failingTargets: ['provider'],
+        prerequisites: [
           edge('consumer', 'provider'),
           edge('transitive', 'consumer'),
         ],
+        targetNames: ['transitive', 'consumer', 'provider', 'unrelated'],
       },
-    );
-
-    expect(calls).toContain(provider.id);
-    expect(calls).toContain(unrelated.id);
-    expect(calls).not.toContain(consumer.id);
-    expect(calls).not.toContain(transitive.id);
-    expect(results.find((result) => result.id === consumer.id)).toMatchObject({
-      status: 'blocked',
-      blockedBy: [provider.id],
-    });
-    expect(results.find((result) => result.id === transitive.id)).toMatchObject(
-      { status: 'blocked', blockedBy: [provider.id] },
-    );
-  });
+    ],
+    [
+      'propagates every real SCC failure root in stable target plan order',
+      {
+        edges: sccConsumerEdges,
+        expectedResults: {
+          consumer: { blockedBy: ['first', 'second'], status: 'blocked' },
+        },
+        failingTargets: ['first', 'second'],
+        prerequisites: [edge('consumer', 'first'), edge('consumer', 'second')],
+        targetNames: ['first', 'second', 'consumer'],
+      },
+    ],
+    [
+      'blocks downstream on failed SCC members while retaining passed siblings',
+      {
+        edges: sccConsumerEdges,
+        expectedResults: {
+          consumer: { blockedBy: ['first'] },
+          second: { status: 0 },
+        },
+        failingTargets: ['first'],
+        prerequisites: [edge('consumer', 'first')],
+        targetNames: ['first', 'second', 'consumer'],
+      },
+    ],
+    [
+      'merges all failed upstream components and keeps unrelated work runnable',
+      {
+        edges: [edge('consumer', 'first'), edge('consumer', 'second')],
+        expectedCalled: ['unrelated'],
+        expectedNotCalled: ['consumer'],
+        expectedResults: { consumer: { blockedBy: ['first', 'second'] } },
+        failingTargets: ['first', 'second'],
+        prerequisites: [edge('consumer', 'first'), edge('consumer', 'second')],
+        targetNames: ['first', 'second', 'consumer', 'unrelated'],
+      },
+    ],
+  ])(
+    '%s',
+    async (
+      _title,
+      {
+        edges,
+        expectedCalled = [],
+        expectedNotCalled = [],
+        expectedResults,
+        failingTargets,
+        prerequisites,
+        targetNames,
+      },
+    ) => {
+      const { calls, idOf, resultOf } = await runBlockingScenario({
+        edges,
+        executionPrerequisites: prerequisites,
+        failingTargets,
+        targetNames,
+      });
+      for (const name of expectedCalled) expect(calls).toContain(idOf(name));
+      for (const name of expectedNotCalled) {
+        expect(calls).not.toContain(idOf(name));
+      }
+      for (const [name, expected] of Object.entries(expectedResults)) {
+        const matcher = {
+          ...(expected.blockedBy !== undefined && {
+            blockedBy: expected.blockedBy.map(idOf),
+          }),
+          ...(expected.status !== undefined && { status: expected.status }),
+        };
+        expect(resultOf(name)).toMatchObject(matcher);
+      }
+    },
+  );
 
   it('does not add provider completion gating in watch mode', async () => {
-    const provider = createBuildTarget('provider');
-    const consumer = createBuildTarget('consumer');
-    const calls: string[] = [];
-    await runBuildTargets(
-      [consumer, provider],
-      [edge('consumer', 'provider')],
-      async (target) => {
-        calls.push(target.id);
-        return { configPath: target.configPath, status: 0 };
-      },
-      { config: createPoolConfig(), watch: true },
-    );
-
-    expect(
-      calls.sort((left, right) => Number(left > right) - Number(left < right)),
-    ).toEqual(
-      [consumer.id, provider.id].sort(
-        (left, right) => Number(left > right) - Number(left < right),
-      ),
+    const { calls, idOf } = await runBlockingScenario({
+      edges: [edge('consumer', 'provider')],
+      targetNames: ['consumer', 'provider'],
+      watch: true,
+    });
+    expect(sortLexically(calls)).toEqual(
+      sortLexically([idOf('consumer'), idOf('provider')]),
     );
   });
 
   it('does not cancel targets that execute inside the same provider SCC', async () => {
-    const first = createBuildTarget('first');
-    const second = createBuildTarget('second');
-    const calls: string[] = [];
-    const results = await runBuildTargets(
-      [first, second],
-      [schedulingEdge('first', 'second'), schedulingEdge('second', 'first')],
-      async (target) => {
-        calls.push(target.id);
-        return {
-          configPath: target.configPath,
-          status: target.id === first.id ? 1 : 0,
-        };
-      },
-      { config: createPoolConfig() },
+    const { calls, idOf, resultOf } = await runBlockingScenario({
+      edges: sccPairEdges,
+      failingTargets: ['first'],
+      targetNames: ['first', 'second'],
+    });
+    expect(sortLexically(calls)).toEqual(
+      sortLexically([idOf('first'), idOf('second')]),
     );
-
-    expect(
-      calls.sort((left, right) => Number(left > right) - Number(left < right)),
-    ).toEqual(
-      [first.id, second.id].sort(
-        (left, right) => Number(left > right) - Number(left < right),
-      ),
-    );
-    const secondResult = results.find((result) => result.id === second.id);
+    const secondResult = resultOf('second');
     expect(secondResult).toMatchObject({ status: 0 });
     expect(secondResult).not.toHaveProperty('blockedBy');
   });
 
   it('settles every runnable SCC member with concurrency one after a sibling fails', async () => {
-    const first = createBuildTarget('first');
-    const second = createBuildTarget('second');
-    const calls: string[] = [];
-    const config = createPoolConfig();
-    config.concurrency = { checkerBuild: 1 };
-
-    await runBuildTargets(
-      [first, second],
-      [schedulingEdge('first', 'second'), schedulingEdge('second', 'first')],
-      async (target) => {
-        calls.push(target.id);
-        return {
-          configPath: target.configPath,
-          status: target.id === first.id ? 1 : 0,
-        };
-      },
-      { config },
-    );
-
-    expect(calls).toEqual([first.id, second.id]);
-  });
-
-  it('propagates every real SCC failure root in stable target plan order', async () => {
-    const first = createBuildTarget('first');
-    const second = createBuildTarget('second');
-    const consumer = createBuildTarget('consumer');
-    const results = await runBuildTargets(
-      [first, second, consumer],
-      [
-        schedulingEdge('first', 'second'),
-        schedulingEdge('second', 'first'),
-        edge('consumer', 'first'),
-      ],
-      async (target) => ({
-        configPath: target.configPath,
-        status: target.id === consumer.id ? 0 : 1,
-      }),
-      {
-        config: createPoolConfig(),
-        executionPrerequisites: [
-          edge('consumer', 'first'),
-          edge('consumer', 'second'),
-        ],
-      },
-    );
-
-    expect(results.find((result) => result.id === consumer.id)).toMatchObject({
-      blockedBy: [first.id, second.id],
-      status: 'blocked',
+    const { calls, idOf } = await runBlockingScenario({
+      concurrency: 1,
+      edges: sccPairEdges,
+      failingTargets: ['first'],
+      targetNames: ['first', 'second'],
     });
-  });
-
-  it('blocks downstream on failed SCC members while retaining passed siblings', async () => {
-    const first = createBuildTarget('first');
-    const second = createBuildTarget('second');
-    const consumer = createBuildTarget('consumer');
-    const results = await runBuildTargets(
-      [first, second, consumer],
-      [
-        schedulingEdge('first', 'second'),
-        schedulingEdge('second', 'first'),
-        edge('consumer', 'first'),
-      ],
-      async (target) => ({
-        configPath: target.configPath,
-        status: target.id === first.id ? 1 : 0,
-      }),
-      {
-        config: createPoolConfig(),
-        executionPrerequisites: [edge('consumer', 'first')],
-      },
-    );
-
-    expect(results.find((result) => result.id === second.id)).toMatchObject({
-      status: 0,
-    });
-    expect(results.find((result) => result.id === consumer.id)).toMatchObject({
-      blockedBy: [first.id],
-    });
-  });
-
-  it('merges all failed upstream components and keeps unrelated work runnable', async () => {
-    const first = createBuildTarget('first');
-    const second = createBuildTarget('second');
-    const consumer = createBuildTarget('consumer');
-    const unrelated = createBuildTarget('unrelated');
-    const calls: string[] = [];
-    const results = await runBuildTargets(
-      [first, second, consumer, unrelated],
-      [edge('consumer', 'first'), edge('consumer', 'second')],
-      async (target) => {
-        calls.push(target.id);
-        return {
-          configPath: target.configPath,
-          status: target.id === first.id || target.id === second.id ? 1 : 0,
-        };
-      },
-      {
-        config: createPoolConfig(),
-        executionPrerequisites: [
-          edge('consumer', 'first'),
-          edge('consumer', 'second'),
-        ],
-      },
-    );
-
-    expect(calls).toContain(unrelated.id);
-    expect(calls).not.toContain(consumer.id);
-    expect(results.find((result) => result.id === consumer.id)).toMatchObject({
-      blockedBy: [first.id, second.id],
-    });
+    expect(calls).toEqual([idOf('first'), idOf('second')]);
   });
 
   it('keeps completed process results and propagates only explicit prerequisite refusals', async () => {
-    const provider = createBuildTarget('provider');
-    const consumer = createBuildTarget('consumer');
-    const transitive = createBuildTarget('transitive');
-    const calls: string[] = [];
     const started: string[] = [];
-    const results = await runBuildTargets(
-      [provider, consumer, transitive],
-      [edge('consumer', 'provider'), edge('transitive', 'consumer')],
-      async (target) => {
-        calls.push(target.id);
-        return { configPath: target.configPath, status: 0 };
-      },
-      {
-        executeTarget: async (target) => {
-          if (target.id === consumer.id)
+    const { calls, idOf, resultOf } = await runBlockingScenario({
+      edges: [edge('consumer', 'provider'), edge('transitive', 'consumer')],
+      executeTarget:
+        ({ calls: recordedCalls, idOf: lookupId }) =>
+        async (target) => {
+          if (target.id === lookupId('consumer')) {
             return {
-              status: 'admission-rejected',
-              id: target.id,
-              stage: 'mutation',
               decision: 'unavailable',
               diagnostics: [
                 {
@@ -975,39 +894,38 @@ describe('runBuildTargets provider blocking', () => {
                   message: 'input changed',
                 },
               ],
+              id: target.id,
+              stage: 'mutation',
+              status: 'admission-rejected',
             };
-          calls.push(target.id);
+          }
+          recordedCalls.push(target.id);
           return {
-            id: target.id,
             configPath: target.configPath,
-            status: 0,
             durationMs: 0,
+            id: target.id,
+            status: 0,
           };
         },
-        executionPrerequisites: [
-          edge('consumer', 'provider'),
-          edge('transitive', 'consumer'),
-        ],
-        config: createPoolConfig(),
-        onTargetStart: (target) => {
-          started.push(target.id);
-        },
+      executionPrerequisites: [
+        edge('consumer', 'provider'),
+        edge('transitive', 'consumer'),
+      ],
+      onTargetStart: (target) => {
+        started.push(target.id);
       },
-    );
-
-    expect(calls).toEqual([provider.id]);
-    expect(started).toEqual([provider.id, consumer.id]);
-    expect(results.find((result) => result.id === provider.id)).toMatchObject({
-      status: 0,
+      targetNames: ['provider', 'consumer', 'transitive'],
     });
-    expect(results.find((result) => result.id === consumer.id)).toMatchObject({
+
+    expect(calls).toEqual([idOf('provider')]);
+    expect(started).toEqual([idOf('provider'), idOf('consumer')]);
+    expect(resultOf('provider')).toMatchObject({ status: 0 });
+    expect(resultOf('consumer')).toMatchObject({
       status: 'admission-rejected',
     });
-    expect(results.find((result) => result.id === transitive.id)).toMatchObject(
-      {
-        blockedBy: [consumer.id],
-        status: 'blocked',
-      },
-    );
+    expect(resultOf('transitive')).toMatchObject({
+      blockedBy: [idOf('consumer')],
+      status: 'blocked',
+    });
   });
 });

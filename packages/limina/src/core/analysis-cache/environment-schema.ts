@@ -89,6 +89,7 @@ export const nativeContextSchema: z.ZodType<unknown> = z
         queryReceipts: z.record(text, text),
         discovery: z.array(discoveryRecordSchema),
         boundaryIdentity: text,
+        stagedOutput: z.object({ identity: text, files: texts }).optional(),
       })
       .optional(),
     typeEntries: z.array(declarationEntryDataSchema),

@@ -1,6 +1,7 @@
 import type { ResolvedCheckerConfig } from '#config/runner';
 import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import path from 'pathe';
+import type { ExecutionPhaseItemSnapshot } from '../../check-reporting/snapshot';
 import {
   assertProducerBuildReceipt,
   captureProducerBuildInputs,
@@ -40,6 +41,7 @@ interface CheckerBuildContext {
   flowDepth: number;
   generatedGraph: PreparedTsconfigGraph;
   options: RunCheckerBuildOptions;
+  phases: ExecutionPhaseItemSnapshot[];
   preflight: ReturnType<typeof resolvePreflight>;
   projectRootDir: string;
   workspaceContext: Awaited<
@@ -52,10 +54,15 @@ function createResult(options: {
   execution: Awaited<ReturnType<typeof executeCheckerBuildTargets>>;
   rootConfigPaths: string[];
 }): RunCheckerBuildResult {
+  const phases = [
+    ...options.context.phases,
+    ...(options.execution.phases ?? []),
+  ];
   return {
     failedTargets: options.execution.failedTargets,
     failureKind: options.execution.failureKind,
     passed: options.execution.passed,
+    ...(phases.length > 0 && { phases }),
     projectRootDir: options.context.projectRootDir,
     rootConfigPaths: options.rootConfigPaths,
     targetOutcomes: options.execution.targetOutcomes,
@@ -155,6 +162,9 @@ function planSelectedBuildTargets(
       };
     },
     (result) => result.kind === 'planned',
+    (phase) => {
+      context.phases.push(phase);
+    },
   );
 }
 
@@ -163,7 +173,11 @@ async function runSelectedCheckerBuild(
 ): Promise<RunCheckerBuildResult> {
   const configPath = getExplicitConfigPath(context);
   const planned = await planSelectedBuildTargets(context, configPath);
-  if (planned.kind === 'failed') return planned.failure;
+  if (planned.kind === 'failed')
+    return {
+      ...planned.failure,
+      ...(context.phases.length > 0 && { phases: [...context.phases] }),
+    };
   const { targets } = planned;
   const rootConfigPaths = targets.map((target) => target.configPath);
   reportSelectedTargetCount(context, targets.length);
@@ -221,6 +235,9 @@ function planGeneratedBuildTargets(context: CheckerBuildContext) {
       };
     },
     (result) => result.kind === 'planned',
+    (phase) => {
+      context.phases.push(phase);
+    },
   );
 }
 
@@ -228,7 +245,11 @@ async function runGeneratedCheckerBuild(
   context: CheckerBuildContext,
 ): Promise<RunCheckerBuildResult> {
   const planned = await planGeneratedBuildTargets(context);
-  if (planned.kind === 'failed') return planned.failure;
+  if (planned.kind === 'failed')
+    return {
+      ...planned.failure,
+      ...(context.phases.length > 0 && { phases: [...context.phases] }),
+    };
   const { targets } = planned;
   const rootConfigPaths = targets.map((target) => target.configPath);
   logGeneratedBuildStart({
@@ -265,6 +286,7 @@ async function createCheckerBuildContext(
   purpose: PreparedTsconfigGraph['purpose'] = 'complete',
 ): Promise<CheckerBuildContext> {
   const preflight = resolvePreflight(options.config, options);
+  const phases: ExecutionPhaseItemSnapshot[] = [];
   const executionPurpose = options.watch ? 'complete' : purpose;
   const existingGraph =
     executionPurpose === 'complete'
@@ -273,6 +295,9 @@ async function createCheckerBuildContext(
   const { graph: generatedGraph } =
     existingGraph === undefined
       ? await measureGraphMaterialization({
+          onPhase: (phase) => {
+            phases.push(phase);
+          },
           progress: options.progress,
           purpose: executionPurpose,
           materialize: (onAccess) =>
@@ -294,6 +319,7 @@ async function createCheckerBuildContext(
     flowDepth: options.flowDepth ?? 0,
     generatedGraph,
     options,
+    phases,
     preflight,
     projectRootDir: normalizeAbsolutePath(options.config.rootDir),
     workspaceContext,
@@ -305,9 +331,10 @@ export async function runCheckerBuildImpl(
 ): Promise<RunCheckerBuildResult> {
   if (options.watch) return runBuild(options);
   const preflight = resolvePreflight(options.config, options);
-  const hasSvelteCheckProjects = await preflight.hasSvelteCheckProjects();
-  if (!hasSvelteCheckProjects) return runBuild({ ...options, preflight });
-  if (options.configPath !== undefined)
+  const requiresDeclarationHandoff = await preflight.hasSvelteCheckProjects();
+  if (!requiresDeclarationHandoff) return runBuild({ ...options, preflight });
+  const canBuildAllProducers = options.configPath === undefined;
+  if (!canBuildAllProducers)
     return runSelectedCheckerBuild(
       await createCheckerBuildContext(
         { ...options, preflight },
@@ -315,31 +342,47 @@ export async function runCheckerBuildImpl(
       ),
     );
   const built = await ensureBuilt({ ...options, preflight });
-  const { receipt } = built;
+  const postPhases: ExecutionPhaseItemSnapshot[] = [];
+  const recordPostPhase = (phase: ExecutionPhaseItemSnapshot) => {
+    postPhases.push(phase);
+  };
   if (
-    receipt !== undefined &&
-    (receipt.plan.governedSources.get('svelte-check')?.size ?? 0) > 0
+    built.hasValidReceipt &&
+    (built.receipt.plan.governedSources.get('svelte-check')?.size ?? 0) > 0
   ) {
     await measureTaskProgress(
       options.progress,
       'prepare Svelte consumer inputs',
-      () => preflight.prepareConsumerPhase(receipt),
+      () => preflight.prepareConsumerPhase(built.receipt),
+      undefined,
+      recordPostPhase,
     );
     await measureGraphMaterialization({
       materialize: (onAccess) =>
         preflight.ensureGeneratedArtifactsMaterialized(onAccess),
+      onPhase: recordPostPhase,
       progress: options.progress,
       purpose: 'complete',
     });
   }
+  const phases = built.reused
+    ? [
+        ...(built.reusePhase === undefined ? [] : [built.reusePhase]),
+        ...postPhases,
+      ]
+    : [...(built.result.phases ?? []), ...postPhases];
   return built.reused
     ? {
         ...built.result,
+        ...(phases.length > 0 && { phases }),
         targetResults: [],
         targetOutcomes: [],
         reusedTargetResults: built.result.targetResults,
       }
-    : built.result;
+    : {
+        ...built.result,
+        ...(phases.length > 0 && { phases }),
+      };
 }
 
 async function runBuild(
@@ -351,11 +394,14 @@ async function runBuild(
     : runSelectedCheckerBuild(context);
 }
 
-interface BuiltProducers {
+type BuiltProducers = {
+  reusePhase?: ExecutionPhaseItemSnapshot;
   reused: boolean;
   result: RunCheckerBuildResult;
-  receipt?: ProducerBuildReceipt;
-}
+} & (
+  | { hasValidReceipt: true; receipt: ProducerBuildReceipt }
+  | { hasValidReceipt: false; receipt?: undefined }
+);
 interface ProducerBuildAttempt {
   promise: Promise<BuiltProducers>;
   settled: boolean;
@@ -387,19 +433,23 @@ export async function ensureBuilt(
   }
   const existing = builds.get(preflight);
   if (existing !== undefined) {
-    return measureTaskProgress(
+    let reusePhase: ExecutionPhaseItemSnapshot | undefined;
+    const reused = await measureTaskProgress(
       options.progress,
       existing.settled
         ? 'validate reused Svelte producer receipt'
         : 'wait for Svelte producer build',
       async () => {
         const built = await existing.promise;
-        if (built.receipt !== undefined)
-          assertProducerBuildReceipt(built.receipt);
+        if (built.hasValidReceipt) assertProducerBuildReceipt(built.receipt);
         return { ...built, reused: true };
       },
       (built) => built.result.passed,
+      (phase) => {
+        reusePhase = phase;
+      },
     );
+    return { ...reused, reusePhase };
   }
   const generation = preflight.run.generation;
   const assertBuildGeneration = () => {
@@ -408,7 +458,7 @@ export async function ensureBuilt(
         'Producer build generation changed before receipt publication.',
       );
   };
-  const pending = (async () => {
+  const pending = (async (): Promise<BuiltProducers> => {
     const context = await createCheckerBuildContext(
       { ...options, preflight },
       'producer-build',
@@ -419,28 +469,49 @@ export async function ensureBuilt(
     const baseline = await measureTaskProgress(
       options.progress,
       'capture Svelte producer inputs',
-      () => captureProducerBuildInputs(plan),
+      () =>
+        captureProducerBuildInputs(
+          plan,
+          preflight.providers.projectDependencies.analysisCache?.inputs,
+        ),
+      undefined,
+      (phase) => {
+        context.phases.push(phase);
+      },
     );
     const result = await runGeneratedCheckerBuild(context);
     if (!result.passed) {
       assertBuildGeneration();
-      return { result, reused: false };
+      return { hasValidReceipt: false, result, reused: false };
     }
+    let receiptPhase: ExecutionPhaseItemSnapshot | undefined;
+    const receipt = await measureTaskProgress(
+      options.progress,
+      'publish Svelte producer receipt',
+      () => {
+        assertBuildGeneration();
+        return issueProducerBuildReceipt(
+          plan,
+          baseline,
+          context.projectRootDir,
+        );
+      },
+      undefined,
+      (phase) => {
+        receiptPhase = phase;
+      },
+    );
     return {
-      result,
+      hasValidReceipt: true,
+      result: {
+        ...result,
+        phases: [
+          ...(result.phases ?? []),
+          ...(receiptPhase === undefined ? [] : [receiptPhase]),
+        ],
+      },
       reused: false,
-      receipt: await measureTaskProgress(
-        options.progress,
-        'publish Svelte producer receipt',
-        () => {
-          assertBuildGeneration();
-          return issueProducerBuildReceipt(
-            plan,
-            baseline,
-            context.projectRootDir,
-          );
-        },
-      ),
+      receipt,
     };
   })();
   const attempt: ProducerBuildAttempt = { promise: pending, settled: false };

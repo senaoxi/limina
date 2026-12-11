@@ -4,6 +4,7 @@ import type ts from 'typescript';
 import type { ImportRecord } from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type {
+  FrameworkSemanticDependencyPreparation,
   FrameworkSemanticKind,
   PreparedDependencyFact,
 } from './contracts';
@@ -17,6 +18,16 @@ export {
   canonicalTypeEvidenceIdentity,
   cloneTypeEvidence,
 } from './prepared-type-evidence';
+
+export function createPreparationFailure(
+  reason: string,
+  stage: Extract<
+    FrameworkSemanticDependencyPreparation,
+    { kind: 'unsupported' }
+  >['stage'],
+): Extract<FrameworkSemanticDependencyPreparation, { kind: 'unsupported' }> {
+  return { kind: 'unsupported', reason, stage };
+}
 
 export interface PreparedDependencyMergeFailure {
   kind: 'unsupported';

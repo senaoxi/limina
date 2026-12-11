@@ -2,7 +2,6 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { toRelativePath } from '#utils/path';
 import { isNodeModulesPath } from '../workspace/lookup/shared';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
-import { createGeneratedGraphStructuredError } from './problems';
 
 export function sourcePackageScopeProblems(
   config: ResolvedLiminaInputs,
@@ -48,25 +47,4 @@ export function sourcePackageScopeProblems(
       ].join('\n'),
     ];
   });
-}
-
-export function assertSourcePackageScopes(
-  config: ResolvedLiminaInputs,
-  regions: WorkspaceRegionPathIndex,
-  projects: Iterable<{ configPath: string; fileNames: readonly string[] }>,
-): void {
-  const problems = [...projects].flatMap((project) =>
-    sourcePackageScopeProblems(
-      config,
-      regions,
-      project.configPath,
-      project.fileNames,
-    ),
-  );
-  if (problems.length > 0)
-    throw createGeneratedGraphStructuredError({
-      config,
-      fallback: 'Invalid source project ownership.',
-      problems,
-    });
 }

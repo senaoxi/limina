@@ -250,7 +250,7 @@ If `checker:build` fails but the summary does not show the compiler error, run `
 
 :::
 
-For Astro or Svelte, add `**/*.astro` or `**/*.svelte` as needed and include the files in the corresponding framework config. They require different checker dependencies, and Astro also needs generated types first. See [Checker Configuration](./config/checkers.md#framework-prerequisites) for dependency locations, supported versions, and prerequisites. `scope.source` alone does not change a framework checker's own file selection.
+For Astro or Svelte, add `**/*.astro` or `**/*.svelte` as needed and include the files in the corresponding framework config. They require different checker dependencies, and projects that rely on framework-generated types should run their sync step before checking. See [Checker Configuration](./config/checkers.md#framework-prerequisites) for dependency locations, supported versions, and prerequisites. `scope.source` alone does not change a framework checker's own file selection.
 
 ## Read the result and continue
 

@@ -2,14 +2,16 @@ import { getCheckerAdapter } from '#checkers';
 import type { ResolvedCheckerConfig } from '#config/runner';
 import type { MutationBoundaryTarget } from '#utils/mutation-boundary';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  createExtraFileExtensions,
+  getTypeScriptCheckerExtensions,
+  resolveExtensionsForChecker,
+} from '../../checker/extensions';
+import { createParsedCheckerProjectConfig } from '../../checker/project-base';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import { parseConfigWithDependencyProof } from './config';
 import { hashValue } from './identity';
-import {
-  type IncrementalInputs,
-  requiresFullCheck,
-} from './incremental-inputs';
 import {
   addBuildInfoTarget,
   addOutputMutationTargets,
@@ -32,7 +34,8 @@ type ParsedProject = ReturnType<BuildAdapter['parseProjectConfig']>;
 interface LeafPreparation {
   adapter: BuildAdapter;
   parsed: ParsedProject;
-  parsedProof: ParsedConfigProof;
+  configDependencies: ParsedConfigProof['configDependencies'];
+  projectReferences: ParsedConfigProof['parsed']['projectReferences'];
 }
 
 function requireBuildAdapter(checker: ResolvedCheckerConfig): BuildAdapter {
@@ -55,23 +58,74 @@ function assertNoOutFile(parsed: ParsedProject): void {
 function prepareLeafProject(options: {
   checker: ResolvedCheckerConfig;
   configPath: string;
+  parsedProof?: ParsedConfigProof;
   projectRootDir: string;
 }): LeafPreparation {
   const adapter = requireBuildAdapter(options.checker);
-  const parsedProof = parseConfigWithDependencyProof(options.configPath);
-  const parsed = adapter.parseProjectConfig({
+  const parsedProof =
+    options.parsedProof ?? parseConfigWithDependencyProof(options.configPath);
+  let parsed: ParsedProject | undefined;
+  if (
+    (adapter.name === 'tsc' || adapter.name === 'tsgo') &&
+    parsedProof.parsed.errors.length === 0
+  ) {
+    const resolvedExtensions = resolveExtensionsForChecker(
+      {
+        configPath: options.configPath,
+        extensions: options.checker.extensions,
+        projectRootDir: options.projectRootDir,
+      },
+      getTypeScriptCheckerExtensions(),
+    );
+    if (createExtraFileExtensions(resolvedExtensions).length === 0) {
+      parsed = createParsedCheckerProjectConfig({
+        configClosure: [],
+        configuredVueExtensions: [],
+        extensions: resolvedExtensions,
+        fileNames: parsedProof.parsed.fileNames,
+        parsed: parsedProof.parsed,
+      });
+    }
+  }
+  parsed ??= adapter.parseProjectConfig({
     configPath: options.configPath,
     extensions: options.checker.extensions,
     projectRootDir: options.projectRootDir,
   });
   assertNoOutFile(parsed);
-  return { adapter, parsed, parsedProof };
+  return {
+    adapter,
+    parsed,
+    configDependencies: parsedProof.configDependencies,
+    projectReferences: parsedProof.parsed.projectReferences,
+  };
 }
 
 function getBuildInfoFile(parsed: ParsedProject): string | undefined {
   return parsed.options.tsBuildInfoFile === undefined
     ? undefined
     : normalizeAbsolutePath(parsed.options.tsBuildInfoFile);
+}
+
+function getMutationOutputDirectory(
+  classification: ManagedLeafClassification,
+  configPath: string,
+  compilerOptions: ParsedProject['options'],
+): string {
+  if (classification.kind === 'user-output') {
+    return getEffectiveOutDirectory(configPath, compilerOptions);
+  }
+  const { composite, declarationDir, emitDeclarationOnly } = compilerOptions;
+  if (
+    composite === true &&
+    emitDeclarationOnly === true &&
+    declarationDir !== undefined
+  ) {
+    return normalizeAbsolutePath(declarationDir);
+  }
+  throw new ManagedCheckerEmitBoundaryError(
+    `Managed declaration project requires effective composite, emitDeclarationOnly, and declarationDir: ${configPath}.`,
+  );
 }
 
 function removeBuildInfoFromProjection(
@@ -86,11 +140,10 @@ function removeBuildInfoFromProjection(
 function createEffectiveOptionsFingerprint(
   preparation: LeafPreparation,
 ): string {
-  const references = preparation.parsedProof.parsed.projectReferences;
   return hashValue({
     adapterExtensions: preparation.parsed.extensions,
     compilerOptions: preparation.parsed.options,
-    projectReferences: references?.map((reference) =>
+    projectReferences: preparation.projectReferences?.map((reference) =>
       normalizeAbsolutePath(reference.path),
     ),
   });
@@ -99,7 +152,6 @@ function createEffectiveOptionsFingerprint(
 function createBuildStateProof(options: {
   classification: ManagedLeafClassification;
   outputPaths: string[];
-  requiresFullCheck: boolean;
   tsBuildInfoFile: string | undefined;
 }): ManagedLeafMutationProof['buildStateProof'] {
   if (options.tsBuildInfoFile === undefined) {
@@ -107,7 +159,6 @@ function createBuildStateProof(options: {
   }
   return {
     outputPaths: options.outputPaths,
-    requiresFullCheck: options.requiresFullCheck,
     tsBuildInfoPath: options.tsBuildInfoFile,
   };
 }
@@ -118,17 +169,15 @@ function createLeafResult(options: {
   outputPaths: string[];
   preparation: LeafPreparation;
   projection: ManagedOutputProjection;
-  requiresFullCheck: boolean;
   tsBuildInfoFile: string | undefined;
 }): ManagedLeafMutationProof {
   return {
     buildStateProof: createBuildStateProof({
       classification: options.classification,
       outputPaths: options.outputPaths,
-      requiresFullCheck: options.requiresFullCheck,
       tsBuildInfoFile: options.tsBuildInfoFile,
     }),
-    configDependencies: [...options.preparation.parsedProof.configDependencies],
+    configDependencies: [...options.preparation.configDependencies],
     effectiveOptionsFingerprint: createEffectiveOptionsFingerprint(
       options.preparation,
     ),
@@ -148,19 +197,20 @@ export async function proveLeafMutation(options: {
   checker: ResolvedCheckerConfig;
   classification: ManagedLeafClassification;
   configPath: string;
+  parsedProof?: ParsedConfigProof;
   projectRootDir: string;
-  incrementalInputs: IncrementalInputs | undefined;
   workspaceContext: ValidatedWorkspaceContext;
 }): Promise<ManagedLeafMutationProof> {
   const preparation = prepareLeafProject(options);
-  const outDirectory = getEffectiveOutDirectory(
+  const outputDirectory = getMutationOutputDirectory(
+    options.classification,
     options.configPath,
     preparation.parsed.options,
   );
   const outputAuthority = await getOutputAuthority({
     artifactNamespace: options.artifactNamespace,
     classification: options.classification,
-    outDir: outDirectory,
+    outDir: outputDirectory,
     workspaceContext: options.workspaceContext,
   });
   const projection = collectProjectedOutputs({
@@ -169,7 +219,7 @@ export async function proveLeafMutation(options: {
     configPath: options.configPath,
     emitProjection: preparation.adapter.emitProjection,
     fileNames: preparation.parsed.fileNames,
-    projectReferences: preparation.parsedProof.parsed.projectReferences,
+    projectReferences: preparation.projectReferences,
   });
   const expectedDeclarations = options.expectedDeclarationOutputs ?? [];
   for (const output of expectedDeclarations)
@@ -178,7 +228,7 @@ export async function proveLeafMutation(options: {
   removeBuildInfoFromProjection(projection, tsBuildInfoFile);
   assertProjectionInside({
     configPath: options.configPath,
-    outDir: outDirectory,
+    outDir: outputDirectory,
     projection,
   });
   const outputPaths = [...projection.projectedOutputs].sort(
@@ -187,7 +237,7 @@ export async function proveLeafMutation(options: {
   const mutationTargets: MutationBoundaryTarget[] = [];
   addOutputMutationTargets({
     authority: outputAuthority,
-    outDir: outDirectory,
+    outDir: outputDirectory,
     outputPaths,
     targets: mutationTargets,
     usesBoundedVueDirectory: projection.usesBoundedVueDirectory,
@@ -205,10 +255,6 @@ export async function proveLeafMutation(options: {
     outputPaths,
     preparation,
     projection,
-    requiresFullCheck: requiresFullCheck(
-      options.incrementalInputs,
-      preparation.parsed.fileNames,
-    ),
     tsBuildInfoFile,
   });
 }

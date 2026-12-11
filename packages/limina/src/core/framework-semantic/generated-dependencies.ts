@@ -14,16 +14,6 @@ export function rangeIdentity(start: number, end: number): string {
   return JSON.stringify([start, end]);
 }
 
-export function getRecordRangeIdentities(
-  record: ImportRecord,
-): readonly string[] {
-  const { sourceEnd, sourceStart } = record.locator;
-  return [
-    rangeIdentity(sourceStart, sourceEnd),
-    rangeIdentity(sourceStart + 1, sourceEnd - 1),
-  ];
-}
-
 export function findLiteralAtRecord(options: {
   record: ImportRecord;
   sourceFile: ts.SourceFile;
@@ -56,6 +46,23 @@ function hasRecordRange(options: {
   );
 }
 
+function indexStringLiteralsByRange(
+  sourceFile: ts.SourceFile,
+  tsModule: typeof ts,
+): Map<string, ts.StringLiteralLike> {
+  const literals = new Map<string, ts.StringLiteralLike>();
+  const visit = (node: ts.Node): void => {
+    if (tsModule.isStringLiteralLike(node)) {
+      const key = `${node.getStart(sourceFile)}:${node.getEnd()}`;
+      if (!literals.has(key)) literals.set(key, node);
+      return;
+    }
+    tsModule.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return literals;
+}
+
 export function enumerateGeneratedSemanticDependencies(options: {
   generatedFilePath: string;
   sourceFile: ts.SourceFile;
@@ -70,19 +77,18 @@ export function enumerateGeneratedSemanticDependencies(options: {
     records.push(
       ...potentialAugmentations(options.sourceFile, options.tsModule),
     );
+  if (records.length === 0) return [];
+  const literalsByRange = indexStringLiteralsByRange(
+    options.sourceFile,
+    options.tsModule,
+  );
   return records.map((record) => ({
     generatedFilePath: options.generatedFilePath,
-    literal: findLiteralAtRecord({ ...options, record }),
+    literal:
+      literalsByRange.get(
+        `${record.locator.sourceStart}:${record.locator.sourceEnd}`,
+      ) ?? null,
     record,
     sourceFile: options.sourceFile,
   }));
-}
-
-export function isRecordMatchesMappedRanges(options: {
-  mappedRanges: ReadonlySet<string>;
-  record: ImportRecord;
-}): boolean {
-  return getRecordRangeIdentities(options.record).some((identity) =>
-    options.mappedRanges.has(identity),
-  );
 }

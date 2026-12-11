@@ -1,9 +1,19 @@
+import {
+  compressedEvidencePage,
+  type CompressedEvidencePage,
+  decodeEvidencePage,
+} from '../analysis-cache/compressed-evidence-page';
+import {
+  currentEvidenceSpool,
+  withProjectEvidence,
+} from '../analysis-cache/evidence-scope';
 import type { GovernedSourceUnit } from '../build-graph/types';
 import type {
   ProjectDependencyCaches,
   ProjectDependencyCollection,
   ProjectDependencyRequest,
 } from '../project-dependencies/contracts';
+import { restoreDependencyEvidence } from '../project-dependencies/evidence';
 import { createProjectSemanticCacheIdentity } from '../project-dependencies/identity';
 import { collectProjectDependencies } from '../project-dependencies/provider';
 import { collectRuntimeProjectDependencies } from '../project-dependencies/runtime-source';
@@ -32,6 +42,39 @@ export interface SubscribedCoreFactView {
   getWorkspaceSourceBoundary(): WorkspaceSourceBoundary;
 }
 
+class RuntimePage {
+  readonly #page: CompressedEvidencePage;
+  #current: WeakRef<ProjectDependencyCollection>;
+  constructor(collection: ProjectDependencyCollection) {
+    this.#page = compressedEvidencePage(collection);
+    this.#current = new WeakRef(collection);
+  }
+
+  read(): ProjectDependencyCollection {
+    const live = this.#current.deref();
+    if (live !== undefined) return live;
+    const decoded = decodeEvidencePage<ProjectDependencyCollection>(this.#page);
+    for (const rows of [
+      decoded.dependencies,
+      decoded.failures,
+      decoded.observations,
+    ])
+      for (const row of rows) restoreDependencyEvidence(row.evidence);
+    this.#current = new WeakRef(decoded);
+    return decoded;
+  }
+}
+
+type RuntimeWork = ProjectDependencyCollection | RuntimePage;
+
+function readRuntime(work: RuntimeWork): ProjectDependencyCollection {
+  return work instanceof RuntimePage ? work.read() : work;
+}
+
+type GovernedRuntimeLoader = (
+  unit: GovernedSourceUnit,
+) => ProjectDependencyCollection | undefined;
+
 /**
  * Provider-generation-scoped Core fact session.
  * Owns Stage A/B1 WorkspaceSourceBoundary publication, WorkIdentity-deduplicated
@@ -41,14 +84,9 @@ export class CoreFactSession {
   #workspaceSourceBoundary: WorkspaceSourceBoundary | undefined;
   readonly #projectDependencies: ProjectDependencyCaches;
   readonly #subscriptionPlan: SubscriptionPlan | undefined;
-  readonly #runtimeDependenciesByWorkId = new Map<
-    string,
-    ProjectDependencyCollection
-  >();
-  readonly #governedRuntime = new Map<
-    GovernedSourceUnit,
-    ProjectDependencyCollection
-  >();
+  readonly #runtimeDependenciesByWorkId = new Map<string, RuntimeWork>();
+  readonly #governedRuntime = new Map<GovernedSourceUnit, RuntimeWork>();
+  #loadGovernedRuntime: GovernedRuntimeLoader | undefined;
   #runtimeCollectionReuses = 0;
 
   getWorkspaceSourceBoundary = (): WorkspaceSourceBoundary => {
@@ -103,25 +141,21 @@ export class CoreFactSession {
     unit: GovernedSourceUnit,
   ): ProjectDependencyCollection | undefined {
     this.requireProduct('runtime-only');
-    return this.#governedRuntime.get(unit);
+    const work = this.#governedRuntime.get(unit);
+    return work === undefined
+      ? this.#loadGovernedRuntime?.(unit)
+      : readRuntime(work);
   }
 
-  publishGovernedRuntime(
-    unit: GovernedSourceUnit,
-    collection: ProjectDependencyCollection,
-  ): ProjectDependencyCollection {
-    this.#governedRuntime.set(unit, collection);
-    return collection;
+  registerGovernedRuntimeLoader(load: GovernedRuntimeLoader): void {
+    this.#loadGovernedRuntime = load;
   }
 
   prepareRuntimeProjectDependencies(
     request: Omit<ProjectDependencyRequest, 'caches' | 'managedOutputLookup'>,
+    unit?: GovernedSourceUnit,
   ): ProjectDependencyCollection {
     this.requireProduct('runtime-only');
-    const fullRequest = {
-      ...request,
-      caches: this.#projectDependencies,
-    };
     const workId = JSON.stringify([
       createProjectSemanticCacheIdentity(request.context),
       request.runtimeFileNames,
@@ -129,21 +163,41 @@ export class CoreFactSession {
     const cached = this.#runtimeDependenciesByWorkId.get(workId);
     if (cached !== undefined) {
       this.#runtimeCollectionReuses += 1;
-      return cached;
+      if (unit) this.#governedRuntime.set(unit, cached);
+      return readRuntime(cached);
     }
-    const collection = collectRuntimeProjectDependencies(fullRequest);
-    this.#runtimeDependenciesByWorkId.set(workId, collection);
-    return collection;
+    return withProjectEvidence(this.#projectDependencies, () => {
+      const isPaged =
+        currentEvidenceSpool() !== undefined &&
+        request.context.semanticAuthority.family === 'typescript';
+      const collection = collectRuntimeProjectDependencies({
+        ...request,
+        caches: isPaged
+          ? { ...this.#projectDependencies, runtimeSourceResolvers: undefined }
+          : this.#projectDependencies,
+      });
+      const work =
+        isPaged &&
+        (collection.dependencies.length > 0 ||
+          collection.observations.length > 0)
+          ? new RuntimePage(collection)
+          : collection;
+      this.#runtimeDependenciesByWorkId.set(workId, work);
+      if (unit) this.#governedRuntime.set(unit, work);
+      return collection;
+    });
   }
 
   prepareSemanticProjectDependencies(
     request: Omit<ProjectDependencyRequest, 'caches'>,
   ): ProjectDependencyCollection {
     this.requireProduct('native');
-    return collectProjectDependencies({
-      ...request,
-      caches: this.#projectDependencies,
-    });
+    return withProjectEvidence(this.#projectDependencies, () =>
+      collectProjectDependencies({
+        ...request,
+        caches: this.#projectDependencies,
+      }),
+    );
   }
 
   createSubscribedView(plan: SubscriptionPlan): SubscribedCoreFactView {
@@ -188,6 +242,7 @@ export class CoreFactSession {
   }
 
   dispose(): void {
+    this.#loadGovernedRuntime = undefined;
     this.#governedRuntime.clear();
     this.#runtimeDependenciesByWorkId.clear();
   }

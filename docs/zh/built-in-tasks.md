@@ -104,7 +104,7 @@ Limina 的治理建立在生成图之上。生成图来自普通源码 `tsconfig
 - 生成清单；
 - 供源码使用分析使用的生成配置。
 
-生成的声明构建配置会继承对应源码配置，并写入适合声明构建的选项，例如 `composite`、`incremental`、`declaration`、`emitDeclarationOnly`、`noEmit: false`、`rootDir`、`outDir`、`declarationDir` 和 `tsBuildInfoFile`。生成配置中的 `outDir` 与 `declarationDir` 始终是同一个 Limina 受管根目录。
+生成的声明构建配置会继承对应源码配置，并写入适合声明构建的选项，例如 `composite`、`incremental`、`declaration`、`emitDeclarationOnly`、`noEmit: false`、`rootDir`、`outDir`、`declarationDir` 和 `tsBuildInfoFile`。内部构建保留源码配置的有效 `outDir` 供模块解析使用，将声明和构建信息分别写入 `.limina` 下的受管路径。执行 `limina build <config>` 可以构建 `liminaOptions.outputs` 配置的用户产物。
 
 Limina 根据源码编译关系、受管声明的配置上下文和显式配置推导符合条件的 `references`，再通过检查任务验证生成图。
 
@@ -181,7 +181,7 @@ Limina 会确定如何解释每份源码配置，以及由哪个检查器运行�
 
 ### 裸包导入需要授权
 
-裸包导入，例如 `import pMap from 'p-map'`，需要能被当前源码归属方的 `package.json` 解释。Limina 还支持通过 `source.importAuthority.allow` 增加有限的授权来源：按源码归属方分组的授权可以让匹配导入读取工作区根清单中的指定依赖声明。
+裸包导入，例如 `import pMap from 'p-map'`，需要能被当前源码归属方的 `package.json` 解释。Node.js 内置模块与未解析的运行时协议模块默认作为宿主运行时环境模块放行，可通过 [`source.runtimeModules`](./config/source-checks.md#runtimemodules) 扩展或替换。Limina 还支持通过 `source.importAuthority.allow` 增加有限的授权来源：按源码归属方分组的授权可以让匹配导入读取工作区根清单中的指定依赖声明。
 
 只为需要例外的源码归属方和导入配置授权。
 
@@ -237,9 +237,9 @@ Limina 准备生成图，再由所选检查器执行类型构建。
 
 ## `checker:typecheck`：执行框架检查器负责的叶子配置 {#checker-typecheck-执行-framework-owned-leaves}
 
-`checker:typecheck` 会按规范化的配置路径去重，执行最终由 `astro` 或 `svelte-check` 负责的每个类型配置。一个叶子配置只会执行 `astro check --noSync --root <leaf> --tsconfig <config>` 或 `svelte-check --workspace <leaf> --tsconfig <config>` 之一，不能同时成为两种检查器目标。聚合配置由 Limina 展开，不会作为依赖框架检查器递归能力的执行目标。这些任务不产出声明文件。
+`checker:typecheck` 会按规范化的配置路径去重，执行最终由 `astro` 或 `svelte-check` 负责的每个类型配置。一个叶子配置只会执行 `astro check --noSync --root <leaf> --tsconfig <config>`（当所属叶子包本身就是 `astro` 时为 `astro-check --root <leaf> --tsconfig <config>`）或 `svelte-check --workspace <leaf> --tsconfig <config>` 之一，不能同时成为两种检查器目标。聚合配置由 Limina 展开，不会作为依赖框架检查器递归能力的执行目标。这些任务不产出声明文件。
 
-框架目标会从所属叶子包解析依赖。Astro 要求 `astro`、`@astrojs/check`、`typescript` 和已存在的 `.astro/types.d.ts`；Svelte 要求 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，不会启用 Svelte 检查器缓存，并且这个命令不接受 `--watch`。源码配置、解析器依赖、框架生成类型或框架源码变化后，需要重新运行完整命令。
+框架目标会从所属叶子包解析依赖。Astro 要求 `astro`（或所属叶子包自身名为 `astro`）、`@astrojs/check` 和 `typescript`；Svelte 要求 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，不会启用 Svelte 检查器缓存，并且这个命令不接受 `--watch`。依赖 `.astro/types.d.ts` 等框架生成类型的项目应在检查前执行自己的同步步骤（例如配置为流水线命令步骤）。源码配置、解析器依赖、框架生成类型或框架源码变化后，需要重新运行完整命令。
 
 没有目标的结果产生前仍会执行工作区验证和生成产物物化，并取得校验修订版本的读租约。如果没有受管类型配置归 `astro` 或 `svelte-check` 所有，`checker:typecheck` 会记录 `disabled`（无适用工作）并正常退出，不执行检查器对等依赖预检或检查器；构建型检查器负责的配置仍由 `checker:build` 执行。
 

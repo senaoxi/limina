@@ -1,9 +1,12 @@
 import { isPlainRecord } from '#utils/values';
 import {
   type CheckIssueSnapshotStatus,
+  LIMINA_CHECK_ITEM_UNITS,
   LIMINA_CHECK_TASK_NAMES,
   type LiminaCheckIssueSeverity,
+  type LiminaCheckItemUnit,
   type LiminaCheckRunCheckItemStatus,
+  type LiminaCheckRunPhaseStatus,
   type LiminaCheckRunResult,
   type LiminaCheckRunTaskKind,
   type LiminaCheckRunTaskStatus,
@@ -62,8 +65,15 @@ const CHECK_ITEM_STATUSES = new Set<LiminaCheckRunCheckItemStatus>([
   'disabled',
   'failed',
   'passed',
+  'reused',
   'skipped',
 ]);
+const PHASE_ITEM_STATUSES = new Set<LiminaCheckRunPhaseStatus>([
+  'failed',
+  'passed',
+  'skipped',
+]);
+const CHECK_ITEM_UNITS = new Set<string>(LIMINA_CHECK_ITEM_UNITS);
 const TASK_STATUSES = new Set<LiminaCheckRunTaskStatus>([
   'blocked',
   'disabled',
@@ -115,6 +125,21 @@ export function isLiminaCheckRunCheckItemStatus(
   value: unknown,
 ): value is LiminaCheckRunCheckItemStatus {
   return CHECK_ITEM_STATUSES.has(value as LiminaCheckRunCheckItemStatus);
+}
+
+export function isLiminaCheckRunPhaseStatus(
+  value: unknown,
+): value is LiminaCheckRunPhaseStatus {
+  return PHASE_ITEM_STATUSES.has(value as LiminaCheckRunPhaseStatus);
+}
+
+export function isOptionalLiminaCheckItemUnit(
+  value: unknown,
+): value is LiminaCheckItemUnit | undefined {
+  return (
+    value === undefined ||
+    (typeof value === 'string' && CHECK_ITEM_UNITS.has(value))
+  );
 }
 
 export function isLiminaCheckRunTaskStatus(

@@ -6,7 +6,23 @@ import type {
 } from '../inventory-presentation';
 
 export const SOURCE_ISSUE_SNAPSHOT_VERSION = 2;
-export const CHECK_ISSUE_SNAPSHOT_VERSION = 10;
+export const CHECK_ISSUE_SNAPSHOT_VERSION = 11;
+
+export const LIMINA_CHECK_ITEM_UNITS = [
+  'checks',
+  'commands',
+  'configs',
+  'entries',
+  'files',
+  'imports',
+  'packages',
+  'projects',
+  'references',
+  'rules',
+  'targets',
+] as const;
+
+export type LiminaCheckItemUnit = (typeof LIMINA_CHECK_ITEM_UNITS)[number];
 
 export const LIMINA_CHECK_TASK_NAMES = [
   'checker:build',
@@ -44,10 +60,12 @@ export type LiminaCheckRunTaskStatus =
   | 'skipped';
 export type LiminaCheckRunCheckItemStatus =
   | 'blocked'
-  | 'failed'
   | 'disabled'
+  | 'failed'
   | 'passed'
+  | 'reused'
   | 'skipped';
+export type LiminaCheckRunPhaseStatus = 'failed' | 'passed' | 'skipped';
 
 export interface LiminaCheckRunBlockedBy {
   id: string;
@@ -61,6 +79,7 @@ export interface CheckItemStatistics {
   issues?: number;
   name: string;
   status: LiminaCheckRunCheckItemStatus;
+  unit?: LiminaCheckItemUnit;
 }
 
 export interface ValidationCheckItemSnapshot extends CheckItemStatistics {
@@ -74,9 +93,17 @@ export interface CheckerTargetCheckItemSnapshot extends CheckItemStatistics {
   itemKind: 'checker-target';
 }
 
+export interface ExecutionPhaseItemSnapshot {
+  durationMs?: number;
+  itemKind: 'phase';
+  name: string;
+  status: LiminaCheckRunPhaseStatus;
+}
+
 export type LiminaCheckRunCheckItemSummary =
   | ValidationCheckItemSnapshot
-  | CheckerTargetCheckItemSnapshot;
+  | CheckerTargetCheckItemSnapshot
+  | ExecutionPhaseItemSnapshot;
 
 export interface LiminaCheckRunTaskSummary {
   blockedBy?: { id: string; label: string };
@@ -97,6 +124,7 @@ export interface LiminaCheckRunTaskSummary {
 
 export interface LiminaCheckRunSummary {
   blockedBy?: LiminaCheckRunBlockedBy;
+  cachePublishDurationMs?: number;
   command: string;
   completedAt?: string;
   configPath?: string;

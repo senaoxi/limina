@@ -9,6 +9,7 @@ import type {
   ImportAnalysisCaches,
   ImportAnalysisMetricsRecorder,
   ImportResolutionArguments,
+  LazyModuleResolutionRecord,
   NormalizedModuleResolutionRequest,
 } from './types';
 
@@ -72,16 +73,21 @@ export function createModuleResolutionRequestIndex(options: {
         compilerOptions,
         context,
       });
-      const cacheKey = createModuleResolutionRequestKey({
-        containingFile: normalizedContainingFile,
-        resolverIdentity,
-        specifier,
-      });
+      let record: LazyModuleResolutionRecord | undefined;
       return {
         compilerOptions,
         containingFile: normalizedContainingFile,
         context,
-        record: getOrCreateRecord({ cacheKey, caches: options.caches }),
+        get record() {
+          return (record ??= getOrCreateRecord({
+            cacheKey: createModuleResolutionRequestKey({
+              containingFile: normalizedContainingFile,
+              resolverIdentity,
+              specifier,
+            }),
+            caches: options.caches,
+          }));
+        },
         resolverIdentity,
         specifier,
       };

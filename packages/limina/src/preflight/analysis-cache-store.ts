@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { rename } from 'node:fs/promises';
+import { renameSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import path from 'pathe';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
@@ -8,12 +8,17 @@ import { writeJsonAtomically } from '../check-reporting/atomic-writer';
 import {
   AnalysisInputDriftError,
   type AnalysisSnapshot,
+  type CaptureStoredStartup,
 } from '../core/analysis-cache/contracts';
 import { analysisHash } from '../core/analysis-cache/identity';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import type { CacheOrigin } from '../core/analysis-cache/profile-decisions';
-import { cloneAnalysisSnapshot } from '../core/analysis-cache/snapshot-receipts';
-import { snapshotModel } from '../core/analysis-cache/snapshot-records';
+import { analysisRecordEntries } from '../core/analysis-cache/record-iteration';
+import {
+  invocationSnapshot,
+  snapshotPublication,
+  type SnapshotPublication,
+} from '../core/analysis-cache/snapshot-records';
 import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathOperationSafe,
@@ -26,6 +31,7 @@ import {
 } from '../utils/mutation/cross-process-lease';
 import {
   AnalysisCacheBlocks,
+  CacheStorageWriteError,
   readAnalysisCacheFile,
 } from './analysis-cache-blocks';
 import { AnalysisSnapshotDecoder } from './analysis-cache-decode';
@@ -57,6 +63,7 @@ export class AnalysisCacheStore {
   readonly #blocks: AnalysisCacheBlocks;
   admissionDecision?: string;
   candidateOrigin: CacheOrigin = 'unknown';
+  lastWriteFailed = false;
   readonly path: string;
   readonly identity: string;
   constructor(options: CacheStoreOptions) {
@@ -99,8 +106,9 @@ export class AnalysisCacheStore {
   }
 
   async #write(
-    snapshot: AnalysisSnapshot,
+    snapshot: SnapshotPublication,
     assertCurrent: () => void | Promise<void>,
+    assertEpoch?: () => void,
   ): Promise<void> {
     const profile = currentProfile();
     const start =
@@ -111,41 +119,59 @@ export class AnalysisCacheStore {
     let rejection: string | undefined;
     let isCommitted = false;
     let bookkeeping: string | undefined;
+    let writtenPaths: readonly string[] = [];
+    this.lastWriteFailed = false;
     try {
-      const { index, writtenBytes } = await this.#blocks.write(snapshot);
-      await writeJsonAtomically(this.#options.namespace, this.path, index, {
-        observePayloadWrite: snapshotWriteObserver('write-index'),
-        serialize: () => {
-          encoded = JSON.stringify(index);
-          return encoded;
-        },
-        rename: async (from, to) => {
-          try {
-            await assertPublicationCurrent(assertCurrent);
-          } catch (error) {
-            rejection = 'publication-observation-failed';
-            throw error;
-          }
-          if (!this.#isBaselineCurrent()) {
-            rejection = this.#hasBaseline
-              ? 'baseline-changed-before-replacement'
-              : 'baseline-unreadable-before-replacement';
-            throw new Error(
-              'Analysis snapshot revision changed before publication.',
-            );
-          }
-          await rename(from, to);
-          isCommitted = true;
-          if (profile !== undefined && start !== undefined)
-            recordSnapshotPublication(
-              profile,
-              performance.now() - start,
-              Buffer.byteLength(encoded) + 1 + writtenBytes,
-            );
-          this.#recordPublication('published');
-          bookkeeping = profile?.start('snapshot.post-commit-bookkeeping');
-        },
-      });
+      const written = await this.#blocks.write(snapshot);
+      const { index, writtenBytes } = written;
+      writtenPaths = written.writtenPaths;
+      try {
+        await writeJsonAtomically(this.#options.namespace, this.path, index, {
+          observePayloadWrite: snapshotWriteObserver('write-index'),
+          serialize: () => {
+            encoded = JSON.stringify(index);
+            return encoded;
+          },
+          rename: async (from, to) => {
+            try {
+              await assertPublicationCurrent(assertCurrent);
+            } catch (error) {
+              rejection = 'publication-observation-failed';
+              throw error;
+            }
+            if (!this.#isBaselineCurrent()) {
+              rejection = this.#hasBaseline
+                ? 'baseline-changed-before-replacement'
+                : 'baseline-unreadable-before-replacement';
+              throw new Error(
+                'Analysis snapshot revision changed before publication.',
+              );
+            }
+            assertEpoch?.();
+            renameSync(from, to);
+            isCommitted = true;
+            if (profile !== undefined && start !== undefined)
+              recordSnapshotPublication(
+                profile,
+                performance.now() - start,
+                Buffer.byteLength(encoded) + 1 + writtenBytes,
+              );
+            this.#recordPublication('published');
+            bookkeeping = profile?.start('snapshot.post-commit-bookkeeping');
+          },
+        });
+      } catch (error) {
+        if (
+          !isCommitted &&
+          rejection === undefined &&
+          error instanceof Error &&
+          'code' in error &&
+          typeof error.code === 'string'
+        ) {
+          throw new CacheStorageWriteError(error as Error & { code: string });
+        }
+        throw error;
+      }
       this.#publishedIndex = Buffer.from(`${encoded}\n`);
       this.#baseline = physicalRevision(this.#publishedIndex);
       this.#storedRevision = snapshot.header.revision;
@@ -190,6 +216,7 @@ export class AnalysisCacheStore {
           'post-commit-bookkeeping-failed',
         );
       if (!isCommitted) {
+        this.#blocks.rollbackWrittenBlocks(writtenPaths);
         this.#recordPublication(
           'failed',
           rejection ??
@@ -199,6 +226,7 @@ export class AnalysisCacheStore {
         );
       }
       if (!isStorageError(error)) throw error;
+      if (!isCommitted) this.lastWriteFailed = true;
       this.#record({
         name: 'analysis-cache',
         kind: 'write-failure',
@@ -210,6 +238,7 @@ export class AnalysisCacheStore {
   async #publishChanged(
     cache: NativeAnalysisCache,
     assertCurrent: () => void | Promise<void>,
+    assertEpoch?: () => void,
   ): Promise<void> {
     const { namespace, configPath } = this.#options;
     const lease = await this.#publicationLease(namespace, configPath);
@@ -231,12 +260,16 @@ export class AnalysisCacheStore {
         );
         return;
       }
-      const snapshot = snapshotModel(cache);
+      const snapshot = snapshotPublication(cache);
       snapshot.header.baselineTime = Date.now();
-      await this.#write(snapshot, async () => {
-        await assertCurrent();
-        cache.inputs.assertStable();
-      });
+      await this.#write(
+        snapshot,
+        async () => {
+          await assertCurrent();
+          cache.inputs.assertStable();
+        },
+        assertEpoch,
+      );
     } finally {
       await this.#releaseLease(lease);
     }
@@ -293,12 +326,12 @@ export class AnalysisCacheStore {
     );
   }
   #isStoredModelUnchanged(cache: NativeAnalysisCache): boolean {
-    return [
-      this.#storedRevision !== undefined,
-      cache.previous?.header.revision === this.#storedRevision,
-      !cache.inputs.needsCheckpoint,
-      cache.isUnchanged(),
-    ].every(Boolean);
+    return (
+      this.#storedRevision !== undefined &&
+      cache.previous?.header.revision === this.#storedRevision &&
+      !cache.inputs.needsCheckpoint &&
+      cache.isUnchanged()
+    );
   }
   #readMeasuredBytes(): Buffer | undefined {
     const start =
@@ -316,10 +349,15 @@ export class AnalysisCacheStore {
   #decodeSnapshot(
     bytes: Buffer | undefined,
     shouldRestore: boolean,
-    options?: { physicalLookup?: string; skipCode?: string },
+    options?: {
+      physicalLookup?: string;
+      skipCode?: string;
+      captureStartup?: CaptureStoredStartup;
+    },
   ): AnalysisSnapshot | undefined {
     const decoder = new AnalysisSnapshotDecoder({
       ...this.#options,
+      captureStartup: options?.captureStartup,
       metrics: this.#diagnosticMetrics,
       readBlock: (reference) => {
         const start =
@@ -356,6 +394,7 @@ export class AnalysisCacheStore {
   async #publishQualified(
     cache: NativeAnalysisCache,
     assertCurrent: () => void | Promise<void>,
+    assertEpoch?: () => void,
   ): Promise<void> {
     if (this.#isStoredModelUnchanged(cache)) {
       await assertCurrent();
@@ -364,15 +403,22 @@ export class AnalysisCacheStore {
       this.#recordPublication('not-published', 'snapshot-unchanged');
       return;
     }
-    await this.#publishChanged(cache, assertCurrent);
+    await this.#publishChanged(cache, assertCurrent, assertEpoch);
   }
+  canReuseUnanalyzedBaseline(): boolean {
+    return this.#baseline !== undefined && this.#isBaselineCurrent();
+  }
+
   refresh(
     cache: NativeAnalysisCache,
     reason?: 'producer-handoff',
+    captureStartup?: CaptureStoredStartup,
   ): AnalysisSnapshot | undefined {
     this.admissionDecision = undefined;
     if (this.#publishedIndex !== undefined) {
-      const committed = this.#decodeSnapshot(this.#publishedIndex, true);
+      const committed = this.#decodeSnapshot(this.#publishedIndex, true, {
+        captureStartup,
+      });
       this.#publishedIndex = undefined;
       this.candidateOrigin = 'invocation-memory';
       return committed;
@@ -388,21 +434,24 @@ export class AnalysisCacheStore {
       !cache.inputs.toolchainChanged &&
       analysisHash(prior.header.packageScopes) ===
         analysisHash(cache.packageScopes) &&
-      Object.entries(cache.contexts).every(
-        ([id, context]) => prior.contexts[id] === context,
+      Iterator.from(cache.currentRecordScopes()).every((scope) =>
+        cache.allContextsMatchPrevious(scope),
       ) &&
-      Object.entries(prior.inputs).every(([inputId, input]) =>
-        cache.inputs.valid({ inputId, expectedVersion: input.version }),
+      Iterator.from(analysisRecordEntries(prior.inputs)).every(
+        ([inputId, input]) =>
+          cache.inputs.valid({ inputId, expectedVersion: input.version }),
       );
     const previous =
       canReuseBaseline || cache.isUnchanged()
         ? cache.previous!
-        : cloneAnalysisSnapshot(snapshotModel(cache), true);
+        : invocationSnapshot(cache, captureStartup);
     this.candidateOrigin =
       previous === cache.previous ? cache.previousOrigin : 'invocation-memory';
     return previous;
   }
-  read(options: { restore?: boolean } = {}): AnalysisSnapshot | undefined {
+  read(
+    options: { restore?: boolean; captureStartup?: CaptureStoredStartup } = {},
+  ): AnalysisSnapshot | undefined {
     const start =
       this.#diagnosticMetrics === undefined ? undefined : performance.now();
     this.#hasBaseline = true;
@@ -429,6 +478,7 @@ export class AnalysisCacheStore {
     // A forced cold start still needs the physical publication baseline.
     const shouldRestore = options.restore !== false;
     const snapshot = this.#decodeSnapshot(bytes, shouldRestore, {
+      captureStartup: options.captureStartup,
       physicalLookup,
       skipCode: shouldRestore ? undefined : 'force-skip-restore',
     });
@@ -449,6 +499,7 @@ export class AnalysisCacheStore {
     assertCurrent: () => void | Promise<void> = () => {
       // Direct callers have no additional invocation observations.
     },
+    assertEpoch?: () => void,
   ): Promise<void> {
     const blocker = this.#publicationBlocker(cache);
     if (blocker !== undefined) {
@@ -457,7 +508,7 @@ export class AnalysisCacheStore {
       this.#recordPublication('not-published', blocker);
       return;
     }
-    await this.#publishQualified(cache, assertCurrent);
+    await this.#publishQualified(cache, assertCurrent, assertEpoch);
   }
 }
 
@@ -481,7 +532,7 @@ function physicalRevision(bytes: Buffer | undefined): string | undefined {
     : createHash('sha256').update(bytes).digest('hex');
 }
 function isStorageError(error: unknown): boolean {
-  return error instanceof Error && 'code' in error;
+  return error instanceof CacheStorageWriteError;
 }
 
 function isAbsent(error: unknown): boolean {

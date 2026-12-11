@@ -13,6 +13,7 @@ import {
   normalizeSlashes,
   toRelativePath,
 } from '#utils/path';
+import { isLeafSelfPackage } from '../core/packages/leaf-package-resolution';
 import { createCheckerTargetId, type TypecheckTarget } from './target-types';
 
 type FrameworkFamily = FrameworkCapabilityDescriptor['family'];
@@ -126,6 +127,24 @@ function createFrameworkCommandTarget(
   descriptor: FrameworkCapabilityDescriptor,
 ): Pick<TypecheckTarget, 'args' | 'command' | 'label'> {
   if (descriptor.family === 'astro') {
+    if (
+      isLeafSelfPackage({
+        packageName: 'astro',
+        packageRootDir: descriptor.packageRootDir,
+      })
+    ) {
+      return {
+        args: [
+          '--root',
+          descriptor.packageRootDir,
+          '--tsconfig',
+          descriptor.sourceConfigPath,
+        ],
+        command: 'astro-check',
+        label: `astro-check: ${descriptor.sourceConfigPath}`,
+      };
+    }
+
     return {
       args: [
         'check',

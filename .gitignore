@@ -3,6 +3,7 @@ dist
 .smoke
 .reports/
 .limina/
+/examples/astro/.astro/
 node_modules
 .husky/_
 .eslintcache

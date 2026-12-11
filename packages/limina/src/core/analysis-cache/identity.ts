@@ -19,5 +19,8 @@ export function nativeContextId(project: TypeScriptSemanticProject): string {
     compilationScope: project.compilationObligationScope,
     references: project.projectReferences,
     declarationValidation: project.declarationContextValidation,
+    ...(project.stagedOutputIdentity !== undefined && {
+      stagedOutput: project.stagedOutputIdentity,
+    }),
   });
 }

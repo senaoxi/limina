@@ -31,7 +31,6 @@ export type CheckerName = BuildCheckerName | FrameworkCheckerName;
 /**
 Internal parser/CLI compatibility aliases. Config does not expose presets.
 */
-export type BuiltinCheckerPreset = CheckerName;
 export type CheckerPreset = CheckerName;
 export type BuildCheckerPreset = BuildCheckerName;
 export type CheckerExecutionKind = 'build' | 'typecheck';

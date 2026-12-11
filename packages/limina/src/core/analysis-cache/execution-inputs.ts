@@ -1,46 +1,38 @@
+import { workflowMode } from '#utils/workflow-mode';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
-import type {
-  DependencyAnalysisResult,
-  PreparedTsconfigGraph,
-} from '../build-graph/types';
+import type { NativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
+import {
+  nativeAnalysisContexts,
+  nativeAnalysisInputReceipt,
+  nativeEvidenceEntries,
+  nativeSummary,
+} from '../build-graph/native-analysis-payload';
+import type { OutputProjectionReceipt } from '../build-graph/output-projection';
+import type { PreparedTsconfigGraph } from '../build-graph/types';
 import type { InputDependency } from './contracts';
 import type { EpochInputs } from './epoch-inputs';
 import { EpochInputReplay } from './epoch-inputs';
 import type { NativeAnalysisCache } from './native-cache';
+import { recordNativeContextInputReceipt } from './native-context-input-receipt';
 import { bindResolutionExecutionInputs } from './resolution-execution-inputs';
 
-interface ContextReads {
-  configPath: string;
-  inputs: EpochInputs;
-}
-const contexts = new WeakMap<NativeEvidenceSnapshot, ContextReads>();
 const graphs = new WeakMap<PreparedTsconfigGraph, EpochInputs>();
-type DeclarationValidation = NonNullable<
-  DependencyAnalysisResult['declarationValidation']
->;
-const declarationCandidates = new WeakMap<
-  DeclarationValidation,
-  Map<string, EpochInputs>
+const equivalentOutputs = new WeakMap<
+  OutputProjectionReceipt,
+  readonly EpochInputs[]
 >();
 
-export function retainDeclarationCandidateExecutionInputs(
-  validation: DeclarationValidation,
-  generatedConfig: string,
-  inputs: EpochInputs,
+export function retainEquivalentOutputExecutionInputs(
+  receipt: OutputProjectionReceipt,
+  inputs: readonly EpochInputs[],
 ): void {
-  const candidates = declarationCandidates.get(validation) ?? new Map();
-  candidates.set(generatedConfig, inputs);
-  declarationCandidates.set(validation, candidates);
+  equivalentOutputs.set(receipt, inputs);
 }
 
-export function declarationCandidateExecutionInputs(
-  graph: Pick<PreparedTsconfigGraph, 'dependencyAnalysis'>,
-  generatedConfig: string,
-): EpochInputs | undefined {
-  const validation = graph.dependencyAnalysis?.declarationValidation;
-  return validation === undefined
-    ? undefined
-    : declarationCandidates.get(validation)?.get(generatedConfig);
+export function hasEquivalentOutputExecutionInputs(
+  receipt: OutputProjectionReceipt,
+): boolean {
+  return equivalentOutputs.has(receipt);
 }
 
 export function retainContextExecutionInputs(
@@ -52,6 +44,7 @@ export function retainContextExecutionInputs(
     ids: Iterable<string>;
     environment?: readonly InputDependency[];
   },
+  stagedFiles?: readonly string[],
 ): void {
   if (snapshot === undefined) return;
   if (queries !== undefined)
@@ -61,13 +54,25 @@ export function retainContextExecutionInputs(
       queries.ids,
       queries.environment,
     );
-  contexts.set(snapshot, { configPath, inputs });
+  inputs.compact();
+  recordNativeContextInputReceipt(snapshot, {
+    configPath,
+    inputs,
+    stagedFiles,
+  });
 }
 export function retainGraphExecutionInputs(
   graph: PreparedTsconfigGraph,
   inputs: EpochInputs,
 ): void {
   if (!graphs.has(graph)) graphs.set(graph, inputs);
+}
+
+export async function assertObservedGraphInputsStable(
+  graph: PreparedTsconfigGraph,
+  replay?: EpochInputReplay,
+): Promise<void> {
+  await graphs.get(graph)?.assertStable(undefined, replay);
 }
 
 export interface ExecutionInputScope {
@@ -100,19 +105,28 @@ export function graphExecutionInputScope(
   configs: ReadonlySet<string>,
   selection:
     | ReadonlySet<string>
-    | { paths: ReadonlySet<string>; observations?: EpochInputs },
+    | {
+        paths: ReadonlySet<string>;
+        observations?: EpochInputs;
+        executedConfigs?: ReadonlySet<string>;
+      },
 ): ExecutionInputScope {
-  const { paths, observations } =
-    'paths' in selection
-      ? selection
-      : { paths: selection, observations: undefined };
+  const {
+    paths,
+    observations,
+    executedConfigs = configs,
+  } = 'paths' in selection
+    ? selection
+    : { paths: selection, observations: undefined };
   const inputs = requireGraphInputs(graph, configs);
   const selected = [
     inputs.select(paths),
     ...selectedContextInputs(graph, configs),
+    ...selectedEquivalentOutputInputs(graph, executedConfigs),
     ...(observations === undefined ? [] : [observations]),
   ];
-  const allPaths = new Set(selected.flatMap((input) => [...input.paths]));
+  const allPaths = new Set<string>();
+  for (const input of selected) input.appendPathsTo(allPaths);
   return {
     paths: allPaths,
     hasAffectedOutput: (outputs) =>
@@ -123,6 +137,24 @@ export function graphExecutionInputScope(
     assertStable: (except, replay) =>
       validateSelected(selected, except, replay),
   };
+}
+function selectedEquivalentOutputInputs(
+  graph: PreparedTsconfigGraph,
+  configs: ReadonlySet<string>,
+): EpochInputs[] {
+  return (graph.outputProjections ?? []).flatMap((receipt) => {
+    if (
+      receipt.equivalence === undefined ||
+      !configs.has(receipt.generatedConfig)
+    )
+      return [];
+    const inputs = equivalentOutputs.get(receipt);
+    if (inputs === undefined)
+      throw new Error(
+        `Unobserved equivalent output inputs: ${receipt.generatedConfig}`,
+      );
+    return inputs;
+  });
 }
 function requireGraphInputs(
   graph: PreparedTsconfigGraph,
@@ -148,16 +180,20 @@ function selectedContextInputs(
   configs: ReadonlySet<string>,
 ): EpochInputs[] {
   const evidence = nativeEntries(graph).filter((entry) =>
-    hasLockedContext(entry.snapshot),
+    nativeAnalysisContexts(entry).some(
+      (context) =>
+        context.authority.phase === 'locked' &&
+        (workflowMode() !== 'active' || configs.has(context.inputs.config)),
+    ),
   );
-  return evidence.flatMap((entry) => selectedContext(entry.snapshot, configs));
+  return evidence.flatMap((entry) => selectedContext(entry, configs));
 }
 function selectedContext(
-  snapshot: NativeEvidenceSnapshot,
+  entry: NativeAnalysisEvidence,
   configs: ReadonlySet<string>,
 ): EpochInputs[] {
-  const context = contexts.get(snapshot);
-  if (context === undefined) return requireUnrelatedSnapshot(snapshot, configs);
+  const context = nativeAnalysisInputReceipt(entry);
+  if (context === undefined) return requireUnrelatedEntry(entry, configs);
   return configs.has(context.configPath) ? [context.inputs] : [];
 }
 async function validateSelected(
@@ -165,25 +201,21 @@ async function validateSelected(
   except?: ReadonlySet<string>,
   replay = new EpochInputReplay(),
 ): Promise<void> {
-  for (const input of inputs) await input.assertStable(except, replay);
+  await replay.runBindings(async () => {
+    for (const input of inputs) await input.assertStable(except, replay);
+  });
 }
 function nativeEntries(graph: PreparedTsconfigGraph) {
-  return graph.dependencyAnalysis?.nativeEvidence ?? [];
+  return nativeEvidenceEntries(graph.dependencyAnalysis);
 }
 
-function requireUnrelatedSnapshot(
-  snapshot: NativeEvidenceSnapshot,
+function requireUnrelatedEntry(
+  entry: NativeAnalysisEvidence,
   configs: ReadonlySet<string>,
 ): EpochInputs[] {
-  if (snapshot.obligations.some((item) => configs.has(item.consumerConfigId)))
+  if (nativeSummary.hasObligations(entry, configs))
     throw new Error(
       'Necessary Native context input observations are unavailable.',
     );
   return [];
-}
-
-function hasLockedContext(snapshot: NativeEvidenceSnapshot): boolean {
-  return snapshot.contexts.some(
-    (context) => context.authority.phase === 'locked',
-  );
 }

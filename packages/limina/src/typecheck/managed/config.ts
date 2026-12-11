@@ -105,6 +105,7 @@ function assertNoParseErrors(options: {
 
 export function parseConfigWithDependencyProof(
   configPath: string,
+  identityCache?: Map<string, ConfigDependencyIdentity>,
 ): ParsedConfigProof {
   const reads = new Set<string>();
   const diagnostics: ts.Diagnostic[] = [];
@@ -120,9 +121,13 @@ export function parseConfigWithDependencyProof(
   assertNoParseErrors({ configPath, diagnostics, parsed });
   reads.add(normalizeAbsolutePath(configPath));
   return {
-    configDependencies: [...reads]
-      .sort(compareCodeUnits)
-      .map(captureConfigDependencyIdentity),
+    configDependencies: [...reads].sort(compareCodeUnits).map((filePath) => {
+      const cached = identityCache?.get(filePath);
+      if (cached !== undefined) return cached;
+      const identity = captureConfigDependencyIdentity(filePath);
+      identityCache?.set(filePath, identity);
+      return identity;
+    }),
     parsed,
   };
 }
@@ -182,7 +187,9 @@ export function collectLeafClassifications(
 
 interface LeafClosureState {
   dependencies: Map<string, ConfigDependencyIdentity>;
+  identityCache: Map<string, ConfigDependencyIdentity>;
   leafPaths: Set<string>;
+  parsedProofs: Map<string, ParsedConfigProof>;
   queue: string[];
   seen: Set<string>;
   references: { from: string; to: string }[];
@@ -214,9 +221,12 @@ function visitConfig(
 ): void {
   if (state.seen.has(configPath)) return;
   state.seen.add(configPath);
-  const proof = parseConfigWithDependencyProof(configPath);
+  const proof = parseConfigWithDependencyProof(configPath, state.identityCache);
   addConfigDependencies(state, proof.configDependencies);
-  if (classifications.has(configPath)) state.leafPaths.add(configPath);
+  if (classifications.has(configPath)) {
+    state.leafPaths.add(configPath);
+    state.parsedProofs.set(configPath, proof);
+  }
   recordReferences(state, configPath, proof.parsed.projectReferences);
 }
 
@@ -226,12 +236,15 @@ export function collectTargetLeafConfigs(options: {
 }): {
   dependencies: ConfigDependencyIdentity[];
   configPaths: string[];
+  parsedProofs: Map<string, ParsedConfigProof>;
   references: { from: string; to: string }[];
   leafPaths: string[];
 } {
   const state: LeafClosureState = {
     dependencies: new Map(),
+    identityCache: new Map(),
     leafPaths: new Set(),
+    parsedProofs: new Map(),
     queue: [normalizeAbsolutePath(options.rootConfigPath)],
     seen: new Set(),
     references: [],
@@ -244,6 +257,7 @@ export function collectTargetLeafConfigs(options: {
   }
   return {
     configPaths: [...state.seen],
+    parsedProofs: state.parsedProofs,
     references: state.references,
     dependencies: state.dependencies
       .values()

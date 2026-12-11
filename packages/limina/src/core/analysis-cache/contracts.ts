@@ -10,8 +10,8 @@ import type { NativeContextInventory } from '../typescript-semantic/native-conte
 import type { TypeEnvironmentRecord } from './type-environment';
 import type { VueContextRecord } from './vue-contracts';
 
-export const ANALYSIS_ADAPTER = 'analysis-facts-v1';
-export const ANALYSIS_SCHEMA = 19;
+export const ANALYSIS_ADAPTER = 'analysis-facts-v3';
+export const ANALYSIS_SCHEMA = 22;
 
 export interface InputDependency {
   inputId: string;
@@ -32,7 +32,8 @@ export type InputKind =
   | 'type-packages'
   | 'directory-identity'
   | 'tree'
-  | 'bytes';
+  | 'bytes'
+  | 'missing-child';
 
 export interface AnalysisInput {
   path: string;
@@ -79,6 +80,7 @@ export interface NativeContextRecord {
     queryReceipts: Record<string, string>;
     discovery: DiscoveryRecord[];
     boundaryIdentity: string;
+    stagedOutput?: { identity: string; files: string[] };
   };
   typeEntries: DeclarationEntry[];
   collection?: {
@@ -117,6 +119,36 @@ export interface DiscoveryRecord {
   version: string;
   binding: string;
   configStamp?: string;
+}
+
+export type ModuleProjectionResolution = {
+  target: string;
+  external: boolean;
+} | null;
+
+export interface AstroContextRecord {
+  readonly configPath: string;
+  readonly identity: string;
+  readonly data: string;
+  readonly reads: readonly DiscoveryRecord[];
+  readonly integrity: string;
+}
+
+export interface DeclarationCandidateRecord {
+  readonly sourceConfig: string;
+  readonly generatedConfig: string;
+  readonly identity: string;
+  readonly data: string;
+  readonly reads: readonly DiscoveryRecord[];
+  readonly integrity: string;
+}
+
+export interface ModuleProjectionRecord {
+  sourceConfig: string;
+  identity: string;
+  resolutions: ModuleProjectionResolution[];
+  reads: DiscoveryRecord[];
+  stagedFiles: string[];
 }
 
 export interface SourceConfigAuthority
@@ -214,8 +246,25 @@ export interface AnalysisSnapshot {
   projects: Record<string, ProjectRecord>;
   contexts: Record<string, NativeContextRecord>;
   vueContexts: Record<string, VueContextRecord>;
+  astroContexts: Record<string, AstroContextRecord>;
   sourceConfigs: Record<string, SourceConfigRecord>;
+  moduleProjections: Record<string, ModuleProjectionRecord>;
+  declarationCandidates: Record<string, DeclarationCandidateRecord>;
 }
+
+export type ImporterSourceVersion = readonly [
+  id: string,
+  importer: Readonly<Pick<ImporterRecord, 'filePath' | 'sourceVersion'>>,
+];
+
+export interface StoredSnapshotStartup {
+  readonly snapshot: AnalysisSnapshot;
+  readonly vueToolCandidates: ReadonlySet<string>;
+  readonly importerVersions: Iterable<ImporterSourceVersion>;
+  readonly vueModuleContexts: ReadonlyMap<string, string>;
+}
+
+export type CaptureStoredStartup = (startup: StoredSnapshotStartup) => void;
 
 export interface AnalysisCacheMetrics extends Record<string, number> {
   probes: number;

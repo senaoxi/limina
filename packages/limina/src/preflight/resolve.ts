@@ -25,3 +25,25 @@ export function resolvePreflight(
     })
   );
 }
+
+export function disposeOwnedPreflight(
+  preflight: LiminaPreflightManager,
+  options: PreflightCapableOptions,
+): void {
+  if (options.preflight === undefined && options.providers === undefined)
+    preflight.dispose();
+}
+
+export async function withPreflight<T>(
+  config: ResolvedLiminaConfig,
+  options: PreflightCapableOptions,
+  capability: GovernanceCapabilityId | undefined,
+  run: (preflight: LiminaPreflightManager) => Promise<T>,
+): Promise<T> {
+  const preflight = resolvePreflight(config, options, capability);
+  try {
+    return await run(preflight);
+  } finally {
+    disposeOwnedPreflight(preflight, options);
+  }
+}

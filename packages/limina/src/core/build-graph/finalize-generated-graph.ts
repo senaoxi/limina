@@ -4,27 +4,50 @@ import type {
 } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { readFile } from 'node:fs/promises';
 import path from 'pathe';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import { createRevisionedArtifactPlan } from '../../domain/artifacts/plan';
+import { captureIncumbentManifest } from './artifact-file-bytes';
 import {
   createOwnedArtifactLedger,
   removeStaleGeneratedFiles,
 } from './artifact-ledger';
-import { writeGeneratedContent, writeGeneratedJson } from './artifact-writer';
+import {
+  stageGeneratedByteSource,
+  writeGeneratedContent,
+  writeGeneratedJson,
+} from './artifact-writer';
+import { compareDependencyEdges } from './dependency-edge-order';
 import type { prepareGeneratedKnipPackageConfigs } from './generated-knip';
 import { generatedManifestPath } from './generated/paths';
-import { createManifest } from './manifest';
+import {
+  createDependencyEdgeManifest,
+  createManifest,
+  createManifestSections,
+} from './manifest';
+import { mergeManifestEdges } from './manifest-edge-merge';
+import {
+  declarationBindingRows,
+  prepareManifestByteSource,
+  projectManifestConsumerBindings,
+} from './manifest-stream';
 import { generatedGraphManifestVersion } from './manifest-version';
 import {
   materializationLedgerRelativePath,
   readMaterializationStateSnapshot,
 } from './materialization-state';
 import type { GeneratedGraphPreparationState } from './prepare-state';
+import { stringifyJson } from './problems';
 import { createResult } from './result';
 import { planScopedCheckArtifacts } from './scoped-check-artifacts';
-import type { PreparedTsconfigGraph } from './types';
+import type { SvelteConsumerView } from './svelte-consumer-view';
+import type {
+  GeneratedDependencyEdge,
+  GeneratedTsconfigGraphManifest,
+  PreparedTsconfigGraph,
+} from './types';
 
 type GeneratedKnipPreparation = ReturnType<
   typeof prepareGeneratedKnipPackageConfigs
@@ -34,6 +57,43 @@ function getManifestPath(config: ResolvedLiminaInputs): string {
   return normalizeAbsolutePath(
     path.join(config.rootDir, generatedManifestPath),
   );
+}
+
+function projectShadowManifestBytes(options: {
+  input: Parameters<typeof createManifestSections>[0] & {
+    dependencyEdges: readonly GeneratedDependencyEdge[];
+  };
+  consumerView?: Readonly<Pick<SvelteConsumerView, 'bindings' | 'receipt'>>;
+}): string {
+  const { rootDir } = options.input;
+  const dependencyEdges = options.input.dependencyEdges
+    .map((edge, originalSeq) => ({ edge, originalSeq }))
+    .sort(
+      (left, right) =>
+        compareDependencyEdges(left.edge, right.edge) ||
+        left.originalSeq - right.originalSeq,
+    )
+    .map(({ edge }) => createDependencyEdgeManifest(edge, rootDir));
+  const manifest: GeneratedTsconfigGraphManifest = {
+    ...createManifestSections(options.input),
+    dependencyEdges,
+  };
+  const view = options.consumerView;
+  if (view !== undefined) {
+    const { identity: receipt } = view.receipt;
+    manifest.declarationBindings = Array.from(
+      view.bindings.values(),
+      (binding) => ({
+        sourceConfig: path.relative(rootDir, binding.sourceConfig),
+        sourceFile: path.relative(rootDir, binding.sourceFile),
+        outputFile: path.relative(rootDir, binding.outputFile),
+        mirrorFile: path.relative(rootDir, binding.mirrorFile),
+        contentIdentity: binding.contentIdentity,
+        receipt,
+      }),
+    );
+  }
+  return stringifyJson(manifest);
 }
 
 export async function finalizeGeneratedGraph(options: {
@@ -56,7 +116,7 @@ export async function finalizeGeneratedGraph(options: {
           ),
         )
       : getManifestPath(options.config);
-  const manifest = createManifest({
+  const manifestInput = {
     purpose: options.state.purpose,
     checkerEntries: options.state.checkerEntries,
     checkers: options.checkers,
@@ -76,22 +136,38 @@ export async function finalizeGeneratedGraph(options: {
     dependencyEdges: options.state.dependencyEdges,
     rootDir: options.config.rootDir,
     sourceToBuildByChecker: options.state.sourceToBuildByChecker,
-  });
-  if (options.state.svelteConsumerView !== undefined)
-    manifest.declarationBindings = options.state.svelteConsumerView.bindings
-      .values()
-      .map((binding) => ({
-        sourceConfig: path.relative(
-          options.config.rootDir,
-          binding.sourceConfig,
-        ),
-        sourceFile: path.relative(options.config.rootDir, binding.sourceFile),
-        outputFile: path.relative(options.config.rootDir, binding.outputFile),
-        mirrorFile: path.relative(options.config.rootDir, binding.mirrorFile),
-        contentIdentity: binding.contentIdentity,
-        receipt: options.state.svelteConsumerView!.receipt.identity,
-      }))
-      .toArray();
+  };
+  const isStreamManifest = workflowMode() === 'active';
+  if (isStreamManifest) mergeManifestEdges(options.state.dependencyEdges);
+  const fields = isStreamManifest
+    ? createManifestSections(manifestInput)
+    : undefined;
+  const { rootDir } = options.config;
+  const { dependencyEdges, checkerOwnershipPlan, svelteConsumerView } =
+    options.state;
+  const manifest: GeneratedTsconfigGraphManifest =
+    isStreamManifest && fields !== undefined
+      ? {
+          ...fields,
+          get dependencyEdges() {
+            return dependencyEdges.map((edge) =>
+              createDependencyEdgeManifest(edge, rootDir),
+            );
+          },
+        }
+      : createManifest(manifestInput);
+  const consumerView = projectManifestConsumerBindings(svelteConsumerView);
+  if (consumerView !== undefined) {
+    if (fields === undefined)
+      manifest.declarationBindings = [
+        ...declarationBindingRows(consumerView, rootDir),
+      ];
+    else
+      Object.defineProperty(manifest, 'declarationBindings', {
+        enumerable: true,
+        get: () => [...declarationBindingRows(consumerView, rootDir)],
+      });
+  }
   const baseState = await readMaterializationStateSnapshot(
     options.artifactNamespace,
   );
@@ -100,11 +176,42 @@ export async function finalizeGeneratedGraph(options: {
       path.join(options.artifactNamespace.rootDir, relativePath),
     ),
   );
-  await writeGeneratedJson({
-    context: options.state.writeContext,
-    filePath: manifestPath,
-    value: manifest,
-  });
+  if (fields === undefined) {
+    await writeGeneratedJson({
+      context: options.state.writeContext,
+      filePath: manifestPath,
+      value: manifest,
+    });
+  } else {
+    const staged = prepareManifestByteSource({
+      fields,
+      edges: dependencyEdges,
+      root: rootDir,
+      ownershipPlan: checkerOwnershipPlan,
+      consumerView,
+      ownedArtifacts: manifestInput.ownedArtifacts,
+      view: manifest,
+    });
+    stageGeneratedByteSource({
+      ...staged,
+      context: options.state.writeContext,
+      filePath: manifestPath,
+    });
+  }
+  if (workflowMode() === 'shadow') {
+    let hasMatchingBytes: boolean;
+    try {
+      const bytes = projectShadowManifestBytes({
+        input: manifestInput,
+        consumerView: options.state.svelteConsumerView,
+      });
+      hasMatchingBytes =
+        bytes === options.state.writeContext.files.get(manifestPath);
+    } catch {
+      hasMatchingBytes = false;
+    }
+    shadowComparison('manifest', hasMatchingBytes);
+  }
   const ledgerPath = normalizeAbsolutePath(
     path.join(
       options.artifactNamespace.rootDir,
@@ -125,11 +232,18 @@ export async function finalizeGeneratedGraph(options: {
       )
         continue;
       try {
-        await writeGeneratedContent({
-          context: options.state.writeContext,
-          filePath: file,
-          content: await readFile(file, 'utf8'),
-        });
+        if (isStreamManifest && file === getManifestPath(options.config)) {
+          stageGeneratedByteSource({
+            ...captureIncumbentManifest(file),
+            context: options.state.writeContext,
+            filePath: file,
+          });
+        } else
+          await writeGeneratedContent({
+            context: options.state.writeContext,
+            filePath: file,
+            content: await readFile(file, 'utf8'),
+          });
       } catch (error) {
         if (
           !(
@@ -175,6 +289,7 @@ export async function finalizeGeneratedGraph(options: {
     generatedFiles: options.state.writeContext.files,
     governedSourcesByChecker: options.state.governedSourcesByChecker,
     manifest,
+    ...(isStreamManifest && { dependencyEdges: options.state.dependencyEdges }),
     manifestPath,
     outputDeclarationCopiesByChecker:
       options.state.outputDeclarationCopiesByChecker,

@@ -1,6 +1,18 @@
-import { cloneCompilerOptions } from '#utils/compiler-options';
 import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
+
+function withTraceResolution(options: ts.CompilerOptions): ts.CompilerOptions {
+  return options.traceResolution === true
+    ? options
+    : (Object.create(options, {
+        traceResolution: {
+          value: true,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        },
+      }) as ts.CompilerOptions);
+}
 
 // Evidence from the successful compiler call.
 export interface ResolutionOrigin {
@@ -124,9 +136,7 @@ export function resolveModuleWithOrigin(
   const [name, file, options, host, cache, redirect, mode] = arguments_;
   const trace = new OriginTrace();
   const observedHost = traceHost(host, options, trace);
-  const observedOptions = cloneCompilerOptions(options, {
-    traceResolution: true,
-  });
+  const observedOptions = withTraceResolution(options);
   let result = compiler.resolveModuleName(
     name,
     file,
@@ -160,9 +170,7 @@ export function resolveTypeWithOrigin(
   const [name, file, options, host, redirect, cache, mode] = arguments_;
   const trace = new OriginTrace();
   const observedHost = traceHost(host, options, trace);
-  const observedOptions = cloneCompilerOptions(options, {
-    traceResolution: true,
-  });
+  const observedOptions = withTraceResolution(options);
   let result = compiler.resolveTypeReferenceDirective(
     name,
     file,

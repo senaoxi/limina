@@ -243,12 +243,35 @@ it('builds independent producers before resolving all Svelte consumers and repai
       (entry) => entry.sourceFile === 'b/b.vue',
     )!;
     expect(declaration).toBeDefined();
+    expect(await readFile(fixture.path(declaration.mirrorFile))).toEqual(
+      await readFile(fixture.path(declaration.outputFile)),
+    );
     await rm(fixture.path(declaration.outputFile));
-    const warm = await check(['checker', 'typecheck']);
-    expect(warm).toContain('Checked 5 checker typecheck entry(s)');
-    expect(
-      await readFile(fixture.path(declaration.outputFile), 'utf8'),
-    ).toContain('DefineComponent');
+    await writeFile(
+      fixture.path('e/e.ts'),
+      'import { f } from "../f/f.ts"; export const e: number = f;',
+    );
+    const warm = await check(['check']);
+    expect(warm).toContain('[pass] graph check');
+    expect(warm).toContain('[pass] source check');
+    expect(warm).toContain('[pass] checker typecheck');
+    const updated = await readJson<GeneratedTsconfigGraphManifest>(
+      fixture.path('.limina/manifest.json'),
+    );
+    expect(updated.version).toBe(7);
+    expect(updated.dependencyEdges).toContainEqual(
+      expect.objectContaining({
+        fromConfig: 'tsconfig.e.json',
+        toConfig: 'tsconfig.f.json',
+      }),
+    );
+    const rebuiltDeclaration = await readFile(
+      fixture.path(declaration.outputFile),
+    );
+    expect(rebuiltDeclaration.toString('utf8')).toContain('DefineComponent');
+    expect(await readFile(fixture.path(declaration.mirrorFile))).toEqual(
+      rebuiltDeclaration,
+    );
   } finally {
     await fixture.cleanup();
   }

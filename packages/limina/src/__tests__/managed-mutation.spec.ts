@@ -12,10 +12,8 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { LiminaPreflightManager } from '../preflight';
 import { executeCheckerBuildTargets } from '../typecheck/checker/build-execution';
-import {
-  ManagedCheckerMutationCoordinator,
-  proveManagedCheckerMutationContext,
-} from '../typecheck/managed-mutation';
+import { ManagedCheckerMutationCoordinator } from '../typecheck/managed/coordinator';
+import { proveManagedCheckerMutationContext } from '../typecheck/managed/proof';
 import {
   createCheckerTarget,
   type TypecheckTarget,

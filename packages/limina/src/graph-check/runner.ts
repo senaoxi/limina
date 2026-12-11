@@ -1,9 +1,12 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import { workflowMode } from '#utils/workflow-mode';
+import { writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'pathe';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
+import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
 import {
   collectDependencyGraph,
   type DependencyGraphDocument,
@@ -11,7 +14,11 @@ import {
 } from '../dependency-graph/runner';
 import { measureGraphMaterialization } from '../execution/graph-materialization-progress';
 import { measureTaskProgress } from '../execution/progress';
-import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import { withPreflight } from '../preflight/resolve';
+import {
+  type CaptureTaskReadView,
+  withTaskReadView,
+} from '../preflight/task-read-view';
 import {
   runGraphRoutePhase,
   runProjectReferencePhase,
@@ -34,16 +41,22 @@ export type {
   RunGraphPrepareOptions,
 } from './runner-types';
 
-export async function isRunGraphCheckImpl(
+async function isRunGraphCheck(
   config: ResolvedLiminaConfig,
-  options: RunGraphCheckImplOptions = {},
+  options: RunGraphCheckImplOptions,
+  capture?: CaptureTaskReadView,
 ): Promise<boolean> {
   let state;
+  let preparePhase: ExecutionPhaseItemSnapshot | undefined;
   try {
     state = await measureTaskProgress(
       options.progress,
       'prepare graph check inputs',
-      () => createGraphCheckState(config, options),
+      () => createGraphCheckState(config, options, capture),
+      undefined,
+      (phase) => {
+        preparePhase = phase;
+      },
     );
   } catch (error) {
     if (
@@ -56,6 +69,9 @@ export async function isRunGraphCheckImpl(
     throw error;
   }
 
+  if (preparePhase !== undefined) state.checkItems.recordPhase(preparePhase);
+
+  state.readView?.assertCurrent();
   try {
     runGraphRoutePhase(state);
     runProjectReferencePhase(state);
@@ -63,53 +79,77 @@ export async function isRunGraphCheckImpl(
   } catch (error) {
     return state.checkItems.failActive(error);
   }
+  await state.readView?.commitInputs();
+  state.readView?.compare();
   return isFinishGraphCheck(state);
+}
+
+export async function isRunGraphCheckImpl(
+  config: ResolvedLiminaConfig,
+  options: RunGraphCheckImplOptions = {},
+  capture?: CaptureTaskReadView,
+): Promise<boolean> {
+  return withPreflight(config, options, 'graph:check', (preflight) => {
+    const scoped = { ...options, preflight };
+    return capture === undefined
+      ? withTaskReadView('graph', (borrow) =>
+          isRunGraphCheck(config, scoped, borrow),
+        )
+      : isRunGraphCheck(config, scoped, capture);
+  });
 }
 
 export async function runGraphPrepareImpl(
   config: ResolvedLiminaConfig,
   options: RunGraphPrepareOptions = {},
 ): Promise<GeneratedTsconfigGraphResult> {
-  const preflight = resolvePreflight(config, options);
-  const receipt = await measureGraphMaterialization({
-    materialize: (onAccess) =>
-      preflight.ensureGeneratedArtifactsMaterialized(onAccess),
-    progress: options.progress,
-    purpose: 'complete',
+  return withPreflight(config, options, undefined, async (preflight) => {
+    const receipt = await measureGraphMaterialization({
+      materialize: (onAccess) =>
+        preflight.ensureGeneratedArtifactsMaterialized(onAccess),
+      progress: options.progress,
+      purpose: 'complete',
+    });
+    return receipt.graph;
   });
-  return receipt.graph;
-}
-
-function disposeOwnedGraphExportPreflight(
-  preflight: LiminaPreflightManager,
-  options: RunGraphExportOptions,
-): void {
-  // Caller-supplied managers and providers retain their caller-owned lifetime.
-  if (options.preflight === undefined && options.providers === undefined) {
-    preflight.dispose();
-  }
 }
 
 export async function runGraphExportImpl(
   config: ResolvedLiminaConfig,
   options: RunGraphExportOptions = {},
 ): Promise<DependencyGraphDocument> {
-  const preflight = resolvePreflight(config, options, 'dependency-graph');
+  return withPreflight(
+    config,
+    options,
+    'dependency-graph',
+    async (preflight) => {
+      const readView =
+        workflowMode() === 'active'
+          ? preflight.captureTaskReadView('graph')
+          : undefined;
+      try {
+        const reads = readView?.queries ?? preflight;
+        await reads.ensureWorkspaceValidated();
+        readView?.assertCurrent();
+        const graph = await collectDependencyGraph(config, {
+          providers: reads.providers,
+          view: options.view,
+        });
+        readView?.assertCurrent();
 
-  try {
-    await preflight.ensureWorkspaceValidated();
-    const graph = await collectDependencyGraph(config, {
-      providers: preflight.providers,
-      view: options.view,
-    });
+        if (options.outputPath) {
+          await mkdir(path.dirname(options.outputPath), { recursive: true });
+          readView?.assertCurrent();
+          const output = stringifyDependencyGraph(graph);
+          if (readView === undefined)
+            await writeFile(options.outputPath, output);
+          else writeFileSync(options.outputPath, output);
+        }
 
-    if (options.outputPath) {
-      await mkdir(path.dirname(options.outputPath), { recursive: true });
-      await writeFile(options.outputPath, stringifyDependencyGraph(graph));
-    }
-
-    return graph;
-  } finally {
-    disposeOwnedGraphExportPreflight(preflight, options);
-  }
+        return graph;
+      } finally {
+        readView?.release();
+      }
+    },
+  );
 }

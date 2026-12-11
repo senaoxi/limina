@@ -10,6 +10,7 @@ import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'pathe';
 import ts from 'typescript';
+import { isLeafSelfPackage } from '../../core/packages/leaf-package-resolution';
 import type { TypecheckTarget } from '../targets';
 import type { ConfigDependencyIdentity } from './types';
 import { ManagedCheckerEmitBoundaryError } from './types';
@@ -202,6 +203,16 @@ function resolveCheckerPackageManifest(options: {
   packageName: string;
   projectRootDir: string;
 }): string | undefined {
+  if (
+    isLeafSelfPackage({
+      packageName: options.packageName,
+      packageRootDir: options.projectRootDir,
+    })
+  ) {
+    return normalizeAbsolutePath(
+      path.join(options.projectRootDir, 'package.json'),
+    );
+  }
   const requireFromProject = createRequire(
     path.join(options.projectRootDir, 'package.json'),
   );

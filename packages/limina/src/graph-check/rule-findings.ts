@@ -37,6 +37,25 @@ export function addRuleEntryConfigFinding(options: {
   } satisfies GraphConfigInvalidFinding);
 }
 
+export function addRuleEntryValueConfigFinding(options: {
+  config: ResolvedLiminaConfig;
+  field: string;
+  findings: GraphFinding[];
+  reason: string;
+  value: unknown;
+}): void {
+  addRuleEntryConfigFinding({
+    config: options.config,
+    details: [
+      `  field: ${options.field}`,
+      `  value: ${formatUnknownValue(options.value)}`,
+      `  reason: ${options.reason}`,
+    ],
+    findings: options.findings,
+    reason: options.reason,
+  });
+}
+
 function addRulesConfigFinding(options: {
   config: ResolvedLiminaConfig;
   findings: GraphFinding[];

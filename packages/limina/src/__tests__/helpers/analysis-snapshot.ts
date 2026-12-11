@@ -15,11 +15,13 @@ export function analysisBlockPath(
   file: string,
   block: AnalysisBlockReference,
 ): string {
+  const suffix =
+    block.kind === 'ledger' ? '.liminainfo' : `.${block.kind}.liminainfo`;
   return path.join(
     path.dirname(file),
     'scopes',
     block.scope === null ? 'shared' : analysisHash(block.scope),
-    `${block.digest}.liminainfo`,
+    `${block.digest}${suffix}`,
   );
 }
 export function readStoredAnalysisSnapshot(file: string): AnalysisSnapshot {
@@ -39,7 +41,7 @@ export function writeStoredAnalysisSnapshot(
   for (const block of encodeAnalysisBlocks(snapshot)) {
     const target = analysisBlockPath(file, block.reference);
     mkdirSync(path.dirname(target), { recursive: true });
-    writeFileSync(target, block.text);
+    writeFileSync(target, block.bytes);
     blocks.push(block.reference);
   }
   const index: AnalysisSnapshotIndex = {
@@ -55,7 +57,7 @@ export function writeStoredAnalysisSnapshot(
 export function roundTripAnalysisSnapshot(snapshot: AnalysisSnapshot): unknown {
   const blocks = [...encodeAnalysisBlocks(snapshot)];
   const contents = new Map(
-    blocks.map((block) => [block.reference.digest, Buffer.from(block.text)]),
+    blocks.map((block) => [block.reference.digest, block.bytes]),
   );
   const index: AnalysisSnapshotIndex = {
     header: snapshot.header,

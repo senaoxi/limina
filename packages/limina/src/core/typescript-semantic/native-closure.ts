@@ -35,15 +35,21 @@ function projectLegacyNativeClosure(
           kind: 'root' as const,
           fileName,
         })),
-      ...(context.getTypeEnvironmentEntries?.() ?? []),
+      ...(context.readTypeEnvironmentEntries?.() ??
+        context.getTypeEnvironmentEntries?.() ??
+        []),
     ],
     noResolve: project.options.noResolve,
     boundary: project.workspaceSourceBoundary,
     managedOutputLookup,
     records: (file) =>
-      context.hasSourceFile(file) ? context.getImportRecords(file) : undefined,
+      context.hasSourceFile(file)
+        ? (context.readImportRecords?.(file) ?? context.getImportRecords(file))
+        : undefined,
     fact: (record) => {
-      const fact = context.getDependencyFact(record);
+      const fact =
+        context.readDependencyFact?.(record) ??
+        context.getDependencyFact(record);
       return { ...fact, target: fact.resolution.target };
     },
   });
@@ -65,20 +71,23 @@ function projectObservedNativeClosure(
     })),
     ...environmentEntries(context),
   ];
+  const stopReasons = provenStopIndex(context.nativeEvidence!.completeness);
   return projectObservedDeclarationClosure({
     configPath: project.configPath,
     entries,
-    records: (file) => context.getImportRecords(file),
+    records: (file) =>
+      context.readImportRecords?.(file) ?? context.getImportRecords(file),
     loaded: (file) => context.hasSourceFile(file),
     fact: (record) => {
-      const fact = context.getDependencyFact(record);
+      const fact =
+        context.readDependencyFact?.(record) ??
+        context.getDependencyFact(record);
       return { ...fact, target: fact.resolution.target };
     },
-    stop: (record) =>
-      observedStop(
-        context,
-        context.getDependencyFact(record).nativeEvidence?.requestId,
-      ),
+    stop: (_record, fact) => {
+      const requestId = fact.nativeEvidence?.requestId;
+      return requestId === undefined ? undefined : stopReasons.get(requestId);
+    },
     incomplete: context.nativeEvidence!.failures.flatMap((failure) =>
       (failure.affected.kind === 'entries'
         ? failure.affected.entryIds
@@ -92,15 +101,33 @@ function projectObservedNativeClosure(
 }
 
 function environmentEntries(context: TypeScriptSemanticDependencyContext) {
-  return context.getTypeEnvironmentEntries?.() ?? [];
+  return (
+    context.readTypeEnvironmentEntries?.() ??
+    context.getTypeEnvironmentEntries?.() ??
+    []
+  );
 }
 
-function observedStop(
-  context: TypeScriptSemanticDependencyContext,
-  requestId: string | undefined,
-) {
-  const partition = context.nativeEvidence!.completeness.find(
-    (item) => item.entryId === requestId && item.state === 'proven-stop',
-  );
-  return partition?.state === 'proven-stop' ? partition.stopReason : undefined;
+const stopIndexes = new WeakMap<
+  NonNullable<
+    TypeScriptSemanticDependencyContext['nativeEvidence']
+  >['completeness'],
+  Map<string, string>
+>();
+
+function provenStopIndex(
+  completeness: NonNullable<
+    TypeScriptSemanticDependencyContext['nativeEvidence']
+  >['completeness'],
+): Map<string, string> {
+  const cached = stopIndexes.get(completeness);
+  if (cached !== undefined) return cached;
+  const index = new Map<string, string>();
+  for (const item of completeness) {
+    if (item.state === 'proven-stop' && !index.has(item.entryId)) {
+      index.set(item.entryId, item.stopReason);
+    }
+  }
+  stopIndexes.set(completeness, index);
+  return index;
 }

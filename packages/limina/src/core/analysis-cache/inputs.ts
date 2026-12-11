@@ -1,6 +1,13 @@
 import { configFileStamp } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  hasActivePathBindingReplay,
+  PathBindingReplay,
+} from '#utils/path-binding';
+import { workflowMode } from '#utils/workflow-mode';
+import { isDeepStrictEqual } from 'node:util';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type {
   AnalysisCacheMetrics,
   AnalysisInput,
@@ -8,25 +15,62 @@ import type {
   InputKind,
 } from './contracts';
 import { AnalysisInputDriftError } from './contracts';
-import { PathBindingReplay } from './directory-fingerprint';
 import { analysisHash } from './identity';
-import { hasChangedBytes, retainedInput } from './input-equality';
 import {
   inputStat,
   isRegularFile,
   observedFile,
   readInput,
 } from './input-state';
+import {
+  DirectoryChildrenReplay,
+  hasActiveDirectoryChildrenReplay,
+  isAbsentMissingChildVersion,
+  resolveNegativeProbe,
+} from './negative-probe';
+import { analysisRecordEntries } from './record-iteration';
+
+function retainedInput(
+  previous: AnalysisInput | undefined,
+  next: AnalysisInput,
+): AnalysisInput {
+  return previous !== undefined && isDeepStrictEqual(previous, next)
+    ? previous
+    : next;
+}
+
+function hasChangedBytes(
+  previous: AnalysisInput | undefined,
+  input: AnalysisInput,
+): boolean {
+  return [
+    input.kind === 'bytes',
+    previous !== undefined,
+    previous?.version !== input.version,
+  ].every(Boolean);
+}
+
+const contentInputKinds: ReadonlySet<InputKind> = new Set([
+  'content',
+  'bytes',
+  'config-mtime',
+  'affecting-mtime',
+]);
 
 export class AnalysisInputs {
   #nativeConsumed = false;
   readonly #baseline: { baselineTime: number; generation: string } | undefined;
   readonly #liveConfigTimes: ReadonlyMap<string, number> | undefined;
   readonly #sourceStamps = new Map<string, string>();
+  readonly #bytesStamps = new Map<string, string>();
   readonly #mtimes = new Map<string, number | undefined>();
   #drift: string | undefined;
   readonly #observations = new Map<string, unknown>();
-  readonly #dependencies = new Map<string, InputDependency>();
+  readonly #observedIds = new Map<InputKind, Map<string, string>>();
+  readonly #dependencies = new Map<
+    string,
+    InputDependency | Map<string, InputDependency>
+  >();
   readonly #consumed = new Map<string, string>();
   readonly records: Record<string, AnalysisInput> = {};
   toolchainChanged = false;
@@ -54,7 +98,8 @@ export class AnalysisInputs {
     if (!['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(kind))
       return previous;
     const binding = this.observe(path, 'binding');
-    return this.previous[binding.inputId]?.version === binding.expectedVersion
+    return readAnalysisRecord(this.previous, binding.inputId)?.version ===
+      binding.expectedVersion
       ? previous
       : undefined;
   }
@@ -64,12 +109,20 @@ export class AnalysisInputs {
     kind: InputKind,
     previous?: AnalysisInput,
   ): AnalysisInput {
-    const stamp = kind === 'content' ? configFileStamp(path) : undefined;
+    const stamp =
+      kind === 'content' || kind === 'bytes'
+        ? configFileStamp(path)
+        : undefined;
     const bound = this.#boundPrevious(path, kind, previous);
     const input = this.#readInput(path, kind, bound);
     if (stamp !== undefined) {
-      this.#recordSourceStamp(path, stamp);
-      if (input !== bound) input.contentStamp = stamp;
+      if (kind === 'content') {
+        this.#recordSourceStamp(path, stamp);
+        if (input !== bound) input.contentStamp = stamp;
+      } else if (stamp === configFileStamp(path)) {
+        this.#bytesStamps.set(path, stamp);
+        if (input !== bound) input.contentStamp = stamp;
+      }
     }
     this.#checkBytes(previous, input);
     return retainedInput(previous, input);
@@ -146,11 +199,7 @@ export class AnalysisInputs {
   }
 
   #assertStoredInput(input: AnalysisInput): void {
-    if (
-      ['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(
-        input.kind,
-      )
-    ) {
+    if (contentInputKinds.has(input.kind)) {
       this.#assertContentStable(input);
       return;
     }
@@ -207,13 +256,82 @@ export class AnalysisInputs {
   }
 
   #dependency(inputId: string, expectedVersion: string): InputDependency {
-    const key = `${inputId}:${expectedVersion}`;
-    const prior = this.#dependencies.get(key);
+    const versions = this.#dependencies.get(inputId);
+    const prior =
+      versions instanceof Map
+        ? versions.get(expectedVersion)
+        : versions?.expectedVersion === expectedVersion
+          ? versions
+          : undefined;
     if (prior !== undefined) return prior;
-    const value = Object.freeze({ inputId, expectedVersion });
-    this.#dependencies.set(key, value);
+    const value = Object.freeze({ expectedVersion, inputId });
+    if (versions instanceof Map) versions.set(expectedVersion, value);
+    else
+      this.#dependencies.set(
+        inputId,
+        versions === undefined
+          ? value
+          : new Map([
+              [versions.expectedVersion, versions],
+              [expectedVersion, value],
+            ]),
+      );
     return value;
   }
+  #observeInput(filePath: string, kind: InputKind): string {
+    let byPath = this.#observedIds.get(kind);
+    const cached = byPath?.get(filePath);
+    if (cached !== undefined) return cached;
+    const path = normalizeAbsolutePath(filePath);
+    const cachedNormalized = path === filePath ? undefined : byPath?.get(path);
+    if (cachedNormalized !== undefined) {
+      byPath!.set(filePath, cachedNormalized);
+      return cachedNormalized;
+    }
+    const inputId = JSON.stringify(['physical', kind, path]);
+    this.records[inputId] ??= this.#read(
+      path,
+      kind,
+      readAnalysisRecord(this.previous, inputId),
+    );
+    if (byPath === undefined) {
+      byPath = new Map();
+      this.#observedIds.set(kind, byPath);
+    }
+    byPath.set(path, inputId);
+    if (filePath !== path) byPath.set(filePath, inputId);
+    return inputId;
+  }
+
+  sourceStamp(
+    filePath: string,
+    kind: 'content' | 'bytes' = 'content',
+  ): string | undefined {
+    const file = normalizeAbsolutePath(filePath);
+    return kind === 'content'
+      ? this.#sourceStamps.get(file)
+      : this.#bytesStamps.get(file);
+  }
+
+  verifiedContentDigest(filePath: string, stamp: string): string | undefined {
+    const file = normalizeAbsolutePath(filePath);
+    return this.#sourceStamps.get(file) === stamp
+      ? this.records[JSON.stringify(['physical', 'content', file])]?.version
+      : undefined;
+  }
+
+  verifiedDigest(filePath: string, stamp: string): string | undefined {
+    const file = normalizeAbsolutePath(filePath);
+    if (this.#sourceStamps.get(file) === stamp) {
+      const content =
+        this.records[JSON.stringify(['physical', 'content', file])]?.version;
+      if (content !== undefined) return content;
+    }
+    return this.#bytesStamps.get(file) === stamp
+      ? this.records[JSON.stringify(['physical', 'bytes', file])]?.version
+      : undefined;
+  }
+
   sourceDigest(filePath: string): string {
     const file = normalizeAbsolutePath(filePath);
     const dependency = this.observe(file, 'content');
@@ -272,18 +390,26 @@ export class AnalysisInputs {
         mtime !== undefined &&
         (this.#baseline !== undefined ||
           this.#liveConfigTimes?.get(normalized) === mtime) &&
-        this.previous[binding.inputId]?.version === binding.expectedVersion &&
-        this.previous[dependency.inputId]?.version ===
+        readAnalysisRecord(this.previous, binding.inputId)?.version ===
+          binding.expectedVersion &&
+        readAnalysisRecord(this.previous, dependency.inputId)?.version ===
           dependency.expectedVersion
       );
     });
   }
 
   observe(filePath: string, kind: InputKind): InputDependency {
-    const path = normalizeAbsolutePath(filePath);
-    const inputId = JSON.stringify(['physical', kind, path]);
-    this.records[inputId] ??= this.#read(path, kind, this.previous[inputId]);
+    const inputId = this.#observeInput(filePath, kind);
     return this.#dependency(inputId, this.records[inputId].version);
+  }
+
+  observeAbsent(filePath: string): InputDependency | undefined {
+    const probe = resolveNegativeProbe(filePath);
+    if (probe === null) return undefined;
+    const dependency = this.observe(probe.childPath, 'missing-child');
+    if (!isAbsentMissingChildVersion(dependency.expectedVersion))
+      this.#rejectDrift(probe.childPath);
+    return dependency;
   }
 
   observeContent(options: {
@@ -303,7 +429,8 @@ export class AnalysisInputs {
     }
     this.#observeMtime(path, options.beforeMtime);
     this.#assertConsumed(path, inputId, next.version);
-    const prior = this.records[inputId] ?? this.previous[inputId];
+    const prior =
+      this.records[inputId] ?? readAnalysisRecord(this.previous, inputId);
     this.records[inputId] = retainedInput(prior, next);
     return this.#dependency(inputId, next.version);
   }
@@ -312,18 +439,22 @@ export class AnalysisInputs {
     path: string;
     bytes: Buffer;
     beforeMtime: number;
+    beforeStamp?: string;
   }): InputDependency {
     const path = normalizeAbsolutePath(options.path);
     const { version } = this.#observeFile(options, path, 'bytes');
-    return this.adoptBytes(path, version, options.beforeMtime);
+    const contentStamp =
+      options.beforeStamp !== undefined &&
+      options.beforeStamp === configFileStamp(path)
+        ? options.beforeStamp
+        : undefined;
+    return this.adoptBytes(path, version, options.beforeMtime, contentStamp);
   }
 
   adoptObserved(inputId: string, source: AnalysisInputs): void {
     const observed = source.records[inputId];
     const { path, kind, version } = observed;
-    if (
-      ['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(kind)
-    ) {
+    if (contentInputKinds.has(kind)) {
       const binding = source.observe(path, 'binding');
       this.adoptObserved(binding.inputId, source);
       this.#observeMtime(path, source.observedMtime(path));
@@ -336,14 +467,19 @@ export class AnalysisInputs {
       const stamp = source.#sourceStamps.get(path);
       if (stamp !== undefined) this.#recordSourceStamp(path, stamp);
     }
-    this.#checkBytes(this.previous[inputId], observed);
+    this.#checkBytes(readAnalysisRecord(this.previous, inputId), observed);
     this.records[inputId] = retainedInput(
-      current ?? this.previous[inputId],
+      current ?? readAnalysisRecord(this.previous, inputId),
       observed,
     );
   }
 
-  adoptBytes(file: string, version: string, mtime: number): InputDependency {
+  adoptBytes(
+    file: string,
+    version: string,
+    mtime: number,
+    contentStamp?: string,
+  ): InputDependency {
     const path = normalizeAbsolutePath(file);
     this.#observeMtime(path, mtime);
     const inputId = JSON.stringify(['physical', 'bytes', path]);
@@ -352,12 +488,20 @@ export class AnalysisInputs {
       path,
       kind: 'bytes',
       version,
+      ...(contentStamp !== undefined && { contentStamp }),
     };
-    this.#checkBytes(this.previous[inputId], next);
-    const prior = this.records[inputId] ?? this.previous[inputId];
+    this.#checkBytes(readAnalysisRecord(this.previous, inputId), next);
+    const prior =
+      this.records[inputId] ?? readAnalysisRecord(this.previous, inputId);
     this.records[inputId] = retainedInput(prior, next);
     return this.#dependency(inputId, version);
   }
+  releaseMemos(): void {
+    this.#dependencies.clear();
+    this.#observations.clear();
+    this.#observedIds.clear();
+  }
+
   memoizeObservation<T>(key: string, observe: () => T): T {
     if (this.#observations.has(key)) return this.#observations.get(key) as T;
     const value = observe();
@@ -393,7 +537,7 @@ export class AnalysisInputs {
     const current = this.records[dependency.inputId];
     if (current !== undefined)
       return current.version === dependency.expectedVersion;
-    const input = this.previous[dependency.inputId];
+    const input = readAnalysisRecord(this.previous, dependency.inputId);
     return (
       input !== undefined &&
       this.observe(input.path, input.kind).expectedVersion ===
@@ -402,20 +546,37 @@ export class AnalysisInputs {
   }
 
   validatePrevious(): void {
-    new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
-      for (const input of Object.values(this.previous))
-        this.observe(input.path, input.kind);
-    });
+    const run = () => {
+      for (const [, input] of analysisRecordEntries(this.previous))
+        if (workflowMode() === 'active')
+          this.#observeInput(input.path, input.kind);
+        else this.observe(input.path, input.kind);
+    };
+    const inBindings = () =>
+      hasActivePathBindingReplay(true)
+        ? run()
+        : new PathBindingReplay({
+            reuseLeafBindings: true,
+            reuseAbsentListings: true,
+          }).run(run);
+    if (hasActiveDirectoryChildrenReplay()) inBindings();
+    else new DirectoryChildrenReplay().run(inBindings);
   }
 
   assertStable(managedOutputs?: ReadonlySet<string>): void {
     if (this.#drift !== undefined)
       throw new AnalysisInputDriftError(this.#drift);
     this.#assertConsumedVersions();
-    new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
-      for (const input of Object.values(this.records))
-        if (!managedOutputs?.has(input.path)) this.#assertStoredInput(input);
-    });
+    new DirectoryChildrenReplay().run(() =>
+      new PathBindingReplay({
+        reuseLeafBindings: true,
+        reuseAbsentListings: true,
+      }).run(() => {
+        for (const input of Object.values(this.records))
+          if (!isManagedOutputInput(input, managedOutputs))
+            this.#assertStoredInput(input);
+      }),
+    );
   }
 
   structural(
@@ -428,4 +589,18 @@ export class AnalysisInputs {
       this.#rejectDrift(filePath);
     return dependency;
   }
+}
+
+function isManagedOutputInput(
+  input: AnalysisInput,
+  managedOutputs: ReadonlySet<string> | undefined,
+): boolean {
+  if (managedOutputs === undefined) return false;
+  if (managedOutputs.has(input.path)) return true;
+  if (input.kind === 'missing-child') {
+    const prefix = `${input.path}/`;
+    for (const output of managedOutputs)
+      if (output.startsWith(prefix)) return true;
+  }
+  return false;
 }

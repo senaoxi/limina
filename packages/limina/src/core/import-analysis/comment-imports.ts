@@ -5,7 +5,50 @@ import {
   createImportRecord,
   type ImportRecordKind,
 } from './records';
-import { collectReferenceDirectives } from './reference-directives';
+
+function collectReferenceDirectives(options: {
+  filePath: string;
+  lineOffset?: number;
+  lineStarts: readonly number[];
+  sourceOffset?: number;
+  sourceText: string;
+  tsModule: typeof ts;
+}): CollectedImportRecord[] {
+  const parsed = options.tsModule.preProcessFile(
+    options.sourceText,
+    false,
+    false,
+  );
+  if (
+    parsed.referencedFiles.length === 0 &&
+    parsed.typeReferenceDirectives.length === 0
+  ) {
+    return [];
+  }
+  const records: CollectedImportRecord[] = [];
+  const lineOffset = options.lineOffset ?? 0;
+  const sourceOffset = options.sourceOffset ?? 0;
+  for (const [kind, references] of [
+    ['triple-slash-path', parsed.referencedFiles],
+    ['triple-slash-types', parsed.typeReferenceDirectives],
+  ] as const) {
+    for (const reference of references) {
+      records.push(
+        createImportRecord({
+          filePath: options.filePath,
+          kind,
+          specifier: reference.fileName,
+          pos: reference.pos - 1,
+          end: reference.end + 1,
+          lineOffset,
+          sourceOffset,
+          lineStarts: options.lineStarts,
+        }),
+      );
+    }
+  }
+  return records;
+}
 
 const jsDocumentImportRE = /import\(\s*['"]([^'"]+)['"]\s*\)(?:\.\w+)?/dgu;
 const jsDocumentImportTagRE =
@@ -269,6 +312,7 @@ export function collectCommentImports(options: {
 }): CollectedImportRecord[] {
   const tsModule = options.tsModule ?? ts;
   const records: CollectedImportRecord[] = [];
+  const lineStarts = buildLineStarts(options.sourceText);
   const scanner = tsModule.createScanner(
     tsModule.ScriptTarget.Latest,
     false,
@@ -279,12 +323,14 @@ export function collectCommentImports(options: {
     filePath: options.filePath,
     firstNonTriviaStart: getFirstNonTriviaStart(options.sourceText, tsModule),
     lineOffset: getLineOffset(options.lineOffset),
-    lineStarts: buildLineStarts(options.sourceText),
+    lineStarts,
     records,
     scanner,
     sourceOffset: getLineOffset(options.sourceOffset),
     tsModule,
   });
-  records.push(...collectReferenceDirectives({ ...options, tsModule }));
+  records.push(
+    ...collectReferenceDirectives({ ...options, lineStarts, tsModule }),
+  );
   return records;
 }

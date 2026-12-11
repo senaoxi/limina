@@ -1,21 +1,68 @@
-import type { WorkspacePackage } from '#core/workspace/actions';
+import {
+  isNamedWorkspacePackage,
+  type WorkspacePackage,
+} from '#core/workspace/actions';
 import { formatUnknownValue, isPlainRecord } from '#utils/values';
+import path from 'pathe';
 import {
   createWorkspaceDependencyKey,
   type WorkspaceDependencyDeclaration,
 } from '../../core/packages/authority';
 import type { PackageOwnerIdentity } from '../../core/workspace/owner-identity';
 import type { SourceFinding } from '../findings';
-import {
-  createContext,
-  type DependencyIgnoreContext,
-  getPackageJsonPath,
-  type ParsedDependencyIgnore,
-} from './dependency-ignore-context';
 import type { SourceKnipWorkspaceConfigRecord } from './routing';
 import { addKnipConfigFinding } from './unused/finding';
 
 export { createWorkspaceDependencyKey as createPackageDependencyIssueKey } from '../../core/packages/dependency-authority';
+
+interface DependencyIgnoreContext {
+  declarationKeys: Set<string>;
+  findings: SourceFinding[];
+  configs: Map<PackageOwnerIdentity, SourceKnipWorkspaceConfigRecord>;
+  workspacePackageNames: Set<string>;
+}
+
+interface ParsedDependencyIgnore {
+  dependencyName: string;
+  reason: string;
+}
+
+function createContext(options: {
+  declarations: WorkspaceDependencyDeclaration[];
+  findings: SourceFinding[];
+  workspacePackages: WorkspacePackage[];
+  knipWorkspaceConfigs: Map<
+    PackageOwnerIdentity,
+    SourceKnipWorkspaceConfigRecord
+  >;
+}): DependencyIgnoreContext {
+  const namedPackages = options.workspacePackages.filter(
+    isNamedWorkspacePackage,
+  );
+  return {
+    declarationKeys: new Set(
+      options.declarations.map((declaration) =>
+        createWorkspaceDependencyKey(
+          declaration.importerIdentity,
+          declaration.dependencyName,
+        ),
+      ),
+    ),
+    findings: options.findings,
+    configs: options.knipWorkspaceConfigs,
+    workspacePackageNames: new Set(namedPackages.map((entry) => entry.name)),
+  };
+}
+
+function getPackageJsonPath(
+  context: DependencyIgnoreContext,
+  importerIdentity: PackageOwnerIdentity,
+): string | undefined {
+  const owner = context.configs.get(importerIdentity)?.owner;
+  return owner === undefined
+    ? undefined
+    : path.join(owner.directory, 'package.json');
+}
 
 function addInvalidIgnore(options: {
   context: DependencyIgnoreContext;

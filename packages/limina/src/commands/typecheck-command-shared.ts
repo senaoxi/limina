@@ -1,194 +1,165 @@
-import { shouldUseColor } from '#utils/reporting';
-import type { createElapsedTimer } from 'logaria/helper';
-import type { CheckIssueReportOptions } from '../check-reporting/human';
-import { formatCheckIssueHumanReport } from '../check-reporting/human';
-import {
-  appendCheckIssues,
-  completeCheckIssueSnapshot,
-  type LiminaCheckIssue,
-} from '../check-reporting/snapshot';
-import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import type { TaskProgressReporter } from '../execution/progress';
-import type { LiminaFlowReporter } from '../flow';
+import type { ResolvedLiminaConfig } from '#config/runner';
+import { createElapsedTimer } from 'logaria/helper';
+import { LiminaStructuredError } from '../check-reporting/errors';
+import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import { clearCliScreen, TypecheckLogger } from '../logger';
+import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import {
+  type CommandLifecycleOptions,
+  type CommandTaskHandle,
+  completeCommandSnapshot,
+  createCommandFlowTask,
+  failCommandTask,
+  getCommandReportCommand,
+  getStructuredErrorDetails,
+  isCommandReportDeferred,
+  logCommandIssueReport,
+  persistCommandIssues,
+  shouldClearCommandScreen,
+  shouldLogCommandSuccess,
+} from './command-shared';
 
 export interface DeferredCheckIssueOptions {
   deferSnapshot?: boolean;
   issues?: LiminaCheckIssue[];
 }
 
-export interface TypecheckLifecycleOptions extends DeferredCheckIssueOptions {
-  clearScreen?: boolean;
-  config: { rootDir: string };
-  flow?: LiminaFlowReporter;
-  flowDepth?: number;
-  progress?: TaskProgressReporter;
-  report?: CheckIssueReportOptions;
+export type TypecheckCommandOptions = CommandLifecycleOptions &
+  DeferredCheckIssueOptions & {
+    config: ResolvedLiminaConfig;
+    preflight?: LiminaPreflightManager;
+  };
+
+interface TypecheckResultShape {
+  disabled?: boolean;
+  passed: boolean;
 }
 
-export interface TypecheckCommandTask {
-  fail(reason: string, details?: { error: unknown }): void;
-  pass(): void;
-  skip(reason: string): void;
-}
-
-export function isTypecheckReportDeferred(
-  options: TypecheckLifecycleOptions,
-): boolean {
-  return options.report?.defer === true;
-}
-
-export function getTypecheckReportCommand(
-  options: TypecheckLifecycleOptions,
-  fallback: string,
-): string {
-  return options.report?.command ?? fallback;
-}
-
-export function getTypecheckReportVerbose(
-  options: TypecheckLifecycleOptions,
-): boolean | undefined {
-  return options.report?.verbose;
-}
-
-function shouldClearTypecheckScreen(
-  lifecycle: TypecheckLifecycleOptions,
-): boolean {
-  return lifecycle.clearScreen !== false;
-}
-
-function shouldLogTypecheckStart(
-  lifecycle: TypecheckLifecycleOptions,
-): boolean {
-  return !isTypecheckReportDeferred(lifecycle) && lifecycle.flow === undefined;
-}
-
-export function initializeTypecheckCommand(options: {
+interface TypecheckCommandSpec<
+  TOptions extends TypecheckCommandOptions,
+  TResult extends TypecheckResultShape,
+> {
+  createResultFailureIssues(
+    options: TOptions,
+    result: TResult,
+  ): LiminaCheckIssue[];
+  createUnexpectedIssue(options: TOptions, error: unknown): LiminaCheckIssue;
+  execute(
+    options: TOptions,
+    preflight: LiminaPreflightManager,
+  ): Promise<TResult>;
   label: string;
-  lifecycle: TypecheckLifecycleOptions;
-}): void {
-  if (shouldClearTypecheckScreen(options.lifecycle)) {
+  options: TOptions;
+  reportCommand: string;
+  reportTitle: string;
+  suppressForProgress: boolean;
+}
+
+interface TypecheckCommandRuntime<TOptions extends TypecheckCommandOptions> {
+  elapsed: ReturnType<typeof createElapsedTimer>;
+  options: TOptions;
+  preflight: LiminaPreflightManager;
+  task: CommandTaskHandle | undefined;
+}
+
+export { isCommandReportDeferred as isTypecheckReportDeferred } from './command-shared';
+
+async function persistAndReportTypecheckIssues<
+  TOptions extends TypecheckCommandOptions,
+  TResult extends TypecheckResultShape,
+>(
+  spec: TypecheckCommandSpec<TOptions, TResult>,
+  runtime: TypecheckCommandRuntime<TOptions>,
+  issues: readonly LiminaCheckIssue[],
+): Promise<void> {
+  await persistCommandIssues({
+    artifactNamespace: runtime.preflight.artifactNamespace,
+    commandOptions: runtime.options,
+    issues,
+    rootDir: runtime.options.config.rootDir,
+  });
+  logCommandIssueReport({
+    command: getCommandReportCommand(runtime.options, spec.reportCommand),
+    commandOptions: runtime.options,
+    elapsed: runtime.elapsed(),
+    issues,
+    log: (message, elapsed) => TypecheckLogger.error(message, elapsed),
+    title: spec.reportTitle,
+  });
+}
+
+async function handleTypecheckSuccess<
+  TOptions extends TypecheckCommandOptions,
+  TResult extends TypecheckResultShape,
+>(
+  spec: TypecheckCommandSpec<TOptions, TResult>,
+  runtime: TypecheckCommandRuntime<TOptions>,
+  result: TResult,
+): Promise<TResult> {
+  await completeCommandSnapshot({
+    artifactNamespace: runtime.preflight.artifactNamespace,
+    commandOptions: runtime.options,
+    rootDir: runtime.options.config.rootDir,
+  });
+
+  if (shouldLogCommandSuccess(runtime.options)) {
+    TypecheckLogger.success(`${spec.label} finished`, runtime.elapsed());
+  }
+
+  runtime.task?.pass();
+  return result;
+}
+
+export async function runTypecheckLifecycleCommand<
+  TOptions extends TypecheckCommandOptions,
+  TResult extends TypecheckResultShape,
+>(spec: TypecheckCommandSpec<TOptions, TResult>): Promise<TResult> {
+  if (shouldClearCommandScreen(spec.options)) {
     clearCliScreen();
   }
-
-  if (shouldLogTypecheckStart(options.lifecycle)) {
-    TypecheckLogger.info(`${options.label} started`);
-  }
-}
-
-function getFlowDepth(options: TypecheckLifecycleOptions): number {
-  return options.flowDepth ?? 0;
-}
-
-function shouldSuppressTypecheckTask(options: {
-  lifecycle: TypecheckLifecycleOptions;
-  suppressForProgress: boolean;
-}): boolean {
-  return (
-    options.suppressForProgress && options.lifecycle.progress !== undefined
-  );
-}
-
-export function createTypecheckTask(options: {
-  label: string;
-  lifecycle: TypecheckLifecycleOptions;
-  suppressForProgress: boolean;
-}): TypecheckCommandTask | undefined {
-  if (shouldSuppressTypecheckTask(options)) {
-    return undefined;
+  if (
+    !isCommandReportDeferred(spec.options) &&
+    spec.options.flow === undefined
+  ) {
+    TypecheckLogger.info(`${spec.label} started`);
   }
 
-  if (options.lifecycle.flow === undefined) {
-    return undefined;
+  const runtime: TypecheckCommandRuntime<TOptions> = {
+    elapsed: createElapsedTimer(),
+    options: spec.options,
+    preflight: resolvePreflight(spec.options.config, spec.options),
+    task: createCommandFlowTask(
+      spec.options,
+      spec.label,
+      spec.suppressForProgress,
+    ),
+  };
+
+  try {
+    const result = await spec.execute(spec.options, runtime.preflight);
+    if (result.disabled) {
+      runtime.task?.skip?.('disabled: no framework targets');
+      return result;
+    }
+    if (result.passed) {
+      return await handleTypecheckSuccess(spec, runtime, result);
+    }
+
+    const issues = spec.createResultFailureIssues(spec.options, result);
+    await persistAndReportTypecheckIssues(spec, runtime, issues);
+    failCommandTask(runtime.task, `${spec.label} finished with failures`);
+    return result;
+  } catch (error) {
+    const issues =
+      error instanceof LiminaStructuredError
+        ? error.issues
+        : [spec.createUnexpectedIssue(spec.options, error)];
+    await persistAndReportTypecheckIssues(spec, runtime, issues);
+    failCommandTask(
+      runtime.task,
+      `${spec.label} failed`,
+      getStructuredErrorDetails(error),
+    );
+    throw error;
   }
-
-  return options.lifecycle.flow.start(options.label, {
-    depth: getFlowDepth(options.lifecycle),
-  });
-}
-
-export function passTypecheckTask(
-  task: TypecheckCommandTask | undefined,
-): void {
-  task?.pass();
-}
-
-export function disableTypecheckTask(
-  task: TypecheckCommandTask | undefined,
-): void {
-  task?.skip('disabled: no framework targets');
-}
-
-export function failTypecheckTask(options: {
-  details?: { error: unknown };
-  reason: string;
-  task: TypecheckCommandTask | undefined;
-}): void {
-  options.task?.fail(options.reason, options.details);
-}
-
-export async function collectCheckIssues(options: {
-  artifactNamespace: LiminaArtifactNamespace;
-  deferSnapshot?: boolean;
-  issueSink?: LiminaCheckIssue[];
-  issues: readonly LiminaCheckIssue[];
-  rootDir: string;
-}): Promise<void> {
-  if (options.deferSnapshot === true) {
-    options.issueSink?.push(...options.issues);
-    return;
-  }
-
-  await appendCheckIssues({
-    artifactNamespace: options.artifactNamespace,
-    issues: options.issues,
-    rootDir: options.rootDir,
-  });
-}
-
-export async function completeCheckSnapshotIfNeeded(options: {
-  artifactNamespace: LiminaArtifactNamespace;
-  deferSnapshot?: boolean;
-  rootDir: string;
-}): Promise<void> {
-  if (options.deferSnapshot === true) {
-    return;
-  }
-
-  await completeCheckIssueSnapshot({
-    artifactNamespace: options.artifactNamespace,
-    rootDir: options.rootDir,
-  });
-}
-
-export function logCheckerIssueReport(options: {
-  command: string;
-  elapsed: ReturnType<ReturnType<typeof createElapsedTimer>>;
-  issues: readonly LiminaCheckIssue[];
-  lifecycle: TypecheckLifecycleOptions;
-  title: string;
-}): void {
-  if (isTypecheckReportDeferred(options.lifecycle)) {
-    return;
-  }
-
-  TypecheckLogger.error(
-    formatCheckIssueHumanReport({
-      color: shouldUseColor(),
-      command: options.command,
-      issues: options.issues,
-      title: options.title,
-      verbose: getTypecheckReportVerbose(options.lifecycle),
-    }),
-    options.elapsed,
-  );
-}
-
-export function shouldLogTypecheckSuccess(
-  options: TypecheckLifecycleOptions,
-): boolean {
-  return [
-    !isTypecheckReportDeferred(options),
-    options.flow?.interactive !== true,
-  ].every(Boolean);
 }

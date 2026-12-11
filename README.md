@@ -14,6 +14,7 @@
 [![MIT licensed][badge-license]][url-license]
 [![NPM version][badge-npm-version]][url-npm]
 [![CodSpeed Badge](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/senaoxi/limina)
+[![pkg.pr.new](https://pkg.pr.new/badge/senaoxi/limina?style=flat&color=000&logoSize=auto)](https://pkg.pr.new/~/senaoxi/limina)
 
 </div>
 
@@ -45,6 +46,8 @@ Limina is not a package manager, bundler, test framework, or release tool, nor d
 | ---------------------------------- | :------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
 | [limina](packages/limina)          | [![limina version](https://img.shields.io/npm/v/limina.svg?label=%20)](packages/limina/CHANGELOG.md)                 | Core CLI and configuration API for TypeScript project governance     |
 | [limina-migrate](packages/migrate) | [![limina-migrate version](https://img.shields.io/npm/v/limina-migrate.svg?label=%20)](packages/limina/CHANGELOG.md) | Standalone CLI tool for migrating existing `tsconfig` configurations |
+
+To try an unreleased change, use the install command from the pull request or the [package preview page](https://pkg.pr.new/~/senaoxi/limina).
 
 ## Development
 

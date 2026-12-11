@@ -86,7 +86,7 @@ export async function publishFailure(options: {
   }
 }
 
-export function failureRecords(options: {
+function failureRecords(options: {
   plan?: FrozenMigrationPlan;
   error: unknown;
 }): MigrationRecord[] {

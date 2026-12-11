@@ -16,7 +16,10 @@ import { discoveryRecordSchema } from './discovery-schema';
 import { nativeContextSchema } from './environment-schema';
 import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { occurrenceSchema } from './occurrence-schema';
+import { isDecodedRecord } from './record-table';
+import type { SnapshotRecordGroups } from './snapshot-shards';
 import { validatedSnapshot } from './snapshot-validation';
+import { tryFastParseStoredSnapshotRecords } from './stored-records-validation';
 import { vueContextSchema } from './vue-schema';
 
 const text = z.string();
@@ -134,6 +137,7 @@ const inputsRecord = z.object({
     'directory-identity',
     'tree',
     'bytes',
+    'missing-child',
   ]),
   version: text,
   contentStamp: text.optional(),
@@ -226,6 +230,31 @@ const sourceConfig = z.strictObject({
   authority: sourceAuthority,
   projections: z.record(text, configProjection),
 });
+const astroContext = z.strictObject({
+  configPath: text,
+  identity: text,
+  data: text,
+  reads: z.array(discoveryRecordSchema).min(1),
+  integrity: text,
+});
+const declarationCandidate = z.strictObject({
+  sourceConfig: text,
+  generatedConfig: text,
+  identity: text,
+  data: text,
+  reads: z.array(discoveryRecordSchema).min(1),
+  integrity: text,
+});
+const moduleProjectionResolution = z
+  .strictObject({ target: text, external: z.boolean() })
+  .nullable();
+const moduleProjection = z.strictObject({
+  sourceConfig: text,
+  identity: text,
+  resolutions: z.array(moduleProjectionResolution),
+  reads: z.array(discoveryRecordSchema),
+  stagedFiles: texts,
+});
 const snapshot = z.strictObject({
   header,
   configModules: configModuleSnapshotSchema,
@@ -237,10 +266,17 @@ const snapshot = z.strictObject({
   projects: z.record(text, projectsRecord),
   contexts: z.record(text, nativeContextSchema),
   vueContexts: z.record(text, vueContextSchema),
+  astroContexts: z.record(text, astroContext).default({}),
   sourceConfigs: z.record(text, sourceConfig),
+  moduleProjections: z.record(text, moduleProjection),
+  declarationCandidates: z.record(text, declarationCandidate).default({}),
 });
 
 const storedBindings = new WeakSet<AnalysisSnapshot>();
+const snapshotRecordsSchema = snapshot.omit({
+  header: true,
+  configModules: true,
+});
 
 export function hasStoredNativeBindings(snapshot: AnalysisSnapshot): boolean {
   return storedBindings.has(snapshot);
@@ -253,25 +289,68 @@ export function parseStoredAnalysisSnapshot(
 ): AnalysisSnapshot | undefined {
   const parsed = parseAnalysisSnapshot(value, identity, configVersion);
   if (parsed === undefined) return undefined;
+  freezeStoredAnalysisRecords(parsed);
+  return markStoredSnapshot(parsed);
+}
+
+export function parseStoredSnapshotRecords(
+  value: unknown,
+): SnapshotRecordGroups {
+  const parsed =
+    tryFastParseStoredSnapshotRecords(value, {
+      astroContext,
+      context: nativeContextSchema,
+      declarationCandidate,
+      sourceConfig,
+      moduleProjection,
+    }) ??
+    (snapshotRecordsSchema.parse(value) as unknown as SnapshotRecordGroups);
+  freezeStoredAnalysisRecords(parsed);
+  return parsed;
+}
+
+export function freezeStoredAnalysisRecords(
+  parsed: SnapshotRecordGroups,
+): void {
   freezeStoredBinding(parsed.contexts);
   freezeStoredBinding(parsed.projects);
   freezeStoredBinding(parsed.importers);
+  freezeStoredBinding(parsed.files);
   freezeStoredBinding(parsed.queries);
   freezeStoredBinding(parsed.runtimeQueries);
+  freezeStoredBinding(parsed.moduleProjections);
+}
+
+export function markStoredSnapshot(parsed: AnalysisSnapshot): AnalysisSnapshot {
   Object.freeze(parsed.header);
   Object.freeze(parsed);
   storedBindings.add(parsed);
   return parsed;
 }
 
+function isAlreadyImmutableStoredBinding(value: object): boolean {
+  return (
+    isPublishedNativeData(value) ||
+    isDecodedRecord(value) ||
+    Object.isFrozen(value)
+  );
+}
+
 function freezeStoredBinding(value: unknown): void {
   if (
     value === null ||
     typeof value !== 'object' ||
-    isPublishedNativeData(value)
+    isAlreadyImmutableStoredBinding(value)
   )
     return;
-  for (const child of Object.values(value)) freezeStoredBinding(child);
+  if (Array.isArray(value)) {
+    for (const item of value) freezeStoredBinding(item);
+  } else {
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) freezeStoredBinding(record[key]);
+    }
+  }
   Object.freeze(value);
 }
 

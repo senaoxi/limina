@@ -1,8 +1,5 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
-import {
-  isOrdinarySourceTypecheckConfigPath,
-  readJsonConfig,
-} from '#core/tsconfig/actions';
+import { readJsonConfig } from '#core/tsconfig/actions';
 import { uniqueValues } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { isPlainRecord } from '#utils/values';
@@ -11,16 +8,6 @@ import path from 'pathe';
 
 export function isDefaultTsconfigPath(configPath: string): boolean {
   return path.basename(configPath) === 'tsconfig.json';
-}
-
-export function isDefaultSourceTsconfigPath(
-  configPath: string,
-  rootDirectory: string,
-): boolean {
-  return (
-    isOrdinarySourceTypecheckConfigPath(configPath, rootDirectory) &&
-    isDefaultTsconfigPath(configPath)
-  );
 }
 
 function getGraphRulesValue(configObject: Record<string, unknown>): unknown {

@@ -1,4 +1,5 @@
 import { resolveCheckerSourceModuleName } from '#checkers';
+import { workflowMode } from '#utils/workflow-mode';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { hasQualifiedNativeContext } from '../analysis-cache/restored-context';
 import { nativeDeclarationEvidence } from '../declaration-governance/evidence';
@@ -7,12 +8,17 @@ import { classifyImportRuntimeEvidence } from '../import-analysis/runtime-eviden
 import { isTypeScriptJsonSourcePath } from '../import-analysis/typescript-imports';
 import { getResolvedTargetKind } from '../import-graph/declaration-classifier';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
-import type { NativeFileRequest } from '../typescript-semantic/native-file-requests';
+import { NativeDependencyContext } from '../typescript-semantic/native-dependency-context';
+import {
+  nativeFileRequest,
+  type NativeFileRequest,
+} from '../typescript-semantic/native-file-requests';
 import type { ProjectSemanticContext } from './contracts';
 import type {
   ReferenceDependency,
   ReferenceGraphFacts,
 } from './reference-facts';
+import { retainReferencePurposeIndexes } from './reference-purpose-index';
 import {
   isNativeProjectDependencyTarget,
   isTypeScriptSemanticSource,
@@ -105,7 +111,14 @@ function reachableRequests(
     while (pending.length > 0) {
       const file = pending.pop()!;
       if (importers.has(file)) continue;
-      const occurrences = context.getNativeFileRequests!(file);
+      const occurrences =
+        context instanceof NativeDependencyContext
+          ? Array.from(
+              context.getCapturedDependencyFacts(file),
+              ([record, fact]) =>
+                nativeFileRequest(record, fact, 'borrow-owned'),
+            )
+          : context.getNativeFileRequests!(file);
       importers.set(file, occurrences);
       for (const row of occurrences) {
         const source = loads.get(row.evidence.requestId);
@@ -208,7 +221,7 @@ export function projectNativeReferenceFacts(
   const unresolvedNativeRecords = [...direct, ...support]
     .filter((row) => row.target === undefined)
     .map(({ record, evidence }) => ({ record, evidence }));
-  return {
+  const facts: ReferenceGraphFacts = {
     dependencies: [...rootDependencies, ...supportDependencies],
     referenceInputs: [
       ...rootDependencies.filter(isRequired),
@@ -226,4 +239,13 @@ export function projectNativeReferenceFacts(
       project.analysisChecker,
     ),
   };
+  if (workflowMode() !== 'legacy') {
+    const { id, inputs } = snapshot.contexts[0]!;
+    retainReferencePurposeIndexes(facts, inputs.config, {
+      kind: 'native',
+      contextId: id,
+      rootDependencyCount: rootDependencies.length,
+    });
+  }
+  return facts;
 }

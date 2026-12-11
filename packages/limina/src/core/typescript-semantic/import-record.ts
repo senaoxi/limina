@@ -10,6 +10,7 @@ const MODULE_KINDS = new Set<ImportRecordKind>([
   'commonjs',
   'dynamic',
   'export',
+  'export-type',
   'import-equals',
   'import-type',
   'jsdoc-import',
@@ -122,37 +123,6 @@ export function findImportRecordLiteral(options: {
     matches: (node) => isMatchesNode({ ...options, node }),
   });
   return literals.length === 1 ? literals[0]! : null;
-}
-
-export function findImportRecordByLiteral(options: {
-  literal: ts.StringLiteralLike;
-  records: readonly ImportRecord[];
-  sourceFile: ts.SourceFile;
-}): ImportRecord | undefined {
-  return options.records.find(
-    (record) =>
-      isModuleImportRecord(record) &&
-      record.specifier === options.literal.text &&
-      isMatchesRange(options.literal, options.sourceFile, record),
-  );
-}
-
-export function findDirectiveRecord(options: {
-  kind: 'triple-slash-path' | 'triple-slash-types';
-  occurrence: number;
-  records: readonly ImportRecord[];
-  specifier: string;
-}): ImportRecord | undefined {
-  return options.records.filter(
-    (record) =>
-      record.kind === options.kind && record.specifier === options.specifier,
-  )[options.occurrence];
-}
-
-export function findEffectiveJsxImportSourceRecord(
-  records: readonly ImportRecord[],
-): ImportRecord | undefined {
-  return records.findLast((record) => record.kind === 'jsx-import-source');
 }
 
 /**

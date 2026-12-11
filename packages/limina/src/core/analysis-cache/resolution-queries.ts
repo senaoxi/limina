@@ -1,7 +1,9 @@
 import { withoutAnalysisReads } from '#utils/analysis-input';
+import { isPlainRecord } from '#utils/values';
 import type ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type {
   AnalysisCacheMetrics,
   InputDependency,
@@ -16,6 +18,7 @@ import {
   recordCacheMiss,
 } from './profile-decisions';
 import { QueryTrace } from './query-trace';
+import { type StoredHashIndex, storedHashIndex } from './stored-key-index';
 
 export interface ResolutionQueryBinding<T> {
   configPaths?: readonly string[];
@@ -35,6 +38,8 @@ export type ResolutionQuery<T> = {
   observeSource?: boolean;
 } & (ResolutionQueryBinding<T> | { prepare(): ResolutionQueryBinding<T> });
 interface QueryOptions {
+  records?: Record<string, ResolutionRecord>;
+  write?(id: string, value: ResolutionRecord, isBorrowed?: true): void;
   inputs: AnalysisInputs;
   previous: Record<string, ResolutionRecord>;
   metrics: AnalysisCacheMetrics;
@@ -44,14 +49,42 @@ interface QueryOptions {
 }
 
 type ResolutionRejection = string | { dependency: InputDependency };
+type FileQueries = Map<string, Set<string>>;
+interface StoredFileQueries {
+  keys: (string | number)[];
+  ends: number[];
+}
 
-function plainResolution(raw: unknown): { value: unknown; complete: boolean } {
+function plainResolution(
+  raw: unknown,
+  paths: Map<string, string>,
+): { value: unknown; complete: boolean } {
   let isComplete = true;
   const encoded = JSON.stringify(raw, (key, value) => {
     if (key === 'file') isComplete = false;
     return key === 'file' ? undefined : value;
   });
-  return { value: JSON.parse(encoded), complete: isComplete };
+  const value: unknown = JSON.parse(encoded);
+  if (isPlainRecord(value)) {
+    shareLookupPaths(value.failedLookupLocations, paths);
+    shareLookupPaths(value.affectingLocations, paths);
+  }
+  return { value, complete: isComplete };
+}
+
+// Each query owns its result and its ordered lookup lists. The path text in
+// those lists can repeat thousands of times across independent resolutions.
+function shareLookupPaths(
+  locations: unknown,
+  paths: Map<string, string>,
+): void {
+  if (!Array.isArray(locations)) return;
+  for (const [index, path] of locations.entries()) {
+    if (typeof path !== 'string') continue;
+    const known = paths.get(path);
+    if (known === undefined) paths.set(path, path);
+    else locations[index] = known;
+  }
 }
 
 function resolutionOwners(
@@ -68,16 +101,38 @@ function resolutionOwners(
 
 export class ResolutionQueries {
   readonly #options: QueryOptions;
-  readonly #byContext = new Map<string, Map<string, Set<string>>>();
-  readonly records: Record<string, ResolutionRecord> = {};
+  readonly #index?: StoredHashIndex;
+  readonly #lookupPaths = new Map<string, string>();
+  readonly #byContext = new Map<string, FileQueries | StoredFileQueries>();
+  readonly #exposed = new WeakSet<FileQueries>();
+  readonly records: Record<string, ResolutionRecord>;
   readonly retained: Set<string> = new Set<string>();
   constructor(options: QueryOptions) {
     this.#options = options;
+    this.#index = storedHashIndex(options.previous);
+    this.records = options.records ?? {};
+  }
+
+  #files(contextId: string): FileQueries | undefined {
+    const stored = this.#byContext.get(contextId);
+    if (stored === undefined || stored instanceof Map) return stored;
+    const files: FileQueries = new Map();
+    const key = (id: number | string): string =>
+      typeof id === 'string' ? id : this.#index!.key(id);
+    let start = 0;
+    for (const end of stored.ends) {
+      files.set(
+        key(stored.keys[start]!),
+        new Set(stored.keys.slice(start + 1, end).map(key)),
+      );
+      start = end;
+    }
+    this.#byContext.set(contextId, files);
+    return files;
   }
 
   #subscribe(contextId: string, file: string, id: string): void {
-    const files =
-      this.#byContext.get(contextId) ?? new Map<string, Set<string>>();
+    const files = this.#files(contextId) ?? new Map<string, Set<string>>();
     const queries = files.get(file) ?? new Set<string>();
     queries.add(id);
     files.set(file, queries);
@@ -143,9 +198,9 @@ export class ResolutionQueries {
     const raw =
       query.receipts === undefined ? resolve() : withoutAnalysisReads(resolve);
     trace.raw(raw);
-    const plain = plainResolution(raw);
+    const plain = plainResolution(raw, this.#lookupPaths);
     const targetOwners = query.owners && resolutionOwners(raw, query.owners);
-    this.records[id] = {
+    const record: ResolutionRecord = {
       contextId: query.contextId,
       file: query.file,
       request: query.identity,
@@ -154,7 +209,9 @@ export class ResolutionQueries {
       dependencies: trace.dependencies.values().toArray(),
       coverage: trace.complete && plain.complete ? 'complete' : 'unknown',
     };
-    this.#options.inputs.consume(this.records[id].dependencies);
+    if (this.#options.write) this.#options.write(id, record);
+    else this.records[id] = record;
+    this.#options.inputs.consume(record.dependencies);
     return raw;
   }
 
@@ -173,7 +230,7 @@ export class ResolutionQueries {
   }
 
   #previous<T>(query: ResolutionQuery<T>, id: string): T {
-    const old = this.#options.previous[id];
+    const old = readAnalysisRecord(this.#options.previous, id);
     if (this.#options.dirty.has(id) || this.#options.inputs.toolchainChanged) {
       recordCacheMiss(
         'native-resolution',
@@ -239,22 +296,42 @@ export class ResolutionQueries {
     });
   }
 
+  complete(contextIds: readonly string[]): void {
+    this.#lookupPaths.clear();
+    for (const contextId of contextIds) {
+      const files = this.#byContext.get(contextId);
+      if (!(files instanceof Map) || this.#exposed.has(files)) continue;
+      const keys: (string | number)[] = [];
+      const ends: number[] = [];
+      for (const [file, ids] of files) {
+        keys.push(file);
+        for (const id of ids) keys.push(this.#index?.position(id) ?? id);
+        ends.push(keys.length);
+      }
+      this.#byContext.set(contextId, { keys, ends });
+    }
+  }
+
   evict(id: string): void {
     const record = this.records[id];
     if (record !== undefined)
-      this.#byContext.get(record.contextId)?.get(record.file)?.delete(id);
+      this.#files(record.contextId)?.get(record.file)?.delete(id);
     delete this.records[id];
     this.retained.delete(id);
   }
 
   byFile(contextId: string): Map<string, Set<string>> {
-    return this.#byContext.get(contextId) ?? new Map();
+    const files = this.#files(contextId);
+    if (files === undefined) return new Map();
+    this.#exposed.add(files);
+    return files;
   }
 
   restore(id: string, record: ResolutionRecord): void {
     this.#subscribe(record.contextId, record.file, id);
     this.#options.inputs.consume(record.dependencies);
-    this.records[id] = record;
+    if (this.#options.write) this.#options.write(id, record, true);
+    else this.records[id] = record;
   }
 
   query<T>(query: ResolutionQuery<T>): T {

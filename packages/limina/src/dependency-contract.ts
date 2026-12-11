@@ -96,7 +96,7 @@ export const externalCheckerDependencyContracts: Readonly<
     optional: true,
     ownership: 'external-checker',
     packageName: 'vue-tsc',
-    supportedRange: '>=2.2.0 <=2.2.12 || >=3.2.0 <=3.2.4',
+    supportedRange: '^2.2.0 || ^3.2.0',
   },
 };
 
@@ -128,12 +128,6 @@ function isExternalCheckerPackageName(
   return Object.hasOwn(externalCheckerDependencyContracts, packageName);
 }
 
-function isCheckerToolchainPackageName(
-  packageName: string,
-): packageName is CheckerToolchainPackageName {
-  return Object.hasOwn(checkerToolchainDependencyContracts, packageName);
-}
-
 function isLiminaRuntimePackageName(
   packageName: string,
 ): packageName is LiminaRuntimePackageName {
@@ -145,14 +139,6 @@ export function getExternalCheckerDependencyContract(
 ): LiminaDependencyContract | undefined {
   return isExternalCheckerPackageName(packageName)
     ? externalCheckerDependencyContracts[packageName]
-    : undefined;
-}
-
-export function getCheckerToolchainDependencyContract(
-  packageName: string,
-): LiminaDependencyContract | undefined {
-  return isCheckerToolchainPackageName(packageName)
-    ? checkerToolchainDependencyContracts[packageName]
     : undefined;
 }
 
@@ -258,12 +244,4 @@ export class LiminaDependencyError extends Error {
     this.ownership = options.ownership;
     this.packageName = options.packageName;
   }
-}
-
-export function getLiminaDependencyIssueIdentity(
-  error: unknown,
-): string | undefined {
-  return error instanceof LiminaDependencyError
-    ? error.issueIdentity
-    : undefined;
 }

@@ -6,6 +6,7 @@ import {
   type RunGraphExportOptions,
   type RunGraphPrepareOptions,
 } from '../graph-check/runner';
+import { withPreflight } from '../preflight/resolve';
 import {
   createGraphCheckCommandContext,
   isExecuteGraphCheckCommand,
@@ -27,26 +28,34 @@ export async function isRunGraphPrepare(
   config: ResolvedLiminaConfig,
   options: RunGraphPrepareOptions = {},
 ): Promise<boolean> {
-  const context = createGraphPrepareCommandContext(config, options);
-
-  try {
-    return await isExecuteGraphPrepareCommand(context);
-  } catch (error) {
-    return handleGraphPrepareCommandError(context, error);
-  }
+  return withPreflight(config, options, undefined, async (preflight) => {
+    const context = createGraphPrepareCommandContext(config, {
+      ...options,
+      preflight,
+    });
+    try {
+      return await isExecuteGraphPrepareCommand(context);
+    } catch (error) {
+      return handleGraphPrepareCommandError(context, error);
+    }
+  });
 }
 
 export async function isRunGraphCheck(
   config: ResolvedLiminaConfig,
   options: RunGraphCheckOptions = {},
 ): Promise<boolean> {
-  const context = createGraphCheckCommandContext(config, options);
-
-  try {
-    return await isExecuteGraphCheckCommand(context);
-  } catch (error) {
-    return isHandleGraphCheckCommandError(context, error);
-  }
+  return withPreflight(config, options, 'graph:check', async (preflight) => {
+    const context = createGraphCheckCommandContext(config, {
+      ...options,
+      preflight,
+    });
+    try {
+      return await isExecuteGraphCheckCommand(context);
+    } catch (error) {
+      return isHandleGraphCheckCommandError(context, error);
+    }
+  });
 }
 
 export async function runGraphExport(

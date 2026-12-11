@@ -1,9 +1,11 @@
 import type ts from 'typescript';
 import type { NativeEvidenceFailure } from '../../domain/analysis/native-evidence';
 import { nativeFailure } from './native-observation-failure';
+import type { ProgramBudget } from './program-budget';
 
 export interface NativeHostFailures {
   contextId: string;
+  budget?: ProgramBudget;
   failures: NativeEvidenceFailure[];
 }
 
@@ -12,6 +14,7 @@ export function readNativeSource(
   fileName: string,
   read: () => ts.SourceFile | undefined,
 ): ts.SourceFile | undefined {
+  input.budget?.include(fileName);
   const file = read();
   if (file === undefined)
     recordNativeReadFailure(

@@ -5,6 +5,7 @@ import { digestFile } from './file-digest';
 
 export type AnalysisReadDescriptor =
   | { kind: 'directory' | 'directories' | 'realpath'; path: string }
+  | { kind: 'staged-realpath'; path: string }
   | { kind: 'file'; path: string }
   | { kind: 'content'; path: string }
   | { kind: 'file-digest'; path: string }
@@ -14,6 +15,7 @@ export type AnalysisReadDescriptor =
   | { kind: 'config-text'; path: string }
   | { kind: 'file-identity'; path: string }
   | { kind: 'file-binding'; path: string }
+  | { kind: 'missing-child'; path: string }
   | {
       kind: 'ts-directory';
       arguments: [
@@ -46,6 +48,7 @@ export interface AnalysisRead {
   */
   workspaceTopology?: boolean;
   virtual?: true;
+  stagedFile?: true;
   descriptor?: AnalysisReadDescriptor;
   membership?: { mayChangeWith(file: string): boolean };
   replayReader?: object;
@@ -56,7 +59,19 @@ export interface AnalysisRead {
   read(): unknown | Promise<unknown>;
 }
 export type AnalysisReadObserver = (input: AnalysisRead) => void;
-const observations = new AsyncLocalStorage<AnalysisReadObserver>();
+export type AnalysisReadBatchObserver = (
+  source: object,
+  emitToSelf: () => void,
+) => void;
+
+interface AnalysisReadStore {
+  readonly invoke: AnalysisReadObserver;
+  readonly observer: AnalysisReadObserver;
+  readonly onPublishBatch: AnalysisReadBatchObserver | undefined;
+  readonly parent: AnalysisReadStore | undefined;
+}
+
+const observations = new AsyncLocalStorage<AnalysisReadStore>();
 
 interface ReadDispatch {
   input: AnalysisRead;
@@ -74,8 +89,17 @@ Scoped to a provider epoch; these callbacks are never persisted.
 export function withAnalysisReads<T>(
   observer: AnalysisReadObserver,
   operation: () => T,
+  onPublishBatch?: AnalysisReadBatchObserver,
 ): T {
-  return observations.run(observer, operation);
+  return observations.run(
+    {
+      invoke: observer,
+      observer,
+      onPublishBatch,
+      parent: undefined,
+    },
+    operation,
+  );
 }
 
 /**
@@ -84,20 +108,32 @@ Record a context's own subscriptions without hiding the enclosing transaction.
 export function withAdditionalAnalysisReads<T>(
   observer: AnalysisReadObserver,
   operation: () => T,
+  onPublishBatch?: AnalysisReadBatchObserver,
 ): T {
   const parent = observations.getStore();
-  return observations.run((input) => {
-    parent?.(input);
-    observer(input);
-  }, operation);
+  const invoke: AnalysisReadObserver =
+    parent === undefined
+      ? observer
+      : (input) => {
+          parent.invoke(input);
+          observer(input);
+        };
+  return observations.run(
+    {
+      invoke,
+      observer,
+      onPublishBatch,
+      parent,
+    },
+    operation,
+  );
 }
 
-export function observeAnalysisRead<T>(
+export function dispatchAnalysisReadTo<T>(
+  observer: AnalysisReadObserver,
   input: AnalysisRead,
   validated?: { derive: (input: AnalysisRead) => T; value: T },
 ): void {
-  const observer = observations.getStore();
-  if (observer === undefined) return;
   const derived = new Map<(input: AnalysisRead) => unknown, unknown>();
   if (validated !== undefined) derived.set(validated.derive, validated.value);
   dispatches.push({ input, derived });
@@ -105,6 +141,41 @@ export function observeAnalysisRead<T>(
     observer(input);
   } finally {
     dispatches.pop();
+  }
+}
+
+export function observeAnalysisRead<T>(
+  input: AnalysisRead,
+  validated?: { derive: (input: AnalysisRead) => T; value: T },
+): void {
+  const store = observations.getStore();
+  if (store === undefined) return;
+  dispatchAnalysisReadTo(store.invoke, input, validated);
+}
+
+export function publishAnalysisReadBatch(
+  source: object,
+  emitToObserver: (observer: AnalysisReadObserver) => void,
+): void {
+  const leaf = observations.getStore();
+  if (leaf === undefined) return;
+  const chain: AnalysisReadStore[] = [];
+  for (
+    let node: AnalysisReadStore | undefined = leaf;
+    node !== undefined;
+    node = node.parent
+  ) {
+    chain.push(node);
+  }
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    const node = chain[index]!;
+    if (node.onPublishBatch === undefined) {
+      emitToObserver(node.observer);
+    } else {
+      node.onPublishBatch(source, () => {
+        emitToObserver(node.observer);
+      });
+    }
   }
 }
 
@@ -134,6 +205,7 @@ export function readAnalysisInput<T>(
     | 'directory'
     | 'directories'
     | 'realpath'
+    | 'staged-realpath'
     | 'typescript-content'
     | 'file-binding'
     | 'file-identity' = 'content',
@@ -149,16 +221,30 @@ export function readAnalysisInput<T>(
   return value;
 }
 
-export function readAnalysisFileDigest(path: string, bytes?: Buffer): string {
+export function readAnalysisFileDigest(
+  path: string,
+  bytes?: Buffer,
+  stamped?: string,
+): string {
   const read = () => digestFile(path).hash;
+  const shouldObserve = observations.getStore() !== undefined;
+  const before =
+    shouldObserve && bytes === undefined ? configFileStamp(path) : undefined;
   const value =
     bytes === undefined
       ? read()
       : createHash('sha256').update(bytes).digest('hex');
+  const configStamp =
+    bytes === undefined
+      ? before !== undefined && before === configFileStamp(path)
+        ? before
+        : undefined
+      : stamped;
   observeAnalysisRead({
     path,
     descriptor: { kind: 'file-digest', path },
     key: JSON.stringify(['file-digest', path]),
+    configStamp,
     value,
     read,
   });
@@ -190,15 +276,20 @@ export function readTypeScriptConfigInput(
 export function readTypeScriptContentInput(
   path: string,
   system: { readFile(path: string): string | undefined },
+  isPhysical = false,
+  canStamp: boolean = isPhysical,
 ): string | undefined {
   if (observations.getStore() === undefined) return system.readFile(path);
   const read = () => system.readFile(path);
-  const value = read();
+  const { value, configStamp } = canStamp
+    ? readStampedConfig(path, read, configFileStamp(path))
+    : { value: read(), configStamp: undefined };
   observeAnalysisRead({
     key: JSON.stringify(['typescript-content', path]),
     path,
     descriptor: { kind: 'typescript-content', path },
-    replayReader: system,
+    configStamp,
+    ...(!isPhysical && { replayReader: system }),
     value,
     read,
   });

@@ -17,6 +17,7 @@ export interface DeclarationCandidateInput {
   roots: readonly string[];
   configs: readonly string[];
   declarations: readonly string[];
+  admissibleDeclarations?: readonly string[];
   /**
    * Observe mappings without granting additional Program input membership.
    */
@@ -26,10 +27,9 @@ export interface DeclarationCandidateInput {
     parsed: ts.ParsedCommandLine;
     checker: string;
     preset?: string;
+    executionIdentity?: VueProjectSemanticIdentity;
   }[];
   requiresDelegationProof: boolean;
-  // Complete locked inventory for local declaration roots with no internal requests.
-  emptyLocalRootInventory?: string;
   metrics?: AnalysisMetricsRecorder;
 }
 
@@ -72,9 +72,11 @@ export function declarationCandidateRequests(
     for (const request of requests) {
       result.push(request);
       if (
-        request.channel !== 'library' &&
         request.target !== null &&
-        /\.d\.[cm]?ts$/i.test(request.target)
+        (request.inputEffect === 'declaration' ||
+          (request.inputEffect === undefined &&
+            request.channel !== 'library' &&
+            /\.d\.[cm]?ts$/i.test(request.target)))
       )
         pending.push(request.target);
     }

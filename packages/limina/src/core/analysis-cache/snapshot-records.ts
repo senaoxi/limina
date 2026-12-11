@@ -1,70 +1,49 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { AnalysisSnapshot, ConfigModuleSnapshot } from './contracts';
+import { isAnalysisRecord } from './analysis-record-origin';
+import type {
+  AnalysisSnapshot,
+  CaptureStoredStartup,
+  ConfigModuleSnapshot,
+  StoredSnapshotStartup,
+} from './contracts';
 import { ANALYSIS_ADAPTER, ANALYSIS_SCHEMA } from './contracts';
+import { currentEvidenceSpool } from './evidence-scope';
 import type { NativeAnalysisCache } from './native-cache';
+import { PagedAnalysisRecords } from './paged-analysis-records';
 import type { CacheOrigin } from './profile-decisions';
+import { type InvocationAnchors, InvocationPage } from './project-row-page';
+import { currentSnapshotScopes } from './snapshot-reachability';
 import {
-  referencedSnapshotInputs,
-  usedSnapshotQueries,
-} from './snapshot-reachability';
-import { cloneAnalysisSnapshot } from './snapshot-receipts';
+  cloneAnalysisRecords,
+  cloneAnalysisSnapshot,
+} from './snapshot-receipts';
+import {
+  emptyRecords,
+  snapshotGroups,
+  type SnapshotScopes,
+} from './snapshot-shards';
+import { SnapshotStartupRecords } from './snapshot-startup';
 
 export function currentSnapshotRecords(
   cache: NativeAnalysisCache,
 ): Omit<AnalysisSnapshot, 'header'> {
-  const sources = new Map(
-    Object.entries(cache.contexts).map(([id, context]) => [
-      id,
-      new Set(Object.values(context.sources)),
-    ]),
-  );
-  const importers = Object.fromEntries(
-    Object.entries(cache.importers).filter(([id, importer]) =>
-      sources.get(importer.contextId)?.has(id),
-    ),
-  );
-  const used = usedSnapshotQueries(cache, importers);
-  const queries = Object.fromEntries(
-    Object.entries(cache.queries).filter(([id]) => used.has(id)),
-  );
-  const runtimeQueries = { ...cache.runtimeQueries };
-  const referenced = referencedSnapshotInputs(cache, {
-    importers,
-    queries,
-    runtimeQueries,
-  });
-  const members = new Set([
-    ...Object.values(cache.projects).flatMap((project) => project.members),
-    ...Object.values(cache.contexts).flatMap(
-      (context) => context.native?.inventory.members ?? [],
-    ),
-  ]);
-  const retainedPaths = new Set(
-    [...referenced].map((id) => cache.inputs.records[id].path),
-  );
-  const inputs = Object.fromEntries(
-    Object.entries(cache.inputs.records).filter(
-      ([id, input]) =>
-        referenced.has(id) ||
-        members.has(input.path) ||
-        (input.kind === 'binding' && retainedPaths.has(input.path)),
-    ),
-  );
-  return {
-    configModules: cache.configModules,
-    inputs,
-    queries,
-    runtimeQueries,
-    importers,
-    files: Object.fromEntries(
-      Object.entries(cache.files).filter(([file]) => members.has(file)),
-    ),
-    projects: cache.projects,
-    contexts: cache.contexts,
-    vueContexts: cache.vue.records,
-    sourceConfigs: cache.sourceConfigProjections.snapshotRecords(),
-  };
+  const source = currentSnapshotScopes(cache);
+  const result = emptyRecords();
+  for (const scope of [...source.projectScopes, null]) {
+    const records = source.readScope(scope);
+    for (const group of snapshotGroups) {
+      const entries = Object.entries(records[group]);
+      for (const [id, value] of entries)
+        Object.defineProperty(result[group], id, {
+          enumerable: true,
+          writable: true,
+          configurable: true,
+          value,
+        });
+    }
+  }
+  return { ...result, configModules: cache.configModules };
 }
 export function emptySnapshot(
   identity: string,
@@ -88,19 +67,11 @@ export function emptySnapshot(
     files: {},
     contexts: {},
     vueContexts: {},
+    astroContexts: {},
     sourceConfigs: {},
+    moduleProjections: {},
+    declarationCandidates: {},
   };
-}
-
-export function areSameRecords(
-  previous: Record<string, unknown>,
-  current: Record<string, unknown>,
-): boolean {
-  const keys = Object.keys(current);
-  return (
-    keys.length === Object.keys(previous).length &&
-    keys.every((key) => previous[key] === current[key])
-  );
 }
 
 export function matchingConfigSnapshot(
@@ -120,18 +91,74 @@ export function matchingConfigSnapshot(
   return matches.every(Boolean) ? previous : undefined;
 }
 
-export function snapshotModel(cache: NativeAnalysisCache): AnalysisSnapshot {
+function snapshotHeader(
+  cache: NativeAnalysisCache,
+): AnalysisSnapshot['header'] {
   return {
-    header: {
-      schema: ANALYSIS_SCHEMA,
-      implementation: ANALYSIS_ADAPTER,
-      identity: cache.identity,
-      packageScopes: cache.packageScopes,
-      configVersion: cache.configVersion ?? null,
-      revision: randomUUID(),
-    },
-    ...cache.snapshotRecords(),
+    schema: ANALYSIS_SCHEMA,
+    implementation: ANALYSIS_ADAPTER,
+    identity: cache.identity,
+    packageScopes: cache.packageScopes,
+    configVersion: cache.configVersion ?? null,
+    revision: randomUUID(),
   };
+}
+
+export type SnapshotPublication = Pick<
+  AnalysisSnapshot,
+  'header' | 'configModules'
+> &
+  SnapshotScopes;
+
+export function snapshotPublication(
+  cache: NativeAnalysisCache,
+  borrowed?: InvocationAnchors,
+): SnapshotPublication {
+  return {
+    header: snapshotHeader(cache),
+    configModules: cache.configModules,
+    ...currentSnapshotScopes(cache, borrowed),
+  };
+}
+
+// The consumer epoch owns a detached candidate even before a durable publish.
+export function invocationSnapshot(
+  cache: NativeAnalysisCache,
+  captureStartup?: CaptureStoredStartup,
+): AnalysisSnapshot {
+  const borrowed: InvocationAnchors | undefined =
+    currentEvidenceSpool() && new Map();
+  const source = snapshotPublication(cache, borrowed);
+  const startup = captureStartup && new SnapshotStartupRecords();
+  const pages = new Map<string | null, InvocationPage>();
+  const records = new PagedAnalysisRecords(
+    (scope) => pages.get(scope)!.read(),
+    (scope, rows) => pages.get(scope)!.publish(rows),
+  );
+  for (const scope of [...source.projectScopes, null]) {
+    const rows = cloneAnalysisRecords(source.readScope(scope), true);
+    startup?.collect(rows);
+    pages.set(scope, new InvocationPage(rows, borrowed));
+    borrowed?.clear();
+    records.register(
+      scope,
+      Object.fromEntries(
+        snapshotGroups.map((group) => [group, Object.keys(rows[group])]),
+      ),
+    );
+  }
+  const snapshot = records.snapshot(
+    structuredClone({
+      header: source.header,
+      configModules: source.configModules,
+    }),
+  );
+  if (startup !== undefined) captureStartup?.({ snapshot, ...startup });
+  return snapshot;
+}
+
+export function snapshotModel(cache: NativeAnalysisCache): AnalysisSnapshot {
+  return { header: snapshotHeader(cache), ...cache.snapshotRecords() };
 }
 export function newSnapshot(cache: NativeAnalysisCache): AnalysisSnapshot {
   return cloneAnalysisSnapshot(snapshotModel(cache));
@@ -173,6 +200,7 @@ function hasCompleteConfigModules(snapshot: AnalysisSnapshot): boolean {
   return snapshot.configModules?.complete ?? false;
 }
 export interface ConfigCacheOptions {
+  startup?: StoredSnapshotStartup;
   previousOrigin?: CacheOrigin;
   liveConfigTimes?: ReadonlyMap<string, number>;
   configVersion?: string;
@@ -227,19 +255,36 @@ export function isUnchangedCache(cache: NativeAnalysisCache): boolean {
     !isDeepStrictEqual(cache.previous.header.packageScopes, cache.packageScopes)
   )
     return false;
-  const records = cache.snapshotRecords();
-  return Object.entries(records).every(([key, value]) =>
-    key === 'configModules'
-      ? areSameConfigModuleRecords(
-          cache.previous!.configModules,
-          cache.configModules,
+  const previous = cache.previous;
+  if (!areSameConfigModuleRecords(previous.configModules, cache.configModules))
+    return false;
+  const source = currentSnapshotScopes(cache);
+  const counts = new Map<keyof ReturnType<typeof emptyRecords>, number>();
+  for (const scope of [...source.projectScopes, null]) {
+    if (scope !== null && source.checkUnchangedScope !== undefined) {
+      const fastCounts = source.checkUnchangedScope(scope, previous);
+      if (fastCounts === null) return false;
+      if (fastCounts !== undefined) {
+        for (const group of snapshotGroups)
+          counts.set(group, (counts.get(group) ?? 0) + fastCounts[group]);
+        continue;
+      }
+    }
+    const records = source.readScope(scope);
+    for (const group of snapshotGroups) {
+      const ids = Object.keys(records[group]);
+      if (
+        ids.some(
+          (id) =>
+            !isAnalysisRecord<unknown>(previous[group], id, records[group][id]),
         )
-      : areSameRecords(
-          cache.previous![
-            key as Exclude<keyof typeof records, 'configModules'>
-          ],
-          value as Record<string, unknown>,
-        ),
+      )
+        return false;
+      counts.set(group, (counts.get(group) ?? 0) + ids.length);
+    }
+  }
+  return snapshotGroups.every(
+    (group) => counts.get(group) === Object.keys(previous[group]).length,
   );
 }
 

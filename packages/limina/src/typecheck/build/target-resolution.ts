@@ -11,7 +11,10 @@ import { uniqueSortedStrings } from '#utils/collections';
 import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import type { LiminaPreflightManager } from '../../preflight';
 import { resolvePreflight } from '../../preflight';
-import { resolveBuildConfigPath } from './config-path';
+import {
+  formatTypecheckOnlyBuildProblem,
+  resolveBuildConfigPath,
+} from './config-path';
 import {
   type BuildTargetDescriptor,
   getManagedBuildTargets,
@@ -199,7 +202,6 @@ async function resolveManagedBuildTarget(options: {
   const managed = getManagedBuildTargets({
     allCheckers,
     generatedGraph,
-    rootDir: options.request.config.rootDir,
     sourceConfigPath: options.sourceConfigPath,
   });
   const buildCapableDeclarationTargets =
@@ -278,4 +280,56 @@ export type {
   BuildTargetDescriptor,
   ManagedDeclarationBuildTarget,
 } from './target-descriptors';
-export { formatOutputBuildTargetResolutionProblem } from './target-problems';
+function formatUnmanagedProblem(configLine: string): string {
+  return [
+    'Unmanaged Limina output build config:',
+    configLine,
+    '  reason: limina build <config> only accepts source configs managed by Limina checker.include.',
+    '  fix: add the owning tsconfig.json entry to a build-capable checker include, or use limina build <config> --raw --preset <checker> for a direct raw build.',
+  ].join('\n');
+}
+
+function formatOutputlessSolutionProblem(configLine: string): string {
+  return [
+    'No output-enabled source configs were found under this solution config.',
+    configLine,
+    '  reason: the solution is Limina-managed, but none of its recursive referenced source leaves declare liminaOptions.outputs.',
+    '  fix: Add liminaOptions.outputs to at least one referenced source leaf.',
+  ].join('\n');
+}
+
+function formatOutputlessProjectProblem(configLine: string): string {
+  return [
+    'Missing Limina output build options:',
+    configLine,
+    '  reason: this Limina-managed source config does not declare liminaOptions.outputs.',
+    '  fix: add liminaOptions.outputs to this source config, or use limina build <config> --raw --preset <checker> for a direct raw build.',
+  ].join('\n');
+}
+
+const resolutionProblemFormatters: Readonly<
+  Partial<Record<OutputBuildResolutionKind, (configLine: string) => string>>
+> = {
+  unmanaged: formatUnmanagedProblem,
+  'outputless-project': formatOutputlessProjectProblem,
+  'outputless-solution': formatOutputlessSolutionProblem,
+};
+
+export function formatOutputBuildTargetResolutionProblem(options: {
+  matchingCheckers: readonly ResolvedCheckerConfig[];
+  projectRootDir: string;
+  resolutionKind: OutputBuildResolutionKind;
+  sourceConfigPath: string;
+}): string {
+  const configLine = `  config: ${toRelativePath(
+    options.projectRootDir,
+    options.sourceConfigPath,
+  )}`;
+  const formatter = resolutionProblemFormatters[options.resolutionKind];
+  if (formatter !== undefined) return formatter(configLine);
+  return formatTypecheckOnlyBuildProblem({
+    checkers: options.matchingCheckers,
+    projectRootDir: options.projectRootDir,
+    sourceConfigPath: options.sourceConfigPath,
+  });
+}

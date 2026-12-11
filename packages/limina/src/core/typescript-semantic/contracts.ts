@@ -24,6 +24,7 @@ export type TypeScriptSemanticAdmissionMode =
 
 export interface TypeScriptSemanticProject {
   loadingCeiling?: (file: string) => boolean;
+  coverageConfigPath?: string;
   sourceConfigPath?: string;
   /**
   Candidate-only observation; never restored as source-analysis authority.
@@ -39,6 +40,10 @@ export interface TypeScriptSemanticProject {
     workspaceSourceBoundaryIdentity?: string;
   };
   virtualFiles?: ReadonlyMap<string, string>;
+  /**
+   * Identity of a generated output candidate's complete staged input view.
+   */
+  stagedOutputIdentity?: string;
   admissionMode?: TypeScriptSemanticAdmissionMode;
   configPath: string;
   fileNames: readonly string[];
@@ -58,6 +63,9 @@ export interface TypeScriptSemanticResolution {
 export interface TypeScriptSemanticResolutionContext {
   readonly identity: string;
   resolveImportRecord(importRecord: ImportRecord): TypeScriptSemanticResolution;
+  readImportResolution?(
+    importRecord: ImportRecord,
+  ): TypeScriptSemanticResolution;
 }
 
 export interface TypeScriptSemanticDependencyContext
@@ -67,12 +75,18 @@ export interface TypeScriptSemanticDependencyContext
   getNativeFileRequests?(file: string): readonly NativeFileRequest[];
   getFileDependencyFacts?(fileName: string): FileDependencyFacts | undefined;
   getTypeEnvironmentEntries?(): readonly DeclarationEntry[];
+  readTypeEnvironmentEntries?(): readonly DeclarationEntry[];
   getContributionFileNames?(): readonly string[];
   getDependencyFact(importRecord: ImportRecord): NativeDependencyFact;
+  readDependencyFact?(importRecord: ImportRecord): NativeDependencyFact;
   findDependencyFact?(
     importRecord: ImportRecord,
   ): NativeDependencyFact | undefined;
+  findReadonlyDependencyFact?(
+    importRecord: ImportRecord,
+  ): NativeDependencyFact | undefined;
   getImportRecords(fileName: string): readonly ImportRecord[];
+  readImportRecords?(fileName: string): readonly ImportRecord[];
   hasSourceFile(fileName: string): boolean;
   getCollectedDependencyFacts?(): ReadonlyMap<string, NativeDependencyFact>;
 }

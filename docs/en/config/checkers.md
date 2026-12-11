@@ -179,7 +179,7 @@ A valid empty aggregator can remain in the project, but has no checker owner or 
 Besides Limina, framework checkers and their dependencies must be available in the appropriate execution scope. This is the package scope where Limina looks for checker dependencies. If a dependency is missing, use the scope identified in the error. Versions must be within Limina's supported ranges. Installing Limina does not install these dependencies for every framework project.
 
 - **Vue:** Install a supported `vue-tsc` in its build execution scope. For toolchain compatibility problems, see [Vue semantic import analysis](#vue-semantic-import-analysis).
-- **Astro:** Each package owned by the Astro checker needs `astro`, `@astrojs/check`, `typescript`, and a previously generated `.astro/types.d.ts`. Limina runs `astro check --noSync --root <leaf> --tsconfig <source-config>`; it does not run `astro sync`. If the generated file is missing, run the project's sync step first.
+- **Astro:** Each package owned by the Astro checker needs `astro` (or the leaf package itself when its name is `astro`), `@astrojs/check`, and `typescript`. Limina runs `astro check --noSync --root <leaf> --tsconfig <source-config>` (or `astro-check --root <leaf> --tsconfig <source-config>` when the owning leaf package is `astro` itself) and does not run `astro sync`. If a project depends on generated types such as `.astro/types.d.ts`, run its sync step before checking (for example, as a pipeline command step).
 - **Svelte:** Each package owned by the Svelte checker needs `svelte-check`, `svelte2tsx`, `svelte`, and `typescript`. Limina runs `svelte-check --workspace <leaf> --tsconfig <source-config>` without running SvelteKit sync, enabling incremental mode, writing a `.svelte-check` cache, or overriding the output format.
 
 `@astrojs/check`, `vue-tsc`, `svelte-check`, `svelte2tsx`, and `@typescript/native-preview` are optional Limina peers. `typescript` is a required runtime peer. Missing framework dependencies cause an error before the corresponding checker process starts. Astro and Svelte commands and runtimes resolve from the package owning the source config; other external checkers resolve from their target's execution scope.
@@ -217,38 +217,35 @@ Limina uses the Astro toolchain to understand imports in `.astro` files and sche
 
 The Astro checker does not emit declarations, but cross-project imports can still affect execution order. Imports in generated files must map reliably to user source before they can establish source dependencies. Mapping errors, ambiguity, or incompatible toolchains stop analysis with a diagnostic.
 
-The Astro adapter supports these versions:
+The Astro adapter enforces version ranges only on direct peer and Astro framework contracts:
 
-| Component                             | Supported versions                    |
+| Component                             | Supported range                       |
 | ------------------------------------- | ------------------------------------- |
 | Astro                                 | `>=7.0.0 <8.0.0`                      |
 | `@astrojs/check`                      | `>=0.9.6 <0.10.0`                     |
-| `@astrojs/language-server`            | `2.16.13`                             |
-| Language server's `@astrojs/compiler` | `2.13.1`                              |
-| `@volar/language-core`                | `2.4.28`                              |
-| `@volar/kit`                          | `2.4.28`                              |
-| `@volar/typescript`                   | `2.4.28`                              |
 | Project- and check-visible TypeScript | `>=5.4.0 <5.10.0` or `>=6.0.0 <6.1.0` |
 
-Astro `7.0.0` is the supported floor, not the only supported version. Limina also checks the actual toolchain API; incompatible exports fail even when version numbers match. The runtime version check for `@astrojs/check` permits prereleases satisfying the range, such as `0.9.7-beta.1` and `0.10.0-beta.1`. The installation must also satisfy each dependency's own peer requirements.
+Astro `7.0.0` is the supported floor, not the only supported version. The runtime version check for `@astrojs/check` permits prereleases satisfying the range, such as `0.9.7-beta.1` and `0.10.0-beta.1`. The installation must also satisfy each dependency's own peer requirements.
 
-The Astro compiler comes from the language server used by `@astrojs/check`. Limina does not depend on it directly or substitute another copy from the workspace root or project. Dependencies resolve from their owning package scopes and do not need identical physical paths. Different TypeScript installations can use different supported versions.
+Internal dependencies of `@astrojs/check` — `@astrojs/language-server`, its declared transform backend (`@astrojs/compiler` or `@astrojs/astro2tsx`), `@volar/language-core`, `@volar/kit`, `@volar/typescript`, and `vscode-uri` — are not pinned by version number in Limina. Instead, Limina resolves them strictly from their owning package scopes (without workspace-root fallback), requires an unambiguous transform backend (`@astrojs/compiler` or `@astrojs/astro2tsx`), and checks their runtime API shape; incompatible or missing internal exports fail with a diagnostic. Limina does not depend on those transitive packages directly. Dependencies do not need identical physical paths, and different TypeScript installations can use different supported versions.
 
 ## Vue semantic import analysis
 
 Limina uses the project's `vue-tsc` toolchain to analyze dependencies in `.vue` files. Because the toolchain transforms component code, an import in a report can differ from the source spelling. For example, source `<script src="./entry.ts">` may be reported as `./entry.js`, while the file and line still point to the original `.vue` file.
 
-The Vue adapter supports these toolchain combinations:
+The Vue adapter enforces version ranges only on its direct peer dependencies:
 
-| `vue-tsc` family | Matching `@vue/language-core` | `@volar/typescript` | TypeScript           |
-| ---------------- | ----------------------------- | ------------------- | -------------------- |
-| 2.2.0–2.2.12     | Same version as `vue-tsc`     | 2.4.11–2.4.28       | 5.4.x–5.9.x or 6.0.x |
-| 3.2.0–3.2.4      | Same version as `vue-tsc`     | 2.4.27              | 5.4.x–5.9.x or 6.0.x |
+| `vue-tsc` peer range | TypeScript peer range |
+| -------------------- | --------------------- |
+| `^2.2.0`             | 5.4.x–5.9.x or 6.0.x  |
+| `^3.2.0`             | 5.4.x–5.9.x or 6.0.x  |
 
-`@vue/language-core` and `@volar/typescript` are internal `vue-tsc` dependencies; you do not need to install them separately for Limina. Limina checks the complete installed combination:
+The runtime version check for `vue-tsc` (`^2.2.0 || ^3.2.0`) permits prereleases within the supported majors (such as `3.5.0-beta.1`) while rejecting next-major prereleases (such as `3.0.0-alpha.0` and `4.0.0-alpha.0`). The selected `vue-tsc` and `typescript` versions must also be compatible with each other.
+
+`@vue/language-core` and `@volar/typescript` are internal `vue-tsc` dependencies; you do not need to install them separately for Limina, and Limina does not pin their versions. Instead, Limina resolves them from `vue-tsc` and checks their runtime API shape:
 
 - For `Missing external checker` or `Unsupported external checker`, check that `vue-tsc` is present and supported in the execution scope.
-- For `Unsupported vue-tsc toolchain`, upgrade, downgrade, or reinstall a supported `vue-tsc` in that scope to repair an incomplete or incompatible internal combination.
+- For `Unsupported vue-tsc toolchain`, upgrade, downgrade, or reinstall a supported `vue-tsc` in that scope to repair an unsupported peer version or incompatible internal API shape.
 
 The Vue toolchain resolves TypeScript through `vue-tsc`; it need not be the same physical installation used by Limina itself. An unsupported toolchain causes Vue dependency analysis to fail rather than switching to approximate resolution. Standalone import APIs cannot process `.vue` files without project context.
 

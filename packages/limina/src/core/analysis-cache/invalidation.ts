@@ -1,5 +1,10 @@
-import type { AnalysisSnapshot, InputDependency } from './contracts';
+import type {
+  AnalysisSnapshot,
+  InputDependency,
+  StoredSnapshotStartup,
+} from './contracts';
 import type { AnalysisInputs } from './inputs';
+import { analysisRecordEntries } from './record-iteration';
 
 /**
 Rebuilt from forward records; no second persistent source of truth.
@@ -12,15 +17,26 @@ export class AnalysisInvalidation {
   readonly contextDirty: Set<string> = new Set<string>();
   readonly syntaxDirty: Set<string> = new Set<string>();
 
-  constructor(snapshot: AnalysisSnapshot | undefined, inputs: AnalysisInputs) {
+  constructor(
+    snapshot: AnalysisSnapshot | undefined,
+    inputs: AnalysisInputs,
+    importerVersions?: StoredSnapshotStartup['importerVersions'],
+  ) {
     this.#snapshot = snapshot;
     if (snapshot === undefined) return;
     const changed = new Set<string>();
-    for (const [id, input] of Object.entries(snapshot.inputs))
+    for (const [id, input] of analysisRecordEntries(snapshot.inputs))
       if (!inputs.valid({ inputId: id, expectedVersion: input.version }))
         changed.add(id);
     if (changed.size > 0) this.#invalidate(snapshot, changed);
-    this.#invalidateSyntax(snapshot, inputs);
+    const importers =
+      importerVersions ?? analysisRecordEntries(snapshot.importers);
+    for (const [id, importer] of importers)
+      if (
+        inputs.observe(importer.filePath, 'content').expectedVersion !==
+        importer.sourceVersion
+      )
+        this.syntaxDirty.add(id);
   }
 
   #invalidate(snapshot: AnalysisSnapshot, changed: Set<string>): void {
@@ -29,7 +45,7 @@ export class AnalysisInvalidation {
     const isQueryDirty = (id: string): boolean => this.resolutionDirty.has(id);
     const resolutionContexts = new Set<string>();
     const semanticContexts = new Set<string>();
-    for (const [id, context] of Object.entries(snapshot.contexts)) {
+    for (const [id, context] of analysisRecordEntries(snapshot.contexts)) {
       if (context.environment.dependencies.some(isInputChanged)) {
         resolutionContexts.add(id);
         semanticContexts.add(id);
@@ -38,22 +54,22 @@ export class AnalysisInvalidation {
       }
     }
 
-    for (const [id, query] of Object.entries(snapshot.queries))
+    for (const [id, query] of analysisRecordEntries(snapshot.queries))
       if (query.dependencies.some(isInputChanged)) this.resolutionDirty.add(id);
     // Runtime-only query invalidation is strictly isolated from Native semanticDirty.
-    for (const [id, query] of Object.entries(snapshot.runtimeQueries))
+    for (const [id, query] of analysisRecordEntries(snapshot.runtimeQueries))
       if (query.dependencies.some(isInputChanged))
         this.runtimeResolutionDirty.add(id);
     if (resolutionContexts.size > 0)
-      for (const importer of Object.values(snapshot.importers))
+      for (const [, importer] of analysisRecordEntries(snapshot.importers))
         if (resolutionContexts.has(importer.contextId))
           for (const id of importer.queryIds) this.resolutionDirty.add(id);
 
     // A query dirtied in one context can also serve another context.
-    for (const [id, context] of Object.entries(snapshot.contexts))
+    for (const [id, context] of analysisRecordEntries(snapshot.contexts))
       if (context.sharedEnvironment.queryIds.some(isQueryDirty))
         semanticContexts.add(id);
-    for (const [id, importer] of Object.entries(snapshot.importers))
+    for (const [id, importer] of analysisRecordEntries(snapshot.importers))
       if (
         semanticContexts.has(importer.contextId) ||
         importer.dependencies.some(isInputChanged) ||
@@ -62,23 +78,13 @@ export class AnalysisInvalidation {
         this.semanticDirty.add(id);
   }
 
-  #invalidateSyntax(snapshot: AnalysisSnapshot, inputs: AnalysisInputs): void {
-    for (const [id, importer] of Object.entries(snapshot.importers)) {
-      if (
-        inputs.observe(importer.filePath, 'content').expectedVersion !==
-        importer.sourceVersion
-      )
-        this.syntaxDirty.add(id);
-    }
-  }
-
   invalidateContext(id: string): void {
     this.contextDirty.add(id);
     const snapshot = this.#snapshot;
     if (snapshot === undefined) return;
-    for (const [key, query] of Object.entries(snapshot.queries))
+    for (const [key, query] of analysisRecordEntries(snapshot.queries))
       if (query.contextId === id) this.resolutionDirty.add(key);
-    for (const [key, importer] of Object.entries(snapshot.importers))
+    for (const [key, importer] of analysisRecordEntries(snapshot.importers))
       if (importer.contextId === id) this.semanticDirty.add(key);
   }
 }

@@ -1,5 +1,6 @@
 import {
   createInputTopologyReader,
+  type InputTopologyReader,
   type InputTopologyResult,
   readInputTopology,
 } from 'limina/internal/core/build-graph/input-topology';
@@ -46,29 +47,27 @@ async function readBaseline(
 ): Promise<InputTopologyResult> {
   const view = planningView(state);
   const baseline = await readInputTopology(view);
-  return !baseline.workspace || baseline.entries.length === 0
-    ? baseline
-    : normalizeRetainedDeclarations(state);
-}
-
-async function normalizeRetainedDeclarations(
-  state: MigrationPlanningState,
-): Promise<InputTopologyResult> {
+  if (!baseline.workspace || baseline.entries.length === 0) return baseline;
   const validTargets = new Set(
     state.objects
       .keys()
       .filter((file) => !state.targets.get(file)!.isTypeScriptSolution),
   );
-  const config = planningView(state);
-  for (const source of validTargets)
+  let hasChanges = false;
+  for (const file of validTargets) {
+    const object = state.objects.get(file)!;
+    if (object.liminaOptions === undefined) continue;
     normalizeDeclarations({
-      config,
-      configPath: source,
-      object: state.objects.get(source)!,
+      config: view,
+      configPath: file,
+      object,
       validTargets,
       records: state.records,
     });
-  return readInputTopology(planningView(state));
+    if (JSON.stringify(object) !== view.virtualFiles!.get(file))
+      hasChanges = true;
+  }
+  return hasChanges ? readInputTopology(planningView(state)) : baseline;
 }
 
 function withOutput(object: JsonObject, outputs: JsonObject): JsonObject {
@@ -78,40 +77,84 @@ function withOutput(object: JsonObject, outputs: JsonObject): JsonObject {
   return { ...object, liminaOptions: { ...metadata, outputs } };
 }
 
+interface OutputProposal {
+  file: string;
+  object: JsonObject;
+  outputs: JsonObject;
+}
+
 interface OutputTrial {
   state: MigrationPlanningState;
   baseline: InputTopologyResult;
-  file: string;
-  proposal: JsonObject;
-  readTrial: Awaited<ReturnType<typeof createInputTopologyReader>>;
+  reader: InputTopologyReader;
+  virtualFiles: Map<string, string>;
+  reportProcessed: () => void;
 }
 
-async function tryOutput(options: OutputTrial): Promise<void> {
-  const { state, file, proposal, baseline, readTrial } = options;
-  const previous = state.objects.get(file)!;
-  state.objects.set(file, withOutput(previous, proposal));
-  const trial = await readTrial(planningView(state).virtualFiles);
-  const missing = missingTopologyMembers(baseline, trial);
-  if (trial.complete && missing.length === 0) {
-    state.records.push({
-      configPath: file,
-      kind: 'output-adopted',
-      original: proposal,
-      message: 'Optional output preserves the protected input topology.',
-    });
+async function assessOutputProposals(
+  context: OutputTrial,
+  overlay: Map<string, string>,
+  proposals: readonly OutputProposal[],
+) {
+  try {
+    const trial = await context.reader.read(overlay);
+    const missing = missingTopologyMembers(context.baseline, trial);
+    const canAdopt =
+      trial.complete &&
+      missing.length === 0 &&
+      (proposals.length === 1 ||
+        context.reader.preservesDescriptors(
+          trial.workspace!,
+          proposals.map(({ file }) => file),
+        ));
+    return { trial, missing, canAdopt };
+  } catch (error) {
+    // Replay a failed group in order so a fatal input keeps its earlier audit records.
+    if (proposals.length === 1) throw error;
+    return null;
+  }
+}
+
+async function checkOutputProposals(
+  context: OutputTrial,
+  proposals: OutputProposal[],
+): Promise<void> {
+  const { state, baseline, reader, virtualFiles } = context;
+  const overlay = new Map(virtualFiles);
+  for (const { file, object } of proposals)
+    overlay.set(file, JSON.stringify(object));
+  const assessment = await assessOutputProposals(context, overlay, proposals);
+  if (!assessment || (!assessment.canAdopt && proposals.length > 1)) {
+    const middle = Math.floor(proposals.length / 2);
+    await checkOutputProposals(context, proposals.slice(0, middle));
+    await checkOutputProposals(context, proposals.slice(middle));
     return;
   }
-  state.objects.set(file, previous);
-  const restored = await readTrial(planningView(state).virtualFiles);
+  if (assessment.canAdopt) {
+    context.virtualFiles = overlay;
+    for (const { file, outputs, object } of proposals) {
+      state.objects.set(file, object);
+      state.records.push({
+        configPath: file,
+        kind: 'output-adopted',
+        original: outputs,
+        message: 'Optional output preserves the protected input topology.',
+      });
+      context.reportProcessed();
+    }
+    return;
+  }
+  const { file, outputs } = proposals[0]!;
+  const restored = await reader.read(virtualFiles);
   state.records.push({
     configPath: file,
     kind: 'output-rejected',
-    original: proposal,
+    original: outputs,
     message:
       'Optional output failed safety, visibility, membership, or input consumption checks.',
     details: {
-      diagnostics: trial.diagnostics,
-      missing,
+      diagnostics: assessment.trial.diagnostics,
+      missing: assessment.missing,
       restored: true,
       restoredCheck: {
         complete: restored.complete,
@@ -120,53 +163,59 @@ async function tryOutput(options: OutputTrial): Promise<void> {
       },
     },
   });
-}
-
-async function proposeAndCheck(
-  options: Omit<OutputTrial, 'proposal'>,
-): Promise<void> {
-  const { state, baseline, file, readTrial } = options;
-  const proposal = proposeOutputAdoption(state.targets.get(file)!);
-  if (!proposal) {
-    recordUnadoptedOutput(state, file);
-    return;
-  }
-  if (baseline.complete) {
-    await tryOutput({ state, baseline, file, proposal, readTrial });
-    return;
-  }
-  state.records.push({
-    configPath: file,
-    kind: 'output-rejected',
-    original: proposal,
-    message: 'No complete input baseline; optional adoption cannot be checked.',
-  });
+  context.reportProcessed();
 }
 
 export async function adoptOptionalOutputs(
   state: MigrationPlanningState,
 ): Promise<void> {
   const baseline = await readBaseline(state);
-  const view = planningView(state);
-  const readTrial = await outputTrialReader(view, baseline);
-  const sourceFiles = [...baseline.sources].sort(
-    (left, right) => Number(left > right) - Number(left < right),
-  );
-  for (const [index, file] of sourceFiles.entries()) {
-    await proposeAndCheck({ state, baseline, file, readTrial });
-    reportOutputProgress(index + 1, sourceFiles.length);
+  const sources = baseline.sources;
+  let processed = 0;
+  const reportProcessed = () =>
+    reportOutputProgress(++processed, sources.length);
+  const pending: OutputProposal[] = [];
+  let context: OutputTrial | undefined;
+  async function checkPending(): Promise<void> {
+    if (pending.length === 0) return;
+    if (!context) {
+      const view = planningView(state);
+      context = {
+        state,
+        baseline,
+        reader: await createInputTopologyReader(view),
+        virtualFiles: new Map(view.virtualFiles),
+        reportProcessed,
+      };
+    }
+    await checkOutputProposals(context, pending);
+    pending.length = 0;
   }
+  for (const file of sources) {
+    const outputs = proposeOutputAdoption(state.targets.get(file)!);
+    if (outputs && baseline.complete) {
+      pending.push({
+        file,
+        outputs,
+        object: withOutput(state.objects.get(file)!, outputs),
+      });
+      continue;
+    }
+    await checkPending();
+    if (outputs)
+      state.records.push({
+        configPath: file,
+        kind: 'output-rejected',
+        original: outputs,
+        message:
+          'No complete input baseline; optional adoption cannot be checked.',
+      });
+    else recordUnadoptedOutput(state, file);
+    reportProcessed();
+  }
+  await checkPending();
 }
 
-async function outputTrialReader(
-  view: ReturnType<typeof planningView>,
-  baseline: InputTopologyResult,
-): Promise<OutputTrial['readTrial']> {
-  return baseline.complete
-    ? await createInputTopologyReader(view)
-    : (virtualFiles: typeof view.virtualFiles) =>
-        readInputTopology({ ...view, virtualFiles });
-}
 function reportOutputProgress(processed: number, total: number): void {
   if (processed === total || processed % 20 === 0)
     MigrationLogger.info(`output candidates processed: ${processed}/${total}`);

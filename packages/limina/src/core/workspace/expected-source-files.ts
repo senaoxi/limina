@@ -1,10 +1,13 @@
 import ignore from 'ignore';
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import path from 'pathe';
 import rawPicomatch from 'picomatch';
+import { escapePath } from 'tinyglobby';
 
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import { readAnalysisInput } from '#utils/analysis-input';
 import {
   isPathInsideDirectory,
   normalizeAbsolutePath,
@@ -153,19 +156,46 @@ function expandSourceExcludePatterns(options: {
   };
 }
 
+function readOptionalGitignoreText(gitignorePath: string): string | undefined {
+  try {
+    return readFileSync(gitignorePath, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+interface OptionalGitignoreObservation {
+  readonly content: string | undefined;
+  readonly filter: ((filePath: string) => boolean) | null;
+}
+
 function createGitignoreFilter(
   config: ResolvedLiminaConfig,
-): ((filePath: string) => boolean) | null {
-  const gitignorePath = path.join(config.rootDir, '.gitignore');
+): OptionalGitignoreObservation {
+  const gitignorePath = normalizeAbsolutePath(
+    path.join(config.rootDir, '.gitignore'),
+  );
+  const content = readAnalysisInput(
+    gitignorePath,
+    () => readOptionalGitignoreText(gitignorePath),
+    'content',
+  );
 
-  if (!existsSync(gitignorePath)) {
-    return null;
+  if (content === undefined) {
+    return { content: undefined, filter: null };
   }
 
-  const matcher = ignore().add(readFileSync(gitignorePath, 'utf8'));
+  const matcher = ignore().add(content);
 
-  return (filePath) =>
-    matcher.ignores(toPosixPath(toRelativePath(config.rootDir, filePath)));
+  return {
+    content,
+    filter: (filePath) =>
+      matcher.ignores(toPosixPath(toRelativePath(config.rootDir, filePath))),
+  };
 }
 
 function getConfiguredSourcePatterns(config: ResolvedLiminaConfig): {
@@ -185,6 +215,68 @@ function createExcludeMatchers(
   ) => (value: string) => boolean;
 
   return patterns.map((pattern) => createMatcher(pattern, matcherOptions));
+}
+
+function isPlainPathSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment !== '.' &&
+    segment !== '..' &&
+    !segment.includes('\\') &&
+    !hasGlobSyntax(segment)
+  );
+}
+
+function isPlainRelativeDirectoryPrefix(prefix: string): boolean {
+  return prefix.split('/').every(isPlainPathSegment);
+}
+
+function collectSafePackageDirectoryIgnores(options: {
+  configRootDir: string;
+  excludePatterns: readonly string[];
+  packageDirectory: string;
+}): string[] {
+  if (!isPathInsideDirectory(options.packageDirectory, options.configRootDir)) {
+    return [];
+  }
+
+  const packagePrefix =
+    options.packageDirectory === options.configRootDir
+      ? ''
+      : `${toPosixPath(
+          toRelativePath(options.configRootDir, options.packageDirectory),
+        )}/`;
+  const ignores = new Set<string>();
+
+  for (const pattern of options.excludePatterns) {
+    if (pattern.includes('!') || !pattern.endsWith('/**')) {
+      continue;
+    }
+
+    const body = pattern.slice(0, -3);
+    if (body.startsWith('**/')) {
+      const segment = body.slice(3);
+      if (!segment.includes('/') && isPlainPathSegment(segment)) {
+        ignores.add(`**/${escapePath(segment)}/**`);
+      }
+      continue;
+    }
+
+    if (!isPlainRelativeDirectoryPrefix(body)) {
+      continue;
+    }
+
+    if (packagePrefix.length === 0) {
+      ignores.add(`${escapePath(body)}/**`);
+    } else if (
+      body.startsWith(packagePrefix) &&
+      body.length > packagePrefix.length
+    ) {
+      ignores.add(`${escapePath(body.slice(packagePrefix.length))}/**`);
+    }
+  }
+
+  return [...ignores];
 }
 
 function isSelectedSourceCandidate(options: {
@@ -218,8 +310,10 @@ function isVisibleThroughGitignore(options: {
 function createOptionalGitignoreFilter(
   config: ResolvedLiminaConfig,
   isUsesDefaultBundleValue: boolean,
-): ((filePath: string) => boolean) | null {
-  return isUsesDefaultBundleValue ? createGitignoreFilter(config) : null;
+): OptionalGitignoreObservation {
+  return isUsesDefaultBundleValue
+    ? createGitignoreFilter(config)
+    : { content: undefined, filter: null };
 }
 
 export async function collectExpectedSourceFiles(
@@ -239,33 +333,53 @@ export async function collectExpectedSourceFiles(
       outputRoots: workspaceContext.outputRoots,
     }),
   });
-  const gitignoreFilter = createOptionalGitignoreFilter(
+  const gitignore = createOptionalGitignoreFilter(
     config,
     exclude.usesDefaultBundle,
   );
-  const candidates =
-    await collectActivatedPackageFileCandidates(workspaceContext);
   const includeMatcher = createCandidateGlobMatcher(include.patterns);
   const excludeMatchers = createExcludeMatchers(exclude.patterns);
   const configRootDirectory = normalizeAbsolutePath(config.rootDir);
-
-  return new Set(
-    candidates
-      .filter((filePath) =>
+  const selectionKey = createHash('sha256')
+    .update(
+      JSON.stringify([
+        configRootDirectory,
+        include.patterns,
+        exclude.patterns,
+        exclude.usesDefaultBundle,
+        gitignore.content ?? null,
+      ]),
+    )
+    .digest('hex');
+  const candidates = await collectActivatedPackageFileCandidates(
+    workspaceContext,
+    undefined,
+    {
+      ignoreForPackage: (packageDirectory) =>
+        collectSafePackageDirectoryIgnores({
+          configRootDir: configRootDirectory,
+          excludePatterns: exclude.patterns,
+          packageDirectory,
+        }),
+      key: selectionKey,
+      matches: (filePath) =>
         isSelectedSourceCandidate({
           configRootDir: configRootDirectory,
           excludeMatchers,
           filePath,
           includeMatcher,
-        }),
-      )
-      .filter((filePath) =>
+        }) &&
         isVisibleThroughGitignore({
           configRootDir: configRootDirectory,
           filePath,
-          gitignoreFilter,
+          gitignoreFilter: gitignore.filter,
         }),
-      )
-      .sort((left, right) => Number(left > right) - Number(left < right)),
+    },
+  );
+
+  return new Set(
+    candidates.sort(
+      (left, right) => Number(left > right) - Number(left < right),
+    ),
   );
 }

@@ -5,12 +5,14 @@ import { currentProfile } from '../application/analysis/observability';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import {
   AnalysisInputDriftError,
-  type AnalysisSnapshot,
+  type StoredSnapshotStartup,
 } from '../core/analysis-cache/contracts';
 import type { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { cacheCause } from '../core/analysis-cache/profile-decisions';
+import { hasStoredNativeBindings } from '../core/analysis-cache/snapshot-schema';
 import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-shards';
+import { refreshStoredStartup } from '../core/analysis-cache/snapshot-startup';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { analysisCacheIdentity } from './analysis-cache-identity';
 import { AnalysisCacheStore } from './analysis-cache-store';
@@ -30,6 +32,10 @@ export class AnalysisCacheController {
   readonly #force: boolean;
   readonly #configVersion: string | undefined;
   readonly #completedMetrics: Record<string, number> = {};
+  #storedImporters?: Pick<
+    StoredSnapshotStartup,
+    'snapshot' | 'importerVersions'
+  >;
   cache: NativeAnalysisCache;
 
   constructor(
@@ -68,29 +74,63 @@ export class AnalysisCacheController {
       metrics: options.metrics,
       configuration: this.#configuration,
     });
-    this.cache = this.#createCache();
-  }
-
-  #createCache(): NativeAnalysisCache {
-    const cache = this.#cacheFromCandidate(
-      this.#store.read({ restore: !this.#force }),
-    );
+    this.cache = this.#openCache();
     if (this.#configVersion === undefined)
-      cache.fallback('configuration-version-unknown');
-    return cache;
+      this.cache.fallback('configuration-version-unknown');
   }
 
-  #cacheFromCandidate(
-    candidate: AnalysisSnapshot | undefined,
-    liveConfigTimes?: ReadonlyMap<string, number>,
-  ) {
+  #openCache(
+    previous?: NativeAnalysisCache,
+    reason?: 'producer-handoff',
+  ): NativeAnalysisCache {
+    let startup: StoredSnapshotStartup | undefined;
+    const captureStartup = (value: StoredSnapshotStartup) => {
+      startup = value;
+    };
+    // A refresh after analysis must preserve the original writer's physical baseline.
+    let candidate: ReturnType<AnalysisCacheStore['read']>;
+    if (previous !== undefined && this.#analyzed) {
+      candidate = this.#store.refresh(previous, reason, captureStartup);
+    } else if (
+      previous !== undefined &&
+      !this.#force &&
+      previous.previous !== undefined &&
+      this.#store.canReuseUnanalyzedBaseline()
+    ) {
+      candidate = previous.previous;
+    } else {
+      candidate = this.#store.read({
+        restore: !this.#force,
+        captureStartup,
+      });
+    }
+    const stored = this.#storedImporters;
+    if (
+      startup === undefined &&
+      stored !== undefined &&
+      stored.snapshot === candidate
+    )
+      startup = refreshStoredStartup(candidate, stored.importerVersions);
     const admission = this.#store.admissionDecision;
     const cache = new NativeAnalysisCache(this.#store.identity, candidate, {
       configVersion: this.#configVersion,
       configModules: this.#configuration.snapshot(),
       previousOrigin: this.#store.candidateOrigin,
-      liveConfigTimes,
+      startup,
+      liveConfigTimes:
+        candidate !== undefined && candidate.header.baselineTime === undefined
+          ? previous?.inputs.configTimes()
+          : undefined,
     });
+    this.#storedImporters =
+      startup !== undefined &&
+      cache.previous === startup.snapshot &&
+      hasStoredNativeBindings(startup.snapshot)
+        ? {
+            snapshot: startup.snapshot,
+            importerVersions: startup.importerVersions,
+          }
+        : undefined;
     const profile = currentProfile();
     const basis = admission === undefined ? undefined : [admission];
     cache.snapshotDecision = profile?.decision(
@@ -116,15 +156,20 @@ export class AnalysisCacheController {
     return cache;
   }
 
+  #assertEpoch(epoch: NativeAnalysisCache): void {
+    if (epoch !== this.cache)
+      throw new Error('Analysis epoch was replaced before completion.');
+  }
+
   async #attempt<T>(analyze: () => Promise<T>): Promise<T> {
     this.assertConfigurationStable();
     const epoch = this.cache;
     const result = await epoch.configReads.run(() => epoch.epoch.run(analyze));
-    if (epoch !== this.cache)
-      throw new Error('Analysis epoch was replaced before completion.');
+    this.#assertEpoch(epoch);
     this.assertConfigurationStable();
-    await this.cache.epoch.assertStable();
-    this.cache.inputs.assertStable();
+    await epoch.epoch.assertStable();
+    epoch.inputs.assertStable();
+    this.#assertEpoch(epoch);
     this.#analyzed = true;
     return result;
   }
@@ -169,19 +214,6 @@ export class AnalysisCacheController {
     for (const [kind, value] of Object.entries(this.cache.metrics))
       this.#completedMetrics[kind] = this.#totalMetric(kind, value);
   }
-  #refreshedCache(reason?: 'producer-handoff'): NativeAnalysisCache {
-    // A provider refresh may reuse validated in-memory data, but cannot renew
-    // the physical publication baseline of a writer that already analyzed.
-    const candidate = this.#analyzed
-      ? this.#store.refresh(this.cache, reason)
-      : this.#store.read({ restore: !this.#force });
-    return this.#cacheFromCandidate(
-      candidate,
-      candidate !== undefined && candidate.header.baselineTime === undefined
-        ? this.cache.inputs.configTimes()
-        : undefined,
-    );
-  }
   #reportConfigMetrics(metrics: AnalysisMetricsRecorder): void {
     for (const [kind, value] of Object.entries(this.#configuration.metrics))
       recordCacheMetric(metrics, `config-modules-${kind}`, value);
@@ -190,14 +222,19 @@ export class AnalysisCacheController {
   async #validateManagedDrift(error: unknown): Promise<void> {
     if (
       !(error instanceof AnalysisInputDriftError) ||
-      !this.#managedOutputs.has(error.inputPath)
+      (!this.#managedOutputs.has(error.inputPath) &&
+        this.#managedOutputs
+          .keys()
+          .every((output) => !output.startsWith(`${error.inputPath}/`)))
     )
       throw error;
     // Discard this publication only. All other original reads must still
     // agree, and every authorized output must match its post-run receipt.
     const outputs = new Set(this.#managedOutputs.keys());
-    await this.cache.epoch.assertStable(outputs);
-    this.cache.inputs.assertStable(outputs);
+    const epoch = this.cache;
+    await epoch.epoch.assertStable(outputs);
+    this.#assertEpoch(epoch);
+    epoch.inputs.assertStable(outputs);
     this.assertConfigurationStable();
     for (const receipt of this.#managedOutputs.values())
       await receipt.assertStable();
@@ -215,9 +252,31 @@ export class AnalysisCacheController {
   refresh(reason?: 'producer-handoff'): void {
     this.assertConfigurationStable();
     if (this.#metrics !== undefined) this.#completeMetrics();
-    this.cache = this.#refreshedCache(reason);
+    this.cache = this.#openCache(this.cache, reason);
     this.#managedOutputs.clear();
     this.#analyzed = false;
+  }
+
+  /**
+  Keep the current analysis epoch across a producer handoff when zero observed
+  inputs drifted after producer builds and declaration mirror publication.
+  */
+  async tryContinueProducerHandoff(): Promise<boolean> {
+    this.assertConfigurationStable();
+    if (!this.#analyzed) return false;
+    const epoch = this.cache;
+    try {
+      await epoch.epoch.assertStable();
+      epoch.inputs.assertStable();
+    } catch (error) {
+      if (error instanceof AnalysisInputDriftError) return false;
+      throw error;
+    }
+    this.#assertEpoch(epoch);
+    this.assertConfigurationStable();
+    this.#managedOutputs.clear();
+    this.#analyzed = false;
+    return true;
   }
 
   assertConfigurationStable(): void {
@@ -227,12 +286,17 @@ export class AnalysisCacheController {
 
   async analyze<T>(operations: {
     analyze(): Promise<T>;
+    canRetry?: () => boolean;
     refresh(): void;
   }): Promise<T> {
     try {
       return await this.#attempt(operations.analyze);
     } catch (error) {
-      if (!(error instanceof AnalysisInputDriftError)) throw error;
+      if (
+        !(error instanceof AnalysisInputDriftError) ||
+        operations.canRetry?.() === false
+      )
+        throw error;
       this.assertConfigurationStable();
       this.#recordRetry();
       operations.refresh();
@@ -244,10 +308,21 @@ export class AnalysisCacheController {
     this.#managedOutputs.set(path, observation);
   }
 
+  get lastPublishStorageFailed(): boolean {
+    return this.#store.lastWriteFailed;
+  }
+
   /**
   Called after execution, outside retry; completed commands are never replayed.
   */
-  async publish(): Promise<void> {
+  async publish(assertOwner?: () => void): Promise<void> {
+    this.#store.lastWriteFailed = false;
+    const epoch = this.cache;
+    const assertEpoch = () => {
+      this.#assertEpoch(epoch);
+      assertOwner?.();
+    };
+    assertEpoch();
     this.assertConfigurationStable();
     if (!this.#analyzed) {
       this.#recordSkippedPublication('analysis-not-completed');
@@ -255,16 +330,24 @@ export class AnalysisCacheController {
     }
     try {
       if (this.#canPublish) {
-        await this.#store.publish(this.cache, async () => {
-          this.assertConfigurationStable();
-          await this.cache.epoch.assertStable();
-        });
+        await this.#store.publish(
+          epoch,
+          async () => {
+            assertEpoch();
+            this.assertConfigurationStable();
+            await epoch.epoch.assertStable();
+            assertEpoch();
+          },
+          assertEpoch,
+        );
       } else {
-        await this.cache.epoch.assertStable();
-        this.cache.inputs.assertStable();
+        await epoch.epoch.assertStable();
+        assertEpoch();
+        epoch.inputs.assertStable();
         this.#recordSkippedPublication('read-only');
       }
     } catch (error) {
+      assertEpoch();
       try {
         await this.#validateManagedDrift(error);
       } catch (error_) {
@@ -274,6 +357,7 @@ export class AnalysisCacheController {
       }
       this.#recordSkippedPublication('managed-output-drift-discard');
     }
+    assertEpoch();
     this.#reportMetrics();
   }
 }

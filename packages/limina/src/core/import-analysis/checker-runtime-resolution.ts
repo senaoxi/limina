@@ -1,4 +1,6 @@
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { vueResolutionRequest } from '../analysis-cache/vue-graph-facts';
+import { astroRuntimeResolutionKey } from '../astro-semantic/cache';
 import { createAstroCheckerResolution } from '../astro-semantic/resolution-candidate';
 import type { FrameworkSemanticKind } from '../framework-semantic/contracts';
 import {
@@ -101,30 +103,12 @@ function resolveVueRuntimePair(
   };
 }
 
-function runtimeAdapter(
+function svelteRuntimeAdapter(
   dependencies: ProviderDependencies,
   options: RuntimeOptions,
-  framework: Exclude<FrameworkSemanticKind, 'vue'>,
 ):
   | Omit<Parameters<typeof resolveFrameworkRuntimeOccurrence>[0], 'occurrence'>
   | undefined {
-  if (framework === 'astro') {
-    const project = options.context.astroSemanticProject;
-    if (project === undefined) return undefined;
-    const context = dependencies.astroSemanticContexts?.acquire(project);
-    if (context === undefined) return undefined;
-    return {
-      compiler: context.toolchain.tsModule,
-      compilerRequests: context.compilerRequests,
-      program: context.program,
-      resolve: context.resolveRuntimeModule,
-      target: (resolvedModule) =>
-        createAstroCheckerResolution({
-          project: context.project,
-          resolvedModule,
-        }),
-    };
-  }
   const project = options.context.svelteSemanticProject;
   if (project === undefined) return undefined;
   const context = dependencies.svelteSemanticContexts?.acquire(project);
@@ -138,6 +122,83 @@ function runtimeAdapter(
     target: (resolved) =>
       createSvelteModuleTarget(resolved, context.toolchain.tsModule)!,
   };
+}
+
+function resolveAstroRuntimePair(
+  dependencies: ProviderDependencies,
+  options: RuntimeOptions,
+  identityId: string,
+): ModuleResolutionPair {
+  const project = options.context.astroSemanticProject;
+  const manager = dependencies.astroSemanticContexts;
+  if (project === undefined || manager === undefined)
+    return missingContextPair('astro', identityId);
+  const key = astroRuntimeResolutionKey(options.importRecord);
+  manager.tryRestore(project);
+  const cached = manager.cache.getRuntimeResolution(project.seed.id, key);
+  if (cached !== undefined) {
+    cached.reads.publish();
+    if (cached.kind === 'failed') {
+      return runtimeFailurePair('astro', identityId, new Error(cached.reason));
+    }
+    return {
+      oxc: null,
+      semanticEvidence: {
+        framework: 'astro',
+        identityId,
+        provenance: 'direct-source',
+        resolutionMode: cached.resolutionMode,
+        semanticSpecifier: options.importRecord.specifier,
+        sourceRecord: options.importRecord,
+        target: cached.target,
+      },
+      typescript: cached.target,
+    };
+  }
+  const reads = new EpochInputs();
+  try {
+    const context = manager.acquire(project);
+    const { resolutionMode, target } = reads.collect(() =>
+      resolveFrameworkRuntimeOccurrence({
+        compiler: context.toolchain.tsModule,
+        compilerRequests: context.compilerRequests,
+        occurrence: options.importRecord,
+        program: context.program,
+        resolve: context.resolveRuntimeModule,
+        target: (resolvedModule) =>
+          createAstroCheckerResolution({
+            project: context.project,
+            resolvedModule,
+          }),
+      }),
+    );
+    manager.cache.setRuntimeResolution(project.seed.id, key, {
+      kind: 'resolved',
+      reads,
+      resolutionMode,
+      target,
+    });
+    return {
+      oxc: null,
+      semanticEvidence: {
+        framework: 'astro',
+        identityId,
+        provenance: 'direct-source',
+        resolutionMode,
+        semanticSpecifier: options.importRecord.specifier,
+        sourceRecord: options.importRecord,
+        target,
+      },
+      typescript: target,
+    };
+  } catch (error) {
+    manager.cache.setRuntimeResolution(project.seed.id, key, {
+      kind: 'failed',
+      reads,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+    return runtimeFailurePair('astro', identityId, error);
+  }
 }
 
 function resolveRuntimePair(
@@ -154,8 +215,10 @@ function resolveRuntimePair(
     importRecord.filePath;
   if (framework === 'vue')
     return resolveVueRuntimePair(dependencies, options, identityId);
+  if (framework === 'astro')
+    return resolveAstroRuntimePair(dependencies, options, identityId);
   try {
-    const adapter = runtimeAdapter(dependencies, options, framework);
+    const adapter = svelteRuntimeAdapter(dependencies, options);
     if (adapter === undefined) return missingContextPair(framework, identityId);
     const { resolutionMode, target } = resolveFrameworkRuntimeOccurrence({
       ...adapter,

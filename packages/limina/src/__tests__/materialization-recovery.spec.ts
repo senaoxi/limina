@@ -13,13 +13,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getMaterializationMarkerPath,
   readMaterializationStateSnapshot,
 } from '../core/build-graph/materialization-state';
 import {
   materializeGeneratedArtifactPlan,
+  type MaterializeGeneratedArtifactPlanOptions,
   withGeneratedArtifactReadLease,
 } from '../core/build-graph/materializer';
 import {
@@ -39,22 +40,48 @@ import {
 } from '../utils/mutation/cross-process-lease';
 
 const execFileAsync = promisify(execFile);
+const TSX_EVAL_ARGUMENTS = [
+  '--import',
+  'tsx',
+  '--input-type=module',
+  '--eval',
+] as const;
+const MANIFEST_BASE = {
+  version: 3,
+  generatedBy: 'limina',
+  checkers: {},
+  knip: { diagnostics: [], packages: [] },
+  dependencyEdges: [],
+};
+
+const cleanupPaths = new Set<string>();
+
+afterEach(async () => {
+  await Promise.all(
+    [...cleanupPaths].map((targetPath) =>
+      rm(targetPath, { force: true, recursive: true }),
+    ),
+  );
+  cleanupPaths.clear();
+});
+
+function resolveModuleUrl(relativePath: string): string {
+  return new URL(relativePath, import.meta.url).href;
+}
+
+function manifestContent(ownedArtifacts: string[]): string {
+  return `${JSON.stringify({ ...MANIFEST_BASE, ownedArtifacts }, null, 2)}\n`;
+}
 
 function createMaterializerChildScript(body: string): string {
-  const materializerModule = new URL(
+  const materializerModule = resolveModuleUrl(
     '../core/build-graph/materializer.ts',
-    import.meta.url,
-  ).href;
-  const namespaceModule = new URL(
-    '../domain/artifacts/namespace.ts',
-    import.meta.url,
-  ).href;
-  const planModule = new URL('../domain/artifacts/plan.ts', import.meta.url)
-    .href;
-  const stateModule = new URL(
+  );
+  const namespaceModule = resolveModuleUrl('../domain/artifacts/namespace.ts');
+  const planModule = resolveModuleUrl('../domain/artifacts/plan.ts');
+  const stateModule = resolveModuleUrl(
     '../core/build-graph/materialization-state.ts',
-    import.meta.url,
-  ).href;
+  );
   return `
     import { writeFile } from 'node:fs/promises';
     const { materializeGeneratedArtifactPlan } = await import(${JSON.stringify(materializerModule)});
@@ -69,14 +96,7 @@ function createMaterializerChildScript(body: string): string {
       rootDir: process.env.ROOT_DIR,
     });
     const manifestContent = (ownedArtifacts) =>
-      JSON.stringify({
-        version: 3,
-        generatedBy: 'limina',
-        checkers: {},
-        knip: { diagnostics: [], packages: [] },
-        ownedArtifacts,
-        dependencyEdges: [],
-      }, null, 2) + '\\n';
+      JSON.stringify({ ...${JSON.stringify(MANIFEST_BASE)}, ownedArtifacts }, null, 2) + '\\n';
     const createPlan = async (artifacts) => {
       const base = await readMaterializationStateSnapshot(namespace);
       const ownedArtifacts = [...Object.keys(artifacts), 'manifest.json'].sort((left, right) => Number(String(left) > String(right)) - Number(String(left) < String(right)));
@@ -114,10 +134,51 @@ function createMaterializerChildScript(body: string): string {
   `;
 }
 
+function createReplanChildScript(
+  artifacts: Readonly<Record<string, string>>,
+  options?: { signalReady?: boolean },
+): string {
+  const readyStatement = options?.signalReady
+    ? "await writeFile(process.env.READY_PATH, 'ready\\n');"
+    : '';
+  return createMaterializerChildScript(`
+    const artifacts = ${JSON.stringify(artifacts)};
+    const optimistic = await createPlan(artifacts);
+    ${readyStatement}
+    let replans = 0;
+    await materializeGeneratedArtifactPlan(namespace, optimistic, {
+      replan: async () => {
+        replans += 1;
+        return { namespace, plan: await createPlan(artifacts) };
+      },
+    });
+    console.log(JSON.stringify({ replans }));
+  `);
+}
+
 interface ChildResult {
   code: number | null;
   stderr: string;
   stdout: string;
+}
+
+function spawnTsxEval(
+  script: string,
+  environment: Record<string, string>,
+  stdinMode: 'ignore' | 'pipe' = 'ignore',
+): ChildProcess {
+  return spawn(process.execPath, [...TSX_EVAL_ARGUMENTS, script], {
+    cwd: process.cwd(),
+    env: { ...process.env, ...environment },
+    stdio: [stdinMode, 'pipe', 'pipe'],
+  });
+}
+
+function runTsxEval(script: string, environment: Record<string, string>) {
+  return execFileAsync(process.execPath, [...TSX_EVAL_ARGUMENTS, script], {
+    cwd: process.cwd(),
+    env: { ...process.env, ...environment },
+  });
 }
 
 function collectChildResult(child: ChildProcess): Promise<ChildResult> {
@@ -134,7 +195,7 @@ function collectChildResult(child: ChildProcess): Promise<ChildResult> {
   });
 }
 
-function expectChildSuccess(result: ChildResult): void {
+function expectChildSuccess(result: ChildResult) {
   const diagnostics = [result.stderr, result.stdout]
     .filter((output) => output.length > 0)
     .join('\n');
@@ -146,106 +207,28 @@ function expectChildSuccess(result: ChildResult): void {
   ).toBe(0);
 }
 
-async function createFixture(): Promise<{
-  cleanup(): Promise<void>;
-  namespace: LiminaArtifactNamespace;
-  rootDir: string;
-}> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-materialization-recovery-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
-  await writeFile(
-    path.join(rootDirectory, 'package.json'),
-    '{"name":"fixture","private":true}\n',
-  );
-  return {
-    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
-    namespace: createLiminaArtifactNamespace({
-      generation: 0,
-      rootDir: rootDirectory,
-    }),
-    rootDir: rootDirectory,
-  };
-}
-
-function manifestContent(ownedArtifacts: string[]): string {
-  return `${JSON.stringify(
-    {
-      version: 3,
-      generatedBy: 'limina',
-      checkers: {},
-      knip: { diagnostics: [], packages: [] },
-      ownedArtifacts,
-      dependencyEdges: [],
-    },
-    null,
-    2,
-  )}\n`;
-}
-
-async function createCompletePlan(options: {
-  content: string;
-  namespace: LiminaArtifactNamespace;
-}): Promise<ArtifactPlan> {
-  const generatedPath = resolveArtifactNamespaceRelativePath(
-    options.namespace,
-    'generated.json',
-  );
-  const manifestPath = resolveArtifactNamespaceRelativePath(
-    options.namespace,
-    'manifest.json',
-  );
-  const base = await readMaterializationStateSnapshot(options.namespace);
-  const changes: ArtifactChange[] = [
-    {
-      artifact: {
-        content: options.content,
-        kind: 'generated-config',
-        origin: { domain: 'test' },
-        path: generatedPath,
-      },
-      status: 'update',
-    },
-    {
-      artifact: {
-        content: manifestContent(['generated.json', 'manifest.json']),
-        kind: 'generated-manifest',
-        origin: { domain: 'test' },
-        path: manifestPath,
-      },
-      status: 'update',
-    },
-  ];
-  return createRevisionedArtifactPlan(options.namespace, changes, {
-    baseOwnedPaths: base.ownedPaths.map((relativePath) =>
-      resolveArtifactNamespaceRelativePath(options.namespace, relativePath),
-    ),
-    baseRevision: base.revision,
-    ownedPaths: [generatedPath, manifestPath],
+async function waitForFile(filePath: string) {
+  await vi.waitFor(() => expect(access(filePath)).resolves.toBeUndefined(), {
+    timeout: 5000,
   });
 }
 
-async function createArtifactSetPlan(options: {
-  artifacts: Readonly<Record<string, string>>;
-  namespace: LiminaArtifactNamespace;
-}): Promise<ArtifactPlan> {
-  const base = await readMaterializationStateSnapshot(options.namespace);
-  const ownedArtifacts = [
-    ...Object.keys(options.artifacts),
-    'manifest.json',
-  ].sort((left, right) => Number(left > right) - Number(left < right));
+async function createArtifactSetPlan(
+  namespace: LiminaArtifactNamespace,
+  artifacts: Readonly<Record<string, string>>,
+): Promise<ArtifactPlan> {
+  const base = await readMaterializationStateSnapshot(namespace);
+  const ownedArtifacts = [...Object.keys(artifacts), 'manifest.json'].sort(
+    (left, right) => Number(left > right) - Number(left < right),
+  );
   const changes: ArtifactChange[] = [
-    ...Object.entries(options.artifacts).map(
+    ...Object.entries(artifacts).map(
       ([relativePath, content]): ArtifactChange => ({
         artifact: {
           content,
           kind: 'generated-config',
           origin: { domain: 'test' },
-          path: resolveArtifactNamespaceRelativePath(
-            options.namespace,
-            relativePath,
-          ),
+          path: resolveArtifactNamespaceRelativePath(namespace, relativePath),
         },
         status: 'update',
       }),
@@ -255,217 +238,189 @@ async function createArtifactSetPlan(options: {
         content: manifestContent(ownedArtifacts),
         kind: 'generated-manifest',
         origin: { domain: 'test' },
-        path: resolveArtifactNamespaceRelativePath(
-          options.namespace,
-          'manifest.json',
-        ),
+        path: resolveArtifactNamespaceRelativePath(namespace, 'manifest.json'),
       },
       status: 'update',
     },
   ];
-  return createRevisionedArtifactPlan(options.namespace, changes, {
+  return createRevisionedArtifactPlan(namespace, changes, {
     baseOwnedPaths: base.ownedPaths.map((relativePath) =>
-      resolveArtifactNamespaceRelativePath(options.namespace, relativePath),
+      resolveArtifactNamespaceRelativePath(namespace, relativePath),
     ),
     baseRevision: base.revision,
     ownedPaths: ownedArtifacts.map((relativePath) =>
-      resolveArtifactNamespaceRelativePath(options.namespace, relativePath),
+      resolveArtifactNamespaceRelativePath(namespace, relativePath),
     ),
+  });
+}
+
+async function createFixture() {
+  const temporaryDirectory = await mkdtemp(
+    path.join(tmpdir(), 'limina-materialization-recovery-'),
+  );
+  const rootDirectory = await realpath(temporaryDirectory);
+  cleanupPaths.add(rootDirectory);
+  await writeFile(
+    path.join(rootDirectory, 'package.json'),
+    '{"name":"fixture","private":true}\n',
+  );
+  const namespace = createLiminaArtifactNamespace({
+    generation: 0,
+    rootDir: rootDirectory,
+  });
+  const markerPath = getMaterializationMarkerPath(namespace);
+  return {
+    artifactPath: (relativePath: string) =>
+      path.join(namespace.rootDir, relativePath),
+    artifactPlan: (artifacts: Readonly<Record<string, string>>) =>
+      createArtifactSetPlan(namespace, artifacts),
+    completePlan: (content: string) =>
+      createArtifactSetPlan(namespace, { 'generated.json': content }),
+    markerPath,
+    materialize: (
+      plan: ArtifactPlan,
+      options?: MaterializeGeneratedArtifactPlanOptions,
+    ) => materializeGeneratedArtifactPlan(namespace, plan, options),
+    namespace,
+    readArtifact: (relativePath: string) =>
+      readFile(path.join(namespace.rootDir, relativePath), 'utf8'),
+    readLease: () =>
+      withGeneratedArtifactReadLease(namespace, async () => true),
+    rootDir: rootDirectory,
+  };
+}
+
+async function expectMissingPath(filePath: string) {
+  await expect(access(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
+}
+
+async function expectMissingMarker(markerPath: string) {
+  await expect(readFile(markerPath, 'utf8')).rejects.toMatchObject({
+    code: 'ENOENT',
   });
 }
 
 describe('generated artifact materialization recovery', () => {
   it('publishes the marker before mutation, fails readers closed, and fully rematerializes on the next writer', async () => {
     const fixture = await createFixture();
-    const firstPlan = await createCompletePlan({
-      content: 'first\n',
-      namespace: fixture.namespace,
-    });
-    try {
-      await expect(
-        materializeGeneratedArtifactPlan(fixture.namespace, firstPlan, {
-          async beforeMutation() {
-            await expect(
-              readFile(getMaterializationMarkerPath(fixture.namespace), 'utf8'),
-            ).resolves.toContain('"version": 1');
-            throw new Error('simulated writer crash');
-          },
-        }),
-      ).rejects.toThrow('simulated writer crash');
+    const firstPlan = await fixture.completePlan('first\n');
 
-      await expect(
-        withGeneratedArtifactReadLease(fixture.namespace, async () => true),
-      ).rejects.toThrow('writer must recover');
-
-      let replans = 0;
-      const optimistic = await createCompletePlan({
-        content: 'stale optimistic\n',
-        namespace: fixture.namespace,
-      });
-      await materializeGeneratedArtifactPlan(fixture.namespace, optimistic, {
-        replan: async () => {
-          replans += 1;
-          return {
-            namespace: fixture.namespace,
-            plan: await createCompletePlan({
-              content: 'recovered\n',
-              namespace: fixture.namespace,
-            }),
-          };
+    await expect(
+      fixture.materialize(firstPlan, {
+        async beforeMutation() {
+          await expect(readFile(fixture.markerPath, 'utf8')).resolves.toContain(
+            '"version": 1',
+          );
+          throw new Error('simulated writer crash');
         },
-      });
+      }),
+    ).rejects.toThrow('simulated writer crash');
 
-      expect(replans).toBe(1);
-      await expect(
-        readFile(
-          path.join(fixture.namespace.rootDir, 'generated.json'),
-          'utf8',
-        ),
-      ).resolves.toBe('recovered\n');
-      await expect(
-        readFile(getMaterializationMarkerPath(fixture.namespace), 'utf8'),
-      ).rejects.toMatchObject({ code: 'ENOENT' });
-    } finally {
-      await fixture.cleanup();
-    }
+    await expect(fixture.readLease()).rejects.toThrow('writer must recover');
+
+    let replans = 0;
+    const optimistic = await fixture.completePlan('stale optimistic\n');
+    await fixture.materialize(optimistic, {
+      replan: async () => {
+        replans += 1;
+        return {
+          namespace: fixture.namespace,
+          plan: await fixture.completePlan('recovered\n'),
+        };
+      },
+    });
+
+    expect(replans).toBe(1);
+    await expect(fixture.readArtifact('generated.json')).resolves.toBe(
+      'recovered\n',
+    );
+    await expectMissingMarker(fixture.markerPath);
   });
 
   it('replans at most once under the writer lease and fails before mutation on a second drift', async () => {
     const fixture = await createFixture();
-    try {
-      const optimistic = await createCompletePlan({
-        content: 'optimistic\n',
-        namespace: fixture.namespace,
-      });
-      await mkdir(fixture.namespace.rootDir, { recursive: true });
-      await writeFile(
-        path.join(fixture.namespace.rootDir, 'current.json'),
-        'current\n',
-      );
-      await writeFile(
-        path.join(fixture.namespace.rootDir, 'manifest.json'),
-        manifestContent(['current.json', 'manifest.json']),
-      );
-      const replan = vi.fn(async () => {
-        const fresh = await createCompletePlan({
-          content: 'fresh\n',
-          namespace: fixture.namespace,
-        });
-        await writeFile(
-          path.join(fixture.namespace.rootDir, 'current.json'),
-          'drifted again\n',
-        );
-        return { namespace: fixture.namespace, plan: fresh };
-      });
+    const optimistic = await fixture.completePlan('optimistic\n');
+    await mkdir(fixture.namespace.rootDir, { recursive: true });
+    await writeFile(fixture.artifactPath('current.json'), 'current\n');
+    await writeFile(
+      fixture.artifactPath('manifest.json'),
+      manifestContent(['current.json', 'manifest.json']),
+    );
+    const replan = vi.fn(async () => {
+      const fresh = await fixture.completePlan('fresh\n');
+      await writeFile(fixture.artifactPath('current.json'), 'drifted again\n');
+      return { namespace: fixture.namespace, plan: fresh };
+    });
 
-      await expect(
-        materializeGeneratedArtifactPlan(fixture.namespace, optimistic, {
-          replan,
-        }),
-      ).rejects.toThrow('single allowed replan');
-      expect(replan).toHaveBeenCalledTimes(1);
-      await expect(
-        readFile(getMaterializationMarkerPath(fixture.namespace), 'utf8'),
-      ).rejects.toMatchObject({ code: 'ENOENT' });
-    } finally {
-      await fixture.cleanup();
-    }
+    await expect(fixture.materialize(optimistic, { replan })).rejects.toThrow(
+      'single allowed replan',
+    );
+    expect(replan).toHaveBeenCalledTimes(1);
+    await expectMissingMarker(fixture.markerPath);
   });
 
   it('expands the recovery ownership universe and removes crash-only and obsolete files', async () => {
     const fixture = await createFixture();
-    try {
-      await materializeGeneratedArtifactPlan(
-        fixture.namespace,
-        await createArtifactSetPlan({
-          artifacts: { 'obsolete.json': 'obsolete\n' },
-          namespace: fixture.namespace,
-        }),
-      );
-      let mutationCount = 0;
-      await expect(
-        materializeGeneratedArtifactPlan(
-          fixture.namespace,
-          await createArtifactSetPlan({
-            artifacts: { 'crash-only.json': 'crash\n' },
-            namespace: fixture.namespace,
-          }),
-          {
-            beforeMutation() {
-              mutationCount += 1;
-              if (mutationCount === 2) throw new Error('crash after write');
-            },
+    await fixture.materialize(
+      await fixture.artifactPlan({ 'obsolete.json': 'obsolete\n' }),
+    );
+    let mutationCount = 0;
+    await expect(
+      fixture.materialize(
+        await fixture.artifactPlan({ 'crash-only.json': 'crash\n' }),
+        {
+          beforeMutation() {
+            mutationCount += 1;
+            if (mutationCount === 2) throw new Error('crash after write');
           },
-        ),
-      ).rejects.toThrow('crash after write');
+        },
+      ),
+    ).rejects.toThrow('crash after write');
 
-      const optimistic = await createArtifactSetPlan({
-        artifacts: { 'stale.json': 'stale\n' },
+    const optimistic = await fixture.artifactPlan({ 'stale.json': 'stale\n' });
+    await fixture.materialize(optimistic, {
+      replan: async () => ({
         namespace: fixture.namespace,
-      });
-      await materializeGeneratedArtifactPlan(fixture.namespace, optimistic, {
-        replan: async () => ({
-          namespace: fixture.namespace,
-          plan: await createArtifactSetPlan({
-            artifacts: { 'fresh.json': 'fresh\n' },
-            namespace: fixture.namespace,
-          }),
-        }),
-      });
+        plan: await fixture.artifactPlan({ 'fresh.json': 'fresh\n' }),
+      }),
+    });
 
-      await expect(
-        readFile(path.join(fixture.namespace.rootDir, 'fresh.json'), 'utf8'),
-      ).resolves.toBe('fresh\n');
-      for (const removed of [
-        'crash-only.json',
-        'obsolete.json',
-        'stale.json',
-      ]) {
-        await expect(
-          access(path.join(fixture.namespace.rootDir, removed)),
-        ).rejects.toMatchObject({ code: 'ENOENT' });
-      }
-    } finally {
-      await fixture.cleanup();
+    await expect(fixture.readArtifact('fresh.json')).resolves.toBe('fresh\n');
+    for (const removed of ['crash-only.json', 'obsolete.json', 'stale.json']) {
+      await expectMissingPath(fixture.artifactPath(removed));
     }
   });
 
   it('fails closed for a corrupt marker and treats marker cleanup failure as materialization failure', async () => {
     const fixture = await createFixture();
-    try {
-      const markerPath = getMaterializationMarkerPath(fixture.namespace);
-      await mkdir(path.dirname(markerPath), { recursive: true });
-      await writeFile(markerPath, '{broken\n');
-      const plan = await createCompletePlan({
-        content: 'content\n',
-        namespace: fixture.namespace,
-      });
-      await expect(
-        withGeneratedArtifactReadLease(fixture.namespace, async () => true),
-      ).rejects.toThrow('recovery marker is corrupt');
-      await expect(
-        materializeGeneratedArtifactPlan(fixture.namespace, plan),
-      ).rejects.toThrow('recovery marker is corrupt');
+    await mkdir(path.dirname(fixture.markerPath), { recursive: true });
+    await writeFile(fixture.markerPath, '{broken\n');
+    const plan = await fixture.completePlan('content\n');
 
-      await rm(markerPath);
-      await expect(
-        materializeGeneratedArtifactPlan(fixture.namespace, plan, {
-          removeMarker: async () => {
-            throw new Error('marker cleanup failed');
-          },
-        }),
-      ).rejects.toThrow('marker cleanup failed');
-      await expect(readFile(markerPath, 'utf8')).resolves.toContain(
-        '"version": 1',
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+    await expect(fixture.readLease()).rejects.toThrow(
+      'recovery marker is corrupt',
+    );
+    await expect(fixture.materialize(plan)).rejects.toThrow(
+      'recovery marker is corrupt',
+    );
+
+    await rm(fixture.markerPath);
+    await expect(
+      fixture.materialize(plan, {
+        removeMarker: async () => {
+          throw new Error('marker cleanup failed');
+        },
+      }),
+    ).rejects.toThrow('marker cleanup failed');
+    await expect(readFile(fixture.markerPath, 'utf8')).resolves.toContain(
+      '"version": 1',
+    );
   });
 
   it('uses one canonical lease for lexical root aliases and gives writers priority over new readers', async () => {
     const fixture = await createFixture();
     const aliasRoot = `${fixture.rootDir}-alias`;
+    cleanupPaths.add(aliasRoot);
     await symlink(
       fixture.rootDir,
       aliasRoot,
@@ -489,8 +444,6 @@ describe('generated artifact materialization recovery', () => {
       ).rejects.toThrow('generated-artifact read lease');
     } finally {
       await writer.release();
-      await rm(aliasRoot, { force: true });
-      await fixture.cleanup();
     }
   });
 
@@ -513,7 +466,6 @@ describe('generated artifact materialization recovery', () => {
       { timeoutMs: 100 },
     );
     await writer.release();
-    await fixture.cleanup();
   });
 
   it.each([
@@ -571,7 +523,6 @@ describe('generated artifact materialization recovery', () => {
         clock.mockRestore();
         clearTimeout(fallbackRelease);
         await releaseBlocker();
-        await fixture.cleanup();
       }
     },
   );
@@ -580,10 +531,9 @@ describe('generated artifact materialization recovery', () => {
     const fixture = await createFixture();
     const readyPath = path.join(fixture.rootDir, 'writer-ready');
     const releasePath = path.join(fixture.rootDir, 'writer-release');
-    const leaseModule = new URL(
+    const leaseModule = resolveModuleUrl(
       '../utils/mutation/cross-process-lease.ts',
-      import.meta.url,
-    ).href;
+    );
     const writerScript = `
       import { existsSync } from 'node:fs';
       import { writeFile } from 'node:fs/promises';
@@ -605,48 +555,25 @@ describe('generated artifact materialization recovery', () => {
         console.log(error.name);
       }
     `;
-    const writer = spawn(
-      process.execPath,
-      ['--import', 'tsx', '--input-type=module', '--eval', writerScript],
-      {
-        cwd: process.cwd(),
-        env: {
-          ...process.env,
-          LEASE_ROOT: fixture.namespace.canonicalRootDir,
-          READY_PATH: readyPath,
-          RELEASE_PATH: releasePath,
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
+    const writer = spawnTsxEval(writerScript, {
+      LEASE_ROOT: fixture.namespace.canonicalRootDir,
+      READY_PATH: readyPath,
+      RELEASE_PATH: releasePath,
+    });
     const writerExitPromise = new Promise<number | null>((resolve) => {
       writer.once('exit', resolve);
     });
 
     try {
-      await vi.waitFor(
-        async () => {
-          await expect(access(readyPath)).resolves.toBeUndefined();
-        },
-        { timeout: 5000 },
-      );
-      const reader = await execFileAsync(
-        process.execPath,
-        ['--import', 'tsx', '--input-type=module', '--eval', readerScript],
-        {
-          cwd: process.cwd(),
-          env: {
-            ...process.env,
-            LEASE_ROOT: fixture.namespace.canonicalRootDir,
-          },
-        },
-      );
+      await waitForFile(readyPath);
+      const reader = await runTsxEval(readerScript, {
+        LEASE_ROOT: fixture.namespace.canonicalRootDir,
+      });
       expect(reader.stdout).toContain('CrossProcessLeaseTimeoutError');
     } finally {
       await writeFile(releasePath, 'release\n');
       const writerExit = await writerExitPromise;
       expect(writerExit).toBe(0);
-      await fixture.cleanup();
     }
   });
 
@@ -666,100 +593,55 @@ describe('generated artifact materialization recovery', () => {
         },
       });
     `);
-    const contenderScript = createMaterializerChildScript(`
-      const artifacts = { 'b-only.json': 'writer-b\\n' };
-      const optimistic = await createPlan(artifacts);
-      await writeFile(process.env.READY_PATH, 'ready\\n');
-      let replans = 0;
-      await materializeGeneratedArtifactPlan(namespace, optimistic, {
-        replan: async () => {
-          replans += 1;
-          return { namespace, plan: await createPlan(artifacts) };
-        },
-      });
-      console.log(JSON.stringify({ replans }));
-    `);
-    const childOptions = {
-      cwd: process.cwd(),
-      stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'],
-    };
-    const writer = spawn(
-      process.execPath,
-      ['--import', 'tsx', '--input-type=module', '--eval', writerScript],
-      {
-        ...childOptions,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          GENERATION: '1',
-          READY_PATH: writerReady,
-          ROOT_DIR: fixture.rootDir,
-        },
-      },
+    const contenderScript = createReplanChildScript(
+      { 'b-only.json': 'writer-b\n' },
+      { signalReady: true },
+    );
+    const writer = spawnTsxEval(
+      writerScript,
+      { GENERATION: '1', READY_PATH: writerReady, ROOT_DIR: fixture.rootDir },
+      'pipe',
     );
     const writerResult = collectChildResult(writer);
     let contender: ChildProcess | undefined;
 
     try {
-      await vi.waitFor(
-        () => expect(access(writerReady)).resolves.toBeUndefined(),
-        {
-          timeout: 5000,
-        },
-      );
-      const contenderChild = spawn(
-        process.execPath,
-        ['--import', 'tsx', '--input-type=module', '--eval', contenderScript],
-        {
-          ...childOptions,
-          env: {
-            ...process.env,
-            GENERATION: '2',
-            READY_PATH: contenderReady,
-            ROOT_DIR: fixture.rootDir,
-          },
-        },
-      );
+      await waitForFile(writerReady);
+      const contenderChild = spawnTsxEval(contenderScript, {
+        GENERATION: '2',
+        READY_PATH: contenderReady,
+        ROOT_DIR: fixture.rootDir,
+      });
       contender = contenderChild;
       const contenderResult = collectChildResult(contenderChild);
-      await vi.waitFor(
-        () => expect(access(contenderReady)).resolves.toBeUndefined(),
-        { timeout: 5000 },
-      );
+      await waitForFile(contenderReady);
       writer.stdin?.end('release\n');
 
       expectChildSuccess(await writerResult);
       const second = await contenderResult;
       expectChildSuccess(second);
       expect(JSON.parse(second.stdout)).toEqual({ replans: 1 });
-      await expect(
-        readFile(path.join(fixture.namespace.rootDir, 'b-only.json'), 'utf8'),
-      ).resolves.toBe('writer-b\n');
-      await expect(
-        access(path.join(fixture.namespace.rootDir, 'a-only.json')),
-      ).rejects.toMatchObject({ code: 'ENOENT' });
-      await expect(
-        readFile(path.join(fixture.namespace.rootDir, 'manifest.json'), 'utf8'),
-      ).resolves.toContain('b-only.json');
+      await expect(fixture.readArtifact('b-only.json')).resolves.toBe(
+        'writer-b\n',
+      );
+      await expectMissingPath(fixture.artifactPath('a-only.json'));
+      await expect(fixture.readArtifact('manifest.json')).resolves.toContain(
+        'b-only.json',
+      );
     } finally {
       if (writer.stdin !== null && !writer.stdin.writableEnded) {
         writer.stdin.end('release\n');
       }
       writer.kill('SIGKILL');
       contender?.kill('SIGKILL');
-      await fixture.cleanup();
     }
   }, 20_000);
 
   it('lets a fresh independent writer recover after a materializer process is killed', async () => {
     const fixture = await createFixture();
     const crashReady = path.join(fixture.rootDir, 'crash-ready');
-    await materializeGeneratedArtifactPlan(
-      fixture.namespace,
-      await createArtifactSetPlan({
-        artifacts: { 'obsolete.json': 'obsolete\n' },
-        namespace: fixture.namespace,
-      }),
+    await fixture.materialize(
+      await fixture.artifactPlan({ 'obsolete.json': 'obsolete\n' }),
     );
     const crashScript = createMaterializerChildScript(`
       const plan = await createPlan({ 'crash-only.json': 'crash\\n' });
@@ -773,80 +655,36 @@ describe('generated artifact materialization recovery', () => {
         },
       });
     `);
-    const recoveryScript = createMaterializerChildScript(`
-      const artifacts = { 'fresh.json': 'fresh\\n' };
-      const optimistic = await createPlan(artifacts);
-      let replans = 0;
-      await materializeGeneratedArtifactPlan(namespace, optimistic, {
-        replan: async () => {
-          replans += 1;
-          return { namespace, plan: await createPlan(artifacts) };
-        },
-      });
-      console.log(JSON.stringify({ replans }));
-    `);
-    const crashed = spawn(
-      process.execPath,
-      ['--import', 'tsx', '--input-type=module', '--eval', crashScript],
-      {
-        cwd: process.cwd(),
-        env: {
-          ...process.env,
-          GENERATION: '3',
-          READY_PATH: crashReady,
-          ROOT_DIR: fixture.rootDir,
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
+    const recoveryScript = createReplanChildScript({ 'fresh.json': 'fresh\n' });
+    const crashed = spawnTsxEval(crashScript, {
+      GENERATION: '3',
+      READY_PATH: crashReady,
+      ROOT_DIR: fixture.rootDir,
+    });
     const crashedResult = collectChildResult(crashed);
 
     try {
-      await vi.waitFor(
-        () => expect(access(crashReady)).resolves.toBeUndefined(),
-        {
-          timeout: 5000,
-        },
-      );
+      await waitForFile(crashReady);
       crashed.kill('SIGKILL');
       await expect(crashedResult).resolves.not.toMatchObject({ code: 0 });
       await expect(
-        access(path.join(fixture.namespace.rootDir, 'crash-only.json')),
+        access(fixture.artifactPath('crash-only.json')),
       ).resolves.toBeUndefined();
-      await expect(
-        access(getMaterializationMarkerPath(fixture.namespace)),
-      ).resolves.toBeUndefined();
+      await expect(access(fixture.markerPath)).resolves.toBeUndefined();
 
-      const recovered = await execFileAsync(
-        process.execPath,
-        ['--import', 'tsx', '--input-type=module', '--eval', recoveryScript],
-        {
-          cwd: process.cwd(),
-          env: {
-            ...process.env,
-            GENERATION: '4',
-            ROOT_DIR: fixture.rootDir,
-          },
-        },
-      );
+      const recovered = await runTsxEval(recoveryScript, {
+        GENERATION: '4',
+        ROOT_DIR: fixture.rootDir,
+      });
       expect(JSON.parse(recovered.stdout)).toEqual({ replans: 1 });
-      await expect(
-        readFile(path.join(fixture.namespace.rootDir, 'fresh.json'), 'utf8'),
-      ).resolves.toBe('fresh\n');
+      await expect(fixture.readArtifact('fresh.json')).resolves.toBe('fresh\n');
       for (const removed of ['crash-only.json', 'obsolete.json']) {
-        await expect(
-          access(path.join(fixture.namespace.rootDir, removed)),
-        ).rejects.toMatchObject({ code: 'ENOENT' });
+        await expectMissingPath(fixture.artifactPath(removed));
       }
-      await expect(
-        access(getMaterializationMarkerPath(fixture.namespace)),
-      ).rejects.toMatchObject({ code: 'ENOENT' });
-      await expect(
-        withGeneratedArtifactReadLease(fixture.namespace, async () => true),
-      ).resolves.toBe(true);
+      await expectMissingPath(fixture.markerPath);
+      await expect(fixture.readLease()).resolves.toBe(true);
     } finally {
       crashed.kill('SIGKILL');
-      await fixture.cleanup();
     }
   }, 20_000);
 });

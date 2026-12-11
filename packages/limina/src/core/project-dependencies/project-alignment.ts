@@ -77,24 +77,6 @@ export function alignProjectWithFrozenSemanticAuthority(options: {
   };
 }
 
-export function alignProjectsWithFrozenSemanticAuthority(options: {
-  generatedGraph: GeneratedTsconfigGraphResult;
-  projects: readonly ProjectInfo[];
-}): ProjectInfo[] {
-  const unitByProjectPath = createUnitByProjectPath(options.generatedGraph);
-  return options.projects.map((project) => {
-    const unit = unitByProjectPath.get(project.configPath);
-    if (unit === undefined) return alignWithoutGovernedUnit(project);
-    return {
-      ...project,
-      ...checkExecutionView(unit, options.generatedGraph),
-      astroSemanticProject: unit.astroSemanticProject,
-      semanticAuthority: { ...unit.semanticAuthority },
-      svelteSemanticProject: unit.svelteSemanticProject,
-    };
-  });
-}
-
 function checkExecutionView(
   unit: GovernedSourceUnit,
   graph: GeneratedTsconfigGraphResult,
@@ -105,7 +87,7 @@ function checkExecutionView(
     options: execution.options,
     executionConfigPath: execution.configPath,
     resolverProjectReferences: execution.references,
-    virtualFiles: graph.generatedFiles,
+    virtualFiles: execution.virtualFiles,
     // Project identity and Source Coverage remain original; references point at
     // the executable configurations used by this same final semantic view.
     references: new Set(
