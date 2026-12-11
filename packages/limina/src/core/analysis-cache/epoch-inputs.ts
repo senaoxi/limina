@@ -446,10 +446,9 @@ function replaySignature(
     : signature;
 }
 
-function isCurrentPhysicalProbe(
+function isPhysicalReceipt(
   input: AnalysisRead,
   receipt: { readonly version: string },
-  current: Observation,
 ): receipt is Observation {
   return (
     workflowMode() === 'active' &&
@@ -459,10 +458,7 @@ function isCurrentPhysicalProbe(
       RestoredProbe.owns(receipt)) &&
     'input' in receipt &&
     receipt.input === input &&
-    'binding' in receipt &&
-    receipt.binding === current.binding &&
-    receipt.version === current.version &&
-    input.value === current.input.value
+    'binding' in receipt
   );
 }
 
@@ -817,14 +813,41 @@ export class EpochInputReplay {
       this.#reads.set(key, promise);
       return promise;
     }
-    const current = isBound
-      ? replayCurrentObservation(input, raw, receipt.version)
-      : this.runBindings(() =>
-          replayCurrentObservation(input, raw, receipt.version),
-        );
-    const result = isCurrentPhysicalProbe(input, receipt, current)
-      ? receipt
-      : current;
+    const priorVersion = isBound ? receipt.version : undefined;
+    let result: Observation;
+    if (
+      isBound &&
+      typeof raw === 'boolean' &&
+      (hasCanonicalProbeKey(input) || RestoredProbe.owns(input)) &&
+      (descriptor?.kind === 'file' || descriptor?.kind === 'directory')
+    ) {
+      const binding = pathBindingHash(path, analysisHash);
+      const version = analysisHash(raw);
+      result =
+        isPhysicalReceipt(input, receipt) &&
+        receipt.binding === binding &&
+        receipt.version === version &&
+        input.value === raw
+          ? receipt
+          : {
+              binding,
+              version,
+              input: { ...input, configStamp: undefined, value: raw },
+            };
+    } else {
+      const current = isBound
+        ? replayCurrentObservation(input, raw, priorVersion)
+        : this.runBindings(() =>
+            replayCurrentObservation(input, raw, receipt.version),
+          );
+      result =
+        isPhysicalReceipt(input, receipt) &&
+        receipt.binding === current.binding &&
+        receipt.version === current.version &&
+        input.value === current.input.value
+          ? receipt
+          : current;
+    }
     observations.set(key, result);
     return result;
   }

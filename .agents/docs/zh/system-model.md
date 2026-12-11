@@ -90,6 +90,10 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 ## Validated region 的内部查询索引
 
+判断 Limina 应当追踪哪些源码的语义，以校验后的 `scope.regions` 归属为准。仅凭 `node_modules` 之类的目录名无法判定归属。域内文件的导入可能仍需解析、读取外部声明或检查依赖是否变化。为导入方取得这些证据后，语义追踪应在区域边界停止。只有依赖项目自身也在治理区域内，才继续按受治理项目分析它的导入。参见[引用推断](../../../packages/limina/src/core/build-graph/reference-inference.ts)和[区域边界测试](../../../packages/limina/src/__tests__/workspace-directory-index.spec.ts)。
+
+中小型项目的开发者和编程智能体需要低成本地反复运行检查。[持久化缓存复用](./semantics.md#持久化-importer-有效性)借鉴 TypeScript 增量构建的取舍，优先使用足以支撑当前判断且获取成本低的证据。为少见场景增加每次运行都要承担的工作前，先衡量常见项目的开销，并指出缺少这项检查会导致哪种误判。把额外检查限定在受影响的输入上。
+
 [WorkspaceRegionPathIndex](../../../packages/limina/src/core/workspace/validated/path-index.ts) 只消费最终 `ValidatedWorkspaceContext`。validation 负责确认 activated package identities、stable boundaries 与 source configs；[索引构建器](../../../packages/limina/src/core/workspace/validated/path-index-build.ts) 不重新扫描 manifest/workspace、不重新解释 exclusions 或 extended scopes。否则一次查询就可能重新赋予 validation 已经排除的 authority。
 
 运行时 activated-package 与 boundary authority 只能来自这层 trie-backed index，直接查询或通过 [WorkspaceLookupIndex](../../../packages/limina/src/core/workspace/lookup/workspace-index.ts)。它的 package/owner lookup 只选择 classification 返回的精确目录，不回退到最近的 containing package 或 owner。即使文件物理上仍位于 activated 祖先下，boundary 结果也必须保持 null ownership。内部 export 不得以兼容 alias 保留 package-array 或 owner-array classifier。
