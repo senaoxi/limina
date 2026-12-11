@@ -1,5 +1,4 @@
 import { planCapabilitySubscriptions } from '#core';
-import type { cac } from 'cac';
 import type { LiminaCheckIssue } from '../../check-reporting/snapshot';
 import { isRunProofCheck } from '../../commands/proof';
 import { LiminaPreflightManager } from '../../preflight';
@@ -8,14 +7,12 @@ import { createCliFlow } from '../flow';
 import { isRunStandaloneIssueFlow } from '../standalone';
 import type { ProofFlags } from '../types';
 
-type LiminaCli = ReturnType<typeof cac>;
-
 function assertProofAction(action: string): void {
   if (action === 'check') return;
   throw new Error(`Unknown proof action "${action}". Expected check.`);
 }
 
-async function runProofAction(
+export async function runProofAction(
   action: string,
   flags: ProofFlags,
 ): Promise<void> {
@@ -61,11 +58,4 @@ async function runProofAction(
     },
   });
   if (!isPassed) process.exitCode = 1;
-}
-
-export function registerProofCommand(cli: LiminaCli): void {
-  cli
-    .command('proof <action>', 'Check root typecheck coverage proof')
-    .option('--verbose', 'Show full proof check issue details')
-    .action(runProofAction);
 }

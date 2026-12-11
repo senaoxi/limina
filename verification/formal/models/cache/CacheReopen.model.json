@@ -221,8 +221,9 @@
   "counterexamples": "Mutants discard one independent qualification or allow cleanup to delete a committed block. Reuse after a competitor replaces the physical index and a hit based only on an unchanged index are distinct failures. Commit fd099d97 made rollback best effort for paths created by the failed attempt. Physical faults outside the cooperative lease and process crashes are outside the model.",
   "empiricalVerification": "Run evidence/managed-cache/replay.mjs for scoped reopen and refresh with identical bytes, changed input under identical index bytes, and changed bytes with the same logical revision. Run analysis-cache-lifecycle.spec.ts for independent writer replacement. Run analysis-cache-{lifecycle,shards}, full-analysis-cache, and source-config-projection for current parser observation and fallback behavior. Run astro-semantic-toolchain.spec.ts for qualified disk restoration and rejection after Astro input edits. Run the ambient declaration-candidate case in full-analysis-cache.spec.ts for reuse across runs and invalidation on ambient edits. Run the Vue cases in analysis-observation.spec.ts for fresh-process source parse adoption, separate Vue output observation, and fallback when equal-size, equal-mtime inputs change. Run vue-analysis-cache.spec.ts for independent semantic context qualification after a lower-priority sibling appears, and for newly present preferred candidates that change resolution. Run the selective block read, runtime-only invalidation and expired active versus expired unreachable block cases in core-facts-and-subscriptions.spec.ts. The shard suite exercises rollback after a non-storage failure and a destination ENOSPC, comparing prior index bytes and the retained block set.",
   "driftReview": {
-    "baseline": "f2ebe76e384cab9cfd83b1d852256f582770d2d1",
-    "sourceHash": "e49326238b2e446f7ba6e765dbec8f37e6f3844fb4a37acc2d9db49583d93d5f",
+    "baseline": "5ab1eeada25dc42840ec70a0d8420e4f7c1698ca",
+    "committedSourceHash": "e49326238b2e446f7ba6e765dbec8f37e6f3844fb4a37acc2d9db49583d93d5f",
+    "sourceHash": "896db09c811b0fc163c05b6c92973d67b5a1718a4b13fdc0e605559e52680c75",
     "modelHash": "b60764ebfd1c7dcb236038bc14e1214da1b1164d0647394e69e8bfe8a2367f3b"
   }
 }

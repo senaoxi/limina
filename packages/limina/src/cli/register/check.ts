@@ -1,5 +1,4 @@
 import type { cac } from 'cac';
-import { runConfiguredCheck } from '../check-run';
 import { showIssueInventory } from '../issue-query';
 import { assertStandaloneIssuesFlag } from '../parse';
 import type { CheckFlags } from '../types';
@@ -68,6 +67,7 @@ async function runCheckAction(
     await showIssueInventory(flags);
     return;
   }
+  const { runConfiguredCheck } = await import('../actions');
   await runConfiguredCheck({ flags, pipeline });
 }
 
