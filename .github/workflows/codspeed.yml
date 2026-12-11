@@ -33,10 +33,9 @@ jobs:
           run: pnpm run bench
 
   vue-walltime:
-    name: Vue CLI walltime (advisory)
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    name: Vue CLI walltime (CodSpeed)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
     runs-on: ubuntu-24.04
-    continue-on-error: true
     timeout-minutes: 30
     permissions:
       contents: read
@@ -60,87 +59,14 @@ jobs:
           retention-days: 14
           path: |
             ${{ runner.temp }}/vue-walltime/*/environment.json
+            ${{ runner.temp }}/vue-walltime/*/summary.json
             ${{ runner.temp }}/vue-walltime/*/*/sample.json
-            ${{ runner.temp }}/vue-walltime/*/*/profile.json
             ${{ runner.temp }}/vue-walltime/*/*/child.log
+            ${{ runner.temp }}/vue-walltime/*/*/last-run.json
+            ${{ runner.temp }}/vue-walltime/*/*/checker-build-diagnostic.log
 
-  pnpm-check-walltime:
-    name: pnpm check walltime (CodSpeed)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-        with:
-          persist-credentials: false
-      - name: Checkout pnpm benchmark fixture
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-        with:
-          repository: senaoxi/pnpm
-          ref: benchmark/limina
-          path: .pnpm-benchmark-fixture
-          persist-credentials: false
-      - uses: ./.github/actions/setup-env
-      - name: Cache pnpm benchmark fixture store
-        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0
-        with:
-          key: ${{ runner.os }}-pnpm-fixture-store-${{ hashFiles('.pnpm-benchmark-fixture/pnpm-lock.yaml') }}
-          path: ${{ env.PNPM_STORE_PATH }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-fixture-store-
-      - name: Prepare pnpm benchmark fixture outside checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          mv .pnpm-benchmark-fixture "$RUNNER_TEMP/pnpm-fixture"
-          fixture_pm="$(node -p "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')).packageManager ?? ''" -- "$RUNNER_TEMP/pnpm-fixture/package.json")"
-          if [[ "$fixture_pm" != pnpm@* ]]; then
-            echo "Expected pnpm packageManager in $RUNNER_TEMP/pnpm-fixture/package.json, got: ${fixture_pm:-<missing>}" >&2
-            exit 1
-          fi
-          install_args=(install --frozen-lockfile --ignore-scripts)
-          if [[ -n "${PNPM_STORE_PATH:-}" ]]; then
-            install_args+=(--store-dir "$PNPM_STORE_PATH")
-          fi
-          if command -v corepack > /dev/null 2>&1; then
-            corepack prepare "$fixture_pm"
-            (
-              cd "$RUNNER_TEMP/pnpm-fixture"
-              corepack pnpm --version
-              corepack pnpm "${install_args[@]}"
-            )
-          else
-            fixture_pm_pkg="${fixture_pm%%+*}"
-            (
-              cd "$RUNNER_TEMP/pnpm-fixture"
-              npm exec --yes --package="$fixture_pm_pkg" -- pnpm --version
-              npm exec --yes --package="$fixture_pm_pkg" -- pnpm "${install_args[@]}"
-            )
-          fi
-      - run: pnpm run build
-      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
-        env:
-          CODSPEED_PROFILER_ENABLED: "false"
-        with:
-          mode: walltime
-          run: pnpm run bench:pnpm --walltime --suite check --fixture "$RUNNER_TEMP/pnpm-fixture" --output "$RUNNER_TEMP/pnpm-check-walltime"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: ${{ !cancelled() }}
-        with:
-          name: pnpm-check-walltime
-          retention-days: 14
-          path: |
-            ${{ runner.temp }}/pnpm-check-walltime/*/environment.json
-            ${{ runner.temp }}/pnpm-check-walltime/*/summary.json
-            ${{ runner.temp }}/pnpm-check-walltime/*/*/child.log
-            ${{ runner.temp }}/pnpm-check-walltime/*/*/last-run.json
-            ${{ runner.temp }}/pnpm-check-walltime/*/*/checker-build-diagnostic.log
-
-  pnpm-build-walltime:
-    name: pnpm build & output compliance (CodSpeed)
+  pnpm-walltime:
+    name: pnpm walltime & output compliance (CodSpeed)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -203,7 +129,7 @@ jobs:
           CODSPEED_PROFILER_ENABLED: "false"
         with:
           mode: walltime
-          run: pnpm run bench:pnpm --walltime --suite build --fixture "$RUNNER_TEMP/pnpm-fixture" --output "$RUNNER_TEMP/pnpm-build-walltime"
+          run: pnpm run bench:pnpm --walltime --suite all --fixture "$RUNNER_TEMP/pnpm-fixture" --output "$RUNNER_TEMP/pnpm-walltime"
       - name: Run pnpm output compliance integration test
         env:
           LIMINA_PNPM_FIXTURE: ${{ runner.temp }}/pnpm-fixture
@@ -212,13 +138,15 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: pnpm-build-walltime
+          name: pnpm-walltime
           retention-days: 14
           path: |
-            ${{ runner.temp }}/pnpm-build-walltime/*/environment.json
-            ${{ runner.temp }}/pnpm-build-walltime/*/summary.json
-            ${{ runner.temp }}/pnpm-build-walltime/*/*/verify-build-outputs.json
-            ${{ runner.temp }}/pnpm-build-walltime/*/*/child.log
+            ${{ runner.temp }}/pnpm-walltime/*/environment.json
+            ${{ runner.temp }}/pnpm-walltime/*/summary.json
+            ${{ runner.temp }}/pnpm-walltime/*/*/verify-build-outputs.json
+            ${{ runner.temp }}/pnpm-walltime/*/*/child.log
+            ${{ runner.temp }}/pnpm-walltime/*/*/last-run.json
+            ${{ runner.temp }}/pnpm-walltime/*/*/checker-build-diagnostic.log
 
   astro-check-walltime:
     name: astro check walltime (CodSpeed)
@@ -354,6 +282,8 @@ jobs:
             ${{ runner.temp }}/typescript-walltime/*/environment.json
             ${{ runner.temp }}/typescript-walltime/*/summary.json
             ${{ runner.temp }}/typescript-walltime/*/*/child.log
+            ${{ runner.temp }}/typescript-walltime/*/*/last-run.json
+            ${{ runner.temp }}/typescript-walltime/*/*/checker-build-diagnostic.log
 
   cli-baseline:
     if: github.event_name == 'workflow_dispatch'

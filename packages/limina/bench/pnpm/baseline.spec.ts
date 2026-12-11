@@ -245,7 +245,7 @@ test(
   },
 );
 
-test('codspeed pnpm fixture jobs checkout benchmark/limina and install using the fixture packageManager', (t) => {
+test('codspeed pnpm fixture job consolidates check, graph prepare, and build in one prepared checkout', (t) => {
   assert.equal(PNPM_BENCHMARK_REPO, 'senaoxi/pnpm');
   assert.equal(PNPM_BENCHMARK_REF, 'benchmark/limina');
 
@@ -267,7 +267,18 @@ test('codspeed pnpm fixture jobs checkout benchmark/limina and install using the
     >;
   };
 
-  const jobNames = ['pnpm-check-walltime', 'pnpm-build-walltime'] as const;
+  assert.equal(
+    workflow.jobs['pnpm-check-walltime'],
+    undefined,
+    'pnpm-check-walltime should be consolidated into pnpm-walltime to avoid duplicate fixture installation',
+  );
+  assert.equal(
+    workflow.jobs['pnpm-build-walltime'],
+    undefined,
+    'pnpm-build-walltime should be consolidated into pnpm-walltime to avoid duplicate fixture installation',
+  );
+
+  const jobNames = ['pnpm-walltime'] as const;
   for (const jobName of jobNames) {
     const checkoutStep = workflow.jobs[jobName]?.steps?.find(
       (entry) => entry.name === 'Checkout pnpm benchmark fixture',
@@ -281,6 +292,22 @@ test('codspeed pnpm fixture jobs checkout benchmark/limina and install using the
       checkoutStep?.with?.ref,
       PNPM_BENCHMARK_REF,
       `${jobName} must checkout ${PNPM_BENCHMARK_REF}`,
+    );
+
+    const benchStep = workflow.jobs[jobName]?.steps?.find((entry) =>
+      entry.with?.run?.includes('bench:pnpm'),
+    );
+    assert.ok(
+      benchStep?.with?.run?.includes('--suite all'),
+      `${jobName} must run --suite all (graph prepare, check, and build) in one prepared fixture`,
+    );
+
+    const complianceStep = workflow.jobs[jobName]?.steps?.find(
+      (entry) => entry.name === 'Run pnpm output compliance integration test',
+    );
+    assert.ok(
+      complianceStep,
+      `${jobName} must run pnpm output compliance integration test after build`,
     );
 
     const step = workflow.jobs[jobName]?.steps?.find(
@@ -523,17 +550,18 @@ test('pnpm benchmark failure diagnostics surface child log tail and workflow upl
       { steps?: { uses?: string; with?: { path?: string } }[] }
     >;
   };
-  const uploadStep = workflow.jobs['pnpm-check-walltime']?.steps?.find((step) =>
+  const uploadStep = workflow.jobs['pnpm-walltime']?.steps?.find((step) =>
     step.uses?.startsWith('actions/upload-artifact@'),
   );
   assert.ok(
     uploadStep?.with?.path,
-    'pnpm-check-walltime must upload benchmark artifacts',
+    'pnpm-walltime must upload benchmark artifacts',
   );
   assert.ok(
     uploadStep.with.path.includes('last-run.json') &&
-      uploadStep.with.path.includes('checker-build-diagnostic.log'),
-    'pnpm-check-walltime must upload last-run.json and checker-build-diagnostic.log for failure diagnosis',
+      uploadStep.with.path.includes('checker-build-diagnostic.log') &&
+      uploadStep.with.path.includes('verify-build-outputs.json'),
+    'pnpm-walltime must upload last-run.json, checker-build-diagnostic.log, and verify-build-outputs.json',
   );
 
   const work = mkdtempSync(path.join(tmpdir(), 'limina-pnpm-bench-fail-'));

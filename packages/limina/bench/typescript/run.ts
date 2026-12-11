@@ -1,32 +1,29 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
   utimesSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
-import { runLimina } from '../../integration/helpers/run-limina';
-import type { CheckIssueSnapshot } from '../../src/check-reporting/snapshot/types';
+import { codeIdentity, physicalPath, writeJson } from '../cli-benchmark';
 import {
-  codeIdentity,
-  createBenchmarkChildEnvironment,
-  createBenchmarkCliEntry,
-  physicalPath,
-  writeJson,
-} from '../cli-benchmark';
+  type GraphPrepareVerification,
+  invokeBenchmarkLimina,
+  isInside,
+  observeCheckSnapshot,
+  observeGraphPrepareArtifacts,
+  readGitHead,
+  readJsonVersion,
+} from '../walltime-harness';
 
 const TYPESCRIPT_BENCHMARK_REPO = 'senaoxi/TypeScript';
 const TYPESCRIPT_BENCHMARK_REF = 'benchmark/limina';
@@ -41,6 +38,8 @@ const generatedDiagnosticsRelativePath =
 
 const suites = {
   all: [
+    'graph-prepare-cold',
+    'graph-prepare-warm',
     'tsc-cold',
     'tsc-warm',
     'tsc-edit-leaf',
@@ -48,6 +47,7 @@ const suites = {
     'tsgo-warm',
     'tsgo-edit-leaf',
   ],
+  graph: ['graph-prepare-cold', 'graph-prepare-warm'],
   tsc: ['tsc-cold', 'tsc-warm', 'tsc-edit-leaf'],
   tsgo: ['tsgo-cold', 'tsgo-warm', 'tsgo-edit-leaf'],
 } as const;
@@ -57,6 +57,8 @@ type BenchmarkCase = (typeof suites.all)[number];
 type CheckerMode = 'tsc' | 'tsgo';
 
 const walltimeNames: Record<BenchmarkCase, string> = {
+  'graph-prepare-cold': 'TypeScript graph prepare (cold)',
+  'graph-prepare-warm': 'TypeScript graph prepare (warm)',
   'tsc-cold': 'TypeScript check (tsc, cold)',
   'tsc-edit-leaf': 'TypeScript check (tsc, incremental leaf edit)',
   'tsc-warm': 'TypeScript check (tsc, warm)',
@@ -74,37 +76,10 @@ interface CaseResult {
 }
 
 interface RunnerState {
+  graphPrepareSeed: GraphPrepareVerification | undefined;
+  lastCheckCacheRevision: string | null;
   lastCheckStartedAt: string | undefined;
   warmMode: CheckerMode | undefined;
-}
-
-function readJsonVersion(filePath: string): string | null {
-  if (!existsSync(filePath)) return null;
-  const manifest = JSON.parse(readFileSync(filePath, 'utf8')) as {
-    version?: string;
-  };
-  return manifest.version ?? null;
-}
-
-function readGitHead(directory: string): string | null {
-  try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: directory,
-      encoding: 'utf8',
-    }).trim();
-  } catch {
-    return null;
-  }
-}
-
-function isInside(parent: string, child: string): boolean {
-  const relative = path.relative(realpathSync(parent), child);
-  return (
-    relative === '' ||
-    (!relative.startsWith(`..${path.sep}`) &&
-      relative !== '..' &&
-      !path.isAbsolute(relative))
-  );
 }
 
 function ensureGeneratedDiagnostics(
@@ -137,95 +112,9 @@ function liminaCheckArguments(mode: CheckerMode): readonly string[] {
   return mode === 'tsgo' ? ['check', '--mode', 'tsgo'] : ['check'];
 }
 
-async function invokeLimina(options: {
-  readonly args: readonly string[];
-  readonly caseId: string;
-  readonly dryRun: boolean;
-  readonly fixtureRoot: string;
-  readonly folder: string;
-  readonly isWalltime: boolean;
-  readonly name: string;
-}): Promise<{
-  readonly command: readonly string[];
-  readonly elapsedMs: number;
-}> {
-  const entry = createBenchmarkCliEntry(cli, options.name, options.isWalltime);
-  const command = [entry.executable, ...entry.args, ...options.args];
-  if (options.dryRun) {
-    process.stdout.write(`[dry-run] ${options.name}: ${command.join(' ')}\n`);
-    return { command, elapsedMs: 0 };
-  }
-
-  mkdirSync(options.folder, { recursive: true });
-  const logPath = path.join(options.folder, 'child.log');
-  const logFd = openSync(logPath, 'w');
-  const start = performance.now();
-  try {
-    const child = await runLimina({
-      args: options.args,
-      cwd: options.fixtureRoot,
-      entry,
-      env: createBenchmarkChildEnvironment(),
-      fixtureName: options.caseId,
-      inheritParentEnv: false,
-      onOutput: (chunk) => {
-        writeSync(logFd, chunk);
-      },
-      timeout: 600_000,
-    });
-    const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
-    assert.ok(
-      child.code === 0 && !child.timedOut,
-      `${options.name} failed (${String(child.signal ?? child.code)}); see ${logPath}`,
-    );
-    return { command, elapsedMs };
-  } finally {
-    closeSync(logFd);
-  }
-}
-
-function observeCheckSnapshot(
-  fixtureRoot: string,
-  previousStartedAt: string | undefined,
+function parseCheckCase(
+  caseId: Exclude<BenchmarkCase, `graph-prepare-${string}`>,
 ): {
-  readonly openIssues: number;
-  readonly result: string;
-  readonly startedAt: string;
-  readonly status: string;
-} {
-  const snapshotPath = path.join(fixtureRoot, '.limina/check/last-run.json');
-  assert.ok(
-    existsSync(snapshotPath),
-    `Missing check snapshot: ${snapshotPath}`,
-  );
-  const snapshot = JSON.parse(
-    readFileSync(snapshotPath, 'utf8'),
-  ) as CheckIssueSnapshot;
-  assert.equal(snapshot.status, 'completed', 'expected completed check status');
-  assert.equal(
-    snapshot.run?.result,
-    'passed',
-    'expected passed check run result',
-  );
-  assert.equal(snapshot.issues.length, 0, 'expected zero open check issues');
-  const startedAt = snapshot.run.startedAt;
-  assert.ok(startedAt, 'expected check run startedAt timestamp');
-  if (previousStartedAt !== undefined) {
-    assert.notEqual(
-      startedAt,
-      previousStartedAt,
-      'check run retained previous snapshot instead of writing a new report',
-    );
-  }
-  return {
-    openIssues: snapshot.issues.length,
-    result: snapshot.run.result,
-    startedAt,
-    status: snapshot.status,
-  };
-}
-
-function parseCase(caseId: BenchmarkCase): {
   readonly kind: 'cold' | 'edit-leaf' | 'warm';
   readonly mode: CheckerMode;
 } {
@@ -250,18 +139,22 @@ async function seedWarmCache(options: {
 }): Promise<void> {
   const liminaDirectory = path.join(options.fixtureRoot, '.limina');
   rmSync(liminaDirectory, { force: true, recursive: true });
-  await invokeLimina({
+  await invokeBenchmarkLimina({
     args: liminaCheckArguments(options.mode),
     caseId: options.seedName,
+    cli,
     dryRun: false,
     fixtureRoot: options.fixtureRoot,
     folder: path.join(options.runDirectory, options.seedName),
     isWalltime: false,
     name: `seed: ${options.seedName}`,
+    timeoutMs: 600_000,
   });
-  const seeded = observeCheckSnapshot(options.fixtureRoot, undefined);
+  const seeded = observeCheckSnapshot(options.fixtureRoot);
   options.state.lastCheckStartedAt = seeded.startedAt;
+  options.state.lastCheckCacheRevision = seeded.cacheRevision;
   options.state.warmMode = options.mode;
+  options.state.graphPrepareSeed = undefined;
 }
 
 async function runCase(
@@ -274,32 +167,104 @@ async function runCase(
     readonly state: RunnerState;
   },
 ): Promise<CaseResult> {
-  const { kind, mode } = parseCase(caseId);
   const name = walltimeNames[caseId];
   const folder = path.join(options.runDirectory, caseId);
   const liminaDirectory = path.join(options.fixtureRoot, '.limina');
+
+  if (caseId === 'graph-prepare-cold') {
+    if (!options.dryRun) {
+      rmSync(liminaDirectory, { force: true, recursive: true });
+    }
+    const timing = await invokeBenchmarkLimina({
+      args: ['graph', 'prepare'],
+      caseId,
+      cli,
+      dryRun: options.dryRun,
+      fixtureRoot: options.fixtureRoot,
+      folder,
+      isWalltime: options.isWalltime,
+      name,
+      timeoutMs: 600_000,
+    });
+    const verification = options.dryRun
+      ? { dryRun: true }
+      : { ...observeGraphPrepareArtifacts(options.fixtureRoot) };
+    if (!options.dryRun) {
+      options.state.graphPrepareSeed =
+        verification as unknown as GraphPrepareVerification;
+      options.state.warmMode = undefined;
+    }
+    return { caseId, name, ...timing, verification };
+  }
+
+  if (caseId === 'graph-prepare-warm') {
+    if (!options.dryRun && options.state.graphPrepareSeed === undefined) {
+      rmSync(liminaDirectory, { force: true, recursive: true });
+      await invokeBenchmarkLimina({
+        args: ['graph', 'prepare'],
+        caseId: 'seed-graph-prepare-warm',
+        cli,
+        dryRun: false,
+        fixtureRoot: options.fixtureRoot,
+        folder: path.join(options.runDirectory, 'seed-graph-prepare-warm'),
+        isWalltime: false,
+        name: 'seed: TypeScript graph prepare (warm)',
+        timeoutMs: 600_000,
+      });
+      options.state.graphPrepareSeed = observeGraphPrepareArtifacts(
+        options.fixtureRoot,
+      );
+    }
+    const timing = await invokeBenchmarkLimina({
+      args: ['graph', 'prepare'],
+      caseId,
+      cli,
+      dryRun: options.dryRun,
+      fixtureRoot: options.fixtureRoot,
+      folder,
+      isWalltime: options.isWalltime,
+      name,
+      timeoutMs: 600_000,
+    });
+    const verification = options.dryRun
+      ? { dryRun: true }
+      : {
+          ...observeGraphPrepareArtifacts(
+            options.fixtureRoot,
+            options.state.graphPrepareSeed,
+          ),
+        };
+    return { caseId, name, ...timing, verification };
+  }
+
+  const { kind, mode } = parseCheckCase(caseId);
   const checkArguments = liminaCheckArguments(mode);
 
   if (kind === 'cold') {
     if (!options.dryRun) {
       rmSync(liminaDirectory, { force: true, recursive: true });
     }
-    const timing = await invokeLimina({
+    const timing = await invokeBenchmarkLimina({
       args: checkArguments,
       caseId,
+      cli,
       dryRun: options.dryRun,
       fixtureRoot: options.fixtureRoot,
       folder,
       isWalltime: options.isWalltime,
       name,
+      timeoutMs: 600_000,
     });
     const verification = options.dryRun
       ? { dryRun: true }
-      : observeCheckSnapshot(options.fixtureRoot, undefined);
+      : { ...observeCheckSnapshot(options.fixtureRoot) };
     if (!options.dryRun && 'startedAt' in verification) {
       options.state.lastCheckStartedAt = verification.startedAt;
+      options.state.lastCheckCacheRevision =
+        (verification.cacheRevision as string | null) ?? null;
     }
     options.state.warmMode = mode;
+    options.state.graphPrepareSeed = undefined;
     return { caseId, name, ...timing, verification };
   }
 
@@ -314,23 +279,34 @@ async function runCase(
   }
 
   if (kind === 'warm') {
-    const timing = await invokeLimina({
+    const timing = await invokeBenchmarkLimina({
       args: checkArguments,
       caseId,
+      cli,
       dryRun: options.dryRun,
       fixtureRoot: options.fixtureRoot,
       folder,
       isWalltime: options.isWalltime,
       name,
+      timeoutMs: 600_000,
     });
     const verification = options.dryRun
       ? { dryRun: true }
-      : observeCheckSnapshot(
-          options.fixtureRoot,
-          options.state.lastCheckStartedAt,
-        );
+      : (() => {
+          const observed = observeCheckSnapshot(options.fixtureRoot, {
+            previousStartedAt: options.state.lastCheckStartedAt,
+          });
+          return {
+            ...observed,
+            cacheReusedUnchanged:
+              options.state.lastCheckCacheRevision !== null &&
+              observed.cacheRevision === options.state.lastCheckCacheRevision,
+          };
+        })();
     if (!options.dryRun && 'startedAt' in verification) {
       options.state.lastCheckStartedAt = verification.startedAt;
+      options.state.lastCheckCacheRevision =
+        (verification.cacheRevision as string | null) ?? null;
     }
     return { caseId, name, ...timing, verification };
   }
@@ -342,21 +318,24 @@ async function runCase(
     if (!options.dryRun) {
       writeFileSync(editPath, `${original}${leafEditMarker}`, 'utf8');
     }
-    const timing = await invokeLimina({
+    const timing = await invokeBenchmarkLimina({
       args: checkArguments,
       caseId,
+      cli,
       dryRun: options.dryRun,
       fixtureRoot: options.fixtureRoot,
       folder,
       isWalltime: options.isWalltime,
       name,
+      timeoutMs: 600_000,
     });
     const verification = options.dryRun
       ? { dryRun: true }
-      : observeCheckSnapshot(
-          options.fixtureRoot,
-          options.state.lastCheckStartedAt,
-        );
+      : {
+          ...observeCheckSnapshot(options.fixtureRoot, {
+            previousStartedAt: options.state.lastCheckStartedAt,
+          }),
+        };
     if (!options.dryRun && 'startedAt' in verification) {
       options.state.lastCheckStartedAt = verification.startedAt;
     }
@@ -365,6 +344,10 @@ async function runCase(
     if (!options.dryRun) {
       writeFileSync(editPath, original, 'utf8');
       utimesSync(editPath, originalStat.atime, originalStat.mtime);
+      // The persisted cache now reflects the edited leaf, so subsequent warm runs must re-seed.
+      options.state.warmMode = undefined;
+      options.state.graphPrepareSeed = undefined;
+      options.state.lastCheckCacheRevision = null;
     }
   }
 }
@@ -386,7 +369,7 @@ async function main(): Promise<void> {
 
   if (values.help) {
     process.stdout.write(
-      'Usage: pnpm run bench:typescript [--suite tsc|tsgo|all] [--cases c1,c2] [--fixture DIRECTORY] [--walltime] [--output DIRECTORY] [--dry-run]\n' +
+      'Usage: pnpm run bench:typescript [--suite graph|tsc|tsgo|all] [--cases c1,c2] [--fixture DIRECTORY] [--walltime] [--output DIRECTORY] [--dry-run]\n' +
         `Fixture: ${TYPESCRIPT_BENCHMARK_REPO}@${TYPESCRIPT_BENCHMARK_REF}\n`,
     );
     return;
@@ -471,6 +454,8 @@ async function main(): Promise<void> {
   writeJson(path.join(runDirectory, 'environment.json'), environment);
 
   const state: RunnerState = {
+    graphPrepareSeed: undefined,
+    lastCheckCacheRevision: null,
     lastCheckStartedAt: undefined,
     warmMode: undefined,
   };
