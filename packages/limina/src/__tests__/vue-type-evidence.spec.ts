@@ -183,6 +183,14 @@ describe('Vue resource type evidence', () => {
     ).toBe(true);
     expect(
       isSupportedVueTypeEvidenceVersionTuple({
+        languageCore: '3.4.1',
+        typeScript: '6.0.3',
+        volarTypeScript: '2.4.33',
+        vueTsc: '3.4.1',
+      }),
+    ).toBe(true);
+    expect(
+      isSupportedVueTypeEvidenceVersionTuple({
         languageCore: '2.1.2',
         typeScript: '5.4.5',
         volarTypeScript: '2.4.1',
@@ -191,26 +199,34 @@ describe('Vue resource type evidence', () => {
     ).toBe(false);
     expect(
       isSupportedVueTypeEvidenceVersionTuple({
-        languageCore: '3.2.5',
+        languageCore: '3.0.0-alpha.0',
         typeScript: '6.0.3',
         volarTypeScript: '2.4.28',
-        vueTsc: '3.2.5',
+        vueTsc: '3.0.0-alpha.0',
       }),
     ).toBe(false);
     expect(
       isSupportedVueTypeEvidenceVersionTuple({
-        languageCore: '3.3.0',
+        languageCore: '3.1.8',
+        typeScript: '6.0.3',
+        volarTypeScript: '2.4.28',
+        vueTsc: '3.1.8',
+      }),
+    ).toBe(false);
+    expect(
+      isSupportedVueTypeEvidenceVersionTuple({
+        languageCore: '4.0.0-alpha.0',
         typeScript: '6.0.3',
         volarTypeScript: '2.5.0',
-        vueTsc: '3.3.0',
+        vueTsc: '4.0.0-alpha.0',
       }),
     ).toBe(false);
     expect(
       isSupportedVueTypeEvidenceVersionTuple({
-        languageCore: '3.2.6',
-        typeScript: '5.9.3',
-        volarTypeScript: '2.4.28',
-        vueTsc: '3.2.6',
+        languageCore: '4.0.0',
+        typeScript: '6.0.3',
+        volarTypeScript: '2.5.0',
+        vueTsc: '4.0.0',
       }),
     ).toBe(false);
     expect(

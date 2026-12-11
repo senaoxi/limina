@@ -96,7 +96,7 @@ export const externalCheckerDependencyContracts: Readonly<
     optional: true,
     ownership: 'external-checker',
     packageName: 'vue-tsc',
-    supportedRange: '>=2.2.0 <=2.2.12 || >=3.2.0 <=3.2.4',
+    supportedRange: '^2.2.0 || ^3.2.0',
   },
 };
 
