@@ -1,4 +1,4 @@
-import type { ResolvedLiminaConfig } from '#config/runner';
+import { loadConfig, type ResolvedLiminaConfig } from '#config/runner';
 import { createAnalysisProviders } from '#core';
 import {
   chmod,
@@ -659,6 +659,47 @@ describe('ExecutionPlan construction', () => {
       expect(commands[0]!.id).not.toBe(commands[1]!.id);
     });
   });
+
+  it.each([
+    { knip: undefined, canShare: true },
+    { knip: false, canShare: true },
+    { knip: true, canShare: false },
+    { knip: { root: {} }, canShare: false },
+  ])(
+    'shares the source manifest read only when Knip is disabled ($knip)',
+    async ({ knip, canShare }) => {
+      await withConfigFixture(async ({ configPath, rootDir }) => {
+        const source = knip === undefined ? {} : { source: { knip } };
+        await writeText(
+          configPath,
+          `export default ${JSON.stringify(source)};`,
+        );
+        const config = await loadConfig({ configPath, cwd: rootDir });
+        const { tasks } = createDefaultExecutionPlan(config);
+        const task = findTaskByIssueTask(tasks, 'source:check');
+        const locks = new ResourceLockSet();
+        locks.acquire(task.id, task.resources);
+        for (const name of ['graph:check', 'proof:check']) {
+          expect(
+            locks.canAcquire(findTaskByIssueTask(tasks, name).resources),
+          ).toBe(canShare);
+        }
+        for (const name of [
+          'graph:materialize',
+          'checker:build',
+          'checker:typecheck',
+        ]) {
+          expect(
+            locks.canAcquire(findTaskByIssueTask(tasks, name).resources),
+          ).toBe(false);
+        }
+        expect(locks.canAcquire({ write: ['workspace:manifest'] })).toBe(false);
+        expect(locks.canAcquire({ exclusive: ['repository:snapshot'] })).toBe(
+          false,
+        );
+      });
+    },
+  );
 
   it('uses repository and manifest barriers conservatively', async () => {
     await withConfigFixture(async (config) => {

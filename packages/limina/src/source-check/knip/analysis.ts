@@ -99,7 +99,7 @@ async function runWithTemporaryConfig(options: {
   analysisRootDir: string;
   collectOptions: CollectKnipSourceIssuesOptions;
   include: KnipSourceIssueType[];
-  ownerProjects: KnipOwnerProject[];
+  ownerProjects: readonly KnipOwnerProject[];
   runner: KnipCliRunner;
 }): Promise<JSONReport> {
   const config = createKnipConfigForSourceAnalysis({

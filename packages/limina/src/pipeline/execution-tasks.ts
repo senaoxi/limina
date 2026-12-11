@@ -61,7 +61,7 @@ export function createBuiltinExecutionTask(options: {
     kind: 'task',
     label: getPipelineStepLabel(options.step),
     order: 0,
-    resources: getBuiltinTaskResources(options.step.name),
+    resources: getBuiltinTaskResources(options.step.name, options.config),
     run: async (context) => {
       const releaseProviders = shouldPinProviders
         ? context.preflight.retainActiveProviders()
