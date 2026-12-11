@@ -100,19 +100,31 @@ export function producerSemantics(graph: PreparedTsconfigGraph): string {
     .filter((unit) => isBuildCapablePreset(unit.primaryCheckerName))
     .toArray()
     .sort((a, b) => a.configPath.localeCompare(b.configPath));
+  const outgoing = Map.groupBy(
+    graph.dependencyEdges,
+    (edge) => edge.fromConfigPath,
+  );
+  const contexts = graph.dependencyAnalysis?.declarationContexts;
+  const decisions =
+    contexts === undefined
+      ? undefined
+      : Map.groupBy(contexts, (decision) => decision.consumerConfig);
   return nativeFingerprint(
     units.map((unit) => {
       const generated = graph.sourceToDts
         .get(unit.primaryCheckerName)
         ?.get(unit.configPath);
+      const declarations =
+        decisions === undefined
+          ? undefined
+          : (decisions.get(unit.configPath) ?? []);
       return {
         config: unit.configPath,
         checker: unit.primaryCheckerName,
         authority: unit.semanticAuthority,
         roots: unit.ownedFileNames,
-        declarations: graph.dependencyAnalysis?.declarationContexts
-          ?.filter((decision) => decision.consumerConfig === unit.configPath)
-          .map((decision) =>
+        declarations: declarations
+          ?.map((decision) =>
             nativeFingerprint({
               kind: decision.kind,
               file: decision.file.lexicalPath,
@@ -127,9 +139,7 @@ export function producerSemantics(graph: PreparedTsconfigGraph): string {
         configContent:
           generated === undefined ? null : graph.generatedFiles.get(generated),
         toolchain: unit.context.vueSemanticIdentity?.toolchain.paths,
-        outgoing: graph.dependencyEdges.filter(
-          (edge) => edge.fromConfigPath === unit.configPath,
-        ),
+        outgoing: outgoing.get(unit.configPath) ?? [],
       };
     }),
   );

@@ -10,10 +10,7 @@ import {
   materializationLedgerRelativePath,
   readMaterializationStateSnapshot,
 } from './materialization-state';
-import {
-  assertProducerBuildReceipt,
-  type ProducerBuildReceipt,
-} from './producer-receipt';
+import type { ProducerBuildReceipt } from './producer-receipt';
 import { createSvelteDeclarationBindings } from './svelte-consumer-view';
 import type { GeneratedGraphWriteContext } from './types';
 
@@ -50,15 +47,11 @@ function isMissingEntryError(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
 
-/**
-Declaration publication belongs to the producer phase, before consumer reads.
-*/
 export async function prepareProducerDeclarationMirrors(
   receipt: ProducerBuildReceipt,
   namespace: LiminaArtifactNamespace,
   projectRootDirectory: string,
 ): Promise<ReturnType<typeof createRevisionedArtifactPlan>> {
-  assertProducerBuildReceipt(receipt);
   const context: GeneratedGraphWriteContext = {
     rootDir: projectRootDirectory,
     changed: false,

@@ -105,6 +105,12 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
     expect(() => assertProducerBuildReceipt(reissued)).toThrow(
       /Producer declaration changed after build/u,
     );
+    await expect(preflight.prepareConsumerPhase(reissued)).rejects.toThrow(
+      /Producer declaration changed after build/u,
+    );
+    await expect(readFile(mirror!.mirrorFile)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
     await replace(outputFile, originalOutput);
     expect(() => assertProducerBuildReceipt(receipt)).not.toThrow();
     const generated = receipt.plan.sourceToDts
@@ -167,6 +173,9 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
     const originalBase = await readFile(fixture.path('base.json'));
     await writeFile(fixture.path('base'), originalBase);
     await preflight.prepareConsumerPhase(receipt);
+    expect(await readFile(mirror!.mirrorFile, 'utf8')).toBe(
+      receipt.declarations[0]!.content,
+    );
     await expect(preflight.ensureGeneratedGraph()).rejects.toThrow(
       /changes the frozen Source Config closure/u,
     );
