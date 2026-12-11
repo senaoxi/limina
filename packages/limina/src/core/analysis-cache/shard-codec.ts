@@ -5,6 +5,8 @@ import path from 'pathe';
 import type { FileDependencyFacts } from '../typescript-semantic/file-dependency-facts';
 import type {
   AnalysisInput,
+  AstroContextRecord,
+  DeclarationCandidateRecord,
   InputDependency,
   InputKind,
   ModuleProjectionRecord,
@@ -47,8 +49,10 @@ export const SHARD_PAYLOAD_GROUPS = [
   'projects',
   'contexts',
   'vueContexts',
+  'astroContexts',
   'sourceConfigs',
   'moduleProjections',
+  'declarationCandidates',
 ] as const;
 
 type GroupName = (typeof SHARD_PAYLOAD_GROUPS)[number];
@@ -947,8 +951,11 @@ function decodeResolutionRecord(
   }
   return {
     contextId: decoder.resolveString(value.contextId),
+    coverage: value.coverage,
+    dependencies: decoder.decodeDependencies(value.dependencies),
     file: decoder.resolvePath(value.file),
     request: value.request,
+    result,
     ...(value.targetOwners !== undefined && {
       targetOwners:
         value.targetOwners === null
@@ -959,9 +966,6 @@ function decodeResolutionRecord(
               )
             : value.targetOwners,
     }),
-    result,
-    dependencies: decoder.decodeDependencies(value.dependencies),
-    coverage: value.coverage,
   };
 }
 
@@ -1204,6 +1208,89 @@ function decodeSourceConfigRecord(
   return { authority: value.authority, projections };
 }
 
+function encodeAstroContextRecord(
+  value: unknown,
+  encoder: ShardEncoder,
+): unknown {
+  if (
+    !isPlainRecord(value) ||
+    typeof value.configPath !== 'string' ||
+    typeof value.identity !== 'string' ||
+    typeof value.data !== 'string' ||
+    typeof value.integrity !== 'string' ||
+    !Array.isArray(value.reads)
+  )
+    return encoder.canonicalize(value);
+  const record = value as unknown as AstroContextRecord;
+  return {
+    configPath: encoder.internPath(record.configPath),
+    identity: record.identity,
+    data: record.data,
+    reads: encodeDiscoveryList(record.reads, encoder),
+    integrity: record.integrity,
+  };
+}
+
+function decodeAstroContextRecord(
+  value: unknown,
+  decoder: ShardDecoder,
+): unknown {
+  if (!isPlainRecord(value) || typeof value.configPath !== 'number')
+    return value;
+  return {
+    configPath: decoder.resolvePath(value.configPath),
+    identity: value.identity,
+    data: value.data,
+    reads: decodeDiscoveryList(value.reads, decoder),
+    integrity: value.integrity,
+  };
+}
+
+function encodeDeclarationCandidateRecord(
+  value: unknown,
+  encoder: ShardEncoder,
+): unknown {
+  if (
+    !isPlainRecord(value) ||
+    typeof value.sourceConfig !== 'string' ||
+    typeof value.generatedConfig !== 'string' ||
+    typeof value.identity !== 'string' ||
+    typeof value.data !== 'string' ||
+    typeof value.integrity !== 'string' ||
+    !Array.isArray(value.reads)
+  )
+    return encoder.canonicalize(value);
+  const record = value as unknown as DeclarationCandidateRecord;
+  return {
+    sourceConfig: encoder.internPath(record.sourceConfig),
+    generatedConfig: encoder.internPath(record.generatedConfig),
+    identity: record.identity,
+    data: record.data,
+    reads: encodeDiscoveryList(record.reads, encoder),
+    integrity: record.integrity,
+  };
+}
+
+function decodeDeclarationCandidateRecord(
+  value: unknown,
+  decoder: ShardDecoder,
+): unknown {
+  if (
+    !isPlainRecord(value) ||
+    typeof value.sourceConfig !== 'number' ||
+    typeof value.generatedConfig !== 'number'
+  )
+    return value;
+  return {
+    sourceConfig: decoder.resolvePath(value.sourceConfig),
+    generatedConfig: decoder.resolvePath(value.generatedConfig),
+    identity: value.identity,
+    data: value.data,
+    reads: decodeDiscoveryList(value.reads, decoder),
+    integrity: value.integrity,
+  };
+}
+
 function encodeModuleProjectionRecord(
   value: unknown,
   encoder: ShardEncoder,
@@ -1347,6 +1434,14 @@ export function encodeShardPayload(
     groups.vueContexts = encoded;
   }
 
+  const astroEntries = sortedEntries(records.astroContexts);
+  if (astroEntries.length > 0) {
+    const encoded: Record<string, unknown> = {};
+    for (const [id, row] of astroEntries)
+      setOwnProperty(encoded, id, encodeAstroContextRecord(row, encoder));
+    groups.astroContexts = encoded;
+  }
+
   const sourceConfigEntries = sortedEntries(records.sourceConfigs);
   if (sourceConfigEntries.length > 0) {
     const encoded: Record<string, unknown> = {};
@@ -1361,6 +1456,20 @@ export function encodeShardPayload(
     for (const [id, row] of projectionEntries)
       setOwnProperty(encoded, id, encodeModuleProjectionRecord(row, encoder));
     groups.moduleProjections = encoded;
+  }
+
+  const declarationCandidateEntries = sortedEntries(
+    records.declarationCandidates,
+  );
+  if (declarationCandidateEntries.length > 0) {
+    const encoded: Record<string, unknown> = {};
+    for (const [id, row] of declarationCandidateEntries)
+      setOwnProperty(
+        encoded,
+        id,
+        encodeDeclarationCandidateRecord(row, encoder),
+      );
+    groups.declarationCandidates = encoded;
   }
 
   const nt = nativeTables.exportTables();
@@ -1423,8 +1532,10 @@ export function decodeShardPayload(
     projects: {},
     contexts: {},
     vueContexts: {},
+    astroContexts: {},
     sourceConfigs: {},
     moduleProjections: {},
+    declarationCandidates: {},
   };
 
   const contextReferences = new Map<string, DecodedNativeContextReference>();
@@ -1502,6 +1613,17 @@ export function decodeShardPayload(
       );
   }
 
+  if (payload.g.astroContexts !== undefined) {
+    if (!isPlainRecord(payload.g.astroContexts))
+      throw new Error('Invalid astroContexts group.');
+    for (const [id, raw] of Object.entries(payload.g.astroContexts))
+      setOwnProperty(
+        result.astroContexts,
+        id,
+        decodeAstroContextRecord(raw, decoder),
+      );
+  }
+
   if (payload.g.sourceConfigs !== undefined) {
     if (!isPlainRecord(payload.g.sourceConfigs))
       throw new Error('Invalid sourceConfigs group.');
@@ -1521,6 +1643,17 @@ export function decodeShardPayload(
         result.moduleProjections,
         id,
         decodeModuleProjectionRecord(raw, decoder),
+      );
+  }
+
+  if (payload.g.declarationCandidates !== undefined) {
+    if (!isPlainRecord(payload.g.declarationCandidates))
+      throw new Error('Invalid declarationCandidates group.');
+    for (const [id, raw] of Object.entries(payload.g.declarationCandidates))
+      setOwnProperty(
+        result.declarationCandidates,
+        id,
+        decodeDeclarationCandidateRecord(raw, decoder),
       );
   }
 

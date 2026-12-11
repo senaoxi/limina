@@ -18,6 +18,7 @@ export interface StoredSourceScopeSummary {
   readonly shardFiles: ReadonlySet<string>;
   readonly sourceConfigIds: readonly string[];
   readonly vueContextIds: readonly string[];
+  readonly astroContextIds: readonly string[];
   readonly block?: AnalysisBlockReference;
 }
 
@@ -130,6 +131,7 @@ export function summarizeStoredSourceScope(
     shardFiles: new Set(Object.keys(rows.files)),
     sourceConfigIds: Object.keys(rows.sourceConfigs),
     vueContextIds: Object.keys(rows.vueContexts),
+    astroContextIds: Object.keys(rows.astroContexts),
     block,
   };
 }

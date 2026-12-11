@@ -16,6 +16,7 @@ import {
   projectDeclarationClosure,
 } from '../typescript-semantic/declaration-closure';
 import { createImportRecordIdentity } from '../typescript-semantic/import-record';
+import type { AstroSemanticResolution } from './resolution-types';
 
 export interface AstroPreparedEntry {
   readonly preparation: FrameworkSemanticDependencyPreparation;
@@ -70,6 +71,19 @@ export interface AstroProgramReadsEntry {
   readonly reads: EpochInputs;
 }
 
+export interface AstroImportResolutionEntry {
+  readonly reads: EpochInputs;
+  readonly resolution: Extract<AstroSemanticResolution, { kind: 'resolved' }>;
+}
+
+export interface AstroProjectCacheSnapshot {
+  readonly bases: ReadonlyMap<string, AstroPreparedFileBase>;
+  readonly importResolutions: ReadonlyMap<string, AstroImportResolutionEntry>;
+  readonly programReads: AstroProgramReadsEntry | undefined;
+  readonly runtimeResolutions: ReadonlyMap<string, AstroRuntimeResolutionEntry>;
+  readonly supportSnapshot: AstroProjectSupportSnapshot | undefined;
+}
+
 export function astroRuntimeResolutionKey(record: ImportRecord): string {
   return JSON.stringify([
     normalizeAbsolutePath(record.filePath),
@@ -100,6 +114,10 @@ export class AstroSemanticCacheStore {
   readonly #runtimeResolutions = new Map<
     string,
     Map<string, AstroRuntimeResolutionEntry>
+  >();
+  readonly #importResolutions = new Map<
+    string,
+    Map<string, AstroImportResolutionEntry>
   >();
   readonly #programReads = new Map<string, AstroProgramReadsEntry>();
 
@@ -172,11 +190,37 @@ export class AstroSemanticCacheStore {
     this.#programReads.set(projectId, entry);
   }
 
+  getImportResolution(
+    projectId: string,
+    key: string,
+  ): AstroImportResolutionEntry | undefined {
+    return this.#importResolutions.get(projectId)?.get(key);
+  }
+
+  setImportResolution(
+    projectId: string,
+    key: string,
+    entry: AstroImportResolutionEntry,
+  ): void {
+    getOrCreateProjectMap(this.#importResolutions, projectId).set(key, entry);
+  }
+
+  getProjectSnapshot(projectId: string): AstroProjectCacheSnapshot {
+    return {
+      bases: this.#bases.get(projectId) ?? new Map(),
+      importResolutions: this.#importResolutions.get(projectId) ?? new Map(),
+      programReads: this.#programReads.get(projectId),
+      runtimeResolutions: this.#runtimeResolutions.get(projectId) ?? new Map(),
+      supportSnapshot: this.#supportSnapshots.get(projectId),
+    };
+  }
+
   clear(): void {
     this.#prepared.clear();
     this.#bases.clear();
     this.#supportSnapshots.clear();
     this.#runtimeResolutions.clear();
+    this.#importResolutions.clear();
     this.#programReads.clear();
   }
 }

@@ -1,6 +1,8 @@
 import { LiminaDependencyError } from '../../dependency-contract';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import type { FrameworkSemanticFailureStage } from '../framework-semantic/contracts';
 import type { ImportAnalysisMetricsRecorder } from '../import-analysis/types';
+import { astroRuntimeResolutionKey } from './cache';
 import type { AstroSemanticContextManager } from './context';
 import type { AstroSemanticCandidate } from './dependency';
 import { collectAstroSemanticCandidates } from './dependency';
@@ -140,24 +142,42 @@ function resolveCandidates(options: {
 export function resolveAstroSemanticImport(
   options: ResolveAstroSemanticImportOptions,
 ): AstroSemanticResolution {
+  const projectId = options.project.seed.id;
+  const key = astroRuntimeResolutionKey(options.importRecord);
+  options.manager.tryRestore(options.project);
+  const cached = options.manager.cache.getImportResolution(projectId, key);
+  if (cached !== undefined) {
+    cached.reads.publish();
+    return cached.resolution;
+  }
   const context = acquireContext(options);
   if (context.kind === 'unsupported') return context;
-  const dependency = collectAstroSemanticCandidates({
-    context: context.context,
-    importRecord: options.importRecord,
+  const reads = new EpochInputs();
+  const resolution = reads.collect(() => {
+    const dependency = collectAstroSemanticCandidates({
+      context: context.context,
+      importRecord: options.importRecord,
+    });
+    if (dependency.kind === 'unsupported') {
+      recordFailure({ metrics: options.metrics, stage: dependency.stage });
+      return dependency;
+    }
+    recordMetric({
+      count: dependency.candidates.length,
+      metrics: options.metrics,
+      name: 'astro-candidate-count',
+    });
+    return resolveCandidates({
+      candidates: dependency.candidates,
+      context: context.context,
+      metrics: options.metrics,
+    });
   });
-  if (dependency.kind === 'unsupported') {
-    recordFailure({ metrics: options.metrics, stage: dependency.stage });
-    return dependency;
+  if (resolution.kind === 'resolved') {
+    options.manager.cache.setImportResolution(projectId, key, {
+      reads,
+      resolution,
+    });
   }
-  recordMetric({
-    count: dependency.candidates.length,
-    metrics: options.metrics,
-    name: 'astro-candidate-count',
-  });
-  return resolveCandidates({
-    candidates: dependency.candidates,
-    context: context.context,
-    metrics: options.metrics,
-  });
+  return resolution;
 }

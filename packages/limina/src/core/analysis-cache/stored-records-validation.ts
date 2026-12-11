@@ -1119,6 +1119,35 @@ function isValidModuleProjectionRecord(value: unknown): boolean {
   return true;
 }
 
+function isValidAstroContextRecord(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    Object.keys(value).length === 5 &&
+    typeof value.configPath === 'string' &&
+    typeof value.identity === 'string' &&
+    typeof value.data === 'string' &&
+    typeof value.integrity === 'string' &&
+    Array.isArray(value.reads) &&
+    value.reads.length > 0 &&
+    value.reads.every((entry) => isValidDiscoveryRecord(entry))
+  );
+}
+
+function isValidDeclarationCandidateRecord(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    Object.keys(value).length === 6 &&
+    typeof value.sourceConfig === 'string' &&
+    typeof value.generatedConfig === 'string' &&
+    typeof value.identity === 'string' &&
+    typeof value.data === 'string' &&
+    typeof value.integrity === 'string' &&
+    Array.isArray(value.reads) &&
+    value.reads.length > 0 &&
+    value.reads.every((entry) => isValidDiscoveryRecord(entry))
+  );
+}
+
 function parseGroupWithFastPath(
   group: unknown,
   isValid: (entry: unknown) => boolean,
@@ -1180,13 +1209,23 @@ function parseGroupWithFastPath(
 export function tryFastParseStoredSnapshotRecords(
   value: unknown,
   schemas: {
+    readonly astroContext: z.ZodType<unknown>;
     readonly context: z.ZodType<unknown>;
+    readonly declarationCandidate: z.ZodType<unknown>;
     readonly sourceConfig: z.ZodType<unknown>;
     readonly moduleProjection: z.ZodType<unknown>;
   },
 ): SnapshotRecordGroups | undefined {
-  if (!isPlainRecord(value) || Object.keys(value).length !== 10)
-    return undefined;
+  if (!isPlainRecord(value)) return undefined;
+  const keyCount = Object.keys(value).length;
+  const hasAstroContexts = Object.hasOwn(value, 'astroContexts');
+  const hasDeclarationCandidates = Object.hasOwn(
+    value,
+    'declarationCandidates',
+  );
+  const expectedKeyCount =
+    10 + (hasAstroContexts ? 1 : 0) + (hasDeclarationCandidates ? 1 : 0);
+  if (keyCount !== expectedKeyCount) return undefined;
   const contexts = parseGroupWithFastPath(
     value.contexts,
     isValidContextRecord,
@@ -1209,6 +1248,14 @@ export function tryFastParseStoredSnapshotRecords(
     )
   )
     return undefined;
+  const astroContexts = hasAstroContexts
+    ? parseGroupWithFastPath(
+        value.astroContexts,
+        isValidAstroContextRecord,
+        schemas.astroContext,
+      )
+    : {};
+  if (astroContexts === undefined) return undefined;
   const sourceConfigs = parseGroupWithFastPath(
     value.sourceConfigs,
     isValidSourceConfigRecord,
@@ -1221,6 +1268,14 @@ export function tryFastParseStoredSnapshotRecords(
     schemas.moduleProjection,
   );
   if (moduleProjections === undefined) return undefined;
+  const declarationCandidates = hasDeclarationCandidates
+    ? parseGroupWithFastPath(
+        value.declarationCandidates,
+        isValidDeclarationCandidateRecord,
+        schemas.declarationCandidate,
+      )
+    : {};
+  if (declarationCandidates === undefined) return undefined;
   return {
     inputs: value.inputs,
     files: value.files,
@@ -1230,7 +1285,9 @@ export function tryFastParseStoredSnapshotRecords(
     projects: value.projects,
     contexts,
     vueContexts: value.vueContexts,
+    astroContexts,
     sourceConfigs,
     moduleProjections,
+    declarationCandidates,
   } as unknown as SnapshotRecordGroups;
 }

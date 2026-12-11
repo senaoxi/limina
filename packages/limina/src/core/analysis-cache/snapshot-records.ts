@@ -67,8 +67,10 @@ export function emptySnapshot(
     files: {},
     contexts: {},
     vueContexts: {},
+    astroContexts: {},
     sourceConfigs: {},
     moduleProjections: {},
+    declarationCandidates: {},
   };
 }
 

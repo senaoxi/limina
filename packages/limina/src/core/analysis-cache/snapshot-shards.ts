@@ -96,9 +96,14 @@ const SRC_GROUPS = [
   'importers',
   'queries',
   'vueContexts',
+  'astroContexts',
   'sourceConfigs',
 ] as const;
-const PROJ_GROUPS = ['moduleProjections', 'runtimeQueries'] as const;
+const PROJ_GROUPS = [
+  'moduleProjections',
+  'declarationCandidates',
+  'runtimeQueries',
+] as const;
 
 export function analysisBlockDigest(bytes: string | Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -113,8 +118,10 @@ export function emptyRecords(): Records {
     projects: {},
     contexts: {},
     vueContexts: {},
+    astroContexts: {},
     sourceConfigs: {},
     moduleProjections: {},
+    declarationCandidates: {},
   };
 }
 
@@ -265,8 +272,11 @@ function scopeReaders(
     contexts: (id) => contextScope(snapshot, id),
     projects: (id) => contextScope(snapshot, id),
     vueContexts: (id) => snapshot.vueContexts[id]!.project.configPath,
+    astroContexts: (id) => snapshot.astroContexts[id]?.configPath ?? id,
     sourceConfigs: (id) => id,
     moduleProjections: (id) => snapshot.moduleProjections[id]!.sourceConfig,
+    declarationCandidates: (id) =>
+      snapshot.declarationCandidates[id]?.sourceConfig ?? id,
     queries: (id) => contextScope(snapshot, snapshot.queries[id]!.contextId),
     runtimeQueries: (id) => snapshot.runtimeQueries[id]!.contextId,
     importers: (id) =>
@@ -288,13 +298,14 @@ function partition(snapshot: AnalysisSnapshot): Map<string | null, Records> {
   const blocks = new Map<string | null, Records>([[null, emptyRecords()]]);
   const readers = scopeReaders(snapshot);
   for (const group of snapshotGroups) {
-    const ids = Object.keys(snapshot[group]).sort(compareCodeUnits);
+    const table = snapshot[group] ?? {};
+    const ids = Object.keys(table).sort(compareCodeUnits);
     for (const id of ids) {
       const target: Record<string, unknown> = blockRecords(
         blocks,
         readers[group](id),
       )[group];
-      target[id] = snapshot[group][id];
+      target[id] = table[id];
     }
   }
   return blocks;
