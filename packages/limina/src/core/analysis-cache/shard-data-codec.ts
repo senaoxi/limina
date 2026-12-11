@@ -152,11 +152,16 @@ const NULL_NODE = ownTableRecord(['null'] as const);
 const TRUE_NODE = ownTableRecord(['boolean', true] as const);
 const FALSE_NODE = ownTableRecord(['boolean', false] as const);
 
+const MAX_ENTRY_KEYS = 128;
+const MAX_ENTRIES_PER_KEY = 128;
+type ObjectEntry = readonly [string, unknown];
+
 export class DataNodeTableReader {
   readonly #paths: ShardPathResolver;
   readonly #stringNodes = new Map<string, DataNode>();
   readonly #numberNodes = new Map<number, DataNode>();
   readonly #nodes: unknown[] = [];
+  readonly #entries = new Map<string, Map<object, ObjectEntry>>();
 
   constructor(entries: unknown, paths: ShardPathResolver) {
     this.#paths = paths;
@@ -183,6 +188,21 @@ export class DataNodeTableReader {
       this.#numberNodes.set(value, node);
     }
     return node;
+  }
+
+  #objectEntry(key: string, node: unknown): ObjectEntry {
+    if (!Array.isArray(node)) return ownTableRecord([key, node] as const);
+    const entries = this.#entries.get(key);
+    const prior = entries?.get(node);
+    if (prior !== undefined) return prior;
+
+    const entry = ownTableRecord([key, node] as const);
+    if (entries !== undefined) {
+      if (entries.size < MAX_ENTRIES_PER_KEY) entries.set(node, entry);
+    } else if (this.#entries.size < MAX_ENTRY_KEYS) {
+      this.#entries.set(key, new Map([[node, entry]]));
+    }
+    return entry;
   }
 
   #decodeArray(value: unknown[]): unknown {
@@ -255,7 +275,7 @@ export class DataNodeTableReader {
       const entries: unknown[] = [];
       for (const key in value) {
         if (Object.hasOwn(value, key)) {
-          entries.push(ownTableRecord([key, this.decode(value[key])]));
+          entries.push(this.#objectEntry(key, this.decode(value[key])));
         }
       }
       return ownTableRecord(['object', ownTableRecord(entries)]);
