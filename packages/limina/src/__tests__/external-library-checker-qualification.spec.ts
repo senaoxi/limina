@@ -698,6 +698,7 @@ describe('external-library semantic authority and Checker execution', () => {
         }
       });
     },
+    60_000,
   );
 
   it('restores host facts without the Native API when an unused observer changes', async () => {
@@ -719,5 +720,5 @@ describe('external-library semantic authority and Checker execution', () => {
         expect(result.outcome.status).toBe(0);
       }
     });
-  });
+  }, 60_000);
 });

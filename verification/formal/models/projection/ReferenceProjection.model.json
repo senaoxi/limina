@@ -70,7 +70,7 @@
   "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files. Run external-library-checker-qualification.spec.ts for physical governed targets reached through node_modules or an escaping path and their generated references and cycle diagnostics.",
   "driftReview": {
     "baseline": "0d634bf0aadff8fdc4edeea6ad2bce181dc7487e",
-    "sourceHash": "fafff38110cf6b67d38a549710f822144a7b9218f127649a3728575d41c06eb9",
+    "sourceHash": "7b4b88e05cee58441af6a5d9b541131e7980f4c6057b9c5d5c976e549e877af4",
     "modelHash": "fb529d0545c965a5ed9c82ae9df4ec8695e076430625fe99fab18e3f5e7c6283"
   }
 }

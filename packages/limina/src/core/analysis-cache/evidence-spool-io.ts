@@ -239,18 +239,169 @@ export function hashFile(descriptor: number, byteLength: number): string {
   return hash.digest('hex');
 }
 
-function removeLeaseHolder(slot: string, ownerFile?: string): void {
+const leaseWaitTimeoutMs = 5000;
+const leaseStagingCleanupTimeoutMs = 500;
+const leaseRetryDelayMs = 10;
+
+type LeaseDirectoryState =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'present'; readonly identity: string }
+  | { readonly kind: 'retryable'; readonly error: unknown };
+
+function isRetryableLeaseError(error: unknown): boolean {
+  return hasCode(error, 'EACCES', 'EPERM', 'EBUSY');
+}
+
+function inspectLeaseDirectory(directory: string): LeaseDirectoryState {
+  try {
+    return {
+      kind: 'present',
+      identity: physicalIdentity(lstatSync(directory, { bigint: true })),
+    };
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return { kind: 'missing' };
+    if (isRetryableLeaseError(error)) return { kind: 'retryable', error };
+    throw error;
+  }
+}
+
+function checkLeaseDirectoryOwnership(
+  directory: string,
+  expectedIdentity: string,
+): { readonly isGoneOrReplaced: boolean; readonly retryError?: unknown } {
+  const state = inspectLeaseDirectory(directory);
+  if (state.kind === 'missing') return { isGoneOrReplaced: true };
+  return state.kind === 'present'
+    ? { isGoneOrReplaced: state.identity !== expectedIdentity }
+    : { isGoneOrReplaced: false, retryError: state.error };
+}
+
+function hasForeignLeaseEntry(directory: string, ownerFile: string): boolean {
+  try {
+    return readdirSync(directory).some((file) => file !== ownerFile);
+  } catch (error) {
+    if (hasCode(error, 'ENOENT') || isRetryableLeaseError(error)) return false;
+    throw error;
+  }
+}
+
+function removeRetiredLeaseHolder(slot: string, ownerFile?: string): unknown {
   if (ownerFile !== undefined) {
     try {
       unlinkSync(path.join(slot, ownerFile));
     } catch (error) {
+      if (isRetryableLeaseError(error)) return error;
       if (!hasCode(error, 'ENOENT')) throw error;
     }
   }
   try {
     rmdirSync(slot);
+    return undefined;
   } catch (error) {
-    if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
+    if (hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) return undefined;
+    if (isRetryableLeaseError(error)) return error;
+    throw error;
+  }
+}
+
+function waitForOwnedLeaseDirectory(
+  directory: string,
+  expectedIdentity: string,
+  deadline: number,
+): 'proceed' | 'done' | 'retry' {
+  const ownership = checkLeaseDirectoryOwnership(directory, expectedIdentity);
+  if (ownership.isGoneOrReplaced) return 'done';
+  if (ownership.retryError === undefined) return 'proceed';
+  if (performance.now() >= deadline) throw ownership.retryError;
+  Atomics.wait(waitSlot, 0, 0, leaseRetryDelayMs);
+  return 'retry';
+}
+
+function unlinkOwnedLeaseFile(
+  directory: string,
+  ownerFile: string,
+  expectedIdentity: string,
+  deadline: number,
+): 'remove-directory' | 'done' {
+  const file = path.join(directory, ownerFile);
+  for (let attempt = 0; ; attempt += 1) {
+    if (attempt > 0) {
+      const state = waitForOwnedLeaseDirectory(
+        directory,
+        expectedIdentity,
+        deadline,
+      );
+      if (state === 'done') return 'done';
+      if (state === 'retry') continue;
+    }
+    try {
+      unlinkSync(file);
+      return 'remove-directory';
+    } catch (error) {
+      if (hasCode(error, 'ENOENT')) return 'remove-directory';
+      if (!isRetryableLeaseError(error)) throw error;
+      if (
+        checkLeaseDirectoryOwnership(directory, expectedIdentity)
+          .isGoneOrReplaced
+      )
+        return 'done';
+      if (performance.now() >= deadline) throw error;
+      Atomics.wait(waitSlot, 0, 0, leaseRetryDelayMs);
+    }
+  }
+}
+
+function releaseLeaseHolder(
+  directory: string,
+  ownerFile: string,
+  expectedIdentity: string,
+  timeoutMs = leaseWaitTimeoutMs,
+): void {
+  const deadline = performance.now() + timeoutMs;
+  if (
+    unlinkOwnedLeaseFile(directory, ownerFile, expectedIdentity, deadline) ===
+    'done'
+  )
+    return;
+  for (let attempt = 0; ; attempt += 1) {
+    if (attempt > 0) {
+      const state = waitForOwnedLeaseDirectory(
+        directory,
+        expectedIdentity,
+        deadline,
+      );
+      if (state === 'done') return;
+      if (state === 'retry') continue;
+    }
+    try {
+      rmdirSync(directory);
+      return;
+    } catch (error) {
+      if (hasCode(error, 'ENOENT')) return;
+      if (hasCode(error, 'ENOTEMPTY', 'EEXIST')) {
+        const ownership = checkLeaseDirectoryOwnership(
+          directory,
+          expectedIdentity,
+        );
+        if (
+          ownership.isGoneOrReplaced ||
+          (ownership.retryError === undefined &&
+            hasForeignLeaseEntry(directory, ownerFile)) ||
+          performance.now() >= deadline
+        )
+          return;
+        Atomics.wait(waitSlot, 0, 0, leaseRetryDelayMs);
+        continue;
+      }
+      if (!isRetryableLeaseError(error)) throw error;
+      if (
+        checkLeaseDirectoryOwnership(directory, expectedIdentity)
+          .isGoneOrReplaced
+      )
+        return;
+      if (performance.now() >= deadline) throw error;
+      Atomics.wait(waitSlot, 0, 0, leaseRetryDelayMs);
+    }
   }
 }
 
@@ -300,22 +451,29 @@ export function withSpoolWriter<T>(scope: SpoolDomain, use: () => T): T {
       JSON.stringify(owner),
       privateFileOptions,
     );
-    const deadline = performance.now() + 5000;
-    let ambiguousRenameError: unknown;
+    const deadline = performance.now() + leaseWaitTimeoutMs;
+    let ambiguousError: unknown;
     do {
       const retired = retiredWriterFile(scope, slot);
-      if (retired !== undefined) removeLeaseHolder(slot, retired ?? undefined);
+      if (retired !== undefined) {
+        // Windows can report EPERM/EBUSY when retiring an empty or dead slot
+        // concurrently with its releaser or another contender.
+        const retryError = removeRetiredLeaseHolder(slot, retired ?? undefined);
+        if (retryError !== undefined) {
+          ambiguousError = retryError;
+          Atomics.wait(waitSlot, 0, 0, leaseRetryDelayMs);
+          continue;
+        }
+      }
       try {
         renameSync(stage, slot);
       } catch (error) {
         // Windows can report EPERM for a competing writer that has already
         // released the slot by the time we can inspect it.
-        if (hasCode(error, 'ENOTEMPTY', 'EEXIST'))
-          ambiguousRenameError = undefined;
-        else if (hasCode(error, 'EACCES', 'EPERM', 'EBUSY'))
-          ambiguousRenameError = error;
+        if (hasCode(error, 'ENOTEMPTY', 'EEXIST')) ambiguousError = undefined;
+        else if (isRetryableLeaseError(error)) ambiguousError = error;
         else throw error;
-        Atomics.wait(waitSlot, 0, 0, 10);
+        Atomics.wait(waitSlot, 0, 0, leaseRetryDelayMs);
         continue;
       }
       isPublished = true;
@@ -327,10 +485,23 @@ export function withSpoolWriter<T>(scope: SpoolDomain, use: () => T): T {
       return use();
     } while (performance.now() < deadline);
     throw (
-      ambiguousRenameError ??
+      ambiguousError ??
       new Error('Timed out acquiring the private evidence writer.')
     );
   } finally {
-    removeLeaseHolder(isPublished ? slot : stage, ownerFile);
+    if (isPublished) {
+      releaseLeaseHolder(slot, ownerFile, writerIdentity);
+    } else {
+      try {
+        releaseLeaseHolder(
+          stage,
+          ownerFile,
+          writerIdentity,
+          leaseStagingCleanupTimeoutMs,
+        );
+      } catch {
+        // Acquisition already failed; keep its error if staging cleanup fails.
+      }
+    }
   }
 }

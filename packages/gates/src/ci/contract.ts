@@ -92,7 +92,7 @@ export function tuples(rollingNode: string): Tuple[] {
     key: platform + '-' + node,
     os: {
       linux: 'ubuntu-latest',
-      darwin: 'macos-latest',
+      darwin: 'macos-15',
       win32: 'windows-latest',
     }[platform],
     platform,
@@ -105,8 +105,7 @@ export function tuples(rollingNode: string): Tuple[] {
     make('linux', rollingNode),
     make('darwin', fixedNode),
     make('win32', fixedNode),
-    // Spread macOS jobs across images while keeping the same build/smoke tuple.
-    { ...make('darwin', '24.15.0'), os: 'macos-15' },
+    make('darwin', '24.15.0'),
     make('win32', '24.15.0'),
   ];
   return new Map(values.map((tuple) => [tuple.key, tuple])).values().toArray();

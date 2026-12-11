@@ -303,43 +303,51 @@ describe('paired publication contract', () => {
   });
 });
 
-it('rejects leaked product dependencies, mismatched embedded sources and missing workers before publication', async () => {
-  const root = await mkdtemp(
-    path.join(tmpdir(), 'limina-publication-contract-'),
-  );
+async function createPublicationWorkspace(root: string, version: string) {
   const put = async (file: string, value: unknown) => {
     const target = path.join(root, file);
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, `${JSON.stringify(value, null, 2)}\n`);
   };
+  await put('package.json', { private: true, type: 'module' });
+  installGatesFixture(root);
+  for (const [directory, name] of [
+    ['limina', 'limina'],
+    ['migrate', 'limina-migrate'],
+  ]) {
+    const manifest = { name, version, publishConfig: { access: 'public' } };
+    await put(`packages/${directory}/package.json`, manifest);
+    await put(`packages/${directory}/dist/package.json`, manifest);
+  }
+  const build = {
+    formatVersion: 1,
+    coreVersion: version,
+    migrateVersion: version,
+  };
+  const buildFile = 'packages/migrate/dist/migration-build.json';
+  await put(buildFile, build);
+  for (const resource of [
+    'cli.js',
+    'bin/limina-migrate.js',
+    'migration-verify-process.js',
+    'flow-renderer-process.js',
+    'LICENSE.md',
+  ])
+    await put(`packages/migrate/dist/${resource}`, 'fixture');
+  return { put, buildFile, build };
+}
+
+it('rejects leaked product dependencies, mismatched embedded sources and missing workers before publication', async () => {
+  const root = await mkdtemp(
+    path.join(tmpdir(), 'limina-publication-contract-'),
+  );
   try {
-    await put('package.json', { private: true, type: 'module' });
-    installGatesFixture(root);
-    const scripts = path.join(root, 'packages/gates/src/release');
     const version = '1.2.0';
-    for (const [directory, name] of [
-      ['limina', 'limina'],
-      ['migrate', 'limina-migrate'],
-    ]) {
-      const manifest = { name, version, publishConfig: { access: 'public' } };
-      await put(`packages/${directory}/package.json`, manifest);
-      await put(`packages/${directory}/dist/package.json`, manifest);
-    }
-    const build = {
-      formatVersion: 1,
-      coreVersion: version,
-      migrateVersion: version,
-    };
-    const buildFile = 'packages/migrate/dist/migration-build.json';
-    await put(buildFile, build);
-    for (const resource of [
-      'cli.js',
-      'bin/limina-migrate.js',
-      'migration-verify-process.js',
-      'flow-renderer-process.js',
-      'LICENSE.md',
-    ])
-      await put(`packages/migrate/dist/${resource}`, 'fixture');
+    const { put, buildFile, build } = await createPublicationWorkspace(
+      root,
+      version,
+    );
+    const scripts = path.join(root, 'packages/gates/src/release');
     const publication = (await import(
       pathToFileURL(path.join(scripts, 'publication.ts')).href
     )) as typeof import('@limina/gates/release/publication');
@@ -539,20 +547,36 @@ async function createPublicationFixture(
       copy.versions[version]!.dist.integrity = 'sha512-invalid';
     reply(200, isTagRequest ? copy['dist-tags'] : copy);
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
   const directory = await mkdtemp(path.join(tmpdir(), 'limina-publication-'));
-  const registry = `http://127.0.0.1:${address.port}`;
+  const close = async () => {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    await rm(directory, { recursive: true, force: true });
+  };
   const userconfig = path.join(directory, 'npmrc');
-  await writeFile(
-    userconfig,
-    `//127.0.0.1:${address.port}/:_authToken=fixture-token\n`,
-  );
+  let registry: string;
+  try {
+    // The registry cases need valid tarballs and stable integrity across runs.
+    await createPublicationWorkspace(directory, version);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    registry = `http://127.0.0.1:${address.port}`;
+    await writeFile(
+      userconfig,
+      `//127.0.0.1:${address.port}/:_authToken=fixture-token\n`,
+    );
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  const scripts = path.join(directory, 'packages/gates/src/release');
   const source = `
-    import { publishReleaseGroup } from ${JSON.stringify(new URL('../../packages/gates/src/release/publication.ts', import.meta.url).href)};
-    import { discoverReleasePackages } from ${JSON.stringify(new URL('../../packages/gates/src/release/shared.ts', import.meta.url).href)};
+    import { publishReleaseGroup } from ${JSON.stringify(pathToFileURL(path.join(scripts, 'publication.ts')).href)};
+    import { discoverReleasePackages } from ${JSON.stringify(pathToFileURL(path.join(scripts, 'shared.ts')).href)};
     const plans = discoverReleasePackages().map(config => ({ config, currentVersion: config.manifest.version, newVersion: config.manifest.version, gitTag: 'limina/v' + config.manifest.version, npmTag: ${JSON.stringify(npmTag)} }));
     publishReleaseGroup(plans, { registry: ${JSON.stringify(registry)}, provenance: false, evidenceDirectory: ${JSON.stringify(path.join(directory, 'evidence'))}, ...${JSON.stringify(timeouts)} });
   `;
@@ -581,6 +605,7 @@ async function createPublicationFixture(
           `,
       ],
       {
+        cwd: directory,
         timeout: 45_000,
         env: {
           ...process.env,
@@ -622,11 +647,7 @@ async function createPublicationFixture(
     },
     run,
     readEvidence,
-    async close() {
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
-    },
+    close,
   };
 }
 

@@ -2,8 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { invariant, positiveInteger, requiredEnvironment } from './io.ts';
 import type { ApiArtifact, ApiJob, ApiRun } from './types.ts';
+
+class PaginationDriftError extends Error {}
 
 /**
 Read-only, deadline-bounded access. Never send credentials to artifact redirects.
@@ -25,6 +28,47 @@ export class GitHub {
     this.token = requiredEnvironment('GH_TOKEN');
     this.api = process.env.GITHUB_API_URL || 'https://api.github.com';
     invariant(this.api === 'https://api.github.com', 'Unsupported API origin');
+  }
+  private async collectPages<T>(
+    suffix: string,
+    key: string,
+    maximum: number,
+    fetched: string[],
+  ): Promise<T[]> {
+    const result: T[] = [];
+    let expectedCount: number | undefined;
+    for (let page = 1; ; page++) {
+      const pageSuffix =
+        suffix +
+        (suffix.includes('?') ? '&' : '?') +
+        'per_page=100&page=' +
+        page;
+      fetched.push(pageSuffix);
+      const data = await this.get<Record<string, unknown>>(pageSuffix);
+      invariant(
+        Number.isSafeInteger(data.total_count) &&
+          Number(data.total_count) < maximum,
+        'Incomplete API history or pagination limit',
+      );
+      expectedCount ??= Number(data.total_count);
+      if (expectedCount !== data.total_count)
+        throw new PaginationDriftError(
+          'API pagination changed during traversal',
+        );
+      const items = data[key];
+      invariant(Array.isArray(items), 'Invalid paginated response');
+      result.push(...(items as T[]));
+      invariant(result.length <= maximum, 'API record budget exceeded');
+      if (result.length > expectedCount)
+        throw new PaginationDriftError('Overlapping API pages');
+      if (result.length === expectedCount) break;
+      if (items.length === 0)
+        throw new PaginationDriftError('Truncated API page');
+    }
+    const ids = result.map((item) => (item as { id: unknown }).id);
+    if (new Set(ids).size !== ids.length)
+      throw new PaginationDriftError('Duplicate API records');
+    return result;
   }
   remaining(): number {
     const remaining = this.deadline - Date.now();
@@ -67,36 +111,21 @@ export class GitHub {
     return this.cache.get(suffix) as T;
   }
   async pages<T>(suffix: string, key: string, maximum = 1000): Promise<T[]> {
-    const result: T[] = [];
-    let expectedCount: number | undefined;
-    for (let page = 1; ; page++) {
-      const data = await this.get<Record<string, unknown>>(
-        suffix +
-          (suffix.includes('?') ? '&' : '?') +
-          'per_page=100&page=' +
-          page,
-      );
-      invariant(
-        Number.isSafeInteger(data.total_count) &&
-          Number(data.total_count) < maximum,
-        'Incomplete API history or pagination limit',
-      );
-      expectedCount ??= Number(data.total_count);
-      invariant(
-        expectedCount === data.total_count,
-        'API pagination changed during traversal',
-      );
-      const items = data[key];
-      invariant(Array.isArray(items), 'Invalid paginated response');
-      result.push(...(items as T[]));
-      invariant(result.length <= maximum, 'API record budget exceeded');
-      invariant(result.length <= expectedCount, 'Overlapping API pages');
-      if (result.length === expectedCount) break;
-      invariant(items.length > 0, 'Truncated API page');
+    const maxAttempts = 5;
+    const baseDelayMs = 150;
+    for (let attempt = 1; ; attempt++) {
+      const fetched: string[] = [];
+      try {
+        return await this.collectPages<T>(suffix, key, maximum, fetched);
+      } catch (error) {
+        for (const pageSuffix of fetched) this.cache.delete(pageSuffix);
+        if (!(error instanceof PaginationDriftError) || attempt >= maxAttempts)
+          throw error;
+        const waitMs = baseDelayMs * 2 ** (attempt - 1);
+        if (this.remaining() <= waitMs) throw error;
+        await delay(waitMs);
+      }
     }
-    const ids = result.map((item) => (item as { id: unknown }).id);
-    invariant(new Set(ids).size === ids.length, 'Duplicate API records');
-    return result;
   }
   async runs(query: Record<string, string>): Promise<ApiRun[]> {
     const runs = await this.pages<ApiRun>(
