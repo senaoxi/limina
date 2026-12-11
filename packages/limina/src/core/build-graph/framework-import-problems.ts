@@ -132,34 +132,29 @@ export function reportUnresolvedFrameworkImport(options: {
   addUnresolvedFrameworkImportProblem(options);
 }
 
-interface ContributionOptions {
-  context: ReferenceImportContext;
-  frameworkFiles: ReadonlySet<string>;
-  project: SourceProject;
-  projectDependency: ReferenceDependency;
+export function createFrameworkContributionFilter(
+  context: ReferenceImportContext,
+  frameworkFiles: ReadonlySet<string>,
+  project: SourceProject,
+): (dependency: ReferenceDependency) => boolean {
+  let rootKeys: Set<string> | undefined;
+  return (dependency) => {
+    const fileName = dependency.importRecord.filePath;
+    if (frameworkFiles.has(fileName)) return true;
+    rootKeys ??= new Set(project.fileNames.map(compilerFileKey));
+    return (
+      !rootKeys.has(compilerFileKey(fileName)) &&
+      isGovernedSupportTarget(context, dependency.resolvedFilePath)
+    );
+  };
 }
-export function isFrameworkContribution(options: ContributionOptions): boolean {
-  const fileName = options.projectDependency.importRecord.filePath;
-  return (
-    options.frameworkFiles.has(fileName) ||
-    isSupportContribution(options, fileName)
-  );
-}
-function isSupportContribution(
-  options: ContributionOptions,
-  fileName: string,
+function isGovernedSupportTarget(
+  context: ReferenceImportContext,
+  target: string,
 ): boolean {
-  const key = compilerFileKey(fileName);
   return (
-    options.project.fileNames.every((root) => compilerFileKey(root) !== key) &&
-    isGovernedSupportTarget(options)
-  );
-}
-function isGovernedSupportTarget(options: ContributionOptions): boolean {
-  const target = options.projectDependency.resolvedFilePath;
-  return (
-    options.context.workspaceSourceBoundary.has(target) ||
-    isLocalSupportTarget(options.context, target)
+    context.workspaceSourceBoundary.has(target) ||
+    isLocalSupportTarget(context, target)
   );
 }
 function isLocalSupportTarget(
