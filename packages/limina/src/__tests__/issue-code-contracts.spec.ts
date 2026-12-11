@@ -10,15 +10,15 @@ import {
   listLiminaCheckIssueRuleMetadata,
 } from '../check-reporting/codes';
 import {
-  LIMINA_CHECK_ISSUE_DETECTOR_COVERAGE,
-  LIMINA_DETECTOR_SCENARIO_COVERAGE,
-} from '../check-reporting/detector-coverage';
-import {
   LIMINA_CHECK_TASK_NAMES,
   type LiminaCheckTaskName,
 } from '../check-reporting/snapshot';
 import { createLiminaCheckIssue } from '../check-reporting/structured';
 import { normalizeSlashes } from '../utils/path';
+import {
+  LIMINA_CHECK_ISSUE_DETECTOR_COVERAGE,
+  LIMINA_DETECTOR_SCENARIO_COVERAGE,
+} from './helpers/detector-coverage';
 
 const WORKSPACE_ROOT = path.resolve(import.meta.dirname, '../../../..');
 
@@ -239,7 +239,6 @@ describe('Limina issue code contracts', () => {
           !filePath.includes('__tests__') &&
           ![
             'check-reporting/codes.ts',
-            'check-reporting/detector-coverage.ts',
             'check-reporting/issue-code-values.ts',
           ].includes(filePath),
       )

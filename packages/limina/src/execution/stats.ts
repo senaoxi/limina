@@ -1,4 +1,10 @@
-import type { LiminaCheckRunCheckItemSummary } from '../check-reporting/snapshot';
+import type {
+  ExecutionPhaseItemSnapshot,
+  LiminaCheckItemUnit,
+  LiminaCheckRunCheckItemSummary,
+  LiminaCheckRunPhaseStatus,
+  ValidationCheckItemSnapshot,
+} from '../check-reporting/snapshot';
 import {
   startTaskProgressTiming,
   type TaskProgressItem,
@@ -11,6 +17,11 @@ export interface CreateCheckItemStatsOptions {
   name: string;
   passed?: number;
   total: number;
+  unit?: LiminaCheckItemUnit;
+}
+
+export interface RecordCheckItemOptions {
+  unit?: LiminaCheckItemUnit;
 }
 
 export interface CheckCounter {
@@ -37,8 +48,9 @@ export interface CheckItemAccumulator {
   failActive(error: unknown): never;
   getItems(): LiminaCheckRunCheckItemSummary[];
   observe<T>(name: string, operation: () => Promise<T>): Promise<T>;
-  record(name: string): void;
-  skip(name: string, message?: string): void;
+  record(name: string, options?: RecordCheckItemOptions): void;
+  recordPhase(phase: ExecutionPhaseItemSnapshot): void;
+  skip(name: string, message?: string, options?: RecordCheckItemOptions): void;
   start(name: string): void;
 }
 
@@ -87,7 +99,7 @@ function hasPassed(total: number, issues: number, passed: number): boolean {
 
 export function createCheckItemStats(
   options: CreateCheckItemStatsOptions,
-): LiminaCheckRunCheckItemSummary {
+): ValidationCheckItemSnapshot {
   const total = Math.max(0, options.total);
   const issues = Math.max(0, options.issues ?? 0);
   const passed = resolvePassedCount({
@@ -104,13 +116,15 @@ export function createCheckItemStats(
     itemKind: 'check',
     name: options.name,
     status: hasPassed(total, issues, passed) ? 'passed' : 'failed',
+    ...(options.unit !== undefined && { unit: options.unit }),
   };
 }
 
 export function createSkippedCheckItemStats(options: {
   durationMs?: number;
   name: string;
-}): LiminaCheckRunCheckItemSummary {
+  unit?: LiminaCheckItemUnit;
+}): ValidationCheckItemSnapshot {
   return {
     checksPassed: 0,
     checksTotal: 0,
@@ -119,6 +133,22 @@ export function createSkippedCheckItemStats(options: {
     itemKind: 'check',
     name: options.name,
     status: 'skipped',
+    ...(options.unit !== undefined && { unit: options.unit }),
+  };
+}
+
+export function createPhaseItemStats(options: {
+  durationMs?: number;
+  name: string;
+  status?: LiminaCheckRunPhaseStatus;
+}): ExecutionPhaseItemSnapshot {
+  return {
+    ...(options.durationMs !== undefined && {
+      durationMs: normalizeOptionalNumber(options.durationMs),
+    }),
+    itemKind: 'phase',
+    name: options.name,
+    status: options.status ?? 'passed',
   };
 }
 
@@ -225,18 +255,34 @@ async function observeItem<T>(
   name: string,
   operation: () => Promise<T>,
 ): Promise<T> {
-  const finish = startTaskProgressTiming(state.plannedProgressItems.get(name));
+  const startedAt = performance.now();
+  const finish = startTaskProgressTiming(
+    state.plannedProgressItems.get(name),
+    startedAt,
+  );
   try {
     const result = await operation();
+    const durationMs = performance.now() - startedAt;
+    state.items.push(
+      createPhaseItemStats({ durationMs, name, status: 'passed' }),
+    );
     finish?.('pass');
     return result;
   } catch (error) {
+    const durationMs = performance.now() - startedAt;
+    state.items.push(
+      createPhaseItemStats({ durationMs, name, status: 'failed' }),
+    );
     finish?.('fail');
     throw error;
   }
 }
 
-function recordItem(state: CheckItemAccumulatorState, name: string): void {
+function recordItem(
+  state: CheckItemAccumulatorState,
+  name: string,
+  options?: RecordCheckItemOptions,
+): void {
   const activeItem = ensureActiveItem(state, name);
   const now = performance.now();
   const nextIssueCount = state.getIssueCount();
@@ -246,6 +292,7 @@ function recordItem(state: CheckItemAccumulatorState, name: string): void {
     issues: nextIssueCount - state.previousIssueCount,
     name,
     total: nextCheckCount - state.previousCheckCount,
+    unit: options?.unit,
   });
 
   state.items.push(item);
@@ -261,6 +308,7 @@ function skipItem(
   state: CheckItemAccumulatorState,
   name: string,
   message: string | undefined,
+  options?: RecordCheckItemOptions,
 ): void {
   const activeItem = state.activeItem;
   const progressItem =
@@ -273,6 +321,7 @@ function skipItem(
         ? undefined
         : performance.now() - state.previousRecordTime,
     name,
+    unit: options?.unit,
   });
 
   state.items.push(item);
@@ -307,8 +356,12 @@ export function createCheckItemAccumulator(
     failActive: (error) => failActiveItem(state, error),
     getItems: () => cloneItems(state.items),
     observe: (name, operation) => observeItem(state, name, operation),
-    record: (name) => recordItem(state, name),
-    skip: (name, message) => skipItem(state, name, message),
+    record: (name, itemOptions) => recordItem(state, name, itemOptions),
+    recordPhase: (phase) => {
+      state.items.push({ ...phase });
+    },
+    skip: (name, message, itemOptions) =>
+      skipItem(state, name, message, itemOptions),
     start: (name) => startItem(state, name),
   };
 }

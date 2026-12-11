@@ -1,14 +1,19 @@
 import type { CheckerName } from 'limina/internal/config/runner';
-import { readOutputOptions } from 'limina/internal/core/build-graph/generated/config-readers';
+import {
+  isDefaultTsconfigPath,
+  readOutputOptions,
+} from 'limina/internal/core/build-graph/generated/config-readers';
 import { readNamedInputEntries } from 'limina/internal/core/build-graph/input-topology';
 import {
   collectReferencePathInfosFromConfigObject,
+  resolveReferencePath,
   validateUserMaintainedLiminaTsconfigMetadata,
 } from 'limina/internal/core/tsconfig/actions';
 import { collectRawWorkspacePackages } from 'limina/internal/core/workspace/actions';
 import { collectWorkspaceInputSnapshot } from 'limina/internal/core/workspace/validated-context';
 import { validateOutputRoot } from 'limina/internal/core/workspace/validated/outputs/validation';
 import { formatErrorMessage } from 'limina/internal/logger';
+import { isPlainRecord } from 'limina/internal/utils/values';
 import { readFile } from 'node:fs/promises';
 import { stripVTControlCharacters } from 'node:util';
 import path from 'pathe';
@@ -19,6 +24,7 @@ import {
   MigrationJsoncParseError,
 } from './jsonc-validation';
 import { type MigrationPlanningState, planningView } from './planning-state';
+import { isInsideOrSameDirectory } from './split-mixed';
 import { readMigrationTarget } from './targets';
 import { migrateTsconfigObject } from './transform';
 import type { MigrationTarget } from './types';
@@ -241,32 +247,105 @@ async function inventoryDeclarations(
   for (const file of sourceFiles) normalize(options, file);
 }
 
-export async function inventory(state: MigrationPlanningState): Promise<void> {
-  await captureConfig(state);
-  // Capture every candidate before interpreting any candidate.
-  for (const file of state.paths) await capture(state, file);
-  const readable = new Set(
-    state.paths.filter((file) => !state.isolated.has(file)),
+function collectImplicitReferenceTargets(
+  configPath: string,
+  configObject: Record<string, unknown>,
+): string[] {
+  const metadata = configObject.liminaOptions;
+  if (!isPlainRecord(metadata)) return [];
+  const entries = Array.isArray(metadata.implicitRefs)
+    ? metadata.implicitRefs
+    : isPlainRecord(metadata.implicitRefs)
+      ? [metadata.implicitRefs]
+      : [];
+  return entries.flatMap((entry) =>
+    isPlainRecord(entry) &&
+    typeof entry.path === 'string' &&
+    entry.path.trim() !== ''
+      ? [resolveReferencePath(configPath, entry.path.trim())]
+      : [],
   );
-  const named = await readNamedInputEntries(state.config, state.paths);
-  // Named entries establish the parse context for their solution members.
-  const pending = [...named].toReversed();
+}
+
+async function visitEntryClosure(options: {
+  deferredNamed?: ReadonlyMap<string, CheckerName>;
+  regionConfigs: ReadonlySet<string>;
+  seeds: readonly [string, CheckerName | undefined][];
+  state: MigrationPlanningState;
+  visited: Set<string>;
+}): Promise<void> {
+  const pending = [...options.seeds].toReversed();
   while (pending.length > 0) {
     const [file, checkerName] = pending.pop()!;
-    if (!readable.delete(file)) continue;
-    await parseTarget(state, file, checkerName);
-    const target = state.targets.get(file);
-    if (!target?.isLiminaSolution) continue;
+    if (!options.regionConfigs.has(file) || options.visited.has(file)) continue;
+    options.visited.add(file);
+    await capture(options.state, file);
+    if (options.state.isolated.has(file)) continue;
+    await parseTarget(options.state, file, checkerName);
+    const target = options.state.targets.get(file);
+    if (!target) continue;
     const { references } = collectReferencePathInfosFromConfigObject(
-      state.config.rootDir,
+      options.state.config.rootDir,
       file,
       target.configObject,
     );
-    for (const { resolvedPath } of references)
-      if (readable.has(resolvedPath) && !named.has(resolvedPath))
-        pending.push([resolvedPath, checkerName]);
+    const baseDirectory = path.dirname(file);
+    const isDefaultConfig = isDefaultTsconfigPath(file);
+    const nextTargets: [string, CheckerName | undefined][] = [
+      ...references.map(
+        ({ resolvedPath }): [string, CheckerName | undefined] => [
+          resolvedPath,
+          target.isTypeScriptSolution ||
+          (isDefaultConfig &&
+            isInsideOrSameDirectory(baseDirectory, path.dirname(resolvedPath)))
+            ? checkerName
+            : undefined,
+        ],
+      ),
+      ...collectImplicitReferenceTargets(file, target.configObject).map(
+        (resolvedPath): [string, CheckerName | undefined] => [
+          resolvedPath,
+          undefined,
+        ],
+      ),
+    ];
+    for (const [resolvedPath, nextChecker] of nextTargets.toReversed()) {
+      if (
+        !options.regionConfigs.has(resolvedPath) ||
+        options.visited.has(resolvedPath) ||
+        options.deferredNamed?.has(resolvedPath)
+      )
+        continue;
+      pending.push([resolvedPath, nextChecker]);
+    }
   }
-  for (const file of readable) await parseTarget(state, file);
+}
+
+export async function inventory(state: MigrationPlanningState): Promise<void> {
+  await captureConfig(state);
+  const regionConfigs = new Set(state.paths);
+  const named = await readNamedInputEntries(state.config, state.paths);
+  const defaultEntries = state.paths.filter(isDefaultTsconfigPath);
+  const visited = new Set<string>();
+  // Named entries establish the parse context for their solution members.
+  await visitEntryClosure({
+    deferredNamed: named,
+    regionConfigs,
+    seeds: [...named],
+    state,
+    visited,
+  });
+  await visitEntryClosure({
+    regionConfigs,
+    seeds: defaultEntries
+      .filter((file) => !visited.has(file))
+      .map((file) => [file, undefined]),
+    state,
+    visited,
+  });
+  state.paths = [...visited].sort(
+    (left, right) => Number(left > right) - Number(left < right),
+  );
   await inventoryDeclarations(state);
 }
 

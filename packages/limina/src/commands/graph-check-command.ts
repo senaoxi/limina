@@ -12,6 +12,7 @@ import {
 } from '../graph-check/runner';
 import { formatErrorMessage, GraphLogger } from '../logger';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import { withTaskReadView } from '../preflight/task-read-view';
 import {
   createGraphCommandTask,
   failGraphTask,
@@ -96,6 +97,7 @@ function selectCheckIssues(
 
 async function completeCheckSnapshot(
   context: GraphCheckCommandContext,
+  assertCurrent?: () => void,
 ): Promise<void> {
   if (isGraphSnapshotDeferred(context.options)) {
     return;
@@ -103,14 +105,16 @@ async function completeCheckSnapshot(
 
   await completeCheckIssueSnapshot({
     artifactNamespace: context.preflight.artifactNamespace,
+    assertCurrent,
     rootDir: context.config.rootDir,
   });
 }
 
 async function isHandlePassedGraphCheck(
   context: GraphCheckCommandContext,
+  assertCurrent?: () => void,
 ): Promise<true> {
-  await completeCheckSnapshot(context);
+  await completeCheckSnapshot(context, assertCurrent);
 
   if (shouldLogGraphSuccess(context.options)) {
     GraphLogger.success('graph check finished', context.elapsed());
@@ -127,10 +131,12 @@ function shouldLogFailedCheck(options: RunGraphCheckOptions): boolean {
 async function isHandleFailedGraphCheck(
   context: GraphCheckCommandContext,
   issues: readonly LiminaCheckIssue[],
+  assertCurrent?: () => void,
 ): Promise<false> {
   const reportIssues = selectCheckIssues(issues, context.config);
   await persistGraphIssues({
     artifactNamespace: context.preflight.artifactNamespace,
+    assertCurrent,
     commandOptions: context.options,
     issues: reportIssues,
     rootDir: context.config.rootDir,
@@ -147,21 +153,29 @@ async function isHandleFailedGraphCheck(
 export async function isExecuteGraphCheckCommand(
   context: GraphCheckCommandContext,
 ): Promise<boolean> {
-  const issues: LiminaCheckIssue[] = [];
-  const isPassed = await isRunGraphCheckImpl(context.config, {
-    generatedGraphProvider: context.options.generatedGraphProvider,
-    issues,
-    logSuccess: shouldLogGraphSuccess(context.options),
-    onStats: context.options.onStats,
-    preflight: context.preflight,
-    progress: context.options.progress,
-    providers: context.options.providers,
-    report: context.options.report,
-  });
+  return withTaskReadView('graph', async (capture) => {
+    const readView = capture?.(context.preflight);
+    const issues: LiminaCheckIssue[] = [];
+    const isPassed = await isRunGraphCheckImpl(
+      context.config,
+      {
+        generatedGraphProvider: context.options.generatedGraphProvider,
+        issues,
+        logSuccess: shouldLogGraphSuccess(context.options),
+        onStats: context.options.onStats,
+        preflight: context.preflight,
+        progress: context.options.progress,
+        providers: context.options.providers,
+        report: context.options.report,
+      },
+      capture,
+    );
 
-  return isPassed
-    ? isHandlePassedGraphCheck(context)
-    : isHandleFailedGraphCheck(context, issues);
+    readView?.assertCurrent();
+    return isPassed
+      ? isHandlePassedGraphCheck(context, readView?.publicationGuard)
+      : isHandleFailedGraphCheck(context, issues, readView?.publicationGuard);
+  });
 }
 
 function getCheckErrorIssues(

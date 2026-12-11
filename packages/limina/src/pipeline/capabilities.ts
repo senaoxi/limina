@@ -128,9 +128,8 @@ export function reportAutoCheckerCapabilities(
   flow: LiminaFlowReporter | undefined,
   preflight: LiminaPreflightManager,
 ): void {
-  const graph = preflight.getMaterializedGraph();
-  if (graph !== undefined)
-    reportCheckerCapabilities(config, flow, graph.checkers);
+  const checkers = preflight.getMaterializedCheckers();
+  if (checkers !== undefined) reportCheckerCapabilities(config, flow, checkers);
 }
 
 function hasPackageNames(packageNames: readonly string[] | undefined): boolean {

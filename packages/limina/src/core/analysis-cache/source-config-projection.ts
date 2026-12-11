@@ -10,6 +10,7 @@ import type {
   DiscoveryRecord,
   SourceConfigAuthority,
   SourceConfigProjectionRecord,
+  SourceConfigRecord,
 } from './contracts';
 import { decodeData, encodeData } from './data-codec';
 import { EpochInputReplay, EpochInputs } from './epoch-inputs';
@@ -156,7 +157,7 @@ export class SourceConfigProjectionCache {
     authority: SourceConfigAuthority,
     record: SourceConfigProjectionRecord,
   ):
-    | 'vue-root-query-changed'
+    | 'root-query-changed'
     | undefined
     | { value: ResolvedConfigProjection; reads: EpochInputs } {
     if (
@@ -171,12 +172,11 @@ export class SourceConfigProjectionCache {
       const isCurrent = reads.validateSynchronous(record.reads, replay);
       if (
         !isCurrent &&
-        (authority.family !== 'vue' ||
-          record.reads.some((read) =>
-            read.descriptor.kind === 'ts-directory'
-              ? replay.readSynchronous(read)?.binding !== read.binding
-              : !reads.validateSynchronous([read], replay),
-          ))
+        record.reads.some((read) =>
+          read.descriptor.kind === 'ts-directory'
+            ? replay.readSynchronous(read)?.binding !== read.binding
+            : !reads.validateSynchronous([read], replay),
+        )
       )
         return undefined;
       const data = decodeData(JSON.parse(record.data));
@@ -185,16 +185,20 @@ export class SourceConfigProjectionCache {
       );
       if (value === undefined || !hasConfigClosure(value, reads))
         return undefined;
-      // A lower-priority sibling can change a directory query without changing
-      // TypeScript's selected roots.
-      return isCurrent ? { value, reads } : 'vue-root-query-changed';
+      // Only directory membership changed while the config closure and directory
+      // bindings stayed intact; reparse roots without discarding prior context facts.
+      return isCurrent ? { value, reads } : 'root-query-changed';
     } catch {
       return undefined;
     }
   }
 
+  #retainPreviousConfig(file: string): SourceConfigRecord | undefined {
+    return this.#previous?.sourceConfigs?.[file];
+  }
+
   recordAuthority(file: string, authority: SourceConfigAuthority): boolean {
-    const prior = this.#previous?.sourceConfigs[file];
+    const prior = this.#retainPreviousConfig(file);
     const current = this.#records[file];
     this.#records[file] = {
       authority,
@@ -227,7 +231,7 @@ export class SourceConfigProjectionCache {
   ): { value: ResolvedConfigProjection; reads: EpochInputs } | undefined {
     const file = request.configPath;
     const target = this.#records[file];
-    const prior = this.#previous?.sourceConfigs[file];
+    const prior = this.#retainPreviousConfig(file);
     if (
       target === undefined ||
       prior === undefined ||
@@ -246,7 +250,7 @@ export class SourceConfigProjectionCache {
       return undefined;
     }
     const restored = this.#restoreRecord(file, key, target.authority, record);
-    if (restored === undefined || restored === 'vue-root-query-changed') {
+    if (restored === undefined || restored === 'root-query-changed') {
       if (restored === undefined) this.#invalidate(file);
       recordCacheMiss(
         'resolved-config-projection',
@@ -290,7 +294,7 @@ export class SourceConfigProjectionCache {
       observations,
     );
     target.projections[key] = retainData(
-      this.#previous?.sourceConfigs[file]?.projections[key],
+      this.#retainPreviousConfig(file)?.projections[key],
       { data, reads: observations, integrity },
     );
     return true;
@@ -300,7 +304,7 @@ export class SourceConfigProjectionCache {
     return Object.fromEntries(
       Object.entries(this.#records).map(([file, record]) => [
         file,
-        retainData(this.#previous?.sourceConfigs[file], record),
+        retainData(this.#retainPreviousConfig(file), record),
       ]),
     );
   }

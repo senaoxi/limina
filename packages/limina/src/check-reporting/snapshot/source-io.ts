@@ -110,6 +110,7 @@ export async function writeNotRunSourceIssueSnapshot(options: {
 
 export async function writeCompletedStandaloneSourceCheckSnapshots(options: {
   artifactNamespace: LiminaArtifactNamespace;
+  assertCurrent?: () => void;
   command: string;
   issues: readonly SourceCheckIssue[];
   rootDir: string;
@@ -117,6 +118,7 @@ export async function writeCompletedStandaloneSourceCheckSnapshots(options: {
   await writeSourceIssueSnapshotOnly(
     options.artifactNamespace,
     createCompletedSourceIssueSnapshot(options),
+    { assertCurrent: options.assertCurrent },
   );
 }
 

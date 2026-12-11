@@ -6,9 +6,15 @@
 
 本次实现改善了仓库工作负载的启动耗时，但两个目标均未达成：冷启动 67.364 秒，目标 35 秒；热启动 30.356 秒，目标 15 秒。本记录覆盖一次全量优化和两轮追加评估。完整验收尚未通过：未修改的依赖 tooling 门禁也有失败，详见下文。本地验收记录不构成对其他 workspace 的性能保证。复用与权威合同仍由 [lifecycle](./lifecycle.md) 和 [semantics](./semantics.md) 持有。
 
+## 受管声明与输出投影
+
+在 TypeScript 6.0.3 的双项目夹具中启用受管声明和两个输出叶子。先运行冷启动 `limina graph prepare`，再用新进程在同一工作区运行一次。依次统计源码、声明候选、输出投影和标准库选择的 Program。热启动基线为 `0 / 6 / 3 / 8`。移除双边声明校验后为 `0 / 0 / 3 / 8`。从磁盘恢复合格的输出和模块观测，并在创建 Program 前解析受支持的标准库目录后，为 `0 / 0 / 0 / 0`。磁盘命中须能对应到恢复的叶子。这次热启动中，生成配置的模块解析器调用次数也为零。
+
+修改这些路径时，运行[缓存回归测试](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)。分别检查 `limina checker build` 发射的内部声明，以及 `limina build <source-config>` 在各自输出目录发射的 JS 和声明。四项计数只衡量图准备。其他编译器版本、框架适配器和请求清单不完整的情况可能需要重新观测。
+
 ## 基准工作负载
 
-运行 `pnpm run bench` 测量 [TypeScript 导入收集与分析缓存编解码](../../../packages/limina/bench/)。每次调用处理固定输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
+运行 `pnpm run bench` 测量[确定性 CPU 仿真基准](../../../packages/limina/bench/)：TypeScript 导入收集、带标签分析缓存数据编解码、v6 分析缓存分片容器与记录表打包解包、240 包治理前缀树构建与深路径分类、200 目标构建依赖 SCC 与拓扑分层规划，以及 `FileOwnerLookup` 与规范化证明指纹计算。每次调用处理固定内存输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
 
 跨版本比较 CLI 时，先在两份 checkout 中分别执行 `pnpm run build`，再运行 `pnpm run bench:analysis-profile --entry dist --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 10`。输出目录 OUTPUT 应位于两份 checkout 之外。两个 CLI 使用相同的夹具定义。冷样本从空的 Limina 缓存启动，热样本在预运行成功后启动新进程。比较关闭 profile 的进程从启动到退出的耗时。开启 profile 的运行记录建图准备和首次完整物化凭据的提交时间，两者均相对于 CLI 时钟。复用语义事实时，即使当前进程计算完整图，也可以是热运行。
 
@@ -36,7 +42,7 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 分析本次计算的图时，从首份完整凭据所属图的 `producer` 找到 `graph.prepare.core`，从其最后一个 `vue-declaration-candidate-process` 结束计到该 Core 区间结束。`graph.validate.declaration-contexts` 只计落在窗口内的余段。`graph.finish.analysis-outcome` 包含 `graph.assess.compilation-prerequisites`，统计其余分析收尾工作时要扣除这个子区间。`graph.finalize.artifacts`、`graph.validate.reference-bindings`、`graph.capture.live-contexts` 分别记录产物规划、生成引用绑定校验和缓存上下文捕获。预检和凭据提交发生在 Core 区间之后。没有 Vue 声明候选的图没有对应测量区间。
 
-PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景计时一次 dist CLI 进程，预热为零，采样一轮。四个场景共享冷启动生成的缓存，各自上报从启动到退出的耗时。默认检查的趋势名是 `Vue check (unchanged warm cache, unprofiled)`，其归档样本记录 `profiled: false` 和已校验的项目引用。开启 profile 的三个场景另存 `firstReceiptUs`、`appDependencyUs` 和原始 profile。如果缓存模式、生成图、声明或 profile 数量不符合预期，驱动会在 CodSpeed 上传前报错。
+PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景计时一次关闭 `--profile` 的 dist CLI 进程，预热为零，采样一轮，并通过 [cli-benchmark.ts](../../../packages/limina/bench/cli-benchmark.ts) 隔离 `PATH`。共上报六个场景：`Vue graph prepare (cold)`、`Vue graph prepare (warm)`、`Vue check (cold)`、`Vue check (warm)`、`Vue check (existing project dependency edit)` 和 `Vue check (cross-project dependency edit)`。共享 [Walltime 驱动层](../../../packages/limina/bench/walltime-harness.ts)核对生成的项目引用、预期 app 声明、实际通过的任务数、热运行未重发持久化缓存修订号以及编辑后修订号更新，不在被计时 Walltime 区间内混入剖析开销。本地配对运行和手动 `cli-baseline` 作业保留开启 profile 的 `firstReceiptUs` 与 `appDependencyUs` 测量。如果缓存状态、生成图、声明或任务结果不符合预期，驱动会在 CodSpeed 上传前报错。
 
 ## 复现边界
 
@@ -167,3 +173,26 @@ PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-increment
 第二轮后有效热诊断记录 setup/read/qualification 9.031 秒、graph task 20.590 秒。inclusive CPU 包括缓存图绑定 5.577 秒、Vue 引用重建 5.132 秒、证明指纹 3.605 秒、DTO 冻结 2.939 秒。冷 coloring 仍约 59.20 秒；31 个 bounded Program 约 15.00 秒，11 个 Vue Program 约 4.09 秒。该冷诊断中发布约 28.93 秒。这些是诊断观测，不是正式端到端样本，也不能相加。完整热检查的 `checker:build` 从基线 63.286 秒升到第二轮 74.565 秒，最终阶段对比保留于上表。当前证据不能分离主机竞争与实现对该回退的影响。
 
 测量范围止于本记录所述的保留实现。后续修改需要新的实测瓶颈假设；未达目标或更快的微基准都不能成为削弱恢复、准入和发布检查的理由。
+
+## Native 与框架项目的默认检查
+
+在 `8b3d2bec`，仓库的默认检查会执行 Svelte 生产者构建、消费者图物化、两种框架的类型检查以及 Knip。运行仓库的完整检查前需要同步 Astro。强制分析仍可能使用磁盘上已有的编译产物。测量干净构建时使用空的输出目录。比较两次运行时，核对实际生成的配置、声明绑定、产物，以及本次五项任务的结果。[仓库命令](../../../package.json) · [混合框架集成测试](../../../packages/limina/integration/tests/mixed-svelte-producers.spec.ts)
+
+即使工作区文件未修改，分析也可能归类为增量。根仓库的暖跑中，生产者和完整图的视图有三项模块投影身份不同，需要分别核对两侧的采纳决定。同一轮中，Source 等待独占资源 24.87 秒，自身运行 4.74 秒。等待期间其他任务仍在执行。若直接去掉写锁，其他任务枚举源文件时可能发现符合 glob 的 Knip 临时入口。[任务资源](../../../packages/limina/src/pipeline/resources.ts)
+
+使用 macOS arm64、Node 26.14.0、TypeScript 6.0.3 和 pnpm 12.10.1。每次启动独立进程，根仓库源码、分发包路径和工具链固定。下表为三组未开启 profile 的配对样本（依次为 AB、BA、AB）的中位数与范围。强制运行保留原有的编译器产物。
+
+| 根仓库条件   |                原版秒数 |              优化后秒数 |           原版峰值 RSS MiB |         优化后峰值 RSS MiB |
+| ------------ | ----------------------: | ----------------------: | -------------------------: | -------------------------: |
+| 强制分析     | 259.59 [256.87, 306.54] | 257.21 [251.13, 260.20] | 3317.77 [3187.41, 3654.59] | 3190.39 [3159.16, 3483.12] |
+| 工作区未编辑 | 232.34 [231.52, 232.69] | 206.66 [199.08, 206.91] | 2643.83 [2482.38, 2766.16] | 2559.69 [2450.16, 2665.59] |
+
+三对未修改暖跑均缩短，分别节省 25.69、33.61 和 24.62 秒。强制分析有两对变快，一对慢 0.34 秒。强制分析的范围重叠，当前样本不足以据此设定冷启动性能预算。
+
+在已准入快照中保留每条访问过的源码配置记录，暖跑事实页解码从 304 次降至 237 次。此项单独对照的峰值 RSS 上升 4.42%。17 条配置的独立实验中，完整 GC 后可归于快照的额外存活堆约为 0.30 MiB。直接构造解码后的普通对象后，单次诊断中相同 238 张表的解包时间从 17.86 秒降至 14.34 秒。缓存准入、自有数据属性、输入回放以及收据校验仍按原条件执行。首次磁盘读取也向同一已采用快照提供启动投影，实测暖跑事实页解码进一步从 237 次降至 205 次。
+
+在含五个 Svelte 目标的八包 Native/Vue/Svelte 夹具中，统计了生产者向消费者交接期间的逻辑页解码次数。打包新快照时同步收集启动记录，并在已准入的磁盘快照上复用冻结的 importer 版本后，冷跑从 15 次降至 9 次，工作区未变时从 11 次降至 4 次，新增一条 Svelte 依赖边后从 26 次降至 20 次。每组前后的图边、生成配置和声明文件的字节均一致，五项任务全部通过。计数包括磁盘快照页和本次调用内的快照页。[交接](../../../packages/limina/src/preflight/analysis-cache.ts) · [快照打包](../../../packages/limina/src/core/analysis-cache/snapshot-records.ts)
+
+同一夹具的五组无剖析暖跑中，CLI 总耗时中位数从 27.153 秒（范围 27.034 至 27.566 秒）变为 27.209 秒（26.880 至 27.591 秒），两种实现各有更快的轮次。另取一份含 1,881 条 importer 记录的已准入根项目快照，在五个新进程中分别执行完整垃圾回收，保留 importer 版本列表的额外存活 V8 堆中位数为 0.266 MiB。
+
+本地对照覆盖根仓库和固定的 Native/Vue、Svelte 夹具。其他机器的性能预算需要分别量测。复测时保持源码树及已构建 CLI 不变，另启进程运行 `check --profile --verbose --profile-output <directory>` 获取归因。比较时间前核对物理产物字节、本次任务结果及同一缓存策略的生产者收据。

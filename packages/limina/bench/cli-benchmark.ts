@@ -11,6 +11,53 @@ import {
 import path from 'node:path';
 import type { AnalysisProfile } from '../src/application/analysis/observability';
 
+export function createBenchmarkCliEntry(
+  cli: string,
+  name: string,
+  isWalltime: boolean,
+  basePath = process.env.PATH,
+): { readonly args: readonly string[]; readonly executable: string } {
+  if (!isWalltime) return { args: [cli], executable: process.execPath };
+
+  // Set PATH inside exec-harness so compiler shims find the real Node before
+  // CodSpeed's wrappers. The wrappers can recurse or write V8 profiling
+  // files into the fixture while Limina is checking it.
+  const cliPath = [path.dirname(process.execPath), basePath]
+    .filter(Boolean)
+    .join(path.delimiter);
+  return {
+    args: [
+      'exec-harness',
+      '--warmup-time',
+      '0s',
+      '--max-rounds',
+      '1',
+      '--name',
+      name,
+      '--',
+      '/usr/bin/env',
+      `PATH=${cliPath}`,
+      process.execPath,
+      cli,
+    ],
+    executable: 'codspeed',
+  };
+}
+
+export function createBenchmarkChildEnvironment(): NodeJS.ProcessEnv {
+  return {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) => !key.startsWith('LIMINA_PROFILE'),
+      ),
+    ),
+    CI: process.env.CI ?? 'true',
+    FORCE_COLOR: undefined,
+    NO_COLOR: '1',
+    NODE_OPTIONS: '',
+  };
+}
+
 export function digest(file: string) {
   return createHash('sha256').update(readFileSync(file)).digest('hex');
 }

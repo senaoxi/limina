@@ -251,7 +251,7 @@ async function createExecutionContext(options: {
         ? 'forced'
         : 'read-write',
   );
-  const preflight = new LiminaPreflightManager({
+  const preflight = LiminaPreflightManager.forCliCheck({
     config,
     analysisCache: requiresSemanticCache,
     forceAnalysisCache: options.flags.force === true,

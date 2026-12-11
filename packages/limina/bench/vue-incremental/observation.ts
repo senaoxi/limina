@@ -155,7 +155,7 @@ export function measureProfile(profile: AnalysisProfile, scenario: Scenario) {
   return { firstReceiptUs, appDependencyUs, projectStates };
 }
 
-export function checkReferences(work: string, scenario: Scenario) {
+export function checkGeneratedReferences(work: string, scenario: Scenario) {
   const root = path.join(work, '.limina');
   const directory = path.join(root, 'tsconfig');
   const configs = readdirSync(directory, { recursive: true, encoding: 'utf8' })
@@ -196,6 +196,12 @@ export function checkReferences(work: string, scenario: Scenario) {
     },
     'unexpected generated references',
   );
+  return references;
+}
+
+export function checkReferences(work: string, scenario: Scenario) {
+  const root = path.join(work, '.limina');
+  const references = checkGeneratedReferences(work, scenario);
   const observedExports = appDeclaration(root)
     .split(/\r?\n/u)
     .filter((line) => /\b(?:directShared|directCore)\b/u.test(line));

@@ -97,6 +97,13 @@ function normalizeOptionalNumber(
 function normalizeCheckItem(
   item: LiminaCheckRunCheckItemSummary,
 ): LiminaCheckRunCheckItemSummary {
+  if (item.itemKind === 'phase') {
+    return {
+      ...item,
+      durationMs: normalizeOptionalNumber(item.durationMs),
+    };
+  }
+
   const normalizedStatistics = {
     checksPassed: normalizeOptionalNumber(item.checksPassed),
     checksTotal: normalizeOptionalNumber(item.checksTotal),
@@ -314,6 +321,7 @@ export interface CheckRunRecorder {
     },
   ): void;
   project(task: ExecutionTaskIdentity, event: TaskLifecycleEvent): void;
+  recordCachePublish(durationMs: number): void;
   skip(task: ExecutionTaskIdentity, reason: string): void;
   start(task: ExecutionTaskIdentity, startedAt: string): void;
 }
@@ -388,6 +396,9 @@ function createRecorder(state: RecorderState): CheckRunRecorder {
     pass: (task, result) =>
       projectTask(state, task, { ...result, type: 'pass' }),
     project: (task, event) => projectTask(state, task, event),
+    recordCachePublish: (durationMs) => {
+      state.run.cachePublishDurationMs = Math.max(0, durationMs);
+    },
     skip: (task, reason) => projectTask(state, task, { reason, type: 'skip' }),
     start: (task, startedAt) =>
       projectTask(state, task, { startedAt, type: 'start' }),

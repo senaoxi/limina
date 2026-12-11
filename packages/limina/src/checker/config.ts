@@ -2,6 +2,8 @@ import type {
   BuildCheckerName,
   CheckerConfig,
   CheckerConfigMode,
+  CheckerName,
+  CheckerScope,
   LiminaConfig,
   ResolvedCheckerConfig,
 } from '#config/runner';
@@ -11,9 +13,17 @@ import {
   getTypeScriptCheckerExtensions,
   normalizeExtensions,
 } from './extensions';
-import { getNamedCheckerConfigs } from './named-checkers';
 import { getCheckerAdapter } from './registry';
 import type { CheckerAdapter } from './types';
+
+function getNamedCheckerConfigs(
+  checkers: CheckerConfigMode | undefined,
+): Partial<Record<CheckerName, CheckerScope>> {
+  if (checkers === undefined) return {};
+  const named = { ...checkers };
+  delete named.auto;
+  return named;
+}
 
 function isVueCheckerName(name: string): boolean {
   return name === 'vue-tsc';

@@ -1,18 +1,35 @@
-import { statSync } from 'node:fs';
+import { type BigIntStats, statSync } from 'node:fs';
+import { readReplayStat } from './physical-file-identity';
+
+function formatConfigFileStamp(
+  stat: BigIntStats | undefined,
+): string | undefined {
+  // A coarse change time cannot distinguish an in-place rewrite with a restored mtime.
+  return stat === undefined ||
+    !stat.isFile() ||
+    stat.ino === 0n ||
+    stat.ctimeNs <= 0n ||
+    stat.ctimeNs % 1_000_000n === 0n
+    ? undefined
+    : [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
 
 /**
 A cheap identity for a physical config read. Unknown identities require hashing.
 */
 export function configFileStamp(path: string): string | undefined {
   try {
-    const stat = statSync(path, { bigint: true });
-    // A coarse change time cannot distinguish an in-place rewrite with a restored mtime.
-    return !stat.isFile() ||
-      stat.ino === 0n ||
-      stat.ctimeNs <= 0n ||
-      stat.ctimeNs % 1_000_000n === 0n
-      ? undefined
-      : [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+    return formatConfigFileStamp(readReplayStat(path));
+  } catch {
+    return undefined;
+  }
+}
+
+function liveConfigFileStamp(path: string): string | undefined {
+  try {
+    return formatConfigFileStamp(
+      statSync(path, { bigint: true, throwIfNoEntry: false }),
+    );
   } catch {
     return undefined;
   }
@@ -27,7 +44,7 @@ export function readStampedConfig<T>(
   const value = read();
   return value !== undefined &&
     before !== undefined &&
-    before === configFileStamp(path)
+    before === liveConfigFileStamp(path)
     ? { value, configStamp: before }
     : { value };
 }

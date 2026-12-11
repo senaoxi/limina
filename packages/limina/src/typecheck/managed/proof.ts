@@ -7,7 +7,6 @@ import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import type { TypecheckTarget } from '../targets';
 import { collectLeafClassifications, collectTargetLeafConfigs } from './config';
 import { getCheckerImplementationFingerprint, hashValue } from './identity';
-import { collectIncrementalInputs } from './incremental-inputs';
 import { proveLeafMutation } from './leaf';
 import {
   type ConfigDependencyIdentity,
@@ -195,20 +194,22 @@ export async function proveManagedCheckerMutationContext(options: {
       workspaceContext: options.workspaceContext,
     });
   }
-  const incrementalInputs = collectIncrementalInputs(options.generatedGraph);
+  const leaves = closure.leafPaths.map((configPath) => {
+    const classification = classifications.get(configPath);
+    if (classification === undefined)
+      throw new ManagedCheckerEmitBoundaryError(
+        `Managed checker leaf classification disappeared: ${configPath}.`,
+      );
+    return { configPath, classification };
+  });
   const leafProofs = await Promise.all(
-    closure.leafPaths.map(async (configPath) => {
-      const classification = classifications.get(configPath);
-      if (classification === undefined) {
-        throw new ManagedCheckerEmitBoundaryError(
-          `Managed checker leaf classification disappeared: ${configPath}.`,
-        );
-      }
+    leaves.map(({ configPath, classification }) => {
       return proveLeafMutation({
         artifactNamespace: options.artifactNamespace,
         checker,
         classification,
         configPath,
+        parsedProof: closure.parsedProofs.get(configPath),
         expectedDeclarationOutputs:
           options.generatedGraph.purpose === 'producer-build'
             ? options.generatedGraph.declarationOutputs
@@ -216,9 +217,6 @@ export async function proveManagedCheckerMutationContext(options: {
                 .map((output) => output.outputFile)
             : undefined,
         projectRootDir: options.projectRootDir,
-        incrementalInputs: incrementalInputs.get(
-          classification.sourceConfigPath,
-        ),
         workspaceContext: options.workspaceContext,
       });
     }),

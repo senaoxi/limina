@@ -2,6 +2,7 @@ import type {
   GeneratedDependencyEdge,
   PreparedTsconfigGraph,
 } from '#core/build-graph/runner';
+import { appendRecords } from '#utils/collections';
 import {
   collectOutputDeclarationCopyContexts,
   createCopyPlan,
@@ -125,11 +126,14 @@ async function consumerPrerequisites(
   consumer: TypecheckTarget,
 ): Promise<GeneratedDependencyEdge[]> {
   try {
-    return await admission.withManagedWrites(consumer, new Set(), async () =>
-      missingExecutionInputs(admission, consumer).flatMap((missing) =>
-        requestPrerequisite(outputs, consumer, missing),
-      ),
-    );
+    return await admission.withManagedWrites(consumer, new Set(), async () => {
+      const matches: GeneratedDependencyEdge[] = [];
+      if (outputs.size === 0 || (outputs.size === 1 && outputs.has(consumer)))
+        return matches;
+      for (const missing of missingExecutionInputs(admission, consumer))
+        appendRecords(matches, requestPrerequisite(outputs, consumer, missing));
+      return matches;
+    });
   } catch {
     return [];
   }
@@ -149,14 +153,21 @@ async function collectPrerequisites(
   options: BuildOptions,
   admission: ExecutionAdmission,
 ): Promise<ExecutionPrerequisites> {
+  if (options.targets.length <= 1) {
+    return {
+      dependencies: [],
+      preparations: new Map(),
+    };
+  }
   const producers = await producerOutputs(options, admission);
   const outputs: Outputs = new Map(
     [...producers].map(([target, proof]) => [target, proof.outputs]),
   );
   const prerequisites: GeneratedDependencyEdge[] = [];
   for (const consumer of options.targets)
-    prerequisites.push(
-      ...(await consumerPrerequisites(admission, outputs, consumer)),
+    appendRecords(
+      prerequisites,
+      await consumerPrerequisites(admission, outputs, consumer),
     );
   return {
     dependencies: prerequisites,

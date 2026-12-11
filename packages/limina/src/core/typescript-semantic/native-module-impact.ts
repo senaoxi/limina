@@ -68,6 +68,7 @@ export interface ModuleImpactPremises {
   sourceIsExternal: boolean;
   sourceIsDeclaration: boolean;
   excludedDocumentation: boolean;
+  isGovernedTarget?: () => boolean;
   service?: { extension: string; scriptKind: ts.ScriptKind };
 }
 export function evaluateModuleImpact(
@@ -84,7 +85,10 @@ export function evaluateModuleImpact(
       state: 'unknown',
       reason: 'json-emission-requires-output-projection-proof',
     };
-  if (target.isExternalLibraryImport || input.sourceIsExternal)
+  if (
+    (target.isExternalLibraryImport || input.sourceIsExternal) &&
+    input.isGovernedTarget?.() !== true
+  )
     return {
       state: 'absent',
       rule: 'compiler-external-library-input-is-not-emitted-by-consumer',

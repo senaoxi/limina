@@ -1,9 +1,16 @@
 import { isNativeTypeScriptProjectInput } from '#checkers';
+import { normalizeAbsolutePath } from '#utils/path';
+import { createHash } from 'node:crypto';
+import type ts from 'typescript';
+import { configInputIdentity } from '../tsconfig/input-identity';
 import {
   createTypeScriptDependencyContext,
   createTypeScriptProjectDependencyFactsIdentity,
+  type TypeScriptSemanticDependencyContext,
   type TypeScriptSemanticProject,
 } from '../typescript-semantic';
+import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
+import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import type { NativeRuntimeModuleQuery } from '../typescript-semantic/runtime-module-queries';
 import type { ProjectDependencyRequest } from './contracts';
 import {
@@ -11,6 +18,91 @@ import {
   getWorkspaceSourceBoundarySnapshotIdentity,
 } from './identity';
 import { retainLiveNativeRuntimeReceipts } from './native-runtime-receipts';
+
+function normalizeProjectReference(reference: ts.ProjectReference) {
+  return {
+    circular: reference.circular === true,
+    originalPath: reference.originalPath ?? null,
+    path: normalizeAbsolutePath(reference.path),
+    prepend: reference.prepend === true,
+  };
+}
+
+function coverageBoundedContextKey(
+  request: ProjectDependencyRequest,
+): string | undefined {
+  const { context } = request;
+  const family = context.semanticAuthority.family;
+  const coverage = context.workspaceSourceBoundary.sourceConfigCoverage;
+  if (family === 'typescript' || coverage === undefined) return undefined;
+  const caches = request.caches;
+  const shouldCollectRuntimeSyntax =
+    request.purpose === 'runtime-source' ||
+    caches?.subscriptionPlan?.products.includes('runtime-only') === true;
+  const canPersist =
+    caches?.analysisCache !== undefined &&
+    (context.virtualFiles?.size ?? 0) === 0 &&
+    context.fileNames.some(isNativeTypeScriptProjectInput);
+  const { fileNames, packageRootByFileName } = context;
+  const syntaxFiles =
+    !canPersist && shouldCollectRuntimeSyntax
+      ? (
+          request.runtimeFileNames ??
+          (packageRootByFileName.size === 0
+            ? fileNames
+            : fileNames.filter((file) => packageRootByFileName.has(file)))
+        ).map(normalizeAbsolutePath)
+      : null;
+  const payload = JSON.stringify({
+    adapterVersion: 'coverage-bounded-native-reuse-v1',
+    compilationObligationScope: request.compilationObligationScope ?? null,
+    family,
+    checker: context.analysisChecker ?? 'tsc',
+    generation: context.generation,
+    configPath: normalizeAbsolutePath(context.configPath),
+    coverageConfigPath:
+      context.sourceConfigPath === undefined
+        ? null
+        : normalizeAbsolutePath(context.sourceConfigPath),
+    sourceConfigPath: normalizeAbsolutePath(context.resolverConfigPath),
+    fileNames: context.fileNames
+      .filter(isNativeTypeScriptProjectInput)
+      .map(normalizeAbsolutePath),
+    options: effectiveCompilerOptions(context.compilerOptions),
+    projectReferences: context.references.map(normalizeProjectReference),
+    virtualFiles: configInputIdentity(context.virtualFiles),
+    coverage: nativeFingerprint(coverage),
+    syntaxFiles,
+  });
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+export function getReusableCoverageBoundedContext(
+  request: ProjectDependencyRequest,
+): TypeScriptSemanticDependencyContext | undefined {
+  const caches = request.caches;
+  if (caches === undefined) return undefined;
+  const key = coverageBoundedContextKey(request);
+  return key === undefined
+    ? undefined
+    : caches.coverageBoundedContexts?.get(key);
+}
+
+export function retainReusableCoverageBoundedContext(
+  request: ProjectDependencyRequest,
+  context: TypeScriptSemanticDependencyContext,
+): void {
+  const caches = request.caches;
+  if (caches === undefined) return;
+  const key = coverageBoundedContextKey(request);
+  if (key === undefined) return;
+  let table = caches.coverageBoundedContexts;
+  if (table === undefined) {
+    table = new Map();
+    caches.coverageBoundedContexts = table;
+  }
+  table.set(key, context);
+}
 
 export function projectDependencyFactsKey(
   request: ProjectDependencyRequest,
@@ -21,6 +113,7 @@ export function projectDependencyFactsKey(
       compilationObligationScope: request.compilationObligationScope,
       analysisBinding: collectionBinding(request),
       configPath: request.context.configPath,
+      coverageConfigPath: request.context.sourceConfigPath,
       sourceConfigPath: request.context.resolverConfigPath,
       fileNames: request.context.fileNames,
       options: request.context.compilerOptions,
@@ -97,6 +190,7 @@ export function collectionProject(
     admissionMode: 'coverage-bounded' as const,
     analysisBinding: collectionBinding(request),
     configPath: request.context.configPath,
+    coverageConfigPath: request.context.sourceConfigPath,
     sourceConfigPath: request.context.resolverConfigPath,
     fileNames: request.context.fileNames,
     options: request.context.compilerOptions,

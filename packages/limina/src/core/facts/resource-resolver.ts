@@ -1,5 +1,7 @@
 import type { PackageManifest } from '#core/workspace/actions';
+import { observeAnalysisRead } from '#utils/analysis-input';
 import { normalizeAbsolutePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { ResolverFactory } from 'oxc-resolver';
@@ -135,16 +137,41 @@ export class ResourceResolver {
     return getPhysicalEvidence(resolved, 'package-export');
   }
 
+  #resolveUncached(request: ResourceRequest): PhysicalResourceEvidence {
+    return isLocalSpecifier(request.importRecord.specifier)
+      ? resolveLocalResource(request.importRecord)
+      : this.#resolvePackage(request);
+  }
+
+  #observe(
+    request: ResourceRequest,
+    key: string,
+    result: PhysicalResourceEvidence,
+  ): void {
+    observeAnalysisRead({
+      key,
+      path:
+        result.kind === 'file'
+          ? result.filePath
+          : (result.checkedPath ?? request.importRecord.filePath),
+      value: result,
+      read: () => {
+        const replay = new ResourceResolver();
+        try {
+          return replay.#resolveUncached(request);
+        } finally {
+          replay.dispose();
+        }
+      },
+    });
+  }
+
   resolve(request: ResourceRequest): PhysicalResourceEvidence {
-    const { specifier } = request.importRecord;
     const key = getResourceCacheKey(request);
     const cached = this.#results.get(key);
     if (cached !== undefined) return cached;
-    const result = Object.freeze(
-      isLocalSpecifier(specifier)
-        ? resolveLocalResource(request.importRecord)
-        : this.#resolvePackage(request),
-    );
+    const result = Object.freeze(this.#resolveUncached(request));
+    if (workflowMode() === 'active') this.#observe(request, key, result);
     this.#results.set(key, result);
     return result;
   }

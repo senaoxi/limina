@@ -36,6 +36,8 @@
 
 **隐式归属守卫**：按精确 Checker 名称合并文档规定的配置触发项。多个不同结果保留 Pending Local Owner，冻结 Native TypeScript 语义，产生一条非阻断 Warning。显式冲突仍然阻断。冻结后的执行 Checker 可以由声明关系决定。见[推导语义](./semantics.md#确定性框架推导)。
 
+[提升测试](../../../packages/limina/src/__tests__/framework-promotion.spec.ts)覆盖归属待定的环、已锁定的边界及指向同一提供方的独立请求。[图测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)覆盖冲突和指向已提升为非构建 Checker 项目的必要引用。见[执行归属](./semantics.md#从-ownership-候选到-locked-context)。
+
 ## I03 — Importer roots、支撑准入与解析相互独立
 
 - **Statement / Applies when**：完整项目根集决定成员身份和编译义务。选入 Program 的观察入口、编译器请求、物理加载、Coverage 与治理 owner 各自形成事实。非 root 实现记录 Coverage 后停止；本地声明 roots 具有当前源配置成员资格时展开；外部受管声明在创建 SourceFile 前停止，仅独立候选验证可授予后续加载资格。
@@ -45,17 +47,17 @@
 - **Concrete example**：A→env.d.ts 是政策边界。选定的声明项目独立推导自己的 B.ts 义务，A 不扫描或继承该项目的闭包。JS shadowed require 按编译器实际观察保留，但不因此宣称其为有效 Node runtime 调用。`noResolve` 的解析命中不证明义务或声明政策消费；独立 types 请求仍可引入同一目标。
 - **Protected property**：范围内遍历完整、物理截断可解释、独立入口和贡献撤销正确。
 - **Evidence / Strength / Confidence**：[编译器观察](../../../packages/limina/src/__tests__/native-program-observation.spec.ts)、[声明边界](../../../packages/limina/src/__tests__/declaration-policy.spec.ts)、[Native 增量](../../../packages/limina/src/__tests__/native-context-incremental.spec.ts)和[缓存](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)分别保护观察、Coverage、可达性和恢复。
-- **Boundaries**：真实 types/lib/raw references 不删除；stdlib、第三方、Bundler 和 reference 输出不自动豁免。共享声明 roots 是合法独立输入；外部多 Coverage 需要选择，不完整 Coverage 不能证明唯一选择。完整 Program 只用于 Oracle，实际诊断由最终 Checker 给出。
+- **Boundaries**：真实 types/lib/raw references 不删除；标准库、第三方声明、Bundler 和 reference 输出不免除请求清单、原始解析与 Coverage 检查。在普通有界 Native Program（`type-evidence` 与 `declarationContextValidation` 之外）中，编译器内置 `lib.*.d.ts` 以及词法路径和已校验物理规范路径均位于 `node_modules` 内且完整 Coverage 为零的非根未受管声明不会加载为 `SourceFile`；`libReplacement` 替换库、仓内未受管声明、规范路径跳出 `node_modules` 的符号链接，以及 `type-evidence`／候选验证 Program 保持完整加载。共享声明 roots 是合法独立输入；外部多 Coverage 需要选择，不完整 Coverage 不能证明唯一选择。完整 Program 只用于 Oracle，实际诊断由最终 Checker 给出。
 
-输出投影使用实际生成 options、roots、references 和独立 context，在全部生成配置暂存后观察。它不更改源码 context 的冻结事实；未满足投影能力不能获得成功发布资格。
+输出投影核对暂存生成配置的实际选项、根文件和引用。Native 叶子只有在源码配置和输出配置均匹配[已验证的 TypeScript 选项组合](../../../packages/limina/src/core/build-graph/native-output-equivalence.ts)时，才能复用锁定的源码证据。该组合包括严格模式、ES2020、ESNext 模块和 Bundler 解析。叶子必须没有项目引用。所有根文件都必须是本地 `.ts` 实现文件，每个模块请求都必须使用相对的 `.js` 路径，并解析到这些根文件之一。复用前仍须重放模块解析并复核输入。其他叶子需要独立的输出观测。它不更改源码 context 的冻结事实；未满足投影能力不能获得成功发布资格。
 
 生成输出映射也要求受支持的源选项：有效 `outFile` 在构造具有声明／产物投影的项目之前被拒绝。不输出的框架检查保留 `outFile`。[语义边界](./semantics.md)与[准入回归](../../../packages/limina/src/__tests__/generated-outfile.spec.ts)保护源选项，不能静默将合并声明转换为逐文件输出。
 
 宿主 Compiler API 负责模块／类型解析和编译关系，包括已完成的未命中及外部库 absence proof。选择 tsgo 改变执行器，不改变这些事实。配置投影、类型输入回执、JSON membership 和声明／引用验证保留宿主语义合同；跨版本解析等价不再是准入前提。[语义边界](./semantics.md)区分可用执行器与语义保证。
 
-删除 Checker 兼容性检查时必须保留外部库 absence：它仍是 Native Compilation Obligation 事实，也是独立[受管增量安全机制](./lifecycle.md#受管-checker-的执行准入)的输入。消费者可以需要重新类型检查，而不需要新增 Project Reference。[Checker 执行回归](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)和[增量进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)分别保护这两个合同。
+外部库 absence（`compiler-external-library-input-is-not-emitted-by-consumer` 与 `compiler-external-library-path-input-is-not-emitted-by-consumer`）仅适用于未受管目标（Source Config Coverage 成员为空且无已观察的 reference config）。当外部库导入或外部声明解析到受管 workspace 实现文件（例如 `preserveSymlinks: false` 下经由 `node_modules` 软链指向的 workspace 源码包，或逃逸 `../node_modules/../` 的路径）时，Limina 建立常规 Compilation Obligation 并推导 Project Reference 边（与 `tsgo` 在受管目标上的行为一致，并通过引用验证／SCC 暴露由此形成的循环引用）。受管 build-info 失效仅在预计受管输出缺失时删除 `.tsbuildinfo`，非受管声明与外部输入的 `.tsbuildinfo` 增量复用交还给 Checker 自身负责。[Checker 执行回归](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)和[增量进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)分别保护这两个合同。
 
-**公共声明责任**：Native 与 Vue 采用同一套 Coverage、上下文选择、消费者保留／委派边界及候选验证规则；宿主仅执行经 Checker 资格化的加载许可。未归属声明保留真实消费者环境，不授权非根实现展开。Vue 候选证据来自实际 `vue-tsc` Compiler 路径，不能替换成 Language Service Map。拒绝加载后仍保留原始解析成功事实，拒绝不能证明编译义务不存在。详见[声明治理](./semantics.md#受管声明的配置上下文)。
+**公共声明责任**：Native 与 Vue 采用同一套 Coverage、上下文选择、消费者保留／委派边界及候选验证规则；宿主仅执行经 Checker 资格化的加载许可。仓内及规范路径跳出 `node_modules` 的未归属声明保留真实消费者环境，不授权非根实现展开；普通有界 Native Program 跳过词法路径与已校验规范路径均位于 `node_modules` 内的未归属声明加载。Vue 候选证据来自实际 `vue-tsc` Compiler 路径，不能替换成 Language Service Map。拒绝加载后仍保留原始解析成功事实，拒绝不能证明编译义务不存在。详见[声明治理](./semantics.md#受管声明的配置上下文)。
 
 ## I04 — locked dependency fact 必须保持 checker occurrence 与 provenance
 
@@ -99,7 +101,7 @@
 
 **Native 与 runtime**：TS require/createRequire/require.resolve 可继续贡献 runtime/source/package 治理，但不自动形成 Native references 或 Checker coloring 关系。Deny 是独立裁定，不从原始关系或候选投影删除边；unknown relation 保留完整性缺口。原始显式 references 和 implicitRefs 不依赖伪造 import。
 
-声明映射检查保留完整可达引用闭包，请求一致性仅约束候选实际加载的声明。无论是本地 roots 还是外部选定的声明 provider，都不会因 `skipLibCheck`、`skipDefaultLibCheck` 或 `noCheck` 被取消资格；类型检查策略与声明上下文准入及映射校验保持分离。Own ambient 证明与 resolved、unresolved、unavailable 请求保持区别。[声明治理回归](../../../packages/limina/src/__tests__/generated-graph.spec.ts)覆盖这些独立责任。
+声明映射检查保留完整可达引用闭包。请求一致性约束生成消费方实际加载的声明，并使用独立观察到的提供者清单。完整 Coverage 未找到任何成员时，声明请求仍由消费方负责。准入前必须使用既有暂存图证明必要实现映射和 JSON 根文件成员资格。无论是本地 roots 还是外部选定的声明 provider，都不会因 `skipLibCheck`、`skipDefaultLibCheck` 或 `noCheck` 被取消资格；类型检查策略与声明上下文准入及映射校验保持分离。Own ambient 证明与 resolved、unresolved、unavailable 请求保持区别。[声明治理回归](../../../packages/limina/src/__tests__/generated-graph.spec.ts)覆盖这些独立责任。
 
 实现输入必须按编译器文件键属于所选 provider，并证明生成引用投影保留该成员关系及声明输出。物理身份和配置边本身不足以证明覆盖。冷生成和恢复共享证明边界；已限定的 Native 结构证明无需新建 Program，其他情况保留实际 Checker 观察。参见[语义投影](./semantics.md#配置投影的边界)和[映射回归](../../../packages/limina/src/__tests__/implementation-reference-mapping.spec.ts)。
 

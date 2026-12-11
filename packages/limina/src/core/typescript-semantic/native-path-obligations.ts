@@ -133,7 +133,12 @@ function sourceImpact(
 ): NativeModuleImpact {
   if (input.sourceLoadGap !== undefined)
     return { state: 'unknown', reason: input.sourceLoadGap };
-  return input.sourceIsExternal === true
+  const reference = pathReference(input);
+  const isGovernedTarget =
+    input.frontier.inspect(target).coverage.members.length > 0 ||
+    (reference?.state === 'observed' &&
+      reference.referenceConfig !== undefined);
+  return !isGovernedTarget && input.sourceIsExternal === true
     ? {
         state: 'absent',
         rule: 'compiler-external-library-path-input-is-not-emitted-by-consumer',

@@ -7,6 +7,10 @@ import path from 'node:path';
 import ts from 'typescript';
 import { parseFrameworkProjectConfig } from '../../checker/framework-project-config';
 import type { ResolvedConfigProjection } from '../../checker/resolved-config';
+import {
+  hashVirtualFiles,
+  hasVirtualFileDigest,
+} from '../../domain/artifacts/virtual-files';
 import type { AutoScopeProject } from '../build-graph/auto-checker-types';
 import {
   SVELTE_SEMANTIC_ADAPTER_VERSION,
@@ -152,4 +156,13 @@ function createPackageIdentity(packageRootDirectory: string): string {
   } catch {
     return 'missing';
   }
+}
+
+export function svelteVirtualFilesIdentity(
+  files: ReadonlyMap<string, string> | undefined,
+): [string, string][] | { sha256: string } | undefined {
+  if (files === undefined) return undefined;
+  return hasVirtualFileDigest(files)
+    ? { sha256: hashVirtualFiles(files) }
+    : [...files];
 }

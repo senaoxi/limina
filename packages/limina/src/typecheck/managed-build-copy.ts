@@ -86,52 +86,54 @@ async function copyTarget(
     ReturnType<LiminaPreflightManager['ensureWorkspaceValidated']>
   >;
   let prepared: ReturnType<typeof createCopyPlan>;
-  return options.admission.withManagedWrites(
-    target,
-    async () => {
-      descriptors = coveredOutputDescriptors(options.admission.graph, target);
-      workspace = await options.preflight.ensureWorkspaceValidated();
-      prepared = createCopyPlan({
-        contexts: collectOutputDeclarationCopyContexts(descriptors),
-        projectRootDir: options.projectRootDir,
-        workspaceContext: workspace,
-      });
-      return new Set(prepared.entries.map((entry) => entry.targetPath));
-    },
-    async (recordWrites) => {
-      let copied: AuthorizedResult<string | null> = {
-        state: 'executed',
-        value: null,
-      };
-      const value = await runOutputDeclarationCopyPostBuild({
-        buildTargetDescriptors: descriptors,
-        flow: options.request.flow,
-        flowDepth: options.flowDepth,
-        projectRootDir: options.projectRootDir,
-        report: options.request.report,
-        workspaceContext: workspace,
-        authorizeCopy: async (plan, action) => {
-          if (JSON.stringify(prepared) !== JSON.stringify(plan))
-            throw new Error(
-              'Declaration copy plan changed during preparation.',
+  return options.admission.withReadOnlyValidation(() =>
+    options.admission.withManagedWrites(
+      target,
+      async () => {
+        descriptors = coveredOutputDescriptors(options.admission.graph, target);
+        workspace = await options.preflight.ensureWorkspaceValidated();
+        prepared = createCopyPlan({
+          contexts: collectOutputDeclarationCopyContexts(descriptors),
+          projectRootDir: options.projectRootDir,
+          workspaceContext: workspace,
+        });
+        return new Set(prepared.entries.map((entry) => entry.targetPath));
+      },
+      async (recordWrites) => {
+        let copied: AuthorizedResult<string | null> = {
+          state: 'executed',
+          value: null,
+        };
+        const value = await runOutputDeclarationCopyPostBuild({
+          buildTargetDescriptors: descriptors,
+          flow: options.request.flow,
+          flowDepth: options.flowDepth,
+          projectRootDir: options.projectRootDir,
+          report: options.request.report,
+          workspaceContext: workspace,
+          authorizeCopy: async (plan, action) => {
+            if (JSON.stringify(prepared) !== JSON.stringify(plan))
+              throw new Error(
+                'Declaration copy plan changed during preparation.',
+              );
+            copied = await options.admission.withAuthorizedTarget(
+              target,
+              { stage: 'output-copy', authority: plan },
+              async (permit) => {
+                await options.admission.assertPermit(permit, target, {
+                  stage: 'output-copy',
+                  authority: plan,
+                });
+                recordWrites();
+                return action();
+              },
             );
-          copied = await options.admission.withAuthorizedTarget(
-            target,
-            { stage: 'output-copy', authority: plan },
-            async (permit) => {
-              await options.admission.assertPermit(permit, target, {
-                stage: 'output-copy',
-                authority: plan,
-              });
-              recordWrites();
-              return action();
-            },
-          );
-          return copied.state === 'executed' ? copied.value : null;
-        },
-      });
-      return completedCopy(copied, value);
-    },
+            return copied.state === 'executed' ? copied.value : null;
+          },
+        });
+        return completedCopy(copied, value);
+      },
+    ),
   );
 }
 

@@ -1,12 +1,15 @@
+import { compareCodeUnits } from '#utils/collections';
+import { workflowMode } from '#utils/workflow-mode';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { validateDeclarationContexts } from '../core/build-graph/declaration-context-validation';
+import { EvidenceReader } from '../core/build-graph/evidence-reader';
 import { prepareAndMaterializeGeneratedTsconfigGraph } from './helpers/generated-graph';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
@@ -67,6 +70,87 @@ async function fixture(checker: 'tsc' | 'vue-tsc', isAlias: boolean) {
 }
 
 describe('required implementation reference mappings', () => {
+  it.runIf(workflowMode() === 'active')(
+    'reserves one declaration closure at a time and includes nested provider requests',
+    async () => {
+      const options = { ...compilerOptions, lib: ['ES5'] };
+      const f = await createSemanticRepairFixture({
+        'package.json': JSON.stringify({
+          name: 'declaration-closure',
+          type: 'module',
+        }),
+        'a/tsconfig.json': JSON.stringify({
+          compilerOptions: options,
+          files: ['index.ts'],
+        }),
+        'b/tsconfig.json': JSON.stringify({
+          compilerOptions: options,
+          files: ['entry.d.ts', 'model.d.ts'],
+        }),
+        'c/tsconfig.json': JSON.stringify({
+          compilerOptions: options,
+          files: ['index.ts', 'value.ts'],
+        }),
+        'a/index.ts': 'export { get } from "../b/entry.js";',
+        'b/entry.d.ts': 'export { get } from "./model.js";',
+        'b/model.d.ts': 'export declare function get(): "provider";',
+        'c/index.ts': 'export { value } from "./value.js";',
+        'c/value.ts': 'export const value = 1;',
+      });
+      try {
+        const acquisitions: string[][] = [];
+        const reserve = EvidenceReader.prototype.reserveAndVerifyPages;
+        vi.spyOn(
+          EvidenceReader.prototype,
+          'reserveAndVerifyPages',
+        ).mockImplementation(function (this: EvidenceReader, request) {
+          if (request.purpose === 'projection')
+            acquisitions.push(request.pages.map((page) => page.endpoint));
+          return reserve.call(this, request);
+        });
+        const graph = await prepareAndMaterializeGeneratedTsconfigGraph(
+          withFixtureGovernanceRoot({
+            rootDir: f.root,
+            configPath: f.path('limina.config.mjs'),
+            scope: {
+              checkers: {
+                tsc: {
+                  include: [
+                    'a/tsconfig.json',
+                    'b/tsconfig.json',
+                    'c/tsconfig.json',
+                  ],
+                },
+              },
+            },
+          }),
+        );
+        const consumer = f.path('a/tsconfig.json');
+        const provider = f.path('b/tsconfig.json');
+        const independent = f.path('c/tsconfig.json');
+        const receipt =
+          graph.dependencyAnalysis?.declarationValidation?.receipts.find(
+            (item) => item.sourceConfig === consumer,
+          );
+        expect(receipt?.requests).toContainEqual(
+          expect.objectContaining({
+            file: f.path('b/entry.d.ts'),
+            target: f.path('b/model.d.ts'),
+            resolutionState: 'resolved',
+          }),
+        );
+        expect(
+          acquisitions.map((endpoints) => endpoints.toSorted(compareCodeUnits)),
+        ).toContainEqual([consumer, provider]);
+        expect(
+          acquisitions.filter((endpoints) => endpoints.includes(independent)),
+        ).toEqual([[independent]]);
+      } finally {
+        await f.cleanup();
+      }
+    },
+  );
+
   it.each([
     { checker: 'tsc', automatic: false, physicalMember: true },
     { checker: 'vue-tsc', automatic: false, physicalMember: true },
@@ -263,7 +347,7 @@ describe('required implementation reference mappings', () => {
         );
         const analysis = graph.dependencyAnalysis!;
         expect(analysis.declarationValidation?.state).toBe('admitted');
-        validateDeclarationContexts({
+        await validateDeclarationContexts({
           analysis,
           dependencyEdges: graph.dependencyEdges,
           coverage: graph.sourceConfigCoverage,

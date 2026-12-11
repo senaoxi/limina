@@ -1,12 +1,11 @@
 import { compareCodeUnits } from '#utils/collections';
-import { normalizeAbsolutePath } from '#utils/path';
+import { resolvePhysicalPath } from '#utils/physical-file-identity';
 import { typeScriptBomText } from '#utils/typescript-bom';
 import { createHash } from 'node:crypto';
 import {
   type Dirent,
   readdirSync,
   readFileSync,
-  realpathSync,
   type Stats,
   statSync,
 } from 'node:fs';
@@ -22,20 +21,21 @@ import {
   directoryObservation,
   packageManifestState,
   pathBinding,
+  pathBindingHash,
 } from './directory-fingerprint';
 import { analysisHash } from './identity';
+import { readMissingChildVersion } from './negative-probe';
 import { typePackageInventory } from './package-inputs';
 import { physicalEntry } from './physical-entry';
 
 function isMissing(error: unknown): boolean {
-  return ['ENOENT', 'ENOTDIR'].includes(
-    String((error as NodeJS.ErrnoException).code),
-  );
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
 export function inputStat(filePath: string): Stats | undefined {
   try {
-    return statSync(filePath);
+    return statSync(filePath, { throwIfNoEntry: false });
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw error;
@@ -57,7 +57,7 @@ function readStructural(filePath: string, kind: InputKind): unknown {
 function missingStructural(kind: InputKind): unknown {
   return kind === 'directories'
     ? []
-    : !['file', 'directory'].includes(kind) && null;
+    : kind !== 'file' && kind !== 'directory' && null;
 }
 
 const structuralReaders: Partial<
@@ -68,7 +68,7 @@ const structuralReaders: Partial<
   directories: (file, stat) =>
     stat.isDirectory() ? ts.sys.getDirectories(file) : [],
   entries: (file, stat) => (stat.isDirectory() ? readEntries(file) : null),
-  realpath: (file) => normalizeAbsolutePath(realpathSync.native(file)),
+  realpath: (file) => resolvePhysicalPath(file),
 };
 
 interface InputReadOptions {
@@ -89,22 +89,28 @@ function readVersioned(options: InputReadOptions): AnalysisInput {
   return {
     path: options.path,
     kind: options.kind,
-    version: analysisHash(readStructural(options.path, options.kind)),
+    version:
+      options.kind === 'missing-child'
+        ? readMissingChildVersion(options.path)
+        : options.kind === 'binding'
+          ? pathBindingHash(options.path, analysisHash)
+          : analysisHash(readStructural(options.path, options.kind)),
   };
 }
+const inputReaders: Partial<
+  Record<InputKind, (options: InputReadOptions) => AnalysisInput>
+> = {
+  tree: readTree,
+  content: readContent,
+  bytes: readContent,
+  'config-mtime': readModifiedTime,
+  'affecting-mtime': readModifiedTime,
+};
+
 export function readInput(options: InputReadOptions): AnalysisInput {
   const start = performance.now();
   options.metrics.probes += 1;
-  const readers: Partial<
-    Record<InputKind, (options: InputReadOptions) => AnalysisInput>
-  > = {
-    tree: readTree,
-    content: readContent,
-    bytes: readContent,
-    'config-mtime': readModifiedTime,
-    'affecting-mtime': readModifiedTime,
-  };
-  const result = (readers[options.kind] ?? readVersioned)(options);
+  const result = (inputReaders[options.kind] ?? readVersioned)(options);
   options.metrics.probeMs += performance.now() - start;
   return result;
 }

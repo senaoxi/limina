@@ -71,7 +71,7 @@ pnpm exec limina check --package @scope/pkg
 
 默认组合中的任务按可用资源独立调度。命名流水线来自配置中的 `pipelines`，通过 `limina check <name>` 运行，步骤按配置顺序执行。流水线步骤可以是内置任务，也可以是外部命令。外部命令支持以对象形式配置 `command`、`args`、`cwd` 和 `env`。
 
-终端显示流水线和各任务的墙钟耗时，缩进的子行显示各阶段耗时。任务并行或等待同一项工作时，这些区间可以重叠。子阶段没有覆盖的明显耗时显示为 `outside reported phases`。实测不足一毫秒显示为 `<1ms`。禁用、跳过或阻塞的任务显示原因，实际执行过的准备阶段保留自己的耗时。
+终端显示流水线和各任务的墙钟耗时，缩进的子行显示各阶段耗时。任务并行或等待同一项工作时，这些区间可以重叠。子阶段没有覆盖的明显耗时显示为 `outside reported phases`。实测不足一毫秒在实时进度和最终摘要中均显示为 `<1ms`。禁用、跳过或阻塞的任务显示原因，实际执行过的准备阶段保留自己的耗时。最终的 `Limina check summary` 分区展示共享 `Preparation`、用户 `Checks`（按真实领域单位计数并显式呈现禁用任务）以及 `Finalize`（启用缓存时的 `publish analysis cache`）；传入 `--verbose` 可展开准备阶段子项、细粒度准备耗时、复用的生产者回执以及检查器命令耗时。
 
 `limina graph check` 运行内置的图检查命令。`limina check graph` 则只选择 `pipelines.graph`。命名流水线接受下方已声明的 Limina 选项，但拒绝额外的位置参数、未知选项和 `--` 透传。这些选项由 Limina 使用，传给外部命令的参数需要在[流水线配置](./config/pipelines.md)中定义。
 
@@ -273,7 +273,7 @@ pnpm exec limina checker typecheck --verbose
 
 该命令消费 `graph prepare` 生成的归属计划。聚合配置由 Limina 递归展开；正确性不依赖外部框架检查器是否支持递归 TypeScript 项目引用。
 
-自动发现的 Astro 目标执行 `astro check --noSync --root <leaf> --tsconfig <source-config>`，要求叶子包内存在 `astro`、`@astrojs/check`、`typescript` 和 `.astro/types.d.ts`。自动发现的 Svelte 目标执行 `svelte-check --workspace <leaf> --tsconfig <source-config>`，要求叶子包安装 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，也不会启用 Svelte 增量缓存行为。
+自动发现的 Astro 目标执行 `astro check --noSync --root <leaf> --tsconfig <source-config>`（当所属叶子包本身就是 `astro` 时为 `astro-check --root <leaf> --tsconfig <source-config>`），要求叶子包内存在 `astro`（或自身名为 `astro`）、`@astrojs/check` 和 `typescript`。自动发现的 Svelte 目标执行 `svelte-check --workspace <leaf> --tsconfig <source-config>`，要求叶子包安装 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，也不会启用 Svelte 增量缓存行为。
 
 `checker typecheck` 不接受配置路径、`--preset` 或 `--watch`。框架目标不支持监听；源码配置、解析器包、框架生成类型或框架源码变化后，需要重新运行命令。执行器返回无目标的 `disabled`（无适用工作）结果前，仍会执行工作区验证和生成产物物化，并取得校验修订版本的读租约。如果没有框架检查器负责的叶子配置，执行器会记录 `disabled` 并正常退出，不执行检查器对等依赖预检或检查器。
 
@@ -367,27 +367,27 @@ pnpm exec limina-migrate --dry-run --yes
 pnpm exec limina-migrate --dry-run --yes
 ```
 
-规划完成后，**Write Plan Summary (planned)** 会列出预计创建或修改的文件，以及涉及的 schema、项目引用、`implicitRefs`、`outputs` 和精确隔离规则。未修改、被阻止的目标及保留原样的隔离配置会分别列出；域外引用的移除和辅助审计位置也会单独说明。
+规划完成后，**Write Plan Summary (planned)** 汇总预计新建、更新、无需修改、被阻止和隔离保留的文件数。预计写入数量来自准备好的补丁。`scope.checkers.auto.exclude` 控制检查器的自动选择，已激活的源码仍可纳入迁移。
 
-发现的检查器入口不等于实际写入清单：`scope.checkers.auto.exclude` 不会把已激活源码排除在迁移之外。后续写入检查或专项决定可能缩小实际修改范围，最终以 Applied 摘要为准。
+后续写入检查与决定可能减少实际写入数量。**Write decisions** 统计因写入预检被阻止或因硬链接被跳过的组数。**Applied** 摘要报告实际修改的文件数，摘要所示路径下的审计报告记录逐文件的决策和写入。预览中存在阻塞目标时，会显示首条阻塞诊断。
 
 没有配置文件时，迁移会在内存中使用默认配置，不会执行 `init`、添加依赖或脚本，也不会创建空配置。只有安全隔离需要保存 `scope.regions.exclude` 时，才会计划创建 `${rootDir}/limina.config.mjs`；文件只包含必要的静态字段，不导入 `limina`。无法解析的 `tsconfig` 保持原样。
 
 创建配置不会覆盖已有目录项。如果创建失败、其他写入者发生竞争，或必要的一致性组被跳过，工具不会报告成功接入。回滚时若发现目标身份或内容已经改变，工具会保留现场，避免覆盖其他修改。
 
-`--dry-run` 展示写入计划后结束，不由迁移器写入项目文件、创建备份、生成图或缓存、发布审计结果，也不进行写后读取。预览不要求项目属于 Git 工作树或工作树干净，也不会请求未提交更改和硬链接的写入授权。
+`--dry-run` 展示计划摘要和规划诊断后结束，不由迁移器写入项目文件、创建备份、生成图或缓存、发布审计结果，也不进行写后读取。预览不要求项目属于 Git 工作树或工作树干净，也不会请求未提交更改和硬链接的写入授权。
 
-计划完整、输入可读且包含受治理源码时，预览返回零；规划失败、必要修改无法形成、结构仍不完整或没有受治理源码时返回非零，并显示已有诊断。依赖比较不完整时会保守保留引用。预览成功只能说明计划可以展示，不能证明实际写入会成功或写入后的文件可读取。
+计划完整、输入可读且包含受治理源码时，预览返回零。规划失败、必要修改无法形成、结构仍不完整或没有受治理源码时返回非零。依赖比较不完整时会保守保留引用。预览成功只能说明计划可以展示，不能证明实际写入会成功或写入后的文件可读取。
 
 用户配置与现有第三方入口仍是可执行代码；dry-run 不是 JavaScript 副作用沙箱。之后每次 CLI 调用都会独立重新规划，预览不构成未来写入授权。
 
 #### 配置与关系
 
-只有默认 `tsconfig.json` 能作为检查器入口。具名源码配置通过聚合配置的 `references` 获得检查器归属。独立可读的源码候选也会规范化，但不会创建检查器入口。迁移会移除普通源码配置的 `references`，修剪无效或域外的聚合成员，并保留其余源码的纳管关系。域外引用会被记录，不读取或迁移其目标。
+只有默认 `tsconfig.json` 能作为检查器入口。具名源码配置通过聚合配置的 `references` 获得检查器归属。迁移仅处理已激活治理区域内 `tsconfig.json` 入口可达闭包（沿区域内的 `references` 与 `liminaOptions.implicitRefs` 展开）；未被入口引用的具名配置（如仅用于 `extends` 继承的 `tsconfig.base.json`）保持原样，不会被修改或隔离。当默认 `tsconfig.json` 同时包含源码文件并持有指向同目录或子目录的域内 `references` 时，迁移会在成员与关系规划前将其原地拆分为纯聚合配置 `tsconfig.json` 与同目录源码配置（默认命名为 `tsconfig.source.json`，若存在重名则依次递增为 `tsconfig.source1.json`、`tsconfig.source2.json` 等）。迁移会移除普通源码配置的 `references`，修剪无效或域外的聚合成员，并保留其余源码的纳管关系。域外引用会被记录，不读取或迁移其目标。
 
 被改写的 `references` 仅含 `path`、且没有实质 Limina 声明时，纯具名聚合包装节点可以展开到所有父节点。路径按每个父文件重定位，包装文件保留。带附加属性的关系需要手动转换。具名包装节点的回边在展开时删除；默认聚合配置环在删除环边后补回源码成员关系，两种改写都保持每个保留聚合配置的源码可达集合。空聚合配置保留聚合角色及显式 `references: []`。
 
-Limina 对比原生配置声明的域内源码关系与独立推导的源码关系。可推导关系不重复写入 `implicitRefs`；源码配置指向聚合配置的声明展开到保留的源码成员，并记录原目标与展开结果；检查器映射和声明项目的合法性留给核心分析。其余原生声明转为 `implicitRefs` 中的显式引用，已有用户的 `reason` 保留。语义分析不完整或失败时报告无法完成比较，不将其视为空推导图。源码缺失或尚未生成，不会使可读配置成为隔离目标。
+Limina 对比原生配置声明的域内源码关系与独立推导的源码关系。可推导关系不重复写入 `implicitRefs`；源码配置指向聚合配置的原生 `references` 会直接移除并记录审计项，不会据此补写 `implicitRefs`，目标聚合配置本身仍通过入口发现纳入治理；检查器映射和声明项目的合法性留给核心分析。其余指向源码配置的原生声明转为 `implicitRefs` 中的显式引用，已有用户的 `reason` 保留。语义分析不完整或失败时报告无法完成比较，不将其视为空推导图。源码缺失或尚未生成，不会使可读配置成为隔离目标。
 
 无法解析的配置（包括空文件或格式损坏的 JSONC）保留在磁盘上。能安全隔离时，迁移写入 `kind: 'tsconfig'` 的精确 `scope.regions.exclude`，并移除指向它的成员关系或隐式引用，包仍保持激活。不会删除 `extends` 路径。单个隐式引用对象可以包装成数组；缺失或空白的 `reason` 会补入事实性的迁移说明。无法规范化的非法结构会被隔离，或报告未完成。
 
@@ -413,7 +413,7 @@ Limina 对比原生配置声明的域内源码关系与独立推导的源码关�
 
 JSONC 编辑保留无关文本、注释和换行符。受管字段存在重复键等歧义时，保留该目标并报告，独立目标继续。文件系统预检检查规范路径范围、普通文件、可写性、物理别名及身份漂移。单链接文件使用原子替换。硬链接文件需要统一选择：通过现有 inode 原地改写、跳过相关一致性组，或取消。原地写入保持别名关系，但不具备原子性，所有别名都会观察到变化。
 
-同一聚合配置环的修改，以及共享必要持久化排除项的修改，组成一致性组。可恢复失败会恢复该组，然后继续独立组。文件系统状态不确定时停止并保留恢复证据。迁移没有跨进程写租约，写入开始后也不会重新执行语义规划。
+混合配置拆分对的修改、同一聚合配置环的修改，以及共享必要持久化排除项的修改，组成一致性组。可恢复失败会恢复该组，然后继续独立组。文件系统状态不确定时停止并保留恢复证据。迁移没有跨进程写租约，写入开始后也不会重新执行语义规划。
 
 写入后，迁移工具会启动独立进程，使用同次发行内嵌的输入读取逻辑重新读取磁盘上的配置。如果没有创建配置，它会在默认上下文中读取项目；普通 `limina check` 仍需要配置。这个结果只说明内嵌实现能够读取输入，不代表完整类型检查、图治理或项目安装版 Limina 运行时已经通过。
 
@@ -445,7 +445,6 @@ JSONC 编辑保留无关文本、注释和换行符。受管字段存在重复�
 | `Unsupported Astro semantic toolchain`                                                  | 所属作用域的 Astro 检查工具版本组合或内部 API 形态不受支持     | 按文档对齐所属叶子包的版本组合；pnpm 存储目录或依赖提升后的物理路径无需相同         |
 | `Unsupported vue-tsc toolchain`                                                         | `vue-tsc` 安装的内部版本组合不完整或不兼容                     | 升级、降级或重装 `vue-tsc`，不要为 Limina 单独安装内部包                            |
 | `Missing framework checker dependencies`                                                | 叶子框架目标缺少命令或执行所需的运行时依赖                     | 在所属叶子包安装报告的 Astro 或 Svelte 依赖                                         |
-| `Astro generated types are missing`                                                     | 叶子包尚未生成 `.astro/types.d.ts`                             | 运行 `pnpm --dir <leaf> exec astro sync`；Limina 不会自动执行该命令                 |
 | `publint is not installed; skipping check` 或 `attw is not installed; skipping check`   | 已启用的可选包检查分析器未安装                                 | 持续集成要求这类覆盖时应安装对应分析器；单独发生跳过不会让命令以非零状态退出        |
 | `Missing Limina runtime dependency:`（`package: knip`）                                 | 已明确启用的 Knip 源码使用功能缺少 Limina 所需的运行时依赖     | 在运行 Limina 的工作区安装 `knip`，或将 `source.knip` 设为 `false`/省略以关闭该功能 |
 | `limina check --task, --checker, --format, --invocation, and --limit require --issues.` | 把快照查询选项用于重新检查命令                                 | 添加 `--issues`，或移除这些查询选项                                                 |

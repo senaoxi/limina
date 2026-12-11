@@ -3,8 +3,9 @@ import type ts from 'typescript';
 
 export interface AstroSemanticVersionTuple {
   astro: string;
+  astro2tsx?: string;
   check: string;
-  compiler: string;
+  compiler?: string;
   languageCore: string;
   languageServer: string;
   kitTypeScript?: string;
@@ -14,9 +15,13 @@ export interface AstroSemanticVersionTuple {
   volarTypeScript: string;
 }
 
+export type AstroSemanticAdapterFamily =
+  | 'astro-7-check-0.9'
+  | 'astro-7-check-0.9-astro2tsx';
+
 export type AstroSemanticAdapter =
   | {
-      family: 'astro-7-check-0.9';
+      family: AstroSemanticAdapterFamily;
       kind: 'supported';
     }
   | {
@@ -26,8 +31,9 @@ export type AstroSemanticAdapter =
 
 export interface AstroSemanticToolchainPaths {
   astro: string;
+  astro2tsx?: string;
   check: string;
-  compiler: string;
+  compiler?: string;
   languageCore: string;
   languageServer: string;
   kitTypeScript?: string;

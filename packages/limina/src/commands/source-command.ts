@@ -14,75 +14,22 @@ import {
   isRunSourceCheckImpl,
   type RunSourceCheckOptions,
 } from '../source-check/runner';
-
-interface SourceCommandTask {
-  fail(reason: string): void;
-  pass(): void;
-}
+import {
+  type CommandTaskHandle,
+  createCommandFlowTask,
+  getCommandReportCommand,
+  isCommandReportDeferred,
+  isCommandSnapshotDeferred,
+  shouldClearCommandScreen,
+  shouldLogCommandSuccess,
+} from './command-shared';
 
 interface SourceCommandContext {
   config: ResolvedLiminaConfig;
   elapsed: ReturnType<typeof createElapsedTimer>;
   options: RunSourceCheckOptions;
   preflight: LiminaPreflightManager;
-  task: SourceCommandTask | undefined;
-}
-
-function getReportCommand(options: RunSourceCheckOptions): string | undefined {
-  const report = options.report;
-  return report === undefined ? undefined : report.command;
-}
-
-function getSourceCommandName(options: RunSourceCheckOptions): string {
-  const command = getReportCommand(options);
-  return command === undefined ? 'limina source check' : command;
-}
-
-function isSnapshotDeferred(options: RunSourceCheckOptions): boolean {
-  return options.deferSnapshot === true;
-}
-
-async function writeInitialSnapshot(
-  config: ResolvedLiminaConfig,
-  options: RunSourceCheckOptions,
-  preflight: LiminaPreflightManager,
-): Promise<void> {
-  if (isSnapshotDeferred(options)) {
-    return;
-  }
-
-  await writeNotRunSourceIssueSnapshot({
-    artifactNamespace: preflight.artifactNamespace,
-    command: getSourceCommandName(options),
-    rootDir: config.rootDir,
-  });
-}
-
-function hasProgress(options: RunSourceCheckOptions): boolean {
-  return options.progress !== undefined;
-}
-
-function getFlowDepth(options: RunSourceCheckOptions): number {
-  return options.flowDepth === undefined ? 0 : options.flowDepth;
-}
-
-function createSourceTask(
-  options: RunSourceCheckOptions,
-): SourceCommandTask | undefined {
-  if (hasProgress(options)) {
-    return undefined;
-  }
-
-  const flow = options.flow;
-  return flow === undefined
-    ? undefined
-    : flow.start('source check', { depth: getFlowDepth(options) });
-}
-
-function logSourceStart(options: RunSourceCheckOptions): void {
-  if (!options.flow) {
-    SourceLogger.info('source check started');
-  }
+  task: CommandTaskHandle | undefined;
 }
 
 export async function createSourceCommandContext(
@@ -90,9 +37,15 @@ export async function createSourceCommandContext(
   options: RunSourceCheckOptions,
 ): Promise<SourceCommandContext> {
   const preflight = resolvePreflight(config, options, 'source:check');
-  await writeInitialSnapshot(config, options, preflight);
+  if (!isCommandSnapshotDeferred(options)) {
+    await writeNotRunSourceIssueSnapshot({
+      artifactNamespace: preflight.artifactNamespace,
+      command: getCommandReportCommand(options, 'limina source check'),
+      rootDir: config.rootDir,
+    });
+  }
 
-  if (shouldClearScreen(options)) {
+  if (shouldClearCommandScreen(options)) {
     clearCliScreen();
   }
 
@@ -101,44 +54,34 @@ export async function createSourceCommandContext(
     elapsed: createElapsedTimer(),
     options,
     preflight,
-    task: createSourceTask(options),
+    task: createCommandFlowTask(options, 'source check'),
   };
-  logSourceStart(options);
+  if (!options.flow) {
+    SourceLogger.info('source check started');
+  }
   return context;
 }
 
-function shouldClearScreen(options: RunSourceCheckOptions): boolean {
-  return options.clearScreen === undefined || options.clearScreen;
+function recordDeferredIssues(
+  options: RunSourceCheckOptions,
+  issues: readonly LiminaCheckIssue[],
+): void {
+  if (isCommandSnapshotDeferred(options)) {
+    options.issues?.push(...issues);
+  }
 }
 
-function isReportDeferred(options: RunSourceCheckOptions): boolean {
-  const report = options.report;
-  return report !== undefined && report.defer === true;
-}
-
-function isInteractiveFlow(options: RunSourceCheckOptions): boolean {
-  const flow = options.flow;
-  return flow !== undefined && flow.interactive;
-}
-
-function shouldLogSuccess(options: RunSourceCheckOptions): boolean {
-  return [!isReportDeferred(options), !isInteractiveFlow(options)].every(
-    Boolean,
-  );
-}
-
-async function isExecuteSourceCheckImpl(
+export async function isExecuteSourceCommand(
   context: SourceCommandContext,
-  sourceIssues: NonNullable<RunSourceCheckOptions['sourceIssues']>,
 ): Promise<boolean> {
   const { options } = context;
-
-  return isRunSourceCheckImpl(context.config, {
+  const sourceIssues = options.sourceIssues ?? [];
+  const isPassed = await isRunSourceCheckImpl(context.config, {
     deferSnapshot: options.deferSnapshot,
     generatedGraphProvider: options.generatedGraphProvider,
     knipRunner: options.knipRunner,
     resolveKnipCliPath: options.resolveKnipCliPath,
-    logSuccess: shouldLogSuccess(options),
+    logSuccess: shouldLogCommandSuccess(options),
     onStats: options.onStats,
     onSourceSnapshot: options.onSourceSnapshot,
     preflight: context.preflight,
@@ -147,92 +90,37 @@ async function isExecuteSourceCheckImpl(
     report: options.report,
     sourceIssues,
   });
-}
 
-function createUnstructuredFailureIssue(
-  config: ResolvedLiminaConfig,
-): CanonicalLiminaCheckIssue {
-  return createTaskFailureIssue({
-    code: 'LIMINA_SOURCE_CHECK_FAILED',
-    filePath: config.configPath,
-    fix: 'Inspect the source check report above, then rerun `limina source check` or `limina check`.',
-    reason: 'Source check finished without structured issue details.',
-    rootDir: config.rootDir,
-    task: 'source:check',
-    title: 'Source check failed',
-  });
-}
-
-function createFailedSourceIssues(
-  config: ResolvedLiminaConfig,
-  sourceIssues: NonNullable<RunSourceCheckOptions['sourceIssues']>,
-): CanonicalLiminaCheckIssue[] {
-  return sourceIssues.length > 0
-    ? sourceIssues.map((issue) =>
-        createSourceCheckIssue({ issue, rootDir: config.rootDir }),
-      )
-    : [createUnstructuredFailureIssue(config)];
-}
-
-function appendIssues(
-  target: LiminaCheckIssue[] | undefined,
-  issues: readonly LiminaCheckIssue[],
-): void {
-  if (target !== undefined) {
-    target.push(...issues);
+  if (isPassed) {
+    if (shouldLogCommandSuccess(options)) {
+      SourceLogger.success('source check finished', context.elapsed());
+    }
+    context.task?.pass();
+    return true;
   }
-}
 
-function recordDeferredIssues(
-  options: RunSourceCheckOptions,
-  issues: readonly LiminaCheckIssue[],
-): void {
-  if (isSnapshotDeferred(options)) {
-    appendIssues(options.issues, issues);
-  }
-}
-
-function shouldLogFailedResult(options: RunSourceCheckOptions): boolean {
-  return [!isReportDeferred(options), options.flow === undefined].every(
-    Boolean,
-  );
-}
-
-function logFailedResult(context: SourceCommandContext): void {
-  if (shouldLogFailedResult(context.options)) {
+  const issues =
+    sourceIssues.length > 0
+      ? sourceIssues.map((issue) =>
+          createSourceCheckIssue({ issue, rootDir: context.config.rootDir }),
+        )
+      : [
+          createTaskFailureIssue({
+            code: 'LIMINA_SOURCE_CHECK_FAILED',
+            filePath: context.config.configPath,
+            fix: 'Inspect the source check report above, then rerun `limina source check` or `limina check`.',
+            reason: 'Source check finished without structured issue details.',
+            rootDir: context.config.rootDir,
+            task: 'source:check',
+            title: 'Source check failed',
+          }),
+        ];
+  recordDeferredIssues(options, issues);
+  if (!isCommandReportDeferred(options) && options.flow === undefined) {
     SourceLogger.error('source check failed', context.elapsed());
   }
-}
-
-function isHandlePassedResult(context: SourceCommandContext): true {
-  if (shouldLogSuccess(context.options)) {
-    SourceLogger.success('source check finished', context.elapsed());
-  }
-
-  context.task?.pass();
-  return true;
-}
-
-function isHandleFailedResult(
-  context: SourceCommandContext,
-  sourceIssues: NonNullable<RunSourceCheckOptions['sourceIssues']>,
-): false {
-  const issues = createFailedSourceIssues(context.config, sourceIssues);
-  recordDeferredIssues(context.options, issues);
-  logFailedResult(context);
   context.task?.fail('source check failed');
   return false;
-}
-
-export async function isExecuteSourceCommand(
-  context: SourceCommandContext,
-): Promise<boolean> {
-  const sourceIssues = context.options.sourceIssues ?? [];
-  const isPassed = await isExecuteSourceCheckImpl(context, sourceIssues);
-
-  return isPassed
-    ? isHandlePassedResult(context)
-    : isHandleFailedResult(context, sourceIssues);
 }
 
 function createUnexpectedErrorIssue(
@@ -250,43 +138,24 @@ function createUnexpectedErrorIssue(
   });
 }
 
-function getErrorIssues(
+export function isHandleSourceCommandError(
   context: SourceCommandContext,
   error: unknown,
-): LiminaCheckIssue[] {
-  return error instanceof LiminaStructuredError
-    ? error.issues
-    : [createUnexpectedErrorIssue(context, error)];
-}
-
-function shouldLogUnexpectedError(
-  options: RunSourceCheckOptions,
-  error: unknown,
-): boolean {
-  return [
-    !isReportDeferred(options),
-    !(error instanceof LiminaStructuredError),
-  ].every(Boolean);
-}
-
-function logUnexpectedError(
-  context: SourceCommandContext,
-  error: unknown,
-): void {
-  if (shouldLogUnexpectedError(context.options, error)) {
+): false {
+  const issues =
+    error instanceof LiminaStructuredError
+      ? error.issues
+      : [createUnexpectedErrorIssue(context, error)];
+  recordDeferredIssues(context.options, issues);
+  if (
+    !isCommandReportDeferred(context.options) &&
+    !(error instanceof LiminaStructuredError)
+  ) {
     SourceLogger.error(
       `source check failed: ${formatErrorMessage(error)}`,
       context.elapsed(),
     );
   }
-}
-
-export function isHandleSourceCommandError(
-  context: SourceCommandContext,
-  error: unknown,
-): false {
-  recordDeferredIssues(context.options, getErrorIssues(context, error));
-  logUnexpectedError(context, error);
   context.task?.fail('source check failed');
 
   if (error instanceof LiminaStructuredError) {

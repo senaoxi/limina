@@ -9,6 +9,7 @@ import { toRelativePath } from '#utils/path';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { LiminaCheckIssueLocation } from '../check-reporting/snapshot';
 import {
+  createGraphImportEvidence,
   createGraphImportFact,
   getProjectCheckerName,
 } from './finding-utilities';
@@ -175,15 +176,7 @@ function createBuildArtifactFinding(options: {
     ),
     code: LIMINA_CHECK_ISSUE_CODES.graphWorkspaceImportOutsideGraph,
     evidence: [
-      {
-        label: 'import',
-        lines: [
-          `file: ${options.importOptions.importRecord.filePath}`,
-          `line: ${options.importOptions.importRecord.line}`,
-          `kind: ${options.importOptions.importRecord.kind}`,
-        ],
-        value: options.importOptions.importRecord.specifier,
-      },
+      createGraphImportEvidence(options.importOptions.importRecord),
       {
         label: 'resolved file',
         value: options.importOptions.resolution.resolvedFilePath,

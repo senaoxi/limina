@@ -4,6 +4,7 @@ import {
   declarationDependencyTarget,
 } from './checker-ownership-fact-qualification';
 import { createActualMembershipIndex } from './checker-ownership-membership';
+import { lockedOwnershipFacts } from './checker-ownership-pages';
 import type { CheckerDependencyFact } from './checker-ownership-types';
 import type { FileOwnerLookup } from './file-owner-lookup';
 export { collectCheckerDependencyFacts } from './checker-ownership-dependency-facts';
@@ -30,7 +31,7 @@ export function createOwnershipDependenciesByConfig(options: {
       .keys()
       .map((configPath) => [configPath, new Set<string>()]),
   );
-  for (const fact of options.discovery.plan.dependencyFacts) {
+  for (const fact of lockedOwnershipFacts(options.discovery.plan)) {
     addOwnershipDependency({ dependencies, fact, membership });
   }
   return dependencies;

@@ -16,7 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import nativePath from 'node:path';
 import path from 'pathe';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createWorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { WorkspaceRegionBoundary } from '../core/workspace/regions';
 import {
@@ -31,25 +31,38 @@ import {
 } from './helpers/metrics';
 import { createFixturePathResolver } from './helpers/path';
 
-interface LinearClassification {
-  boundary: WorkspaceRegionBoundary | null;
-  package: WorkspacePackage | null;
+interface ContextOptions {
+  boundaries?: WorkspaceRegionBoundary[];
+  identities?: WorkspacePackageIdentity[];
+  packages: WorkspacePackage[];
+  rootDir: string;
+  sourceConfigPaths?: string[];
 }
 
-async function createFixture(): Promise<{
-  cleanup: () => Promise<void>;
-  path: (...segments: string[]) => string;
-  rootDir: string;
-}> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-workspace-directory-index-'),
-  );
+const temporaryDirectories = new Set<string>();
+
+async function createTemporaryDirectory(prefix: string) {
+  const temporaryDirectory = await mkdtemp(path.join(tmpdir(), prefix));
   const rootDirectory = await realpath(temporaryDirectory);
-  return {
-    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
-    path: createFixturePathResolver(rootDirectory),
-    rootDir: rootDirectory,
-  };
+  temporaryDirectories.add(rootDirectory);
+  return rootDirectory;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    [...temporaryDirectories].map((directory) =>
+      rm(directory, { force: true, recursive: true }),
+    ),
+  );
+  temporaryDirectories.clear();
+});
+
+async function createDirectorySymlink(targetPath: string, linkPath: string) {
+  await symlink(
+    targetPath,
+    linkPath,
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
 }
 
 function createPackage(
@@ -80,25 +93,22 @@ function createIdentity(
 }
 
 function createBoundary(rootDirectory: string): WorkspaceRegionBoundary {
+  const normalizedRoot = normalizeAbsolutePath(rootDirectory);
   return {
     excluded: true,
     kind: 'package-scope',
     packageJsonPath: normalizeAbsolutePath(
-      path.join(rootDirectory, 'package.json'),
+      path.join(normalizedRoot, 'package.json'),
     ),
-    rootDir: normalizeAbsolutePath(rootDirectory),
+    rootDir: normalizedRoot,
   };
 }
 
-function createContext(options: {
-  boundaries?: WorkspaceRegionBoundary[];
-  identities?: WorkspacePackageIdentity[];
-  packages: WorkspacePackage[];
-  rootDir: string;
-}): ValidatedWorkspaceContext {
+function createContext(options: ContextOptions): ValidatedWorkspaceContext {
+  const rootDirectory = normalizeAbsolutePath(options.rootDir);
   return {
     boundaries: options.boundaries ?? [],
-    configRootDir: normalizeAbsolutePath(options.rootDir),
+    configRootDir: rootDirectory,
     descriptorCandidates: [],
     extendedPackageScopes: [],
     outputRoots: [],
@@ -109,26 +119,78 @@ function createContext(options: {
       ),
     packages: options.packages,
     rawPackages: options.packages,
-    sourceConfigPaths: [],
-    workspaceRootDir: normalizeAbsolutePath(options.rootDir),
+    sourceConfigPaths: options.sourceConfigPaths ?? [],
+    workspaceRootDir: rootDirectory,
     governanceRoot: {
       kind: 'workspace',
       manifestPath: normalizeAbsolutePath(
-        path.join(normalizeAbsolutePath(options.rootDir), 'package.json'),
+        path.join(rootDirectory, 'package.json'),
       ),
       manifest: {},
-      rootDir: normalizeAbsolutePath(options.rootDir),
+      rootDir: rootDirectory,
       packageManager: 'pnpm',
       descriptor: {
         kind: 'pnpm-workspace',
         path: normalizeAbsolutePath(
-          path.join(
-            normalizeAbsolutePath(options.rootDir),
-            'pnpm-workspace.yaml',
-          ),
+          path.join(rootDirectory, 'pnpm-workspace.yaml'),
         ),
       },
     },
+  };
+}
+
+function createOwner(workspacePackage: WorkspacePackage): PackageOwner {
+  return {
+    ...workspacePackage,
+    packageJsonPath: normalizeAbsolutePath(
+      path.join(workspacePackage.directory, 'package.json'),
+    ),
+  };
+}
+
+function createImporter(directory: string, name: string): ImporterInfo {
+  return {
+    declaredWorkspaceDependencies: new Set(),
+    directory: normalizeAbsolutePath(directory),
+    name,
+  };
+}
+
+async function createFixture() {
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-workspace-directory-index-',
+  );
+  const resolvePath = createFixturePathResolver(rootDirectory);
+  return {
+    boundary: (relativeDirectory: string) =>
+      createBoundary(resolvePath(relativeDirectory)),
+    context: (options: Omit<ContextOptions, 'rootDir'>) =>
+      createContext({ ...options, rootDir: rootDirectory }),
+    identity: (
+      workspacePackage: WorkspacePackage,
+      canonicalDirectory?: string,
+    ) => createIdentity(rootDirectory, workspacePackage, canonicalDirectory),
+    lookup: (options: {
+      importers?: ImporterInfo[];
+      metrics?: TestMetricsRecorder;
+      owners?: PackageOwner[];
+      packages: WorkspacePackage[];
+      pathIndex: WorkspaceRegionPathIndex;
+    }) =>
+      createWorkspaceLookupIndex({
+        importers: options.importers ?? [],
+        ...(options.metrics !== undefined && { metrics: options.metrics }),
+        owners: options.owners ?? options.packages.map(createOwner),
+        packages: options.packages,
+        pathIndex: options.pathIndex,
+        rootDir: rootDirectory,
+      }),
+    package: (relativeDirectory: string, name?: string) =>
+      createPackage(rootDirectory, relativeDirectory, name),
+    path: resolvePath,
+    paths: (...relativePaths: string[]) =>
+      relativePaths.map((relativePath) => resolvePath(relativePath)),
+    rootDir: rootDirectory,
   };
 }
 
@@ -144,7 +206,7 @@ function isContainsCanonicalPath(filePath: string, directory: string): boolean {
 function linearClassify(
   context: ValidatedWorkspaceContext,
   canonicalPath: string,
-): LinearClassification {
+) {
   const identity = [...context.packageIdentities]
     .sort(
       (left, right) =>
@@ -172,23 +234,6 @@ function linearClassify(
         isContainsCanonicalPath(canonicalPath, candidate.canonicalRootDir),
       )?.boundary ?? null;
   return { boundary, package: boundary ? null : identity.package };
-}
-
-function createOwner(workspacePackage: WorkspacePackage): PackageOwner {
-  return {
-    ...workspacePackage,
-    packageJsonPath: normalizeAbsolutePath(
-      path.join(workspacePackage.directory, 'package.json'),
-    ),
-  };
-}
-
-function createImporter(directory: string, name: string): ImporterInfo {
-  return {
-    declaredWorkspaceDependencies: new Set(),
-    directory: normalizeAbsolutePath(directory),
-    name,
-  };
 }
 
 function linearImporterForFile(options: {
@@ -232,6 +277,20 @@ function metricCount(
   );
 }
 
+function expectMetrics(
+  metrics: TestMetricsRecorder,
+  assertions: readonly (readonly [
+    name: string,
+    expected: number,
+    kind?: string,
+    provider?: string,
+  ])[],
+) {
+  for (const [name, expected, kind, provider] of assertions) {
+    expect(metricCount(metrics, name, kind, provider)).toBe(expected);
+  }
+}
+
 function ancestorCount(filePath: string): number {
   let count = 0;
   let currentDirectory = normalizeAbsolutePath(filePath);
@@ -243,195 +302,163 @@ function ancestorCount(filePath: string): number {
   }
 }
 
+function expectDifferentialClassifications(
+  context: ValidatedWorkspaceContext,
+  paths: readonly string[],
+) {
+  const current = new WorkspaceRegionPathIndex(context);
+  for (const filePath of paths) {
+    const expected = linearClassify(
+      context,
+      canonicalProjectedPathSync(filePath),
+    );
+    const actual = current.classifyPath(filePath);
+    expect(actual.package, filePath).toBe(expected.package);
+    expect(actual.boundary, filePath).toBe(expected.boundary);
+  }
+}
+
 describe('workspace canonical directory indexes', () => {
   it('matches the old linear package and boundary selection oracle', async () => {
     const fixture = await createFixture();
-    try {
-      const rootPackage = createPackage(fixture.rootDir, '.', 'root');
-      const fooPackage = createPackage(
-        fixture.rootDir,
-        'packages/foo',
-        '@fixture/foo',
-      );
-      const foobarPackage = createPackage(
-        fixture.rootDir,
-        'packages/foobar',
-        '@fixture/foobar',
-      );
-      const namelessPackage = createPackage(
-        fixture.rootDir,
-        'packages/foo/nested',
-      );
-      const reentryPackage = createPackage(
-        fixture.rootDir,
-        'fixtures/deep/reentry',
-        '@fixture/reentry',
-      );
-      const fixtureBoundary = createBoundary(
-        path.join(fixture.rootDir, 'fixtures'),
-      );
-      const equalRootBoundary = createBoundary(
-        path.join(fixture.rootDir, 'fixtures'),
-      );
-      const deepBoundary = createBoundary(
-        path.join(fixture.rootDir, 'fixtures/deep'),
-      );
-      const packageBoundary = createBoundary(
-        path.join(fixture.rootDir, 'packages/foo/generated'),
-      );
-      const packages = [
+    const rootPackage = fixture.package('.', 'root');
+    const fooPackage = fixture.package('packages/foo', '@fixture/foo');
+    const foobarPackage = fixture.package('packages/foobar', '@fixture/foobar');
+    const namelessPackage = fixture.package('packages/foo/nested');
+    const reentryPackage = fixture.package(
+      'fixtures/deep/reentry',
+      '@fixture/reentry',
+    );
+    const fixtureBoundary = fixture.boundary('fixtures');
+    const equalRootBoundary = fixture.boundary('fixtures');
+    const deepBoundary = fixture.boundary('fixtures/deep');
+    const packageBoundary = fixture.boundary('packages/foo/generated');
+    const context = fixture.context({
+      boundaries: [
+        fixtureBoundary,
+        equalRootBoundary,
+        deepBoundary,
+        packageBoundary,
+      ],
+      packages: [
         rootPackage,
         fooPackage,
         foobarPackage,
         namelessPackage,
         reentryPackage,
-      ];
-      const context = createContext({
-        boundaries: [
-          fixtureBoundary,
-          equalRootBoundary,
-          deepBoundary,
-          packageBoundary,
-        ],
-        packages,
-        rootDir: fixture.rootDir,
-      });
-      const pathIndex = new WorkspaceRegionPathIndex(context);
-      const paths = [
-        fixture.rootDir,
-        path.join(fixture.rootDir, 'README.md'),
-        fooPackage.directory,
-        path.join(fooPackage.directory, 'package.json'),
-        path.join(fooPackage.directory, 'src/missing/index.ts'),
-        path.join(foobarPackage.directory, 'src/index.ts'),
-        path.join(namelessPackage.directory, 'src/index.ts'),
-        path.join(fixture.rootDir, 'fixtures/file.ts'),
-        path.join(fixture.rootDir, 'fixtures/deep/file.ts'),
-        path.join(reentryPackage.directory, 'src/index.ts'),
-        path.join(fooPackage.directory, 'generated/file.ts'),
-        path.join(fixture.rootDir, '..', 'outside.ts'),
-      ];
+      ],
+    });
+    const pathIndex = new WorkspaceRegionPathIndex(context);
+    const paths = [
+      fixture.rootDir,
+      ...fixture.paths(
+        'README.md',
+        'packages/foo',
+        'packages/foo/package.json',
+        'packages/foo/src/missing/index.ts',
+        'packages/foobar/src/index.ts',
+        'packages/foo/nested/src/index.ts',
+        'fixtures/file.ts',
+        'fixtures/deep/file.ts',
+        'fixtures/deep/reentry/src/index.ts',
+        'packages/foo/generated/file.ts',
+        '../outside.ts',
+      ),
+    ];
 
-      for (const filePath of paths) {
-        const actual = pathIndex.classifyPath(filePath);
-        const expected = linearClassify(context, actual.canonicalPath);
-        expect(actual.package, filePath).toBe(expected.package);
-        expect(actual.boundary, filePath).toBe(expected.boundary);
-        expect(pathIndex.findPackageForPath(filePath), filePath).toBe(
-          expected.package,
-        );
-        expect(pathIndex.findBoundaryForPath(filePath), filePath).toBe(
-          expected.boundary,
-        );
-        expect(pathIndex.isInsideActivatedRegion(filePath), filePath).toBe(
-          Boolean(expected.package),
-        );
-      }
-
-      expect(
-        pathIndex.findBoundaryForPath(
-          path.join(fixture.rootDir, 'fixtures/file.ts'),
-        ),
-      ).toBe(fixtureBoundary);
-      expect(
-        pathIndex.findBoundaryForPath(
-          path.join(fixture.rootDir, 'fixtures/deep/file.ts'),
-        ),
-      ).toBe(deepBoundary);
-      expect(
-        pathIndex.findPackageForPath(
-          path.join(reentryPackage.directory, 'src/index.ts'),
-        ),
-      ).toBe(reentryPackage);
-    } finally {
-      await fixture.cleanup();
+    for (const filePath of paths) {
+      const actual = pathIndex.classifyPath(filePath);
+      const expected = linearClassify(context, actual.canonicalPath);
+      expect(actual.package, filePath).toBe(expected.package);
+      expect(actual.boundary, filePath).toBe(expected.boundary);
+      expect(pathIndex.findPackageForPath(filePath), filePath).toBe(
+        expected.package,
+      );
+      expect(pathIndex.findBoundaryForPath(filePath), filePath).toBe(
+        expected.boundary,
+      );
+      expect(pathIndex.isInsideActivatedRegion(filePath), filePath).toBe(
+        Boolean(expected.package),
+      );
     }
+
+    expect(
+      pathIndex.findBoundaryForPath(fixture.path('fixtures/file.ts')),
+    ).toBe(fixtureBoundary);
+    expect(
+      pathIndex.findBoundaryForPath(fixture.path('fixtures/deep/file.ts')),
+    ).toBe(deepBoundary);
+    expect(
+      pathIndex.findPackageForPath(
+        fixture.path('fixtures/deep/reentry/src/index.ts'),
+      ),
+    ).toBe(reentryPackage);
   });
 
   it('preserves stable duplicate identity priority and caches all null combinations', async () => {
     const fixture = await createFixture();
-    try {
-      const firstPackage = createPackage(fixture.rootDir, '.', 'first');
-      const secondPackage = createPackage(fixture.rootDir, '.', 'second');
-      const duplicateContext = createContext({
-        identities: [
-          createIdentity(fixture.rootDir, firstPackage),
-          createIdentity(fixture.rootDir, secondPackage),
-        ],
-        packages: [firstPackage, secondPackage],
-        rootDir: fixture.rootDir,
+    const firstPackage = fixture.package('.', 'first');
+    const secondPackage = fixture.package('.', 'second');
+    const duplicateContext = fixture.context({
+      identities: [
+        fixture.identity(firstPackage),
+        fixture.identity(secondPackage),
+      ],
+      packages: [firstPackage, secondPackage],
+    });
+    expect(
+      new WorkspaceRegionPathIndex(duplicateContext).findPackageForPath(
+        fixture.rootDir,
+      ),
+    ).toBe(firstPackage);
+
+    const boundary = fixture.boundary('generated');
+    const metrics = createTestMetricsRecorder();
+    const pathIndex = new WorkspaceRegionPathIndex(
+      fixture.context({ boundaries: [boundary], packages: [firstPackage] }),
+      metrics,
+    );
+
+    for (const entry of [
+      {
+        boundary: null,
+        filePath: fixture.path('src/index.ts'),
+        package: firstPackage,
+      },
+      {
+        boundary,
+        filePath: fixture.path('generated/index.ts'),
+        package: null,
+      },
+      {
+        boundary: null,
+        filePath: fixture.path('../outside.ts'),
+        package: null,
+      },
+    ]) {
+      const first = pathIndex.classifyPath(entry.filePath);
+      expect(pathIndex.classifyPath(entry.filePath)).toBe(first);
+      expect(first).toMatchObject({
+        boundary: entry.boundary,
+        package: entry.package,
       });
-      const duplicateIndex = new WorkspaceRegionPathIndex(duplicateContext);
-      expect(duplicateIndex.findPackageForPath(fixture.rootDir)).toBe(
-        firstPackage,
+      expect(pathIndex.findPackageForPath(entry.filePath)).toBe(entry.package);
+      expect(pathIndex.findBoundaryForPath(entry.filePath)).toBe(
+        entry.boundary,
       );
-
-      const boundary = createBoundary(path.join(fixture.rootDir, 'generated'));
-      const context = createContext({
-        boundaries: [boundary],
-        packages: [firstPackage],
-        rootDir: fixture.rootDir,
-      });
-      const metrics = createTestMetricsRecorder();
-      const pathIndex = new WorkspaceRegionPathIndex(context, metrics);
-      const insidePath = path.join(fixture.rootDir, 'src/index.ts');
-      const boundaryPath = path.join(fixture.rootDir, 'generated/index.ts');
-      const outsidePath = path.join(fixture.rootDir, '..', 'outside.ts');
-
-      const inside = pathIndex.classifyPath(insidePath);
-      const insideCached = pathIndex.classifyPath(insidePath);
-      expect(insideCached).toBe(inside);
-      expect(inside).toMatchObject({ boundary: null, package: firstPackage });
-      expect(pathIndex.findPackageForPath(insidePath)).toBe(firstPackage);
-      expect(pathIndex.findBoundaryForPath(insidePath)).toBeNull();
-
-      const excluded = pathIndex.classifyPath(boundaryPath);
-      const excludedCached = pathIndex.classifyPath(boundaryPath);
-      expect(excludedCached).toBe(excluded);
-      expect(excluded).toMatchObject({ boundary, package: null });
-      expect(pathIndex.findPackageForPath(boundaryPath)).toBeNull();
-      expect(pathIndex.findBoundaryForPath(boundaryPath)).toBe(boundary);
-
-      const outside = pathIndex.classifyPath(outsidePath);
-      const outsideCached = pathIndex.classifyPath(outsidePath);
-      expect(outsideCached).toBe(outside);
-      expect(outside).toMatchObject({ boundary: null, package: null });
-      expect(pathIndex.findPackageForPath(outsidePath)).toBeNull();
-      expect(pathIndex.findBoundaryForPath(outsidePath)).toBeNull();
-
-      expect(
-        metricCount(
-          metrics,
-          'workspace-path-classification-miss',
-          'package-boundary',
-        ),
-      ).toBe(3);
-      expect(
-        metricCount(
-          metrics,
-          'workspace-path-classification-hit',
-          'package-boundary',
-        ),
-      ).toBe(9);
-      expect(
-        metricCount(
-          metrics,
-          'workspace-directory-index-entry',
-          'package',
-          'workspace-path-index',
-        ),
-      ).toBe(1);
-      expect(
-        metricCount(
-          metrics,
-          'workspace-directory-index-entry',
-          'boundary',
-          'workspace-path-index',
-        ),
-      ).toBe(1);
-    } finally {
-      await fixture.cleanup();
     }
+
+    expectMetrics(metrics, [
+      ['workspace-path-classification-miss', 3, 'package-boundary'],
+      ['workspace-path-classification-hit', 9, 'package-boundary'],
+      ['workspace-directory-index-entry', 1, 'package', 'workspace-path-index'],
+      [
+        'workspace-directory-index-entry',
+        1,
+        'boundary',
+        'workspace-path-index',
+      ],
+    ]);
   });
 
   it('keeps drive, trailing-separator, and segment-prefix behavior portable', () => {
@@ -462,397 +489,281 @@ describe('workspace canonical directory indexes', () => {
 
   it('shares canonical symlink projection while keeping importer matching lexical', async () => {
     const fixture = await createFixture();
-    const temporaryDirectory = await mkdtemp(
-      path.join(tmpdir(), 'limina-workspace-index-physical-'),
+    const physicalRoot = await createTemporaryDirectory(
+      'limina-workspace-index-physical-',
     );
-    const physicalRoot = await realpath(temporaryDirectory);
-    try {
-      await mkdir(path.join(physicalRoot, 'generated'), { recursive: true });
-      const aliasRoot = path.join(fixture.rootDir, 'alias');
-      await symlink(
-        physicalRoot,
-        aliasRoot,
-        process.platform === 'win32' ? 'junction' : 'dir',
-      );
-      const workspacePackage = createPackage(
-        fixture.rootDir,
-        'alias',
-        '@fixture/alias',
-      );
-      const boundary = createBoundary(path.join(aliasRoot, 'generated'));
-      const context = createContext({
+    const aliasRoot = path.join(fixture.rootDir, 'alias');
+    await mkdir(path.join(physicalRoot, 'generated'), { recursive: true });
+    await createDirectorySymlink(physicalRoot, aliasRoot);
+    const workspacePackage = fixture.package('alias', '@fixture/alias');
+    const boundary = createBoundary(path.join(aliasRoot, 'generated'));
+    const metrics = createTestMetricsRecorder();
+    const pathIndex = new WorkspaceRegionPathIndex(
+      fixture.context({
         boundaries: [boundary],
-        identities: [
-          createIdentity(fixture.rootDir, workspacePackage, physicalRoot),
-        ],
+        identities: [fixture.identity(workspacePackage, physicalRoot)],
         packages: [workspacePackage],
-        rootDir: fixture.rootDir,
-      });
-      const metrics = createTestMetricsRecorder();
-      const pathIndex = new WorkspaceRegionPathIndex(context, metrics);
-      const aliasBoundaryPath = path.join(aliasRoot, 'generated/missing.ts');
-      const physicalBoundaryPath = path.join(
-        physicalRoot,
-        'generated/missing.ts',
-      );
-      const aliasClassification = pathIndex.classifyPath(aliasBoundaryPath);
-      const physicalClassification =
-        pathIndex.classifyPath(physicalBoundaryPath);
+      }),
+      metrics,
+    );
+    const aliasClassification = pathIndex.classifyPath(
+      path.join(aliasRoot, 'generated/missing.ts'),
+    );
+    const physicalClassification = pathIndex.classifyPath(
+      path.join(physicalRoot, 'generated/missing.ts'),
+    );
+    const physicalSource = path.join(physicalRoot, 'src/index.ts');
+    const aliasSource = path.join(aliasRoot, 'src/index.ts');
 
-      expect(aliasClassification.canonicalPath).toBe(
-        physicalClassification.canonicalPath,
-      );
-      expect(aliasClassification).toMatchObject({ boundary, package: null });
-      expect(physicalClassification).toMatchObject({
-        boundary,
-        package: null,
-      });
-      expect(
-        pathIndex.findPackageForPath(path.join(physicalRoot, 'src/index.ts')),
-      ).toBe(workspacePackage);
-      const platformAliasRoot = physicalRoot.replace(
-        /^\/private\/var\//u,
-        '/var/',
-      );
-      expect(
-        pathIndex.classifyPath(path.join(platformAliasRoot, 'src/index.ts'))
-          .canonicalPath,
-      ).toBe(
-        pathIndex.classifyPath(path.join(physicalRoot, 'src/index.ts'))
-          .canonicalPath,
-      );
-      expect(pathIndex.classifyPath(boundary.rootDir)).toMatchObject({
-        boundary,
-        package: null,
-      });
+    expect(aliasClassification.canonicalPath).toBe(
+      physicalClassification.canonicalPath,
+    );
+    expect(aliasClassification).toMatchObject({ boundary, package: null });
+    expect(physicalClassification).toMatchObject({ boundary, package: null });
+    expect(pathIndex.findPackageForPath(physicalSource)).toBe(workspacePackage);
+    const platformAliasRoot = physicalRoot.replace(
+      /^\/private\/var\//u,
+      '/var/',
+    );
+    expect(
+      pathIndex.classifyPath(path.join(platformAliasRoot, 'src/index.ts'))
+        .canonicalPath,
+    ).toBe(pathIndex.classifyPath(physicalSource).canonicalPath);
+    expect(pathIndex.classifyPath(boundary.rootDir)).toMatchObject({
+      boundary,
+      package: null,
+    });
 
-      const aliasImporter = createImporter(aliasRoot, '@fixture/alias');
-      const lookup = createWorkspaceLookupIndex({
-        importers: [aliasImporter],
-        owners: [createOwner(workspacePackage)],
-        packages: [workspacePackage],
-        pathIndex,
-        rootDir: fixture.rootDir,
-      });
-      expect(
-        lookup.findImporterForFile(path.join(aliasRoot, 'src/index.ts')),
-      ).toBe(aliasImporter);
-      expect(
-        lookup.findImporterForFile(path.join(physicalRoot, 'src/index.ts')),
-      ).toBeNull();
+    const aliasImporter = createImporter(aliasRoot, '@fixture/alias');
+    const lookup = fixture.lookup({
+      importers: [aliasImporter],
+      packages: [workspacePackage],
+      pathIndex,
+    });
+    expect(lookup.findImporterForFile(aliasSource)).toBe(aliasImporter);
+    expect(lookup.findImporterForFile(physicalSource)).toBeNull();
 
-      const physicalImporter = createImporter(
-        physicalRoot,
-        '@fixture/physical',
-      );
-      const sameCanonicalLookup = createWorkspaceLookupIndex({
-        importers: [aliasImporter, physicalImporter],
-        owners: [createOwner(workspacePackage)],
-        packages: [workspacePackage],
-        pathIndex,
-        rootDir: fixture.rootDir,
-      });
-      expect(
-        sameCanonicalLookup.findImporterForFile(
-          path.join(physicalRoot, 'src/index.ts'),
-        ),
-      ).toBe(physicalImporter);
-      expect(
-        metricCount(metrics, 'canonical-path-cache-hit', 'projected-path'),
-      ).toBeGreaterThan(0);
-    } finally {
-      await Promise.all([
-        fixture.cleanup(),
-        rm(physicalRoot, { force: true, recursive: true }),
-      ]);
-    }
+    const physicalImporter = createImporter(physicalRoot, '@fixture/physical');
+    const sameCanonicalLookup = fixture.lookup({
+      importers: [aliasImporter, physicalImporter],
+      packages: [workspacePackage],
+      pathIndex,
+    });
+    expect(sameCanonicalLookup.findImporterForFile(physicalSource)).toBe(
+      physicalImporter,
+    );
+    expect(
+      metricCount(metrics, 'canonical-path-cache-hit', 'projected-path'),
+    ).toBeGreaterThan(0);
   });
 
   it('matches the old package, owner, and original-order importer oracle', async () => {
     const fixture = await createFixture();
-    try {
-      const rootPackage = createPackage(fixture.rootDir, '.', 'root');
-      const appPackage = createPackage(
-        fixture.rootDir,
-        'packages/app',
-        '@fixture/app',
-      );
-      const otherPackage = createPackage(
-        fixture.rootDir,
-        'packages/other',
-        '@fixture/other',
-      );
-      const packages = [rootPackage, appPackage, otherPackage];
-      const context = createContext({ packages, rootDir: fixture.rootDir });
-      const rootOwner = createOwner(rootPackage);
-      const appOwner = createOwner(appPackage);
-      const otherOwner = createOwner(otherPackage);
-      const owners = [rootOwner, appOwner, otherOwner];
-      const rootImporter = createImporter(fixture.rootDir, 'root');
-      const appImporter = createImporter(appPackage.directory, '@fixture/app');
-      const duplicateAppImporter = createImporter(
-        appPackage.directory,
-        '@fixture/app-duplicate',
-      );
-      const otherImporter = createImporter(
-        otherPackage.directory,
-        '@fixture/other',
-      );
-      const outsideImporter = createImporter(
-        path.join(fixture.rootDir, '..', 'outside'),
-        'outside',
-      );
-      const importers = [
-        rootImporter,
-        appImporter,
-        duplicateAppImporter,
-        otherImporter,
-        outsideImporter,
-      ];
-      const pathIndex = new WorkspaceRegionPathIndex(context);
-      const lookup = createWorkspaceLookupIndex({
-        importers,
-        owners,
-        packages,
-        pathIndex,
-        rootDir: fixture.rootDir,
-      });
-      const paths = [
-        path.join(appPackage.directory, 'src/index.ts'),
-        path.join(otherPackage.directory, 'src/index.ts'),
-        path.join(fixture.rootDir, 'README.md'),
-        path.join(appPackage.directory, 'node_modules/pkg/index.js'),
-        path.join(fixture.rootDir, '..', 'outside.ts'),
-      ];
+    const rootPackage = fixture.package('.', 'root');
+    const appPackage = fixture.package('packages/app', '@fixture/app');
+    const otherPackage = fixture.package('packages/other', '@fixture/other');
+    const packages = [rootPackage, appPackage, otherPackage];
+    const context = fixture.context({ packages });
+    const owners = packages.map(createOwner);
+    const rootImporter = createImporter(fixture.rootDir, 'root');
+    const appImporter = createImporter(appPackage.directory, '@fixture/app');
+    const duplicateAppImporter = createImporter(
+      appPackage.directory,
+      '@fixture/app-duplicate',
+    );
+    const importers = [
+      rootImporter,
+      appImporter,
+      duplicateAppImporter,
+      createImporter(otherPackage.directory, '@fixture/other'),
+      createImporter(fixture.path('../outside'), 'outside'),
+    ];
+    const pathIndex = new WorkspaceRegionPathIndex(context);
+    const lookup = fixture.lookup({ importers, owners, packages, pathIndex });
+    const paths = fixture.paths(
+      'packages/app/src/index.ts',
+      'packages/other/src/index.ts',
+      'README.md',
+      'packages/app/node_modules/pkg/index.js',
+      '../outside.ts',
+    );
 
-      for (const filePath of paths) {
-        const classification = pathIndex.classifyPath(filePath);
-        const expectedPackage = filePath.split('/').includes('node_modules')
-          ? null
-          : classification.package;
-        const expectedOwner = expectedPackage
-          ? (owners.find(
-              (owner) => owner.directory === expectedPackage.directory,
-            ) ?? null)
-          : null;
-        expect(lookup.findPackageForFile(filePath), filePath).toBe(
-          expectedPackage,
-        );
-        expect(lookup.findOwnerForFile(filePath), filePath).toBe(expectedOwner);
-        expect(lookup.findImporterForFile(filePath), filePath).toBe(
-          linearImporterForFile({ context, filePath, importers }),
-        );
-        expect(lookup.isInsideActivatedRegion(filePath), filePath).toBe(
-          Boolean(expectedPackage),
-        );
-      }
+    for (const filePath of paths) {
+      const classification = pathIndex.classifyPath(filePath);
+      const expectedPackage = filePath.split('/').includes('node_modules')
+        ? null
+        : classification.package;
+      const expectedOwner = expectedPackage
+        ? (owners.find(
+            (owner) => owner.directory === expectedPackage.directory,
+          ) ?? null)
+        : null;
+      expect(lookup.findPackageForFile(filePath), filePath).toBe(
+        expectedPackage,
+      );
+      expect(lookup.findOwnerForFile(filePath), filePath).toBe(expectedOwner);
+      expect(lookup.findImporterForFile(filePath), filePath).toBe(
+        linearImporterForFile({ context, filePath, importers }),
+      );
+      expect(lookup.isInsideActivatedRegion(filePath), filePath).toBe(
+        Boolean(expectedPackage),
+      );
+    }
 
-      const appFile = path.join(appPackage.directory, 'src/index.ts');
-      expect(lookup.findImporterForFile(appFile)).toBe(rootImporter);
+    const appFile = fixture.path('packages/app/src/index.ts');
+    expect(lookup.findImporterForFile(appFile)).toBe(rootImporter);
 
-      const nearestFirstLookup = createWorkspaceLookupIndex({
-        importers: [appImporter, rootImporter],
+    for (const [orderedImporters, expectedImporter] of [
+      [[appImporter, rootImporter], appImporter],
+      [[appImporter, duplicateAppImporter], appImporter],
+    ] as const) {
+      const variantLookup = fixture.lookup({
+        importers: [...orderedImporters],
         owners,
         packages,
         pathIndex: new WorkspaceRegionPathIndex(context),
-        rootDir: fixture.rootDir,
       });
-      expect(nearestFirstLookup.findImporterForFile(appFile)).toBe(appImporter);
-
-      const duplicateDirectoryLookup = createWorkspaceLookupIndex({
-        importers: [appImporter, duplicateAppImporter],
-        owners,
-        packages,
-        pathIndex: new WorkspaceRegionPathIndex(context),
-        rootDir: fixture.rootDir,
-      });
-      expect(duplicateDirectoryLookup.findImporterForFile(appFile)).toBe(
-        appImporter,
-      );
-    } finally {
-      await fixture.cleanup();
+      expect(variantLookup.findImporterForFile(appFile)).toBe(expectedImporter);
     }
   });
 
   it('stops region visits at the governance prefix regardless of source depth', async () => {
     const fixture = await createFixture();
-    try {
-      const packageCount = 1000;
-      const packages = Array.from({ length: packageCount }, (_, index) =>
-        createPackage(
-          fixture.rootDir,
-          `packages/p${index.toString().padStart(4, '0')}`,
-          `@fixture/p${index}`,
-        ),
-      );
-      const metrics = createTestMetricsRecorder();
-      const pathIndex = new WorkspaceRegionPathIndex(
-        createContext({ packages, rootDir: fixture.rootDir }),
-        metrics,
-      );
-      const targetPackage = packages.at(-1);
-      expect(targetPackage).toBeDefined();
-      if (!targetPackage) return;
-      const queryCount = 200;
+    const packageCount = 1000;
+    const packages = Array.from({ length: packageCount }, (_, index) =>
+      fixture.package(
+        `packages/p${index.toString().padStart(4, '0')}`,
+        `@fixture/p${index}`,
+      ),
+    );
+    const metrics = createTestMetricsRecorder();
+    const pathIndex = new WorkspaceRegionPathIndex(
+      fixture.context({ packages }),
+      metrics,
+    );
+    const targetPackage = packages.at(-1);
+    expect(targetPackage).toBeDefined();
+    if (!targetPackage) return;
+    const queryCount = 200;
 
-      for (let index = 0; index < queryCount; index += 1) {
-        const filePath = path.join(
-          targetPackage.directory,
-          `src/file-${index}.ts`,
-        );
-        expect(pathIndex.findPackageForPath(filePath)).toBe(targetPackage);
-        expect(pathIndex.findBoundaryForPath(filePath)).toBeNull();
-      }
-
-      expect(
-        metricCount(
-          metrics,
-          'workspace-path-trie-segment-visit',
-          'package-boundary',
-        ),
-      ).toBe(queryCount * (targetPackage.directory.split('/').length + 1));
-      expect(
-        metricCount(
-          metrics,
-          'workspace-directory-index-entry',
-          'package',
-          'workspace-path-index',
-        ),
-      ).toBe(packageCount);
-
-      const visitsBeforeDeepQuery = metricCount(
-        metrics,
-        'workspace-path-trie-segment-visit',
-      );
-      const deepFile = path.join(
+    for (let index = 0; index < queryCount; index += 1) {
+      const filePath = path.join(
         targetPackage.directory,
-        'src/features/editor/components/internal/views/missing.ts',
+        `src/file-${index}.ts`,
       );
-      const deepClassification = pathIndex.classifyPath(deepFile);
-      expect(deepClassification.package).toBe(targetPackage);
-      expect(
-        metricCount(metrics, 'workspace-path-trie-segment-visit') -
-          visitsBeforeDeepQuery,
-      ).toBe(targetPackage.directory.split('/').length + 1);
-      const visitsAfterDeepQuery = metricCount(
-        metrics,
-        'workspace-path-trie-segment-visit',
-      );
-      expect(pathIndex.classifyPath(deepFile)).toBe(deepClassification);
-      expect(metricCount(metrics, 'workspace-path-trie-segment-visit')).toBe(
-        visitsAfterDeepQuery,
-      );
-
-      const rootPackage = createPackage(fixture.rootDir, '.', 'root');
-      const importerMetrics = createTestMetricsRecorder();
-      const importerContext = createContext({
-        packages: [rootPackage],
-        rootDir: fixture.rootDir,
-      });
-      const importers = Array.from({ length: packageCount }, (_, index) =>
-        createImporter(
-          path.join(
-            fixture.rootDir,
-            `importers/i${index.toString().padStart(4, '0')}`,
-          ),
-          `importer-${index}`,
-        ),
-      );
-      const lookup = createWorkspaceLookupIndex({
-        importers,
-        metrics: importerMetrics,
-        owners: [],
-        packages: [rootPackage],
-        pathIndex: new WorkspaceRegionPathIndex(
-          importerContext,
-          importerMetrics,
-        ),
-        rootDir: fixture.rootDir,
-      });
-      const importerFile = path.join(
-        importers.at(-1)?.directory ?? '',
-        'src/index.ts',
-      );
-      expect(lookup.findImporterForFile(importerFile)).toBe(importers.at(-1));
-      expect(
-        metricCount(
-          importerMetrics,
-          'workspace-importer-ancestor-visit',
-          'importer',
-        ),
-      ).toBe(ancestorCount(importerFile));
-      expect(
-        metricCount(
-          importerMetrics,
-          'workspace-importer-ancestor-visit',
-          'importer',
-        ),
-      ).toBeLessThan(packageCount / 10);
-      expect(
-        metricCount(
-          importerMetrics,
-          'workspace-directory-index-entry',
-          'importer',
-          'workspace-lookup-index',
-        ),
-      ).toBe(packageCount);
-    } finally {
-      await fixture.cleanup();
+      expect(pathIndex.findPackageForPath(filePath)).toBe(targetPackage);
+      expect(pathIndex.findBoundaryForPath(filePath)).toBeNull();
     }
+
+    const expectedPrefixVisits = targetPackage.directory.split('/').length + 1;
+    expectMetrics(metrics, [
+      [
+        'workspace-path-trie-segment-visit',
+        queryCount * expectedPrefixVisits,
+        'package-boundary',
+      ],
+      [
+        'workspace-directory-index-entry',
+        packageCount,
+        'package',
+        'workspace-path-index',
+      ],
+    ]);
+
+    const visitsBeforeDeepQuery = metricCount(
+      metrics,
+      'workspace-path-trie-segment-visit',
+    );
+    const deepFile = path.join(
+      targetPackage.directory,
+      'src/features/editor/components/internal/views/missing.ts',
+    );
+    const deepClassification = pathIndex.classifyPath(deepFile);
+    expect(deepClassification.package).toBe(targetPackage);
+    expect(
+      metricCount(metrics, 'workspace-path-trie-segment-visit') -
+        visitsBeforeDeepQuery,
+    ).toBe(expectedPrefixVisits);
+    const visitsAfterDeepQuery = metricCount(
+      metrics,
+      'workspace-path-trie-segment-visit',
+    );
+    expect(pathIndex.classifyPath(deepFile)).toBe(deepClassification);
+    expectMetrics(metrics, [
+      ['workspace-path-trie-segment-visit', visitsAfterDeepQuery],
+    ]);
+
+    const rootPackage = fixture.package('.', 'root');
+    const importerMetrics = createTestMetricsRecorder();
+    const importers = Array.from({ length: packageCount }, (_, index) =>
+      createImporter(
+        fixture.path(`importers/i${index.toString().padStart(4, '0')}`),
+        `importer-${index}`,
+      ),
+    );
+    const lookup = fixture.lookup({
+      importers,
+      metrics: importerMetrics,
+      owners: [],
+      packages: [rootPackage],
+      pathIndex: new WorkspaceRegionPathIndex(
+        fixture.context({ packages: [rootPackage] }),
+        importerMetrics,
+      ),
+    });
+    const importerFile = path.join(
+      importers.at(-1)?.directory ?? '',
+      'src/index.ts',
+    );
+    expect(lookup.findImporterForFile(importerFile)).toBe(importers.at(-1));
+    const importerVisits = metricCount(
+      importerMetrics,
+      'workspace-importer-ancestor-visit',
+      'importer',
+    );
+    expect(importerVisits).toBe(ancestorCount(importerFile));
+    expect(importerVisits).toBeLessThan(packageCount / 10);
+    expectMetrics(importerMetrics, [
+      [
+        'workspace-directory-index-entry',
+        packageCount,
+        'importer',
+        'workspace-lookup-index',
+      ],
+    ]);
   });
 });
-
-function expectDifferentialClassifications(
-  context: ValidatedWorkspaceContext,
-  paths: string[],
-): void {
-  const current = new WorkspaceRegionPathIndex(context);
-  for (const filePath of paths) {
-    const canonicalPath = canonicalProjectedPathSync(filePath);
-    const expected = linearClassify(context, canonicalPath);
-    const actual = current.classifyPath(filePath);
-    expect(actual.package, filePath).toBe(expected.package);
-    expect(actual.boundary, filePath).toBe(expected.boundary);
-  }
-}
 
 describe('workspace region adversarial cases', () => {
   it('preserves empty, root-package, drive-prefix and same-root cut semantics', async () => {
     const fixture = await createFixture();
-    try {
-      const rootDirectory = fixture.path();
-      const rootPackage = createPackage(rootDirectory, '.', 'root');
-      const paths = [
-        rootDirectory,
-        `${rootDirectory}/`,
-        fixture.path('missing.ts'),
-        fixture.path('foo/bar.ts'),
-      ];
-      expectDifferentialClassifications(
-        createContext({ packages: [], rootDir: rootDirectory }),
-        paths,
-      );
-      expectDifferentialClassifications(
-        createContext({ packages: [rootPackage], rootDir: rootDirectory }),
-        paths,
-      );
-      expectDifferentialClassifications(
-        createContext({
-          boundaries: [createBoundary(rootDirectory)],
-          packages: [rootPackage],
-          rootDir: rootDirectory,
-        }),
-        paths,
-      );
-    } finally {
-      await fixture.cleanup();
-    }
-    const packages = [
-      createPackage('C:/', 'repo/foo', 'c'),
-      createPackage('D:/', 'repo/foo', 'd'),
+    const rootDirectory = fixture.path();
+    const rootPackage = createPackage(rootDirectory, '.', 'root');
+    const paths = [
+      rootDirectory,
+      `${rootDirectory}/`,
+      ...fixture.paths('missing.ts', 'foo/bar.ts'),
     ];
+    for (const context of [
+      createContext({ packages: [], rootDir: rootDirectory }),
+      createContext({ packages: [rootPackage], rootDir: rootDirectory }),
+      createContext({
+        boundaries: [createBoundary(rootDirectory)],
+        packages: [rootPackage],
+        rootDir: rootDirectory,
+      }),
+    ]) {
+      expectDifferentialClassifications(context, paths);
+    }
+
     expectDifferentialClassifications(
-      createContext({ packages, rootDir: 'C:/repo' }),
+      createContext({
+        packages: [
+          createPackage('C:/', 'repo/foo', 'c'),
+          createPackage('D:/', 'repo/foo', 'd'),
+        ],
+        rootDir: 'C:/repo',
+      }),
       [
         'C:\\repo\\foo\\src.ts',
         'D:/repo/foo/src.ts',
@@ -865,255 +776,210 @@ describe('workspace region adversarial cases', () => {
 
   it('restores owner cuts before visiting sibling governance branches', async () => {
     const fixture = await createFixture();
-    try {
-      const owner = createPackage(fixture.rootDir, 'a', 'owner');
-      const reentry = createPackage(
-        fixture.rootDir,
-        'a/cut/reentry',
-        'reentry',
-      );
-      const sibling = createPackage(
-        fixture.rootDir,
-        'a/branch/leaf',
-        'sibling',
-      );
-      const boundary = createBoundary(fixture.path('a/cut'));
-      const paths = [
-        fixture.path('a/cut/missing.ts'),
-        fixture.path('a/cut/reentry/src.ts'),
-        fixture.path('a/branch/missing.ts'),
-        fixture.path('a/branch/leaf/src.ts'),
-      ];
-      // The cut subtree is inserted first, then becomes one of two children.
-      // Its owner-scoped cut must not leak to the sibling's intermediate node.
-      for (const packages of [
-        [owner, reentry, sibling],
-        [sibling, reentry, owner],
-      ]) {
-        const context = createContext({
-          boundaries: [boundary],
-          packages,
-          rootDir: fixture.rootDir,
-        });
-        expectDifferentialClassifications(context, paths);
-        const index = new WorkspaceRegionPathIndex(context);
-        expect(
-          index.findPackageForPath(fixture.path('a/branch/missing.ts')),
-        ).toBe(owner);
-        expect(
-          index.findBoundaryForPath(fixture.path('a/branch/missing.ts')),
-        ).toBeNull();
-      }
-    } finally {
-      await fixture.cleanup();
+    const owner = fixture.package('a', 'owner');
+    const reentry = fixture.package('a/cut/reentry', 'reentry');
+    const sibling = fixture.package('a/branch/leaf', 'sibling');
+    const boundary = fixture.boundary('a/cut');
+    const paths = fixture.paths(
+      'a/cut/missing.ts',
+      'a/cut/reentry/src.ts',
+      'a/branch/missing.ts',
+      'a/branch/leaf/src.ts',
+    );
+    // The cut subtree is inserted first, then becomes one of two children.
+    // Its owner-scoped cut must not leak to the sibling's intermediate node.
+    for (const packages of [
+      [owner, reentry, sibling],
+      [sibling, reentry, owner],
+    ]) {
+      const context = fixture.context({ boundaries: [boundary], packages });
+      expectDifferentialClassifications(context, paths);
+      const index = new WorkspaceRegionPathIndex(context);
+      const branchMissing = fixture.path('a/branch/missing.ts');
+      expect(index.findPackageForPath(branchMissing)).toBe(owner);
+      expect(index.findBoundaryForPath(branchMissing)).toBeNull();
     }
   });
 
   it('selects the nearest owner cut before and after repeated re-entry', async () => {
     const fixture = await createFixture();
-    try {
-      const a = createPackage(fixture.rootDir, 'a', 'a');
-      const c = createPackage(fixture.rootDir, 'a/b/c', 'c');
-      const external = createPackage(
-        fixture.rootDir,
-        '../external',
-        'external',
-      );
-      const boundaries = ['a/b', 'a/b/deeper', 'a/b/c/d', 'a/b/c/d/deeper'].map(
-        (relative) => createBoundary(fixture.path(relative)),
-      );
-      const paths = [
-        'a',
-        'a/src.ts',
-        'a/b',
-        'a/b/src.ts',
-        'a/b/deeper/src.ts',
-        'a/b/c',
-        'a/b/c/src.ts',
-        'a/b/c/d',
-        'a/b/c/d/src.ts',
-        'a/b/c/d/deeper/src.ts',
-        'a/b/c/different/src.ts',
-        'ab/src.ts',
-        '../external/src.ts',
-      ].map((relative) => fixture.path(relative));
-      for (const ordered of [boundaries, boundaries.toReversed()]) {
-        const context = createContext({
-          boundaries: ordered,
-          packages: [a, c, external],
-          rootDir: fixture.rootDir,
-        });
-        expectDifferentialClassifications(context, paths);
-        const pathIndex = new WorkspaceRegionPathIndex(context);
-        const lookup = createWorkspaceLookupIndex({
-          importers: [],
-          owners: context.packages.map(createOwner),
-          packages: context.packages,
-          pathIndex,
-          rootDir: fixture.rootDir,
-        });
-        for (const filePath of paths) {
-          const classification = pathIndex.classifyPath(filePath);
-          expect(lookup.findPackageForFile(filePath), filePath).toBe(
-            classification.package,
-          );
-          expect(lookup.findOwnerForFile(filePath)?.directory ?? null).toBe(
-            classification.package?.directory ?? null,
-          );
-          expect(lookup.isInsideActivatedRegion(filePath), filePath).toBe(
-            classification.package !== null,
-          );
-        }
-        expect(lookup.findPackageForFile(fixture.path('a/src.ts'))).toBe(a);
-        expect(
-          lookup.findPackageForFile(fixture.path('a/b/src.ts')),
-        ).toBeNull();
-        expect(pathIndex.findBoundaryForPath(fixture.path('a/b/src.ts'))).toBe(
-          boundaries[0],
+    const rootPackage = fixture.package('a', 'a');
+    const nestedPackage = fixture.package('a/b/c', 'c');
+    const externalPackage = fixture.package('../external', 'external');
+    const boundaries = ['a/b', 'a/b/deeper', 'a/b/c/d', 'a/b/c/d/deeper'].map(
+      (relativePath) => fixture.boundary(relativePath),
+    );
+    const paths = fixture.paths(
+      'a',
+      'a/src.ts',
+      'a/b',
+      'a/b/src.ts',
+      'a/b/deeper/src.ts',
+      'a/b/c',
+      'a/b/c/src.ts',
+      'a/b/c/d',
+      'a/b/c/d/src.ts',
+      'a/b/c/d/deeper/src.ts',
+      'a/b/c/different/src.ts',
+      'ab/src.ts',
+      '../external/src.ts',
+    );
+
+    for (const ordered of [boundaries, boundaries.toReversed()]) {
+      const context = fixture.context({
+        boundaries: ordered,
+        packages: [rootPackage, nestedPackage, externalPackage],
+      });
+      expectDifferentialClassifications(context, paths);
+      const pathIndex = new WorkspaceRegionPathIndex(context);
+      const lookup = fixture.lookup({ packages: context.packages, pathIndex });
+      for (const filePath of paths) {
+        const classification = pathIndex.classifyPath(filePath);
+        expect(lookup.findPackageForFile(filePath), filePath).toBe(
+          classification.package,
         );
-        expect(lookup.findPackageForFile(fixture.path('a/b/c/src.ts'))).toBe(c);
-        expect(
-          lookup.findPackageForFile(fixture.path('../external/src.ts')),
-        ).toBe(external);
+        expect(lookup.findOwnerForFile(filePath)?.directory ?? null).toBe(
+          classification.package?.directory ?? null,
+        );
+        expect(lookup.isInsideActivatedRegion(filePath), filePath).toBe(
+          classification.package !== null,
+        );
       }
-    } finally {
-      await fixture.cleanup();
+      expect(lookup.findPackageForFile(fixture.path('a/src.ts'))).toBe(
+        rootPackage,
+      );
+      expect(lookup.findPackageForFile(fixture.path('a/b/src.ts'))).toBeNull();
+      expect(pathIndex.findBoundaryForPath(fixture.path('a/b/src.ts'))).toBe(
+        boundaries[0],
+      );
+      expect(lookup.findPackageForFile(fixture.path('a/b/c/src.ts'))).toBe(
+        nestedPackage,
+      );
+      expect(
+        lookup.findPackageForFile(fixture.path('../external/src.ts')),
+      ).toBe(externalPackage);
     }
   });
 
   it('challenges event ordering and missing descendants across generated topologies', async () => {
     const fixture = await createFixture();
-    try {
-      // Enumerate activation/cut combinations independently at three nested roots.
-      // This includes cuts without owners, same-root cuts, repeated cuts, and re-entry.
-      for (let mask = 0; mask < 64; mask += 1) {
-        const directories = ['a', 'a/b', 'a/b/c'];
-        const packages = directories
-          .filter((_, index) => mask & (1 << index))
-          .map((directory) =>
-            createPackage(fixture.rootDir, directory, directory),
-          );
-        const boundaries = directories
-          .filter((_, index) => mask & (1 << (index + 3)))
-          .map((directory) => createBoundary(fixture.path(directory)));
-        expectDifferentialClassifications(
-          createContext({ boundaries, packages, rootDir: fixture.rootDir }),
-          directories.flatMap((directory) => [
-            fixture.path(directory),
-            fixture.path(directory, 'missing/deep/file.ts'),
-            fixture.path(`${directory}bar`, 'file.ts'),
-          ]),
-        );
-      }
-    } finally {
-      await fixture.cleanup();
+    // Enumerate activation/cut combinations independently at three nested roots.
+    // This includes cuts without owners, same-root cuts, repeated cuts, and re-entry.
+    const directories = ['a', 'a/b', 'a/b/c'];
+    const paths = directories.flatMap((directory) => [
+      fixture.path(directory),
+      fixture.path(directory, 'missing/deep/file.ts'),
+      fixture.path(`${directory}bar`, 'file.ts'),
+    ]);
+    for (let mask = 0; mask < 64; mask += 1) {
+      const packages = directories
+        .filter((_, index) => mask & (1 << index))
+        .map((directory) => fixture.package(directory, directory));
+      const boundaries = directories
+        .filter((_, index) => mask & (1 << (index + 3)))
+        .map((directory) => fixture.boundary(directory));
+      expectDifferentialClassifications(
+        fixture.context({ boundaries, packages }),
+        paths,
+      );
     }
   });
 
   it('keeps canonical owner attribution when a lexical cut projects above activation', async () => {
     const fixture = await createFixture();
-    try {
-      await mkdir(fixture.path('physical/owner'), { recursive: true });
-      await symlink(
-        fixture.path('physical'),
-        fixture.path('physical/owner/back'),
-        process.platform === 'win32' ? 'junction' : 'dir',
-      );
-      const owner = createPackage(fixture.rootDir, 'physical/owner', 'owner');
-      const boundary = createBoundary(fixture.path('physical/owner/back'));
-      const context = createContext({
-        boundaries: [boundary],
-        packages: [owner],
-        rootDir: fixture.rootDir,
-      });
-      expectDifferentialClassifications(context, [
+    await mkdir(fixture.path('physical/owner'), { recursive: true });
+    await createDirectorySymlink(
+      fixture.path('physical'),
+      fixture.path('physical/owner/back'),
+    );
+    const owner = fixture.package('physical/owner', 'owner');
+    const boundary = fixture.boundary('physical/owner/back');
+    const context = fixture.context({
+      boundaries: [boundary],
+      packages: [owner],
+    });
+    expectDifferentialClassifications(
+      context,
+      fixture.paths(
+        'physical/owner/missing.ts',
+        'physical/owner/back/owner/missing.ts',
+        'physical/outside.ts',
+      ),
+    );
+    expect(
+      new WorkspaceRegionPathIndex(context).findBoundaryForPath(
         fixture.path('physical/owner/missing.ts'),
-        fixture.path('physical/owner/back/owner/missing.ts'),
-        fixture.path('physical/outside.ts'),
-      ]);
-      expect(
-        new WorkspaceRegionPathIndex(context).findBoundaryForPath(
-          fixture.path('physical/owner/missing.ts'),
-        ),
-      ).toBe(boundary);
-    } finally {
-      await fixture.cleanup();
-    }
+      ),
+    ).toBe(boundary);
   });
 
   it('preserves source config aliases, missing tails, lexical cache identity and filesystem errors', async () => {
     const fixture = await createFixture();
-    try {
-      await mkdir(fixture.path('physical/generated'), { recursive: true });
-      await writeFile(fixture.path('physical/tsconfig.json'), '{}');
-      await writeFile(fixture.path('physical/generated/tsconfig.json'), '{}');
-      await symlink(
-        fixture.path('physical'),
-        fixture.path('alias'),
-        process.platform === 'win32' ? 'junction' : 'dir',
-      );
-      const owner = createPackage(fixture.rootDir, 'alias', 'owner');
-      const context = {
-        ...createContext({
-          boundaries: [createBoundary(fixture.path('alias/generated'))],
-          packages: [owner],
-          identities: [
-            createIdentity(fixture.rootDir, owner, fixture.path('physical')),
-          ],
-          rootDir: fixture.rootDir,
-        }),
-        sourceConfigPaths: [
-          fixture.path('alias/tsconfig.json'),
-          fixture.path('alias/generated/tsconfig.json'),
-        ],
-      };
-      const metrics = createTestMetricsRecorder();
-      const index = new WorkspaceRegionPathIndex(context, metrics);
-      const nativeAliasConfig = nativePath.join(
-        fixture.rootDir,
-        'alias',
-        'tsconfig.json',
-      );
-      expect(index.isSourceConfigPath(nativeAliasConfig)).toBe(true);
-      expect(index.classifyPath(nativeAliasConfig)).toBe(
-        index.classifyPath(fixture.path('alias/tsconfig.json')),
-      );
-      for (const relative of ['alias/tsconfig.json', 'physical/tsconfig.json'])
-        expect(index.isSourceConfigPath(fixture.path(relative))).toBe(true);
-      for (const relative of [
+    await mkdir(fixture.path('physical/generated'), { recursive: true });
+    await writeFile(fixture.path('physical/tsconfig.json'), '{}');
+    await writeFile(fixture.path('physical/generated/tsconfig.json'), '{}');
+    await createDirectorySymlink(
+      fixture.path('physical'),
+      fixture.path('alias'),
+    );
+    const owner = fixture.package('alias', 'owner');
+    const context = fixture.context({
+      boundaries: [fixture.boundary('alias/generated')],
+      identities: [fixture.identity(owner, fixture.path('physical'))],
+      packages: [owner],
+      sourceConfigPaths: fixture.paths(
+        'alias/tsconfig.json',
         'alias/generated/tsconfig.json',
-        'physical/generated/tsconfig.json',
-        'physical/other.json',
-      ])
-        expect(index.isSourceConfigPath(fixture.path(relative))).toBe(false);
-      const paths = [
-        'alias/missing/deep.ts',
-        'physical/missing/deep.ts',
-        'alias/generated/missing.ts',
-        'outside.ts',
-      ].map((relative) => fixture.path(relative));
-      expectDifferentialClassifications(context, paths);
-      for (const filePath of paths) {
-        const first = index.classifyPath(filePath);
-        const before = metrics.snapshot();
-        expect(index.classifyPath(filePath)).toBe(first);
-        expect(
-          metrics
-            .snapshot()
-            .filter((metric) => metric.name.startsWith('canonical-')),
-        ).toEqual(
-          before.filter((metric) => metric.name.startsWith('canonical-')),
-        );
-      }
-      // A link loop produces ELOOP, not a missing-tail projection or outside result.
-      if (process.platform !== 'win32') {
-        await symlink(fixture.path('loop'), fixture.path('loop'), 'dir');
-        expect(() => index.classifyPath(fixture.path('loop/file.ts'))).toThrow(
-          expect.objectContaining({ code: 'ELOOP' }),
-        );
-      }
-    } finally {
-      await fixture.cleanup();
+      ),
+    });
+    const metrics = createTestMetricsRecorder();
+    const index = new WorkspaceRegionPathIndex(context, metrics);
+    const nativeAliasConfig = nativePath.join(
+      fixture.rootDir,
+      'alias',
+      'tsconfig.json',
+    );
+    expect(index.isSourceConfigPath(nativeAliasConfig)).toBe(true);
+    expect(index.classifyPath(nativeAliasConfig)).toBe(
+      index.classifyPath(fixture.path('alias/tsconfig.json')),
+    );
+    for (const relativePath of [
+      'alias/tsconfig.json',
+      'physical/tsconfig.json',
+    ]) {
+      expect(index.isSourceConfigPath(fixture.path(relativePath))).toBe(true);
     }
+    for (const relativePath of [
+      'alias/generated/tsconfig.json',
+      'physical/generated/tsconfig.json',
+      'physical/other.json',
+    ]) {
+      expect(index.isSourceConfigPath(fixture.path(relativePath))).toBe(false);
+    }
+    const paths = fixture.paths(
+      'alias/missing/deep.ts',
+      'physical/missing/deep.ts',
+      'alias/generated/missing.ts',
+      'outside.ts',
+    );
+    expectDifferentialClassifications(context, paths);
+    for (const filePath of paths) {
+      const first = index.classifyPath(filePath);
+      const before = metrics
+        .snapshot()
+        .filter((metric) => metric.name.startsWith('canonical-'));
+      expect(index.classifyPath(filePath)).toBe(first);
+      expect(
+        metrics
+          .snapshot()
+          .filter((metric) => metric.name.startsWith('canonical-')),
+      ).toEqual(before);
+    }
+    // A link loop produces ELOOP, not a missing-tail projection or outside result.
+    if (process.platform === 'win32') return;
+    await symlink(fixture.path('loop'), fixture.path('loop'), 'dir');
+    expect(() => index.classifyPath(fixture.path('loop/file.ts'))).toThrow(
+      expect.objectContaining({ code: 'ELOOP' }),
+    );
   });
 });

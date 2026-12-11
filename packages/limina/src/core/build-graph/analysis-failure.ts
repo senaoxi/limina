@@ -1,9 +1,6 @@
 import { LiminaStructuredError } from '../../check-reporting/errors';
 import { TypeScriptConfigInputError } from '../../checker/project-base';
-import type {
-  NativeEvidenceFailure,
-  NativeEvidenceSnapshot,
-} from '../../domain/analysis/native-evidence';
+import type { NativeEvidenceFailure } from '../../domain/analysis/native-evidence';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import type {
   ProjectDependencyCaches,
@@ -22,6 +19,8 @@ import { CandidateAdmissionUnavailable } from './analysis-admission';
 import type { AnalysisOutcome } from './analysis-outcome';
 import { finishAnalysisOutcome } from './analysis-outcome';
 import { coreCollectionRun } from './core-collection-run';
+import { joinEvidenceDiagnostics } from './diagnostic-budget';
+import { markPublishedNativeAnalysis } from './native-analysis-evidence';
 import type { DependencyAnalysisResult } from './types';
 
 class GraphPreparationError extends Error {
@@ -69,6 +68,7 @@ export function failedGraphAnalysis(
     caches.coreCollectionRun?.declarationContexts;
   analysis.diagnostics.push(observationErrorDetail(error));
   finishAnalysisOutcome(analysis, caches, failedGovernance(error, analysis));
+  markPublishedNativeAnalysis(analysis, caches);
   return analysis;
 }
 
@@ -141,12 +141,10 @@ function affectedScope(
   configPath: string | undefined,
 ): NativeEvidenceFailure['affected'] {
   const ids = new Set<string>();
-  const observations = caches.nativeObservations?.values() ?? [];
-  for (const snapshot of observations) {
-    for (const context of snapshot.contexts) {
-      if ((context.inputs.sourceConfig ?? context.inputs.config) === configPath)
-        ids.add(context.id);
-    }
+  const contexts = caches.nativeObservations?.contexts() ?? [];
+  for (const context of contexts) {
+    if ((context.inputs.sourceConfig ?? context.inputs.config) === configPath)
+      ids.add(context.id);
   }
   return ids.size > 0
     ? { kind: 'contexts', contextIds: [...ids] }
@@ -202,8 +200,8 @@ function retainBlockedTransaction(
 }
 
 class CollectedAnalysisFailure extends Error {
-  constructor(details: readonly string[]) {
-    super([...new Set(details)].join('\n\n'));
+  constructor(details: Iterable<string>) {
+    super(joinEvidenceDiagnostics(details, true));
     this.name = 'CollectedAnalysisFailure';
   }
 }
@@ -214,10 +212,8 @@ export function assertCollectedExecution(
   if (coreCollectionRun(caches).failureIds.size > 0)
     throw new CollectedAnalysisFailure(collectedFailureDetails(caches));
 }
-function collectedFailureDetails(caches: ProjectDependencyCaches): string[] {
-  return cachedFailureSnapshots(caches).flatMap((snapshot) =>
-    snapshot.failures.map((failure) => failure.detail),
-  );
+function* collectedFailureDetails(caches: ProjectDependencyCaches) {
+  yield* caches.nativeObservations?.failureDetails() ?? [];
 }
 function isBlockedTransaction(error: unknown): boolean {
   return [
@@ -225,10 +221,4 @@ function isBlockedTransaction(error: unknown): boolean {
     CollectedAnalysisFailure,
     CandidateAdmissionUnavailable,
   ].some((Type) => error instanceof Type);
-}
-
-function cachedFailureSnapshots(
-  caches: ProjectDependencyCaches,
-): NativeEvidenceSnapshot[] {
-  return [...(caches.nativeObservations?.values() ?? [])];
 }

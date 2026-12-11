@@ -106,16 +106,6 @@ export interface FrameworkSemanticFailure {
   stage: FrameworkSemanticFailureStage;
 }
 
-export class FrameworkSemanticResolutionError extends Error {
-  readonly failure: FrameworkSemanticFailure;
-
-  constructor(options: { failure: FrameworkSemanticFailure; message: string }) {
-    super(options.message);
-    this.name = 'FrameworkSemanticResolutionError';
-    this.failure = createFrameworkSemanticFailure(options.failure);
-  }
-}
-
 export function createFrameworkSemanticEvidence<Profile>(options: {
   candidate: FrameworkSemanticCandidate<unknown, unknown, Profile>;
   resolutionMode: string;
@@ -150,14 +140,4 @@ export function formatFrameworkSemanticFailure(
   failure: FrameworkSemanticFailure,
 ): string {
   return failure.reason;
-}
-
-export function getFrameworkSemanticFailureIdentity(
-  failure: FrameworkSemanticFailure,
-): string {
-  return JSON.stringify({
-    framework: failure.framework,
-    scopeIdentity: failure.scopeIdentity,
-    stage: failure.stage,
-  });
 }

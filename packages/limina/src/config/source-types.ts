@@ -44,6 +44,7 @@ interface SourceCheckOptions {
   forbidCrossPackageRelativeImports?: boolean;
   importAuthority?: SourceImportAuthorityConfig;
   knip?: boolean | SourceKnipCheckConfig;
+  runtimeModules?: string[];
 }
 
 export type SourceCheckConfig = SourceCheckOptions &
@@ -51,6 +52,7 @@ export type SourceCheckConfig = SourceCheckOptions &
     | { forbidCrossPackageRelativeImports: boolean }
     | { importAuthority: SourceImportAuthorityConfig }
     | { knip: boolean | SourceKnipCheckConfig }
+    | { runtimeModules: string[] }
   );
 
 export interface SourceBoundaryConfig {

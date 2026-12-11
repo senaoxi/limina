@@ -5,7 +5,10 @@ import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-cov
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import type { BoundedResolutionQueries } from './bounded-resolution-queries';
-import { compilerPathPolicy } from './compiler-path-key';
+import {
+  compilerPathPolicy,
+  nativeCompilerPathPolicy,
+} from './compiler-path-key';
 import type { TypeScriptSemanticProject } from './contracts';
 import { collectNativeObligations } from './native-obligation-inventory';
 import { NativeObservationError } from './native-observation-failure';
@@ -18,6 +21,7 @@ import {
   assertNativeObservationInputs,
   nativeRootFailures,
 } from './native-program-validity';
+import { type ProgramBudget, reserveProgram } from './program-budget';
 import type { NativeReferenceObservation } from './reference-redirect';
 import {
   createNativeRuntimeModuleQuery,
@@ -53,20 +57,27 @@ export class NativeObservationAdapter {
   constructor(
     options: NativeProgramObservationOptions,
     compiler: typeof ts = ts,
+    owner?: ProgramBudget,
   ) {
     assertNativeProgramCompiler(compiler);
     assertNativeObservationInputs(options, compiler);
     this.options = options;
     const { project, context, coverage } = options;
+    const fileKey =
+      compiler === ts
+        ? nativeCompilerPathPolicy().key
+        : compilerPathPolicy(
+            compiler,
+            compiler.createCompilerHost(project.options),
+          ).key;
     this.frontier = new NativeProgramFrontier(
-      project.sourceConfigPath ?? project.configPath,
+      project.coverageConfigPath ??
+        project.sourceConfigPath ??
+        project.configPath,
       project.fileNames,
       coverage,
       project.declarationContextValidation,
-      compilerPathPolicy(
-        compiler,
-        compiler.createCompilerHost(project.options),
-      ).key,
+      fileKey,
     );
     const observationRootNames = [
       ...(options.observationRootNames ?? project.fileNames),
@@ -79,48 +90,60 @@ export class NativeObservationAdapter {
         'input-drift',
         'Native observation roots must belong to the current project.',
       );
-    const { program, host, modules, requests, loads, configReads, failures } =
-      createBoundedProgramClosure(
-        { ...options, observationRootNames },
-        compiler,
-        this.frontier,
-      );
-    this.program = program;
-    this.modules = modules;
-    this.references = loads.references;
-    this.configReads = Object.freeze(configReads);
-    const snapshot = createNativeProgramSnapshot({
-      program,
-      frontier: this.frontier,
-      requests,
-      failures: [
-        ...failures,
-        ...nativeRootFailures({
-          contextId: context.id,
-          observationRootNames,
-          program,
-          frontier: this.frontier,
-        }).filter((failure) =>
-          failures.every(
-            (prior) => prior.evidenceIds[0] !== failure.evidenceIds[0],
-          ),
-        ),
-      ],
-      obligations: collectNativeObligations({
-        context,
-        compiler,
+    const budget =
+      owner ?? reserveProgram(observationRootNames, project.virtualFiles);
+    try {
+      const { program, host, modules, requests, loads, configReads, failures } =
+        createBoundedProgramClosure(
+          { ...options, observationRootNames },
+          compiler,
+          this.frontier,
+          budget,
+        );
+      this.program = program;
+      this.modules = modules;
+      this.references = loads.references;
+      this.configReads = Object.freeze(configReads);
+      const snapshot = createNativeProgramSnapshot({
         program,
         frontier: this.frontier,
         requests,
-        paths: loads.paths,
-        modules: this.modules,
-        references: this.references,
-      }),
-    });
-    this.snapshot = freezeNativeData(snapshot);
-    this.frontier.identities.assertStable();
-    assertNativeObservationInputs(options, compiler);
-    this.createRuntimeModuleQuery = () =>
-      createNativeRuntimeModuleQuery(compiler, program, host, this.configReads);
+        failures: [
+          ...failures,
+          ...nativeRootFailures({
+            contextId: context.id,
+            observationRootNames,
+            program,
+            frontier: this.frontier,
+          }).filter((failure) =>
+            failures.every(
+              (prior) => prior.evidenceIds[0] !== failure.evidenceIds[0],
+            ),
+          ),
+        ],
+        obligations: collectNativeObligations({
+          context,
+          compiler,
+          program,
+          frontier: this.frontier,
+          requests,
+          paths: loads.paths,
+          modules: this.modules,
+          references: this.references,
+        }),
+      });
+      this.snapshot = freezeNativeData(snapshot);
+      this.frontier.identities.assertStable();
+      assertNativeObservationInputs(options, compiler);
+      this.createRuntimeModuleQuery = () =>
+        createNativeRuntimeModuleQuery(
+          compiler,
+          program,
+          host,
+          this.configReads,
+        );
+    } finally {
+      if (owner === undefined) budget?.release();
+    }
   }
 }

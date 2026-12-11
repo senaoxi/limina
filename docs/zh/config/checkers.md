@@ -179,7 +179,7 @@ Limina 会递归展开嵌套的聚合配置，并对重复到达的源码配置�
 使用框架检查器前，除了安装 Limina，还需要在对应的执行作用域提供检查器及其依赖。这里的执行作用域是 Limina 查找检查器依赖的包范围。缺少依赖时，可以参考错误信息给出的作用域。版本需要落在 Limina 支持的范围内。安装 Limina 不会替每个框架项目安装这些依赖。
 
 - **Vue：**在 `vue-tsc` 的构建执行作用域安装受支持的 `vue-tsc`。如果遇到工具链兼容问题，参见下方的 [Vue 说明](#vue-语义-import-分析)。
-- **Astro：**每个由 Astro 检查器负责的包需要 `astro`、`@astrojs/check` 和 `typescript`，以及事先生成好的 `.astro/types.d.ts`。Limina 运行的是 `astro check --noSync --root <leaf> --tsconfig <source-config>`，不会替项目执行 `astro sync`。如果缺少生成文件，请先在对应的 Astro 项目中运行项目使用的同步步骤。
+- **Astro：**每个由 Astro 检查器负责的包需要 `astro`（或所属叶子包自身名为 `astro`）、`@astrojs/check` 和 `typescript`。Limina 运行的是 `astro check --noSync --root <leaf> --tsconfig <source-config>`（当所属叶子包本身就是 `astro` 时为 `astro-check --root <leaf> --tsconfig <source-config>`），不会替项目执行 `astro sync`。如果项目依赖 `.astro/types.d.ts` 等生成类型，请先在检查前运行对应的同步步骤（例如配置为流水线命令步骤）。
 - **Svelte：**每个由 Svelte 检查器负责的包需要 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 运行 `svelte-check --workspace <leaf> --tsconfig <source-config>`，不会替项目执行 SvelteKit 同步，也不会启用增量模式、写入 `.svelte-check` 缓存或覆盖输出格式。
 
 `@astrojs/check`、`vue-tsc`、`svelte-check`、`svelte2tsx` 和 `@typescript/native-preview` 都是 Limina 的可选对等依赖。`typescript` 是必需的运行时对等依赖。框架依赖缺失时，Limina 会在启动对应检查器进程前报错。Astro 与 Svelte 的命令和运行时从负责源码配置的包解析。其他外部检查器从目标实际执行的作用域解析。
@@ -217,38 +217,35 @@ Limina 使用 Astro 工具链理解 `.astro` 文件中的导入，再根据真�
 
 Astro 检查器不生成声明文件，但跨项目导入仍可能影响执行顺序。生成文件中的导入必须能够可靠对应到用户源码，才能用于建立源码依赖。映射有误、存在歧义或工具链不兼容时，Limina 会停止并报告问题。
 
-Astro 适配器要求以下版本组合：
+Astro 适配器仅对直接对等依赖与 Astro 框架契约做版本范围约束：
 
-| 组件                                      | 支持的版本                            |
+| 组件                                      | 支持范围                              |
 | ----------------------------------------- | ------------------------------------- |
 | Astro                                     | `>=7.0.0 <8.0.0`                      |
 | `@astrojs/check`                          | `>=0.9.6 <0.10.0`                     |
-| `@astrojs/language-server`                | `2.16.13`                             |
-| 语言服务器使用的 `@astrojs/compiler`      | `2.13.1`                              |
-| `@volar/language-core`                    | `2.4.28`                              |
-| `@volar/kit`                              | `2.4.28`                              |
-| `@volar/typescript`                       | `2.4.28`                              |
 | 项目和 `@astrojs/check` 可见的 TypeScript | `>=5.4.0 <5.10.0` 或 `>=6.0.0 <6.1.0` |
 
-Astro `7.0.0` 是支持范围的下限，不是唯一支持的版本。Limina 也会检查实际工具链的 API。即使版本号符合表格，导出不兼容时仍会报错。对 `@astrojs/check`，运行时版本判断允许满足范围的预发布版本，例如 `0.9.7-beta.1` 和 `0.10.0-beta.1`。安装时还需满足各依赖包自身的对等依赖要求。
+Astro `7.0.0` 是支持范围的下限，不是唯一支持的版本。对 `@astrojs/check`，运行时版本判断允许满足范围的预发布版本，例如 `0.9.7-beta.1` 和 `0.10.0-beta.1`。安装时还需满足各依赖包自身的对等依赖要求。
 
-Astro 编译器由 `@astrojs/check` 所使用的语言服务器提供，Limina 不直接依赖它，也不会用工作区根目录或项目中另一份编译器替代。依赖按所属包的作用域解析，不要求所有依赖位于相同的物理路径。不同位置的 TypeScript 版本只要各自在支持范围内即可。
+`@astrojs/check` 的间接内部依赖——包括 `@astrojs/language-server`、其声明的转换后端（`@astrojs/compiler` 或 `@astrojs/astro2tsx`）、`@volar/language-core`、`@volar/kit`、`@volar/typescript` 和 `vscode-uri`——不在 Limina 中做版本号限制。Limina 改为严格从各自所属包的作用域解析（不使用工作区根目录回退）、要求声明且仅声明一套转换后端，并在运行时校验实际 API 形态；内部导出缺失或不兼容时会直接报错。Limina 不直接依赖这些传递包；各依赖不要求位于相同物理路径，不同位置的 TypeScript 只要各自满足支持范围即可。
 
 ## Vue 语义导入分析 {#vue-语义-import-分析}
 
 Limina 使用项目的 `vue-tsc` 工具链分析 `.vue` 文件中的依赖。由于 Vue 工具链会转换组件中的代码，报告里的导入路径有时可能与源码写法不同。例如，源码写的是 `<script src="./entry.ts">`，报告可能显示 `./entry.js`，但文件和行号仍指向原来的 `.vue` 文件。
 
-Vue 适配器支持以下工具链组合：
+Vue 适配器仅对直接对等依赖做版本范围约束：
 
-| `vue-tsc` 版本系列 | 对应 `@vue/language-core` | `@volar/typescript` | TypeScript           |
-| ------------------ | ------------------------- | ------------------- | -------------------- |
-| 2.2.0–2.2.12       | 与 `vue-tsc` 版本相同     | 2.4.11–2.4.28       | 5.4.x–5.9.x 或 6.0.x |
-| 3.2.0–3.2.4        | 与 `vue-tsc` 版本相同     | 2.4.27              | 5.4.x–5.9.x 或 6.0.x |
+| `vue-tsc` 对等依赖范围 | TypeScript 对等依赖范围 |
+| ---------------------- | ----------------------- |
+| `^2.2.0`               | 5.4.x–5.9.x 或 6.0.x    |
+| `^3.2.0`               | 5.4.x–5.9.x 或 6.0.x    |
 
-`@vue/language-core` 和 `@volar/typescript` 是 `vue-tsc` 的内部工具链依赖，不需要为了 Limina 单独安装。Limina 会检查实际安装的完整组合：
+对 `vue-tsc`（`^2.2.0 || ^3.2.0`），运行时版本判断允许各受支持主版本内满足范围的预发布版本（例如 `3.5.0-beta.1`），同时拒绝下一主版本的预发布版本（例如 `3.0.0-alpha.0` 和 `4.0.0-alpha.0`）。所选的 `vue-tsc` 与 `typescript` 版本彼此之间也需满足兼容要求。
+
+`@vue/language-core` 和 `@volar/typescript` 是 `vue-tsc` 的内部间接依赖，不需要为了 Limina 单独安装，Limina 也不对它们做版本号限制，而是直接从 `vue-tsc` 解析并校验其运行时 API 形态：
 
 - 遇到 `Missing external checker` 或 `Unsupported external checker`，请检查执行作用域中的 `vue-tsc` 是否存在、版本是否受支持。
-- 遇到 `Unsupported vue-tsc toolchain`，请在该作用域升级、降级或重新安装受支持的 `vue-tsc`，以修复不完整或不兼容的内部依赖组合。
+- 遇到 `Unsupported vue-tsc toolchain`，请在该作用域升级、降级或重新安装受支持的 `vue-tsc`，以修复不受支持的对等依赖版本或不兼容的内部 API 形态。
 
 Vue 工具链使用的 TypeScript 从 `vue-tsc` 解析，不要求与 Limina 自身使用的 TypeScript 是同一份物理安装。工具链不受支持时，项目的 Vue 依赖分析会失败，不会改用近似解析。独立导入 API 也不能脱离项目上下文处理 `.vue` 文件。
 

@@ -39,7 +39,7 @@ my-package/
 
 ## 源码配置
 
-源码配置是用户维护的普通 `tsconfig*.json`，位于 `.limina` 之外，且不使用保留的 `.build`、`.dts`、`.base` 或 `.check` 后缀。它决定源码文件集合和类型检查语义，例如 `lib`、`types`、`jsx`、`paths`、`customConditions` 和框架相关设置。
+源码配置是已激活治理区域内由用户维护的 `tsconfig.json` 或 `tsconfig.*.json`（`.limina/` 不在治理区域内，仅供 Limina 内部产物使用）。用户侧源码叶子可以使用任意合法的 `tsconfig` 命名，包括 `.build.json`、`.dts.json`、`.base.json` 或 `.check.json` 后缀。它决定源码文件集合和类型检查语义，例如 `lib`、`types`、`jsx`、`paths`、`customConditions` 和框架相关设置。
 
 Limina 根据每份配置实际包含的文件确定源码归属，而不是仅凭附近的 `tsconfig` 或包名猜测。如果同一实现文件对应多个可能的源码配置，Limina 会报告归属冲突。
 
@@ -73,7 +73,7 @@ packages/core/tsconfig.tools.json
 }
 ```
 
-`implicitRefs.path` 相对声明它的源码配置解析，必须指向同一检查器可达范围内、具有声明构建能力的普通源码叶子，不能指向 `.limina` 生成配置、构建配置、基础配置或自身。这些关系仍须通过图规则。该配置不会补充模块解析能力。
+`implicitRefs.path` 相对声明它的源码配置解析，必须指向已激活治理区域内、同一检查器可达且具有声明构建能力的源码叶子，不能指向区域外路径（包括 `.limina` 生成配置）、非 `tsconfig*.json` 文件、聚合配置或自身。这些关系仍须通过图规则。该配置不会补充模块解析能力。
 
 :::
 
@@ -104,7 +104,7 @@ Limina 管理的聚合配置使用文件名 `tsconfig.json`。源码配置直接
 
 例如，默认 `tsconfig.json` 直接包含普通 TypeScript 源码时，可由自动发现交给 `tsc`；若它只引用多个叶子配置，Limina 会沿成员引用递归找到这些叶子，再确定各自的检查器。通常可以先使用默认行为，具体配置见[检查器入口](./config/checkers.md)。
 
-入口选择受治理区域约束。具名检查器范围的 `include` 只选择默认源码 `tsconfig.json` 入口，`auto.exclude` 只过滤自动发现的根入口。不要把 `tsconfig.lib.json`、`tsconfig.test.json`、`tsconfig.build.json` 或 `.limina` 下的生成配置直接写进具名检查器范围。`tsconfig.lib.json`、`tsconfig.test.json` 等普通命名源码配置只有经已选中 `tsconfig.json` 的 `references` 触达时才会进入管理范围；保留的 `tsconfig*.build.json`、`tsconfig*.dts.json`、`tsconfig*.base.json` 和 `tsconfig*.check.json` 不属于受管源码入口。`auto.exclude` 与具名检查器范围的 `exclude` 都不会切断已经建立的引用闭包；如果引用触达已激活区域之外的现有普通源码配置，Limina 会报告跨区域引用。
+入口选择受治理区域约束。具名检查器范围的 `include` 只选择默认源码 `tsconfig.json` 入口，`auto.exclude` 只过滤自动发现的根入口。不要把具名配置（如 `tsconfig.lib.json`、`tsconfig.test.json`、`tsconfig.build.json`）或 `.limina` 下的生成配置直接写进具名检查器范围。已激活区域内的具名源码配置只有经已选中 `tsconfig.json` 的 `references` 触达时才会进入管理范围；仅通过 `extends` 继承而未被 `references` 纳入的共享配置（如 `tsconfig.base.json`）不会进入受管源码闭包。`auto.exclude` 与具名检查器范围的 `exclude` 都不会切断已经建立的引用闭包；指向已激活区域之外配置（包括 `.limina` 产物）的引用会被报告为区域外或跨区域引用。
 
 各个固定检查器身份的角色不同：
 
@@ -147,7 +147,7 @@ Limina 管理的聚合配置使用文件名 `tsconfig.json`。源码配置直接
 }
 ```
 
-声明文件会写到 `.limina/dts/checkers/<checker>/...`，构建缓存会写到 `.limina/tsbuildinfo/checkers/<checker>/...`。生成的声明配置会把 `outDir` 和 `declarationDir` 同时设为这个受管根目录，因此源码配置继承的 `declarationDir` 不会把检查器输出重定向到用户目录。这些路径属于 Limina 的内部输出，不应该手工编辑，也不应该写进用户维护的源码配置。
+声明文件会写到 `.limina/dts/checkers/<checker>/...`，构建缓存会写到 `.limina/tsbuildinfo/checkers/<checker>/...`。生成配置保留源码配置解析后的 `outDir`，供 TypeScript 解析包内引用。源码配置未设置或继承 `outDir` 时，生成配置省略该项。内部构建将声明写入受管的 `declarationDir`。这些路径属于 Limina 的内部输出，不应该手工编辑，也不应该写进用户维护的源码配置。
 
 生成声明或用户产物的 Checker 当前不支持有效的 `compilerOptions.outFile`，包括继承得到的值：合并声明输出与这种逐文件投影不兼容。Limina 会在写入生成配置前停止图准备，保留源选项不变。不进行这种输出投影的框架检查保留 `outFile`。
 

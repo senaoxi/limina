@@ -146,12 +146,20 @@ function addExtraReferencesForProject(options: {
   }
 }
 
-function getDtsProjects(projects: ProjectInfo[]): ProjectInfo[] {
-  return projects.filter((project) => isDtsProjectConfig(project.configPath));
+function getDtsProjects(
+  projects: ProjectInfo[],
+  rootDirectory: string,
+): ProjectInfo[] {
+  return projects.filter((project) =>
+    isDtsProjectConfig(project.configPath, rootDirectory),
+  );
 }
 
-function getDtsProjectsWithFiles(projects: ProjectInfo[]): ProjectInfo[] {
-  return getDtsProjects(projects).filter(
+function getDtsProjectsWithFiles(
+  projects: ProjectInfo[],
+  rootDirectory: string,
+): ProjectInfo[] {
+  return getDtsProjects(projects, rootDirectory).filter(
     (project) => project.fileNames.length > 0,
   );
 }
@@ -172,7 +180,10 @@ function addMissingReferenceProblems(options: {
   projectCheckerNamesByPath: ReadonlyMap<string, string>;
   projects: ProjectInfo[];
 }): void {
-  for (const project of getDtsProjects(options.projects)) {
+  for (const project of getDtsProjects(
+    options.projects,
+    options.config.rootDir,
+  )) {
     addMissingReferencesForProject({
       checks: options.checks,
       config: options.config,
@@ -198,7 +209,10 @@ function addExtraReferenceProblems(options: {
   projects: ProjectInfo[];
   projectsByPath: Map<string, ProjectInfo>;
 }): void {
-  for (const project of getDtsProjectsWithFiles(options.projects)) {
+  for (const project of getDtsProjectsWithFiles(
+    options.projects,
+    options.config.rootDir,
+  )) {
     addExtraReferencesForProject({
       checks: options.checks,
       config: options.config,

@@ -1,22 +1,32 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, openSync, readSync } from 'node:fs';
+
+// Synchronous hashing never re-enters, so one reusable buffer avoids per-file allocations.
+const sharedDigestBuffer = Buffer.allocUnsafe(64 * 1024);
 
 // Read every byte without retaining a complete executable in memory.
 export function digestFile(file: string): { hash: string; length: number } {
   const descriptor = openSync(file, 'r');
   try {
-    const size = Math.max(
-      4096,
-      Math.min(fstatSync(descriptor).size, 256 * 1024),
-    );
-    const buffer = Buffer.allocUnsafe(size);
     const hash = createHash('sha256');
     let length = 0;
-    let count = readSync(descriptor, buffer, 0, buffer.length, null);
+    let count = readSync(
+      descriptor,
+      sharedDigestBuffer,
+      0,
+      sharedDigestBuffer.length,
+      null,
+    );
     while (count > 0) {
-      hash.update(buffer.subarray(0, count));
+      hash.update(sharedDigestBuffer.subarray(0, count));
       length += count;
-      count = readSync(descriptor, buffer, 0, buffer.length, null);
+      count = readSync(
+        descriptor,
+        sharedDigestBuffer,
+        0,
+        sharedDigestBuffer.length,
+        null,
+      );
     }
     return { hash: hash.digest('hex'), length };
   } finally {

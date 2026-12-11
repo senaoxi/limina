@@ -111,6 +111,11 @@ may need one compatible declaration checker; contradictory fixed owners fail.
 - `source.importAuthority.allow` grants specific owners access to specified
   workspace-root dependencies, with reasons and optional file selectors. It is
   not a blanket permission to consume any root dependency.
+- Omit `source.runtimeModules` for defaults (Node.js built-ins and unresolved
+  runtime protocol modules). An explicit array replaces defaults; include `'...'`
+  to extend them, or use `[]` to disable default exemptions. Entries are
+  positive bare or protocol specifier strings/globs and do not bypass workspace
+  packages or installed third-party runtime packages.
 - `source.forbidCrossPackageRelativeImports: true` restricts ordinary relative imports to the nearest package manifest.
 - `source.knip` can be `false`, `true`, or a Limina policy object containing
   `root` and `workspaces`. Read the current source validator before adding

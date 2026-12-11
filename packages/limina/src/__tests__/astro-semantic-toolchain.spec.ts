@@ -8,6 +8,7 @@ import {
   mkdir,
   mkdtemp,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -17,7 +18,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   resolveAstroSemanticAdapter,
   resolveAstroSemanticToolchain,
@@ -25,603 +26,664 @@ import {
 import { isRunSourceCheck } from '../commands/source';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import { readFrameworkTools } from '../core/analysis-cache/framework-tools';
+import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { isUnchangedCache } from '../core/analysis-cache/snapshot-records';
+import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { AstroSemanticContextManager } from '../core/astro-semantic/context';
-import { prepareAstroSemanticDependencies } from '../core/astro-semantic/preparation';
+import {
+  prepareAstroSemanticDependencies,
+  prepareAstroSemanticDependenciesWithManager,
+} from '../core/astro-semantic/preparation';
+import { prewarmAstroRuntimeQueries } from '../core/astro-semantic/prewarm';
+import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { LiminaDependencyError } from '../dependency-contract';
 import { LiminaPreflightManager } from '../preflight/manager';
 import type { SourceCheckIssue } from '../source-check/report';
+import { roundTripAnalysisSnapshot } from './helpers/analysis-snapshot';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
+
+interface ToolchainFixtureOptions {
+  astro2tsxBackend?: boolean;
+  astro2tsxDynamicImport?: boolean;
+  astro2tsxVersion?: string;
+  brokenAstro2Tsx?: boolean;
+  brokenAstroCore?: boolean;
+  brokenCompilerSync?: boolean;
+  declareBothTransforms?: boolean;
+  declareCheck?: boolean;
+  declareLanguageServer?: boolean;
+  declareTransform?: boolean;
+  languageServerVersion?: string;
+  missingAstroCore?: boolean;
+  selfContainedTypeScript?: boolean;
+  selfHostedAstro?: boolean;
+  versionlessLeaf?: boolean;
+  volarVersion?: string;
+}
+
+interface ManifestOptions {
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  exports?: Record<string, string>;
+  main?: string;
+  name: string;
+  peerDependencies?: Record<string, string>;
+  type?: 'commonjs' | 'module';
+  version?: string;
+}
 
 const requireFromTest = createRequire(import.meta.url);
 const liminaPackageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../..',
 );
+const languagePluginBody =
+  '{ getLanguageId() {}, createVirtualCode() {}, typescript: { extraFileExtensions: [], getServiceScript() {} } }';
+const pinnedAdapterVersions = {
+  check: '0.9.10',
+  compiler: '2.13.1',
+  languageCore: '2.4.28',
+  languageServer: '2.16.13',
+  volarKit: '2.4.28',
+  volarTypeScript: '2.4.28',
+} as const;
+const baseAdapterVersions = {
+  astro: '7.3.2',
+  ...pinnedAdapterVersions,
+  leafTypeScript: '6.0.3',
+  typeScript: '6.0.3',
+} as const;
+const astro2TsxBaseAdapterVersions = {
+  astro: '7.3.2',
+  astro2tsx: '0.1.6',
+  check: '0.9.12',
+  languageCore: '2.4.33',
+  languageServer: '2.17.3',
+  leafTypeScript: '6.0.3',
+  typeScript: '6.0.3',
+  volarKit: '2.4.33',
+  volarTypeScript: '2.4.33',
+} as const;
+
+const disposers: (() => void)[] = [];
+const directoryCleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const dispose of disposers.splice(0).toReversed()) dispose();
+  await Promise.all(directoryCleanups.splice(0).map((cleanup) => cleanup()));
+});
+
+function createContextManager(): AstroSemanticContextManager {
+  const manager = new AstroSemanticContextManager();
+  disposers.push(() => manager.dispose());
+  return manager;
+}
+
+async function createTemporaryFixtureRoot(prefix: string) {
+  const temporaryDirectory = await mkdtemp(path.join(tmpdir(), prefix));
+  const rootDirectory = await realpath(temporaryDirectory);
+  directoryCleanups.push(() =>
+    rm(rootDirectory, { force: true, recursive: true }),
+  );
+  return {
+    path: createFixturePathResolver(rootDirectory),
+    rootDir: rootDirectory,
+  };
+}
 
 async function writeText(filePath: string, text: string): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, text);
 }
 
-async function linkInstalledPackage(options: {
-  installedName: string;
-  packageName: string;
-  rootDir: string;
-}): Promise<void> {
-  const segments = options.packageName.split('/');
-  const packageBaseName = segments.pop()!;
-  const targetDirectory = path.join(
-    options.rootDir,
-    'node_modules',
-    ...segments,
+async function writeFixtureFiles(
+  fixturePath: (...segments: string[]) => string,
+  files: Record<string, string>,
+): Promise<void> {
+  await Promise.all(
+    Object.entries(files).map(([relativePath, text]) =>
+      writeText(fixturePath(...relativePath.split('/')), text),
+    ),
   );
+}
+
+function manifest(options: ManifestOptions): string {
+  return `${JSON.stringify({ main: 'index.cjs', ...options })}\n`;
+}
+
+function createPackageFiles(
+  directory: string,
+  manifestOptions: ManifestOptions,
+  indexSource = 'module.exports = {};\n',
+): Record<string, string> {
+  return {
+    [`${directory}/index.cjs`]: indexSource,
+    [`${directory}/package.json`]: manifest(manifestOptions),
+  };
+}
+
+async function linkInstalledPackage(
+  rootDirectory: string,
+  installedName: string,
+  packageName: string,
+): Promise<void> {
+  const segments = packageName.split('/');
+  const packageBaseName = segments.pop()!;
+  const targetDirectory = path.join(rootDirectory, 'node_modules', ...segments);
   await mkdir(targetDirectory, { recursive: true });
   await symlink(
-    path.join(
-      liminaPackageRoot,
-      'node_modules',
-      ...options.installedName.split('/'),
-    ),
+    path.join(liminaPackageRoot, 'node_modules', ...installedName.split('/')),
     path.join(targetDirectory, packageBaseName),
     'junction',
   );
 }
 
-async function createInstalledToolchainFixture(options: {
-  astroInstalledName: AstroTestPackage;
-}): Promise<{ cleanup: () => Promise<void>; rootDir: string }> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-installed-astro-toolchain-'),
+async function createInstalledToolchainFixture(
+  astroInstalledName: AstroTestPackage = 'astro',
+) {
+  const fixture = await createTemporaryFixtureRoot(
+    'limina-installed-astro-toolchain-',
   );
-  const rootDirectory = await realpath(temporaryDirectory);
   await writeText(
-    path.join(rootDirectory, 'package.json'),
+    path.join(fixture.rootDir, 'package.json'),
     manifest({
-      dependencies: readAstroTestToolchain(
-        requireFromTest,
-        options.astroInstalledName,
-      ).dependencies,
+      dependencies: readAstroTestToolchain(requireFromTest, astroInstalledName)
+        .dependencies,
       name: 'installed-toolchain-fixture',
       version: '1.0.0',
     }),
   );
   await Promise.all([
-    linkInstalledPackage({
-      installedName: '@astrojs/check',
-      packageName: '@astrojs/check',
-      rootDir: rootDirectory,
-    }),
-    linkInstalledPackage({
-      installedName: options.astroInstalledName,
-      packageName: 'astro',
-      rootDir: rootDirectory,
-    }),
-    linkInstalledPackage({
-      installedName: 'typescript',
-      packageName: 'typescript',
-      rootDir: rootDirectory,
-    }),
+    linkInstalledPackage(fixture.rootDir, '@astrojs/check', '@astrojs/check'),
+    linkInstalledPackage(fixture.rootDir, astroInstalledName, 'astro'),
+    linkInstalledPackage(fixture.rootDir, 'typescript', 'typescript'),
   ]);
-  return {
-    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
-    rootDir: rootDirectory,
-  };
+  return fixture;
 }
 
-async function createScriptReadFixture() {
-  const fixture = await createInstalledToolchainFixture({
-    astroInstalledName: 'astro',
-  });
-  const file = createFixturePathResolver(fixture.rootDir);
+async function createScriptReadContext() {
+  const fixture = await createInstalledToolchainFixture();
+  const manager = createContextManager();
   const project = (analysisGeneration: number) =>
     createAstroSemanticProject({
       analysisGeneration,
-      configPath: file('tsconfig.json'),
+      configPath: fixture.path('tsconfig.json'),
       packageRootDir: fixture.rootDir,
       projectFingerprint: 'script-reads',
       readSnapshot: () => ({
         checkerExtensions: ['.astro'],
         compilerOptions: { types: [] },
         configClosure: [],
-        fileNames: [file('src/Entry.astro')],
+        fileNames: [fixture.path('src/Entry.astro')],
         projectReferences: undefined,
       }),
     });
-  return { ...fixture, path: file, project };
+  return { ...fixture, manager, project };
+}
+
+function readSnapshotText(
+  context: ReturnType<AstroSemanticContextManager['acquire']>,
+  filePath: string,
+): string | undefined {
+  const snapshot = context.language.scripts.get(
+    context.asUri(filePath),
+  )?.snapshot;
+  return snapshot?.getText(0, snapshot.getLength());
+}
+
+function countReadCalls(
+  calls: readonly (readonly unknown[])[],
+  filePath: string,
+): number {
+  return calls.filter(([fileName]) => fileName === filePath).length;
+}
+
+async function createToolchainFixture(options: ToolchainFixtureOptions = {}) {
+  const fixture = await createTemporaryFixtureRoot('limina-astro-toolchain-');
+  const isAstro2TsxBackend = options.astro2tsxBackend === true;
+  const checkVersion = isAstro2TsxBackend ? '0.9.12' : '0.9.10';
+  const languageServerVersion =
+    options.languageServerVersion ??
+    (isAstro2TsxBackend ? '2.17.3' : '2.16.13');
+  const astro2tsxVersion = options.astro2tsxVersion ?? '0.1.6';
+  const volarVersion =
+    options.volarVersion ?? (isAstro2TsxBackend ? '2.4.33' : '2.4.28');
+  const typeScriptShimSource =
+    options.selfContainedTypeScript === true
+      ? 'module.exports = { createModuleResolutionCache() {}, createSourceFile() {}, getModeForUsageLocation() {}, parseJsonSourceFileConfigFileContent() {}, readJsonConfigFile() {}, sys: { readFile() {} } };\n'
+      : `module.exports = require(${JSON.stringify(requireFromTest.resolve('typescript'))});\n`;
+  const typeScriptManifest: ManifestOptions = {
+    name: 'typescript',
+    version: '6.0.3',
+  };
+  const checkDirectory = 'node_modules/@astrojs/check';
+  const languageServerDirectory = `${checkDirectory}/node_modules/@astrojs/language-server`;
+  const kitDirectory = `${languageServerDirectory}/node_modules/@volar/kit`;
+  const astro2tsxDirectory = `${languageServerDirectory}/node_modules/@astrojs/astro2tsx`;
+  const wasmRuntimeDirectory = `${astro2tsxDirectory}/node_modules/@napi-rs/wasm-runtime`;
+  const languageServerDependencies: Record<string, string> = {
+    ...(options.declareTransform !== false &&
+      (isAstro2TsxBackend || options.declareBothTransforms === true) && {
+        '@astrojs/astro2tsx': astro2tsxVersion,
+      }),
+    ...(options.declareTransform !== false &&
+      (!isAstro2TsxBackend || options.declareBothTransforms === true) && {
+        '@astrojs/compiler': '2.13.1',
+      }),
+    '@volar/kit': volarVersion,
+    '@volar/language-core': volarVersion,
+    'vscode-uri': isAstro2TsxBackend ? '3.2.0' : '3.1.0',
+  };
+  await writeFixtureFiles(fixture.path, {
+    'package.json': manifest({
+      dependencies: {
+        ...(options.selfHostedAstro !== true && { astro: '7.3.2' }),
+        ...(options.declareCheck !== false && {
+          '@astrojs/check': checkVersion,
+        }),
+        ...(options.declareLanguageServer === false && {
+          '@astrojs/language-server': languageServerVersion,
+        }),
+        typescript: '6.0.3',
+      },
+      name: options.selfHostedAstro === true ? 'astro' : 'fixture',
+      version:
+        options.selfHostedAstro === true
+          ? '7.3.2'
+          : options.versionlessLeaf
+            ? undefined
+            : '1.0.0',
+    }),
+    ...(options.selfHostedAstro !== true && {
+      'node_modules/astro/package.json': manifest({
+        name: 'astro',
+        version: '7.3.2',
+      }),
+    }),
+    ...createPackageFiles(
+      'node_modules/typescript',
+      typeScriptManifest,
+      typeScriptShimSource,
+    ),
+    ...createPackageFiles(checkDirectory, {
+      dependencies:
+        options.declareLanguageServer === false
+          ? {}
+          : { '@astrojs/language-server': languageServerVersion },
+      name: '@astrojs/check',
+      peerDependencies: { typescript: '^5.0.0 || ^6.0.0' },
+      version: checkVersion,
+    }),
+    ...createPackageFiles(
+      `${checkDirectory}/node_modules/typescript`,
+      typeScriptManifest,
+      typeScriptShimSource,
+    ),
+    ...createPackageFiles(languageServerDirectory, {
+      dependencies: languageServerDependencies,
+      name: '@astrojs/language-server',
+      version: languageServerVersion,
+    }),
+    ...(options.missingAstroCore !== true && {
+      [`${languageServerDirectory}/dist/core/index.js`]:
+        options.brokenAstroCore === true
+          ? 'module.exports = { addAstroTypes() {} };\n'
+          : `module.exports = { addAstroTypes() {}, getAstroLanguagePlugin() { return ${languagePluginBody}; } };\n`,
+    }),
+    [`${languageServerDirectory}/dist/core/vue.js`]: `module.exports = { getVueLanguagePlugin() { return ${languagePluginBody}; } };\n`,
+    [`${languageServerDirectory}/dist/core/svelte.js`]: `module.exports = { getSvelteLanguagePlugin() { return ${languagePluginBody}; } };\n`,
+    ...((!isAstro2TsxBackend || options.declareBothTransforms === true) && {
+      ...createPackageFiles(
+        `${languageServerDirectory}/node_modules/@astrojs/compiler`,
+        {
+          exports: { '.': './index.cjs', './sync': './sync.cjs' },
+          name: '@astrojs/compiler',
+          version: '2.13.1',
+        },
+      ),
+      [`${languageServerDirectory}/node_modules/@astrojs/compiler/sync.cjs`]:
+        options.brokenCompilerSync === true
+          ? 'module.exports = {};\n'
+          : 'module.exports = { convertToTSX() {} };\n',
+    }),
+    ...((isAstro2TsxBackend || options.declareBothTransforms === true) && {
+      [`${astro2tsxDirectory}/package.json`]: manifest({
+        dependencies: { '@napi-rs/wasm-runtime': '1.2.7' },
+        main: 'index.js',
+        name: '@astrojs/astro2tsx',
+        type: 'module',
+        version: astro2tsxVersion,
+      }),
+      [`${astro2tsxDirectory}/index.js`]:
+        options.brokenAstro2Tsx === true
+          ? 'export const other = 1;\n'
+          : options.astro2tsxDynamicImport === true
+            ? 'export async function load() { return import("@napi-rs/wasm-runtime"); }\nexport function convertToTsx() { return {}; }\n'
+            : 'import { runtimeMarker } from "@napi-rs/wasm-runtime";\nexport function convertToTsx() { return { runtimeMarker }; }\n',
+      [`${astro2tsxDirectory}/astro2tsx.wasm32-wasi.wasm`]: 'fake-wasm',
+      [`${wasmRuntimeDirectory}/package.json`]: manifest({
+        exports: { '.': './runtime.js' },
+        main: 'runtime.js',
+        name: '@napi-rs/wasm-runtime',
+        type: 'module',
+        version: '1.2.7',
+      }),
+      [`${wasmRuntimeDirectory}/runtime.js`]:
+        'export { marker as runtimeMarker } from "./helper.js";\n',
+      [`${wasmRuntimeDirectory}/helper.js`]: 'export const marker = 1;\n',
+    }),
+    ...createPackageFiles(
+      `${languageServerDirectory}/node_modules/@volar/language-core`,
+      {
+        exports: { '.': './index.cjs' },
+        name: '@volar/language-core',
+        version: volarVersion,
+      },
+      'module.exports = { createLanguage() {}, forEachEmbeddedCode() {} };\n',
+    ),
+    ...createPackageFiles(kitDirectory, {
+      dependencies: { '@volar/typescript': volarVersion },
+      name: '@volar/kit',
+      peerDependencies: { typescript: '*' },
+      version: volarVersion,
+    }),
+    ...createPackageFiles(
+      `${kitDirectory}/node_modules/typescript`,
+      typeScriptManifest,
+      typeScriptShimSource,
+    ),
+    ...createPackageFiles(
+      `${kitDirectory}/node_modules/@volar/typescript`,
+      { name: '@volar/typescript', version: volarVersion },
+      'module.exports = { createLanguageServiceHost() {} };\n',
+    ),
+    ...createPackageFiles(
+      `${languageServerDirectory}/node_modules/vscode-uri`,
+      {
+        ...(isAstro2TsxBackend && { exports: { '.': './index.cjs' } }),
+        name: 'vscode-uri',
+        version: isAstro2TsxBackend ? '3.2.0' : '3.1.0',
+      },
+      'module.exports = { URI: { file(value) { return { fsPath: value, path: value, toString() { return value; } }; } } };\n',
+    ),
+  });
+  return fixture;
 }
 
 describe('Astro context script reads', () => {
   it('keeps first-read observations eligible for later drift rejection', async () => {
-    const fixture = await createScriptReadFixture();
-    const manager = new AstroSemanticContextManager();
-    try {
-      const file = fixture.path('src/Entry.astro');
-      await writeText(file, '<div>before</div>');
-      const inputs = new EpochInputs();
-      const context = inputs.run(() => manager.acquire(fixture.project(1)));
-      const uri = context.asUri(file);
-      const first = inputs.run(() => context.language.scripts.get(uri));
-      const snapshot = first?.snapshot;
-      expect(snapshot).toBeDefined();
-      await writeText(file, '<div>changed</div>');
-      expect(context.language.scripts.get(uri)?.snapshot).toBe(snapshot);
-      await expect(inputs.assertStable()).rejects.toThrow(
-        AnalysisInputDriftError,
-      );
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    const fixture = await createScriptReadContext();
+    const file = fixture.path('src/Entry.astro');
+    await writeText(file, '<div>before</div>');
+    const inputs = new EpochInputs();
+    const context = inputs.run(() =>
+      fixture.manager.acquire(fixture.project(1)),
+    );
+    const uri = context.asUri(file);
+    const snapshot = inputs.run(() =>
+      context.language.scripts.get(uri),
+    )?.snapshot;
+    expect(snapshot).toBeDefined();
+    await writeText(file, '<div>changed</div>');
+    expect(context.language.scripts.get(uri)?.snapshot).toBe(snapshot);
+    await expect(inputs.assertStable()).rejects.toThrow(
+      AnalysisInputDriftError,
+    );
   });
 
   it('reuses successful text including empty scripts while keeping generated Astro scripts', async () => {
-    const fixture = await createScriptReadFixture();
-    const manager = new AstroSemanticContextManager();
-    try {
-      const files = {
-        'Entry.astro': '---\nconst value = 1;\n---\n<div>{value}</div>',
-        'value.ts': 'export const value = 1;',
-        'empty.ts': '',
-      };
-      for (const [name, text] of Object.entries(files))
-        await writeText(fixture.path('src', name), text);
-      const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
-      const reader = vi.spyOn(toolchain.tsModule.sys, 'readFile');
-      const context = manager.acquire(fixture.project(1));
-      for (const [name, text] of Object.entries(files)) {
-        const file = fixture.path('src', name);
-        const uri = context.asUri(file);
-        const first = context.language.scripts.get(uri);
-        expect(first?.snapshot.getText(0, text.length)).toBe(text);
-        expect(context.language.scripts.get(uri)?.snapshot).toBe(
-          first?.snapshot,
-        );
-        expect(
-          reader.mock.calls.filter(([name]) => name === file),
-        ).toHaveLength(1);
-      }
-      expect(
-        context.getServiceScripts(fixture.path('src/Entry.astro')),
-      ).not.toHaveLength(0);
-      const emptyUri = context.asUri(fixture.path('src/empty.ts'));
-      expect(context.language.scripts.get(emptyUri)?.snapshot.getLength()).toBe(
-        0,
-      );
-    } finally {
-      vi.restoreAllMocks();
-      manager.dispose();
-      await fixture.cleanup();
+    const fixture = await createScriptReadContext();
+    const files = {
+      'src/Entry.astro': '---\nconst value = 1;\n---\n<div>{value}</div>',
+      'src/empty.ts': '',
+      'src/value.ts': 'export const value = 1;',
+    };
+    await writeFixtureFiles(fixture.path, files);
+    const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
+    const reader = vi.spyOn(toolchain.tsModule.sys, 'readFile');
+    const context = fixture.manager.acquire(fixture.project(1));
+    for (const [relativePath, text] of Object.entries(files)) {
+      const file = fixture.path(...relativePath.split('/'));
+      const uri = context.asUri(file);
+      const first = context.language.scripts.get(uri);
+      expect(first?.snapshot.getText(0, text.length)).toBe(text);
+      expect(context.language.scripts.get(uri)?.snapshot).toBe(first?.snapshot);
+      expect(countReadCalls(reader.mock.calls, file)).toBe(1);
     }
+    expect(
+      context.getServiceScripts(fixture.path('src/Entry.astro')),
+    ).not.toHaveLength(0);
+    const emptyUri = context.asUri(fixture.path('src/empty.ts'));
+    expect(context.language.scripts.get(emptyUri)?.snapshot.getLength()).toBe(
+      0,
+    );
   });
 
   it('retries missing and throwing reads instead of caching failed input', async () => {
-    const fixture = await createScriptReadFixture();
-    const manager = new AstroSemanticContextManager();
-    try {
-      const context = manager.acquire(fixture.project(1));
-      const reader = vi.spyOn(context.toolchain.tsModule.sys, 'readFile');
-      const file = fixture.path('src/later.ts');
-      const uri = context.asUri(file);
-      expect(context.language.scripts.get(uri)).toBeUndefined();
-      expect(context.language.scripts.get(uri)).toBeUndefined();
-      expect(reader.mock.calls.filter(([name]) => name === file)).toHaveLength(
-        2,
-      );
-      await writeText(file, 'export const value = 1;');
-      const failure = new Error('read failed');
-      reader.mockImplementationOnce(() => {
-        throw failure;
-      });
-      expect(() => context.language.scripts.get(uri)).toThrow(failure);
-      const source = context.language.scripts.get(uri);
-      expect(source?.snapshot.getText(0, 6)).toBe('export');
-    } finally {
-      vi.restoreAllMocks();
-      manager.dispose();
-      await fixture.cleanup();
-    }
+    const fixture = await createScriptReadContext();
+    const context = fixture.manager.acquire(fixture.project(1));
+    const reader = vi.spyOn(context.toolchain.tsModule.sys, 'readFile');
+    const file = fixture.path('src/later.ts');
+    const uri = context.asUri(file);
+    expect(context.language.scripts.get(uri)).toBeUndefined();
+    expect(context.language.scripts.get(uri)).toBeUndefined();
+    expect(countReadCalls(reader.mock.calls, file)).toBe(2);
+    await writeText(file, 'export const value = 1;');
+    const failure = new Error('read failed');
+    reader.mockImplementationOnce(() => {
+      throw failure;
+    });
+    expect(() => context.language.scripts.get(uri)).toThrow(failure);
+    expect(context.language.scripts.get(uri)?.snapshot.getText(0, 6)).toBe(
+      'export',
+    );
   });
 
   it('reads current text after generation replacement and disposal', async () => {
-    const fixture = await createScriptReadFixture();
-    const manager = new AstroSemanticContextManager();
-    const nextManager = new AstroSemanticContextManager();
-    try {
-      const file = fixture.path('src/Entry.astro');
-      await writeText(file, '<div>before</div>');
-      const first = manager.acquire(fixture.project(1));
-      const old = first.language.scripts.get(first.asUri(file))?.snapshot;
-      expect(old?.getText(0, old.getLength())).toContain('before');
-      await writeText(file, '<div>next generation</div>');
-      const next = manager.acquire(fixture.project(2));
-      expect(() => first.assertActive()).toThrow('disposed');
-      const updated = next.language.scripts.get(next.asUri(file))?.snapshot;
-      expect(updated?.getText(0, updated.getLength())).toContain(
-        'next generation',
-      );
-      manager.dispose();
-      await writeText(file, '<div>next owner</div>');
-      const independent = nextManager.acquire(fixture.project(2));
-      const current = independent.language.scripts.get(
-        independent.asUri(file),
-      )?.snapshot;
-      expect(current?.getText(0, current.getLength())).toContain('next owner');
-    } finally {
-      manager.dispose();
-      nextManager.dispose();
-      await fixture.cleanup();
-    }
+    const fixture = await createScriptReadContext();
+    const nextManager = createContextManager();
+    const file = fixture.path('src/Entry.astro');
+    await writeText(file, '<div>before</div>');
+    const first = fixture.manager.acquire(fixture.project(1));
+    expect(readSnapshotText(first, file)).toContain('before');
+    await writeText(file, '<div>next generation</div>');
+    const next = fixture.manager.acquire(fixture.project(2));
+    expect(() => first.assertActive()).toThrow('disposed');
+    expect(readSnapshotText(next, file)).toContain('next generation');
+    fixture.manager.dispose();
+    await writeText(file, '<div>next owner</div>');
+    const independent = nextManager.acquire(fixture.project(2));
+    expect(readSnapshotText(independent, file)).toContain('next owner');
   });
 });
-
-function manifest(options: {
-  dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-  exports?: Record<string, string>;
-  name: string;
-  peerDependencies?: Record<string, string>;
-  version?: string;
-}): string {
-  return `${JSON.stringify({ main: 'index.cjs', ...options })}\n`;
-}
-
-async function createToolchainFixture(
-  options: {
-    brokenCompilerSync?: boolean;
-    brokenAstroCore?: boolean;
-    declareCheck?: boolean;
-    declareLanguageServer?: boolean;
-    missingAstroCore?: boolean;
-    versionlessLeaf?: boolean;
-  } = {},
-): Promise<{
-  cleanup: () => Promise<void>;
-  path: (...segments: string[]) => string;
-  rootDir: string;
-}> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-astro-toolchain-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
-  const fixturePath = createFixturePathResolver(rootDirectory);
-  const realTypeScriptEntry = requireFromTest.resolve('typescript');
-  const files: Record<string, string> = {
-    'package.json': manifest({
-      dependencies: {
-        astro: '7.3.2',
-        ...(options.declareCheck !== false && {
-          '@astrojs/check': '0.9.10',
-        }),
-        ...(options.declareLanguageServer === false && {
-          '@astrojs/language-server': '2.16.13',
-        }),
-        typescript: '6.0.3',
-      },
-      name: 'fixture',
-      version: options.versionlessLeaf ? undefined : '1.0.0',
-    }),
-    'node_modules/astro/package.json': manifest({
-      name: 'astro',
-      version: '7.3.2',
-    }),
-    'node_modules/typescript/index.cjs': `module.exports = require(${JSON.stringify(realTypeScriptEntry)});\n`,
-    'node_modules/typescript/package.json': manifest({
-      name: 'typescript',
-      version: '6.0.3',
-    }),
-    'node_modules/@astrojs/check/index.cjs': 'module.exports = {};\n',
-    'node_modules/@astrojs/check/package.json': manifest({
-      dependencies:
-        options.declareLanguageServer === false
-          ? {}
-          : { '@astrojs/language-server': '2.16.13' },
-      name: '@astrojs/check',
-      peerDependencies: { typescript: '^5.0.0 || ^6.0.0' },
-      version: '0.9.10',
-    }),
-    'node_modules/@astrojs/check/node_modules/typescript/index.cjs': `module.exports = require(${JSON.stringify(realTypeScriptEntry)});\n`,
-    'node_modules/@astrojs/check/node_modules/typescript/package.json':
-      manifest({ name: 'typescript', version: '6.0.3' }),
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/index.cjs':
-      'module.exports = {};\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/package.json':
-      manifest({
-        dependencies: {
-          '@astrojs/compiler': '2.13.1',
-          '@volar/kit': '2.4.28',
-          '@volar/language-core': '2.4.28',
-          'vscode-uri': '3.1.0',
-        },
-        name: '@astrojs/language-server',
-        version: '2.16.13',
-      }),
-    ...(options.missingAstroCore !== true && {
-      'node_modules/@astrojs/check/node_modules/@astrojs/language-server/dist/core/index.js':
-        options.brokenAstroCore === true
-          ? 'module.exports = { addAstroTypes() {} };\n'
-          : 'module.exports = { addAstroTypes() {}, getAstroLanguagePlugin() { return { getLanguageId() {}, createVirtualCode() {}, typescript: { extraFileExtensions: [], getServiceScript() {} } }; } };\n',
-    }),
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/dist/core/vue.js':
-      'module.exports = { getVueLanguagePlugin() { return { getLanguageId() {}, createVirtualCode() {}, typescript: { extraFileExtensions: [], getServiceScript() {} } }; } };\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/dist/core/svelte.js':
-      'module.exports = { getSvelteLanguagePlugin() { return { getLanguageId() {}, createVirtualCode() {}, typescript: { extraFileExtensions: [], getServiceScript() {} } }; } };\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@astrojs/compiler/index.cjs':
-      'module.exports = {};\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@astrojs/compiler/sync.cjs':
-      options.brokenCompilerSync === true
-        ? 'module.exports = {};\n'
-        : 'module.exports = { convertToTSX() {} };\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@astrojs/compiler/package.json':
-      manifest({
-        exports: { '.': './index.cjs', './sync': './sync.cjs' },
-        name: '@astrojs/compiler',
-        version: '2.13.1',
-      }),
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@volar/language-core/index.cjs':
-      'module.exports = { createLanguage() {}, forEachEmbeddedCode() {} };\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@volar/language-core/package.json':
-      manifest({
-        exports: { '.': './index.cjs' },
-        name: '@volar/language-core',
-        version: '2.4.28',
-      }),
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@volar/kit/index.cjs':
-      'module.exports = {};\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@volar/kit/package.json':
-      manifest({
-        dependencies: { '@volar/typescript': '2.4.28' },
-        name: '@volar/kit',
-        peerDependencies: { typescript: '*' },
-        version: '2.4.28',
-      }),
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@volar/kit/node_modules/typescript/index.cjs': `module.exports = require(${JSON.stringify(realTypeScriptEntry)});\n`,
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@volar/kit/node_modules/typescript/package.json':
-      manifest({ name: 'typescript', version: '6.0.3' }),
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@volar/kit/node_modules/@volar/typescript/index.cjs':
-      'module.exports = { createLanguageServiceHost() {} };\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/@volar/kit/node_modules/@volar/typescript/package.json':
-      manifest({ name: '@volar/typescript', version: '2.4.28' }),
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/vscode-uri/index.cjs':
-      'module.exports = { URI: { file(value) { return { fsPath: value, path: value, toString() { return value; } }; } } };\n',
-    'node_modules/@astrojs/check/node_modules/@astrojs/language-server/node_modules/vscode-uri/package.json':
-      manifest({ name: 'vscode-uri', version: '3.1.0' }),
-  };
-  for (const [relativePath, text] of Object.entries(files)) {
-    await writeText(fixturePath(...relativePath.split('/')), text);
-  }
-  return {
-    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
-    path: fixturePath,
-    rootDir: rootDirectory,
-  };
-}
 
 describe('Astro semantic toolchain', () => {
   it.each([
     { explicitRoot: false, source: 'a transitive component' },
     { explicitRoot: true, source: 'a component listed as a root' },
   ])('binds compiler requests for $source', async ({ explicitRoot }) => {
-    const fixture = await createInstalledToolchainFixture({
-      astroInstalledName: 'astro',
+    const fixture = await createInstalledToolchainFixture();
+    const component = fixture.path('src/Component.astro');
+    const support = fixture.path('src/support.d.ts');
+    const render = fixture.path('src/render.ts');
+    const client = fixture.path('src/client.ts');
+    const manager = createContextManager();
+    await writeFixtureFiles(fixture.path, {
+      'src/Component.astro': [
+        '---',
+        'import { value } from "./render";',
+        '---',
+        '<output>{value}</output>',
+        '<script>import "./client";</script>',
+      ].join('\n'),
+      'src/client.ts': 'export {};',
+      'src/render.ts': 'export const value = 1;',
+      'src/support.d.ts': 'import "./Component.astro";',
     });
-    const file = createFixturePathResolver(fixture.rootDir);
-    const component = file('src/Component.astro');
-    const support = file('src/support.d.ts');
-    const render = file('src/render.ts');
-    const client = file('src/client.ts');
-    const manager = new AstroSemanticContextManager();
-    try {
-      await Promise.all([
-        writeText(
-          component,
-          [
-            '---',
-            'import { value } from "./render";',
-            '---',
-            '<output>{value}</output>',
-            '<script>import "./client";</script>',
-          ].join('\n'),
-        ),
-        writeText(support, 'import "./Component.astro";'),
-        writeText(render, 'export const value = 1;'),
-        writeText(client, 'export {};'),
-      ]);
-      const context = manager.acquire(
-        createAstroSemanticProject({
-          analysisGeneration: 0,
-          configPath: file('tsconfig.json'),
-          packageRootDir: fixture.rootDir,
-          projectFingerprint: 'component-requests',
-          readSnapshot: () => ({
-            checkerExtensions: ['.astro'],
-            compilerOptions: {
-              moduleResolution: ts.ModuleResolutionKind.Bundler,
-              noLib: true,
-              types: [],
-            },
-            configClosure: [],
-            fileNames: [
-              support,
-              render,
-              client,
-              ...(explicitRoot ? [component] : []),
-            ],
-            projectReferences: undefined,
-          }),
+    const context = manager.acquire(
+      createAstroSemanticProject({
+        analysisGeneration: 0,
+        configPath: fixture.path('tsconfig.json'),
+        packageRootDir: fixture.rootDir,
+        projectFingerprint: 'component-requests',
+        readSnapshot: () => ({
+          checkerExtensions: ['.astro'],
+          compilerOptions: {
+            moduleResolution: ts.ModuleResolutionKind.Bundler,
+            noLib: true,
+            types: [],
+          },
+          configClosure: [],
+          fileNames: [
+            support,
+            render,
+            client,
+            ...(explicitRoot ? [component] : []),
+          ],
+          projectReferences: undefined,
         }),
-      );
-      const preparation = prepareAstroSemanticDependencies({
-        context,
-        filePath: component,
-      });
-      if (preparation.kind === 'unsupported')
-        throw new Error(preparation.reason);
-      const requests = new Map(
-        preparation.facts.map(({ importRecord, target }) => [
-          importRecord.specifier,
-          target?.resolvedFileName,
-        ]),
-      );
-      expect(requests.get('./render')).toBe(render);
-      if (explicitRoot) expect(requests.get('./client')).toBe(client);
-      else expect(requests.has('./client')).toBe(false);
-    } finally {
-      manager.dispose();
-      await fixture.cleanup();
-    }
+      }),
+    );
+    const preparation = prepareAstroSemanticDependencies({
+      context,
+      filePath: component,
+    });
+    if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
+    const requests = new Map(
+      preparation.facts.map(({ importRecord, target }) => [
+        importRecord.specifier,
+        target?.resolvedFileName,
+      ]),
+    );
+    expect(requests.get('./render')).toBe(render);
+    if (explicitRoot) expect(requests.get('./client')).toBe(client);
+    else expect(requests.has('./client')).toBe(false);
   });
 
   // Real Astro declaration graphs exceeded 30s on Windows CI (up to 93s).
   it('retains package-import Astro facts and scheduling edges through source checking', async () => {
-    const fixture = await createInstalledToolchainFixture({
-      astroInstalledName: 'astro',
-    });
-    const fixturePath = createFixturePathResolver(fixture.rootDir);
+    const fixture = await createInstalledToolchainFixture();
     const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
-      configPath: fixturePath('limina.config.mjs'),
+      configPath: fixture.path('limina.config.mjs'),
       rootDir: fixture.rootDir,
       scope: { checkers: { astro: { include: ['tsconfig.json'] } } },
       source: { knip: false },
     });
-    let preflight: LiminaPreflightManager | undefined;
-    try {
-      await writeText(fixturePath('pnpm-workspace.yaml'), 'packages: []\n');
-      await writeText(
-        fixturePath('package.json'),
-        JSON.stringify({
-          name: 'installed-toolchain-fixture',
-          type: 'module',
-          imports: { '#component': './src/Component.astro' },
-          dependencies: readAstroTestToolchain(requireFromTest).dependencies,
-        }),
-      );
-      await writeText(
-        fixturePath('src/Entry.astro'),
-        '---\nimport Component from "#component";\n---\n<Component />\n',
-      );
-      await writeText(fixturePath('src/Component.astro'), '<div>Hello</div>\n');
-      await writeText(
-        fixturePath('tsconfig.json'),
-        JSON.stringify({
-          files: [],
-          references: [
-            { path: './tsconfig.entry.json' },
-            { path: './tsconfig.component.json' },
-          ],
-        }),
-      );
-      for (const [name, file] of [
-        ['entry', 'Entry'],
-        ['component', 'Component'],
-      ]) {
-        await writeText(
-          fixturePath(`tsconfig.${name}.json`),
-          JSON.stringify({
-            compilerOptions: {
-              module: 'ESNext',
-              moduleResolution: 'Bundler',
-              strict: true,
-              noEmit: true,
-              types: [],
-              allowArbitraryExtensions: true,
-            },
-            include: [`src/${file}.astro`],
-          }),
-        );
-      }
-
-      preflight = new LiminaPreflightManager({ config });
-      const sourceIssues: SourceCheckIssue[] = [];
-      await expect(
-        isRunSourceCheck(config, {
-          preflight,
-          sourceIssues,
-          deferSnapshot: true,
-          report: { defer: true },
-        }),
-      ).resolves.toBe(true);
-      expect(sourceIssues).toEqual([]);
-      const caches = preflight.providers.projectDependencies;
-      const fact = caches.projectDependencyPreparationCache
-        .values()
-        .flatMap(({ facts }) => facts)
-        .find(({ semanticSpecifier }) => semanticSpecifier === '#component');
-      expect(fact).toMatchObject({
-        framework: 'astro',
-        provenance: 'strict-source-map',
-        importRecord: {
-          domain: 'typescript',
-          filePath: fixturePath('src/Entry.astro'),
-          specifier: '#component',
+    const createProjectConfig = (file: string) =>
+      JSON.stringify({
+        compilerOptions: {
+          allowArbitraryExtensions: true,
+          module: 'ESNext',
+          moduleResolution: 'Bundler',
+          noEmit: true,
+          strict: true,
+          types: [],
         },
-        target: { resolvedFileName: fixturePath('src/Component.astro') },
+        include: [`src/${file}.astro`],
       });
-      expect(fact?.typeEvidence).toBeUndefined();
-      const expectedEntries = [
-        expect.objectContaining({
-          framework: 'astro',
-          provenance: 'strict-source-map',
-          importRecord: expect.objectContaining({ specifier: '#component' }),
-          resolvedFilePath: fixturePath('src/Component.astro'),
-          targetKind: 'source',
-          referenceRequirement: {
-            kind: 'source-semantic',
-            targetFileName: fixturePath('src/Component.astro'),
-          },
-        }),
-      ];
-      expect(
-        caches.projectDependencyCache
-          .values()
-          .flatMap(({ dependencies }) => dependencies)
-          .toArray(),
-      ).toEqual(expect.arrayContaining(expectedEntries));
-      const graph = await preflight.ensureGeneratedGraph();
-      const expectedDependencyEdges = [
-        expect.objectContaining({
-          kind: 'framework-schedule',
-          importedSpecifier: '#component',
-          fromConfigPath: fixturePath('tsconfig.entry.json'),
-          toConfigPath: fixturePath('tsconfig.component.json'),
-          resolvedFilePath: fixturePath('src/Component.astro'),
-        }),
-      ];
-      expect(graph.dependencyEdges).toEqual(
-        expect.arrayContaining(expectedDependencyEdges),
-      );
-    } finally {
-      preflight?.dispose();
-      await fixture.cleanup();
-    }
+    await writeFixtureFiles(fixture.path, {
+      'package.json': JSON.stringify({
+        dependencies: readAstroTestToolchain(requireFromTest).dependencies,
+        imports: { '#component': './src/Component.astro' },
+        name: 'installed-toolchain-fixture',
+        type: 'module',
+      }),
+      'pnpm-workspace.yaml': 'packages: []\n',
+      'src/Component.astro': '<div>Hello</div>\n',
+      'src/Entry.astro':
+        '---\nimport Component from "#component";\n---\n<Component />\n',
+      'tsconfig.component.json': createProjectConfig('Component'),
+      'tsconfig.entry.json': createProjectConfig('Entry'),
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [
+          { path: './tsconfig.entry.json' },
+          { path: './tsconfig.component.json' },
+        ],
+      }),
+    });
+
+    const preflight = new LiminaPreflightManager({ config });
+    disposers.push(() => preflight.dispose());
+    const sourceIssues: SourceCheckIssue[] = [];
+    await expect(
+      isRunSourceCheck(config, {
+        deferSnapshot: true,
+        preflight,
+        report: { defer: true },
+        sourceIssues,
+      }),
+    ).resolves.toBe(true);
+    expect(sourceIssues).toEqual([]);
+    const caches = preflight.providers.projectDependencies;
+    const componentPath = fixture.path('src/Component.astro');
+    const fact = caches.projectDependencyPreparationCache
+      .values()
+      .flatMap(({ facts }) => facts)
+      .find(({ semanticSpecifier }) => semanticSpecifier === '#component');
+    expect(fact).toMatchObject({
+      framework: 'astro',
+      importRecord: {
+        domain: 'typescript',
+        filePath: fixture.path('src/Entry.astro'),
+        specifier: '#component',
+      },
+      provenance: 'strict-source-map',
+      target: { resolvedFileName: componentPath },
+    });
+    expect(fact?.typeEvidence).toBeUndefined();
+    const expectedEntries = [
+      expect.objectContaining({
+        framework: 'astro',
+        importRecord: expect.objectContaining({ specifier: '#component' }),
+        provenance: 'strict-source-map',
+        referenceRequirement: {
+          kind: 'source-semantic',
+          targetFileName: componentPath,
+        },
+        resolvedFilePath: componentPath,
+        targetKind: 'source',
+      }),
+    ];
+    expect(
+      caches.projectDependencyCache
+        .values()
+        .flatMap(({ dependencies }) => dependencies)
+        .toArray(),
+    ).toEqual(expect.arrayContaining(expectedEntries));
+    const graph = await preflight.ensureGeneratedGraph();
+    const expectedDependencyEdges = [
+      expect.objectContaining({
+        fromConfigPath: fixture.path('tsconfig.entry.json'),
+        importedSpecifier: '#component',
+        kind: 'framework-schedule',
+        resolvedFilePath: componentPath,
+        toConfigPath: fixture.path('tsconfig.component.json'),
+      }),
+    ];
+    expect(graph.dependencyEdges).toEqual(
+      expect.arrayContaining(expectedDependencyEdges),
+    );
   }, 120_000);
 
   it.each(['astro-v7-min', 'astro'] as const)(
     'loads the real %s owner chain as a supported Astro fixture',
     async (astroInstalledName) => {
-      const fixture = await createInstalledToolchainFixture({
-        astroInstalledName,
+      const fixture = await createInstalledToolchainFixture(astroInstalledName);
+      const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
+      expect(toolchain.adapter).toEqual({
+        family: 'astro-7-check-0.9',
+        kind: 'supported',
       });
-      try {
-        const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
-        expect(toolchain.adapter).toEqual({
-          family: 'astro-7-check-0.9',
-          kind: 'supported',
-        });
-        expect(toolchain.versions).toMatchObject({
-          astro: readAstroTestToolchain(requireFromTest, astroInstalledName)
-            .dependencies.astro,
-          check: '0.9.10',
-          compiler: '2.13.1',
-          languageCore: '2.4.28',
-          languageServer: '2.16.13',
-          volarKit: '2.4.28',
-          volarTypeScript: '2.4.28',
-        });
-        expect(toolchain.paths.check.startsWith(fixture.rootDir)).toBe(false);
-      } finally {
-        await fixture.cleanup();
-      }
+      expect(toolchain.versions).toMatchObject({
+        ...pinnedAdapterVersions,
+        astro: readAstroTestToolchain(requireFromTest, astroInstalledName)
+          .dependencies.astro,
+      });
+      expect(toolchain.paths.check.startsWith(fixture.rootDir)).toBe(false);
     },
   );
 
@@ -630,48 +692,36 @@ describe('Astro semantic toolchain', () => {
     (typeScript) => {
       expect(
         resolveAstroSemanticAdapter({
+          ...baseAdapterVersions,
           astro: '7.0.0',
-          check: '0.9.10',
-          compiler: '2.13.1',
-          languageCore: '2.4.28',
-          languageServer: '2.16.13',
           leafTypeScript: typeScript,
           typeScript,
-          volarKit: '2.4.28',
-          volarTypeScript: '2.4.28',
         }),
       ).toEqual({ family: 'astro-7-check-0.9', kind: 'supported' });
     },
   );
 
   it('treats Astro 7.0.0 as a floor and checks each split TypeScript version against the declared range', () => {
-    const base = {
-      astro: '7.3.2',
-      check: '0.9.10',
-      compiler: '2.13.1',
-      languageCore: '2.4.28',
-      languageServer: '2.16.13',
-      leafTypeScript: '6.0.3',
-      typeScript: '6.0.3',
-      volarKit: '2.4.28',
-      volarTypeScript: '2.4.28',
-    };
-    expect(resolveAstroSemanticAdapter(base).kind).toBe('supported');
-    expect(resolveAstroSemanticAdapter({ ...base, astro: '8.0.0' }).kind).toBe(
-      'unsupported',
-    );
-    expect(
-      resolveAstroSemanticAdapter({ ...base, languageServer: '2.16.12' }).kind,
-    ).toBe('unsupported');
-    expect(
-      resolveAstroSemanticAdapter({ ...base, leafTypeScript: '5.9.3' }).kind,
-    ).toBe('supported');
-    expect(
-      resolveAstroSemanticAdapter({ ...base, leafTypeScript: '5.3.3' }).kind,
-    ).toBe('unsupported');
-    expect(
-      resolveAstroSemanticAdapter({ ...base, typeScript: '6.1.0' }).kind,
-    ).toBe('unsupported');
+    const cases: readonly [
+      Partial<
+        Record<keyof typeof baseAdapterVersions | 'kitTypeScript', string>
+      >,
+      'supported' | 'unsupported',
+    ][] = [
+      [{}, 'supported'],
+      [{ astro: '6.9.9' }, 'unsupported'],
+      [{ astro: '8.0.0' }, 'unsupported'],
+      [{ leafTypeScript: '5.9.3' }, 'supported'],
+      [{ leafTypeScript: '5.3.3' }, 'unsupported'],
+      [{ typeScript: '6.1.0' }, 'unsupported'],
+      [{ kitTypeScript: '6.1.0' }, 'unsupported'],
+    ];
+    for (const [overrides, expectedKind] of cases) {
+      expect(
+        resolveAstroSemanticAdapter({ ...baseAdapterVersions, ...overrides })
+          .kind,
+      ).toBe(expectedKind);
+    }
   });
 
   it.each([
@@ -691,161 +741,598 @@ describe('Astro semantic toolchain', () => {
     (check, kind) => {
       expect(
         resolveAstroSemanticAdapter({
-          astro: '7.3.2',
+          ...baseAdapterVersions,
           check,
-          compiler: '2.13.1',
-          languageCore: '2.4.28',
-          languageServer: '2.16.13',
           leafTypeScript: '5.9.3',
           typeScript: '5.9.3',
-          volarKit: '2.4.28',
-          volarTypeScript: '2.4.28',
         }).kind,
       ).toBe(kind);
     },
   );
 
-  it.each([
-    ['languageServer', '2.16.12'],
-    ['compiler', '2.13.0'],
-    ['languageCore', '2.4.27'],
-    ['volarKit', '2.4.27'],
-    ['volarTypeScript', '2.4.27'],
-  ] as const)('rejects an unsupported exact %s tuple member', (key, value) => {
-    const tuple = {
-      astro: '7.3.2',
-      check: '0.9.10',
-      compiler: '2.13.1',
-      languageCore: '2.4.28',
-      languageServer: '2.16.13',
-      leafTypeScript: '6.0.3',
-      typeScript: '6.0.3',
-      volarKit: '2.4.28',
-      volarTypeScript: '2.4.28',
-    };
-    expect(resolveAstroSemanticAdapter({ ...tuple, [key]: value }).kind).toBe(
-      'unsupported',
+  it('accepts indirect Astro toolchain versions without pinning them and requires an unambiguous transform backend', () => {
+    expect(
+      resolveAstroSemanticAdapter({
+        ...baseAdapterVersions,
+        compiler: '2.13.0',
+        languageCore: '2.4.27',
+        languageServer: '2.16.12',
+        volarKit: '2.4.27',
+        volarTypeScript: '2.4.27',
+      }),
+    ).toEqual({
+      family: 'astro-7-check-0.9',
+      kind: 'supported',
+    });
+    expect(resolveAstroSemanticAdapter(astro2TsxBaseAdapterVersions)).toEqual({
+      family: 'astro-7-check-0.9-astro2tsx',
+      kind: 'supported',
+    });
+    expect(
+      resolveAstroSemanticAdapter({
+        ...astro2TsxBaseAdapterVersions,
+        astro2tsx: '0.2.0',
+        languageCore: '2.5.0',
+        languageServer: '2.18.0',
+        volarKit: '2.5.0',
+        volarTypeScript: '2.5.0',
+      }),
+    ).toEqual({
+      family: 'astro-7-check-0.9-astro2tsx',
+      kind: 'supported',
+    });
+    expect(
+      resolveAstroSemanticAdapter({
+        ...astro2TsxBaseAdapterVersions,
+        compiler: '2.13.1',
+      }).kind,
+    ).toBe('unsupported');
+    expect(
+      resolveAstroSemanticAdapter({
+        ...astro2TsxBaseAdapterVersions,
+        astro2tsx: undefined,
+      }).kind,
+    ).toBe('unsupported');
+  });
+
+  it('resolves @astrojs/language-server 2.17.x with ESM @astrojs/astro2tsx and tracks its cache closure', async () => {
+    const fixture = await createToolchainFixture({
+      astro2tsxBackend: true,
+      selfContainedTypeScript: true,
+    });
+    const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
+    expect(toolchain.adapter).toEqual({
+      family: 'astro-7-check-0.9-astro2tsx',
+      kind: 'supported',
+    });
+    expect(toolchain.versions.astro2tsx).toBe('0.1.6');
+    expect(toolchain.versions.compiler).toBeUndefined();
+    expect(toolchain.paths.astro2tsx).toContain(
+      toPortablePath(path.join('@astrojs', 'astro2tsx', 'package.json')),
     );
+    expect(toolchain.paths.compiler).toBeUndefined();
+
+    const tools = readFrameworkTools('astro', fixture.rootDir);
+    expect(tools).toBeDefined();
+    expect(tools!.isCurrent()).toBe(true);
+    const portableFiles = tools!.files.map((file) => toPortablePath(file));
+    expect(portableFiles).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('astro2tsx.wasm32-wasi.wasm'),
+        expect.stringContaining('@astrojs/astro2tsx/index.js'),
+        expect.stringContaining('@napi-rs/wasm-runtime/runtime.js'),
+        expect.stringContaining('@napi-rs/wasm-runtime/helper.js'),
+      ]),
+    );
+  });
+
+  it('fails closed in framework tool fingerprinting when ESM @astrojs/astro2tsx uses dynamic import', async () => {
+    const fixture = await createToolchainFixture({
+      astro2tsxBackend: true,
+      astro2tsxDynamicImport: true,
+      selfContainedTypeScript: true,
+    });
+    expect(resolveAstroSemanticToolchain(fixture.rootDir).adapter.kind).toBe(
+      'supported',
+    );
+    expect(readFrameworkTools('astro', fixture.rootDir)).toBeUndefined();
   });
 
   it('resolves every package from its declared owner scope and accepts different TypeScript paths', async () => {
     const fixture = await createToolchainFixture();
-    try {
-      const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
-      expect(toolchain.adapter.kind).toBe('supported');
-      expect(toolchain.paths.leafTypeScript).not.toBe(
-        toolchain.paths.typeScript,
-      );
-      expect(toolchain.versions.leafTypeScript).toBe(
-        toolchain.versions.typeScript,
-      );
-      expect(toolchain.paths.languageServer).toContain(
-        toPortablePath(path.join('@astrojs', 'check', 'node_modules')),
-      );
-      expect(toolchain.paths.volarTypeScript).toContain(
-        toPortablePath(path.join('@volar', 'kit', 'node_modules')),
-      );
-      expect(toolchain.paths.kitTypeScript).toContain(
-        toPortablePath(path.join('@volar', 'kit', 'node_modules')),
-      );
-      const kitTypeScriptEntry = toPortablePath(
-        path.join(path.dirname(toolchain.paths.kitTypeScript), 'index.cjs'),
-      );
-      expect(
-        toolchain.runtimeModules.map((entry) => ({
-          ...entry,
-          file: toPortablePath(entry.file),
-        })),
-      ).toContainEqual({
-        specifier: 'typescript',
-        file: kitTypeScriptEntry,
-      });
-    } finally {
-      await fixture.cleanup();
-    }
+    const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
+    const volarKitModules = toPortablePath(
+      path.join('@volar', 'kit', 'node_modules'),
+    );
+    expect(toolchain.adapter.kind).toBe('supported');
+    expect(toolchain.paths.leafTypeScript).not.toBe(toolchain.paths.typeScript);
+    expect(toolchain.versions.leafTypeScript).toBe(
+      toolchain.versions.typeScript,
+    );
+    expect(toolchain.paths.languageServer).toContain(
+      toPortablePath(path.join('@astrojs', 'check', 'node_modules')),
+    );
+    expect(toolchain.paths.volarTypeScript).toContain(volarKitModules);
+    expect(toolchain.paths.kitTypeScript).toContain(volarKitModules);
+    const kitTypeScriptEntry = toPortablePath(
+      path.join(path.dirname(toolchain.paths.kitTypeScript), 'index.cjs'),
+    );
+    expect(
+      toolchain.runtimeModules.map((entry) => ({
+        ...entry,
+        file: toPortablePath(entry.file),
+      })),
+    ).toContainEqual({ file: kitTypeScriptEntry, specifier: 'typescript' });
   });
 
   it('accepts a versionless leaf and package exports that hide internal manifests', async () => {
     const fixture = await createToolchainFixture({ versionlessLeaf: true });
-    try {
-      expect(resolveAstroSemanticToolchain(fixture.rootDir).adapter.kind).toBe(
-        'supported',
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+    expect(resolveAstroSemanticToolchain(fixture.rootDir).adapter.kind).toBe(
+      'supported',
+    );
   });
 
-  it('rejects root fallback and missing internal API shape', async () => {
-    const rootFallback = await createToolchainFixture({ declareCheck: false });
-    const brokenShape = await createToolchainFixture({
-      brokenAstroCore: true,
-    });
-    try {
-      expect(() => resolveAstroSemanticToolchain(rootFallback.rootDir)).toThrow(
-        /workspace-root fallback is not permitted/u,
-      );
-      expect(() => resolveAstroSemanticToolchain(brokenShape.rootDir)).toThrow(
-        /approved Astro semantic adapter API shape/u,
-      );
-    } finally {
-      await Promise.all([rootFallback.cleanup(), brokenShape.cleanup()]);
-    }
-  });
-
-  it('rejects a missing internal adapter module', async () => {
-    const fixture = await createToolchainFixture({ missingAstroCore: true });
-    try {
-      expect(() => resolveAstroSemanticToolchain(fixture.rootDir)).toThrow(
-        /Cannot find module/u,
-      );
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('rejects an incompatible LS-owned compiler API shape', async () => {
+  it('resolves a self-hosted astro package from its own manifest without node_modules/astro', async () => {
     const fixture = await createToolchainFixture({
-      brokenCompilerSync: true,
+      selfContainedTypeScript: true,
+      selfHostedAstro: true,
     });
-    try {
-      expect(() => resolveAstroSemanticToolchain(fixture.rootDir)).toThrow(
-        /LS-owned @astrojs\/compiler\/sync does not expose/u,
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+    const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
+    expect(toolchain.adapter.kind).toBe('supported');
+    expect(toPortablePath(toolchain.paths.astro)).toBe(
+      fixture.path('package.json'),
+    );
+    expect(toolchain.versions.astro).toBe('7.3.2');
+    const tools = readFrameworkTools('astro', fixture.rootDir);
+    expect(tools).toBeDefined();
+    expect(tools!.isCurrent()).toBe(true);
+    expect(tools!.files.map((file) => toPortablePath(file))).toContain(
+      fixture.path('package.json'),
+    );
   });
 
-  it('rejects a root-visible language server that is not declared by check', async () => {
+  it('tracks workspace-linked astro and language-server packages outside node_modules', async () => {
     const fixture = await createToolchainFixture({
-      declareLanguageServer: false,
+      astro2tsxBackend: true,
+      selfContainedTypeScript: true,
     });
-    try {
-      expect(() => resolveAstroSemanticToolchain(fixture.rootDir)).toThrow(
-        /not declared by the owner scope/u,
-      );
-    } finally {
-      await fixture.cleanup();
+    const workspaceAstro = fixture.path('packages/astro');
+    const workspaceLanguageServer = fixture.path('packages/language-server');
+    const checkDirectory = fixture.path('node_modules/@astrojs/check');
+    await mkdir(fixture.path('packages'), { recursive: true });
+    await rename(fixture.path('node_modules/astro'), workspaceAstro);
+    await symlink(
+      workspaceAstro,
+      fixture.path('node_modules/astro'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    await rename(
+      path.join(checkDirectory, 'node_modules/@astrojs/language-server'),
+      workspaceLanguageServer,
+    );
+    await symlink(
+      workspaceLanguageServer,
+      path.join(checkDirectory, 'node_modules/@astrojs/language-server'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    const tools = readFrameworkTools('astro', fixture.rootDir);
+    expect(tools).toBeDefined();
+    expect(tools!.isCurrent()).toBe(true);
+    const portableFiles = tools!.files.map((file) => toPortablePath(file));
+    const portableRealpaths = tools!.realpaths.map((file) =>
+      toPortablePath(file),
+    );
+    const expectedAstroManifest = toPortablePath(
+      path.join(workspaceAstro, 'package.json'),
+    );
+    const expectedServerManifest = toPortablePath(
+      path.join(workspaceLanguageServer, 'package.json'),
+    );
+    const expectedServerCore = toPortablePath(
+      path.join(workspaceLanguageServer, 'dist/core/index.js'),
+    );
+    const expectedServerLink = toPortablePath(
+      path.join(
+        checkDirectory,
+        'node_modules/@astrojs/language-server/package.json',
+      ),
+    );
+    expect(portableFiles).toEqual(
+      expect.arrayContaining([
+        expectedAstroManifest,
+        expectedServerManifest,
+        expectedServerCore,
+      ]),
+    );
+    expect(portableRealpaths).toEqual(
+      expect.arrayContaining([
+        fixture.path('node_modules/astro/package.json'),
+        expectedServerLink,
+      ]),
+    );
+  });
+
+  it.each<[string, readonly (readonly [ToolchainFixtureOptions, RegExp])[]]>([
+    [
+      'rejects root fallback and missing internal API shape',
+      [
+        [{ declareCheck: false }, /workspace-root fallback is not permitted/u],
+        [
+          { brokenAstroCore: true },
+          /approved Astro semantic adapter API shape/u,
+        ],
+      ],
+    ],
+    [
+      'rejects a missing internal adapter module',
+      [[{ missingAstroCore: true }, /Cannot find module/u]],
+    ],
+    [
+      'rejects an incompatible LS-owned compiler API shape',
+      [
+        [
+          { brokenCompilerSync: true },
+          /LS-owned @astrojs\/compiler\/sync does not expose/u,
+        ],
+        [
+          { astro2tsxBackend: true, brokenAstro2Tsx: true },
+          /LS-owned @astrojs\/astro2tsx does not expose/u,
+        ],
+        [
+          { astro2tsxBackend: true, declareTransform: false },
+          /neither @astrojs\/astro2tsx nor @astrojs\/compiler is declared by the owner scope/u,
+        ],
+        [
+          { astro2tsxBackend: true, declareBothTransforms: true },
+          /Unsupported Astro semantic toolchain:/u,
+        ],
+      ],
+    ],
+    [
+      'rejects a root-visible language server that is not declared by check',
+      [[{ declareLanguageServer: false }, /not declared by the owner scope/u]],
+    ],
+  ])('%s', async (_title, checks) => {
+    const fixtures = await Promise.all(
+      checks.map(([options]) => createToolchainFixture(options)),
+    );
+    for (const [index, [, pattern]] of checks.entries()) {
+      expect(() =>
+        resolveAstroSemanticToolchain(fixtures[index]!.rootDir),
+      ).toThrow(pattern);
     }
   });
 
   it('keeps machine paths out of stable toolchain issue identity', async () => {
-    const left = await createToolchainFixture({ brokenAstroCore: true });
-    const right = await createToolchainFixture({ brokenAstroCore: true });
-    try {
-      const readIdentity = (rootDirectory: string): string => {
-        try {
-          resolveAstroSemanticToolchain(rootDirectory);
-          throw new Error('Expected the toolchain to be rejected.');
-        } catch (error) {
-          expect(error).toBeInstanceOf(LiminaDependencyError);
-          return (error as LiminaDependencyError).issueIdentity;
-        }
-      };
-      expect(readIdentity(left.rootDir)).toBe(readIdentity(right.rootDir));
-    } finally {
-      await Promise.all([left.cleanup(), right.cleanup()]);
+    const [left, right] = await Promise.all([
+      createToolchainFixture({ brokenAstroCore: true }),
+      createToolchainFixture({ brokenAstroCore: true }),
+    ]);
+    const readIdentity = (rootDirectory: string): string => {
+      try {
+        resolveAstroSemanticToolchain(rootDirectory);
+        throw new Error('Expected the toolchain to be rejected.');
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiminaDependencyError);
+        return (error as LiminaDependencyError).issueIdentity;
+      }
+    };
+    expect(readIdentity(left.rootDir)).toBe(readIdentity(right.rootDir));
+  });
+
+  it('replays cached Astro preparations, prewarmed runtime facts, and program reads after LRU context eviction', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const metrics: string[] = [];
+    const manager = new AstroSemanticContextManager({
+      metrics: {
+        record(measurement) {
+          metrics.push(measurement.name);
+        },
+      },
+    });
+    disposers.push(() => manager.dispose());
+    const files: Record<string, string> = {};
+    const projectSpecs: {
+      component: string;
+      project: ReturnType<typeof createAstroSemanticProject>;
+      render: string;
+    }[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const render = fixture.path(`src/p${index}/render.ts`);
+      const component = fixture.path(`src/p${index}/Page.astro`);
+      files[`src/p${index}/render.ts`] = `export const value = ${index};\n`;
+      files[`src/p${index}/Page.astro`] = [
+        '---',
+        'import { value } from "./render";',
+        '---',
+        '<output>{value}</output>',
+      ].join('\n');
+      projectSpecs.push({
+        component,
+        render,
+        project: createAstroSemanticProject({
+          analysisGeneration: 0,
+          configPath: fixture.path(`tsconfig.p${index}.json`),
+          packageRootDir: fixture.rootDir,
+          projectFingerprint: `lru-eviction-${index}`,
+          readSnapshot: () => ({
+            checkerExtensions: ['.astro'],
+            compilerOptions: {
+              lib: ['lib.es5.d.ts'],
+              moduleResolution: ts.ModuleResolutionKind.Bundler,
+              types: [],
+            },
+            configClosure: [],
+            fileNames: [component, render],
+            projectReferences: undefined,
+          }),
+        }),
+      });
     }
+    await writeFixtureFiles(fixture.path, files);
+    const boundary = createWorkspaceSourceBoundary(
+      projectSpecs.flatMap((spec) => [spec.component, spec.render]),
+    );
+    const first = projectSpecs[0]!;
+    const initial = prepareAstroSemanticDependenciesWithManager({
+      filePath: first.component,
+      manager,
+      project: first.project,
+      supportInputBoundary: boundary,
+    });
+    expect(initial.kind).toBe('supported');
+    prewarmAstroRuntimeQueries({
+      fileNames: [first.component, first.render],
+      manager,
+      project: first.project,
+      supportInputBoundary: boundary,
+    });
+    for (const spec of projectSpecs.slice(1)) {
+      const prepared = prepareAstroSemanticDependenciesWithManager({
+        filePath: spec.component,
+        manager,
+        project: spec.project,
+        supportInputBoundary: boundary,
+      });
+      expect(prepared.kind).toBe('supported');
+    }
+    expect(manager.hasActiveContext(first.project)).toBe(false);
+    const materializationsBeforeReplay = metrics.filter(
+      (name) => name === 'astro-context-materialize',
+    ).length;
+    expect(materializationsBeforeReplay).toBe(5);
+
+    const replayReads = new EpochInputs();
+    const replayed = replayReads.collect(() =>
+      prepareAstroSemanticDependenciesWithManager({
+        filePath: first.component,
+        includeRuntimeOnly: true,
+        manager,
+        project: first.project,
+        supportInputBoundary: boundary,
+      }),
+    );
+    expect(replayed.kind).toBe('supported');
+    expect(replayReads.hasReads).toBe(true);
+    if (replayed.kind === 'supported') {
+      expect(
+        replayed.facts.some(
+          (fact) =>
+            fact.importRecord.specifier === './render' &&
+            fact.target?.resolvedFileName === first.render,
+        ),
+      ).toBe(true);
+    }
+
+    const programReads = new EpochInputs();
+    const isCrossToolchainHit = programReads.collect(() =>
+      manager.replayProgramReads(
+        first.project,
+        [first.render, '/alternate-ts/lib/lib.es5.d.ts'],
+        '/alternate-ts/lib',
+      ),
+    );
+    expect(isCrossToolchainHit).toBe(true);
+    expect(programReads.hasReads).toBe(true);
+    expect(
+      manager.replayProgramReads(
+        first.project,
+        [first.render, fixture.path('src/p0/unloaded.ts')],
+        '/alternate-ts/lib',
+      ),
+    ).toBe(false);
+    expect(
+      metrics.filter((name) => name === 'astro-context-materialize'),
+    ).toHaveLength(materializationsBeforeReplay);
+  });
+
+  it('persists Astro semantic contexts across snapshots, restores without materializing, invalidates on edits, and fails closed on Svelte components', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const configPath = fixture.path('tsconfig.json');
+    const component = fixture.path('src/Page.astro');
+    const render = fixture.path('src/render.ts');
+    const svelteConfigPath = fixture.path('tsconfig.svelte.json');
+    const sveltePage = fixture.path('src/WithSvelte.astro');
+    const svelteWidget = fixture.path('src/Widget.svelte');
+    await writeFixtureFiles(fixture.path, {
+      'src/render.ts': 'export const value = 1;\n',
+      'src/Page.astro': [
+        '---',
+        'import { value } from "./render";',
+        '---',
+        '<output>{value}</output>',
+      ].join('\n'),
+      'src/Widget.svelte': '<script lang="ts">export let n = 1;</script>{n}\n',
+      'src/WithSvelte.astro': [
+        '---',
+        'import Widget from "./Widget.svelte";',
+        '---',
+        '<Widget />',
+      ].join('\n'),
+    });
+    const boundary = createWorkspaceSourceBoundary([
+      component,
+      render,
+      sveltePage,
+      svelteWidget,
+    ]);
+    const makeProject = (
+      projectConfigPath: string,
+      fileNames: string[],
+      fingerprint: string,
+    ) =>
+      createAstroSemanticProject({
+        analysisGeneration: 0,
+        configPath: projectConfigPath,
+        packageRootDir: fixture.rootDir,
+        projectFingerprint: fingerprint,
+        readSnapshot: () => ({
+          checkerExtensions: ['.astro'],
+          compilerOptions: {
+            lib: ['lib.es5.d.ts'],
+            moduleResolution: ts.ModuleResolutionKind.Bundler,
+            types: [],
+          },
+          configClosure: [],
+          fileNames,
+          projectReferences: undefined,
+        }),
+      });
+
+    const project = makeProject(
+      configPath,
+      [component, render],
+      'astro-persist-clean',
+    );
+    const svelteProject = makeProject(
+      svelteConfigPath,
+      [sveltePage, svelteWidget],
+      'astro-persist-svelte',
+    );
+
+    const coldCache = new NativeAnalysisCache(
+      'astro-persist-test',
+      undefined,
+      'v1',
+    );
+    const coldMetrics: string[] = [];
+    const coldManager = new AstroSemanticContextManager({
+      analysisCache: coldCache,
+      metrics: {
+        record: (entry) => {
+          coldMetrics.push(entry.name);
+        },
+      },
+    });
+    disposers.push(() => coldManager.dispose());
+
+    const coldPrepared = prepareAstroSemanticDependenciesWithManager({
+      filePath: component,
+      manager: coldManager,
+      project,
+      supportInputBoundary: boundary,
+    });
+    expect(coldPrepared.kind).toBe('supported');
+    prewarmAstroRuntimeQueries({
+      fileNames: [component, render],
+      manager: coldManager,
+      project,
+      supportInputBoundary: boundary,
+    });
+    const coldSvelte = prepareAstroSemanticDependenciesWithManager({
+      filePath: sveltePage,
+      manager: coldManager,
+      project: svelteProject,
+      supportInputBoundary: boundary,
+    });
+    expect(coldSvelte.kind).toBe('supported');
+    expect(
+      coldMetrics.filter((name) => name === 'astro-context-materialize'),
+    ).toHaveLength(2);
+    // Match production LiminaPreflightManager.publishAnalysisCache(), which
+    // releases and disposes providers before publishing the cache snapshot.
+    coldManager.dispose();
+
+    const stored = parseAnalysisSnapshot(
+      roundTripAnalysisSnapshot(coldCache.snapshot()),
+      'astro-persist-test',
+      'v1',
+    );
+    expect(stored).toBeDefined();
+    expect(stored?.astroContexts[configPath]).toBeDefined();
+    expect(stored?.astroContexts[svelteConfigPath]).toBeUndefined();
+
+    const warmCache = new NativeAnalysisCache(
+      'astro-persist-test',
+      stored,
+      'v1',
+    );
+    const warmMetrics: string[] = [];
+    const warmManager = new AstroSemanticContextManager({
+      analysisCache: warmCache,
+      metrics: {
+        record: (entry) => {
+          warmMetrics.push(entry.name);
+        },
+      },
+    });
+    disposers.push(() => warmManager.dispose());
+
+    const warmReads = new EpochInputs();
+    const warmPrepared = warmReads.collect(() =>
+      prepareAstroSemanticDependenciesWithManager({
+        filePath: component,
+        includeRuntimeOnly: true,
+        manager: warmManager,
+        project,
+        supportInputBoundary: boundary,
+      }),
+    );
+    expect(warmPrepared.kind).toBe('supported');
+    expect(warmReads.hasReads).toBe(true);
+    if (warmPrepared.kind === 'supported') {
+      expect(
+        warmPrepared.facts.some(
+          (fact) =>
+            fact.importRecord.specifier === './render' &&
+            fact.target?.resolvedFileName === render,
+        ),
+      ).toBe(true);
+    }
+    expect(warmManager.replayProgramReads(project, [render])).toBe(true);
+    expect(
+      warmMetrics.filter((name) => name === 'astro-context-materialize'),
+    ).toHaveLength(0);
+    expect(isUnchangedCache(warmCache)).toBe(true);
+
+    await writeFile(render, 'export const value = 2;\n');
+    const editedCache = new NativeAnalysisCache(
+      'astro-persist-test',
+      stored,
+      'v1',
+    );
+    const editedMetrics: string[] = [];
+    const editedManager = new AstroSemanticContextManager({
+      analysisCache: editedCache,
+      metrics: {
+        record: (entry) => {
+          editedMetrics.push(entry.name);
+        },
+      },
+    });
+    disposers.push(() => editedManager.dispose());
+
+    const editedPrepared = prepareAstroSemanticDependenciesWithManager({
+      filePath: component,
+      manager: editedManager,
+      project,
+      supportInputBoundary: boundary,
+    });
+    expect(editedPrepared.kind).toBe('supported');
+    expect(
+      editedMetrics.filter((name) => name === 'astro-context-materialize'),
+    ).toHaveLength(1);
+    expect(isUnchangedCache(editedCache)).toBe(false);
   });
 });

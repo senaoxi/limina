@@ -1,5 +1,10 @@
 import { isBuildCapablePreset } from '#checkers';
-import { readAnalysisFileDigest } from '#utils/analysis-input';
+import {
+  observeAnalysisRead,
+  readAnalysisFileDigest,
+} from '#utils/analysis-input';
+import { configFileStamp } from '#utils/config-file-stamp';
+import { digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
 import { typeScriptBomText } from '#utils/typescript-bom';
 import { createHash } from 'node:crypto';
@@ -12,19 +17,20 @@ import {
   pathBinding,
   PathBindingReplay,
 } from '../analysis-cache/directory-fingerprint';
-import {
-  declarationCandidateExecutionInputs,
-  graphExecutionInputScope,
-} from '../analysis-cache/execution-inputs';
+import { graphExecutionInputScope } from '../analysis-cache/execution-inputs';
+import type { AnalysisInputs } from '../analysis-cache/inputs';
 import { vueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
 import { observeWork } from '../analysis-profile';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import { reserveProgram } from '../typescript-semantic/program-budget';
 import { parseTypeScriptProjectConfig } from '../typescript-semantic/project-references';
 import { observeNativeReferenceMapping } from '../typescript-semantic/reference-redirect';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
-import { observeVueDeclarationCandidate } from '../vue-semantic/declaration-candidate';
+import { observeVueProducerOutputMappings } from '../vue-semantic/declaration-candidate';
+import { copyGeneratedFiles } from './artifact-writer';
 import { governedSourceConfig } from './governed-sources';
 import type { PreparedTsconfigGraph, ProducerBuildPlan } from './types';
+import { generatedVueExecutionInputs } from './vue-execution-receipt';
 
 export interface ProducerDeclaration {
   checker: string;
@@ -58,8 +64,34 @@ export interface ProducerBuildReceipt extends ProducerBuildInputs {
 }
 
 const issued = new WeakMap<ProducerBuildReceipt, string>();
+const inputStamps = new WeakMap<
+  ReadonlyMap<string, string>,
+  Map<string, string>
+>();
+const declarationStamps = new WeakMap<ProducerDeclaration, string>();
+const declarationDigests = new WeakMap<ProducerDeclaration, string>();
 const hash = (value: string) =>
   createHash('sha256').update(value).digest('hex');
+
+function assertFileDigest(
+  file: string,
+  expected: string,
+  stamp: string | undefined,
+  errorMessage: string,
+): void {
+  if (stamp !== undefined && configFileStamp(file) === stamp) {
+    observeAnalysisRead({
+      path: file,
+      descriptor: { kind: 'file-digest', path: file },
+      key: JSON.stringify(['file-digest', file]),
+      configStamp: stamp,
+      value: expected,
+      read: () => digestFile(file).hash,
+    });
+    return;
+  }
+  if (readAnalysisFileDigest(file) !== expected) throw new Error(errorMessage);
+}
 
 export function producerSemantics(graph: PreparedTsconfigGraph): string {
   const units = graph.governedSources
@@ -114,6 +146,9 @@ function ownershipIdentity(graph: PreparedTsconfigGraph): string {
         unit.semanticAuthority,
         unit.packageRootDir,
         unit.ownedFileNames,
+        ...(unit.frameworkPromotion === undefined
+          ? []
+          : [unit.frameworkPromotion.checker]),
       ])
       .toArray()
       .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
@@ -150,8 +185,46 @@ function sourceConfigClosureIdentity(graph: PreparedTsconfigGraph): string {
 
 export function captureProducerBuildInputs(
   plan: ProducerBuildPlan,
+  analysisInputs?: AnalysisInputs,
 ): ProducerBuildInputs {
   const inputs = new Map<string, string>();
+  const stamps = new Map<string, string>();
+  const recordObservedDigest = (
+    file: string,
+    digest: string,
+    stamp: string | undefined,
+  ) => {
+    observeAnalysisRead({
+      path: file,
+      descriptor: { kind: 'file-digest', path: file },
+      key: JSON.stringify(['file-digest', file]),
+      configStamp: stamp,
+      value: digest,
+      read: () => digestFile(file).hash,
+    });
+  };
+  const captureInput = (file: string, knownBefore?: string) => {
+    if (inputs.has(file)) return;
+    const before = knownBefore ?? configFileStamp(file);
+    const verified =
+      before === undefined
+        ? undefined
+        : analysisInputs?.verifiedDigest(file, before);
+    if (verified !== undefined) {
+      recordObservedDigest(file, verified, before);
+      inputs.set(file, verified);
+      stamps.set(file, before!);
+      return;
+    }
+    const digest = digestFile(file).hash;
+    const stamp =
+      before !== undefined && before === configFileStamp(file)
+        ? before
+        : undefined;
+    recordObservedDigest(file, digest, stamp);
+    inputs.set(file, digest);
+    if (stamp !== undefined) stamps.set(file, stamp);
+  };
   const producers = plan.governedSources
     .values()
     .flatMap((units) => units.values())
@@ -164,12 +237,8 @@ export function captureProducerBuildInputs(
     const generated = plan.sourceToDts
       .get(unit.primaryCheckerName)
       ?.get(unit.configPath);
-    const candidateInputs =
-      generated === undefined
-        ? undefined
-        : declarationCandidateExecutionInputs(plan, generated);
-    const candidatePaths = candidateInputs?.paths ?? [];
-    for (const file of candidatePaths) observed.add(file);
+    if (generated !== undefined && unit.primaryCheckerName === 'vue-tsc')
+      generatedVueExecutionInputs(plan, generated).appendPathsTo(observed);
     if (unit.semanticAuthority.family !== 'vue') continue;
     const vueInputs = vueExecutionInputs(unit.context.vueSemanticIdentity);
     for (const file of vueInputs.paths) observed.add(file);
@@ -182,13 +251,16 @@ export function captureProducerBuildInputs(
   // expected to change during the build and receive their own output identity.
   for (const file of observed) {
     if (
+      inputs.has(file) ||
       plan.generatedFiles.has(file) ||
       outputs.has(file) ||
       file.endsWith('.tsbuildinfo')
     )
       continue;
-    if (statSync(file, { throwIfNoEntry: false })?.isFile())
-      inputs.set(file, readAnalysisFileDigest(file));
+    const before = configFileStamp(file);
+    if (before !== undefined) captureInput(file, before);
+    else if (statSync(file, { throwIfNoEntry: false })?.isFile())
+      captureInput(file);
   }
   const fromRuntime = createRequire(import.meta.url);
   for (const specifier of [
@@ -197,14 +269,13 @@ export function captureProducerBuildInputs(
     'typescript/package.json',
   ]) {
     const file = fromRuntime.resolve(specifier);
-    inputs.set(file, readAnalysisFileDigest(file));
+    captureInput(file);
   }
   const splitCompiler = path.join(
     path.dirname(fromRuntime.resolve('typescript')),
     '_tsc.js',
   );
-  if (existsSync(splitCompiler))
-    inputs.set(splitCompiler, readAnalysisFileDigest(splitCompiler));
+  if (existsSync(splitCompiler)) captureInput(splitCompiler);
   // Include the ownership inputs too: a later consumer relation may not recolor
   // the already admitted producer closure.
   for (const units of plan.governedSources.values())
@@ -224,8 +295,9 @@ export function captureProducerBuildInputs(
           (entry) => entry.filePath,
         ) ?? []),
       ];
-      for (const file of files) inputs.set(file, readAnalysisFileDigest(file));
+      for (const file of files) captureInput(file);
     }
+  inputStamps.set(inputs, stamps);
   return {
     semantics: producerSemantics(plan),
     ownership: ownershipIdentity(plan),
@@ -235,9 +307,14 @@ export function captureProducerBuildInputs(
 }
 
 function assertInputs(inputs: ReadonlyMap<string, string>): void {
+  const stamps = inputStamps.get(inputs);
   for (const [file, identity] of inputs)
-    if (readAnalysisFileDigest(file) !== identity)
-      throw new Error(`Producer build input changed: ${file}`);
+    assertFileDigest(
+      file,
+      identity,
+      stamps?.get(file),
+      `Producer build input changed: ${file}`,
+    );
 }
 
 export function observeProducerOutputMappings(
@@ -250,7 +327,7 @@ export function observeProducerOutputMappings(
     const probe = normalizeAbsolutePath(
       path.join(projectRootDirectory, '.limina', 'producer-reference-map.json'),
     );
-    const files = new Map(plan.generatedFiles);
+    const files = copyGeneratedFiles(plan.generatedFiles);
     files.set(
       probe,
       JSON.stringify({
@@ -271,68 +348,70 @@ export function observeProducerOutputMappings(
       .keys()
       .flatMap((source) => units.get(source)?.ownedFileNames ?? [])
       .toArray();
-    const host = withVirtualResolutionFiles(
-      ts.createCompilerHost(parsed.options),
-      files,
-    );
-    const getSourceFile = host.getSourceFile.bind(host);
-    host.getSourceFile = (
-      file,
-      languageVersion,
-      onError,
-      shouldCreateNewSourceFile,
-    ) => {
-      const virtual = files.get(normalizeAbsolutePath(file));
-      return virtual === undefined
-        ? getSourceFile(
-            file,
-            languageVersion,
-            onError,
-            shouldCreateNewSourceFile,
-          )
-        : ts.createSourceFile(file, virtual, languageVersion);
-    };
     const mappings =
       checker === 'vue-tsc'
-        ? observeVueDeclarationCandidate(
-            {
-              checker,
-              sourceConfig: configs.keys().toArray()[0]!,
-              generatedConfig: probe,
-              executionRoot: projectRootDirectory,
-              parsed,
-              files,
-              coverage: plan.sourceConfigCoverage!,
-              roots: [],
-              configs: files
-                .keys()
-                .filter((file) => file.endsWith('.json'))
-                .toArray(),
-              declarations: [],
-              referenceInputs: sourceInputs,
-              requiresDelegationProof: false,
-            },
-            'aggregate',
-          ).mappings
+        ? observeVueProducerOutputMappings({
+            checker,
+            sourceConfig: configs.keys().toArray()[0]!,
+            generatedConfig: probe,
+            executionRoot: projectRootDirectory,
+            parsed,
+            files,
+            coverage: plan.sourceConfigCoverage!,
+            configs: files
+              .keys()
+              .filter((file) => file.endsWith('.json'))
+              .toArray(),
+            referenceInputs: sourceInputs,
+          })
         : (() => {
-            const program = observeWork(
-              currentProfile(),
-              'producer-output-mapping-program-create',
-              () =>
-                ts.createProgram({
-                  rootNames: [],
-                  options: parsed.options,
-                  projectReferences: parsed.projectReferences,
-                  host,
-                }),
-              undefined,
-              1,
+            const host = withVirtualResolutionFiles(
+              ts.createCompilerHost(parsed.options),
+              files,
             );
-            return sourceInputs.map((file) => ({
+            const getSourceFile = host.getSourceFile.bind(host);
+            host.getSourceFile = (
               file,
-              ...observeNativeReferenceMapping(program, file, ts),
-            }));
+              languageVersion,
+              onError,
+              shouldCreateNewSourceFile,
+            ) => {
+              const virtual = files.get(normalizeAbsolutePath(file));
+              return virtual === undefined
+                ? getSourceFile(
+                    file,
+                    languageVersion,
+                    onError,
+                    shouldCreateNewSourceFile,
+                  )
+                : ts.createSourceFile(file, virtual, languageVersion);
+            };
+            const budget = reserveProgram(sourceInputs, undefined, true);
+            try {
+              const program = observeWork(
+                currentProfile(),
+                'producer-output-mapping-program-create',
+                () =>
+                  ts.createProgram({
+                    rootNames: [],
+                    options: parsed.options,
+                    projectReferences: parsed.projectReferences,
+                    host,
+                  }),
+                undefined,
+                1,
+              );
+              return sourceInputs.map((file) => ({
+                file,
+                ...observeNativeReferenceMapping(program, file, ts),
+              }));
+            } finally {
+              budget?.release();
+            }
           })();
+    const sourceConfigByGenerated = new Map<string, string>();
+    for (const [source, generated] of configs)
+      sourceConfigByGenerated.set(generated, source);
     for (const mapping of mappings) {
       if (
         /\.d\.[cm]?ts$/iu.test(mapping.file) ||
@@ -340,9 +419,10 @@ export function observeProducerOutputMappings(
       )
         continue;
       const output = mapping.declarationOutput;
-      const sourceConfig = [...configs].find(
-        ([, generated]) => generated === mapping.referenceConfig,
-      )?.[0];
+      const sourceConfig =
+        mapping.referenceConfig == null
+          ? undefined
+          : sourceConfigByGenerated.get(mapping.referenceConfig);
       if (output == null || sourceConfig === undefined || !mapping.qualified)
         throw new Error(
           `Producer has no qualified declaration output mapping: ${mapping.file}`,
@@ -374,14 +454,28 @@ export function issueProducerBuildReceipt(
     throw new Error(
       'Producer declaration output mapping changed during build.',
     );
-  const declarations = mappings.map((mapping) => {
-    const bytes = readFileSync(mapping.outputFile);
-    return {
-      ...mapping,
-      content: typeScriptBomText(bytes) ?? bytes.toString('utf8'),
-      contentIdentity: readAnalysisFileDigest(mapping.outputFile, bytes),
-    };
-  });
+  const declarations = Object.freeze(
+    mappings.map((mapping) => {
+      const before = configFileStamp(mapping.outputFile);
+      const bytes = readFileSync(mapping.outputFile);
+      const stamp =
+        before !== undefined && before === configFileStamp(mapping.outputFile)
+          ? before
+          : undefined;
+      const declaration = Object.freeze({
+        ...mapping,
+        content: typeScriptBomText(bytes) ?? bytes.toString('utf8'),
+        contentIdentity: readAnalysisFileDigest(
+          mapping.outputFile,
+          bytes,
+          stamp,
+        ),
+      });
+      if (stamp !== undefined) declarationStamps.set(declaration, stamp);
+      declarationDigests.set(declaration, hash(JSON.stringify(declaration)));
+      return declaration;
+    }),
+  );
   assertInputs(baseline.inputs);
   const receipt: ProducerBuildReceipt = {
     ...baseline,
@@ -422,13 +516,12 @@ export function assertProducerBuildReceipt(
       'Producer Source Config closure binding changed after build.',
     );
   for (const declaration of receipt.declarations)
-    if (
-      readAnalysisFileDigest(declaration.outputFile) !==
-      declaration.contentIdentity
-    )
-      throw new Error(
-        `Producer declaration changed after build: ${declaration.outputFile}`,
-      );
+    assertFileDigest(
+      declaration.outputFile,
+      declaration.contentIdentity,
+      declarationStamps.get(declaration),
+      `Producer declaration changed after build: ${declaration.outputFile}`,
+    );
   if (
     finalGraph !== undefined &&
     ownershipIdentity(finalGraph) !== receipt.ownership
@@ -452,6 +545,13 @@ export function assertProducerBuildReceipt(
     );
 }
 
+function declarationIdentity(declaration: ProducerDeclaration): string {
+  const cached = declarationDigests.get(declaration);
+  return cached !== undefined && Object.isFrozen(declaration)
+    ? cached
+    : hash(JSON.stringify(declaration));
+}
+
 function receiptIdentity(receipt: ProducerBuildReceipt): string {
   return hash(
     JSON.stringify([
@@ -460,7 +560,7 @@ function receiptIdentity(receipt: ProducerBuildReceipt): string {
       receipt.ownership,
       receipt.sourceConfigClosures,
       [...receipt.inputs],
-      receipt.declarations,
+      receipt.declarations.map(declarationIdentity),
     ]),
   );
 }

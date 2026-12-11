@@ -1,4 +1,5 @@
 import { toRelativePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeWork } from '../analysis-profile';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../import-graph/declaration-reference-evidence';
@@ -6,6 +7,12 @@ import {
   readReferenceGraphFacts,
   type ReferenceGraphFacts,
 } from '../project-dependencies/reference-facts';
+import {
+  activeReferencePurposeIndexes,
+  compareIndexedDependencies,
+  compareIndexedOccurrences,
+  observeReferencePurposeParity,
+} from '../project-dependencies/reference-purpose-index';
 import { createSourceProjectSemanticContext } from '../project-dependencies/runner';
 import { retainDependencyFailure } from './analysis-failure';
 import {
@@ -13,8 +20,11 @@ import {
   type DeclarationContextProjection,
 } from './declaration-context-decisions';
 import { addDeclarationContextReferences } from './declaration-context-references';
-import { retainNativeAnalysis } from './native-analysis-evidence';
-import { recordRequestGovernanceProblems } from './native-governance';
+import {
+  retainNativeAnalysis,
+  retainNativeEntry,
+} from './native-analysis-evidence';
+import { formatReferenceBoundaryProblem } from './reference-boundary';
 import type {
   ReferenceImportContext,
   ReferenceImportOptions,
@@ -26,10 +36,41 @@ import {
   isValidReferenceTarget,
   resolveUsableProvider,
 } from './reference-target-resolution';
+import { recordReferenceSourceWork } from './source-completeness-seal';
+import { isLocalPathOutsideActivatedRegions } from './source-projects';
 import { collectSupplementalReferenceInputs } from './supplemental-reference-inputs';
 import type { GovernedSourceUnit, SourceProject } from './types';
 
 export type { ReferenceImportContext } from './reference-import-types';
+
+function recordRequestGovernanceProblems(
+  options: ReferenceImportOptions,
+): void {
+  const resolvedFilePath = options.projectDependency.resolvedFilePath;
+  const { config, activatedRegions } = options.context;
+  const isNativeSourceObservation =
+    options.projectDependency.targetKind === 'source' &&
+    options.projectDependency.nativeFact?.nativeEvidence !== undefined;
+  if (
+    activatedRegions.findBoundaryForPath(resolvedFilePath) !== null ||
+    (isNativeSourceObservation &&
+      isLocalPathOutsideActivatedRegions({
+        config,
+        activatedRegions,
+        filePath: resolvedFilePath,
+      }))
+  ) {
+    options.context.problems.push(
+      formatReferenceBoundaryProblem({
+        config,
+        activatedRegions,
+        resolvedFilePath,
+        project: options.project,
+        importRecord: options.importRecord,
+      }),
+    );
+  }
+}
 
 export function processDeclarationProviderImport(
   options: ReferenceImportOptions,
@@ -91,10 +132,12 @@ function addProjectDependencyFailures(options: {
     }),
     importAnalysis: options.context.importAnalysis,
   });
-  if (options.context.analysis && collection.declarationEvidence)
-    (options.context.analysis.declarationEvidence ??= []).push(
-      collection.declarationEvidence,
-    );
+  recordReferenceSourceWork(
+    options.context.projectDependencyCaches,
+    options.project.configPath,
+    collection.nativeEvidence,
+    collection.archivedEvidence,
+  );
   const declaration = referenceDeclarationScope(
     options.context,
     options.project,
@@ -102,39 +145,34 @@ function addProjectDependencyFailures(options: {
   );
   const isActiveSource = (entry: { importRecord: { filePath: string } }) =>
     declaration.isActiveSource(entry.importRecord.filePath);
-  recordCollectionGovernance(
-    options,
-    collection.dependencies.filter(isActiveSource),
-  );
-  addDependencyCollectionFailures(
-    options.context,
-    collection.failures.filter(
-      (failure) =>
-        !failure.importRecord ||
-        isActiveSource({ importRecord: failure.importRecord }),
-    ),
-  );
-  options.context.problems.push(...declaration.problems);
-  const analysis = options.context.analysis;
-  if (analysis) {
-    analysis.diagnostics.push(...declaration.diagnostics);
-    if (
-      declaration.decisions.some(
-        (decision) => !('config' in decision.selection),
-      )
-    )
-      analysis.complete = false;
-    if (declaration.inactiveRequests.size > 0)
-      (analysis.inactiveDeclarationRequests ??= []).push(
-        ...declaration.inactiveRequests,
-      );
-  }
-  if (options.context.analysis)
-    (options.context.analysis.declarationContexts ??= []).push(
-      ...declaration.decisions,
+  const indexes = activeReferencePurposeIndexes(collection);
+  const governance = (
+    indexes?.audit.dependencies.map((row) => row.value) ??
+    collection.dependencies
+  ).filter(isActiveSource);
+  const dependencies = (
+    indexes?.declarationReference.map((row) => row.value) ??
+    collection.referenceInputs
+  ).filter(isActiveSource);
+  observeReferencePurposeParity(collection, (indexes) => {
+    compareIndexedDependencies(
+      'reference-governance',
+      governance,
+      indexes.audit.dependencies,
+      isActiveSource,
     );
-  retainNativeAnalysis(options.context.analysis, collection.nativeEvidence);
-  const dependencies = collection.referenceInputs.filter(isActiveSource);
+    compareIndexedDependencies(
+      'declaration-reference',
+      dependencies,
+      indexes.declarationReference,
+      isActiveSource,
+    );
+  });
+  recordReferenceGovernance(options, collection, declaration, governance);
+  const { analysis } = options.context;
+  const entry = collection.archivedEvidence;
+  if (entry && analysis) retainNativeEntry(analysis, entry);
+  else retainNativeAnalysis(analysis, collection.nativeEvidence);
   processReferenceDependencies(options, dependencies);
   processReferenceDependencies(
     options,
@@ -152,6 +190,43 @@ function addProjectDependencyFailures(options: {
     collection,
     declaration.isActiveSource,
   );
+}
+
+export function recordReferenceGovernance(
+  options: { context: ReferenceImportContext; project: SourceProject },
+  collection: ReferenceGraphFacts,
+  declaration: DeclarationContextProjection,
+  governance: ReferenceGraphFacts['dependencies'],
+): void {
+  recordCollectionGovernance(options, governance);
+  addDependencyCollectionFailures(
+    options.context,
+    collection.failures.filter(
+      (failure) =>
+        !failure.importRecord ||
+        declaration.isActiveSource(failure.importRecord.filePath),
+    ),
+  );
+  options.context.problems.push(...declaration.problems);
+  const analysis = options.context.analysis;
+  if (!analysis) return;
+  if (collection.declarationEvidence)
+    (analysis.declarationEvidence ??= []).push(collection.declarationEvidence);
+  (analysis.declarationContexts ??= []).push(...declaration.decisions);
+  analysis.diagnostics.push(...declaration.diagnostics);
+  if (
+    declaration.decisions.some((decision) => !('config' in decision.selection))
+  )
+    analysis.complete = false;
+  if (
+    declaration.inactiveRequests.size > 0 &&
+    (workflowMode() !== 'active' ||
+      collection.declarationEvidence?.authority.adapter ===
+        'typescript-declarations-v1')
+  )
+    (analysis.inactiveDeclarationRequests ??= []).push(
+      ...declaration.inactiveRequests,
+    );
 }
 
 function recordCollectionGovernance(
@@ -225,13 +300,27 @@ function processMissingReferenceObservations(
   collection: ReferenceGraphFacts,
   isActiveSource: (file: string) => boolean,
 ): void {
-  const missing = collection.observations.filter(
-    (entry) => entry.kind === 'missing',
+  const observations =
+    activeReferencePurposeIndexes(collection)?.audit.observations.map(
+      (row) => row.value,
+    ) ?? collection.observations;
+  const missing = observations.filter(
+    (entry) =>
+      entry.kind === 'missing' && isActiveSource(entry.importRecord.filePath),
+  );
+  observeReferencePurposeParity(collection, (indexes) =>
+    compareIndexedOccurrences(
+      'reference-unresolved-observations',
+      missing,
+      indexes.audit.observations,
+      (entry) =>
+        entry.kind === 'missing' && isActiveSource(entry.importRecord.filePath),
+    ),
   );
   for (const observation of missing) {
-    if (!isActiveSource(observation.importRecord.filePath)) continue;
+    if (observation.kind !== 'missing') continue;
     recordMissingObservation(options, observation);
-    if (collection.nativeEvidence !== undefined) continue;
+    if (collection.nativeEvidence || collection.archivedEvidence) continue;
     markAnalysisIncomplete(options.context);
     addMissingOwnedDeclarationProviderProblem({
       context: options.context,

@@ -10,6 +10,7 @@ import {
   addOutputSolution,
   createOutputDeclarationCopyContext,
 } from './output-solutions';
+import { orderedProjectReferences } from './reference-order';
 import type {
   CheckerOutputGraph,
   CheckerSourceConfigCollection,
@@ -77,7 +78,10 @@ function addOutputProjectReferences(options: {
   problems: string[];
   project: SourceProject;
 }): void {
-  for (const referencePath of options.project.references) {
+  for (const referencePath of orderedProjectReferences(
+    options.project.references,
+    options.project.selectedDeclarationReferences,
+  )) {
     addOutputProjectReference({ ...options, referencePath });
   }
 }

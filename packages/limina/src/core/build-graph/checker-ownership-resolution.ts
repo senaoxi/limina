@@ -2,14 +2,16 @@ import type { CheckerProjectConfigCache } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
 import type { ImportAnalysisContext } from '#core/import-analysis/runner';
 import { toRelativePath } from '#utils/path';
+import { workflowMode } from '#utils/workflow-mode';
+import { analysisStart } from '#utils/workflow-notifications';
 import { currentProfile } from '../../application/analysis/observability';
 import { LiminaStructuredError } from '../../check-reporting/errors';
 import { observeAsyncWork, observeWork } from '../analysis-profile';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import { createProjectDependencyCaches } from '../project-dependencies/runner';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
+import { CandidateAdmissionUnavailable } from './analysis-admission';
 import { assertCollectedExecution } from './analysis-failure';
-import { promoteDirectedCheckerDependencies } from './auto-checker-promotion';
 import { colorBuildCheckerComponents } from './checker-build-coloring';
 import {
   collectCheckerDependencyFacts,
@@ -24,39 +26,22 @@ import {
   addLocalCheckerRequirement,
   assertOwnershipPhase,
 } from './checker-ownership-evidence';
-import {
-  finalizeOwnership,
-  validateOwnershipConstraints,
-} from './checker-ownership-finalization';
+import { promoteFrameworkOwners } from './checker-ownership-promotion';
+import { validateFrameworkPromotionReferences } from './checker-ownership-promotion-constraints';
 import type { TypeConfigOwnershipState } from './checker-ownership-types';
 import { validateFrozenSemanticAuthorities } from './checker-semantic-authority';
+import { collectionGeneration } from './collection-generation';
 import {
   coreCollectionRun,
   recordFrameworkInferenceAmbiguities,
 } from './core-collection-run';
 import { createGeneratedGraphStructuredError } from './problems';
+import { hasSealedSourceWork } from './source-completeness-seal';
 import type {
   CheckerSelectionResolution,
   CoreAnalysisPhase,
   CoreAnalysisPhaseObserver,
 } from './types';
-
-function hasVueRequirement(state: TypeConfigOwnershipState): boolean {
-  return (
-    state.localOwner.kind === 'resolved' &&
-    state.localOwner.checker === 'vue-tsc'
-  );
-}
-
-function getPendingConsumer(
-  discovery: CheckerOwnershipDiscovery,
-  consumerPath: string,
-): TypeConfigOwnershipState | null {
-  const consumer = discovery.plan.typeConfigs.get(consumerPath);
-  return consumer === undefined || consumer.localOwner.kind === 'resolved'
-    ? null
-    : consumer;
-}
 
 function applyVuePromotion(options: {
   config: ResolvedLiminaInputs;
@@ -82,45 +67,99 @@ function applyVuePromotion(options: {
   });
 }
 
-function isPromoteVueConsumer(options: {
-  config: ResolvedLiminaInputs;
-  consumerPath: string;
-  discovery: CheckerOwnershipDiscovery;
-  providerPath: string;
-}): boolean {
-  const consumer = getPendingConsumer(options.discovery, options.consumerPath);
-  if (consumer === null) return false;
-  applyVuePromotion({ ...options, consumer });
-  return true;
-}
-
 function isVueProvider(
   discovery: CheckerOwnershipDiscovery,
   providerPath: string,
 ): boolean {
   const provider = discovery.plan.typeConfigs.get(providerPath);
-  return provider !== undefined && hasVueRequirement(provider);
+  return (
+    provider !== undefined &&
+    provider.localOwner.kind === 'resolved' &&
+    provider.localOwner.checker === 'vue-tsc'
+  );
 }
 
 function runVuePromotion(options: {
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }): void {
-  promoteDirectedCheckerDependencies({
-    dependenciesByConsumer: createOwnershipDependenciesByConfig({
-      discovery: options.discovery,
-    }),
-    isEligibleProvider: (providerPath) =>
-      isVueProvider(options.discovery, providerPath),
-    onPass: () =>
+  const dependenciesByConsumer = createOwnershipDependenciesByConfig({
+    discovery: options.discovery,
+  });
+  let isChanged = true;
+  while (isChanged) {
+    isChanged = false;
+    for (const [consumerPath, dependencies] of dependenciesByConsumer) {
+      const consumer = options.discovery.plan.typeConfigs.get(consumerPath);
+      if (consumer === undefined || consumer.localOwner.kind === 'resolved')
+        continue;
+      const providerPath = [...dependencies].find((candidate) =>
+        isVueProvider(options.discovery, candidate),
+      );
+      if (providerPath === undefined) continue;
+      applyVuePromotion({ ...options, consumer, consumerPath, providerPath });
+      isChanged = true;
+    }
+    if (isChanged)
       validateOwnershipConstraints({
         config: options.config,
         discovery: options.discovery,
         phase: 'directed Vue promotion',
-      }),
-    promoteConsumer: (consumerPath, providerPath) =>
-      isPromoteVueConsumer({ ...options, consumerPath, providerPath }),
+      });
+  }
+}
+
+function validateOwnershipConstraints(options: {
+  config: ResolvedLiminaInputs;
+  discovery: CheckerOwnershipDiscovery;
+  phase: string;
+}): void {
+  const problems = options.discovery.plan.typeConfigs
+    .values()
+    .flatMap((state) =>
+      state.authoritativeOwner !== undefined &&
+      state.localOwner.kind === 'resolved' &&
+      state.authoritativeOwner !== state.localOwner.checker
+        ? [
+            `Checker ownership conflict: ${state.configPath}: ${state.authoritativeOwner} != ${state.localOwner.checker}`,
+          ]
+        : [],
+    )
+    .toArray();
+  assertOwnershipPhase({
+    config: options.config,
+    fallback: `Checker ownership conflict after ${options.phase}.`,
+    problems,
   });
+}
+
+function finalizeOwnership(options: {
+  config: ResolvedLiminaInputs;
+  discovery: CheckerOwnershipDiscovery;
+}): void {
+  const { plan, autoChecker, activeEntryPaths } = options.discovery;
+  const observer = currentProfile();
+  for (const state of plan.typeConfigs.values()) {
+    state.finalOwner =
+      state.localOwner.kind === 'resolved'
+        ? state.localOwner.checker
+        : autoChecker;
+  }
+  validateOwnershipConstraints({ ...options, phase: 'source finalization' });
+  for (const state of plan.typeConfigs.values())
+    observer?.project(state.configPath, {
+      executionChecker: state.finalOwner,
+      role: 'source',
+      seenVia: 'checker-ownership',
+    });
+  for (const entry of activeEntryPaths) {
+    const sources =
+      plan.solutions.get(entry)?.sourceConfigPaths ??
+      (plan.typeConfigs.has(entry) ? [entry] : undefined);
+    if (sources === undefined)
+      throw new Error(`Missing source entry: ${entry}`);
+    plan.sourceConfigPathsByEntry.set(entry, [...sources]);
+  }
 }
 
 interface CheckerOwnershipOptions {
@@ -167,13 +206,14 @@ function withSyncPhase<T>(
 
 export async function prepareCheckerOwnership(
   options: CheckerOwnershipOptions,
-): Promise<() => CheckerSelectionResolution> {
+): Promise<CheckerSelectionResolution> {
   const observer = currentProfile();
   const scoped = {
     ...options,
     projectDependencyCaches:
       options.projectDependencyCaches ?? createProjectDependencyCaches(),
   };
+  analysisStart(collectionGeneration(scoped.projectDependencyCaches));
   const discovery = await withAsyncPhase(
     options.onPhase,
     'ownership-discovery',
@@ -182,13 +222,13 @@ export async function prepareCheckerOwnership(
         discoverCheckerOwnership(scoped),
       ),
   );
-  return () => resolveCheckerOwnership(scoped, discovery);
+  return resolveCheckerOwnership(scoped, discovery);
 }
 
-function resolveCheckerOwnership(
+async function resolveCheckerOwnership(
   options: CheckerOwnershipOptions,
   discovery: CheckerOwnershipDiscovery,
-): CheckerSelectionResolution {
+): Promise<CheckerSelectionResolution> {
   const observer = currentProfile();
   discovery.collectionProblems ??= [];
   deferOwnershipProblems(discovery, () =>
@@ -203,7 +243,7 @@ function resolveCheckerOwnership(
       options.projectDependencyCaches,
       discovery.ambiguities ?? [],
     );
-  withSyncPhase(options.onPhase, 'dependency-analysis', () =>
+  await withAsyncPhase(options.onPhase, 'dependency-analysis', () =>
     collectFrozenDependencyFacts(options, discovery),
   );
   if (options.projectDependencyCaches)
@@ -216,6 +256,13 @@ function resolveCheckerOwnership(
   assertCollectedExecution(options.projectDependencyCaches);
   if (discovery.collectionInputFailure !== undefined)
     throw discovery.collectionInputFailure;
+  if (
+    !options.projectDependencyCaches ||
+    !hasSealedSourceWork(options.projectDependencyCaches, discovery.plan)
+  )
+    throw new CandidateAdmissionUnavailable([
+      'Source completeness is unavailable before ownership finalization.',
+    ]);
   withSyncPhase(options.onPhase, 'ownership-finalization', () =>
     observeWork(observer, 'checker-ownership-finalization', () =>
       finalizeLockedOwnership({ config: options.config, discovery }),
@@ -240,7 +287,15 @@ export function finalizeLockedOwnership(options: {
     version: 1,
     seeds: structuredClone(discovery.plan.typeConfigs),
   };
-  runVuePromotion({ config: options.config, discovery });
+  if (workflowMode() === 'active') {
+    promoteFrameworkOwners(options);
+    assertOwnershipPhase({
+      config: options.config,
+      fallback:
+        'Failed to retain references after framework checker promotion.',
+      problems: validateFrameworkPromotionReferences(options),
+    });
+  } else runVuePromotion({ config: options.config, discovery });
   assertOwnershipPhase({
     config: options.config,
     fallback: 'Failed to color build checker declaration components.',
@@ -273,10 +328,10 @@ export function finalizeLockedOwnership(options: {
   });
 }
 
-function collectFrozenDependencyFacts(
+async function collectFrozenDependencyFacts(
   options: CheckerOwnershipOptions,
   discovery: CheckerOwnershipDiscovery,
-): void {
+): Promise<void> {
   const collect = () =>
     collectCheckerDependencyFacts({
       config: options.config,
@@ -286,12 +341,12 @@ function collectFrozenDependencyFacts(
     });
   const observer = currentProfile();
   if (observer === undefined) {
-    discovery.collectionProblems!.push(...collect());
+    discovery.collectionProblems!.push(...(await collect()));
     return;
   }
   const work = observer.start('locked-dependency-analysis');
   try {
-    const problems = observer.inWork(work, collect);
+    const problems = await observer.inWork(work, collect);
     observer.finish(work);
     discovery.collectionProblems!.push(...problems);
   } catch (error) {

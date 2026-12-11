@@ -197,6 +197,7 @@ function isNotRunCarriesExecutionState(run: LiminaCheckRunSummary): boolean {
     run.startedAt !== undefined,
     run.completedAt !== undefined,
     run.durationMs !== undefined,
+    run.cachePublishDurationMs !== undefined,
     run.blockedBy !== undefined,
   ].some(Boolean);
 }

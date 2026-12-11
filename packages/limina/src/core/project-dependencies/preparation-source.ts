@@ -1,7 +1,10 @@
 import { createAstroSemanticProject, resolveVueSourceProfile } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
 import { createSvelteSemanticProject } from '../svelte-semantic/project';
-import { getProjectSemanticCacheIdentity } from './cache';
+import {
+  getProjectSemanticCacheIdentity,
+  isProjectedNativeRequest,
+} from './cache';
 import type {
   ProjectDependencyCollection,
   ProjectDependencyRequest,
@@ -68,15 +71,22 @@ export function createFileRequest(
   const options = { packageRootDir: packageRootDirectory, request };
   const astroSemanticProject = getAstroProjectForRoot(options);
   const svelteSemanticProject = getSvelteProjectForRoot(options);
+  const isPreservesSemanticIdentity =
+    astroSemanticProject === request.context.astroSemanticProject &&
+    svelteSemanticProject === request.context.svelteSemanticProject;
+  if (
+    isPreservesSemanticIdentity &&
+    packageRootDirectory === request.context.packageRootDir &&
+    request.projectSemanticCacheIdentity !== undefined
+  ) {
+    return request;
+  }
   const context = {
     ...request.context,
     astroSemanticProject,
     packageRootDir: packageRootDirectory,
     svelteSemanticProject,
   };
-  const isPreservesSemanticIdentity =
-    astroSemanticProject === request.context.astroSemanticProject &&
-    svelteSemanticProject === request.context.svelteSemanticProject;
   return {
     ...request,
     context,
@@ -122,7 +132,9 @@ export function collectFileSourceEvidence(
   if (semanticSource !== null) return semanticSource;
   const source = collectSourceEvidence({
     caches: request.caches,
-    cacheIdentity: getProjectSemanticCacheIdentity(request),
+    cacheIdentity: isProjectedNativeRequest(request)
+      ? undefined
+      : getProjectSemanticCacheIdentity(request),
     filePath: options.fileName,
     generation: request.context.generation,
     importAnalysis: request.importAnalysis,
@@ -188,6 +200,7 @@ function collectVueSourceEvidence(
       : { filePath: fileName, diagnostics: [], records: [...records] };
   }
   const records =
+    request.vueGraphFacts?.readSource?.(fileName) ??
     request.vueGraphFacts?.source(fileName) ??
     request.importAnalysis.collectCheckerSourceRecords?.({
       context: {
@@ -219,9 +232,11 @@ function getSemanticSourceRecords(options: {
   fileName: string;
   hasSourceFile: boolean;
 }): SourceEvidence['records'] {
-  return options.hasSourceFile
-    ? [...options.context.getImportRecords(options.fileName)]
-    : [];
+  if (!options.hasSourceFile) return [];
+  const records =
+    options.context.readImportRecords?.(options.fileName) ??
+    options.context.getImportRecords(options.fileName);
+  return [...records];
 }
 
 function createSemanticSourceDiagnostics(

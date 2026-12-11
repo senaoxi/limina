@@ -1,3 +1,4 @@
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
@@ -115,6 +116,15 @@ export async function publishCheckAttempt(options: {
       startedAt,
     } as const;
     const latest = { version: 1, attemptId, sequence, startedAt } as const;
+    if (workflowMode() === 'shadow') {
+      const { command, owner, ...proposedIndex } = started;
+      shadowComparison(
+        'attempt-running',
+        owner.pid === process.pid &&
+          command === options.command &&
+          JSON.stringify(proposedIndex) === JSON.stringify(latest),
+      );
+    }
     await writeJsonAtomically(
       options.namespace,
       getAttemptPaths(options.namespace, attemptId).started,
@@ -165,6 +175,20 @@ async function writeCompletedInventory(
     snapshotCreatedAt: options.snapshot.createdAt,
     snapshotHash: hashCheckIssueSnapshot(options.snapshot),
   };
+  if (workflowMode() === 'shadow') {
+    const { version, attemptId, sequence } = options.attempt.started;
+    const proposal = {
+      version,
+      attemptId,
+      sequence,
+      snapshotCreatedAt: options.snapshot.createdAt,
+      snapshotHash: hashCheckIssueSnapshot(options.snapshot),
+    };
+    shadowComparison(
+      'attempt-completed',
+      JSON.stringify(proposal) === JSON.stringify(completed),
+    );
+  }
   await writeJsonAtomically(
     options.namespace,
     getIndexPaths(options.namespace).latestCompleted,

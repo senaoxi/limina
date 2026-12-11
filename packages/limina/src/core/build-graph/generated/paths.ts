@@ -1,3 +1,4 @@
+import nativePath from 'node:path';
 import path from 'pathe';
 
 import {
@@ -7,6 +8,16 @@ import {
 } from '#utils/path';
 import { LIMINA_ARTIFACT_DIR_NAME as generatedRootDirectoryName } from '../../../domain/artifacts/namespace';
 import { getManagedSourceRelativeDirectory } from './source-paths';
+
+interface ManagedSourcePathOptions {
+  packageRootDir?: string;
+  rootDir: string;
+  sourceConfigPath: string;
+}
+
+interface ManagedCheckerSourcePathOptions extends ManagedSourcePathOptions {
+  checkerName: string;
+}
 
 export const generatedTsconfigDirectory: string = path.join(
   generatedRootDirectoryName,
@@ -24,6 +35,9 @@ const generatedTsbuildinfoDirectory = path.join(
 );
 
 export function createRelativePath(fromFile: string, toPath: string): string {
+  const fromRoot = nativePath.win32.parse(toPosixPath(fromFile)).root;
+  const toRoot = nativePath.win32.parse(toPosixPath(toPath)).root;
+  if (toRoot !== '' && toRoot !== fromRoot) return toPosixPath(toPath);
   const relativePath = toPosixPath(
     path.relative(path.dirname(fromFile), toPath),
   );
@@ -31,147 +45,108 @@ export function createRelativePath(fromFile: string, toPath: string): string {
   return relativePath.startsWith('.') ? relativePath : `./${relativePath}`;
 }
 
-function createDtsFileName(sourceFileName: string): string {
-  return sourceFileName === 'tsconfig.json'
-    ? 'tsconfig.dts.json'
-    : sourceFileName.replace(/\.json$/u, '.dts.json');
-}
-
 export function createSourceConfigScope(sourceConfigPath: string): string {
   return path.basename(sourceConfigPath);
 }
 
-function createOutputFileName(sourceFileName: string): string {
-  return sourceFileName === 'tsconfig.json'
-    ? 'tsconfig.output.json'
-    : sourceFileName.replace(/\.json$/u, '.output.json');
+function createSuffixedConfigFileName(
+  sourceFileName: string,
+  suffix: 'build' | 'dts' | 'output',
+): string {
+  if (sourceFileName === 'tsconfig.json') {
+    return `tsconfig.${suffix}.json`;
+  }
+  return sourceFileName.endsWith('.json')
+    ? `${sourceFileName.slice(0, -'.json'.length)}.${suffix}.json`
+    : sourceFileName;
 }
 
-function createBuildFileName(sourceFileName: string): string {
-  return sourceFileName === 'tsconfig.json'
-    ? 'tsconfig.build.json'
-    : sourceFileName.replace(/\.json$/u, '.build.json');
+function joinManagedPath(
+  options: ManagedSourcePathOptions,
+  prefixSegments: readonly string[],
+  fileName: string,
+): string {
+  const relativeDirectory = getManagedSourceRelativeDirectory(options);
+  return normalizeAbsolutePath(
+    path.join(
+      options.rootDir,
+      ...prefixSegments,
+      relativeDirectory === '.' ? '' : relativeDirectory,
+      fileName,
+    ),
+  );
 }
 
-export function getGeneratedDtsConfigPath(options: {
-  checkerName: string;
-  packageRootDir?: string;
-  rootDir: string;
-  sourceConfigPath: string;
-}): string {
+export function getGeneratedDtsConfigPath(
+  options: ManagedCheckerSourcePathOptions,
+): string {
   const relativeSourcePath = toRelativePath(
     options.rootDir,
     options.sourceConfigPath,
   );
-  const relativeDirectory = getManagedSourceRelativeDirectory(options);
-  const dtsFileName = createDtsFileName(path.basename(relativeSourcePath));
+  return joinManagedPath(
+    options,
+    [generatedTsconfigDirectory, 'checkers', options.checkerName, 'projects'],
+    createSuffixedConfigFileName(path.basename(relativeSourcePath), 'dts'),
+  );
+}
 
-  return normalizeAbsolutePath(
-    path.join(
-      options.rootDir,
-      generatedTsconfigDirectory,
-      'checkers',
-      options.checkerName,
-      'projects',
-      relativeDirectory === '.' ? '' : relativeDirectory,
-      dtsFileName,
+export function getGeneratedSolutionBuildConfigPath(
+  options: ManagedCheckerSourcePathOptions,
+): string {
+  return joinManagedPath(
+    options,
+    [generatedTsconfigDirectory, 'checkers', options.checkerName, 'solutions'],
+    'tsconfig.build.json',
+  );
+}
+
+export function getGeneratedLeafSolutionBuildConfigPath(
+  options: ManagedCheckerSourcePathOptions,
+): string {
+  return joinManagedPath(
+    options,
+    [generatedTsconfigDirectory, 'checkers', options.checkerName, 'solutions'],
+    createSuffixedConfigFileName(
+      path.basename(options.sourceConfigPath),
+      'build',
     ),
   );
 }
 
-export function getGeneratedSolutionBuildConfigPath(options: {
-  checkerName: string;
-  packageRootDir?: string;
-  rootDir: string;
-  sourceConfigPath: string;
-}): string {
-  const relativeDirectory = getManagedSourceRelativeDirectory(options);
-
-  return normalizeAbsolutePath(
-    path.join(
-      options.rootDir,
-      generatedTsconfigDirectory,
-      'checkers',
-      options.checkerName,
-      'solutions',
-      relativeDirectory === '.' ? '' : relativeDirectory,
-      'tsconfig.build.json',
-    ),
-  );
-}
-
-export function getGeneratedLeafSolutionBuildConfigPath(options: {
-  checkerName: string;
-  packageRootDir?: string;
-  rootDir: string;
-  sourceConfigPath: string;
-}): string {
-  const relativeDirectory = getManagedSourceRelativeDirectory(options);
-  const buildFileName = createBuildFileName(
-    path.basename(options.sourceConfigPath),
-  );
-
-  return normalizeAbsolutePath(
-    path.join(
-      options.rootDir,
-      generatedTsconfigDirectory,
-      'checkers',
-      options.checkerName,
-      'solutions',
-      relativeDirectory === '.' ? '' : relativeDirectory,
-      buildFileName,
-    ),
-  );
-}
-
-export function getGeneratedOutputProjectConfigPath(options: {
-  checkerName: string;
-  packageRootDir?: string;
-  rootDir: string;
-  sourceConfigPath: string;
-}): string {
+export function getGeneratedOutputProjectConfigPath(
+  options: ManagedCheckerSourcePathOptions,
+): string {
   const relativeSourcePath = toRelativePath(
     options.rootDir,
     options.sourceConfigPath,
   );
-  const relativeDirectory = getManagedSourceRelativeDirectory(options);
-  const outputFileName = createOutputFileName(
-    path.basename(relativeSourcePath),
-  );
-
-  return normalizeAbsolutePath(
-    path.join(
-      options.rootDir,
+  return joinManagedPath(
+    options,
+    [
       generatedTsconfigDirectory,
       'checkers',
       options.checkerName,
       'outputs',
       'projects',
-      relativeDirectory === '.' ? '' : relativeDirectory,
-      outputFileName,
-    ),
+    ],
+    createSuffixedConfigFileName(path.basename(relativeSourcePath), 'output'),
   );
 }
 
-export function getGeneratedOutputSolutionConfigPath(options: {
-  checkerName: string;
-  packageRootDir?: string;
-  rootDir: string;
-  sourceConfigPath: string;
-}): string {
-  const relativeDirectory = getManagedSourceRelativeDirectory(options);
-
-  return normalizeAbsolutePath(
-    path.join(
-      options.rootDir,
+export function getGeneratedOutputSolutionConfigPath(
+  options: ManagedCheckerSourcePathOptions,
+): string {
+  return joinManagedPath(
+    options,
+    [
       generatedTsconfigDirectory,
       'checkers',
       options.checkerName,
       'outputs',
       'solutions',
-      relativeDirectory === '.' ? '' : relativeDirectory,
-      'tsconfig.output.json',
-    ),
+    ],
+    'tsconfig.output.json',
   );
 }
 
@@ -190,61 +165,33 @@ export function getGeneratedCheckerEntryPath(options: {
   );
 }
 
-function getGeneratedOutputDirectory(options: {
-  checkerName: string;
-  packageRootDir?: string;
-  rootDir: string;
-  sourceConfigPath: string;
-}): string {
-  const relativeDirectory = getManagedSourceRelativeDirectory(options);
-
-  return normalizeAbsolutePath(
-    path.join(
-      options.rootDir,
-      generatedDtsDirectory,
-      'checkers',
-      options.checkerName,
-      relativeDirectory === '.' ? '' : relativeDirectory,
-      createSourceConfigScope(options.sourceConfigPath),
-    ),
+function getGeneratedOutputDirectory(
+  options: ManagedCheckerSourcePathOptions,
+): string {
+  return joinManagedPath(
+    options,
+    [generatedDtsDirectory, 'checkers', options.checkerName],
+    createSourceConfigScope(options.sourceConfigPath),
   );
 }
 
-export function getGeneratedTsBuildInfoPath(options: {
-  checkerName: string;
-  packageRootDir?: string;
-  rootDir: string;
-  sourceConfigPath: string;
-}): string {
-  const relativeDirectory = getManagedSourceRelativeDirectory(options);
-
-  return normalizeAbsolutePath(
-    path.join(
-      options.rootDir,
-      generatedTsbuildinfoDirectory,
-      'checkers',
-      options.checkerName,
-      relativeDirectory === '.' ? '' : relativeDirectory,
-      `${createSourceConfigScope(options.sourceConfigPath)}.tsbuildinfo`,
-    ),
+export function getGeneratedTsBuildInfoPath(
+  options: ManagedCheckerSourcePathOptions,
+): string {
+  return joinManagedPath(
+    options,
+    [generatedTsbuildinfoDirectory, 'checkers', options.checkerName],
+    `${createSourceConfigScope(options.sourceConfigPath)}.tsbuildinfo`,
   );
 }
 
-export function getGeneratedOutputTsBuildInfoPath(options: {
-  packageRootDir?: string;
-  rootDir: string;
-  sourceConfigPath: string;
-}): string {
-  const relativeDirectory = getManagedSourceRelativeDirectory(options);
-
-  return normalizeAbsolutePath(
-    path.join(
-      options.rootDir,
-      generatedTsbuildinfoDirectory,
-      'build',
-      relativeDirectory === '.' ? '' : relativeDirectory,
-      `${createSourceConfigScope(options.sourceConfigPath)}.tsbuildinfo`,
-    ),
+export function getGeneratedOutputTsBuildInfoPath(
+  options: ManagedSourcePathOptions,
+): string {
+  return joinManagedPath(
+    options,
+    [generatedTsbuildinfoDirectory, 'build'],
+    `${createSourceConfigScope(options.sourceConfigPath)}.tsbuildinfo`,
   );
 }
 

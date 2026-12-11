@@ -72,6 +72,7 @@ export function projectLibraryInputs(input: {
   const base = {
     compiler,
     libReplacement: project.options.libReplacement,
+    preparationCatalog: true as const,
     profile: {
       sourceConfigPath: project.configPath,
       checker: project.checkerName,
@@ -135,6 +136,7 @@ function isValidLibraryProjection(input: {
   const base = {
     compiler,
     libReplacement: receipt.libReplacement,
+    preparationCatalog: true as const,
     profile: {
       sourceConfigPath: receipt.sourceConfig,
       checker: receipt.checkerName,

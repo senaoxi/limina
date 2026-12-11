@@ -22,6 +22,7 @@ interface CompilerContext {
   compilerRequests: FrameworkCompilerRequests;
   configPath: string;
   fileKey?: (file: string) => string;
+  isGovernedTarget?: (fileName: string) => boolean;
   getService?: (
     fileName: string,
   ) => { extension?: string; scriptKind?: ts.ScriptKind } | undefined;
@@ -114,6 +115,10 @@ function requestImpact(
     excludedDocumentation:
       (request.literal.flags & 16_777_216) !== 0 &&
       !nativeCompilerApi(context.tsModule).isInJSFile(request.literal),
+    isGovernedTarget: () =>
+      context.isGovernedTarget?.(target.resolvedFileName) === true ||
+      (reference?.state === 'observed' &&
+        reference.referenceConfig !== undefined),
     service:
       service?.extension === target.extension &&
       service.scriptKind !== undefined

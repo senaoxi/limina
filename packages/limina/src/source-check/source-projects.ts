@@ -78,7 +78,10 @@ function addCompanionProjectOwnership(
 
 function addProjectOwnership(options: ProjectOwnershipOptions): void {
   addProjectLabelFinding(options);
-  const isDtsProject = isDtsProjectConfig(options.project.configPath);
+  const isDtsProject = isDtsProjectConfig(
+    options.project.configPath,
+    options.config.rootDir,
+  );
   addProjectOwnerProblems({
     checks: options.checks,
     config: options.config,

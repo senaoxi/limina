@@ -1,3 +1,5 @@
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
+import { isDeepStrictEqual } from 'node:util';
 import { collectFrameworkInferenceIssues } from '../check-reporting/framework-inference';
 import {
   abortCheckAttempt,
@@ -18,6 +20,7 @@ import type {
   RunExecutionTasksOptions,
 } from './executor-types';
 import { validateExecutionPlan } from './plan-validation';
+import { projectPublication } from './publication';
 import { ResourceLockSet } from './resources';
 import { runScheduler } from './scheduler-loop';
 import type { SchedulerContext } from './scheduler-types';
@@ -116,6 +119,33 @@ function finishCheckRecording(
   recorder?.finish(outcome);
 }
 
+async function publishAnalysisCacheObserved(
+  options: RunExecutionPlanOptions,
+): Promise<void> {
+  if (!options.preflight.isAnalysisCacheEnabled) {
+    await options.preflight.publishAnalysisCache();
+    return;
+  }
+  const cacheNode = options.flow?.tree('publish analysis cache');
+  cacheNode?.start();
+  const startedAt = performance.now();
+  try {
+    await options.preflight.publishAnalysisCache();
+  } catch (error) {
+    cacheNode?.fail(undefined, {
+      elapsedTimeMs: Math.max(0, performance.now() - startedAt),
+    });
+    throw error;
+  }
+  const durationMs = Math.max(0, performance.now() - startedAt);
+  if (options.preflight.lastAnalysisCacheStorageFailed) {
+    cacheNode?.skip('storage write failed');
+  } else {
+    cacheNode?.pass(undefined, { elapsedTimeMs: durationMs });
+    options.checkRunRecorder?.recordCachePublish(durationMs);
+  }
+}
+
 async function runExecutionPlanWithController(
   plan: ExecutionPlan,
   options: RunExecutionPlanOptions,
@@ -130,23 +160,36 @@ async function runExecutionPlanWithController(
     try {
       const context = createSchedulerContext(plan, options, controller);
       await runScheduler(context);
-      await options.preflight.publishAnalysisCache();
-      const completedOutcome = createCompletedRunOutcome(
-        context.orderedTasks,
-        context.outcomes,
-      );
-      context.state.finish(completedOutcome);
-      finishCheckRecording(options.checkRunRecorder, completedOutcome);
-      const issues = collectExecutionIssues({
+      await publishAnalysisCacheObserved(options);
+      const publicationInputs = {
         diagnostics: collectFrameworkInferenceIssues(options.preflight),
         orderedTasks: context.orderedTasks,
         outcomes: context.outcomes,
         rootDir: options.rootDir,
-      });
-      const source = selectSourceOutcome({
-        orderedTasks: context.orderedTasks,
-        outcomes: context.outcomes,
-      });
+      };
+      const { completedOutcome, issues, source } =
+        workflowMode() === 'active'
+          ? projectPublication(publicationInputs)
+          : {
+              completedOutcome: createCompletedRunOutcome(
+                context.orderedTasks,
+                context.outcomes,
+              ),
+              issues: collectExecutionIssues(publicationInputs),
+              source: selectSourceOutcome(publicationInputs),
+            };
+      context.state.finish(completedOutcome);
+      finishCheckRecording(options.checkRunRecorder, completedOutcome);
+      if (workflowMode() === 'shadow') {
+        shadowComparison(
+          'check-publication',
+          isDeepStrictEqual(projectPublication(publicationInputs), {
+            completedOutcome,
+            issues,
+            source,
+          }),
+        );
+      }
       return { completedOutcome, context, issues, source };
     } catch (error) {
       try {

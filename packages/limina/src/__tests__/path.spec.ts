@@ -1,4 +1,5 @@
 import {
+  isInsideNodeModules,
   isPathInsideDirectory,
   normalizeAbsolutePath,
   normalizeAbsolutePathIdentity,
@@ -14,8 +15,30 @@ describe('normalizeAbsolutePath', () => {
     ['C:/nested/../file.ts', 'C:/file.ts'],
     ['/', '/'],
     ['/C:', '/C:'],
+    ['/repo/project/src/index.ts', '/repo/project/src/index.ts'],
+    ['/repo/.hidden/..file.ts', '/repo/.hidden/..file.ts'],
+    ['/repo/./src/../index.ts', '/repo/index.ts'],
+    ['/repo//src/index.ts', '/repo/src/index.ts'],
+    ['/repo/src/', '/repo/src'],
+    ['/.', '/'],
+    ['/..', '/'],
+    ['/repo/.', '/repo'],
+    ['/repo/..', '/'],
   ])('preserves the physical absolute path of %s', (input, expected) => {
     expect(normalizeAbsolutePath(input)).toBe(expected);
+  });
+});
+
+describe('isInsideNodeModules', () => {
+  it('matches exact node_modules path segments without matching similarly named folders', () => {
+    expect(isInsideNodeModules('/repo/node_modules/pkg/index.d.ts')).toBe(true);
+    expect(isInsideNodeModules('/repo/node_modules')).toBe(true);
+    expect(isInsideNodeModules('/repo/my_node_modules/pkg/index.d.ts')).toBe(
+      false,
+    );
+    expect(isInsideNodeModules('/repo/node_modules_backup/index.ts')).toBe(
+      false,
+    );
   });
 });
 

@@ -240,7 +240,7 @@ pnpm exec limina-migrate --dry-run --yes
 
 :::
 
-Astro 或 Svelte 项目可按需要加入 `**/*.astro` 或 `**/*.svelte`，并让各自的框架配置覆盖相应文件。它们需要不同的检查器依赖。Astro 还需要提前生成类型。依赖位置、受支持版本和前置步骤见[检查器配置](./config/checkers.md#框架前置条件)。`scope.source` 不会单独改变框架检查器自己的文件选择。
+Astro 或 Svelte 项目可按需要加入 `**/*.astro` 或 `**/*.svelte`，并让各自的框架配置覆盖相应文件。它们需要不同的检查器依赖；依赖框架生成类型的项目应在检查前运行对应的同步步骤。依赖位置、受支持版本和前置步骤见[检查器配置](./config/checkers.md#框架前置条件)。`scope.source` 不会单独改变框架检查器自己的文件选择。
 
 ## 看懂检查结果并继续
 

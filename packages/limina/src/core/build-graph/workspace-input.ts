@@ -12,6 +12,15 @@ import {
 } from '../workspace/validated-context';
 import { descriptorStamp } from '../workspace/validated/descriptor-stamp';
 
+function areDescriptorStampsCurrent(
+  stamps: ReadonlyMap<string, string | undefined>,
+): boolean {
+  for (const [file, stamp] of stamps) {
+    if (stamp === undefined || descriptorStamp(file) !== stamp) return false;
+  }
+  return true;
+}
+
 export async function getBuildGraphWorkspace(options: {
   config: ResolvedLiminaInputs;
   workspaceContext?: ValidatedWorkspaceContext;
@@ -23,28 +32,28 @@ export async function getBuildGraphWorkspace(options: {
       rawPackages: await collectRawWorkspacePackages(options.config),
     }));
   const topology = manifestTopology(context);
+  let stamps = context.descriptorStamps;
   observeAnalysisRead({
     key: JSON.stringify(['region-package-scopes', options.config.rootDir]),
     path: options.config.rootDir,
     workspaceTopology: true,
     value: topology,
     read: () => {
-      if (
-        context.descriptorStamps !== undefined &&
-        [...context.descriptorStamps].every(
-          ([file, stamp]) =>
-            stamp !== undefined && descriptorStamp(file) === stamp,
-        )
-      )
+      if (stamps !== undefined && areDescriptorStampsCurrent(stamps))
         return topology;
-      return withoutAnalysisReads(async () =>
-        manifestTopology(
-          await collectValidatedWorkspaceContext({
-            config: options.config,
-            rawPackages: await collectRawWorkspacePackages(options.config),
-          }),
-        ),
-      );
+      return withoutAnalysisReads(async () => {
+        const refreshed = await collectValidatedWorkspaceContext({
+          config: options.config,
+          rawPackages: await collectRawWorkspacePackages(options.config),
+        });
+        const nextTopology = manifestTopology(refreshed);
+        if (
+          nextTopology.length === topology.length &&
+          nextTopology.every((entry, index) => entry === topology[index])
+        )
+          stamps = refreshed.descriptorStamps;
+        return nextTopology;
+      });
     },
   });
   return context;

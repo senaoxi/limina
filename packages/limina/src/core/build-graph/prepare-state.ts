@@ -1,5 +1,6 @@
 import { isBuildCapablePreset } from '#checkers';
 import type { ResolvedCheckerConfig } from '#config/runner';
+import { workflowMode } from '#utils/workflow-mode';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import type { SvelteConsumerView } from './svelte-consumer-view';
@@ -50,7 +51,12 @@ export function createGeneratedGraphPreparationState(
 ): GeneratedGraphPreparationState {
   return {
     purpose,
-    dependencyAnalysis: { complete: true, facts: [], diagnostics: [] },
+    dependencyAnalysis: {
+      complete: true,
+      facts: [],
+      diagnostics: [],
+      ...(workflowMode() === 'active' && { nativeEvidence: [] }),
+    },
     checkerOwnershipPlan,
     checkerCollectionsByName: new Map(),
     checkerEntries: new Map(),

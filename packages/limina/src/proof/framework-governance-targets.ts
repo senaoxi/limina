@@ -4,6 +4,7 @@ import type {
   GeneratedTsconfigGraphResult,
 } from '#core/build-graph/runner';
 import { toRelativePath } from '#utils/path';
+import { isLeafSelfPackage } from '../core/packages/leaf-package-resolution';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { collectFrameworkTargetPreflightFailures } from '../typecheck/framework-target-preflight';
 import {
@@ -13,10 +14,7 @@ import {
 } from '../typecheck/targets';
 import type { ProofFinding } from './findings';
 import { addFrameworkGovernanceFinding } from './framework-governance-common';
-import type {
-  FrameworkFamily,
-  FrameworkGovernanceFactForKind,
-} from './framework-governance-types';
+import type { FrameworkGovernanceFactForKind } from './framework-governance-types';
 
 interface TargetOptions {
   config: ResolvedLiminaConfig;
@@ -24,11 +22,6 @@ interface TargetOptions {
   generatedGraph: GeneratedTsconfigGraphResult;
   workspaceLookup: WorkspaceLookupIndex;
 }
-
-const frameworkCommands = {
-  astro: 'astro',
-  svelte: 'svelte-check',
-} satisfies Record<FrameworkFamily, string>;
 
 const targetReasons = {
   'duplicate-id':
@@ -38,7 +31,7 @@ const targetReasons = {
   missing:
     'each framework-owned config must produce one stable, non-mutating checker target rooted at its leaf package.',
   'preflight-failed':
-    'framework targets must resolve their checker binary, runtime peers, and generated types from the leaf package before proof can accept them as executable.',
+    'framework targets must resolve their checker binary and runtime peers from the leaf package before proof can accept them as executable.',
 } satisfies Record<
   FrameworkGovernanceFactForKind<'framework-target'>['violation'],
   string
@@ -98,6 +91,18 @@ function addTargetFinding(options: {
   });
 }
 
+function getExpectedFrameworkCommand(
+  descriptor: FrameworkCapabilityDescriptor,
+): string {
+  if (descriptor.family === 'svelte') return 'svelte-check';
+  return isLeafSelfPackage({
+    packageName: 'astro',
+    packageRootDir: descriptor.packageRootDir,
+  })
+    ? 'astro-check'
+    : 'astro';
+}
+
 function isTargetHasExpectedShape(
   target: TypecheckTarget,
   descriptor: FrameworkCapabilityDescriptor,
@@ -106,14 +111,15 @@ function isTargetHasExpectedShape(
     '--incremental',
     '--output',
     '--preserveWatchOutput',
+    '--watch',
+    '-w',
   ]);
-  const astroSyncPolicy = {
-    astro: target.args.includes('--noSync'),
-    svelte: true,
-  } satisfies Record<FrameworkFamily, boolean>;
+  const expectedCommand = getExpectedFrameworkCommand(descriptor);
+  const isNonMutating =
+    expectedCommand !== 'astro' || target.args.includes('--noSync');
   return [
     target.checkerFamily === descriptor.family,
-    target.command === frameworkCommands[descriptor.family],
+    target.command === expectedCommand,
     target.configPath ===
       (descriptor.executionConfigPath ?? descriptor.sourceConfigPath),
     target.cwd === descriptor.packageRootDir,
@@ -121,7 +127,7 @@ function isTargetHasExpectedShape(
     target.executionKind === 'typecheck',
     target.sourceConfigPath === descriptor.sourceConfigPath,
     target.args.every((argument) => !forbiddenArguments.has(argument)),
-    astroSyncPolicy[descriptor.family],
+    isNonMutating,
   ].every(Boolean);
 }
 

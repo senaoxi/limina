@@ -1,6 +1,6 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import {
-  isOrdinarySourceTypecheckConfigPath,
+  isOrdinaryTypecheckConfigPath,
   readJsonConfig,
   resolveReferencePath,
 } from '#core/tsconfig/actions';
@@ -30,9 +30,9 @@ type ImplicitReferenceEntriesResult =
   | { entries: unknown[]; kind: 'value' };
 
 interface ReferenceTargetValidationOptions {
-  rootDir: string;
   sourceConfigPath: string;
   targetConfigPath: string;
+  virtualFiles?: ReadonlyMap<string, string>;
 }
 
 type ReferenceTargetValidator = (
@@ -127,14 +127,15 @@ const validateNotSelfReference: ReferenceTargetValidator = (options) =>
     : null;
 
 const validateExistingTarget: ReferenceTargetValidator = (options) =>
-  existsSync(options.targetConfigPath)
+  existsSync(options.targetConfigPath) ||
+  options.virtualFiles?.has(options.targetConfigPath) === true
     ? null
     : 'implicitRefs path must point to an existing ordinary source tsconfig.';
 
 const validateOrdinarySourceTarget: ReferenceTargetValidator = (options) =>
-  isOrdinarySourceTypecheckConfigPath(options.targetConfigPath, options.rootDir)
+  isOrdinaryTypecheckConfigPath(options.targetConfigPath)
     ? null
-    : 'implicitRefs path must point to an ordinary source tsconfig*.json file, not a generated, declaration, build, base, or check config.';
+    : 'implicitRefs path must point to a tsconfig*.json file.';
 
 const targetValidators: readonly ReferenceTargetValidator[] = [
   validateNotSelfReference,
@@ -188,9 +189,9 @@ function createValidatedImplicitReference(options: {
     options.pathValue,
   );
   const problem = findTargetProblem({
-    rootDir: options.context.config.rootDir,
     sourceConfigPath: options.context.sourceConfigPath,
     targetConfigPath,
+    virtualFiles: options.context.config.virtualFiles,
   });
   if (problem !== null) {
     addImplicitReferenceProblem(options.context, {

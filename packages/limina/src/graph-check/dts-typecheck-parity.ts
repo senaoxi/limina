@@ -292,7 +292,7 @@ export function addTypecheckParityProblems(
     projectConfigCache,
   ] = arguments_;
 
-  if (!isDtsProjectConfig(dtsProject.configPath)) return;
+  if (!isDtsProjectConfig(dtsProject.configPath, config.rootDir)) return;
 
   const context: ParityContext = {
     checkerName,

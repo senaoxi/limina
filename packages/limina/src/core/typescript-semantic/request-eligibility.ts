@@ -42,7 +42,7 @@ function isRelativeAmbientCandidate(
 ): boolean {
   return [
     !isExternalModule,
-    ['static', 'export', 'import-equals'].includes(record.kind),
+    ['static', 'export', 'export-type', 'import-equals'].includes(record.kind),
     /^\.\.?\//.test(record.specifier),
   ].every(Boolean);
 }

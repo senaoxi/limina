@@ -19,7 +19,6 @@ export {
   assertCompletedRunSummary,
   getCompletedRunSemanticProblem,
 } from './snapshot/run-semantics';
-export { formatSourceIssueSnapshotInventory } from './snapshot/source-inventory';
 export {
   createCompletedSourceIssueSnapshot,
   createNotRunSourceIssueSnapshot,
@@ -31,6 +30,7 @@ export {
 } from './snapshot/source-io';
 export {
   CHECK_ISSUE_SNAPSHOT_VERSION,
+  LIMINA_CHECK_ITEM_UNITS,
   LIMINA_CHECK_TASK_NAMES,
   SOURCE_ISSUE_SNAPSHOT_VERSION,
   type CanonicalLiminaCheckIssue,
@@ -44,14 +44,17 @@ export {
   type CheckIssueSnapshotStatus,
   type CheckItemStatistics,
   type CheckerTargetCheckItemSnapshot,
+  type ExecutionPhaseItemSnapshot,
   type LiminaCheckIssue,
   type LiminaCheckIssueEvidence,
   type LiminaCheckIssueExternal,
   type LiminaCheckIssueLocation,
   type LiminaCheckIssueSeverity,
+  type LiminaCheckItemUnit,
   type LiminaCheckRunBlockedBy,
   type LiminaCheckRunCheckItemStatus,
   type LiminaCheckRunCheckItemSummary,
+  type LiminaCheckRunPhaseStatus,
   type LiminaCheckRunResult,
   type LiminaCheckRunSummary,
   type LiminaCheckRunTaskKind,

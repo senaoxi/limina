@@ -22,9 +22,10 @@ interface GeneratedReferenceCycleEdge {
 
 function createGeneratedReferenceGraph(
   projects: ProjectInfo[],
+  rootDirectory: string,
 ): Map<string, Set<string>> {
   const dtsProjects = projects.filter((project) =>
-    isDtsProjectConfig(project.configPath),
+    isDtsProjectConfig(project.configPath, rootDirectory),
   );
   const dtsProjectPaths = new Set(
     dtsProjects.map((project) => project.configPath),
@@ -115,7 +116,10 @@ export function addGeneratedReferenceCycleProblems(options: {
   projectCheckerNamesByPath: ReadonlyMap<string, string>;
   projects: ProjectInfo[];
 }): void {
-  const graph = createGeneratedReferenceGraph(options.projects);
+  const graph = createGeneratedReferenceGraph(
+    options.projects,
+    options.config.rootDir,
+  );
 
   options.checks.add(graph.size);
   for (const { members, edges } of collectReferenceCycles(graph)) {

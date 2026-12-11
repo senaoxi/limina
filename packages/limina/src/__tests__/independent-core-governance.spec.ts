@@ -5,7 +5,10 @@ import { expect, it } from 'vitest';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+const observed = observeNativeIssuance();
 const json = (value: unknown) => JSON.stringify(value);
 const options = {
   target: 'ES2022',
@@ -20,9 +23,13 @@ const config = (files: string[]) => json({ compilerOptions: options, files });
 function expectEqual(actual: unknown, expected: unknown): void {
   expect(actual).toEqual(expected);
 }
-it.each([false, true])(
-  'retains independent Vue relations when leaf governance is invalid=%s',
-  async (invalid) => {
+it.each([
+  { invalid: false, subscribed: true },
+  { invalid: true, subscribed: true },
+  { invalid: true, subscribed: false },
+])(
+  'reports independent Vue relations (invalid=$invalid, subscribed=$subscribed)',
+  async ({ invalid, subscribed }) => {
     const f = await createSemanticRepairFixture({
       'package.json': json({
         name: 'review-vue-workspace',
@@ -69,14 +76,18 @@ it.each([false, true])(
           generation: 0,
           rootDir: f.root,
         }),
+        ...(subscribed && { retainCoreRelations: true }),
       });
+      const configuredWorkflow = process.env.LIMINA_WORKFLOW;
       expectEqual(
         analysis.facts.some(
           (v) =>
             v.fromConfigPath === f.path('tsconfig.vue.json') &&
             v.toConfigPath === f.path('tsconfig.b.json'),
         ),
-        true,
+        subscribed ||
+          configuredWorkflow === 'legacy' ||
+          configuredWorkflow === 'shadow',
       );
       expectEqual(analysis.outcome?.execution, 'completed');
       if (invalid)
@@ -138,6 +149,7 @@ it.each(['direct', 'solution', 'same-family'] as const)(
           rootDir: f.root,
           generation: 0,
         }),
+        retainCoreRelations: true,
       });
       const work = analysis.outcome!.core.entries.find(
         (item) =>
@@ -157,9 +169,9 @@ it.each(['direct', 'solution', 'same-family'] as const)(
       expectEqual(analysis.outcome!.core.executionFailureIds, []);
       expectEqual(analysis.outcome!.governance.state, 'violations');
       expectEqual(analysis.outcome!.buildAdmission.state, 'denied');
-      const observations = analysis.nativeEvidence!.map(
-        ({ snapshot }) => snapshot,
-      );
+      const observations = analysis
+        .nativeEvidence!.map(observed)
+        .map(({ snapshot }) => snapshot);
       const badConfig = f.path('bad/tsconfig.json');
       const badSource = observations.filter((snapshot) =>
         snapshot.contexts.some(

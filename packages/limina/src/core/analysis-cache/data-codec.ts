@@ -18,6 +18,43 @@ interface DecodeState {
   values: WeakMap<object, unknown>;
 }
 type Decoder = (node: unknown[], state: DecodeState) => unknown;
+const OBJECT_PROTO_KEYS = new Set(Object.getOwnPropertyNames(Object.prototype));
+
+function decodeObjectNode(node: unknown[], state: DecodeState): unknown {
+  if (node.length !== 2 || !Array.isArray(node[1]))
+    throw new Error('Invalid data entries.');
+  const rawEntries = node[1];
+  if (!state.retain) {
+    const keys = new Set<string>();
+    for (const rawEntry of rawEntries) {
+      const [, child] = requireUniqueEntry(rawEntry, keys);
+      decodeNode(child, state);
+    }
+    return undefined;
+  }
+  const record: Record<string, unknown> = {};
+  for (const entry of rawEntries) {
+    if (!Array.isArray(entry) || entry.length !== 2)
+      throw new Error('Invalid data entry.');
+    const key = entry[0];
+    if (typeof key !== 'string') throw new Error('Invalid data key.');
+    if (Object.hasOwn(record, key)) throw new Error('Duplicate data key.');
+    const value = decodeNode(entry[1], state);
+    if (OBJECT_PROTO_KEYS.has(key)) {
+      Object.defineProperty(record, key, {
+        __proto__: null,
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      } as PropertyDescriptor);
+    } else {
+      record[key] = value;
+    }
+  }
+  return record;
+}
+
 const decoders: Record<string, Decoder> = {
   undefined: (node) => {
     requireArity(node, 1);
@@ -38,10 +75,7 @@ const decoders: Record<string, Decoder> = {
     const entries = decodeSequence(node, state);
     return state.retain ? new Set(entries) : undefined;
   },
-  object: (node, state) => {
-    const entries = decodeEntries(node, state);
-    return state.retain ? Object.fromEntries(entries) : undefined;
-  },
+  object: decodeObjectNode,
   map: (node, state) => {
     const entries = decodeEntries(node, state);
     return state.retain ? new Map(entries) : undefined;
@@ -98,12 +132,47 @@ function requireUniqueEntry(
 }
 function decodeNode(node: unknown, state: DecodeState): unknown {
   if (!Array.isArray(node)) throw new Error('Invalid data node.');
+  const tag = node[0];
+  if (tag === 'string') {
+    if (node.length !== 2 || typeof node[1] !== 'string')
+      throw new Error('Invalid scalar type.');
+    return node[1];
+  }
+  if (tag === 'boolean') {
+    if (node.length !== 2 || typeof node[1] !== 'boolean')
+      throw new Error('Invalid scalar type.');
+    return node[1];
+  }
+  if (tag === 'number') {
+    if (node.length !== 2 || typeof node[1] !== 'number')
+      throw new Error('Invalid scalar type.');
+    if (!Number.isFinite(node[1])) throw new Error('Non-finite data.');
+    return node[1];
+  }
+  if (tag === 'null') {
+    if (node.length !== 1) throw new Error('Invalid data arity.');
+    return null;
+  }
+  if (tag === 'undefined') {
+    if (node.length !== 1) throw new Error('Invalid data arity.');
+    return undefined;
+  }
   const isShared =
     isDecodedRecord(node) && (!state.retain || state.shouldShare);
-  if (isShared && state.values.has(node)) return state.values.get(node);
-  const decode = decoders[String(node[0])];
-  if (decode === undefined) throw new Error('Invalid data tag.');
-  const value = decode(node, state);
+  if (isShared) {
+    const cached = state.values.get(node);
+    if (cached !== undefined || state.values.has(node)) return cached;
+  }
+  let value: unknown;
+  if (tag === 'object') {
+    value = decodeObjectNode(node, state);
+  } else if (tag === 'array') {
+    value = decodeSequence(node, state);
+  } else {
+    const decode = decoders[String(tag)];
+    if (decode === undefined) throw new Error('Invalid data tag.');
+    value = decode(node, state);
+  }
   if (isShared) {
     if (value !== null && typeof value === 'object') ownDecodedRecord(value);
     state.values.set(node, value);
@@ -185,8 +254,12 @@ function encodeContainer(value: unknown, stack: Set<object>): DataNode {
     stack.delete(object);
   }
 }
-export function decodeData(node: unknown, shouldShare = false): unknown {
-  return decodeNode(node, { retain: true, shouldShare, values: new WeakMap() });
+export function decodeData(
+  node: unknown,
+  shouldShare = false,
+  values: WeakMap<object, unknown> = new WeakMap(),
+): unknown {
+  return decodeNode(node, { retain: true, shouldShare, values });
 }
 
 /** Copy the same accepted plain-data grammar without allocating a second

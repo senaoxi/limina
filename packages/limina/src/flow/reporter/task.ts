@@ -3,12 +3,11 @@ import {
   formatReporterFailure,
   redrawInteractiveHistory,
   replaceInteractiveHistoryLine,
+  stopSpinner,
+  syncSpinnerTimer,
+  writeControl,
 } from './rendering';
-import { isSendProcessSnapshot } from './state';
-import {
-  resumeInteractiveRendering,
-  suspendInteractiveRendering,
-} from './suspension';
+import { createRenderSnapshot, isSendProcessSnapshot } from './state';
 import {
   beginTerminalTracking,
   clearInteractiveTaskBlock,
@@ -21,6 +20,31 @@ import type {
   LiminaFlowMessageOptions,
   LiminaFlowTask,
 } from './types';
+
+async function suspendInteractiveRendering(
+  state: FlowReporterState,
+): Promise<void> {
+  if (!state.interactive) return;
+  stopSpinner(state);
+  if (state.processRenderer?.active === true) {
+    await state.processRenderer.suspend();
+    return;
+  }
+  if (state.terminalFrame.lineCount > 0) {
+    writeControl(state, `\r\u{1B}[${state.terminalFrame.lineCount}A\u{1B}[J`);
+  }
+  state.terminalFrame.reset();
+}
+
+function resumeInteractiveRendering(state: FlowReporterState): void {
+  if (!state.interactive) return;
+  if (state.processRenderer?.active === true) {
+    state.processRenderer.resume(createRenderSnapshot(state));
+    return;
+  }
+  syncSpinnerTimer(state);
+  redrawInteractiveHistory(state);
+}
 
 interface FlowTaskState {
   completed: boolean;

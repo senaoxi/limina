@@ -5,14 +5,23 @@ import {
   prepareProducerBuildPlan,
 } from '#core/build-graph/runner';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
+import { workflowMode } from '#utils/workflow-mode';
+import { notifyGraph } from '#utils/workflow-notifications';
 import { currentProfile } from '../application/analysis/observability';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { withProjectEvidence } from './analysis-cache/evidence-scope';
+import {
+  collectionGeneration,
+  forkCollectionGeneration,
+} from './build-graph/collection-generation';
 import type { FrameworkInferenceAmbiguity } from './build-graph/core-collection-run';
 import { observeGraphRequest } from './build-graph/graph-profile';
+import { clearProducerLockedHandoffs } from './build-graph/producer-handoff';
 import type { ProducerBuildReceipt } from './build-graph/producer-receipt';
 import { canExcludeSvelteProjects } from './build-graph/svelte-route-precheck';
 import type {
   GeneratedTsconfigGraphResult,
+  GovernedSourceUnit,
   ObservedCheckerSelection,
   ProducerBuildPlan,
 } from './build-graph/types';
@@ -45,6 +54,7 @@ export class BuildGraphCore {
 
   #graphPromise: Promise<GeneratedTsconfigGraphResult> | undefined;
   #producerPromise: Promise<ProducerBuildPlan> | undefined;
+  #ownershipConsumer: 'complete' | 'producer-build' | undefined;
   #svelteExclusion: Promise<boolean> | undefined;
   #producerReceipt: ProducerBuildReceipt | undefined;
 
@@ -68,7 +78,29 @@ export class BuildGraphCore {
     this.#workspace = options.workspace;
   }
 
+  #forkProjectDependencies(): ProjectDependencyCaches {
+    const dependencies = createProjectDependencyCaches(
+      this.#projectDependencies.analysisCache,
+      this.#projectDependencies.metrics,
+      this.#projectDependencies.subscriptionPlan,
+    );
+    forkCollectionGeneration(this.#projectDependencies, dependencies);
+    return dependencies;
+  }
+
   #prepareGraph(): Promise<GeneratedTsconfigGraphResult> {
+    const shouldReuseOwnership = this.#ownershipConsumer === undefined;
+    if (shouldReuseOwnership) {
+      this.#ownershipConsumer = 'complete';
+      notifyGraph(
+        'buildStart',
+        'complete',
+        collectionGeneration(this.#projectDependencies),
+      );
+    }
+    const dependencies = shouldReuseOwnership
+      ? this.#projectDependencies
+      : this.#forkProjectDependencies();
     const workspacePromise = Promise.all([
       this.#workspace.getValidatedContext(),
       this.#workspace.getPathIndex(),
@@ -76,27 +108,34 @@ export class BuildGraphCore {
     ]);
     const graphPromise = mapPromise(
       workspacePromise,
-      ([workspaceContext, workspacePathIndex, precomputedCheckerSelection]) => {
+      async ([
+        workspaceContext,
+        workspacePathIndex,
+        precomputedCheckerSelection,
+      ]) => {
         const profile = currentProfile();
-        return prepareGeneratedTsconfigGraph(this.#config, {
+        const graph = await prepareGeneratedTsconfigGraph(this.#config, {
           coreAnalysisWork:
-            profile === undefined
+            !shouldReuseOwnership || profile === undefined
               ? undefined
               : this.#ownership.getProfileWork(profile),
-          precomputedCheckerSelection,
+          precomputedCheckerSelection: shouldReuseOwnership
+            ? precomputedCheckerSelection
+            : undefined,
           producerBuildReceipt: this.#producerReceipt,
           artifactNamespace: this.#artifactNamespace,
           importAnalysisContext: this.#imports.context,
-          projectDependencyCaches: this.#projectDependencies,
+          projectDependencyCaches: dependencies,
           projectConfigCache: this.#projectConfigs,
           workspaceContext,
           workspacePathIndex,
         });
+        return { graph, ownership: precomputedCheckerSelection };
       },
     );
     return (async () => {
       try {
-        const graph = await graphPromise;
+        const { graph, ownership } = await graphPromise;
         this.#facts.publishWorkspaceSourceBoundary(
           createWorkspaceSourceBoundaryFromProjects(
             graph.governedSources
@@ -111,36 +150,84 @@ export class BuildGraphCore {
             graph.sourceConfigCoverage,
           ),
         );
-        if (
-          this.#facts.getSubscriptionPlan()?.products.includes('runtime-only')
-        ) {
-          const ownership = await this.getOwnershipProjection();
+        const subscription = this.#facts.getSubscriptionPlan();
+        const prepareRuntime = (unit: GovernedSourceUnit) =>
+          prepareGovernedRuntime({
+            facts: this.#facts,
+            ownership,
+            importAnalysis: this.#imports.context,
+            unit,
+          });
+        if (workflowMode() === 'active') {
+          if (
+            subscription === undefined ||
+            subscription.products.includes('runtime-only')
+          ) {
+            this.#facts.registerGovernedRuntimeLoader((unit) =>
+              graph.governedSources
+                .get(unit.primaryCheckerName)
+                ?.get(unit.configPath) === unit
+                ? prepareRuntime(unit)
+                : undefined,
+            );
+          }
+        } else if (subscription?.products.includes('runtime-only')) {
           for (const units of graph.governedSources.values()) {
             for (const unit of units.values()) {
-              prepareGovernedRuntime({
-                facts: this.#facts,
-                ownership,
-                importAnalysis: this.#imports.context,
-                unit,
-              });
+              prepareRuntime(unit);
             }
           }
         }
         return graph;
       } finally {
-        this.#retainInferenceDiagnostics(this.#projectDependencies);
+        this.#retainInferenceDiagnostics(dependencies);
+        clearProducerLockedHandoffs(dependencies);
       }
     })();
   }
 
   async #prepareProducers(): Promise<ProducerBuildPlan> {
+    const shouldReuseOwnership = this.#ownershipConsumer === undefined;
+    if (shouldReuseOwnership) {
+      this.#ownershipConsumer = 'producer-build';
+      notifyGraph(
+        'buildStart',
+        'producer-build',
+        collectionGeneration(this.#projectDependencies),
+      );
+      const [
+        workspaceContext,
+        workspacePathIndex,
+        precomputedCheckerSelection,
+      ] = await Promise.all([
+        this.#workspace.getValidatedContext(),
+        this.#workspace.getPathIndex(),
+        this.getOwnershipProjection(),
+      ]);
+      const profile = currentProfile();
+      try {
+        return await prepareProducerBuildPlan(this.#config, {
+          coreAnalysisWork:
+            profile === undefined
+              ? undefined
+              : this.#ownership.getProfileWork(profile),
+          precomputedCheckerSelection,
+          artifactNamespace: this.#artifactNamespace,
+          importAnalysisContext: this.#imports.context,
+          projectConfigCache: this.#projectConfigs,
+          projectDependencyCaches: this.#projectDependencies,
+          workspaceContext,
+          workspacePathIndex,
+        });
+      } finally {
+        this.#retainInferenceDiagnostics(this.#projectDependencies);
+      }
+    }
     const [workspaceContext, workspacePathIndex] = await Promise.all([
       this.#workspace.getValidatedContext(),
       this.#workspace.getPathIndex(),
     ]);
-    const dependencies = createProjectDependencyCaches(
-      this.#projectDependencies.analysisCache,
-    );
+    const dependencies = this.#forkProjectDependencies();
     try {
       return await prepareProducerBuildPlan(this.#config, {
         artifactNamespace: this.#artifactNamespace,
@@ -186,7 +273,9 @@ export class BuildGraphCore {
 
   getGraph(): Promise<GeneratedTsconfigGraphResult> {
     const request = this.#requestCoreGraph('complete', this.#graphPromise, () =>
-      this.#prepareGraph(),
+      withProjectEvidence(this.#projectDependencies, () =>
+        this.#prepareGraph(),
+      ),
     );
     return (this.#graphPromise ??= request);
   }
@@ -230,7 +319,10 @@ export class BuildGraphCore {
     const request = this.#requestCoreGraph(
       'producer-build',
       this.#producerPromise,
-      () => this.#prepareProducers(),
+      () =>
+        withProjectEvidence(this.#projectDependencies, () =>
+          this.#prepareProducers(),
+        ),
     );
     return (this.#producerPromise ??= request);
   }

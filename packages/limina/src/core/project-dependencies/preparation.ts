@@ -3,6 +3,7 @@ import type { DeclarationClosure } from '../typescript-semantic/declaration-clos
 import {
   cloneProjectDependencyPreparation,
   getProjectSemanticCacheIdentity,
+  isProjectedNativeRequest,
 } from './cache';
 import type {
   ProjectDependencyPreparation,
@@ -68,6 +69,7 @@ function finishPreparation(options: {
     ),
     ready: options.ready,
   };
+  if (isProjectedNativeRequest(options.base.request)) return preparation;
   options.base.request.caches?.projectDependencyPreparationCache.set(
     options.cacheKey,
     cloneProjectDependencyPreparation(preparation),
@@ -249,6 +251,52 @@ function prepareProjectFile(
     base: options,
     finish: createPreparationFinisher(base),
   });
+}
+
+export function prewarmSvelteProjectFiles(
+  request: ProjectDependencyRequest,
+  fileNames: readonly string[],
+): void {
+  if (
+    request.context.semanticAuthority.family !== 'svelte' ||
+    request.context.svelteSemanticProject === undefined ||
+    request.importAnalysis.prewarmSvelteComponents === undefined
+  ) {
+    return;
+  }
+  const byProject = new Map<
+    NonNullable<ProjectDependencyRequest['context']['svelteSemanticProject']>,
+    string[]
+  >();
+  for (const fileName of fileNames) {
+    if (!fileName.toLowerCase().endsWith('.svelte')) continue;
+    const fileRequest = createFileRequest(request, fileName);
+    const cacheKey = JSON.stringify({
+      fileName: normalizeAbsolutePath(fileName),
+      project: getProjectSemanticCacheIdentity(fileRequest),
+      stage: 'generated-dependency-preparation',
+    });
+    if (
+      fileRequest.caches?.projectDependencyPreparationCache.has(cacheKey) ===
+      true
+    ) {
+      continue;
+    }
+    const project = fileRequest.context.svelteSemanticProject;
+    if (project === undefined) continue;
+    let group = byProject.get(project);
+    if (group === undefined) {
+      group = [];
+      byProject.set(project, group);
+    }
+    group.push(fileName);
+  }
+  for (const [project, files] of byProject) {
+    request.importAnalysis.prewarmSvelteComponents({
+      fileNames: files,
+      project,
+    });
+  }
 }
 
 export function collectProjectDependencyFile(

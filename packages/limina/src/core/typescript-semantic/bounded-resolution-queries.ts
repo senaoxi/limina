@@ -4,7 +4,9 @@ import { analysisHash, nativeContextId } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { effectiveCompilerOptions } from './compiler-options';
 import type { TypeScriptSemanticProject } from './contracts';
+import { nativeSourceTextVersion } from './native-file-identity';
 import type { NativeProgramFrontier } from './native-program-frontier';
+import { retainSourceSpecifier } from './source-file-literals';
 export type CallbackRequest = {
   name: string;
   file: string;
@@ -30,6 +32,12 @@ type BoundedQueryOrigin =
   | { kind: 'library'; libraryFileName: string }
   | { kind: 'compiler' };
 
+const owned = new WeakSet<object>();
+
+export function isBoundedQueryIdentity(value: unknown): boolean {
+  return Array.isArray(value) && owned.has(value);
+}
+
 export class BoundedResolutionQueries {
   readonly #cache: NativeAnalysisCache;
   readonly #contextId: string;
@@ -39,6 +47,10 @@ export class BoundedResolutionQueries {
     Map<ts.ResolvedProjectReference | undefined, string[]>
   >();
   readonly #sources = new WeakMap<ts.SourceFile, string>();
+  readonly #sourceOrigins = new WeakMap<
+    ts.SourceFile,
+    { readonly kind: 'source'; readonly version: string }
+  >();
   readonly #options = new WeakMap<ts.CompilerOptions, string>();
   readonly ids: Set<string> = new Set<string>();
   constructor(cache: NativeAnalysisCache, project: TypeScriptSemanticProject) {
@@ -52,7 +64,7 @@ export class BoundedResolutionQueries {
     if (version === undefined) {
       const inputs = this.#cache.inputs;
       version = analysisHash([
-        analysisHash(source.text),
+        nativeSourceTextVersion(source.text, source),
         inputs.observe(source.fileName, 'content').expectedVersion,
         inputs.observe(source.fileName, 'binding').expectedVersion,
       ]);
@@ -72,9 +84,13 @@ export class BoundedResolutionQueries {
   #origin(request: CallbackRequest): BoundedQueryOrigin {
     if (request.channel === 'library')
       return { kind: 'library', libraryFileName: request.libraryFileName };
-    return request.source === undefined
-      ? { kind: 'compiler' }
-      : { kind: 'source', version: this.#sourceVersion(request.source) };
+    if (request.source === undefined) return { kind: 'compiler' };
+    let origin = this.#sourceOrigins.get(request.source);
+    if (origin === undefined) {
+      origin = { kind: 'source', version: this.#sourceVersion(request.source) };
+      this.#sourceOrigins.set(request.source, origin);
+    }
+    return origin;
   }
   #configPaths(request: CallbackRequest): string[] {
     const byRedirect =
@@ -110,7 +126,7 @@ export class BoundedResolutionQueries {
     const configPaths = this.#configPaths(request);
     const identity = [
       request.channel,
-      request.name,
+      retainSourceSpecifier(request.name, request.source),
       {
         mode: request.mode ?? null,
         effectiveOptions: this.#optionsId(request.effective),
@@ -120,6 +136,7 @@ export class BoundedResolutionQueries {
         configPaths,
       },
     ];
+    owned.add(identity);
     return this.#cache.query({
       contextId: this.#contextId,
       file: normalizeAbsolutePath(request.file),

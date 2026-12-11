@@ -24,12 +24,14 @@ import {
   NativeProgramRequests,
 } from './native-program-requests';
 import { assertNativeObservationInputs } from './native-program-validity';
+import type { ProgramBudget } from './program-budget';
 export function createBoundedProgramClosure(
   options: NativeProgramObservationOptions & {
     observationRootNames: readonly string[];
   },
   compiler: typeof ts,
   frontier: NativeProgramFrontier,
+  budget: ProgramBudget,
 ): {
   program: NativeObservedProgram;
   host: NativeProgramHost;
@@ -55,6 +57,10 @@ export function createBoundedProgramClosure(
     compiler,
     frontier,
     failures: { contextId: context.id, failures },
+    skipBuiltInLibraries: options.profileRole !== 'type-evidence',
+    skipExternalDeclarations:
+      options.profileRole !== 'type-evidence' &&
+      project.declarationContextValidation === undefined,
   });
   let requests: NativeProgramRequests;
   let program: NativeObservedProgram;
@@ -75,6 +81,7 @@ export function createBoundedProgramClosure(
       requests,
       contextId: context.id,
       failures,
+      budget,
       collectSyntaxParents: options.collectSyntaxParents,
       syntaxFiles: options.syntaxFiles,
     });
@@ -135,8 +142,11 @@ export function createBoundedProgramClosure(
     // are actual Compiler inventory targets, not filesystem pre-scan grants.
     for (const { request, resolution } of requests.entries)
       if (request.channel === 'library')
-        loads.grant(resolution.target?.lexicalPath);
-    isRepeat = loads.finishPass(program, revision);
+        loads.grantLibrary(
+          resolution.target?.lexicalPath,
+          resolution.externalLibrary === true,
+        );
+    isRepeat = loads.finishPass(rawProgram, revision);
     assertNativeObservationInputs(options, compiler);
   } while (isRepeat);
   loads.observeTargets(

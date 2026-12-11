@@ -8,7 +8,7 @@ complete Limina Skill score.
 
 The runtime uses the locally installed Codex CLI with its existing ChatGPT
 login and native sandbox. Project execution for grading uses a separate local
-Docker container. The package has no agent-eval, Vercel service or API-key
+Docker container. Evaluation execution has no agent-eval, Vercel service or API-key
 runtime dependency. It does not install a floating Codex version, purchase
 credits, enable automatic reload, or publish artifacts.
 
@@ -25,6 +25,36 @@ pnpm exec eslint packages/evals/src
 These checks do not start model evaluations. The operator commands are
 `prepare`, `preflight`, `smoke`, `run` and `report`. The presence of an
 entry point does not authorize dispatch.
+
+## Export traces to Langfuse
+
+Run the exporter from the controller after attempts have finalized. Set
+`LANGFUSE_BASE_URL` to your Langfuse deployment origin, `LANGFUSE_PROJECT_ID` to
+its project ID, and `LANGFUSE_SECRET_KEY` in your local shell or secret manager.
+The optional `LANGFUSE_TRACING_ENVIRONMENT` defaults to `skill-evals`.
+
+```sh
+pnpm --filter @limina/evals eval:trace --run-directory "$run_directory"
+```
+
+Use an absolute controller run directory. Append `--run-id "$attempt_id"` to
+export a single recorded attempt. The command waits for the OTLP responses and
+prints trace IDs for lookup in Langfuse. A request failure returns a nonzero
+exit status. Earlier batches may already have reached the receiver. The same
+attempt and native event sequence produce the same trace and observation IDs
+on retry.
+
+Each attempt is an agent observation grouped by experiment. Complete native
+captures add generation and tool observations using recorded timing. Generations
+include the frozen model and observed token counts, with cached input counted
+separately. Failed calls omit unknown usage. An attempt with a partial or
+unknown native trace exports its outcome without child observations.
+
+Export is explicit and read-only with respect to evaluation evidence. The
+payload includes task IDs, condition, batch, outcome, timings, model, tool names
+and usage. Prompts, responses, tool arguments and output, error text, file
+paths and account details stay in controller storage. Any prices displayed
+by Langfuse are independent of the controller's budget and settlement records.
 
 ## Formal dispatch
 

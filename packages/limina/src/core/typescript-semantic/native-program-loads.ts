@@ -1,7 +1,10 @@
-import { normalizeAbsolutePath } from '#utils/path';
+import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
+import { readPhysicalFileBinding } from '#utils/physical-file-identity';
 import path from 'node:path';
 import type ts from 'typescript';
+import { observePathRead } from '../analysis-cache/physical-probe';
 import type { ProjectReferenceRedirect } from '../dependency-semantics';
+import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import type { TypeScriptSemanticProject } from './contracts';
 import { nativeFingerprint } from './native-file-identity';
 import type { NativeHostFailures } from './native-host-failures';
@@ -11,6 +14,7 @@ import {
 } from './native-library-api';
 import {
   nativeFailure,
+  NativeObservationError,
   nativeObservationFailureKind,
   observationErrorDetail,
 } from './native-observation-failure';
@@ -32,6 +36,11 @@ export class NativeProgramLoads {
   readonly #grants = new Map<string, string>();
   readonly #candidates = new Set<string>();
   readonly #redirects = new Map<string, NativeReferenceObservation>();
+  readonly #skipBuiltInLibraries: boolean;
+  readonly #skipExternalDeclarations: boolean;
+  readonly #defaultLibraryDirectory: string;
+  readonly #defaultLibraryDirectoryKey: string;
+  #referenceProgram: ts.Program | undefined;
   #revision = 0;
   readonly paths: Map<string, NativePathReceipt> = new Map();
   readonly project: TypeScriptSemanticProject;
@@ -45,6 +54,8 @@ export class NativeProgramLoads {
     compiler: typeof ts;
     frontier: NativeProgramFrontier;
     failures: NativeHostFailures;
+    skipBuiltInLibraries?: boolean;
+    skipExternalDeclarations?: boolean;
   }) {
     const { project, observationRootNames, compiler, frontier, failures } =
       input;
@@ -52,12 +63,20 @@ export class NativeProgramLoads {
     this.compiler = compiler;
     this.frontier = frontier;
     this.failures = failures;
+    this.#skipBuiltInLibraries = input.skipBuiltInLibraries === true;
+    this.#skipExternalDeclarations = input.skipExternalDeclarations === true;
+    this.#defaultLibraryDirectory = normalizeAbsolutePath(
+      path.dirname(compiler.getDefaultLibFilePath(project.options)),
+    );
+    this.#defaultLibraryDirectoryKey = frontier.fileKey(
+      this.#defaultLibraryDirectory,
+    );
     for (const root of observationRootNames)
       this.#grants.set(frontier.fileKey(root), root);
     if (observationRootNames.length === 0 || project.options.noLib) return;
     const libraries = project.options.lib;
     if (libraries === undefined) {
-      this.grant(compiler.getDefaultLibFilePath(project.options));
+      this.grantLibrary(compiler.getDefaultLibFilePath(project.options));
     } else if (
       Array.isArray(libraries) &&
       libraries.length > 0 &&
@@ -68,7 +87,7 @@ export class NativeProgramLoads {
       const builtIn = new Set(nativeLibraryFileNames(compiler));
       const directory = this.defaultLibraryDirectory();
       for (const file of libraries)
-        if (builtIn.has(file)) this.grant(path.join(directory, file));
+        if (builtIn.has(file)) this.grantLibrary(path.join(directory, file));
     }
   }
 
@@ -80,8 +99,56 @@ export class NativeProgramLoads {
   }
 
   private defaultLibraryDirectory(): string {
-    return path.dirname(
-      this.compiler.getDefaultLibFilePath(this.project.options),
+    return this.#defaultLibraryDirectory;
+  }
+
+  private isSkippedBuiltInLibrary(
+    file: string,
+    isExternalLibrary?: boolean,
+  ): boolean {
+    if (
+      isExternalLibrary === true ||
+      !this.#skipBuiltInLibraries ||
+      this.project.options.libReplacement === true
+    )
+      return false;
+    const target = normalizeAbsolutePath(file);
+    if (
+      this.frontier.fileKey(path.dirname(target)) !==
+        this.#defaultLibraryDirectoryKey ||
+      !/^lib\.[^/]+\.d\.ts$/u.test(path.basename(target))
+    )
+      return false;
+    // Always consult Source Config Coverage before exempting a bundled library.
+    const attempt = this.frontier.inspect(target);
+    return (
+      !this.frontier.isProjectRoot(attempt.file.lexicalPath) &&
+      attempt.coverage.members.length === 0 &&
+      attempt.coverage.completeness === 'complete'
+    );
+  }
+
+  private isSkippedExternalDeclaration(file: string): boolean {
+    if (!this.#skipExternalDeclarations) return false;
+    const target = normalizeAbsolutePath(file);
+    if (!isDeclarationFile(target) || !isInsideNodeModules(target))
+      return false;
+    // Always consult Source Config Coverage and physical identity before
+    // skipping an external declaration: symlinked workspace packages and
+    // in-repo unmanaged declarations whose realpath leaves node_modules remain
+    // expanded, and any governed declaration still hits the coverage frontier.
+    const attempt = this.frontier.inspect(target);
+    if (
+      this.frontier.isProjectRoot(attempt.file.lexicalPath) ||
+      attempt.coverage.members.length > 0 ||
+      attempt.coverage.completeness !== 'complete'
+    )
+      return false;
+    const binding = observePathRead(target, 'file-binding', () =>
+      readPhysicalFileBinding(target),
+    );
+    return (
+      binding.state === 'verified' && isInsideNodeModules(binding.canonicalPath)
     );
   }
 
@@ -90,7 +157,11 @@ export class NativeProgramLoads {
     const candidate = normalizeAbsolutePath(file);
     this.#candidates.add(candidate);
     const observation = this.#redirects.get(candidate);
-    return selectionRedirect(observation);
+    if (observation !== undefined || this.#referenceProgram === undefined)
+      return selectionRedirect(observation);
+    const observed = this.observeRedirect(this.#referenceProgram, candidate);
+    this.#redirects.set(candidate, observed);
+    return selectionRedirect(observed);
   }
 
   private hasLateGrant(program: ts.Program, previousRevision: number): boolean {
@@ -102,16 +173,23 @@ export class NativeProgramLoads {
     );
   }
   private completeRedirects(program: ts.Program): boolean {
-    let hasChange = false;
+    let hasPendingReferences = false;
     // Rebind to the current pass, including already known candidates. The map
     // used to grant a load must agree with the Program we eventually publish.
     for (const candidate of this.#candidates) {
       const previous = this.#redirects.get(candidate);
       const current = this.observeRedirect(program, candidate);
-      if (hasChangedReference(previous, current)) hasChange = true;
+      if (previous === undefined) {
+        hasPendingReferences = true;
+      } else if (nativeFingerprint(previous) !== nativeFingerprint(current)) {
+        throw new NativeObservationError(
+          'input-drift',
+          `Compiler reference observation changed during bounded collection: ${candidate}`,
+        );
+      }
       this.#redirects.set(candidate, current);
     }
-    return hasChange;
+    return hasPendingReferences;
   }
 
   private observeRedirect(
@@ -146,6 +224,14 @@ export class NativeProgramLoads {
     );
   }
 
+  private grantAdmitted(file: string | undefined): void {
+    if (file === undefined) return;
+    const target = normalizeAbsolutePath(file);
+    if (!this.canGrant(target)) return;
+    this.#grants.set(this.frontier.fileKey(target), target);
+    this.#revision++;
+  }
+
   get references(): ReadonlyMap<string, NativeReferenceObservation> {
     return this.#redirects;
   }
@@ -173,15 +259,21 @@ export class NativeProgramLoads {
   }
 
   grant(file: string | undefined): void {
-    if (file === undefined) return;
-    const target = normalizeAbsolutePath(file);
-    if (!this.canGrant(target)) return;
-    this.#grants.set(this.frontier.fileKey(target), target);
-    this.#revision++;
+    if (file === undefined || this.isSkippedExternalDeclaration(file)) return;
+    this.grantAdmitted(file);
+  }
+
+  grantLibrary(file: string | undefined, isExternalLibrary?: boolean): void {
+    if (
+      file === undefined ||
+      this.isSkippedBuiltInLibrary(file, isExternalLibrary)
+    )
+      return;
+    this.grantAdmitted(file);
   }
 
   resolved(file: string | undefined): void {
-    if (file === undefined) return;
+    if (file === undefined || this.isSkippedExternalDeclaration(file)) return;
     const redirect = this.redirect(file);
     this.grantRedirect(file, redirect);
   }
@@ -206,7 +298,7 @@ export class NativeProgramLoads {
           name: reference.fileName,
           target,
         });
-        this.grant(target);
+        this.grantLibrary(target);
       }
     }
     for (const reference of source.referencedFiles) {
@@ -234,9 +326,16 @@ export class NativeProgramLoads {
   }
 
   finishPass(program: ts.Program, previousRevision: number): boolean {
-    const hasMapChange = this.completeRedirects(program);
+    this.#referenceProgram = undefined;
+    const hasPendingReferences = this.completeRedirects(program);
     this.frontier.identities.assertStable();
-    return hasMapChange || this.hasLateGrant(program, previousRevision);
+    const shouldRepeat =
+      hasPendingReferences || this.hasLateGrant(program, previousRevision);
+    // The completed Program has the full reference map, even for targets this
+    // pass could not load. The next pass can query it while granting inputs.
+    if (shouldRepeat && hasProjectReferences(this.project))
+      this.#referenceProgram = program;
+    return shouldRepeat;
   }
 }
 
@@ -256,13 +355,4 @@ function selectionRedirect(
   observation: NativeReferenceObservation | undefined,
 ): ProjectReferenceRedirect | undefined | null {
   return observation?.state === 'observed' ? observation.redirect : null;
-}
-function hasChangedReference(
-  previous: NativeReferenceObservation | undefined,
-  current: NativeReferenceObservation,
-): boolean {
-  return (
-    previous === undefined ||
-    nativeFingerprint(previous) !== nativeFingerprint(current)
-  );
 }

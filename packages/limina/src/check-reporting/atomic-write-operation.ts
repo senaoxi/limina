@@ -1,5 +1,6 @@
 import { syncFileHandle } from '#utils/sync-file-handle';
 import { randomUUID } from 'node:crypto';
+import { renameSync } from 'node:fs';
 import { open, rm } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import path from 'pathe';
@@ -19,6 +20,7 @@ export type AtomicFileHandle = Pick<
 
 export interface AtomicWriteOptions {
   appendNewline?: boolean;
+  assertCurrent?: () => void;
   createTempPath?: (attempt: number) => string;
   observePayloadWrite?: (result: {
     bytes?: number;
@@ -29,6 +31,8 @@ export interface AtomicWriteOptions {
   rename?: (from: string, to: string) => Promise<void>;
   retryDelaysMs?: readonly number[];
   serialize?: (value: unknown) => string;
+  writePayload?: (handle: AtomicFileHandle) => Promise<void>;
+  verifyTemporary?: (temporaryPath: string) => void;
   tempCreateAttempts?: number;
 }
 
@@ -214,12 +218,17 @@ async function writeAndCloseTemporaryFile(
   state: AtomicWriteState,
 ): Promise<void> {
   const handle = requireHandle(context, state);
-  const content = serializeValue(context);
-  const payload =
-    context.options.appendNewline === false ? content : `${content}\n`;
-  const observe = context.options.observePayloadWrite;
-  if (observe === undefined) await handle.writeFile(payload, 'utf8');
-  else await writeObservedPayload(handle, payload, observe);
+  const { writePayload, observePayloadWrite } = context.options;
+  if (writePayload === undefined) {
+    const content = serializeValue(context);
+    const payload =
+      context.options.appendNewline === false ? content : `${content}\n`;
+    if (observePayloadWrite === undefined)
+      await handle.writeFile(payload, 'utf8');
+    else await writeObservedPayload(handle, payload, observePayloadWrite);
+  } else {
+    await writePayload(handle);
+  }
   await syncFileHandle(handle);
   await handle.close();
   state.handle = undefined;
@@ -242,9 +251,17 @@ async function replaceTemporaryFile(
   state: AtomicWriteState,
 ): Promise<void> {
   const temporaryPath = requireTemporaryPath(context, state);
+  const { assertCurrent, rename } = context.options;
   await replaceFileWithRetry(temporaryPath, context.targetPath, {
     beforeAttempt: () => assertReplacementPathsSafe(context, temporaryPath),
-    replace: context.options.rename,
+    replace:
+      assertCurrent === undefined
+        ? rename
+        : async (source, target) => {
+            assertCurrent();
+            if (rename === undefined) renameSync(source, target);
+            else await rename(source, target);
+          },
     retryDelaysMs: context.options.retryDelaysMs,
   });
 }
@@ -311,6 +328,7 @@ export async function performAtomicJsonWrite(
     await ensureArtifactParentDirectory(context.namespace, context.targetPath);
     Object.assign(state, await createTemporaryFile(context));
     await writeAndCloseTemporaryFile(context, state);
+    context.options.verifyTemporary?.(requireTemporaryPath(context, state));
     await replaceTemporaryFile(context, state);
   } catch (error) {
     await cleanupAtomicWrite(context, state);

@@ -5,7 +5,7 @@ import type {
 import {
   collectReferencePathInfosFromConfigObject,
   isLiminaSolutionConfig,
-  isOrdinarySourceTypecheckConfigPath,
+  isOrdinaryTypecheckConfigPath,
   type JsonObject,
   readJsonConfig,
   validateUserMaintainedLiminaTsconfigMetadata,
@@ -160,11 +160,11 @@ function registerSourceConfig(options: ConfigVisit): string {
 
 function isCollectibleReference(
   referencePath: string,
-  rootDirectory: string,
+  virtualFiles?: ReadonlyMap<string, string>,
 ): boolean {
   return (
-    existsSync(referencePath) &&
-    isOrdinarySourceTypecheckConfigPath(referencePath, rootDirectory)
+    (existsSync(referencePath) || virtualFiles?.has(referencePath) === true) &&
+    isOrdinaryTypecheckConfigPath(referencePath)
   );
 }
 
@@ -203,7 +203,7 @@ function collectSolutionReference(options: {
   if (
     !isCollectibleReference(
       options.referencePath,
-      options.context.config.rootDir,
+      options.context.config.virtualFiles,
     )
   ) {
     const { collection, config, onInvalidReference, problems } =

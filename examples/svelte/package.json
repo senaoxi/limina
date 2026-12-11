@@ -1,0 +1,21 @@
+{
+  "name": "@limina/example-svelte",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "@limina/example-shared": "workspace:*",
+    "svelte": "catalog:frameworks"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "catalog:frameworks",
+    "@types/node": "catalog:dev",
+    "svelte-check": "catalog:frameworks",
+    "svelte2tsx": "catalog:dev",
+    "typescript": "catalog:dev",
+    "vite": "catalog:dev"
+  }
+}

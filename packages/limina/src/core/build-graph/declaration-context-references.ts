@@ -69,6 +69,9 @@ function addPolicyReference(
     resolvedFilePath: decision.file.lexicalPath,
   };
   project.references.add(provider.dtsConfigPath);
+  (project.selectedDeclarationReferences ??= new Set()).add(
+    provider.dtsConfigPath,
+  );
   context.dependencyEdgesByKey.set(
     nativeFingerprint(['declaration-context', edge]),
     edge,

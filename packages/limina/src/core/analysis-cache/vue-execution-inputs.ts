@@ -1,6 +1,7 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import type { AnalysisRead } from '#utils/analysis-input';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
+import { pathBindingHash } from '#utils/path-binding';
 import ts from 'typescript';
 import { observedCompilerSystem } from '../typescript-semantic/observed-resolution-host';
 import {
@@ -12,6 +13,7 @@ import { EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { analysisHash } from './identity';
 import { inputStat, isRegularFile, readInput } from './input-state';
 import type { AnalysisInputs } from './inputs';
+import { readMissingChildVersion } from './negative-probe';
 import type { VueInputTrace } from './vue-inputs';
 
 const scopes = new WeakMap<VueProjectSemanticIdentity, EpochInputs>();
@@ -63,6 +65,12 @@ export function vueExecutionInputs(
     throw new Error('Vue execution input observations are unavailable.');
   return inputs;
 }
+
+export function peekVueExecutionInputs(
+  identity: VueProjectSemanticIdentity | undefined,
+): EpochInputs | undefined {
+  return identity === undefined ? undefined : scopes.get(identity);
+}
 export function retainVueExecutionInputs(
   source: VueProjectSemanticIdentity,
   reused: VueProjectSemanticIdentity,
@@ -81,13 +89,6 @@ export function appendVueExecutionInputs(
   else if (existing !== observed) existing.append(observed);
 }
 
-export function retainVueExecutionInputScope(
-  identity: VueProjectSemanticIdentity,
-  inputs: EpochInputs,
-): void {
-  scopes.set(identity, inputs);
-}
-
 /** Purposes keep separate semantic identities but execution must watch all
  * reads made on behalf of the same source configuration. */
 export function shareVueExecutionInputs(
@@ -101,6 +102,13 @@ function dependencyRead(
   input: AnalysisInput,
   inputs: AnalysisInputs,
 ): Pick<AnalysisRead, 'read' | 'value' | 'descriptor'> {
+  if (input.kind === 'missing-child') {
+    return {
+      descriptor: { kind: 'missing-child', path: input.path },
+      value: input.version,
+      read: () => readMissingChildVersion(input.path),
+    };
+  }
   if (input.kind === 'directory')
     return structuralRead(input, () => ts.sys.directoryExists(input.path));
   if (input.kind === 'directories')
@@ -124,7 +132,10 @@ function dependencyRead(
   const read = () => readInput({ path, kind, metrics }).version;
   return {
     value: version,
-    read: kind === 'content' ? readStampedContent(input, inputs, read) : read,
+    read:
+      kind === 'content' || kind === 'bytes'
+        ? readStampedContent(input, inputs, read)
+        : read,
   };
 }
 
@@ -133,7 +144,12 @@ function readStampedContent(
   inputs: AnalysisInputs,
   read: () => string,
 ): () => string {
-  let stamp = input.contentStamp;
+  let stamp =
+    input.contentStamp ??
+    inputs.sourceStamp(
+      input.path,
+      input.kind === 'bytes' ? 'bytes' : 'content',
+    );
   return () => {
     const before = configFileStamp(input.path);
     if (before !== undefined && before === stamp) {
@@ -178,11 +194,26 @@ export function bindVueExecutionInputs(
   const scope = currentScope(identity);
   replay.runBindings(() => {
     for (const dependency of dependencies) {
-      scope.bind(dependencyObservation(inputs, dependency), replay);
       const input = inputs.records[dependency.inputId];
+      if (input?.version !== dependency.expectedVersion)
+        throw new Error('Vue execution input receipt is unbound.');
+      if (input.kind === 'directory' || input.kind === 'directories') {
+        scope.bindStructural(
+          {
+            key: dependency.inputId,
+            path: input.path,
+            descriptor: { kind: input.kind, path: input.path },
+            version: input.version,
+          },
+          replay,
+        );
+        continue;
+      }
+      scope.bind(dependencyObservation(inputs, dependency), replay);
       if (input.kind !== 'content') continue;
       const binding = inputs.observe(input.path, 'binding');
-      scope.bind(dependencyObservation(inputs, binding), replay);
+      if (pathBindingHash(input.path, analysisHash) !== binding.expectedVersion)
+        throw new AnalysisInputDriftError(input.path);
     }
   });
 }

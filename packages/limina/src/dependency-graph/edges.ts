@@ -15,6 +15,7 @@ import {
   getWorkspaceConsumptionFailure,
   type WorkspaceConsumption,
 } from '../core/project-dependencies/workspace-consumption';
+import type { DependencyGraphEvidenceBinding } from './evidence-binding';
 import {
   addEdge,
   createPackageNodeId,
@@ -350,10 +351,11 @@ function collectDependencyGraphDependencies(
   }
 }
 
-export function collectDependencyGraphEdges(
+export async function collectDependencyGraphEdges(
   context: DependencyGraphCollectionContext,
-): void {
-  for (const collection of context.projectDependencies) {
+  binding?: DependencyGraphEvidenceBinding,
+): Promise<void> {
+  for await (const collection of context.projectDependencies) {
     if (typeof collection === 'string') {
       context.problems.push(collection);
       continue;
@@ -361,6 +363,7 @@ export function collectDependencyGraphEdges(
     collectDependencyGraphFailures(context, collection.failures);
     collectDependencyGraphObservations(context, collection.observations);
     collectDependencyGraphDependencies(context, collection.dependencies);
+    if (context.problems.length === 0) binding?.observe(collection);
   }
 }
 

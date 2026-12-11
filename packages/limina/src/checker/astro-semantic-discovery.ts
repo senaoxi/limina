@@ -174,6 +174,9 @@ function resolveOwnedPackageManifest(options: {
   packageName: string;
 }): string {
   const ownerManifest = getOwnerManifest(options);
+  if (ownerManifest.name === options.packageName) {
+    return normalizeAbsolutePath(options.ownerManifestPath);
+  }
   if (!isDeclaresDependency(ownerManifest, options.packageName)) {
     throw createMissingPackageError({
       ...options,
@@ -202,6 +205,49 @@ function resolveLeafManifest(
   );
   if (manifest === undefined) readManifest(manifestPath);
   return manifestPath;
+}
+
+function resolveLanguageServerTransformPaths(options: {
+  languageServer: string;
+  languageServerRoot: string;
+}): Pick<AstroSemanticToolchainPaths, 'astro2tsx' | 'compiler'> {
+  const languageServerManifest = readManifest(options.languageServer);
+  const hasAstro2TsxDependency = isDeclaresDependency(
+    languageServerManifest,
+    '@astrojs/astro2tsx',
+  );
+  const hasCompilerDependency = isDeclaresDependency(
+    languageServerManifest,
+    '@astrojs/compiler',
+  );
+  if (!hasAstro2TsxDependency && !hasCompilerDependency) {
+    throw createMissingPackageError({
+      ownerManifest: languageServerManifest,
+      ownerManifestPath: options.languageServer,
+      ownerScope: options.languageServerRoot,
+      packageName: '@astrojs/astro2tsx',
+      reason:
+        'neither @astrojs/astro2tsx nor @astrojs/compiler is declared by the owner scope; workspace-root fallback is not permitted.',
+    });
+  }
+  return {
+    ...(hasAstro2TsxDependency && {
+      astro2tsx: resolveOwnedPackageManifest({
+        ownerManifestPath: options.languageServer,
+        ownerManifest: languageServerManifest,
+        ownerScope: options.languageServerRoot,
+        packageName: '@astrojs/astro2tsx',
+      }),
+    }),
+    ...(hasCompilerDependency && {
+      compiler: resolveOwnedPackageManifest({
+        ownerManifestPath: options.languageServer,
+        ownerManifest: languageServerManifest,
+        ownerScope: options.languageServerRoot,
+        packageName: '@astrojs/compiler',
+      }),
+    }),
+  };
 }
 
 export function resolveAstroSemanticToolchainPaths(
@@ -239,10 +285,9 @@ export function resolveAstroSemanticToolchainPaths(
     packageName: 'typescript',
   });
   const languageServerRoot = path.dirname(languageServer);
-  const compiler = resolveOwnedPackageManifest({
-    ownerManifestPath: languageServer,
-    ownerScope: languageServerRoot,
-    packageName: '@astrojs/compiler',
+  const transformPaths = resolveLanguageServerTransformPaths({
+    languageServer,
+    languageServerRoot,
   });
   const languageCore = resolveOwnedPackageManifest({
     ownerManifestPath: languageServer,
@@ -271,8 +316,8 @@ export function resolveAstroSemanticToolchainPaths(
   });
   return {
     astro,
+    ...transformPaths,
     check,
-    compiler,
     languageCore,
     languageServer,
     kitTypeScript,
@@ -289,8 +334,13 @@ export function readAstroSemanticVersionTuple(
 ): AstroSemanticVersionTuple & { kitTypeScript: string } {
   return {
     astro: readVersion(paths.astro),
+    ...(paths.astro2tsx !== undefined && {
+      astro2tsx: readVersion(paths.astro2tsx),
+    }),
     check: readVersion(paths.check),
-    compiler: readVersion(paths.compiler),
+    ...(paths.compiler !== undefined && {
+      compiler: readVersion(paths.compiler),
+    }),
     languageCore: readVersion(paths.languageCore),
     languageServer: readVersion(paths.languageServer),
     kitTypeScript: readVersion(paths.kitTypeScript),

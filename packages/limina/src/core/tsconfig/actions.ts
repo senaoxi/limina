@@ -1,3 +1,6 @@
+import { compareCodeUnits } from '#utils/collections';
+import { toRelativePath } from '#utils/path';
+
 export type * from './action-types';
 export {
   collectGraphProjectRoutes,
@@ -7,10 +10,21 @@ export {
 export { collectCheckerRouteSnapshot } from './checker-route-snapshot';
 export * from './config-paths';
 export { collectGraphProjectRouteFromRoot } from './graph-route-traversal';
-export { formatReferences } from './reference-format';
 export * from './reference-paths';
 export * from './solution-role';
 export {
   collectSourceGraphProjectExtensions,
   projectSourceGraphProjectExtensions,
 } from './source-extension-projection';
+
+export function formatReferences(
+  rootDirectory: string,
+  references: Set<string>,
+): string {
+  return references.size === 0
+    ? '(none)'
+    : [...references]
+        .sort(compareCodeUnits)
+        .map((value) => toRelativePath(rootDirectory, value))
+        .join(', ');
+}

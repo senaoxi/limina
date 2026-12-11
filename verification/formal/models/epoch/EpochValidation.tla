@@ -16,7 +16,7 @@ ReplaceEpoch == /\ ~replaced
                 /\ UNCHANGED <<phase,captured,accepted>>
 FinishValidation == /\ phase="validating-inputs"
                     /\ phase'=IF RecheckAfterValidation /\ captured#epoch THEN "rejected" ELSE "completed"
-                    /\ accepted'=captured
+                    /\ accepted'=IF phase'="completed" THEN captured ELSE accepted
                     /\ UNCHANGED <<epoch,captured,replaced>>
 Stay == phase \in {"completed","rejected"} /\ UNCHANGED vars
 Next == Begin \/ IdentityCheck \/ ReplaceEpoch \/ FinishValidation \/ Stay

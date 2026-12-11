@@ -3,6 +3,7 @@ import type { ExecutionAdmission } from '../admission/execution-admission';
 import type { ProducerPreparation } from '../admission/execution-prerequisites';
 import { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import {
+  type MeasuredPhaseInterval,
   resolveTypecheckRunner,
   runCheckerTargetProcess,
   startCheckerTargetAdmission,
@@ -12,6 +13,7 @@ import type { executeCheckerBuildTargets } from './build-execution';
 
 export async function executeAuthorizedBuild(
   options: Parameters<typeof executeCheckerBuildTargets>[0] & {
+    onAdmissionInterval?: (interval: MeasuredPhaseInterval) => void;
     preparation?: ProducerPreparation;
     progress?: TaskProgressReporter;
   },
@@ -28,55 +30,60 @@ export async function executeAuthorizedBuild(
       workspaceContext: await options.preflight.ensureWorkspaceValidated(),
     });
   let isLaunchedProcess = false;
-  let finishAdmission = startCheckerTargetAdmission(options.progress);
+  let finishAdmission = startCheckerTargetAdmission(
+    options.progress,
+    options.onAdmissionInterval,
+  );
   try {
     let initial: Awaited<ReturnType<typeof prepare>>;
-    return await admission.withManagedWrites(
-      target,
-      async () => {
-        // Only the initial proof is handed off. A refreshed graph needs a new
-        // baseline, and layer/target checks still re-prove the live outputs.
-        initial =
-          options.preparation?.graph === admission.graph
-            ? options.preparation.coordinator
-            : await prepare();
-        return new Set(initial.projectedOutputPaths(target));
-      },
-      async (recordWrites, releaseAtLaunch) => {
-        const mutation = await admission.withAuthorizedTarget(
-          target,
-          'mutation',
-          async (permit) => {
-            await initial.beforeLayerRun([target], async () => {
-              await admission.assertPermit(permit, target, 'mutation');
+    return await admission.withReadOnlyValidation(() =>
+      admission.withManagedWrites(
+        target,
+        async () => {
+          // Only the initial proof is handed off. A refreshed graph needs a new
+          // baseline, and layer/target checks still re-prove the live outputs.
+          initial =
+            options.preparation?.graph === admission.graph
+              ? options.preparation.coordinator
+              : await prepare();
+          return new Set(initial.projectedOutputPaths(target));
+        },
+        async (recordWrites, releaseAtLaunch) => {
+          const mutation = await admission.withAuthorizedTarget(
+            target,
+            'mutation',
+            async (permit) => {
+              await initial.beforeLayerRun([target], async () => {
+                await admission.assertPermit(permit, target, 'mutation');
+                recordWrites();
+              });
+              await initial.beforeTargetRun(target);
+            },
+          );
+          if (mutation.state === 'refused') return mutation.rejection;
+          const launched = await admission.withAuthorizedTarget(
+            target,
+            'launch',
+            async (permit) => {
+              await admission.assertPermit(permit, target, 'launch');
+              isLaunchedProcess = true;
               recordWrites();
-            });
-            await initial.beforeTargetRun(target);
-          },
-        );
-        if (mutation.state === 'refused') return mutation.rejection;
-        const launched = await admission.withAuthorizedTarget(
-          target,
-          'launch',
-          async (permit) => {
-            await admission.assertPermit(permit, target, 'launch');
-            isLaunchedProcess = true;
-            recordWrites();
-            if (options.watch === true) releaseAtLaunch();
-            const admissionTiming = finishAdmission;
-            finishAdmission = undefined;
-            return runCheckerTargetProcess({
-              finishAdmission: admissionTiming,
-              progress: options.progress,
-              runner: resolveTypecheckRunner(options.runnerOptions),
-              target,
-            });
-          },
-        );
-        return launched.state === 'refused'
-          ? launched.rejection
-          : launched.value;
-      },
+              if (options.watch === true) releaseAtLaunch();
+              const admissionTiming = finishAdmission;
+              finishAdmission = undefined;
+              return runCheckerTargetProcess({
+                finishAdmission: admissionTiming,
+                progress: options.progress,
+                runner: resolveTypecheckRunner(options.runnerOptions),
+                target,
+              });
+            },
+          );
+          return launched.state === 'refused'
+            ? launched.rejection
+            : launched.value;
+        },
+      ),
     );
   } catch (error) {
     assertNotLaunched(isLaunchedProcess, error);

@@ -12,7 +12,9 @@ export interface RunInitOptions {
 
 export interface RunInitResult {
   buildCommand: string;
+  checkCommand: string;
   installCommand?: string;
+  migrationPreviewCommand: string;
   packageManager?: SupportedPackageManager;
   installRequired: boolean;
   removedPaths: string[];
@@ -43,6 +45,7 @@ export interface InitFileStepResult {
 
 export interface LiminaPackageMetadata {
   typescriptRange: string;
+  version?: string;
   versionRange: string;
 }
 

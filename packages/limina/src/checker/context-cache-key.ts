@@ -1,8 +1,11 @@
 import type { CheckerPreset } from '#config/runner';
 import { compareCodeUnits, uniqueValues } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
-import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
+import {
+  hashVirtualFiles,
+  readVirtualFileDigest,
+} from '../domain/artifacts/virtual-files';
 import { normalizeExtensions } from './extensions';
 import type { CheckerProjectParseContext } from './types';
 
@@ -20,30 +23,15 @@ export function resolveContextCheckerPresets(
     : ['tsc'];
 }
 
-function getVirtualConfigContent(options: {
-  configPath: string;
-  virtualFiles?: ReadonlyMap<string, string>;
-}): string | undefined {
-  return options.virtualFiles === undefined
-    ? undefined
-    : options.virtualFiles.get(normalizeAbsolutePath(options.configPath));
-}
-
 function createVirtualFilesIdentity(
   virtualFiles: ReadonlyMap<string, string> | undefined,
 ): string | undefined {
-  if (virtualFiles === undefined) return undefined;
-  const hash = createHash('sha256');
-  const sortedFiles = [...virtualFiles].sort(([left], [right]) =>
-    compareCodeUnits(left, right),
-  );
-  for (const [filePath, content] of sortedFiles) {
-    hash.update(normalizeAbsolutePath(filePath));
-    hash.update('\0');
-    hash.update(content);
-    hash.update('\0');
-  }
-  return hash.digest('hex');
+  return virtualFiles === undefined
+    ? undefined
+    : hashVirtualFiles(
+        virtualFiles,
+        virtualFiles.keys().toArray().sort(compareCodeUnits),
+      );
 }
 
 function getConfigIdentity(options: {
@@ -70,17 +58,22 @@ export function createParsedProjectConfigCacheKey(options: {
   virtualFiles?: ReadonlyMap<string, string>;
   vueSemanticIdentity?: CheckerProjectParseContext['vueSemanticIdentity'];
 }): string {
-  const virtualContent = getVirtualConfigContent(options);
-  const identity = getConfigIdentity({
-    configPath: options.configPath,
-    virtualContent,
-  });
+  const configPath = normalizeAbsolutePath(options.configPath);
+  const configDigest = readVirtualFileDigest(options.virtualFiles, configPath);
+  const identity =
+    configDigest === undefined
+      ? getConfigIdentity({
+          configPath: options.configPath,
+          virtualContent: options.virtualFiles?.get(configPath),
+        })
+      : undefined;
   return JSON.stringify({
     allowNoInputDiagnostics: options.allowNoInputDiagnostics,
     checkerPresets: options.checkerPresets,
-    configPath: normalizeAbsolutePath(options.configPath),
-    configSize: identity.size,
-    configTime: identity.time,
+    configPath,
+    configSize: identity?.size,
+    configTime: identity?.time,
+    configDigest,
     extensions: normalizeExtensions(options.extensions),
     generation: options.generation,
     projectRootDir: normalizeAbsolutePath(options.projectRootDir),

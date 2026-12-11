@@ -132,7 +132,9 @@ function notifyChild(
 Main-owned direct execution, measured through owned process-tree cleanup.
 */
 export function spawnAndMeasure(
-  spec: CheckerHostSpawnSpec,
+  spec: Omit<CheckerHostSpawnSpec, 'stdio'> & {
+    stdio: CheckerHostSpawnSpec['stdio'] | 'pipe';
+  },
   options: {
     onChild?: (child: ChildProcess) => void;
     signal?: AbortSignal;
@@ -168,6 +170,8 @@ export function spawnAndMeasure(
     });
 
     const releaseOwnership = ownChildProcessTree(child);
+    if (spec.stdio === 'pipe')
+      child.once('exit', () => terminateChildProcessTree(child));
     notifyChild(options.onChild, child);
 
     const handleAbort = (): void => {

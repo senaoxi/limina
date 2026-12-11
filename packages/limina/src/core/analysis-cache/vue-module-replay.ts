@@ -30,6 +30,7 @@ export class VueModuleReplay {
   readonly #fileKey: (file: string) => string;
   readonly #owners = new Map<string, string[] | null>();
   readonly #options = new WeakMap<ts.CompilerOptions, string>();
+  readonly #decoded = new WeakMap<VueModuleRecord, ModuleResult>();
   readonly records: Record<string, VueModuleRecord>;
 
   constructor(options: {
@@ -109,33 +110,46 @@ export class VueModuleReplay {
       });
       return undefined;
     }
-    const result = decodeVueModuleResult(record.result);
-    if (result === undefined) {
-      recordCacheMiss('vue-resolution', 'vue-resolution-payload-invalid', {
-        file,
-      });
-      return undefined;
+    let decoded = this.#decoded.get(record);
+    if (decoded === undefined) {
+      decoded = decodeVueModuleResult(record.result);
+      if (decoded === undefined) {
+        recordCacheMiss('vue-resolution', 'vue-resolution-payload-invalid', {
+          file,
+        });
+        return undefined;
+      }
+      this.#decoded.set(record, decoded);
     }
-    const owners = this.#targetOwners(result);
-    if (owners === null || record.targetOwners === null) {
-      recordCacheMiss(
-        'vue-resolution',
-        'vue-resolution-target-ownership-unknown',
-        { file },
-      );
-      return undefined;
-    }
-    if (
-      owners.length !== record.targetOwners.length ||
-      owners[0] !== record.targetOwners[0]
-    ) {
-      this.#cache.increment('vueModuleOwnerMisses');
-      recordCacheMiss(
-        'vue-resolution',
-        'vue-resolution-target-ownership-changed',
-        { file },
-      );
-      return undefined;
+    const result: ModuleResult = {
+      ...decoded,
+      resolvedModule:
+        decoded.resolvedModule === undefined
+          ? undefined
+          : { ...decoded.resolvedModule },
+    };
+    if (current === undefined) {
+      const owners = this.#targetOwners(result);
+      if (owners === null || record.targetOwners === null) {
+        recordCacheMiss(
+          'vue-resolution',
+          'vue-resolution-target-ownership-unknown',
+          { file },
+        );
+        return undefined;
+      }
+      if (
+        owners.length !== record.targetOwners.length ||
+        owners[0] !== record.targetOwners[0]
+      ) {
+        this.#cache.increment('vueModuleOwnerMisses');
+        recordCacheMiss(
+          'vue-resolution',
+          'vue-resolution-target-ownership-changed',
+          { file },
+        );
+        return undefined;
+      }
     }
     this.#cache.increment('vueModuleResolutionHits');
     recordCacheHit(
@@ -147,7 +161,10 @@ export class VueModuleReplay {
     );
     if (record === this.#previous?.moduleResolutions[id])
       this.#restored.add(result);
-    if (current !== undefined) return result;
+    if (current !== undefined) {
+      this.#trace.retainResolution(record.dependencies, record.members);
+      return result;
+    }
     this.#trace.retainResolution(record.dependencies, record.members);
     bindVueExecutionInputs(
       this.#identity,
@@ -218,14 +235,14 @@ export class VueModuleReplay {
         isSeeded = true;
       }
       const optionsId = this.#optionsId(options);
+      const tsModule = this.#identity.toolchain.tsModule;
       return literals.map((literal) => {
+        const mode = tsModule.getModeForUsageLocation(source, literal, options);
         const id = analysisHash([
           file,
-          source.impliedNodeFormat,
-          literal.pos,
-          literal.end,
+          source.impliedNodeFormat ?? null,
+          mode ?? null,
           literal.text,
-          literal.parent?.kind,
           optionsId,
         ]);
         return this.#query({

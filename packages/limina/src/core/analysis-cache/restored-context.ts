@@ -1,4 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
+import { clonePlainValue } from '#utils/values';
 import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import type { ImportRecord } from '../import-analysis/records';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
@@ -12,6 +13,8 @@ import type { ImporterRecord, NativeContextRecord } from './contracts';
 import { retainContextExecutionInputs } from './execution-inputs';
 import type { NativeAnalysisCache } from './native-cache';
 import { occurrenceKey } from './semantic-state';
+
+const EMPTY_RECORDS: readonly ImportRecord[] = Object.freeze([]);
 
 const qualifiedRestorations =
   new WeakSet<TypeScriptSemanticDependencyContext>();
@@ -43,11 +46,13 @@ export function restoredDependencyContext(
   context: NativeContextRecord,
   importers: Record<string, ImporterRecord>,
   cache: NativeAnalysisCache,
+  options?: { readonly skipExecutionInputs?: boolean },
 ): TypeScriptSemanticDependencyContext {
   const facts = storedContextFacts(identity, context, importers, (file) =>
     cache.readFileDependencyFacts(file),
   );
-  restoreExecutionInputs(context, facts.nativeEvidence, cache);
+  if (options?.skipExecutionInputs !== true)
+    restoreExecutionInputs(context, facts.nativeEvidence, cache);
   if (context.complete) retainQualifiedNativeContext(facts);
   return facts;
 }
@@ -99,6 +104,24 @@ export function storedContextFacts(
       );
     return restoredFact(fact, record, restoredIdentity);
   };
+  const findFactFor = (
+    record: ImportRecord,
+  ): NativeDependencyFact | undefined => {
+    const exact = importerFor(record.filePath)?.facts[occurrenceKey(record)];
+    if (exact !== undefined) {
+      return restoredFact(exact, record, restoredIdentity);
+    }
+    const index = spanIndexFor(record.filePath);
+    let found: NativeDependencyFact | undefined;
+    for (const spanKey of nativeOccurrenceSpanKeys(record)) {
+      const matched = index.get(spanKey);
+      if (matched !== undefined) {
+        found = restoredFact(matched.fact, matched.record, restoredIdentity);
+        break;
+      }
+    }
+    return found;
+  };
   return {
     identity: restoredIdentity,
     nativeEvidence: evidence,
@@ -110,34 +133,29 @@ export function storedContextFacts(
       getFileDependencyFacts: (file: string) =>
         readFileDependencyFacts(normalizeAbsolutePath(file)),
     }),
-    getTypeEnvironmentEntries: () => structuredClone(context.typeEntries),
+    getTypeEnvironmentEntries: () => clonePlainValue(context.typeEntries),
+    readTypeEnvironmentEntries: () => context.typeEntries,
     getContributionFileNames: () => Object.keys(context.sources),
     hasSourceFile: (file) =>
       Object.hasOwn(context.sources, normalizeAbsolutePath(file)),
     getNativeFileRequests: (file) =>
-      (importerFor(file)?.occurrences ?? []).map((record) =>
+      (importerFor(file)?.occurrences ?? EMPTY_RECORDS).map((record) =>
         nativeFileRequest(record, factFor(record)),
       ),
     getImportRecords: (file) =>
-      structuredClone(importerFor(file)?.occurrences ?? []),
-    getDependencyFact: (record) => structuredClone(factFor(record)),
+      clonePlainValue(importerFor(file)?.occurrences ?? []),
+    readImportRecords: (file) =>
+      importerFor(file)?.occurrences ?? EMPTY_RECORDS,
+    getDependencyFact: (record) => clonePlainValue(factFor(record)),
+    readDependencyFact: (record) => factFor(record),
     findDependencyFact: (record) => {
-      const exact = importerFor(record.filePath)?.facts[occurrenceKey(record)];
-      if (exact !== undefined) {
-        return structuredClone(restoredFact(exact, record, restoredIdentity));
-      }
-      const index = spanIndexFor(record.filePath);
-      const matched = nativeOccurrenceSpanKeys(record)
-        .map((spanKey) => index.get(spanKey))
-        .find((entry) => entry !== undefined);
-      return matched === undefined
-        ? undefined
-        : structuredClone(
-            restoredFact(matched.fact, matched.record, restoredIdentity),
-          );
+      const matched = findFactFor(record);
+      return matched === undefined ? undefined : clonePlainValue(matched);
     },
+    findReadonlyDependencyFact: (record) => findFactFor(record),
     resolveImportRecord: (record) =>
-      structuredClone(factFor(record).resolution),
+      clonePlainValue(factFor(record).resolution),
+    readImportResolution: (record) => factFor(record).resolution,
   };
 }
 
@@ -185,9 +203,15 @@ function restoreExecutionInputs(
   const inputs = cache.epoch.selectRecords(context.native.discovery);
   if (inputs === undefined)
     throw new Error('Restored execution evidence is no longer current.');
-  retainContextExecutionInputs(evidence, context.project.configPath, inputs, {
-    cache,
-    ids: context.queryIds,
-    environment: context.environment.dependencies,
-  });
+  retainContextExecutionInputs(
+    evidence,
+    context.project.configPath,
+    inputs,
+    {
+      cache,
+      ids: context.queryIds,
+      environment: context.environment.dependencies,
+    },
+    context.native.stagedOutput?.files,
+  );
 }

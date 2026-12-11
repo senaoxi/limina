@@ -1,3 +1,7 @@
+import {
+  hasActivePathBindingReplay,
+  PathBindingReplay,
+} from '#utils/path-binding';
 import type ts from 'typescript';
 import type {
   NativeFileIdentity,
@@ -10,6 +14,7 @@ import { effectiveCompilerOptions } from '../typescript-semantic/compiler-option
 import {
   nativeFingerprint,
   observeNativeFileIdentity,
+  withNativeFingerprintRecords,
 } from '../typescript-semantic/native-file-identity';
 import { isNodeModulesPath } from '../workspace/lookup/shared';
 
@@ -90,43 +95,49 @@ export class SourceConfigDiscovery {
   }
 
   snapshot(): SourceConfigCoverageIndex {
-    const sources = [...this.#visits].filter(
-      ([, visit]) => visit.role !== 'solution',
-    );
-    const scope = nativeFingerprint(this.#entries);
-    const positions = new Map<string, number[]>();
-    const observed = sources.map(([configId, visit]) => {
-      const declarations: number[] = [];
-      positions.set(configId, declarations);
-      return enumeration(configId, visit, 'discovery', declarations);
-    });
-    const version = nativeFingerprint([
-      this.#version,
-      this.#entries,
-      [...this.#visits],
-      observed,
-    ]);
-    const configurations = observed.map((config) =>
-      rebindEnumeration(config, version),
-    );
-    const index = freezeNativeData<SourceConfigCoverageIndex>({
-      universe: {
-        id: scope,
-        revision: nativeFingerprint([version, configurations]),
-        inputVersion: version,
-        selectionEvidenceId: nativeFingerprint([
-          'entry-selection-and-solution-traversal',
+    const build = (): SourceConfigCoverageIndex =>
+      withNativeFingerprintRecords(() => {
+        const sources = [...this.#visits].filter(
+          ([, visit]) => visit.role !== 'solution',
+        );
+        const scope = nativeFingerprint(this.#entries);
+        const positions = new Map<string, number[]>();
+        const observed = sources.map(([configId, visit]) => {
+          const declarations: number[] = [];
+          positions.set(configId, declarations);
+          return enumeration(configId, visit, 'discovery', declarations);
+        });
+        const version = nativeFingerprint([
+          this.#version,
           this.#entries,
-        ]),
-        scopeFingerprint: scope,
-        sourceConfigIds: sources.map(([config]) => config),
-        discovery: this.#closed ? 'closed' : 'open',
-      },
-      inputVersion: version,
-      configurations,
-    });
-    declarationPositions.set(index, positions);
-    return index;
+          [...this.#visits],
+          observed,
+        ]);
+        const configurations = observed.map((config) =>
+          rebindEnumeration(config, version),
+        );
+        const index = freezeNativeData<SourceConfigCoverageIndex>({
+          universe: {
+            id: scope,
+            revision: nativeFingerprint([version, configurations]),
+            inputVersion: version,
+            selectionEvidenceId: nativeFingerprint([
+              'entry-selection-and-solution-traversal',
+              this.#entries,
+            ]),
+            scopeFingerprint: scope,
+            sourceConfigIds: sources.map(([config]) => config),
+            discovery: this.#closed ? 'closed' : 'open',
+          },
+          inputVersion: version,
+          configurations,
+        });
+        declarationPositions.set(index, positions);
+        return index;
+      });
+    return hasActivePathBindingReplay(true)
+      ? build()
+      : new PathBindingReplay({ reuseLeafBindings: true }).run(build);
   }
 }
 

@@ -5,7 +5,7 @@ import {
 } from '#utils/module-specifier';
 import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import path from 'pathe';
-import { nativeReferenceTarget } from './native-reference-target';
+import { qualifiedNativeDependencyTarget } from '../typescript-semantic/native-fact-qualification';
 import { isCurrentLockedSupplement } from './pending-supplemental-assessment';
 import { getDtsProjectsForSourcePath } from './project-indexes';
 import { formatReferenceBoundaryProblem } from './reference-boundary';
@@ -17,6 +17,21 @@ import type {
 import { isLocalPathOutsideActivatedRegions } from './source-projects';
 
 const FRAMEWORK_SOURCE_EXTENSIONS = ['.astro', '.svelte', '.vue'];
+
+function nativeReferenceTarget(
+  options: ReferenceImportOptions,
+): ReferenceTarget | null | undefined {
+  const evidence = options.projectDependency.nativeFact?.nativeEvidence;
+  if (evidence === undefined) return undefined;
+  const targetSourceConfigPath = qualifiedNativeDependencyTarget(evidence);
+  return targetSourceConfigPath === null
+    ? null
+    : {
+        targetSourceConfigPath,
+        resolvedFilePath: options.projectDependency.resolvedFilePath,
+        providerSourceFilePaths: [options.projectDependency.resolvedFilePath],
+      };
+}
 
 function isFrameworkSourceDependency(
   dependency: ReferenceImportOptions['projectDependency'],

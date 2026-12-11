@@ -25,6 +25,7 @@ interface SemanticContextProject {
   packageRootDir: string;
   references: readonly ts.ProjectReference[];
   resolverConfigPath: string;
+  sourceConfigPath?: string;
   svelteSemanticProject?: SvelteSemanticProject;
   vueSemanticIdentity?: ProjectSemanticContext['vueSemanticIdentity'];
   workspaceSourceBoundary: WorkspaceSourceBoundary;
@@ -52,6 +53,10 @@ function createContext(options: {
       options.project.resolverConfigPath,
     ),
     semanticAuthority: { ...options.authority },
+    sourceConfigPath:
+      options.project.sourceConfigPath === undefined
+        ? undefined
+        : normalizeAbsolutePath(options.project.sourceConfigPath),
     svelteSemanticProject: options.project.svelteSemanticProject,
     vueSemanticIdentity: options.project.vueSemanticIdentity,
     workspaceSourceBoundary: options.project.workspaceSourceBoundary,
@@ -71,7 +76,11 @@ function packageRootsForFiles(
 }
 
 function getSourceAnalysisGeneration(project: SourceProject): number {
-  return project.context.vueSemanticIdentity?.generation ?? 0;
+  return (
+    project.context.vueSemanticIdentity?.generation ??
+    project.analysisGeneration ??
+    0
+  );
 }
 
 function getSourceAstroProject(
@@ -112,6 +121,7 @@ export function createAutoProjectSemanticContext(options: {
       packageRootDir: options.project.packageRootDir,
       references: options.project.references,
       resolverConfigPath: options.project.configPath,
+      sourceConfigPath: options.project.configPath,
       svelteSemanticProject:
         options.authority.family === 'svelte'
           ? createSvelteSourceProject({
@@ -151,6 +161,7 @@ export function createSourceProjectSemanticContext(options: {
       references:
         execution?.references ?? options.project.sourceConfigReferences,
       resolverConfigPath: execution?.configPath ?? options.project.configPath,
+      sourceConfigPath: options.project.configPath,
       svelteSemanticProject: getSourceSvelteProject(options.source),
       vueSemanticIdentity: options.project.context.vueSemanticIdentity,
       workspaceSourceBoundary: options.workspaceSourceBoundary,
@@ -184,6 +195,7 @@ export function createParsedProjectSemanticContext(options: {
       resolverConfigPath:
         options.project.executionConfigPath ??
         options.project.resolverConfigPath,
+      sourceConfigPath: options.project.resolverConfigPath,
       svelteSemanticProject: options.project.svelteSemanticProject,
       vueSemanticIdentity: options.project.vueSemanticIdentity,
       workspaceSourceBoundary: options.workspaceSourceBoundary,

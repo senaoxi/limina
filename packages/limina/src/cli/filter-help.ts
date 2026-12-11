@@ -18,6 +18,7 @@ import {
   readArgvOptionValue,
   readGlobalFlagsFromArgv,
 } from './argv';
+import { isUnavailableAttemptQuery } from './issue-query';
 import { locateCheckIssueWorkspace } from './workspace-locator';
 
 type Snapshot = Awaited<ReturnType<typeof readCheckIssueSnapshot>>;
@@ -88,16 +89,6 @@ async function readRequestedSnapshot(
     invocationId,
   );
   return { snapshot: toCheckIssueSnapshot(invocation) };
-}
-
-function isUnavailableAttemptQuery(
-  query: CheckAttemptQueryResult | undefined,
-): query is Extract<CheckAttemptQueryResult, { snapshot: null }> {
-  return (
-    query !== undefined &&
-    query.state !== 'completed' &&
-    query.state !== 'legacy'
-  );
 }
 
 function printRuleHelp(): void {

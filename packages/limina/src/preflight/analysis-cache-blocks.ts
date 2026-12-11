@@ -1,17 +1,33 @@
-import { lstatSync, readFileSync } from 'node:fs';
+import { reserveEvidenceBytes } from '#utils/evidence-budget';
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  type Stats,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { readdir, rmdir, unlink } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
-import { writeJsonAtomically } from '../check-reporting/atomic-writer';
-import type { AnalysisSnapshot } from '../core/analysis-cache/contracts';
+import { readExactly } from '../core/analysis-cache/evidence-spool-io';
 import { analysisHash } from '../core/analysis-cache/identity';
+import type { SnapshotPublication } from '../core/analysis-cache/snapshot-records';
 import {
   ANALYSIS_STORAGE,
   analysisBlockDigest,
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
-  encodeAnalysisBlocks,
+  captureProjectBlocks,
 } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathLexicallyContained,
@@ -19,6 +35,7 @@ import {
 } from '../domain/artifacts/namespace';
 import {
   assertArtifactPathStatsSafe,
+  assertProjectedCanonicalContainment,
   getRelativeSegments,
 } from '../domain/artifacts/namespace-safety-shared';
 import {
@@ -27,32 +44,129 @@ import {
   snapshotWriteObserver,
 } from './profile-metrics';
 
+function inspectFile(
+  namespace: LiminaArtifactNamespace,
+  file: string,
+  shouldRequireFile: boolean,
+): Stats | undefined {
+  const target = assertProjectedCanonicalContainment(namespace, file);
+  let cursor = namespace.rootDir;
+  let stats;
+  for (const segment of ['', ...getRelativeSegments(namespace, target)]) {
+    cursor = path.join(cursor, segment);
+    const role = cursor === target ? 'target-file' : 'parent-directory';
+    stats = lstatSync(cursor, { throwIfNoEntry: shouldRequireFile });
+    if (stats === undefined) return undefined;
+    assertArtifactPathStatsSafe(cursor, stats, new Set([role]));
+  }
+  return stats;
+}
+
+function writeImmutableBlock(
+  namespace: LiminaArtifactNamespace,
+  file: string,
+  bytes: Buffer,
+): void {
+  inspectFile(namespace, file, false);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const temporary = path.join(path.dirname(file), `.${randomUUID()}.tmp`);
+  inspectFile(namespace, temporary, false);
+  const descriptor = openSync(temporary, 'wx');
+  let identity: Stats | undefined;
+  const isOwnedTemporary = (): boolean => {
+    const current = inspectFile(namespace, temporary, false);
+    return (
+      current !== undefined &&
+      current.dev === identity?.dev &&
+      current.ino === identity.ino
+    );
+  };
+  try {
+    try {
+      identity = fstatSync(descriptor);
+      const observe = snapshotWriteObserver('write-block');
+      const start = performance.now();
+      writeFileSync(descriptor, bytes);
+      observe?.({
+        bytes: bytes.length,
+        durationMs: performance.now() - start,
+      });
+      fsyncSync(descriptor);
+    } finally {
+      closeSync(descriptor);
+    }
+    inspectFile(namespace, file, false);
+    if (!isOwnedTemporary())
+      throw new Error('Analysis block temporary changed.');
+    renameSync(temporary, file);
+  } catch (error) {
+    if (isOwnedTemporary()) unlinkSync(temporary);
+    throw error;
+  }
+}
+
+function readBoundedFile(file: string, expected: Stats): Buffer {
+  const descriptor = openSync(
+    file,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = fstatSync(descriptor);
+    if (
+      !opened.isFile() ||
+      opened.ino !== expected.ino ||
+      opened.dev !== expected.dev ||
+      opened.size !== expected.size
+    )
+      throw new Error('Analysis file changed before reading.');
+    const bytes = Buffer.allocUnsafe(expected.size);
+    readExactly(descriptor, bytes);
+    if (fstatSync(descriptor).size !== bytes.length)
+      throw new Error('Analysis file changed while reading.');
+    return bytes;
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
 export function readAnalysisCacheFile(
   namespace: LiminaArtifactNamespace,
   file: string,
   operation: SnapshotReadOperation,
+  expectedBytes?: number,
 ): Buffer {
-  assertArtifactPathLexicallyContained(namespace, file);
-  let cursor = namespace.rootDir;
-  for (const segment of ['', ...getRelativeSegments(namespace, file)]) {
-    cursor = path.join(cursor, segment);
-    const role = cursor === file ? 'target-file' : 'parent-directory';
-    assertArtifactPathStatsSafe(cursor, lstatSync(cursor), new Set([role]));
-  }
+  const stats = inspectFile(namespace, file, true)!;
+  const { size } = stats;
+  if (
+    expectedBytes !== undefined &&
+    expectedBytes !== size &&
+    workflowMode() === 'active'
+  )
+    throw new Error('Analysis block length changed.');
   const profile = currentProfile();
-  if (profile === undefined) return readFileSync(file);
-  const start = performance.now();
+  const start = profile && performance.now();
+  const reservation =
+    workflowMode() === 'active'
+      ? reserveEvidenceBytes('buffer', size)
+      : undefined;
   let bytes: Buffer | undefined;
   try {
-    bytes = readFileSync(file);
+    bytes =
+      reservation === undefined
+        ? readFileSync(file)
+        : readBoundedFile(file, stats);
     return bytes;
   } finally {
-    recordSnapshotIo(
-      profile,
-      operation,
-      performance.now() - start,
-      bytes?.length,
-    );
+    reservation?.release();
+    if (profile && start !== undefined)
+      recordSnapshotIo(
+        profile,
+        operation,
+        performance.now() - start,
+        bytes?.length,
+      );
   }
 }
 
@@ -61,6 +175,22 @@ export interface AnalysisCacheGcReport {
   readonly retainedBytes: number;
   readonly reclaimedBytes: number;
   readonly reclaimedBlocks: number;
+}
+
+export class CacheStorageWriteError extends Error {
+  override readonly name = 'CacheStorageWriteError';
+  readonly code: string;
+
+  constructor(cause: Error & { code: string }) {
+    super(cause.message, { cause });
+    this.code = cause.code;
+  }
+}
+
+function isErrnoError(error: unknown): error is Error & { code: string } {
+  return (
+    error instanceof Error && 'code' in error && typeof error.code === 'string'
+  );
 }
 
 export const DEFAULT_ANALYSIS_CACHE_GC_GRACE_MS: number = 10 * 60 * 1000;
@@ -75,11 +205,13 @@ export class AnalysisCacheBlocks {
 
   #path(block: AnalysisBlockReference): string {
     const owner = block.scope === null ? 'shared' : analysisHash(block.scope);
+    const suffix =
+      block.kind === 'ledger' ? '.liminainfo' : `.${block.kind}.liminainfo`;
     return path.join(
       this.#directory,
       'scopes',
       owner,
-      `${block.digest}.liminainfo`,
+      `${block.digest}${suffix}`,
     );
   }
   #hasContent(block: AnalysisBlockReference): boolean {
@@ -97,39 +229,94 @@ export class AnalysisCacheBlocks {
     block: AnalysisBlockReference,
     operation: 'read-block' | 'check-block',
   ): Buffer {
-    return readAnalysisCacheFile(this.#namespace, this.#path(block), operation);
+    return readAnalysisCacheFile(
+      this.#namespace,
+      this.#path(block),
+      operation,
+      block.bytes,
+    );
   }
-  async write(
-    snapshot: AnalysisSnapshot,
-  ): Promise<{ index: AnalysisSnapshotIndex; writtenBytes: number }> {
+  async write(snapshot: SnapshotPublication): Promise<{
+    index: AnalysisSnapshotIndex;
+    writtenBytes: number;
+    writtenPaths: readonly string[];
+  }> {
     const header = structuredClone(snapshot.header);
     const configModules = structuredClone(snapshot.configModules);
-    const blocks: AnalysisBlockReference[] = [];
-    const observePayloadWrite = snapshotWriteObserver('write-block');
     let writtenBytes = 0;
-    for (const block of encodeAnalysisBlocks(snapshot)) {
-      if (!this.#hasContent(block.reference)) {
-        await writeJsonAtomically(
-          this.#namespace,
-          this.#path(block.reference),
-          null,
-          {
-            observePayloadWrite,
-            serialize: () => block.text.trimEnd(),
-          },
-        );
-        writtenBytes += block.reference.bytes;
-      }
-      blocks.push(block.reference);
-    }
-    return {
-      index: {
+    const writtenPaths: string[] = [];
+    const proposal =
+      workflowMode() === 'shadow'
+        ? {
+            header: structuredClone(header),
+            configModules: structuredClone(configModules),
+            storage: {
+              version: ANALYSIS_STORAGE,
+              blocks: [] as AnalysisBlockReference[],
+            },
+          }
+        : undefined;
+    try {
+      const blocks = captureProjectBlocks(snapshot, ({ reference, bytes }) => {
+        if (proposal !== undefined) {
+          proposal.storage.blocks.push({
+            scope: reference.scope,
+            kind: reference.kind,
+            digest: analysisBlockDigest(bytes),
+            bytes: bytes.length,
+          });
+        }
+        if (!this.#hasContent(reference)) {
+          const targetPath = this.#path(reference);
+          const reservation =
+            workflowMode() === 'active'
+              ? reserveEvidenceBytes('buffer', 2 * reference.bytes)
+              : undefined;
+          try {
+            try {
+              writeImmutableBlock(this.#namespace, targetPath, bytes);
+            } catch (error) {
+              if (isErrnoError(error)) throw new CacheStorageWriteError(error);
+              throw error;
+            }
+            writtenPaths.push(targetPath);
+            writtenBytes += reference.bytes;
+          } finally {
+            reservation?.release();
+          }
+        }
+        return reference;
+      });
+      const index: AnalysisSnapshotIndex = {
         header,
         configModules,
         storage: { version: ANALYSIS_STORAGE, blocks },
-      },
-      writtenBytes,
-    };
+      };
+      if (proposal !== undefined) {
+        const ledgerReference = proposal.storage.blocks.pop();
+        if (ledgerReference !== undefined)
+          proposal.storage.blocks.unshift(ledgerReference);
+        shadowComparison(
+          'generation-index',
+          JSON.stringify(index) === JSON.stringify(proposal),
+        );
+      }
+      return { index, writtenBytes, writtenPaths };
+    } catch (error) {
+      this.rollbackWrittenBlocks(writtenPaths);
+      throw error;
+    }
+  }
+
+  rollbackWrittenBlocks(paths: readonly string[]): void {
+    for (const filePath of paths) {
+      try {
+        assertArtifactPathLexicallyContained(this.#namespace, filePath);
+        unlinkSync(filePath);
+      } catch {
+        // Best-effort rollback of blocks created solely by this uncommitted attempt.
+      }
+    }
   }
 
   async sweepUnreachable(

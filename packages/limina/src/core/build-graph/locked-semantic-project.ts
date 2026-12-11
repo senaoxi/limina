@@ -1,11 +1,12 @@
 import {
   type CheckerProjectConfigCache,
   type CheckerProjectParseContext,
+  isBuildCapablePreset,
   isNativeTypeScriptProjectInput,
   parseCheckerProjectConfigForContext,
   type ParsedCheckerProjectConfig,
 } from '#checkers';
-import type { ResolvedLiminaInputs } from '#config/runner';
+import type { CheckerName, ResolvedLiminaInputs } from '#config/runner';
 import { uniqueCodeUnitSortedStrings } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import { currentProfile } from '../../application/analysis/observability';
@@ -18,8 +19,19 @@ import type {
   SourceConfigCandidate,
 } from './auto-checker-types';
 import type { LockedSemanticAuthority } from './checker-ownership-types';
-import { getScopedParseContext } from './explicit-checker-project-helpers';
 import { bindVueSourceConfig } from './framework-source-authority';
+
+function getScopedParseContext(
+  checkerName: CheckerName,
+): CheckerProjectParseContext {
+  if (isBuildCapablePreset(checkerName)) {
+    return { checkerPresets: [checkerName], extensions: [] };
+  }
+  return {
+    checkerPresets: ['tsc'],
+    extensions: [checkerName === 'astro' ? '.astro' : '.svelte'],
+  };
+}
 
 export interface FrozenSemanticProject {
   readonly authority: LockedSemanticAuthority;

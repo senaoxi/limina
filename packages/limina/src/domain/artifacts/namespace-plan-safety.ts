@@ -1,4 +1,5 @@
 import { compareCodeUnits } from '#utils/collections';
+import { isNormalizedPosixAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import type {
   ArtifactSafetyMetricsRecorder,
@@ -16,15 +17,29 @@ import {
   lstatIfPresent,
 } from './namespace-safety-shared';
 
+const isWindows = process.platform === 'win32';
+
+interface PlanNodeEntry {
+  readonly depth: number;
+  readonly roles: Set<ArtifactPathSafetyRole>;
+}
+
 function addRole(
-  nodes: Map<string, Set<ArtifactPathSafetyRole>>,
+  nodes: Map<string, PlanNodeEntry>,
   targetPath: string,
   role: ArtifactPathSafetyRole,
+  depth: number,
+  isNormalized: boolean,
 ): void {
-  const normalizedTarget = normalizeArtifactAbsolutePath(targetPath);
-  const roles = nodes.get(normalizedTarget) ?? new Set();
-  roles.add(role);
-  nodes.set(normalizedTarget, roles);
+  const normalizedTarget = isNormalized
+    ? targetPath
+    : normalizeArtifactAbsolutePath(targetPath);
+  let entry = nodes.get(normalizedTarget);
+  if (entry === undefined) {
+    entry = { depth, roles: new Set() };
+    nodes.set(normalizedTarget, entry);
+  }
+  entry.roles.add(role);
 }
 
 function getSegmentRole(
@@ -35,68 +50,70 @@ function getSegmentRole(
 }
 
 function addTargetNodes(options: {
+  isPosixRoot: boolean;
   namespace: LiminaArtifactNamespace;
-  nodes: Map<string, Set<ArtifactPathSafetyRole>>;
+  nodes: Map<string, PlanNodeEntry>;
   targetPath: string;
 }): void {
   const normalizedTarget = assertProjectedCanonicalContainment(
     options.namespace,
     options.targetPath,
   );
-  addRole(options.nodes, options.namespace.rootDir, 'parent-directory');
+  addRole(
+    options.nodes,
+    options.namespace.rootDir,
+    'parent-directory',
+    0,
+    options.isPosixRoot,
+  );
   const segments = getRelativeSegments(options.namespace, normalizedTarget);
   let cursor = options.namespace.rootDir;
 
-  for (const [index, segment] of segments.entries()) {
-    cursor = path.join(cursor, segment);
-    addRole(options.nodes, cursor, getSegmentRole(index, segments.length));
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index]!;
+    cursor = options.isPosixRoot
+      ? cursor === '/'
+        ? `/${segment}`
+        : `${cursor}/${segment}`
+      : path.join(cursor, segment);
+    addRole(
+      options.nodes,
+      cursor,
+      getSegmentRole(index, segments.length),
+      index + 1,
+      options.isPosixRoot,
+    );
   }
 
   if (segments.length === 0) {
-    addRole(options.nodes, normalizedTarget, 'target-file');
+    addRole(options.nodes, normalizedTarget, 'target-file', 0, true);
   }
 }
 
 function collectPlanNodes(
   namespace: LiminaArtifactNamespace,
   targetPaths: readonly string[],
-): Map<string, Set<ArtifactPathSafetyRole>> {
-  const nodes = new Map<string, Set<ArtifactPathSafetyRole>>();
+): Map<string, PlanNodeEntry> {
+  const nodes = new Map<string, PlanNodeEntry>();
+  const isPosixRoot =
+    !isWindows && isNormalizedPosixAbsolutePath(namespace.rootDir);
 
   for (const targetPath of targetPaths) {
-    addTargetNodes({ namespace, nodes, targetPath });
+    addTargetNodes({ isPosixRoot, namespace, nodes, targetPath });
   }
 
   return nodes;
 }
 
-function getPathDepth(
-  namespace: LiminaArtifactNamespace,
-  targetPath: string,
-): number {
-  return path
-    .relative(namespace.rootDir, targetPath)
-    .split(path.sep)
-    .filter(Boolean).length;
-}
-
-function comparePlanNodes(
-  namespace: LiminaArtifactNamespace,
-  left: string,
-  right: string,
-): number {
-  const depthComparison =
-    getPathDepth(namespace, left) - getPathDepth(namespace, right);
-  return depthComparison || compareCodeUnits(left, right);
-}
-
 function sortPlanNodes(
-  namespace: LiminaArtifactNamespace,
-  nodes: ReadonlyMap<string, Set<ArtifactPathSafetyRole>>,
+  nodes: ReadonlyMap<string, PlanNodeEntry>,
 ): [string, Set<ArtifactPathSafetyRole>][] {
-  return [...nodes].sort(([left], [right]) =>
-    comparePlanNodes(namespace, left, right),
-  );
+  return [...nodes]
+    .sort(
+      ([leftPath, left], [rightPath, right]) =>
+        left.depth - right.depth || compareCodeUnits(leftPath, rightPath),
+    )
+    .map(([targetPath, entry]) => [targetPath, entry.roles]);
 }
 
 function recordPlanNodeCount(
@@ -134,10 +151,7 @@ export async function assertArtifactPlanPathsOperationSafe(
   options: { metrics?: ArtifactSafetyMetricsRecorder } = {},
 ): Promise<void> {
   assertLiminaArtifactNamespace(namespace);
-  const orderedNodes = sortPlanNodes(
-    namespace,
-    collectPlanNodes(namespace, targetPaths),
-  );
+  const orderedNodes = sortPlanNodes(collectPlanNodes(namespace, targetPaths));
   recordPlanNodeCount(options.metrics, orderedNodes.length);
 
   for (const [targetPath, roles] of orderedNodes) {

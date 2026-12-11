@@ -2,6 +2,7 @@ import path from 'pathe';
 
 const relativeSpecifiers = new Set(['.', '..']);
 const urlLikePrefixes = ['data:', 'file:', 'http:', 'https:'];
+const PROTOCOL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 
 function hasAnyPrefix(value: string, prefixes: readonly string[]): boolean {
   return prefixes.some((prefix) => value.startsWith(prefix));
@@ -15,6 +16,10 @@ export function isRelativeSpecifier(specifier: string): boolean {
 
 export function isUrlOrDataOrFileSpecifier(specifier: string): boolean {
   return hasAnyPrefix(specifier, urlLikePrefixes);
+}
+
+export function isProtocolModuleSpecifier(specifier: string): boolean {
+  return PROTOCOL_SCHEME_PATTERN.test(specifier);
 }
 
 export function isVirtualModuleSpecifier(specifier: string): boolean {

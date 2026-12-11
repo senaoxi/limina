@@ -1,5 +1,5 @@
 import { compareCodeUnits } from '#utils/collections';
-import { readFile, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { performAtomicJsonWrite } from '../../check-reporting/atomic-write-operation';
 import {
   assertArtifactPathLexicallyContained,
@@ -9,11 +9,14 @@ import {
   type LiminaArtifactNamespace,
   resolveArtifactNamespaceRelativePath,
 } from '../../domain/artifacts/namespace';
+import type { ArtifactChange, ArtifactPlan } from '../../domain/artifacts/plan';
+import { reserveEvidenceBytes } from '../../utils/evidence-budget';
+import { readArtifactBytes } from './artifact-file-bytes';
 import {
-  type ArtifactChange,
-  type ArtifactPlan,
-  createMaterializationRevision,
-} from '../../domain/artifacts/plan';
+  captureRevisionStampsAndSizes,
+  createMaterializationRevisionFromFiles,
+  recordVerifiedMaterializationRevision,
+} from './materialization-state';
 import type { MaterializeGeneratedArtifactPlanOptions } from './materializer';
 
 function isGeneratedManifestChange(change: ArtifactChange): boolean {
@@ -59,10 +62,7 @@ function assertOwnedPathsContained(
   ownedPaths: readonly string[],
 ): void {
   for (const ownedPath of ownedPaths) {
-    assertArtifactPathLexicallyContained(
-      namespace,
-      resolveArtifactNamespaceRelativePath(namespace, ownedPath),
-    );
+    resolveArtifactNamespaceRelativePath(namespace, ownedPath);
   }
 }
 
@@ -107,17 +107,47 @@ async function applyWriteChange(
   });
   await options.beforeMutation?.(change);
   recordMutation(options, change.status);
+  const { artifact } = change;
+  const source = artifact.byteSource;
+  if (source !== undefined) {
+    source.assertCurrent?.();
+    const reservation = reserveEvidenceBytes('disk', 0);
+    try {
+      await performAtomicJsonWrite({
+        namespace,
+        options: {
+          writePayload: async (handle) => {
+            let bytes = 0;
+            for (const chunk of source.chunks()) {
+              bytes +=
+                typeof chunk === 'string'
+                  ? Buffer.byteLength(chunk)
+                  : chunk.byteLength;
+              reservation.resize(bytes);
+              await handle.writeFile(chunk);
+            }
+          },
+          verifyTemporary: (path) => source.verify(readArtifactBytes(path)),
+        },
+        targetPath: artifact.path,
+        value: undefined,
+      });
+    } finally {
+      reservation.release();
+    }
+    return;
+  }
   await performAtomicJsonWrite({
     namespace,
     options: {
       appendNewline: false,
       serialize: () =>
-        typeof change.artifact.content === 'string'
-          ? change.artifact.content
-          : Buffer.from(change.artifact.content).toString(),
+        typeof artifact.content === 'string'
+          ? artifact.content
+          : Buffer.from(artifact.content).toString(),
     },
-    targetPath: change.artifact.path,
-    value: change.artifact.content,
+    targetPath: artifact.path,
+    value: artifact.content,
   });
 }
 
@@ -215,6 +245,32 @@ function asWriteChange(
     : change;
 }
 
+const maxConcurrentArtifactWrites = 16;
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let index = 0;
+  let hasFailed = false;
+  const runWorker = async () => {
+    while (!hasFailed) {
+      const current = index++;
+      if (current >= items.length) return;
+      try {
+        await worker(items[current]!);
+      } catch (error) {
+        hasFailed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, runWorker),
+  );
+}
+
 export async function writeTargetArtifacts(options: {
   force: boolean;
   manifestOnly: boolean;
@@ -226,7 +282,41 @@ export async function writeTargetArtifacts(options: {
     (change): change is Exclude<ArtifactChange, { status: 'delete' }> =>
       shouldWriteChange({ ...options, change }),
   );
-  for (const change of changes) {
+  const plainChanges: Exclude<ArtifactChange, { status: 'delete' }>[] = [];
+  const sequentialChanges: Exclude<ArtifactChange, { status: 'delete' }>[] = [];
+  const seenPaths = new Set<string>();
+  const canParallelize =
+    !options.manifestOnly &&
+    options.materialization.beforeMutation === undefined &&
+    changes.length > 1;
+  if (canParallelize) {
+    for (const change of changes) {
+      if (
+        change.artifact.byteSource === undefined &&
+        !seenPaths.has(change.artifact.path)
+      ) {
+        seenPaths.add(change.artifact.path);
+        plainChanges.push(change);
+      } else {
+        sequentialChanges.push(change);
+      }
+    }
+  } else {
+    sequentialChanges.push(...changes);
+  }
+  if (plainChanges.length > 0) {
+    await runWithConcurrency(
+      plainChanges,
+      maxConcurrentArtifactWrites,
+      (change) =>
+        applyWriteChange(
+          options.namespace,
+          asWriteChange(change),
+          options.materialization,
+        ),
+    );
+  }
+  for (const change of sequentialChanges) {
     await applyWriteChange(
       options.namespace,
       asWriteChange(change),
@@ -235,34 +325,41 @@ export async function writeTargetArtifacts(options: {
   }
 }
 
-async function readDesiredEntries(options: {
-  namespace: LiminaArtifactNamespace;
-  plan: ArtifactPlan;
-  targetArtifacts: Map<string, TargetArtifact>;
-}) {
-  const entries = [];
-  for (const relativePath of options.plan.ownedPaths) {
-    const artifact = options.targetArtifacts.get(relativePath);
-    if (artifact === undefined) {
-      throw new Error(
-        `Generated-artifact plan is missing desired content for ${relativePath}.`,
-      );
-    }
-    const content = await readFile(
-      resolveArtifactNamespaceRelativePath(options.namespace, relativePath),
-    );
-    entries.push({ content, path: relativePath });
-  }
-  return entries;
-}
-
 export async function verifyDesiredTree(options: {
   namespace: LiminaArtifactNamespace;
   plan: ArtifactPlan;
   targetArtifacts: Map<string, TargetArtifact>;
 }): Promise<void> {
-  const entries = await readDesiredEntries(options);
-  if (createMaterializationRevision(entries) === options.plan.desiredRevision) {
+  const ownedPaths = options.plan.ownedPaths;
+  const absolutePaths: string[] = [];
+  for (const relativePath of ownedPaths) {
+    if (!options.targetArtifacts.has(relativePath)) {
+      throw new Error(
+        `Generated-artifact plan is missing desired content for ${relativePath}.`,
+      );
+    }
+    absolutePaths.push(
+      resolveArtifactNamespaceRelativePath(options.namespace, relativePath),
+    );
+  }
+  const { stamps: beforeStamps, byteLengths } =
+    captureRevisionStampsAndSizes(absolutePaths);
+  const actualRevision = await createMaterializationRevisionFromFiles(
+    ownedPaths.map((relativePath, index) => ({
+      path: relativePath,
+      absolutePath: absolutePaths[index]!,
+      byteLength: byteLengths[index],
+    })),
+    { shouldAllowMissing: false },
+  );
+  if (actualRevision === options.plan.desiredRevision) {
+    recordVerifiedMaterializationRevision(
+      options.namespace,
+      ownedPaths,
+      absolutePaths,
+      beforeStamps,
+      actualRevision,
+    );
     return;
   }
   throw new Error(

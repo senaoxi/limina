@@ -4,6 +4,10 @@ import {
   identifier,
   type MaterializationRevision,
 } from '../shared/identifiers';
+import type {
+  ArtifactRevisionContent,
+  BoundArtifactByteSource,
+} from './content';
 import type { ArtifactNamespaceGenerationToken } from './namespace-core';
 import {
   assertArtifactPathLexicallyContained,
@@ -27,6 +31,7 @@ export interface ArtifactOrigin {
 
 export interface GeneratedArtifact {
   readonly content: string | Uint8Array;
+  readonly byteSource?: BoundArtifactByteSource;
   readonly kind: ArtifactKind;
   readonly origin: ArtifactOrigin;
   readonly path: string;
@@ -52,18 +57,22 @@ export interface ArtifactPlan {
 
 function updateHashContent(
   hash: ReturnType<typeof createHash>,
-  content: string | Uint8Array | null,
+  content: ArtifactRevisionContent,
 ): void {
   if (content === null) {
     hash.update('missing');
     return;
   }
-  hash.update(typeof content === 'string' ? Buffer.from(content) : content);
+  if (typeof content === 'string' || ArrayBuffer.isView(content)) {
+    hash.update(content);
+    return;
+  }
+  for (const chunk of content.chunks()) hash.update(chunk);
 }
 
 export function createMaterializationRevision(
   entries: readonly {
-    content: string | Uint8Array | null;
+    content: ArtifactRevisionContent;
     path: string;
   }[],
 ): MaterializationRevision {
@@ -92,7 +101,7 @@ function createDesiredRevision(
         : [
             [
               toArtifactNamespaceRelativePath(namespace, change.artifact.path),
-              change.artifact.content,
+              change.artifact.byteSource ?? change.artifact.content,
             ] as const,
           ],
     ),

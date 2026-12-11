@@ -2,7 +2,6 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { ImportRecord, ProjectInfo } from '#core/import-graph/context';
 import type { ImporterInfo, WorkspacePackage } from '#core/workspace/actions';
-import type { PreparedGraphProjectDependencies } from '../core/facts/graph-projects';
 import type {
   ManagedOutputDeclarationLookup,
   ManagedOutputDeclarationProvider,
@@ -21,6 +20,11 @@ export type ExpectedReferencesByProjectPath = Map<
   Map<string, ReferenceExpectation>
 >;
 
+export interface PreparedReferenceExpectations {
+  findings: GraphFinding[];
+  result: { expected: ExpectedReferencesByProjectPath } | { error: unknown };
+}
+
 export interface ExpectedReferenceCollectionOptions {
   config: ResolvedLiminaConfig;
   fileOwnerLookup: Map<string, string[]>;
@@ -28,7 +32,6 @@ export interface ExpectedReferenceCollectionOptions {
   graphRules: NormalizedGraphRules;
   managedOutputLookup: ManagedOutputDeclarationLookup;
   packages: WorkspacePackage[];
-  preparedProjectDependencies: readonly PreparedGraphProjectDependencies[];
   projectCheckerNamesByPath: Map<string, string>;
   findings: GraphFinding[];
   projectPaths: string[];

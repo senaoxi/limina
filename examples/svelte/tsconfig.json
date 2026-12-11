@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "allowArbitraryExtensions": true,
+    "declaration": false,
+    "isolatedDeclarations": false,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "rootDir": ".",
+    "types": ["node"],
+  },
+  "include": [
+    "package.json",
+    "vite.config.ts",
+    "src/**/*.ts",
+    "src/**/*.svelte",
+  ],
+}

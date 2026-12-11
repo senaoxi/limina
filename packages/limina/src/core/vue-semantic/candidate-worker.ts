@@ -140,7 +140,7 @@ process.exit = code => { throw new Error('vue-tsc exited before observation: ' +
 const isDeclaration = file => /\.d\.[cm]?ts$/i.test(file);
 function createSourceAdmission(key, rootNames, coverage) {
   const roots = new Set(rootNames.map(key));
-  const declarations = new Set(input.declarations.map(key));
+  const declarations = new Set([...input.declarations, ...(input.admissibleDeclarations ?? [])].map(key));
   const currentIdentity = member => {
     if (member.physical.state !== 'verified' || member.physical.inputVersion !== coverage.inputVersion) return false;
     try {
@@ -159,16 +159,26 @@ function createSourceAdmission(key, rootNames, coverage) {
     names.push(member);
     memberKeys.set(key(member.lexicalPath), names);
   }
-  return file => {
-    if (!isDeclaration(file)) return roots.has(key(file));
-    const matched = memberKeys.get(key(file)) ?? [];
-    let physical;
-    try { const actual = stat(file, { bigint: true }); physical = actual.dev + ':' + actual.ino; }
-    catch { return false; }
-    if (matched.some(member => !currentIdentity(member) || member.physical.canonicalId !== physical)) return false;
-    if (roots.has(key(file))) return enumerations.some(entries => entries.length === 1 && entries[0].state === 'enumerated' && entries[0].configId === input.sourceConfig && entries[0].members.some(member => key(member.lexicalPath) === key(file) && currentIdentity(member)));
-    if (!complete) return false;
-    return matched.length === 0 || declarations.has(key(file));
+  return {
+    allow: file => {
+      if (!isDeclaration(file)) return roots.has(key(file));
+      const matched = memberKeys.get(key(file)) ?? [];
+      let physical;
+      try { const actual = stat(file, { bigint: true }); physical = actual.dev + ':' + actual.ino; }
+      catch { return false; }
+      if (matched.some(member => !currentIdentity(member) || member.physical.canonicalId !== physical)) return false;
+      if (roots.has(key(file))) return enumerations.some(entries => entries.length === 1 && entries[0].state === 'enumerated' && entries[0].configId === input.sourceConfig && entries[0].members.some(member => key(member.lexicalPath) === key(file) && currentIdentity(member)));
+      if (!complete) return false;
+      return matched.length === 0 || declarations.has(key(file));
+    },
+    hasGovernedMember: file => {
+      const matched = memberKeys.get(key(file)) ?? [];
+      if (matched.length === 0) return false;
+      let physical;
+      try { const actual = stat(file, { bigint: true }); physical = actual.dev + ':' + actual.ino; }
+      catch { return false; }
+      return matched.some(member => currentIdentity(member) && member.physical.canonicalId === physical);
+    },
   };
 }
 const proxy = fromVue('@volar/typescript/lib/node/proxyCreateProgram');
@@ -180,9 +190,10 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
   const host = options.host;
   const key = file => ts.toPath(file, host.getCurrentDirectory(), host.getCanonicalFileName);
   const configs = new Set(input.configs.map(key));
-  const canLoadSource = input.coverage === undefined
+  const admission = input.coverage === undefined
     ? undefined
     : createSourceAdmission(key, options.rootNames, input.coverage);
+  const canLoadSource = admission?.allow;
   const callbacks = new Map();
   const effective = new Map();
   // runTsc exposes private compiler bindings through an eval-backed Proxy.
@@ -263,12 +274,42 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
       ? [...supported.flat(), ...(settings.resolveJsonModule ? ['.json'] : [])].some(extension => file.endsWith(extension)) ? [file] : []
       : supported[0].map(extension => file + extension);
     for (const candidate of candidates) {
-      const reference = readReference(candidate);
-      if (host.fileExists(reference?.outputDts ?? candidate)) return { raw: true, target: { resolvedFileName: candidate } };
+      const redirect = readReference(candidate);
+      const output = redirect?.outputDts;
+      const physical = output ?? candidate;
+      const redirected = output && !isDeclaration(candidate) ? {
+        referencedPathInput: normalize(candidate),
+        redirects: [normalize(redirect.resolvedRef.sourceFile.fileName)],
+      } : {};
+      if (host.fileExists(physical)) return { raw: true, target: { resolvedFileName: physical }, ...redirected };
+      if (candidates.length === 1) return { raw: true, ...redirected };
     }
-    if (candidates.length === 1 && readReference(candidates[0])?.outputDts) return { raw: true, target: { resolvedFileName: candidates[0] } };
     return { raw: true };
   };
+  function requestInputEffect(source, channel, raw, target, environment, occurrence) {
+    if (channel === 'library') {
+      if (!occurrence.libraryReplacement) return 'none';
+      return isDeclaration(target.resolvedFileName) ? 'declaration' : 'unavailable';
+    }
+    const file = occurrence.referencedPathInput ?? target?.resolvedFileName;
+    if (!file) return raw === undefined ? 'unavailable' : 'none';
+    if (occurrence.literal && (
+      occurrence.augmentation || environment.noResolve ||
+      ts.getResolutionDiagnostic(environment, target, source) ||
+      ((occurrence.literal.flags & 16777216) !== 0 && !ts.isInJSFile(occurrence.literal))
+    )) return 'none';
+    if (isDeclaration(file)) return 'declaration';
+    const governedTarget = admission?.hasGovernedMember(file) === true || readReference(file) !== undefined;
+    if (!governedTarget && (target?.isExternalLibraryImport || program.isSourceFileFromExternalLibrary(source))) return 'none';
+    if (file.endsWith('.json')) return 'json-membership';
+    const javascript = /\.(?:jsx?|[cm]js)$/i.test(file);
+    if (javascript && program.getCompilerOptions().noEmitForJsFiles) return 'none';
+    if (occurrence.literal && !ts.resolutionExtensionIsTSOrJson(target.extension)) {
+      const reference = !/^5\.4\./.test(ts.version) && readReference(file);
+      if (!reference && !ts.getAllowJSCompilerOption(environment)) return 'none';
+    }
+    return 'implementation-reference';
+  }
   for (const source of sources) {
     if (!isDeclaration(source.fileName)) continue;
     // Older compilers expose no per-file options accessor and intentionally
@@ -282,20 +323,32 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
       : undefined;
     const settings = program.getCompilerOptionsForFile?.(source) ?? effective.get(source) ?? suppressedContext;
     if (!settings && ((source.imports?.length ?? 0) || source.moduleAugmentations?.some(ts.isStringLiteral) || source.typeReferenceDirectives.length)) throw new Error('Unavailable effective declaration options: ' + source.fileName);
-    const add = (position, channel, specifier, mode, raw, target, receipt, ambient = false) => requests.push({
-      file: normalize(source.fileName), position, channel, specifier,
-      mode: mode === undefined ? null : String(mode), target: target?.resolvedFileName ? normalize(target.resolvedFileName) : null,
-      resolutionState: target ? 'resolved' : ambient ? 'ambient' : raw === undefined && ((['type-directive', 'path-directive'].includes(channel) && program.getCompilerOptions().noResolve) || (channel === 'library' && program.getCompilerOptions().noLib)) ? 'suppressed' : raw === undefined ? 'unavailable' : 'unresolved',
-      redirects: receipt?.redirects ?? [],
-      environment: optionsData(receipt?.environment ?? settings),
-      externalLibrary: target?.isExternalLibraryImport ?? null,
-    });
-    for (const literal of [...(source.imports ?? []), ...(source.moduleAugmentations ?? []).filter(ts.isStringLiteral)]) {
+    const add = (position, channel, specifier, mode, raw, target, receipt, occurrence = {}) => {
+      const environment = receipt?.environment ?? settings;
+      const suppressed = raw === undefined && ((['type-directive', 'path-directive'].includes(channel) && program.getCompilerOptions().noResolve) || (channel === 'library' && program.getCompilerOptions().noLib));
+      const resolutionState = target ? 'resolved' : occurrence.ambient ? 'ambient' : suppressed ? 'suppressed' : raw === undefined ? 'unavailable' : 'unresolved';
+      requests.push({
+        file: normalize(source.fileName), position, channel, specifier,
+        mode: mode === undefined ? null : String(mode), target: target?.resolvedFileName ? normalize(target.resolvedFileName) : null,
+        resolutionState,
+        redirects: receipt?.redirects ?? [],
+        environment: optionsData(environment),
+        externalLibrary: target?.isExternalLibraryImport ?? null,
+        referencedPathInput: occurrence.referencedPathInput,
+        inputEffect: resolutionState === 'ambient' || suppressed ? 'none' : requestInputEffect(source, channel, raw, target, environment, occurrence),
+      });
+    };
+    const imports = source.imports ?? [];
+    const modules = [...imports, ...(source.moduleAugmentations ?? []).filter(ts.isStringLiteral)];
+    for (const [index, literal] of modules.entries()) {
       const mode = ts.getModeForUsageLocation(source, literal, settings);
-      const channel = literal.pos < 0 ? 'implicit' : 'module';
-      const receipt = callbacks.get(requestKey(source.fileName, literal.pos, channel, literal.text, mode));
+      const callbackChannel = literal.pos < 0 ? 'implicit' : 'module';
+      const augmentation = index >= imports.length;
+      const receipt = callbacks.get(requestKey(source.fileName, literal.pos, callbackChannel, literal.text, mode));
       const raw = receipt?.result ?? program.getResolvedModule?.(source, literal.text, mode);
-      add(literal.pos, channel, literal.text, mode, raw, raw?.resolvedModule, receipt, source.ambientModuleNames?.includes(literal.text));
+      add(literal.pos, augmentation ? 'augmentation' : callbackChannel, literal.text, mode, raw, raw?.resolvedModule, receipt, {
+        literal, augmentation, ambient: source.ambientModuleNames?.includes(literal.text),
+      });
     }
     for (const reference of source.typeReferenceDirectives) {
       const mode = typeMode(reference, source, settings);
@@ -305,12 +358,19 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
     }
     for (const reference of source.referencedFiles) {
       const resolved = selectPath(source, reference);
-      add(reference.pos, 'path-directive', reference.fileName, undefined, resolved.raw, resolved.target, { environment: program.getCompilerOptions() });
+      add(reference.pos, 'path-directive', reference.fileName, undefined, resolved.raw, resolved.target, {
+        environment: program.getCompilerOptions(), redirects: resolved.redirects,
+      }, { referencedPathInput: resolved.referencedPathInput });
     }
     for (const reference of source.libReferenceDirectives) {
       const name = ts.libMap?.get(reference.fileName.toLowerCase());
       const library = name && program.resolvedLibReferences?.get(name);
-      add(reference.pos, 'library', reference.fileName, undefined, library, library && { resolvedFileName: library.actual }, { environment: program.getCompilerOptions() });
+      const environment = program.getCompilerOptions();
+      const directory = host.getDefaultLibLocation?.() ?? path.dirname(host.getDefaultLibFileName(environment));
+      const libraryReplacement = library && key(library.actual) !== key(path.join(directory, name));
+      add(reference.pos, 'library', reference.fileName, undefined, library, library && {
+        ...library.resolution?.resolvedModule, resolvedFileName: library.actual,
+      }, { environment }, { libraryReplacement });
     }
   }
   observation = {
@@ -319,7 +379,10 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
     checks: [...checks.values()],
     compilerVersion: ts.version,
     sources: sources.map(source => ({ file: normalize(source.fileName), defaultLibrary: !!source.hasNoDefaultLib })),
-    mappings: [...new Set([...input.declarations, ...(input.referenceInputs ?? []), ...requests.flatMap(request => request.target ? [request.target] : [])])].map(file => {
+    mappings: [...new Set([...input.declarations, ...(input.referenceInputs ?? []), ...requests.flatMap(request => {
+      const target = request.referencedPathInput ?? request.target;
+      return target ? [target] : [];
+    })])].map(file => {
       const reference = readReference(file);
       return { file, referenceConfig: reference ? normalize(reference.resolvedRef.sourceFile.fileName) : null,
         declarationOutput: reference?.outputDts ? normalize(reference.outputDts) : null,

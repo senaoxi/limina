@@ -15,7 +15,10 @@ import {
   coreCollectionRun,
   recordCoreWork,
 } from '../core/build-graph/core-collection-run';
-import { retainNativeAnalysis } from '../core/build-graph/native-analysis-evidence';
+import {
+  mergeNativeAnalysis,
+  retainNativeAnalysis,
+} from '../core/build-graph/native-analysis-evidence';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
 import type { DependencyAnalysisResult } from '../core/build-graph/types';
 import { createProjectDependencyCaches } from '../core/project-dependencies/cache';
@@ -28,7 +31,10 @@ import {
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+const observed = observeNativeIssuance();
 
 const item: CoreWorkItem = {
   id: 'a',
@@ -48,8 +54,67 @@ const analysis = (): DependencyAnalysisResult => ({
   complete: true,
   diagnostics: [],
   facts: [],
+  nativeEvidence: [],
   referenceValidation: { state: 'admitted', diagnostics: [] },
   candidate: { configPaths: ['A'], references: [], schedules: [] },
+});
+
+it('retains the ordered diagnostics and unresolved requests from a large checker', () => {
+  const target = analysis();
+  const source = analysis();
+  const requests = ['one', 'two'].map((specifier, index) => ({
+    sourceConfig: 'tsconfig.json',
+    file: 'index.ts',
+    line: index + 1,
+    specifier,
+  }));
+  target.diagnostics.push('previous');
+  target.unresolvedDependencies = [requests[1]!];
+  source.unresolvedDependencies = Array.from(
+    { length: 200_000 },
+    (_, index) => requests[index % requests.length]!,
+  );
+  source.diagnostics = source.unresolvedDependencies.map(
+    (request) => request.specifier,
+  );
+
+  mergeNativeAnalysis(target, source);
+
+  expect(target.unresolvedDependencies).toHaveLength(200_001);
+  expect(target.unresolvedDependencies[0]).toBe(requests[1]);
+  expect(target.diagnostics).toHaveLength(200_001);
+  expect(target.diagnostics[0]).toBe('previous');
+  expect(
+    source.unresolvedDependencies.every(
+      (request, index) =>
+        target.unresolvedDependencies![index + 1] === request &&
+        target.diagnostics[index + 1] === request.specifier,
+    ),
+  ).toBe(true);
+});
+
+it('retains large batches of Core facts and skips previously retained relations', () => {
+  const caches = createProjectDependencyCaches();
+  const result = analysis();
+  const prior = {
+    fromConfigPath: 'A',
+    toConfigPath: 'B',
+    file: 'a.ts',
+    specifier: './b',
+  };
+  const added = { ...prior, file: 'a2.ts' };
+  beginCoreCollection(caches, true);
+  const facts = coreCollectionRun(caches).facts!;
+  result.facts.push(prior);
+  for (let index = 0; index < 150_000; index++) facts.push(added);
+  facts.push({ ...prior });
+
+  finishAnalysisOutcome(result, caches, governance);
+  finishAnalysisOutcome(result, caches, governance);
+
+  expect(result.facts).toHaveLength(150_001);
+  expect(result.facts[0]).toBe(prior);
+  expect(result.facts.slice(1).every((fact) => fact === added)).toBe(true);
 });
 
 describe('Core scheduling and candidate admission', () => {
@@ -264,15 +329,17 @@ it.each([
           : hasRawReference
             ? 'already-satisfied'
             : 'required';
-      const locked = evidence.nativeEvidence!.flatMap(({ snapshot }) =>
-        snapshot.obligations.filter((obligation) =>
-          snapshot.contexts.some(
-            (context) =>
-              context.id === obligation.consumerContextId &&
-              context.authority.phase === 'locked',
+      const locked = evidence
+        .nativeEvidence!.map(observed)
+        .flatMap(({ snapshot }) =>
+          snapshot.obligations.filter((obligation) =>
+            snapshot.contexts.some(
+              (context) =>
+                context.id === obligation.consumerContextId &&
+                context.authority.phase === 'locked',
+            ),
           ),
-        ),
-      );
+        );
       expect(
         locked.some(
           (obligation) =>
@@ -313,9 +380,9 @@ function bindSatisfiedNativeContext(
   // the internal admission contract with a real referenced Native Program.
   const configPath = fixture.path('tsconfig.a.json');
   const parsed = fixture.parse('tsconfig.a.json');
-  const coverage = evidence.nativeEvidence!.flatMap(
-    ({ snapshot }) => snapshot.coverageIndexes,
-  )[0]!;
+  const coverage = evidence
+    .nativeEvidence!.map(observed)
+    .flatMap(({ snapshot }) => snapshot.coverageIndexes)[0]!;
   const context = createNativeDependencyContext({
     configPath,
     fileNames: parsed.fileNames,
@@ -338,9 +405,10 @@ function bindSatisfiedNativeContext(
           summarizeCompilationObligation(obligation) === 'already-satisfied',
       ),
     ).toBe(true);
-    evidence.nativeEvidence = evidence.nativeEvidence!.filter(
-      ({ snapshot: original }) =>
-        original.contexts.every((item) => item.inputs.config !== configPath),
+    evidence.nativeEvidence = evidence.nativeEvidence!.filter((entry) =>
+      observed(entry).snapshot.contexts.every(
+        (item) => item.inputs.config !== configPath,
+      ),
     );
     retainNativeAnalysis(evidence, snapshot);
     bindCurrentCompilationContexts(evidence.candidate, [

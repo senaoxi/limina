@@ -1,4 +1,5 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { clonePlainValue } from '#utils/values';
 import { AnalysisInputDriftError } from './contracts';
 import { isDecodedRecord } from './record-table';
 import type {
@@ -69,7 +70,7 @@ export class VueAnalysisMemo {
     kind: K,
     record: VueQueryRecord | undefined,
   ): VueQueryResults[K] | undefined {
-    return structuredClone(this.read(kind, record));
+    return clonePlainValue(this.read(kind, record));
   }
 
   /**

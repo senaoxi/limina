@@ -10,6 +10,7 @@ import type ts from 'typescript';
 import type { CheckerRequestInventory } from '../../domain/analysis/declaration-governance';
 import type { VueGraphFactReader } from '../analysis-cache/vue-graph-facts';
 import type { AstroSemanticContextManager } from '../astro-semantic/context';
+import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type {
   FrameworkSemanticDependencyPreparation,
   FrameworkSemanticEvidence,
@@ -90,6 +91,13 @@ export interface ImportAnalysisContext {
   restoreVueGraphFacts?: (
     identity: VueProjectSemanticIdentity,
   ) => VueGraphFactReader | undefined;
+  observeSvelteNativeComponentRequests?: (
+    project: SvelteSemanticProject,
+  ) => FrameworkCompilerRequest[];
+  prewarmSvelteComponents?: (options: {
+    fileNames: readonly string[];
+    project: SvelteSemanticProject;
+  }) => void;
   collectCheckerRequestInventory?: (
     context: ImportResolveContextFields,
   ) => CheckerRequestInventory | undefined;
@@ -104,6 +112,19 @@ export interface ImportAnalysisContext {
     context: ImportResolveContextFields;
     filePath: string;
   }) => readonly ImportRecord[] | undefined;
+  prewarmAstroRuntimeQueries?: (options: {
+    dependencyTargets?: readonly string[];
+    fileNames?: readonly string[];
+    managedOutputLookup?: ManagedOutputDeclarationLookup;
+    project: AstroSemanticProject;
+    supportInputBoundary?: WorkspaceSourceBoundary;
+    supportRecords?: readonly ImportRecord[];
+  }) => void;
+  replayAstroProgramReads?: (
+    project: AstroSemanticProject,
+    rootFiles: readonly string[],
+    callerDefaultLibraryDirectory?: string,
+  ) => boolean;
   prewarmVueRuntimeQueries?: (options: {
     identity: VueProjectSemanticIdentity;
     fileNames: readonly string[];
@@ -237,7 +258,7 @@ export interface ImportAnalysisCaches {
   importsCache: Map<string, ImportRecord[]>;
   importsPromiseCache: Map<string, Promise<ImportRecord[]>>;
   canonicalResolutionIndex: Map<string, CanonicalImportResolutionEvidence>;
-  checkerResolutionIndex: Map<string, CanonicalImportResolutionEvidence>;
+  checkerResolutionIndex: Map<number, Record<string, ModuleResolutionPair>>;
   moduleResolutionIndex: Map<string, LazyModuleResolutionRecord>;
   moduleResolverIdentityCache: Map<string, number>;
   nextModuleResolverIdentity: number;

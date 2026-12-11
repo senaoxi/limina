@@ -47,6 +47,10 @@ export class WorkspaceLookupIndex {
     return this.#state.region.isInsideActivatedRegion(filePath);
   }
 
+  isSourceConfigPath(filePath: string): boolean {
+    return this.#state.region.isSourceConfigPath(filePath);
+  }
+
   isLocalPathOutsideActivatedRegion(filePath: string): boolean {
     return this.#state.region.isLocalPathOutsideActivatedRegion(filePath);
   }

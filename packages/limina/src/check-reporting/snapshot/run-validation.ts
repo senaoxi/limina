@@ -10,15 +10,16 @@ import {
   CHECKER_TARGET_ID_PATTERN,
   hasOnlyKeys,
   isAllValid,
-  isFiniteNonNegativeNumber,
   isKnownIssueTask,
   isLiminaCheckRunCheckItemStatus,
+  isLiminaCheckRunPhaseStatus,
   isLiminaCheckRunResult,
   isLiminaCheckRunTaskKind,
   isLiminaCheckRunTaskStatus,
   isNonEmptyString,
   isOptionalArray,
   isOptionalFiniteNonNegativeNumber,
+  isOptionalLiminaCheckItemUnit,
   isOptionalRecord,
   isOptionalString,
   isRecord,
@@ -32,7 +33,10 @@ const CHECK_ITEM_STATISTIC_KEYS = [
   'itemKind',
   'name',
   'status',
+  'unit',
 ] as const;
+
+const PHASE_ITEM_KEYS = ['durationMs', 'itemKind', 'name', 'status'] as const;
 
 const TASK_KEYS = [
   'blockedBy',
@@ -53,6 +57,7 @@ const TASK_KEYS = [
 
 const RUN_KEYS = [
   'blockedBy',
+  'cachePublishDurationMs',
   'command',
   'completedAt',
   'configPath',
@@ -83,6 +88,7 @@ function hasValidCheckItemStatistics(value: Record<string, unknown>): boolean {
     isOptionalFiniteNonNegativeNumber(value.checksTotal),
     isOptionalFiniteNonNegativeNumber(value.durationMs),
     isOptionalFiniteNonNegativeNumber(value.issues),
+    isOptionalLiminaCheckItemUnit(value.unit),
   ]);
 }
 
@@ -144,6 +150,18 @@ function isCheckerTargetCheckItem(
   ]);
 }
 
+function isExecutionPhaseItem(value: Record<string, unknown>): boolean {
+  return (
+    value.itemKind === 'phase' &&
+    isAllValid([
+      hasOnlyKeys(value, PHASE_ITEM_KEYS),
+      isNonEmptyString(value.name),
+      isLiminaCheckRunPhaseStatus(value.status),
+      isOptionalFiniteNonNegativeNumber(value.durationMs),
+    ])
+  );
+}
+
 function isSupportedCheckItem(value: Record<string, unknown>): boolean {
   return isValidationCheckItem(value) || isCheckerTargetCheckItem(value);
 }
@@ -153,8 +171,8 @@ export function isLiminaCheckRunCheckItemSummary(
 ): value is LiminaCheckRunCheckItemSummary {
   return (
     isRecord(value) &&
-    hasValidCheckItemStatistics(value) &&
-    isSupportedCheckItem(value)
+    (isExecutionPhaseItem(value) ||
+      (hasValidCheckItemStatistics(value) && isSupportedCheckItem(value)))
   );
 }
 
@@ -218,6 +236,7 @@ function hasValidRunTiming(value: Record<string, unknown>): boolean {
     isOptionalString(value.startedAt),
     isOptionalString(value.completedAt),
     isOptionalFiniteNonNegativeNumber(value.durationMs),
+    isOptionalFiniteNonNegativeNumber(value.cachePublishDurationMs),
   ]);
 }
 
@@ -246,8 +265,4 @@ export function isLiminaCheckRunSummary(
     hasValidRunMetadata(value),
     isOptionalRecord(value.blockedBy, isLiminaCheckRunBlockedBy),
   ]);
-}
-
-export function isValidCompletedDuration(value: unknown): value is number {
-  return isFiniteNonNegativeNumber(value);
 }

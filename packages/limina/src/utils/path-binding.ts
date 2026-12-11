@@ -1,16 +1,19 @@
-import { normalizeAbsolutePath } from '#utils/path';
+import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
 import {
   PhysicalFileReplay,
+  readReplayLstat,
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
+import { workflowMode } from '#utils/workflow-mode';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { lstatSync, readlinkSync, type Stats } from 'node:fs';
-import path from 'pathe';
+import { type BigIntStats, lstatSync, readlinkSync, type Stats } from 'node:fs';
 
 type LinkBindings = [string, string][];
+const emptyLinks = Object.freeze([]);
 interface BindingRound {
   ancestors: Map<string, LinkBindings>;
-  leaves?: Map<string, unknown>;
+  leaves?: Map<string, string | readonly unknown[]>;
+  leafHashes?: Map<string, string>;
 }
 const bindingRounds = new AsyncLocalStorage<BindingRound>();
 
@@ -21,14 +24,29 @@ export class PathBindingReplay {
   readonly #round: BindingRound;
   readonly #physical: PhysicalFileReplay | undefined;
 
-  constructor(options: { reuseLeafBindings?: boolean } = {}) {
+  constructor(
+    options: {
+      reuseLeafBindings?: boolean;
+      reuseAbsentListings?: boolean;
+    } = {},
+  ) {
     this.#round = {
       ancestors: new Map(),
       leaves: options.reuseLeafBindings ? new Map() : undefined,
+      leafHashes: options.reuseLeafBindings ? new Map() : undefined,
     };
     this.#physical = options.reuseLeafBindings
-      ? new PhysicalFileReplay()
+      ? new PhysicalFileReplay({
+          reuseAbsentListings: options.reuseAbsentListings,
+        })
       : undefined;
+  }
+
+  isActive(): boolean {
+    return (
+      bindingRounds.getStore() === this.#round &&
+      (this.#physical === undefined || this.#physical.isActive())
+    );
   }
 
   run<T>(operation: () => T): T {
@@ -37,36 +55,59 @@ export class PathBindingReplay {
   }
 }
 
+export function hasActivePathBindingReplay(
+  shouldReuseLeafBindings = false,
+): boolean {
+  const store = bindingRounds.getStore();
+  return (
+    store !== undefined &&
+    (!shouldReuseLeafBindings || store.leaves !== undefined)
+  );
+}
+
 export function optionalLstat(file: string): Stats | undefined {
   try {
-    return lstatSync(file);
+    return lstatSync(file, { throwIfNoEntry: false });
   } catch (error) {
-    if (
-      ['ENOENT', 'ENOTDIR'].includes(
-        String((error as NodeJS.ErrnoException).code),
-      )
-    )
-      return undefined;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
     throw error;
   }
 }
-export function entryKind(stat: Stats): string {
-  const kinds = [
-    ['link', stat.isSymbolicLink()],
-    ['directory', stat.isDirectory()],
-    ['file', stat.isFile()],
-  ] as const;
-  return kinds.find(([, applies]) => applies)?.[0] ?? 'other';
+export function entryKind(
+  stat: Pick<Stats, 'isSymbolicLink' | 'isDirectory' | 'isFile'>,
+): string {
+  if (stat.isSymbolicLink()) return 'link';
+  if (stat.isDirectory()) return 'directory';
+  return stat.isFile() ? 'file' : 'other';
 }
 function recordLink(file: string, links: [string, string][]): void {
-  if (optionalLstat(file)?.isSymbolicLink())
+  if (readReplayLstat(file)?.isSymbolicLink())
     links.push([file, readlinkSync(file)]);
 }
-function linkBindings(file: string): [string, string][] {
+function pathLinkBindingsWithStat(
+  file: string,
+  stat: BigIntStats | undefined,
+): LinkBindings {
+  const cursor = normalizeAbsolutePath(file);
+  const parent = normalizedParentDirectory(cursor);
+  if (cursor === file) {
+    const ownLinks: LinkBindings = stat?.isSymbolicLink()
+      ? [[cursor, readlinkSync(cursor)]]
+      : [];
+    if (parent === cursor) return ownLinks;
+    const inherited = parentBindings(parent);
+    return ownLinks.length === 0 ? inherited : [...ownLinks, ...inherited];
+  }
+  const links: LinkBindings = [];
+  recordLink(cursor, links);
+  return parent === cursor ? links : [...links, ...parentBindings(parent)];
+}
+export function pathLinkBindings(file: string): LinkBindings {
   const cursor = normalizeAbsolutePath(file);
   const links: LinkBindings = [];
   recordLink(cursor, links);
-  const parent = path.dirname(cursor);
+  const parent = normalizedParentDirectory(cursor);
   return parent === cursor ? links : [...links, ...parentBindings(parent)];
 }
 function parentBindings(file: string): LinkBindings {
@@ -81,12 +122,18 @@ function parentBindings(file: string): LinkBindings {
 function collectParentBindings(file: string): LinkBindings {
   const links: LinkBindings = [];
   recordLink(file, links);
-  const parent = path.dirname(file);
-  if (parent !== file) links.push(...parentBindings(parent));
+  const parent = normalizedParentDirectory(file);
+  if (parent !== file) {
+    const inherited = parentBindings(parent);
+    if (links.length === 0) return inherited;
+    if (inherited.length > 0) links.push(...inherited);
+  }
   return links;
 }
-function physicalBinding(file: string): [string, string | null] {
-  const stat = optionalLstat(file);
+function physicalBindingFromStat(
+  file: string,
+  stat: BigIntStats | undefined,
+): [string, string | null] {
   return stat === undefined
     ? ['missing', null]
     : [entryKind(stat), realBinding(file, stat.isSymbolicLink())];
@@ -95,26 +142,56 @@ function realBinding(file: string, isLink: boolean): string | null {
   try {
     return resolvePhysicalPath(file, isLink);
   } catch (error) {
-    if (
-      ['ENOENT', 'ENOTDIR'].includes(
-        String((error as NodeJS.ErrnoException).code),
-      )
-    )
-      return null;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
     throw error;
   }
 }
 export function pathBinding(file: string): unknown {
   const leaves = bindingRounds.getStore()?.leaves;
   const previous = leaves?.get(file);
+  if (typeof previous === 'string')
+    return Object.freeze([
+      file,
+      previous,
+      previous === 'missing' ? null : file,
+      emptyLinks,
+    ]);
   if (previous !== undefined) return previous;
-  const physical = physicalBinding(file);
-  const links = linkBindings(file);
-  const value = [file, ...physical, links];
+  const stat = readReplayLstat(file);
+  const physical = physicalBindingFromStat(file, stat);
+  const links = pathLinkBindingsWithStat(file, stat);
+  const value = [
+    file,
+    physical[0],
+    physical[1],
+    leaves !== undefined && links.length === 0 ? emptyLinks : links,
+  ];
   if (leaves !== undefined) {
-    for (const link of links) Object.freeze(link);
-    Object.freeze(links);
-    leaves.set(file, Object.freeze(value));
+    if (links.length > 0) {
+      for (const link of links) Object.freeze(link);
+      Object.freeze(links);
+    }
+    Object.freeze(value);
+    // With no links, these bindings can be reproduced from the map key
+    // and kind alone. Keep aliases and every observed link intact.
+    const canCompact =
+      workflowMode() === 'active' &&
+      links.length === 0 &&
+      (physical[0] === 'missing' || physical[1] === file);
+    leaves.set(file, canCompact ? physical[0] : value);
   }
   return value;
+}
+
+export function pathBindingHash(
+  file: string,
+  hash: (value: unknown) => string,
+): string {
+  const hashes = bindingRounds.getStore()?.leafHashes;
+  const cached = hashes?.get(file);
+  if (cached !== undefined) return cached;
+  const digest = hash(pathBinding(file));
+  hashes?.set(file, digest);
+  return digest;
 }

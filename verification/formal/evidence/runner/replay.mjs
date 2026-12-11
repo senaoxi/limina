@@ -53,8 +53,8 @@ function run(name, argv, exit, extra = {}) {
   record.push({ name, exit });
   return log;
 }
-const ordinary = 'epoch/epoch-before-identity.cfg';
-const negative = 'epoch/epoch-validation-boundary.cfg';
+const ordinary = 'epoch/epoch-validation-boundary.cfg';
+const negative = 'epoch/mutation-skip-final-identity.cfg';
 run('positive', arguments_(ordinary, 'positive'), 0);
 assert.match(run('collision', arguments_(ordinary, 'positive'), 1), /EEXIST/);
 assert.match(

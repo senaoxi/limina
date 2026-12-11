@@ -7,9 +7,13 @@ import {
 } from '#core/workspace/actions';
 import {
   isBarePackageSpecifier,
+  isProtocolModuleSpecifier,
   isUrlOrDataOrFileSpecifier,
   isVirtualModuleSpecifier,
 } from '#utils/module-specifier';
+import { isTypeOnlyImportRecord } from '../core/import-analysis/records';
+import { isKnownFrameworkVirtualSpecifier } from '../core/import-analysis/virtual-modules';
+import { isDeclarationFile } from '../core/import-graph/declaration-classifier';
 import type { ResolvedPackageTarget } from '../core/packages/owners';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { isNodeBuiltinSpecifier } from '../graph-check/rules';
@@ -17,7 +21,10 @@ import type { SourceFinding } from './findings';
 import { addPackageImportAuthorizationProblem } from './import-authorization-finding';
 import { resolvePackageImportAuthorization } from './import-authorization-resolution';
 import { addResolvedPackageWithoutNameProblem } from './package-import-target-findings';
-import type { CompiledImportAuthorityAllowRule } from './source-types';
+import type {
+  CompiledImportAuthorityAllowRule,
+  CompiledRuntimeModuleRules,
+} from './source-types';
 
 interface BareImportOptions {
   config: ResolvedLiminaConfig;
@@ -27,6 +34,7 @@ interface BareImportOptions {
   packages: WorkspacePackage[];
   findings: SourceFinding[];
   rootPackage: WorkspacePackage | null;
+  runtimeModuleRules: CompiledRuntimeModuleRules;
 }
 
 interface PackageAuthorityTarget {
@@ -50,12 +58,31 @@ export function shouldSkipBarePackageAuthorization(
   const predicates = [
     isUrlOrDataOrFileSpecifier(importRecord.specifier),
     isVirtualModuleSpecifier(importRecord.specifier),
+    isKnownFrameworkVirtualSpecifier(importRecord.specifier),
     !isBarePackageSpecifier(importRecord.specifier),
     isCommentDependency(importRecord),
-    isNodeBuiltinSpecifier(importRecord.specifier),
   ];
 
   return predicates.includes(true);
+}
+
+function getDefinitelyTypedPackageName(packageName: string): string | null {
+  if (packageName.startsWith('@types/')) {
+    return null;
+  }
+
+  if (!packageName.startsWith('@')) {
+    return `@types/${packageName}`;
+  }
+
+  const slashIndex = packageName.indexOf('/');
+  if (slashIndex <= 1 || slashIndex === packageName.length - 1) {
+    return null;
+  }
+
+  const scope = packageName.slice(1, slashIndex);
+  const name = packageName.slice(slashIndex + 1);
+  return `@types/${scope}__${name}`;
 }
 
 function getBarePackageImportAuthorityTarget(options: {
@@ -84,8 +111,46 @@ function getResolvedPackageNameDiagnostic(
     : resolvedName;
 }
 
+function isAuthorizedViaDefinitelyTyped(options: {
+  authorityTarget: PackageAuthorityTarget;
+  base: BareImportOptions;
+  resolvedFilePath: string | null;
+}): boolean {
+  if (!isTypeOnlyImportRecord(options.base.importRecord)) {
+    return false;
+  }
+
+  const definitelyTypedPackageName = getDefinitelyTypedPackageName(
+    options.authorityTarget.requestedPackageName,
+  );
+  if (definitelyTypedPackageName === null) {
+    return false;
+  }
+
+  // Only accept @types/* when TS actually resolved declarations from that
+  // @types/* package (or failed to resolve any physical file). If TS resolved
+  // bundled .d.ts from an undeclared runtime package, keep reporting it.
+  const canUseDefinitelyTyped =
+    options.authorityTarget.resolvedPackageName ===
+      definitelyTypedPackageName || options.resolvedFilePath === null;
+  if (!canUseDefinitelyTyped) {
+    return false;
+  }
+
+  return resolvePackageImportAuthorization({
+    config: options.base.config,
+    importAuthorityAllowRules: options.base.importAuthorityAllowRules,
+    importRecord: options.base.importRecord,
+    owner: options.base.owner,
+    packageName: definitelyTypedPackageName,
+    packages: options.base.packages,
+    rootPackage: options.base.rootPackage,
+  }).authorized;
+}
+
 function addUnauthorizedBarePackage(options: {
   base: BareImportOptions;
+  resolvedFilePath: string | null;
   resolvedPackageName?: string;
   workspacePackage: WorkspacePackage | null;
 }): void {
@@ -102,7 +167,14 @@ function addUnauthorizedBarePackage(options: {
     packages: options.base.packages,
     rootPackage: options.base.rootPackage,
   });
-  if (authorization.authorized) {
+  if (
+    authorization.authorized ||
+    isAuthorizedViaDefinitelyTyped({
+      authorityTarget,
+      base: options.base,
+      resolvedFilePath: options.resolvedFilePath,
+    })
+  ) {
     return;
   }
 
@@ -120,6 +192,7 @@ function addUnauthorizedBarePackage(options: {
 
 function handleOtherOwnerTarget(options: {
   base: BareImportOptions;
+  resolvedFilePath: string;
   target: Extract<ResolvedPackageTarget, { kind: 'other-owner' }>;
 }): void {
   const resolvedPackageName =
@@ -137,6 +210,7 @@ function handleOtherOwnerTarget(options: {
 
   addUnauthorizedBarePackage({
     base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
     resolvedPackageName,
     workspacePackage: options.target.workspacePackage,
   });
@@ -144,6 +218,7 @@ function handleOtherOwnerTarget(options: {
 
 function handleArtifactTarget(options: {
   base: BareImportOptions;
+  resolvedFilePath: string;
   target: Extract<ResolvedPackageTarget, { kind: 'artifact-package' }>;
 }): void {
   const resolvedPackageName = options.target.packageInfo.name;
@@ -160,6 +235,7 @@ function handleArtifactTarget(options: {
 
   addUnauthorizedBarePackage({
     base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
     resolvedPackageName,
     workspacePackage: null,
   });
@@ -167,6 +243,7 @@ function handleArtifactTarget(options: {
 
 function isProcessOwnedTarget(options: {
   base: BareImportOptions;
+  resolvedFilePath: string;
   target: ResolvedPackageTarget;
 }): boolean {
   if (options.target.kind === 'current-owner') {
@@ -177,31 +254,90 @@ function isProcessOwnedTarget(options: {
     return false;
   }
 
-  handleOtherOwnerTarget({ base: options.base, target: options.target });
+  handleOtherOwnerTarget({
+    base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
+    target: options.target,
+  });
   return true;
+}
+
+function isConfiguredRuntimeDeclarationArtifact(options: {
+  base: BareImportOptions;
+  fallbackPackageName: string;
+  resolvedFilePath: string;
+  target: Extract<ResolvedPackageTarget, { kind: 'artifact-package' }>;
+}): boolean {
+  const resolvedPackageName = options.target.packageInfo.name;
+  return (
+    options.base.runtimeModuleRules.matchesConfigured(
+      options.base.importRecord.specifier,
+    ) &&
+    isDeclarationFile(options.resolvedFilePath) &&
+    resolvedPackageName !== undefined &&
+    resolvedPackageName !== options.fallbackPackageName
+  );
 }
 
 function isProcessArtifactTarget(options: {
   base: BareImportOptions;
+  fallbackPackageName: string;
+  resolvedFilePath: string;
   target: ResolvedPackageTarget;
 }): boolean {
   if (options.target.kind !== 'artifact-package') {
     return false;
   }
 
-  handleArtifactTarget({ base: options.base, target: options.target });
+  if (
+    isConfiguredRuntimeDeclarationArtifact({
+      base: options.base,
+      fallbackPackageName: options.fallbackPackageName,
+      resolvedFilePath: options.resolvedFilePath,
+      target: options.target,
+    })
+  ) {
+    return true;
+  }
+
+  handleArtifactTarget({
+    base: options.base,
+    resolvedFilePath: options.resolvedFilePath,
+    target: options.target,
+  });
   return true;
+}
+
+function isProcessUnownedRuntimeDeclaration(options: {
+  base: BareImportOptions;
+  resolvedFilePath: string;
+  target: ResolvedPackageTarget;
+}): boolean {
+  return (
+    options.target.kind === 'unowned' &&
+    options.base.runtimeModuleRules.matchesConfigured(
+      options.base.importRecord.specifier,
+    ) &&
+    isDeclarationFile(options.resolvedFilePath)
+  );
 }
 
 function isProcessResolvedTarget(options: {
   base: BareImportOptions;
+  fallbackPackageName: string;
+  resolvedFilePath: string;
   target: ResolvedPackageTarget;
 }): boolean {
-  return isProcessOwnedTarget(options) || isProcessArtifactTarget(options);
+  return (
+    isProcessOwnedTarget(options) ||
+    isProcessArtifactTarget(options) ||
+    isProcessUnownedRuntimeDeclaration(options)
+  );
 }
 
 function isProcessResolvedBareImport(options: {
   base: BareImportOptions;
+  fallbackPackageName: string;
   resolvedFilePath: string | null;
   workspaceLookup: WorkspaceLookupIndex;
 }): boolean {
@@ -213,7 +349,12 @@ function isProcessResolvedBareImport(options: {
     owner: options.base.owner,
     resolvedFilePath: options.resolvedFilePath,
   });
-  return isProcessResolvedTarget({ base: options.base, target });
+  return isProcessResolvedTarget({
+    base: options.base,
+    fallbackPackageName: options.fallbackPackageName,
+    resolvedFilePath: options.resolvedFilePath,
+    target,
+  });
 }
 
 function findWorkspacePackage(
@@ -234,6 +375,29 @@ function shouldIgnoreSelfImport(options: {
   return options.owner.name === options.fallbackPackageName;
 }
 
+function isUnresolvedRuntimeModule(options: {
+  resolvedFilePath: string | null;
+  runtimeModuleRules: CompiledRuntimeModuleRules;
+  specifier: string;
+}): boolean {
+  return (
+    options.resolvedFilePath === null &&
+    (options.runtimeModuleRules.matchesConfigured(options.specifier) ||
+      (options.runtimeModuleRules.usesDefaultRules &&
+        isProtocolModuleSpecifier(options.specifier)))
+  );
+}
+
+function isDefaultNodeBuiltin(options: {
+  runtimeModuleRules: CompiledRuntimeModuleRules;
+  specifier: string;
+}): boolean {
+  return (
+    options.runtimeModuleRules.usesDefaultRules &&
+    isNodeBuiltinSpecifier(options.specifier)
+  );
+}
+
 export function addBarePackageImportProblems(
   options: BareImportOptions & {
     fallbackPackageName: string;
@@ -242,11 +406,21 @@ export function addBarePackageImportProblems(
   },
 ): void {
   if (
+    isDefaultNodeBuiltin({
+      runtimeModuleRules: options.runtimeModuleRules,
+      specifier: options.importRecord.specifier,
+    }) ||
     shouldIgnoreSelfImport(options) ||
     isProcessResolvedBareImport({
       base: options,
+      fallbackPackageName: options.fallbackPackageName,
       resolvedFilePath: options.resolvedFilePath,
       workspaceLookup: options.workspaceLookup,
+    }) ||
+    isUnresolvedRuntimeModule({
+      resolvedFilePath: options.resolvedFilePath,
+      runtimeModuleRules: options.runtimeModuleRules,
+      specifier: options.importRecord.specifier,
     })
   ) {
     return;
@@ -258,6 +432,7 @@ export function addBarePackageImportProblems(
   );
   addUnauthorizedBarePackage({
     base: options,
+    resolvedFilePath: options.resolvedFilePath,
     workspacePackage,
   });
 }

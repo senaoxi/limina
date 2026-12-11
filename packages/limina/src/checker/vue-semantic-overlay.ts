@@ -3,6 +3,14 @@ import { normalizeAbsolutePath } from '#utils/path';
 import { readSourceConfigText } from '#utils/source-config-text';
 import { createHash } from 'node:crypto';
 import type ts from 'typescript';
+import {
+  bindVirtualFileSources,
+  getVirtualFileSource,
+  hasVirtualFileDigest,
+  hasVirtualFileOverlay,
+  readVirtualFileDigest,
+  type VirtualFileSource,
+} from '../domain/artifacts/virtual-files';
 import type { VueConfigClosureEntry } from './vue-semantic-types';
 
 export interface VueConfigReadRecorder {
@@ -14,17 +22,49 @@ function hashText(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+function buildSortedVirtualMap(
+  values: Map<string, string>,
+  sources: Map<string, VirtualFileSource>,
+  hasOverlay: boolean,
+): ReadonlyMap<string, string> {
+  const sortedKeys = values.keys().toArray().sort(compareCodeUnits);
+  const sortedValues = new Map<string, string>();
+  const sortedSources = new Map<string, VirtualFileSource>();
+  for (const key of sortedKeys) {
+    const source = sources.get(key);
+    if (source === undefined) {
+      sortedValues.set(key, values.get(key)!);
+    } else {
+      sortedSources.set(key, source);
+      sortedValues.set(key, '');
+    }
+  }
+  return hasOverlay || sortedSources.size > 0
+    ? bindVirtualFileSources(sortedValues, sortedSources)
+    : sortedValues;
+}
+
 export function normalizeVueVirtualFiles(
   virtualFiles: ReadonlyMap<string, string> | undefined,
 ): ReadonlyMap<string, string> {
-  return new Map(
-    [...(virtualFiles?.entries() ?? [])]
-      .map(
-        ([fileName, content]) =>
-          [normalizeAbsolutePath(fileName), content] as const,
-      )
-      .sort(([left], [right]) => compareCodeUnits(left, right)),
-  );
+  if (virtualFiles === undefined || virtualFiles.size === 0) return new Map();
+  const hasOverlay = hasVirtualFileOverlay(virtualFiles);
+  const values = new Map<string, string>();
+  const sources = new Map<string, VirtualFileSource>();
+  for (const rawKey of virtualFiles.keys()) {
+    const normalized = normalizeAbsolutePath(rawKey);
+    const source = hasOverlay
+      ? getVirtualFileSource(virtualFiles, rawKey)
+      : undefined;
+    if (source === undefined) {
+      sources.delete(normalized);
+      values.set(normalized, virtualFiles.get(rawKey)!);
+    } else {
+      sources.set(normalized, source);
+      values.set(normalized, '');
+    }
+  }
+  return buildSortedVirtualMap(values, sources, hasOverlay);
 }
 
 function assertCompatibleOverlay(
@@ -42,18 +82,85 @@ export function mergeVueVirtualFiles(
   base: ReadonlyMap<string, string>,
   incoming: ReadonlyMap<string, string> | undefined,
 ): ReadonlyMap<string, string> {
-  const merged = new Map(base);
-  for (const [fileName, content] of normalizeVueVirtualFiles(incoming)) {
-    assertCompatibleOverlay(merged.get(fileName), content, fileName);
-    merged.set(fileName, content);
+  if (incoming === undefined || incoming.size === 0)
+    return normalizeVueVirtualFiles(base);
+  const isBaseHasOverlay = hasVirtualFileOverlay(base);
+  const isIncomingHasOverlay = hasVirtualFileOverlay(incoming);
+  const values = new Map<string, string>();
+  const sources = new Map<string, VirtualFileSource>();
+  for (const rawKey of base.keys()) {
+    const normalized = normalizeAbsolutePath(rawKey);
+    const source = isBaseHasOverlay
+      ? getVirtualFileSource(base, rawKey)
+      : undefined;
+    if (source === undefined) {
+      sources.delete(normalized);
+      values.set(normalized, base.get(rawKey)!);
+    } else {
+      sources.set(normalized, source);
+      values.set(normalized, '');
+    }
   }
-  return normalizeVueVirtualFiles(merged);
+  for (const rawKey of incoming.keys()) {
+    const normalized = normalizeAbsolutePath(rawKey);
+    const incomingSource = isIncomingHasOverlay
+      ? getVirtualFileSource(incoming, rawKey)
+      : undefined;
+    if (!values.has(normalized)) {
+      if (incomingSource === undefined) {
+        values.set(normalized, incoming.get(rawKey)!);
+      } else {
+        sources.set(normalized, incomingSource);
+        values.set(normalized, '');
+      }
+      continue;
+    }
+    const existingSource = sources.get(normalized);
+    if (existingSource !== undefined && incomingSource !== undefined) {
+      if (
+        existingSource === incomingSource ||
+        (existingSource.digest !== undefined &&
+          existingSource.digest === incomingSource.digest)
+      )
+        continue;
+      assertCompatibleOverlay(
+        existingSource.read(),
+        incomingSource.read(),
+        normalized,
+      );
+      continue;
+    }
+    const existingText =
+      existingSource === undefined
+        ? values.get(normalized)
+        : existingSource.read();
+    const incomingText =
+      incomingSource === undefined
+        ? incoming.get(rawKey)!
+        : incomingSource.read();
+    assertCompatibleOverlay(existingText, incomingText, normalized);
+  }
+  return buildSortedVirtualMap(
+    values,
+    sources,
+    isBaseHasOverlay || isIncomingHasOverlay,
+  );
 }
 
 export function createVueOverlayFingerprint(
   virtualFiles: ReadonlyMap<string, string>,
 ): string {
-  return hashText(JSON.stringify([...virtualFiles]));
+  if (!hasVirtualFileDigest(virtualFiles))
+    return hashText(JSON.stringify([...virtualFiles]));
+  const entries: [string, string | { digest: string }][] = [];
+  for (const fileName of virtualFiles.keys()) {
+    const digest = readVirtualFileDigest(virtualFiles, fileName);
+    entries.push([
+      fileName,
+      digest === undefined ? virtualFiles.get(fileName)! : { digest },
+    ]);
+  }
+  return hashText(JSON.stringify(entries));
 }
 
 export function createVueConfigReadRecorder(): VueConfigReadRecorder {

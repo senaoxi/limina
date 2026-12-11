@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { EpochInputs } from '../../core/analysis-cache/epoch-inputs';
 import {
   type ExecutionInputScope,
   graphExecutionInputScope,
@@ -6,21 +7,58 @@ import {
 } from '../../core/analysis-cache/execution-inputs';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
 import type { LiminaPreflightManager } from '../../preflight';
+import { isDeclarationInputFile } from '../output/plan';
 import type { TypecheckTarget } from '../targets';
-import {
-  hasConflict,
-  type Reservation,
-  resolveOutputs,
-} from './input-reservation';
 import { ExecutionInputValidation } from './input-validation';
-import {
-  observeManagedOutput,
-  protectedInputPaths,
-} from './output-observation';
 import {
   collectExecutionReferenceClosure,
   type ExecutionReferenceClosure,
 } from './reference-closure';
+
+interface Reservation {
+  reads: ExecutionInputScope;
+  writes: ReadonlySet<string>;
+}
+
+async function resolveOutputs(
+  outputs: ReadonlySet<string> | (() => Promise<ReadonlySet<string>>),
+): Promise<ReadonlySet<string>> {
+  return typeof outputs === 'function' ? await outputs() : outputs;
+}
+
+function hasConflict(active: Reservation, pending: Reservation): boolean {
+  return (
+    pending.reads.hasAffectedOutput(active.writes) ||
+    active.reads.hasAffectedOutput(pending.writes) ||
+    !pending.writes.isDisjointFrom(active.writes)
+  );
+}
+
+/**
+A completed managed write has a new output receipt, never a rebased input proof.
+*/
+function observeManagedOutput(file: string): EpochInputs {
+  return EpochInputs.managedOutput(file);
+}
+
+function protectedInputPaths(graph: PreparedTsconfigGraph): Set<string> {
+  const roots = graph.governedSources
+    .values()
+    .flatMap((units) => units.values())
+    .flatMap((unit) => [
+      unit.configPath,
+      ...unit.ownedFileNames.filter((file) => !isDeclarationInputFile(file)),
+    ]);
+  const contexts = graph.outputDeclarationCopies
+    .values()
+    .flatMap((sources) => sources.values());
+  const copies = contexts.flatMap((items) =>
+    items.flatMap((context) =>
+      context.fileNames.filter(isDeclarationInputFile),
+    ),
+  );
+  return new Set([...roots, ...copies]);
+}
 
 /**
 Invocation-local reservations coordinate existing input proofs and managed output producers.
@@ -31,6 +69,10 @@ export class ExecutionInputCoordinator {
   readonly #preflight: LiminaPreflightManager;
   #snapshot: string;
   readonly #baselines = new Map<string, ExecutionInputScope>();
+  readonly #scopes = new Map<
+    string,
+    { closure: ExecutionReferenceClosure; inputs: ExecutionInputScope }
+  >();
   readonly #writes = new Set<string>();
   readonly #outputObservations = new Map<
     string,
@@ -50,18 +92,25 @@ export class ExecutionInputCoordinator {
     this.#snapshot = preflight.run.snapshotToken;
   }
   #scope(target: TypecheckTarget, graph = this.#graph) {
+    if (graph === this.#graph) {
+      const cached = this.#scopes.get(target.id);
+      if (cached !== undefined) return cached;
+    }
     const closure = collectExecutionReferenceClosure(
       graph,
       target,
       this.#preflight.config,
     );
-    return {
+    const entry = {
       closure,
       inputs: graphExecutionInputScope(graph, closure.configs, {
         paths: closure.inputs,
         observations: closure.observations,
+        executedConfigs: closure.executedConfigs,
       }),
     };
+    if (graph === this.#graph) this.#scopes.set(target.id, entry);
+    return entry;
   }
   #baseline(target: TypecheckTarget): ExecutionInputScope {
     const scope =
@@ -92,6 +141,7 @@ export class ExecutionInputCoordinator {
     this.#graph = (
       await this.#preflight.refreshAfterManagedOutputs(this.#graph.purpose)
     ).graph;
+    this.#scopes.clear();
     this.#snapshot = this.#preflight.run.snapshotToken;
     this.#validation.invalidate();
   }
@@ -107,6 +157,7 @@ export class ExecutionInputCoordinator {
     const baseline = this.#baseline(target);
     const replay = this.#validation.read();
     await baseline.assertStable(this.#writes, replay);
+    if (this.#graph === this.#original && this.#writes.size === 0) return;
     if (await isExecutionScopeStable(this.#scope(target).inputs, replay))
       return;
     await this.#handoff(target, baseline);
@@ -224,6 +275,20 @@ export class ExecutionInputCoordinator {
   #completeWrites(outputs: ReadonlySet<string>, hasWritten: boolean): void {
     if (hasWritten) this.#recordWrites(outputs);
   }
+  async #validateWithReplay(
+    target: TypecheckTarget,
+    replay: ReturnType<ExecutionInputValidation['read']>,
+  ): Promise<ExecutionReferenceClosure> {
+    if (this.#graph === this.#original && this.#writes.size === 0) {
+      const { closure, inputs } = this.#scope(target, this.#graph);
+      await inputs.assertStable(undefined, replay);
+      return closure;
+    }
+    await this.#baseline(target).assertStable(this.#writes, replay);
+    const { closure, inputs } = this.#scope(target, this.#graph);
+    await inputs.assertStable(undefined, replay);
+    return closure;
+  }
   isReserved(target: TypecheckTarget): boolean {
     const active = this.#active.get(target.id);
     return active !== undefined && this.#reservation.getStore() === active;
@@ -242,11 +307,11 @@ export class ExecutionInputCoordinator {
     target: TypecheckTarget,
     shouldRefresh = false,
   ): Promise<ExecutionReferenceClosure> {
-    const replay = this.#validation.read(shouldRefresh);
-    await this.#baseline(target).assertStable(this.#writes, replay);
-    const { closure, inputs } = this.#scope(target);
-    await inputs.assertStable(undefined, replay);
-    return closure;
+    return shouldRefresh
+      ? this.#validation.withFresh((replay) =>
+          this.#validateWithReplay(target, replay),
+        )
+      : this.#validateWithReplay(target, this.#validation.read());
   }
   async withManagedWrites<T>(
     target: TypecheckTarget,

@@ -51,6 +51,8 @@ export interface NativeLibraryHost extends ts.CompilerHost {
   ): ts.ResolvedModuleWithFailedLookupLocations;
 }
 
+type SourceOptions = Pick<WeakMap<ts.SourceFile, ts.CompilerOptions>, 'get'>;
+
 interface NativeCompilerApi {
   getJSXImplicitImportBase(
     options: ts.CompilerOptions,
@@ -159,7 +161,7 @@ export function nativeProgramSource(file: ts.SourceFile): NativeProgramSource {
 export function nativeObservedProgram(
   program: ts.Program,
   compiler: typeof ts,
-  optionsBySource: ReadonlyMap<ts.SourceFile, ts.CompilerOptions>,
+  optionsBySource: SourceOptions,
 ): NativeObservedProgram {
   const observed = adaptFileOptions(program, compiler, optionsBySource);
   if (
@@ -183,7 +185,7 @@ export function nativeObservedProgram(
 function adaptFileOptions(
   program: ts.Program,
   compiler: typeof ts,
-  optionsBySource: ReadonlyMap<ts.SourceFile, ts.CompilerOptions>,
+  optionsBySource: SourceOptions,
 ): NativeObservedProgram {
   if (!/^5\.[45]\./.test(compiler.version))
     return program as NativeObservedProgram;

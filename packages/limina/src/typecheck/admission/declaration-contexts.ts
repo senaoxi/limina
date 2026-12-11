@@ -82,9 +82,8 @@ function hasMatchingAuthority(
   target: TypecheckTarget,
 ): boolean {
   if (
-    receipt.authority.adapter === 'typescript-declaration-candidate-v1' ||
-    (receipt.authority.adapter === 'typescript-local-root-membership-v1' &&
-      ts.version === '6.0.3')
+    receipt.authority.adapter === 'typescript-reference-map-v1' ||
+    receipt.authority.adapter === 'typescript-declaration-candidate-v1'
   )
     return (
       receipt.checker === target.checkerName &&
@@ -93,7 +92,11 @@ function hasMatchingAuthority(
       receipt.authority.toolchain ===
         nativeFingerprint([requireFromLimina.resolve('typescript'), ts.version])
     );
-  if (receipt.authority.adapter !== 'vue-cli-declaration-candidate-v1')
+  if (
+    !['vue-cli-declaration-candidate-v1', 'vue-reference-map-v1'].includes(
+      receipt.authority.adapter,
+    )
+  )
     return false;
   try {
     const toolchain = resolveVueSemanticToolchain(

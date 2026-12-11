@@ -10,12 +10,17 @@
     "eval:smoke": "node src/cli.ts smoke",
     "eval:run": "node src/cli.ts run",
     "eval:report": "node src/cli.ts report",
+    "eval:trace": "node src/trace-cli.ts",
     "eval:campaign": "node src/cli.ts campaign",
     "eval:calibrate": "node src/cli.ts calibrate",
     "eval:prepare-bank": "node src/cli.ts prepare-bank",
     "eval:attribute": "node src/cli.ts attribute"
   },
   "devDependencies": {
+    "@langfuse/tracing": "catalog:dev",
+    "@opentelemetry/api": "catalog:dev",
+    "@opentelemetry/exporter-trace-otlp-http": "catalog:dev",
+    "@opentelemetry/sdk-trace": "catalog:dev",
     "@types/node": "catalog:dev",
     "typescript": "catalog:dev",
     "yaml": "catalog:dev"

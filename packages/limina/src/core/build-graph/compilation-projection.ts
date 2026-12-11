@@ -20,21 +20,63 @@ interface CompilationProjection {
 /**
 Runtime provenance shared by Core producers and the execution projection. Cache flags confer no authority.
 */
-export const projections: WeakMap<CandidateBuildPlan, CompilationProjection> =
-  new WeakMap();
+const drafts = new WeakMap<CandidateBuildPlan, CompilationProjection>();
+const sealed = new WeakMap<
+  CandidateBuildPlan,
+  Readonly<CompilationProjection>
+>();
+
+interface CompilationProjectionLookup {
+  get(
+    candidate: CandidateBuildPlan,
+  ): Readonly<CompilationProjection> | undefined;
+  has(candidate: CandidateBuildPlan): boolean;
+}
+
+export const projections: CompilationProjectionLookup = Object.freeze({
+  get: (
+    candidate: CandidateBuildPlan,
+  ): Readonly<CompilationProjection> | undefined =>
+    sealed.get(candidate) ?? drafts.get(candidate),
+  has: (candidate: CandidateBuildPlan): boolean =>
+    sealed.has(candidate) || drafts.has(candidate),
+});
+
+export function sealCompilationProjection(
+  candidate: CandidateBuildPlan,
+): Readonly<CompilationProjection> | undefined {
+  const draft = drafts.get(candidate);
+  if (draft === undefined) return sealed.get(candidate);
+  const projection = Object.freeze({
+    sources: Object.freeze([...draft.sources]),
+    contexts: Object.freeze([...draft.contexts]),
+    ...(draft.supplements && {
+      supplements: Object.freeze([...draft.supplements]),
+    }),
+    ...(draft.references && {
+      references: Object.freeze([...draft.references]),
+    }),
+    ...(draft.consumers && {
+      consumers: Object.freeze([...draft.consumers]),
+    }),
+  });
+  sealed.set(candidate, projection);
+  drafts.delete(candidate);
+  return projection;
+}
 
 export function bindCompilationProjection(
   candidate: CandidateBuildPlan,
   sources: readonly GovernedSourceUnit[],
 ): void {
-  projections.set(candidate, { sources, contexts: [] });
+  drafts.set(candidate, { sources, contexts: [] });
 }
 export function bindCurrentCompilationContexts(
   candidate: CandidateBuildPlan | undefined,
   contexts: readonly NativeEvidenceContext[],
 ): void {
   if (candidate === undefined) return;
-  const projection = projections.get(candidate);
+  const projection = drafts.get(candidate);
   if (projection !== undefined)
     projection.contexts = contexts.filter(
       (context) => context.authority.phase === 'locked',
@@ -46,8 +88,7 @@ export function bindExecutionCompilationProjection(
   input: Omit<CompilationProjection, 'contexts'>,
 ): void {
   const projection = projections.get(from);
-  if (projection !== undefined)
-    projections.set(to, { ...projection, ...input });
+  if (projection !== undefined) drafts.set(to, { ...projection, ...input });
 }
 function hasConsumer(
   projection: CompilationProjection,
@@ -81,6 +122,6 @@ export function bindSupplementalCompilationContexts(
   supplements: readonly SupplementalAssessment[],
 ): void {
   const projection =
-    candidate === undefined ? undefined : projections.get(candidate);
+    candidate === undefined ? undefined : drafts.get(candidate);
   if (projection !== undefined) projection.supplements = supplements;
 }

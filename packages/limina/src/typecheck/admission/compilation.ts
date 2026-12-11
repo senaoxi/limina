@@ -1,4 +1,6 @@
+import { workflowMode } from '#utils/workflow-mode';
 import { assessCompilationPrerequisites } from '../../core/build-graph/analysis-admission';
+import { inheritExecutionCompleteness } from '../../core/build-graph/candidate-completeness-seal';
 import { bindExecutionCompilationProjection } from '../../core/build-graph/compilation-prerequisite';
 import { assessDeclarationContexts } from '../../core/build-graph/declaration-context-admission';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
@@ -43,6 +45,8 @@ export function executionCompilationDiagnostics(
     ),
     consumers: closure.projects,
   });
+  if (workflowMode() === 'active')
+    inheritExecutionCompleteness(graph, closure, target, candidate);
   const result = assessCompilationPrerequisites(
     analysis,
     candidate,

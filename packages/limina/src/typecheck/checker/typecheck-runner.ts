@@ -1,9 +1,16 @@
+import {
+  type CheckerPackageResolver,
+  formatMissingCheckerPeerDependencies,
+} from '#checkers';
+import type { ResolvedCheckerConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import path from 'pathe';
+import type { ExecutionPhaseItemSnapshot } from '../../check-reporting/snapshot';
 import { resolveCheckerTypecheckConcurrency } from '../../execution/config';
 import { measureGraphMaterialization } from '../../execution/graph-materialization-progress';
 import { measureTaskProgress } from '../../execution/progress';
+import { createPhaseItemStats } from '../../execution/stats';
 import { TypecheckLogger } from '../../logger';
 import { resolvePreflight } from '../../preflight';
 import { ExecutionAdmission } from '../admission/execution-admission';
@@ -15,6 +22,8 @@ import { runComponentTargets } from '../build/component-execution';
 import { createBuildDependencyPlan } from '../build/dependency-plan';
 import {
   createCheckerTargetFlow,
+  type MeasuredPhaseInterval,
+  measureUnionDurationMs,
   resolveTypecheckRunner,
   shouldLogCheckReport,
 } from '../runner-shared';
@@ -25,19 +34,22 @@ import type {
 import type { BuildTargetCompletion } from '../target-types';
 import {
   type CheckerTargetId,
+  collectCheckerPeerDependencyDetails,
+  collectFrameworkTargetPreflightFailures,
   createCheckerTarget,
   createFrameworkCheckerTarget,
   createFrameworkCheckerTargets,
+  type FrameworkTargetPreflightFailure,
   getExecutionCheckers,
   type TypecheckTarget,
   type TypecheckTargetResult,
 } from '../targets';
 import { ensureBuilt } from './build-runner';
 import { executeAuthorizedTypecheck } from './typecheck-execution';
-import { collectTypecheckPeerFailure } from './typecheck-preflight';
 import {
   createNoTypecheckCheckerResult,
   createTypecheckExecutionResult,
+  createTypecheckPeerFailure,
 } from './typecheck-reporting';
 
 type TypecheckCheckers = ReturnType<typeof getExecutionCheckers>;
@@ -118,10 +130,14 @@ function normalizeTargetError(
   error: unknown,
 ): TypecheckTargetResult {
   return {
+    ...(target.checkerName !== undefined && {
+      checkerName: target.checkerName,
+    }),
     configPath: target.configPath,
     durationMs: 0,
     error: error instanceof Error ? error : new Error(String(error)),
     id: target.id,
+    sourceConfigPath: target.sourceConfigPath,
     status: 1,
   };
 }
@@ -129,6 +145,7 @@ function normalizeTargetError(
 async function executeTypecheckTargets(options: {
   admission: ExecutionAdmission;
   context: CheckerTypecheckContext;
+  phases: ExecutionPhaseItemSnapshot[];
   targets: readonly TypecheckTarget[];
 }): Promise<BuildTargetCompletion[]> {
   const taskFlow = createCheckerTargetFlow({
@@ -145,36 +162,53 @@ async function executeTypecheckTargets(options: {
     options.admission.graph.dependencyEdges,
   );
   const completions = new Map<CheckerTargetId, BuildTargetCompletion>();
-  await runComponentTargets({
-    plan,
-    concurrency: resolveCheckerTypecheckConcurrency({
-      config: options.context.options.config,
-      itemCount: options.targets.length,
-    }),
-    run: async (target) => {
-      let result: BuildTargetCompletion | undefined;
-      try {
+  const admissionIntervals: MeasuredPhaseInterval[] = [];
+  await options.admission.withReadOnlyValidation(() =>
+    runComponentTargets({
+      plan,
+      concurrency: resolveCheckerTypecheckConcurrency({
+        config: options.context.options.config,
+        itemCount: options.targets.length,
+      }),
+      run: async (target) => {
+        let result: BuildTargetCompletion | undefined;
         try {
-          taskFlow.start(target);
+          try {
+            taskFlow.start(target);
+          } catch (error) {
+            result = rejectedBeforeLaunch(target, error);
+          }
+          result ??= await executeAuthorizedTypecheck(
+            {
+              admission: options.admission,
+              onAdmissionInterval: (interval) => {
+                admissionIntervals.push(interval);
+              },
+              progress: taskFlow.progress(target),
+              signal: options.context.options.signal,
+            },
+            target,
+            runner,
+          );
         } catch (error) {
-          result = rejectedBeforeLaunch(target, error);
+          result = normalizeTargetError(target, error);
         }
-        result ??= await executeAuthorizedTypecheck(
-          {
-            admission: options.admission,
-            progress: taskFlow.progress(target),
-            signal: options.context.options.signal,
-          },
-          target,
-          runner,
-        );
-      } catch (error) {
-        result = normalizeTargetError(target, error);
-      }
-      completions.set(target.id, result);
-      taskFlow.complete(target, result);
-    },
-  });
+        completions.set(target.id, result);
+        taskFlow.complete(target, result);
+      },
+    }),
+  );
+  if (admissionIntervals.length > 0) {
+    options.phases.push(
+      createPhaseItemStats({
+        durationMs: measureUnionDurationMs(admissionIntervals),
+        name: 'verify build inputs',
+        status: admissionIntervals.some((interval) => interval.failed)
+          ? 'failed'
+          : 'passed',
+      }),
+    );
+  }
   return options.targets.map((target) => completions.get(target.id)!);
 }
 
@@ -199,10 +233,14 @@ async function runConfiguredTypecheck(
   options: RunCheckerTypecheckOptions,
   preflight: ReturnType<typeof resolvePreflight>,
 ): Promise<RunCheckerTypecheckResult> {
+  const phases: ExecutionPhaseItemSnapshot[] = [];
   const existingGraph = preflight.getMaterializedGraph();
   const { graph } =
     existingGraph === undefined
       ? await measureGraphMaterialization({
+          onPhase: (phase) => {
+            phases.push(phase);
+          },
           progress: options.progress,
           purpose: 'complete',
           materialize: (onAccess) =>
@@ -223,13 +261,71 @@ async function runConfiguredTypecheck(
     context,
     targets,
     new ExecutionAdmission(preflight, graph, targets),
+    phases,
   );
+}
+
+type MissingCheckerPeers = ReturnType<
+  typeof collectCheckerPeerDependencyDetails
+>;
+
+function formatConfiguredPeerProblems(
+  peerDependencies: MissingCheckerPeers,
+): string[] {
+  return peerDependencies.length === 0
+    ? []
+    : [formatMissingCheckerPeerDependencies(peerDependencies)];
+}
+
+function collectCheckerNames(
+  peerDependencies: MissingCheckerPeers,
+  frameworkFailures: readonly FrameworkTargetPreflightFailure[],
+): string[] {
+  return [
+    ...new Set([
+      ...peerDependencies.flatMap((dependency) => dependency.checkerNames),
+      ...frameworkFailures.map((failure) => failure.checkerName),
+    ]),
+  ].sort((left, right) => Number(left > right) - Number(left < right));
+}
+
+function collectTypecheckPeerFailure(options: {
+  checkerPackageResolver?: CheckerPackageResolver;
+  checkers: ResolvedCheckerConfig[];
+  flowDepth: number;
+  projectRootDir: string;
+  request: RunCheckerTypecheckOptions;
+  targets: readonly TypecheckTarget[];
+}): RunCheckerTypecheckResult | undefined {
+  const peerDependencies = collectCheckerPeerDependencyDetails({
+    checkers: options.checkers,
+    projectRootDir: options.projectRootDir,
+    resolvePackage: options.checkerPackageResolver,
+  });
+  const frameworkFailures = collectFrameworkTargetPreflightFailures({
+    resolvePackage: options.checkerPackageResolver,
+    targets: options.targets,
+    workspaceRootDir: options.projectRootDir,
+  });
+  const problems = [
+    ...formatConfiguredPeerProblems(peerDependencies),
+    ...frameworkFailures.flatMap((failure) => failure.problems),
+  ];
+  if (problems.length === 0) return undefined;
+  return createTypecheckPeerFailure({
+    checkerNames: collectCheckerNames(peerDependencies, frameworkFailures),
+    flowDepth: options.flowDepth,
+    problems,
+    projectRootDir: options.projectRootDir,
+    request: options.request,
+  });
 }
 
 async function runMaterializedTypecheck(
   context: CheckerTypecheckContext,
   targets: TypecheckTarget[],
   admission: ExecutionAdmission,
+  phases: ExecutionPhaseItemSnapshot[],
 ): Promise<RunCheckerTypecheckResult> {
   const peerFailure = await measureTaskProgress(
     context.options.progress,
@@ -244,35 +340,42 @@ async function runMaterializedTypecheck(
         targets,
       }),
     (failure) => failure === undefined,
+    (phase) => {
+      phases.push(phase);
+    },
   );
-  if (peerFailure !== undefined) return peerFailure;
+  if (peerFailure !== undefined)
+    return { ...peerFailure, ...(phases.length > 0 && { phases }) };
   logTypecheckStart({ context, targets });
   const completions = await executeTypecheckTargets({
     context,
+    phases,
     targets,
     admission,
   });
-  return createTypecheckExecutionResult({
+  const executionResult = createTypecheckExecutionResult({
     completions,
     targets,
     request: context.options,
     projectRootDir: context.projectRootDir,
     rootConfigPaths: context.rootConfigPaths,
   });
+  return {
+    ...executionResult,
+    ...(phases.length > 0 && { phases }),
+  };
 }
 
 export async function runCheckerTypecheckImpl(
   options: RunCheckerTypecheckOptions,
 ): Promise<RunCheckerTypecheckResult> {
   const preflight = resolvePreflight(options.config, options);
-  const hasSvelteCheckProjects = await (async () => {
-    await preflight.ensureWorkspaceValidated();
-    return preflight.hasSvelteCheckProjects();
-  })();
-  if (!hasSvelteCheckProjects)
+  await preflight.ensureWorkspaceValidated();
+  const requiresDeclarationHandoff = await preflight.hasSvelteCheckProjects();
+  if (!requiresDeclarationHandoff)
     return runConfiguredTypecheck(options, preflight);
   const producers = await ensureBuilt({ ...options, preflight });
-  if (!producers.result.passed) {
+  if (!producers.hasValidReceipt) {
     const targets = await measureTaskProgress(
       options.progress,
       'discover typecheck targets',
@@ -322,17 +425,37 @@ export async function runCheckerTypecheckImpl(
       targetOutcomes: [...(producers.result.targetOutcomes ?? []), ...blocked],
     };
   }
-  const { receipt } = producers;
+  const consumerPhases: ExecutionPhaseItemSnapshot[] = [];
   await measureTaskProgress(
     options.progress,
     'ensure Svelte consumer inputs',
-    () => preflight.prepareConsumerPhase(receipt!),
+    () => preflight.prepareConsumerPhase(producers.receipt),
+    undefined,
+    (phase) => {
+      consumerPhases.push(phase);
+    },
   );
   const result = await runConfiguredTypecheck(options, preflight);
-  if (producers.reused)
-    return { ...result, reusedTargetResults: producers.result.targetResults };
+  if (producers.reused) {
+    const phases = [
+      ...(producers.reusePhase === undefined ? [] : [producers.reusePhase]),
+      ...consumerPhases,
+      ...(result.phases ?? []),
+    ];
+    return {
+      ...result,
+      ...(phases.length > 0 && { phases }),
+      reusedTargetResults: producers.result.targetResults,
+    };
+  }
+  const phases = [
+    ...(producers.result.phases ?? []),
+    ...consumerPhases,
+    ...(result.phases ?? []),
+  ];
   return {
     ...result,
+    ...(phases.length > 0 && { phases }),
     rootConfigPaths: [
       ...new Set([
         ...producers.result.rootConfigPaths,

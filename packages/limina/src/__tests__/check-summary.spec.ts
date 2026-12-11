@@ -4,8 +4,14 @@ import {
   type LiminaWritableCheckIssueCode,
 } from '../check-reporting/codes';
 import { createFrameworkInferenceIssue } from '../check-reporting/framework-inference';
-import type { CheckIssueSnapshot } from '../check-reporting/snapshot';
-import { CHECK_ISSUE_SNAPSHOT_VERSION } from '../check-reporting/snapshot';
+import type {
+  CheckerTargetCheckItemSnapshot,
+  ExecutionPhaseItemSnapshot,
+  LiminaCheckRunSummary,
+  LiminaCheckRunTaskSummary,
+  LiminaCheckTaskName,
+  ValidationCheckItemSnapshot,
+} from '../check-reporting/snapshot';
 import { createLiminaCheckIssue } from '../check-reporting/structured';
 import {
   type CheckRunSummaryHumanOptions,
@@ -20,35 +26,160 @@ const ANSI_PATTERN = new RegExp(
   String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
   'gu',
 );
+const CODES = LIMINA_CHECK_ISSUE_CODES;
 
-function stripAnsi(value: string): string {
-  return value.replaceAll(ANSI_PATTERN, '');
-}
-
-function formatCheckRunSummaryHuman(
-  options: Omit<CheckRunSummaryHumanOptions, 'color'>,
-): string {
-  return formatCheckRunSummaryHumanWithColor({ color: true, ...options });
-}
+const stripAnsi = (value: string): string => value.replaceAll(ANSI_PATTERN, '');
+const ansi = (code: number, text: string): string =>
+  `${ANSI_ESCAPE}[${code}m${text}${ANSI_ESCAPE}[0m`;
 
 function createIssue(options: {
   code: LiminaWritableCheckIssueCode;
+  detailLines?: string[];
   filePath?: string;
   fixSteps?: string[];
   packageName?: string;
-  task: 'graph:check' | 'proof:check' | 'source:check';
+  reason?: string;
+  task: LiminaCheckTaskName;
   title: string;
 }) {
   return createLiminaCheckIssue({
-    code: options.code,
-    filePath: options.filePath,
-    fixSteps: options.fixSteps,
-    packageName: options.packageName,
-    reason: `${options.title} failed.`,
+    ...options,
+    reason: options.reason ?? `${options.title} failed.`,
     rootDir: '/repo',
-    task: options.task,
-    title: options.title,
   });
+}
+
+function createRun(
+  overrides: Partial<LiminaCheckRunSummary> &
+    Pick<LiminaCheckRunSummary, 'result' | 'tasks'>,
+): LiminaCheckRunSummary {
+  return {
+    command: 'limina check',
+    completedAt: '2026-07-17T00:00:01.000Z',
+    configPath: '/repo/limina.config.mjs',
+    createdAt: '2026-07-17T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function createTimedRun(
+  overrides: Partial<LiminaCheckRunSummary> &
+    Pick<LiminaCheckRunSummary, 'result' | 'tasks'>,
+): LiminaCheckRunSummary {
+  return createRun({
+    completedAt: '2026-06-20T00:00:03.000Z',
+    createdAt: '2026-06-20T00:00:00.000Z',
+    durationMs: 3000,
+    pipeline: 'default',
+    startedAt: '2026-06-20T00:00:00.000Z',
+    ...overrides,
+  });
+}
+
+function taskSummary(
+  id: string,
+  issueTask: LiminaCheckTaskName,
+  options: Partial<LiminaCheckRunTaskSummary> = {},
+): LiminaCheckRunTaskSummary {
+  return {
+    ...(options.checksTotal !== undefined && {
+      checksPassed: options.checksTotal,
+    }),
+    generation: 0,
+    id,
+    issueTask,
+    kind: 'task',
+    label: options.label ?? issueTask,
+    state: 'passed',
+    ...options,
+  };
+}
+
+function checkItem(
+  name: string,
+  checksTotal?: number,
+  options: Omit<
+    ValidationCheckItemSnapshot,
+    'checksTotal' | 'itemKind' | 'name' | 'status'
+  > & {
+    status?: ValidationCheckItemSnapshot['status'];
+  } = {},
+): ValidationCheckItemSnapshot {
+  return {
+    ...(checksTotal !== undefined && {
+      checksPassed: checksTotal,
+      checksTotal,
+      issues: 0,
+    }),
+    itemKind: 'check',
+    name,
+    status: 'passed',
+    ...options,
+  };
+}
+
+const phaseItem = (
+  name: string,
+  durationMs: number,
+): ExecutionPhaseItemSnapshot => ({
+  durationMs,
+  itemKind: 'phase',
+  name,
+  status: 'passed',
+});
+
+function targetItem(
+  hexCharacter: string,
+  name: string,
+  options: Omit<CheckerTargetCheckItemSnapshot, 'id' | 'itemKind' | 'name'>,
+): CheckerTargetCheckItemSnapshot {
+  return {
+    checksPassed: 0,
+    checksTotal: 0,
+    id: `checker-target:${hexCharacter.repeat(64)}`,
+    issues: 0,
+    itemKind: 'checker-target',
+    name,
+    ...options,
+  };
+}
+
+function renderSummary(options: {
+  issues?: CheckRunSummaryHumanOptions['issues'];
+  run: LiminaCheckRunSummary;
+  verbose?: boolean;
+}): { colored: string; plain: string } {
+  const colored = formatCheckRunSummaryHumanWithColor({
+    color: true,
+    issues: options.issues ?? [],
+    rootDir: '/repo',
+    run: options.run,
+    ...(options.verbose !== undefined && { verbose: options.verbose }),
+  });
+
+  return { colored, plain: stripAnsi(colored) };
+}
+
+function expectText(
+  text: string,
+  expected: {
+    contains?: readonly string[];
+    excludes?: readonly string[];
+    matches?: readonly RegExp[];
+    notMatches?: readonly RegExp[];
+  },
+): void {
+  const {
+    contains = [],
+    excludes = [],
+    matches = [],
+    notMatches = [],
+  } = expected;
+
+  for (const snippet of contains) expect(text).toContain(snippet);
+  for (const snippet of excludes) expect(text).not.toContain(snippet);
+  for (const pattern of matches) expect(text).toMatch(pattern);
+  for (const pattern of notMatches) expect(text).not.toMatch(pattern);
 }
 
 describe('check run summary reporting', () => {
@@ -63,47 +194,96 @@ describe('check run summary reporting', () => {
       }),
     );
     const failure = createIssue({
-      code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
+      code: CODES.sourceCheckFailed,
       task: 'source:check',
       title: 'Actual source failure',
     });
+
     for (const issues of [warnings, [failure, ...warnings]]) {
-      const output = stripAnsi(
-        formatCheckRunSummaryHuman({
-          issues,
-          rootDir: '/repo',
-          run: {
-            command: 'limina check',
-            configPath: '/repo/limina.config.mjs',
-            createdAt: '2026-07-17T00:00:00.000Z',
-            completedAt: '2026-07-17T00:00:01.000Z',
-            result: issues.includes(failure) ? 'failed' : 'passed',
-            tasks: [],
-          },
+      const { plain } = renderSummary({
+        issues,
+        run: createRun({
+          result: issues.includes(failure) ? 'failed' : 'passed',
+          tasks: [],
         }),
-      );
-      const [beforeWarnings, warningSection] = output.split('Warnings:', 2);
+      });
+      const [beforeWarnings, warningSection] = plain.split('Warnings:', 2);
+
       expect(warningSection).toBeDefined();
       expect(beforeWarnings).not.toContain(
         'Ambiguous framework checker inference',
       );
-      if (issues.includes(failure))
+      if (issues.includes(failure)) {
         expect(beforeWarnings).toContain('Actual source failure');
-      for (let index = 0; index < 7; index += 1)
+      }
+      for (let index = 0; index < 7; index += 1) {
         expect(warningSection).toContain(`packages/app-${index}/tsconfig.json`);
+      }
       expect(
         warningSection?.match(
           /Inferred framework checkers: astro, svelte-check/gu,
         ),
       ).toHaveLength(7);
-      expect(warningSection).toContain(
-        'Selected semantic authority: TypeScript',
-      );
-      expect(warningSection).toContain(
-        'Local owner before Build Checker Coloring: Pending',
-      );
-      expect(warningSection).toContain('existing Auto fallback');
+      expectText(warningSection ?? '', {
+        contains: [
+          'Selected semantic authority: TypeScript',
+          'Local owner before Build Checker Coloring: Pending',
+          'existing Auto fallback',
+        ],
+      });
     }
+  });
+
+  it('renders advisory proof warnings separately without marking proof:check as failing', () => {
+    const warning = createLiminaCheckIssue({
+      code: CODES.proofDefaultTsconfigInvalid,
+      detailLines: [
+        'config: packages/pkg/tsconfig.src.json',
+        'default: packages/pkg/tsconfig.json',
+      ],
+      filePath: '/repo/packages/pkg/tsconfig.src.json',
+      fix: 'Optionally merge this single config into tsconfig.json to simplify the directory layout.',
+      packageName: '@example/pkg',
+      reason:
+        'directories with only one type environment can make tsconfig.json the leaf entry instead of wrapping a single named config.',
+      rootDir: '/repo',
+      severity: 'warning',
+      task: 'proof:check',
+      title:
+        'Single typecheck environment can use default tsconfig.json directly',
+    });
+    const proofTask = taskSummary('proof:check', 'proof:check', {
+      checkItems: [
+        checkItem('project routes and configs', 2, {
+          durationMs: 20,
+          unit: 'configs',
+        }),
+      ],
+      durationMs: 25,
+    });
+    const { plain } = renderSummary({
+      issues: [warning],
+      run: createRun({
+        result: 'passed',
+        tasks: [proofTask],
+      }),
+    });
+    const [beforeWarnings, warningSection] = plain.split('Warnings:', 2);
+
+    expect(beforeWarnings).toContain('✓ proof:check');
+    expect(beforeWarnings).not.toContain('1 issue');
+    expect(beforeWarnings).not.toContain(
+      'Single typecheck environment can use default tsconfig.json directly',
+    );
+    expectText(warningSection ?? '', {
+      contains: [
+        'Single typecheck environment can use default tsconfig.json directly:',
+        'packages/pkg/tsconfig.src.json',
+        'config: packages/pkg/tsconfig.src.json',
+        'default: packages/pkg/tsconfig.json',
+        'Optionally merge this single config into tsconfig.json to simplify the directory',
+      ],
+    });
   });
 
   it('creates issue overview counts for result and impact fields', () => {
@@ -135,10 +315,7 @@ describe('check run summary reporting', () => {
     expect(overview.affectedPackages).toBe(2);
     expect(overview.affectedScopes).toBe(2);
     expect(overview.affectedFiles).toBe(3);
-    expect(overview.tasks[0]).toEqual({
-      count: 2,
-      name: 'source:check',
-    });
+    expect(overview.tasks[0]).toEqual({ count: 2, name: 'source:check' });
     expect(overview.rules[0]).toEqual({
       count: 2,
       name: 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
@@ -146,99 +323,104 @@ describe('check run summary reporting', () => {
   });
 
   it('selects at most five top blockers by severity, count, and impact', () => {
+    const issueRow = (
+      code: LiminaWritableCheckIssueCode,
+      relativePath: string,
+      packageName: string,
+      task: LiminaCheckTaskName,
+      title: string,
+    ) =>
+      createIssue({
+        code,
+        filePath: `/repo/packages/${relativePath}`,
+        packageName,
+        task,
+        title,
+      });
     const issues = [
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
-        filePath: '/repo/packages/app/src/a.ts',
-        packageName: '@example/app',
-        task: 'source:check',
-        title: 'Rule A',
-      }),
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
-        filePath: '/repo/packages/app/src/b.ts',
-        packageName: '@example/app',
-        task: 'source:check',
-        title: 'Rule A',
-      }),
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
-        filePath: '/repo/packages/lib/src/a.ts',
-        packageName: '@example/lib',
-        task: 'source:check',
-        title: 'Rule A',
-      }),
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
-        filePath: '/repo/packages/lib/src/a-variant.ts',
-        packageName: '@example/lib',
-        task: 'source:check',
-        title: 'Rule A variant',
-      }),
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
-        filePath: '/repo/packages/app/src/c.ts',
-        packageName: '@example/app',
-        task: 'graph:check',
-        title: 'Rule B',
-      }),
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.proofAllowlistInvalid,
-        filePath: '/repo/packages/lib/src/c.ts',
-        packageName: '@example/lib',
-        task: 'proof:check',
-        title: 'Rule C',
-      }),
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.proofCheckerCoverageInvalid,
-        filePath: '/repo/packages/lib/src/d.ts',
-        packageName: '@example/lib',
-        task: 'proof:check',
-        title: 'Rule D',
-      }),
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.proofDefaultTsconfigInvalid,
-        filePath: '/repo/packages/lib/src/e.ts',
-        packageName: '@example/lib',
-        task: 'proof:check',
-        title: 'Rule E',
-      }),
-      createIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.proofUncoveredSourceFile,
-        filePath: '/repo/packages/lib/src/f.ts',
-        packageName: '@example/lib',
-        task: 'proof:check',
-        title: 'Rule F',
-      }),
+      issueRow(
+        CODES.sourceCheckFailed,
+        'app/src/a.ts',
+        '@example/app',
+        'source:check',
+        'Rule A',
+      ),
+      issueRow(
+        CODES.sourceCheckFailed,
+        'app/src/b.ts',
+        '@example/app',
+        'source:check',
+        'Rule A',
+      ),
+      issueRow(
+        CODES.sourceCheckFailed,
+        'lib/src/a.ts',
+        '@example/lib',
+        'source:check',
+        'Rule A',
+      ),
+      issueRow(
+        CODES.sourceCheckFailed,
+        'lib/src/a-variant.ts',
+        '@example/lib',
+        'source:check',
+        'Rule A variant',
+      ),
+      issueRow(
+        CODES.graphAccessDenied,
+        'app/src/c.ts',
+        '@example/app',
+        'graph:check',
+        'Rule B',
+      ),
+      issueRow(
+        CODES.proofAllowlistInvalid,
+        'lib/src/c.ts',
+        '@example/lib',
+        'proof:check',
+        'Rule C',
+      ),
+      issueRow(
+        CODES.proofCheckerCoverageInvalid,
+        'lib/src/d.ts',
+        '@example/lib',
+        'proof:check',
+        'Rule D',
+      ),
+      issueRow(
+        CODES.proofDefaultTsconfigInvalid,
+        'lib/src/e.ts',
+        '@example/lib',
+        'proof:check',
+        'Rule E',
+      ),
+      issueRow(
+        CODES.proofUncoveredSourceFile,
+        'lib/src/f.ts',
+        '@example/lib',
+        'proof:check',
+        'Rule F',
+      ),
     ];
     const blockers = selectTopBlockers(issues);
 
     expect(blockers).toHaveLength(5);
     expect(blockers[0]).toMatchObject({
       affectedPackages: 2,
-      code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
+      code: CODES.sourceCheckFailed,
       count: 4,
       packages: [
-        {
-          count: 2,
-          name: '@example/app',
-        },
-        {
-          count: 2,
-          name: '@example/lib',
-        },
+        { count: 2, name: '@example/app' },
+        { count: 2, name: '@example/lib' },
       ],
       task: 'source:check',
     });
     expect(
-      blockers.filter(
-        (blocker) =>
-          blocker.code === LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
-      ),
+      blockers.filter((blocker) => blocker.code === CODES.sourceCheckFailed),
     ).toHaveLength(1);
     expect(
       blockers.map((blocker: CheckTopBlocker) => blocker.code),
-    ).not.toContain(LIMINA_CHECK_ISSUE_CODES.proofUncoveredSourceFile);
+    ).not.toContain(CODES.proofUncoveredSourceFile);
   });
 
   it('formats a human run summary with task state and next commands', () => {
@@ -252,186 +434,127 @@ describe('check run summary reporting', () => {
       task: 'source:check',
       title: 'Unauthorized bare package import',
     });
-    const snapshot: CheckIssueSnapshot = {
-      command: 'limina check',
-      createdAt: '2026-06-20T00:00:00.000Z',
-      issues: [issue],
-      run: {
-        command: 'limina check',
-        completedAt: '2026-06-20T00:00:03.000Z',
-        configPath: '/repo/limina.config.mjs',
-        createdAt: '2026-06-20T00:00:00.000Z',
-        durationMs: 3000,
-        pipeline: 'default',
-        result: 'failed',
-        startedAt: '2026-06-20T00:00:00.000Z',
-        tasks: [
-          {
-            checkItems: [
-              {
-                checksPassed: 37,
-                checksTotal: 37,
-                issues: 0,
-                itemKind: 'check',
-                name: 'project references',
-                status: 'passed',
-              },
-            ],
-            checksPassed: 37,
-            checksTotal: 37,
-            completedAt: '2026-06-20T00:00:01.000Z',
-            durationMs: 1000,
-            generation: 0,
-            id: 'graph',
-            issueTask: 'graph:check',
-            kind: 'task',
-            label: 'graph:check',
-            startedAt: '2026-06-20T00:00:00.000Z',
-            state: 'passed',
-          },
-          {
-            checkItems: [
-              {
-                checksPassed: 0,
-                checksTotal: 37,
-                issues: 1,
-                itemKind: 'check',
-                name: 'source import authority',
-                status: 'failed',
-              },
-            ],
-            checksPassed: 0,
-            checksTotal: 37,
-            completedAt: '2026-06-20T00:00:02.000Z',
-            durationMs: 1000,
-            generation: 0,
-            id: 'source',
-            issueTask: 'source:check',
-            kind: 'task',
-            label: 'source:check',
-            reason: 'source:check failed',
-            startedAt: '2026-06-20T00:00:01.000Z',
-            state: 'failed',
-          },
-          {
-            checksPassed: 37,
-            checksTotal: 37,
-            completedAt: '2026-06-20T00:00:03.000Z',
-            durationMs: 1000,
-            generation: 0,
-            id: 'proof',
-            issueTask: 'proof:check',
-            kind: 'task',
-            label: 'proof:check',
-            startedAt: '2026-06-20T00:00:02.000Z',
-            state: 'passed',
-          },
-        ],
-      },
-      status: 'completed',
-      version: CHECK_ISSUE_SNAPSHOT_VERSION,
-    };
-    const output = formatCheckRunSummaryHuman({
-      issues: snapshot.issues,
-      rootDir: '/repo',
-      run: snapshot.run!,
+    const run = createTimedRun({
+      result: 'failed',
+      tasks: [
+        taskSummary('graph', 'graph:check', {
+          checkItems: [checkItem('project references', 37)],
+          checksTotal: 37,
+          completedAt: '2026-06-20T00:00:01.000Z',
+          durationMs: 1000,
+          startedAt: '2026-06-20T00:00:00.000Z',
+        }),
+        taskSummary('source', 'source:check', {
+          checkItems: [
+            checkItem('source import authority', 37, {
+              checksPassed: 0,
+              issues: 1,
+              status: 'failed',
+            }),
+          ],
+          checksPassed: 0,
+          checksTotal: 37,
+          completedAt: '2026-06-20T00:00:02.000Z',
+          durationMs: 1000,
+          reason: 'source:check failed',
+          startedAt: '2026-06-20T00:00:01.000Z',
+          state: 'failed',
+        }),
+        taskSummary('proof', 'proof:check', {
+          checksTotal: 37,
+          completedAt: '2026-06-20T00:00:03.000Z',
+          durationMs: 1000,
+          startedAt: '2026-06-20T00:00:02.000Z',
+        }),
+      ],
     });
-    const plainOutput = stripAnsi(output);
+    const { colored, plain } = renderSummary({ issues: [issue], run });
 
-    expect(plainOutput).toContain('Limina check summary');
-    expect(plainOutput).not.toContain('Result: FAILED');
-    expect(plainOutput).toContain('Command: limina check');
-    expect(output).toContain('\u{1B}[36mCommand:\u{1B}[0m limina check');
-    expect(plainOutput).toContain('Config: limina.config.mjs');
-    expect(plainOutput).toContain('Duration: 3.0s');
-    expect(plainOutput).toContain('Executed tasks: 3 / 3');
-    expect(plainOutput).toContain('Passed tasks: 2 / 3');
-    expect(plainOutput).toContain('Open issues: 1');
-    expect(plainOutput).not.toContain('Adaptation:');
-    expect(plainOutput).not.toContain('Not reached after: source:check');
-    expect(plainOutput).not.toContain('Blocked at: source:check');
-    expect(plainOutput).toContain('Snapshot: .limina/check/last-run.json');
-    expect(plainOutput).toContain('Validation units:');
-    expect(output).toContain('\u{1B}[36mValidation units:\u{1B}[0m');
-    expect(plainOutput).toContain('✓ graph:check');
-    expect(output).toContain(
-      `${ANSI_ESCAPE}[32m✓ graph:check${ANSI_ESCAPE}[0m`,
-    );
-    expect(plainOutput).toContain('✓ project references');
-    expect(output).toContain(
-      `${ANSI_ESCAPE}[32m✓ project references${ANSI_ESCAPE}[0m`,
-    );
-    expect(plainOutput).toContain('✕ source:check');
-    expect(output).toContain(
-      `${ANSI_ESCAPE}[31m✕ source:check${ANSI_ESCAPE}[0m`,
-    );
-    expect(plainOutput).toContain('✕ source import authority');
-    expect(output).toContain(
-      `${ANSI_ESCAPE}[31m✕ source import authority${ANSI_ESCAPE}[0m`,
-    );
-    expect(plainOutput).toContain('units 37');
-    expect(plainOutput).toMatch(/issues\s+1/u);
-    expect(plainOutput).not.toContain('skipped');
-    expect(plainOutput).toContain('proof:check');
-    expect(plainOutput).toContain('Issue overview:');
-    expect(output).toContain('\u{1B}[35mIssue overview:\u{1B}[0m');
-    expect(plainOutput).toContain('Total: 1 error');
-    expect(plainOutput).toContain('Primary blockers:');
-    expect(plainOutput).toContain('Packages: @example/app (1)');
-    expect(plainOutput).not.toContain('Fix:');
-    expect(plainOutput).not.toContain(
-      'Declare "@components/shared" in docs/package.json dependencies.',
-    );
-    expect(plainOutput).toContain('Next commands:');
-    expect(plainOutput).toContain(
-      'limina check --issues --task source:check --verbose',
-    );
-    expect(plainOutput).toContain('limina check --issues --format json');
-    expect(plainOutput).toContain(
-      'By rule: limina check --issues --rule LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
-    );
-    expect(plainOutput).toContain('--verbose');
+    expectText(plain, {
+      contains: [
+        'Limina check summary',
+        'Command: limina check',
+        'Config: limina.config.mjs',
+        'Duration: 3.0s (wall)',
+        'Executed tasks: 3 / 3',
+        'Passed tasks: 2 / 3',
+        'Open issues: 1',
+        'Snapshot: .limina/check/last-run.json',
+        'Checks:',
+        '✓ graph:check',
+        '✓ project references',
+        '✕ source:check',
+        '✕ source import authority',
+        '37 checks',
+        '1 issue',
+        'proof:check',
+        'Issue overview:',
+        'Total: 1 error',
+        'Primary blockers:',
+        'Packages: @example/app (1)',
+        'Next commands:',
+        'limina check --issues --task source:check --verbose',
+        'limina check --issues --format json',
+        'By rule: limina check --issues --rule LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+        '--verbose',
+      ],
+      excludes: [
+        'Result: FAILED',
+        'Adaptation:',
+        'Not reached after: source:check',
+        'Blocked at: source:check',
+        'issues 0',
+        'skipped',
+        'Fix:',
+        'Declare "@components/shared" in docs/package.json dependencies.',
+      ],
+    });
+    expectText(colored, {
+      contains: [
+        `${ansi(36, 'Command:')} limina check`,
+        ansi(36, 'Checks:'),
+        ansi(32, '✓ graph:check'),
+        ansi(32, '✓ project references'),
+        ansi(31, '✕ source:check'),
+        ansi(31, '✕ source import authority'),
+        ansi(35, 'Issue overview:'),
+      ],
+    });
   });
 
   it('uses the stable issue task in next commands for custom commands', () => {
     const label = 'node -e "process.exit(7)" --label "two words"';
-    const issue = createLiminaCheckIssue({
+    const issue = createIssue({
       code: 'LIMINA_COMMAND_FAILED',
       reason: 'custom command failed',
-      rootDir: '/repo',
       task: 'command',
       title: 'Pipeline command failed',
     });
-    const output = stripAnsi(
-      formatCheckRunSummaryHuman({
-        issues: [issue],
-        rootDir: '/repo',
-        run: {
-          blockedBy: { id: 'custom-command', label },
-          command: 'limina check custom',
-          completedAt: '2026-07-17T00:00:01.000Z',
-          configPath: '/repo/limina.config.mjs',
-          createdAt: '2026-07-17T00:00:00.000Z',
-          result: 'failed',
-          tasks: [
-            {
-              completedAt: '2026-07-17T00:00:01.000Z',
-              generation: 0,
-              id: 'custom-command',
-              issueTask: 'command',
-              kind: 'command',
-              label,
-              state: 'failed',
-            },
-          ],
-        },
+    const { plain } = renderSummary({
+      issues: [issue],
+      run: createRun({
+        blockedBy: { id: 'custom-command', label },
+        command: 'limina check custom',
+        result: 'failed',
+        tasks: [
+          taskSummary('custom-command', 'command', {
+            completedAt: '2026-07-17T00:00:01.000Z',
+            kind: 'command',
+            label,
+            state: 'failed',
+          }),
+        ],
       }),
-    );
+    });
 
-    expect(output).toContain(`Blocked at: ${label}`);
-    expect(output).toContain(label);
-    expect(output).toContain('limina check --issues --task command --verbose');
-    expect(output).not.toContain(`--task ${label}`);
+    expectText(plain, {
+      contains: [
+        `Blocked at: ${label}`,
+        label,
+        'limina check --issues --task command --verbose',
+      ],
+      excludes: [`--task ${label}`],
+    });
   });
 
   it('sums child check counts for task rows and abbreviates large values', () => {
@@ -442,77 +565,43 @@ describe('check run summary reporting', () => {
       task: 'source:check',
       title: 'Unauthorized bare package import',
     });
-    const snapshot: CheckIssueSnapshot = {
-      command: 'limina check',
-      createdAt: '2026-06-20T00:00:00.000Z',
-      issues: [issue],
-      run: {
-        command: 'limina check',
-        completedAt: '2026-06-20T00:00:03.000Z',
-        configPath: '/repo/limina.config.mjs',
-        createdAt: '2026-06-20T00:00:00.000Z',
-        durationMs: 3000,
-        pipeline: 'default',
-        result: 'failed',
-        startedAt: '2026-06-20T00:00:00.000Z',
-        tasks: [
-          {
-            checkItems: [
-              {
-                checksPassed: 1200,
-                checksTotal: 1200,
-                issues: 0,
-                itemKind: 'check',
-                name: 'source graph routes',
-                status: 'passed',
-              },
-              {
-                checksPassed: 150,
-                checksTotal: 300,
-                issues: 1500,
-                itemKind: 'check',
-                name: 'source import authority',
-                status: 'failed',
-              },
-            ],
-            checksPassed: 0,
-            checksTotal: 23,
-            completedAt: '2026-06-20T00:00:03.000Z',
-            durationMs: 3000,
-            generation: 0,
-            id: 'source',
-            issueTask: 'source:check',
-            kind: 'task',
-            label: 'source:check',
-            reason: 'source:check failed',
-            startedAt: '2026-06-20T00:00:00.000Z',
-            state: 'failed',
-          },
-        ],
-      },
-      status: 'completed',
-      version: CHECK_ISSUE_SNAPSHOT_VERSION,
-    };
-    const output = formatCheckRunSummaryHuman({
-      issues: snapshot.issues,
-      rootDir: '/repo',
-      run: snapshot.run!,
+    const run = createTimedRun({
+      result: 'failed',
+      tasks: [
+        taskSummary('source', 'source:check', {
+          checkItems: [
+            checkItem('source graph routes', 1200),
+            checkItem('source import authority', 300, {
+              checksPassed: 150,
+              issues: 1500,
+              status: 'failed',
+            }),
+          ],
+          checksPassed: 0,
+          checksTotal: 23,
+          completedAt: '2026-06-20T00:00:03.000Z',
+          durationMs: 3000,
+          reason: 'source:check failed',
+          startedAt: '2026-06-20T00:00:00.000Z',
+          state: 'failed',
+        }),
+      ],
     });
-    const plainOutput = stripAnsi(output);
+    const { colored, plain } = renderSummary({ issues: [issue], run });
 
-    expect(plainOutput).toMatch(/✕ source:check\s+units\s+1\.5K\s+issues\s+1/u);
-    expect(plainOutput).toMatch(
-      /✓ source graph routes\s+units\s+1\.2K\s+issues\s+0/u,
-    );
-    expect(output).toContain(
-      `${ANSI_ESCAPE}[32m✓ source graph routes${ANSI_ESCAPE}[0m`,
-    );
-    expect(plainOutput).toMatch(
-      /✕ source import authority\s+units\s+300\s+issues\s+1\.5K/u,
-    );
-    expect(output).toContain(
-      `${ANSI_ESCAPE}[31m✕ source import authority${ANSI_ESCAPE}[0m`,
-    );
+    expectText(plain, {
+      matches: [
+        /✕ source:check\s+1\.5K checks\s+1 issue/u,
+        /✓ source graph routes\s+1\.2K checks/u,
+        /✕ source import authority\s+300 checks\s+1\.5K issues/u,
+      ],
+    });
+    expectText(colored, {
+      contains: [
+        ansi(32, '✓ source graph routes'),
+        ansi(31, '✕ source import authority'),
+      ],
+    });
   });
 
   it('aligns unit count, issue count, and duration columns across failed task and child rows', () => {
@@ -532,230 +621,139 @@ describe('check run summary reporting', () => {
         title: 'Unauthorized bare package import',
       }),
     ];
-    const snapshot: CheckIssueSnapshot = {
-      command: 'limina check',
-      createdAt: '2026-06-20T00:00:00.000Z',
-      issues,
-      run: {
-        command: 'limina check',
-        completedAt: '2026-06-20T00:00:03.000Z',
-        configPath: '/repo/limina.config.mjs',
-        createdAt: '2026-06-20T00:00:00.000Z',
-        durationMs: 3000,
-        pipeline: 'default',
-        result: 'failed',
-        startedAt: '2026-06-20T00:00:00.000Z',
-        tasks: [
-          {
-            checkItems: [
-              {
-                checksPassed: 2,
-                checksTotal: 10,
-                durationMs: 594,
-                issues: 8,
-                itemKind: 'check',
-                name: 'source graph routes',
-                status: 'failed',
-              },
-              {
-                checksPassed: 465,
-                checksTotal: 465,
-                durationMs: 16,
-                issues: 0,
-                itemKind: 'check',
-                name: 'project references',
-                status: 'passed',
-              },
-            ],
-            checksPassed: 467,
-            checksTotal: 512,
-            completedAt: '2026-06-20T00:00:01.000Z',
-            durationMs: 8100,
-            generation: 0,
-            id: 'graph',
-            issueTask: 'graph:check',
-            kind: 'task',
-            label: 'graph:check',
-            startedAt: '2026-06-20T00:00:00.000Z',
-            state: 'failed',
-          },
-          {
-            checkItems: [
-              {
-                checksPassed: 2500,
-                checksTotal: 4700,
-                durationMs: 2400,
-                issues: 32,
-                itemKind: 'check',
-                name: 'source import authority',
-                status: 'failed',
-              },
-            ],
-            checksPassed: 2500,
-            checksTotal: 6200,
-            completedAt: '2026-06-20T00:00:03.000Z',
-            durationMs: 3700,
-            generation: 0,
-            id: 'source',
-            issueTask: 'source:check',
-            kind: 'task',
-            label: 'source:check',
-            startedAt: '2026-06-20T00:00:01.000Z',
-            state: 'failed',
-          },
-        ],
-      },
-      status: 'completed',
-      version: CHECK_ISSUE_SNAPSHOT_VERSION,
-    };
-    const output = formatCheckRunSummaryHuman({
-      issues,
-      rootDir: '/repo',
-      run: snapshot.run!,
+    const run = createTimedRun({
+      result: 'failed',
+      tasks: [
+        taskSummary('graph', 'graph:check', {
+          checkItems: [
+            checkItem('source graph routes', 10, {
+              checksPassed: 2,
+              durationMs: 594,
+              issues: 8,
+              status: 'failed',
+            }),
+            checkItem('project references', 465, { durationMs: 16 }),
+          ],
+          checksPassed: 467,
+          checksTotal: 512,
+          completedAt: '2026-06-20T00:00:01.000Z',
+          durationMs: 8100,
+          startedAt: '2026-06-20T00:00:00.000Z',
+          state: 'failed',
+        }),
+        taskSummary('source', 'source:check', {
+          checkItems: [
+            checkItem('source import authority', 4700, {
+              checksPassed: 2500,
+              durationMs: 2400,
+              issues: 32,
+              status: 'failed',
+            }),
+          ],
+          checksPassed: 2500,
+          checksTotal: 6200,
+          completedAt: '2026-06-20T00:00:03.000Z',
+          durationMs: 3700,
+          startedAt: '2026-06-20T00:00:01.000Z',
+          state: 'failed',
+        }),
+      ],
     });
-    const checkLines = stripAnsi(output)
+    const { plain } = renderSummary({ issues, run });
+    const checkLines = plain
       .split('\n')
-      .filter((line) => line.includes('units') && line.includes('issues'));
-    const durationPattern = /\b(?:\d+ms|\d+\.\d+s)\b/u;
-
-    expect(checkLines).toHaveLength(5);
-    expect(new Set(checkLines.map((line) => line.indexOf('units'))).size).toBe(
-      1,
-    );
-    expect(new Set(checkLines.map((line) => line.indexOf('issues'))).size).toBe(
-      1,
-    );
-    expect(
+      .filter((line) => /[✓✕] /u.test(line) && /\bchecks\b/u.test(line));
+    const endColumnsFor = (pattern: RegExp) =>
       new Set(
         checkLines.map((line) => {
-          const match = durationPattern.exec(line);
-
-          return match?.index;
+          const match = pattern.exec(line);
+          return match === null ? undefined : match.index + match[0].length;
         }),
-      ).size,
-    ).toBe(1);
+      ).size;
+
+    expect(checkLines).toHaveLength(5);
+    expect(endColumnsFor(/\b\d+(?:\.\d+)?[KMGTPE]? checks\b/u)).toBe(1);
+    expect(endColumnsFor(/\b(?:\d+ms|\d+\.\d+s)\b/u)).toBe(1);
   });
 
   it('formats a passed run summary without issue sections', () => {
-    const snapshot: CheckIssueSnapshot = {
-      command: 'limina check',
-      createdAt: '2026-06-20T00:00:00.000Z',
-      issues: [],
-      run: {
-        command: 'limina check',
-        completedAt: '2026-06-20T00:00:12.100Z',
-        configPath: '/repo/limina.config.mjs',
-        createdAt: '2026-06-20T00:00:00.000Z',
-        durationMs: 12_100,
-        pipeline: 'default',
-        result: 'passed',
-        startedAt: '2026-06-20T00:00:00.000Z',
-        tasks: [
-          {
-            checksPassed: 37,
-            checksTotal: 37,
-            completedAt: '2026-06-20T00:00:01.100Z',
-            durationMs: 1100,
-            generation: 0,
-            id: 'graph',
-            issueTask: 'graph:check',
-            kind: 'task',
-            label: 'graph:check',
-            startedAt: '2026-06-20T00:00:00.000Z',
-            state: 'passed',
-          },
-          {
-            checksPassed: 37,
-            checksTotal: 37,
-            completedAt: '2026-06-20T00:00:04.900Z',
-            durationMs: 3800,
-            generation: 0,
-            id: 'source',
-            issueTask: 'source:check',
-            kind: 'task',
-            label: 'source:check',
-            startedAt: '2026-06-20T00:00:01.100Z',
-            state: 'passed',
-          },
-        ],
-      },
-      status: 'completed',
-      version: CHECK_ISSUE_SNAPSHOT_VERSION,
-    };
-    const output = formatCheckRunSummaryHuman({
-      issues: snapshot.issues,
-      rootDir: '/repo',
-      run: snapshot.run!,
+    const run = createTimedRun({
+      completedAt: '2026-06-20T00:00:12.100Z',
+      durationMs: 12_100,
+      result: 'passed',
+      tasks: [
+        taskSummary('graph', 'graph:check', {
+          checksTotal: 37,
+          completedAt: '2026-06-20T00:00:01.100Z',
+          durationMs: 1100,
+          startedAt: '2026-06-20T00:00:00.000Z',
+        }),
+        taskSummary('source', 'source:check', {
+          checksTotal: 37,
+          completedAt: '2026-06-20T00:00:04.900Z',
+          durationMs: 3800,
+          startedAt: '2026-06-20T00:00:01.100Z',
+        }),
+      ],
     });
-    const plainOutput = stripAnsi(output);
+    const { colored, plain } = renderSummary({ run });
 
-    expect(plainOutput).toContain('Limina check summary');
-    expect(plainOutput).not.toContain('Result: PASSED');
-    expect(plainOutput).toContain('Duration: 12.1s');
-    expect(output).toContain('\u{1B}[36mDuration:\u{1B}[0m 12.1s');
-    expect(plainOutput).toContain('Executed tasks: 2 / 2');
-    expect(plainOutput).toContain('Passed tasks: 2 / 2');
-    expect(plainOutput).toContain('Open issues: 0');
-    expect(plainOutput).not.toContain('Adaptation:');
-    expect(plainOutput).toContain('Validation units:');
-    expect(plainOutput).toContain('units 37');
-    expect(plainOutput).toContain('✓ graph:check');
-    expect(plainOutput).toContain('✓ source:check');
-    expect(plainOutput).not.toContain('Snapshot:');
-    expect(plainOutput).not.toContain('Issue overview:');
+    expectText(plain, {
+      contains: [
+        'Limina check summary',
+        'Duration: 12.1s (wall)',
+        'Executed tasks: 2 / 2',
+        'Passed tasks: 2 / 2',
+        'Open issues: 0',
+        'Checks:',
+        '37 checks',
+        '✓ graph:check',
+        '✓ source:check',
+      ],
+      excludes: [
+        'Result: PASSED',
+        'Adaptation:',
+        'issues 0',
+        'Snapshot:',
+        'Issue overview:',
+      ],
+    });
+    expect(colored).toContain(`${ansi(36, 'Duration:')} 12.1s (wall)`);
   });
 
   it.each(['passed', 'failed', 'blocked'] as const)(
     'expands %s run metadata without rendering raw issue details',
     (result) => {
-      const issue = createLiminaCheckIssue({
-        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
+      const issue = createIssue({
+        code: CODES.sourceCheckFailed,
         detailLines: ['RAW_ISSUE_DETAIL_MUST_STAY_HIDDEN'],
         filePath: '/repo/packages/app/src/index.ts',
         packageName: '@example/app',
-        reason: 'Root A failed.',
-        rootDir: '/repo',
         task: 'source:check',
         title: 'Root A',
       });
-      const run: CheckIssueSnapshot['run'] = {
+      const run = createRun({
         ...(result === 'blocked' && {
           blockedBy: { id: 'source', label: 'source:check' },
         }),
-        command: 'limina check',
-        completedAt: '2026-07-17T00:00:01.000Z',
-        configPath: '/repo/limina.config.mjs',
-        createdAt: '2026-07-17T00:00:00.000Z',
         result,
         tasks: [
-          {
+          taskSummary('source', 'source:check', {
             completedAt: '2026-07-17T00:00:01.000Z',
             durationMs: 1000,
-            generation: 0,
-            id: 'source',
-            issueTask: 'source:check',
-            kind: 'task',
-            label: 'source:check',
             state: result === 'passed' ? 'passed' : 'failed',
-          },
+          }),
         ],
-      };
+      });
       const issues = result === 'passed' ? [] : [issue];
-      const regular = stripAnsi(
-        formatCheckRunSummaryHuman({ issues, rootDir: '/repo', run: run! }),
-      );
-      const verbose = stripAnsi(
-        formatCheckRunSummaryHuman({
-          issues,
-          rootDir: '/repo',
-          run: run!,
-          verbose: true,
-        }),
-      );
+      const { plain: regular } = renderSummary({ issues, run });
+      const { plain: verbose } = renderSummary({ issues, run, verbose: true });
 
       expect(verbose).not.toBe(regular);
-      expect(verbose).toContain('Snapshot: .limina/check/last-run.json');
-      expect(verbose).not.toContain('RAW_ISSUE_DETAIL_MUST_STAY_HIDDEN');
+      expectText(verbose, {
+        contains: ['Snapshot: .limina/check/last-run.json'],
+        excludes: ['RAW_ISSUE_DETAIL_MUST_STAY_HIDDEN'],
+      });
       if (result === 'passed') {
         expect(regular).not.toContain('Snapshot:');
       } else {
@@ -766,69 +764,290 @@ describe('check run summary reporting', () => {
 
   it('uncaps verbose task, rule, package, and blocker summaries', () => {
     const issueCodes = [
-      LIMINA_CHECK_ISSUE_CODES.sourcePackageImportInvalid,
-      LIMINA_CHECK_ISSUE_CODES.sourceCrossGovernanceBoundary,
-      LIMINA_CHECK_ISSUE_CODES.sourceImportAuthorityInvalid,
-      LIMINA_CHECK_ISSUE_CODES.sourceKnipConfigInvalid,
-      LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid,
-      LIMINA_CHECK_ISSUE_CODES.sourceUnusedWorkspaceDependency,
+      CODES.sourcePackageImportInvalid,
+      CODES.sourceCrossGovernanceBoundary,
+      CODES.sourceImportAuthorityInvalid,
+      CODES.sourceKnipConfigInvalid,
+      CODES.sourceOwnerInvalid,
+      CODES.sourceUnusedWorkspaceDependency,
     ] as const;
     const issues = issueCodes.map((code, index) =>
-      createLiminaCheckIssue({
+      createIssue({
         code,
         detailLines: [`RAW_DETAIL_${index}`],
         filePath: `/repo/packages/p${index}/src/index.ts`,
         packageName: `@example/p${index}`,
-        reason: `Rule ${index} failed.`,
-        rootDir: '/repo',
         task: 'source:check',
         title: `Rule ${index}`,
       }),
     );
-    const run: NonNullable<CheckIssueSnapshot['run']> = {
-      command: 'limina check',
-      completedAt: '2026-07-17T00:00:01.000Z',
-      createdAt: '2026-07-17T00:00:00.000Z',
+    const run = createRun({
+      configPath: undefined,
       result: 'failed',
-      tasks: Array.from({ length: 13 }, (_, index) => ({
-        checkItems: [
-          {
-            durationMs: index + 1,
-            itemKind: 'check' as const,
-            name: `check item ${index}`,
-            status: 'passed' as const,
-          },
-        ],
-        durationMs: index + 1,
-        generation: 0,
-        id: `task-${index}`,
-        issueTask: 'source:check' as const,
-        kind: 'task' as const,
-        label: `task ${String(index).padStart(2, '0')}`,
-        state: index === 0 ? ('failed' as const) : ('passed' as const),
-      })),
-    };
-    const regular = stripAnsi(
-      formatCheckRunSummaryHuman({ issues, rootDir: '/repo', run }),
-    );
-    const verbose = stripAnsi(
-      formatCheckRunSummaryHuman({
-        issues,
-        rootDir: '/repo',
-        run,
-        verbose: true,
-      }),
-    );
+      tasks: Array.from({ length: 13 }, (_, index) =>
+        taskSummary(`task-${index}`, 'source:check', {
+          checkItems: [
+            checkItem(`check item ${index}`, undefined, {
+              durationMs: index + 1,
+            }),
+          ],
+          durationMs: index + 1,
+          label: `task ${String(index).padStart(2, '0')}`,
+          state: index === 0 ? 'failed' : 'passed',
+        }),
+      ),
+    });
+    const { plain: regular } = renderSummary({ issues, run });
+    const { plain: verbose } = renderSummary({ issues, run, verbose: true });
 
-    expect(regular).toContain('... 1 more tasks');
-    expect(regular).not.toContain(issueCodes[5]);
-    expect(verbose).not.toContain('... 1 more tasks');
-    expect(verbose).toContain('task 12');
-    expect(verbose).toContain('check item 12');
-    expect(verbose).toContain(issueCodes[5]);
-    expect(verbose).toContain('@example/p5');
-    expect(verbose).toContain('Affected files: 1');
-    expect(verbose).toContain('Representative: packages/p5/src/index.ts');
-    expect(verbose).not.toContain('RAW_DETAIL_5');
+    expectText(regular, {
+      contains: ['... 1 more tasks'],
+      excludes: [issueCodes[5]],
+    });
+    expectText(verbose, {
+      contains: [
+        'task 12',
+        'check item 12',
+        issueCodes[5],
+        '@example/p5',
+        'Affected files: 1',
+        'Representative: packages/p5/src/index.ts',
+      ],
+      excludes: ['... 1 more tasks', 'RAW_DETAIL_5'],
+    });
+  });
+
+  it('reconciles preparation, phases, finalize timing, domain units, and filters redundant items in compact vs verbose views', () => {
+    const run = createRun({
+      cachePublishDurationMs: 2400,
+      completedAt: '2026-07-17T00:00:43.700Z',
+      configPath: '/repo/limina.config.mts',
+      durationMs: 43_700,
+      pipeline: 'default',
+      result: 'passed',
+      startedAt: '2026-07-17T00:00:00.000Z',
+      tasks: [
+        taskSummary('prep:core', 'core:analyze', {
+          checkItems: [
+            phaseItem('discover checker ownership', 600),
+            phaseItem('analyze workspace dependencies', 9600),
+          ],
+          completedAt: '2026-07-17T00:00:10.200Z',
+          durationMs: 10_200,
+          kind: 'preparation',
+          startedAt: '2026-07-17T00:00:00.000Z',
+        }),
+        taskSummary('task:graph', 'graph:check', {
+          checkItems: [
+            phaseItem('prepare graph check inputs', 3800),
+            checkItem('source graph routes', 17, {
+              durationMs: 0.02,
+              unit: 'projects',
+            }),
+            checkItem('project references', 690, {
+              durationMs: 123,
+              unit: 'checks',
+            }),
+            checkItem('reference completeness', 8, {
+              durationMs: 4,
+              unit: 'references',
+            }),
+          ],
+          checksTotal: 715,
+          completedAt: '2026-07-17T00:00:14.100Z',
+          durationMs: 3900,
+          startedAt: '2026-07-17T00:00:10.200Z',
+        }),
+        taskSummary('task:source', 'source:check', {
+          checkItems: [
+            phaseItem('prepare source check inputs', 60),
+            checkItem('source graph routes', 17, {
+              durationMs: 0.01,
+              unit: 'projects',
+            }),
+            checkItem('source import authority', 13_424, {
+              durationMs: 711,
+              unit: 'imports',
+            }),
+          ],
+          checksTotal: 13_441,
+          completedAt: '2026-07-17T00:00:20.800Z',
+          durationMs: 6700,
+          startedAt: '2026-07-17T00:00:14.100Z',
+        }),
+        taskSummary('task:proof', 'proof:check', {
+          checkItems: [
+            phaseItem('prepare proof inputs', 2900),
+            checkItem('proof allowlist', 0, {
+              durationMs: 0.05,
+              unit: 'rules',
+            }),
+            checkItem('source coverage', 2087, {
+              durationMs: 75,
+              unit: 'files',
+            }),
+          ],
+          checksTotal: 2087,
+          completedAt: '2026-07-17T00:00:24.100Z',
+          durationMs: 3300,
+          startedAt: '2026-07-17T00:00:20.800Z',
+        }),
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          checkItems: [
+            targetItem('a', 'reused tsc checker entry', {
+              status: 'reused',
+              unit: 'entries',
+            }),
+            targetItem('b', 'reused tsgo checker entry', {
+              status: 'reused',
+              unit: 'entries',
+            }),
+            targetItem('c', 'astro: examples/astro/tsconfig.json', {
+              checksPassed: 1,
+              checksTotal: 1,
+              commandDurationMs: 1400,
+              durationMs: 2300,
+              status: 'passed',
+              unit: 'targets',
+            }),
+            phaseItem('validate reused Svelte producer receipt', 1200),
+          ],
+          checksTotal: 1,
+          completedAt: '2026-07-17T00:00:30.300Z',
+          durationMs: 6200,
+          startedAt: '2026-07-17T00:00:24.100Z',
+        }),
+      ],
+    });
+    const { plain: compact } = renderSummary({ run });
+    const { plain: verbose } = renderSummary({ run, verbose: true });
+
+    expectText(compact, {
+      contains: [
+        'Preparation:',
+        '✓ core:analyze',
+        'Checks:',
+        'Finalize:',
+        '✓ publish analysis cache',
+        '· prepare graph check inputs',
+        '<1ms',
+        '17 projects',
+        '690 checks',
+        '8 references',
+        '13.4K imports',
+        '2.1K files',
+      ],
+      excludes: [
+        'discover checker ownership',
+        '0ms',
+        '715 ',
+        '13.4K checks',
+        'reused tsc checker entry',
+        'reused tsgo checker entry',
+        '◇',
+        'proof allowlist',
+      ],
+      matches: [/✓ checker:typecheck\s+1 target\s+6\.2s/u],
+    });
+    expect(compact.match(/source graph routes/gu)).toHaveLength(1);
+    expectText(verbose, {
+      contains: [
+        'discover checker ownership',
+        'proof allowlist',
+        '· reused 2 producer entries',
+        '2.3s (cmd 1.4s)',
+      ],
+    });
+    expect(verbose.match(/source graph routes/gu)).toHaveLength(2);
+  });
+
+  it('reports disabled tasks without inflating executed counts, renders blocked targets with ⊘, and isolates command issues', () => {
+    const commandFailure = createIssue({
+      code: 'LIMINA_COMMAND_FAILED',
+      reason: 'eslint failed',
+      task: 'command',
+      title: 'Pipeline command failed',
+    });
+    const run = createRun({
+      completedAt: '2026-07-17T00:00:03.000Z',
+      configPath: '/repo/limina.config.mts',
+      durationMs: 3000,
+      result: 'failed',
+      startedAt: '2026-07-17T00:00:00.000Z',
+      tasks: [
+        taskSummary('cmd:prettier', 'command', {
+          checkItems: [
+            checkItem('command execution', 1, {
+              durationMs: 100,
+              unit: 'commands',
+            }),
+          ],
+          checksTotal: 1,
+          completedAt: '2026-07-17T00:00:01.000Z',
+          durationMs: 100,
+          kind: 'command',
+          label: 'prettier --check .',
+          startedAt: '2026-07-17T00:00:00.000Z',
+        }),
+        taskSummary('cmd:eslint', 'command', {
+          checkItems: [
+            checkItem('command execution', 1, {
+              checksPassed: 0,
+              durationMs: 200,
+              issues: 1,
+              status: 'failed',
+              unit: 'commands',
+            }),
+          ],
+          checksPassed: 0,
+          checksTotal: 1,
+          completedAt: '2026-07-17T00:00:02.000Z',
+          durationMs: 200,
+          kind: 'command',
+          label: 'eslint .',
+          reason: 'eslint . failed',
+          startedAt: '2026-07-17T00:00:01.000Z',
+          state: 'failed',
+        }),
+        taskSummary('task:build', 'checker:build', {
+          checkItems: [
+            targetItem('d', 'svelte-check: examples/svelte/tsconfig.json', {
+              status: 'blocked',
+              unit: 'targets',
+            }),
+          ],
+          checksTotal: 0,
+          completedAt: '2026-07-17T00:00:02.500Z',
+          durationMs: 500,
+          reason: 'checker:build failed',
+          startedAt: '2026-07-17T00:00:02.000Z',
+          state: 'failed',
+        }),
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          completedAt: '2026-07-17T00:00:02.600Z',
+          durationMs: 0.4,
+          startedAt: '2026-07-17T00:00:02.600Z',
+          state: 'disabled',
+        }),
+      ],
+    });
+    const { colored, plain } = renderSummary({ issues: [commandFailure], run });
+
+    expectText(plain, {
+      contains: [
+        'Executed tasks: 3 / 4 (1 disabled)',
+        'Passed tasks: 1 / 3',
+        '⊘ svelte-check: examples/svelte/tsconfig.json',
+      ],
+      matches: [
+        /◇ checker:typecheck \(no framework targets\)\s+disabled\s+<1ms/u,
+        /✓ prettier --check \.\s+1 command\s+100ms/u,
+        /✕ eslint \.\s+1 command\s+1 issue\s+200ms/u,
+      ],
+      notMatches: [/✓ prettier --check \..*issue/u],
+    });
+    expect(colored).toContain(
+      ansi(33, '⊘ svelte-check: examples/svelte/tsconfig.json'),
+    );
   });
 });

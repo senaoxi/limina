@@ -24,7 +24,7 @@ export default defineConfig({});
 
 - `graph` 需要 `rules`，没有额外规则时可写 `rules: {}`。
 - `proof` 需要 `allowlist`，没有例外时可写 `allowlist: []`。
-- `source` 至少需要 `knip`、`declarations` 或 `importAuthority` 之一。其中 `declarations` 需要 `ambient`，`importAuthority` 需要 `allow`；两者可以分别写成 `ambient: []` 和 `allow: {}`。对象形式的 `knip` 至少需要 `root` 或 `workspaces`。
+- `source` 至少需要 `knip`、`forbidCrossPackageRelativeImports`、`importAuthority` 或 `runtimeModules` 之一。其中 `importAuthority` 需要 `allow`（空集合写成 `allow: {}`），`runtimeModules: []` 表示关闭默认运行时环境模块豁免。对象形式的 `knip` 至少需要 `root` 或 `workspaces`。
 
 这三个配置域及其内部字段不接受显式 `undefined`；需要使用默认值时，省略对应字段。未知字段、错误的字段类型和空的配置域会在加载时报错；需要结合工作区判断的路径、归属和覆盖问题由相应检查报告。
 

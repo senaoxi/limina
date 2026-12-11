@@ -1,4 +1,9 @@
 import type { ResolvedCheckerModuleName } from '#checkers';
+import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
+import {
+  isDecodedRecord,
+  isRecordTableData,
+} from '../analysis-cache/record-table';
 import type { SupplementalAssessment } from '../build-graph/pending-supplemental-assessment';
 import type { PreparedDependencyFact } from '../framework-semantic/contracts';
 import type { ImportRuntimeResolutionEvidence } from '../import-analysis/evidence';
@@ -60,26 +65,102 @@ function isSnapshotObject(value: unknown): value is object {
   return value !== null && typeof value === 'object';
 }
 
+const frozenSnapshots = new WeakSet<object>();
+const frozenRequestContexts = new WeakMap<
+  ProjectDependencyRequest,
+  ProjectDependencyEvidence['context']
+>();
+
+function isImmutableSharedData(value: object): boolean {
+  if (
+    frozenSnapshots.has(value) ||
+    isPublishedNativeData(value) ||
+    isRecordTableData(value)
+  )
+    return true;
+  const candidate: object = value;
+  return (
+    isDecodedRecord(candidate) &&
+    !(candidate instanceof Map) &&
+    !(candidate instanceof Set)
+  );
+}
+
 function freezeSnapshot<T>(value: T): T {
-  if (!isSnapshotObject(value)) return value;
-  for (const child of Object.values(value)) freezeSnapshot(child);
-  return Object.freeze(value);
+  if (!isSnapshotObject(value) || isImmutableSharedData(value)) return value;
+  if (Array.isArray(value)) {
+    for (const item of value) freezeSnapshot(item);
+  } else {
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) freezeSnapshot(record[key]);
+    }
+  }
+  Object.freeze(value);
+  frozenSnapshots.add(value);
+  return value;
 }
 
 const publishedEvidence = new WeakSet<ProjectDependencyEvidence>();
+
+export function restoreDependencyEvidence(
+  evidence: ProjectDependencyEvidence,
+): void {
+  freezeSnapshot(evidence);
+  publishedEvidence.add(evidence);
+}
+
+function freezeOwnedSnapshot<T extends object>(value: T): T {
+  Object.freeze(value);
+  frozenSnapshots.add(value);
+  return value;
+}
+
+function publishEvidence(
+  evidence: ProjectDependencyEvidence,
+): ProjectDependencyEvidence {
+  Object.freeze(evidence);
+  frozenSnapshots.add(evidence);
+  publishedEvidence.add(evidence);
+  return evidence;
+}
+
+function cloneAndFreeze<T>(value: T): T {
+  if (!isSnapshotObject(value) || isImmutableSharedData(value)) return value;
+  if (Array.isArray(value)) {
+    const length = value.length;
+    const copy = Array.from({ length });
+    for (let index = 0; index < length; index += 1)
+      copy[index] = cloneAndFreeze(value[index]);
+    return freezeOwnedSnapshot(copy) as T;
+  }
+  if (Object.getPrototypeOf(value) === Object.prototype) {
+    const copy: Record<string, unknown> = {};
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) copy[key] = cloneAndFreeze(record[key]);
+    }
+    return freezeOwnedSnapshot(copy) as T;
+  }
+  return freezeSnapshot(structuredClone(value));
+}
 
 export function cloneDependencyEvidence(
   evidence: ProjectDependencyEvidence,
 ): ProjectDependencyEvidence {
   const result = publishedEvidence.has(evidence)
     ? Object.freeze({ ...evidence })
-    : freezeSnapshot(structuredClone(evidence));
+    : cloneAndFreeze(evidence);
   publishedEvidence.add(result);
   return result;
 }
 
-function createContext(request: ProjectDependencyRequest) {
-  return {
+function createContext(
+  request: ProjectDependencyRequest,
+): ProjectDependencyEvidence['context'] {
+  const cached = frozenRequestContexts.get(request);
+  if (cached !== undefined) return cached;
+  const context = freezeOwnedSnapshot({
     identity: getProjectSemanticCacheIdentity(request),
     configPath: request.context.configPath,
     resolverConfigPath: request.context.resolverConfigPath,
@@ -88,34 +169,46 @@ function createContext(request: ProjectDependencyRequest) {
     workspaceSourceBoundaryIdentity: getWorkspaceSourceBoundarySnapshotIdentity(
       request.context.workspaceSourceBoundary,
     ),
-    authority: request.context.semanticAuthority,
-  };
+    authority: cloneAndFreeze(
+      request.context.semanticAuthority,
+    ) as ProjectDependencyEvidence['context']['authority'],
+  });
+  frozenRequestContexts.set(request, context);
+  return context;
 }
 
 function createDirectCheckerEvidence(
   evidence: CanonicalImportResolutionEvidence,
-): CheckerEvidence {
+): Immutable<CheckerEvidence> {
   const semantic = evidence.semanticEvidence;
-  return {
-    kind: 'direct',
-    typeScriptResolution: evidence.typeScriptResolution,
+  const typeScriptResolution = cloneAndFreeze(evidence.typeScriptResolution);
+  const frozenSemantic =
+    semantic === undefined
+      ? undefined
+      : freezeOwnedSnapshot({
+          framework: semantic.framework,
+          identityId: semantic.identityId,
+          provenance: semantic.provenance,
+          resolutionMode: semantic.resolutionMode,
+          semanticSpecifier: semantic.semanticSpecifier,
+          sourceRecord: cloneAndFreeze(semantic.sourceRecord),
+          target: cloneAndFreeze(semantic.target),
+        });
+  return freezeOwnedSnapshot({
+    kind: 'direct' as const,
+    typeScriptResolution,
     target:
-      semantic === undefined ? evidence.typeScriptResolution : semantic.target,
-    failure: evidence.semanticFailure,
-    semantic:
-      semantic === undefined
-        ? undefined
-        : {
-            framework: semantic.framework,
-            identityId: semantic.identityId,
-            provenance: semantic.provenance,
-            resolutionMode: semantic.resolutionMode,
-            semanticSpecifier: semantic.semanticSpecifier,
-            sourceRecord: semantic.sourceRecord,
-            target: semantic.target,
-          },
-  };
+      frozenSemantic === undefined
+        ? typeScriptResolution
+        : frozenSemantic.target,
+    failure: cloneAndFreeze(evidence.semanticFailure),
+    semantic: frozenSemantic,
+  }) as Immutable<CheckerEvidence>;
 }
+
+const UNOBSERVED_CHECKER: Immutable<CheckerEvidence> = freezeOwnedSnapshot({
+  kind: 'unobserved' as const,
+});
 
 export function createDirectDependencyEvidence(options: {
   request: ProjectDependencyRequest;
@@ -124,17 +217,24 @@ export function createDirectDependencyEvidence(options: {
   nativeFact?: NativeDependencyFact;
   resolutionMode: string;
 }): ProjectDependencyEvidence {
-  return cloneDependencyEvidence({
+  return publishEvidence({
     context: createContext(options.request),
-    occurrence: options.importRecord,
+    occurrence: cloneAndFreeze(options.importRecord) as Immutable<ImportRecord>,
     resolutionMode: options.resolutionMode,
     checker:
       options.nativeFact === undefined
         ? createDirectCheckerEvidence(options.evidence)
-        : { kind: 'native', fact: options.nativeFact },
-    runtime: options.evidence.runtimeEvidence,
+        : (freezeOwnedSnapshot({
+            kind: 'native' as const,
+            fact: cloneAndFreeze(options.nativeFact),
+          }) as Immutable<CheckerEvidence>),
+    runtime: cloneAndFreeze(
+      options.evidence.runtimeEvidence,
+    ) as ProjectDependencyEvidence['runtime'],
     oxcResolvedFilePath: options.evidence.oxcResolvedFilePath,
-    eligibility: options.evidence.eligibility,
+    eligibility: cloneAndFreeze(
+      options.evidence.eligibility,
+    ) as ProjectDependencyEvidence['eligibility'],
   });
 }
 
@@ -142,20 +242,26 @@ export function createPreparedDependencyEvidence(options: {
   request: ProjectDependencyRequest;
   fact: PreparedDependencyFact;
 }): ProjectDependencyEvidence {
-  return cloneDependencyEvidence({
+  const fact = cloneAndFreeze(options.fact);
+  return publishEvidence({
     context: createContext(options.request),
-    occurrence: options.fact.importRecord,
+    occurrence: fact.importRecord as Immutable<ImportRecord>,
     resolutionMode: options.fact.resolutionMode,
-    checker: { kind: 'framework', fact: options.fact },
+    checker: freezeOwnedSnapshot({
+      kind: 'framework' as const,
+      fact,
+    }) as Immutable<CheckerEvidence>,
     runtime: options.fact.runtimeOnly
-      ? classifyImportRuntimeEvidence({
-          compilerOptions: options.request.context.compilerOptions,
-          containingFile: options.fact.importRecord.filePath,
-          extensions: options.request.context.extensions,
-          oxcResolvedFilePath: null,
-          specifier: options.fact.importRecord.specifier,
-          typeScriptResolution: options.fact.target,
-        })
+      ? (freezeSnapshot(
+          classifyImportRuntimeEvidence({
+            compilerOptions: options.request.context.compilerOptions,
+            containingFile: options.fact.importRecord.filePath,
+            extensions: options.request.context.extensions,
+            oxcResolvedFilePath: null,
+            specifier: options.fact.importRecord.specifier,
+            typeScriptResolution: options.fact.target,
+          }),
+        ) as ProjectDependencyEvidence['runtime'])
       : undefined,
   });
 }
@@ -163,9 +269,9 @@ export function createPreparedDependencyEvidence(options: {
 export function createUnobservedDependencyEvidence(
   request: ProjectDependencyRequest,
 ): ProjectDependencyEvidence {
-  return cloneDependencyEvidence({
+  return publishEvidence({
     context: createContext(request),
-    checker: { kind: 'unobserved' },
+    checker: UNOBSERVED_CHECKER,
   });
 }
 

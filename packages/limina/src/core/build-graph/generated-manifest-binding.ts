@@ -6,6 +6,7 @@ import {
   createExecutionTargets,
   createOwnershipManifest,
 } from './manifest-ownership';
+import { streamedManifestProjectionCheck } from './manifest-stream';
 import type {
   GeneratedBuildModule,
   GeneratedTsconfigGraphResult,
@@ -14,6 +15,8 @@ import type {
 type ManifestGraph = Pick<
   GeneratedTsconfigGraphResult,
   | 'manifest'
+  | 'manifestPath'
+  | 'artifactPlan'
   | 'ownershipPlan'
   | 'governedSources'
   | 'checkerEntries'
@@ -84,10 +87,7 @@ export function assertGeneratedManifestBinding(
   );
   const expected = {
     checkers,
-    dependencyEdges: createManifestDependencyEdges(
-      graph.dependencyEdges,
-      rootDirectory,
-    ),
+
     ownership: createOwnershipManifest({
       ownershipPlan: graph.ownershipPlan,
       rootDir: rootDirectory,
@@ -103,12 +103,28 @@ export function assertGeneratedManifestBinding(
       ),
     }),
   };
-  for (const field of [
-    'checkers',
-    'dependencyEdges',
-    'ownership',
-    'targets',
-  ] as const)
+  const manifestChange = graph.artifactPlan.changes.find(
+    (change) =>
+      change.status !== 'delete' &&
+      change.artifact.path === graph.manifestPath &&
+      change.artifact.byteSource !== undefined,
+  );
+  const byteSource =
+    manifestChange?.status === 'delete'
+      ? undefined
+      : manifestChange?.artifact.byteSource;
+  const checkProjection = streamedManifestProjectionCheck(byteSource);
+  if (checkProjection !== undefined)
+    checkProjection(graph.manifest, graph.dependencyEdges, rootDirectory);
+  else if (
+    nativeFingerprint(
+      createManifestDependencyEdges(graph.dependencyEdges, rootDirectory),
+    ) !== nativeFingerprint(graph.manifest.dependencyEdges)
+  )
+    throw new Error(
+      'Manifest dependencyEdges differ from current source and execution projections.',
+    );
+  for (const field of ['checkers', 'ownership', 'targets'] as const)
     if (
       nativeFingerprint(expected[field]) !==
       nativeFingerprint(graph.manifest[field])

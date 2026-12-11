@@ -1,11 +1,9 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import {
-  getRawReferencePaths,
-  isOrdinaryTypecheckConfigPath,
-} from '#core/tsconfig/actions';
+import { getRawReferencePaths } from '#core/tsconfig/actions';
 import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
 import { existsSync } from 'node:fs';
 import path from 'pathe';
+import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { TsconfigOwnershipResolution } from './source-types';
 
 function isEmptyFilesArray(value: unknown): boolean {
@@ -25,11 +23,15 @@ export function isReferenceOnlySolutionConfig(
   return conditions.every(Boolean);
 }
 
-function addExistingCandidate(candidates: string[], directory: string): void {
+function addExistingCandidate(
+  candidates: string[],
+  directory: string,
+  workspaceLookup: WorkspaceLookupIndex,
+): void {
   const candidate = normalizeAbsolutePath(
     path.join(directory, 'tsconfig.json'),
   );
-  if (existsSync(candidate)) {
+  if (existsSync(candidate) && workspaceLookup.isSourceConfigPath(candidate)) {
     candidates.push(candidate);
   }
 }
@@ -49,6 +51,7 @@ function getParentDirectory(
 function collectBareTsconfigPathCandidates(options: {
   filePath: string;
   rootDir: string;
+  workspaceLookup: WorkspaceLookupIndex;
 }): string[] {
   const candidates: string[] = [];
   const rootDirectory = normalizeAbsolutePath(options.rootDir);
@@ -60,7 +63,7 @@ function collectBareTsconfigPathCandidates(options: {
     currentDirectory &&
     isPathInsideDirectory(currentDirectory, rootDirectory)
   ) {
-    addExistingCandidate(candidates, currentDirectory);
+    addExistingCandidate(candidates, currentDirectory, options.workspaceLookup);
     currentDirectory = getParentDirectory(currentDirectory, rootDirectory);
   }
 
@@ -72,14 +75,20 @@ interface ReachableConfigVisit {
   references: string[];
 }
 
-function isReachableOrdinaryConfig(configPath: string): boolean {
-  return existsSync(configPath) && isOrdinaryTypecheckConfigPath(configPath);
+function isReachableOrdinaryConfig(
+  configPath: string,
+  workspaceLookup: WorkspaceLookupIndex,
+): boolean {
+  return (
+    existsSync(configPath) && workspaceLookup.isSourceConfigPath(configPath)
+  );
 }
 
 function visitReachableConfig(options: {
   config: ResolvedLiminaConfig;
   configPath: string;
   seen: Set<string>;
+  workspaceLookup: WorkspaceLookupIndex;
 }): ReachableConfigVisit {
   const normalizedPath = normalizeAbsolutePath(options.configPath);
   if (options.seen.has(normalizedPath)) {
@@ -87,19 +96,23 @@ function visitReachableConfig(options: {
   }
 
   options.seen.add(normalizedPath);
-  if (!isReachableOrdinaryConfig(normalizedPath)) {
+  if (!isReachableOrdinaryConfig(normalizedPath, options.workspaceLookup)) {
     return { references: [] };
   }
 
   return {
     acceptedPath: normalizedPath,
-    references: getRawReferencePaths(options.config, normalizedPath),
+    references:
+      path.basename(normalizedPath) === 'tsconfig.json'
+        ? getRawReferencePaths(options.config, normalizedPath)
+        : [],
   };
 }
 
 function collectReachableOrdinaryTypecheckConfigPaths(options: {
   config: ResolvedLiminaConfig;
   rootConfigPath: string;
+  workspaceLookup: WorkspaceLookupIndex;
 }): string[] {
   const queue = getRawReferencePaths(options.config, options.rootConfigPath);
   const reachablePaths: string[] = [];
@@ -112,6 +125,7 @@ function collectReachableOrdinaryTypecheckConfigPaths(options: {
       config: options.config,
       configPath,
       seen,
+      workspaceLookup: options.workspaceLookup,
     });
     if (visit.acceptedPath) {
       reachablePaths.push(visit.acceptedPath);
@@ -127,6 +141,7 @@ function collectTsconfigOwnershipMatches(options: {
   fileName: string;
   getProjectFileSet: (configPath: string) => Set<string>;
   rootConfigPath: string;
+  workspaceLookup: WorkspaceLookupIndex;
 }): string[] {
   if (options.getProjectFileSet(options.rootConfigPath).has(options.fileName)) {
     return [options.rootConfigPath];
@@ -135,6 +150,7 @@ function collectTsconfigOwnershipMatches(options: {
   return collectReachableOrdinaryTypecheckConfigPaths({
     config: options.config,
     rootConfigPath: options.rootConfigPath,
+    workspaceLookup: options.workspaceLookup,
   }).filter((configPath) =>
     options.getProjectFileSet(configPath).has(options.fileName),
   );
@@ -146,6 +162,7 @@ function createCandidateResolution(options: {
   fileName: string;
   getProjectFileSet: (configPath: string) => Set<string>;
   searchedTsconfigPaths: string[];
+  workspaceLookup: WorkspaceLookupIndex;
 }): TsconfigOwnershipResolution | null {
   options.searchedTsconfigPaths.push(options.candidatePath);
   const matchedOwnerConfigPaths = collectTsconfigOwnershipMatches({
@@ -153,6 +170,7 @@ function createCandidateResolution(options: {
     fileName: options.fileName,
     getProjectFileSet: options.getProjectFileSet,
     rootConfigPath: options.candidatePath,
+    workspaceLookup: options.workspaceLookup,
   });
   if (matchedOwnerConfigPaths.length === 0) {
     return null;
@@ -172,6 +190,7 @@ function findCandidateResolution(options: {
   fileName: string;
   getProjectFileSet: (configPath: string) => Set<string>;
   searchedTsconfigPaths: string[];
+  workspaceLookup: WorkspaceLookupIndex;
 }): TsconfigOwnershipResolution | null {
   for (const candidatePath of options.candidatePaths) {
     const resolution = createCandidateResolution({
@@ -211,10 +230,12 @@ export function resolveTsconfigOwnership(options: {
   fileName: string;
   getProjectFileSet: (configPath: string) => Set<string>;
   ownerRootDir: string;
+  workspaceLookup: WorkspaceLookupIndex;
 }): TsconfigOwnershipResolution {
   const candidatePaths = collectBareTsconfigPathCandidates({
     filePath: options.fileName,
     rootDir: options.ownerRootDir,
+    workspaceLookup: options.workspaceLookup,
   });
   if (candidatePaths.length === 0) {
     return createMissingOwnershipResolution();

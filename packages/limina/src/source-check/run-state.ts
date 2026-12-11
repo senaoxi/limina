@@ -2,7 +2,11 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import type { AnalysisProviderSet } from '#core';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
-import type { SourceProjectFacts } from '../core/facts/source-projects';
+import {
+  collectSourceProjectFacts,
+  prepareSourceProjectEntries,
+  type SourceFactConsumer,
+} from '../core/facts/source-projects';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type {
@@ -15,6 +19,10 @@ import {
   createCheckItemAccumulator,
 } from '../execution/stats';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import type {
+  CaptureTaskReadView,
+  TaskReadView,
+} from '../preflight/task-read-view';
 import type { SourceFinding } from './findings';
 import { findWorkspaceRootPackage } from './import-authorization-resolution';
 import {
@@ -43,10 +51,11 @@ export interface SourceCheckState {
   readonly packageOwners: PackageOwner[];
   readonly packages: WorkspacePackage[];
   readonly preflight: LiminaPreflightManager;
+  readonly readView: TaskReadView | undefined;
   readonly projectPaths: string[];
   readonly rootPackage: WorkspacePackage | null;
   readonly sourceIssues: SourceCheckIssue[];
-  readonly projectFacts: ReadonlyMap<string, SourceProjectFacts>;
+  readonly collectProjectFacts: (consume: SourceFactConsumer) => Promise<void>;
   readonly sourceProjectEntries: SourceProjectEntry[];
   readonly workspaceContext: ValidatedWorkspaceContext;
   readonly workspaceDependencyDeclarations: WorkspaceDependencyDeclaration[];
@@ -57,6 +66,7 @@ export interface SourceCheckState {
 export async function createSourceCheckState(
   config: ResolvedLiminaConfig,
   options: RunSourceCheckImplOptions,
+  capture?: CaptureTaskReadView,
 ): Promise<SourceCheckState> {
   const findings: SourceFinding[] = [];
   const sourceIssues: SourceCheckIssue[] = [];
@@ -67,22 +77,67 @@ export async function createSourceCheckState(
     { plannedItems: SOURCE_CHECK_ITEM_NAMES, progress: options.progress },
   );
   const preflight = resolvePreflight(config, options, 'source:check');
-  const generatedGraph = await preflight.ensureGeneratedGraph();
-  const graphRoute = await preflight.ensureSourceGraphProjectExtensions();
-  const core = preflight.providers;
+  const readView = capture?.(preflight);
+  const reads = readView?.queries ?? preflight;
+  const generatedGraph = await reads.ensureGeneratedGraph();
+  readView?.assertCurrent();
+  const graphRoute = await reads.ensureSourceGraphProjectExtensions();
+  const core = reads.providers;
   const projectPaths = graphRoute.projectExtensionsByPath
     .keys()
     .toArray()
     .sort((left, right) => Number(left > right) - Number(left < right));
-  const workspaceLookup = await preflight.ensureWorkspaceLookupIndex();
-  const { entries: sourceProjectEntries, projectFacts } =
-    await preflight.ensureSourceGovernanceFacts(graphRoute);
-  const packages = await preflight.ensureWorkspacePackages();
-  const workspaceContext = await preflight.ensureWorkspaceValidated();
-  const workspacePathIndex = await preflight.ensureWorkspacePathIndex();
-  const packageOwners = await preflight.ensurePackageOwners();
+  const workspaceLookup = await reads.ensureWorkspaceLookupIndex();
+  const legacyGovernance =
+    readView?.queries === undefined
+      ? await preflight.ensureSourceGovernanceFacts(graphRoute)
+      : undefined;
+  const packages = await reads.ensureWorkspacePackages();
+  const workspaceContext = await reads.ensureWorkspaceValidated();
+  const workspacePathIndex = await reads.ensureWorkspacePathIndex();
+  const packageOwners = await reads.ensurePackageOwners();
   const workspaceDependencyDeclarations =
-    await preflight.ensureWorkspaceDependencyDeclarations();
+    await reads.ensureWorkspaceDependencyDeclarations();
+  const factInputs = {
+    generatedGraph,
+    graphRoute,
+    pathIndex: workspacePathIndex,
+    providers: core,
+    rootDir: config.rootDir,
+    workspaceLookup,
+  };
+  const withInputs = <T>(operation: () => T): T =>
+    readView === undefined ? operation() : readView.runWithInputs(operation);
+  const sourceProjectEntries =
+    legacyGovernance?.entries ??
+    (await withInputs(() => prepareSourceProjectEntries(factInputs)));
+  const collectProjectFacts = async (consume: SourceFactConsumer) => {
+    if (legacyGovernance === undefined) {
+      await withInputs(() =>
+        collectSourceProjectFacts(factInputs, sourceProjectEntries, consume),
+      );
+      return;
+    }
+    for (const entry of legacyGovernance.entries) {
+      const facts = legacyGovernance.projectFacts.get(entry.project.configPath);
+      if (facts === undefined)
+        throw new Error(
+          `Missing prepared import facts for source-check project ${entry.project.configPath}.`,
+        );
+      consume(entry, facts);
+    }
+  };
+  readView?.assertCurrent();
+  readView?.observe('generatedGraph', generatedGraph);
+  readView?.observe('sourceGraphProjectExtensions', graphRoute);
+  readView?.observeProviders(core);
+  readView?.observe('workspaceLookup', workspaceLookup);
+  if (legacyGovernance !== undefined)
+    readView?.observe('sourceGovernance', legacyGovernance);
+  readView?.observe('workspacePackages', packages);
+  readView?.observe('validatedWorkspaceContext', workspaceContext);
+  readView?.observe('packageOwners', packageOwners);
+  readView?.observe('workspaceDependencies', workspaceDependencyDeclarations);
   return {
     checks,
     checkItems,
@@ -101,8 +156,9 @@ export async function createSourceCheckState(
     packageOwners,
     packages,
     preflight,
+    readView,
     projectPaths,
-    projectFacts,
+    collectProjectFacts,
     rootPackage: findWorkspaceRootPackage({ config, packages }),
     sourceIssues,
     sourceProjectEntries,

@@ -1,12 +1,16 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { configFileStamp } from '#utils/config-file-stamp';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { readAnalysisRecord } from './analysis-record-origin';
 import type { AnalysisSnapshot } from './contracts';
 import { inputStat } from './input-state';
 import type { AnalysisInputs } from './inputs';
 import { QueryTrace } from './query-trace';
+import { analysisRecordEntries } from './record-iteration';
 export function observeVueToolFile(file: string, trace: QueryTrace): void {
   const dependency = trace.inputs.memoizeObservation(`vue-tool:${file}`, () => {
+    const beforeStamp = configFileStamp(file);
     const before = inputStat(file);
     return before === undefined
       ? trace.inputs.observe(file, 'bytes')
@@ -14,6 +18,7 @@ export function observeVueToolFile(file: string, trace: QueryTrace): void {
           path: file,
           bytes: readFileSync(file),
           beforeMtime: before.mtimeMs,
+          beforeStamp,
         });
   });
   trace.dependencies.set(dependency.inputId, dependency);
@@ -59,17 +64,20 @@ export function observeVueTools(
   }
 }
 
+function previousVueDependencies(state: AnalysisSnapshot): Set<string> {
+  const ids = new Set<string>();
+  for (const [, record] of analysisRecordEntries(state.vueContexts))
+    for (const input of record.dependencies) ids.add(input.inputId);
+  return ids;
+}
 export function observePreviousVueBytes(
   state: AnalysisSnapshot,
   inputs: AnalysisInputs,
+  candidates: ReadonlySet<string> = previousVueDependencies(state),
 ): void {
   const trace = new QueryTrace(inputs);
-  const ids = new Set(
-    Object.values(state.vueContexts).flatMap((record) =>
-      record.dependencies.map((input) => input.inputId),
-    ),
-  );
-  for (const id of ids) observePreviousInput(state.inputs[id], trace);
+  for (const id of candidates)
+    observePreviousInput(readAnalysisRecord(state.inputs, id), trace);
 }
 function observePreviousInput(
   input: AnalysisSnapshot['inputs'][string] | undefined,

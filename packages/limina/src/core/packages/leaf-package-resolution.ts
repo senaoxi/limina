@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 function resolveRealPath(filePath: string): string | null {
@@ -7,6 +7,29 @@ function resolveRealPath(filePath: string): string | null {
   } catch {
     return null;
   }
+}
+
+function readLeafManifestName(packageRootDirectory: string): string | null {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(path.join(packageRootDirectory, 'package.json'), 'utf8'),
+    ) as unknown;
+    return parsed !== null &&
+      typeof parsed === 'object' &&
+      'name' in parsed &&
+      typeof parsed.name === 'string'
+      ? parsed.name
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isLeafSelfPackage(options: {
+  packageName: string;
+  packageRootDir: string;
+}): boolean {
+  return readLeafManifestName(options.packageRootDir) === options.packageName;
 }
 
 export function resolveLeafInstalledPackageDirectory(options: {
@@ -20,6 +43,15 @@ export function resolveLeafInstalledPackageDirectory(options: {
       ...options.packageName.split('/'),
     ),
   );
+}
+
+export function resolveLeafPackageDirectory(options: {
+  packageName: string;
+  packageRootDir: string;
+}): string | null {
+  return isLeafSelfPackage(options)
+    ? resolveRealPath(options.packageRootDir)
+    : resolveLeafInstalledPackageDirectory(options);
 }
 
 function isPathInsidePackage(

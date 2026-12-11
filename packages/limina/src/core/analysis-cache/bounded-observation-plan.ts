@@ -4,11 +4,16 @@ import type { NativeRequest } from '../../domain/analysis/native-evidence';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
-import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import {
+  hasSameNativeFileBinding,
+  nativeFingerprint,
+} from '../typescript-semantic/native-file-identity';
+import { NativeProgramFrontier } from '../typescript-semantic/native-program-frontier';
+import { readAnalysisRecord } from './analysis-record-origin';
 import { hasValidBoundedContext } from './bounded-context-validity';
 import { isCompleteImporter } from './context-capture';
 import { hasCurrentTypeEnvironment } from './context-environment';
-import { isCurrentContextShape } from './context-shape';
+import { hasCurrentStagedOutput } from './context-shape';
 import type {
   AnalysisSnapshot,
   DiscoveryRecord,
@@ -18,6 +23,11 @@ import type {
 import { type EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { nativeContextId } from './identity';
 import type { NativeAnalysisCache } from './native-cache';
+import {
+  hasSameCoverageSemantics,
+  hasSameOwnerList,
+  queryTargetOwners,
+} from './native-context-rebind';
 import { hasResolutionReceipt } from './resolution-queries';
 import { hasStoredNativeBindings } from './snapshot-schema';
 
@@ -42,6 +52,12 @@ interface PreviousContext {
   record: BoundedRecord;
   inclusions: Inclusions;
   roots: string[];
+  previousRoots: string[];
+  addedRoots: string[];
+  removedRoots: string[];
+  removedRootKeys: ReadonlySet<string>;
+  removedSourceKeys: ReadonlySet<string>;
+  frontier: NativeProgramFrontier;
   configs: Set<string>;
 }
 
@@ -51,25 +67,22 @@ function hasCompleteBoundedRecord(
   return record?.complete === true && record.native !== undefined;
 }
 
-function hasSameProject(
+function hasSameCompilerInputs(
   project: TypeScriptSemanticProject,
   record: BoundedRecord,
-  roots: string[],
 ): boolean {
   const inputs = record.native.snapshot.contexts[0]?.inputs;
-  const coverage = project.workspaceSourceBoundary.sourceConfigCoverage;
   return (
     inputs !== undefined &&
-    coverage !== undefined &&
+    project.workspaceSourceBoundary.sourceConfigCoverage !== undefined &&
+    hasCurrentStagedOutput(project, record) &&
     [
       inputs.config === project.configPath,
       inputs.sourceConfig === (project.sourceConfigPath ?? project.configPath),
-      inputs.roots === nativeFingerprint(roots),
       inputs.options ===
         nativeFingerprint(effectiveCompilerOptions(project.options)),
       inputs.rawReferences ===
         nativeFingerprint(project.projectReferences ?? []),
-      inputs.coverage === nativeFingerprint(coverage),
       inputs.compilationScope ===
         (project.compilationObligationScope ?? 'source-options'),
       nativeFingerprint([record.project.analysisBinding]) ===
@@ -83,6 +96,34 @@ function hasValidDependencies(
   dependencies: readonly InputDependency[],
 ): boolean {
   return dependencies.every((dependency) => cache.inputs.valid(dependency));
+}
+
+function rootDiff(
+  roots: readonly string[],
+  record: BoundedRecord,
+  fileKey: (file: string) => string,
+) {
+  const previousRoots = record.project.fileNames.filter(
+    isNativeTypeScriptProjectInput,
+  );
+  const currentSet = new Set(roots);
+  const previousSet = new Set(previousRoots);
+  const addedRoots = roots.filter((root) => !previousSet.has(root));
+  const removedRoots = previousRoots.filter((root) => !currentSet.has(root));
+  const currentKeys = new Set(roots.map(fileKey));
+  const removedRootKeys = new Set(removedRoots.map(fileKey));
+  const removedSourceKeys = new Set<string>(removedRootKeys);
+  for (const { root, source } of record.native.inventory.roots) {
+    if (removedRootKeys.has(fileKey(root)) && !currentKeys.has(fileKey(source)))
+      removedSourceKeys.add(fileKey(source));
+  }
+  return {
+    previousRoots,
+    addedRoots,
+    removedRoots,
+    removedRootKeys,
+    removedSourceKeys,
+  };
 }
 
 function qualifiedPrevious(
@@ -99,8 +140,8 @@ function qualifiedPrevious(
     return undefined;
   const previous = cache.previous;
   const contextId = nativeContextId(project);
-  const record = previous.contexts[contextId];
-  const state = previous.projects[contextId];
+  const record = readAnalysisRecord(previous.contexts, contextId);
+  const state = readAnalysisRecord(previous.projects, contextId);
   if (
     state === undefined ||
     !hasCompleteBoundedRecord(record) ||
@@ -111,24 +152,45 @@ function qualifiedPrevious(
   const owner = project.sourceConfigPath ?? project.configPath;
   const closure = cache.configClosures.get(owner);
   const roots = project.fileNames.filter(isNativeTypeScriptProjectInput);
-  return inclusions !== undefined &&
-    closure !== undefined &&
-    cache.inputs.configCurrent(closure) &&
-    isCurrentContextShape(project, { record, state }) &&
-    hasSameProject(project, record, roots) &&
-    (hasStoredNativeBindings(previous) ||
-      hasValidBoundedContext(record, previous.importers, {
+  const coverage = project.workspaceSourceBoundary.sourceConfigCoverage;
+  if (
+    coverage === undefined ||
+    inclusions === undefined ||
+    closure === undefined ||
+    roots.length === 0 ||
+    !cache.inputs.configCurrent(closure) ||
+    !hasSameCompilerInputs(project, record) ||
+    (!hasStoredNativeBindings(previous) &&
+      !hasValidBoundedContext(record, previous.importers, {
         project: state,
         contextId,
         queries: previous.queries,
-      })) &&
-    hasCurrentTypeEnvironment(cache, project, { record, state }) &&
-    hasValidDependencies(cache, record.dependencies) &&
-    hasValidDependencies(cache, record.sharedEnvironment.dependencies) &&
-    !cache.invalidation.contextDirty.has(contextId) &&
-    !cache.inputs.toolchainChanged
-    ? { record, previous, inclusions, roots, configs: new Set(closure) }
-    : undefined;
+      })) ||
+    !hasCurrentTypeEnvironment(cache, project, { record, state }) ||
+    !hasValidDependencies(cache, record.dependencies) ||
+    !hasValidDependencies(cache, record.sharedEnvironment.dependencies) ||
+    cache.invalidation.contextDirty.has(contextId) ||
+    cache.inputs.toolchainChanged
+  )
+    return undefined;
+  const fileKey = nativeCompilerPathPolicy().key;
+  const diff = rootDiff(roots, record, fileKey);
+  const frontier = new NativeProgramFrontier(
+    owner,
+    roots,
+    coverage,
+    project.declarationContextValidation,
+    fileKey,
+  );
+  return {
+    record,
+    previous,
+    inclusions,
+    roots,
+    ...diff,
+    frontier,
+    configs: new Set(closure),
+  };
 }
 
 type Source = string | null;
@@ -168,6 +230,15 @@ function isContentRead(kind: DiscoveryRecord['descriptor']['kind']): boolean {
   ].includes(kind);
 }
 
+function isRemovableRootRead(
+  kind: DiscoveryRecord['descriptor']['kind'],
+): boolean {
+  return (
+    isContentRead(kind) ||
+    ['file', 'file-binding', 'file-identity', 'realpath'].includes(kind)
+  );
+}
+
 /**
  * A local view of the already observed source, request, and load relationships.
  * Compiler path keys join aliases without widening membership by physical identity.
@@ -178,11 +249,18 @@ class ObservationSources {
   readonly #targetReads = new Map<string, Set<Source>>();
   readonly #includedBy = new Map<string, Set<Source>>();
   readonly #roots = new Map<string, Set<string>>();
+  readonly #removedSourceKeys: ReadonlySet<string>;
   #environmentDirty = false;
   readonly dirty = new Set<string>();
 
-  constructor({ record, roots, inclusions }: PreviousContext) {
+  constructor({
+    record,
+    roots,
+    inclusions,
+    removedSourceKeys,
+  }: PreviousContext) {
     const { inventory, snapshot } = record.native;
+    this.#removedSourceKeys = removedSourceKeys;
     this.#files = Map.groupBy(Object.keys(record.sources), this.#key);
     const requests = new Map(
       snapshot.requests.map((request) => [request.id, request]),
@@ -216,12 +294,17 @@ class ObservationSources {
     const pending: Source[] = [source];
     const visited = new Set<Source>();
     let hasSeed = false;
+    let isPruned = false;
     for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
       if (visited.has(file)) continue;
       visited.add(file);
       if (file === null) {
         this.#environmentDirty = true;
         hasSeed = true;
+        continue;
+      }
+      if (this.#removedSourceKeys.has(this.#key(file))) {
+        isPruned = true;
         continue;
       }
       const direct = this.#roots.get(file);
@@ -233,7 +316,7 @@ class ObservationSources {
         hasSeed = true;
       }
     }
-    return hasSeed;
+    return hasSeed || isPruned;
   }
 
   markFile(file: string): boolean {
@@ -241,6 +324,12 @@ class ObservationSources {
     if (sources === undefined) return false;
     for (const source of sources) this.#mark(source);
     return true;
+  }
+
+  markTargetReaders(file: string): void {
+    const targets = this.#targetReads.get(this.#key(file));
+    if (targets === undefined) return;
+    for (const target of targets) this.#mark(target);
   }
 
   markRead(read: DiscoveryRecord): boolean {
@@ -251,11 +340,7 @@ class ObservationSources {
     if (this.#key(path).endsWith('/package.json')) return false;
     const { kind } = descriptor;
     const isContent = isContentRead(kind);
-    if (
-      !isContent &&
-      !['file', 'file-binding', 'file-identity', 'realpath'].includes(kind)
-    )
-      return false;
+    if (!isRemovableRootRead(kind)) return false;
     // A source text edit needs fresh evidence for that source. A changed
     // binding or selection may also change which source a request includes.
     const hasSource = this.markFile(path);
@@ -266,11 +351,19 @@ class ObservationSources {
     return true;
   }
 
-  observationRoots(roots: string[]): string[] | undefined {
-    const selected = new Set<string>();
+  observationRoots(
+    roots: readonly string[],
+    addedRoots: readonly string[],
+    hasRemovedRoots: boolean,
+  ): string[] | undefined {
+    const selected = new Set<string>(addedRoots);
     if (this.dirty.values().some((source) => !this.#trace(source, selected)))
       return undefined;
-    if (this.#environmentDirty && selected.size === 0 && roots[0] !== undefined)
+    if (
+      (hasRemovedRoots || this.#environmentDirty) &&
+      selected.size === 0 &&
+      roots[0] !== undefined
+    )
       selected.add(roots[0]);
     return selected.size === 0
       ? undefined
@@ -283,10 +376,18 @@ function currentQueries(
   candidate: PreviousContext,
   sources: ObservationSources,
 ): Set<string> | undefined {
+  const fileKey = candidate.frontier.fileKey;
   const clean = new Set<string>();
   for (const id of candidate.record.queryIds) {
-    const query = candidate.previous.queries[id];
+    const query = readAnalysisRecord(candidate.previous.queries, id);
+    if (query === undefined) return undefined;
+    if (candidate.removedSourceKeys.has(fileKey(query.file))) continue;
+    const hasCurrentOwners = hasSameOwnerList(
+      query.targetOwners,
+      queryTargetOwners(query.result, candidate.frontier),
+    );
     if (
+      hasCurrentOwners &&
       query.coverage === 'complete' &&
       hasResolutionReceipt(query) &&
       !cache.invalidation.resolutionDirty.has(id) &&
@@ -298,6 +399,62 @@ function currentQueries(
   return clean;
 }
 
+function markCoverageChanges(
+  candidate: PreviousContext,
+  sources: ObservationSources,
+): void {
+  const { frontier, removedRootKeys, removedSourceKeys } = candidate;
+  const fileKey = frontier.fileKey;
+  const currentRoots = new Set(candidate.roots);
+  const previousRoots = new Set(candidate.previousRoots);
+  for (const prior of candidate.record.native.snapshot.coverage) {
+    const file = prior.target.lexicalPath;
+    const key = fileKey(file);
+    if (removedRootKeys.has(key) || removedSourceKeys.has(key)) {
+      sources.markTargetReaders(file);
+      continue;
+    }
+    const current = frontier.inspect(file);
+    if (
+      hasSameNativeFileBinding(prior.target, current.file) &&
+      hasSameCoverageSemantics(prior, current.coverage) &&
+      previousRoots.has(file) === currentRoots.has(file)
+    )
+      continue;
+    sources.markFile(file);
+    sources.markTargetReaders(file);
+  }
+  for (const removed of candidate.removedRoots)
+    sources.markTargetReaders(removed);
+  for (const added of candidate.addedRoots) {
+    sources.markFile(added);
+    sources.markTargetReaders(added);
+  }
+}
+
+function validatePriorDiscovery(
+  candidate: PreviousContext,
+  cache: NativeAnalysisCache,
+  replay: EpochInputReplay,
+): { priorDiscovery: EpochInputs; staleReads: DiscoveryRecord[] } {
+  const priorDiscovery = new EpochInputs(cache.inputs);
+  const staleReads: DiscoveryRecord[] = [];
+  const fileKey = candidate.frontier.fileKey;
+  for (const receipt of candidate.record.native.discovery) {
+    const key = fileKey(receipt.path);
+    const isRemovedPath =
+      (candidate.removedRootKeys.has(key) ||
+        candidate.removedSourceKeys.has(key)) &&
+      isRemovableRootRead(receipt.descriptor.kind);
+    if (isRemovedPath) continue;
+    if (
+      !priorDiscovery.validateSynchronous([receipt], replay, candidate.configs)
+    )
+      staleReads.push(receipt);
+  }
+  return { priorDiscovery, staleReads };
+}
+
 export function planBoundedObservation(
   cache: NativeAnalysisCache,
   project: TypeScriptSemanticProject,
@@ -305,20 +462,25 @@ export function planBoundedObservation(
 ): BoundedObservationPlan | undefined {
   const candidate = qualifiedPrevious(cache, project);
   if (candidate === undefined) return undefined;
-  const { record, previous, configs } = candidate;
-  const priorDiscovery = new EpochInputs(cache.inputs);
-  const staleReads = record.native.discovery.filter(
-    (receipt) =>
-      !priorDiscovery.validateSynchronous([receipt], replay, configs),
+  const { record, previous } = candidate;
+  const { priorDiscovery, staleReads } = validatePriorDiscovery(
+    candidate,
+    cache,
+    replay,
   );
   const sources = new ObservationSources(candidate);
   if (staleReads.some((receipt) => !sources.markRead(receipt)))
     return undefined;
+  markCoverageChanges(candidate, sources);
   const cleanQueryIds = currentQueries(cache, candidate, sources);
   if (cleanQueryIds === undefined) return undefined;
+  const fileKey = candidate.frontier.fileKey;
   for (const [file, id] of Object.entries(record.sources)) {
-    const importer = previous.importers[id!];
+    if (candidate.removedSourceKeys.has(fileKey(file))) continue;
+    const importer =
+      id === null ? undefined : readAnalysisRecord(previous.importers, id);
     if (
+      importer === undefined ||
       cache.invalidation.syntaxDirty.has(id!) ||
       cache.invalidation.semanticDirty.has(id!) ||
       !isCompleteImporter(importer) ||
@@ -326,7 +488,11 @@ export function planBoundedObservation(
     )
       sources.dirty.add(file);
   }
-  const observationRoots = sources.observationRoots(candidate.roots);
+  const observationRoots = sources.observationRoots(
+    candidate.roots,
+    candidate.addedRoots,
+    candidate.removedRoots.length > 0,
+  );
   return observationRoots === undefined
     ? undefined
     : {
@@ -335,7 +501,9 @@ export function planBoundedObservation(
         dirtySources: sources.dirty,
         reusableFiles: new Set(
           Object.keys(record.sources).filter(
-            (file) => !sources.dirty.has(file),
+            (file) =>
+              !sources.dirty.has(file) &&
+              !candidate.removedSourceKeys.has(fileKey(file)),
           ),
         ),
         cleanQueryIds,

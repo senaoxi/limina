@@ -34,6 +34,85 @@ type Variant =
   | 'ordinary'
   | 'similar';
 
+interface CacheRunnerResult {
+  events: { kind: string; count?: number }[];
+  launches: number;
+  memoryHit: boolean;
+  outcome: { status: number | 'admission-rejected' };
+}
+
+function privatePackageJson(name: string, extra: Record<string, unknown> = {}) {
+  return JSON.stringify({ name, private: true, ...extra });
+}
+
+function tsconfigJson(
+  compilerOptionsOverrides: Record<string, unknown> = {},
+  files: string[] = ['index.ts'],
+  liminaOptions?: Record<string, unknown>,
+) {
+  return JSON.stringify({
+    compilerOptions: { ...options, ...compilerOptionsOverrides },
+    files,
+    ...(liminaOptions && { liminaOptions }),
+  });
+}
+
+function implicitReference(targetPath: string, reason = 'Build prerequisite') {
+  return { implicitRefs: [{ path: targetPath, reason }] };
+}
+
+async function writeFixtureFiles(
+  fixture: { path: (...segments: string[]) => string },
+  files: Record<string, string>,
+) {
+  for (const [relativePath, content] of Object.entries(files)) {
+    const filePath = fixture.path(relativePath);
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, content);
+  }
+}
+
+async function writeLibraryReplacement(
+  fixture: { path: (...segments: string[]) => string },
+  libraryName: string,
+  declarationBody: string,
+) {
+  const packageDirectory = `a/node_modules/@typescript/lib-${libraryName}`;
+  const libraryPath = path
+    .relative(
+      fixture.path(packageDirectory),
+      require.resolve(`typescript/lib/lib.${libraryName}.d.ts`),
+    )
+    .split(path.sep)
+    .join('/');
+  await writeFixtureFiles(fixture, {
+    [`${packageDirectory}/package.json`]: JSON.stringify({
+      name: `@typescript/lib-${libraryName}`,
+      version: '1.0.0',
+      types: 'index.d.ts',
+    }),
+    [`${packageDirectory}/index.d.ts`]: `/// <reference path="${libraryPath}" />\n${declarationBody}`,
+  });
+}
+
+function sourceEntry(variant: Variant, isLibrary: boolean) {
+  if (isLibrary)
+    return `${variant === 'source-lib' ? '/// <reference lib="es5" />\n' : ''}export const result: LibraryValue = {n:1};`;
+  const prefix =
+    variant === 'ordinary'
+      ? ''
+      : variant === 'similar'
+        ? 'not_node_modules/../'
+        : 'node_modules/../';
+  const target =
+    variant === 'root'
+      ? 'a/local'
+      : variant === 'declaration'
+        ? 'b/types'
+        : 'b/index';
+  return `import { value } from "../${prefix}${target}${variant === 'nodenext' ? '.js' : ''}"; export const result = value;`;
+}
+
 async function createFixture(
   variant: Variant,
   checker = 'tsgo',
@@ -41,23 +120,16 @@ async function createFixture(
 ) {
   const isLibrary = variant === 'library' || variant === 'source-lib';
   const fixture = await createSemanticRepairFixture({
-    'package.json': JSON.stringify({
-      name: 'external-input-workspace',
-      private: true,
-    }),
+    'package.json': privatePackageJson('external-input-workspace'),
     'pnpm-workspace.yaml': 'packages:\n  - a\n  - b\n  - c\n',
     'limina.config.mjs': 'export default {};',
-    'a/package.json': JSON.stringify({ name: '@example/a', private: true }),
-    'b/package.json': JSON.stringify({ name: '@example/b', private: true }),
-    'c/package.json': JSON.stringify({ name: '@example/c', private: true }),
-    'c/tsconfig.json': JSON.stringify({
-      compilerOptions: options,
-      files: ['index.ts'],
-    }),
+    'a/package.json': privatePackageJson('@example/a'),
+    'b/package.json': privatePackageJson('@example/b'),
+    'c/package.json': privatePackageJson('@example/c'),
+    'c/tsconfig.json': tsconfigJson(),
     'c/index.ts': 'export const independent = 1;',
-    'a/tsconfig.json': JSON.stringify({
-      compilerOptions: {
-        ...options,
+    'a/tsconfig.json': tsconfigJson(
+      {
         ...(isLibrary && { libReplacement: true }),
         ...(variant === 'source-lib' && { lib: [] }),
         ...(variant === 'noResolve' && { noResolve: true }),
@@ -66,26 +138,17 @@ async function createFixture(
           moduleResolution: 'NodeNext',
         }),
       },
-      files: ['index.ts', ...(variant === 'root' ? ['local.ts'] : [])],
-      ...(isExplicit && {
-        liminaOptions: {
-          implicitRefs: [
-            {
-              path: '../b/tsconfig.json',
-              reason: 'External input implementation prerequisite',
-            },
-          ],
-        },
-      }),
-    }),
-    'a/index.ts': isLibrary
-      ? `${variant === 'source-lib' ? '/// <reference lib="es5" />\n' : ''}export const result: LibraryValue = {n:1};`
-      : `import { value } from "../${variant === 'ordinary' ? '' : variant === 'similar' ? 'not_node_modules/../' : 'node_modules/../'}${variant === 'root' ? 'a/local' : variant === 'declaration' ? 'b/types' : 'b/index'}${variant === 'nodenext' ? '.js' : ''}"; export const result = value;`,
+      ['index.ts', ...(variant === 'root' ? ['local.ts'] : [])],
+      isExplicit
+        ? implicitReference(
+            '../b/tsconfig.json',
+            'External input implementation prerequisite',
+          )
+        : undefined,
+    ),
+    'a/index.ts': sourceEntry(variant, isLibrary),
     'a/local.ts': 'export const value = 1;',
-    'b/tsconfig.json': JSON.stringify({
-      compilerOptions: options,
-      files: ['index.ts'],
-    }),
+    'b/tsconfig.json': tsconfigJson(),
     'b/index.ts':
       'export const value = 1; export interface Value { n: number }',
     'b/types.d.ts': 'export declare const value: number;',
@@ -97,23 +160,10 @@ async function createFixture(
     'junction',
   );
   if (isLibrary) {
-    const directory = fixture.path('a/node_modules/@typescript/lib-es5');
-    await mkdir(directory, { recursive: true });
-    await writeFile(
-      path.join(directory, 'package.json'),
-      JSON.stringify({
-        name: '@typescript/lib-es5',
-        version: '1.0.0',
-        types: 'index.d.ts',
-      }),
-    );
-    const libraryPath = path
-      .relative(directory, require.resolve('typescript/lib/lib.es5.d.ts'))
-      .split(path.sep)
-      .join('/');
-    await writeFile(
-      path.join(directory, 'index.d.ts'),
-      `/// <reference path="${libraryPath}" />\nimport type { Value } from '../../../../b/index'; declare global { interface LibraryValue extends Value {} }`,
+    await writeLibraryReplacement(
+      fixture,
+      'es5',
+      "import type { Value } from '../../../../b/index'; declare global { interface LibraryValue extends Value {} }",
     );
   }
   return {
@@ -131,6 +181,22 @@ async function createFixture(
       },
     }),
   };
+}
+
+type QualificationFixture = Awaited<ReturnType<typeof createFixture>>;
+
+async function withFixture<Result>(
+  variant: Variant,
+  run: (fixture: QualificationFixture) => Promise<Result>,
+  checker = 'tsgo',
+  isExplicit = false,
+): Promise<Result> {
+  const fixture = await createFixture(variant, checker, isExplicit);
+  try {
+    return await run(fixture);
+  } finally {
+    await fixture.cleanup();
+  }
 }
 
 function build(root: string, entry: string, checker = 'tsgo') {
@@ -152,45 +218,28 @@ function build(root: string, entry: string, checker = 'tsgo') {
 }
 
 async function addNormalDependency(
-  fixture: Awaited<ReturnType<typeof createFixture>>,
+  fixture: QualificationFixture,
   mode = 'Bundler',
   hasJavaScriptInput = false,
 ) {
-  await mkdir(fixture.path('node_modules/external'), { recursive: true });
-  await writeFile(
-    fixture.path('node_modules/external/package.json'),
-    JSON.stringify({
+  await writeFixtureFiles(fixture, {
+    'node_modules/external/package.json': JSON.stringify({
       name: 'external',
       version: '1.0.0',
       types: 'index.d.cts',
     }),
-  );
-  await writeFile(
-    fixture.path('node_modules/external/index.d.cts'),
-    'export type { Value } from "./types.cts";',
-  );
-  await writeFile(
-    fixture.path('node_modules/external/types.cts'),
-    `${hasJavaScriptInput ? 'import "../../b/extra.js";' : ''} export interface Value { n: number }`,
-  );
-  await writeFile(
-    fixture.path('a/index.ts'),
-    'import type { Value } from "external"; export const result: Value = { n: 1 };',
-  );
-  await writeFile(
-    fixture.path('a/tsconfig.json'),
-    JSON.stringify({
-      compilerOptions: {
-        ...options,
-        moduleResolution: mode,
-        module: mode === 'NodeNext' ? 'NodeNext' : 'ESNext',
-        ...(hasJavaScriptInput && { allowJs: true, maxNodeModuleJsDepth: 0 }),
-      },
-      files: ['index.ts'],
+    'node_modules/external/index.d.cts':
+      'export type { Value } from "./types.cts";',
+    'node_modules/external/types.cts': `${hasJavaScriptInput ? 'import "../../b/extra.js";' : ''} export interface Value { n: number }`,
+    'a/index.ts':
+      'import type { Value } from "external"; export const result: Value = { n: 1 };',
+    'a/tsconfig.json': tsconfigJson({
+      moduleResolution: mode,
+      module: mode === 'NodeNext' ? 'NodeNext' : 'ESNext',
+      ...(hasJavaScriptInput && { allowJs: true, maxNodeModuleJsDepth: 0 }),
     }),
-  );
-  if (hasJavaScriptInput)
-    await writeFile(fixture.path('b/extra.js'), 'export const extra = 1;');
+    ...(hasJavaScriptInput && { 'b/extra.js': 'export const extra = 1;' }),
+  });
 }
 
 async function createCacheCheckerFixture(isCompatible: boolean) {
@@ -198,32 +247,22 @@ async function createCacheCheckerFixture(isCompatible: boolean) {
   const packageManager = 'pnpm@12.10.1';
   try {
     if (isCompatible) await addNormalDependency(fixture);
-    await writeFile(
-      fixture.path('package.json'),
-      JSON.stringify({
-        name: 'fixture',
-        private: true,
-        packageManager,
-      }),
-    );
-    await writeFile(
-      fixture.path('pnpm-lock.yaml'),
-      "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  a: {}\n  b: {}\n  c: {}\n",
-    );
-    await writeFile(
-      fixture.path('node_modules/.modules.yaml'),
-      `packageManager: ${packageManager}\n`,
-    );
-    await writeFile(
-      fixture.path('limina.config.mjs'),
-      'export default {scope:{checkers:{tsgo:{include:["a/tsconfig.json","b/tsconfig.json","c/tsconfig.json"]}}}};',
-    );
+    else
+      await writeFixtureFiles(fixture, {
+        'a/index.ts':
+          'import { value } from "../node_modules/../b/index"; export const result: string = value;',
+      });
     const url = (name: string) =>
       new URL(`../${name}.ts`, import.meta.url).href;
     const runner = fixture.path('cache-runner.mjs');
-    await writeFile(
-      runner,
-      `
+    await writeFixtureFiles(fixture, {
+      'package.json': privatePackageJson('fixture', { packageManager }),
+      'pnpm-lock.yaml':
+        "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  a: {}\n  b: {}\n  c: {}\n",
+      'node_modules/.modules.yaml': `packageManager: ${packageManager}\n`,
+      'limina.config.mjs':
+        'export default {scope:{checkers:{tsgo:{include:["a/tsconfig.json","b/tsconfig.json","c/tsconfig.json"]}}}};',
+      'cache-runner.mjs': `
 import {loadConfig} from ${JSON.stringify(url('config/loader'))};
 import {LiminaPreflightManager} from ${JSON.stringify(url('preflight/manager'))};
 import {ExecutionAdmission} from ${JSON.stringify(url('typecheck/admission/execution-admission'))};
@@ -245,25 +284,17 @@ try {
   console.log(JSON.stringify({events,outcome,launches,memoryHit}));
 } finally {preflight.dispose();}
 `,
-    );
+    });
     const loader = pathToFileURL(require.resolve('tsx')).href;
     return {
       ...fixture,
-      run() {
+      run(): CacheRunnerResult {
         const output = execFileSync(
           process.execPath,
           ['--import', loader, runner],
-          {
-            encoding: 'utf8',
-            timeout: 20_000,
-          },
+          { encoding: 'utf8', timeout: 20_000 },
         );
-        return JSON.parse(output.trim()) as {
-          events: { kind: string; count?: number }[];
-          launches: number;
-          memoryHit: boolean;
-          outcome: { status: number | 'admission-rejected' };
-        };
+        return JSON.parse(output.trim()) as CacheRunnerResult;
       },
     };
   } catch (error) {
@@ -272,8 +303,24 @@ try {
   }
 }
 
+type CacheCheckerFixture = Awaited<
+  ReturnType<typeof createCacheCheckerFixture>
+>;
+
+async function withCacheCheckerFixture<Result>(
+  isCompatible: boolean,
+  run: (fixture: CacheCheckerFixture) => Promise<Result>,
+): Promise<Result> {
+  const fixture = await createCacheCheckerFixture(isCompatible);
+  try {
+    return await run(fixture);
+  } finally {
+    await fixture.cleanup();
+  }
+}
+
 async function replaceFixtureNativePackage(
-  fixture: Awaited<ReturnType<typeof createCacheCheckerFixture>>,
+  fixture: CacheCheckerFixture,
   { hasNativeApi = true }: { hasNativeApi?: boolean } = {},
 ): Promise<string> {
   const alternate = fixture.path('.toolchain/native');
@@ -301,7 +348,7 @@ async function replaceFixtureNativePackage(
 }
 
 async function managedBuild(
-  fixture: Awaited<ReturnType<typeof createFixture>>,
+  fixture: QualificationFixture,
   checkerName = 'tsgo',
   selected = ['a', 'c'],
   isOutputBuild = false,
@@ -312,21 +359,19 @@ async function managedBuild(
       .graph;
     const before = JSON.stringify(graph.dependencyAnalysis);
     const checker = graph.checkers.find((item) => item.name === checkerName)!;
-    const targets = selected.map((name) =>
-      createCheckerTarget({
+    const configMap = isOutputBuild
+      ? graph.configToOutputBuild.get(checkerName)!
+      : graph.sourceToBuild.get(checkerName)!;
+    const targets = selected.map((name) => {
+      const sourceConfigPath = fixture.path(name, 'tsconfig.json');
+      return createCheckerTarget({
         checker,
-        configPath: isOutputBuild
-          ? graph.configToOutputBuild
-              .get(checkerName)!
-              .get(fixture.path(name, 'tsconfig.json'))!.path
-          : graph.sourceToBuild
-              .get(checkerName)!
-              .get(fixture.path(name, 'tsconfig.json'))!.path,
+        configPath: configMap.get(sourceConfigPath)!.path,
         executionKind: 'build',
         projectRootDir: fixture.root,
-        sourceConfigPath: fixture.path(name, 'tsconfig.json'),
-      }),
-    );
+        sourceConfigPath,
+      });
+    });
     const started: string[] = [];
     const run = createDefaultRunner({ stdio: 'ignore' });
     const result = await executeCheckerBuildTargets({
@@ -343,9 +388,9 @@ async function managedBuild(
       runnerOptions: {
         config: fixture.config,
         report: { defer: true },
-        runner: (target, options) => {
+        runner: (target, runnerOptions) => {
           started.push(target.sourceConfigPath!);
-          return run(target, options);
+          return run(target, runnerOptions);
         },
       },
     });
@@ -356,359 +401,285 @@ async function managedBuild(
   }
 }
 
+type ManagedBuildOutcome = Awaited<ReturnType<typeof managedBuild>>;
+
+function expectNoAdmissionRejection(result: ManagedBuildOutcome['result']) {
+  expect(
+    result.targetOutcomes.every((item) => item.status !== 'admission-rejected'),
+  ).toBe(true);
+}
+
+function expectAdmittedBuild(
+  { result, started }: ManagedBuildOutcome,
+  shouldPass: boolean,
+) {
+  expect(started).toHaveLength(2);
+  expectNoAdmissionRejection(result);
+  expect(result.passed).toBe(shouldPass);
+}
+
+function expectCleanBuild({ result, started }: ManagedBuildOutcome) {
+  expect(started).toHaveLength(2);
+  expect(result.passed).toBe(true);
+  expect(result.failedTargets).toEqual([]);
+}
+
+function expectCandidateReference(
+  graph: ManagedBuildOutcome['graph'],
+  fixture: QualificationFixture,
+  from: string,
+  to: string,
+) {
+  expect(graph.dependencyAnalysis?.candidate?.references).toContainEqual({
+    from: fixture.path(from, 'tsconfig.json'),
+    to: fixture.path(to, 'tsconfig.json'),
+  });
+}
+
+function expectGraphBuild(run: CacheRunnerResult) {
+  expect(run.events).toContainEqual(
+    expect.objectContaining({ kind: 'graphBuilds', count: 1 }),
+  );
+}
+
+function expectRestoredContexts(run: CacheRunnerResult) {
+  expect(
+    run.events.find((event) => event.kind === 'restoredContexts')?.count,
+  ).toBeGreaterThan(0);
+}
+
 describe('external-library semantic authority and Checker execution', () => {
-  it('retains the host Reference Graph independently of tsgo execution', async () => {
-    const fixture = await createFixture('path');
-    try {
+  it('generates declaration-provider references for governed targets reached via external-library paths', async () => {
+    await withFixture('path', async (fixture) => {
       const graph = await prepareAndMaterializeGeneratedTsconfigGraph(
         fixture.config,
       );
-      expect(graph.dependencyEdges).toEqual([]);
+      expect(
+        graph.dependencyEdges.map((edge) => [
+          edge.fromConfigPath,
+          edge.toConfigPath,
+        ]),
+      ).toEqual([
+        [fixture.path('a/tsconfig.json'), fixture.path('b/tsconfig.json')],
+      ]);
       expect(graph.sourceToDts.get('tsgo')?.size).toBe(3);
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
+
   it('executes ordinary implementation consumption inside node_modules', async () => {
-    const fixture = await createFixture('path');
-    try {
-      await mkdir(fixture.path('node_modules/external'), { recursive: true });
-      await writeFile(
-        fixture.path('node_modules/external/index.ts'),
-        'export const value = 1;',
-      );
-      await writeFile(
-        fixture.path('a/index.ts'),
-        'import {value} from "../node_modules/external/index"; export const result = value;',
-      );
-      const { graph, result, started } = await managedBuild(fixture);
-      expect(graph.dependencyEdges).toEqual([]);
-      expect(started).toHaveLength(2);
-      expect(result.passed).toBe(true);
-      expect(result.failedTargets).toEqual([]);
-      build(fixture.root, graph.checkerEntries.get('tsgo')!);
-    } finally {
-      await fixture.cleanup();
-    }
+    await withFixture('path', async (fixture) => {
+      await writeFixtureFiles(fixture, {
+        'node_modules/external/index.ts': 'export const value = 1;',
+        'a/index.ts':
+          'import {value} from "../node_modules/external/index"; export const result = value;',
+      });
+      const outcome = await managedBuild(fixture);
+      expect(outcome.graph.dependencyEdges).toEqual([]);
+      expectCleanBuild(outcome);
+      build(fixture.root, outcome.graph.checkerEntries.get('tsgo')!);
+    });
   });
 
   it.each(['Bundler', 'NodeNext'])(
     'executes declaration-to-implementation imports without a Native observer: %s',
     async (mode) => {
-      const fixture = await createFixture('path');
-      try {
+      await withFixture('path', async (fixture) => {
         await addNormalDependency(fixture, mode);
-        const { result, started } = await managedBuild(fixture);
-        expect(started).toHaveLength(2);
-        expect(result.passed).toBe(true);
-        expect(result.failedTargets).toEqual([]);
-      } finally {
-        await fixture.cleanup();
-      }
+        expectCleanBuild(await managedBuild(fixture));
+      });
     },
   );
 
   it('delegates downstream JavaScript loading differences to tsgo', async () => {
-    const fixture = await createFixture('path');
-    try {
+    await withFixture('path', async (fixture) => {
       await addNormalDependency(fixture, 'Bundler', true);
-      const { result, started } = await managedBuild(fixture);
-      expect(started).toHaveLength(2);
-      expect(
-        result.targetOutcomes.every(
-          (item) => item.status !== 'admission-rejected',
-        ),
-      ).toBe(true);
-      expect(result.passed).toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
+      expectAdmittedBuild(await managedBuild(fixture), true);
+    });
   });
 
   it('executes referenced projects without requiring Native API redirection proof', async () => {
-    const fixture = await createFixture('path');
-    try {
+    await withFixture('path', async (fixture) => {
       await addNormalDependency(fixture);
       const config = JSON.parse(
         await readFile(fixture.path('a/tsconfig.json'), 'utf8'),
       );
-      config.liminaOptions = {
-        implicitRefs: [
-          { path: '../b/tsconfig.json', reason: 'Build prerequisite' },
-        ],
-      };
+      config.liminaOptions = implicitReference('../b/tsconfig.json');
       await writeFile(fixture.path('a/tsconfig.json'), JSON.stringify(config));
       const { graph, result, started } = await managedBuild(fixture);
       expect(started).toHaveLength(2);
       expect(result.passed).toBe(true);
-      expect(graph.dependencyAnalysis?.candidate?.references).toContainEqual({
-        from: fixture.path('a/tsconfig.json'),
-        to: fixture.path('b/tsconfig.json'),
-      });
-    } finally {
-      await fixture.cleanup();
-    }
+      expectCandidateReference(graph, fixture, 'a', 'b');
+    });
   });
-  it('runs tsgo for an implementation introduced only by the output library', async () => {
-    const fixture = await createFixture('path');
-    try {
-      await writeFile(fixture.path('a/index.ts'), 'export const result = 1;');
-      const config = {
-        compilerOptions: {
-          ...options,
-          target: 'ES2020',
-          lib: undefined,
-          libReplacement: true,
-        },
-        files: ['index.ts'],
-        liminaOptions: { outputs: { outDir: './dist', target: 'ES2022' } },
+
+  it('rejects an uncovered governed implementation introduced only by the output library', async () => {
+    await withFixture('path', async (fixture) => {
+      const outputCompilerOptions = {
+        target: 'ES2020',
+        lib: undefined,
+        libReplacement: true,
       };
-      await writeFile(fixture.path('a/tsconfig.json'), JSON.stringify(config));
-      const directory = fixture.path('a/node_modules/@typescript/lib-es2022');
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        path.join(directory, 'package.json'),
-        JSON.stringify({
-          name: '@typescript/lib-es2022',
-          version: '1.0.0',
-          types: 'index.d.ts',
+      await writeFixtureFiles(fixture, {
+        'a/index.ts': 'export const result = 1;',
+        'a/tsconfig.json': tsconfigJson(outputCompilerOptions, ['index.ts'], {
+          outputs: { outDir: './dist', target: 'ES2022' },
         }),
+      });
+      await writeLibraryReplacement(
+        fixture,
+        'es2022',
+        "import '../../../../b/index';",
       );
-      const libraryPath = path
-        .relative(directory, require.resolve('typescript/lib/lib.es2022.d.ts'))
-        .split(path.sep)
-        .join('/');
-      await writeFile(
-        path.join(directory, 'index.d.ts'),
-        `/// <reference path="${libraryPath}" />\nimport '../../../../b/index';`,
-      );
-      const declarations = await managedBuild(fixture, 'tsgo', ['a']);
-      expect(declarations.result.passed).toBe(true);
-      const output = await managedBuild(fixture, 'tsgo', ['a'], true);
-      expect(output.started).toEqual([fixture.path('a/tsconfig.json')]);
-      expect(
-        output.result.targetOutcomes.every(
-          (item) => item.status !== 'admission-rejected',
-        ),
-      ).toBe(true);
-      expect(output.result.passed).toBe(false);
-      expect(output.result.failedTargets[0]?.exitCode).toEqual(
-        expect.any(Number),
+      await expect(managedBuild(fixture, 'tsgo', ['a'], true)).rejects.toThrow(
+        /Output projection capability is incomplete: an output dependency is not covered by existing output references/u,
       );
       // The identical source succeeds when it has no output projection.
       await writeFile(
         fixture.path('a/tsconfig.json'),
-        JSON.stringify({ ...config, liminaOptions: undefined }),
+        tsconfigJson(outputCompilerOptions),
       );
       const graph = await prepareAndMaterializeGeneratedTsconfigGraph(
         fixture.config,
       );
       build(fixture.root, graph.checkerEntries.get('tsgo')!);
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it.each<Variant>(['path', 'nodenext', 'library', 'source-lib'])(
-    'reports the real tsgo failure without rewriting graph evidence: %s',
+    'infers references for governed external-library inputs so tsgo builds cleanly: %s',
     async (variant) => {
-      const fixture = await createFixture(variant);
-      try {
-        const { graph, result, started } = await managedBuild(fixture);
-        expect(graph.dependencyEdges).toEqual([]);
-        expect(started).toHaveLength(2);
-        expect(result.results).toHaveLength(2);
+      await withFixture(variant, async (fixture) => {
+        const outcome = await managedBuild(fixture);
         expect(
-          result.targetOutcomes.every(
-            (item) => item.status !== 'admission-rejected',
-          ),
-        ).toBe(true);
-        expect(result.passed).toBe(false);
-        expect(result.failedTargets[0]?.exitCode).toEqual(expect.any(Number));
-        expect(result.failedTargets[0]?.exitCode).not.toBe(0);
-      } finally {
-        await fixture.cleanup();
-      }
+          outcome.graph.dependencyEdges.map((edge) => [
+            edge.fromConfigPath,
+            edge.toConfigPath,
+          ]),
+        ).toEqual([
+          [fixture.path('a/tsconfig.json'), fixture.path('b/tsconfig.json')],
+        ]);
+        expect(outcome.result.results).toHaveLength(2);
+        expectCleanBuild(outcome);
+        build(fixture.root, outcome.graph.checkerEntries.get('tsgo')!);
+      });
     },
   );
 
   it.each<Variant>(['path', 'library'])(
-    'preserves explicit prerequisites while executing tsgo: %s',
+    'preserves explicit prerequisites alongside inferred governed edges while executing tsgo: %s',
     async (variant) => {
-      const fixture = await createFixture(variant, 'tsgo', true);
-      try {
-        const { graph, result, started } = await managedBuild(fixture);
-        expect(graph.dependencyEdges).toEqual([]);
-        expect(graph.dependencyAnalysis?.candidate?.references).toContainEqual({
-          from: fixture.path('a/tsconfig.json'),
-          to: fixture.path('b/tsconfig.json'),
-        });
-        expect(started).toHaveLength(2);
-        expect(result.passed).toBe(true);
-        build(fixture.root, graph.checkerEntries.get('tsgo')!);
-      } finally {
-        await fixture.cleanup();
-      }
+      await withFixture(
+        variant,
+        async (fixture) => {
+          const { graph, result, started } = await managedBuild(fixture);
+          expect(
+            graph.dependencyEdges.map((edge) => [
+              edge.fromConfigPath,
+              edge.toConfigPath,
+            ]),
+          ).toEqual([
+            [fixture.path('a/tsconfig.json'), fixture.path('b/tsconfig.json')],
+          ]);
+          expectCandidateReference(graph, fixture, 'a', 'b');
+          expect(started).toHaveLength(2);
+          expect(result.passed).toBe(true);
+          build(fixture.root, graph.checkerEntries.get('tsgo')!);
+        },
+        'tsgo',
+        true,
+      );
     },
   );
 
   it.each([true, false])(
-    'preserves host implicit JSX evidence during tsgo execution (escaping: %s)',
+    'infers references for governed implicit JSX targets during tsgo execution (escaping: %s)',
     async (isEscaping) => {
-      const fixture = await createFixture('path');
-      try {
-        await writeFile(
-          fixture.path('a/tsconfig.json'),
-          JSON.stringify({
-            compilerOptions: {
-              ...options,
+      await withFixture('path', async (fixture) => {
+        await writeFixtureFiles(fixture, {
+          'a/tsconfig.json': tsconfigJson(
+            {
               jsx: 'react-jsx',
               jsxImportSource: isEscaping ? '../node_modules/../b' : '../b',
             },
-            files: ['index.tsx'],
-          }),
-        );
-        await writeFile(
-          fixture.path('a/index.tsx'),
-          'export const element = <div/>;',
-        );
-        await writeFile(
-          fixture.path('b/jsx-runtime.ts'),
-          'export namespace JSX { export interface IntrinsicElements { div: {} } } export function jsx() { return 1; } export const jsxs = jsx;',
-        );
-        await writeFile(
-          fixture.path('b/tsconfig.json'),
-          JSON.stringify({
-            compilerOptions: options,
-            files: ['index.ts', 'jsx-runtime.ts'],
-          }),
-        );
-        const { result, started } = await managedBuild(fixture);
-        expect(started).toHaveLength(2);
-        expect(
-          result.targetOutcomes.every(
-            (item) => item.status !== 'admission-rejected',
+            ['index.tsx'],
           ),
-        ).toBe(true);
-        expect(result.passed).toBe(!isEscaping);
-      } finally {
-        await fixture.cleanup();
-      }
+          'a/index.tsx': 'export const element = <div/>;',
+          'b/jsx-runtime.ts':
+            'export namespace JSX { export interface IntrinsicElements { div: {} } } export function jsx() { return 1; } export const jsxs = jsx;',
+          'b/tsconfig.json': tsconfigJson({}, ['index.ts', 'jsx-runtime.ts']),
+        });
+        expectCleanBuild(await managedBuild(fixture));
+      });
     },
   );
 
   it.each([true, false])(
-    'preserves inherited host external status through a declaration (escaping: %s)',
+    'infers references for governed targets reached through an uncovered declaration (escaping: %s)',
     async (isEscaping) => {
-      const fixture = await createFixture('path');
-      try {
+      await withFixture('path', async (fixture) => {
         const prefix = isEscaping ? '../node_modules/../b' : '../b';
-        await writeFile(
-          fixture.path('a/index.ts'),
-          `import type {Value} from "${prefix}/types"; export const result: Value = {n:1};`,
-        );
-        await writeFile(
-          fixture.path('b/types.d.ts'),
-          'export type {Value} from "./index";',
-        );
-        const { result, started } = await managedBuild(fixture);
-        expect(started).toHaveLength(2);
-        expect(
-          result.targetOutcomes.every(
-            (item) => item.status !== 'admission-rejected',
-          ),
-        ).toBe(true);
-        expect(result.passed).toBe(!isEscaping);
-      } finally {
-        await fixture.cleanup();
-      }
+        await writeFixtureFiles(fixture, {
+          'a/index.ts': `import type {Value} from "${prefix}/types"; export const result: Value = {n:1};`,
+          'b/types.d.ts': 'export type {Value} from "./index";',
+        });
+        expectCleanBuild(await managedBuild(fixture));
+      });
     },
   );
 
-  it('retains TypeScript external-library semantics', async () => {
-    const fixture = await createFixture('path', 'tsc');
-    try {
-      const { graph, result, started } = await managedBuild(fixture, 'tsc');
-      expect(graph.dependencyEdges).toEqual([]);
-      expect(result.passed).toBe(true);
-      expect(started).toHaveLength(2);
-    } finally {
-      await fixture.cleanup();
-    }
+  it('builds governed external-library references with tsc as well', async () => {
+    await withFixture(
+      'path',
+      async (fixture) => {
+        const { graph, result, started } = await managedBuild(fixture, 'tsc');
+        expect(
+          graph.dependencyEdges.map((edge) => [
+            edge.fromConfigPath,
+            edge.toConfigPath,
+          ]),
+        ).toEqual([
+          [fixture.path('a/tsconfig.json'), fixture.path('b/tsconfig.json')],
+        ]);
+        expect(result.passed).toBe(true);
+        expect(started).toHaveLength(2);
+      },
+      'tsc',
+    );
   });
 
   it.each<Variant>(['declaration', 'root', 'noResolve', 'ordinary', 'similar'])(
     'preserves independent absence evidence: %s',
     async (variant) => {
-      const fixture = await createFixture(variant);
-      try {
-        const { result, started } = await managedBuild(fixture);
-        expect(started).toHaveLength(2);
-        expect(
-          result.targetOutcomes.every(
-            (outcome) => outcome.status !== 'admission-rejected',
-          ),
-        ).toBe(true);
-        expect(result.passed).toBe(variant !== 'noResolve');
-      } finally {
-        await fixture.cleanup();
-      }
+      await withFixture(variant, async (fixture) => {
+        expectAdmittedBuild(
+          await managedBuild(fixture),
+          variant !== 'noResolve',
+        );
+      });
     },
   );
 
-  it('executes the actual reference closure and reports its Checker failure', async () => {
-    const fixture = await createFixture('path');
-    try {
+  it('rejects a reference cycle formed between an inferred governed external edge and an explicit implicitRef', async () => {
+    await withFixture('path', async (fixture) => {
       await writeFile(
         fixture.path('b/tsconfig.json'),
-        JSON.stringify({
-          compilerOptions: options,
-          files: ['index.ts'],
-          liminaOptions: {
-            implicitRefs: [
-              { path: '../a/tsconfig.json', reason: 'Build prerequisite' },
-            ],
-          },
-        }),
+        tsconfigJson({}, ['index.ts'], implicitReference('../a/tsconfig.json')),
       );
-      const { graph, result, started } = await managedBuild(fixture, 'tsgo', [
-        'b',
-        'c',
-      ]);
-      expect(graph.dependencyAnalysis?.candidate?.references).toContainEqual({
-        from: fixture.path('b/tsconfig.json'),
-        to: fixture.path('a/tsconfig.json'),
-      });
-      expect(started).toHaveLength(2);
-      expect(
-        result.targetOutcomes.every(
-          (item) => item.status !== 'admission-rejected',
-        ),
-      ).toBe(true);
-      expect(result.passed).toBe(false);
-      expect(result.failedTargets[0]?.exitCode).not.toBe(0);
-    } finally {
-      await fixture.cleanup();
-    }
+      await expect(managedBuild(fixture, 'tsgo', ['b', 'c'])).rejects.toThrow(
+        /Generated project reference cycle/u,
+      );
+    });
   });
 
   it.each([false, true])(
     'restores host facts and invalidates them after the tsgo executor changes (succeeds: %s)',
     async (isCompatible) => {
-      const fixture = await createCacheCheckerFixture(isCompatible);
-      try {
+      await withCacheCheckerFixture(isCompatible, async (fixture) => {
         const cold = fixture.run();
         const restored = fixture.run();
-        expect(cold.events).toContainEqual(
-          expect.objectContaining({ kind: 'graphBuilds', count: 1 }),
-        );
-        expect(restored.events).toContainEqual(
-          expect.objectContaining({ kind: 'graphBuilds', count: 1 }),
-        );
-        expect(
-          restored.events.find((event) => event.kind === 'restoredContexts')
-            ?.count,
-        ).toBeGreaterThan(0);
+        expectGraphBuild(cold);
+        expectGraphBuild(restored);
+        expectRestoredContexts(restored);
         // Change only a fixture-owned tool identity; do not mutate the shared installation.
         await replaceFixtureNativePackage(fixture);
         const changed = fixture.run();
@@ -717,9 +688,7 @@ describe('external-library semantic authority and Checker execution', () => {
             .filter((event) => event.kind === 'restoredContexts')
             .reduce((sum, event) => sum + (event.count ?? 0), 0),
         ).toBe(0);
-        expect(changed.events).toContainEqual(
-          expect.objectContaining({ kind: 'graphBuilds', count: 1 }),
-        );
+        expectGraphBuild(changed);
         for (const result of [cold, restored, changed]) {
           expect(result.launches).toBe(1);
           expect(result.memoryHit).toBe(true);
@@ -727,40 +696,28 @@ describe('external-library semantic authority and Checker execution', () => {
           if (isCompatible) expect(result.outcome.status).toBe(0);
           else expect(result.outcome.status).not.toBe(0);
         }
-      } finally {
-        await fixture.cleanup();
-      }
+      });
     },
   );
 
   it('restores host facts without the Native API when an unused observer changes', async () => {
-    const fixture = await createCacheCheckerFixture(true);
-    try {
+    await withCacheCheckerFixture(true, async (fixture) => {
       const alternate = await replaceFixtureNativePackage(fixture, {
         hasNativeApi: false,
       });
       const cold = fixture.run();
-      expect(cold.events).toContainEqual(
-        expect.objectContaining({ kind: 'graphBuilds', count: 1 }),
-      );
+      expectGraphBuild(cold);
       await writeFile(
         path.join(alternate, 'dist/unused-observer.js'),
         'throw new Error("must not load observer");',
       );
       const restored = fixture.run();
-      expect(restored.events).toContainEqual(
-        expect.objectContaining({ kind: 'graphBuilds', count: 1 }),
-      );
-      expect(
-        restored.events.find((event) => event.kind === 'restoredContexts')
-          ?.count,
-      ).toBeGreaterThan(0);
+      expectGraphBuild(restored);
+      expectRestoredContexts(restored);
       for (const result of [cold, restored]) {
         expect(result.launches).toBe(1);
         expect(result.outcome.status).toBe(0);
       }
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 });

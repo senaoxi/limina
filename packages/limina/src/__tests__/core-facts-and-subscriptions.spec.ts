@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { workflowMode } from '#utils/workflow-mode';
 import {
   existsSync,
   mkdirSync,
@@ -11,7 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'pathe';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CoreSubscriptionViolationError,
   createAnalysisProviders,
@@ -20,14 +21,19 @@ import {
   planRuleSubscriptions,
 } from '../core';
 import { ANALYSIS_SCHEMA } from '../core/analysis-cache/contracts';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
+import {
+  invocationSnapshot,
+  snapshotPublication,
+} from '../core/analysis-cache/snapshot-records';
 import { parseStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import {
   ANALYSIS_STORAGE,
   encodeAnalysisBlocks,
   readAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
-import { collectSourceConfigCoverage } from '../core/build-graph/source-config-coverage';
 import { nativeConfigContextKey } from '../core/project-dependencies/provider';
 import { getExplicitResolutionMode } from '../core/project-dependencies/resolution-mode';
 import {
@@ -38,6 +44,7 @@ import {
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic';
 import { extractFileDependencyFacts } from '../core/typescript-semantic/file-dependency-facts';
 import { nativeContextInputs } from '../core/typescript-semantic/native-context-inputs';
+import { isLiveNativeInventory } from '../core/typescript-semantic/native-context-inventory';
 import { NativeObservationAdapter } from '../core/typescript-semantic/native-observation-adapter';
 import { parseTypeScriptProjectConfig } from '../core/typescript-semantic/project-references';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
@@ -46,8 +53,44 @@ import { LiminaPreflightManager } from '../preflight';
 import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
 import { withTemporaryVirtualEntries } from '../source-check/knip/temporary';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { observeNativeIssuance } from './helpers/issued-observation';
+import { collectSourceConfigCoverage } from './helpers/native-coverage';
 import { createFixturePathResolver } from './helpers/path';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).toReversed()) cleanup();
+});
+
+const observed = observeNativeIssuance();
+
+type AnalysisProviders = ReturnType<typeof createAnalysisProviders>;
+type AnalysisProvidersOptions = Parameters<typeof createAnalysisProviders>[3];
+type DependencyGraph = Awaited<
+  ReturnType<AnalysisProviders['buildGraph']['getGraph']>
+>;
+type ProjectDependencyContext = Parameters<typeof nativeConfigContextKey>[0];
+
+const lockedTypeScriptAuthority = {
+  family: 'typescript' as const,
+  kind: 'locked' as const,
+  source: 'baseline' as const,
+};
+
+function expectArchivedProjection(actual: unknown, issued: unknown): void {
+  expect(issued).toBeDefined();
+  expect(actual).toEqual(issued);
+  expect(Object.isFrozen(actual)).toBe(true);
+  if (workflowMode() === 'active') expect(actual).not.toBe(issued);
+  else expect(actual).toBe(issued);
+}
+
+function createTemporaryDirectory(prefix: string): string {
+  const directory = mkdtempSync(path.join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(directory, { force: true, recursive: true }));
+  return directory;
+}
 
 function createWorkspaceFixture(
   files: Record<string, string>,
@@ -71,24 +114,53 @@ function createWorkspaceFixture(
     rootDir: resolvePath(),
     scope: {
       checkers: {
-        tsc: {
-          include: ['tsconfig.json', '**/tsconfig.json'],
-        },
+        tsc: { include: ['tsconfig.json', '**/tsconfig.json'] },
       },
     },
     ...overrides,
   });
-  return {
-    config,
-    path: resolvePath,
-    rootDir: rootDirectory,
-    cleanup() {
-      rmSync(rootDirectory, { force: true, recursive: true });
-    },
-  };
+  const cleanup = () => rmSync(rootDirectory, { force: true, recursive: true });
+  cleanups.push(cleanup);
+  return { config, path: resolvePath, rootDir: rootDirectory, cleanup };
 }
 
-function createTsconfig(include: readonly string[]): string {
+function createManagedPreflight(
+  options: ConstructorParameters<typeof LiminaPreflightManager>[0],
+): LiminaPreflightManager {
+  const preflight = new LiminaPreflightManager(options);
+  cleanups.push(() => preflight.dispose());
+  return preflight;
+}
+
+async function withProviders<T>(
+  config: ResolvedLiminaConfig,
+  options: AnalysisProvidersOptions,
+  run: (providers: AnalysisProviders) => Promise<T> | T,
+): Promise<T> {
+  const providers = createAnalysisProviders(
+    config,
+    undefined,
+    undefined,
+    options,
+  );
+  try {
+    return await run(providers);
+  } finally {
+    providers.dispose();
+  }
+}
+
+function packageJson(
+  name: string,
+  extra: Record<string, unknown> = {},
+): string {
+  return JSON.stringify({ name, ...extra });
+}
+
+function createTsconfig(
+  include: readonly string[],
+  compilerOptions: Record<string, unknown> = {},
+): string {
   return JSON.stringify({
     compilerOptions: {
       module: 'ESNext',
@@ -96,9 +168,104 @@ function createTsconfig(include: readonly string[]): string {
       noEmit: true,
       skipLibCheck: true,
       target: 'ES2022',
+      ...compilerOptions,
     },
     include,
   });
+}
+
+const outputProjectionTsconfig = JSON.stringify({
+  compilerOptions: {
+    module: 'ESNext',
+    moduleResolution: 'Bundler',
+    noLib: true,
+    types: [],
+  },
+  include: ['src/*.ts'],
+  liminaOptions: { outputs: { rootDir: './src' } },
+});
+
+function singlePackageFiles(): Record<string, string> {
+  return {
+    'packages/a/package.json': packageJson('@example/a'),
+    'packages/a/src/index.ts': 'export const a = 1;\n',
+    'packages/a/tsconfig.json': createTsconfig(['src/**/*.ts']),
+  };
+}
+
+function findGovernedUnit(graph: DependencyGraph, configPath: string) {
+  return graph.governedSources
+    .values()
+    .flatMap((units) => units.values())
+    .find((unit) => unit.configPath === configPath);
+}
+
+function findNativeSnapshot(
+  analysis: NonNullable<DependencyGraph['dependencyAnalysis']>,
+  isMatchingSnapshot: (
+    snapshot: ReturnType<typeof observed>['snapshot'],
+  ) => boolean,
+) {
+  return analysis
+    .nativeEvidence!.map(observed)
+    .find(({ snapshot }) => isMatchingSnapshot(snapshot))!.snapshot;
+}
+
+async function createLinkedWorkspace(
+  files: Record<string, string>,
+  packageBExports: unknown = { '.': './src/index.ts' },
+) {
+  const fixture = createWorkspaceFixture({
+    'packages/a/package.json': packageJson('@example/a', {
+      type: 'module',
+      dependencies: { '@example/b': 'workspace:*' },
+    }),
+    'packages/b/package.json': packageJson('@example/b', {
+      type: 'module',
+      exports: packageBExports,
+    }),
+    ...files,
+  });
+  await linkSemanticWorkspacePackages(fixture.rootDir, ['b']);
+  return fixture;
+}
+
+function createDependencyContext(options: {
+  configPath: string;
+  packageRootDir: string;
+  fileNames: string[];
+  compilerOptions?: ts.CompilerOptions;
+  extensions?: string[];
+  generation?: number;
+  packageRootByFileName?: Map<string, string>;
+  semanticAuthority?: ProjectDependencyContext['semanticAuthority'];
+  workspaceSourceBoundary?: ProjectDependencyContext['workspaceSourceBoundary'];
+}): ProjectDependencyContext {
+  return {
+    compilerOptions: options.compilerOptions ?? {},
+    configPath: options.configPath,
+    extensions: options.extensions ?? ['.ts'],
+    fileNames: options.fileNames,
+    generation: options.generation ?? 0,
+    packageRootByFileName:
+      options.packageRootByFileName ?? new Map<string, string>(),
+    packageRootDir: options.packageRootDir,
+    references: [],
+    resolverConfigPath: options.configPath,
+    semanticAuthority: options.semanticAuthority ?? lockedTypeScriptAuthority,
+    workspaceSourceBoundary:
+      options.workspaceSourceBoundary ?? createWorkspaceSourceBoundary([]),
+  };
+}
+
+function parseFutureSnapshot(
+  cache: NativeAnalysisCache,
+  identity: string,
+  configVersion: string,
+) {
+  const rawSnapshot = cache.snapshot();
+  rawSnapshot.header.baselineTime = Date.now() + 10_000;
+  return parseStoredAnalysisSnapshot(rawSnapshot, identity, configVersion);
 }
 
 describe('0.6.0 Core fact production, subscriptions, and cache contracts', () => {
@@ -120,58 +287,31 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     expect(stages.indexOf('stage-a')).toBeLessThan(stages.indexOf('stage-b1'));
     expect(stages.indexOf('stage-b1')).toBeLessThan(stages.indexOf('stage-b2'));
 
-    const fixture = createWorkspaceFixture(
-      {
-        'packages/a/package.json': JSON.stringify({ name: '@example/a' }),
-        'packages/a/src/index.ts': 'export const a = 1;\n',
-        'packages/a/tsconfig.json': createTsconfig(['src/**/*.ts']),
+    const fixture = createWorkspaceFixture(singlePackageFiles(), {
+      pipelines: {
+        pkg: ['package:check'],
+        release: ['release:check'],
+        graph: ['graph:check'],
       },
-      {
-        pipelines: {
-          pkg: ['package:check'],
-          release: ['release:check'],
-          graph: ['graph:check'],
-        },
-      },
+    });
+    expect(requiresPipelineSemanticFacts(fixture.config, 'pkg')).toBe(false);
+    expect(requiresPipelineSemanticFacts(fixture.config, 'release')).toBe(
+      false,
     );
-    try {
-      expect(requiresPipelineSemanticFacts(fixture.config, 'pkg')).toBe(false);
-      expect(requiresPipelineSemanticFacts(fixture.config, 'release')).toBe(
-        false,
-      );
-      expect(requiresPipelineSemanticFacts(fixture.config, 'graph')).toBe(true);
-      expect(requiresPipelineSemanticFacts(fixture.config, undefined)).toBe(
-        true,
-      );
-    } finally {
-      fixture.cleanup();
-    }
+    expect(requiresPipelineSemanticFacts(fixture.config, 'graph')).toBe(true);
+    expect(requiresPipelineSemanticFacts(fixture.config, undefined)).toBe(true);
   });
 
   it('assigns distinct instance-scoped snapshotTokens to separate preflight managers on the same root', () => {
-    const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({ name: '@example/a' }),
-      'packages/a/src/index.ts': 'export const a = 1;\n',
-      'packages/a/tsconfig.json': createTsconfig(['src/**/*.ts']),
-    });
-    const first = new LiminaPreflightManager({ config: fixture.config });
-    const second = new LiminaPreflightManager({ config: fixture.config });
-    try {
-      expect(first.run.snapshotToken).not.toBe(second.run.snapshotToken);
-    } finally {
-      first.dispose();
-      second.dispose();
-      fixture.cleanup();
-    }
+    const fixture = createWorkspaceFixture(singlePackageFiles());
+    const first = createManagedPreflight({ config: fixture.config });
+    const second = createManagedPreflight({ config: fixture.config });
+    expect(first.run.snapshotToken).not.toBe(second.run.snapshotToken);
   });
 
   it('enumerates Proof expected source files without triggering generated graph preparation', async () => {
-    const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({ name: '@example/a' }),
-      'packages/a/src/index.ts': 'export const a = 1;\n',
-      'packages/a/tsconfig.json': createTsconfig(['src/**/*.ts']),
-    });
-    const preflight = new LiminaPreflightManager({
+    const fixture = createWorkspaceFixture(singlePackageFiles());
+    const preflight = createManagedPreflight({
       config: fixture.config,
       generatedGraphProvider: async () => {
         throw new Error(
@@ -179,114 +319,443 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         );
       },
     });
-    try {
-      const files = await preflight.ensureExpectedSourceFiles();
-      expect([...files]).toContain(fixture.path('packages/a/src/index.ts'));
-    } finally {
-      preflight.dispose();
-      fixture.cleanup();
-    }
+    const files = await preflight.ensureExpectedSourceFiles();
+    expect([...files]).toContain(fixture.path('packages/a/src/index.ts'));
   });
 
   it('reuses locked Native facts for ordinary imports while retaining Runtime-only resolution for require.resolve', async () => {
-    const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({
-        name: '@example/a',
-        type: 'module',
-        dependencies: { '@example/b': 'workspace:*' },
-      }),
+    const fixture = await createLinkedWorkspace({
       'packages/a/src/index.ts': [
         "export { value } from '@example/b';",
         "export const resolved = require.resolve('@example/b');",
         '',
       ].join('\n'),
       'packages/a/tsconfig.json': createTsconfig(['src/**/*.ts']),
-      'packages/b/package.json': JSON.stringify({
-        name: '@example/b',
-        type: 'module',
-        exports: { '.': './src/index.ts' },
-      }),
       'packages/b/src/index.ts': 'export const value = 42;\n',
       'packages/b/tsconfig.json': createTsconfig(['src/**/*.ts']),
     });
-    try {
-      await linkSemanticWorkspacePackages(fixture.rootDir, ['b']);
-      const providers = createAnalysisProviders(fixture.config);
-      try {
+    await withProviders(fixture.config, undefined, async (providers) => {
+      const graph = await providers.buildGraph.getGraph();
+      const unitA = findGovernedUnit(
+        graph,
+        fixture.path('packages/a/tsconfig.json'),
+      );
+      expect(unitA).toBeDefined();
+
+      const parsedProject = await providers.tsconfig.getProject(
+        unitA!.configPath,
+        unitA!.context,
+      );
+      const caches = providers.projectDependencies;
+      const context = createDependencyContext({
+        compilerOptions: parsedProject.options,
+        configPath: unitA!.configPath,
+        extensions: [...unitA!.context.extensions],
+        fileNames: [...unitA!.ownedFileNames],
+        generation: providers.artifactNamespace.generation,
+        packageRootByFileName: new Map(
+          unitA!.ownedFileNames.map((file) => [
+            file,
+            fixture.path('packages/a'),
+          ]),
+        ),
+        packageRootDir: fixture.path('packages/a'),
+        semanticAuthority: parsedProject.semanticAuthority!,
+        workspaceSourceBoundary: createWorkspaceSourceBoundary(
+          unitA!.ownedFileNames,
+        ),
+      });
+
+      const beforeReuses = caches.factCounters?.nativeResolutionReuses ?? 0;
+      const firstRuntime = collectRuntimeProjectDependencies({
+        caches,
+        context,
+        importAnalysis: providers.imports.context,
+      });
+      const secondRuntime = collectRuntimeProjectDependencies({
+        caches,
+        context,
+        importAnalysis: providers.imports.context,
+      });
+
+      expect(firstRuntime.dependencies).toHaveLength(2);
+      expect(secondRuntime.dependencies).toHaveLength(2);
+      expect(
+        (caches.factCounters?.nativeResolutionReuses ?? 0) - beforeReuses,
+      ).toBeGreaterThanOrEqual(2);
+      expect(caches.runtimeSourceResolvers?.size).toBe(1);
+      expect(providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
+
+      const isolatedCaches = createProjectDependencyCaches();
+      const cold = collectProjectDependencies({
+        caches: isolatedCaches,
+        context,
+        importAnalysis: providers.imports.context,
+      });
+      expect(cold.dependencies.length).toBeGreaterThanOrEqual(1);
+      expect(isolatedCaches.nativeContextsByConfig?.size).toBe(1);
+    });
+  });
+
+  it('keeps ordered external declaration bindings when no workspace declaration is selected', async () => {
+    const fixture = createWorkspaceFixture({
+      'packages/a/package.json': packageJson('@example/a', {
+        dependencies: { dep: '1.0.0' },
+      }),
+      'packages/a/tsconfig.json': createTsconfig(['src/*.ts']),
+      'packages/a/src/index.ts': [
+        'export type { T } from "dep";',
+        'export type { Local } from "../../../unmanaged/dep/index";',
+      ].join('\n'),
+      'node_modules/dep/package.json': '{"name":"dep","types":"index.d.ts"}',
+      'node_modules/dep/index.d.ts': 'export type { T } from "./detail";',
+      'node_modules/dep/detail.d.ts': 'export type T = number;',
+      'unmanaged/dep/index.d.ts': 'export type { Local } from "./detail";',
+      'unmanaged/dep/detail.d.ts': 'export type Local = string;',
+    });
+    await withProviders(fixture.config, undefined, async (providers) => {
+      const graph = await providers.buildGraph.getGraph();
+      const analysis = graph.dependencyAnalysis!;
+      expect(analysis.declarationContexts).toEqual([]);
+      const evidence = analysis.declarationEvidence![0]!;
+      const rows = evidence.declarations;
+      const proof = findNativeSnapshot(
+        analysis,
+        (snapshot) => snapshot.contexts[0]?.id === evidence.contextId,
+      );
+      const relations = proof.relations.filter(
+        (row) => row.kind === 'declaration-consumption',
+      );
+      const lexicalPaths = rows.map((row) => row.file.lexicalPath);
+      expect(lexicalPaths).toEqual(
+        expect.arrayContaining([
+          fixture.path('node_modules/dep/index.d.ts'),
+          fixture.path('unmanaged/dep/index.d.ts'),
+          fixture.path('unmanaged/dep/detail.d.ts'),
+        ]),
+      );
+      expect(lexicalPaths).not.toContain(
+        fixture.path('node_modules/dep/detail.d.ts'),
+      );
+      expect(rows).toHaveLength(relations.length);
+      for (const [index, row] of rows.entries()) {
+        expectArchivedProjection(row.file, relations[index]!.file);
+        expectArchivedProjection(row.requestIds, relations[index]!.requestIds);
+      }
+      expect(Object.isFrozen(rows)).toBe(true);
+      expect(evidence.declarations).toBe(rows);
+    });
+  });
+
+  it('preserves the selected declaration and its external request inventory after ownership release', async () => {
+    const fixture = createWorkspaceFixture({
+      'packages/a/package.json': packageJson('@example/a', {
+        type: 'module',
+        dependencies: { '@example/b': 'workspace:*' },
+      }),
+      'packages/a/tsconfig.json': outputProjectionTsconfig,
+      'packages/a/src/index.ts':
+        'export type { Value } from "../../b/src/api";',
+      'packages/b/package.json': packageJson('@example/b', {
+        type: 'module',
+      }),
+      'packages/b/tsconfig.json': outputProjectionTsconfig,
+      'packages/b/src/index.ts': 'export {};',
+      'packages/b/src/api.d.ts':
+        'export type { Value } from "../../../unmanaged/external-value/index";',
+      'unmanaged/external-value/index.d.ts':
+        'export type { Value } from "./detail";',
+      'unmanaged/external-value/detail.d.ts':
+        'import type { Some } from "ambient-name"; export type Value = Some;',
+      'packages/b/src/ambient.d.ts':
+        'declare module "ambient-name" { export type Some = number; }',
+    });
+    const autoConfig = {
+      ...fixture.config,
+      scope: {
+        regions: fixture.config.scope?.regions,
+        checkers: { auto: {} },
+      },
+    };
+    await withProviders(
+      autoConfig,
+      { subscriptionPlan: planCapabilitySubscriptions(['graph:prepare']) },
+      async (providers) => {
+        const owner = fixture.path('packages/b/tsconfig.json');
         const graph = await providers.buildGraph.getGraph();
-        const unitA = graph.governedSources
-          .values()
-          .flatMap((units) => units.values())
-          .find(
-            (unit) =>
-              unit.configPath === fixture.path('packages/a/tsconfig.json'),
-          );
-        expect(unitA).toBeDefined();
-
-        const parsedProject = await providers.tsconfig.getProject(
-          unitA!.configPath,
-          unitA!.context,
+        const analysis = graph.dependencyAnalysis!;
+        expect(analysis.declarationValidation?.state).toBe('admitted');
+        expect(analysis.declarationContexts).toContainEqual(
+          expect.objectContaining({
+            consumerConfig: fixture.path('packages/a/tsconfig.json'),
+            selection: expect.objectContaining({
+              state: 'selected',
+              config: owner,
+            }),
+          }),
         );
-        const caches = providers.projectDependencies;
-        const context = {
-          compilerOptions: parsedProject.options,
-          configPath: unitA!.configPath,
-          extensions: [...unitA!.context.extensions],
-          fileNames: [...unitA!.ownedFileNames],
-          generation: providers.artifactNamespace.generation,
-          packageRootByFileName: new Map(
-            unitA!.ownedFileNames.map((file) => [
-              file,
-              fixture.path('packages/a'),
-            ]),
-          ),
-          packageRootDir: fixture.path('packages/a'),
-          references: [],
-          resolverConfigPath: unitA!.configPath,
-          semanticAuthority: parsedProject.semanticAuthority!,
-          workspaceSourceBoundary: createWorkspaceSourceBoundary(
-            unitA!.ownedFileNames,
-          ),
-        };
+        const evidence = analysis.declarationEvidence!.find(
+          (row) => row.sourceConfig === owner,
+        )!;
+        const origins = evidence.requestOrigins;
+        const target = fixture.path('unmanaged/external-value/detail.d.ts');
+        expect(origins).toContainEqual(
+          expect.objectContaining({
+            file: fixture.path('unmanaged/external-value/index.d.ts'),
+            specifier: './detail',
+            binding: expect.objectContaining({ target }),
+          }),
+        );
+        expect(Object.isFrozen(evidence)).toBe(true);
+        expect(Object.isFrozen(origins)).toBe(true);
+        expect(evidence.requestOrigins).toBe(origins);
+        const facts = graph.ownershipPlan.dependencyFacts;
+        expect(facts.map(({ importRecord }) => importRecord.specifier)).toEqual(
+          [
+            '../../b/src/api',
+            '../../../unmanaged/external-value/index',
+            'ambient-name',
+          ],
+        );
+        expect(facts[2]!.supplementalDiscovery?.state).toBe('unresolved');
+        expect(facts[2]).toHaveProperty('supplementalCoverage', undefined);
+        expect(facts[2]!.nativeEvidence?.obligation?.existence.state).toBe(
+          'absent',
+        );
+        const binding = facts[1]!.nativeEvidence!;
+        const proof = findNativeSnapshot(
+          analysis,
+          (snapshot) => snapshot.contexts[0]?.id === binding.origin.context.id,
+        );
+        expectArchivedProjection(
+          binding.origin,
+          proof.requests.find(({ id }) => id === binding.requestId)?.origin,
+        );
+        expectArchivedProjection(
+          binding.obligation,
+          proof.obligations.find((row) => row.id === binding.obligation?.id),
+        );
+        expect(graph.ownershipPlan.dependencyFacts).toBe(facts);
+      },
+    );
+  });
 
-        const beforeReuses = caches.factCounters?.nativeResolutionReuses ?? 0;
-        const firstRuntime = collectRuntimeProjectDependencies({
-          caches,
-          context,
-          importAnalysis: providers.imports.context,
-        });
-        const secondRuntime = collectRuntimeProjectDependencies({
-          caches,
-          context,
-          importAnalysis: providers.imports.context,
-        });
-
-        expect(firstRuntime.dependencies).toHaveLength(2);
-        expect(secondRuntime.dependencies).toHaveLength(2);
-        expect(
-          (caches.factCounters?.nativeResolutionReuses ?? 0) - beforeReuses,
-        ).toBeGreaterThanOrEqual(2);
-        expect(caches.runtimeSourceResolvers?.size).toBe(1);
-        expect(providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
-
-        const isolatedCaches = createProjectDependencyCaches();
-        const cold = collectProjectDependencies({
-          caches: isolatedCaches,
-          context,
-          importAnalysis: providers.imports.context,
-        });
-        expect(cold.dependencies.length).toBeGreaterThanOrEqual(1);
-        expect(isolatedCaches.nativeContextsByConfig?.size).toBe(1);
-      } finally {
-        providers.dispose();
+  it('re-adopts the archived source proof for subscribed runtime work after graph preparation', async () => {
+    const fixture = await createLinkedWorkspace({
+      'packages/a/src/index.ts':
+        'export type { Value } from "../../b/src/index"; export const resolved = require.resolve("@example/b");',
+      'packages/a/tsconfig.json': outputProjectionTsconfig,
+      'packages/b/src/index.ts': 'export interface Value { value: number }',
+      'packages/b/tsconfig.json': outputProjectionTsconfig,
+    });
+    const sourceConfig = fixture.path('packages/a/tsconfig.json');
+    const subscriptionPlan = planCapabilitySubscriptions([
+      'graph:prepare',
+      'source:check',
+    ]);
+    const run = (cache?: NativeAnalysisCache, isPaged = false) =>
+      withProviders(
+        fixture.config,
+        { analysisCache: cache, subscriptionPlan },
+        async (providers) => {
+          const memos = providers.projectDependencies.nativeContextsByConfig!;
+          let queriesBeforeBorrow: number | undefined;
+          const query = cache && vi.spyOn(cache, 'queryRuntime');
+          const borrowContext = cache?.borrowCurrentContext.bind(cache);
+          const borrow =
+            cache &&
+            vi
+              .spyOn(cache, 'borrowCurrentContext')
+              .mockImplementation((project, locator) => {
+                const context = borrowContext!(project, locator);
+                const id = context?.nativeEvidence?.contexts[0]?.id;
+                if (
+                  id !== undefined &&
+                  project.configPath === sourceConfig &&
+                  project.compilationObligationScope ===
+                    'generated-declaration-project-v1' &&
+                  memos
+                    .values()
+                    .some(
+                      (memo) =>
+                        memo.kind === 'archived' &&
+                        memo.binding.evidenceContextId === id,
+                    )
+                )
+                  queriesBeforeBorrow ??= query!.mock.calls.length;
+                return context;
+              });
+          try {
+            if (workflowMode() === 'active') {
+              await providers.buildGraph.getOwnershipProjection();
+              expect(memos.values().some((memo) => memo.kind !== 'live')).toBe(
+                isPaged || cache === undefined,
+              );
+            }
+            const graph = await providers.buildGraph.getGraph();
+            const unit = findGovernedUnit(graph, sourceConfig)!;
+            const runtime = providers.facts
+              .createSubscribedView(subscriptionPlan)
+              .getRuntimeProjectDependencies(unit);
+            expect(runtime.failures).toEqual([]);
+            if (cache === undefined && workflowMode() === 'active') {
+              const deref = vi
+                .spyOn(WeakRef.prototype, 'deref')
+                .mockReturnValueOnce(undefined);
+              try {
+                const replay = providers.facts.getGovernedRuntime(unit)!;
+                expect(replay).not.toBe(runtime);
+                expect(replay).toEqual(runtime);
+                expect(
+                  Object.isFrozen(replay.dependencies[0]!.evidence.checker),
+                ).toBe(true);
+                expect(providers.facts.getGovernedRuntime(unit)).toBe(replay);
+              } finally {
+                deref.mockRestore();
+              }
+            }
+            expect(queriesBeforeBorrow !== undefined).toBe(isPaged);
+            if (isPaged && cache?.previous === undefined) {
+              expect(queriesBeforeBorrow).toBeGreaterThan(0);
+              expect(query?.mock.calls).toHaveLength(queriesBeforeBorrow!);
+            }
+            expect(
+              memos.values().some((memo) => memo.kind === 'archived'),
+            ).toBe(isPaged);
+            if (cache !== undefined && workflowMode() === 'active') {
+              const output = graph.outputProjections!.find(
+                (receipt) => receipt.sourceConfig === sourceConfig,
+              )!;
+              const id = output.contextId!;
+              const snapshot = findNativeSnapshot(
+                graph.dependencyAnalysis!,
+                (candidate) =>
+                  candidate.contexts[0]?.inputs.config ===
+                  output.generatedConfig,
+              );
+              const proof = snapshot.contexts[0]!;
+              expect(proof.inputs.sourceConfig).toBe(sourceConfig);
+              expect(cache.hasArchivedContext(id, proof.id)).toBe(isPaged);
+              expect(cache.hasArchivedContext(id, 'other-proof')).toBe(false);
+              if (isPaged && cache.previous === undefined) {
+                const rows = cache.currentScopeRecords(output.generatedConfig);
+                expect(rows.contexts[id]!.native!.snapshot).toBe(snapshot);
+              }
+            }
+            return {
+              edges: graph.dependencyEdges,
+              configs: [...graph.generatedFiles].filter(([file]) =>
+                /tsconfig.*\.json$/.test(file),
+              ),
+              outputs: graph.outputProjections,
+              runtime: runtime.dependencies.map((dependency) => [
+                dependency.importRecord.kind,
+                dependency.resolutionMode,
+                dependency.resolvedFilePath,
+                dependency.nativeFact?.nativeEvidence,
+              ]),
+            };
+          } finally {
+            borrow?.mockRestore();
+            query?.mockRestore();
+          }
+        },
+      );
+    const baseline = await run();
+    expect(baseline.runtime).toHaveLength(2);
+    expect(baseline.configs.length).toBeGreaterThan(0);
+    expect(baseline.edges.length).toBeGreaterThan(0);
+    expect(baseline.outputs).toHaveLength(2);
+    const cold = new NativeAnalysisCache('source-archive', undefined, 'cfg');
+    expect(await run(cold, true)).toEqual(baseline);
+    expect(cold.metrics.restoredContexts ?? 0).toBe(0);
+    const namespace = createLiminaArtifactNamespace({
+      rootDir: fixture.rootDir,
+      generation: 0,
+    });
+    const blocks = new AnalysisCacheBlocks(
+      namespace,
+      path.join(namespace.rootDir, 'cache', 'source-archive'),
+    );
+    const snapshot = snapshotPublication(cold);
+    snapshot.header.baselineTime = Date.now();
+    const { index } = await blocks.write(snapshot);
+    const previous = openStoredAnalysisSnapshot(
+      index,
+      (reference) => blocks.read(reference, 'read-block'),
+      'source-archive',
+      'cfg',
+    );
+    expect(previous).toBeDefined();
+    const warm = new NativeAnalysisCache('source-archive', previous, 'cfg');
+    expect(await run(warm, true)).toEqual(baseline);
+    expect(warm.metrics.restoredContexts).toBeGreaterThan(0);
+    const invocation = new EvidenceScope();
+    try {
+      const consumer = invocation.run(() => invocationSnapshot(cold));
+      const facts = Object.values(consumer.importers).flatMap((row) =>
+        Object.values(row.facts),
+      );
+      const source = Object.values(consumer.contexts).find(
+        (row) => row.project.configPath === sourceConfig,
+      );
+      const request = source!.native!.snapshot.requests[0]!;
+      const fact = facts.find(
+        (item) => item.nativeEvidence?.requestId === request.id,
+      );
+      expect(fact?.nativeEvidence?.origin).toBe(request.origin);
+      if (workflowMode() === 'active') {
+        const { inventory, snapshot: proof } = source!.native!;
+        const deref = WeakRef.prototype.deref;
+        const evict = vi
+          .spyOn(WeakRef.prototype, 'deref')
+          .mockImplementation(function (this: WeakRef<object>) {
+            const item = deref.call(this);
+            return item === inventory || item === proof ? undefined : item;
+          });
+        try {
+          const rows = cold.currentScopeRecords(sourceConfig);
+          const native = Object.values(rows.contexts)[0]!.native!;
+          expect(native.snapshot).not.toBe(proof);
+          expect(native.snapshot).toEqual(proof);
+          const importers = Object.values(rows.importers);
+          const replayed = importers
+            .flatMap((row) => Object.values(row.facts))
+            .find((item) => item.nativeEvidence?.requestId === request.id);
+          expect(replayed?.nativeEvidence?.origin).toBe(
+            native.snapshot.requests[0]!.origin,
+          );
+          const restored = native.inventory;
+          expect(restored).not.toBe(inventory);
+          expect(restored).toEqual(inventory);
+          expect(isLiveNativeInventory(restored)).toBe(false);
+          expect(Object.isFrozen(restored.modules[0])).toBe(true);
+          const occurrence = importers.flatMap((row) => row.occurrences)[0]!;
+          expect(Object.isFrozen(occurrence.locator)).toBe(true);
+        } finally {
+          evict.mockRestore();
+        }
       }
     } finally {
-      fixture.cleanup();
+      invocation.dispose();
+    }
+    const unsealed = new NativeAnalysisCache(
+      'source-archive',
+      undefined,
+      'cfg',
+    );
+    const finish = vi
+      .spyOn(unsealed, 'finishProjectRecords')
+      .mockImplementation(() => {});
+    try {
+      expect(await run(unsealed)).toEqual(baseline);
+    } finally {
+      finish.mockRestore();
     }
   });
 
   it('cleans up all sibling temporary Knip entries when one concurrent owner fails', async () => {
-    const temporaryRoot = mkdtempSync(path.join(tmpdir(), 'limina-knip-gc-'));
+    const temporaryRoot = createTemporaryDirectory('limina-knip-gc-');
     const validDirectory = path.join(temporaryRoot, 'pkg-valid');
     const blockedParent = path.join(temporaryRoot, 'pkg-blocked', '.tsbuild');
     const blockedDirectory = path.dirname(blockedParent);
@@ -294,110 +763,83 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     mkdirSync(blockedDirectory, { recursive: true });
     writeFileSync(blockedParent, 'not-a-directory');
 
-    try {
-      await expect(
-        withTemporaryVirtualEntries(
-          [
-            {
-              directory: validDirectory,
-              entryFiles: [],
-              ignoreFiles: [],
-              projectFiles: [],
-              virtualEntrySourceFiles: [
-                path.join(validDirectory, 'src/index.ts'),
-              ],
-            },
-            {
-              directory: blockedDirectory,
-              entryFiles: [],
-              ignoreFiles: [],
-              projectFiles: [],
-              virtualEntrySourceFiles: [
-                path.join(blockedDirectory, 'src/index.ts'),
-              ],
-            },
-          ],
-          async () => 'unexpected',
-        ),
-      ).rejects.toThrow();
+    const createEntry = (directory: string) => ({
+      directory,
+      entryFiles: [],
+      ignoreFiles: [],
+      projectFiles: [],
+      virtualEntrySourceFiles: [path.join(directory, 'src/index.ts')],
+    });
+    await expect(
+      withTemporaryVirtualEntries(
+        [createEntry(validDirectory), createEntry(blockedDirectory)],
+        async () => 'unexpected',
+      ),
+    ).rejects.toThrow();
 
-      expect(existsSync(path.join(validDirectory, '.tsbuild'))).toBe(false);
-    } finally {
-      rmSync(temporaryRoot, { force: true, recursive: true });
-    }
+    expect(existsSync(path.join(validDirectory, '.tsbuild'))).toBe(false);
   });
 
   it('reclaims expired unreachable cache blocks while preserving active and grace-window blocks', async () => {
-    const temporaryRoot = mkdtempSync(path.join(tmpdir(), 'limina-cache-gc-'));
-    try {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: temporaryRoot,
-      });
-      const cacheDirectory = path.join(
-        namespace.rootDir,
-        'cache',
-        'analysis-v2',
-        'test',
-      );
-      const scopeDirectory = path.join(cacheDirectory, 'scopes', 'shared');
-      mkdirSync(scopeDirectory, { recursive: true });
+    const temporaryRoot = createTemporaryDirectory('limina-cache-gc-');
+    const namespace = createLiminaArtifactNamespace({
+      generation: 0,
+      rootDir: temporaryRoot,
+    });
+    const cacheDirectory = path.join(
+      namespace.rootDir,
+      'cache',
+      'analysis-v2',
+      'test',
+    );
+    const scopeDirectory = path.join(cacheDirectory, 'scopes', 'shared');
+    mkdirSync(scopeDirectory, { recursive: true });
 
-      const activeDigest = 'a'.repeat(64);
-      const recentDigest = 'b'.repeat(64);
-      const expiredDigest = 'c'.repeat(64);
-      const activeFile = path.join(
-        scopeDirectory,
-        `${activeDigest}.liminainfo`,
-      );
-      const recentFile = path.join(
-        scopeDirectory,
-        `${recentDigest}.liminainfo`,
-      );
-      const expiredFile = path.join(
-        scopeDirectory,
-        `${expiredDigest}.liminainfo`,
-      );
+    const activeDigest = 'a'.repeat(64);
+    const recentDigest = 'b'.repeat(64);
+    const expiredDigest = 'c'.repeat(64);
+    const blockFile = (digest: string) =>
+      path.join(scopeDirectory, `${digest}.liminainfo`);
+    const activeFile = blockFile(activeDigest);
+    const recentFile = blockFile(recentDigest);
+    const expiredFile = blockFile(expiredDigest);
 
-      writeFileSync(activeFile, 'active-payload');
-      writeFileSync(recentFile, 'recent-unreachable');
-      writeFileSync(expiredFile, 'expired-unreachable');
+    writeFileSync(activeFile, 'active-payload');
+    writeFileSync(recentFile, 'recent-unreachable');
+    writeFileSync(expiredFile, 'expired-unreachable');
 
-      const now = Date.now();
-      const oldTime = new Date(now - 60 * 60 * 1000);
-      utimesSync(activeFile, oldTime, oldTime);
-      utimesSync(expiredFile, oldTime, oldTime);
+    const now = Date.now();
+    const oldTime = new Date(now - 60 * 60 * 1000);
+    utimesSync(activeFile, oldTime, oldTime);
+    utimesSync(expiredFile, oldTime, oldTime);
 
-      const blocks = new AnalysisCacheBlocks(namespace, cacheDirectory);
-      const report = await blocks.sweepUnreachable(
-        [
-          {
-            scope: null,
-            kind: 'facts',
-            digest: activeDigest,
-            bytes: Buffer.byteLength('active-payload'),
-          },
-        ],
-        { graceMs: 10 * 60 * 1000, now },
-      );
+    const blocks = new AnalysisCacheBlocks(namespace, cacheDirectory);
+    const report = await blocks.sweepUnreachable(
+      [
+        {
+          scope: null,
+          kind: 'ledger',
+          digest: activeDigest,
+          bytes: Buffer.byteLength('active-payload'),
+        },
+      ],
+      { graceMs: 10 * 60 * 1000, now },
+    );
 
-      expect(report.reclaimedBlocks).toBe(1);
-      expect(report.reclaimedBytes).toBe(
-        Buffer.byteLength('expired-unreachable'),
-      );
-      expect(report.activeReferencedBytes).toBe(
-        Buffer.byteLength('active-payload'),
-      );
-      expect(report.retainedBytes).toBe(
-        Buffer.byteLength('active-payload') +
-          Buffer.byteLength('recent-unreachable'),
-      );
-      expect(existsSync(activeFile)).toBe(true);
-      expect(existsSync(recentFile)).toBe(true);
-      expect(existsSync(expiredFile)).toBe(false);
-    } finally {
-      rmSync(temporaryRoot, { force: true, recursive: true });
-    }
+    expect(report.reclaimedBlocks).toBe(1);
+    expect(report.reclaimedBytes).toBe(
+      Buffer.byteLength('expired-unreachable'),
+    );
+    expect(report.activeReferencedBytes).toBe(
+      Buffer.byteLength('active-payload'),
+    );
+    expect(report.retainedBytes).toBe(
+      Buffer.byteLength('active-payload') +
+        Buffer.byteLength('recent-unreachable'),
+    );
+    expect(existsSync(activeFile)).toBe(true);
+    expect(existsSync(recentFile)).toBe(true);
+    expect(existsSync(expiredFile)).toBe(false);
   });
 
   it('deduplicates concurrent and sequential tarball packing in PackageArtifactProvider', async () => {
@@ -429,61 +871,49 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
   });
 
   it('enforces subscription boundaries and deduplicates runtime dependency collections by WorkIdentity', async () => {
-    const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({ name: '@example/a' }),
-      'packages/a/src/index.ts': 'export const a = 1;\n',
-      'packages/a/tsconfig.json': createTsconfig(['src/**/*.ts']),
-    });
-    const providers = createAnalysisProviders(
+    const fixture = createWorkspaceFixture(singlePackageFiles());
+    await withProviders(
       fixture.config,
-      undefined,
-      undefined,
       {
         subscriptionPlan: planCapabilitySubscriptions([
           'source:check',
           'graph:check',
         ]),
       },
-    );
-    try {
-      const ownership = await providers.buildGraph.getOwnershipProjection();
-      expect(ownership.selections.length).toBeGreaterThanOrEqual(1);
-      expect(providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
+      async (providers) => {
+        const ownership = await providers.buildGraph.getOwnershipProjection();
+        expect(ownership.selections.length).toBeGreaterThanOrEqual(1);
+        expect(providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
 
-      const packageView = providers.facts.createSubscribedView(
-        planCapabilitySubscriptions(['package:check']),
-      );
-      expect(() => packageView.getWorkspaceSourceBoundary()).toThrow(
-        CoreSubscriptionViolationError,
-      );
-
-      const graphView = providers.facts.createSubscribedView(
-        planCapabilitySubscriptions(['graph:check']),
-      );
-      const sourceView = providers.facts.createSubscribedView(
-        planCapabilitySubscriptions(['source:check']),
-      );
-      const graph = await providers.buildGraph.getGraph();
-      const unitA = graph.governedSources
-        .values()
-        .flatMap((units) => units.values())
-        .find(
-          (unit) =>
-            unit.configPath === fixture.path('packages/a/tsconfig.json'),
+        const packageView = providers.facts.createSubscribedView(
+          planCapabilitySubscriptions(['package:check']),
         );
-      expect(unitA).toBeDefined();
-      expect(() => packageView.getRuntimeProjectDependencies(unitA!)).toThrow(
-        CoreSubscriptionViolationError,
-      );
-      const counters = providers.facts.getFactCounters();
-      const fromGraph = graphView.getRuntimeProjectDependencies(unitA!);
-      const fromSource = sourceView.getRuntimeProjectDependencies(unitA!);
-      expect(fromSource).toBe(fromGraph);
-      expect(providers.facts.getFactCounters()).toEqual(counters);
-    } finally {
-      providers.dispose();
-      fixture.cleanup();
-    }
+        expect(() => packageView.getWorkspaceSourceBoundary()).toThrow(
+          CoreSubscriptionViolationError,
+        );
+
+        const graphView = providers.facts.createSubscribedView(
+          planCapabilitySubscriptions(['graph:check']),
+        );
+        const sourceView = providers.facts.createSubscribedView(
+          planCapabilitySubscriptions(['source:check']),
+        );
+        const graph = await providers.buildGraph.getGraph();
+        const unitA = findGovernedUnit(
+          graph,
+          fixture.path('packages/a/tsconfig.json'),
+        );
+        expect(unitA).toBeDefined();
+        expect(() => packageView.getRuntimeProjectDependencies(unitA!)).toThrow(
+          CoreSubscriptionViolationError,
+        );
+        const counters = providers.facts.getFactCounters();
+        const fromGraph = graphView.getRuntimeProjectDependencies(unitA!);
+        const fromSource = sourceView.getRuntimeProjectDependencies(unitA!);
+        expect(fromSource).toBe(fromGraph);
+        expect(providers.facts.getFactCounters()).toEqual(counters);
+      },
+    );
   });
 
   it('selectively reads only subscribed scope blocks from sharded analysis snapshots', () => {
@@ -504,6 +934,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       projects: {},
       contexts: {},
       vueContexts: {},
+      moduleProjections: {},
       sourceConfigs: {
         '/repo/packages/a/tsconfig.json': {
           configPath: '/repo/packages/a/tsconfig.json',
@@ -519,7 +950,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     const storedBlocks = new Map<string, Buffer>();
     const references = [];
     for (const block of encodeAnalysisBlocks(snapshot)) {
-      storedBlocks.set(block.reference.digest, Buffer.from(block.text, 'utf8'));
+      storedBlocks.set(block.reference.digest, block.bytes);
       references.push(block.reference);
     }
 
@@ -528,20 +959,13 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       {
         header: (snapshot as { header: unknown }).header,
         configModules: [],
-        storage: {
-          version: ANALYSIS_STORAGE,
-          blocks: references,
-        },
+        storage: { version: ANALYSIS_STORAGE, blocks: references },
       },
       (reference) => {
         readScopes.push(reference.scope);
         return storedBlocks.get(reference.digest)!;
       },
-      {
-        filter: {
-          scopes: new Set(['/repo/packages/a/tsconfig.json']),
-        },
-      },
+      { filter: { scopes: new Set(['/repo/packages/a/tsconfig.json']) } },
     ) as { sourceConfigs: Record<string, unknown> };
 
     expect(Object.keys(restored.sourceConfigs)).toEqual([
@@ -574,12 +998,8 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
   });
 
   it('completes Stage B1 ownership projection via CoreOwnershipProvider without triggering Stage B2 graph preparation', async () => {
-    const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({ name: '@example/a' }),
-      'packages/a/src/index.ts': 'export const a = 1;\n',
-      'packages/a/tsconfig.json': createTsconfig(['src/**/*.ts']),
-    });
-    const preflight = new LiminaPreflightManager({
+    const fixture = createWorkspaceFixture(singlePackageFiles());
+    const preflight = createManagedPreflight({
       config: fixture.config,
       generatedGraphProvider: async () => {
         throw new Error(
@@ -587,14 +1007,9 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         );
       },
     });
-    try {
-      const ownership = await preflight.ensureOwnershipProjection();
-      expect(ownership.selections.length).toBeGreaterThanOrEqual(1);
-      expect(preflight.providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
-    } finally {
-      preflight.dispose();
-      fixture.cleanup();
-    }
+    const ownership = await preflight.ensureOwnershipProjection();
+    expect(ownership.selections.length).toBeGreaterThanOrEqual(1);
+    expect(preflight.providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
   });
 
   it('extracts strictly context-neutral FileDependencyFacts when reusing Bounded Program SourceFiles', () => {
@@ -662,81 +1077,54 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
   });
 
   it('resolves require, require.resolve, and createRequire aliases under CommonJS in NodeNext .mts modules (0.6.0)', async () => {
-    const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({
-        name: '@example/a',
-        type: 'module',
-        dependencies: { '@example/b': 'workspace:*' },
-      }),
-      'packages/a/src/index.mts': [
-        "import { createRequire } from 'node:module';",
-        "import { esmValue } from '@example/b';",
-        'const req = createRequire(import.meta.url);',
-        "const freeReq = require('@example/b');",
-        "const freeResolve = require.resolve('@example/b');",
-        "const aliasReq = req('@example/b');",
-        "const aliasResolve = req.resolve('@example/b');",
-        'export const all = [esmValue, freeReq, freeResolve, aliasReq, aliasResolve];',
-        '',
-      ].join('\n'),
-      'packages/a/tsconfig.json': JSON.stringify({
-        compilerOptions: {
-          module: 'NodeNext',
-          moduleResolution: 'NodeNext',
-          noEmit: true,
-          skipLibCheck: true,
-          target: 'ES2022',
-        },
-        include: ['src/**/*.mts'],
-      }),
-      'packages/b/package.json': JSON.stringify({
-        name: '@example/b',
-        type: 'module',
-        exports: {
-          '.': {
-            import: './dist/esm.d.mts',
-            require: './src/cjs.cts',
-          },
-        },
-      }),
-      'packages/b/dist/esm.d.mts': 'export declare const esmValue: number;\n',
-      'packages/b/src/cjs.cts': 'export const cjsValue = 1;\n',
-      'packages/b/tsconfig.json': JSON.stringify({
-        compilerOptions: {
-          module: 'NodeNext',
-          moduleResolution: 'NodeNext',
-          noEmit: true,
-          skipLibCheck: true,
-          target: 'ES2022',
-        },
-        include: ['src/**/*.cts'],
-      }),
-    });
-    try {
-      await linkSemanticWorkspacePackages(fixture.rootDir, ['b']);
-      const providers = createAnalysisProviders(
-        fixture.config,
-        undefined,
-        undefined,
-        { subscriptionPlan: planCapabilitySubscriptions(['source:check']) },
-      );
-      try {
+    const nodeNextOptions = {
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+    };
+    const fixture = await createLinkedWorkspace(
+      {
+        'packages/a/src/index.mts': [
+          "import { createRequire } from 'node:module';",
+          "import { esmValue } from '@example/b';",
+          'const req = createRequire(import.meta.url);',
+          "const freeReq = require('@example/b');",
+          "const freeResolve = require.resolve('@example/b');",
+          "const aliasReq = req('@example/b');",
+          "const aliasResolve = req.resolve('@example/b');",
+          'export const all = [esmValue, freeReq, freeResolve, aliasReq, aliasResolve];',
+          '',
+        ].join('\n'),
+        'packages/a/tsconfig.json': createTsconfig(
+          ['src/**/*.mts'],
+          nodeNextOptions,
+        ),
+        'packages/b/dist/esm.d.mts': 'export declare const esmValue: number;\n',
+        'packages/b/src/cjs.cts': 'export const cjsValue = 1;\n',
+        'packages/b/tsconfig.json': createTsconfig(
+          ['src/**/*.cts'],
+          nodeNextOptions,
+        ),
+      },
+      { '.': { import: './dist/esm.d.mts', require: './src/cjs.cts' } },
+    );
+    const sourcePlan = planCapabilitySubscriptions(['source:check']);
+    await withProviders(
+      fixture.config,
+      { subscriptionPlan: sourcePlan },
+      async (providers) => {
         const graph = await providers.buildGraph.getGraph();
-        const unitA = graph.governedSources
-          .values()
-          .flatMap((units) => units.values())
-          .find(
-            (unit) =>
-              unit.configPath === fixture.path('packages/a/tsconfig.json'),
-          );
-        expect(unitA).toBeDefined();
-        const view = providers.facts.createSubscribedView(
-          planCapabilitySubscriptions(['source:check']),
+        const unitA = findGovernedUnit(
+          graph,
+          fixture.path('packages/a/tsconfig.json'),
         );
-        const runtime = view.getRuntimeProjectDependencies(unitA!);
+        expect(unitA).toBeDefined();
+        const runtime = providers.facts
+          .createSubscribedView(sourcePlan)
+          .getRuntimeProjectDependencies(unitA!);
         const bDependencies = runtime.dependencies.filter(
           (dependency) => dependency.importRecord.specifier === '@example/b',
         );
+        const cjsTarget = fixture.path('packages/b/src/cjs.cts');
         expect(
           bDependencies.map((dependency) => ({
             kind: dependency.importRecord.kind,
@@ -749,42 +1137,17 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
             mode: 'import',
             target: fixture.path('packages/b/dist/esm.d.mts'),
           },
-          {
-            kind: 'commonjs',
-            mode: 'require',
-            target: fixture.path('packages/b/src/cjs.cts'),
-          },
-          {
-            kind: 'require-resolve',
-            mode: 'require',
-            target: fixture.path('packages/b/src/cjs.cts'),
-          },
-          {
-            kind: 'commonjs',
-            mode: 'require',
-            target: fixture.path('packages/b/src/cjs.cts'),
-          },
-          {
-            kind: 'require-resolve',
-            mode: 'require',
-            target: fixture.path('packages/b/src/cjs.cts'),
-          },
+          { kind: 'commonjs', mode: 'require', target: cjsTarget },
+          { kind: 'require-resolve', mode: 'require', target: cjsTarget },
+          { kind: 'commonjs', mode: 'require', target: cjsTarget },
+          { kind: 'require-resolve', mode: 'require', target: cjsTarget },
         ]);
-      } finally {
-        providers.dispose();
-      }
-    } finally {
-      fixture.cleanup();
-    }
+      },
+    );
   });
 
   it('reuses locked Native facts for import type and noResolve targets, preserves .ts JSDoc and JS shadowed require, and enforces subscription gates', async () => {
-    const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({
-        name: '@example/a',
-        type: 'module',
-        dependencies: { '@example/b': 'workspace:*' },
-      }),
+    const fixture = await createLinkedWorkspace({
       'packages/a/src/index.ts': [
         "import type { Value } from '@example/b';",
         '/** @type {import("@example/b").Value} */',
@@ -797,109 +1160,56 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         '}',
         '',
       ].join('\n'),
-      'packages/a/tsconfig.json': JSON.stringify({
-        compilerOptions: {
-          allowJs: true,
-          module: 'ESNext',
-          moduleResolution: 'bundler',
-          noEmit: true,
-          noResolve: true,
-          skipLibCheck: true,
-          target: 'ES2022',
-        },
-        include: ['src/**/*.ts', 'src/**/*.js'],
-      }),
-      'packages/b/package.json': JSON.stringify({
-        name: '@example/b',
-        type: 'module',
-        exports: { '.': './src/index.ts' },
-      }),
+      'packages/a/tsconfig.json': createTsconfig(
+        ['src/**/*.ts', 'src/**/*.js'],
+        { allowJs: true, noResolve: true },
+      ),
       'packages/b/src/index.ts': 'export type Value = number;\n',
       'packages/b/tsconfig.json': createTsconfig(['src/**/*.ts']),
     });
-    try {
-      await linkSemanticWorkspacePackages(fixture.rootDir, ['b']);
+    const baseContext = createDependencyContext({
+      configPath: fixture.path('packages/a/tsconfig.json'),
+      fileNames: [fixture.path('packages/a/src/index.ts')],
+      packageRootDir: fixture.path('packages/a'),
+    });
 
-      // Verify subscription gate rejects runtime-only production when plan omits runtime-only.
-      const gatedProviders = createAnalysisProviders(
-        fixture.config,
-        undefined,
-        undefined,
-        { subscriptionPlan: planCapabilitySubscriptions(['proof:check']) },
-      );
-      try {
+    // Verify subscription gate rejects runtime-only production when plan omits runtime-only.
+    await withProviders(
+      fixture.config,
+      { subscriptionPlan: planCapabilitySubscriptions(['proof:check']) },
+      (gatedProviders) => {
         expect(() =>
           gatedProviders.facts.prepareRuntimeProjectDependencies({
-            context: {
-              compilerOptions: {},
-              configPath: fixture.path('packages/a/tsconfig.json'),
-              extensions: ['.ts'],
-              fileNames: [fixture.path('packages/a/src/index.ts')],
-              generation: 0,
-              packageRootByFileName: new Map(),
-              packageRootDir: fixture.path('packages/a'),
-              references: [],
-              resolverConfigPath: fixture.path('packages/a/tsconfig.json'),
-              semanticAuthority: {
-                family: 'typescript',
-                kind: 'locked',
-                source: 'baseline',
-              },
-              workspaceSourceBoundary: createWorkspaceSourceBoundary([]),
-            },
+            context: baseContext,
             importAnalysis: gatedProviders.imports.context,
           }),
         ).toThrow(CoreSubscriptionViolationError);
-      } finally {
-        gatedProviders.dispose();
-      }
+      },
+    );
 
-      // Verify paths declaration order sensitivity in nativeConfigContextKey.
-      const baseContext = {
-        configPath: fixture.path('packages/a/tsconfig.json'),
-        extensions: ['.ts'],
-        fileNames: [fixture.path('packages/a/src/index.ts')],
-        generation: 0,
-        packageRootByFileName: new Map<string, string>(),
-        packageRootDir: fixture.path('packages/a'),
-        references: [],
-        resolverConfigPath: fixture.path('packages/a/tsconfig.json'),
-        semanticAuthority: {
-          family: 'typescript' as const,
-          kind: 'locked' as const,
-          source: 'baseline' as const,
-        },
-        workspaceSourceBoundary: createWorkspaceSourceBoundary([]),
-      };
-      const keyFirst = nativeConfigContextKey({
-        ...baseContext,
-        compilerOptions: { paths: { '@/*': ['./a/*'], '@a/*': ['./b/*'] } },
-      });
-      const keySwapped = nativeConfigContextKey({
-        ...baseContext,
-        compilerOptions: { paths: { '@a/*': ['./b/*'], '@/*': ['./a/*'] } },
-      });
-      expect(keyFirst).not.toBe(keySwapped);
+    // Verify paths declaration order sensitivity in nativeConfigContextKey.
+    const keyFirst = nativeConfigContextKey({
+      ...baseContext,
+      compilerOptions: { paths: { '@/*': ['./a/*'], '@a/*': ['./b/*'] } },
+    });
+    const keySwapped = nativeConfigContextKey({
+      ...baseContext,
+      compilerOptions: { paths: { '@a/*': ['./b/*'], '@/*': ['./a/*'] } },
+    });
+    expect(keyFirst).not.toBe(keySwapped);
 
-      const providers = createAnalysisProviders(
-        fixture.config,
-        undefined,
-        undefined,
-        { subscriptionPlan: planCapabilitySubscriptions(['source:check']) },
-      );
-      try {
+    const sourcePlan = planCapabilitySubscriptions(['source:check']);
+    await withProviders(
+      fixture.config,
+      { subscriptionPlan: sourcePlan },
+      async (providers) => {
         const graph = await providers.buildGraph.getGraph();
-        const unitA = graph.governedSources
-          .values()
-          .flatMap((units) => units.values())
-          .find(
-            (unit) =>
-              unit.configPath === fixture.path('packages/a/tsconfig.json'),
-          );
-        expect(unitA).toBeDefined();
-        const sourceView = providers.facts.createSubscribedView(
-          planCapabilitySubscriptions(['source:check']),
+        const unitA = findGovernedUnit(
+          graph,
+          fixture.path('packages/a/tsconfig.json'),
         );
+        expect(unitA).toBeDefined();
+        const sourceView = providers.facts.createSubscribedView(sourcePlan);
         const graphView = providers.facts.createSubscribedView(
           planCapabilitySubscriptions(['graph:check']),
         );
@@ -919,6 +1229,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         expect(providers.facts.getFactCounters().runtimeOnlyResolutions).toBe(
           1,
         );
+        const expectedTarget = fixture.path('packages/b/src/index.ts');
         expect(
           runtimeFromSource.dependencies.map((dependency) => ({
             file: path.basename(dependency.importRecord.filePath),
@@ -926,98 +1237,68 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
             target: dependency.resolvedFilePath,
           })),
         ).toEqual([
-          {
-            file: 'index.ts',
-            kind: 'import-type',
-            target: fixture.path('packages/b/src/index.ts'),
-          },
-          {
-            file: 'index.ts',
-            kind: 'jsdoc-import',
-            target: fixture.path('packages/b/src/index.ts'),
-          },
+          { file: 'index.ts', kind: 'import-type', target: expectedTarget },
+          { file: 'index.ts', kind: 'jsdoc-import', target: expectedTarget },
         ]);
-      } finally {
-        providers.dispose();
-      }
-    } finally {
-      fixture.cleanup();
-    }
+      },
+    );
   });
 
   it('restores bounded runtime results and reobserves stale queries through the governing checker', async () => {
-    const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({
-        name: '@example/a',
-        type: 'module',
-        dependencies: { '@example/b': 'workspace:*' },
-      }),
-      'packages/a/src/index.ts': [
-        "import { esm } from './local';",
-        '/** @type {import("@example/b").esm} */',
-        "const cjs = require('@example/b');",
-        "const maybeVue = require('./Widget');",
-        'export const result = [esm, cjs, maybeVue];',
-        '',
-      ].join('\n'),
-      'packages/a/src/local.ts': 'export const esm = 1;\n',
-      'packages/a/tsconfig.json': JSON.stringify({
-        compilerOptions: {
+    const fixture = await createLinkedWorkspace(
+      {
+        'packages/a/src/index.ts': [
+          "import { esm } from './local';",
+          '/** @type {import("@example/b").esm} */',
+          "const cjs = require('@example/b');",
+          "const maybeVue = require('./Widget');",
+          'export const result = [esm, cjs, maybeVue];',
+          '',
+        ].join('\n'),
+        'packages/a/src/local.ts': 'export const esm = 1;\n',
+        'packages/a/tsconfig.json': createTsconfig(['src/**/*.ts'], {
           module: 'NodeNext',
           moduleResolution: 'NodeNext',
-          noEmit: true,
           noLib: true,
-          skipLibCheck: true,
-          target: 'ES2022',
-        },
-        include: ['src/**/*.ts'],
-      }),
-      'packages/b/package.json': JSON.stringify({
-        name: '@example/b',
-        type: 'module',
-        exports: {
-          '.': {
-            require: './dist/cjs.d.cts',
-            import: './dist/esm.d.mts',
-          },
-        },
-      }),
-      'packages/b/dist/cjs.d.cts': 'export declare const cjs: number;\n',
-      'packages/b/dist/esm.d.mts': 'export declare const esm: number;\n',
+        }),
+        'packages/b/dist/cjs.d.cts': 'export declare const cjs: number;\n',
+        'packages/b/dist/esm.d.mts': 'export declare const esm: number;\n',
+      },
+      { '.': { require: './dist/cjs.d.cts', import: './dist/esm.d.mts' } },
+    );
+    const identity = 'runtime-cache-phase4-test';
+    const configVersion = 'cfg-v1';
+    const createCache = (
+      previous?: ConstructorParameters<typeof NativeAnalysisCache>[1],
+    ) => new NativeAnalysisCache(identity, previous, configVersion);
+    const expectedDependencies = (cjsTarget: string) => [
+      {
+        importRecord: { kind: 'jsdoc-import', specifier: '@example/b' },
+        resolutionMode: 'import',
+        resolvedFilePath: fixture.path('packages/b/dist/esm.d.mts'),
+        referenceRequirement: null,
+      },
+      {
+        importRecord: { kind: 'commonjs', specifier: '@example/b' },
+        resolutionMode: 'require',
+        resolvedFilePath: fixture.path('packages/b/dist', cjsTarget),
+        referenceRequirement: null,
+      },
+    ];
+    const missingWidgetObservation = expect.objectContaining({
+      importRecord: expect.objectContaining({ specifier: './Widget' }),
+      kind: 'missing',
+      resolutionMode: 'require',
     });
-    try {
-      await linkSemanticWorkspacePackages(fixture.rootDir, ['b']);
-      const identity = 'runtime-cache-phase4-test';
-      const configVersion = 'cfg-v1';
-      const expectedDependencies = (cjsTarget: string) => [
-        {
-          importRecord: { kind: 'jsdoc-import', specifier: '@example/b' },
-          resolutionMode: 'import',
-          resolvedFilePath: fixture.path('packages/b/dist/esm.d.mts'),
-          referenceRequirement: null,
-        },
-        {
-          importRecord: { kind: 'commonjs', specifier: '@example/b' },
-          resolutionMode: 'require',
-          resolvedFilePath: fixture.path('packages/b/dist', cjsTarget),
-          referenceRequirement: null,
-        },
-      ];
-      const sourcePlan = planCapabilitySubscriptions(['source:check']);
-      const runRuntime = async (
-        cache: NativeAnalysisCache | undefined,
-        shouldPrepareLiveNative = false,
-      ) => {
-        const providers = createAnalysisProviders(
-          fixture.config,
-          undefined,
-          undefined,
-          {
-            analysisCache: cache,
-            subscriptionPlan: sourcePlan,
-          },
-        );
-        try {
+    const sourcePlan = planCapabilitySubscriptions(['source:check']);
+    const runRuntime = (
+      cache: NativeAnalysisCache | undefined,
+      shouldPrepareLiveNative = false,
+    ) =>
+      withProviders(
+        fixture.config,
+        { analysisCache: cache, subscriptionPlan: sourcePlan },
+        async (providers) => {
           await providers.ownership.getOwnershipProjection();
           const configPath = fixture.path('packages/a/tsconfig.json');
           const parsed = await providers.tsconfig.getProject(configPath, {
@@ -1025,7 +1306,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
             extensions: ['.ts', '.vue'],
           });
           const request = {
-            context: {
+            context: createDependencyContext({
               compilerOptions: parsed.options,
               configPath,
               extensions: ['.ts', '.vue'],
@@ -1038,17 +1319,10 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
                 ]),
               ),
               packageRootDir: fixture.path('packages/a'),
-              references: [],
-              resolverConfigPath: configPath,
-              semanticAuthority: {
-                family: 'typescript' as const,
-                kind: 'locked' as const,
-                source: 'baseline' as const,
-              },
               workspaceSourceBoundary: providers.facts
                 .createSubscribedView(sourcePlan)
                 .getWorkspaceSourceBoundary(),
-            },
+            }),
             importAnalysis: providers.imports.context,
           };
           if (shouldPrepareLiveNative)
@@ -1062,153 +1336,92 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
           if (shouldPrepareLiveNative)
             expect(cache?.metrics.semanticPrograms).toBe(programsBefore);
           return runtime;
-        } finally {
-          providers.dispose();
-        }
-      };
-      expect((await runRuntime(undefined)).dependencies).toMatchObject(
-        expectedDependencies('cjs.d.cts'),
-      );
-      const cacheWithLiveNative = new NativeAnalysisCache(
-        identity,
-        undefined,
-        configVersion,
-      );
-      expect(
-        (await runRuntime(cacheWithLiveNative, true)).dependencies,
-      ).toMatchObject(expectedDependencies('cjs.d.cts'));
-      expect(cacheWithLiveNative.metrics.runtimeResolverCalls).toBe(3);
-
-      // Run 1: graph:prepare (no runtime-only subscription) persists Native contexts + FileDependencyFacts.
-      const cache1 = new NativeAnalysisCache(
-        identity,
-        undefined,
-        configVersion,
-      );
-      const providers1 = createAnalysisProviders(
-        fixture.config,
-        undefined,
-        undefined,
-        {
-          analysisCache: cache1,
-          subscriptionPlan: planCapabilitySubscriptions(['graph:prepare']),
         },
       );
-      try {
-        await providers1.buildGraph.getGraph();
-      } finally {
-        providers1.dispose();
-      }
-      const rawSnapshot1 = cache1.snapshot();
-      rawSnapshot1.header.baselineTime = Date.now() + 10_000;
-      const snapshot1 = parseStoredAnalysisSnapshot(
-        rawSnapshot1,
-        identity,
-        configVersion,
-      );
-      expect(snapshot1).toBeDefined();
-      expect(snapshot1!.header.schema).toBe(ANALYSIS_SCHEMA);
-      expect(Object.keys(snapshot1!.runtimeQueries)).toHaveLength(0);
 
-      const cache2 = new NativeAnalysisCache(
-        identity,
-        snapshot1,
-        configVersion,
-      );
-      const runtime2 = await runRuntime(cache2);
-      expect(cache2.metrics.semanticPrograms ?? 0).toBe(1);
-      expect(cache2.metrics.sourceSyntaxParses ?? 0).toBe(0);
-      expect(cache2.metrics.runtimeResolverCalls).toBe(3);
-      expect(runtime2.dependencies).toMatchObject(
-        expectedDependencies('cjs.d.cts'),
-      );
-      const rawSnapshot2 = cache2.snapshot();
-      rawSnapshot2.header.baselineTime = Date.now() + 10_000;
-      const snapshot2 = parseStoredAnalysisSnapshot(
-        rawSnapshot2,
-        identity,
-        configVersion,
-      );
-      expect(snapshot2).toBeDefined();
-      expect(Object.keys(snapshot2!.runtimeQueries)).toHaveLength(3);
+    const uncachedRuntime = await runRuntime(undefined);
+    expect(uncachedRuntime.dependencies).toMatchObject(
+      expectedDependencies('cjs.d.cts'),
+    );
+    const cacheWithLiveNative = createCache();
+    const liveNativeRuntime = await runRuntime(cacheWithLiveNative, true);
+    expect(liveNativeRuntime.dependencies).toMatchObject(
+      expectedDependencies('cjs.d.cts'),
+    );
+    expect(cacheWithLiveNative.metrics.runtimeResolverCalls).toBe(3);
 
-      // Run 3: Warm source:check hits persisted runtimeQueries (including .d.cts!) with 0 runtime resolver calls.
-      const cache3 = new NativeAnalysisCache(
-        identity,
-        snapshot2,
-        configVersion,
-      );
-      const runtime3 = await runRuntime(cache3);
-      expect(cache3.metrics.semanticPrograms ?? 0).toBe(0);
-      expect(cache3.metrics.sourceSyntaxParses ?? 0).toBe(0);
-      expect(cache3.metrics.runtimeResolverCalls ?? 0).toBe(0);
-      expect(cache3.metrics.runtimeQueryHits).toBe(3);
-      expect(runtime3.dependencies).toMatchObject(
-        expectedDependencies('cjs.d.cts'),
-      );
-      expect(runtime3.observations).toContainEqual(
-        expect.objectContaining({
-          importRecord: expect.objectContaining({ specifier: './Widget' }),
-          kind: 'missing',
-          resolutionMode: 'require',
-        }),
-      );
+    // Run 1: graph:prepare (no runtime-only subscription) persists Native contexts + FileDependencyFacts.
+    const cache1 = createCache();
+    await withProviders(
+      fixture.config,
+      {
+        analysisCache: cache1,
+        subscriptionPlan: planCapabilitySubscriptions(['graph:prepare']),
+      },
+      (providers) => providers.buildGraph.getGraph(),
+    );
+    const snapshot1 = parseFutureSnapshot(cache1, identity, configVersion);
+    expect(snapshot1).toBeDefined();
+    expect(snapshot1!.header.schema).toBe(ANALYSIS_SCHEMA);
+    expect(Object.keys(snapshot1!.runtimeQueries)).toHaveLength(0);
 
-      writeFileSync(
-        fixture.path('packages/a/src/Widget.vue'),
-        '<script setup lang="ts">\nexport const w = 1;\n</script>\n',
-      );
-      writeFileSync(
-        fixture.path('packages/b/package.json'),
-        JSON.stringify({
-          name: '@example/b',
-          type: 'module',
-          exports: {
-            '.': {
-              require: './dist/cjs-v2.d.cts',
-              import: './dist/esm.d.mts',
-            },
-          },
-        }),
-      );
-      writeFileSync(
-        fixture.path('packages/b/dist/cjs-v2.d.cts'),
-        'export declare const cjs: string;\n',
-      );
-      const cache4 = new NativeAnalysisCache(
-        identity,
-        snapshot2,
-        configVersion,
-      );
-      expect(cache4.invalidation.runtimeResolutionDirty.size).toBeGreaterThan(
-        0,
-      );
-      expect(cache4.invalidation.semanticDirty.size).toBe(0);
-      const runtime4 = await runRuntime(cache4);
-      expect(cache4.metrics.semanticPrograms ?? 0).toBe(1);
-      expect(runtime4.dependencies).toMatchObject(
-        expectedDependencies('cjs-v2.d.cts'),
-      );
-      expect(runtime4.observations).toContainEqual(
-        expect.objectContaining({
-          importRecord: expect.objectContaining({ specifier: './Widget' }),
-          kind: 'missing',
-          resolutionMode: 'require',
-        }),
-      );
-    } finally {
-      fixture.cleanup();
-    }
+    const cache2 = createCache(snapshot1);
+    const runtime2 = await runRuntime(cache2);
+    expect(cache2.metrics.semanticPrograms ?? 0).toBe(1);
+    expect(cache2.metrics.sourceSyntaxParses ?? 0).toBe(0);
+    expect(cache2.metrics.runtimeResolverCalls).toBe(3);
+    expect(runtime2.dependencies).toMatchObject(
+      expectedDependencies('cjs.d.cts'),
+    );
+    const snapshot2 = parseFutureSnapshot(cache2, identity, configVersion);
+    expect(snapshot2).toBeDefined();
+    expect(Object.keys(snapshot2!.runtimeQueries)).toHaveLength(3);
+
+    // Run 3: Warm source:check hits persisted runtimeQueries (including .d.cts!) with 0 runtime resolver calls.
+    const cache3 = createCache(snapshot2);
+    const runtime3 = await runRuntime(cache3);
+    expect(cache3.metrics.semanticPrograms ?? 0).toBe(0);
+    expect(cache3.metrics.sourceSyntaxParses ?? 0).toBe(0);
+    expect(cache3.metrics.runtimeResolverCalls ?? 0).toBe(0);
+    expect(cache3.metrics.runtimeQueryHits).toBe(3);
+    expect(runtime3.dependencies).toMatchObject(
+      expectedDependencies('cjs.d.cts'),
+    );
+    expect(runtime3.observations).toContainEqual(missingWidgetObservation);
+
+    writeFileSync(
+      fixture.path('packages/a/src/Widget.vue'),
+      '<script setup lang="ts">\nexport const w = 1;\n</script>\n',
+    );
+    writeFileSync(
+      fixture.path('packages/b/package.json'),
+      packageJson('@example/b', {
+        type: 'module',
+        exports: {
+          '.': { require: './dist/cjs-v2.d.cts', import: './dist/esm.d.mts' },
+        },
+      }),
+    );
+    writeFileSync(
+      fixture.path('packages/b/dist/cjs-v2.d.cts'),
+      'export declare const cjs: string;\n',
+    );
+    const cache4 = createCache(snapshot2);
+    expect(cache4.invalidation.runtimeResolutionDirty.size).toBeGreaterThan(0);
+    expect(cache4.invalidation.semanticDirty.size).toBe(0);
+    const runtime4 = await runRuntime(cache4);
+    expect(cache4.metrics.semanticPrograms ?? 0).toBe(1);
+    expect(runtime4.dependencies).toMatchObject(
+      expectedDependencies('cjs-v2.d.cts'),
+    );
+    expect(runtime4.observations).toContainEqual(missingWidgetObservation);
   });
 
   it.each(['source:check', 'graph:prepare'] as const)(
     'resolves edited and unchanged runtime imports after a %s snapshot',
     async (seedStep) => {
       const fixture = createWorkspaceFixture({
-        'packages/a/package.json': JSON.stringify({
-          name: 'a',
-          type: 'module',
-        }),
+        'packages/a/package.json': packageJson('a', { type: 'module' }),
         'packages/a/tsconfig.json': JSON.stringify({
           compilerOptions: { module: 'NodeNext', noLib: true },
           include: ['src/*.ts'],
@@ -1221,42 +1434,35 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         'packages/a/stable.d.cts': 'export declare const b: number;',
       });
       const identity = 'incremental-runtime-imports';
-      const providersFor = (
-        cache: NativeAnalysisCache,
-        step: typeof seedStep,
-      ) =>
-        createAnalysisProviders(fixture.config, undefined, undefined, {
-          analysisCache: cache,
-          subscriptionPlan: planCapabilitySubscriptions([step]),
-        });
-      try {
-        const seed = new NativeAnalysisCache(identity, undefined, 'cfg');
-        const initial = providersFor(seed, seedStep);
-        try {
-          await initial.buildGraph.getGraph();
-        } finally {
-          initial.dispose();
-        }
-        const snapshot = seed.snapshot();
-        snapshot.header.baselineTime = Date.now() + 10_000;
-        const edited = fixture.path('packages/a/src/edited.ts');
-        writeFileSync(edited, "export const a = require('../new.cjs');");
-        const editTime = new Date(snapshot.header.baselineTime + 1000);
-        utimesSync(edited, editTime, editTime);
+      const seed = new NativeAnalysisCache(identity, undefined, 'cfg');
+      await withProviders(
+        fixture.config,
+        {
+          analysisCache: seed,
+          subscriptionPlan: planCapabilitySubscriptions([seedStep]),
+        },
+        (providers) => providers.buildGraph.getGraph(),
+      );
+      const snapshot = seed.snapshot();
+      snapshot.header.baselineTime = Date.now() + 10_000;
+      const edited = fixture.path('packages/a/src/edited.ts');
+      writeFileSync(edited, "export const a = require('../new.cjs');");
+      const editTime = new Date(snapshot.header.baselineTime + 1000);
+      utimesSync(edited, editTime, editTime);
 
-        const cache = new NativeAnalysisCache(identity, snapshot, 'cfg');
-        const current = providersFor(cache, 'source:check');
-        try {
+      const cache = new NativeAnalysisCache(identity, snapshot, 'cfg');
+      const sourcePlan = planCapabilitySubscriptions(['source:check']);
+      await withProviders(
+        fixture.config,
+        { analysisCache: cache, subscriptionPlan: sourcePlan },
+        async (current) => {
           const graph = await current.buildGraph.getGraph();
-          const unit = graph.governedSources
-            .values()
-            .flatMap((units) => units.values())
-            .find(
-              (entry) =>
-                entry.configPath === fixture.path('packages/a/tsconfig.json'),
-            );
+          const unit = findGovernedUnit(
+            graph,
+            fixture.path('packages/a/tsconfig.json'),
+          );
           const runtime = current.facts
-            .createSubscribedView(planCapabilitySubscriptions(['source:check']))
+            .createSubscribedView(sourcePlan)
             .getRuntimeProjectDependencies(unit!);
           expect(runtime.failures).toEqual([]);
           expect(
@@ -1275,21 +1481,14 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
           expect(cache.metrics.semanticPrograms).toBe(
             seedStep === 'source:check' ? 1 : 2,
           );
-        } finally {
-          current.dispose();
-        }
-      } finally {
-        fixture.cleanup();
-      }
+        },
+      );
     },
   );
 
   it('scopes setParentNodes to workspace sources and caches per-file explicit resolution modes', () => {
     const fixture = createWorkspaceFixture({
-      'packages/a/package.json': JSON.stringify({
-        name: '@example/a',
-        type: 'module',
-      }),
+      'packages/a/package.json': packageJson('@example/a', { type: 'module' }),
       'packages/a/src/index.ts': [
         "import type { A } from './a' with { 'resolution-mode': 'require' };",
         "import type { B } from './b' with { 'resolution-mode': 'import' };",
@@ -1301,8 +1500,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       'packages/a/src/a.ts': 'export type A = 1;\n',
       'packages/a/src/b.ts': 'export type B = 2;\n',
       'packages/a/src/c.ts': 'export const c = 3;\n',
-      'packages/a/node_modules/ext-pkg/package.json': JSON.stringify({
-        name: 'ext-pkg',
+      'packages/a/node_modules/ext-pkg/package.json': packageJson('ext-pkg', {
         types: './index.d.ts',
       }),
       'packages/a/node_modules/ext-pkg/index.d.ts':
@@ -1317,131 +1515,125 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         include: ['src/**/*.ts'],
       }),
     });
-    try {
-      const configPath = fixture.path('packages/a/tsconfig.json');
-      const indexFile = fixture.path('packages/a/src/index.ts');
-      const coverage = collectSourceConfigCoverage({
-        universe: {
-          id: 'activated-fixture',
-          revision: '1',
-          inputVersion: '1',
-          selectionEvidenceId: 'explicit-fixture-selection',
-          scopeFingerprint: 'fixture',
-          sourceConfigIds: [configPath],
-          discovery: 'closed',
-        },
-        parse: (targetConfigPath) =>
-          parseTypeScriptProjectConfig({
-            configPath: targetConfigPath,
-            tsModule: ts,
-          }),
-      });
-      const workspaceSourceBoundary = {
-        ...createWorkspaceSourceBoundary([
-          indexFile,
-          fixture.path('packages/a/src/a.ts'),
-          fixture.path('packages/a/src/b.ts'),
-          fixture.path('packages/a/src/c.ts'),
-        ]),
-        sourceConfigCoverage: coverage,
-      };
-      const project = {
-        admissionMode: 'coverage-bounded' as const,
+    const configPath = fixture.path('packages/a/tsconfig.json');
+    const indexFile = fixture.path('packages/a/src/index.ts');
+    const coverage = collectSourceConfigCoverage({
+      universe: {
+        id: 'activated-fixture',
+        revision: '1',
+        inputVersion: '1',
+        selectionEvidenceId: 'explicit-fixture-selection',
+        scopeFingerprint: 'fixture',
+        sourceConfigIds: [configPath],
+        discovery: 'closed',
+      },
+      parse: (targetConfigPath) =>
+        parseTypeScriptProjectConfig({
+          configPath: targetConfigPath,
+          tsModule: ts,
+        }),
+    });
+    const workspaceSourceBoundary = {
+      ...createWorkspaceSourceBoundary([
+        indexFile,
+        fixture.path('packages/a/src/a.ts'),
+        fixture.path('packages/a/src/b.ts'),
+        fixture.path('packages/a/src/c.ts'),
+      ]),
+      sourceConfigCoverage: coverage,
+    };
+    const project = {
+      admissionMode: 'coverage-bounded' as const,
+      configPath,
+      fileNames: [indexFile],
+      options: {
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        noEmit: true,
+        target: ts.ScriptTarget.ES2022,
+      },
+      sourceConfigPath: configPath,
+      workspaceSourceBoundary,
+    };
+    const inputs = nativeContextInputs(project);
+
+    const withoutParents = new NativeObservationAdapter({
+      ...inputs,
+      collectSyntaxParents: false,
+    });
+    const indexWithout = withoutParents.program.getSourceFile(indexFile)!;
+    expect(indexWithout.endOfFileToken.parent).toBeUndefined();
+
+    const withParents = new NativeObservationAdapter({
+      ...inputs,
+      collectSyntaxParents: true,
+    });
+    const indexWith = withParents.program.getSourceFile(indexFile)!;
+    expect(indexWith.endOfFileToken.parent).toBe(indexWith);
+    expect(
+      withParents.program.getSourceFile(
+        ts.getDefaultLibFilePath(project.options),
+      ),
+    ).toBeUndefined();
+    expect(
+      withParents.program.getSourceFile(
+        fixture.path('packages/a/node_modules/ext-pkg/index.d.ts'),
+      ),
+    ).toBeUndefined();
+
+    const typeEvidenceWithParents = new NativeObservationAdapter({
+      ...inputs,
+      collectSyntaxParents: true,
+      profileRole: 'type-evidence',
+    });
+    const defaultLibrary = typeEvidenceWithParents.program.getSourceFile(
+      ts.getDefaultLibFilePath(project.options),
+    );
+    expect(defaultLibrary).toBeDefined();
+    expect(defaultLibrary!.endOfFileToken.parent).toBeUndefined();
+    const externalLibrary = typeEvidenceWithParents.program.getSourceFile(
+      fixture.path('packages/a/node_modules/ext-pkg/index.d.ts'),
+    );
+    expect(externalLibrary).toBeDefined();
+    expect(externalLibrary!.endOfFileToken.parent).toBeUndefined();
+
+    const facts = extractFileDependencyFacts(
+      indexFile,
+      indexWith.text,
+      'v1',
+      indexWith,
+    );
+    let readCount = 0;
+    const semanticContext = {
+      getFileDependencyFacts: (file: string) => {
+        readCount += 1;
+        return file === indexFile ? structuredClone(facts) : undefined;
+      },
+    };
+    const fakeRequest = {
+      context: createDependencyContext({
+        compilerOptions: project.options,
         configPath,
         fileNames: [indexFile],
-        options: {
-          module: ts.ModuleKind.NodeNext,
-          moduleResolution: ts.ModuleResolutionKind.NodeNext,
-          noEmit: true,
-          target: ts.ScriptTarget.ES2022,
-        },
-        sourceConfigPath: configPath,
+        packageRootDir: fixture.path('packages/a'),
         workspaceSourceBoundary,
-      };
-      const inputs = nativeContextInputs(project);
-
-      const withoutParents = new NativeObservationAdapter({
-        ...inputs,
-        collectSyntaxParents: false,
-      });
-      const indexWithout = withoutParents.program.getSourceFile(indexFile)!;
-      expect(indexWithout.endOfFileToken.parent).toBeUndefined();
-
-      const withParents = new NativeObservationAdapter({
-        ...inputs,
-        collectSyntaxParents: true,
-      });
-      const indexWith = withParents.program.getSourceFile(indexFile)!;
-      expect(indexWith.endOfFileToken.parent).toBe(indexWith);
-      const defaultLibrary = withParents.program.getSourceFile(
-        ts.getDefaultLibFilePath(project.options),
+      }),
+      importAnalysis: {} as never,
+      typeScriptSemanticContext: semanticContext as never,
+    };
+    const records = facts.requests.map((item) => item.occurrence);
+    expect(records).toHaveLength(4);
+    const resolutionModes = records
+      .slice(0, 3)
+      .map((importRecord) =>
+        getExplicitResolutionMode({ importRecord, request: fakeRequest }),
       );
-      expect(defaultLibrary).toBeDefined();
-      expect(defaultLibrary!.endOfFileToken.parent).toBeUndefined();
-      const externalLibrary = withParents.program.getSourceFile(
-        fixture.path('packages/a/node_modules/ext-pkg/index.d.ts'),
-      );
-      expect(externalLibrary).toBeDefined();
-      expect(externalLibrary!.endOfFileToken.parent).toBeUndefined();
-
-      const facts = extractFileDependencyFacts(
-        indexFile,
-        indexWith.text,
-        'v1',
-        indexWith,
-      );
-      let readCount = 0;
-      const semanticContext = {
-        getFileDependencyFacts: (file: string) => {
-          readCount += 1;
-          return file === indexFile ? structuredClone(facts) : undefined;
-        },
-      };
-      const fakeRequest = {
-        context: {
-          compilerOptions: project.options,
-          configPath,
-          extensions: ['.ts'],
-          fileNames: [indexFile],
-          generation: 0,
-          packageRootByFileName: new Map(),
-          packageRootDir: fixture.path('packages/a'),
-          references: [],
-          resolverConfigPath: configPath,
-          semanticAuthority: {
-            family: 'typescript' as const,
-            kind: 'locked' as const,
-            source: 'baseline' as const,
-          },
-          workspaceSourceBoundary,
-        },
-        importAnalysis: {} as never,
-        typeScriptSemanticContext: semanticContext as never,
-      };
-      const records = facts.requests.map((item) => item.occurrence);
-      expect(records).toHaveLength(4);
-      expect(
-        getExplicitResolutionMode({
-          importRecord: records[0]!,
-          request: fakeRequest,
-        }),
-      ).toBe(ts.ModuleKind.CommonJS);
-      expect(
-        getExplicitResolutionMode({
-          importRecord: records[1]!,
-          request: fakeRequest,
-        }),
-      ).toBe(ts.ModuleKind.ESNext);
-      expect(
-        getExplicitResolutionMode({
-          importRecord: records[2]!,
-          request: fakeRequest,
-        }),
-      ).toBeUndefined();
-      // Repeated lookups on the same file reuse the per-context explicit-mode index.
-      expect(readCount).toBe(1);
-    } finally {
-      fixture.cleanup();
-    }
+    expect(resolutionModes).toEqual([
+      ts.ModuleKind.CommonJS,
+      ts.ModuleKind.ESNext,
+      undefined,
+    ]);
+    // Repeated lookups on the same file reuse the per-context explicit-mode index.
+    expect(readCount).toBe(1);
   });
 });

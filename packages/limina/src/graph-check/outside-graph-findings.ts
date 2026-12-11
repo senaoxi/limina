@@ -8,17 +8,17 @@ import type { WorkspacePackage } from '#core/workspace/actions';
 import { toRelativePath } from '#utils/path';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import {
+  createGraphImportEvidence,
   createGraphImportFact,
+  createGraphImportLocation,
   getProjectCheckerName,
+  GRAPH_CHECK_DEFAULT_REASON,
 } from './finding-utilities';
 import type {
   GraphImportTargetUnmappedFinding,
   GraphWorkspaceImportOutsideGraphFinding,
 } from './findings';
 import type { ImportTargetOptions } from './import-target-types';
-
-const GRAPH_CHECK_DEFAULT_REASON =
-  'Graph check found architecture, dependency, resolver, or config violations.';
 
 function addMappedWorkspaceImportProblem(options: ImportTargetOptions): void {
   const targetPackageName = options.resolution.targetPackageForGraph?.name;
@@ -42,15 +42,7 @@ function addMappedWorkspaceImportProblem(options: ImportTargetOptions): void {
     ),
     code: LIMINA_CHECK_ISSUE_CODES.graphImportTargetUnmapped,
     evidence: [
-      {
-        label: 'import',
-        lines: [
-          `file: ${options.importRecord.filePath}`,
-          `line: ${options.importRecord.line}`,
-          `kind: ${options.importRecord.kind}`,
-        ],
-        value: options.importRecord.specifier,
-      },
+      createGraphImportEvidence(options.importRecord),
       {
         label: 'resolved file',
         value: options.resolution.graphResolvedFilePath,
@@ -64,11 +56,7 @@ function addMappedWorkspaceImportProblem(options: ImportTargetOptions): void {
     },
     filePath: options.importRecord.filePath,
     locations: [
-      {
-        filePath: options.importRecord.filePath,
-        label: 'import',
-        line: options.importRecord.line,
-      },
+      createGraphImportLocation(options.importRecord),
       { filePath: options.project.configPath, label: 'importing project' },
       {
         filePath: options.resolution.graphResolvedFilePath,
@@ -126,15 +114,7 @@ function createOutsideGraphFinding(options: {
     ),
     code: LIMINA_CHECK_ISSUE_CODES.graphWorkspaceImportOutsideGraph,
     evidence: [
-      {
-        label: 'import',
-        lines: [
-          `file: ${options.importOptions.importRecord.filePath}`,
-          `line: ${options.importOptions.importRecord.line}`,
-          `kind: ${options.importOptions.importRecord.kind}`,
-        ],
-        value: options.importOptions.importRecord.specifier,
-      },
+      createGraphImportEvidence(options.importOptions.importRecord),
       {
         label: 'resolved file',
         value: options.importOptions.resolution.graphResolvedFilePath,
@@ -149,11 +129,7 @@ function createOutsideGraphFinding(options: {
     },
     filePath: options.importOptions.importRecord.filePath,
     locations: [
-      {
-        filePath: options.importOptions.importRecord.filePath,
-        label: 'import',
-        line: options.importOptions.importRecord.line,
-      },
+      createGraphImportLocation(options.importOptions.importRecord),
       {
         filePath: options.importOptions.project.configPath,
         label: 'importing project',

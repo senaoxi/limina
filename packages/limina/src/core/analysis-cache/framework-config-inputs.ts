@@ -4,6 +4,7 @@ import {
   readAnalysisInput,
   withoutAnalysisReads,
 } from '#utils/analysis-input';
+import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePathIdentity } from '#utils/path';
 import { randomUUID } from 'node:crypto';
 import path from 'pathe';
@@ -43,7 +44,12 @@ function observeConfig(
       () => ts.sys.readFile(input),
       'typescript-content',
     );
+  const beforeStamp = configFileStamp(file);
   loaded.evidence.assertStable();
+  const afterStamp =
+    beforeStamp !== undefined && beforeStamp === configFileStamp(file)
+      ? beforeStamp
+      : undefined;
   const observeLive = () =>
     observeAnalysisRead({
       path: file,
@@ -63,7 +69,7 @@ function observeConfig(
       source.trim(),
     )
   ) {
-    readAnalysisFileDigest(file, loaded.evidence.bytes.get(file));
+    readAnalysisFileDigest(file, loaded.evidence.bytes.get(file), afterStamp);
     withoutAnalysisReads(() => inputs.collect(observeLive));
   } else observeLive();
 }

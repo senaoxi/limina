@@ -27,6 +27,9 @@ import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { createCheckCounter } from '../execution/stats';
 import { addTypecheckParityProblems } from '../graph-check/dts-typecheck-parity';
 import type { GraphFinding } from '../graph-check/findings';
+import * as graphPhases from '../graph-check/phases';
+import { isRunGraphCheckImpl } from '../graph-check/runner';
+import * as runtimeGovernance from '../graph-check/runtime-dependency-governance';
 import { GraphLogger } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
@@ -47,6 +50,12 @@ const defaultCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] =
       include: ['tsconfig.json', '**/tsconfig.json'],
     },
   };
+const vueCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] = {
+  'vue-tsc': {
+    include: ['packages/app/tsconfig.json', 'packages/internal/tsconfig.json'],
+  },
+};
+const PACKAGES_WORKSPACE_YAML = '\npackages:\n  - packages/*\n';
 
 function stripAnsi(value: string): string {
   return value.replaceAll(ANSI_PATTERN, '');
@@ -98,15 +107,21 @@ function addFixtureEntryConfigs(
       continue;
     }
 
-    output[entryPath] = stringifyConfig({
-      files: [],
-      references: references
-        .sort((left, right) => Number(left > right) - Number(left < right))
-        .map((reference) => ({ path: reference })),
-    });
+    output[entryPath] = solutionConfig(
+      references.sort(
+        (left, right) => Number(left > right) - Number(left < right),
+      ),
+    );
   }
 
   return output;
+}
+
+interface GraphFixture {
+  cleanup: () => Promise<void>;
+  config: ResolvedLiminaConfig;
+  path: (...segments: string[]) => string;
+  rootDir: string;
 }
 
 async function createFixture(
@@ -115,12 +130,7 @@ async function createFixture(
   checkers: NonNullable<
     ResolvedLiminaConfig['scope']
   >['checkers'] = defaultCheckers,
-): Promise<{
-  cleanup: () => Promise<void>;
-  config: ResolvedLiminaConfig;
-  rootDir: string;
-  path: (...segments: string[]) => string;
-}> {
+): Promise<GraphFixture> {
   const temporaryDirectory = await mkdtemp(
     path.join(tmpdir(), 'limina-graph-'),
   );
@@ -164,6 +174,42 @@ async function createFixture(
   };
 }
 
+async function withFixture<T>(
+  files: Record<string, string>,
+  run: (fixture: GraphFixture) => Promise<T>,
+  options?: {
+    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    graph?: GraphConfig;
+  },
+): Promise<T> {
+  const fixture = await createFixture(files, options?.graph, options?.checkers);
+  try {
+    return await run(fixture);
+  } finally {
+    await fixture.cleanup();
+  }
+}
+
+async function withGraphErrorSpy<T>(
+  files: Record<string, string>,
+  run: (fixture: GraphFixture, getErrors: () => string) => Promise<T>,
+  options?: {
+    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    graph?: GraphConfig;
+  },
+): Promise<T> {
+  const errorSpy = vi.spyOn(GraphLogger, 'error').mockImplementation(() => {});
+  try {
+    return await withFixture(
+      files,
+      (fixture) => run(fixture, () => errorSpy.mock.calls.join('\n')),
+      options,
+    );
+  } finally {
+    errorSpy.mockRestore();
+  }
+}
+
 async function linkWorkspacePackage(
   rootDirectory: string,
   importer: string,
@@ -185,8 +231,24 @@ async function linkWorkspacePackage(
   );
 }
 
+function linkInternalPackage(rootDirectory: string): Promise<void> {
+  return linkWorkspacePackage(
+    rootDirectory,
+    'packages/app',
+    'packages/internal',
+    '@example/internal',
+  );
+}
+
 function stringifyConfig(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+function solutionConfig(references: string[]): string {
+  return stringifyConfig({
+    files: [],
+    references: references.map((reference) => ({ path: reference })),
+  });
 }
 
 const buildCompilerOptions = {
@@ -241,6 +303,7 @@ function buildConfig(options: {
     }),
     compilerOptions: {
       ...buildCompilerOptions,
+      declarationDir: './.tsbuild',
       rootDir: '.',
       tsBuildInfoFile: options.tsBuildInfoFile,
       ...options.compilerOptions,
@@ -264,6 +327,7 @@ function generatedDtsConfig(options: {
   return stringifyConfig({
     compilerOptions: {
       ...buildCompilerOptions,
+      declarationDir: './.tsbuild',
       rootDir: '.',
       tsBuildInfoFile: options.tsBuildInfoFile,
       ...options.compilerOptions,
@@ -282,7 +346,7 @@ function generatedDtsConfig(options: {
 
 function createManualGeneratedGraph(
   rootDirectory: string,
-  entryRelativePath = 'tsconfig.build.json',
+  entryRelativePath = '.limina/manual/tsconfig.build.json',
 ): GeneratedTsconfigGraphResult {
   const artifactNamespace = createLiminaArtifactNamespace({
     generation: 0,
@@ -364,6 +428,38 @@ async function runGraphCheckWithIssues(
   };
 }
 
+function createInternalPackageFiles(options: {
+  extraFiles?: Record<string, string>;
+  include?: string[];
+  manifest: Record<string, unknown>;
+  sourceFile?: [string, string];
+}): Record<string, string> {
+  const include = options.include ?? ['src/**/*.ts'];
+  const [sourcePath, sourceText] = options.sourceFile ?? [
+    'packages/internal/src/index.ts',
+    'export const value = 1;\n',
+  ];
+
+  return {
+    ...options.extraFiles,
+    'packages/internal/package.json': stringifyConfig({
+      name: '@example/internal',
+      type: 'module',
+      ...options.manifest,
+    }),
+    [sourcePath]: sourceText,
+    'packages/internal/tsconfig.lib.dts.json': buildConfig({
+      include,
+      tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+    }),
+    'packages/internal/tsconfig.lib.json': typecheckConfig(include),
+    'pnpm-workspace.yaml': PACKAGES_WORKSPACE_YAML,
+    'tsconfig.build.json': solutionConfig([
+      './packages/internal/tsconfig.lib.dts.json',
+    ]),
+  };
+}
+
 function createLocalBoundaryFiles(options: {
   limina?: unknown;
   runtimeReferences?: string[];
@@ -390,17 +486,10 @@ function createLocalBoundaryFiles(options: {
       {},
       options.limina,
     ),
-    'tsconfig.build.json': stringifyConfig({
-      files: [],
-      references: [
-        {
-          path: './app/tsconfig.node.dts.json',
-        },
-        {
-          path: './app/tsconfig.runtime.dts.json',
-        },
-      ],
-    }),
+    'tsconfig.build.json': solutionConfig([
+      './app/tsconfig.node.dts.json',
+      './app/tsconfig.runtime.dts.json',
+    ]),
   };
 }
 
@@ -441,21 +530,11 @@ function createWorkspacePackageFiles(options: {
       tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
     }),
     'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-    'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-    'tsconfig.build.json': stringifyConfig({
-      files: [],
-      references: [
-        {
-          path: './packages/internal/tsconfig.lib.dts.json',
-        },
-        {
-          path: './packages/app/tsconfig.lib.dts.json',
-        },
-      ],
-    }),
+    'pnpm-workspace.yaml': PACKAGES_WORKSPACE_YAML,
+    'tsconfig.build.json': solutionConfig([
+      './packages/internal/tsconfig.lib.dts.json',
+      './packages/app/tsconfig.lib.dts.json',
+    ]),
   };
 }
 
@@ -465,17 +544,28 @@ function createManualWorkspacePackageFiles(options: {
 }): Record<string, string> {
   return {
     ...createWorkspacePackageFiles(options),
-    'packages/app/tsconfig.lib.dts.json': generatedDtsConfig({
-      include: ['src/**/*.ts'],
+    '.limina/manual/packages/app/tsconfig.lib.dts.json': generatedDtsConfig({
+      compilerOptions: {
+        rootDir: '../../../../packages/app',
+      },
+      include: ['../../../../packages/app/src/**/*.ts'],
       references: options.appReferences,
-      sourceConfig: './tsconfig.lib.json',
+      sourceConfig: '../../../../packages/app/tsconfig.lib.json',
       tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
     }),
-    'packages/internal/tsconfig.lib.dts.json': generatedDtsConfig({
-      include: ['src/**/*.ts'],
-      sourceConfig: './tsconfig.lib.json',
-      tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-    }),
+    '.limina/manual/packages/internal/tsconfig.lib.dts.json':
+      generatedDtsConfig({
+        compilerOptions: {
+          rootDir: '../../../../packages/internal',
+        },
+        include: ['../../../../packages/internal/src/**/*.ts'],
+        sourceConfig: '../../../../packages/internal/tsconfig.lib.json',
+        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+      }),
+    '.limina/manual/tsconfig.build.json': solutionConfig([
+      './packages/internal/tsconfig.lib.dts.json',
+      './packages/app/tsconfig.lib.dts.json',
+    ]),
   };
 }
 
@@ -544,21 +634,11 @@ function createManagedOutputWorkspacePackageFiles(
         },
       }),
     }),
-    'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-    'tsconfig.build.json': stringifyConfig({
-      files: [],
-      references: [
-        {
-          path: './packages/internal/tsconfig.lib.dts.json',
-        },
-        {
-          path: './packages/app/tsconfig.lib.dts.json',
-        },
-      ],
-    }),
+    'pnpm-workspace.yaml': PACKAGES_WORKSPACE_YAML,
+    'tsconfig.build.json': solutionConfig([
+      './packages/internal/tsconfig.lib.dts.json',
+      './packages/app/tsconfig.lib.dts.json',
+    ]),
   };
 }
 
@@ -614,17 +694,10 @@ function createVueWorkspacePackageFiles(options: {
       {},
       options.limina,
     ),
-    'tsconfig.vue.build.json': stringifyConfig({
-      files: [],
-      references: [
-        {
-          path: './packages/internal/tsconfig.lib.dts.json',
-        },
-        {
-          path: './packages/app/tsconfig.vue.dts.json',
-        },
-      ],
-    }),
+    'tsconfig.vue.build.json': solutionConfig([
+      './packages/internal/tsconfig.lib.dts.json',
+      './packages/app/tsconfig.vue.dts.json',
+    ]),
   };
 }
 
@@ -663,21 +736,11 @@ function createVueExportWorkspacePackageFiles(
       tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
     }),
     'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.vue']),
-    'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-    'tsconfig.vue.build.json': stringifyConfig({
-      files: [],
-      references: [
-        {
-          path: './packages/internal/tsconfig.lib.dts.json',
-        },
-        {
-          path: './packages/app/tsconfig.vue.dts.json',
-        },
-      ],
-    }),
+    'pnpm-workspace.yaml': PACKAGES_WORKSPACE_YAML,
+    'tsconfig.vue.build.json': solutionConfig([
+      './packages/internal/tsconfig.lib.dts.json',
+      './packages/app/tsconfig.vue.dts.json',
+    ]),
   };
 }
 
@@ -688,30 +751,20 @@ interface ConditionProjectFixture {
   source: string;
 }
 
-function conditionCompilerOptions(
-  customConditions: string[] | undefined,
-): Record<string, unknown> {
-  return customConditions === undefined
-    ? {}
-    : {
-        customConditions,
-      };
-}
-
 function createNativeConditionFiles(
   projects: ConditionProjectFixture[],
 ): Record<string, string> {
   const files: Record<string, string> = {
-    'tsconfig.build.json': stringifyConfig({
-      files: [],
-      references: projects.map((project) => ({
-        path: `./app/tsconfig.${project.name}.dts.json`,
-      })),
-    }),
+    'tsconfig.build.json': solutionConfig(
+      projects.map((project) => `./app/tsconfig.${project.name}.dts.json`),
+    ),
   };
 
   for (const project of projects) {
-    const compilerOptions = conditionCompilerOptions(project.customConditions);
+    const compilerOptions =
+      project.customConditions === undefined
+        ? {}
+        : { customConditions: project.customConditions };
 
     files[`app/${project.name}.ts`] = project.source;
     files[`app/tsconfig.${project.name}.dts.json`] = buildConfig({
@@ -731,77 +784,80 @@ function createNativeConditionFiles(
   return files;
 }
 
-function _createRootWorkspaceDependencyFiles(options: {
-  rootDependencies?: Record<string, string>;
-  rootSource: string;
-  rootTsconfigInclude?: string[];
-}): Record<string, string> {
-  return {
-    'package.json': stringifyConfig({
-      devDependencies: options.rootDependencies ?? {
-        '@example/internal': 'workspace:*',
-      },
-      name: '@example/root',
-      private: true,
-      type: 'module',
-    }),
-    'packages/internal/package.json': stringifyConfig({
-      exports: {
-        '.': './src/index.ts',
-      },
-      name: '@example/internal',
-      type: 'module',
-    }),
-    'packages/internal/src/index.ts':
-      'export type InternalValue = number;\nexport const internalValue = 1;\n',
-    'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-    'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-    'scripts/index.ts': options.rootSource,
-    'tsconfig.build.json': stringifyConfig({
-      files: [],
-      references: [],
-    }),
-    'tsconfig.json': typecheckConfig(
-      options.rootTsconfigInclude ?? ['scripts/**/*.ts'],
-    ),
-  };
-}
-
 describe('runGraphExport workspace validation', () => {
   it('fails validation before creating an export for a same-root overlap', async () => {
-    const fixture = await createFixture({
-      'app/package.json': stringifyConfig({
-        name: '@example/app',
-        private: true,
-      }),
-      'app/pnpm-workspace.yaml': 'packages: []\n',
-    });
-    const outputPath = path.join(fixture.rootDir, 'output', 'graph.json');
-
-    try {
-      await expect(
-        runGraphExport(fixture.config, { outputPath }),
-      ).rejects.toMatchObject({
-        issues: [
-          expect.objectContaining({
-            code: 'LIMINA_WORKSPACE_REGION_OVERLAP',
-            task: 'workspace:validate',
-          }),
-        ],
-      });
-      await expect(readFile(outputPath, 'utf8')).rejects.toMatchObject({
-        code: 'ENOENT',
-      });
-    } finally {
-      await fixture.cleanup();
-    }
+    await withFixture(
+      {
+        'app/package.json': stringifyConfig({
+          name: '@example/app',
+          private: true,
+        }),
+        'app/pnpm-workspace.yaml': 'packages: []\n',
+      },
+      async (fixture) => {
+        const outputPath = path.join(fixture.rootDir, 'output', 'graph.json');
+        await expect(
+          runGraphExport(fixture.config, { outputPath }),
+        ).rejects.toMatchObject({
+          issues: [
+            expect.objectContaining({
+              code: 'LIMINA_WORKSPACE_REGION_OVERLAP',
+              task: 'workspace:validate',
+            }),
+          ],
+        });
+        await expect(readFile(outputPath, 'utf8')).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      },
+    );
   });
 });
 
 describe('runGraphCheck checker entry', () => {
+  it.each([
+    { declarationDir: './.tsbuild', outDir: undefined, passed: true },
+    { declarationDir: undefined, outDir: './.tsbuild', passed: false },
+  ])(
+    'checks the declaration write directory with outDir=$outDir',
+    async (options) => {
+      await withFixture(
+        {
+          'app/src/index.ts': 'export const answer = 1;\n',
+          '.limina/manual/app/tsconfig.lib.dts.json': generatedDtsConfig({
+            compilerOptions: {
+              declarationDir: options.declarationDir,
+              outDir: options.outDir,
+              rootDir: '../../../app',
+            },
+            include: ['../../../app/src/**/*.ts'],
+            sourceConfig: '../../../app/tsconfig.lib.json',
+            tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+          }),
+          'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
+          '.limina/manual/tsconfig.build.json': solutionConfig([
+            './app/tsconfig.lib.dts.json',
+          ]),
+        },
+        async (fixture) => {
+          const result = await runGraphCheckWithIssues(fixture.config, {
+            generatedGraphProvider: async () =>
+              createManualGeneratedGraph(fixture.rootDir),
+          });
+          expect(result.passed).toBe(options.passed);
+          if (!options.passed) {
+            expect(result.issues).toMatchObject([
+              {
+                code: 'LIMINA_GRAPH_CONFIG_INVALID',
+                evidence: [{ value: 'compilerOptions.declarationDir' }],
+              },
+            ]);
+          }
+        },
+      );
+    },
+  );
+
   it.each(['data.json', 'index.ts'] as const)(
     'only follows TypeScript reference directives when the comment is in %s',
     async (fileName) => {
@@ -811,137 +867,132 @@ describe('runGraphCheck checker entry', () => {
         module: 'NodeNext',
         moduleResolution: 'NodeNext',
       };
-      const fixture = await createFixture({
-        'packages/app/package.json': stringifyConfig({
-          name: '@example/app',
-          private: true,
-          type: 'module',
-        }),
-        'packages/app/tsconfig.json': stringifyConfig({
-          compilerOptions,
-          files: ['src/index.ts', 'src/data.json', 'package.json'],
-        }),
-        'packages/app/src/index.ts': `${fileName === 'index.ts' ? directive : ''}import data from './data.json' with { type: 'json' };\nexport const value = data.value;\n`,
-        'packages/app/src/data.json': `${fileName === 'data.json' ? directive : ''}{"value":1}\n`,
-        'packages/types/package.json': stringifyConfig({
-          name: '@example/types',
-          private: true,
-          type: 'module',
-        }),
-        'packages/types/tsconfig.json': stringifyConfig({
-          compilerOptions,
-          files: ['src/shape.d.ts'],
-        }),
-        'packages/types/src/shape.d.ts':
-          'export interface Shape { x: number }\n',
-      });
-      const preflight = new LiminaPreflightManager({ config: fixture.config });
-      try {
-        const result = await runGraphCheckWithIssues(fixture.config, {
-          preflight,
-        });
-        expect(result).toEqual({ passed: true, issues: [] });
-        const graph = await collectDependencyGraph(fixture.config, {
-          providers: preflight.providers,
-          view: 'source',
-        });
-        const crossPackageEdges = graph.edges.filter(
-          (edge) =>
-            edge.from === 'pkg:@example/app' &&
-            edge.to === 'pkg:@example/types',
-        );
-        expect(crossPackageEdges).toHaveLength(Number(fileName === 'index.ts'));
-      } finally {
-        preflight.dispose();
-        await fixture.cleanup();
-      }
+      await withFixture(
+        {
+          'packages/app/package.json': stringifyConfig({
+            name: '@example/app',
+            private: true,
+            type: 'module',
+          }),
+          'packages/app/tsconfig.json': stringifyConfig({
+            compilerOptions,
+            files: ['src/index.ts', 'src/data.json', 'package.json'],
+          }),
+          'packages/app/src/index.ts': `${fileName === 'index.ts' ? directive : ''}import data from './data.json' with { type: 'json' };\nexport const value = data.value;\n`,
+          'packages/app/src/data.json': `${fileName === 'data.json' ? directive : ''}{"value":1}\n`,
+          'packages/types/package.json': stringifyConfig({
+            name: '@example/types',
+            private: true,
+            type: 'module',
+          }),
+          'packages/types/tsconfig.json': stringifyConfig({
+            compilerOptions,
+            files: ['src/shape.d.ts'],
+          }),
+          'packages/types/src/shape.d.ts':
+            'export interface Shape { x: number }\n',
+        },
+        async (fixture) => {
+          const preflight = new LiminaPreflightManager({
+            config: fixture.config,
+          });
+          try {
+            const result = await runGraphCheckWithIssues(fixture.config, {
+              preflight,
+            });
+            expect(result).toEqual({ passed: true, issues: [] });
+            const graph = await collectDependencyGraph(fixture.config, {
+              providers: preflight.providers,
+              view: 'source',
+            });
+            const crossPackageEdges = graph.edges.filter(
+              (edge) =>
+                edge.from === 'pkg:@example/app' &&
+                edge.to === 'pkg:@example/types',
+            );
+            expect(crossPackageEdges).toHaveLength(
+              Number(fileName === 'index.ts'),
+            );
+          } finally {
+            preflight.dispose();
+          }
+        },
+      );
     },
   );
 
   it('does not duplicate source-owned diagnostics for physical or missing resources', async () => {
-    const fixture = await createFixture({
-      'app/src/index.ts': [
-        "import './style.css';",
-        "import './missing.css';",
-        'export const value = true;',
-        '',
-      ].join('\n'),
-      'app/src/style.css': '.root { color: green; }\n',
-      'app/tsconfig.lib.dts.json': generatedDtsConfig({
-        include: ['src/**/*.ts'],
-        sourceConfig: './tsconfig.lib.json',
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [{ path: './app/tsconfig.lib.dts.json' }],
-      }),
-    });
+    await withFixture(
+      {
+        'app/src/index.ts': [
+          "import './style.css';",
+          "import './missing.css';",
+          'export const value = true;',
+          '',
+        ].join('\n'),
+        'app/src/style.css': '.root { color: green; }\n',
+        'app/tsconfig.lib.dts.json': generatedDtsConfig({
+          include: ['src/**/*.ts'],
+          sourceConfig: './tsconfig.lib.json',
+          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+        }),
+        'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
+        'tsconfig.build.json': solutionConfig(['./app/tsconfig.lib.dts.json']),
+      },
+      async (fixture) => {
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+        );
 
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config);
-
-      expect(passed).toBe(true);
-      expect(
-        issues.filter((issue) => issue.code.includes('RESOURCE_MODULE')),
-      ).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
+        expect(passed).toBe(true);
+        expect(
+          issues.filter((issue) => issue.code.includes('RESOURCE_MODULE')),
+        ).toEqual([]);
+      },
+    );
   });
 
   it('accepts reordered object keys and custom condition sets in companion configs', async () => {
-    const fixture = await createFixture({
-      'app/src/index.ts': 'export const value = 1;\n',
-      'app/tsconfig.lib.dts.json': generatedDtsConfig({
-        compilerOptions: {
+    await withFixture(
+      {
+        'app/src/index.ts': 'export const value = 1;\n',
+        'app/tsconfig.lib.dts.json': generatedDtsConfig({
+          compilerOptions: {
+            baseUrl: '.',
+            customConditions: ['source', 'browser', 'source'],
+            paths: {
+              '@example/first': ['./src/first.ts'],
+              '@example/second': ['./src/second.ts'],
+            },
+          },
+          include: ['src/**/*.ts'],
+          sourceConfig: './tsconfig.lib.json',
+          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+        }),
+        'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts'], {
           baseUrl: '.',
-          customConditions: ['source', 'browser', 'source'],
+          customConditions: ['browser', 'source'],
           paths: {
-            '@example/first': ['./src/first.ts'],
             '@example/second': ['./src/second.ts'],
+            '@example/first': ['./src/first.ts'],
           },
-        },
-        include: ['src/**/*.ts'],
-        sourceConfig: './tsconfig.lib.json',
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts'], {
-        baseUrl: '.',
-        customConditions: ['browser', 'source'],
-        paths: {
-          '@example/second': ['./src/second.ts'],
-          '@example/first': ['./src/first.ts'],
-        },
-      }),
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './app/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      const findings: GraphFinding[] = [];
-
-      addTypecheckParityProblems(
-        fixture.config,
-        parseProject(
+        }),
+        'tsconfig.build.json': solutionConfig(['./app/tsconfig.lib.dts.json']),
+      },
+      async (fixture) => {
+        const findings: GraphFinding[] = [];
+        addTypecheckParityProblems(
           fixture.config,
-          path.join(fixture.rootDir, 'app/tsconfig.lib.dts.json'),
-        ),
-        findings,
-        createCheckCounter(),
-      );
-
-      expect(findings).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
+          parseProject(
+            fixture.config,
+            fixture.path('app/tsconfig.lib.dts.json'),
+          ),
+          findings,
+          createCheckCounter(),
+        );
+        expect(findings).toEqual([]);
+      },
+    );
   });
 
   it.each([
@@ -958,684 +1009,773 @@ describe('runGraphCheck checker entry', () => {
       declarationAllow,
       expectedFindings,
     ) => {
-      const fixture = await createFixture({
-        'app/src/index.ts': 'export const value = 1;\n',
-        'app/tsconfig.lib.dts.json': generatedDtsConfig({
-          compilerOptions: {
-            allowImportingTsExtensions: declarationAllow,
-            rewriteRelativeImportExtensions: false,
-          },
-          include: ['src/**/*.ts'],
-          sourceConfig: './tsconfig.lib.json',
-          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-        }),
-        'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts'], {
-          allowImportingTsExtensions: sourceAllow,
-          rewriteRelativeImportExtensions: sourceRewrite,
-        }),
-      });
+      await withFixture(
+        {
+          'app/src/index.ts': 'export const value = 1;\n',
+          '.limina/tsconfig/checkers/tsc/projects/app/tsconfig.lib.dts.json':
+            generatedDtsConfig({
+              compilerOptions: {
+                allowImportingTsExtensions: declarationAllow,
+                rewriteRelativeImportExtensions: false,
+                rootDir: '../../../../../../app',
+              },
+              include: ['../../../../../../app/src/**/*.ts'],
+              sourceConfig: '../../../../../../app/tsconfig.lib.json',
+              tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+            }),
+          'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts'], {
+            allowImportingTsExtensions: sourceAllow,
+            rewriteRelativeImportExtensions: sourceRewrite,
+          }),
+        },
+        async (fixture) => {
+          const findings: GraphFinding[] = [];
+          addTypecheckParityProblems(
+            fixture.config,
+            parseProject(
+              fixture.config,
+              fixture.path(
+                '.limina/tsconfig/checkers/tsc/projects/app/tsconfig.lib.dts.json',
+              ),
+            ),
+            findings,
+            createCheckCounter(),
+          );
+          expect(findings).toHaveLength(expectedFindings);
+          if (expectedFindings > 0) {
+            expect(findings[0]?.facts).toMatchObject({
+              kind: 'typecheck-parity',
+              optionName: 'allowImportingTsExtensions',
+            });
+          }
+        },
+      );
+    },
+  );
 
-      try {
+  it('keeps compiler option target arrays order-sensitive', async () => {
+    await withFixture(
+      {
+        'app/src/index.ts': 'export const value = 1;\n',
+        '.limina/tsconfig/checkers/tsc/projects/app/tsconfig.lib.dts.json':
+          generatedDtsConfig({
+            compilerOptions: {
+              baseUrl: '../../../../../../app',
+              paths: {
+                '@example/shared': ['./src/first.ts', './src/second.ts'],
+              },
+              rootDir: '../../../../../../app',
+            },
+            include: ['../../../../../../app/src/**/*.ts'],
+            sourceConfig: '../../../../../../app/tsconfig.lib.json',
+            tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+          }),
+        'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts'], {
+          baseUrl: '.',
+          paths: {
+            '@example/shared': ['./src/second.ts', './src/first.ts'],
+          },
+        }),
+        '.limina/tsconfig/checkers/tsc/tsconfig.build.json': solutionConfig([
+          './projects/app/tsconfig.lib.dts.json',
+        ]),
+      },
+      async (fixture) => {
         const findings: GraphFinding[] = [];
         addTypecheckParityProblems(
           fixture.config,
           parseProject(
             fixture.config,
-            fixture.path('app/tsconfig.lib.dts.json'),
+            fixture.path(
+              '.limina/tsconfig/checkers/tsc/projects/app/tsconfig.lib.dts.json',
+            ),
           ),
           findings,
           createCheckCounter(),
         );
-        expect(findings).toHaveLength(expectedFindings);
-        if (expectedFindings > 0) {
-          expect(findings[0]?.facts).toMatchObject({
-            kind: 'typecheck-parity',
-            optionName: 'allowImportingTsExtensions',
-          });
-        }
-      } finally {
-        await fixture.cleanup();
-      }
-    },
-  );
-
-  it('keeps compiler option target arrays order-sensitive', async () => {
-    const fixture = await createFixture({
-      'app/src/index.ts': 'export const value = 1;\n',
-      'app/tsconfig.lib.dts.json': generatedDtsConfig({
-        compilerOptions: {
-          baseUrl: '.',
-          paths: {
-            '@example/shared': ['./src/first.ts', './src/second.ts'],
-          },
-        },
-        include: ['src/**/*.ts'],
-        sourceConfig: './tsconfig.lib.json',
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts'], {
-        baseUrl: '.',
-        paths: {
-          '@example/shared': ['./src/second.ts', './src/first.ts'],
-        },
-      }),
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './app/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      const findings: GraphFinding[] = [];
-
-      addTypecheckParityProblems(
-        fixture.config,
-        parseProject(
-          fixture.config,
-          path.join(fixture.rootDir, 'app/tsconfig.lib.dts.json'),
-        ),
-        findings,
-        createCheckCounter(),
-      );
-
-      expect(
-        findings
-          .flatMap((finding) => finding.presentation.detailLines)
-          .join('\n'),
-      ).toContain('option: compilerOptions.paths');
-    } finally {
-      await fixture.cleanup();
-    }
+        expect(
+          findings
+            .flatMap((finding) => finding.presentation.detailLines)
+            .join('\n'),
+        ).toContain('option: compilerOptions.paths');
+      },
+    );
   });
 
   it('reports generated reference cycles from mutual source imports', async () => {
-    const fixture = await createFixture({
-      'packages/a/package.json': stringifyConfig({
-        dependencies: {
-          '@example/b': 'workspace:*',
-        },
-        name: '@example/a',
-        type: 'module',
-      }),
-      'packages/a/src/index.ts':
-        "import { bValue } from '../../b/src/index';\nexport const aValue = bValue;\n",
-      'packages/a/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'packages/b/package.json': stringifyConfig({
-        dependencies: {
-          '@example/a': 'workspace:*',
-        },
-        name: '@example/b',
-        type: 'module',
-      }),
-      'packages/b/src/index.ts':
-        "import { aValue } from '../../a/src/index';\nexport const bValue = aValue;\n",
-      'packages/b/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-    });
+    await withFixture(
+      {
+        'packages/a/package.json': stringifyConfig({
+          dependencies: { '@example/b': 'workspace:*' },
+          name: '@example/a',
+          type: 'module',
+        }),
+        'packages/a/src/index.ts':
+          "import { bValue } from '../../b/src/index';\nexport const aValue = bValue;\n",
+        'packages/a/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
+        'packages/b/package.json': stringifyConfig({
+          dependencies: { '@example/a': 'workspace:*' },
+          name: '@example/b',
+          type: 'module',
+        }),
+        'packages/b/src/index.ts':
+          "import { aValue } from '../../a/src/index';\nexport const bValue = aValue;\n",
+        'packages/b/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
+      },
+      async (fixture) => {
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+        );
+        const cycleIssues = issues.filter(
+          (issue) =>
+            issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        );
+        const detailText = cycleIssues[0]?.detailLines?.join('\n') ?? '';
 
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config);
-      const cycleIssues = issues.filter(
-        (issue) => issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
-      );
-      const detailText = cycleIssues[0]?.detailLines?.join('\n') ?? '';
-
-      expect(passed).toBe(false);
-      expect(cycleIssues).toHaveLength(1);
-      expect(detailText).toContain('references in cycle:');
-      expect(detailText).toContain('packages/a/tsconfig.lib.dts.json');
-      expect(detailText).toContain('packages/b/tsconfig.lib.dts.json');
-    } finally {
-      await fixture.cleanup();
-    }
+        expect(passed).toBe(false);
+        expect(cycleIssues).toHaveLength(1);
+        expect(detailText).toContain('references in cycle:');
+        expect(detailText).toContain('packages/a/tsconfig.lib.dts.json');
+        expect(detailText).toContain('packages/b/tsconfig.lib.dts.json');
+      },
+    );
   });
 
   it('reports self-cycles in generated declaration references', async () => {
-    const fixture = await createFixture({
-      'app/self.ts': 'export const self = 1;\n',
-      'app/tsconfig.self.dts.json': generatedDtsConfig({
-        include: ['self.ts'],
-        references: ['./tsconfig.self.dts.json'],
-        sourceConfig: './tsconfig.self.json',
-        tsBuildInfoFile: './.tsbuild/self.tsbuildinfo',
-      }),
-      'app/tsconfig.self.json': typecheckConfig(['self.ts']),
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
+    const selfDtsRelativePath = '.limina/manual/app/tsconfig.self.dts.json';
+    await withFixture(
+      {
+        'app/self.ts': 'export const self = 1;\n',
+        [selfDtsRelativePath]: generatedDtsConfig({
+          compilerOptions: { rootDir: '../../../app' },
+          include: ['../../../app/self.ts'],
+          references: ['./tsconfig.self.dts.json'],
+          sourceConfig: '../../../app/tsconfig.self.json',
+          tsBuildInfoFile: './.tsbuild/self.tsbuildinfo',
+        }),
+        'app/tsconfig.self.json': typecheckConfig(['self.ts']),
+        '.limina/manual/tsconfig.build.json': solutionConfig([
+          './app/tsconfig.self.dts.json',
+        ]),
+      },
+      async (fixture) => {
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
           {
-            path: './app/tsconfig.self.dts.json',
+            generatedGraphProvider: async () =>
+              createManualGeneratedGraph(fixture.rootDir),
           },
-        ],
-      }),
-    });
+        );
+        const cycleIssues = issues.filter(
+          (issue) =>
+            issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        );
+        const detailText = cycleIssues[0]?.detailLines?.join('\n') ?? '';
 
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config, {
-        generatedGraphProvider: async () =>
-          createManualGeneratedGraph(fixture.rootDir),
-      });
-      const cycleIssues = issues.filter(
-        (issue) => issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
-      );
-      const detailText = cycleIssues[0]?.detailLines?.join('\n') ?? '';
-
-      expect(passed).toBe(false);
-      expect(cycleIssues).toHaveLength(1);
-      expect(cycleIssues[0]?.filePath).toBe('app/tsconfig.self.dts.json');
-      expect(detailText).toContain(
-        'app/tsconfig.self.dts.json -> app/tsconfig.self.dts.json',
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+        expect(passed).toBe(false);
+        expect(cycleIssues).toHaveLength(1);
+        expect(cycleIssues[0]?.filePath).toBe(selfDtsRelativePath);
+        expect(detailText).toContain(
+          `${selfDtsRelativePath} -> ${selfDtsRelativePath}`,
+        );
+      },
+    );
   });
 
   it('reports each generated reference SCC once', async () => {
-    const fixture = await createFixture({
-      'app/a.ts': 'export const a = 1;\n',
-      'app/b.ts': 'export const b = 1;\n',
-      'app/c.ts': 'export const c = 1;\n',
-      'app/tsconfig.a.dts.json': generatedDtsConfig({
-        include: ['a.ts'],
-        references: ['./tsconfig.b.dts.json', './tsconfig.c.dts.json'],
-        sourceConfig: './tsconfig.a.json',
-        tsBuildInfoFile: './.tsbuild/a.tsbuildinfo',
-      }),
-      'app/tsconfig.a.json': typecheckConfig(['a.ts']),
-      'app/tsconfig.b.dts.json': generatedDtsConfig({
-        include: ['b.ts'],
-        references: ['./tsconfig.c.dts.json'],
-        sourceConfig: './tsconfig.b.json',
-        tsBuildInfoFile: './.tsbuild/b.tsbuildinfo',
-      }),
-      'app/tsconfig.b.json': typecheckConfig(['b.ts']),
-      'app/tsconfig.c.dts.json': generatedDtsConfig({
-        include: ['c.ts'],
-        references: ['./tsconfig.a.dts.json'],
-        sourceConfig: './tsconfig.c.json',
-        tsBuildInfoFile: './.tsbuild/c.tsbuildinfo',
-      }),
-      'app/tsconfig.c.json': typecheckConfig(['c.ts']),
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
+    const dtsA = '.limina/manual/app/tsconfig.a.dts.json';
+    const dtsB = '.limina/manual/app/tsconfig.b.dts.json';
+    const dtsC = '.limina/manual/app/tsconfig.c.dts.json';
+    await withFixture(
+      {
+        'app/a.ts': 'export const a = 1;\n',
+        'app/b.ts': 'export const b = 1;\n',
+        'app/c.ts': 'export const c = 1;\n',
+        [dtsA]: generatedDtsConfig({
+          compilerOptions: { rootDir: '../../../app' },
+          include: ['../../../app/a.ts'],
+          references: ['./tsconfig.b.dts.json', './tsconfig.c.dts.json'],
+          sourceConfig: '../../../app/tsconfig.a.json',
+          tsBuildInfoFile: './.tsbuild/a.tsbuildinfo',
+        }),
+        'app/tsconfig.a.json': typecheckConfig(['a.ts']),
+        [dtsB]: generatedDtsConfig({
+          compilerOptions: { rootDir: '../../../app' },
+          include: ['../../../app/b.ts'],
+          references: ['./tsconfig.c.dts.json'],
+          sourceConfig: '../../../app/tsconfig.b.json',
+          tsBuildInfoFile: './.tsbuild/b.tsbuildinfo',
+        }),
+        'app/tsconfig.b.json': typecheckConfig(['b.ts']),
+        [dtsC]: generatedDtsConfig({
+          compilerOptions: { rootDir: '../../../app' },
+          include: ['../../../app/c.ts'],
+          references: ['./tsconfig.a.dts.json'],
+          sourceConfig: '../../../app/tsconfig.c.json',
+          tsBuildInfoFile: './.tsbuild/c.tsbuildinfo',
+        }),
+        'app/tsconfig.c.json': typecheckConfig(['c.ts']),
+        '.limina/manual/tsconfig.build.json': solutionConfig([
+          './app/tsconfig.a.dts.json',
+          './app/tsconfig.b.dts.json',
+          './app/tsconfig.c.dts.json',
+        ]),
+      },
+      async (fixture) => {
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
           {
-            path: './app/tsconfig.a.dts.json',
+            generatedGraphProvider: async () =>
+              createManualGeneratedGraph(fixture.rootDir),
           },
-          {
-            path: './app/tsconfig.b.dts.json',
-          },
-          {
-            path: './app/tsconfig.c.dts.json',
-          },
-        ],
-      }),
-    });
+        );
+        const cycleIssues = issues.filter(
+          (issue) =>
+            issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        );
+        const detailText = cycleIssues[0]?.detailLines?.join('\n') ?? '';
 
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config, {
-        generatedGraphProvider: async () =>
-          createManualGeneratedGraph(fixture.rootDir),
-      });
-      const cycleIssues = issues.filter(
-        (issue) => issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
-      );
-      const detailText = cycleIssues[0]?.detailLines?.join('\n') ?? '';
-
-      expect(passed).toBe(false);
-      expect(cycleIssues).toHaveLength(1);
-      expect(detailText).toContain('app/tsconfig.a.dts.json');
-      expect(detailText).toContain('app/tsconfig.b.dts.json');
-      expect(detailText).toContain('app/tsconfig.c.dts.json');
-      expect(detailText).toContain(
-        'app/tsconfig.a.dts.json -> app/tsconfig.b.dts.json',
-      );
-      expect(detailText).toContain(
-        'app/tsconfig.a.dts.json -> app/tsconfig.c.dts.json',
-      );
-      expect(detailText).toContain(
-        'app/tsconfig.c.dts.json -> app/tsconfig.a.dts.json',
-      );
-    } finally {
-      await fixture.cleanup();
-    }
+        expect(passed).toBe(false);
+        expect(cycleIssues).toHaveLength(1);
+        for (const expectedText of [
+          dtsA,
+          dtsB,
+          dtsC,
+          `${dtsA} -> ${dtsB}`,
+          `${dtsA} -> ${dtsC}`,
+          `${dtsC} -> ${dtsA}`,
+        ]) {
+          expect(detailText).toContain(expectedText);
+        }
+      },
+    );
   });
 
   it('accepts acyclic generated declaration references', async () => {
-    const fixture = await createFixture({
-      'app/app.ts':
-        "import { core } from './core';\nexport const app = core;\n",
-      'app/core.ts':
-        "import { shared } from './shared';\nexport const core = shared;\n",
-      'app/shared.ts': 'export const shared = 1;\n',
-      'app/tsconfig.app.json': typecheckConfig(['app.ts']),
-      'app/tsconfig.core.json': typecheckConfig(['core.ts']),
-      'app/tsconfig.shared.json': typecheckConfig(['shared.ts']),
-      'tsconfig.json': stringifyConfig({
-        files: [],
-        references: [
+    await withFixture(
+      {
+        'app/app.ts':
+          "import { core } from './core';\nexport const app = core;\n",
+        'app/core.ts':
+          "import { shared } from './shared';\nexport const core = shared;\n",
+        'app/shared.ts': 'export const shared = 1;\n',
+        'app/tsconfig.app.json': typecheckConfig(['app.ts']),
+        'app/tsconfig.core.json': typecheckConfig(['core.ts']),
+        'app/tsconfig.shared.json': typecheckConfig(['shared.ts']),
+        'tsconfig.json': solutionConfig([
+          './app/tsconfig.app.json',
+          './app/tsconfig.core.json',
+          './app/tsconfig.shared.json',
+        ]),
+      },
+      async (fixture) => {
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+        );
+        const cycleIssues = issues.filter(
+          (issue) =>
+            issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        );
+
+        expect(passed).toBe(true);
+        expect(cycleIssues).toHaveLength(0);
+      },
+    );
+  });
+
+  it.each<{
+    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkEmptyIssues?: boolean;
+    files: () => Record<string, string>;
+    link?: (rootDirectory: string) => Promise<void>;
+    name: string;
+  }>([
+    {
+      files: () =>
+        createNativeConditionFiles([
           {
-            path: './app/tsconfig.app.json',
+            name: 'dep',
+            source: 'export const dep = 1;\n',
+            customConditions: [],
           },
           {
-            path: './app/tsconfig.core.json',
+            name: 'app',
+            references: ['dep'],
+            source: "import { dep } from './dep';\nexport const value = dep;\n",
+          },
+        ]),
+      name: 'accepts empty custom conditions across declaration references',
+    },
+    {
+      files: () => {
+        const customConditions = ['browser', 'source'];
+        return createNativeConditionFiles([
+          {
+            name: 'leaf',
+            source: 'export const leaf = 1;\n',
+            customConditions,
           },
           {
-            path: './app/tsconfig.shared.json',
+            name: 'shared',
+            references: ['leaf'],
+            source:
+              "import { leaf } from './leaf';\nexport const shared = leaf;\n",
+            customConditions,
           },
-        ],
-      }),
-    });
-
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config);
-      const cycleIssues = issues.filter(
-        (issue) => issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
-      );
-
-      expect(passed).toBe(true);
-      expect(cycleIssues).toHaveLength(0);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('accepts empty custom conditions across declaration references', async () => {
-    const fixture = await createFixture(
-      createNativeConditionFiles([
-        {
-          name: 'dep',
-          source: 'export const dep = 1;\n',
-          customConditions: [],
-        },
-        {
-          name: 'app',
-          references: ['dep'],
-          source: "import { dep } from './dep';\nexport const value = dep;\n",
-        },
-      ]),
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('accepts matching custom conditions across transitive declaration references', async () => {
-    const customConditions = ['browser', 'source'];
-    const fixture = await createFixture(
-      createNativeConditionFiles([
-        {
-          name: 'leaf',
-          source: 'export const leaf = 1;\n',
-          customConditions,
-        },
-        {
-          name: 'shared',
-          references: ['leaf'],
-          source:
-            "import { leaf } from './leaf';\nexport const shared = leaf;\n",
-          customConditions,
-        },
-        {
-          name: 'app',
-          references: ['shared'],
-          source:
-            "import { shared } from './shared';\nexport const value = shared;\n",
-          customConditions,
-        },
-      ]),
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('preserves reordered native condition sets across references', async () => {
-    const fixture = await createFixture(
-      createNativeConditionFiles([
-        {
-          name: 'dep',
-          source: 'export const dep = 1;\n',
-          customConditions: ['source', 'browser', 'source'],
-        },
-        {
-          name: 'web',
-          references: ['dep'],
-          source: "import { dep } from './dep';\nexport const value = dep;\n",
-          customConditions: ['browser', 'source'],
-        },
-      ]),
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows distinct native conditions across direct declaration references', async () => {
-    const fixture = await createFixture(
-      createNativeConditionFiles([
-        {
-          name: 'dep',
-          source: 'export const dep = 1;\n',
-          customConditions: ['node', 'source'],
-        },
-        {
-          name: 'app',
-          references: ['dep'],
-          source: "import { dep } from './dep';\nexport const value = dep;\n",
-          customConditions: ['browser', 'source'],
-        },
-      ]),
-    );
-
-    try {
-      const result = await runGraphCheckWithIssues(fixture.config);
-      expect(result.passed).toBe(true);
-      expect(result.issues).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows distinct native conditions across transitive declaration references', async () => {
-    const fixture = await createFixture(
-      createNativeConditionFiles([
-        {
-          name: 'leaf',
-          source: 'export const leaf = 1;\n',
-          customConditions: ['node', 'source'],
-        },
-        {
-          name: 'shared',
-          references: ['leaf'],
-          source:
-            "import { leaf } from './leaf';\nexport const shared = leaf;\n",
-          customConditions: ['browser', 'source'],
-        },
-        {
-          name: 'app',
-          references: ['shared'],
-          source:
-            "import { shared } from './shared';\nexport const value = shared;\n",
-          customConditions: ['browser', 'source'],
-        },
-      ]),
-    );
-
-    try {
-      const result = await runGraphCheckWithIssues(fixture.config);
-      expect(result.passed).toBe(true);
-      expect(result.issues).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows distinct native conditions in shared declaration subtrees', async () => {
-    const fixture = await createFixture(
-      createNativeConditionFiles([
-        {
-          name: 'leaf',
-          source: 'export const leaf = 1;\n',
-          customConditions: ['node', 'source'],
-        },
-        {
-          name: 'shared',
-          references: ['leaf'],
-          source:
-            "import { leaf } from './leaf';\nexport const shared = leaf;\n",
-          customConditions: ['browser', 'source'],
-        },
-        {
-          name: 'first',
-          references: ['shared'],
-          source:
-            "import { shared } from './shared';\nexport const first = shared;\n",
-          customConditions: ['browser', 'source'],
-        },
-        {
-          name: 'second',
-          references: ['shared'],
-          source:
-            "import { shared } from './shared';\nexport const second = shared;\n",
-          customConditions: ['browser', 'source'],
-        },
-      ]),
-    );
-
-    try {
-      const result = await runGraphCheckWithIssues(fixture.config);
-      expect(result.passed).toBe(true);
-      expect(result.issues).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows artifact-facing exports when no workspace source import selects them', async () => {
-    const fixture = await createFixture({
-      'packages/internal/dist/index.d.ts':
-        'export declare const value: number;\n',
-      'packages/internal/dist/index.js': 'export const value = 1;\n',
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          '.': './dist/index.js',
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/src/index.ts': 'export const value = 1;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
           {
-            path: './packages/internal/tsconfig.lib.dts.json',
+            name: 'app',
+            references: ['shared'],
+            source:
+              "import { shared } from './shared';\nexport const value = shared;\n",
+            customConditions,
           },
-        ],
-      }),
-    });
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows workspace imports that resolve through exports to dist declarations', async () => {
-    const fixture = await createFixture({
-      ...createWorkspacePackageFiles({
-        appSource:
-          "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
-      }),
-      'packages/internal/dist/index.d.ts':
-        'export declare const internalValue: number;\n',
-      'packages/internal/dist/index.js': 'export const internalValue = 1;\n',
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          '.': './dist/index.js',
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-    });
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('does not require project references for declaration-family package providers', async () => {
-    const fixture = await createFixture({
-      ...createWorkspacePackageFiles({
-        appSource:
-          "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
-      }),
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          '.': {
-            types: './src/index.d.ts',
+        ]);
+      },
+      name: 'accepts matching custom conditions across transitive declaration references',
+    },
+    {
+      files: () =>
+        createNativeConditionFiles([
+          {
+            name: 'dep',
+            source: 'export const dep = 1;\n',
+            customConditions: ['source', 'browser', 'source'],
           },
-        },
-        name: '@example/internal',
-        type: 'module',
+          {
+            name: 'web',
+            references: ['dep'],
+            source: "import { dep } from './dep';\nexport const value = dep;\n",
+            customConditions: ['browser', 'source'],
+          },
+        ]),
+      name: 'preserves reordered native condition sets across references',
+    },
+    {
+      checkEmptyIssues: true,
+      files: () =>
+        createNativeConditionFiles([
+          {
+            name: 'dep',
+            source: 'export const dep = 1;\n',
+            customConditions: ['node', 'source'],
+          },
+          {
+            name: 'app',
+            references: ['dep'],
+            source: "import { dep } from './dep';\nexport const value = dep;\n",
+            customConditions: ['browser', 'source'],
+          },
+        ]),
+      name: 'allows distinct native conditions across direct declaration references',
+    },
+    {
+      checkEmptyIssues: true,
+      files: () =>
+        createNativeConditionFiles([
+          {
+            name: 'leaf',
+            source: 'export const leaf = 1;\n',
+            customConditions: ['node', 'source'],
+          },
+          {
+            name: 'shared',
+            references: ['leaf'],
+            source:
+              "import { leaf } from './leaf';\nexport const shared = leaf;\n",
+            customConditions: ['browser', 'source'],
+          },
+          {
+            name: 'app',
+            references: ['shared'],
+            source:
+              "import { shared } from './shared';\nexport const value = shared;\n",
+            customConditions: ['browser', 'source'],
+          },
+        ]),
+      name: 'allows distinct native conditions across transitive declaration references',
+    },
+    {
+      checkEmptyIssues: true,
+      files: () =>
+        createNativeConditionFiles([
+          {
+            name: 'leaf',
+            source: 'export const leaf = 1;\n',
+            customConditions: ['node', 'source'],
+          },
+          {
+            name: 'shared',
+            references: ['leaf'],
+            source:
+              "import { leaf } from './leaf';\nexport const shared = leaf;\n",
+            customConditions: ['browser', 'source'],
+          },
+          {
+            name: 'first',
+            references: ['shared'],
+            source:
+              "import { shared } from './shared';\nexport const first = shared;\n",
+            customConditions: ['browser', 'source'],
+          },
+          {
+            name: 'second',
+            references: ['shared'],
+            source:
+              "import { shared } from './shared';\nexport const second = shared;\n",
+            customConditions: ['browser', 'source'],
+          },
+        ]),
+      name: 'allows distinct native conditions in shared declaration subtrees',
+    },
+    {
+      files: () =>
+        createInternalPackageFiles({
+          extraFiles: {
+            'packages/internal/dist/index.d.ts':
+              'export declare const value: number;\n',
+            'packages/internal/dist/index.js': 'export const value = 1;\n',
+          },
+          manifest: { exports: { '.': './dist/index.js' } },
+        }),
+      name: 'allows artifact-facing exports when no workspace source import selects them',
+    },
+    {
+      files: () => ({
+        ...createWorkspacePackageFiles({
+          appSource:
+            "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
+        }),
+        'packages/internal/dist/index.d.ts':
+          'export declare const internalValue: number;\n',
+        'packages/internal/dist/index.js': 'export const internalValue = 1;\n',
+        'packages/internal/package.json': stringifyConfig({
+          exports: { '.': './dist/index.js' },
+          name: '@example/internal',
+          type: 'module',
+        }),
       }),
-      'packages/internal/src/index.d.ts':
-        'export declare const internalValue: number;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.d.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+      link: linkInternalPackage,
+      name: 'allows workspace imports that resolve through exports to dist declarations',
+    },
+    {
+      files: () => ({
+        ...createWorkspacePackageFiles({
+          appSource:
+            "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
+        }),
+        'packages/internal/package.json': stringifyConfig({
+          exports: { '.': { types: './src/index.d.ts' } },
+          name: '@example/internal',
+          type: 'module',
+        }),
+        'packages/internal/src/index.d.ts':
+          'export declare const internalValue: number;\n',
+        'packages/internal/tsconfig.lib.dts.json': buildConfig({
+          include: ['src/**/*.d.ts'],
+          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+        }),
+        'packages/internal/tsconfig.lib.json': typecheckConfig([
+          'src/**/*.d.ts',
+        ]),
       }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.d.ts']),
-    });
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
+      link: linkInternalPackage,
+      name: 'does not require project references for declaration-family package providers',
+    },
+    {
+      files: () =>
+        createManagedOutputWorkspacePackageFiles({
+          providerOwnedSource: false,
+        }),
+      link: linkInternalPackage,
+      name: 'preserves graph-check declaration boundaries for unattributed output declarations',
+    },
+    {
+      checkEmptyIssues: true,
+      files: () =>
+        createInternalPackageFiles({
+          manifest: {
+            exports: { '.': './lib/index.js' },
+            main: 'lib/index.js',
+            types: 'lib/index.d.ts',
+          },
+        }),
+      name: 'ignores unconsumed broken workspace exports',
+    },
+    {
+      checkEmptyIssues: true,
+      files: () =>
+        createInternalPackageFiles({
+          manifest: { exports: { '.': { types: './src/index.ts' } } },
+        }),
+      name: 'accepts source package exports resolved by TypeScript without consulting Oxc',
+    },
+    {
+      files: () =>
+        createInternalPackageFiles({
+          include: ['src/**/*.d.ts'],
+          manifest: { exports: { './types': { types: './src/index.d.ts' } } },
+          sourceFile: [
+            'packages/internal/src/index.d.ts',
+            'export declare const value: number;\n',
+          ],
+        }),
+      name: 'uses TypeScript declaration resolutions for type-only exports unresolved by Oxc',
+    },
+    {
+      files: () => {
+        const runtimeExportNames = [
+          'file-00',
+          'file-01',
+          'file-02',
+          'file-03',
+          'file-04',
+          'file-05',
+        ];
+        return createInternalPackageFiles({
+          extraFiles: Object.fromEntries(
+            runtimeExportNames.map((exportName) => [
+              `packages/internal/dist/${exportName}.js`,
+              'export const value = 1;\n',
+            ]),
+          ),
+          manifest: {
+            exports: Object.fromEntries(
+              runtimeExportNames.map((exportName, index) => [
+                index === 0 ? '.' : `./${exportName}`,
+                `./dist/${exportName}.js`,
+              ]),
+            ),
+          },
+        });
+      },
+      name: 'allows runtime JavaScript package exports when governed source does not import them',
+    },
+    {
+      files: () =>
+        createWorkspacePackageFiles({
+          appReferences: ['../internal/tsconfig.lib.dts.json'],
+          appSource:
+            "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
+        }),
+      link: linkInternalPackage,
+      name: 'accepts referenced source package exports selected by workspace imports',
+    },
+    {
+      checkers: { tsc: { include: ['app/tsconfig.json'] } },
+      files: () => ({
+        'app/package.json': stringifyConfig({
+          name: '@fixture/app',
+          private: true,
+        }),
+        'app/src/index.ts': 'export const value = 1;\n',
+        'app/src/Page.astro': [
+          '---',
+          "import { value } from './index.ts';",
+          'void value;',
+          '---',
+          '<h1>Astro</h1>',
+          '',
+        ].join('\n'),
+        'app/tsconfig.json': typecheckConfig(['src/**/*']),
+      }),
+      name: 'does not analyze an Astro file outside an explicit tsc owner observation set',
+    },
+    {
+      files: () => ({
+        ...createWorkspacePackageFiles({
+          appReferences: ['../internal/tsconfig.lib.dts.json'],
+          appSource:
+            "import { featureValue } from '@example/internal/features/a';\nexport const value = featureValue;\n",
+        }),
+        'packages/internal/package.json': stringifyConfig({
+          exports: { './features/*': './src/features/*.ts' },
+          name: '@example/internal',
+          type: 'module',
+        }),
+        'packages/internal/src/features/a.ts':
+          'export const featureValue = 1;\n',
+      }),
+      link: linkInternalPackage,
+      name: 'expands wildcard package exports before graph reference checks',
+    },
+    {
+      files: () =>
+        createInternalPackageFiles({
+          manifest: {
+            exports: { '.': './src/index.ts', './types/internal/*': null },
+          },
+        }),
+      name: 'skips null wildcard package exports because they deny access',
+    },
+    {
+      files: () => ({
+        'packages/a/package.json': stringifyConfig({
+          dependencies: { '@example/b': 'link:../b/dist' },
+          name: '@example/a',
+          type: 'module',
+        }),
+        'packages/a/src/index.ts':
+          "import { value } from '@example/b';\nexport const result = value;\n",
+        'packages/a/tsconfig.lib.dts.json': buildConfig({
+          include: ['src/**/*.ts'],
+          references: ['../b/tsconfig.lib.dts.json'],
+          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+        }),
+        'packages/a/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
+        'packages/b/package.json': stringifyConfig({
+          exports: { '.': './src/index.ts' },
+          name: '@example/b',
+          type: 'module',
+        }),
+        'packages/b/src/index.ts': 'export const value = 1;\n',
+        'packages/b/tsconfig.lib.dts.json': buildConfig({
+          include: ['src/**/*.ts'],
+          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
+        }),
+        'packages/b/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
+        'pnpm-workspace.yaml': PACKAGES_WORKSPACE_YAML,
+        'tsconfig.build.json': solutionConfig([
+          './packages/b/tsconfig.lib.dts.json',
+          './packages/a/tsconfig.lib.dts.json',
+        ]),
+      }),
+      link: (rootDirectory) =>
+        linkWorkspacePackage(
+          rootDirectory,
+          'packages/a',
+          'packages/b',
+          '@example/b',
+        ),
+      name: 'allows cross-package source references with any declared dependency protocol',
+    },
+    {
+      files: () =>
+        createInternalPackageFiles({
+          manifest: {
+            exports: {
+              '.': './src/index.ts',
+              './package.json': './package.json',
+            },
+          },
+        }),
+      name: 'accepts source package exports',
+    },
+    {
+      files: () =>
+        createInternalPackageFiles({
+          extraFiles: {
+            'packages/internal/schemas/schema.json':
+              '{ "title": "Internal" }\n',
+          },
+          include: ['src/**/*.ts', 'schemas/schema.json'],
+          manifest: {
+            exports: {
+              '.': './src/index.ts',
+              './schema.json': './schemas/schema.json',
+            },
+          },
+        }),
+      name: 'accepts tsconfig-owned json package exports',
+    },
+    {
+      files: () =>
+        createInternalPackageFiles({
+          extraFiles: {
+            'packages/internal/schemas/schema.json':
+              '{ "title": "Internal" }\n',
+          },
+          manifest: {
+            exports: {
+              '.': './src/index.ts',
+              './schema.json': './schemas/schema.json',
+            },
+          },
+        }),
+      name: 'does not inspect unselected package exports outside checker-reachable tsconfigs',
+    },
+  ])('$name', async ({ checkers, checkEmptyIssues, files, link }) => {
+    await withFixture(
+      files(),
+      async (fixture) => {
+        if (link) await link(fixture.rootDir);
+        if (checkEmptyIssues) {
+          const result = await runGraphCheckWithIssues(fixture.config);
+          expect(result.passed).toBe(true);
+          expect(result.issues).toEqual([]);
+        } else {
+          await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
+        }
+      },
+      { checkers },
+    );
   });
 
   it('does not reverse-map managed declarations into project references', async () => {
-    const fixture = await createFixture(
+    await withFixture(
       createManagedOutputWorkspacePackageFiles(),
-    );
+      async (fixture) => {
+        await linkInternalPackage(fixture.rootDir);
 
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      const generatedGraph = await prepareGeneratedTsconfigGraph(
-        fixture.config,
-      );
-      const appGeneratedConfig = JSON.parse(
-        await readFile(
-          path.join(
-            fixture.rootDir,
-            '.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.lib.dts.json',
+        const generatedGraph = await prepareGeneratedTsconfigGraph(
+          fixture.config,
+        );
+        const appGeneratedConfig = JSON.parse(
+          await readFile(
+            path.join(
+              fixture.rootDir,
+              '.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.lib.dts.json',
+            ),
+            'utf8',
           ),
-          'utf8',
-        ),
-      ) as { references: { path: string }[] };
+        ) as { references: { path: string }[] };
 
-      expect(generatedGraph.manifest.dependencyEdges).toEqual([]);
-      expect(appGeneratedConfig.references).toEqual([]);
-      await expect(
-        isRunGraphCheck(fixture.config, {
-          generatedGraphProvider: async () => generatedGraph,
-        }),
-      ).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
+        expect(generatedGraph.manifest.dependencyEdges).toEqual([]);
+        expect(appGeneratedConfig.references).toEqual([]);
+        await expect(
+          isRunGraphCheck(fixture.config, {
+            generatedGraphProvider: async () => generatedGraph,
+          }),
+        ).resolves.toBe(true);
+      },
+    );
   });
 
   it('validates the graph snapshot instead of mutable generated files', async () => {
-    const fixture = await createFixture(
+    await withFixture(
       createManagedOutputWorkspacePackageFiles(),
+      async (fixture) => {
+        await linkInternalPackage(fixture.rootDir);
+
+        const generatedGraph = await prepareGeneratedTsconfigGraph(
+          fixture.config,
+        );
+        const appGeneratedConfigPath = path.join(
+          fixture.rootDir,
+          '.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.lib.dts.json',
+        );
+        const appGeneratedConfig = JSON.parse(
+          await readFile(appGeneratedConfigPath, 'utf8'),
+        ) as {
+          references?: { path: string }[];
+        };
+
+        await writeFile(
+          appGeneratedConfigPath,
+          stringifyConfig({
+            ...appGeneratedConfig,
+            references: [],
+          }),
+        );
+
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+          { generatedGraphProvider: async () => generatedGraph },
+        );
+
+        expect(passed).toBe(true);
+        expect(issues).toEqual([]);
+      },
     );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      const generatedGraph = await prepareGeneratedTsconfigGraph(
-        fixture.config,
-      );
-      const appGeneratedConfigPath = path.join(
-        fixture.rootDir,
-        '.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.lib.dts.json',
-      );
-      const appGeneratedConfig = JSON.parse(
-        await readFile(appGeneratedConfigPath, 'utf8'),
-      ) as {
-        references?: { path: string }[];
-      };
-
-      await writeFile(
-        appGeneratedConfigPath,
-        stringifyConfig({
-          ...appGeneratedConfig,
-          references: [],
-        }),
-      );
-
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config, {
-        generatedGraphProvider: async () => generatedGraph,
-      });
-
-      expect(passed).toBe(true);
-      expect(issues).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('preserves graph-check declaration boundaries for unattributed output declarations', async () => {
-    const fixture = await createFixture(
-      createManagedOutputWorkspacePackageFiles({
-        providerOwnedSource: false,
-      }),
-    );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
   });
 
   it.each([
@@ -1662,14 +1802,8 @@ packages:
           './future': './src/index.ts',
         },
       });
-      const fixture = await createFixture(files);
-      try {
-        await linkWorkspacePackage(
-          fixture.rootDir,
-          'packages/app',
-          'packages/internal',
-          '@example/internal',
-        );
+      await withFixture(files, async (fixture) => {
+        await linkInternalPackage(fixture.rootDir);
         const results = [];
         for (const checks of [['boundary'], ['boundary', 'attw']] as const) {
           fixture.config.package = {
@@ -1737,284 +1871,87 @@ packages:
           }
         }
         expect(results[1]).toEqual(results[0]);
-      } finally {
-        await fixture.cleanup();
-      }
+      });
     },
   );
 
-  it('ignores unconsumed broken workspace exports', async () => {
-    const fixture = await createFixture({
-      'packages/internal/package.json': stringifyConfig({
-        main: 'lib/index.js',
-        types: 'lib/index.d.ts',
-        exports: {
-          '.': './lib/index.js',
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/src/index.ts': 'export const value = 1;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/internal/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config);
-      expect(passed).toBe(true);
-      expect(issues).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('accepts source package exports resolved by TypeScript without consulting Oxc', async () => {
-    const fixture = await createFixture({
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          '.': {
-            types: './src/index.ts',
-          },
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/src/index.ts': 'export const value = 1;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/internal/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config);
-      expect(passed).toBe(true);
-      expect(issues).toEqual([]);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('uses TypeScript declaration resolutions for type-only exports unresolved by Oxc', async () => {
-    const fixture = await createFixture({
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          './types': {
-            types: './src/index.d.ts',
-          },
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/src/index.d.ts':
-        'export declare const value: number;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.d.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.d.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/internal/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows runtime JavaScript package exports when governed source does not import them', async () => {
-    const runtimeExportNames = [
-      'file-00',
-      'file-01',
-      'file-02',
-      'file-03',
-      'file-04',
-      'file-05',
-    ];
-    const runtimeExportFiles = Object.fromEntries(
-      runtimeExportNames.map((exportName) => [
-        `packages/internal/dist/${exportName}.js`,
-        'export const value = 1;\n',
-      ]),
-    );
-    const runtimeExports = Object.fromEntries(
-      runtimeExportNames.map((exportName, index) => [
-        index === 0 ? '.' : `./${exportName}`,
-        `./dist/${exportName}.js`,
-      ]),
-    );
-    const fixture = await createFixture({
-      ...runtimeExportFiles,
-      'packages/internal/package.json': stringifyConfig({
-        exports: runtimeExports,
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/src/index.ts': 'export const value = 1;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/internal/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
   it('reports governed source imports that use package exports without type entries', async () => {
-    const errorSpy = vi
-      .spyOn(GraphLogger, 'error')
-      .mockImplementation(() => {});
-    const fixture = await createFixture({
-      ...createWorkspacePackageFiles({
-        appSource:
-          "import { value } from '@example/internal/file-00';\nexport const result = value;\n",
-      }),
-      'packages/internal/dist/file-00.js': 'export const value = 1;\n',
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          './file-00': './dist/file-00.js',
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-    });
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-      const errors = errorSpy.mock.calls.join('\n');
-
-      expect(errors).toContain(
-        'Workspace source import uses package export without a type entry',
-      );
-
-      const snapshot = await readCheckIssueSnapshot(fixture.rootDir);
-      const issue = snapshot?.issues.find(
-        (item) =>
-          item.title ===
-          'Workspace source import uses package export without a type entry',
-      );
-
-      expect(snapshot?.issues).toContainEqual(
-        expect.objectContaining({
-          filePath: 'packages/app/src/index.ts',
-          packageName: '@example/internal',
-          task: 'graph:check',
-          title:
-            'Workspace source import uses package export without a type entry',
+    await withGraphErrorSpy(
+      {
+        ...createWorkspacePackageFiles({
+          appSource:
+            "import { value } from '@example/internal/file-00';\nexport const result = value;\n",
         }),
-      );
-      expect(issue?.detailLines).toContain(
-        '  imported specifier: @example/internal/file-00',
-      );
-      expect(issue?.detailLines).toContain('  export: ./file-00');
-      expect(issue?.detailLines).toContain(
-        '  TypeScript resolved file: packages/internal/dist/file-00.js',
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await fixture.cleanup();
-    }
+        'packages/internal/dist/file-00.js': 'export const value = 1;\n',
+        'packages/internal/package.json': stringifyConfig({
+          exports: { './file-00': './dist/file-00.js' },
+          name: '@example/internal',
+          type: 'module',
+        }),
+      },
+      async (fixture, getErrors) => {
+        await linkInternalPackage(fixture.rootDir);
+
+        await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
+        expect(getErrors()).toContain(
+          'Workspace source import uses package export without a type entry',
+        );
+
+        const snapshot = await readCheckIssueSnapshot(fixture.rootDir);
+        const issue = snapshot?.issues.find(
+          (item) =>
+            item.title ===
+            'Workspace source import uses package export without a type entry',
+        );
+
+        expect(snapshot?.issues).toContainEqual(
+          expect.objectContaining({
+            filePath: 'packages/app/src/index.ts',
+            packageName: '@example/internal',
+            task: 'graph:check',
+            title:
+              'Workspace source import uses package export without a type entry',
+          }),
+        );
+        expect(issue?.detailLines).toContain(
+          '  imported specifier: @example/internal/file-00',
+        );
+        expect(issue?.detailLines).toContain('  export: ./file-00');
+        expect(issue?.detailLines).toContain(
+          '  TypeScript resolved file: packages/internal/dist/file-00.js',
+        );
+      },
+    );
   });
 
   it('reports missing references at the validated generated-graph seam', async () => {
-    const fixture = await createFixture(
+    await withFixture(
       createManualWorkspacePackageFiles({
         appSource:
           "import { internalValue } from '../../internal/src/index';\nexport const value = internalValue;\n",
       }),
+      async (fixture) => {
+        await linkInternalPackage(fixture.rootDir);
+
+        const graph = createManualGeneratedGraph(fixture.rootDir);
+        graph.sourceConfigCoverage = readFixtureSourceCoverage([
+          fixture.path('packages/app/tsconfig.lib.json'),
+          fixture.path('packages/internal/tsconfig.lib.json'),
+        ]);
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+          { generatedGraphProvider: async () => graph },
+        );
+
+        expect(passed).toBe(false);
+        expect(issues).toContainEqual(
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
+            task: 'graph:check',
+          }),
+        );
+      },
     );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      const graph = createManualGeneratedGraph(fixture.rootDir);
-      graph.sourceConfigCoverage = readFixtureSourceCoverage([
-        fixture.path('packages/app/tsconfig.lib.json'),
-        fixture.path('packages/internal/tsconfig.lib.json'),
-      ]);
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config, {
-        generatedGraphProvider: async () => graph,
-      });
-
-      expect(passed).toBe(false);
-      expect(issues).toContainEqual(
-        expect.objectContaining({
-          code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
-          task: 'graph:check',
-        }),
-      );
-    } finally {
-      await fixture.cleanup();
-    }
   });
 
   it('reports a generated target outside checker reachability', async () => {
@@ -2024,50 +1961,40 @@ packages:
     });
     const generatedAppDtsRelativePath =
       '.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.lib.dts.json';
+    const generatedInternalDtsRelativePath =
+      '.limina/manual/packages/internal/tsconfig.lib.dts.json';
     files[generatedAppDtsRelativePath] = generatedDtsConfig({
-      include: ['../../../../../../packages/app/src/**/*.ts'],
-      sourceConfig: '../../../../../../packages/app/tsconfig.lib.json',
+      compilerOptions: {
+        rootDir: '../../../../../../../packages/app',
+      },
+      include: ['../../../../../../../packages/app/src/**/*.ts'],
+      sourceConfig: '../../../../../../../packages/app/tsconfig.lib.json',
       tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
     });
-    files['tsconfig.build.json'] = stringifyConfig({
-      files: [],
-      references: [
-        { path: `./${generatedAppDtsRelativePath}` },
-        { path: './packages/internal/tsconfig.lib.dts.json' },
-      ],
-    });
-    const fixture = await createFixture(files);
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
+    files['.limina/manual/tsconfig.build.json'] = solutionConfig([
+      `../../${generatedAppDtsRelativePath}`,
+      './packages/internal/tsconfig.lib.dts.json',
+    ]);
+    await withFixture(files, async (fixture) => {
+      await linkInternalPackage(fixture.rootDir);
 
       const generatedGraph = createManualGeneratedGraph(fixture.rootDir);
       generatedGraph.sourceConfigCoverage = readFixtureSourceCoverage([
         fixture.path('packages/app/tsconfig.lib.json'),
         fixture.path('packages/internal/tsconfig.lib.json'),
       ]);
-      const appSourceConfigPath = normalizeAbsolutePath(
-        path.join(fixture.rootDir, 'packages/app/tsconfig.lib.json'),
+      const appSourceConfigPath = fixture.path(
+        'packages/app/tsconfig.lib.json',
       );
-      const appDtsConfigPath = normalizeAbsolutePath(
-        path.join(fixture.rootDir, generatedAppDtsRelativePath),
+      const appDtsConfigPath = fixture.path(generatedAppDtsRelativePath);
+      const internalSourceConfigPath = fixture.path(
+        'packages/internal/tsconfig.lib.json',
       );
-      const internalSourceConfigPath = normalizeAbsolutePath(
-        path.join(fixture.rootDir, 'packages/internal/tsconfig.lib.json'),
+      const internalDtsConfigPath = fixture.path(
+        generatedInternalDtsRelativePath,
       );
-      const internalDtsConfigPath = normalizeAbsolutePath(
-        path.join(fixture.rootDir, 'packages/internal/tsconfig.lib.dts.json'),
-      );
-      const unreachableInternalDtsConfigPath = normalizeAbsolutePath(
-        path.join(
-          fixture.rootDir,
-          '.limina/tsconfig/checkers/tsc/projects/packages/internal/tsconfig.lib.dts.json',
-        ),
+      const unreachableInternalDtsConfigPath = fixture.path(
+        '.limina/tsconfig/checkers/tsc/projects/packages/internal/tsconfig.lib.dts.json',
       );
       generatedGraph.sourceToDts.set(
         'tsc',
@@ -2095,9 +2022,7 @@ packages:
           task: 'graph:check',
         }),
       );
-    } finally {
-      await fixture.cleanup();
-    }
+    });
   });
 
   it.each([
@@ -2123,7 +2048,7 @@ packages:
   ])(
     'checks generated references by request origin ($origin, $file, deny=$deny)',
     async ({ origin, file, deny, code }) => {
-      const fixture = await createFixture(
+      await withFixture(
         {
           'packages/a/package.json': stringifyConfig({
             name: '@fixture/a',
@@ -2152,578 +2077,202 @@ packages:
           ].join('\n'),
           [`packages/b/src/${file}`]: 'export interface B { value: number }',
         },
+        async (fixture) => {
+          const graph = await prepareGeneratedTsconfigGraph(fixture.config);
+          expect(graph.dependencyEdges).toContainEqual(
+            expect.objectContaining({
+              fromConfigPath: fixture.path('packages/a/tsconfig.lib.json'),
+              toConfigPath: fixture.path('packages/b/tsconfig.lib.json'),
+            }),
+          );
+          const result = await runGraphCheckWithIssues(fixture.config);
+          const codes = result.issues.map((issue) => issue.code);
+          if (code === undefined) expect(result.issues).toEqual([]);
+          else expect(codes).toContain(code);
+          expect(
+            codes.includes(
+              LIMINA_CHECK_ISSUE_CODES.graphWorkspaceDependencyUndeclared,
+            ),
+          ).toBe(origin === 'mixed');
+        },
         {
-          rules: {
-            runtime: deny
-              ? {
-                  deny: {
-                    deps: [
-                      {
-                        name: '@fixture/b',
-                        reason: 'application may not depend on b',
-                      },
-                    ],
-                  },
-                }
-              : {},
+          graph: {
+            rules: {
+              runtime: deny
+                ? {
+                    deny: {
+                      deps: [
+                        {
+                          name: '@fixture/b',
+                          reason: 'application may not depend on b',
+                        },
+                      ],
+                    },
+                  }
+                : {},
+            },
           },
         },
       );
-      try {
-        const graph = await prepareGeneratedTsconfigGraph(fixture.config);
-        expect(graph.dependencyEdges).toContainEqual(
-          expect.objectContaining({
-            fromConfigPath: fixture.path('packages/a/tsconfig.lib.json'),
-            toConfigPath: fixture.path('packages/b/tsconfig.lib.json'),
-          }),
-        );
-        const result = await runGraphCheckWithIssues(fixture.config);
-        const codes = result.issues.map((issue) => issue.code);
-        if (code === undefined) expect(result.issues).toEqual([]);
-        else expect(codes).toContain(code);
-        expect(
-          codes.includes(
-            LIMINA_CHECK_ISSUE_CODES.graphWorkspaceDependencyUndeclared,
-          ),
-        ).toBe(origin === 'mixed');
-      } finally {
-        await fixture.cleanup();
-      }
     },
   );
 
-  it('reports only the extra reference when an injected edge has no package request', async () => {
-    const files = createManualWorkspacePackageFiles({
-      appReferences: ['../internal/tsconfig.lib.dts.json'],
-      appSource: 'export const value = 1;\n',
-    });
-    files['packages/app/package.json'] = stringifyConfig({
-      name: '@example/app',
-      type: 'module',
-    });
-    const fixture = await createFixture(files);
-
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config, {
-        generatedGraphProvider: async () =>
-          createManualGeneratedGraph(fixture.rootDir),
-      });
-
-      expect(passed).toBe(false);
-      expect(issues).toEqual([
-        expect.objectContaining({
-          code: LIMINA_CHECK_ISSUE_CODES.graphReferenceExtra,
-          task: 'graph:check',
+  it.each<{ name: string; overrides: Record<string, string> }>([
+    {
+      name: 'reports only the extra reference when an injected edge has no package request',
+      overrides: {
+        'packages/app/package.json': stringifyConfig({
+          name: '@example/app',
+          type: 'module',
         }),
-      ]);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('reports only the extra reference for an injected edge into an unnamed scope', async () => {
-    const files = createManualWorkspacePackageFiles({
-      appReferences: ['../internal/tsconfig.lib.dts.json'],
-      appSource: 'export const value = 1;\n',
-    });
-    files['packages/internal/package.json'] = stringifyConfig({
-      exports: {
-        '.': './src/index.ts',
       },
-      type: 'module',
-    });
-    const fixture = await createFixture(files);
-
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config, {
-        generatedGraphProvider: async () =>
-          createManualGeneratedGraph(fixture.rootDir),
-      });
-
-      expect(passed).toBe(false);
-      expect(issues).toEqual([
-        expect.objectContaining({
-          code: LIMINA_CHECK_ISSUE_CODES.graphReferenceExtra,
-          task: 'graph:check',
+    },
+    {
+      name: 'reports only the extra reference for an injected edge into an unnamed scope',
+      overrides: {
+        'packages/internal/package.json': stringifyConfig({
+          exports: { '.': './src/index.ts' },
+          type: 'module',
         }),
-      ]);
-    } finally {
-      await fixture.cleanup();
-    }
+      },
+    },
+  ])('$name', async ({ overrides }) => {
+    await withFixture(
+      {
+        ...createManualWorkspacePackageFiles({
+          appReferences: ['../internal/tsconfig.lib.dts.json'],
+          appSource: 'export const value = 1;\n',
+        }),
+        ...overrides,
+      },
+      async (fixture) => {
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+          {
+            generatedGraphProvider: async () =>
+              createManualGeneratedGraph(fixture.rootDir),
+          },
+        );
+
+        expect(passed).toBe(false);
+        expect(issues).toEqual([
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.graphReferenceExtra,
+            task: 'graph:check',
+          }),
+        ]);
+      },
+    );
   });
 
   it('does not require project references for require.resolve workspace imports', async () => {
-    const fixture = await createFixture(
+    await withFixture(
       createWorkspacePackageFiles({
         appSource:
           "export const internalPath = require.resolve('@example/internal/runtime');\n",
       }),
+      async (fixture) => {
+        await linkInternalPackage(fixture.rootDir);
+
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+        );
+
+        expect(passed).toBe(true);
+        expect(issues).not.toContainEqual(
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
+          }),
+        );
+        expect(issues).not.toContainEqual(
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.graphWorkspaceImportUnresolved,
+          }),
+        );
+      },
     );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config);
-
-      expect(passed).toBe(true);
-      expect(issues).not.toContainEqual(
-        expect.objectContaining({
-          code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
-        }),
-      );
-      expect(issues).not.toContainEqual(
-        expect.objectContaining({
-          code: LIMINA_CHECK_ISSUE_CODES.graphWorkspaceImportUnresolved,
-        }),
-      );
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('accepts referenced source package exports selected by workspace imports', async () => {
-    const fixture = await createFixture(
-      createWorkspacePackageFiles({
-        appReferences: ['../internal/tsconfig.lib.dts.json'],
-        appSource:
-          "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
-      }),
-    );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
   });
 
   it('rejects cross-checker declaration-provider components', async () => {
-    const fixture = await createFixture(
+    await withFixture(
       {
         'packages/app/src/index.ts':
           "import { themeValue } from '../../theme/src/index';\nexport const value = themeValue;\n",
-        'packages/app/tsconfig.json': stringifyConfig({
-          files: [],
-          references: [
-            {
-              path: './tsconfig.lib.json',
-            },
-          ],
-        }),
+        'packages/app/tsconfig.json': solutionConfig(['./tsconfig.lib.json']),
         'packages/app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
         'packages/theme/src/index.ts': 'export const themeValue = 1;\n',
         'packages/theme/tsconfig.json': typecheckConfig(['src/**/*.ts']),
       },
-      undefined,
+      async (fixture) => {
+        await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(
+          'Build checker ownership conflict',
+        );
+      },
       {
-        tsc: {
-          include: ['packages/app/tsconfig.json'],
-        },
-        tsgo: {
-          include: ['packages/theme/tsconfig.json'],
+        checkers: {
+          tsc: { include: ['packages/app/tsconfig.json'] },
+          tsgo: { include: ['packages/theme/tsconfig.json'] },
         },
       },
     );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(
-        'Build checker ownership conflict',
-      );
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('does not analyze an Astro file outside an explicit tsc owner observation set', async () => {
-    const fixture = await createFixture(
-      {
-        'app/package.json': stringifyConfig({
-          name: '@fixture/app',
-          private: true,
-        }),
-        'app/src/index.ts': 'export const value = 1;\n',
-        'app/src/Page.astro': [
-          '---',
-          "import { value } from './index.ts';",
-          'void value;',
-          '---',
-          '<h1>Astro</h1>',
-          '',
-        ].join('\n'),
-        'app/tsconfig.json': typecheckConfig(['src/**/*']),
-      },
-      undefined,
-      {
-        tsc: {
-          include: ['app/tsconfig.json'],
-        },
-      },
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('expands wildcard package exports before graph reference checks', async () => {
-    const fixture = await createFixture({
-      ...createWorkspacePackageFiles({
-        appReferences: ['../internal/tsconfig.lib.dts.json'],
-        appSource:
-          "import { featureValue } from '@example/internal/features/a';\nexport const value = featureValue;\n",
-      }),
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          './features/*': './src/features/*.ts',
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/src/features/a.ts': 'export const featureValue = 1;\n',
-    });
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('skips null wildcard package exports because they deny access', async () => {
-    const fixture = await createFixture({
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          '.': './src/index.ts',
-          './types/internal/*': null,
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/src/index.ts': 'export const value = 1;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/internal/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows cross-package source references with any declared dependency protocol', async () => {
-    const fixture = await createFixture({
-      'packages/a/package.json': stringifyConfig({
-        dependencies: {
-          '@example/b': 'link:../b/dist',
-        },
-        name: '@example/a',
-        type: 'module',
-      }),
-      'packages/a/src/index.ts':
-        "import { value } from '@example/b';\nexport const result = value;\n",
-      'packages/a/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        references: ['../b/tsconfig.lib.dts.json'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/a/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'packages/b/package.json': stringifyConfig({
-        exports: {
-          '.': './src/index.ts',
-        },
-        name: '@example/b',
-        type: 'module',
-      }),
-      'packages/b/src/index.ts': 'export const value = 1;\n',
-      'packages/b/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/b/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/b/tsconfig.lib.dts.json',
-          },
-          {
-            path: './packages/a/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/a',
-        'packages/b',
-        '@example/b',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('accepts source package exports', async () => {
-    const fixture = await createFixture({
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          '.': './src/index.ts',
-          './package.json': './package.json',
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/src/index.ts': 'export const value = 1;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/internal/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('accepts tsconfig-owned json package exports', async () => {
-    const fixture = await createFixture({
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          '.': './src/index.ts',
-          './schema.json': './schemas/schema.json',
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/schemas/schema.json': '{ "title": "Internal" }\n',
-      'packages/internal/src/index.ts': 'export const value = 1;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts', 'schemas/schema.json'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig([
-        'src/**/*.ts',
-        'schemas/schema.json',
-      ]),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/internal/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('does not inspect unselected package exports outside checker-reachable tsconfigs', async () => {
-    const fixture = await createFixture({
-      'packages/internal/package.json': stringifyConfig({
-        exports: {
-          '.': './src/index.ts',
-          './schema.json': './schemas/schema.json',
-        },
-        name: '@example/internal',
-        type: 'module',
-      }),
-      'packages/internal/schemas/schema.json': '{ "title": "Internal" }\n',
-      'packages/internal/src/index.ts': 'export const value = 1;\n',
-      'packages/internal/tsconfig.lib.dts.json': buildConfig({
-        include: ['src/**/*.ts'],
-        tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-      }),
-      'packages/internal/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
-      'pnpm-workspace.yaml': `
-packages:
-  - packages/*
-`,
-      'tsconfig.build.json': stringifyConfig({
-        files: [],
-        references: [
-          {
-            path: './packages/internal/tsconfig.lib.dts.json',
-          },
-        ],
-      }),
-    });
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
   });
 });
 
 describe('runGraphCheck graph rules', () => {
-  it('denies imports to configured declaration refs for labeled projects', async () => {
-    const fixture = await createFixture(
-      createLocalBoundaryFiles({
-        limina: 'runtime',
-      }),
-      denyNodeReference,
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('does not apply graph rules to unlabeled declaration projects', async () => {
-    const fixture = await createFixture(
-      createLocalBoundaryFiles({
-        runtimeReferences: ['./tsconfig.node.dts.json'],
-      }),
-      denyNodeReference,
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
   it('reports invalid graph rule entries', async () => {
-    const errorSpy = vi
-      .spyOn(GraphLogger, 'error')
-      .mockImplementation(() => {});
-    const fixture = await createFixture(
+    await withGraphErrorSpy(
       createLocalBoundaryFiles({
         limina: 'runtime',
         runtimeSource: 'export const runtimeValue = 1;\n',
       }),
+      async (fixture, getErrors) => {
+        await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
+        const errors = stripAnsi(getErrors());
+
+        for (const expectedText of [
+          'Graph check summary',
+          '│ Found 1 check issue.',
+          '│ Top rules: LIMINA_GRAPH_CONFIG_INVALID (1)',
+          'Invalid graph rule config:',
+          'field: graph.rules.runtime.deny.refs[0].reason',
+          'value: ""',
+          'reason: deny.refs reason is required and must be a non-empty string.',
+        ]) {
+          expect(errors).toContain(expectedText);
+        }
+
+        const snapshot = await readCheckIssueSnapshot(fixture.rootDir);
+
+        expect(snapshot?.issues).toContainEqual(
+          expect.objectContaining({
+            code: 'LIMINA_GRAPH_CONFIG_INVALID',
+            detailLines: expect.arrayContaining(['Invalid graph rule config:']),
+            reason:
+              'deny.refs reason is required and must be a non-empty string.',
+            task: 'graph:check',
+            title: 'Invalid graph rule config',
+          }),
+        );
+      },
       {
-        rules: {
-          runtime: {
-            deny: {
-              refs: [
-                {
-                  path: 'app/tsconfig.node.json',
-                  reason: '',
-                },
-              ],
+        graph: {
+          rules: {
+            runtime: {
+              deny: {
+                refs: [{ path: 'app/tsconfig.node.json', reason: '' }],
+              },
             },
           },
         },
       },
     );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-      const errors = stripAnsi(errorSpy.mock.calls.join('\n'));
-
-      expect(errors).toContain('Graph check summary');
-      expect(errors).toContain('│ Found 1 check issue.');
-      expect(errors).toContain('│ Top rules: LIMINA_GRAPH_CONFIG_INVALID (1)');
-      expect(errors).toContain('Invalid graph rule config:');
-      expect(errors).toContain(
-        'field: graph.rules.runtime.deny.refs[0].reason',
-      );
-      expect(errors).toContain('value: ""');
-      expect(errors).toContain(
-        'reason: deny.refs reason is required and must be a non-empty string.',
-      );
-
-      const snapshot = await readCheckIssueSnapshot(fixture.rootDir);
-
-      expect(snapshot?.issues).toContainEqual(
-        expect.objectContaining({
-          code: 'LIMINA_GRAPH_CONFIG_INVALID',
-          detailLines: expect.arrayContaining(['Invalid graph rule config:']),
-          reason:
-            'deny.refs reason is required and must be a non-empty string.',
-          task: 'graph:check',
-          title: 'Invalid graph rule config',
-        }),
-      );
-    } finally {
-      errorSpy.mockRestore();
-      await fixture.cleanup();
-    }
   });
 
   it.each([
     {
       field: 'graph.rules.runtime.experimental',
       graph: {
-        rules: {
-          runtime: {
-            experimental: true,
-          },
-        },
+        rules: { runtime: { experimental: true } },
       } as unknown as GraphConfig,
       reason: 'unknown graph rule field',
       structure: 'rule',
@@ -2731,13 +2280,7 @@ describe('runGraphCheck graph rules', () => {
     {
       field: 'graph.rules.runtime.allow.experimental',
       graph: {
-        rules: {
-          runtime: {
-            allow: {
-              experimental: true,
-            },
-          },
-        },
+        rules: { runtime: { allow: { experimental: true } } },
       } as unknown as GraphConfig,
       reason: 'unknown graph rule allow field',
       structure: 'allow',
@@ -2745,13 +2288,7 @@ describe('runGraphCheck graph rules', () => {
     {
       field: 'graph.rules.runtime.deny.experimental',
       graph: {
-        rules: {
-          runtime: {
-            deny: {
-              experimental: true,
-            },
-          },
-        },
+        rules: { runtime: { deny: { experimental: true } } },
       } as unknown as GraphConfig,
       reason: 'unknown graph rule deny field',
       structure: 'deny',
@@ -2759,26 +2296,78 @@ describe('runGraphCheck graph rules', () => {
   ])(
     'rejects neutral unknown graph $structure fields',
     async ({ field, graph }) => {
-      const fixture = await createFixture(
+      await withFixture(
         createLocalBoundaryFiles({
           limina: 'runtime',
           runtimeSource: 'export const runtimeValue = 1;\n',
         }),
-        graph,
+        async (fixture) => {
+          await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(field);
+        },
+        { graph },
       );
+    },
+  );
 
-      try {
-        await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(field);
-      } finally {
-        await fixture.cleanup();
-      }
+  it.each([false, true])(
+    'reports reference reduction errors in phase order (late preparation failure: %s)',
+    async (failSecondProject) => {
+      await withFixture(createLocalBoundaryFiles({}), async (fixture) => {
+        const preflight = new LiminaPreflightManager({
+          config: fixture.config,
+        });
+        const spies: { mockRestore: () => void }[] = [];
+        try {
+          await preflight.ensureGeneratedGraph();
+          const facts = preflight.providers.facts;
+          const collect = facts.prepareSemanticProjectDependencies.bind(facts);
+          const preparationError = new Error('second project unavailable');
+          const referenceError = new Error('reference governance failed');
+          const prepared = vi.spyOn(
+            facts,
+            'prepareSemanticProjectDependencies',
+          );
+          spies.push(prepared);
+          prepared.mockImplementation((request) => {
+            if (failSecondProject && prepared.mock.calls.length === 2) {
+              throw preparationError;
+            }
+            return collect(request);
+          });
+          spies.push(
+            vi
+              .spyOn(runtimeGovernance, 'recordRuntimeDependencyGovernance')
+              .mockImplementation(() => {
+                throw referenceError;
+              }),
+          );
+          const route = vi.spyOn(graphPhases, 'runGraphRoutePhase');
+          const projectReferences = vi.spyOn(
+            graphPhases,
+            'runProjectReferencePhase',
+          );
+          const completeness = vi.spyOn(
+            graphPhases,
+            'runReferenceCompletenessPhase',
+          );
+          spies.push(route, projectReferences, completeness);
+
+          await expect(
+            isRunGraphCheckImpl(fixture.config, { preflight }),
+          ).rejects.toBe(failSecondProject ? preparationError : referenceError);
+          expect(prepared).toHaveBeenCalledTimes(2);
+          for (const phase of [route, projectReferences, completeness]) {
+            expect(phase).toHaveBeenCalledTimes(failSecondProject ? 0 : 1);
+          }
+        } finally {
+          for (const spy of spies) spy.mockRestore();
+          preflight.dispose();
+        }
+      });
     },
   );
 
   it('formats thrown graph check errors as summary reports in flow mode', async () => {
-    const errorSpy = vi
-      .spyOn(GraphLogger, 'error')
-      .mockImplementation(() => {});
     const task = {
       fail: vi.fn(),
       info: vi.fn(),
@@ -2790,9 +2379,7 @@ describe('runGraphCheck graph rules', () => {
       interactive: false,
       start: vi.fn(() => task),
     } as unknown as NonNullable<RunGraphCheckOptions['flow']>;
-    const fixture = await createFixture({});
-
-    try {
+    await withGraphErrorSpy({}, async (fixture, getErrors) => {
       await expect(
         isRunGraphCheck(fixture.config, {
           clearScreen: false,
@@ -2812,153 +2399,49 @@ describe('runGraphCheck graph rules', () => {
         }),
       ).resolves.toBe(false);
 
-      const errors = stripAnsi(errorSpy.mock.calls.join('\n'));
+      const errors = stripAnsi(getErrors());
 
-      expect(errors).toContain('Graph check summary');
-      expect(errors).toContain('│ Found 1 check issue.');
-      expect(errors).toContain('│ Top rules: LIMINA_GRAPH_CHECK_FAILED (1)');
-      expect(errors).toContain(
+      for (const expectedText of [
+        'Graph check summary',
+        '│ Found 1 check issue.',
+        '│ Top rules: LIMINA_GRAPH_CHECK_FAILED (1)',
         'Unsupported auto checker source file extension:',
-      );
-      expect(errors).toContain(
         'scope: packages/create-vite/template-svelte-ts/tsconfig.json',
-      );
-      expect(errors).toContain('extension: .svelte');
-      expect(errors).toContain(
+        'extension: .svelte',
         'example: packages/create-vite/template-svelte-ts/src/App.svelte',
-      );
-      expect(errors).toContain('reason: auto checker mode can only route');
+        'reason: auto checker mode can only route',
+      ]) {
+        expect(errors).toContain(expectedText);
+      }
       expect(errors).not.toContain('graph check failed: Unsupported');
       expect(task.fail).toHaveBeenCalledWith('graph check failed');
-    } finally {
-      errorSpy.mockRestore();
-      await fixture.cleanup();
-    }
+    });
   });
 
   it('reports extra references at the validated generated-graph seam', async () => {
-    const fixture = await createFixture(
+    await withFixture(
       createManualWorkspacePackageFiles({
         appReferences: ['../internal/tsconfig.lib.dts.json'],
         appSource: 'export const value = 1;\n',
       }),
-    );
-
-    try {
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config, {
-        generatedGraphProvider: async () =>
-          createManualGeneratedGraph(fixture.rootDir),
-      });
-
-      expect(passed).toBe(false);
-      expect(issues).toContainEqual(
-        expect.objectContaining({
-          code: LIMINA_CHECK_ISSUE_CODES.graphReferenceExtra,
-          task: 'graph:check',
-        }),
-      );
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows extra declaration references documented by graph rules', async () => {
-    const fixture = await createFixture(
-      createLocalBoundaryFiles({
-        limina: 'runtime',
-        runtimeReferences: ['./tsconfig.node.dts.json'],
-        runtimeSource: 'export const runtimeValue = 1;\n',
-      }),
-      {
-        rules: {
-          runtime: {
-            allow: {
-              refs: [
-                {
-                  path: 'app/tsconfig.node.json',
-                  reason: 'Loaded through generated runtime declarations.',
-                },
-              ],
-            },
+      async (fixture) => {
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+          {
+            generatedGraphProvider: async () =>
+              createManualGeneratedGraph(fixture.rootDir),
           },
-        },
+        );
+
+        expect(passed).toBe(false);
+        expect(issues).toContainEqual(
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.graphReferenceExtra,
+            task: 'graph:check',
+          }),
+        );
       },
     );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('merges graph rules from multiple declaration labels', async () => {
-    const fixture = await createFixture(
-      createLocalBoundaryFiles({
-        limina: ['runtime', 'generated'],
-        runtimeReferences: ['./tsconfig.node.dts.json'],
-        runtimeSource: 'export const runtimeValue = 1;\n',
-      }),
-      {
-        rules: {
-          generated: {
-            allow: {
-              refs: [
-                {
-                  path: 'app/tsconfig.node.json',
-                  reason: 'Generated declaration references runtime internals.',
-                },
-              ],
-            },
-          },
-          runtime: {
-            deny: {
-              deps: [
-                {
-                  name: 'node:*',
-                  reason: 'runtime code must not import Node builtins',
-                },
-              ],
-            },
-          },
-        },
-      },
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('rejects invalid graph rule allow refs', async () => {
-    const fixture = await createFixture(
-      createLocalBoundaryFiles({
-        limina: 'runtime',
-        runtimeSource: 'export const runtimeValue = 1;\n',
-      }),
-      {
-        rules: {
-          runtime: {
-            allow: {
-              refs: [
-                {
-                  path: 'app/tsconfig.node.json',
-                  reason: '',
-                },
-              ],
-            },
-          },
-        },
-      },
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
   });
 
   it.each([
@@ -3019,7 +2502,7 @@ describe('runGraphCheck graph rules', () => {
   ])(
     'keeps original package identity for an implicit reference: $name',
     async (variant) => {
-      const fixture = await createFixture(
+      await withFixture(
         {
           'pnpm-workspace.yaml': variant.rootActive
             ? 'packages: [".", "packages/*"]'
@@ -3052,81 +2535,170 @@ describe('runGraphCheck graph rules', () => {
           }),
           'packages/b/tsconfig.lib.json': typecheckConfig(['src']),
         },
+        async (fixture) => {
+          const { issues, passed } = await runGraphCheckWithIssues(
+            fixture.config,
+          );
+          expect(passed).toBe(variant.code === undefined);
+          if (variant.code !== undefined) {
+            expect(issues).toContainEqual(
+              expect.objectContaining({
+                code: variant.code,
+                task: 'graph:check',
+              }),
+            );
+          }
+        },
         {
-          rules: {
-            runtime: variant.deny
-              ? {
-                  deny: {
-                    deps: [
-                      {
-                        name: '@fixture/b',
-                        reason: 'runtime must not depend on node internals',
-                      },
-                    ],
-                  },
-                }
-              : {},
+          graph: {
+            rules: {
+              runtime: variant.deny
+                ? {
+                    deny: {
+                      deps: [
+                        {
+                          name: '@fixture/b',
+                          reason: 'runtime must not depend on node internals',
+                        },
+                      ],
+                    },
+                  }
+                : {},
+            },
           },
         },
       );
-      try {
-        const { issues, passed } = await runGraphCheckWithIssues(
-          fixture.config,
-        );
-        expect(passed).toBe(variant.code === undefined);
-        if (variant.code !== undefined)
-          expect(issues).toContainEqual(
-            expect.objectContaining({
-              code: variant.code,
-              task: 'graph:check',
-            }),
-          );
-      } finally {
-        await fixture.cleanup();
-      }
     },
   );
 
-  it('accepts implicit references not proven by static imports', async () => {
-    const fixture = await createFixture({
-      'app/node.ts': 'export const nodeValue = 1;\n',
-      'app/runtime.ts': 'export const runtimeValue = 1;\n',
-      'app/tsconfig.node.json': typecheckConfig(['node.ts']),
-      'app/tsconfig.runtime.json': stringifyConfig({
-        compilerOptions: {
-          ...buildCompilerOptions,
-          noEmit: true,
-        },
-        include: ['runtime.ts'],
-        liminaOptions: {
-          implicitRefs: [
-            {
-              path: './tsconfig.node.json',
-              reason: 'Loaded by a generated runtime manifest.',
+  it.each<{
+    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    expected: boolean;
+    files: () => Record<string, string>;
+    graph?: GraphConfig;
+    linkInternal?: boolean;
+    name: string;
+  }>([
+    {
+      expected: false,
+      files: () => createLocalBoundaryFiles({ limina: 'runtime' }),
+      graph: denyNodeReference,
+      name: 'denies imports to configured declaration refs for labeled projects',
+    },
+    {
+      expected: true,
+      files: () =>
+        createLocalBoundaryFiles({
+          runtimeReferences: ['./tsconfig.node.dts.json'],
+        }),
+      graph: denyNodeReference,
+      name: 'does not apply graph rules to unlabeled declaration projects',
+    },
+    {
+      expected: true,
+      files: () =>
+        createLocalBoundaryFiles({
+          limina: 'runtime',
+          runtimeReferences: ['./tsconfig.node.dts.json'],
+          runtimeSource: 'export const runtimeValue = 1;\n',
+        }),
+      graph: {
+        rules: {
+          runtime: {
+            allow: {
+              refs: [
+                {
+                  path: 'app/tsconfig.node.json',
+                  reason: 'Loaded through generated runtime declarations.',
+                },
+              ],
             },
-          ],
+          },
         },
-      }),
-    });
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('keeps deny refs authoritative over implicit references', async () => {
-    const fixture = await createFixture(
-      {
+      },
+      name: 'allows extra declaration references documented by graph rules',
+    },
+    {
+      expected: true,
+      files: () =>
+        createLocalBoundaryFiles({
+          limina: ['runtime', 'generated'],
+          runtimeReferences: ['./tsconfig.node.dts.json'],
+          runtimeSource: 'export const runtimeValue = 1;\n',
+        }),
+      graph: {
+        rules: {
+          generated: {
+            allow: {
+              refs: [
+                {
+                  path: 'app/tsconfig.node.json',
+                  reason: 'Generated declaration references runtime internals.',
+                },
+              ],
+            },
+          },
+          runtime: {
+            deny: {
+              deps: [
+                {
+                  name: 'node:*',
+                  reason: 'runtime code must not import Node builtins',
+                },
+              ],
+            },
+          },
+        },
+      },
+      name: 'merges graph rules from multiple declaration labels',
+    },
+    {
+      expected: false,
+      files: () =>
+        createLocalBoundaryFiles({
+          limina: 'runtime',
+          runtimeSource: 'export const runtimeValue = 1;\n',
+        }),
+      graph: {
+        rules: {
+          runtime: {
+            allow: {
+              refs: [{ path: 'app/tsconfig.node.json', reason: '' }],
+            },
+          },
+        },
+      },
+      name: 'rejects invalid graph rule allow refs',
+    },
+    {
+      expected: true,
+      files: () => ({
         'app/node.ts': 'export const nodeValue = 1;\n',
         'app/runtime.ts': 'export const runtimeValue = 1;\n',
         'app/tsconfig.node.json': typecheckConfig(['node.ts']),
         'app/tsconfig.runtime.json': stringifyConfig({
-          compilerOptions: {
-            ...buildCompilerOptions,
-            noEmit: true,
+          compilerOptions: { ...buildCompilerOptions, noEmit: true },
+          include: ['runtime.ts'],
+          liminaOptions: {
+            implicitRefs: [
+              {
+                path: './tsconfig.node.json',
+                reason: 'Loaded by a generated runtime manifest.',
+              },
+            ],
           },
+        }),
+      }),
+      name: 'accepts implicit references not proven by static imports',
+    },
+    {
+      expected: false,
+      files: () => ({
+        'app/node.ts': 'export const nodeValue = 1;\n',
+        'app/runtime.ts': 'export const runtimeValue = 1;\n',
+        'app/tsconfig.node.json': typecheckConfig(['node.ts']),
+        'app/tsconfig.runtime.json': stringifyConfig({
+          compilerOptions: { ...buildCompilerOptions, noEmit: true },
           include: ['runtime.ts'],
           liminaOptions: {
             graphRules: ['runtime'],
@@ -3138,8 +2710,8 @@ describe('runGraphCheck graph rules', () => {
             ],
           },
         }),
-      },
-      {
+      }),
+      graph: {
         rules: {
           runtime: {
             deny: {
@@ -3153,84 +2725,17 @@ describe('runGraphCheck graph rules', () => {
           },
         },
       },
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('rejects removed deny.workspaceDeps graph rule config', async () => {
-    const fixture = await createFixture(
-      createWorkspacePackageFiles({
-        appSource: 'export const value = 1;\n',
-      }),
-      {
-        rules: {
-          runtime: {
-            deny: {
-              workspaceDeps: [
-                {
-                  name: '@example/internal',
-                  reason: 'runtime package must not consume internal directly',
-                },
-              ],
-            },
-          },
-        },
-      } as unknown as GraphConfig,
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(
-        'graph.rules.runtime.deny.workspaceDeps',
-      );
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('rejects removed deny.nodeBuiltins graph rule config', async () => {
-    const fixture = await createFixture(
-      createLocalBoundaryFiles({
-        limina: 'runtime',
-        runtimeSource: 'export const runtimeValue = 1;\n',
-      }),
-      {
-        rules: {
-          runtime: {
-            deny: {
-              nodeBuiltins: [
-                {
-                  name: 'not-a-node-builtin',
-                  reason: 'source check owns Node builtin deny rules',
-                },
-              ],
-            },
-          },
-        },
-      } as unknown as GraphConfig,
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(
-        'graph.rules.runtime.deny.nodeBuiltins',
-      );
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('denies raw third-party package subpath imports configured in deps', async () => {
-    const fixture = await createFixture(
-      createLocalBoundaryFiles({
-        limina: 'runtime',
-        runtimeSource:
-          "import { z } from 'zod/v4';\nexport const runtimeValue = z;\n",
-      }),
-      {
+      name: 'keeps deny refs authoritative over implicit references',
+    },
+    {
+      expected: false,
+      files: () =>
+        createLocalBoundaryFiles({
+          limina: 'runtime',
+          runtimeSource:
+            "import { z } from 'zod/v4';\nexport const runtimeValue = z;\n",
+        }),
+      graph: {
         rules: {
           runtime: {
             deny: {
@@ -3244,32 +2749,23 @@ describe('runGraphCheck graph rules', () => {
           },
         },
       },
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('denies raw package.json imports configured in deps', async () => {
-    const fixture = await createFixture(
-      {
+      name: 'denies raw third-party package subpath imports configured in deps',
+    },
+    {
+      expected: false,
+      files: () => ({
         ...createLocalBoundaryFiles({
           limina: 'runtime',
           runtimeSource:
             "import { internalValue } from '#internal/value';\nexport const runtimeValue = internalValue;\n",
         }),
         'app/package.json': stringifyConfig({
-          imports: {
-            '#internal/*': './internal/*.ts',
-          },
+          imports: { '#internal/*': './internal/*.ts' },
           name: '@example/app',
           type: 'module',
         }),
-      },
-      {
+      }),
+      graph: {
         rules: {
           runtime: {
             deny: {
@@ -3283,23 +2779,17 @@ describe('runGraphCheck graph rules', () => {
           },
         },
       },
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('denies Node builtin imports configured in deps', async () => {
-    const fixture = await createFixture(
-      createLocalBoundaryFiles({
-        limina: 'runtime',
-        runtimeSource:
-          "import { readFileSync } from 'node:fs';\nexport const runtimeValue = readFileSync;\n",
-      }),
-      {
+      name: 'denies raw package.json imports configured in deps',
+    },
+    {
+      expected: false,
+      files: () =>
+        createLocalBoundaryFiles({
+          limina: 'runtime',
+          runtimeSource:
+            "import { readFileSync } from 'node:fs';\nexport const runtimeValue = readFileSync;\n",
+        }),
+      graph: {
         rules: {
           runtime: {
             deny: {
@@ -3313,47 +2803,30 @@ describe('runGraphCheck graph rules', () => {
           },
         },
       },
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('denies package.json imports that resolve to configured declaration refs', async () => {
-    const fixture = await createFixture(
-      {
+      name: 'denies Node builtin imports configured in deps',
+    },
+    {
+      expected: false,
+      files: () => ({
         ...createLocalBoundaryFiles({
           limina: 'runtime',
           runtimeSource:
             "import { nodeValue } from '#node';\nexport const runtimeValue = nodeValue;\n",
         }),
         'app/package.json': stringifyConfig({
-          imports: {
-            '#node': './node.ts',
-          },
+          imports: { '#node': './node.ts' },
           name: '@example/app',
           type: 'module',
         }),
-      },
-      denyNodeReference,
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('reports graph ref rule targets outside the graph', async () => {
-    const fixture = await createFixture(
-      createWorkspacePackageFiles({
-        appSource: 'export const value = 1;\n',
       }),
-      {
+      graph: denyNodeReference,
+      name: 'denies package.json imports that resolve to configured declaration refs',
+    },
+    {
+      expected: false,
+      files: () =>
+        createWorkspacePackageFiles({ appSource: 'export const value = 1;\n' }),
+      graph: {
         rules: {
           runtime: {
             deny: {
@@ -3367,184 +2840,176 @@ describe('runGraphCheck graph rules', () => {
           },
         },
       },
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('denies imports to configured workspace deps', async () => {
-    const fixture = await createFixture(
-      createWorkspacePackageFiles({
-        appSource:
-          "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
-      }),
-      denyInternalDependency,
-    );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('denies require.resolve workspace deps configured in deps', async () => {
-    const fixture = await createFixture(
-      createWorkspacePackageFiles({
-        appSource:
-          "export const internalPath = require.resolve('@example/internal');\n",
-      }),
-      denyInternalDependency,
-    );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      const { issues, passed } = await runGraphCheckWithIssues(fixture.config);
-
-      expect(passed).toBe(false);
-      expect(issues).toContainEqual(
-        expect.objectContaining({
-          code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
-          packageName: '@example/internal',
-          title: 'Denied graph access',
+      name: 'reports graph ref rule targets outside the graph',
+    },
+    {
+      expected: false,
+      files: () =>
+        createWorkspacePackageFiles({
+          appSource:
+            "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
         }),
-      );
-      expect(issues).not.toContainEqual(
-        expect.objectContaining({
-          code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
+      graph: denyInternalDependency,
+      linkInternal: true,
+      name: 'denies imports to configured workspace deps',
+    },
+    {
+      expected: false,
+      files: () =>
+        createWorkspacePackageFiles({
+          appSource:
+            "import { internalValue } from '../../internal/src/index';\nexport const value = internalValue;\n",
         }),
-      );
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('denies relative imports into configured workspace deps', async () => {
-    const fixture = await createFixture(
-      createWorkspacePackageFiles({
-        appSource:
-          "import { internalValue } from '../../internal/src/index';\nexport const value = internalValue;\n",
-      }),
-      denyInternalDependency,
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(false);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('allows cross-package relative imports when declaration references are aligned', async () => {
-    const fixture = await createFixture(
-      createWorkspacePackageFiles({
-        appReferences: ['../internal/tsconfig.lib.dts.json'],
-        appSource:
-          "import { internalValue } from '../../internal/src/index';\nexport const value = internalValue;\n",
-      }),
-    );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('requires project references for vue package exports selected by vue checker', async () => {
-    const fixture = await createFixture(
-      createVueExportWorkspacePackageFiles(),
-      undefined,
-      {
-        'vue-tsc': {
-          include: [
-            'packages/app/tsconfig.json',
-            'packages/internal/tsconfig.json',
-          ],
-        },
+      graph: denyInternalDependency,
+      name: 'denies relative imports into configured workspace deps',
+    },
+    {
+      expected: true,
+      files: () =>
+        createWorkspacePackageFiles({
+          appReferences: ['../internal/tsconfig.lib.dts.json'],
+          appSource:
+            "import { internalValue } from '../../internal/src/index';\nexport const value = internalValue;\n",
+        }),
+      name: 'allows cross-package relative imports when declaration references are aligned',
+    },
+    {
+      checkers: vueCheckers,
+      expected: true,
+      files: () => createVueExportWorkspacePackageFiles(),
+      linkInternal: true,
+      name: 'requires project references for vue package exports selected by vue checker',
+    },
+    {
+      checkers: vueCheckers,
+      expected: true,
+      files: () =>
+        createVueExportWorkspacePackageFiles({
+          appReferences: ['../internal/tsconfig.lib.dts.json'],
+        }),
+      linkInternal: true,
+      name: 'accepts referenced vue package exports selected by vue checker',
+    },
+    {
+      checkers: vueCheckers,
+      expected: true,
+      files: () =>
+        createVueWorkspacePackageFiles({
+          appSource:
+            '<script setup lang="ts">\nimport { internalValue } from \'@example/internal\';\nconst value = internalValue;\n</script>\n',
+        }),
+      linkInternal: true,
+      name: 'requires project references for workspace imports from Vue scripts',
+    },
+    {
+      checkers: vueCheckers,
+      expected: true,
+      files: () =>
+        createVueWorkspacePackageFiles({
+          appReferences: ['../internal/tsconfig.lib.dts.json'],
+          appSource:
+            '<script setup lang="ts">\nimport { internalValue } from \'@example/internal\';\nconst value = internalValue;\n</script>\n',
+        }),
+      linkInternal: true,
+      name: 'accepts referenced workspace imports from Vue scripts',
+    },
+    {
+      checkers: vueCheckers,
+      expected: true,
+      files: () =>
+        createVueWorkspacePackageFiles({
+          appReferences: ['../internal/tsconfig.lib.dts.json'],
+          appSource:
+            '<script setup lang="ts">\nimport { internalValue } from \'../../internal/src/index\';\nconst value = internalValue;\n</script>\n',
+        }),
+      name: 'allows cross-package relative imports from Vue scripts when declaration references are aligned',
+    },
+    {
+      checkers: vueCheckers,
+      expected: true,
+      files: () =>
+        createVueWorkspacePackageFiles({
+          appSource:
+            "<script lang=\"ts\">\nexport { internalValue } from '@example/internal';\nvoid import('@example/internal');\n</script>\n",
+        }),
+      linkInternal: true,
+      name: 'collects export-from and dynamic imports from Vue scripts',
+    },
+  ])('$name', async ({ checkers, expected, files, graph, linkInternal }) => {
+    await withFixture(
+      files(),
+      async (fixture) => {
+        if (linkInternal) await linkInternalPackage(fixture.rootDir);
+        await expect(isRunGraphCheck(fixture.config)).resolves.toBe(expected);
       },
+      { checkers, graph },
     );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
   });
 
-  it('accepts referenced vue package exports selected by vue checker', async () => {
-    const fixture = await createFixture(
-      createVueExportWorkspacePackageFiles({
-        appReferences: ['../internal/tsconfig.lib.dts.json'],
-      }),
-      undefined,
-      {
-        'vue-tsc': {
-          include: [
-            'packages/app/tsconfig.json',
-            'packages/internal/tsconfig.json',
-          ],
+  it.each<{
+    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    error: string | RegExp;
+    files: () => Record<string, string>;
+    graph?: GraphConfig;
+    name: string;
+  }>([
+    {
+      error: 'graph.rules.runtime.deny.workspaceDeps',
+      files: () =>
+        createWorkspacePackageFiles({ appSource: 'export const value = 1;\n' }),
+      graph: {
+        rules: {
+          runtime: {
+            deny: {
+              workspaceDeps: [
+                {
+                  name: '@example/internal',
+                  reason: 'runtime package must not consume internal directly',
+                },
+              ],
+            },
+          },
         },
+      } as unknown as GraphConfig,
+      name: 'rejects removed deny.workspaceDeps graph rule config',
+    },
+    {
+      error: 'graph.rules.runtime.deny.nodeBuiltins',
+      files: () =>
+        createLocalBoundaryFiles({
+          limina: 'runtime',
+          runtimeSource: 'export const runtimeValue = 1;\n',
+        }),
+      graph: {
+        rules: {
+          runtime: {
+            deny: {
+              nodeBuiltins: [
+                {
+                  name: 'not-a-node-builtin',
+                  reason: 'source check owns Node builtin deny rules',
+                },
+              ],
+            },
+          },
+        },
+      } as unknown as GraphConfig,
+      name: 'rejects removed deny.nodeBuiltins graph rule config',
+    },
+    {
+      checkers: {
+        tsc: { include: ['packages/ts/tsconfig.json'] },
+        'vue-tsc': { include: ['packages/vue/tsconfig.json'] },
       },
-    );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('rejects different primary checker owners reached through separate entries', async () => {
-    const fixture = await createFixture(
-      {
-        'packages/ts/tsconfig.json': stringifyConfig({
-          files: [],
-          references: [
-            {
-              path: '../shared/tsconfig.json',
-            },
-          ],
-        }),
-        'packages/vue/tsconfig.json': stringifyConfig({
-          files: [],
-          references: [
-            {
-              path: '../shared/tsconfig.json',
-            },
-          ],
-        }),
+      error:
+        /Checker ownership conflict[\s\S]*checker: tsc[\s\S]*checker: vue-tsc/u,
+      files: () => ({
+        'packages/ts/tsconfig.json': solutionConfig([
+          '../shared/tsconfig.json',
+        ]),
+        'packages/vue/tsconfig.json': solutionConfig([
+          '../shared/tsconfig.json',
+        ]),
         'packages/shared/package.json': stringifyConfig({
           name: '@example/shared',
           version: '0.0.0',
@@ -3553,196 +3018,252 @@ describe('runGraphCheck graph rules', () => {
           "import { b } from './b';\nexport const a = b;\n",
         'packages/shared/src/b.ts': 'export const b = 1;\n',
         'packages/shared/tsconfig.json': typecheckConfig(['src/**/*.ts']),
+      }),
+      name: 'rejects different primary checker owners reached through separate entries',
+    },
+  ])('$name', async ({ checkers, error, files, graph }) => {
+    await withFixture(
+      files(),
+      async (fixture) => {
+        await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(error);
       },
-      undefined,
-      {
-        tsc: {
-          include: ['packages/ts/tsconfig.json'],
-        },
-        'vue-tsc': {
-          include: ['packages/vue/tsconfig.json'],
-        },
-      },
+      { checkers, graph },
     );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(
-        /Checker ownership conflict[\s\S]*checker: tsc[\s\S]*checker: vue-tsc/u,
-      );
-    } finally {
-      await fixture.cleanup();
-    }
   });
 
-  it('requires project references for workspace imports from Vue scripts', async () => {
-    const fixture = await createFixture(
-      createVueWorkspacePackageFiles({
+  it('denies require.resolve workspace deps configured in deps', async () => {
+    await withFixture(
+      createWorkspacePackageFiles({
         appSource:
-          '<script setup lang="ts">\nimport { internalValue } from \'@example/internal\';\nconst value = internalValue;\n</script>\n',
+          "export const internalPath = require.resolve('@example/internal');\n",
       }),
-      undefined,
-      {
-        'vue-tsc': {
-          include: [
-            'packages/app/tsconfig.json',
-            'packages/internal/tsconfig.json',
-          ],
-        },
+      async (fixture) => {
+        await linkInternalPackage(fixture.rootDir);
+
+        const { issues, passed } = await runGraphCheckWithIssues(
+          fixture.config,
+        );
+
+        expect(passed).toBe(false);
+        expect(issues).toContainEqual(
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+            packageName: '@example/internal',
+            title: 'Denied graph access',
+          }),
+        );
+        expect(issues).not.toContainEqual(
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
+          }),
+        );
       },
+      { graph: denyInternalDependency },
     );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('accepts referenced workspace imports from Vue scripts', async () => {
-    const fixture = await createFixture(
-      createVueWorkspacePackageFiles({
-        appReferences: ['../internal/tsconfig.lib.dts.json'],
-        appSource:
-          '<script setup lang="ts">\nimport { internalValue } from \'@example/internal\';\nconst value = internalValue;\n</script>\n',
-      }),
-      undefined,
-      {
-        'vue-tsc': {
-          include: [
-            'packages/app/tsconfig.json',
-            'packages/internal/tsconfig.json',
-          ],
-        },
-      },
-    );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
   });
 
   it.each([
     { specifier: '../../internal/src/index', passed: false },
-    { specifier: '@example/internal', passed: true },
+    { specifier: '@example/internal', passed: false },
   ])(
     'applies Vue deny.refs to compilation obligations for $specifier',
     async ({ specifier, passed }) => {
-      const fixture = await createFixture(
+      await withFixture(
         createVueWorkspacePackageFiles({
           appReferences: ['../internal/tsconfig.lib.dts.json'],
           appSource: `<script setup lang="ts">\nimport { internalValue } from '${specifier}';\nconst value = internalValue;\n</script>\n`,
           limina: 'runtime',
         }),
+        async (fixture) => {
+          await linkInternalPackage(fixture.rootDir);
+
+          // Both direct relative imports and workspace package-source symlinks
+          // resolving to governed source files produce project references.
+          await expect(isRunGraphCheck(fixture.config)).resolves.toBe(passed);
+        },
         {
+          checkers: vueCheckers,
+          graph: {
+            rules: {
+              runtime: {
+                deny: {
+                  refs: [
+                    {
+                      path: 'packages/internal/tsconfig.lib.json',
+                      reason: 'runtime Vue code must not depend on internal',
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      );
+    },
+  );
+
+  it('reuses locked source Native context for unmodified generated dts leaves without duplicating denied findings, and falls back when a dts leaf is tampered on disk', async () => {
+    await withFixture(
+      {
+        'packages/app/package.json': stringifyConfig({
+          dependencies: { '@example/internal': 'workspace:*' },
+          name: '@example/app',
+          type: 'module',
+        }),
+        'packages/app/src/index.ts':
+          "import { value } from '../../internal/src/index';\nexport const appValue = value + 1;\n",
+        'packages/app/tsconfig.json': stringifyConfig({
+          compilerOptions: {
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            noLib: true,
+            strict: true,
+            target: 'ESNext',
+            types: [],
+          },
+          include: ['src/**/*.ts'],
+          liminaOptions: { graphRules: ['runtime'] },
+        }),
+        'packages/internal/package.json': stringifyConfig({
+          name: '@example/internal',
+          type: 'module',
+        }),
+        'packages/internal/src/index.ts': 'export const value = 1;\n',
+        'packages/internal/tsconfig.json': stringifyConfig({
+          compilerOptions: {
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            noLib: true,
+            strict: true,
+            target: 'ESNext',
+            types: [],
+          },
+          include: ['src/**/*.ts'],
+        }),
+        'pnpm-workspace.yaml': PACKAGES_WORKSPACE_YAML,
+        'tsconfig.json': solutionConfig([
+          './packages/app/tsconfig.json',
+          './packages/internal/tsconfig.json',
+        ]),
+      },
+      async (fixture) => {
+        const preflight = new LiminaPreflightManager({
+          config: fixture.config,
+        });
+        try {
+          const receipt =
+            await preflight.ensureGeneratedArtifactsMaterialized();
+          const appSourceConfig = fixture.path('packages/app/tsconfig.json');
+          const appDtsConfig = receipt.graph.sourceToDts
+            .get('tsc')!
+            .get(appSourceConfig)!;
+
+          // Positive control: graph:check reuses the source Native context without
+          // creating any .dts.json Native context or emitting duplicate denied-import findings.
+          const prepareSpy = vi.spyOn(
+            preflight.providers.facts,
+            'prepareSemanticProjectDependencies',
+          );
+          const issues: NonNullable<RunGraphCheckOptions['issues']> = [];
+          const isPassed = await isRunGraphCheckImpl(fixture.config, {
+            issues,
+            preflight,
+            report: { defer: true },
+          });
+          expect(isPassed).toBe(false);
+          const deniedIssues = issues.filter(
+            (issue) =>
+              issue.code === LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+          );
+          expect(deniedIssues).toHaveLength(1);
+          expect(deniedIssues[0]).toMatchObject({
+            code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+            title: 'Denied graph access',
+          });
+          expect(deniedIssues[0]?.evidence).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ label: 'referenced project' }),
+              expect.objectContaining({ label: 'denied reference' }),
+            ]),
+          );
+          const preparedConfigs = prepareSpy.mock.calls.map(([request]) =>
+            normalizeAbsolutePath(request.context.configPath),
+          );
+          expect(preparedConfigs).toContain(
+            normalizeAbsolutePath(appSourceConfig),
+          );
+          expect(preparedConfigs).not.toContain(
+            normalizeAbsolutePath(appDtsConfig),
+          );
+
+          // Negative control: tampering with the generated .dts.json on disk after
+          // materialization removes its project reference; graph:check must detect
+          // the mismatch, fall back to direct .dts.json Native collection, and report
+          // the denied import finding.
+          const tamperedPreflight = new LiminaPreflightManager({
+            config: fixture.config,
+          });
+          try {
+            await tamperedPreflight.ensureGeneratedArtifactsMaterialized();
+            const dtsJson = JSON.parse(
+              await readFile(appDtsConfig, 'utf8'),
+            ) as {
+              references?: unknown[];
+            };
+            dtsJson.references = [];
+            await writeFile(appDtsConfig, JSON.stringify(dtsJson, null, 2));
+
+            const tamperedPrepareSpy = vi.spyOn(
+              tamperedPreflight.providers.facts,
+              'prepareSemanticProjectDependencies',
+            );
+            const tamperedIssues: NonNullable<RunGraphCheckOptions['issues']> =
+              [];
+            const isTamperedPassed = await isRunGraphCheckImpl(fixture.config, {
+              issues: tamperedIssues,
+              preflight: tamperedPreflight,
+              report: { defer: true },
+            });
+            expect(isTamperedPassed).toBe(false);
+            const expectedImportDeniedEvidence = expect.arrayContaining([
+              expect.objectContaining({ label: 'import' }),
+              expect.objectContaining({ label: 'denied reference' }),
+            ]);
+            expect(tamperedIssues).toContainEqual(
+              expect.objectContaining({
+                code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+                evidence: expectedImportDeniedEvidence,
+              }),
+            );
+            const tamperedPreparedConfigs = tamperedPrepareSpy.mock.calls.map(
+              ([request]) => normalizeAbsolutePath(request.context.configPath),
+            );
+            expect(tamperedPreparedConfigs).toContain(
+              normalizeAbsolutePath(appDtsConfig),
+            );
+          } finally {
+            tamperedPreflight.dispose();
+          }
+        } finally {
+          preflight.dispose();
+        }
+      },
+      {
+        graph: {
           rules: {
             runtime: {
               deny: {
                 refs: [
                   {
-                    path: 'packages/internal/tsconfig.lib.json',
-                    reason: 'runtime Vue code must not depend on internal',
+                    path: 'packages/internal/tsconfig.json',
+                    reason: 'runtime must not reference internal',
                   },
                 ],
               },
             },
           },
         },
-        {
-          'vue-tsc': {
-            include: [
-              'packages/app/tsconfig.json',
-              'packages/internal/tsconfig.json',
-            ],
-          },
-        },
-      );
-
-      try {
-        await linkWorkspacePackage(
-          fixture.rootDir,
-          'packages/app',
-          'packages/internal',
-          '@example/internal',
-        );
-
-        // A package source is an external-library input, not a consumer emit
-        // obligation. The relative import requires a real project reference.
-        await expect(isRunGraphCheck(fixture.config)).resolves.toBe(passed);
-      } finally {
-        await fixture.cleanup();
-      }
-    },
-  );
-
-  it('allows cross-package relative imports from Vue scripts when declaration references are aligned', async () => {
-    const fixture = await createFixture(
-      createVueWorkspacePackageFiles({
-        appReferences: ['../internal/tsconfig.lib.dts.json'],
-        appSource:
-          '<script setup lang="ts">\nimport { internalValue } from \'../../internal/src/index\';\nconst value = internalValue;\n</script>\n',
-      }),
-      undefined,
-      {
-        'vue-tsc': {
-          include: [
-            'packages/app/tsconfig.json',
-            'packages/internal/tsconfig.json',
-          ],
-        },
       },
     );
-
-    try {
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
-  });
-
-  it('collects export-from and dynamic imports from Vue scripts', async () => {
-    const fixture = await createFixture(
-      createVueWorkspacePackageFiles({
-        appSource:
-          "<script lang=\"ts\">\nexport { internalValue } from '@example/internal';\nvoid import('@example/internal');\n</script>\n",
-      }),
-      undefined,
-      {
-        'vue-tsc': {
-          include: [
-            'packages/app/tsconfig.json',
-            'packages/internal/tsconfig.json',
-          ],
-        },
-      },
-    );
-
-    try {
-      await linkWorkspacePackage(
-        fixture.rootDir,
-        'packages/app',
-        'packages/internal',
-        '@example/internal',
-      );
-
-      await expect(isRunGraphCheck(fixture.config)).resolves.toBe(true);
-    } finally {
-      await fixture.cleanup();
-    }
   });
 });

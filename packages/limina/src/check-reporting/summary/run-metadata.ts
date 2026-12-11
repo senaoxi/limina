@@ -10,6 +10,7 @@ import type {
 } from '../snapshot';
 
 interface CheckRunExecutionStats {
+  disabled: number;
   executed: number;
   notReached: number;
   planned: number;
@@ -23,8 +24,9 @@ function formatLongDuration(durationMs: number): string {
 
 export function formatDuration(durationMs: number | undefined): string {
   if (durationMs === undefined) return '(not recorded)';
+  if (durationMs < 1) return '<1ms';
   return durationMs < 1000
-    ? `${Math.max(0, Math.round(durationMs))}ms`
+    ? `${Math.round(durationMs)}ms`
     : formatLongDuration(durationMs);
 }
 
@@ -86,12 +88,19 @@ export function getCheckSummaryBorderColor(options: {
   return isPassed ? 'green' : 'red';
 }
 
-function isVisibleExecutionTask(task: LiminaCheckRunTaskSummary): boolean {
-  return task.kind !== 'preparation' || task.state !== 'passed';
+function selectCountedTasks(
+  run: LiminaCheckRunSummary,
+): readonly LiminaCheckRunTaskSummary[] {
+  const userTasks = run.tasks.filter((task) => task.kind !== 'preparation');
+  return userTasks.length > 0 ? userTasks : run.tasks;
 }
 
 function isExecutedTask(task: LiminaCheckRunTaskSummary): boolean {
-  return ['disabled', 'failed', 'passed'].includes(task.state);
+  return task.state === 'failed' || task.state === 'passed';
+}
+
+function isDisabledTask(task: LiminaCheckRunTaskSummary): boolean {
+  return task.state === 'disabled';
 }
 
 function isPassedTask(task: LiminaCheckRunTaskSummary): boolean {
@@ -99,20 +108,22 @@ function isPassedTask(task: LiminaCheckRunTaskSummary): boolean {
 }
 
 function getEmptyExecutionStats(): CheckRunExecutionStats {
-  return { executed: 0, notReached: 0, passed: 0, planned: 0 };
+  return { disabled: 0, executed: 0, notReached: 0, passed: 0, planned: 0 };
 }
 
 function getCheckRunExecutionStats(
   run: LiminaCheckRunSummary | undefined,
 ): CheckRunExecutionStats {
   if (run === undefined) return getEmptyExecutionStats();
-  const visibleTasks = run.tasks.filter(isVisibleExecutionTask);
-  const executed = visibleTasks.filter(isExecutedTask).length;
+  const countedTasks = selectCountedTasks(run);
+  const executed = countedTasks.filter(isExecutedTask).length;
+  const disabled = countedTasks.filter(isDisabledTask).length;
   return {
+    disabled,
     executed,
-    notReached: Math.max(0, visibleTasks.length - executed),
-    passed: visibleTasks.filter(isPassedTask).length,
-    planned: visibleTasks.length,
+    notReached: Math.max(0, countedTasks.length - executed - disabled),
+    passed: countedTasks.filter(isPassedTask).length,
+    planned: countedTasks.length,
   };
 }
 
@@ -141,14 +152,24 @@ function formatNotReachedLine(options: {
     : [createNotReachedLine(label, options.notReached)];
 }
 
+function formatExecutedTasksLine(stats: CheckRunExecutionStats): string {
+  const base = `Executed tasks: ${stats.executed} / ${stats.planned}`;
+  return stats.disabled === 0 ? base : `${base} (${stats.disabled} disabled)`;
+}
+
+function formatPassedTasksLine(stats: CheckRunExecutionStats): string {
+  const denominator = stats.executed > 0 ? stats.executed : stats.planned;
+  return `Passed tasks: ${stats.passed} / ${denominator}`;
+}
+
 export function formatRunExecutionLines(options: {
   issueCount: number;
   run: LiminaCheckRunSummary | undefined;
 }): string[] {
   const stats = getCheckRunExecutionStats(options.run);
   return [
-    `Executed tasks: ${stats.executed} / ${stats.planned}`,
-    `Passed tasks: ${stats.passed} / ${stats.executed}`,
+    formatExecutedTasksLine(stats),
+    formatPassedTasksLine(stats),
     `Open issues: ${options.issueCount}`,
     ...formatNotReachedLine({
       notReached: stats.notReached,

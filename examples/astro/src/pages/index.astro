@@ -1,0 +1,15 @@
+---
+import { greet } from '@limina/example-shared';
+import Greeting from '../components/Greeting.astro';
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Astro example</title>
+  </head>
+  <body>
+    <Greeting message={greet('Astro')} />
+  </body>
+</html>

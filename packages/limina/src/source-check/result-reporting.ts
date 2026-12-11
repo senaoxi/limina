@@ -13,6 +13,7 @@ type SourceCheckResultInput = Readonly<
     | 'findings'
     | 'options'
     | 'preflight'
+    | 'readView'
     | 'sourceIssues'
     | 'sourceProjectEntries'
   >
@@ -44,8 +45,14 @@ async function persistIssues(
     return;
   }
 
+  state.readView?.assertCurrent();
   await writeCompletedStandaloneSourceCheckSnapshots({
-    artifactNamespace: state.preflight.artifactNamespace,
+    assertCurrent: state.readView?.publicationGuard,
+    artifactNamespace:
+      (state.readView?.queries === undefined
+        ? undefined
+        : state.readView.snapshot.namespace) ??
+      state.preflight.artifactNamespace,
     command: getReportCommand(state),
     issues,
     rootDir: state.config.rootDir,
@@ -96,10 +103,13 @@ function isReportSuccess(state: SourceCheckResultInput): true {
 export async function isFinishSourceCheck(
   state: SourceCheckResultInput,
 ): Promise<boolean> {
+  state.readView?.assertCurrent();
   const issues = collectStructuredIssues(state);
 
   publishStructuredIssues(state, issues);
+  state.readView?.assertCurrent();
   await persistIssues(state, issues);
+  state.readView?.assertCurrent();
   if (issues.length === 0) {
     return isReportSuccess(state);
   }

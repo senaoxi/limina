@@ -3,16 +3,44 @@ import { plural } from '#utils/reporting';
 import { formatCheckSummaryBlock } from '../../reporting';
 import { formatIssueBlock } from './block';
 import { formatIssueGroup } from './group-details';
-import { hasTruncatedGroups } from './group-truncation';
 import {
   createVerboseCommand,
   formatTopCounts,
+  getGroupLocations,
   groupIssues,
   uniqueCount,
 } from './groups';
+import { isStructuredGraphPrepareIssue } from './issue-details';
 import type { CheckIssueHumanReportOptions, IssueGroup } from './types';
 
 const DEFAULT_DETAIL_LIMIT = 5;
+
+function hasTruncatedGroups(
+  groups: readonly IssueGroup[],
+  detailLimit: number,
+): boolean {
+  return groups.some((group) => {
+    const firstIssue = group.issues.length === 1 ? group.issues[0] : undefined;
+    const singleIssueDetails =
+      firstIssue === undefined
+        ? 0
+        : (firstIssue.detailLines?.length ?? 0) +
+          (firstIssue.evidence?.reduce(
+            (count, evidence) => count + (evidence.lines?.length ?? 0),
+            0,
+          ) ?? 0);
+    return (
+      group.issues.some(
+        (issue) =>
+          isStructuredGraphPrepareIssue(issue) &&
+          (issue.detailLines?.length ?? 0) > 0,
+      ) ||
+      getGroupLocations(group).length > detailLimit ||
+      (group.issues.length > 1 && group.issues.length > detailLimit) ||
+      singleIssueDetails > detailLimit
+    );
+  });
+}
 
 function createAffectedCountLine(options: {
   count: number;

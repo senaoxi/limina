@@ -17,11 +17,13 @@ import { installLiminaSkill } from './skill';
 import type {
   InitFileState,
   InitFileStepResult,
+  LiminaPackageMetadata,
   RunInitOptions,
   RunInitResult,
 } from './types';
 import {
   collectInitWorkspacePackages,
+  createMigrationPreviewCommand,
   initCommands,
   type InitRootLocation,
   resolveInitWorkspace,
@@ -163,12 +165,13 @@ async function runWorkspaceFileSteps(
 
 async function isUpdatePackageJsonStep(
   context: InitCommandContext,
+  metadata: LiminaPackageMetadata,
 ): Promise<boolean> {
   return runInitFlowStep({
     action: async () => {
       const result = await updateRootPackageJson({
         governanceRoot: context.governanceRoot,
-        metadata: readLiminaPackageMetadata(),
+        metadata,
         mutationContext: context.state.mutationContext,
         prompt: context.options,
         rootDir: context.rootDir,
@@ -191,6 +194,7 @@ async function installSkillStep(context: InitCommandContext) {
   return runInitFlowStep({
     action: async () => {
       const result = await installLiminaSkill({
+        packageManager: context.packageManager,
         rootDir: context.rootDir,
         yes: context.options.yes,
       });
@@ -209,17 +213,26 @@ async function installSkillStep(context: InitCommandContext) {
 async function runInitImpl(options: RunInitOptions): Promise<RunInitResult> {
   const context = await createInitCommandContext(options);
   await runWorkspaceFileSteps(context);
-  const isInstallRequired = await isUpdatePackageJsonStep(context);
+  const metadata = readLiminaPackageMetadata();
+  const isInstallRequired = await isUpdatePackageJsonStep(context, metadata);
   const skillInstallStatus = await installSkillStep(context);
   return {
     buildCommand:
       context.packageManager === undefined
         ? 'limina checker build'
         : initCommands[context.packageManager].build,
+    checkCommand:
+      context.packageManager === undefined
+        ? 'limina check'
+        : initCommands[context.packageManager].check,
     installCommand:
       context.packageManager === undefined
         ? undefined
         : `${context.packageManager} install`,
+    migrationPreviewCommand: createMigrationPreviewCommand(
+      context.packageManager,
+      metadata.version,
+    ),
     packageManager: context.packageManager,
     installRequired: isInstallRequired,
     removedPaths: context.state.removedPaths,

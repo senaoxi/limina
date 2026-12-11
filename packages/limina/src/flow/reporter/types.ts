@@ -3,7 +3,6 @@ import type {
   FlowRenderHistoryEntry,
   FlowStatus,
   FlowTreeNodeStatus,
-  FlowWritableChunk,
 } from '../render-model';
 import type { FlowWriteStream, TerminalFrameTracker } from '../terminal-frame';
 import type { FlowTimeInterval, FlowTreeNodeInternal } from '../tree-state';
@@ -141,9 +140,4 @@ export interface FlowTreeFinishInput {
   node: FlowTreeNodeInternal;
   options: LiminaFlowFailureOptions | LiminaFlowMessageOptions | undefined;
   status: Exclude<FlowTreeNodeStatus, 'planned' | 'running'>;
-}
-
-export interface FlowWriteInput {
-  message: FlowWritableChunk;
-  options?: LiminaFlowOutputOptions;
 }

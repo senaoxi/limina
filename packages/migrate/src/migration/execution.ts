@@ -11,6 +11,7 @@ import type { DependencyAnalysisResult } from 'limina/internal/core/build-graph/
 import type { LiminaArtifactNamespace } from 'limina/internal/domain/artifacts/namespace';
 import { formatErrorMessage, MigrationLogger } from 'limina/internal/logger';
 import { readFile } from 'node:fs/promises';
+import path from 'pathe';
 import type { MigrationRecord } from './declarations';
 import { isExpectedInputFailure } from './discovery';
 import { collectMigrationWorktreeRoots } from './git';
@@ -20,7 +21,7 @@ import {
   type MigrationTask,
 } from './interactions';
 import { createFrozenMigrationPlan, type FrozenMigrationPlan } from './planner';
-import { failureRecords, publishFailure, publishReport } from './report';
+import { publishFailure, publishReport } from './report';
 import {
   assertMigrationScopeUnchanged,
   governanceBinding,
@@ -299,46 +300,43 @@ interface ExecutionContext {
   rootBinding: string;
 }
 function verificationSource(
+  config: ResolvedLiminaInputs,
   plan: FrozenMigrationPlan,
   source: MigrationConfigSource,
 ): MigrationConfigSource {
+  if (config.configPath !== undefined) return source;
+  const isolationConfigPath = path.join(config.rootDir, 'limina.config.mjs');
   const created = plan.groups
     .flat()
-    .find((item) => item.operation === 'create');
+    .find(
+      (item) =>
+        item.operation === 'create' && item.configPath === isolationConfigPath,
+    );
   return created
     ? { kind: 'file', configPath: created.configPath, discovery: 'ancestor' }
     : source;
-}
-function skippedHardlinkDecisions(
-  prepared: PreparedMigrationPlan[],
-  hardlinkPolicy: string,
-): string[] {
-  return hardlinkPolicy === 'skip'
-    ? prepared
-        .filter((group) => group.hardlinkSnapshots.length > 0)
-        .map(
-          (group) =>
-            `skipped consistency group (hardlink policy): ${[...group.createSnapshots, ...group.atomicSnapshots, ...group.hardlinkSnapshots].map((snapshot) => snapshot.item.configPath).join(', ')}`,
-        )
-    : [];
 }
 function reportWriteDecisions(
   context: ExecutionContext,
   input: {
     state: MigrationExecutionState;
     prepared: PreparedMigrationPlan[];
-    hardlinkPolicy: string;
+    hardlinkPolicy: 'skip' | 'rewrite';
   },
 ): void {
-  showWriteDecisions(context.runOptions, [
-    ...input.state.records
-      .filter((record) => record.kind === 'write-preflight-failed')
-      .map(
-        (record) =>
-          `blocked: ${JSON.stringify(record.details)} — ${record.message}`,
-      ),
-    ...skippedHardlinkDecisions(input.prepared, input.hardlinkPolicy),
-  ]);
+  const blocked = input.state.records.filter(
+    (record) => record.kind === 'write-preflight-failed',
+  ).length;
+  const skipped =
+    input.hardlinkPolicy === 'skip'
+      ? input.prepared.filter((group) => group.hardlinkSnapshots.length > 0)
+          .length
+      : 0;
+  const messages: string[] = [];
+  if (blocked > 0) messages.push(`blocked consistency groups: ${blocked}`);
+  if (skipped > 0)
+    messages.push(`skipped consistency groups (hardlink policy): ${skipped}`);
+  showWriteDecisions(context.runOptions, messages);
 }
 async function assertWriteInputs(
   context: ExecutionContext,
@@ -375,7 +373,7 @@ async function runApplied(
   reportWriteDecisions(context, { prepared, hardlinkPolicy, state });
   await assertWriteInputs(context, plan);
   await executeGroups({ prepared, hardlinkPolicy, state });
-  const source = verificationSource(plan, context.source);
+  const source = verificationSource(context.config, plan, context.source);
   const verification = await verifyMigrationFromDisk(
     context.config,
     plan.topology,
@@ -413,22 +411,6 @@ function previewResult(
     }),
   };
 }
-async function reportFailure(
-  context: ExecutionContext,
-  plan: FrozenMigrationPlan | undefined,
-  error: unknown,
-): Promise<void> {
-  if (!context.runOptions.dryRun) {
-    await publishFailure({ ...context, plan, error });
-    return;
-  }
-  const messages = failureRecords({ plan, error })
-    .filter((record) => record.message)
-    .map(
-      (record) => `${record.kind}: ${record.configPath} — ${record.message}`,
-    );
-  showWriteDecisions(context.runOptions, messages);
-}
 export async function runMigrationImpl(
   config: ResolvedLiminaInputs,
   namespace: LiminaArtifactNamespace,
@@ -444,7 +426,8 @@ export async function runMigrationImpl(
       ? previewResult(context, plan, state)
       : await runApplied(context, plan, state);
   } catch (error) {
-    await reportFailure(context, plan, error);
+    if (!context.runOptions.dryRun)
+      await publishFailure({ ...context, plan, error });
     throw error;
   }
 }

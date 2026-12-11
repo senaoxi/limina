@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   isLiminaSolutionConfig,
   isTypeScriptSolutionConfig,
-  isUnsupportedNamedSolutionConfig,
 } from '../core/tsconfig/actions';
 
 function input(options: {
@@ -54,21 +53,6 @@ describe('tsconfig solution roles', () => {
       isLiminaSolutionConfig(
         input({ configPath: '/workspace/tsconfig.solution.json' }),
       ),
-    ).toBe(false);
-  });
-
-  it('identifies ordinary named solutions for migration diagnostics', () => {
-    expect(
-      isUnsupportedNamedSolutionConfig({
-        ...input({ configPath: '/workspace/tsconfig.solution.json' }),
-        rootDir: '/workspace',
-      }),
-    ).toBe(true);
-    expect(
-      isUnsupportedNamedSolutionConfig({
-        ...input({ configPath: '/workspace/tsconfig.build.json' }),
-        rootDir: '/workspace',
-      }),
     ).toBe(false);
   });
 });

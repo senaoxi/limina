@@ -28,6 +28,7 @@ export interface ConsumerFixture {
 
 interface AstroConsumerToolchain {
   checkVersion: string;
+  overrides?: Record<string, string>;
   typeScriptVersion: string;
 }
 
@@ -77,7 +78,7 @@ const EXPECTED_PEER_RANGES = {
   'svelte-check': '>=4.0.0 <5.0.0',
   tsx: '^4.9.0',
   typescript: '>=5.4.0 <5.10.0 || >=6.0.0 <6.1.0',
-  'vue-tsc': '>=2.2.0 <=2.2.12 || >=3.2.0 <=3.2.4',
+  'vue-tsc': '^2.2.0 || ^3.2.0',
 } as const;
 const CHECKER_INTERNAL_PACKAGES = [
   '@volar/typescript',
@@ -452,7 +453,10 @@ async function createConsumerPackageManagerSettings(): Promise<string[]> {
 async function writeConsumerFiles(
   fixtureDirectory: string,
   configFileName: string,
-  options: { astroSemanticFixture: boolean },
+  options: {
+    astroOverrides?: Record<string, string>;
+    astroSemanticFixture: boolean;
+  },
 ): Promise<void> {
   const pnpmVersionResult = await runPnpm(['--version'], {
     cwd: fixtureDirectory,
@@ -473,18 +477,24 @@ async function writeConsumerFiles(
     'utf8',
   );
 
+  const astroOverrides = options.astroSemanticFixture
+    ? (options.astroOverrides ??
+      readAstroTestToolchain(astroTestRequire).overrides)
+    : {};
+  const overrideEntries = Object.entries(astroOverrides);
+
   await writeFile(
     path.join(fixtureDirectory, 'pnpm-workspace.yaml'),
     [
       'packages:',
       '  - app',
       ...(await createConsumerPackageManagerSettings()),
-      ...(options.astroSemanticFixture
+      ...(overrideEntries.length > 0
         ? [
             'overrides:',
-            ...Object.entries(
-              readAstroTestToolchain(astroTestRequire).overrides,
-            ).map(([selector, version]) => `  '${selector}': ${version}`),
+            ...overrideEntries.map(
+              ([selector, version]) => `  '${selector}': ${version}`,
+            ),
           ]
         : []),
       '',
@@ -652,6 +662,7 @@ export async function createConsumerFixture(options: {
       recursive: true,
     });
     await writeConsumerFiles(fixtureDirectory, configFileName, {
+      astroOverrides: options.astroToolchain?.overrides,
       astroSemanticFixture: options.astroSemanticFixture === true,
     });
     if (options.sourceText !== undefined) {

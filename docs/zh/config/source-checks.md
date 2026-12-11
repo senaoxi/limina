@@ -8,11 +8,12 @@
 
 空的导入授权集合写作 `importAuthority: { allow: {} }`。
 
-| 字段                                       | 用途                                   | 未配置时                   |
-| ------------------------------------------ | -------------------------------------- | -------------------------- |
-| `source.importAuthority`                   | 为指定源码授予使用治理根依赖声明的权限 | 裸包依赖须由源码所属包声明 |
-| `source.forbidCrossPackageRelativeImports` | 限制普通相对导入跨包                   | `false`                    |
-| `source.knip`                              | 检查未使用工作区依赖和未使用源码模块   | 关闭；启用后须安装 `knip`  |
+| 字段                                       | 用途                                     | 未配置时                                 |
+| ------------------------------------------ | ---------------------------------------- | ---------------------------------------- |
+| `source.importAuthority`                   | 为指定源码授予使用治理根依赖声明的权限   | 裸包依赖须由源码所属包声明               |
+| `source.runtimeModules`                    | 配置豁免裸包依赖授权检查的运行时环境模块 | Node.js 内置模块与未解析的运行时协议模块 |
+| `source.forbidCrossPackageRelativeImports` | 限制普通相对导入跨包                     | `false`                                  |
+| `source.knip`                              | 检查未使用工作区依赖和未使用源码模块     | 关闭；启用后须安装 `knip`                |
 
 这些字段不选择全局源码集合。文件范围由 [`scope.source`](./source-boundary.md) 决定。
 
@@ -42,7 +43,7 @@ Limina 不定义运行环境如何处理这些查询参数。环境声明也不�
 
 默认情况下，源码所属包的 `package.json` 必须在 `dependencies`、`devDependencies`、`peerDependencies` 或 `optionalDependencies` 中声明所导入的包。你可以按源码所属包添加授权，让指定范围使用治理根目录 `package.json` 中的依赖声明。根清单本身仍必须声明该依赖。
 
-这里的“源码导入”包括 Limina 能收集到的静态导入、类型导入、再导出、字面量动态导入及受支持的 CommonJS 调用。`Node` 内置模块、虚拟模块、`URL` / `data` / `file` 说明符和注释中的说明符不按普通裸包依赖处理。
+这里的“源码导入”包括 Limina 能收集到的静态导入、类型导入、再导出、字面量动态导入及受支持的 CommonJS 调用。虚拟模块、`URL` / `data` / `file` 说明符、注释中的说明符，以及命中 [`source.runtimeModules`](#runtimemodules) 的模块不按普通裸包依赖处理。
 
 例如，`packages/create-app` 是工作区成员，包名为 `@example/create-app`。它的 `templates/react` 中有需要检查的模板源码。`react` 和 `react-dom` 已声明在工作区根目录的 `package.json` 中，但没有声明在这个包自己的清单中。可以在工作区根目录的 Limina 配置中授予这些模板使用根依赖声明的权限。已有配置时，请将 `importAuthority` 合并到 `source` 中：
 
@@ -85,6 +86,52 @@ interface SourceImportAuthorityWorkspaceRootGrant {
 `workspaceRootDependencies` 不是直接导入允许清单。当源码所属包和 `include` 范围都匹配时，它说明哪些包名可以使用工作区根目录清单中的依赖声明。Limina 仍然要求根清单实际声明这个包。如果源码所属包和根目录之间的工作区包清单也声明了同一个包，根目录授权不会绕过这个中间清单。
 
 用于源码归属方运行时的导入，优先在该归属方自己的清单中声明依赖。
+
+## `runtimeModules`
+
+- **类型：** `string[]`
+- **默认值：** 省略（使用默认运行时环境模块集合）
+
+`source.runtimeModules` 用于声明由宿主运行时提供的环境模块，在 `source:check` 中直接豁免裸包 `package.json` 依赖授权检查。命中的导入会直接放行，不要求包清单中声明对应的运行时依赖或 `@types/*` 类型包。
+
+省略 `source.runtimeModules` 时使用默认集合；显式配置数组会替换默认集合。若要保留默认集合并追加自定义模块，可在数组中写入 `'...'`（最多出现一次）；写为 `runtimeModules: []` 则关闭默认的运行时环境模块豁免。
+
+::: details 默认 `runtimeModules` 集合
+
+- **Node.js 内置模块：** 当前运行 Limina 的 Node.js 进程中 `node:module` 的 `isBuiltin()` 认定的内置模块说明符（例如 `node:fs`、`fs`、`node:fs/promises`，以及仅带前缀生效的 `node:test`，裸写 `test` 不会命中）。
+- **未解析的运行时协议模块：** 匹配 `/^[a-zA-Z][a-zA-Z0-9+.-]*:/` 且模块解析未得到物理文件的说明符（例如 `cloudflare:workers`、`bun:sqlite`）。
+
+:::
+
+例如，在 VS Code 插件工作区中保留默认运行时模块，同时放行宿主注入的 `vscode` 模块：
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    runtimeModules: ['...', 'vscode'],
+  },
+});
+```
+
+如果希望替换默认集合，仅允许带 `node:` 前缀的内置模块（从而拒绝裸写 `fs` 以及其他协议模块）：
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    runtimeModules: ['node:*'],
+  },
+});
+```
+
+数组元素必须是非空的正向裸包或协议模块说明符字符串（或 `'...'`）。通配模式匹配完整导入说明符，且 `*` 可以跨 `/` 匹配，因此 `node:*` 同时匹配 `node:fs` 和 `node:fs/promises`；精确字符串如 `'vscode'` 只匹配 `'vscode'`（需要同时匹配子路径时可写 `'vscode/**'`）。反向模式（`!` 开头）、相对或绝对路径、`#imports`、`URL` / `data` / `file` 说明符、重复的 `'...'`，以及全通配模式（如 `'*'` 或 `'**/*'`）都会在配置加载阶段报错。
+
+自定义 `runtimeModules` 规则仅在模块未解析到物理文件，或解析到独立类型包提供的声明文件（例如 `node_modules/@types/vscode/index.d.ts`）时生效。它不会绕过治理区域边界、工作区包依赖，或 `node_modules` 中真实安装的运行时三方包（例如未在清单中声明却自带 `.d.ts` 的 `zod`）。
+
+打包器与框架虚拟模块（`virtual:*`、`\0*`、`astro:*`、`$app/*`、`$env/*`、`$service-worker`）、`URL` / `data` / `file` 说明符以及注释中的说明符，独立于 `source.runtimeModules` 保持豁免。`source.runtimeModules` 不影响 TypeScript 项目引用推导、[`graph.rules`](./graph-rules.md) 的依赖禁止规则（例如禁止前端项目引入 `node:*`）、[`package.entries[].boundary`](./package-checks.md)，也不替代类型检查器诊断。
 
 ## 相对导入
 

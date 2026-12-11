@@ -28,6 +28,10 @@ concurrency:
   group: ${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:') && format('CI-release-{0}', github.run_id) || github.event_name == 'pull_request' && format('CI-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && (github.run_attempt > 1 && format('CI-retry-{0}', github.sha) || 'CI-push-main') || github.event_name == 'schedule' && 'CI-schedule-main' || format('CI-dispatch-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.run_attempt == 1 && !startsWith(github.event.head_commit.message, 'release:')) }}
 jobs:
+  preview-packages:
+    uses: ./.github/workflows/preview-packages.yml
+    permissions:
+      contents: read
   plan:
     name: Plan
     runs-on: ubuntu-latest
@@ -431,7 +435,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.native_other == 'true' || needs.plan.outputs.mode == '') }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.native_matrix || '{"include":[{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-latest"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-latest"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.native_matrix || '{"include":[{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-latest"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
     env:
       CI_JOB: native-build
       CI_TUPLE: ${{ matrix.key }}
@@ -804,7 +808,7 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.smoke_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-latest"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.smoke_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
   windows-behavior:
     name: ${{ format('CI windows-behavior / {0} / {1}', matrix.key, 'all') }}
     runs-on: ${{ matrix.os }}
@@ -1090,6 +1094,7 @@ jobs:
     timeout-minutes: 10
     if: ${{ always() }}
     needs:
+      - preview-packages
       - plan
       - evals-offline
       - repository-gates

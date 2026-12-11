@@ -1,4 +1,6 @@
+import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { readFileSync } from 'node:fs';
+import { isExecutionComplete } from '../../core/build-graph/candidate-completeness-seal';
 import { assertExecutionLibraryProjections } from '../../core/build-graph/library-projection';
 import { withMaterializedPlanReadLease } from '../../core/build-graph/materialization-read-lease';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
@@ -152,9 +154,41 @@ export class ExecutionAdmission {
     refusal: Refusal | undefined;
   }> {
     const closure = await this.#currentInputs(target, shouldRefresh);
+    const governance = this.#govern(closure.governed);
+    const graph = this.graph;
+    if (governance === undefined && workflowMode() === 'active') {
+      const snapshot = this.preflight.run.snapshotToken;
+      let refusal: Refusal | undefined;
+      const isVerified = await isExecutionComplete(
+        graph,
+        closure,
+        target,
+        () => {
+          refusal = executionCompilationDiagnostics(graph, closure, target);
+        },
+      );
+      if (graph !== this.graph || snapshot !== this.preflight.run.snapshotToken)
+        throw new Error(
+          'Execution graph changed during compilation verification.',
+        );
+      if (isVerified) return { closure, refusal };
+      return {
+        closure,
+        refusal:
+          executionCompilationDiagnostics(graph, closure, target) ??
+          inputRefusal(
+            'Compilation evidence is incomplete for the selected scope.',
+          ),
+      };
+    }
     const refusal =
-      this.#govern(closure.governed) ??
-      executionCompilationDiagnostics(this.graph, closure, target);
+      governance ?? executionCompilationDiagnostics(graph, closure, target);
+    if (workflowMode() === 'shadow') {
+      const isMatch =
+        refusal !== undefined ||
+        (await isExecutionComplete(graph, closure, target));
+      shadowComparison('execution-seal', isMatch);
+    }
     return { closure, refusal };
   }
 

@@ -5,7 +5,8 @@ VARIABLES scenario, phase, role, pending, seen, frozen, family, contexts, owner,
 vars == <<scenario,phase,role,pending,seen,frozen,family,contexts,owner,solution,boundaryReady>>
 Cases == {"native","promote","ambiguous","shared","unique","pinned"} \cup
          (IF Expanded THEN {"empty","other-native","mixed-native-component","inherited-only",
-                            "role-failed","vue-failed","astro-companion","svelte-companion"} ELSE {})
+                            "role-failed","vue-failed","astro-companion","svelte-companion",
+                            "missing-source-receipt","mixed-promoted-solution"} ELSE {})
 DirectIntents == CASE scenario \in {"ambiguous","pinned"} -> {"vue","svelte"}
                       [] scenario \in {"unique","vue-failed"} -> {"vue"}
                       [] scenario="astro-companion" -> {"astro"}
@@ -51,31 +52,41 @@ PrepareSource ==
                                    {SourceContext(frozen), CompanionContext("typescript")}
                                 [] OTHER -> ExpectedContexts(frozen))
   /\ UNCHANGED <<scenario,role,pending,seen,frozen,family,owner,solution,boundaryReady>>
+\* The active workflow requires the issued source work before it can color
+\* a source or publish a valid empty solution.
+CheckSourceSeal ==
+  /\ phase \in {"prepared","empty-solution"}
+  /\ phase'=IF scenario="missing-source-receipt" /\ Fault#"skip-source-seal"
+            THEN "ownership-refused" ELSE "source-sealed"
+  /\ UNCHANGED <<scenario,role,pending,seen,frozen,family,contexts,owner,solution,boundaryReady>>
 \* Trusted equal-color declaration component. Equality is on exact checker names.
 ComponentPins == CASE scenario="mixed-native-component" -> {"tsc","tsgo"}
                    [] scenario="other-native" -> {"tsgo"} [] scenario \in {"promote","unique"} -> {"vue-tsc"}
                    [] scenario \in {"pinned","svelte-companion"} -> {"svelte-check"}
-                   [] scenario="astro-companion" -> {"astro"}
+                   [] scenario \in {"astro-companion","mixed-promoted-solution"} -> {"astro"}
                    [] OTHER -> {"tsc"}
 FamilyOf(c) == CASE c="vue-tsc" -> "vue" [] c="svelte-check" -> "svelte" [] c="astro" -> "astro" [] OTHER -> "typescript"
 Select ==
-  /\ phase="prepared"
+  /\ phase="source-sealed" /\ role="source"
   /\ owner'=CHOOSE c \in ComponentPins : TRUE
   /\ family'=IF Fault="rewrite" /\ owner'="vue-tsc" THEN "vue" ELSE family
   /\ phase'=(IF Cardinality(IF Fault="family-color" THEN {FamilyOf(c) : c \in ComponentPins} ELSE ComponentPins)>1
               THEN "rejected" ELSE "final") /\ UNCHANGED <<scenario,role,pending,seen,frozen,contexts,solution,boundaryReady>>
 \* The ownership promise can return before any generated graph is requested.
 ReturnOwnership ==
-  /\ phase \in {"final","empty-solution"}
+  /\ (phase="final" \/ (phase="source-sealed" /\ role="solution"))
   /\ phase'="ownership-ready" /\ boundaryReady'=(Fault # "skip-boundary")
   /\ UNCHANGED <<scenario,role,pending,seen,frozen,family,contexts,owner,solution>>
 Manifest ==
   /\ phase="ownership-ready"
-  /\ LET checkers == CASE scenario="shared" -> {owner,"vue-tsc"} [] role="solution" -> {} [] OTHER -> {owner}
+  /\ LET checkers == CASE scenario="shared" -> {owner,"vue-tsc"}
+                      [] scenario="mixed-promoted-solution" -> {owner,"tsc"}
+                      [] role="solution" -> {} [] OTHER -> {owner}
      IN solution'=IF Fault="single-root" /\ Cardinality(checkers)>1 THEN {owner} ELSE checkers
   /\ phase'="published" /\ UNCHANGED <<scenario,role,pending,seen,frozen,family,contexts,owner,boundaryReady>>
-Finish == /\ phase \in {"ownership-ready","published","rejected","unavailable"} /\ UNCHANGED vars
-Next == ResolveRole \/ (\E f \in ConfigIntents : Observe(f)) \/ Freeze \/ PrepareSource \/ Select \/ ReturnOwnership \/ Manifest \/ Finish
+Finish == /\ phase \in {"ownership-ready","published","rejected","unavailable","ownership-refused"} /\ UNCHANGED vars
+Next == ResolveRole \/ (\E f \in ConfigIntents : Observe(f)) \/ Freeze \/ PrepareSource
+        \/ CheckSourceSeal \/ Select \/ ReturnOwnership \/ Manifest \/ Finish
 Spec == Init /\ [][Next]_vars
 BoundaryOnReturn == phase \in {"ownership-ready","published"} => boundaryReady
 FrozenAuthority == phase \notin {"ownership-ready","published"} \/ family=frozen
@@ -85,11 +96,14 @@ ConfigAuthority == frozen="none" \/ frozen=(CASE scenario \in {"pinned","svelte-
 RoleAccounted == phase="discover" \/ (CASE scenario="empty" -> role="solution"
                                          [] scenario="role-failed" -> role="failed" /\ phase="unavailable"
                                          [] OTHER -> role="source")
-LockedContexts == phase \notin {"prepared","final","ownership-ready","published","rejected"} \/
+LockedContexts == phase \notin {"prepared","source-sealed","final","ownership-ready","published","rejected"} \/
                   (IF role="solution" THEN contexts={} ELSE contexts=ExpectedContexts(frozen))
 FailedScope == phase # "unavailable" \/ (contexts={} /\ owner="none" /\ solution={})
 ExactComponent == phase # "published" \/ scenario # "mixed-native-component"
 SourceOwner == phase # "published" \/ role="solution" \/ owner \in {"tsc","tsgo","vue-tsc","astro","svelte-check"}
-SolutionConsumers == phase # "published" \/ (CASE scenario="shared" -> solution={"tsc","vue-tsc"} [] role="solution" -> solution={} [] OTHER -> solution={owner})
+SolutionConsumers == phase # "published" \/ (CASE scenario="shared" -> solution={"tsc","vue-tsc"}
+                                              [] scenario="mixed-promoted-solution" -> solution={"tsc","astro"}
+                                              [] role="solution" -> solution={} [] OTHER -> solution={owner})
 LegalCases == phase # "rejected" \/ scenario="mixed-native-component"
+CurrentSourceSeal == phase \in {"final","ownership-ready","published"} => scenario#"missing-source-receipt"
 ====
