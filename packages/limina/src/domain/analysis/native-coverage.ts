@@ -7,7 +7,11 @@ import {
   coverageCandidates,
   hasVerifiedIdentity,
 } from './native-coverage-members';
-import { freezeNativeData } from './native-evidence-freeze';
+import {
+  freezeNativeData,
+  freezeOwnedNativeData,
+  isPublishedNativeData,
+} from './native-evidence-freeze';
 
 export interface NativeFileIdentity {
   readonly lexicalPath: string;
@@ -121,11 +125,11 @@ export function deriveNativeCoverage(
       });
     }
   }
-  return freezeNativeData({
+  return freezeOwnedNativeData({
     universeId: universe.id,
     indexRevision: universe.revision,
     inputVersion,
-    target,
+    target: isPublishedNativeData(target) ? target : freezeNativeData(target),
     members,
     completeness: gaps.length === 0 ? 'complete' : 'incomplete',
     gaps,

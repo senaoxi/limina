@@ -18,6 +18,10 @@ import {
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
 import { nativeContextInputs } from '../core/typescript-semantic/native-context-inputs';
+import {
+  nativeFingerprint,
+  withNativeFingerprintRecords,
+} from '../core/typescript-semantic/native-file-identity';
 import { observeNativeHostInputs } from '../core/typescript-semantic/native-host-inputs';
 import { NativeIdentityObservations } from '../core/typescript-semantic/native-identity-observations';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
@@ -494,4 +498,46 @@ it('reuses the stamped TypeScript implementation across uncached contexts withou
       run.scope.assertStable(undefined, replay),
     ).resolves.toBeUndefined();
   }
+});
+
+it('matches nativeFingerprint across key orders, numeric-index keys, toJSON, and frozen canonical trees', () => {
+  const sorted = Object.freeze({
+    a: 1,
+    b: Object.freeze({ expectedVersion: 'v1', inputId: 'id-1' }),
+    c: Object.freeze([
+      null,
+      true,
+      'text',
+      Object.freeze({ alpha: 1, beta: 2 }),
+    ]),
+  });
+  const unsorted = {
+    c: [null, true, 'text', { beta: 2, alpha: 1 }],
+    b: { inputId: 'id-1', expectedVersion: 'v1' },
+    a: 1,
+  };
+  const withUndefined = { ...sorted, extra: undefined };
+  const numericSorted = { '10': 'ten', '2': 'two' };
+  const numericUnsorted = { '2': 'two', '10': 'ten' };
+  const customToJson = {
+    b: 1,
+    a: { toJSON: () => ({ z: 1, a: 2 }) },
+  };
+  const customToJsonCanonical = {
+    a: { a: 2, z: 1 },
+    b: 1,
+  };
+
+  withNativeFingerprintRecords(() => {
+    const first = nativeFingerprint(sorted);
+    expect(nativeFingerprint(sorted)).toBe(first);
+    expect(nativeFingerprint(unsorted)).toBe(first);
+    expect(nativeFingerprint(withUndefined)).toBe(first);
+    expect(nativeFingerprint(numericSorted)).toBe(
+      nativeFingerprint(numericUnsorted),
+    );
+    expect(nativeFingerprint(customToJson)).toBe(
+      nativeFingerprint(customToJsonCanonical),
+    );
+  });
 });

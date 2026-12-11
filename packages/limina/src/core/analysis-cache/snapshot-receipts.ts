@@ -8,8 +8,8 @@ import { shareValidatedDependency } from './dependency-schema';
 import { isDecodedRecord, ownDecodedRecord } from './record-table';
 
 const dependency = z.object({
-  inputId: z.string(),
   expectedVersion: z.string(),
+  inputId: z.string(),
 });
 const listIndex = z.number().int().nonnegative();
 const receiptBlock = z.array(listIndex).max(128);

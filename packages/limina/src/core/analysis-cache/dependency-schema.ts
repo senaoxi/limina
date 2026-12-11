@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { InputDependency } from './contracts';
 
 const shared = new WeakSet<object>();
-const shape = z.object({ inputId: z.string(), expectedVersion: z.string() });
+const shape = z.object({ expectedVersion: z.string(), inputId: z.string() });
 
 export function isSharedValidatedDependency(
   value: unknown,
@@ -22,8 +22,8 @@ export function shareValidatedDependency(
     shape.parse(value);
   }
   const parsed = Object.freeze({
-    inputId: value.inputId,
     expectedVersion: value.expectedVersion,
+    inputId: value.inputId,
   });
   shared.add(parsed);
   return parsed;

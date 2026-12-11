@@ -264,7 +264,7 @@ export class AnalysisInputs {
           ? versions
           : undefined;
     if (prior !== undefined) return prior;
-    const value = Object.freeze({ inputId, expectedVersion });
+    const value = Object.freeze({ expectedVersion, inputId });
     if (versions instanceof Map) versions.set(expectedVersion, value);
     else
       this.#dependencies.set(
