@@ -60,7 +60,7 @@ docs 隐私审查从远程 main `8f8892f6a491adc2933bee1e438d19d166ad064b` 开�
 
 冻结计划逐项列出必需 Job、原生 tuple、shard 和 Step。Repository Gates 在 Linux 22 Bootstrap 私有工具后只执行一次 gates/format/lint，其 Bootstrap Artifact 供 Linux 22 Native Build 使用；其他原生 tuple 独立 Bootstrap。每个 Validation 环境分别运行根 Checker、产物检查、Migrate Unit、Tooling 和两套 Integration；显式检查取消状态、Setup 和 Artifact 前置条件，单个领域失败不阻断其他独立 Step。消费者等待 Native Matrix 完成后只准入自己的 producer，不以其他 tuple 的聚合成功为条件。精确相同的 OS/Node tuple 去重。Core 只有在规定的所有原生构建、Checker 和产物检查成功后才能推进。
 
-冻结计划与 Workflow 回退矩阵都为两个 macOS Node 版本使用 `macos-15` Arm64。在[这次 main push 运行](https://github.com/senaoxi/limina/actions/runs/48807667657/job/150063134230)中，`macos-latest` 未向 Node 22 构建分配托管 runner，导致 Validation 和 Limina Unit 无法取得必需制品。同轮使用 `macos-15` 的 Node 24 构建成功。固定镜像后仍覆盖两个 Node 版本和 Node 22 的两个单测分片，并按精确 tuple 核对制品。
+冻结计划与 Workflow 回退矩阵都为 Node 22 的原生构建、Validation 和两个单测分片使用 `macos-15-intel`。Node 24 的原生构建与冒烟测试使用 `macos-15` Arm64。Node 22 的构建迁到 `macos-15` 后，仍有一个单测分片[未获分配 Arm64 托管 runner](https://github.com/senaoxi/limina/actions/runs/48818403608/job/150105639383)。每个 producer 和它的消费者必须使用相同架构，才能恢复制品。
 
 Migrate Unit 步骤使用 Vitest 的 `--silent=passed-only`，防止通过的负向用例将预期诊断输出给 `setup-node` 的问题匹配器并生成 TypeScript 错误标注。失败用例仍输出控制台诊断，步骤仍发布 JUnit 结果。
 
