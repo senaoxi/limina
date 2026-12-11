@@ -16,7 +16,7 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import parsePosix from 'shell-quote/parse.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -2437,6 +2437,48 @@ describe('limina CLI', () => {
       },
     );
   }, 40_000);
+
+  it('keeps help and stored issue queries available when the compiler cannot load', async () => {
+    await withIssueCliFixture(async ({ rootDir }) => {
+      const hook = path.join(rootDir, 'unavailable-compiler.mjs');
+      await writeFile(
+        hook,
+        `import { registerHooks } from 'node:module';
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'typescript') throw new Error('compiler unavailable');
+    return nextResolve(specifier, context);
+  },
+});`,
+      );
+      const run = (...arguments_: string[]) =>
+        runCli({
+          args: arguments_,
+          cwd: rootDir,
+          env: { NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` },
+        });
+      expect((await run('graph', '--help')).stdout).toContain('Usage:');
+      await writeText(
+        path.join(rootDir, '.limina/check/last-run.json'),
+        stringifyConfig({
+          command: 'limina check',
+          createdAt: '2026-06-21T00:00:00.000Z',
+          issues: [],
+          status: 'completed',
+          version: CHECK_ISSUE_SNAPSHOT_VERSION,
+        }),
+      );
+      const query = await run('check', '--issues', '--format', 'json');
+      expect(JSON.parse(query.stdout)).toMatchObject({
+        command: 'limina check',
+        createdAt: '2026-06-21T00:00:00.000Z',
+        issues: [],
+      });
+      await expect(run('check')).rejects.toMatchObject({
+        stderr: expect.stringContaining('compiler unavailable'),
+      });
+    });
+  });
 
   it('reports missing and invalid check issue inventory requests', async () => {
     await withIssueCliFixture(async ({ cliPath, rootDir }) => {

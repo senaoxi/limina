@@ -1,5 +1,4 @@
 import { planCapabilitySubscriptions } from '#core';
-import type { cac } from 'cac';
 import { currentProfile } from '../../application/analysis/observability';
 import {
   type LiminaCheckIssue,
@@ -14,8 +13,6 @@ import { createCliFlow } from '../flow';
 import { createSourceIssueReportOptions } from '../parse';
 import { isRunStandaloneIssueFlow } from '../standalone';
 import type { SourceFlags } from '../types';
-
-type LiminaCli = ReturnType<typeof cac>;
 
 function assertSourceAction(action: string): void {
   if (action === 'check') return;
@@ -85,7 +82,7 @@ async function isExecuteSourceCheck(options: {
   return isPassed;
 }
 
-async function runSourceAction(
+export async function runSourceAction(
   action: string,
   flags: SourceFlags,
 ): Promise<void> {
@@ -101,15 +98,4 @@ async function runSourceAction(
     },
   });
   if (!isPassed) process.exitCode = 1;
-}
-
-export function registerSourceCommand(cli: LiminaCli): void {
-  cli
-    .command('source <action>', 'Check source package boundaries')
-    .option('-p, --package <name>', 'Filter source issue details by package')
-    .option('--verbose', 'Show full source issue details')
-    .option('--rule <code>', 'Filter source issue details by stable rule code')
-    .option('--file <path>', 'Filter source issue details by exact file path')
-    .option('--scope <glob>', 'Filter source issue details by path scope')
-    .action(runSourceAction);
 }

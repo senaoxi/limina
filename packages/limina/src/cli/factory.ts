@@ -1,12 +1,16 @@
 import { cac } from 'cac';
-import { registerBuildCommand } from './register/build';
+import type * as CliActions from './actions';
 import { registerCheckCommand } from './register/check';
-import { registerCheckerCommand } from './register/checker';
-import { registerGraphCommand } from './register/graph';
-import { registerPackageCommands } from './register/package';
-import { registerProofCommand } from './register/proof';
 import { registerSetupCommands } from './register/setup';
-import { registerSourceCommand } from './register/source';
+
+function lazyAction<Inputs extends unknown[]>(
+  select: (actions: typeof CliActions) => (...inputs: Inputs) => Promise<void>,
+): (...inputs: Inputs) => Promise<void> {
+  return async (...inputs) => {
+    const action = select(await import('./actions'));
+    await action(...inputs);
+  };
+}
 
 export function createLiminaCli(): ReturnType<typeof cac> {
   const cli = cac('limina');
@@ -21,11 +25,56 @@ export function createLiminaCli(): ReturnType<typeof cac> {
   cli.help();
   registerSetupCommands(cli);
   registerCheckCommand(cli);
-  registerGraphCommand(cli);
-  registerProofCommand(cli);
-  registerSourceCommand(cli);
-  registerBuildCommand(cli);
-  registerCheckerCommand(cli);
-  registerPackageCommands(cli);
+  cli
+    .command(
+      'graph <action>',
+      'Prepare, check, or export TypeScript graph architecture',
+    )
+    .option('--view <view>', 'Dependency graph view: all, source, or artifact')
+    .option('--output <path>', 'Write graph export JSON to this file')
+    .option('--verbose', 'Show full graph check issue details')
+    .action(lazyAction((actions) => actions.runGraphAction));
+  cli
+    .command('proof <action>', 'Check root typecheck coverage proof')
+    .option('--verbose', 'Show full proof check issue details')
+    .action(lazyAction((actions) => actions.runProofAction));
+  cli
+    .command('source <action>', 'Check source package boundaries')
+    .option('-p, --package <name>', 'Filter source issue details by package')
+    .option('--verbose', 'Show full source issue details')
+    .option('--rule <code>', 'Filter source issue details by stable rule code')
+    .option('--file <path>', 'Filter source issue details by exact file path')
+    .option('--scope <glob>', 'Filter source issue details by path scope')
+    .action(lazyAction((actions) => actions.runSourceAction));
+  cli
+    .command('build <config>', 'Build user-facing artifacts')
+    .option('--preset <preset>', 'Build checker preset: tsc, vue-tsc, or tsgo')
+    .option('--raw', 'Run the selected checker directly against the config')
+    .option('-w, --watch', 'Watch input files and rebuild on changes')
+    .option('--verbose', 'Show full build issue details')
+    .allowUnknownOptions()
+    .action(lazyAction((actions) => actions.runBuildAction));
+  cli
+    .command(
+      'checker <action> [config]',
+      'Run checker build or typecheck entries',
+    )
+    .option('--preset <preset>', 'Build checker preset: tsc, vue-tsc, or tsgo')
+    .option('-w, --watch', 'Watch input files and rebuild on changes')
+    .option('--verbose', 'Show full checker issue details')
+    .allowUnknownOptions()
+    .action(lazyAction((actions) => actions.runCheckerAction));
+  cli
+    .command('package <action>', 'Check configured published package outputs')
+    .option('-p, --package <name>', 'Run one package check entry')
+    .option('--tool <tool>', 'Run one package check tool')
+    .option('--attw-profile <profile>', 'Override the configured ATTW profile')
+    .option('--verbose', 'Show full package check issue details')
+    .action(lazyAction((actions) => actions.runPackageAction));
+  cli
+    .command('release <action>', 'Check package release readiness')
+    .option('-p, --package <name>', 'Run one release check package entry')
+    .option('--verbose', 'Show full release check issue details')
+    .action(lazyAction((actions) => actions.runReleaseAction));
   return cli;
 }

@@ -1,5 +1,4 @@
 import { planCapabilitySubscriptions } from '#core';
-import type { cac } from 'cac';
 import type { LiminaCheckIssue } from '../../check-reporting/snapshot';
 import { runCheckerBuild, runCheckerTypecheck } from '../../commands/typecheck';
 import { LiminaPreflightManager } from '../../preflight';
@@ -13,7 +12,6 @@ import {
 import { isRunStandaloneIssueFlow } from '../standalone';
 import type { CheckerFlags, RegisterStandaloneIssueSession } from '../types';
 
-type LiminaCli = ReturnType<typeof cac>;
 type CheckerAction = 'build' | 'typecheck';
 
 function parseCheckerAction(action: string): CheckerAction {
@@ -160,7 +158,7 @@ async function isExecuteCheckerTypecheck(options: {
   return result.passed;
 }
 
-async function runCheckerAction(
+export async function runCheckerAction(
   action: string,
   configPath: string | undefined,
   flags: CheckerFlags,
@@ -183,17 +181,4 @@ async function runCheckerAction(
     },
   });
   if (!isPassed) process.exitCode = 1;
-}
-
-export function registerCheckerCommand(cli: LiminaCli): void {
-  cli
-    .command(
-      'checker <action> [config]',
-      'Run checker build or typecheck entries',
-    )
-    .option('--preset <preset>', 'Build checker preset: tsc, vue-tsc, or tsgo')
-    .option('-w, --watch', 'Watch input files and rebuild on changes')
-    .option('--verbose', 'Show full checker issue details')
-    .allowUnknownOptions()
-    .action(runCheckerAction);
 }

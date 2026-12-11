@@ -3,7 +3,10 @@ import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'pathe';
-import { pathBinding } from '../core/analysis-cache/directory-fingerprint';
+import {
+  pathBinding,
+  PathBindingReplay,
+} from '../core/analysis-cache/directory-fingerprint';
 import { analysisHash } from '../core/analysis-cache/identity';
 import { findNearestPackageManifest } from '../utils/governance-manifest';
 
@@ -127,7 +130,9 @@ export class AnalysisToolObservation {
       throw new Error(
         'Analysis resolver selection changed. Run the command again.',
       );
-    for (const file of this.#files) this.#assertFile(file);
+    new PathBindingReplay().run(() => {
+      for (const file of this.#files) this.#assertFile(file);
+    });
   }
 }
 export function analysisToolIdentity(): unknown {

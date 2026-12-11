@@ -1,5 +1,4 @@
 import { planCapabilitySubscriptions } from '#core';
-import type { cac } from 'cac';
 import { currentProfile } from '../../application/analysis/observability';
 import type { LiminaCheckIssue } from '../../check-reporting/snapshot';
 import { runBuild } from '../../commands/typecheck';
@@ -13,8 +12,6 @@ import {
 } from '../parse';
 import { isRunStandaloneIssueFlow } from '../standalone';
 import type { BuildFlags } from '../types';
-
-type LiminaCli = ReturnType<typeof cac>;
 
 function assertRawPreset(flags: BuildFlags): void {
   if (flags.raw !== true || flags.preset !== undefined) return;
@@ -78,7 +75,7 @@ async function isExecuteBuild(options: {
   return result.passed;
 }
 
-async function runBuildAction(
+export async function runBuildAction(
   configPath: string,
   flags: BuildFlags,
 ): Promise<void> {
@@ -95,15 +92,4 @@ async function runBuildAction(
     },
   });
   if (!isPassed) process.exitCode = 1;
-}
-
-export function registerBuildCommand(cli: LiminaCli): void {
-  cli
-    .command('build <config>', 'Build user-facing artifacts')
-    .option('--preset <preset>', 'Build checker preset: tsc, vue-tsc, or tsgo')
-    .option('--raw', 'Run the selected checker directly against the config')
-    .option('-w, --watch', 'Watch input files and rebuild on changes')
-    .option('--verbose', 'Show full build issue details')
-    .allowUnknownOptions()
-    .action(runBuildAction);
 }
