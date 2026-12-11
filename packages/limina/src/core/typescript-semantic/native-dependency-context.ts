@@ -44,6 +44,8 @@ export interface NativeContextData {
   syntax: ReadonlyMap<string, FileDependencyFacts>;
 }
 
+const EMPTY_RECORDS: readonly ImportRecord[] = Object.freeze([]);
+
 /**
  * Compiler lifetime ends after collection. The consumer receives only owned
  * records and frozen evidence; this context cannot initialize a TypeChecker.
@@ -51,14 +53,14 @@ export interface NativeContextData {
 export class NativeDependencyContext
   implements TypeScriptSemanticDependencyContext
 {
-  readonly #records = new Map<string, ImportRecord[]>();
+  readonly #records = new Map<string, readonly ImportRecord[]>();
   readonly #facts: Map<string, NativeDependencyFact>;
   readonly #fileSpanFacts = new Map<
     string,
     Map<string, NativeDependencyFact>
   >();
   readonly #files: Set<string>;
-  readonly #typeEntries: DeclarationEntry[];
+  readonly #typeEntries: readonly DeclarationEntry[];
   readonly #syntax: ReadonlyMap<string, FileDependencyFacts>;
   readonly identity: string;
   readonly nativeEvidence: NativeEvidenceSnapshot;
@@ -94,11 +96,15 @@ export class NativeDependencyContext
   }
 
   #registerRecords(entries: NativeContextData['records']): void {
+    const grouped = new Map<string, ImportRecord[]>();
     for (const entry of entries) {
       const record = freezeOwnedImportRecord(entry.record);
-      const records = this.#records.get(record.filePath) ?? [];
+      const records = grouped.get(record.filePath) ?? [];
       records.push(record);
-      this.#records.set(record.filePath, records);
+      grouped.set(record.filePath, records);
+    }
+    for (const [filePath, records] of grouped) {
+      this.#records.set(filePath, Object.freeze(records));
     }
   }
 
@@ -128,6 +134,21 @@ export class NativeDependencyContext
     return index;
   }
 
+  #findFact(record: ImportRecord): NativeDependencyFact | undefined {
+    const exact = this.#facts.get(createImportRecordIdentity(record));
+    if (exact !== undefined) return exact;
+    const keys = nativeOccurrenceSpanKeys(record);
+    if (keys.length === 0) return undefined;
+    const index = this.#spanFactsForFile(
+      normalizeAbsolutePath(record.filePath),
+    );
+    for (const spanKey of keys) {
+      const matched = index?.get(spanKey);
+      if (matched !== undefined) return matched;
+    }
+    return undefined;
+  }
+
   getNativeFileRequests(file: string): readonly NativeFileRequest[] {
     return (this.#records.get(normalizeAbsolutePath(file)) ?? []).map(
       (record) => nativeFileRequest(record, this.#fact(record)),
@@ -136,8 +157,12 @@ export class NativeDependencyContext
 
   getImportRecords(file: string): readonly ImportRecord[] {
     return structuredClone(
-      this.#records.get(normalizeAbsolutePath(file)) ?? [],
+      this.#records.get(normalizeAbsolutePath(file)) ?? EMPTY_RECORDS,
     );
+  }
+
+  readImportRecords(file: string): readonly ImportRecord[] {
+    return this.#records.get(normalizeAbsolutePath(file)) ?? EMPTY_RECORDS;
   }
 
   getFileDependencyFacts(file: string): FileDependencyFacts | undefined {
@@ -148,33 +173,38 @@ export class NativeDependencyContext
     return structuredClone(this.#fact(record));
   }
 
+  readDependencyFact(record: ImportRecord): NativeDependencyFact {
+    return this.#fact(record);
+  }
+
   /**
    * Bounded cache capture shares the context's immutable occurrence data.
    */
   *getCapturedDependencyFacts(
     file: string,
   ): Iterable<readonly [ImportRecord, NativeDependencyFact]> {
-    const records = this.#records.get(normalizeAbsolutePath(file)) ?? [];
+    const records =
+      this.#records.get(normalizeAbsolutePath(file)) ?? EMPTY_RECORDS;
     for (const record of records) yield [record, this.#fact(record)];
   }
 
   findDependencyFact(record: ImportRecord): NativeDependencyFact | undefined {
-    const exact = this.#facts.get(createImportRecordIdentity(record));
-    if (exact !== undefined) return structuredClone(exact);
-    const keys = nativeOccurrenceSpanKeys(record);
-    if (keys.length === 0) return undefined;
-    const index = this.#spanFactsForFile(
-      normalizeAbsolutePath(record.filePath),
-    );
-    for (const spanKey of keys) {
-      const matched = index?.get(spanKey);
-      if (matched !== undefined) return structuredClone(matched);
-    }
-    return undefined;
+    const matched = this.#findFact(record);
+    return matched === undefined ? undefined : structuredClone(matched);
+  }
+
+  findReadonlyDependencyFact(
+    record: ImportRecord,
+  ): NativeDependencyFact | undefined {
+    return this.#findFact(record);
   }
 
   resolveImportRecord(record: ImportRecord): TypeScriptSemanticResolution {
     return structuredClone(this.#fact(record).resolution);
+  }
+
+  readImportResolution(record: ImportRecord): TypeScriptSemanticResolution {
+    return this.#fact(record).resolution;
   }
 
   getContributionFileNames(): readonly string[] {
@@ -187,6 +217,10 @@ export class NativeDependencyContext
 
   getTypeEnvironmentEntries(): readonly DeclarationEntry[] {
     return structuredClone(this.#typeEntries);
+  }
+
+  readTypeEnvironmentEntries(): readonly DeclarationEntry[] {
+    return this.#typeEntries;
   }
 
   dispose(): void {
@@ -231,7 +265,7 @@ function sourceSyntax(
 
 function typeEnvironmentEntries(
   snapshot: NativeEvidenceSnapshot,
-): DeclarationEntry[] {
+): readonly DeclarationEntry[] {
   const entries: DeclarationEntry[] = [];
   const requests = new Map(
     snapshot.requests.map((request) => [request.id, request]),
@@ -239,13 +273,15 @@ function typeEnvironmentEntries(
   for (const resolution of snapshot.resolutions) {
     const request = requests.get(resolution.requestId)!;
     if (!isEnvironmentEntry(request, resolution)) continue;
-    entries.push({
-      kind: 'type-environment',
-      name: request.specifier,
-      fileName: resolution.target!.lexicalPath,
-    });
+    entries.push(
+      Object.freeze({
+        kind: 'type-environment',
+        name: request.specifier,
+        fileName: resolution.target!.lexicalPath,
+      }),
+    );
   }
-  return entries;
+  return Object.freeze(entries);
 }
 
 function isEnvironmentEntry(

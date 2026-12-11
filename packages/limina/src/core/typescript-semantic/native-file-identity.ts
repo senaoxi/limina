@@ -13,6 +13,55 @@ import {
 } from '../analysis-cache/record-table';
 
 const fingerprints = new WeakMap<object, string>();
+const canonicalJsonTrees = new WeakSet<object>();
+const quotedKeyPrefixes = new Map<string, string>();
+const MAX_QUOTED_KEY_PREFIXES = 4096;
+
+function quotedKeyPrefix(key: string): string {
+  let prefix = quotedKeyPrefixes.get(key);
+  if (prefix === undefined) {
+    prefix = `${JSON.stringify(key)}:`;
+    if (quotedKeyPrefixes.size < MAX_QUOTED_KEY_PREFIXES)
+      quotedKeyPrefixes.set(key, prefix);
+  }
+  return prefix;
+}
+
+function isCanonicalJsonTree(value: unknown): boolean {
+  if (value === null || typeof value !== 'object')
+    return typeof value !== 'bigint';
+  if (canonicalJsonTrees.has(value)) return true;
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function')
+    return false;
+  let isDeepFrozen =
+    isImmutableFingerprintData(value) || Object.isFrozen(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (item === null || typeof item !== 'object') {
+        if (typeof item === 'bigint') return false;
+        continue;
+      }
+      if (!isCanonicalJsonTree(item)) return false;
+      if (isDeepFrozen && !canonicalJsonTrees.has(item)) isDeepFrozen = false;
+    }
+    if (isDeepFrozen) canonicalJsonTrees.add(value);
+    return true;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length > 1 && !hasSortedKeys(keys)) return false;
+  for (const key of keys) {
+    const item = record[key];
+    if (item === null || typeof item !== 'object') {
+      if (typeof item === 'bigint') return false;
+      continue;
+    }
+    if (!isCanonicalJsonTree(item)) return false;
+    if (isDeepFrozen && !canonicalJsonTrees.has(item)) isDeepFrozen = false;
+  }
+  if (isDeepFrozen) canonicalJsonTrees.add(value);
+  return true;
+}
 
 function isImmutableFingerprintData(value: unknown): value is object {
   return (
@@ -26,14 +75,14 @@ function isImmutableFingerprintData(value: unknown): value is object {
 
 interface FingerprintRecordScope {
   readonly digests: WeakMap<object, string>;
-  readonly canonical: WeakMap<object, unknown>;
+  readonly serialized: WeakMap<object, string>;
 }
 
 const recordScopes: FingerprintRecordScope[] = [];
 
 export function withNativeFingerprintRecords<T>(collect: () => T): T {
   if (recordScopes.length > 0) return collect();
-  recordScopes.push({ digests: new WeakMap(), canonical: new WeakMap() });
+  recordScopes.push({ digests: new WeakMap(), serialized: new WeakMap() });
   try {
     return collect();
   } finally {
@@ -71,16 +120,22 @@ export function nativeFingerprint(value: unknown): string {
     const scoped = scope.digests.get(value);
     if (scoped !== undefined) return scoped;
   }
-  const canonical = canonicalizeForJson(value, scope?.canonical);
-  const fingerprint = createHash('sha256')
-    .update(
-      canonical.isCanonical
-        ? JSON.stringify(canonical.value)
-        : JSON.stringify(value, canonicalFields),
-    )
-    .digest('hex');
+  let json: string;
+  let isDeepFrozen: boolean;
+  if (isObject && isCanonicalJsonTree(value)) {
+    json = JSON.stringify(value);
+    isDeepFrozen = canonicalJsonTrees.has(value);
+  } else {
+    const serialized = serializeCanonicalJson(value, scope?.serialized);
+    json =
+      serialized === undefined
+        ? JSON.stringify(value, canonicalFields)
+        : serialized.json;
+    isDeepFrozen = serialized?.isDeepFrozen === true;
+  }
+  const fingerprint = createHash('sha256').update(json).digest('hex');
   if (isImmutable) fingerprints.set(value, fingerprint);
-  else if (scope !== undefined && isObject && canonical.isDeepFrozen)
+  else if (scope !== undefined && isObject && isDeepFrozen)
     scope.digests.set(value, fingerprint);
   return fingerprint;
 }
@@ -120,106 +175,117 @@ function canonicalFields(_key: string, value: unknown): unknown {
   return ordered;
 }
 
-interface CanonicalPrepareResult {
-  readonly isCanonical: boolean;
+interface SerializedCanonicalResult {
   readonly isDeepFrozen: boolean;
-  readonly value: unknown;
+  readonly json: string;
 }
 
-const PRIMITIVE_RESULT = (value: unknown): CanonicalPrepareResult => ({
-  isCanonical: true,
-  isDeepFrozen: true,
-  value,
-});
+function serializePrimitiveJson(value: unknown): string | undefined {
+  switch (typeof value) {
+    case 'string': {
+      return JSON.stringify(value);
+    }
+    case 'number': {
+      return Number.isFinite(value) ? String(value) : 'null';
+    }
+    case 'boolean': {
+      return value ? 'true' : 'false';
+    }
+    default: {
+      return value === null ? 'null' : undefined;
+    }
+  }
+}
 
-function canonicalizeArray(
+function serializeCanonicalArray(
   items: readonly unknown[],
-  cache: WeakMap<object, unknown> | undefined,
-): CanonicalPrepareResult {
+  cache: WeakMap<object, string> | undefined,
+): SerializedCanonicalResult | undefined {
   const length = items.length;
   let isDeepFrozen = Object.isFrozen(items);
-  let copy: unknown[] | undefined;
+  if (length === 0) {
+    if (cache !== undefined && isDeepFrozen) cache.set(items, '[]');
+    return { isDeepFrozen, json: '[]' };
+  }
+  const parts: string[] = Array.from({ length });
   for (let index = 0; index < length; index += 1) {
     const item = items[index];
     if (item === null || typeof item !== 'object') {
-      if (copy !== undefined) copy[index] = item;
+      if (typeof item === 'bigint') return undefined;
+      parts[index] = serializePrimitiveJson(item) ?? 'null';
       continue;
     }
-    const child = canonicalizeForJson(item, cache);
-    if (!child.isCanonical) return child;
+    const child = serializeCanonicalJson(item, cache);
+    if (child === undefined) return undefined;
     if (!child.isDeepFrozen) isDeepFrozen = false;
-    if (child.value !== item) {
-      copy ??= items.slice();
-      copy[index] = child.value;
-    } else if (copy !== undefined) {
-      copy[index] = item;
-    }
+    parts[index] = child.json;
   }
-  const result = copy ?? items;
-  if (cache !== undefined && isDeepFrozen) cache.set(items, result);
-  return { isCanonical: true, isDeepFrozen, value: result };
+  const json = `[${parts.join(',')}]`;
+  if (cache !== undefined && isDeepFrozen) cache.set(items, json);
+  return { isDeepFrozen, json };
 }
 
-function copyRecordPrefix(
+function serializeCanonicalRecord(
   record: Record<string, unknown>,
-  keys: readonly string[],
-  stopKey: string,
-): Record<string, unknown> {
-  const copy: Record<string, unknown> = {};
-  for (const prior of keys) {
-    if (prior === stopKey) break;
-    copy[prior] = record[prior];
-  }
-  return copy;
-}
-
-function canonicalizeRecord(
-  record: Record<string, unknown>,
-  cache: WeakMap<object, unknown> | undefined,
-): CanonicalPrepareResult {
+  cache: WeakMap<object, string> | undefined,
+): SerializedCanonicalResult | undefined {
   const keys = Object.keys(record);
-  const isSorted = keys.length <= 1 || hasSortedKeys(keys);
-  if (!isSorted) keys.sort(compareCodeUnits);
+  const length = keys.length;
   let isDeepFrozen =
     isImmutableFingerprintData(record) || Object.isFrozen(record);
-  let copy: Record<string, unknown> | undefined = isSorted ? undefined : {};
+  if (length === 0) {
+    if (cache !== undefined && isDeepFrozen) cache.set(record, '{}');
+    return { isDeepFrozen, json: '{}' };
+  }
+  if (length === 2) {
+    if (keys[0]! > keys[1]!) {
+      const first = keys[0]!;
+      keys[0] = keys[1]!;
+      keys[1] = first;
+    }
+  } else if (length > 2 && !hasSortedKeys(keys)) {
+    keys.sort(compareCodeUnits);
+  }
+  const parts: string[] = [];
   for (const key of keys) {
     const item = record[key];
+    if (
+      item === undefined ||
+      typeof item === 'function' ||
+      typeof item === 'symbol'
+    )
+      continue;
     if (item === null || typeof item !== 'object') {
-      if (copy !== undefined) copy[key] = item;
+      if (typeof item === 'bigint') return undefined;
+      parts.push(`${quotedKeyPrefix(key)}${serializePrimitiveJson(item)}`);
       continue;
     }
-    const child = canonicalizeForJson(item, cache);
-    if (!child.isCanonical) return child;
+    const child = serializeCanonicalJson(item, cache);
+    if (child === undefined) return undefined;
     if (!child.isDeepFrozen) isDeepFrozen = false;
-    if (copy === undefined && child.value !== item) {
-      copy = copyRecordPrefix(record, keys, key);
-    }
-    if (copy !== undefined) copy[key] = child.value;
+    parts.push(`${quotedKeyPrefix(key)}${child.json}`);
   }
-  const result = copy ?? record;
-  if (cache !== undefined && isDeepFrozen) cache.set(record, result);
-  return { isCanonical: true, isDeepFrozen, value: result };
+  const json = `{${parts.join(',')}}`;
+  if (cache !== undefined && isDeepFrozen) cache.set(record, json);
+  return { isDeepFrozen, json };
 }
 
-function canonicalizeForJson(
+function serializeCanonicalJson(
   value: unknown,
-  cache: WeakMap<object, unknown> | undefined,
-): CanonicalPrepareResult {
-  if (value === null || typeof value !== 'object')
-    return PRIMITIVE_RESULT(value);
+  cache: WeakMap<object, string> | undefined,
+): SerializedCanonicalResult | undefined {
+  if (value === null || typeof value !== 'object') {
+    const json = serializePrimitiveJson(value);
+    return json === undefined ? undefined : { isDeepFrozen: true, json };
+  }
   const object = value as object;
   if (typeof (object as { toJSON?: unknown }).toJSON === 'function')
-    return { isCanonical: false, isDeepFrozen: false, value };
-  if (cache !== undefined && cache.has(object))
-    return {
-      isCanonical: true,
-      isDeepFrozen: true,
-      value: cache.get(object),
-    };
+    return undefined;
+  const cached = cache?.get(object);
+  if (cached !== undefined) return { isDeepFrozen: true, json: cached };
   return Array.isArray(object)
-    ? canonicalizeArray(object, cache)
-    : canonicalizeRecord(object as Record<string, unknown>, cache);
+    ? serializeCanonicalArray(object, cache)
+    : serializeCanonicalRecord(object as Record<string, unknown>, cache);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

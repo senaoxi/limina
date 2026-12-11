@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { nativeCollectionStatus } from '../../domain/analysis/native-collection';
 import type { NativeEvidenceContext } from '../../domain/analysis/native-context';
 import type {
@@ -103,6 +104,14 @@ function hasValidBoundedProof(
   );
 }
 
+function isSameNativeValue(left: unknown, right: unknown): boolean {
+  return (
+    left === right ||
+    isDeepStrictEqual(left, right) ||
+    nativeFingerprint(left) === nativeFingerprint(right)
+  );
+}
+
 function hasConsistentBoundedProof(
   record: NativeContextRecord,
   index: BoundedEvidenceIndex,
@@ -131,6 +140,7 @@ function hasConsistentBoundedProof(
       (request) =>
         request.consumerContextId === context.id &&
         (request.origin.context === context ||
+          isDeepStrictEqual(request.origin.context, context) ||
           nativeFingerprint(request.origin.context) ===
             (contextFingerprint ??= nativeFingerprint(context))),
     ) && hasBoundObligations(record, context, index)
@@ -232,12 +242,8 @@ function hasMatchingFactEvidence(
     resolution.target === null ? null : index.coverage(resolution.target);
   return (
     hasMatchingResolvedTarget(resolution, fact) &&
-    (request.origin === evidence.origin ||
-      nativeFingerprint(request.origin) ===
-        nativeFingerprint(evidence.origin)) &&
-    (evidence.coverage === expectedCoverage ||
-      nativeFingerprint(evidence.coverage) ===
-        nativeFingerprint(expectedCoverage)) &&
+    isSameNativeValue(request.origin, evidence.origin) &&
+    isSameNativeValue(evidence.coverage, expectedCoverage) &&
     hasMatchingObligation(index, evidence) &&
     hasProvenReferenceRequirement(fact)
   );
@@ -275,10 +281,7 @@ function hasMatchingObligation(
   evidence: NonNullable<NativeDependencyFact['nativeEvidence']>,
 ): boolean {
   const expected = index.obligations.get(evidence.requestId) ?? null;
-  return (
-    expected === evidence.obligation ||
-    nativeFingerprint(expected) === nativeFingerprint(evidence.obligation)
-  );
+  return isSameNativeValue(expected, evidence.obligation);
 }
 
 function hasBoundObligations(

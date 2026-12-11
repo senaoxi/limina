@@ -38,6 +38,7 @@ import { NativeDependencyContext } from '../core/typescript-semantic/native-depe
 import {
   nativeFingerprint,
   nativeSourceTextVersion,
+  withNativeFingerprintRecords,
 } from '../core/typescript-semantic/native-file-identity';
 import { NativeObservationAdapter } from '../core/typescript-semantic/native-observation-adapter';
 import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
@@ -322,6 +323,37 @@ it('keeps canonical proof identities across shared wrappers and mutable replacem
   expect(
     nativeFingerprint([{ ...reordered, a: ['first', 'second'] }]),
   ).not.toBe(expected);
+  const frozenChild = Object.freeze({ b: 2, a: -0 });
+  const complex = {
+    z: [undefined, NaN, Infinity, Symbol('ignored'), () => 1, frozenChild],
+    omitted: undefined,
+    fn: () => 2,
+    nested: frozenChild,
+    custom: {
+      toJSON: () => ({ d: 4, c: 3 }),
+    },
+    'quote"\\key': 'line\nbreak',
+  };
+  const canonicalJson = JSON.stringify({
+    custom: { c: 3, d: 4 },
+    nested: { a: 0, b: 2 },
+    'quote"\\key': 'line\nbreak',
+    z: [null, null, null, null, null, { a: 0, b: 2 }],
+  });
+  expect(nativeFingerprint(complex)).toBe(
+    createHash('sha256').update(canonicalJson).digest('hex'),
+  );
+  const expectedFrozenPair = createHash('sha256')
+    .update('{"x":{"a":0,"b":2},"y":{"a":0,"b":2}}')
+    .digest('hex');
+  expect(
+    withNativeFingerprintRecords(() =>
+      nativeFingerprint(Object.freeze({ x: frozenChild, y: frozenChild })),
+    ),
+  ).toBe(expectedFrozenPair);
+  expect(withNativeFingerprintRecords(() => nativeFingerprint(complex))).toBe(
+    createHash('sha256').update(canonicalJson).digest('hex'),
+  );
 });
 
 it.each(['member-version', 'target-identity'] as const)(

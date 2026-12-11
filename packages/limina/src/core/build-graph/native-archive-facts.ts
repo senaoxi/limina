@@ -1,6 +1,7 @@
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import {
   freezeNativeData,
+  freezeOwnedNativeData,
   isPublishedNativeData,
 } from '../../domain/analysis/native-evidence-freeze';
 import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
@@ -79,9 +80,15 @@ export function restoreArchivedFact<T>(
   const original = shared.get(value);
   if (original !== undefined) return original as T;
   shared.set(value, value);
-  const fields = value as Record<string, unknown>;
-  for (const key of Object.keys(fields))
-    fields[key] = restoreArchivedFact(fields[key], shared);
+  if (Array.isArray(value)) {
+    const items = value as unknown[];
+    for (let index = 0; index < items.length; index += 1)
+      items[index] = restoreArchivedFact(items[index], shared);
+  } else {
+    const fields = value as Record<string, unknown>;
+    for (const key of Object.keys(fields))
+      fields[key] = restoreArchivedFact(fields[key], shared);
+  }
   return Object.freeze(value);
 }
 
@@ -97,10 +104,21 @@ export function publishDecoded<T>(
     return value;
   const prior = shared.get(value);
   if (prior !== undefined) return prior as T;
-  const fields = value as Record<string, unknown>;
-  for (const key of Object.keys(fields))
-    fields[key] = publishDecoded(fields[key], shared);
-  const published = freezeNativeData(value);
+  if (Object.isFrozen(value)) {
+    const published = freezeNativeData(value);
+    shared.set(value, published);
+    return published;
+  }
+  if (Array.isArray(value)) {
+    const items = value as unknown[];
+    for (let index = 0; index < items.length; index += 1)
+      items[index] = publishDecoded(items[index], shared);
+  } else {
+    const fields = value as Record<string, unknown>;
+    for (const key of Object.keys(fields))
+      fields[key] = publishDecoded(fields[key], shared);
+  }
+  const published = freezeOwnedNativeData(value);
   shared.set(value, published);
   return published;
 }

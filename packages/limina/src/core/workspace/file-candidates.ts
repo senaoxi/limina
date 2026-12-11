@@ -1,9 +1,5 @@
 import { observeAnalysisRead } from '#utils/analysis-input';
-import {
-  normalizeAbsolutePath,
-  toPosixPath,
-  toRelativePath,
-} from '#utils/path';
+import { normalizeAbsolutePath } from '#utils/path';
 import rawPicomatch from 'picomatch';
 import { escapePath, glob } from 'tinyglobby';
 import {
@@ -37,49 +33,46 @@ export function createCandidateGlobMatcher(
     negatives.every((matches) => !matches(relativePath));
 }
 
-function isNestedRelativeRoot(relativeRoot: string): boolean {
-  return (
-    !(relativeRoot === '.' || relativeRoot === '..') &&
-    !relativeRoot.startsWith('../')
-  );
-}
-
-function toStructuralIgnorePattern(
-  packageDirectory: string,
-  candidateRoot: string,
-): string[] {
-  const relativeRoot = toPosixPath(
-    toRelativePath(packageDirectory, candidateRoot),
-  );
-
-  return isNestedRelativeRoot(relativeRoot)
-    ? [`${escapePath(relativeRoot)}/**`]
-    : [];
+function normalizeStructuralRoots(
+  context: ValidatedWorkspaceContext,
+): readonly string[] {
+  const unique = new Set<string>();
+  for (const workspacePackage of context.packages)
+    unique.add(normalizeAbsolutePath(workspacePackage.directory));
+  for (const boundary of context.boundaries)
+    unique.add(normalizeAbsolutePath(boundary.rootDir));
+  return [...unique];
 }
 
 function collectStructuralIgnores(
-  context: ValidatedWorkspaceContext,
+  normalizedRoots: readonly string[],
   packageDirectory: string,
 ): string[] {
-  const roots = [
-    ...context.packages.map((workspacePackage) => workspacePackage.directory),
-    ...context.boundaries.map((boundary) => boundary.rootDir),
-  ];
-
-  return roots.flatMap((candidateRoot) =>
-    toStructuralIgnorePattern(packageDirectory, candidateRoot),
-  );
+  const normalizedPackage = normalizeAbsolutePath(packageDirectory);
+  const prefix = normalizedPackage.endsWith('/')
+    ? normalizedPackage
+    : `${normalizedPackage}/`;
+  const patterns: string[] = [];
+  for (const candidateRoot of normalizedRoots) {
+    if (
+      candidateRoot.length > prefix.length &&
+      candidateRoot.startsWith(prefix)
+    ) {
+      patterns.push(`${escapePath(candidateRoot.slice(prefix.length))}/**`);
+    }
+  }
+  return patterns;
 }
 
 async function collectPackageCandidates(
-  context: ValidatedWorkspaceContext,
+  normalizedRoots: readonly string[],
   packageDirectory: string,
 ): Promise<string[]> {
   const ignore = [
     '**/.git/**',
     '**/.limina/**',
     '**/node_modules/**',
-    ...new Set(collectStructuralIgnores(context, packageDirectory)),
+    ...collectStructuralIgnores(normalizedRoots, packageDirectory),
   ];
   const read = () =>
     glob('**/*', {
@@ -118,10 +111,11 @@ export async function collectActivatedPackageFileCandidates(
     context,
   ),
 ): Promise<string[]> {
+  const normalizedRoots = normalizeStructuralRoots(context);
   const candidates = (
     await Promise.all(
       context.packages.map((workspacePackage) =>
-        collectPackageCandidates(context, workspacePackage.directory),
+        collectPackageCandidates(normalizedRoots, workspacePackage.directory),
       ),
     )
   ).flat();
