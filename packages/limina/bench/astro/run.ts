@@ -134,6 +134,19 @@ interface RunnerState {
   lastCheckStartedAt: string | undefined;
 }
 
+function observeAstroCheckSnapshot(
+  fixtureRoot: string,
+  previousStartedAt?: string,
+) {
+  // A managed declaration handoff can finish the check in a freshly collected
+  // execution view that has no analysis cache to publish.
+  return observeCheckSnapshot(fixtureRoot, {
+    allowWarnings: true,
+    previousStartedAt,
+    requireAnalysisCache: false,
+  });
+}
+
 async function invokeAstroLimina(options: {
   readonly args: readonly string[];
   readonly caseId: string;
@@ -162,7 +175,7 @@ async function invokeAstroLimina(options: {
   });
 }
 
-async function seedWarmCache(options: {
+async function seedWarmCheck(options: {
   readonly fixtureRoot: string;
   readonly runDirectory: string;
   readonly seedCaseId: string;
@@ -180,9 +193,7 @@ async function seedWarmCache(options: {
     isWalltime: false,
     name: options.seedName,
   });
-  const seeded = observeCheckSnapshot(options.fixtureRoot, {
-    allowWarnings: true,
-  });
+  const seeded = observeAstroCheckSnapshot(options.fixtureRoot);
   options.state.lastCheckStartedAt = seeded.startedAt;
   options.state.lastCheckCacheRevision = seeded.cacheRevision;
   options.state.checkWarm = true;
@@ -217,9 +228,7 @@ async function runCase(
     });
     const verification = options.dryRun
       ? { dryRun: true }
-      : {
-          ...observeCheckSnapshot(options.fixtureRoot, { allowWarnings: true }),
-        };
+      : { ...observeAstroCheckSnapshot(options.fixtureRoot) };
     if (!options.dryRun && 'startedAt' in verification) {
       options.state.lastCheckStartedAt = verification.startedAt;
       options.state.lastCheckCacheRevision =
@@ -231,7 +240,7 @@ async function runCase(
 
   if (caseId === 'check-warm') {
     if (!options.dryRun && !options.state.checkWarm) {
-      await seedWarmCache({
+      await seedWarmCheck({
         fixtureRoot: options.fixtureRoot,
         runDirectory: options.runDirectory,
         seedCaseId: 'seed-check-warm',
@@ -251,10 +260,10 @@ async function runCase(
     const verification = options.dryRun
       ? { dryRun: true }
       : (() => {
-          const observed = observeCheckSnapshot(options.fixtureRoot, {
-            allowWarnings: true,
-            previousStartedAt: options.state.lastCheckStartedAt,
-          });
+          const observed = observeAstroCheckSnapshot(
+            options.fixtureRoot,
+            options.state.lastCheckStartedAt,
+          );
           return {
             ...observed,
             cacheReusedUnchanged:
@@ -271,7 +280,7 @@ async function runCase(
   }
 
   if (!options.dryRun && !options.state.checkWarm) {
-    await seedWarmCache({
+    await seedWarmCheck({
       fixtureRoot: options.fixtureRoot,
       runDirectory: options.runDirectory,
       seedCaseId: 'seed-check-edit-leaf',
@@ -298,10 +307,10 @@ async function runCase(
     const verification = options.dryRun
       ? { dryRun: true }
       : {
-          ...observeCheckSnapshot(options.fixtureRoot, {
-            allowWarnings: true,
-            previousStartedAt: options.state.lastCheckStartedAt,
-          }),
+          ...observeAstroCheckSnapshot(
+            options.fixtureRoot,
+            options.state.lastCheckStartedAt,
+          ),
         };
     if (!options.dryRun && 'startedAt' in verification) {
       options.state.lastCheckStartedAt = verification.startedAt;
