@@ -2732,7 +2732,7 @@ describe('runProofCheck dts config semantics', () => {
     );
   });
 
-  it('filters external island candidates with ../ selectors without applying root .gitignore', async () => {
+  it('filters external island candidates with ../ selectors without applying root .gitignore or root-scoped directory excludes', async () => {
     await withFixture(
       createPassingFiles({ '.gitignore': '**/*.ts\n' }),
       async (fixture) => {
@@ -2742,17 +2742,31 @@ describe('runProofCheck dts config semantics', () => {
         const externalRoot = await realpath(temporaryDirectory);
         try {
           const externalSourcePath = path.join(externalRoot, 'src/index.ts');
+          const externalDotDirectorySourcePath = path.join(
+            externalRoot,
+            '.svelte-kit/keep.ts',
+          );
           await writeText(
             path.join(externalRoot, 'package.json'),
             stringifyConfig({ name: '@fixture/external', private: true }),
           );
           await writeText(externalSourcePath, 'export const value = 1;\n');
-          const externalPattern = `${toPortableRelativePath(
+          await writeText(
+            externalDotDirectorySourcePath,
+            'export const keep = true;\n',
+          );
+          const externalRelative = toPortableRelativePath(
             fixture.rootDir,
             externalRoot,
-          )}/src/**/*.ts`;
+          );
           const config = withScope(fixture.config, {
-            source: { include: [externalPattern] },
+            source: {
+              exclude: ['...', '**/.svelte-kit/**'],
+              include: [
+                `${externalRelative}/src/**/*.ts`,
+                `${externalRelative}/.svelte-kit/**/*.ts`,
+              ],
+            },
           });
           const context = await collectValidatedWorkspaceContext({
             config,
@@ -2773,6 +2787,9 @@ describe('runProofCheck dts config semantics', () => {
           expect(sourceFiles.has(toPortablePath(externalSourcePath))).toBe(
             true,
           );
+          expect(
+            sourceFiles.has(toPortablePath(externalDotDirectorySourcePath)),
+          ).toBe(true);
         } finally {
           await rm(externalRoot, { force: true, recursive: true });
         }

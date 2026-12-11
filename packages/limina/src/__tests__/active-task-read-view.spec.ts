@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readSourceIssueSnapshot } from '../check-reporting/snapshot';
 import { isRunGraphCheck } from '../commands/graph';
@@ -127,6 +128,65 @@ describe('active governance task reads', () => {
       }),
     ).resolves.toBe(false);
     await expect(preflight.publishAnalysisCache()).rejects.toThrow('theme.css');
+  });
+
+  it('ignores excluded and unselected files created after Proof before cache publication', async () => {
+    await fixture.write(
+      'limina-exclude.config.mjs',
+      "export default { scope: { source: { exclude: ['...', '**/.svelte-kit/**'] } } };\n",
+    );
+    preflight.dispose();
+    preflight = new LiminaPreflightManager({
+      analysisCache: 'read-only',
+      config: await fixture.load(fixture.path('limina-exclude.config.mjs')),
+    });
+    await expect(
+      isRunProofCheck(preflight.config, {
+        ...options(),
+        onStats: () => {
+          for (const relativePath of [
+            '.svelte-kit/generated/dev/app-manifest.js',
+            '.svelte-kit/types/generated.ts',
+            'notes/scratch.js',
+          ]) {
+            const target = fixture.path(relativePath);
+            mkdirSync(path.dirname(target), { recursive: true });
+            writeFileSync(target, 'export const generated = true;\n');
+          }
+        },
+      }),
+    ).resolves.toBe(true);
+    await expect(preflight.publishAnalysisCache()).resolves.toBeUndefined();
+  });
+
+  it('rejects cache publication when a selected expected source file appears after Proof', async () => {
+    await expect(
+      isRunProofCheck(preflight.config, {
+        ...options(),
+        onStats: () =>
+          writeFileSync(
+            fixture.path('src/added.ts'),
+            'export const added = 1;\n',
+          ),
+      }),
+    ).resolves.toBe(true);
+    await expect(preflight.publishAnalysisCache()).rejects.toThrow(
+      /Analysis input changed during analysis/u,
+    );
+  });
+
+  it('rejects cache publication when root .gitignore changes after Proof', async () => {
+    await fixture.write('.gitignore', 'generated/*.ts\n');
+    await fixture.write('generated/ignored.ts', 'export const ignored = 1;\n');
+    await expect(
+      isRunProofCheck(preflight.config, {
+        ...options(),
+        onStats: () => writeFileSync(fixture.path('.gitignore'), ''),
+      }),
+    ).resolves.toBe(true);
+    await expect(preflight.publishAnalysisCache()).rejects.toThrow(
+      /Analysis input changed during analysis.*\.gitignore/u,
+    );
   });
 
   it('keeps the standalone Source snapshot not-run when the token changes before replacement', async () => {
