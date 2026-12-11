@@ -14,7 +14,7 @@
 
 ## 基准工作负载
 
-运行 `pnpm run bench` 测量 [TypeScript 导入收集与分析缓存编解码](../../../packages/limina/bench/)。每次调用处理固定输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
+运行 `pnpm run bench` 测量[确定性 CPU 仿真基准](../../../packages/limina/bench/)：TypeScript 导入收集、带标签分析缓存数据编解码、v6 分析缓存分片容器与记录表打包解包、240 包治理前缀树构建与深路径分类、200 目标构建依赖 SCC 与拓扑分层规划，以及 `FileOwnerLookup` 与规范化证明指纹计算。每次调用处理固定内存输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
 
 跨版本比较 CLI 时，先在两份 checkout 中分别执行 `pnpm run build`，再运行 `pnpm run bench:analysis-profile --entry dist --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 10`。输出目录 OUTPUT 应位于两份 checkout 之外。两个 CLI 使用相同的夹具定义。冷样本从空的 Limina 缓存启动，热样本在预运行成功后启动新进程。比较关闭 profile 的进程从启动到退出的耗时。开启 profile 的运行记录建图准备和首次完整物化凭据的提交时间，两者均相对于 CLI 时钟。复用语义事实时，即使当前进程计算完整图，也可以是热运行。
 
@@ -42,7 +42,7 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 分析本次计算的图时，从首份完整凭据所属图的 `producer` 找到 `graph.prepare.core`，从其最后一个 `vue-declaration-candidate-process` 结束计到该 Core 区间结束。`graph.validate.declaration-contexts` 只计落在窗口内的余段。`graph.finish.analysis-outcome` 包含 `graph.assess.compilation-prerequisites`，统计其余分析收尾工作时要扣除这个子区间。`graph.finalize.artifacts`、`graph.validate.reference-bindings`、`graph.capture.live-contexts` 分别记录产物规划、生成引用绑定校验和缓存上下文捕获。预检和凭据提交发生在 Core 区间之后。没有 Vue 声明候选的图没有对应测量区间。
 
-PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景计时一次 dist CLI 进程，预热为零，采样一轮。四个场景共享冷启动生成的缓存，各自上报从启动到退出的耗时。默认检查的趋势名是 `Vue check (unchanged warm cache, unprofiled)`，其归档样本记录 `profiled: false` 和已校验的项目引用。开启 profile 的三个场景另存 `firstReceiptUs`、`appDependencyUs` 和原始 profile。如果缓存模式、生成图、声明或 profile 数量不符合预期，驱动会在 CodSpeed 上传前报错。
+PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景计时一次关闭 `--profile` 的 dist CLI 进程，预热为零，采样一轮，并通过 [cli-benchmark.ts](../../../packages/limina/bench/cli-benchmark.ts) 隔离 `PATH`。共上报六个场景：`Vue graph prepare (cold)`、`Vue graph prepare (warm)`、`Vue check (cold)`、`Vue check (warm)`、`Vue check (existing project dependency edit)` 和 `Vue check (cross-project dependency edit)`。共享 [Walltime 驱动层](../../../packages/limina/bench/walltime-harness.ts)核对生成的项目引用、预期 app 声明、实际通过的任务数、热运行未重发持久化缓存修订号以及编辑后修订号更新，不在被计时 Walltime 区间内混入剖析开销。本地配对运行和手动 `cli-baseline` 作业保留开启 profile 的 `firstReceiptUs` 与 `appDependencyUs` 测量。如果缓存状态、生成图、声明或任务结果不符合预期，驱动会在 CodSpeed 上传前报错。
 
 ## 复现边界
 
