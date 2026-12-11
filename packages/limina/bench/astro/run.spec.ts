@@ -390,7 +390,7 @@ test('astro benchmark runs check cases, restores leaf edit, and uploads failure 
   const runScript = path.resolve(import.meta.dirname, 'run.ts');
   const repoRoot = path.resolve(import.meta.dirname, '../../../..');
 
-  // Synthetic passing fixture exercises cold, warm, and leaf-edit snapshot verification and restore.
+  // Exercise cold, warm, and leaf-edit verification with a real semantic task and no persistent cache.
   const passWork = mkdtempSync(path.join(tmpdir(), 'limina-astro-bench-pass-'));
   t.after(() => rmSync(passWork, { force: true, recursive: true }));
   const passFixture = path.join(passWork, 'fixture');
@@ -409,6 +409,13 @@ test('astro benchmark runs check cases, restores leaf edit, and uploads failure 
     path.join(passFixture, 'package.json'),
     JSON.stringify({ name: 'synthetic-astro-pass', private: true }),
   );
+  writeFileSync(
+    path.join(passFixture, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { noLib: true, types: [] },
+      files: ['examples/blog/src/consts.ts'],
+    }),
+  );
   const captureEnvironment = `
 const { writeFileSync } = require('node:fs');
 const leakedKeys = Object.keys(process.env).filter((key) =>
@@ -423,6 +430,7 @@ writeFileSync(${JSON.stringify(environmentCapturePath)}, JSON.stringify({
   writeFileSync(
     path.join(passFixture, 'limina.config.mjs'),
     `export default {
+  cache: false,
   pipelines: {
     'astro-pilot': [
       {
@@ -430,6 +438,7 @@ writeFileSync(${JSON.stringify(environmentCapturePath)}, JSON.stringify({
         command: process.execPath,
         args: ['-e', ${JSON.stringify(captureEnvironment)}],
       },
+      'graph:prepare',
     ],
   },
 };\n`,
@@ -512,7 +521,9 @@ writeFileSync(${JSON.stringify(environmentCapturePath)}, JSON.stringify({
       caseId: string;
       name: string;
       verification: {
+        cacheRevision: string | null;
         errorIssues: number;
+        passedTasks: number;
         result: string;
         startedAt: string;
         status: string;
@@ -551,6 +562,18 @@ writeFileSync(${JSON.stringify(environmentCapturePath)}, JSON.stringify({
       },
     ],
   );
+  for (const { caseId, verification } of summary.cases) {
+    assert.equal(
+      verification.passedTasks,
+      3,
+      `${caseId} must pass workspace validation and both pipeline steps`,
+    );
+    assert.equal(
+      verification.cacheRevision,
+      null,
+      `${caseId} must record the missing cache`,
+    );
+  }
   assert.equal(
     readFileSync(leafPath, 'utf8'),
     leafOriginal,
