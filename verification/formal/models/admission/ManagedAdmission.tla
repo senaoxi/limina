@@ -50,8 +50,8 @@ ChangeValidationInput == /\ ValidatingLaunch /\ validation.state \in {"idle","pe
                          /\ validation'=[validation EXCEPT !.live="edited"]
                          /\ UNCHANGED <<view,pc,held,effect,membership,observed,graphInputs,evidenceReady>>
 BeginValidation == /\ ValidatingLaunch /\ validation.state="idle"
-                   /\ validation'=[validation EXCEPT !.state="pending", !.revision=@+1,
-                                                       !.started=validation.revision+1]
+                   /\ validation'=[validation EXCEPT !.state="pending",
+                                                       !.started=validation.revision]
                    /\ UNCHANGED <<view,pc,held,effect,membership,observed,graphInputs,evidenceReady>>
 \* An independent managed write invalidates shared read-only observations
 \* without changing this target's reserved inputs.
@@ -64,6 +64,7 @@ FinishValidation == /\ validation.state="pending"
                            canPromote == (ok \/ Fault="promote-failed-validation") /\
                                          (validation.revision=validation.started \/ Fault="ignore-validation-revision")
                        IN validation'=[validation EXCEPT !.state=IF ok THEN "passed" ELSE "failed",
+                                                          !.revision=IF ok THEN @ ELSE @+1,
                                                           !.promoted=canPromote]
                     /\ UNCHANGED <<view,pc,held,effect,membership,observed,graphInputs,evidenceReady>>
 Qualified(t) == t#"root" \/ evidenceReady
