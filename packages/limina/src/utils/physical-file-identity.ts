@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   type BigIntStats,
   lstatSync,
+  opendirSync,
   readdirSync,
   realpathSync,
   statSync,
@@ -30,12 +31,14 @@ export interface PhysicalDirectoryListing {
   readonly names: ReadonlySet<string>;
   foldedNames?: ReadonlySet<string>;
   asciiNamesOnly?: boolean;
+  maxMissingPathLength?: number;
 }
 
 interface PhysicalRound {
   readonly reuseAbsentListings: boolean;
   paths: Map<string, string>;
   parentHits: Map<string, number>;
+  parentMisses?: Map<string, number>;
   siblingCounts?: ReadonlyMap<string, number>;
   parents: Map<string, string>;
   listings: Map<string, PhysicalDirectoryListing | null>;
@@ -45,6 +48,8 @@ interface PhysicalRound {
 }
 const physicalRounds = new AsyncLocalStorage<PhysicalRound>();
 const PARENT_AMORTIZE_THRESHOLD = 8;
+const SIBLING_MISS_THRESHOLD = 32;
+const MAX_MISS_LISTING_ENTRIES = 64;
 const emptyDirectoryNames: ReadonlySet<string> = new Set();
 
 function isMissingDirectoryError(error: unknown): boolean {
@@ -151,6 +156,56 @@ export function readPhysicalDirectoryListing(
   return listing;
 }
 
+function smallDirectoryNames(parent: string): Set<string> | undefined {
+  const directory = opendirSync(parent);
+  try {
+    const names = new Set<string>();
+    for (let count = 0; count <= MAX_MISS_LISTING_ENTRIES; count++) {
+      const entry = directory.readSync();
+      if (entry === null) return names;
+      if (!isAsciiName(entry.name)) break;
+      names.add(entry.name);
+    }
+    return undefined;
+  } finally {
+    directory.closeSync();
+  }
+}
+
+function noteMissingChild(file: string, round: PhysicalRound): void {
+  if (
+    !round.reuseAbsentListings ||
+    process.platform === 'win32' ||
+    file !== normalizeAbsolutePath(file)
+  )
+    return;
+  const parent = normalizedParentDirectory(file);
+  const listing = round.listings.get(parent);
+  if (listing !== undefined) {
+    if (listing?.maxMissingPathLength !== undefined)
+      listing.maxMissingPathLength = Math.max(
+        listing.maxMissingPathLength,
+        file.length,
+      );
+    return;
+  }
+  round.parentMisses ??= new Map();
+  const count = (round.parentMisses.get(parent) ?? 0) + 1;
+  round.parentMisses.set(parent, count);
+  if (count !== SIBLING_MISS_THRESHOLD) return;
+  try {
+    const names = smallDirectoryNames(parent);
+    if (names !== undefined)
+      round.listings.set(parent, {
+        isDir: true,
+        names,
+        maxMissingPathLength: file.length,
+      });
+  } catch {
+    // A directory may be searchable without being readable.
+  }
+}
+
 /**
 Return true only when an already-cached parent directory listing in the active
 replay round proves that `file` does not exist on disk (even case-insensitively).
@@ -174,6 +229,10 @@ export function isKnownAbsentInPhysicalReplay(file: string): boolean {
   return (
     base !== '.' &&
     base !== '..' &&
+    // A symlink can expand a short parent beyond the native path limit.
+    (listing.maxMissingPathLength === undefined ||
+      file.length <= listing.maxMissingPathLength) &&
+    !base.includes('\0') &&
     isAsciiName(base) &&
     !listing.names.has(base) &&
     !ensureFoldedNames(listing).has(base.toLowerCase()) &&
@@ -223,8 +282,10 @@ export function readReplayLstat(file: string): BigIntStats | undefined {
   }
   const stat = rawLstatBigInt(file);
   round.lstats.set(file, stat ?? null);
-  if (stat === undefined) round.stats.set(file, null);
-  else if (!stat.isSymbolicLink()) round.stats.set(file, stat);
+  if (stat === undefined) {
+    round.stats.set(file, null);
+    noteMissingChild(file, round);
+  } else if (!stat.isSymbolicLink()) round.stats.set(file, stat);
   return stat;
 }
 

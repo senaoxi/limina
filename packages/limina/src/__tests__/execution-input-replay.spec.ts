@@ -552,6 +552,34 @@ it('shares sibling ancestor reads in one round and reads them again in the next'
   await expectDrift(inputs);
 });
 
+it('bounds sibling misses per replay and rejects a newly present candidate', async () => {
+  const f = fixture();
+  const host = observedResolutionHost(ts, f.file('tsconfig.json'));
+  const files = Array.from({ length: 96 }, (_, index) =>
+    f.file('view', `missing-${index}.ts`),
+  );
+  const inputs = new EpochInputs();
+  inputs.run(() => {
+    for (const file of files) expect(host.fileExists(file)).toBe(false);
+    expect(host.fileExists(f.target)).toBe(true);
+  });
+  const probe = syncSpy(vi.spyOn(fs, 'lstatSync'));
+  const replay = new EpochInputReplay();
+  await inputs.assertStable(undefined, replay);
+  if (process.platform !== 'win32') {
+    const probes = probe.mock.calls.filter(([file]) =>
+      files.includes(String(file)),
+    );
+    expect(probes.length).toBeLessThan(files.length);
+    const tooLong = f.file('view', 'x'.repeat(300));
+    expect(() => replay.runBindings(() => host.fileExists(tooLong))).toThrow(
+      expect.objectContaining({ code: 'ENAMETOOLONG' }),
+    );
+  }
+  writeFileSync(files.at(-1)!, VALUE_ONE);
+  await expectDrift(inputs, AnalysisInputDriftError);
+});
+
 it('preserves native canonical spelling and missing-path results in a shared replay', async () => {
   const f = fixture();
   writeFileSync(f.file('a/é.ts'), 'export {};');
