@@ -10,6 +10,10 @@ import path from 'node:path';
 import { svelte2tsx } from 'svelte2tsx';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  AnalysisObserver,
+  runWithProfile,
+} from '../application/analysis/observability';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import type { ImportRecord } from '../core/import-analysis/runner';
 import { SvelteSemanticContextManager } from '../core/svelte-semantic/context';
@@ -422,6 +426,95 @@ describe('Svelte public bounded semantic adapter', () => {
       await writeFile(appPath, '<p>no imports</p>');
       expect(prepare('b', 2)).toBeUndefined();
       expect(transform).toHaveBeenCalledTimes(3);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('shares one bounded Program across prewarmed Svelte components while isolating broken siblings', async () => {
+    const { appPath, project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    await linkSvelteToolchain(project.packageRootDir);
+    const childPath = file('Child.svelte');
+    const leafPath = file('Leaf.svelte');
+    const brokenPath = file('Broken.svelte');
+    const helperPath = file('helper.ts');
+    await writeFile(helperPath, 'export const value = 1;\n');
+    await writeFile(
+      appPath,
+      '<script lang="ts">import Child from "./Child.svelte";</script><Child />',
+    );
+    await writeFile(
+      childPath,
+      '<script lang="ts">import Leaf from "./Leaf.svelte";</script><Leaf />',
+    );
+    await writeFile(
+      leafPath,
+      '<script lang="ts">import { value } from "./helper.js";</script><p>{value}</p>',
+    );
+    await writeFile(brokenPath, '<syntax-error>\n');
+    const manager = new SvelteSemanticContextManager();
+    try {
+      const context = manager.acquire({
+        ...project,
+        fileNames: [appPath, childPath, leafPath, brokenPath, helperPath],
+        options: {
+          ...project.options,
+          noLib: true,
+          types: [],
+        },
+      });
+      const observer = new AnalysisObserver(
+        'svelte-prewarm',
+        performance.now(),
+      );
+      const { appResult, childResult, leafResult } = runWithProfile(
+        observer,
+        () => {
+          context.prewarmComponents([appPath, childPath, leafPath, brokenPath]);
+          return {
+            appResult: context.prepare(appPath),
+            childResult: context.prepare(childPath),
+            leafResult: context.prepare(leafPath),
+          };
+        },
+      );
+      observer.stop(true);
+      const programCreates = observer
+        .snapshot()
+        .work.filter((entry) => entry.op === 'svelte-program-create');
+      expect(programCreates).toHaveLength(1);
+      expect(appResult.kind).toBe('supported');
+      expect(childResult.kind).toBe('supported');
+      expect(leafResult.kind).toBe('supported');
+      if (
+        appResult.kind !== 'supported' ||
+        childResult.kind !== 'supported' ||
+        leafResult.kind !== 'supported'
+      ) {
+        throw new Error('Expected healthy components to prepare cleanly.');
+      }
+      expect(
+        appResult.facts.find(
+          (fact) => fact.importRecord.specifier === './Child.svelte',
+        )?.target?.resolvedFileName,
+      ).toBe(childPath);
+      expect(
+        childResult.facts.find(
+          (fact) => fact.importRecord.specifier === './Leaf.svelte',
+        )?.target?.resolvedFileName,
+      ).toBe(leafPath);
+      expect(
+        leafResult.facts.find(
+          (fact) => fact.importRecord.specifier === './helper.js',
+        )?.target?.resolvedFileName,
+      ).toBe(helperPath);
+
+      const brokenResult = context.prepare(brokenPath);
+      expect(brokenResult).toMatchObject({
+        kind: 'unsupported',
+        stage: 'service-script-materialization',
+      });
     } finally {
       manager.dispose();
     }

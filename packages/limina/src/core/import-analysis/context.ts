@@ -68,6 +68,14 @@ export function createImportAnalysisContext(
     },
     observeSvelteNativeComponentRequests: (project) =>
       svelte.manager.acquire(project).observeNativeComponentRequests(),
+    prewarmSvelteComponents: ({ fileNames, project }) => {
+      try {
+        svelte.manager.acquire(project).prewarmComponents(fileNames);
+      } catch {
+        // Defer toolchain acquisition failures to prepareCheckerSemanticDependencies
+        // so each file reports the classified semantic failure stage.
+      }
+    },
     prewarmAstroRuntimeQueries: (request) =>
       prewarmAstroRuntimeQueries({ ...request, manager: astro.manager }),
     replayAstroProgramReads: (

@@ -4,7 +4,10 @@ import type {
   ProjectDependencyRequest,
 } from './contracts';
 import { getProjectSemanticCacheIdentity } from './identity';
-import { collectProjectDependencyFile } from './preparation';
+import {
+  collectProjectDependencyFile,
+  prewarmSvelteProjectFiles,
+} from './preparation';
 import {
   lookupSharedNativeContext,
   nativeConfigContextKey,
@@ -74,6 +77,7 @@ export function collectRuntimeProjectDependencies(
             : request.importAnalysis.restoreVueGraphFacts?.(vueIdentity),
         projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(request),
       };
+      prewarmSvelteProjectFiles(semanticRequest, runtimeFileNames);
       for (const fileName of runtimeFileNames)
         collectProjectDependencyFile({
           collection,

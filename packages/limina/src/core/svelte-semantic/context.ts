@@ -17,12 +17,20 @@ import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-out
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import {
   createBoundedProgram,
+  createGeneratedSemanticScript,
+  createSvelteSharedResolution,
+  type GeneratedSemanticScript,
   nativeSvelteRequestRoots,
   observeSvelteNativeComponentRequests,
+  type SvelteBoundedProgram,
+  type SvelteSharedResolution,
 } from './generated-script';
 import {
   prepareSvelteSemanticDependencies,
-  type SvelteComponentBasePreparation,
+  type SvelteComponentProjection,
+  type SveltePreparedComponentInput,
+  type SvelteSingleBaseSlot,
+  type SvelteSupportSnapshot,
 } from './preparation';
 import {
   svelteCompilerOptions,
@@ -33,14 +41,31 @@ import {
   resolveSvelteSemanticToolchain,
   type SvelteSemanticToolchain,
 } from './toolchain';
-import type { SvelteTransformCache } from './transform';
+import {
+  type SvelteTransformCache,
+  transformSvelteComponent,
+} from './transform';
 import type { SvelteSemanticProject } from './types';
 
 type SvelteDependencyPreparation = FrameworkSemanticDependencyPreparation;
 
 interface PreparedFile {
   preparation: SvelteDependencyPreparation;
+  reads: EpochInputs;
   sourceText: string;
+}
+
+interface SharedComponentEntry {
+  generated: GeneratedSemanticScript;
+  reads: EpochInputs;
+  sourceText: string;
+}
+
+interface SharedComponentProgram {
+  bounded: SvelteBoundedProgram;
+  projectionCache: Map<string, SvelteComponentProjection>;
+  reads: EpochInputs;
+  supportSnapshot: SvelteSupportSnapshot;
 }
 
 function projectIdentity(project: SvelteSemanticProject): string {
@@ -83,11 +108,17 @@ export class SvelteSemanticContext {
     Map<string, PreparedFile>
   >();
 
-  readonly #baseByFileName = new Map<string, SvelteComponentBasePreparation>();
+  readonly #sharedComponents = new Map<string, SharedComponentEntry>();
+
+  readonly #lastSingleBase: SvelteSingleBaseSlot = {};
 
   readonly #transforms: SvelteTransformCache;
 
   #disposed = false;
+
+  #sharedResolution: SvelteSharedResolution | undefined;
+
+  #sharedComponentProgram: SharedComponentProgram | undefined;
 
   #boundedProgram: ReturnType<typeof createBoundedProgram> | undefined;
 
@@ -107,6 +138,46 @@ export class SvelteSemanticContext {
     this.#transforms = options.transforms;
   }
 
+  #getSharedResolution(): SvelteSharedResolution {
+    this.#sharedResolution ??= createSvelteSharedResolution(
+      this.project,
+      this.toolchain,
+    );
+    return this.#sharedResolution;
+  }
+
+  #readSourceText(normalized: string): string {
+    return (
+      this.project.virtualFiles?.get(normalized) ??
+      readAnalysisInput(normalized, () => readFileSync(normalized, 'utf8'))
+    );
+  }
+
+  #disposeSharedComponentProgram(): void {
+    this.#sharedComponentProgram?.bounded.compilerRequests.dispose();
+    this.#sharedComponentProgram = undefined;
+    this.#sharedComponents.clear();
+  }
+
+  #getPreparedComponent(
+    normalized: string,
+    sourceText: string,
+  ): SveltePreparedComponentInput | undefined {
+    const shared = this.#sharedComponentProgram;
+    if (shared === undefined) return undefined;
+    const entry = this.#sharedComponents.get(normalized);
+    if (entry === undefined || entry.sourceText !== sourceText) {
+      return undefined;
+    }
+    return {
+      bounded: shared.bounded,
+      generated: entry.generated,
+      projectionCache: shared.projectionCache,
+      reads: [shared.reads, entry.reads],
+      supportSnapshot: shared.supportSnapshot,
+    };
+  }
+
   #getPreparationCache(
     managedOutputLookup: ManagedOutputDeclarationLookup | undefined,
   ): Map<string, PreparedFile> {
@@ -118,6 +189,102 @@ export class SvelteSemanticContext {
     return created;
   }
 
+  prewarmComponents(fileNames: readonly string[]): void {
+    this.assertActive();
+    const requested = [
+      ...new Set(
+        fileNames
+          .filter((fileName) => fileName.toLowerCase().endsWith('.svelte'))
+          .map(normalizeAbsolutePath),
+      ),
+    ];
+    if (requested.length === 0) return;
+    const candidateTexts = new Map<
+      string,
+      { reads: EpochInputs; text: string }
+    >();
+    let requiresBuild = this.#sharedComponentProgram === undefined;
+    for (const filePath of requested) {
+      const reads = new EpochInputs();
+      try {
+        const text = reads.run(() => this.#readSourceText(filePath));
+        candidateTexts.set(filePath, { reads, text });
+        if (this.#sharedComponents.get(filePath)?.sourceText !== text) {
+          requiresBuild = true;
+        }
+      } catch {
+        // Leave broken/unreadable components out of the shared Program so
+        // per-file prepare() reports the exact materialization failure.
+      }
+    }
+    if (!requiresBuild || candidateTexts.size === 0) return;
+    const targetFiles = new Set([
+      ...this.#sharedComponents.keys(),
+      ...candidateTexts.keys(),
+    ]);
+    const resolution = this.#getSharedResolution();
+    const entries = new Map<string, SharedComponentEntry>();
+    const scripts: GeneratedSemanticScript[] = [];
+    for (const filePath of targetFiles) {
+      const existing = this.#sharedComponents.get(filePath);
+      const candidate = candidateTexts.get(filePath);
+      if (
+        existing !== undefined &&
+        (candidate === undefined || existing.sourceText === candidate.text)
+      ) {
+        entries.set(filePath, existing);
+        scripts.push(existing.generated);
+        continue;
+      }
+      const reads = new EpochInputs();
+      try {
+        const entry = reads.run(() => {
+          candidate?.reads.publish();
+          const sourceText = candidate?.text ?? this.#readSourceText(filePath);
+          const generatedOutput = transformSvelteComponent(
+            filePath,
+            sourceText,
+            this.project.svelteOptions?.namespace,
+            this.toolchain,
+            this.#transforms,
+          );
+          const generated = createGeneratedSemanticScript({
+            filePath,
+            generated: generatedOutput,
+            project: this.project,
+            resolution,
+            toolchain: this.toolchain,
+          });
+          return { generated, reads, sourceText };
+        });
+        entries.set(filePath, entry);
+        scripts.push(entry.generated);
+      } catch {
+        // Skip broken components from the shared Program; prepare() will
+        // re-run and surface the exact error for that file alone.
+      }
+    }
+    if (scripts.length === 0) return;
+    this.#disposeSharedComponentProgram();
+    const programReads = new EpochInputs();
+    const bounded = programReads.run(() =>
+      createBoundedProgram({
+        generatedScripts: scripts,
+        project: this.project,
+        toolchain: this.toolchain,
+      }),
+    );
+    for (const [filePath, entry] of entries) {
+      this.#sharedComponents.set(filePath, entry);
+    }
+    this.#sharedComponentProgram = {
+      bounded,
+      projectionCache: new Map(),
+      reads: programReads,
+      supportSnapshot: { files: new Map() },
+    };
+  }
+
   prepare(
     fileName: string,
     managedOutputLookup?: ManagedOutputDeclarationLookup,
@@ -126,9 +293,7 @@ export class SvelteSemanticContext {
   ): SvelteDependencyPreparation {
     this.assertActive();
     const normalized = normalizeAbsolutePath(fileName);
-    const sourceText =
-      this.project.virtualFiles?.get(normalized) ??
-      readAnalysisInput(normalized, () => readFileSync(normalized, 'utf8'));
+    const sourceText = this.#readSourceText(normalized);
     const cache = this.#getPreparationCache(managedOutputLookup);
     const key = preparationKey(
       normalized,
@@ -136,20 +301,30 @@ export class SvelteSemanticContext {
       shouldIncludeRuntimeOnly,
     );
     const cached = cache.get(key);
-    if (cached?.sourceText === sourceText) return cached.preparation;
+    if (cached?.sourceText === sourceText) {
+      cached.reads.publish();
+      return cached.preparation;
+    }
     const observer = currentProfile();
+    const preparedComponent = this.#getPreparedComponent(
+      normalized,
+      sourceText,
+    );
     const request = {
       filePath: normalized,
       includeRuntimeOnly: shouldIncludeRuntimeOnly,
       supportInputBoundary,
       managedOutputLookup,
+      preparedComponent,
       project: this.project,
+      resolution: this.#getSharedResolution(),
+      singleBase: this.#lastSingleBase,
       sourceText,
       toolchain: this.toolchain,
       transforms: this.#transforms,
-      baseCache: this.#baseByFileName,
     };
-    const preparation =
+    const reads = new EpochInputs();
+    const preparation = reads.collect(() =>
       observer === undefined
         ? prepareSvelteSemanticDependencies(request)
         : observeWork(
@@ -157,8 +332,9 @@ export class SvelteSemanticContext {
             'svelte-component-preparation',
             () => prepareSvelteSemanticDependencies(request),
             this.profileScope(observer),
-          );
-    cache.set(key, { preparation, sourceText });
+          ),
+    );
+    cache.set(key, { preparation, reads, sourceText });
     return preparation;
   }
 
@@ -216,9 +392,10 @@ export class SvelteSemanticContext {
       'svelte-context-dispose',
       () => {
         this.#preparedByFileName.clear();
-        for (const base of this.#baseByFileName.values())
-          base.bounded.compilerRequests.dispose();
-        this.#baseByFileName.clear();
+        this.#disposeSharedComponentProgram();
+        this.#lastSingleBase.current?.bounded.compilerRequests.dispose();
+        this.#lastSingleBase.current = undefined;
+        this.#sharedResolution = undefined;
         this.#boundedProgram?.compilerRequests.dispose();
         this.#boundedProgram = undefined;
         this.#boundedProgramReads = undefined;

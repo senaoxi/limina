@@ -32,8 +32,6 @@ import type { SvelteSemanticToolchain } from './toolchain';
 import type { SvelteSemanticProject } from './types';
 
 export interface GeneratedSemanticScript {
-  compilerRequests: FrameworkCompilerRequests;
-  boundedProgram?: SvelteBoundedProgram;
   resolutionHost: ts.ModuleResolutionHost;
   resolutionCache: ts.ModuleResolutionCache;
   filePath: string;
@@ -42,10 +40,32 @@ export interface GeneratedSemanticScript {
   trace: TraceMap;
 }
 
-interface SvelteBoundedProgram {
+export interface SvelteBoundedProgram {
   compilerRequests: FrameworkCompilerRequests;
   program: ts.Program;
   resolveRuntimeModule: FrameworkRuntimeModuleResolver;
+}
+
+export interface SvelteSharedResolution {
+  cache: ts.ModuleResolutionCache;
+  host: ts.ModuleResolutionHost;
+}
+
+export function createSvelteSharedResolution(
+  project: SvelteSemanticProject,
+  toolchain: SvelteSemanticToolchain,
+): SvelteSharedResolution {
+  return {
+    host: withVirtualResolutionFiles(
+      createSvelteResolutionHost(toolchain.tsModule),
+      project.virtualFiles,
+    ),
+    cache: toolchain.tsModule.createModuleResolutionCache(
+      path.dirname(project.configPath),
+      (fileName) => fileName,
+      project.options,
+    ),
+  };
 }
 
 export function createGeneratedSemanticScript(options: {
@@ -54,14 +74,14 @@ export function createGeneratedSemanticScript(options: {
     ReturnType<SvelteSemanticToolchain['transform']>,
     'code' | 'map'
   >;
+  resolution?: SvelteSharedResolution;
   toolchain: SvelteSemanticToolchain;
   project: SvelteSemanticProject;
 }): GeneratedSemanticScript {
   const filePath = `${options.filePath}.tsx`;
-  const resolutionHost = withVirtualResolutionFiles(
-    createSvelteResolutionHost(options.toolchain.tsModule),
-    options.project.virtualFiles,
-  );
+  const resolution =
+    options.resolution ??
+    createSvelteSharedResolution(options.project, options.toolchain);
   const sourceFile = options.toolchain.tsModule.createSourceFile(
     filePath,
     options.generated.code,
@@ -80,16 +100,8 @@ export function createGeneratedSemanticScript(options: {
       options.project.options,
     );
   return {
-    compilerRequests: new FrameworkCompilerRequests(
-      options.toolchain.tsModule,
-      options.project.configPath,
-    ),
-    resolutionHost,
-    resolutionCache: options.toolchain.tsModule.createModuleResolutionCache(
-      path.dirname(options.project.configPath),
-      (fileName) => fileName,
-      options.project.options,
-    ),
+    resolutionHost: resolution.host,
+    resolutionCache: resolution.cache,
     filePath,
     lineStarts: buildLineStarts(options.generated.code),
     sourceFile,
@@ -125,14 +137,14 @@ function consumeCachedSourceFile(
 }
 
 function createOverlayHost(options: {
-  generated?: GeneratedSemanticScript;
+  generatedScripts?: ReadonlyMap<string, GeneratedSemanticScript>;
   parsedSourceFiles?: Map<string, ParsedSupportSourceFile>;
   physicalRequestRoots?: ReadonlySet<string>;
   project: SvelteSemanticProject;
   toolchain: SvelteSemanticToolchain;
 }): ts.CompilerHost {
   const tsModule = options.toolchain.tsModule;
-  const generatedPath = options.generated?.filePath;
+  const generatedScripts = options.generatedScripts;
   const physical = tsModule.createCompilerHost(options.project.options, true);
   observeNativeHostInputs(physical, tsModule === ts);
   if (tsModule === ts)
@@ -152,18 +164,16 @@ function createOverlayHost(options: {
   const getSourceFile = host.getSourceFile.bind(host);
   const componentHost = createSvelteResolutionHost(tsModule);
   host.fileExists = (fileName) =>
-    normalizeAbsolutePath(fileName) === generatedPath ||
+    generatedScripts?.has(normalizeAbsolutePath(fileName)) === true ||
     fileExists(fileName) ||
     componentHost.fileExists(fileName);
   host.readFile = (fileName) =>
-    options.generated !== undefined &&
-    normalizeAbsolutePath(fileName) === generatedPath
-      ? options.generated.sourceFile.text
-      : readFile(fileName);
+    generatedScripts?.get(normalizeAbsolutePath(fileName))?.sourceFile.text ??
+    readFile(fileName);
   host.getSourceFile = (...arguments_) => {
     const name = normalizeAbsolutePath(arguments_[0]);
-    if (name === generatedPath && options.generated !== undefined)
-      return options.generated.sourceFile;
+    const generated = generatedScripts?.get(name);
+    if (generated !== undefined) return generated.sourceFile;
     let text = options.project.virtualFiles?.get(name);
     if (text === undefined) {
       if (!options.physicalRequestRoots?.has(name)) {
@@ -254,31 +264,44 @@ export function observeSvelteNativeComponentRequests(
 
 export function createBoundedProgram(options: {
   generated?: GeneratedSemanticScript;
+  generatedScripts?: readonly GeneratedSemanticScript[];
   physicalRequestRoots?: ReadonlySet<string>;
   project: SvelteSemanticProject;
   toolchain: SvelteSemanticToolchain;
 }): SvelteBoundedProgram {
-  if (options.generated?.boundedProgram !== undefined)
-    return options.generated.boundedProgram;
+  const scripts =
+    options.generatedScripts ??
+    (options.generated === undefined ? [] : [options.generated]);
+  const generatedScripts =
+    scripts.length === 0
+      ? undefined
+      : new Map(
+          scripts.map((script) => [
+            normalizeAbsolutePath(script.filePath),
+            script,
+          ]),
+        );
   const nativeRoots = options.project.fileNames.filter(
     (fileName) => !/\.(?:astro|svelte|vue)$/iu.test(fileName),
   );
   const project = {
     configPath: options.project.configPath,
-    fileNames: [
-      ...nativeRoots,
-      ...(options.generated === undefined ? [] : [options.generated.filePath]),
-    ],
+    fileNames: [...nativeRoots, ...scripts.map((script) => script.filePath)],
     options: options.project.options,
     workspaceSourceBoundary: createWorkspaceSourceBoundary([]),
   };
   const tsModule = options.toolchain.tsModule;
-  const compilerRequests =
-    options.generated?.compilerRequests ??
-    new FrameworkCompilerRequests(tsModule, project.configPath);
+  const compilerRequests = new FrameworkCompilerRequests(
+    tsModule,
+    project.configPath,
+  );
   const admission = new TypeScriptInclusionLedger(project, tsModule);
   const parsedSourceFiles = new Map<string, ParsedSupportSourceFile>();
-  const raw = createOverlayHost({ ...options, parsedSourceFiles });
+  const raw = createOverlayHost({
+    ...options,
+    generatedScripts,
+    parsedSourceFiles,
+  });
   const resolutionCache = tsModule.createModuleResolutionCache(
     raw.getCurrentDirectory(),
     (fileName) => raw.getCanonicalFileName(fileName),
@@ -355,11 +378,11 @@ export function createBoundedProgram(options: {
     observer === undefined
       ? undefined
       : profileContextScope(observer, {
-          instance: options.generated ?? options.project,
+          instance: scripts.length === 1 ? scripts[0]! : options.project,
           configPath: project.configPath,
           checker: 'svelte-check',
           provider: 'svelte',
-          role: options.generated === undefined ? 'source' : 'component',
+          role: scripts.length === 0 ? 'source' : 'component',
         });
   let pass = 0;
   do {
@@ -434,8 +457,6 @@ export function createBoundedProgram(options: {
       };
     },
   };
-  if (options.generated !== undefined)
-    options.generated.boundedProgram = bounded;
   return bounded;
 }
 

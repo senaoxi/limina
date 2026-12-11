@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { sourceCompletenessSeal } from '../core/build-graph/source-completeness-seal';
+import { isRunGraphCheckImpl } from '../graph-check/runner';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
 import { ensureBuilt } from '../typecheck/checker/build-runner';
@@ -11,8 +12,10 @@ import { createFrameworkCheckerTargets } from '../typecheck/targets';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
-async function createConsumerChain(mode: 'reference' | 'augmentation') {
-  const projects = mode === 'reference' ? ['a', 'b', 'c'] : ['b', 'c'];
+async function createConsumerChain(
+  mode: 'reference' | 'augmentation' | 'declaration-root',
+) {
+  const projects = mode === 'augmentation' ? ['b', 'c'] : ['a', 'b', 'c'];
   const config = {
     compilerOptions: {
       module: 'ESNext',
@@ -43,13 +46,17 @@ async function createConsumerChain(mode: 'reference' | 'augmentation') {
       type: 'module',
       devDependencies: { svelte: '4.0.0', 'svelte-check': '4.0.0' },
     });
-    if (projects.includes(name))
+    if (projects.includes(name)) {
       files[`${name}/src/App.svelte`] = '<p>Hello</p>';
+      if (mode === 'declaration-root' && name === 'a') {
+        files[`${name}/src/App.svelte.d.ts`] = 'export {};\n';
+      }
+    }
     files[`${name}/tsconfig.json`] = JSON.stringify({
       ...config,
       include: projects.includes(name) ? config.include : ['src/**/*.ts'],
       ...(name === 'c' &&
-        mode === 'reference' && {
+        mode !== 'augmentation' && {
           liminaOptions: {
             implicitRefs: [{ path: '../a/tsconfig.json', reason: 'consumer' }],
           },
@@ -149,6 +156,22 @@ it.runIf(workflowMode() === 'active')(
           kind: 'framework-schedule',
         },
       ]);
+    } finally {
+      preflight.dispose();
+      await f.cleanup();
+    }
+  },
+);
+
+it.runIf(workflowMode() === 'active')(
+  'admits declaration roots during graph check under a Svelte handoff execution view',
+  async () => {
+    const { f, preflight } = await createConsumerChain('declaration-root');
+    try {
+      await prepareCheck(preflight);
+      await expect(
+        isRunGraphCheckImpl(preflight.config, { preflight }),
+      ).resolves.toBe(true);
     } finally {
       preflight.dispose();
       await f.cleanup();

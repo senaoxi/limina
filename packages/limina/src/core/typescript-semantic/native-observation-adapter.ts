@@ -71,7 +71,9 @@ export class NativeObservationAdapter {
             compiler.createCompilerHost(project.options),
           ).key;
     this.frontier = new NativeProgramFrontier(
-      project.sourceConfigPath ?? project.configPath,
+      project.coverageConfigPath ??
+        project.sourceConfigPath ??
+        project.configPath,
       project.fileNames,
       coverage,
       project.declarationContextValidation,

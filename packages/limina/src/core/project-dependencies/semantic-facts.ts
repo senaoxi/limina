@@ -28,12 +28,6 @@ function normalizeProjectReference(reference: ts.ProjectReference) {
   };
 }
 
-/**
- * Reuse key for coverage-bounded framework Native contexts (e.g., virtual
- * Svelte check configs) across phases within one provider generation.
- * Coverage-bounded Native observation reads only `sourceConfigCoverage` from
- * `workspaceSourceBoundary` and never depends on `managedOutputLookup`.
- */
 function coverageBoundedContextKey(
   request: ProjectDependencyRequest,
 ): string | undefined {
@@ -66,6 +60,10 @@ function coverageBoundedContextKey(
     checker: context.analysisChecker ?? 'tsc',
     generation: context.generation,
     configPath: normalizeAbsolutePath(context.configPath),
+    coverageConfigPath:
+      context.sourceConfigPath === undefined
+        ? null
+        : normalizeAbsolutePath(context.sourceConfigPath),
     sourceConfigPath: normalizeAbsolutePath(context.resolverConfigPath),
     fileNames: context.fileNames
       .filter(isNativeTypeScriptProjectInput)
@@ -115,6 +113,7 @@ export function projectDependencyFactsKey(
       compilationObligationScope: request.compilationObligationScope,
       analysisBinding: collectionBinding(request),
       configPath: request.context.configPath,
+      coverageConfigPath: request.context.sourceConfigPath,
       sourceConfigPath: request.context.resolverConfigPath,
       fileNames: request.context.fileNames,
       options: request.context.compilerOptions,
@@ -191,6 +190,7 @@ export function collectionProject(
     admissionMode: 'coverage-bounded' as const,
     analysisBinding: collectionBinding(request),
     configPath: request.context.configPath,
+    coverageConfigPath: request.context.sourceConfigPath,
     sourceConfigPath: request.context.resolverConfigPath,
     fileNames: request.context.fileNames,
     options: request.context.compilerOptions,

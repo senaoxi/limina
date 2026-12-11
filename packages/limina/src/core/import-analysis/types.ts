@@ -94,6 +94,10 @@ export interface ImportAnalysisContext {
   observeSvelteNativeComponentRequests?: (
     project: SvelteSemanticProject,
   ) => FrameworkCompilerRequest[];
+  prewarmSvelteComponents?: (options: {
+    fileNames: readonly string[];
+    project: SvelteSemanticProject;
+  }) => void;
   collectCheckerRequestInventory?: (
     context: ImportResolveContextFields,
   ) => CheckerRequestInventory | undefined;
