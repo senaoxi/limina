@@ -24,6 +24,7 @@ export type TypeScriptSemanticAdmissionMode =
 
 export interface TypeScriptSemanticProject {
   loadingCeiling?: (file: string) => boolean;
+  coverageConfigPath?: string;
   sourceConfigPath?: string;
   /**
   Candidate-only observation; never restored as source-analysis authority.

@@ -31,7 +31,10 @@ import {
   bindNativeRuntimeReceiptMemo,
   nativeRuntimeReceiptMemo,
 } from './native-runtime-receipts';
-import { collectProjectDependencyFile } from './preparation';
+import {
+  collectProjectDependencyFile,
+  prewarmSvelteProjectFiles,
+} from './preparation';
 import { PrivateNativeContext } from './private-native-context';
 import {
   collectionProject,
@@ -377,6 +380,10 @@ function collectProjectDependenciesWithNewContext(options: {
       typeScriptSemanticContext,
     };
     try {
+      prewarmSvelteProjectFiles(
+        semanticRequest,
+        options.request.context.fileNames,
+      );
       for (const fileName of options.request.context.fileNames) {
         collectProjectDependencyFile({
           collection,
@@ -434,6 +441,7 @@ function collectProjectDependenciesWithContext(options: {
       ...options.request,
       typeScriptSemanticContext: options.typeScriptSemanticContext,
     };
+    prewarmSvelteProjectFiles(request, request.context.fileNames);
     for (const fileName of request.context.fileNames) {
       collectProjectDependencyFile({ collection, fileName, request });
     }

@@ -5291,6 +5291,77 @@ export default component;
     );
   });
 
+  it('skips explicit workspace and alias resource subpaths while failing closed on unresolved workspace modules', async () => {
+    await withFixture(
+      {
+        'packages/ui/package.json': JSON.stringify({
+          name: '@workspace/ui',
+          type: 'module',
+          exports: {
+            './style.css': './dist/style.css',
+          },
+        }),
+        'packages/ui/src/index.ts': 'export const ui = true;\n',
+        'packages/ui/tsconfig.json': tsConfig(['src/**/*']),
+        'packages/app/src/App.svelte': [
+          '<script lang="ts">',
+          "import '@workspace/ui/style.css';",
+          "import '$lib/theme.css';",
+          '</script>',
+          '<p>ok</p>',
+          '',
+        ].join('\n'),
+        'packages/app/tsconfig.json': tsConfig(['src/**/*', 'src/**/*.svelte']),
+      },
+      async (fixture) => {
+        const result = await prepareGeneratedTsconfigGraph({
+          ...fixture.config,
+          scope: {
+            regions: fixture.config.scope?.regions,
+            checkers: { auto: {} },
+          },
+        });
+        expect(
+          result.governedSources
+            .get('svelte-check')
+            ?.has(fixture.path('packages/app/tsconfig.json')),
+        ).toBe(true);
+      },
+    );
+
+    await withFixture(
+      {
+        'packages/ui/package.json': JSON.stringify({
+          name: '@workspace/ui',
+          type: 'module',
+        }),
+        'packages/ui/src/index.ts': 'export const ui = true;\n',
+        'packages/ui/tsconfig.json': tsConfig(['src/**/*']),
+        'packages/app/src/App.svelte': [
+          '<script lang="ts">',
+          "import '@workspace/ui/missing.svelte';",
+          "import '@workspace/ui/missing';",
+          '</script>',
+          '',
+        ].join('\n'),
+        'packages/app/tsconfig.json': tsConfig(['src/**/*', 'src/**/*.svelte']),
+      },
+      async (fixture) => {
+        await expect(
+          prepareGeneratedTsconfigGraph({
+            ...fixture.config,
+            scope: {
+              regions: fixture.config.scope?.regions,
+              checkers: { auto: {} },
+            },
+          }),
+        ).rejects.toThrow(
+          /Unable to resolve framework source import:[\s\S]*@workspace\/ui\/missing\.svelte[\s\S]*@workspace\/ui\/missing/u,
+        );
+      },
+    );
+  });
+
   it.each([
     {
       expected: 'Unable to load the Svelte semantic toolchain',

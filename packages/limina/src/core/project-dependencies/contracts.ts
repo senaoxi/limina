@@ -56,6 +56,7 @@ export interface ProjectSemanticContext {
   references: readonly ts.ProjectReference[];
   resolverConfigPath: string;
   semanticAuthority: LockedSemanticAuthority;
+  sourceConfigPath?: string;
   svelteSemanticProject?: SvelteSemanticProject;
   vueSemanticIdentity?: VueProjectSemanticIdentity;
   workspaceSourceBoundary: WorkspaceSourceBoundary;
