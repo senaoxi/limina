@@ -5,6 +5,7 @@ import {
 } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
+import { isPlainRecord } from '#utils/values';
 import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import path from 'node:path';
@@ -25,6 +26,7 @@ export interface FrameworkTools {
   identity: string;
   files: string[];
   lookups: string[];
+  realpaths: string[];
   isCurrent(): boolean;
 }
 
@@ -102,29 +104,82 @@ function svelteTools(root: string): ToolSelection {
   };
 }
 
+interface QualifiedPackageInfo {
+  readonly location: string;
+  readonly manifest: string;
+  readonly name: string;
+}
+
+function resolvePackageInfo(
+  file: string,
+  files?: Set<string>,
+): QualifiedPackageInfo | undefined {
+  const normalized = normalizeAbsolutePath(file);
+  const location = packageLocation(normalized);
+  if (location !== undefined) {
+    return {
+      location,
+      manifest: normalizeAbsolutePath(path.join(location, 'package.json')),
+      name: location.slice(
+        location.lastIndexOf('/node_modules/') + '/node_modules/'.length,
+      ),
+    };
+  }
+  let directory = path.dirname(normalized);
+  let previous = '';
+  while (directory !== previous) {
+    const manifest = path.join(directory, 'package.json');
+    if (ts.sys.fileExists(manifest)) {
+      const normalizedManifest = normalizeAbsolutePath(manifest);
+      files?.add(normalizedManifest);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(manifest, 'utf8'));
+      } catch {
+        return undefined;
+      }
+      if (
+        isPlainRecord(parsed) &&
+        typeof parsed.name === 'string' &&
+        parsed.name.length > 0
+      ) {
+        return {
+          location: normalizeAbsolutePath(directory),
+          manifest: normalizedManifest,
+          name: parsed.name,
+        };
+      }
+    }
+    previous = directory;
+    directory = path.dirname(directory);
+  }
+  return undefined;
+}
+
 function hasQualifiedPackage(
   parent: string,
   file: string,
   lookups: Set<string>,
   files: Set<string>,
+  realpaths: Set<string>,
 ): boolean {
-  const location = packageLocation(normalizeAbsolutePath(file));
-  if (location === undefined) return false;
-  const manifest = path.join(location, 'package.json');
-  files.add(manifest);
-  if (location === packageLocation(normalizeAbsolutePath(parent))) return true;
-  const name = location.slice(
-    location.lastIndexOf('/node_modules/') + '/node_modules/'.length,
-  );
-  const directories = createRequire(parent).resolve.paths(name) ?? [];
+  const target = resolvePackageInfo(file, files);
+  if (target === undefined) return false;
+  files.add(target.manifest);
+  if (normalizeAbsolutePath(parent) === target.manifest) return true;
+  const owner = resolvePackageInfo(parent);
+  if (owner !== undefined && target.location === owner.location) return true;
+  const directories = createRequire(parent).resolve.paths(target.name) ?? [];
   for (const directory of directories) {
-    const candidate = path.join(directory, name, 'package.json');
+    const candidate = path.join(directory, target.name, 'package.json');
     lookups.add(candidate);
     if (!ts.sys.fileExists(candidate)) continue;
-    return (
-      normalizeAbsolutePath(realpathSync.native(candidate)) ===
-      normalizeAbsolutePath(manifest)
-    );
+    if (
+      normalizeAbsolutePath(realpathSync.native(candidate)) !== target.manifest
+    )
+      return false;
+    realpaths.add(candidate);
+    return true;
   }
   return false;
 }
@@ -132,16 +187,24 @@ function hasQualifiedPackage(
 function isEsmPackageFile(file: string): boolean {
   if (file.endsWith('.mjs')) return true;
   if (file.endsWith('.cjs')) return false;
-  const location = packageLocation(normalizeAbsolutePath(file));
-  if (location === undefined) return false;
-  try {
-    const manifest = JSON.parse(
-      readFileSync(path.join(location, 'package.json'), 'utf8'),
-    ) as { type?: unknown };
-    return manifest.type === 'module';
-  } catch {
-    return false;
+  let directory = path.dirname(normalizeAbsolutePath(file));
+  let previous = '';
+  while (directory !== previous) {
+    const manifest = path.join(directory, 'package.json');
+    if (ts.sys.fileExists(manifest)) {
+      try {
+        const parsed = JSON.parse(readFileSync(manifest, 'utf8')) as {
+          type?: unknown;
+        };
+        return parsed.type === 'module';
+      } catch {
+        return false;
+      }
+    }
+    previous = directory;
+    directory = path.dirname(directory);
   }
+  return false;
 }
 
 function staticModuleSpecifier(node: ts.Node): ts.Expression | undefined {
@@ -196,6 +259,7 @@ interface ModuleWalkState {
   lookups: Set<string>;
   modules: NodeJS.Require['cache'];
   pending: string[];
+  realpaths: Set<string>;
 }
 
 function collectEsmImports(
@@ -217,7 +281,13 @@ function collectEsmImports(
     const target = path.normalize(realpathSync.native(resolved.path));
     if (
       target.endsWith('.node') ||
-      !hasQualifiedPackage(file, target, state.lookups, state.files)
+      !hasQualifiedPackage(
+        file,
+        target,
+        state.lookups,
+        state.files,
+        state.realpaths,
+      )
     )
       return undefined;
     imports.add(target);
@@ -255,7 +325,13 @@ function isWalkedLoadedClosure(state: ModuleWalkState): boolean {
       if (
         imports.some(
           (child) =>
-            !hasQualifiedPackage(file, child, state.lookups, state.files),
+            !hasQualifiedPackage(
+              file,
+              child,
+              state.lookups,
+              state.files,
+              state.realpaths,
+            ),
         )
       )
         return false;
@@ -293,9 +369,11 @@ export function readFrameworkTools(
       path.join(packageRoot, 'package.json'),
     ]);
     const lookups = new Set<string>();
+    const realpaths = new Set<string>();
     if (
       selected.packages.some(
-        ([parent, file]) => !hasQualifiedPackage(parent, file, lookups, files),
+        ([parent, file]) =>
+          !hasQualifiedPackage(parent, file, lookups, files, realpaths),
       )
     )
       return undefined;
@@ -307,11 +385,13 @@ export function readFrameworkTools(
       lookups,
       modules,
       pending: selected.entries.map((file) => path.normalize(file)),
+      realpaths,
     };
     if (!isWalkedLoadedClosure(state)) return undefined;
     const installation = {
       files: [...files].sort(compareCodeUnits),
       lookups: [...lookups].sort(compareCodeUnits),
+      realpaths: [...realpaths].sort(compareCodeUnits),
     };
     return {
       ...installation,
@@ -343,5 +423,10 @@ export function readFrameworkTools(
 export function observeFrameworkTools(tools: FrameworkTools): void {
   for (const file of tools.lookups)
     readAnalysisInput(file, () => ts.sys.fileExists(file), 'file');
+  if (ts.sys.realpath !== undefined) {
+    const { realpath } = ts.sys;
+    for (const file of tools.realpaths)
+      readAnalysisInput(file, () => realpath(file), 'realpath');
+  }
   for (const file of tools.files) readAnalysisFileDigest(file);
 }

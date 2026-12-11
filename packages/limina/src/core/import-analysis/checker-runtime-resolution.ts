@@ -134,6 +134,7 @@ function resolveAstroRuntimePair(
   if (project === undefined || manager === undefined)
     return missingContextPair('astro', identityId);
   const key = astroRuntimeResolutionKey(options.importRecord);
+  manager.tryRestore(project);
   const cached = manager.cache.getRuntimeResolution(project.seed.id, key);
   if (cached !== undefined) {
     cached.reads.publish();

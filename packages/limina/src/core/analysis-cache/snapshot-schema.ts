@@ -230,6 +230,21 @@ const sourceConfig = z.strictObject({
   authority: sourceAuthority,
   projections: z.record(text, configProjection),
 });
+const astroContext = z.strictObject({
+  configPath: text,
+  identity: text,
+  data: text,
+  reads: z.array(discoveryRecordSchema).min(1),
+  integrity: text,
+});
+const declarationCandidate = z.strictObject({
+  sourceConfig: text,
+  generatedConfig: text,
+  identity: text,
+  data: text,
+  reads: z.array(discoveryRecordSchema).min(1),
+  integrity: text,
+});
 const moduleProjectionResolution = z
   .strictObject({ target: text, external: z.boolean() })
   .nullable();
@@ -251,8 +266,10 @@ const snapshot = z.strictObject({
   projects: z.record(text, projectsRecord),
   contexts: z.record(text, nativeContextSchema),
   vueContexts: z.record(text, vueContextSchema),
+  astroContexts: z.record(text, astroContext).default({}),
   sourceConfigs: z.record(text, sourceConfig),
   moduleProjections: z.record(text, moduleProjection),
+  declarationCandidates: z.record(text, declarationCandidate).default({}),
 });
 
 const storedBindings = new WeakSet<AnalysisSnapshot>();
@@ -281,7 +298,9 @@ export function parseStoredSnapshotRecords(
 ): SnapshotRecordGroups {
   const parsed =
     tryFastParseStoredSnapshotRecords(value, {
+      astroContext,
       context: nativeContextSchema,
+      declarationCandidate,
       sourceConfig,
       moduleProjection,
     }) ??
@@ -296,6 +315,7 @@ export function freezeStoredAnalysisRecords(
   freezeStoredBinding(parsed.contexts);
   freezeStoredBinding(parsed.projects);
   freezeStoredBinding(parsed.importers);
+  freezeStoredBinding(parsed.files);
   freezeStoredBinding(parsed.queries);
   freezeStoredBinding(parsed.runtimeQueries);
   freezeStoredBinding(parsed.moduleProjections);

@@ -3,8 +3,10 @@ import {
   nativeFingerprint,
   withNativeFingerprintRecords,
 } from '../typescript-semantic/native-file-identity';
+import { hasValidAstroContextIntegrity } from './astro-context-cache';
 import { hasValidBoundedContext } from './bounded-context-validity';
 import type { AnalysisSnapshot, InputDependency } from './contracts';
+import { hasValidDeclarationCandidateIntegrity } from './declaration-candidate-cache';
 import { analysisHash } from './identity';
 import { hasResolutionReceipt } from './resolution-queries';
 import { occurrenceKey } from './semantic-state';
@@ -229,6 +231,15 @@ export function hasValidSnapshotRecords(
       hasBrokenSyntax(snapshot, rows) ||
       Object.entries(rows.vueContexts).some(
         ([id, context]) => !isVueRecordValid(id, context, decodeValues),
+      ) ||
+      Object.entries(rows.astroContexts).some(
+        ([id, context]) =>
+          context.configPath !== id || !hasValidAstroContextIntegrity(context),
+      ) ||
+      Object.entries(rows.declarationCandidates).some(
+        ([id, record]) =>
+          record.generatedConfig !== id ||
+          !hasValidDeclarationCandidateIntegrity(record),
       )
     );
   });

@@ -8,6 +8,7 @@ import {
   mkdir,
   mkdtemp,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -26,6 +27,9 @@ import { isRunSourceCheck } from '../commands/source';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { readFrameworkTools } from '../core/analysis-cache/framework-tools';
+import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { isUnchangedCache } from '../core/analysis-cache/snapshot-records';
+import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { AstroSemanticContextManager } from '../core/astro-semantic/context';
 import {
   prepareAstroSemanticDependencies,
@@ -36,6 +40,7 @@ import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/works
 import { LiminaDependencyError } from '../dependency-contract';
 import { LiminaPreflightManager } from '../preflight/manager';
 import type { SourceCheckIssue } from '../source-check/report';
+import { roundTripAnalysisSnapshot } from './helpers/analysis-snapshot';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
@@ -868,13 +873,84 @@ describe('Astro semantic toolchain', () => {
   });
 
   it('resolves a self-hosted astro package from its own manifest without node_modules/astro', async () => {
-    const fixture = await createToolchainFixture({ selfHostedAstro: true });
+    const fixture = await createToolchainFixture({
+      selfContainedTypeScript: true,
+      selfHostedAstro: true,
+    });
     const toolchain = resolveAstroSemanticToolchain(fixture.rootDir);
     expect(toolchain.adapter.kind).toBe('supported');
     expect(toPortablePath(toolchain.paths.astro)).toBe(
       fixture.path('package.json'),
     );
     expect(toolchain.versions.astro).toBe('7.3.2');
+    const tools = readFrameworkTools('astro', fixture.rootDir);
+    expect(tools).toBeDefined();
+    expect(tools!.isCurrent()).toBe(true);
+    expect(tools!.files.map((file) => toPortablePath(file))).toContain(
+      fixture.path('package.json'),
+    );
+  });
+
+  it('tracks workspace-linked astro and language-server packages outside node_modules', async () => {
+    const fixture = await createToolchainFixture({
+      astro2tsxBackend: true,
+      selfContainedTypeScript: true,
+    });
+    const workspaceAstro = fixture.path('packages/astro');
+    const workspaceLanguageServer = fixture.path('packages/language-server');
+    const checkDirectory = fixture.path('node_modules/@astrojs/check');
+    await mkdir(fixture.path('packages'), { recursive: true });
+    await rename(fixture.path('node_modules/astro'), workspaceAstro);
+    await symlink(
+      workspaceAstro,
+      fixture.path('node_modules/astro'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    await rename(
+      path.join(checkDirectory, 'node_modules/@astrojs/language-server'),
+      workspaceLanguageServer,
+    );
+    await symlink(
+      workspaceLanguageServer,
+      path.join(checkDirectory, 'node_modules/@astrojs/language-server'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    const tools = readFrameworkTools('astro', fixture.rootDir);
+    expect(tools).toBeDefined();
+    expect(tools!.isCurrent()).toBe(true);
+    const portableFiles = tools!.files.map((file) => toPortablePath(file));
+    const portableRealpaths = tools!.realpaths.map((file) =>
+      toPortablePath(file),
+    );
+    const expectedAstroManifest = toPortablePath(
+      path.join(workspaceAstro, 'package.json'),
+    );
+    const expectedServerManifest = toPortablePath(
+      path.join(workspaceLanguageServer, 'package.json'),
+    );
+    const expectedServerCore = toPortablePath(
+      path.join(workspaceLanguageServer, 'dist/core/index.js'),
+    );
+    const expectedServerLink = toPortablePath(
+      path.join(
+        checkDirectory,
+        'node_modules/@astrojs/language-server/package.json',
+      ),
+    );
+    expect(portableFiles).toEqual(
+      expect.arrayContaining([
+        expectedAstroManifest,
+        expectedServerManifest,
+        expectedServerCore,
+      ]),
+    );
+    expect(portableRealpaths).toEqual(
+      expect.arrayContaining([
+        fixture.path('node_modules/astro/package.json'),
+        expectedServerLink,
+      ]),
+    );
   });
 
   it.each<[string, readonly (readonly [ToolchainFixtureOptions, RegExp])[]]>([
@@ -1069,5 +1145,194 @@ describe('Astro semantic toolchain', () => {
     expect(
       metrics.filter((name) => name === 'astro-context-materialize'),
     ).toHaveLength(materializationsBeforeReplay);
+  });
+
+  it('persists Astro semantic contexts across snapshots, restores without materializing, invalidates on edits, and fails closed on Svelte components', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const configPath = fixture.path('tsconfig.json');
+    const component = fixture.path('src/Page.astro');
+    const render = fixture.path('src/render.ts');
+    const svelteConfigPath = fixture.path('tsconfig.svelte.json');
+    const sveltePage = fixture.path('src/WithSvelte.astro');
+    const svelteWidget = fixture.path('src/Widget.svelte');
+    await writeFixtureFiles(fixture.path, {
+      'src/render.ts': 'export const value = 1;\n',
+      'src/Page.astro': [
+        '---',
+        'import { value } from "./render";',
+        '---',
+        '<output>{value}</output>',
+      ].join('\n'),
+      'src/Widget.svelte': '<script lang="ts">export let n = 1;</script>{n}\n',
+      'src/WithSvelte.astro': [
+        '---',
+        'import Widget from "./Widget.svelte";',
+        '---',
+        '<Widget />',
+      ].join('\n'),
+    });
+    const boundary = createWorkspaceSourceBoundary([
+      component,
+      render,
+      sveltePage,
+      svelteWidget,
+    ]);
+    const makeProject = (
+      projectConfigPath: string,
+      fileNames: string[],
+      fingerprint: string,
+    ) =>
+      createAstroSemanticProject({
+        analysisGeneration: 0,
+        configPath: projectConfigPath,
+        packageRootDir: fixture.rootDir,
+        projectFingerprint: fingerprint,
+        readSnapshot: () => ({
+          checkerExtensions: ['.astro'],
+          compilerOptions: {
+            lib: ['lib.es5.d.ts'],
+            moduleResolution: ts.ModuleResolutionKind.Bundler,
+            types: [],
+          },
+          configClosure: [],
+          fileNames,
+          projectReferences: undefined,
+        }),
+      });
+
+    const project = makeProject(
+      configPath,
+      [component, render],
+      'astro-persist-clean',
+    );
+    const svelteProject = makeProject(
+      svelteConfigPath,
+      [sveltePage, svelteWidget],
+      'astro-persist-svelte',
+    );
+
+    const coldCache = new NativeAnalysisCache(
+      'astro-persist-test',
+      undefined,
+      'v1',
+    );
+    const coldMetrics: string[] = [];
+    const coldManager = new AstroSemanticContextManager({
+      analysisCache: coldCache,
+      metrics: {
+        record: (entry) => {
+          coldMetrics.push(entry.name);
+        },
+      },
+    });
+    disposers.push(() => coldManager.dispose());
+
+    const coldPrepared = prepareAstroSemanticDependenciesWithManager({
+      filePath: component,
+      manager: coldManager,
+      project,
+      supportInputBoundary: boundary,
+    });
+    expect(coldPrepared.kind).toBe('supported');
+    prewarmAstroRuntimeQueries({
+      fileNames: [component, render],
+      manager: coldManager,
+      project,
+      supportInputBoundary: boundary,
+    });
+    const coldSvelte = prepareAstroSemanticDependenciesWithManager({
+      filePath: sveltePage,
+      manager: coldManager,
+      project: svelteProject,
+      supportInputBoundary: boundary,
+    });
+    expect(coldSvelte.kind).toBe('supported');
+    expect(
+      coldMetrics.filter((name) => name === 'astro-context-materialize'),
+    ).toHaveLength(2);
+    // Match production LiminaPreflightManager.publishAnalysisCache(), which
+    // releases and disposes providers before publishing the cache snapshot.
+    coldManager.dispose();
+
+    const stored = parseAnalysisSnapshot(
+      roundTripAnalysisSnapshot(coldCache.snapshot()),
+      'astro-persist-test',
+      'v1',
+    );
+    expect(stored).toBeDefined();
+    expect(stored?.astroContexts[configPath]).toBeDefined();
+    expect(stored?.astroContexts[svelteConfigPath]).toBeUndefined();
+
+    const warmCache = new NativeAnalysisCache(
+      'astro-persist-test',
+      stored,
+      'v1',
+    );
+    const warmMetrics: string[] = [];
+    const warmManager = new AstroSemanticContextManager({
+      analysisCache: warmCache,
+      metrics: {
+        record: (entry) => {
+          warmMetrics.push(entry.name);
+        },
+      },
+    });
+    disposers.push(() => warmManager.dispose());
+
+    const warmReads = new EpochInputs();
+    const warmPrepared = warmReads.collect(() =>
+      prepareAstroSemanticDependenciesWithManager({
+        filePath: component,
+        includeRuntimeOnly: true,
+        manager: warmManager,
+        project,
+        supportInputBoundary: boundary,
+      }),
+    );
+    expect(warmPrepared.kind).toBe('supported');
+    expect(warmReads.hasReads).toBe(true);
+    if (warmPrepared.kind === 'supported') {
+      expect(
+        warmPrepared.facts.some(
+          (fact) =>
+            fact.importRecord.specifier === './render' &&
+            fact.target?.resolvedFileName === render,
+        ),
+      ).toBe(true);
+    }
+    expect(warmManager.replayProgramReads(project, [render])).toBe(true);
+    expect(
+      warmMetrics.filter((name) => name === 'astro-context-materialize'),
+    ).toHaveLength(0);
+    expect(isUnchangedCache(warmCache)).toBe(true);
+
+    await writeFile(render, 'export const value = 2;\n');
+    const editedCache = new NativeAnalysisCache(
+      'astro-persist-test',
+      stored,
+      'v1',
+    );
+    const editedMetrics: string[] = [];
+    const editedManager = new AstroSemanticContextManager({
+      analysisCache: editedCache,
+      metrics: {
+        record: (entry) => {
+          editedMetrics.push(entry.name);
+        },
+      },
+    });
+    disposers.push(() => editedManager.dispose());
+
+    const editedPrepared = prepareAstroSemanticDependenciesWithManager({
+      filePath: component,
+      manager: editedManager,
+      project,
+      supportInputBoundary: boundary,
+    });
+    expect(editedPrepared.kind).toBe('supported');
+    expect(
+      editedMetrics.filter((name) => name === 'astro-context-materialize'),
+    ).toHaveLength(1);
+    expect(isUnchangedCache(editedCache)).toBe(false);
   });
 });

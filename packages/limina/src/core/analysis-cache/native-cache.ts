@@ -23,6 +23,7 @@ import {
 } from '../typescript-semantic/native-file-identity';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { isAnalysisRecord, readAnalysisRecord } from './analysis-record-origin';
+import { AstroContextCache } from './astro-context-cache';
 import { emptyMetrics } from './cache-metrics';
 import {
   type NativeContextArchiveLocator,
@@ -39,6 +40,7 @@ import type {
   SourceConfigAuthority,
 } from './contracts';
 import { AnalysisInputDriftError } from './contracts';
+import { DeclarationCandidateCache } from './declaration-candidate-cache';
 import { type EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { nativeContextId } from './identity';
 import { type FactRequest, ImporterFacts } from './importer-facts';
@@ -123,6 +125,8 @@ export class NativeAnalysisCache {
   readonly moduleProjections: AnalysisSnapshot['moduleProjections'] = {};
   readonly files: AnalysisSnapshot['files'] = {};
   readonly vue: VueAnalysisRecords;
+  readonly astro: AstroContextCache;
+  readonly declarationCandidates: DeclarationCandidateCache;
   readonly configClosures: Map<string, readonly string[]> = new Map();
   readonly identity: string;
   readonly configVersion: string | undefined;
@@ -211,6 +215,8 @@ export class NativeAnalysisCache {
     this.retainedQueryIds = this.#resolutions.retained;
     this.#contexts = new NativeContextRecords(this);
     this.vue = new VueAnalysisRecords(this, startup?.vueModuleContexts);
+    this.astro = new AstroContextCache(this.previous);
+    this.declarationCandidates = new DeclarationCandidateCache(this.previous);
   }
 
   #recordProject(id: string, record: ProjectRecord): void {
@@ -364,6 +370,8 @@ export class NativeAnalysisCache {
     this.#invalidatedSources.add(configPath);
     this.#rebuiltSyntax.delete(configPath);
     this.vue.invalidateSource(configPath);
+    this.astro.invalidate(configPath);
+    this.declarationCandidates.invalidateSource(configPath);
     const contexts = () =>
       effectiveAnalysisRecords(
         this.#records.borrowed.contexts,

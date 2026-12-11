@@ -126,6 +126,23 @@ export type ModuleProjectionResolution = {
   external: boolean;
 } | null;
 
+export interface AstroContextRecord {
+  readonly configPath: string;
+  readonly identity: string;
+  readonly data: string;
+  readonly reads: readonly DiscoveryRecord[];
+  readonly integrity: string;
+}
+
+export interface DeclarationCandidateRecord {
+  readonly sourceConfig: string;
+  readonly generatedConfig: string;
+  readonly identity: string;
+  readonly data: string;
+  readonly reads: readonly DiscoveryRecord[];
+  readonly integrity: string;
+}
+
 export interface ModuleProjectionRecord {
   sourceConfig: string;
   identity: string;
@@ -229,8 +246,10 @@ export interface AnalysisSnapshot {
   projects: Record<string, ProjectRecord>;
   contexts: Record<string, NativeContextRecord>;
   vueContexts: Record<string, VueContextRecord>;
+  astroContexts: Record<string, AstroContextRecord>;
   sourceConfigs: Record<string, SourceConfigRecord>;
   moduleProjections: Record<string, ModuleProjectionRecord>;
+  declarationCandidates: Record<string, DeclarationCandidateRecord>;
 }
 
 export type ImporterSourceVersion = readonly [

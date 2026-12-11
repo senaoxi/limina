@@ -1,6 +1,7 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
 import { PathBindingReplay } from '#utils/path-binding';
+import { isPlainRecord } from '#utils/values';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
@@ -12,6 +13,7 @@ import type {
 } from '../../domain/analysis/declaration-context';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
+import { declarationCandidateIntegrity } from '../analysis-cache/declaration-candidate-cache';
 import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
 import { hasEquivalentOutputExecutionInputs } from '../analysis-cache/execution-inputs';
 import { retainGeneratedExecutionInputs } from '../analysis-cache/generated-execution-inputs';
@@ -913,9 +915,138 @@ function prepareProjectValidation(
   return {
     kind: 'ready',
     receipt: finish(
-      observation ?? observeNativeDeclarationCandidate(candidate),
+      observation ??
+        observeOrRestoreNativeDeclarationCandidate(
+          candidate,
+          input.moduleProjectionCache?.files === input.files
+            ? input.moduleProjectionCache
+            : undefined,
+        ),
     ),
   };
+}
+
+function isDeclarationCandidateObservation(
+  value: unknown,
+): value is DeclarationCandidateObservation {
+  return (
+    isPlainRecord(value) &&
+    isPlainRecord(value.authority) &&
+    typeof value.contextId === 'string' &&
+    value.compilerVersion === ts.version &&
+    Array.isArray(value.sources) &&
+    Array.isArray(value.mappings) &&
+    Array.isArray(value.requests)
+  );
+}
+
+function nativeDeclarationCandidateIdentity(
+  candidate: DeclarationCandidateInput,
+  overlayIdentity: string,
+): string {
+  return analysisHash([
+    'native-declaration-candidate-v1',
+    ts.version,
+    ts.sys.useCaseSensitiveFileNames,
+    candidate.checker,
+    candidate.sourceConfig,
+    candidate.generatedConfig,
+    effectiveCompilerOptions(candidate.parsed.options),
+    candidate.parsed.fileNames,
+    candidate.parsed.projectReferences ?? [],
+    candidate.declarations,
+    candidate.admissibleDeclarations ?? [],
+    candidate.referenceInputs ?? [],
+    candidate.roots,
+    candidate.coverage.inputVersion,
+    overlayIdentity,
+  ]);
+}
+
+function tryRestoreNativeDeclarationCandidate(
+  candidate: DeclarationCandidateInput,
+  cache: ModuleProjectionCache,
+  identity: string,
+): DeclarationCandidateObservation | undefined {
+  const previous = cache.analysis.declarationCandidates.readPrevious(
+    candidate.generatedConfig,
+    candidate.sourceConfig,
+  );
+  if (previous === undefined || previous.identity !== identity)
+    return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(previous.data);
+  } catch {
+    return undefined;
+  }
+  if (!isDeclarationCandidateObservation(parsed)) return undefined;
+  const restoredReads = new EpochInputs(cache.analysis.inputs);
+  try {
+    if (!restoredReads.validateSynchronous(previous.reads, cache.replay))
+      return undefined;
+  } catch {
+    return undefined;
+  }
+  restoredReads.compact();
+  restoredReads.publish();
+  cache.analysis.declarationCandidates.retain(
+    candidate.generatedConfig,
+    previous,
+  );
+  return parsed;
+}
+
+function observeOrRestoreNativeDeclarationCandidate(
+  candidate: DeclarationCandidateInput,
+  cache: ModuleProjectionCache | undefined,
+): DeclarationCandidateObservation {
+  if (
+    cache === undefined ||
+    cache.overlayIdentity === undefined ||
+    cache.analysis.inputs.toolchainChanged
+  )
+    return observeNativeDeclarationCandidate(candidate);
+  const identity = nativeDeclarationCandidateIdentity(
+    candidate,
+    cache.overlayIdentity,
+  );
+  const restored = tryRestoreNativeDeclarationCandidate(
+    candidate,
+    cache,
+    identity,
+  );
+  if (restored !== undefined) return restored;
+  const candidateReads = new EpochInputs(cache.analysis.inputs);
+  const computed = candidateReads.collect(() =>
+    observeNativeDeclarationCandidate(candidate),
+  );
+  const physical = candidateReads.snapshot({
+    physicalOnly: true,
+    sharePhysicalRecords: true,
+  });
+  if (
+    physical !== undefined &&
+    physical.length > 0 &&
+    physical.every((record) => record.descriptor.kind !== 'glob')
+  ) {
+    const data = JSON.stringify(computed);
+    cache.analysis.declarationCandidates.retain(candidate.generatedConfig, {
+      sourceConfig: candidate.sourceConfig,
+      generatedConfig: candidate.generatedConfig,
+      identity,
+      data,
+      reads: physical,
+      integrity: declarationCandidateIntegrity(
+        candidate.sourceConfig,
+        candidate.generatedConfig,
+        identity,
+        data,
+        physical,
+      ),
+    });
+  }
+  return computed;
 }
 
 function finishProjectValidation(options: {

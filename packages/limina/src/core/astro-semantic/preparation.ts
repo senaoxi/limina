@@ -658,6 +658,7 @@ export function prepareAstroSemanticDependenciesWithManager(options: {
       return cached.preparation;
     }
   }
+  options.manager.tryRestore(options.project);
   const base = options.manager.cache.getBase(projectId, options.filePath);
   if (base !== undefined) {
     const replayed = replayPreparationFromCache({

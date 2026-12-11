@@ -2539,10 +2539,13 @@ it('revalidates declaration candidates and revokes the last independent types re
     workspace.file('tsconfig.b.json'),
   ]);
   expect(first.events).toContainEqual(declarationCandidateGenerationEvent);
+  expect(first.events).toContainEqual(
+    expect.objectContaining({ name: 'bounded-program-create', count: 1 }),
+  );
   const warm = expectWarmRestored(workspace, first.graph);
   expect(warm.events).toContainEqual(declarationCandidateGenerationEvent);
-  expect(warm.events).toContainEqual(
-    expect.objectContaining({ name: 'bounded-program-create', count: 1 }),
+  expect(warm.events).not.toContainEqual(
+    expect.objectContaining({ name: 'bounded-program-create' }),
   );
   expect(cacheCount(warm, 'semanticPrograms')).toBe(0);
   workspace.write('src/a.ts', 'export const value = 1;');
@@ -2552,6 +2555,36 @@ it('revalidates declaration candidates and revokes the last independent types re
   const removed = workspace.runCache();
   expect(removed.graph.edges).toEqual([]);
   expectWarmRestored(workspace, removed.graph);
+}, 60_000);
+
+it('persists ambient declaration-candidate observations across runs and invalidates on ambient edits', () => {
+  const { workspace } = createDeclarationPairFixture();
+  workspace.write(
+    'src/value.d.ts',
+    'declare module "virtual:ambient-test" { export const flag: boolean; }\nexport const value: number;\n',
+  );
+  const first = workspace.runCache();
+  expect(first.events).toContainEqual(declarationCandidateGenerationEvent);
+  expect(first.events).toContainEqual(
+    expect.objectContaining({ name: 'bounded-program-create', count: 1 }),
+  );
+  const warm = expectWarmRestored(workspace, first.graph);
+  expect(warm.events).toContainEqual(declarationCandidateGenerationEvent);
+  expect(warm.events).not.toContainEqual(
+    expect.objectContaining({ name: 'bounded-program-create' }),
+  );
+  expect(cacheCount(warm, 'semanticPrograms')).toBe(0);
+
+  workspace.write(
+    'src/value.d.ts',
+    'declare module "virtual:ambient-test" { export const flag: string; }\nexport const value: number;\n',
+  );
+  const edited = workspace.runCache();
+  expect(edited.events).toContainEqual(declarationCandidateGenerationEvent);
+  expect(edited.events).toContainEqual(
+    expect.objectContaining({ name: 'bounded-program-create', count: 1 }),
+  );
+  expectWarmRestored(workspace, edited.graph);
 }, 60_000);
 
 it.each(['skipLibCheck', 'noCheck'] as const)(

@@ -178,6 +178,7 @@ export class AnalysisProviderSet {
       options.dependencies.analysisCache,
     );
     this.astroSemanticContexts = new AstroSemanticContextManager({
+      analysisCache: options.dependencies.analysisCache,
       governanceRoot: options.config.governanceRoot,
       metrics: options.metrics,
     });

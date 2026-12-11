@@ -24,7 +24,8 @@ import {
   type ProfileScope,
 } from '../../application/analysis/observability';
 import { isUnpatchedTypeScriptReadFile } from '../../checker/astro-semantic-runtime';
-import { EpochInputs } from '../analysis-cache/epoch-inputs';
+import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
+import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import {
   observeWork,
   priorProfileContextScope,
@@ -56,6 +57,12 @@ import {
   recordAstroMetric,
   resolveAstroModuleNameLiterals,
 } from './context-host';
+import {
+  type AstroToolsMemoEntry,
+  capturePersistedAstroProject,
+  createPersistentAstroIdentity,
+  tryRestorePersistedAstroProject,
+} from './persistence';
 
 export type {
   AstroMaterializedServiceScript,
@@ -395,20 +402,35 @@ export class AstroSemanticContext {
 }
 
 export class AstroSemanticContextManager {
+  readonly #analysisCache: NativeAnalysisCache | undefined;
   readonly #metrics: ImportAnalysisMetricsRecorder | undefined;
   readonly #resolveToolchain: AstroSemanticToolchainResolver;
   readonly #toolchainByRoot = new Map<string, AstroSemanticToolchain>();
   readonly #contexts: AstroSemanticContext[] = [];
   readonly #maxCachedContexts = 4;
+  readonly #restoreAttempted = new Set<string>();
+  readonly #restoreReplay = new EpochInputReplay();
+  readonly #toolsMemo = new Map<string, AstroToolsMemoEntry | null>();
+  readonly #trackedProjects = new Map<
+    string,
+    {
+      dirty: boolean;
+      identity: string;
+      project: AstroSemanticProject;
+    }
+  >();
+  readonly #unregisterCollector: (() => void) | undefined;
   #disposed = false;
   readonly cache: AstroSemanticCacheStore = new AstroSemanticCacheStore();
   constructor(
     options: {
+      analysisCache?: NativeAnalysisCache;
       metrics?: ImportAnalysisMetricsRecorder;
       resolveToolchain?: AstroSemanticToolchainResolver;
       governanceRoot?: GovernanceRootBase;
     } = {},
   ) {
+    this.#analysisCache = options.analysisCache;
     this.#metrics = options.metrics;
     this.#resolveToolchain =
       options.resolveToolchain ??
@@ -419,6 +441,26 @@ export class AstroSemanticContextManager {
             ? options.governanceRoot.manifest
             : undefined,
         ));
+    this.#unregisterCollector = this.#analysisCache?.astro.registerCollector(
+      () => this.#flushPersistedProjects(),
+    );
+  }
+  #flushPersistedProjects(): void {
+    const analysisCache = this.#analysisCache;
+    if (analysisCache === undefined || this.#disposed) return;
+    for (const entry of this.#trackedProjects.values()) {
+      if (!entry.dirty) continue;
+      const record = capturePersistedAstroProject({
+        analysisCache,
+        cache: this.cache,
+        identity: entry.identity,
+        project: entry.project,
+        toolsMemo: this.#toolsMemo,
+      });
+      if (record === undefined) continue;
+      analysisCache.astro.retain(record.configPath, record);
+      entry.dirty = false;
+    }
   }
   #disposeContext(context: AstroSemanticContext): void {
     context.dispose();
@@ -478,6 +520,43 @@ export class AstroSemanticContextManager {
       throw new Error('Astro semantic context manager was disposed.');
     }
   }
+  tryRestore(project: AstroSemanticProject): boolean {
+    this.#assertActive();
+    const analysisCache = this.#analysisCache;
+    if (analysisCache === undefined) return false;
+    const projectId = project.seed.id;
+    if (this.#restoreAttempted.has(projectId)) {
+      return this.#trackedProjects.has(projectId);
+    }
+    this.#restoreAttempted.add(projectId);
+    const configPath = normalizeAbsolutePath(project.seed.configPath);
+    if (analysisCache.astro.readPrevious(configPath) === undefined)
+      return false;
+    try {
+      const toolchain = this.#getToolchain(project.seed.packageRootDir);
+      const materialized = materializeAstroSemanticProject(project, toolchain);
+      const identity = createPersistentAstroIdentity({
+        materialized,
+        toolchain,
+      });
+      const restored = tryRestorePersistedAstroProject({
+        analysisCache,
+        cache: this.cache,
+        identity,
+        project,
+        replay: this.#restoreReplay,
+      });
+      if (restored === undefined) return false;
+      this.#trackedProjects.set(projectId, {
+        dirty: false,
+        identity,
+        project,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   hasActiveContext(project: AstroSemanticProject): boolean {
     this.#assertActive();
     const root = normalizeAbsolutePath(project.seed.packageRootDir);
@@ -495,6 +574,7 @@ export class AstroSemanticContextManager {
     callerDefaultLibraryDirectory?: string,
   ): boolean {
     this.#assertActive();
+    this.tryRestore(project);
     const entry = this.cache.getProgramReads(project.seed.id);
     if (entry === undefined) return false;
     const callerLibraryDirectory =
@@ -527,6 +607,8 @@ export class AstroSemanticContextManager {
     const toolchain = this.#getToolchain(project.seed.packageRootDir);
     const reusable = this.#findReusable(project, toolchain);
     if (reusable !== undefined) {
+      const tracked = this.#trackedProjects.get(project.seed.id);
+      if (tracked !== undefined) tracked.dirty = true;
       recordAstroMetric({
         metrics: this.#metrics,
         name: 'astro-context-reuse',
@@ -543,6 +625,16 @@ export class AstroSemanticContextManager {
           project,
           toolchain,
         );
+        if (this.#analysisCache !== undefined) {
+          this.#trackedProjects.set(project.seed.id, {
+            dirty: true,
+            identity: createPersistentAstroIdentity({
+              materialized: materializedProject,
+              toolchain,
+            }),
+            project,
+          });
+        }
         this.#evictStaleOrExcess(project);
         return new AstroSemanticContext({
           onProgramCreated: (entry) => {
@@ -564,9 +656,14 @@ export class AstroSemanticContextManager {
   }
   dispose(): void {
     if (this.#disposed) return;
+    this.#flushPersistedProjects();
     this.#disposed = true;
+    this.#unregisterCollector?.();
     this.#disposeAll();
     this.#toolchainByRoot.clear();
+    this.#trackedProjects.clear();
+    this.#restoreAttempted.clear();
+    this.#toolsMemo.clear();
     this.cache.clear();
   }
 }

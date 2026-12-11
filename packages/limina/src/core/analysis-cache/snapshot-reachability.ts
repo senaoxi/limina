@@ -146,6 +146,12 @@ export function currentSnapshotScopes(
   const sourceConfigs = cache.sourceConfigProjections.snapshotRecords();
   for (const id of Object.keys(sourceConfigs))
     scopeKeys(scopes, id).sourceConfigs = [id];
+  const astroContexts = cache.astro.snapshotRecords();
+  for (const [id, row] of Object.entries(astroContexts))
+    (scopeKeys(scopes, row.configPath).astroContexts ??= []).push(id);
+  const declarationCandidates = cache.declarationCandidates.snapshotRecords();
+  for (const [id, row] of Object.entries(declarationCandidates))
+    (scopeKeys(scopes, row.sourceConfig).declarationCandidates ??= []).push(id);
   for (const id of Object.keys(cache.moduleProjections)) {
     const scope = moduleProjectionScope(cache.moduleProjections, id);
     (scopeKeys(scopes, scope).moduleProjections ??= []).push(id);
@@ -183,6 +189,11 @@ export function currentSnapshotScopes(
         if (!isAnalysisRecord(previous.vueContexts, id, cache.vue.records[id]))
           return null;
       }
+      const astroContextIds = keys.astroContexts ?? [];
+      for (const id of astroContextIds) {
+        if (!isAnalysisRecord(previous.astroContexts, id, astroContexts[id]))
+          return null;
+      }
       const runtimeQueryIds = keys.runtimeQueries ?? [];
       for (const id of runtimeQueryIds) {
         if (
@@ -205,6 +216,17 @@ export function currentSnapshotScopes(
         )
           return null;
       }
+      const declarationCandidateIds = keys.declarationCandidates ?? [];
+      for (const id of declarationCandidateIds) {
+        if (
+          !isAnalysisRecord(
+            previous.declarationCandidates,
+            id,
+            declarationCandidates[id],
+          )
+        )
+          return null;
+      }
       return {
         inputs: 0,
         files: 0,
@@ -214,8 +236,10 @@ export function currentSnapshotScopes(
         queries: keys.queries?.length ?? 0,
         sourceConfigs: sourceConfigIds.length,
         vueContexts: vueContextIds.length,
+        astroContexts: astroContextIds.length,
         runtimeQueries: runtimeQueryIds.length,
         moduleProjections: moduleProjectionIds.length,
+        declarationCandidates: declarationCandidateIds.length,
       };
     },
     readProjScope(scope: string): SnapshotRecordGroups {
@@ -230,6 +254,10 @@ export function currentSnapshotScopes(
           id,
           readModuleProjection(cache.moduleProjections, id)!,
         ]),
+      );
+      records.declarationCandidates = select(
+        declarationCandidates,
+        keys.declarationCandidates,
       );
       return records;
     },
@@ -253,6 +281,16 @@ export function currentSnapshotScopes(
         if (
           !summary.sourceConfigIds.includes(id) ||
           !isAnalysisRecord(previous.sourceConfigs, id, sourceConfigs[id])
+        )
+          return undefined;
+      }
+      const astroContextIds = keys.astroContexts ?? [];
+      if (astroContextIds.length !== summary.astroContextIds.length)
+        return undefined;
+      for (const id of astroContextIds) {
+        if (
+          !summary.astroContextIds.includes(id) ||
+          !isAnalysisRecord(previous.astroContexts, id, astroContexts[id])
         )
           return undefined;
       }
@@ -333,12 +371,17 @@ export function currentSnapshotScopes(
         keys.runtimeQueries,
       );
       records.vueContexts = select(cache.vue.records, keys.vueContexts);
+      records.astroContexts = select(astroContexts, keys.astroContexts);
       records.sourceConfigs = select(sourceConfigs, keys.sourceConfigs);
       records.moduleProjections = Object.fromEntries(
         (keys.moduleProjections ?? []).map((id) => [
           id,
           readModuleProjection(cache.moduleProjections, id)!,
         ]),
+      );
+      records.declarationCandidates = select(
+        declarationCandidates,
+        keys.declarationCandidates,
       );
       if (scope === null) {
         // The ledger follows the project reads, which contributed query receipts.
