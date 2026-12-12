@@ -512,7 +512,7 @@ describe('limina CLI', () => {
         expect(output.match(/limina failed:/gu)).toHaveLength(1);
       },
     );
-  }, 15_000);
+  });
 
   it('rejects an empty named pipeline before flow and snapshot creation', async () => {
     await withTemporaryDirectory(

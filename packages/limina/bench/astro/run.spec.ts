@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
+import { runFixturePreparation } from '../fixture-shell';
 
 interface CodSpeedWorkflow {
   jobs: Record<
@@ -85,11 +86,6 @@ test('codspeed astro fixture job links built Limina, installs with fixture packa
   );
 
   if (process.platform === 'win32') return;
-
-  const bashExecutable = ['/bin/bash', '/usr/bin/bash'].find((candidate) =>
-    existsSync(candidate),
-  );
-  assert.ok(bashExecutable, 'expected bash executable on POSIX host');
 
   const mvExecutable = ['/bin/mv', '/usr/bin/mv'].find((candidate) =>
     existsSync(candidate),
@@ -191,20 +187,12 @@ process.exit(99);
       writeStub(path.join(bin, 'npm'), 'npm');
     }
 
-    const environment: NodeJS.ProcessEnv = {
-      CAPTURE: capture,
-      PATH: bin,
-      RUNNER_TEMP: runnerTemporary,
-    };
-    if (options.storePath !== undefined) {
-      environment.PNPM_STORE_PATH = options.storePath;
-    }
-
-    execFileSync(bashExecutable, ['-c', prepareScript], {
-      cwd: workspace,
-      encoding: 'utf8',
-      env: environment,
-      stdio: 'pipe',
+    runFixturePreparation(prepareScript, {
+      workspace,
+      bin,
+      capture,
+      runnerTemporary,
+      storePath: options.storePath,
     });
 
     const fixturePath = path.join(runnerTemporary, 'astro-fixture');

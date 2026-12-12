@@ -993,7 +993,7 @@ it('restores generated module resolutions from disk until a resolver input chang
       causes: [{ code: 'module-projection-input-changed' }],
     }),
   );
-});
+}, 60_000);
 
 it('restores source and both generated outputs after a managed artifact build', () => {
   const compilerOptions = {

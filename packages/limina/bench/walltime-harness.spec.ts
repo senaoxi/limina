@@ -395,7 +395,11 @@ test('paired walltime rejects incomplete, incomparable and zero-duration observa
         ...sample,
         environment: { ...sample.environment, instrument: 'codspeed-walltime' },
       }),
-    /local-walltime/u,
+    {
+      code: 'ERR_ASSERTION',
+      actual: 'codspeed-walltime',
+      expected: 'local-walltime',
+    },
   );
   assert.throws(() => run({ ...sample, cases: [] }), /no walltime samples/u);
   assert.throws(
