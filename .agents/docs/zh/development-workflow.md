@@ -58,7 +58,9 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 ## 验证与交付
 
-两个跨进程测试在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48955299591/job/150573562478) 上分别超过了原来的 15 秒和 30 秒时限。[CLI 快照写入失败用例](../../../packages/limina/src/__tests__/cli.spec.ts)使用测试套件默认的 30 秒时限。保留真实 CLI、占用报告路径的目录，以及流程关闭且失败只报告一次的断言。[生成模块解析缓存用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)为三个独立进程留出 60 秒。保留冷启动发布、命中磁盘缓存时解析器调用次数为零，以及等长修改清单并恢复原 mtime 后拒绝复用的断言。两项调整都不改变生产超时。
+[CLI 快照写入失败用例](../../../packages/limina/src/__tests__/cli.spec.ts)在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48955299591/job/150573562478) 上超过 15 秒后，改用测试套件默认的 30 秒时限。保留真实 CLI、占用报告路径的目录，以及流程关闭且失败只报告一次的断言。
+
+三个[缓存恢复用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)各为三个独立进程留出 60 秒。在 Intel macOS 上，[模块解析用例超过 30 秒，托管产物构建用例耗时 28 秒](https://github.com/senaoxi/limina/actions/runs/48955299591/job/150573562478)，[独立构建用例超过 30 秒](https://github.com/senaoxi/limina/actions/runs/48960189143/job/150589260436)。保留冷启动发布、命中磁盘缓存时解析器调用次数为零，以及等长修改清单并恢复原 mtime 后拒绝复用的断言。托管构建后，下一个进程必须能恢复源项目上下文和两个输出投影，且不重新创建 Program。独立构建两次都必须生成产物，冷启动不创建缓存，复用已准备的快照时不改变其字节或 mtime。这些时限只适用于测试。
 
 [Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)将共享声明的歧义选择、consumer reference 冲突和 owner reference 冲突分成使用新 fixture 的独立用例，每例最多准备两次 graph。原组合用例在 macOS CI 超过 30 秒。保留默认标准库、显式选择成功及实际生成映射的断言。引用顺序选错所有者时拒绝，隐式引用重复所选所有者时允许。保持原有单例时限。
 
