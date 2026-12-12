@@ -104,7 +104,6 @@ export function vueDirectiveObligation(
   proof.requests[0]!.target = target;
   if (receipt.selection.state === 'unavailable') return proof;
   const fileKey = vueCompilerPathPolicy(context.identity).key;
-  const targetKey = target === null ? null : fileKey(target);
   const coverage = context.identity.declarationLoading?.coverage;
   const isGovernedExternalTarget = () =>
     target !== null &&
@@ -119,8 +118,8 @@ export function vueDirectiveObligation(
     target === null,
     receipt.redirect !== undefined,
     target !== null && isDeclarationFile(target),
-    targetKey !== null &&
-      program.getRootFileNames().some((root) => fileKey(root) === targetKey),
+    target !== null &&
+      context.compilerRequests.isRoot(context.program, target, fileKey),
     program.isSourceFileFromExternalLibrary(source) &&
       !isGovernedExternalTarget(),
   ].some(Boolean);

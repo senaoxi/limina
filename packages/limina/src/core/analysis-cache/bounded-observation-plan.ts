@@ -12,7 +12,7 @@ import { NativeProgramFrontier } from '../typescript-semantic/native-program-fro
 import { readAnalysisRecord } from './analysis-record-origin';
 import { hasValidBoundedContext } from './bounded-context-validity';
 import { hasCurrentTypeEnvironment } from './context-environment';
-import { hasCurrentStagedOutput } from './context-shape';
+import { hasCurrentBoundary, hasCurrentStagedOutput } from './context-shape';
 import type {
   AnalysisSnapshot,
   DiscoveryRecord,
@@ -76,6 +76,7 @@ function hasSameCompilerInputs(
     inputs !== undefined &&
     project.workspaceSourceBoundary.sourceConfigCoverage !== undefined &&
     hasCurrentStagedOutput(project, record) &&
+    hasCurrentBoundary(project, record) &&
     [
       inputs.config === project.configPath,
       inputs.sourceConfig === (project.sourceConfigPath ?? project.configPath),

@@ -216,7 +216,11 @@ export class AnalysisInputs {
 
   #assertContentStable(input: AnalysisInput): void {
     const stamp =
-      input.kind === 'content' ? this.#sourceStamps.get(input.path) : undefined;
+      input.kind === 'content'
+        ? this.#sourceStamps.get(input.path)
+        : input.kind === 'bytes'
+          ? this.#bytesStamps.get(input.path)
+          : undefined;
     if (stamp !== undefined) {
       if (stamp !== configFileStamp(input.path))
         throw new AnalysisInputDriftError(input.path);
@@ -436,20 +440,39 @@ export class AnalysisInputs {
     return this.#dependency(inputId, next.version);
   }
 
-  observeBytes(options: {
+  observeToolBytes(options: {
     path: string;
-    bytes: Buffer;
+    read: () => Buffer;
     beforeMtime: number;
     beforeStamp?: string;
   }): InputDependency {
     const path = normalizeAbsolutePath(options.path);
-    const { version } = this.#observeFile(options, path, 'bytes');
-    const contentStamp =
-      options.beforeStamp !== undefined &&
-      options.beforeStamp === configFileStamp(path)
-        ? options.beforeStamp
-        : undefined;
-    return this.adoptBytes(path, version, options.beforeMtime, contentStamp);
+    const { beforeStamp, beforeMtime } = options;
+    // Qualify only tools actually selected by Vue. An unrelated bytes row
+    // in the ledger must not invalidate the active toolchain.
+    const id = JSON.stringify(['physical', 'bytes', path]);
+    const previous = this.#boundPrevious(
+      path,
+      'bytes',
+      readAnalysisRecord(this.previous, id),
+    );
+    const version =
+      beforeStamp !== undefined &&
+      previous?.contentStamp === beforeStamp &&
+      this.#baseline !== undefined &&
+      beforeMtime <= this.#baseline.baselineTime
+        ? previous.version
+        : this.#observeFile(
+            { bytes: options.read(), beforeMtime },
+            path,
+            'bytes',
+          ).version;
+    if (beforeStamp === undefined) this.#bytesStamps.delete(path);
+    else {
+      if (beforeStamp !== configFileStamp(path)) this.#rejectDrift(path);
+      this.#bytesStamps.set(path, beforeStamp);
+    }
+    return this.adoptBytes(path, version, beforeMtime, beforeStamp);
   }
 
   adoptObserved(inputId: string, source: AnalysisInputs): void {

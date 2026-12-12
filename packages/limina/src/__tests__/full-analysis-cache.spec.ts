@@ -659,6 +659,42 @@ describe('physical type environments', () => {
     },
   );
 
+  it('checks explicit directives without scanning unused type roots when automatic types are disabled', () => {
+    const workspace = fixture();
+    workspace.writeFiles({
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          ...declarationGovernanceCompilerOptions,
+          typeRoots: ['./first', './second'],
+        },
+        files: ['src/a.ts'],
+      }),
+      'src/a.ts': '/// <reference types="probe" />\nexport type T = Probe;',
+      'second/probe/index.d.ts': 'type Probe = string;',
+    });
+    const selected = (cache: NativeAnalysisCache) =>
+      Object.values(cache.contexts).flatMap(
+        (context) =>
+          context.native?.snapshot.resolutions.map(
+            (row) => row.target?.lexicalPath,
+          ) ?? [],
+      );
+    const seed = analyze(workspace.project());
+    expect(selected(seed.cache)).toContain(
+      workspace.file('second/probe/index.d.ts'),
+    );
+    workspace.write('second/unrelated/index.d.ts', 'type Unrelated = true;');
+    const warm = analyze(workspace.project(), seed.cache);
+    expect(warm.restored).toBe(true);
+    expect(warm.cache.metrics.localRootScans ?? 0).toBe(0);
+    workspace.write('first/probe/index.d.ts', 'type Probe = number;');
+    const changed = analyze(workspace.project(), warm.cache);
+    expect(changed.restored).toBe(false);
+    expect(selected(changed.cache)).toContain(
+      workspace.file('first/probe/index.d.ts'),
+    );
+  });
+
   it('observes inherited paths, backdated additions, renames, touches and missing versus empty', () => {
     const workspace = fixture();
     workspace.writeFiles({
@@ -1277,6 +1313,36 @@ describe('persistent Native conditional self-references', () => {
     ]);
     expectMaterializedReferences(workspace, ['import']);
   }, 60_000);
+});
+
+it('stops at a linked declaration outside the regions and expands its in-region replacement', () => {
+  const workspace = fixture();
+  const dependency = fixture();
+  const declarations = {
+    'vendor/index.d.ts': "export type { V } from './detail.js';",
+    'vendor/detail.d.ts': 'export type V = number;',
+  };
+  dependency.writeFiles(declarations);
+  workspace.writeFiles({
+    ...declarations,
+    'src/a.ts': "export type { V } from 'vendor';",
+  });
+  mkdirSync(workspace.file('node_modules'), { recursive: true });
+  const link = workspace.file('node_modules/vendor');
+  symlinkSync(dependency.file('vendor'), link, 'junction');
+  const targets = () =>
+    Object.values(workspace.readSnapshot().contexts)
+      .flatMap((context) => context.native?.snapshot.resolutions ?? [])
+      .map((resolution) => resolution.target?.lexicalPath);
+  const cold = workspace.runCache();
+  expect(targets()).toContain(dependency.file('vendor/index.d.ts'));
+  expect(targets()).not.toContain(dependency.file('vendor/detail.d.ts'));
+  dependency.write('vendor/detail.d.ts', 'export type V = string;');
+  expectWarmRestored(workspace, cold.graph);
+  rmSync(link);
+  symlinkSync(workspace.file('vendor'), link, 'junction');
+  workspace.runCache();
+  expect(targets()).toContain(workspace.file('vendor/detail.d.ts'));
 });
 
 it('revalidates the containing scope when a manifest shadows and releases a source subtree', () => {

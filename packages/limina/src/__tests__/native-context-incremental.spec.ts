@@ -727,7 +727,12 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     );
   });
 
-  it.each(['affecting mtime', 'failed candidate', 'new type package'] as const)(
+  it.each([
+    'affecting mtime',
+    'failed candidate',
+    'new type package',
+    'additional type package',
+  ] as const)(
     'protects cold and restored launch receipts from a changed %s',
     async (change) => {
       const f = fixture({
@@ -735,6 +740,8 @@ describe('bounded compiler context replacement and incremental inputs', () => {
         'node_modules/pkg/package.json': { name: 'pkg', types: 'index.d.ts' },
         'node_modules/pkg/index.d.ts': 'export {};',
       });
+      if (change === 'additional type package')
+        f.write('node_modules/@types/existing/index.d.ts', 'export {};');
       const project = f.project(['a.ts']);
       const first = collect(project);
       const second = collect(project, first.cache);
@@ -752,7 +759,10 @@ describe('bounded compiler context replacement and incremental inputs', () => {
       });
       for (const scope of scopes) await scope.assertStable();
       if (change === 'failed candidate') f.write('missing.ts', 'export {};');
-      else if (change === 'new type package')
+      else if (
+        change === 'new type package' ||
+        change === 'additional type package'
+      )
         f.write('node_modules/@types/additional/index.d.ts', 'export {};');
       else {
         const manifest = f.file('node_modules/pkg/package.json');

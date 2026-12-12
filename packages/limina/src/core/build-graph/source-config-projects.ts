@@ -5,6 +5,7 @@ import { TypeScriptConfigInputError } from '../../checker/project-base';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import { bindDeclarationRegions } from '../declaration-governance/regions';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import type {
   AutoScopeProject,
@@ -219,7 +220,10 @@ export function prepareSourceConfigProjects(
   if (input.scopes.every((scope) => !scope.collection.incompleteTopology))
     discovery.close();
   return {
-    coverage: discovery.snapshot(),
+    coverage: bindDeclarationRegions(
+      discovery.snapshot(),
+      input.activatedRegions,
+    ),
     frozenProjectsByConfigPath,
     problems,
     preparationFailures,

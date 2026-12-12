@@ -1,3 +1,4 @@
+import { formatConfigFileStamp } from '#utils/config-file-stamp';
 import { digestAnalysisTool, nodeExecutableIdentity } from '#utils/file-digest';
 import { isNormalizedPosixAbsolutePath } from '#utils/path';
 import {
@@ -30,16 +31,39 @@ function observation(file: string) {
       : pathBinding(file);
     return { binding: analysisHash([binding, version]), version };
   }
-  const stat = statSync(file);
-  const binding =
+  const stat = statSync(file, { bigint: true });
+  const isCanonical =
     process.platform !== 'win32' &&
     stat.isFile() &&
     isNormalizedPosixAbsolutePath(file) &&
-    realpathSync.native(file) === file
-      ? canonicalFileBinding(file)
-      : pathBinding(file);
+    realpathSync.native(file) === file;
+  // This version only qualifies analysis. Execution still fingerprints the
+  // selected checker independently. Keep manifest bytes and uncertain bindings.
+  const stamp =
+    isCanonical &&
+    stat.dev !== 0n &&
+    stat.nlink === 1n &&
+    file !== process.execPath &&
+    !file.endsWith('/package.json')
+      ? formatConfigFileStamp(stat)
+      : undefined;
+  if (stamp !== undefined) {
+    const version = analysisHash([
+      'tool-stamp',
+      file,
+      stamp,
+      Number(stat.mode),
+    ]);
+    return { binding: version, version };
+  }
+  const binding = isCanonical ? canonicalFileBinding(file) : pathBinding(file);
   return {
-    binding: analysisHash([binding, stat.size, stat.mtimeMs]),
+    binding: analysisHash([
+      binding,
+      String(stat.size),
+      String(stat.mtimeNs),
+      String(stat.ctimeNs),
+    ]),
     version: undefined,
   };
 }

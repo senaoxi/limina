@@ -239,7 +239,7 @@ export class TypeScriptInclusionLedger {
     )
       return false;
     this.addDefaultLib(fileName);
-    return true;
+    return this.has(fileName);
   }
 
   allowModuleTarget(
