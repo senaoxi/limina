@@ -1,5 +1,6 @@
 import type { cac } from 'cac';
 import { showIssueInventory } from '../issue-query';
+import { loadCliActions } from '../load-actions';
 import { assertStandaloneIssuesFlag } from '../parse';
 import { observeCliPhase } from '../profiling';
 import type { CheckFlags } from '../types';
@@ -70,7 +71,7 @@ async function runCheckAction(
   }
   const { runConfiguredCheck } = await observeCliPhase(
     'cli.check-load',
-    () => import('../actions'),
+    loadCliActions,
   );
   await runConfiguredCheck({ flags, pipeline });
 }

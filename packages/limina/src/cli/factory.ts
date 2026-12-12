@@ -1,5 +1,6 @@
 import { cac } from 'cac';
 import type * as CliActions from './actions';
+import { loadCliActions } from './load-actions';
 import { registerCheckCommand } from './register/check';
 import { registerSetupCommands } from './register/setup';
 
@@ -7,7 +8,7 @@ function lazyAction<Inputs extends unknown[]>(
   select: (actions: typeof CliActions) => (...inputs: Inputs) => Promise<void>,
 ): (...inputs: Inputs) => Promise<void> {
   return async (...inputs) => {
-    const action = select(await import('./actions'));
+    const action = select(await loadCliActions());
     await action(...inputs);
   };
 }
