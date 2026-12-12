@@ -199,6 +199,48 @@ describe('collectKnipSourceIssues', () => {
     }
   });
 
+  it('keeps Knip project membership exact across siblings and special names', async () => {
+    const unused = [
+      'src/a.ts',
+      'src/b.test.ts',
+      'src/c.mts',
+      'src/a,extra.ts',
+      'src/01..03.ts',
+      'src/.hidden.ts',
+      'src/嵌套/a.ts',
+      'src/嵌套/b.ts',
+    ];
+    const selected = [...unused, 'src/entry.ts', 'src/ignored.ts'];
+    const fixture = await createKnipFixture(
+      Object.fromEntries(
+        [...selected, 'src/extra.ts', 'src/02.ts', 'src/嵌套/other.ts'].map(
+          (file) => [file, 'export const value = 1;'],
+        ),
+      ),
+    );
+    try {
+      const issues = await collectKnipSourceIssues({
+        ...fixture,
+        ignoredKeys: new Set(),
+        includeFiles: true,
+        ownerProjects: [
+          {
+            directory: fixture.path(),
+            entryFiles: ['src/entry.ts'],
+            ignoreFiles: ['src/ignored.ts'],
+            projectFiles: selected,
+            virtualEntrySourceFiles: [],
+          },
+        ],
+      });
+      expect(
+        new Set(issues.unusedSourceFiles.map((issue) => issue.filePath)),
+      ).toEqual(new Set(unused.map((file) => fixture.path(file))));
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('isolates concurrent configs and virtual entries and cleans both after failure', async () => {
     const fixture = await createKnipFixture({
       'src/app.ts': 'export const app = 1;',
