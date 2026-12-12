@@ -1,7 +1,7 @@
 import { type BigIntStats, fstatSync, statSync } from 'node:fs';
 import { readReplayStat } from './physical-file-identity';
 
-function formatConfigFileStamp(
+export function formatConfigFileStamp(
   stat: BigIntStats | undefined,
 ): string | undefined {
   // A coarse change time cannot distinguish an in-place rewrite with a restored mtime.

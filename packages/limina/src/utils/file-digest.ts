@@ -1,7 +1,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { closeSync, openSync, readSync } from 'node:fs';
-import { liveConfigFileStamp } from './config-file-stamp';
+import {
+  closeSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import {
+  formatConfigFileStamp,
+  liveConfigFileStamp,
+} from './config-file-stamp';
 import { normalizeAbsolutePath } from './path';
 
 interface FileDigest {
@@ -12,6 +21,32 @@ interface FileDigest {
 type DigestTable = Map<string, { stamp: string; content: FileDigest }>;
 const checkDigests = new AsyncLocalStorage<DigestTable>();
 const standaloneDigests: DigestTable = new Map();
+const nodeExecutable = process.execPath;
+
+interface NodeExecutableIdentity {
+  path: string;
+  runtime: string;
+  stamp: string;
+  mode: number;
+}
+
+// Only the running interpreter can use its live POSIX change stamp as a
+// version. Scripts and other tools still need their full content digest.
+export function nodeExecutableIdentity(
+  file: string,
+): NodeExecutableIdentity | null {
+  if (file !== nodeExecutable || process.platform === 'win32') return null;
+  const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined || stat.dev === 0n || stat.nlink !== 1n) return null;
+  const stamp = formatConfigFileStamp(stat);
+  if (stamp === undefined || realpathSync.native(file) !== file) return null;
+  return {
+    path: file,
+    runtime: process.version,
+    stamp,
+    mode: Number(stat.mode),
+  };
+}
 
 export async function withCheckFileDigests<T>(
   run: () => Promise<T>,
@@ -28,7 +63,7 @@ export function digestFile(file: string): FileDigest {
   return readDigest(file);
 }
 
-// Preflight always reads the bytes. Only later reads in this check can reuse them.
+// A content digest starts with a fresh read. Only later reads in this check can reuse it.
 export function digestAnalysisTool(file: string): FileDigest {
   return readDigest(file, checkDigests.getStore());
 }

@@ -1,4 +1,4 @@
-import { digestAnalysisTool } from '#utils/file-digest';
+import { digestAnalysisTool, nodeExecutableIdentity } from '#utils/file-digest';
 import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -18,16 +18,24 @@ interface ToolFile {
   version: string;
   observation: string;
 }
-function observation(file: string): string {
+function observation(file: string) {
+  const runtime = nodeExecutableIdentity(file);
+  if (runtime !== null) {
+    const version = analysisHash(runtime);
+    return { binding: analysisHash([pathBinding(file), version]), version };
+  }
   const stat = statSync(file);
-  return analysisHash([pathBinding(file), stat.size, stat.mtimeMs]);
+  return {
+    binding: analysisHash([pathBinding(file), stat.size, stat.mtimeMs]),
+    version: undefined,
+  };
 }
 function capture(file: string): ToolFile {
   const before = observation(file);
-  const version = digestAnalysisTool(file).hash;
-  if (observation(file) !== before)
+  const version = before.version ?? digestAnalysisTool(file).hash;
+  if (observation(file).binding !== before.binding)
     throw new Error('Analysis tool changed during observation.');
-  return { path: file, version, observation: before };
+  return { path: file, version, observation: before.binding };
 }
 function optionalFile(name: string, resolver = requireFromLimina): string[] {
   try {
@@ -113,7 +121,7 @@ export class AnalysisToolObservation {
     this.identity = { files: this.#files, selection: this.#selection };
   }
   #assertFile(file: ToolFile): void {
-    if (observation(file.path) !== file.observation)
+    if (observation(file.path).binding !== file.observation)
       throw new Error(
         'Limina analysis tool identity changed during execution. Run the command again.',
       );
