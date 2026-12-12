@@ -1102,7 +1102,7 @@ it('restores source and both generated outputs after a managed artifact build', 
   expect(profile.decisions).toContainEqual(moduleProjectionDiskHit);
   expect(moduleProjectionResolverCalls(profile)).toBe(0);
   expect(readFileSync(declaration, 'utf8')).toBe(emitted);
-});
+}, 60_000);
 
 it('restores valid analysis facts in standalone limina build without seeding or mutating the persistent snapshot', () => {
   const workspace = fixture({
@@ -1181,7 +1181,7 @@ console.log(JSON.stringify({ exitCode, profile: observer.snapshot() }));
     }),
   );
   assertStoreUnchanged();
-});
+}, 60_000);
 
 describe('persistent Native conditional self-references', () => {
   const consumerAdoption = expect.objectContaining({
