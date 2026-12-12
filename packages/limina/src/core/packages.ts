@@ -3,7 +3,6 @@ import { uniqueCodeUnitSortedStrings as uniqueSortedStrings } from '#utils/colle
 import { isPathInsideDirectory } from '#utils/path';
 import type { BuildGraphCore } from './build-graph';
 import { collectGovernedSourceConfigPaths } from './build-graph/runner';
-import type { WorkspaceDependencyDeclaration } from './packages/authority';
 import type { ResolvedPackageTarget } from './packages/owners';
 import type { WorkspaceCore } from './workspace';
 
@@ -101,10 +100,6 @@ export class PackageDomainCore {
       owner: options.owner,
       resolvedFilePath: options.resolvedFilePath,
     });
-  }
-
-  getDependencyDeclarations(): Promise<WorkspaceDependencyDeclaration[]> {
-    return this.#workspace.getWorkspaceDependencyDeclarations();
   }
 }
 

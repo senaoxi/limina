@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { activation } from './attempt.test-helper.ts';
 import {
   type AttemptCost,
   buildCampaignMeasurements,
@@ -51,11 +52,7 @@ function fixture() {
       },
       usage: null,
       time: { agentMs: ms, endToEndMs: ms === null ? null : ms + 5 },
-      activation: {
-        installed: 'unknown',
-        discovered: 'unknown',
-        used: 'unknown',
-      },
+      activation: activation(),
       evidence: [],
     });
     costs.push({

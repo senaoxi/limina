@@ -11,85 +11,46 @@ export interface CliFlowBoundary {
   outro(message: string): void;
 }
 
-interface FlowCleanupResult {
-  error?: unknown;
-}
-
-function attachCleanupError(primary: unknown, cleanup: unknown): void {
-  if (cleanup === undefined || !(primary instanceof Error)) return;
-  Object.defineProperty(primary, 'flowCloseError', {
-    configurable: true,
-    value: cleanup,
-  });
-}
-
-function runOutro(flow: CliFlowBoundary, message: string): FlowCleanupResult {
-  try {
-    flow.outro(message);
-    return {};
-  } catch (error) {
-    return { error };
+function throwFlowErrors(primary: unknown, cleanup: unknown): void {
+  if (primary !== undefined) {
+    if (cleanup !== undefined && primary instanceof Error) {
+      Object.defineProperty(primary, 'flowCloseError', {
+        configurable: true,
+        value: cleanup,
+      });
+    }
+    throw primary;
   }
-}
-
-async function runClose(flow: CliFlowBoundary): Promise<FlowCleanupResult> {
-  try {
-    await flow.close();
-    return {};
-  } catch (error) {
-    return { error };
-  }
+  if (cleanup !== undefined) throw cleanup;
 }
 
 export function createCliFlow(
   options: { check?: boolean } = {},
 ): LiminaFlowReporter {
-  return selectCliFlowReporter(options.check);
-}
-
-function selectCliFlowReporter(check: boolean | undefined): LiminaFlowReporter {
-  return check === true
-    ? createLiminaCheckFlowReporter({
-        reservedTopRows: CLI_RESERVED_TOP_ROWS,
-      })
-    : createLiminaFlowReporter({
-        reservedTopRows: CLI_RESERVED_TOP_ROWS,
-      });
+  const createReporter =
+    options.check === true
+      ? createLiminaCheckFlowReporter
+      : createLiminaFlowReporter;
+  return createReporter({ reservedTopRows: CLI_RESERVED_TOP_ROWS });
 }
 
 export async function closeCliFlow(
   flow: CliFlowBoundary,
   message: string,
 ): Promise<void> {
-  const outro = runOutro(flow, message);
-  const close = await runClose(flow);
-  if (outro.error !== undefined) {
-    attachCleanupError(outro.error, close.error);
-    throw outro.error;
-  }
-  if (close.error !== undefined) throw close.error;
-}
-
-async function executeFlowOperation(
-  isExecute: () => Promise<boolean>,
-): Promise<{ error?: unknown; passed: boolean }> {
+  let outroError: unknown;
+  let closeError: unknown;
   try {
-    return { passed: await isExecute() };
+    flow.outro(message);
   } catch (error) {
-    return { error, passed: false };
+    outroError = error;
   }
-}
-
-function throwFlowOperationError(
-  execution: FlowCleanupResult,
-  cleanup: FlowCleanupResult,
-): void {
-  if (execution.error !== undefined) {
-    attachCleanupError(execution.error, cleanup.error);
-    throw execution.error;
+  try {
+    await flow.close();
+  } catch (error) {
+    closeError = error;
   }
-
-  if (cleanup.error !== undefined) throw cleanup.error;
+  throwFlowErrors(outroError, closeError);
 }
 
 export async function isRunCliFlowWithCleanup(
@@ -97,23 +58,22 @@ export async function isRunCliFlowWithCleanup(
   messages: { failed: string; passed: string },
   isExecute: () => Promise<boolean>,
 ): Promise<boolean> {
-  const execution = await executeFlowOperation(isExecute);
-  const message = execution.passed ? messages.passed : messages.failed;
-  const cleanup = await runCloseBoundary(flow, message);
-  throwFlowOperationError(execution, cleanup);
-  return execution.passed;
-}
-
-async function runCloseBoundary(
-  flow: CliFlowBoundary,
-  message: string,
-): Promise<FlowCleanupResult> {
+  let isPassed = false;
+  let executionError: unknown;
+  let cleanupError: unknown;
+  try {
+    isPassed = await isExecute();
+  } catch (error) {
+    executionError = error;
+  }
+  const message = isPassed ? messages.passed : messages.failed;
   try {
     await closeCliFlow(flow, message);
-    return {};
   } catch (error) {
-    return { error };
+    cleanupError = error;
   }
+  throwFlowErrors(executionError, cleanupError);
+  return isPassed;
 }
 
 export function runCheckWithCliFlowCleanup(

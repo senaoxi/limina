@@ -10,11 +10,7 @@ import {
   parseProject,
   type ProjectInfo,
 } from '#core/import-graph/context';
-import {
-  type CollectGraphProjectPathsResult,
-  collectGraphProjectRouteFromRoot,
-  collectSourceGraphProjectExtensions,
-} from '#core/tsconfig/actions';
+import { collectSourceGraphProjectExtensions } from '#core/tsconfig/actions';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { alignProjectWithFrozenSemanticAuthority } from './project-dependencies/project-alignment';
@@ -40,10 +36,6 @@ export class TsconfigCore {
   readonly #projectConfigCache: CheckerProjectConfigCache;
   readonly #workspace: WorkspaceCore | undefined;
   #projectCache = new Map<string, Promise<ProjectInfo>>();
-  #referenceGraphCache = new Map<
-    string,
-    Promise<CollectGraphProjectPathsResult>
-  >();
   #sourceGraphProjectsPromise: Promise<SourceGraphProjects> | undefined;
 
   constructor(options: TsconfigCoreOptions) {
@@ -80,24 +72,6 @@ export class TsconfigCore {
     this.#projectCache.set(cacheKey, projectPromise);
 
     return cloneProjectInfo(await projectPromise);
-  }
-
-  async getReferenceGraph(
-    rootConfigPath: string,
-  ): Promise<CollectGraphProjectPathsResult> {
-    const normalizedRootConfigPath = normalizeAbsolutePath(rootConfigPath);
-    const graphPromise =
-      this.#referenceGraphCache.get(normalizedRootConfigPath) ??
-      Promise.resolve(
-        collectGraphProjectRouteFromRoot({
-          rootConfigPath: normalizedRootConfigPath,
-          rootDir: this.#config.rootDir,
-        }),
-      );
-
-    this.#referenceGraphCache.set(normalizedRootConfigPath, graphPromise);
-
-    return cloneReferenceGraph(await graphPromise);
   }
 
   async getSourceGraphProjects(): Promise<SourceGraphProjects> {
@@ -231,18 +205,5 @@ export function cloneProjectInfo(project: ProjectInfo): ProjectInfo {
       project.semanticAuthority === undefined
         ? undefined
         : { ...project.semanticAuthority },
-  };
-}
-
-function cloneReferenceGraph(
-  graph: CollectGraphProjectPathsResult,
-): CollectGraphProjectPathsResult {
-  return {
-    diagnostics: graph.diagnostics.map((diagnostic) => ({
-      ...diagnostic,
-      detailLines: [...diagnostic.detailLines],
-    })),
-    problems: [...graph.problems],
-    projectPaths: [...graph.projectPaths],
   };
 }

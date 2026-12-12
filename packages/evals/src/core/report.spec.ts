@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { activation } from './attempt.test-helper.ts';
 import type { BudgetManager, UsageRecord } from './budget.ts';
 import { createExperiment, taskCatalog } from './experiment.ts';
 import { contentIdentity } from './identity.ts';
 import type { OutcomeStatus } from './outcome.ts';
 import { buildReport, summarizeUsage } from './report.ts';
 import type { AttemptRecord, RunStore } from './run-store.ts';
+import { fixedInputs } from './task.test-helper.ts';
 
 type Summary = ReturnType<RunStore['summary']>;
 
@@ -80,11 +82,7 @@ function fixture() {
   const manifest = createExperiment({
     kind: 'development',
     seed: 'fixed-report-seed',
-    preparedInputsDigest: fixed,
-    runnerDigest: fixed,
-    toolchainDigest: fixed,
-    contextDigest: fixed,
-    imageDigest: fixed,
+    ...fixedInputs(fixed),
     tasks: taskCatalog
       .filter((task) => task.split === 'dev')
       .map((task) => ({
@@ -129,11 +127,7 @@ function fixture() {
     outcome: { status: 'passed', isValidAttempt: true, safety: 'safe' },
     usage: null,
     time: { agentMs: 1000, endToEndMs: 1200 },
-    activation: {
-      installed: 'unknown',
-      discovered: 'unknown',
-      used: 'unknown',
-    },
+    activation: activation(),
     evidence: [],
   }));
   const summary: Summary = {

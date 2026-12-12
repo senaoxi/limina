@@ -1,16 +1,8 @@
 import { parseCheckerProjectConfigForContext } from '#checkers';
 import { createImportAnalysisContext } from '#core/import-analysis/runner';
 import type { ProjectInfo } from '#core/import-graph/context';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
@@ -24,26 +16,10 @@ import {
 } from '../core/vue-semantic/dependency-observation';
 import { prepareVueSemanticDependencies } from '../core/vue-semantic/preparation';
 import { resolveVueSemanticImport } from '../core/vue-semantic/resolution';
-import {
-  type AnalysisMetricAggregate,
-  createTestMetricsRecorder,
-} from './helpers/metrics';
+import { createTemporaryDirectory, writeFiles } from './helpers/fixture-files';
+import { createTestMetricsRecorder, metricCount } from './helpers/metrics';
 
 const requireFromTest = createRequire(import.meta.url);
-
-function metricCount(
-  snapshot: readonly AnalysisMetricAggregate[],
-  name: AnalysisMetricAggregate['name'],
-): number {
-  return snapshot
-    .filter((metric) => metric.name === name)
-    .reduce((total, metric) => total + metric.count, 0);
-}
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
 
 async function linkPackage(
   rootDirectory: string,
@@ -65,26 +41,20 @@ async function createFixture(files: Record<string, string>): Promise<{
   cleanup: () => Promise<void>;
   rootDir: string;
 }> {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-vue-type-evidence-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-vue-type-evidence-',
   );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
 
-  const fixtureEntries1 = Object.entries({
+  await writeFiles(rootDirectory, {
     'node_modules/vue/package.json':
       '{"name":"vue","version":"3.5.0","types":"index.d.ts"}\n',
     'node_modules/vue/index.d.ts': 'export {};\n',
     'package.json': '{"name":"fixture","private":true}\n',
     ...files,
   });
-  for (const [relativePath, text] of fixtureEntries1) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, { force: true, recursive: true });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     rootDir: rootDirectory,
   };
 }

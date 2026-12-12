@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { activation, evidenceKinds } from '../core/attempt.test-helper.ts';
+import { canonicalTestDirectory } from '../core/directory.test-helper.ts';
 import {
   createExperiment,
   freezeTaskIdentity,
@@ -11,6 +12,7 @@ import {
 import { contentIdentity } from '../core/identity.ts';
 import { RunStore } from '../core/run-store.ts';
 import { sha256 } from '../core/snapshot.ts';
+import { fixedInputs, offlineInstallPlan } from '../core/task.test-helper.ts';
 import type { TaskSpec } from '../core/task.ts';
 import { projectDevelopmentDiagnostics } from './revision-export.ts';
 
@@ -32,14 +34,7 @@ function tasks(split: 'dev' | 'sealed') {
             { id: 'empty', inputsDigest: fixed, closureDigest: fixed },
           ],
         },
-        installPlan: {
-          toolchainDigest: fixed,
-          manager: 'pnpm',
-          managerVersion: '12.10.1',
-          offline: true,
-          ignoreScripts: true,
-          setupSteps: [],
-        },
+        installPlan: offlineInstallPlan(fixed),
         gradingContract: {
           graderDigest: fixed,
           requiredAssertions: ['semantic'],
@@ -48,18 +43,13 @@ function tasks(split: 'dev' | 'sealed') {
       return { task, identity: freezeTaskIdentity(task, fixed, fixed) };
     });
 }
-async function fixture(split: 'dev' | 'sealed' = 'dev') {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-revision-'));
-  const root = await realpath(temporary);
+async function fixture(t: TestContext, split: 'dev' | 'sealed' = 'dev') {
+  const root = await canonicalTestDirectory(t, 'eval-revision-');
   const definitions = tasks(split);
   const plan = createExperiment({
     kind: split === 'dev' ? 'development' : 'sealed',
     seed: 'RAW_CONTROLLER_ONLY_SEED',
-    preparedInputsDigest: fixed,
-    runnerDigest: fixed,
-    toolchainDigest: fixed,
-    contextDigest: fixed,
-    imageDigest: fixed,
+    ...fixedInputs(fixed),
     tasks: definitions.map((value) => value.identity),
     conditions: [
       { id: 'base', skillDigest: null },
@@ -81,13 +71,7 @@ async function recordFailure(value: Awaited<ReturnType<typeof fixture>>) {
     (item) => item.task.id === slot.taskId,
   )!.task;
   const evidence = [];
-  for (const kind of [
-    'fixture',
-    'start',
-    'final',
-    'trace',
-    'assertions',
-  ] as const) {
+  for (const kind of evidenceKinds) {
     const name = `RAW_PRIVATE_${kind}.json`;
     const bytes = JSON.stringify({
       syntheticOffline: true,
@@ -115,19 +99,14 @@ async function recordFailure(value: Awaited<ReturnType<typeof fixture>>) {
     },
     usage: null,
     time: { agentMs: null, endToEndMs: null },
-    activation: {
-      installed: 'unknown',
-      discovered: 'unknown',
-      used: 'unknown',
-    },
+    activation: activation(),
     evidence,
   });
   return slot;
 }
 
 test('revision diagnostics retain actionable development assertions without raw controller fields', async (t) => {
-  const value = await fixture();
-  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const value = await fixture(t);
   const slot = await recordFailure(value);
   const projected = projectDevelopmentDiagnostics(
     value.store,
@@ -154,15 +133,8 @@ test('revision diagnostics retain actionable development assertions without raw 
 });
 
 test('revision diagnostics reject sealed batches, changed identities and unfinished development execution', async (t) => {
-  const sealed = await fixture('sealed');
-  const development = await fixture();
-  t.after(() =>
-    Promise.all(
-      [sealed, development].map((value) =>
-        rm(value.root, { recursive: true, force: true }),
-      ),
-    ),
-  );
+  const sealed = await fixture(t, 'sealed');
+  const development = await fixture(t);
   assert.throws(
     () => projectDevelopmentDiagnostics(sealed.store, sealed.definitions),
     /development-only/,
@@ -191,8 +163,7 @@ test('revision diagnostics reject sealed batches, changed identities and unfinis
 });
 
 test('lost development evidence produces unknown assertions instead of reusable failed or passed scores', async (t) => {
-  const value = await fixture();
-  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const value = await fixture(t);
   const slot = await recordFailure(value);
   await rm(path.join(value.store.directory, 'RAW_PRIVATE_trace.json'));
   const selected = projectDevelopmentDiagnostics(

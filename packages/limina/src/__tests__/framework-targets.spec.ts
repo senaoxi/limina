@@ -6,18 +6,8 @@ import type {
 } from '#core/build-graph/runner';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -43,6 +33,7 @@ import {
   type TypecheckTarget,
 } from '../typecheck/targets';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
+import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
@@ -60,11 +51,6 @@ const cleanupTasks: (() => Promise<void>)[] = [];
 afterEach(async () => {
   await Promise.all(cleanupTasks.splice(0).map((cleanup) => cleanup()));
 });
-
-async function writeText(filePath: string, value: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, value);
-}
 
 async function writeFiles(
   fixturePath: (...segments: string[]) => string,
@@ -86,10 +72,9 @@ function expectContainsAll(text: string, fragments: readonly string[]): void {
 }
 
 async function createFixture() {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-framework-target-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-framework-target-',
   );
-  const rootDirectory = await realpath(temporaryDirectory);
   cleanupTasks.push(() => rm(rootDirectory, { force: true, recursive: true }));
   const fixturePath = createFixturePathResolver(rootDirectory);
   await writeFiles(fixturePath, {

@@ -1,7 +1,7 @@
 import { createImportAnalysisContext } from '#core/import-analysis/runner';
 import type { ProjectInfo } from '#core/import-graph/context';
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
@@ -16,13 +16,9 @@ import {
 import { NativeProgramFrontier } from '../core/typescript-semantic/native-program-frontier';
 import { createNativeModuleObligation } from '../core/typescript-semantic/native-program-obligations';
 import type { SourceConfigCoverageIndex } from '../domain/analysis/native-coverage';
+import { writeFiles } from './helpers/fixture-files';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
 
 async function createFixture(files: Record<string, string>): Promise<{
   cleanup: () => Promise<void>;
@@ -35,14 +31,10 @@ async function createFixture(files: Record<string, string>): Promise<{
   const rootDirectory = realpathSync.native(temporaryDirectory);
 
   const fixtureFiles = { 'tsconfig.json': '{}\n', ...files };
-  for (const [relativePath, text] of Object.entries(fixtureFiles)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
+  await writeFiles(rootDirectory, fixtureFiles);
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, { force: true, recursive: true });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     rootDir: rootDirectory,
     path: createFixturePathResolver(rootDirectory),
   };

@@ -1,5 +1,8 @@
 import type ts from 'typescript';
-import type { ImportRecord } from '../import-analysis/records';
+import {
+  createImportRecord,
+  type ImportRecord,
+} from '../import-analysis/records';
 import { collectTypeScriptSourceFileImports } from '../import-analysis/typescript-imports';
 import { potentialAugmentations } from '../typescript-semantic/request-eligibility';
 
@@ -14,36 +17,23 @@ export function rangeIdentity(start: number, end: number): string {
   return JSON.stringify([start, end]);
 }
 
-export function findLiteralAtRecord(options: {
-  record: ImportRecord;
-  sourceFile: ts.SourceFile;
-  tsModule: typeof ts;
-}): ts.StringLiteralLike | null {
-  let result: ts.StringLiteralLike | null = null;
-  const visit = (node: ts.Node): void => {
-    if (
-      options.tsModule.isStringLiteralLike(node) &&
-      hasRecordRange({ ...options, node })
-    ) {
-      result = node;
-      return;
-    }
-    options.tsModule.forEachChild(node, visit);
-  };
-  visit(options.sourceFile);
-  return result;
-}
-
-function hasRecordRange(options: {
-  node: ts.StringLiteralLike;
-  record: ImportRecord;
-  sourceFile: ts.SourceFile;
-}): boolean {
-  return (
-    options.node.getStart(options.sourceFile) ===
-      options.record.locator.sourceStart &&
-    options.node.getEnd() === options.record.locator.sourceEnd
-  );
+export function createMappedSourceRecord(
+  record: ImportRecord,
+  range: { start: number; end: number },
+  filePath: string,
+  lineStarts: readonly number[],
+): ImportRecord {
+  const { domain, kind, line, locator, specifier } = createImportRecord({
+    end: range.end,
+    filePath,
+    kind: record.kind,
+    lineOffset: 0,
+    lineStarts,
+    pos: range.start,
+    sourceOffset: 0,
+    specifier: record.specifier,
+  });
+  return { domain, filePath, kind, line, locator, specifier };
 }
 
 function indexStringLiteralsByRange(

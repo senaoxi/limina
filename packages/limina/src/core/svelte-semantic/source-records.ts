@@ -1,5 +1,3 @@
-import type ts from 'typescript';
-
 const SCRIPT_OPENING_TAG =
   /<[Ss][Cc][Rr][Ii][Pp][Tt](?=[ \t\n\f\r>])(?:[^>"']|"[^"]*"|'[^']*')*>/gu;
 const TYPESCRIPT_LANG_ATTRIBUTE =
@@ -10,13 +8,4 @@ export function isSvelteTypeScriptSource(sourceText: string): boolean {
     if (TYPESCRIPT_LANG_ATTRIBUTE.test(match[0])) return true;
   }
   return false;
-}
-
-export function getSvelteScriptKind(
-  sourceText: string,
-  tsModule: typeof ts,
-): ts.ScriptKind {
-  return isSvelteTypeScriptSource(sourceText)
-    ? tsModule.ScriptKind.TS
-    : tsModule.ScriptKind.JS;
 }

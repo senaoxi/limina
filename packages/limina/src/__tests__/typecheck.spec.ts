@@ -2,18 +2,10 @@ import type { CheckerPackageResolver } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { readAstroTestToolchain } from '@limina/gates/test-support/astro-toolchain';
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { existsSync, writeFileSync } from 'node:fs';
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { availableParallelism, tmpdir } from 'node:os';
+import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -38,122 +30,27 @@ import type {
   TypecheckTarget,
 } from '../typecheck/targets';
 import { createDefaultRunner } from '../typecheck/targets';
+import {
+  createTemporaryDirectory,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
+import { createFixtureToolchain } from './helpers/fixture-toolchain';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const requireFromTest = createRequire(import.meta.url);
 const tscEntry = requireFromTest.resolve('typescript/bin/tsc');
 
-function resolveInstalledPackageRoot(options: {
-  installedName: string;
-  packageName: string;
-}): string {
-  const readPackageName = (manifestPath: string): string | undefined => {
-    try {
-      return (
-        JSON.parse(readFileSync(manifestPath, 'utf8')) as { name?: string }
-      ).name;
-    } catch {
-      return undefined;
-    }
-  };
-  try {
-    const manifestPath = requireFromTest.resolve(
-      `${options.installedName}/package.json`,
-    );
-    if (readPackageName(manifestPath) === options.packageName) {
-      return path.dirname(manifestPath);
-    }
-  } catch {
-    // Packages may intentionally hide package.json behind exports.
-  }
-  let directory = path.dirname(requireFromTest.resolve(options.installedName));
-  while (true) {
-    if (
-      readPackageName(path.join(directory, 'package.json')) ===
-      options.packageName
-    )
-      return directory;
-    const parent = path.dirname(directory);
-    if (parent === directory) {
-      throw new Error(
-        `Unable to find the ${options.packageName} package root for ${options.installedName}.`,
-      );
-    }
-    directory = parent;
-  }
-}
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-async function linkInstalledPackage(options: {
-  installedName: string;
-  packageName: string;
-  rootDir: string;
-}): Promise<void> {
-  const packageRoot = resolveInstalledPackageRoot({
-    installedName: options.installedName,
-    packageName: options.packageName,
-  });
-  const segments = options.packageName.split('/');
-  const packageBaseName = segments.pop()!;
-  const nodeModulesDirectory = path.join(
-    options.rootDir,
-    'node_modules',
-    ...segments,
-  );
-  await mkdir(nodeModulesDirectory, { recursive: true });
-  await symlink(
-    packageRoot,
-    path.join(nodeModulesDirectory, packageBaseName),
-    'junction',
-  );
-}
-
-async function linkAstroToolchain(rootDirectory: string): Promise<void> {
-  await Promise.all([
-    linkInstalledPackage({
-      installedName: '@astrojs/check',
-      packageName: '@astrojs/check',
-      rootDir: rootDirectory,
-    }),
-    linkInstalledPackage({
-      installedName: 'astro',
-      packageName: 'astro',
-      rootDir: rootDirectory,
-    }),
-    linkInstalledPackage({
-      installedName: 'typescript',
-      packageName: 'typescript',
-      rootDir: rootDirectory,
-    }),
-  ]);
-}
-
-async function linkVueToolchain(rootDirectory: string): Promise<void> {
-  const vueTscPackagePath = requireFromTest.resolve('vue-tsc/package.json');
-  const nodeModulesDirectory = path.join(rootDirectory, 'node_modules');
-
-  await mkdir(nodeModulesDirectory, { recursive: true });
-  await symlink(
-    path.dirname(vueTscPackagePath),
-    path.join(nodeModulesDirectory, 'vue-tsc'),
-    'junction',
-  );
-}
+const { linkAstroToolchain, linkInstalledPackage, linkVueToolchain } =
+  createFixtureToolchain(requireFromTest);
 
 async function createFixture(files: Record<string, string>): Promise<{
   cleanup: () => Promise<void>;
   path: ReturnType<typeof createFixturePathResolver>;
   rootDir: string;
 }> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-typecheck-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory('limina-typecheck-');
   const hasAstro = Object.keys(files).some((filePath) =>
     filePath.endsWith('.astro'),
   );
@@ -182,9 +79,7 @@ async function createFixture(files: Record<string, string>): Promise<{
     ...files,
   };
 
-  for (const [relativePath, text] of Object.entries(fixtureFiles)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
+  await writeFiles(rootDirectory, fixtureFiles);
   await linkVueToolchain(rootDirectory);
   if (hasAstro) {
     await linkAstroToolchain(rootDirectory);
@@ -210,12 +105,7 @@ async function createFixture(files: Record<string, string>): Promise<{
   }
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     path: createFixturePathResolver(rootDirectory),
     rootDir: rootDirectory,
   };

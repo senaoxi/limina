@@ -1,7 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { workflowMode } from '#utils/workflow-mode';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as graphModel from '../dependency-graph/model';
@@ -10,6 +9,13 @@ import {
   type DependencyGraphDocument,
   type DependencyGraphEdgeKind,
 } from '../dependency-graph/runner';
+import { addFixtureEntryConfigs } from './helpers/fixture-config';
+import {
+  createTemporaryDirectory,
+  stringifyConfig,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
 
@@ -35,76 +41,14 @@ const buildCompilerOptions = {
   types: [],
 };
 
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
-
-function isFixtureSourceLeafConfig(relativePath: string): boolean {
-  const fileName = path.posix.basename(relativePath);
-
-  return (
-    /^tsconfig(?:\..+)?\.json$/u.test(fileName) &&
-    fileName !== 'tsconfig.json' &&
-    !/\.dts\.json$/u.test(fileName) &&
-    !/\.build\.json$/u.test(fileName) &&
-    !/\.base\.json$/u.test(fileName) &&
-    !/\.check\.json$/u.test(fileName)
-  );
-}
-
-function addFixtureEntryConfigs(
-  files: Record<string, string>,
-): Record<string, string> {
-  const output = { ...files };
-  const referencesByDirectory = new Map<string, string[]>();
-
-  for (const relativePath of Object.keys(files)) {
-    if (!isFixtureSourceLeafConfig(relativePath)) {
-      continue;
-    }
-
-    const directory = path.posix.dirname(relativePath);
-    const references = referencesByDirectory.get(directory) ?? [];
-
-    references.push(`./${path.posix.basename(relativePath)}`);
-    referencesByDirectory.set(directory, references);
-  }
-
-  for (const [directory, references] of referencesByDirectory) {
-    const entryPath =
-      directory === '.'
-        ? 'tsconfig.json'
-        : path.posix.join(directory, 'tsconfig.json');
-
-    if (Object.hasOwn(output, entryPath)) {
-      continue;
-    }
-
-    output[entryPath] = stringifyConfig({
-      files: [],
-      references: references
-        .sort((left, right) => Number(left > right) - Number(left < right))
-        .map((reference) => ({ path: reference })),
-    });
-  }
-
-  return output;
-}
-
 async function createFixture(files: Record<string, string>): Promise<{
   cleanup: () => Promise<void>;
   config: ResolvedLiminaConfig;
   rootDir: string;
 }> {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-dependency-graph-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-dependency-graph-',
   );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
 
   await writeText(
     path.join(rootDirectory, 'pnpm-workspace.yaml'),
@@ -118,18 +62,10 @@ async function createFixture(files: Record<string, string>): Promise<{
     }),
   );
 
-  const fixtureEntries1 = Object.entries(addFixtureEntryConfigs(files));
-  for (const [relativePath, text] of fixtureEntries1) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
+  await writeFiles(rootDirectory, addFixtureEntryConfigs(files));
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,

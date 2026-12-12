@@ -2,15 +2,7 @@ import { CheckerProjectConfigCache } from '#checkers';
 import { workflowMode } from '#utils/workflow-mode';
 import { createHash } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -47,14 +39,12 @@ import {
   reserveEvidenceBytes,
 } from '../utils/evidence-budget';
 import { createFixtureArtifactPlan } from './helpers/artifact-plan';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 
 async function fixture() {
-  const directory = await mkdtemp(
-    path.join(tmpdir(), 'limina-manifest-stream-'),
-  );
-  const root = await realpath(directory);
+  const root = await createTemporaryDirectory('limina-manifest-stream-');
   const at = createFixturePathResolver(root);
   const fromConfig = 'src/tsconfig.json';
   const toConfig = 'lib/tsconfig.json';

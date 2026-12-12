@@ -6,7 +6,6 @@ import type {
   TypeScriptSemanticDependencyContext,
   TypeScriptSemanticProject,
 } from '../typescript-semantic/contracts';
-import type { DeclarationEntry } from '../typescript-semantic/declaration-closure';
 import { createTypeScriptSemanticContextIdentity } from '../typescript-semantic/identity';
 import { isAnalysisRecord, readAnalysisRecord } from './analysis-record-origin';
 import { hasValidBoundedContext } from './bounded-context-validity';
@@ -14,7 +13,6 @@ import {
   type BoundedObservationPlan,
   planBoundedObservation,
 } from './bounded-observation-plan';
-import { createContextRecord, isCompleteImporter } from './context-capture';
 import { currentContextReads } from './context-environment';
 import {
   isCurrentContextShape,
@@ -25,14 +23,16 @@ import type {
   ImporterRecord,
   InputDependency,
   NativeContextRecord,
-  ProjectRecord,
   ResolutionRecord,
 } from './contracts';
-import { encodeData } from './data-codec';
 import type { EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { nativeContextId } from './identity';
+import { isCompleteImporter } from './importer-facts';
 import type { NativeAnalysisCache } from './native-cache';
-import { rebindNativeContextToCoverage } from './native-context-rebind';
+import {
+  type RebindCandidate as Candidate,
+  rebindNativeContextToCoverage,
+} from './native-context-rebind';
 import {
   type CacheDecisionReference,
   keepCacheDecision,
@@ -41,20 +41,7 @@ import {
 } from './profile-decisions';
 import { hasResolutionReceipt } from './resolution-queries';
 import { restoredDependencyContext } from './restored-context';
-import type { SemanticState } from './semantic-state';
-import { isSameData } from './snapshot-records';
 import { hasStoredNativeBindings } from './snapshot-schema';
-import {
-  observeTypeEnvironment,
-  type TypeEnvironmentRecord,
-} from './type-environment';
-
-interface Candidate {
-  record: NativeContextRecord;
-  state: ProjectRecord;
-  importers: [string, ImporterRecord][];
-  queries: [string, ResolutionRecord][];
-}
 
 export interface NativeContextArchiveLocator {
   readonly recordId: string;
@@ -73,22 +60,6 @@ function hasValidInputs(
     verified?.add(dependency);
   }
   return true;
-}
-function isSerializableProject(
-  project: NativeContextRecord['project'],
-): boolean {
-  try {
-    encodeData(project);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function retainContext(
-  previous: NativeContextRecord | undefined,
-  record: NativeContextRecord,
-): NativeContextRecord {
-  return isSameData(previous, record) ? previous! : record;
 }
 function qualifiedImporter(
   cache: NativeAnalysisCache,
@@ -261,8 +232,6 @@ function qualifiedContextReads(options: {
 export class NativeContextRecords {
   readonly #cache: NativeAnalysisCache;
   readonly #revoked = new Set<string>();
-  readonly #compilerInputs = new Map<string, Map<string, InputDependency>>();
-  readonly #environments = new Map<string, TypeEnvironmentRecord>();
   readonly #restored = new Map<
     string,
     {
@@ -273,9 +242,6 @@ export class NativeContextRecords {
   >();
   constructor(cache: NativeAnalysisCache) {
     this.#cache = cache;
-  }
-  #compilerDependencies(id: string): Iterable<InputDependency> {
-    return this.#compilerInputs.get(id)?.values() ?? [];
   }
   #restoreNew(
     project: TypeScriptSemanticProject,
@@ -409,52 +375,6 @@ export class NativeContextRecords {
   evict(id: string): void {
     this.#revoked.add(id);
     this.releaseRestored(id);
-    this.#compilerInputs.delete(id);
-    this.#environments.delete(id);
-  }
-  begin(project: TypeScriptSemanticProject): void {
-    const id = nativeContextId(project);
-    this.#compilerInputs.set(id, new Map());
-    const environment = observeTypeEnvironment(project, this.#cache.inputs);
-    if (environment.evidence === 'unknown')
-      this.#cache.fallback('type-environment-unknown');
-    this.#environments.set(id, environment);
-  }
-  observe(
-    project: TypeScriptSemanticProject,
-    dependency: InputDependency,
-  ): void {
-    this.#compilerInputs
-      .get(nativeContextId(project))
-      ?.set(dependency.inputId, dependency);
-  }
-  environment(id: string): TypeEnvironmentRecord | undefined {
-    return this.#environments.get(id);
-  }
-  capture(
-    project: TypeScriptSemanticProject,
-    state: SemanticState,
-    observation: { isComplete: boolean; entries: DeclarationEntry[] },
-  ): void {
-    const id = nativeContextId(project);
-    const record = createContextRecord({
-      typeEntries: observation.entries,
-      cache: this.#cache,
-      project,
-      state,
-      compilerInputs: this.#compilerDependencies(id),
-    });
-    record.complete = [record.complete, observation.isComplete].every(Boolean);
-    if (!isSerializableProject(record.project)) {
-      this.#cache.fallback('executable-native-options');
-      return;
-    }
-    const previous = readAnalysisRecord(this.#cache.previous?.contexts, id);
-    this.#cache.writeProjectRecord(
-      'contexts',
-      id,
-      retainContext(previous, record),
-    );
   }
 
   borrowCurrent(

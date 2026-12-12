@@ -1,14 +1,7 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import { createHash } from 'node:crypto';
-import {
-  access,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,6 +16,7 @@ import { LiminaFlowReporter } from '../flow';
 import { ReleaseLogger } from '../logger';
 import type { ReleaseFinding } from '../package-check/release-findings';
 import { loadReleaseRegistryConfig } from '../package-check/release/registry/config';
+import { writeFiles, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 
 const ANSI_ESCAPE = String.fromCodePoint(0x1b);
@@ -235,11 +229,6 @@ const { isRunPackageCheck: runPackageCheck } = await import(
 const { runReleaseCheck } = await import('../commands/release');
 const { LiminaPreflightManager } = await import('../preflight');
 
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
 async function createOutputPackage(
   files: Record<string, string>,
   manifest: Record<string, unknown> = {},
@@ -278,17 +267,10 @@ async function createOutputPackage(
     }),
   );
 
-  for (const [relativePath, source] of Object.entries(outputFiles)) {
-    await writeText(path.join(outDirectory, relativePath), source);
-  }
+  await writeFiles(outDirectory, outputFiles);
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     outDir: outDirectory,
     rootDir: rootDirectory,
   };
@@ -644,26 +626,28 @@ function createConfig(
   });
 }
 
-async function collectReleaseConsistencyFindings(options: {
-  config: ResolvedLiminaConfig;
-  label: string;
-  outDir: string;
-}): Promise<readonly ReleaseFinding[]> {
-  const packedTarball = await packOutputTarball(options.outDir);
+async function collectReleaseConsistencyFindings(
+  rootDirectory: string,
+  outDirectory: string,
+  config = createConfig(rootDirectory, [
+    { name: '@example/a', outDir: outDirectory },
+  ]),
+): Promise<readonly ReleaseFinding[]> {
+  const packedTarball = await packOutputTarball(outDirectory);
   const outputManifest = JSON.parse(
-    await readFile(path.join(options.outDir, 'package.json'), 'utf8'),
+    await readFile(path.join(outDirectory, 'package.json'), 'utf8'),
   ) as Parameters<typeof assertPackageReleaseConsistency>[0]['outputManifest'];
 
   try {
     await assertPackageReleaseConsistency({
-      registryConfiguration: loadReleaseRegistryConfig(options.config.rootDir),
-      config: options.config,
-      label: options.label,
-      outDir: options.outDir,
+      registryConfiguration: loadReleaseRegistryConfig(config.rootDir),
+      config,
+      label: '@example/a',
+      outDir: outDirectory,
       outputManifest,
       packedTarball: packedTarball.tarball,
       packedTarballPath: packedTarball.tarballPath,
-      workspacePackages: await collectRawWorkspacePackages(options.config),
+      workspacePackages: await collectRawWorkspacePackages(config),
     });
   } catch (error) {
     if (error instanceof PackageReleaseConsistencyError) {
@@ -839,11 +823,11 @@ describe('typed Release finding producers', () => {
         const config = createConfig(rootDir, [{ name: '@example/a', outDir }], {
           release: { contentHash },
         });
-        const findings = await collectReleaseConsistencyFindings({
-          config,
-          label: '@example/a',
+        const findings = await collectReleaseConsistencyFindings(
+          rootDir,
           outDir,
-        });
+          config,
+        );
 
         expect(findings).toHaveLength(1);
         const finding = findings[0]!;
@@ -883,11 +867,10 @@ describe('typed Release finding producers', () => {
           files: { 'remote-only.js': 'export const remote = true;\n' },
         });
 
-        const findings = await collectReleaseConsistencyFindings({
-          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-          label: '@example/a',
+        const findings = await collectReleaseConsistencyFindings(
+          rootDir,
           outDir,
-        });
+        );
         const finding = findings.find(
           (item) => item.code === 'LIMINA_RELEASE_CONTENT_HASH',
         );
@@ -969,11 +952,10 @@ describe('typed Release finding producers', () => {
     async ({ expectedReason, response }) => {
       await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
         packageCheckMocks.registryResponses.set('@example/b', response);
-        const findings = await collectReleaseConsistencyFindings({
-          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-          label: '@example/a',
+        const findings = await collectReleaseConsistencyFindings(
+          rootDir,
           outDir,
-        });
+        );
         const finding = findings.find(
           (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
         );
@@ -1008,11 +990,10 @@ describe('typed Release finding producers', () => {
       });
 
       try {
-        const findings = await collectReleaseConsistencyFindings({
-          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-          label: '@example/a',
+        const findings = await collectReleaseConsistencyFindings(
+          rootDir,
           outDir,
-        });
+        );
         const finding = findings.find(
           (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
         );
@@ -1077,11 +1058,10 @@ describe('typed Release finding producers', () => {
     async ({ expectedReason, register }) => {
       await withDependencyReleaseFixture(async ({ outDir, rootDir }) => {
         register();
-        const findings = await collectReleaseConsistencyFindings({
-          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-          label: '@example/a',
+        const findings = await collectReleaseConsistencyFindings(
+          rootDir,
           outDir,
-        });
+        );
         const finding = findings.find(
           (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
         );
@@ -1123,11 +1103,7 @@ describe('typed Release finding producers', () => {
         shasum: expectedShasum,
       });
 
-      const findings = await collectReleaseConsistencyFindings({
-        config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-        label: '@example/a',
-        outDir,
-      });
+      const findings = await collectReleaseConsistencyFindings(rootDir, outDir);
       expect(
         findings.find((item) => item.code === 'LIMINA_RELEASE_REGISTRY'),
       ).toMatchObject({
@@ -1193,11 +1169,10 @@ describe('typed Release finding producers', () => {
         });
 
         try {
-          const findings = await collectReleaseConsistencyFindings({
-            config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-            label: '@example/a',
+          const findings = await collectReleaseConsistencyFindings(
+            rootDir,
             outDir,
-          });
+          );
           const finding = findings.find(
             (item) => item.code === 'LIMINA_RELEASE_REGISTRY',
           );
@@ -1224,11 +1199,10 @@ describe('typed Release finding producers', () => {
   it('emits typed packed-manifest facts for private dependencies and range mismatches', async () => {
     await withDependencyReleaseFixture(
       async ({ outDir, rootDir }) => {
-        const privateFindings = await collectReleaseConsistencyFindings({
-          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-          label: '@example/a',
+        const privateFindings = await collectReleaseConsistencyFindings(
+          rootDir,
           outDir,
-        });
+        );
         const privateManifestPath = normalizeAbsolutePath(
           path.join(rootDir, 'packages/b/package.json'),
         );
@@ -1250,11 +1224,10 @@ describe('typed Release finding producers', () => {
     await withDependencyReleaseFixture(
       async ({ outDir, rootDir }) => {
         registerPublishedPackage('@example/b', '1.0.0');
-        const rangeFindings = await collectReleaseConsistencyFindings({
-          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-          label: '@example/a',
+        const rangeFindings = await collectReleaseConsistencyFindings(
+          rootDir,
           outDir,
-        });
+        );
         const expectedRangeFinding = expect.objectContaining({
           code: 'LIMINA_RELEASE_PACKED_MANIFEST',
           facts: expect.objectContaining({
@@ -1276,11 +1249,10 @@ describe('typed Release finding producers', () => {
     await withDependencyReleaseFixture(
       async ({ outDir, rootDir }) => {
         registerPublishedPackage('@example/b', '1.0.0');
-        const findings = await collectReleaseConsistencyFindings({
-          config: createConfig(rootDir, [{ name: '@example/a', outDir }]),
-          label: '@example/a',
+        const findings = await collectReleaseConsistencyFindings(
+          rootDir,
           outDir,
-        });
+        );
         const expectedMissingFinding = expect.objectContaining({
           code: 'LIMINA_RELEASE_PACKED_MANIFEST',
           facts: expect.objectContaining({
@@ -1359,15 +1331,15 @@ describe('typed Release finding producers', () => {
         'export const mapped = true;\n//# sourceMappingURL=mapped.js.map\n',
       );
 
-      const findings = await collectReleaseConsistencyFindings({
-        config: createConfig(
+      const findings = await collectReleaseConsistencyFindings(
+        rootDirectory,
+        outDirectory,
+        createConfig(
           rootDirectory,
           [{ name: '@example/a', outDir: outDirectory }],
           { release: { npmPackageJsonLint: true } },
         ),
-        label: '@example/a',
-        outDir: outDirectory,
-      });
+      );
 
       const expectedFindings = [
         expect.objectContaining({
@@ -2487,24 +2459,24 @@ describe('runPackageCheck and runReleaseCheck', () => {
     }
   });
 
+  const dependencyReadme: Record<string, string> = {
+    'README.md': '# New docs\n',
+  };
+  const dependencyDocumentation: Record<string, string> = {
+    ...dependencyReadme,
+    'docs/guide.md': '# Guide\n',
+    'examples/basic.js': 'export const example = true;\n',
+  };
   it.each([
     {
       expected: false,
-      files: {
-        'README.md': '# New docs\n',
-        'docs/guide.md': '# Guide\n',
-        'examples/basic.js': 'export const example = true;\n',
-      },
+      files: dependencyDocumentation,
       name: 'does not ignore dependency README, docs, and examples by default',
       release: undefined,
     },
     {
       expected: true,
-      files: {
-        'README.md': '# New docs\n',
-        'docs/guide.md': '# Guide\n',
-        'examples/basic.js': 'export const example = true;\n',
-      },
+      files: dependencyDocumentation,
       name: 'uses builtin contentHash ignores when builtinIgnore is enabled without a user ignore',
       release: {
         contentHash: { builtinIgnore: true },
@@ -2512,7 +2484,7 @@ describe('runPackageCheck and runReleaseCheck', () => {
     },
     {
       expected: true,
-      files: { 'README.md': '# New docs\n' },
+      files: dependencyReadme,
       name: 'uses builtin contentHash ignores when ignore returns undefined',
       release: {
         contentHash: {
@@ -2523,7 +2495,7 @@ describe('runPackageCheck and runReleaseCheck', () => {
     },
     {
       expected: false,
-      files: { 'README.md': '# New docs\n' },
+      files: dependencyReadme,
       name: 'does not use builtin contentHash ignores when ignore returns an empty array',
       release: {
         contentHash: { builtinIgnore: true, ignore: () => [] },
@@ -2532,9 +2504,7 @@ describe('runPackageCheck and runReleaseCheck', () => {
   ])('$name', async ({ expected, files, release }) => {
     await withDependencyReleaseFixture(
       async ({ dependencyOutDir, outDir, rootDir }) => {
-        for (const [relativePath, content] of Object.entries(files)) {
-          await writeText(path.join(dependencyOutDir, relativePath), content);
-        }
+        await writeFiles(dependencyOutDir, files);
         registerPublishedPackage('@example/b', '1.0.0');
         await expect(
           runSingleReleaseCheck(rootDir, outDir, {

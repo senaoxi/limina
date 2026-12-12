@@ -1,13 +1,12 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { ImportRecord } from '#core/import-graph/context';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { isDependencyAuthorized } from '../core/packages/authority';
 import { findMatchingWorkspaceRootDependencyGrant } from './import-authority-grants';
 import type {
-  CompiledImportAuthorityAllowRule,
   PackageImportAuthorizationResolution,
+  PackageImportValidationOptions,
 } from './source-types';
 
 export function getWorkspacePackageJsonPath(
@@ -16,20 +15,6 @@ export function getWorkspacePackageJsonPath(
   return normalizeAbsolutePath(
     path.join(workspacePackage.directory, 'package.json'),
   );
-}
-
-function isIntermediatePackage(options: {
-  packageDirectory: string;
-  ownerDirectory: string;
-  rootDirectory: string;
-}): boolean {
-  const conditions = [
-    options.packageDirectory !== options.ownerDirectory,
-    options.packageDirectory !== options.rootDirectory,
-    isPathInsideDirectory(options.ownerDirectory, options.packageDirectory),
-  ];
-
-  return conditions.every(Boolean);
 }
 
 function collectIntermediateWorkspacePackages(options: {
@@ -41,13 +26,14 @@ function collectIntermediateWorkspacePackages(options: {
   const rootDirectory = normalizeAbsolutePath(options.config.rootDir);
 
   return options.packages
-    .filter((workspacePackage) =>
-      isIntermediatePackage({
-        ownerDirectory,
-        packageDirectory: normalizeAbsolutePath(workspacePackage.directory),
-        rootDirectory,
-      }),
-    )
+    .filter((workspacePackage) => {
+      const directory = normalizeAbsolutePath(workspacePackage.directory);
+      return (
+        directory !== ownerDirectory &&
+        directory !== rootDirectory &&
+        isPathInsideDirectory(ownerDirectory, directory)
+      );
+    })
     .sort(
       (left, right) =>
         normalizeAbsolutePath(right.directory).length -
@@ -69,114 +55,51 @@ export function findWorkspaceRootPackage(options: {
   );
 }
 
-function createOwnerAuthorization(
-  owner: PackageOwner,
+export function resolvePackageImportAuthorization(
+  options: PackageImportValidationOptions,
   packageName: string,
-): PackageImportAuthorizationResolution | null {
-  if (!isDependencyAuthorized(owner.manifest, packageName)) {
-    return null;
+): PackageImportAuthorizationResolution {
+  const { owner, rootPackage } = options;
+  const authorityManifestPaths = [owner.packageJsonPath];
+  if (isDependencyAuthorized(owner.manifest, packageName)) {
+    return { authorityManifestPaths, authorized: true };
   }
 
-  return {
-    authorityManifestPaths: [owner.packageJsonPath],
-    authorized: true,
-  };
-}
-
-function shouldUseRootAuthority(options: {
-  matchedGrant: CompiledImportAuthorityAllowRule | undefined;
-  owner: PackageOwner;
-  rootPackage: WorkspacePackage | null;
-}): boolean {
-  return (
-    !(!options.matchedGrant || !options.rootPackage) &&
-    normalizeAbsolutePath(options.rootPackage.directory) !==
-      normalizeAbsolutePath(options.owner.directory)
+  const matchedGrant = findMatchingWorkspaceRootDependencyGrant(
+    options,
+    packageName,
   );
-}
+  if (
+    !matchedGrant ||
+    !rootPackage ||
+    normalizeAbsolutePath(rootPackage.directory) ===
+      normalizeAbsolutePath(owner.directory)
+  ) {
+    return {
+      authorityManifestPaths,
+      authorized: false,
+      ...(matchedGrant && { matchedGrant }),
+    };
+  }
 
-function createOwnerOnlyDenial(options: {
-  matchedGrant: CompiledImportAuthorityAllowRule | undefined;
-  owner: PackageOwner;
-}): PackageImportAuthorizationResolution {
-  return {
-    authorityManifestPaths: [options.owner.packageJsonPath],
-    authorized: false,
-    ...(options.matchedGrant && { matchedGrant: options.matchedGrant }),
-  };
-}
-
-function findIntermediateDependencyPackage(options: {
-  intermediatePackages: WorkspacePackage[];
-  packageName: string;
-}): WorkspacePackage | undefined {
-  return options.intermediatePackages.find((workspacePackage) =>
-    isDependencyAuthorized(workspacePackage.manifest, options.packageName),
-  );
-}
-
-function resolveRootAuthorization(options: {
-  config: ResolvedLiminaConfig;
-  matchedGrant: CompiledImportAuthorityAllowRule;
-  owner: PackageOwner;
-  packageName: string;
-  packages: WorkspacePackage[];
-  rootPackage: WorkspacePackage;
-}): PackageImportAuthorizationResolution {
   const intermediatePackages = collectIntermediateWorkspacePackages(options);
-  const authorityManifestPaths = [
-    options.owner.packageJsonPath,
-    ...intermediatePackages.map(getWorkspacePackageJsonPath),
-    getWorkspacePackageJsonPath(options.rootPackage),
-  ];
-  const intermediateDependencyPackage = findIntermediateDependencyPackage({
-    intermediatePackages,
-    packageName: options.packageName,
-  });
+  for (const entry of intermediatePackages)
+    authorityManifestPaths.push(getWorkspacePackageJsonPath(entry));
+  authorityManifestPaths.push(getWorkspacePackageJsonPath(rootPackage));
+  const intermediateDependencyPackage = intermediatePackages.find((entry) =>
+    isDependencyAuthorized(entry.manifest, packageName),
+  );
   if (intermediateDependencyPackage) {
     return {
       authorityManifestPaths,
       authorized: false,
       intermediateDependencyPackage,
-      matchedGrant: options.matchedGrant,
+      matchedGrant,
     };
   }
-
   return {
     authorityManifestPaths,
-    authorized: isDependencyAuthorized(
-      options.rootPackage.manifest,
-      options.packageName,
-    ),
-    matchedGrant: options.matchedGrant,
+    authorized: isDependencyAuthorized(rootPackage.manifest, packageName),
+    matchedGrant,
   };
-}
-
-export function resolvePackageImportAuthorization(options: {
-  config: ResolvedLiminaConfig;
-  importAuthorityAllowRules: CompiledImportAuthorityAllowRule[];
-  importRecord: ImportRecord;
-  owner: PackageOwner;
-  packageName: string;
-  packages: WorkspacePackage[];
-  rootPackage: WorkspacePackage | null;
-}): PackageImportAuthorizationResolution {
-  const ownerAuthorization = createOwnerAuthorization(
-    options.owner,
-    options.packageName,
-  );
-  if (ownerAuthorization) {
-    return ownerAuthorization;
-  }
-
-  const matchedGrant = findMatchingWorkspaceRootDependencyGrant(options);
-  if (!shouldUseRootAuthority({ ...options, matchedGrant })) {
-    return createOwnerOnlyDenial({ matchedGrant, owner: options.owner });
-  }
-
-  return resolveRootAuthorization({
-    ...options,
-    matchedGrant: matchedGrant!,
-    rootPackage: options.rootPackage!,
-  });
 }

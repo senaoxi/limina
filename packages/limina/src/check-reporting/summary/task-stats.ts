@@ -56,7 +56,6 @@ interface SummaryRow {
   duration?: string;
   issues?: string;
   label: string;
-  marker: RowMarker;
   metric?: string;
 }
 
@@ -97,16 +96,14 @@ function getTaskMarker(task: CheckRunTaskExecutionStats): RowMarker {
   return task.state === 'disabled' ? '◇' : '✓';
 }
 
-function getItemMarker(item: ActiveCheckItemSummary): RowMarker {
-  const markers: Readonly<Record<string, RowMarker>> = {
-    blocked: '⊘',
-    disabled: '◇',
-    passed: '✓',
-    reused: '·',
-    skipped: '◇',
-  };
-  return markers[item.status] ?? '✕';
-}
+const ITEM_MARKERS: Record<ActiveCheckItemSummary['status'], RowMarker> = {
+  blocked: '⊘',
+  disabled: '◇',
+  failed: '✕',
+  passed: '✓',
+  reused: '·',
+  skipped: '◇',
+};
 
 function getPhaseMarker(phase: ExecutionPhaseItemSnapshot): RowMarker {
   if (phase.status === 'failed') return '✕';
@@ -174,64 +171,36 @@ function hasPassedGraphRoutesCheck(
   );
 }
 
-function isHiddenCheckItem(options: {
-  hasPassedGraphRoutes: boolean;
-  item: ActiveCheckItemSummary;
-  task: CheckRunTaskExecutionStats;
-  verbose: boolean;
-}): boolean {
-  if (options.verbose) return false;
-  const { item, task } = options;
-  if (
-    task.issueTask === 'source:check' &&
-    options.hasPassedGraphRoutes &&
-    item.name === 'source graph routes' &&
+function isHiddenCheckItem(
+  task: CheckRunTaskExecutionStats,
+  item: ActiveCheckItemSummary,
+  hasPassedGraphRoutes: boolean,
+): boolean {
+  return (
     item.status === 'passed' &&
-    (item.issues ?? 0) === 0
-  ) {
-    return true;
-  }
-  if (
-    task.issueTask === 'proof:check' &&
-    item.name === 'proof allowlist' &&
-    item.status === 'passed' &&
-    (item.checksTotal ?? 0) === 0 &&
-    (item.issues ?? 0) === 0
-  ) {
-    return true;
-  }
-  if (
-    task.kind === 'command' &&
-    task.checkItems.length === 1 &&
-    item.name === 'command execution' &&
-    item.status === 'passed' &&
-    (item.issues ?? 0) === 0
-  ) {
-    return true;
-  }
-  return false;
+    (item.issues ?? 0) === 0 &&
+    ((task.issueTask === 'source:check' &&
+      hasPassedGraphRoutes &&
+      item.name === 'source graph routes') ||
+      (task.issueTask === 'proof:check' &&
+        item.name === 'proof allowlist' &&
+        (item.checksTotal ?? 0) === 0) ||
+      (task.kind === 'command' &&
+        task.checkItems.length === 1 &&
+        item.name === 'command execution'))
+  );
 }
 
-function createPhaseRows(options: {
-  phases: readonly ExecutionPhaseItemSnapshot[];
-  verbose: boolean;
-}): SummaryRow[] {
-  if (options.phases.length === 0) return [];
-  if (options.verbose) {
-    return options.phases.map((phase) => ({
-      duration:
-        phase.durationMs === undefined
-          ? undefined
-          : formatDuration(phase.durationMs),
-      label: `  ${getPhaseMarker(phase)} ${phase.name}`,
-      marker: getPhaseMarker(phase),
-    }));
-  }
+function createPhaseRows(
+  phases: readonly ExecutionPhaseItemSnapshot[],
+  isVerbose: boolean,
+): SummaryRow[] {
   const rows: SummaryRow[] = [];
   let minorDurationMs = 0;
-  for (const phase of options.phases) {
+  for (const phase of phases) {
     const durationMs = phase.durationMs ?? 0;
     if (
+      isVerbose ||
       phase.status === 'failed' ||
       durationMs >= MIN_COMPACT_PHASE_DURATION_MS
     ) {
@@ -241,7 +210,6 @@ function createPhaseRows(options: {
             ? undefined
             : formatDuration(phase.durationMs),
         label: `  ${getPhaseMarker(phase)} ${phase.name}`,
-        marker: getPhaseMarker(phase),
       });
     } else {
       minorDurationMs += durationMs;
@@ -251,54 +219,16 @@ function createPhaseRows(options: {
     rows.push({
       duration: formatDuration(minorDurationMs),
       label: '  · setup & overhead',
-      marker: '·',
     });
   }
   return rows;
 }
 
-function createReusedSummaryRow(
+function buildTaskRows(
   task: CheckRunTaskExecutionStats,
   isVerbose: boolean,
+  hasPassedGraphRoutes: boolean,
 ): SummaryRow[] {
-  if (task.reusedTargets === 0) return [];
-  if (!isVerbose && task.hasActiveTargets) return [];
-  const label = isVerbose
-    ? `  · reused ${task.reusedTargets} producer ${task.reusedTargets === 1 ? 'entry' : 'entries'}`
-    : `  · reused ${task.reusedTargets} ${task.reusedTargets === 1 ? 'entry' : 'entries'}`;
-  return [{ label, marker: '·' }];
-}
-
-function buildPreparationRows(
-  tasks: readonly CheckRunTaskExecutionStats[],
-  isVerbose: boolean,
-): SummaryRow[] {
-  return tasks.flatMap((task) => {
-    const taskRow: SummaryRow = {
-      duration:
-        task.durationMs === undefined
-          ? undefined
-          : formatDuration(task.durationMs),
-      issues: formatIssueMetric(task.issues),
-      label: formatTaskLabel(task),
-      marker: getTaskMarker(task),
-    };
-    const shouldShowPhases = isVerbose || task.state === 'failed';
-    return shouldShowPhases
-      ? [
-          taskRow,
-          ...createPhaseRows({ phases: task.phaseItems, verbose: isVerbose }),
-        ]
-      : [taskRow];
-  });
-}
-
-function buildCheckTaskRows(options: {
-  hasPassedGraphRoutes: boolean;
-  task: CheckRunTaskExecutionStats;
-  verbose: boolean;
-}): SummaryRow[] {
-  const { task, verbose } = options;
   const taskRow: SummaryRow = {
     duration:
       task.durationMs === undefined
@@ -306,53 +236,52 @@ function buildCheckTaskRows(options: {
         : formatDuration(task.durationMs),
     issues: formatIssueMetric(task.issues),
     label: formatTaskLabel(task),
-    marker: getTaskMarker(task),
     metric: formatTaskMetric(task),
   };
   if (task.state === 'disabled') return [taskRow];
-
-  const isCheckerTask =
-    task.issueTask === 'checker:build' ||
-    task.issueTask === 'checker:typecheck';
-  const phaseRows = createPhaseRows({ phases: task.phaseItems, verbose });
-  const itemRows: SummaryRow[] = task.checkItems
-    .filter(
-      (item) =>
-        !isHiddenCheckItem({
-          hasPassedGraphRoutes: options.hasPassedGraphRoutes,
-          item,
-          task,
-          verbose,
-        }),
-    )
-    .map((item) => ({
-      duration: formatItemDuration(item, verbose),
+  if (task.kind === 'preparation') {
+    return isVerbose || task.state === 'failed'
+      ? [taskRow, ...createPhaseRows(task.phaseItems, isVerbose)]
+      : [taskRow];
+  }
+  const phaseRows = createPhaseRows(task.phaseItems, isVerbose);
+  const itemRows: SummaryRow[] = [];
+  for (const item of task.checkItems) {
+    if (!isVerbose && isHiddenCheckItem(task, item, hasPassedGraphRoutes))
+      continue;
+    itemRows.push({
+      duration: formatItemDuration(item, isVerbose),
       issues: formatIssueMetric(item.issues ?? 0),
-      label: `  ${getItemMarker(item)} ${item.name}`,
-      marker: getItemMarker(item),
+      label: `  ${ITEM_MARKERS[item.status]} ${item.name}`,
       metric: formatItemMetric(item),
-    }));
-  const reusedRows = createReusedSummaryRow(task, verbose);
-  return isCheckerTask
-    ? [taskRow, ...itemRows, ...reusedRows, ...phaseRows]
-    : [taskRow, ...phaseRows, ...itemRows, ...reusedRows];
+    });
+  }
+  const count = task.reusedTargets;
+  if (count > 0 && (isVerbose || !task.hasActiveTargets)) {
+    const producer = isVerbose ? 'producer ' : '';
+    itemRows.push({
+      label: `  · reused ${count} ${producer}${count === 1 ? 'entry' : 'entries'}`,
+    });
+  }
+  return task.issueTask === 'checker:build' ||
+    task.issueTask === 'checker:typecheck'
+    ? [taskRow, ...itemRows, ...phaseRows]
+    : [taskRow, ...phaseRows, ...itemRows];
 }
 
 function computeColumnWidths(sections: readonly SummarySection[]) {
-  const rows = sections.flatMap((section) => section.rows);
-  const labelWidth = Math.max(22, ...rows.map((row) => row.label.length));
-  const metricWidth = Math.max(
-    0,
-    ...rows.map((row) => (row.metric ?? '').length),
-  );
-  const issuesWidth = Math.max(
-    0,
-    ...rows.map((row) => (row.issues ?? '').length),
-  );
-  const durationWidth = Math.max(
-    0,
-    ...rows.map((row) => (row.duration ?? '').length),
-  );
+  let labelWidth = 22;
+  let metricWidth = 0;
+  let issuesWidth = 0;
+  let durationWidth = 0;
+  for (const section of sections) {
+    for (const row of section.rows) {
+      labelWidth = Math.max(labelWidth, row.label.length);
+      metricWidth = Math.max(metricWidth, row.metric?.length ?? 0);
+      issuesWidth = Math.max(issuesWidth, row.issues?.length ?? 0);
+      durationWidth = Math.max(durationWidth, row.duration?.length ?? 0);
+    }
+  }
   return { durationWidth, issuesWidth, labelWidth, metricWidth };
 }
 
@@ -392,69 +321,29 @@ function renderSections(sections: readonly SummarySection[]): string[] {
   return lines;
 }
 
-function getMarkerColor(marker: string): string {
-  const colors: Readonly<Record<string, string>> = {
-    '·': ANSI_DIM,
-    '✓': ANSI_GREEN,
-    '◇': ANSI_YELLOW,
-    '⊘': ANSI_YELLOW,
-  };
-  return colors[marker] ?? ANSI_RED;
-}
+const MARKER_COLORS: Readonly<Record<string, string>> = {
+  '·': ANSI_DIM,
+  '✓': ANSI_GREEN,
+  '◇': ANSI_YELLOW,
+  '⊘': ANSI_YELLOW,
+};
 
-function splitCheckStatsLine(line: string):
-  | {
-      indent: string;
-      marker: string;
-      name: string;
-      rest: string;
-    }
-  | undefined {
+export function colorCheckStatsLine(line: string): string {
   const match = LINE_PREFIX_PATTERN.exec(line);
-  if (match === null) return undefined;
+  if (match === null) return line;
   const indent = match[1] ?? '';
   const marker = match[2] ?? '';
   const body = line.slice(match[0].length);
   const gapIndex = body.indexOf('  ');
-  return gapIndex === -1
-    ? { indent, marker, name: body, rest: '' }
-    : {
-        indent,
-        marker,
-        name: body.slice(0, gapIndex),
-        rest: body.slice(gapIndex),
-      };
-}
-
-function colorIssueTokens(rest: string): string {
-  return rest.replaceAll(ISSUE_TOKEN_PATTERN, (token) =>
-    colorText(ANSI_RED, token),
-  );
-}
-
-export function colorCheckStatsLine(line: string): string {
-  const parsed = splitCheckStatsLine(line);
-  if (parsed === undefined) return line;
-  const { indent, marker, name, rest } = parsed;
+  const name = gapIndex === -1 ? body : body.slice(0, gapIndex);
+  const rest = gapIndex === -1 ? '' : body.slice(gapIndex);
   const coloredRest =
-    marker === '·' ? colorText(ANSI_DIM, rest) : colorIssueTokens(rest);
-  return `${indent}${colorText(
-    getMarkerColor(marker),
-    `${marker} ${name}`,
-  )}${coloredRest}`;
-}
-
-function hasRecordedTasks(
-  run: LiminaCheckRunSummary | undefined,
-): run is LiminaCheckRunSummary {
-  return run !== undefined && run.tasks.length > 0;
-}
-
-function getVisibleStats(
-  stats: readonly CheckRunTaskExecutionStats[],
-  isVerbose: boolean,
-): readonly CheckRunTaskExecutionStats[] {
-  return isVerbose ? stats : stats.slice(0, TASK_DISPLAY_LIMIT);
+    marker === '·'
+      ? colorText(ANSI_DIM, rest)
+      : rest.replaceAll(ISSUE_TOKEN_PATTERN, (token) =>
+          colorText(ANSI_RED, token),
+        );
+  return `${indent}${colorText(MARKER_COLORS[marker] ?? ANSI_RED, `${marker} ${name}`)}${coloredRest}`;
 }
 
 export function formatTaskStatsLines(options: {
@@ -462,7 +351,7 @@ export function formatTaskStatsLines(options: {
   run: LiminaCheckRunSummary | undefined;
   verbose: boolean;
 }): string[] {
-  if (!hasRecordedTasks(options.run)) {
+  if (options.run === undefined || options.run.tasks.length === 0) {
     return ['Checks:', '  (not recorded)'];
   }
   const preparationTasks = createPreparationTaskStats(
@@ -470,14 +359,18 @@ export function formatTaskStatsLines(options: {
     options.issues,
   );
   const checkTasks = createTaskExecutionStats(options.run, options.issues);
-  const visibleCheckTasks = getVisibleStats(checkTasks, options.verbose);
+  const visibleCheckTasks = options.verbose
+    ? checkTasks
+    : checkTasks.slice(0, TASK_DISPLAY_LIMIT);
   const hasPassedGraphRoutes = hasPassedGraphRoutesCheck(checkTasks);
 
   const sections: SummarySection[] = [];
   if (preparationTasks.length > 0) {
     sections.push({
       heading: 'Preparation:',
-      rows: buildPreparationRows(preparationTasks, options.verbose),
+      rows: preparationTasks.flatMap((task) =>
+        buildTaskRows(task, options.verbose, hasPassedGraphRoutes),
+      ),
     });
   }
 
@@ -487,11 +380,7 @@ export function formatTaskStatsLines(options: {
     heading: 'Checks:',
     overflowLine: remaining > 0 ? `  ... ${remaining} more tasks` : undefined,
     rows: visibleCheckTasks.flatMap((task) =>
-      buildCheckTaskRows({
-        hasPassedGraphRoutes,
-        task,
-        verbose: options.verbose,
-      }),
+      buildTaskRows(task, options.verbose, hasPassedGraphRoutes),
     ),
   });
 
@@ -502,7 +391,6 @@ export function formatTaskStatsLines(options: {
         {
           duration: formatDuration(options.run.cachePublishDurationMs),
           label: '✓ publish analysis cache',
-          marker: '✓',
         },
       ],
     });

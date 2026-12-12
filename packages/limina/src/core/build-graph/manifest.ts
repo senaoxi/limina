@@ -25,148 +25,61 @@ function toManifestPath(rootDirectory: string, filePath: string): string {
   return toPosixPath(toRelativePath(rootDirectory, filePath));
 }
 
-function createBuildModuleRecord(options: {
-  modules: ReadonlyMap<string, GeneratedBuildModule>;
-  rootDir: string;
-}): Record<string, GeneratedBuildModuleManifest> {
+function sortedRecord<T>(entries: [string, T][]): Record<string, T> {
   return Object.fromEntries(
-    [...options.modules]
-      .map(
-        ([sourceConfigPath, module]) =>
-          [
-            toManifestPath(options.rootDir, sourceConfigPath),
-            {
-              kind: module.kind,
-              path: toManifestPath(options.rootDir, module.path),
-            },
-          ] as const,
-      )
-      .sort(([left], [right]) => compareCodeUnits(left, right)),
+    entries.sort(([left], [right]) => compareCodeUnits(left, right)),
   );
 }
 
-function createSourceDtsRecords(options: {
-  projects: SourceProject[];
-  rootDir: string;
-}): {
-  dtsToSource: Record<string, string>;
-  sourceToDts: Record<string, string>;
-} {
-  const pairs = options.projects.map((project) => ({
-    dtsPath: toManifestPath(options.rootDir, project.dtsConfigPath),
-    sourcePath: toManifestPath(options.rootDir, project.configPath),
-  }));
-  return {
-    dtsToSource: Object.fromEntries(
-      [...pairs]
-        .sort((left, right) => compareCodeUnits(left.dtsPath, right.dtsPath))
-        .map(({ dtsPath, sourcePath }) => [dtsPath, sourcePath]),
-    ),
-    sourceToDts: Object.fromEntries(
-      [...pairs]
-        .sort((left, right) =>
-          compareCodeUnits(left.sourcePath, right.sourcePath),
-        )
-        .map(({ dtsPath, sourcePath }) => [sourcePath, dtsPath]),
-    ),
-  };
-}
-
-function getModuleMap(options: {
-  checkerName: string;
-  modulesByChecker: ReadonlyMap<string, Map<string, GeneratedBuildModule>>;
-}): Map<string, GeneratedBuildModule> {
-  return options.modulesByChecker.get(options.checkerName) ?? new Map();
-}
-
-function getCheckerValues<T>(
-  valuesByChecker: ReadonlyMap<string, T[]>,
-  checkerName: string,
-): T[] {
-  return valuesByChecker.get(checkerName) ?? [];
-}
-
-function createCheckerManifest(options: {
-  checker: ResolvedCheckerConfig;
-  checkerEntries: ReadonlyMap<string, string>;
-  configToOutputBuildByChecker: ReadonlyMap<
-    string,
-    Map<string, GeneratedBuildModule>
-  >;
-  governedSourcesByChecker: ReadonlyMap<string, GovernedSourceUnit[]>;
-  projectsByChecker: ReadonlyMap<string, SourceProject[]>;
-  rootDir: string;
-  sourceToBuildByChecker: ReadonlyMap<
-    string,
-    Map<string, GeneratedBuildModule>
-  >;
-}): GeneratedTsconfigGraphManifest['checkers'][string] | null {
-  const entryPath = options.checkerEntries.get(options.checker.name);
-  if (!entryPath) {
-    return null;
-  }
-  const projects = getCheckerValues(
-    options.projectsByChecker,
-    options.checker.name,
+function createBuildModuleRecord(
+  rootDirectory: string,
+  modules: ReadonlyMap<string, GeneratedBuildModule> | undefined,
+): Record<string, GeneratedBuildModuleManifest> {
+  if (modules === undefined) return {};
+  return sortedRecord(
+    [...modules].map(([sourceConfigPath, module]) => [
+      toManifestPath(rootDirectory, sourceConfigPath),
+      { kind: module.kind, path: toManifestPath(rootDirectory, module.path) },
+    ]),
   );
-  const sourceDtsRecords = createSourceDtsRecords({
-    projects,
-    rootDir: options.rootDir,
-  });
-  return {
-    configToOutputBuild: createBuildModuleRecord({
-      modules: getModuleMap({
-        checkerName: options.checker.name,
-        modulesByChecker: options.configToOutputBuildByChecker,
-      }),
-      rootDir: options.rootDir,
-    }),
-    entry: toManifestPath(options.rootDir, entryPath),
-    name: options.checker.name,
-    roots: getCheckerValues(
-      options.governedSourcesByChecker,
-      options.checker.name,
-    )
-      .map((unit) => toManifestPath(options.rootDir, unit.configPath))
-      .sort(compareCodeUnits),
-    sourceToBuild: createBuildModuleRecord({
-      modules: getModuleMap({
-        checkerName: options.checker.name,
-        modulesByChecker: options.sourceToBuildByChecker,
-      }),
-      rootDir: options.rootDir,
-    }),
-    sourceToDts: sourceDtsRecords.sourceToDts,
-    dtsToSource: sourceDtsRecords.dtsToSource,
-  };
 }
 
-function createManifestCheckers(options: {
-  checkerEntries: ReadonlyMap<string, string>;
-  checkers: ResolvedCheckerConfig[];
-  configToOutputBuildByChecker: ReadonlyMap<
-    string,
-    Map<string, GeneratedBuildModule>
-  >;
-  governedSourcesByChecker: ReadonlyMap<string, GovernedSourceUnit[]>;
-  projectsByChecker: ReadonlyMap<string, SourceProject[]>;
-  rootDir: string;
-  sourceToBuildByChecker: ReadonlyMap<
-    string,
-    Map<string, GeneratedBuildModule>
-  >;
-}): GeneratedTsconfigGraphManifest['checkers'] {
-  const manifestCheckers: GeneratedTsconfigGraphManifest['checkers'] = {};
+function createManifestCheckers(
+  options: Omit<ManifestInput, 'dependencyEdges'>,
+): GeneratedTsconfigGraphManifest['checkers'] {
+  const checkers: GeneratedTsconfigGraphManifest['checkers'] = {};
+  const { rootDir } = options;
   const sortedCheckers = [...options.checkers].sort((left, right) =>
     compareCodeUnits(left.name, right.name),
   );
-  for (const checker of sortedCheckers) {
-    const manifest = createCheckerManifest({ ...options, checker });
-    if (manifest) {
-      manifestCheckers[checker.name] = manifest;
-    }
+  for (const { name } of sortedCheckers) {
+    const entry = options.checkerEntries.get(name);
+    if (!entry) continue;
+    const projects = options.projectsByChecker.get(name) ?? [];
+    const sources = options.governedSourcesByChecker.get(name) ?? [];
+    const pairs = projects.map(({ configPath, dtsConfigPath }) => ({
+      source: toManifestPath(rootDir, configPath),
+      dts: toManifestPath(rootDir, dtsConfigPath),
+    }));
+    checkers[name] = {
+      configToOutputBuild: createBuildModuleRecord(
+        rootDir,
+        options.configToOutputBuildByChecker.get(name),
+      ),
+      entry: toManifestPath(rootDir, entry),
+      name,
+      roots: sources
+        .map((unit) => toManifestPath(rootDir, unit.configPath))
+        .sort(compareCodeUnits),
+      sourceToBuild: createBuildModuleRecord(
+        rootDir,
+        options.sourceToBuildByChecker.get(name),
+      ),
+      sourceToDts: sortedRecord(pairs.map(({ source, dts }) => [source, dts])),
+      dtsToSource: sortedRecord(pairs.map(({ source, dts }) => [dts, source])),
+    };
   }
-  return manifestCheckers;
+  return checkers;
 }
 
 export function createDependencyEdgeManifest(
@@ -197,28 +110,17 @@ export function createManifestDependencyEdges(
     .map((edge) => createDependencyEdgeManifest(edge, rootDirectory));
 }
 
-function optionalString(value: string | null | undefined): string {
-  return value ?? '';
-}
-
-function firstNonZero(comparisons: readonly number[]): number {
-  return comparisons.find((comparison) => comparison !== 0) ?? 0;
-}
-
 function compareKnipScripts(
   left: GeneratedKnipPackageConfig['scripts'][number],
   right: GeneratedKnipPackageConfig['scripts'][number],
 ): number {
-  return firstNonZero([
-    compareCodeUnits(left.name, right.name),
-    compareCodeUnits(left.configPath, right.configPath),
-    compareCodeUnits(left.command, right.command),
-    compareCodeUnits(left.mode, right.mode),
-    compareCodeUnits(
-      optionalString(left.checker),
-      optionalString(right.checker),
-    ),
-  ]);
+  return (
+    compareCodeUnits(left.name, right.name) ||
+    compareCodeUnits(left.configPath, right.configPath) ||
+    compareCodeUnits(left.command, right.command) ||
+    compareCodeUnits(left.mode, right.mode) ||
+    compareCodeUnits(left.checker ?? '', right.checker ?? '')
+  );
 }
 
 function canonicalizeKnipPackageConfig(
@@ -235,37 +137,25 @@ function compareKnipPackageConfigs(
   left: GeneratedKnipPackageConfig,
   right: GeneratedKnipPackageConfig,
 ): number {
-  return firstNonZero([
-    compareCodeUnits(left.packageJsonPath, right.packageJsonPath),
-    compareCodeUnits(left.configPath, right.configPath),
-    compareCodeUnits(left.packageDirectory, right.packageDirectory),
-    compareCodeUnits(
-      optionalString(left.packageName),
-      optionalString(right.packageName),
-    ),
-  ]);
+  return (
+    compareCodeUnits(left.packageJsonPath, right.packageJsonPath) ||
+    compareCodeUnits(left.configPath, right.configPath) ||
+    compareCodeUnits(left.packageDirectory, right.packageDirectory) ||
+    compareCodeUnits(left.packageName ?? '', right.packageName ?? '')
+  );
 }
 
 function compareKnipDiagnostics(
   left: GeneratedKnipPackageDiagnostic,
   right: GeneratedKnipPackageDiagnostic,
 ): number {
-  return firstNonZero([
-    compareCodeUnits(left.packageJsonPath, right.packageJsonPath),
-    compareCodeUnits(
-      optionalString(left.scriptName),
-      optionalString(right.scriptName),
-    ),
-    compareCodeUnits(left.reason, right.reason),
-    compareCodeUnits(
-      optionalString(left.command),
-      optionalString(right.command),
-    ),
-    compareCodeUnits(
-      optionalString(left.packageName),
-      optionalString(right.packageName),
-    ),
-  ]);
+  return (
+    compareCodeUnits(left.packageJsonPath, right.packageJsonPath) ||
+    compareCodeUnits(left.scriptName ?? '', right.scriptName ?? '') ||
+    compareCodeUnits(left.reason, right.reason) ||
+    compareCodeUnits(left.command ?? '', right.command ?? '') ||
+    compareCodeUnits(left.packageName ?? '', right.packageName ?? '')
+  );
 }
 
 interface ManifestInput {

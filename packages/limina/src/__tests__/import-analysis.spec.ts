@@ -4,9 +4,7 @@ import {
   createImportAnalysisContext,
   resolveInternalImport,
 } from '#core/import-graph/context';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { rm } from 'node:fs/promises';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { collectRequireImportsFromSourceFile } from '../core/import-analysis/require-bindings';
@@ -15,6 +13,10 @@ import {
   collectTypeScriptSourceFileImports,
   collectTypeScriptSourceTextImports,
 } from '../core/import-analysis/typescript-imports';
+import {
+  createFixtureWriter,
+  createTemporaryDirectory,
+} from './helpers/fixture-files';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import { toPortablePath } from './helpers/path';
 
@@ -42,16 +44,10 @@ async function withFixtureFiles<Files extends Record<string, string | Buffer>>(
     write: (filePath: string, content: string | Buffer) => Promise<string>;
   }) => Promise<void>,
 ): Promise<void> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-import-analysis-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-import-analysis-',
   );
-  const rootDirectory = await realpath(temporaryDirectory);
-  const write = async (filePath: string, content: string | Buffer) => {
-    const absolutePath = path.join(rootDirectory, filePath);
-    await mkdir(path.dirname(absolutePath), { recursive: true });
-    await writeFile(absolutePath, content);
-    return absolutePath;
-  };
+  const write = createFixtureWriter(rootDirectory);
   try {
     const writtenFiles: Record<string, string> = {};
     for (const [relativePath, content] of Object.entries(files)) {

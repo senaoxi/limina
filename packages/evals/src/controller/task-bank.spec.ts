@@ -1,25 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { campaignFixture } from '../core/campaign.test-helper.ts';
 import { captureTaskSnapshot } from '../core/capture-policy.ts';
+import { canonicalTestDirectory } from '../core/directory.test-helper.ts';
 import { taskCatalog } from '../core/experiment.ts';
 import { contentIdentity } from '../core/identity.ts';
 import { validateMutations } from '../core/mutation.ts';
 import { captureSnapshot } from '../core/snapshot.ts';
 import type { BankRevision } from '../core/task-bank.ts';
+import { taskIdentities } from '../core/task.test-helper.ts';
 import { developmentTasksForRevision } from '../tasks/banks.ts';
 import {
   prepareTaskStart,
@@ -34,9 +28,7 @@ import {
 } from './task-bank.ts';
 
 test('sealed preparation preserves declared module, fixture and generated-input closure', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-bank-source-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-bank-source-');
   const source = path.join(root, 'source');
   await mkdir(source);
   const moduleIdentity = '{"private":true,"type":"module"}\n';
@@ -87,9 +79,7 @@ test('sealed preparation preserves declared module, fixture and generated-input 
 });
 
 test('the exact revision registry creates schema-2 development tasks without fallback', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-bank-registry-'));
-  t.after(() => rm(temporary, { recursive: true, force: true }));
-  const root = await realpath(temporary);
+  const root = await canonicalTestDirectory(t, 'eval-bank-registry-');
   const fixed = contentIdentity('offline registry task construction');
   for (const revision of ['v1', 'v2', 'v2.1', 'v2.2'] as const) {
     const bankDirectory = path.join(root, revision);
@@ -100,11 +90,7 @@ test('the exact revision registry creates schema-2 development tasks without fal
       const directory = path.join(bankDirectory, definition.id);
       await writeFixture(definition.files, directory);
       const fixture = await captureSnapshot(directory, 'F0');
-      const task = definition.createTask(fixture, {
-        closure: fixed,
-        toolchain: fixed,
-        grader: fixed,
-      });
+      const task = definition.createTask(fixture, taskIdentities(fixed));
       assert.equal(task.id, definition.id);
       assert.equal(task.version, 2);
       assert.equal(task.split, 'dev');
@@ -124,9 +110,7 @@ test('the exact revision registry creates schema-2 development tasks without fal
 });
 
 test('v2.1 initialization captures unauthorized generated state while legacy contracts stay unchanged', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-init-boundary-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-init-boundary-');
   const fixed = contentIdentity('offline initialization task construction');
   const definitions = ['v1', 'v2', 'v2.1'].map(
     (revision) =>
@@ -138,11 +122,7 @@ test('v2.1 initialization captures unauthorized generated state while legacy con
   await writeFixture(definitions[2]!.files, directory);
   const fixture = await captureSnapshot(directory, 'F0');
   const create = (definition: TaskDefinition) =>
-    definition.createTask(fixture, {
-      closure: fixed,
-      toolchain: fixed,
-      grader: fixed,
-    });
+    definition.createTask(fixture, taskIdentities(fixed));
   const legacy = definitions
     .slice(0, 2)
     .map((definition) => create(definition));
@@ -166,9 +146,7 @@ test('v2.1 initialization captures unauthorized generated state while legacy con
 });
 
 test('v2.1 sealed preparation retains nested V2 closures and refuses existing output', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-bank-nested-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-bank-nested-');
   const source = path.join(root, 'original');
   await mkdir(source);
   const metadata = '{"private":true,"type":"module"}\n';
@@ -240,11 +218,7 @@ test('v2.1 sealed preparation retains nested V2 closures and refuses existing ou
       pathToFileURL(path.join(directory, 'task.ts')).href
     )) as { definition: TaskDefinition };
     assert.equal(JSON.parse(definition.files['fixture.json']!).taskId, task.id);
-    const created = definition.createTask(before, {
-      closure: fixed,
-      toolchain: fixed,
-      grader: fixed,
-    });
+    const created = definition.createTask(before, taskIdentities(fixed));
     assert.equal(created.version, 2);
     assert.equal(created.bankRevision, 'v2.1');
     assert.equal(created.prompt, prompts[task.id]);
@@ -255,11 +229,8 @@ test('v2.1 sealed preparation retains nested V2 closures and refuses existing ou
       pathToFileURL(path.join(previousDirectory, 'task.ts')).href
     )) as { definition: TaskDefinition };
     assert.equal(
-      priorModule.definition.createTask(before, {
-        closure: fixed,
-        toolchain: fixed,
-        grader: fixed,
-      }).bankRevision,
+      priorModule.definition.createTask(before, taskIdentities(fixed))
+        .bankRevision,
       'v2',
     );
   }
@@ -285,11 +256,7 @@ test('v2.1 sealed preparation retains nested V2 closures and refuses existing ou
       pathToFileURL(path.join(current, 'task.ts')).href
     )) as { definition: TaskDefinition };
     assert.equal(
-      definition.createTask(before, {
-        closure: fixed,
-        toolchain: fixed,
-        grader: fixed,
-      }).bankRevision,
+      definition.createTask(before, taskIdentities(fixed)).bankRevision,
       'v2.2',
     );
     assert.equal(JSON.parse(definition.files['fixture.json']!).taskId, task.id);

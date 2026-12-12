@@ -1,8 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { planCapabilitySubscriptions } from '#core';
 import path from 'pathe';
 import { currentProfile } from '../../application/analysis/observability';
-import type { LiminaCheckIssue } from '../../check-reporting/snapshot';
 import {
   isRunGraphCheck,
   isRunGraphPrepare,
@@ -10,39 +8,10 @@ import {
 } from '../../commands/graph';
 import { stringifyDependencyGraph } from '../../dependency-graph/runner';
 import { runObservedTask } from '../../execution/task-observers';
-import { LiminaPreflightManager } from '../../preflight';
-import { loadCliConfig, loadStandaloneContext } from '../command-runtime';
-import { createCliFlow } from '../flow';
+import { loadCliConfig } from '../command-runtime';
 import { parseDependencyGraphView } from '../parse';
-import { isRunStandaloneIssueFlow } from '../standalone';
-import type { GraphFlags, RegisterStandaloneIssueSession } from '../types';
-
-type GraphAction = 'check' | 'export' | 'prepare';
-type GraphValidationAction = Exclude<GraphAction, 'export'>;
-
-const GRAPH_ACTIONS = new Set<string>(['check', 'export', 'prepare']);
-
-function parseGraphAction(action: string): GraphAction {
-  if (GRAPH_ACTIONS.has(action)) return action as GraphAction;
-  throw new Error(
-    `Unknown graph action "${action}". Expected check, prepare, or export.`,
-  );
-}
-
-function getValidationDescriptor(action: GraphValidationAction) {
-  if (action === 'check') {
-    return {
-      run: isRunGraphCheck,
-      task: 'graph:check' as const,
-      title: 'Graph check',
-    };
-  }
-  return {
-    run: isRunGraphPrepare,
-    task: 'graph:prepare' as const,
-    title: 'Graph prepare',
-  };
-}
+import { runStandaloneCommand } from '../standalone';
+import type { GraphFlags } from '../types';
 
 async function exportGraph(
   config: ResolvedLiminaConfig,
@@ -99,79 +68,30 @@ async function runGraphExportAction(flags: GraphFlags): Promise<void> {
   }
 }
 
-async function isExecuteGraphValidation(options: {
-  action: GraphValidationAction;
-  flags: GraphFlags;
-  flow: ReturnType<typeof createCliFlow>;
-  registerSession: RegisterStandaloneIssueSession;
-}): Promise<boolean> {
-  const descriptor = getValidationDescriptor(options.action);
-  options.flow.intro(`limina graph ${options.action}`);
-  const { commandContext, config } = await loadStandaloneContext(
-    options.flags,
-    'graph',
-  );
-  currentProfile()?.setPolicy(
-    config.cache === false
-      ? 'disabled'
-      : options.action === 'prepare'
-        ? 'read-write'
-        : 'read-only',
-  );
-  const preflight = new LiminaPreflightManager({
-    config,
-    analysisCache: options.action === 'prepare' || 'read-only',
-    subscriptionPlan: planCapabilitySubscriptions([descriptor.task]),
-  });
-  const command = `limina graph ${options.action}`;
-  const issues: LiminaCheckIssue[] = [];
-  options.registerSession({
-    command,
-    commandContext,
-    config,
-    issues,
-    preflight,
-    task: descriptor.task,
-    title: descriptor.title,
-  });
-  const isPassed = await descriptor.run(config, {
-    clearScreen: false,
-    deferSnapshot: true,
-    flow: options.flow,
-    issues,
-    preflight,
-    report: { command, verbose: options.flags.verbose },
-  });
-  if (isPassed && options.action === 'prepare')
-    await preflight.publishAnalysisCache();
-  return isPassed;
-}
-
-async function runGraphValidationAction(options: {
-  action: GraphValidationAction;
-  flags: GraphFlags;
-}): Promise<void> {
-  const flow = createCliFlow();
-  const isPassed = await isRunStandaloneIssueFlow({
-    execute: (registerSession) =>
-      isExecuteGraphValidation({ ...options, flow, registerSession }),
-    flow,
-    messages: {
-      failed: 'limina graph failed',
-      passed: 'limina graph passed',
-    },
-  });
-  if (!isPassed) process.exitCode = 1;
-}
-
 export async function runGraphAction(
   action: string,
   flags: GraphFlags,
 ): Promise<void> {
-  const parsed = parseGraphAction(action);
-  if (parsed === 'export') {
+  if (action === 'export') {
     await runGraphExportAction(flags);
     return;
   }
-  await runGraphValidationAction({ action: parsed, flags });
+  if (action !== 'check' && action !== 'prepare') {
+    throw new Error(
+      `Unknown graph action "${action}". Expected check, prepare, or export.`,
+    );
+  }
+  await runStandaloneCommand({
+    domain: 'graph',
+    task: `graph:${action}`,
+    title: `Graph ${action}`,
+    flags,
+    analysisCache: action === 'prepare' || 'read-only',
+    async run(config, options) {
+      if (action === 'check') return isRunGraphCheck(config, options);
+      const isPassed = await isRunGraphPrepare(config, options);
+      if (isPassed) await options.preflight.publishAnalysisCache();
+      return isPassed;
+    },
+  });
 }

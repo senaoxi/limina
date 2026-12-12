@@ -3,16 +3,7 @@ import type {
   PackageOwner,
   WorkspacePackage,
 } from '#core/workspace/actions';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { getBuildGraphWorkspace } from '../core/build-graph/workspace-input';
@@ -23,14 +14,12 @@ import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 
 async function createFixture() {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-package-scope-'),
-  );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
+  const rootDirectory = await createTemporaryDirectory('limina-package-scope-');
   const fixturePath = createFixturePathResolver(rootDirectory);
   const writeManifest = async (
     directory: string,

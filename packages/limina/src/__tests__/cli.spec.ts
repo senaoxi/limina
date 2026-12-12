@@ -8,7 +8,6 @@ import {
   mkdtemp,
   readdir,
   readFile,
-  realpath,
   rm,
   symlink,
   writeFile,
@@ -27,22 +26,21 @@ import { showIssueInventory } from '../cli/issue-query';
 import type { CheckFlags } from '../cli/types';
 import { loadConfig } from '../config/loader';
 import { LiminaPreflightManager } from '../preflight';
+import { solutionConfig } from './helpers/fixture-config';
+import {
+  stringifyConfig,
+  withTemporaryDirectory,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import { toPortablePath } from './helpers/path';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
+import { ANSI_ESCAPE, stripAnsi } from './helpers/terminal';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_CLI_PATH = fileURLToPath(
   new URL('../../bin/limina.js', import.meta.url),
 );
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
-
-function stripAnsi(value: string): string {
-  return value.replaceAll(ANSI_PATTERN, '');
-}
 
 function unwrapReport(value: string): string {
   return value.replaceAll(/\s*│\s*/gu, ' ').replaceAll(/\s+/gu, ' ');
@@ -73,46 +71,8 @@ async function captureIssueInventory(options: {
   }
 }
 
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-async function writeFiles(
-  rootDirectory: string,
-  files: Record<string, string>,
-): Promise<void> {
-  for (const [relativePath, text] of Object.entries(files)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
-}
-
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
-
 function moduleConfig(value: unknown): string {
   return `export default ${JSON.stringify(value, null, 2)};\n`;
-}
-
-function solutionConfig(references: string[]): string {
-  return stringifyConfig({
-    files: [],
-    references: references.map((reference) => ({ path: reference })),
-  });
-}
-
-async function withTemporaryDirectory<T>(
-  prefix: string,
-  run: (rootDirectory: string) => Promise<T>,
-): Promise<T> {
-  const temporaryPath = await mkdtemp(path.join(tmpdir(), prefix));
-  const rootDirectory = await realpath(temporaryPath);
-  try {
-    return await run(rootDirectory);
-  } finally {
-    await rm(rootDirectory, { force: true, recursive: true });
-  }
 }
 
 async function withIssueCliFixture<T>(

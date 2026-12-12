@@ -1,15 +1,7 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { collectRawWorkspacePackages } from '#core/workspace/actions';
 import { resolveGovernanceRoot } from '#utils/workspace-root';
-import {
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -20,6 +12,7 @@ import {
   parseKnipJsonReport,
   resolveKnipCliPath,
 } from '../source-check/knip';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { createFixturePathResolver } from './helpers/path';
 
 describe('parseKnipJsonReport', () => {
@@ -108,10 +101,7 @@ describe('resolveKnipCliPath', () => {
 });
 
 async function createKnipFixture(files: Record<string, string> = {}) {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-knip-'),
-  );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
+  const rootDirectory = await createTemporaryDirectory('limina-knip-');
   const fixturePath = createFixturePathResolver(rootDirectory);
   const fixtureEntries1 = Object.entries({
     'package.json': '{}',

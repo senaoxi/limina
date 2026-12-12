@@ -3,14 +3,10 @@ import { execFile } from 'node:child_process';
 import {
   copyFile,
   mkdir,
-  mkdtemp,
   readFile,
-  realpath,
-  rm,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,10 +14,12 @@ import { promisify } from 'node:util';
 import { buildCampaignReport } from '../core/campaign-report.ts';
 import { campaignFixture } from '../core/campaign.test-helper.ts';
 import { campaignExperiment, createCampaign } from '../core/campaign.ts';
+import { canonicalTestDirectory } from '../core/directory.test-helper.ts';
 import { apiPricingIdentity } from '../core/estimated-cost.ts';
 import { contentIdentity } from '../core/identity.ts';
 import { RunStore } from '../core/run-store.ts';
 import { sha256 } from '../core/snapshot.ts';
+import type { BankRevision } from '../core/task-bank.ts';
 import {
   campaignReportInputs,
   type CampaignSourceIndex,
@@ -59,44 +57,70 @@ test('campaign public projection retains missing models and omits private inject
   assert.throws(() => publicCampaign(altered), /profile/);
 });
 
+const adapter = new URL(
+  '../../../../scripts/docs/export-evals-campaign.ts',
+  import.meta.url,
+).href;
+const invocation =
+  'const {readCampaignPublication}=await import(process.argv[1]);process.stdout.write(JSON.stringify(await readCampaignPublication(process.argv[2],process.argv[3])));';
+async function readViaPublisher(output: string, indexHash: string) {
+  const child = await promisify(execFile)(process.execPath, [
+    '--input-type=module',
+    '-e',
+    invocation,
+    adapter,
+    output,
+    indexHash,
+  ]);
+  return JSON.parse(child.stdout) as unknown;
+}
+
+async function writeCampaignFixture(
+  directory: string,
+  revision: BankRevision = 'v2',
+) {
+  const { campaign } = campaignFixture(revision);
+  const anchor = {
+    ledger: path.join(directory, 'budget.jsonl'),
+    prefixBytes: 0,
+    prefixSha256: sha256(''),
+  };
+  const {
+    id: _id,
+    version: _version,
+    commonContractId: _common,
+    orderingVersion: _order,
+    ...input
+  } = campaign;
+  const frozen = createCampaign({
+    ...input,
+    budgetAnchorId: contentIdentity(anchor),
+  });
+  await writeFile(anchor.ledger, '');
+  await writeFile(
+    path.join(directory, 'budget-anchor.json'),
+    JSON.stringify(anchor),
+  );
+  const campaignFile = path.join(directory, 'campaign.json');
+  await writeFile(campaignFile, JSON.stringify(frozen));
+  return {
+    original: campaign,
+    campaign: frozen,
+    campaignFile,
+    budgetFile: anchor.ledger,
+  };
+}
+
 test('bound publication readers retain historical and current bank identities', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-bank-readers-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const adapter = new URL(
-    '../../../../scripts/docs/export-evals-campaign.ts',
-    import.meta.url,
-  ).href;
-  const invocation =
-    'const {readCampaignPublication}=await import(process.argv[1]);process.stdout.write(JSON.stringify(await readCampaignPublication(process.argv[2],process.argv[3])));';
+  const root = await canonicalTestDirectory(t, 'eval-bank-readers-');
   const bankIds = new Set<string>();
   for (const revision of ['v1', 'v2', 'v2.1', 'v2.2'] as const) {
     const directory = path.join(root, revision);
     await mkdir(directory);
-    const { campaign } = campaignFixture(revision);
-    const anchor = {
-      ledger: path.join(directory, 'budget.jsonl'),
-      prefixBytes: 0,
-      prefixSha256: sha256(''),
-    };
-    const {
-      id: _id,
-      version: _version,
-      commonContractId: _common,
-      orderingVersion: _order,
-      ...input
-    } = campaign;
-    const frozen = createCampaign({
-      ...input,
-      budgetAnchorId: contentIdentity(anchor),
-    });
-    await writeFile(anchor.ledger, '');
-    await writeFile(
-      path.join(directory, 'budget-anchor.json'),
-      JSON.stringify(anchor),
+    const { original, campaignFile } = await writeCampaignFixture(
+      directory,
+      revision,
     );
-    const campaignFile = path.join(directory, 'campaign.json');
-    await writeFile(campaignFile, JSON.stringify(frozen));
     const output = path.join(directory, 'report');
     const result = await writeCampaignReport(
       campaignFile,
@@ -109,52 +133,23 @@ test('bound publication readers retain historical and current bank identities', 
       result.sourceIndexSha256,
     );
     assert.equal(data.bankRevision, revision);
-    assert.equal(data.bankId, campaign.bank.id);
+    assert.equal(data.bankId, original.bank.id);
     bankIds.add(data.bankId);
-    const child = await promisify(execFile)(process.execPath, [
-      '--input-type=module',
-      '-e',
-      invocation,
-      adapter,
-      output,
-      result.sourceIndexSha256,
-    ]);
-    assert.deepEqual(JSON.parse(child.stdout), data);
+    assert.deepEqual(
+      await readViaPublisher(output, result.sourceIndexSha256),
+      data,
+    );
   }
   assert.equal(bankIds.size, 4);
 });
 
 test('publication is bound to campaign, raw journal, budget prefix and calculation before projection', async (t) => {
-  const temporary = await mkdtemp(
-    path.join(tmpdir(), 'eval-bound-publication-'),
-  );
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { campaign: original } = campaignFixture();
-  const anchor = {
-    ledger: path.join(root, 'budget.jsonl'),
-    prefixBytes: 0,
-    prefixSha256: sha256(''),
-  };
+  const root = await canonicalTestDirectory(t, 'eval-bound-publication-');
   const {
-    id: _campaign,
-    version: _version,
-    commonContractId: _contract,
-    orderingVersion: _order,
-    ...input
-  } = original;
-  const c = createCampaign({
-    ...input,
-    budgetAnchorId: contentIdentity(anchor),
-  });
-  await writeFile(
-    path.join(root, 'budget-anchor.json'),
-    JSON.stringify(anchor),
-  );
-  const campaignFile = path.join(root, 'campaign.json');
-  await writeFile(campaignFile, JSON.stringify(c));
-  const budgetFile = path.join(root, 'budget.jsonl');
-  await writeFile(budgetFile, '');
+    campaign: c,
+    campaignFile,
+    budgetFile,
+  } = await writeCampaignFixture(root);
   const profile = c.profiles[0]!;
   const store = new RunStore(
     path.join(root, 'run'),
@@ -174,29 +169,22 @@ test('publication is bound to campaign, raw journal, budget prefix and calculati
     ),
   );
   const output = path.join(root, 'report');
-  const result = await writeCampaignReport(
-    campaignFile,
-    'smoke',
-    [{ profileId: profile.id, directory: store.directory, budgetFile }],
-    output,
-  );
-  const data = await readCampaignPublication(output, result.sourceIndexSha256);
+  const writeSmokeReport = (directory: string) =>
+    writeCampaignReport(
+      campaignFile,
+      'smoke',
+      [{ profileId: profile.id, directory: store.directory, budgetFile }],
+      directory,
+    );
+  const result = await writeSmokeReport(output);
+  const readOriginal = () =>
+    readCampaignPublication(output, result.sourceIndexSha256);
+  const data = await readOriginal();
   assert.equal(data.models.filter((m) => m.report !== null).length, 1);
-  const adapter = new URL(
-    '../../../../scripts/docs/export-evals-campaign.ts',
-    import.meta.url,
-  ).href;
-  const invocation =
-    'const {readCampaignPublication} = await import(process.argv[1]);process.stdout.write(JSON.stringify(await readCampaignPublication(process.argv[2],process.argv[3])));';
-  const resultJson = await promisify(execFile)(process.execPath, [
-    '--input-type=module',
-    '-e',
-    invocation,
-    adapter,
-    output,
-    result.sourceIndexSha256,
-  ]);
-  assert.deepEqual(JSON.parse(resultJson.stdout), data);
+  assert.deepEqual(
+    await readViaPublisher(output, result.sourceIndexSha256),
+    data,
+  );
   // Exercise the real root publisher in a disposable checkout, never the site's real results.
   const repo = fileURLToPath(new URL('../../../../', import.meta.url));
   const publisherRoot = path.join(root, 'publisher');
@@ -248,12 +236,7 @@ test('publication is bound to campaign, raw journal, budget prefix and calculati
   await publish(output, result.sourceIndexSha256, result.reportIdentity);
   await publish(output, result.sourceIndexSha256, result.reportIdentity);
   const later = path.join(root, 'later-report');
-  const laterResult = await writeCampaignReport(
-    campaignFile,
-    'smoke',
-    [{ profileId: profile.id, directory: store.directory, budgetFile }],
-    later,
-  );
+  const laterResult = await writeSmokeReport(later);
   assert.notEqual(laterResult.reportIdentity, result.reportIdentity);
   await publish(
     later,
@@ -277,42 +260,55 @@ test('publication is bound to campaign, raw journal, budget prefix and calculati
 
   // Reanalyse an archived calculator's frozen prefixes, without trusting its
   // report merely because the caller supplies a correct byte hash.
-  const legacyDirectory = path.join(root, 'legacy-report');
-  await mkdir(legacyDirectory);
   const indexFile = path.join(output, 'source-index.json');
   const current = JSON.parse(
     await readFile(indexFile, 'utf8'),
   ) as CampaignSourceIndex;
-  const {
-    identity: _identity,
-    reportSha256: _reportHash,
-    measurementVersion: _measurements,
-    ...legacyBody
-  } = current;
-  legacyBody.calculationDigest = contentIdentity('archived calculator');
-  const legacyIdentity = contentIdentity(legacyBody);
-  const legacyReport = buildCampaignReport(
-    c,
-    'smoke',
-    await campaignReportInputs(c, legacyBody),
-    legacyIdentity,
-    undefined,
-    c.profiles.slice(1).map((p) => p.id),
-  );
-  const legacyReportBytes = JSON.stringify(legacyReport);
-  const legacyIndex = {
+  async function archive(
+    directory: string,
+    body: Omit<CampaignSourceIndex, 'identity' | 'reportSha256'>,
+    pricingIdentity?: string,
+  ) {
+    await mkdir(directory);
+    const identity = contentIdentity(body);
+    const report = buildCampaignReport(
+      c,
+      'smoke',
+      await campaignReportInputs(c, body, pricingIdentity),
+      identity,
+      undefined,
+      c.profiles.slice(1).map((p) => p.id),
+    );
+    const reportFile = path.join(directory, 'report.json');
+    const indexFile = path.join(directory, 'source-index.json');
+    async function save(value: typeof report) {
+      const bytes = JSON.stringify(value);
+      const index = JSON.stringify({
+        ...body,
+        identity,
+        reportSha256: sha256(bytes),
+      });
+      await writeFile(reportFile, bytes);
+      await writeFile(indexFile, index);
+      return { bytes, index, hash: sha256(index) };
+    }
+    const original = await save(report);
+    async function assertUnchanged() {
+      assert.equal(await readFile(reportFile, 'utf8'), original.bytes);
+      assert.equal(await readFile(indexFile, 'utf8'), original.index);
+    }
+    return { report, hash: original.hash, save, assertUnchanged };
+  }
+
+  const { identity: _identity, reportSha256: _reportHash, ...source } = current;
+  const { measurementVersion: _measurements, ...legacyBody } = source;
+  const legacyDirectory = path.join(root, 'legacy-report');
+  const legacy = await archive(legacyDirectory, {
     ...legacyBody,
-    identity: legacyIdentity,
-    reportSha256: sha256(legacyReportBytes),
-  };
-  const legacyIndexBytes = JSON.stringify(legacyIndex);
-  await writeFile(path.join(legacyDirectory, 'report.json'), legacyReportBytes);
-  await writeFile(
-    path.join(legacyDirectory, 'source-index.json'),
-    legacyIndexBytes,
-  );
+    calculationDigest: contentIdentity('archived calculator'),
+  });
   await assert.rejects(
-    readCampaignPublication(legacyDirectory, sha256(legacyIndexBytes)),
+    readCampaignPublication(legacyDirectory, legacy.hash),
     /Calculation source/,
   );
   const reanalysedDirectory = path.join(root, 'reanalysed');
@@ -326,78 +322,38 @@ test('publication is bound to campaign, raw journal, budget prefix and calculati
   );
   const recalculated = await reanalyseCampaignReport(
     legacyDirectory,
-    sha256(legacyIndexBytes),
+    legacy.hash,
     reanalysedDirectory,
   );
   const measured = await readCampaignPublication(
     reanalysedDirectory,
     recalculated.sourceIndexSha256,
   );
-  assert.equal(
-    measured.models[0]!.report!.measurements!.main.all.agentMs.mean,
-    null,
-  );
-  assert.equal(
-    measured.models[0]!.report!.measurements!.main.all.apiEquivalentUsd.total,
-    null,
-  );
+  const measuredReport = measured.models[0]!.report!;
+  const measurements = measuredReport.measurements!;
+  assert.equal(measurements.main.all.agentMs.mean, null);
+  assert.equal(measurements.main.all.apiEquivalentUsd.total, null);
   assert.equal(measured.models[1]!.report, null);
-  assert.equal(measured.models[0]!.report!.measurements!.version, 2);
-  assert.equal(
-    measured.models[0]!.report!.tasks[0]!.measurements!.inputTokens!.mean,
-    null,
-  );
-  assert.equal(
-    await readFile(path.join(legacyDirectory, 'report.json'), 'utf8'),
-    legacyReportBytes,
-  );
-  assert.equal(
-    await readFile(path.join(legacyDirectory, 'source-index.json'), 'utf8'),
-    legacyIndexBytes,
-  );
+  assert.equal(measurements.version, 2);
+  assert.equal(measuredReport.tasks[0]!.measurements!.inputTokens!.mean, null);
+  await legacy.assertUnchanged();
 
   // A price-table update must first reproduce already-measured historical
   // reports at their original rates, then attach the current rates separately.
   const pricedDirectory = path.join(root, 'historical-priced-report');
-  await mkdir(pricedDirectory);
-  const {
-    identity: _currentId,
-    reportSha256: _currentHash,
-    ...pricedBody
-  } = current;
-  // Exercise the legacy measured shape as well as the unmeasured report above.
-  pricedBody.measurementVersion = 1;
-  pricedBody.calculationDigest = contentIdentity(
-    'archived Terra-only calculator',
-  );
-  const pricedIdentity = contentIdentity(pricedBody);
-  const pricedReport = buildCampaignReport(
-    c,
-    'smoke',
-    await campaignReportInputs(
-      c,
-      pricedBody,
-      '2cd329737e95f450ecd7b12a44c39f2ea895c143b0a249c9a3e6d2c014412d85',
-    ),
-    pricedIdentity,
-    undefined,
-    c.profiles.slice(1).map((p) => p.id),
-  );
-  const pricedBytes = JSON.stringify(pricedReport);
-  const pricedIndexBytes = JSON.stringify({
-    ...pricedBody,
-    identity: pricedIdentity,
-    reportSha256: sha256(pricedBytes),
-  });
-  await writeFile(path.join(pricedDirectory, 'report.json'), pricedBytes);
-  await writeFile(
-    path.join(pricedDirectory, 'source-index.json'),
-    pricedIndexBytes,
+  const priced = await archive(
+    pricedDirectory,
+    {
+      ...source,
+      measurementVersion: 1,
+      calculationDigest: contentIdentity('archived Terra-only calculator'),
+    },
+    '2cd329737e95f450ecd7b12a44c39f2ea895c143b0a249c9a3e6d2c014412d85',
   );
   const repricedDirectory = path.join(root, 'repriced-report');
   const repriced = await reanalyseCampaignReport(
     pricedDirectory,
-    sha256(pricedIndexBytes),
+    priced.hash,
     repricedDirectory,
   );
   const repricedPublic = await readCampaignPublication(
@@ -412,34 +368,17 @@ test('publication is bound to campaign, raw journal, budget prefix and calculati
     repricedPublic.models[0]!.report!.counts,
     measured.models[0]!.report!.counts,
   );
-  assert.equal(
-    await readFile(path.join(pricedDirectory, 'report.json'), 'utf8'),
-    pricedBytes,
-  );
-  assert.equal(
-    await readFile(path.join(pricedDirectory, 'source-index.json'), 'utf8'),
-    pricedIndexBytes,
-  );
-  assert.notEqual(repriced.reportIdentity, pricedReport.identity);
-  const forgedPrice = structuredClone(pricedReport);
+  await priced.assertUnchanged();
+  assert.notEqual(repriced.reportIdentity, priced.report.identity);
+  const forgedPrice = structuredClone(priced.report);
   forgedPrice.models[0]!.report!.measurements!.main.all.apiEquivalentUsd.mean = 99;
   const { identity: _priceId, ...forgedPriceBody } = forgedPrice;
   forgedPrice.identity = contentIdentity(forgedPriceBody);
-  const forgedPriceBytes = JSON.stringify(forgedPrice);
-  const forgedPriceIndex = JSON.stringify({
-    ...pricedBody,
-    identity: pricedIdentity,
-    reportSha256: sha256(forgedPriceBytes),
-  });
-  await writeFile(path.join(pricedDirectory, 'report.json'), forgedPriceBytes);
-  await writeFile(
-    path.join(pricedDirectory, 'source-index.json'),
-    forgedPriceIndex,
-  );
+  const forged = await priced.save(forgedPrice);
   await assert.rejects(
     reanalyseCampaignReport(
       pricedDirectory,
-      sha256(forgedPriceIndex),
+      forged.hash,
       path.join(root, 'forged-price-output'),
     ),
     /does not match bound attempts/,
@@ -459,21 +398,14 @@ test('publication is bound to campaign, raw journal, budget prefix and calculati
     !JSON.stringify(publicCampaign(privateReport)).includes('/fictional/'),
   );
   // Even a re-signed, hash-pinned historical report cannot invent a grade.
-  legacyReport.models[0]!.report!.macro.base = 1;
-  const { identity: _legacyId, ...changedBody } = legacyReport;
-  legacyReport.identity = contentIdentity(changedBody);
-  const changedReport = JSON.stringify(legacyReport);
-  legacyIndex.reportSha256 = sha256(changedReport);
-  const changedIndex = JSON.stringify(legacyIndex);
-  await writeFile(path.join(legacyDirectory, 'report.json'), changedReport);
-  await writeFile(
-    path.join(legacyDirectory, 'source-index.json'),
-    changedIndex,
-  );
+  legacy.report.models[0]!.report!.macro.base = 1;
+  const { identity: _legacyId, ...changedBody } = legacy.report;
+  legacy.report.identity = contentIdentity(changedBody);
+  const changed = await legacy.save(legacy.report);
   await assert.rejects(
     reanalyseCampaignReport(
       legacyDirectory,
-      sha256(changedIndex),
+      changed.hash,
       path.join(root, 'forged-reanalysis'),
     ),
     /does not match bound attempts/,
@@ -485,10 +417,7 @@ test('publication is bound to campaign, raw journal, budget prefix and calculati
   );
   const admissionBytes = await readFile(admissionFile);
   await writeFile(admissionFile, '[]');
-  await assert.rejects(
-    readCampaignPublication(output, result.sourceIndexSha256),
-    /Admission source/,
-  );
+  await assert.rejects(readOriginal(), /Admission source/);
   await writeFile(admissionFile, admissionBytes);
   assert.equal(
     data.models.find((m) => m.report)?.report?.tasks[0]?.conditions.base
@@ -498,40 +427,33 @@ test('publication is bound to campaign, raw journal, budget prefix and calculati
   const journal = path.join(store.directory, 'attempts.jsonl');
   const journalBytes = await readFile(journal);
   await writeFile(journal, '{"runId":"another-task"}\n');
-  await assert.rejects(
-    readCampaignPublication(output, result.sourceIndexSha256),
-    /journal prefix changed/,
-  );
+  await assert.rejects(readOriginal(), /journal prefix changed/);
   await writeFile(
     journal,
     Buffer.concat([journalBytes, Buffer.from('later append\n')]),
   );
-  await readCampaignPublication(output, result.sourceIndexSha256);
+  await readOriginal();
   await writeFile(journal, journalBytes);
   await writeFile(
     path.join(store.directory, 'attributions.jsonl'),
     'future adjudication\n',
   );
-  await readCampaignPublication(output, result.sourceIndexSha256);
+  await readOriginal();
   const reportFile = path.join(output, 'report.json');
   const bytes = await readFile(reportFile);
   const report = JSON.parse(bytes.toString());
   report.models[0].profile.canonicalModelId = 'another-model';
   await writeFile(reportFile, JSON.stringify(report));
-  await assert.rejects(
-    readCampaignPublication(output, result.sourceIndexSha256),
-  );
+  await assert.rejects(readOriginal());
   await writeFile(reportFile, bytes);
   await writeFile(
     budgetFile,
     'later global changes do not alter a frozen report\n',
   );
-  await readCampaignPublication(output, result.sourceIndexSha256);
+  await readOriginal();
   await writeFile(
     path.join(output, 'ledger-snapshot.jsonl'),
     'tampered snapshot\n',
   );
-  await assert.rejects(
-    readCampaignPublication(output, result.sourceIndexSha256),
-  );
+  await assert.rejects(readOriginal());
 });

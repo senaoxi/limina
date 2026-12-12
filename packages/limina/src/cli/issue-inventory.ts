@@ -3,14 +3,28 @@ import {
   type CheckIssueInventoryPresentationOptions,
   DEFAULT_PRIMARY_BLOCKER_LIMIT,
   DEFAULT_VISIBLE_ISSUE_LIMIT,
+  type InventoryGlobalCommandContext,
 } from '../check-reporting/inventory-presentation';
 import type {
   CheckIssueInventoryFilters,
   CheckIssueInventoryFormat,
 } from '../check-reporting/snapshot';
-import type { CheckFlags } from './types';
+import type { CheckFlags, GlobalFlags } from './types';
 
 const INVENTORY_FORMATS = new Set<string>(['human', 'json', 'ndjson']);
+
+export function createGlobalQueryContext(
+  flags: GlobalFlags,
+  configPath: string | undefined,
+): InventoryGlobalCommandContext {
+  return {
+    ...(flags.configLoader !== undefined && {
+      configLoader: flags.configLoader,
+    }),
+    ...(configPath !== undefined && { configPath }),
+    ...(flags.mode !== undefined && { mode: flags.mode }),
+  };
+}
 
 function hasInventoryFilterValues(
   filters: CheckIssueInventoryFilters,
@@ -20,22 +34,11 @@ function hasInventoryFilterValues(
   );
 }
 
-function isGetInventorySelectorState(options: {
-  filters: CheckIssueInventoryFilters;
-  hasInvocation: boolean;
-}): boolean {
-  return options.hasInvocation || hasInventoryFilterValues(options.filters);
-}
-
-function formatUnknownRuleCodeLabel(count: number): string {
-  return count > 1 ? 'codes' : 'code';
-}
-
 export function assertKnownCheckRuleCodes(rules: string[] | undefined): void {
   if (rules === undefined) return;
   const unknown = rules.filter((rule) => !isLiminaCheckIssueCode(rule));
   if (unknown.length === 0) return;
-  const label = formatUnknownRuleCodeLabel(unknown.length);
+  const label = unknown.length > 1 ? 'codes' : 'code';
   const quoted = unknown.map((rule) => `"${rule}"`).join(', ');
   throw new Error(
     [
@@ -65,24 +68,17 @@ function createInventoryLimitError(value: string): Error {
   );
 }
 
-function assertPositiveInventoryLimit(parsed: number, raw: string): void {
-  if (!Number.isSafeInteger(parsed)) throw createInventoryLimitError(raw);
-  if (parsed <= 0) throw createInventoryLimitError(raw);
-}
-
-function parsePositiveInventoryLimit(raw: string): number {
-  if (!/^\d+$/u.test(raw)) throw createInventoryLimitError(raw);
-  const parsed = Number(raw);
-  assertPositiveInventoryLimit(parsed, raw);
-  return parsed;
-}
-
 export function parseIssueInventoryLimit(
   value: number | string | undefined,
 ): number | null {
   if (value === undefined) return DEFAULT_VISIBLE_ISSUE_LIMIT;
   const raw = String(value);
-  return raw === 'all' ? null : parsePositiveInventoryLimit(raw);
+  if (raw === 'all') return null;
+  if (!/^\d+$/u.test(raw)) throw createInventoryLimitError(raw);
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0)
+    throw createInventoryLimitError(raw);
+  return parsed;
 }
 
 export function assertHumanIssueInventoryLimit(options: {
@@ -95,22 +91,6 @@ export function assertHumanIssueInventoryLimit(options: {
   );
 }
 
-function resolveUndetailedInventoryView(options: {
-  limitExplicit: boolean;
-  selected: boolean;
-}): CheckIssueInventoryPresentationOptions['view'] {
-  if (options.selected) return 'compact';
-  return options.limitExplicit ? 'compact' : 'summary';
-}
-
-function resolveInventoryView(options: {
-  limitExplicit: boolean;
-  selected: boolean;
-  verbose: boolean;
-}): CheckIssueInventoryPresentationOptions['view'] {
-  return options.verbose ? 'detailed' : resolveUndetailedInventoryView(options);
-}
-
 export function resolveIssueInventoryPresentation(options: {
   filters: CheckIssueInventoryFilters;
   hasInvocation: boolean;
@@ -118,25 +98,17 @@ export function resolveIssueInventoryPresentation(options: {
   limitExplicit: boolean;
   verbose: boolean;
 }): CheckIssueInventoryPresentationOptions {
-  const isSelected = isGetInventorySelectorState(options);
-  const view = resolveInventoryView({
-    limitExplicit: options.limitExplicit,
-    selected: isSelected,
-    verbose: options.verbose,
-  });
+  const isSelected =
+    options.hasInvocation || hasInventoryFilterValues(options.filters);
   return {
     maxIssues: options.limit,
     maxPrimaryBlockers: DEFAULT_PRIMARY_BLOCKER_LIMIT,
-    view,
+    view: options.verbose
+      ? 'detailed'
+      : isSelected || options.limitExplicit
+        ? 'compact'
+        : 'summary',
   };
-}
-
-function assertIssuePipelineCompatibility(
-  pipeline: string | undefined,
-  issues: boolean | undefined,
-): void {
-  if (issues !== true || pipeline === undefined) return;
-  throw new Error('`limina check --issues` does not accept a pipeline name.');
 }
 
 function hasIssueOnlyFlags(flags: CheckFlags): boolean {
@@ -153,7 +125,9 @@ export function assertStandaloneIssuesFlag(
   pipeline: string | undefined,
   flags: CheckFlags,
 ): void {
-  assertIssuePipelineCompatibility(pipeline, flags.issues);
+  if (pipeline !== undefined && flags.issues === true) {
+    throw new Error('`limina check --issues` does not accept a pipeline name.');
+  }
   if (flags.issues === true || !hasIssueOnlyFlags(flags)) return;
   throw new Error(
     '`limina check --task`, `--checker`, `--format`, `--invocation`, and `--limit` require --issues.',

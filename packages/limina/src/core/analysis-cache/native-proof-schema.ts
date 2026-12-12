@@ -9,7 +9,11 @@ import type {
   NativeFileIdentity,
   SourceConfigCoverageIndex,
 } from '../../domain/analysis/native-coverage';
-import { immutableNativeSchema, parseImmutableFast } from './immutable-schema';
+import {
+  immutableNativeSchema,
+  isStringArray,
+  parseImmutableFast,
+} from './immutable-schema';
 
 const text = z.string();
 const texts = z.array(text);
@@ -82,7 +86,7 @@ function fastParseContextProof(
     if (
       typeof rawAuthority.family !== 'string' ||
       !LOCKED_FAMILIES.has(rawAuthority.family) ||
-      !isStringList(rawAuthority.selectionEvidenceIds)
+      !isStringArray(rawAuthority.selectionEvidenceIds)
     )
       return undefined;
     parsedAuthority = {
@@ -177,13 +181,6 @@ const nativeFileIdentitySchemaShape = z.object({
   lexicalPath: text,
   physical,
 });
-function isStringList(value: unknown): value is string[] {
-  if (!Array.isArray(value)) return false;
-  for (const item of value) {
-    if (typeof item !== 'string') return false;
-  }
-  return true;
-}
 
 function fastParseFileIdentity(value: unknown): NativeFileIdentity | undefined {
   if (!isPlainRecord(value) || typeof value.lexicalPath !== 'string')
@@ -269,7 +266,7 @@ function fastParseCoverageIndex(
     typeof universe.inputVersion !== 'string' ||
     typeof universe.selectionEvidenceId !== 'string' ||
     typeof universe.scopeFingerprint !== 'string' ||
-    !isStringList(universe.sourceConfigIds) ||
+    !isStringArray(universe.sourceConfigIds) ||
     (universe.discovery !== 'closed' && universe.discovery !== 'open') ||
     !Array.isArray(value.configurations)
   )
@@ -319,7 +316,7 @@ function fastParseCoverageIndex(
       } else if (
         item.impact.kind === 'proven-exclusion' &&
         typeof item.impact.evidenceId === 'string' &&
-        isStringList(item.impact.excludedCanonicalIds)
+        isStringArray(item.impact.excludedCanonicalIds)
       ) {
         parsedImpact = {
           evidenceId: item.impact.evidenceId,
@@ -380,7 +377,7 @@ function fastParseCoverage(value: unknown): NativeCoverage | undefined {
     typeof value.inputVersion !== 'string' ||
     (value.completeness !== 'complete' &&
       value.completeness !== 'incomplete') ||
-    !isStringList(value.gaps) ||
+    !isStringArray(value.gaps) ||
     (value.state !== 'uncovered' &&
       value.state !== 'unavailable' &&
       value.state !== 'unique' &&

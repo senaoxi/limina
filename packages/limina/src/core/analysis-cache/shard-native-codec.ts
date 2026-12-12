@@ -52,10 +52,8 @@ export interface ShardDecodeContext {
   decodeQueryIds(value: unknown): unknown;
 }
 
-export interface EncodedNativeContextReference {
-  readonly snapshot: NativeEvidenceSnapshot;
-  readonly requestIndexById: ReadonlyMap<string, number>;
-  readonly requestById: ReadonlyMap<string, NativeRequest>;
+export interface NativeContextReference {
+  readonly requests: readonly NativeRequest[];
   readonly resolutionById: ReadonlyMap<string, NativeResolution>;
   readonly coverageByLexical: ReadonlyMap<string, NativeCoverage>;
   readonly obligationByRequestId: ReadonlyMap<
@@ -64,14 +62,8 @@ export interface EncodedNativeContextReference {
   >;
 }
 
-export interface DecodedNativeContextReference {
-  readonly requests: readonly NativeRequest[];
-  readonly resolutionById: ReadonlyMap<string, NativeResolution>;
-  readonly coverageByLexical: ReadonlyMap<string, NativeCoverage>;
-  readonly obligationByRequestId: ReadonlyMap<
-    string,
-    NativeCompilationObligation
-  >;
+export interface EncodedNativeContextReference extends NativeContextReference {
+  readonly requestIndexById: ReadonlyMap<string, number>;
 }
 
 export class NativeTableWriter {
@@ -589,16 +581,13 @@ function encodeNativeSnapshot(
     snapshot.contexts.length === 1 ? snapshot.contexts[0] : undefined;
   const primaryId = primary?.id;
   const requestIndexById = new Map<string, number>();
-  const requestById = new Map<string, NativeRequest>();
   const resolutionById = new Map<string, NativeResolution>();
   const coverageByLexical = new Map<string, NativeCoverage>();
   const obligationByRequestId = new Map<string, NativeCompilationObligation>();
   for (const entry of snapshot.coverage)
     coverageByLexical.set(entry.target.lexicalPath, entry);
-  for (const [index, request] of snapshot.requests.entries()) {
+  for (const [index, request] of snapshot.requests.entries())
     requestIndexById.set(request.id, index);
-    requestById.set(request.id, request);
-  }
   for (const resolution of snapshot.resolutions)
     resolutionById.set(resolution.requestId, resolution);
   for (const obl of snapshot.obligations)
@@ -758,9 +747,8 @@ function encodeNativeSnapshot(
   return {
     encoded,
     ref: {
-      snapshot,
+      requests: snapshot.requests,
       requestIndexById,
-      requestById,
       resolutionById,
       coverageByLexical,
       obligationByRequestId,
@@ -818,7 +806,7 @@ function decodeNativeSnapshot(
   value: unknown,
   tables: NativeTableReader,
   context: ShardDecodeContext,
-): { snapshot: NativeEvidenceSnapshot; ref: DecodedNativeContextReference } {
+): { snapshot: NativeEvidenceSnapshot; ref: NativeContextReference } {
   if (!isPlainRecord(value))
     throw new Error('Invalid encoded native snapshot.');
   const contexts = (value.contexts as unknown[]).map((item) =>
@@ -1161,7 +1149,7 @@ function encodeInventory(
 
 function decodeInventory(
   value: unknown,
-  reference: DecodedNativeContextReference,
+  reference: NativeContextReference,
   tables: NativeTableReader,
   context: ShardDecodeContext,
 ): unknown {
@@ -1389,7 +1377,7 @@ export function decodeNativeContextRecord(
   value: unknown,
   tables: NativeTableReader,
   context: ShardDecodeContext,
-): { record: unknown; ref?: DecodedNativeContextReference } {
+): { record: unknown; ref?: NativeContextReference } {
   if (
     !isPlainRecord(value) ||
     !isPlainRecord(value.project) ||
@@ -1399,7 +1387,7 @@ export function decodeNativeContextRecord(
     return { record: value };
 
   const queryIds = context.decodeQueryIds(value.queryIds);
-  let reference: DecodedNativeContextReference | undefined;
+  let reference: NativeContextReference | undefined;
   let decodedNative: unknown;
   if (value.native !== undefined && isPlainRecord(value.native)) {
     const unpackedSnapshot = decodeNativeSnapshot(
@@ -1509,7 +1497,7 @@ function deriveFactEvidenceIndex(
 ): number | undefined {
   const index = reference.requestIndexById.get(evidence.requestId);
   if (index === undefined) return undefined;
-  const request = reference.requestById.get(evidence.requestId);
+  const request = reference.requests[index];
   const resolution = reference.resolutionById.get(evidence.requestId);
   if (request === undefined || resolution === undefined) return undefined;
   const expectedCoverage =
@@ -1626,7 +1614,7 @@ export function encodeImporterRecord(
 
 export function decodeImporterRecord(
   value: unknown,
-  contextReferences: ReadonlyMap<string, DecodedNativeContextReference>,
+  contextReferences: ReadonlyMap<string, NativeContextReference>,
   context: ShardDecodeContext,
 ): unknown {
   if (!isPlainRecord(value) || typeof value.filePath !== 'number') return value;
