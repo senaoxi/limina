@@ -442,6 +442,36 @@ it.each([
   },
 );
 
+it('honors an ESM loader redirect for the compiler in the built CLI', async () => {
+  const f = fixture('mjs');
+  f.write(
+    'compiler-hook.mjs',
+    `import { registerHooks } from 'node:module';
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'typescript' && context.conditions.includes('import'))
+      return { shortCircuit: true, url: 'fixture:compiler' };
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === 'fixture:compiler') throw new Error('fixture compiler blocked');
+    return nextLoad(url, context);
+  },
+});`,
+  );
+  const result = await runLimina({
+    fixtureName: 'compiler-hook',
+    cwd: f.root,
+    entry: { executable: process.execPath, args: [cli] },
+    args: ['check', 'probe'],
+    env: {
+      NODE_OPTIONS: `--import=${pathToFileURL(f.path('compiler-hook.mjs')).href}`,
+    },
+  });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain('fixture compiler blocked');
+});
+
 function expectCache(
   result: Awaited<ReturnType<typeof check>>,
   isWarm: boolean,
