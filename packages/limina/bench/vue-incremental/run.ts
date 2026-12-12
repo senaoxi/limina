@@ -24,6 +24,7 @@ import { Bench } from 'tinybench';
 import { runLimina } from '../../integration/helpers/run-limina';
 import type { AnalysisProfile } from '../../src/application/analysis/observability';
 import {
+  cliRepo,
   codeIdentity,
   describe,
   physicalPath,
@@ -46,7 +47,7 @@ import {
 } from './observation';
 
 const repo = path.resolve(import.meta.dirname, '../../../..');
-const distribution = path.join(repo, 'packages/limina/dist');
+const distribution = path.join(cliRepo, 'packages/limina/dist');
 const cli = path.join(distribution, 'bin/limina.js');
 const restoredScenarios = ['warm', 'same-edge', 'edited'] as const;
 const profiledScenarios = ['cold', ...restoredScenarios] as const;
@@ -502,19 +503,25 @@ async function main() {
       'dry-run': { type: 'boolean', default: false },
       pairs: { type: 'string' },
       walltime: { type: 'boolean', default: false },
+      'local-walltime': { type: 'boolean', default: false },
       output: { type: 'string', default: os.tmpdir() },
       help: { type: 'boolean', short: 'h' },
     },
   });
   if (values.help) {
     process.stdout.write(
-      'Usage: pnpm run bench:vue-incremental [--pairs N | --walltime] [--output DIRECTORY] [--dry-run] [--allow-node-mismatch]\n',
+      'Usage: pnpm run bench:vue-incremental [--pairs N | --walltime | --local-walltime] [--output DIRECTORY] [--dry-run] [--allow-node-mismatch]\n',
     );
     return;
   }
-  if (values.walltime) {
-    assert.ok(values.pairs === undefined, '--walltime measures one pair');
-    if (!values['dry-run']) {
+  const isUnprofiled = values.walltime || values['local-walltime'];
+  assert.ok(
+    !(values.walltime && values['local-walltime']),
+    'choose one walltime instrument',
+  );
+  if (isUnprofiled) {
+    assert.ok(values.pairs === undefined, 'walltime measures one suite');
+    if (values.walltime && !values['dry-run']) {
       assert.ok(
         process.env.CODSPEED_RUNNER_MODE === 'walltime' &&
           process.env.CODSPEED_PROFILE_FOLDER,
@@ -522,7 +529,7 @@ async function main() {
       );
     }
   }
-  const pairs = values.pairs ?? (values.walltime ? '1' : '5');
+  const pairs = values.pairs ?? (isUnprofiled ? '1' : '5');
   const count = Number(pairs);
   assert.ok(
     /^\+?\d+$/u.test(pairs) && Number.isSafeInteger(count) && count > 0,
@@ -548,7 +555,7 @@ async function main() {
     existsSync(cli),
     'build the distribution with pnpm run build first',
   );
-  const identity = codeIdentity(repo, 'dist');
+  const identity = codeIdentity(cliRepo, 'dist');
   mkdirSync(output, { recursive: true });
   const run = mkdtempSync(path.join(output, 'vue-incremental-'));
   process.stdout.write(`${run}\n`);
@@ -563,16 +570,18 @@ async function main() {
       tools,
       codeHash: identity,
       pairs: count,
-      ...(values.walltime && { instrument: 'codspeed-walltime' }),
+      ...(isUnprofiled && {
+        instrument: values.walltime ? 'codspeed-walltime' : 'local-walltime',
+      }),
     };
     writeJson(path.join(run, 'environment.json'), environment);
-    if (values.walltime) {
+    if (isUnprofiled) {
       const cases = await runWalltimeCases(work, run, {
         dryRun: values['dry-run'],
-        isWalltime: true,
+        isWalltime: values.walltime,
       });
       assert.equal(
-        codeIdentity(repo, 'dist'),
+        codeIdentity(cliRepo, 'dist'),
         identity,
         'built CLI changed during measurement',
       );
@@ -586,7 +595,7 @@ async function main() {
     }
     const samples = await runPairs(work, run, count);
     assert.equal(
-      codeIdentity(repo, 'dist'),
+      codeIdentity(cliRepo, 'dist'),
       identity,
       'built CLI changed during measurement',
     );
