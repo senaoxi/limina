@@ -517,24 +517,27 @@ describe('limina CLI', () => {
   });
 
   it('runs checker build for a selected source config from the public command', async () => {
-    await withCliBuildFixture(async ({ cliPath, rootDir }) => {
-      const result = await runCli({
-        args: ['checker', 'build', 'packages/pkg/tsconfig.lib.json'],
-        cliPath,
-        cwd: rootDir,
-      });
-      const tscArguments = await readFile(
-        path.join(rootDir, 'tsc-args.txt'),
-        'utf8',
-      );
+    await withCliBuildFixture(
+      async ({ cliPath, rootDir }) => {
+        const result = await runCli({
+          args: ['checker', 'build', 'packages/pkg/tsconfig.lib.json'],
+          cliPath,
+          cwd: rootDir,
+        });
+        const tscArguments = await readFile(
+          path.join(rootDir, 'tsc-args.txt'),
+          'utf8',
+        );
 
-      expect(result.stdout).toContain('limina checker build');
-      expect(result.stdout).toContain('limina checker passed');
-      expect(tscArguments).toContain(
-        '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.lib.dts.json',
-      );
-    });
-  });
+        expect(result.stdout).toContain('limina checker build');
+        expect(result.stdout).toContain('limina checker passed');
+        expect(tscArguments).toContain(
+          '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.lib.dts.json',
+        );
+      },
+      { noLib: true },
+    );
+  }, 60_000);
 
   it('loads a TypeScript config through the public --config-loader flag', async () => {
     await withCliBuildFixture(async ({ cliPath, rootDir }) => {

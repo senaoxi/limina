@@ -58,6 +58,10 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 ## 验证与交付
 
+[嵌套包测试](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)分别用独立夹具验证拒绝、新增和移除边界。原先合并七次进程启动的用例在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/49017882605/job/150774323147) 上耗时 83.7 秒。每例最多启动四个独立进程，时限 60 秒。拒绝后须保留已恢复的索引。两种有效变更都要核对两项失效原因，并与禁用缓存的运行结果比较。移除用例须先在同一缓存中新增边界。
+
+[指定源配置的 `checker build` CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)在同一作业中超过 30 秒，因此为数值导出设置 `noLib`，时限为 60 秒。保留隔离 CLI、构建成功断言和编译器 shim 收到的生成声明项目路径。
+
 每个[图配置输入移除用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)的时限为 60 秒。在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48991721924/job/150689670323) 上，移除 `extends` 祖先的用例耗时 32 秒，重新纳入叶项目的用例耗时 45 秒。保留访问同一缓存的三到四个独立进程，区分已不再使用的输入和仍被 `extends` 引用的输入。
 
 [隔离 CLI 缺少 Knip 的用例](../../../packages/limina/src/__tests__/cli.spec.ts)在 [Windows 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48991721924/job/150689670355) 上超过 40 秒，时限改为 60 秒。两次调用必须使用同一份 fixture：`source check` 失败时 Source 快照仍为 `not-run`，下一进程必须能按调用 ID 查到该失败。
