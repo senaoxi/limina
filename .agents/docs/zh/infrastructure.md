@@ -162,6 +162,8 @@ Vercel 65.4.0 保持未打补丁状态。已删除内嵌 Zod 版本及超限容�
 
 [文档部署](../../../.github/workflows/deploy-docs.yml)保持单独手动，由 LIMINA_DOCS_DEPLOY_ENABLED=1 和 Production 控制。要求新的获准 tag、HTTPS DOCS_ORIGIN 和独立 Vercel 凭据／project。工作流从既有私有 docs workspace 执行 Vercel CLI，同时将仓库根目录保留为项目 cwd。既有 CLI 版本由 dev catalog 和冻结 lockfile 负责，保留相同的部署安全 overrides；已移除的部署 workspace 继续保持删除。CLI 是 docs 开发依赖，不进入两个发布包。两个工作流保留[迁移前置条件](./migration.md)，本地集成不执行外部操作。
 
+Git 自动触发预览和生产部署时，[Vercel](../../../vercel.json) 独立于 GitHub Actions 运行[构建过滤脚本](../../../scripts/docs/ignore-build.sh)。脚本将当前检出的提交与[该分支上次成功部署的提交](https://vercel.com/docs/environment-variables/system-environment-variables#vercel_git_previous_sha)比较，避免最后一次提交只改代码时漏掉先前的文档变更。分支首次部署或无法比较时继续构建。站点输入未变时，[Vercel 取消构建](https://vercel.com/docs/project-configuration/project-settings#ignored-build-step)，页脚保留已部署的提交号。修改 `docs/` 以外的构建输入时，需同步维护过滤范围，包括站点展示的包版本、冻结依赖安装和隐私检查所需的文件。[回归测试](../../../scripts/docs/vercel.spec.ts)用真实 Git 提交执行配置中的命令。
+
 当 `VERCEL_ENV=preview` 时，[VitePress](../../../docs/.vitepress/config.ts) 使用 `/` 作为 base，各 PR 可直接从各自的部署域名根路径打开。即使设置了 `DOCS_ORIGIN`，预览构建也不生成 sitemap。生产和本地构建使用 `/repos/limina/`，设置 `DOCS_ORIGIN` 后在该路径下生成 sitemap。Senao 将 `https://senao.me/repos/limina/` 转发到 Limina 的 `main` 分支生产部署的根路径。[Vercel](../../../vercel.json) 在生产和预览环境中都支持无扩展名的页面 URL，直接刷新深层页面也能正常加载。
 
 PR 标题通过仅处理 metadata 的 workflow 检查，不 checkout PR。模板收集包／命令／cwd／checker／复现／实际检查。提供英文贡献／安全政策及仅涉及项目的编辑器设置，不自动格式化 fixtures。

@@ -2,12 +2,11 @@ import { defineConfig } from 'vitepress';
 
 import enConfig from '../en/config';
 import zhConfig from '../zh/config';
-import { resolveDocumentationOrigin } from './build-metadata';
+import { isVercelPreview, resolveDocumentationOrigin } from './build-metadata';
 import { configureReadingMarkdown } from './reading-markdown';
 
-const isPreview = process.env.VERCEL_ENV === 'preview';
-const base = isPreview ? '/' : '/repos/limina/';
-const documentationOrigin = isPreview
+const base = isVercelPreview ? '/' : '/repos/limina/';
+const documentationOrigin = isVercelPreview
   ? undefined
   : resolveDocumentationOrigin();
 
