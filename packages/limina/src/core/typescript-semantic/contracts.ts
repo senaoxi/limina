@@ -72,7 +72,10 @@ export interface TypeScriptSemanticDependencyContext
   extends TypeScriptSemanticResolutionContext {
   readonly nativeEvidence?: NativeEvidenceSnapshot;
   readonly nativeInventory?: NativeContextInventory;
-  getNativeFileRequests?(file: string): readonly NativeFileRequest[];
+  getNativeFileRequests?(
+    file: string,
+    access?: 'borrow-owned',
+  ): readonly NativeFileRequest[];
   getFileDependencyFacts?(fileName: string): FileDependencyFacts | undefined;
   getTypeEnvironmentEntries?(): readonly DeclarationEntry[];
   readTypeEnvironmentEntries?(): readonly DeclarationEntry[];

@@ -110,7 +110,7 @@ Checker 归属阶段的工具链／语义脚本失败保留为执行失败和受
 
 [Bounded context capture](../../../packages/limina/src/core/analysis-cache/bounded-context-capture.ts)保存编译器 inventory、occurrence 事实及实际输入回执。[快照 header](../../../packages/limina/src/core/analysis-cache/contracts.ts)和 Native 适配器／领域版本校验兼容性。恢复按当前根集、选项、原始引用、配置全集、lexical/canonical 绑定、正负探测、目录成员、影响解析的清单及安装环境校验旧事实。
 
-Bounded capture 保留采集上下文的不可变 occurrence 和依赖事实。`getImportRecords`、`getDependencyFact` 和 `findDependencyFact` 返回独立副本。编译器、文本和物理输入的版本一致时，上下文可共享不可变的中立语法数据。每个 Native 上下文独立拥有其解析、Coverage、编译义务和来源证据。
+Bounded capture 保留采集上下文的不可变 occurrence 和依赖事实。[持久化 importer 索引](../../../packages/limina/src/core/analysis-cache/semantic-state.ts)只为每条冻结的 importer 记录关联一次其自身的 occurrence 和事实，供完整性校验、采用和图投影复用。独立复制的 occurrence 和替换后的记录按值查找。图可借用所属上下文的不可变 occurrence。`getImportRecords`、`getDependencyFact` 和 `findDependencyFact` 返回独立副本。编译器、文本和物理输入的版本一致时，上下文可共享不可变的中立语法数据。每个 Native 上下文独立拥有其解析、Coverage、编译义务和来源证据。
 
 [Native context 采用](../../../packages/limina/src/core/analysis-cache/context-records.ts)在使用前校验上下文、编译器 inventory 和 occurrence 事实。完整 clean context 可恢复正常的 Coverage stop，无需创建 Program。通道不完整、类型环境证据不完整或绑定失效时重新观察。当前编译需求及政策判定在同一条建图路径上使用合格事实。参见[生命周期](./lifecycle.md#原生持久化分析缓存)和[独立进程回归](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)。
 
