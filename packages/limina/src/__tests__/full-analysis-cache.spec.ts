@@ -1445,6 +1445,7 @@ describe('retirement of graph config inputs', () => {
       expect(readFileSync(workspace.store.path)).toEqual(index);
       expect(stored.inputs[receipt]).toBeUndefined();
     },
+    60_000,
   );
 
   it('keeps a retired leaf live through extends and resolves its ownership when it re-enters the solution', () => {
@@ -1471,7 +1472,7 @@ describe('retirement of graph config inputs', () => {
     const reentered = workspace.runCache();
     expect(cacheCount(reentered, 'ownershipResolutions')).toBe(2);
     expect(reentered.graph.manifest).toEqual(cold.graph.manifest);
-  });
+  }, 60_000);
 });
 
 function frameworkBindingFixture(checker: 'astro' | 'svelte-check') {
