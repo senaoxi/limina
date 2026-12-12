@@ -1,5 +1,5 @@
+import { analysisHash } from '#utils/analysis-hash';
 import { normalizeAbsolutePath } from '#utils/path';
-import { randomUUID } from 'node:crypto';
 import { registerHooks } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -20,6 +20,13 @@ const observations = new WeakMap<
 >();
 const activeObservations = new Set<ConfigLoadEvidence>();
 
+// Node keys compiled modules by URL. Keep equivalent loads stable across CLI
+// processes while isolating each loader instance and evaluation within one.
+export const nextConfigLoadId: () => string = (() => {
+  let sequence = 0;
+  return () => analysisHash([import.meta.url, ++sequence]);
+})();
+
 function removeParameter(query: string, parameter: string): string {
   const parts = query.replace(/^\?/u, '').split('&');
   const index = parts.lastIndexOf(parameter);
@@ -35,11 +42,15 @@ function canObserveEsm(url: string, conditions: readonly string[]): boolean {
 Normalize only tokens owned by this load; user queries and fragments survive.
 */
 class ConfigLoadURLs {
-  readonly #token = randomUUID();
+  readonly #parameter: string;
   readonly #originals = new Map<string, string>();
   readonly namespace: string | undefined;
   constructor(namespace?: string) {
     this.namespace = namespace;
+    this.#parameter =
+      namespace === undefined
+        ? `liminaConfig=${nextConfigLoadId()}`
+        : `tsx-namespace=${namespace}`;
   }
 
   #cjsPath(value: string): string {
@@ -47,16 +58,10 @@ class ConfigLoadURLs {
     const suffix = `?namespace=${this.namespace}`;
     return value.endsWith(suffix) ? value.slice(0, -suffix.length) : value;
   }
-  #query(query: string): string {
-    const own = removeParameter(query, `liminaConfig=${this.#token}`);
-    return this.namespace === undefined
-      ? own
-      : removeParameter(own, `tsx-namespace=${this.namespace}`);
-  }
   #fileOriginal(value: string): string {
     const url = new URL(value);
     const result = pathToFileURL(this.#cjsPath(fileURLToPath(url)));
-    result.search = this.#query(url.search);
+    result.search = removeParameter(url.search, this.#parameter);
     result.hash = url.hash;
     return result.href;
   }
@@ -84,7 +89,7 @@ class ConfigLoadURLs {
   ): T {
     if (!this.#shouldIsolate(result.url, conditions)) return result;
     const url = new URL(result.url);
-    url.search += `${url.search === '' ? '?' : '&'}liminaConfig=${this.#token}`;
+    url.search += `${url.search === '' ? '?' : '&'}${this.#parameter}`;
     this.#originals.set(url.href, result.url);
     return { ...result, url: url.href };
   }

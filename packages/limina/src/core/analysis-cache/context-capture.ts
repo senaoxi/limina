@@ -11,7 +11,7 @@ import { analysisHash } from './identity';
 import type { NativeAnalysisCache } from './native-cache';
 import { analysisRecordEntries } from './record-iteration';
 import type { SemanticState } from './semantic-state';
-import { occurrenceKey } from './semantic-state';
+import { hasAllOccurrenceFacts } from './semantic-state';
 import { observeTypeEnvironment } from './type-environment';
 
 interface CaptureOptions {
@@ -40,12 +40,7 @@ function sourceId(options: CaptureOptions, file: string): string | null {
     : importerId;
 }
 export function isCompleteImporter(importer: ImporterRecord): boolean {
-  return (
-    importer.coverage === 'complete' &&
-    importer.occurrences.every(
-      (record) => importer.facts[occurrenceKey(record)] !== undefined,
-    )
-  );
+  return importer.coverage === 'complete' && hasAllOccurrenceFacts(importer);
 }
 function boundary(options: CaptureOptions): [string, boolean][] {
   const paths = new Set([

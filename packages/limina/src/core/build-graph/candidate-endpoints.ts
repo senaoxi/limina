@@ -258,11 +258,13 @@ function checkedHandoff(
     throw new Error('Incomplete Svelte declaration handoff.');
   const mirrors = Array.from(bindings, ([path, binding]) => {
     const bytes = state.writeContext.files.get(path);
+    const projected = view.bindings.get(path);
     if (
       bytes === undefined ||
       bytes !== binding.content ||
       view.files.get(path) !== bytes ||
-      analysisHash(view.bindings.get(path)) !== analysisHash(binding)
+      (projected !== binding &&
+        analysisHash(projected) !== analysisHash(binding))
     )
       throw new Error(`Incomplete Svelte declaration handoff ${path}`);
     return Object.freeze({

@@ -8,7 +8,7 @@
 
 使用 [`packageManager`](../../../package.json) 固定的 pnpm 版本；版本与兼容策略由[工具链记录](./technology-stack.md)负责。显式运行 `pnpm install --frozen-lockfile` 安装，禁止复制旧 `node_modules`。`verifyDepsBeforeRun: error` 会拒绝不同步的安装状态，因此依赖同步须显式执行。
 
-[根脚本](../../../package.json)定义构建顺序。`pnpm run build:tools` 先编译私有门禁包，再编译构建工具；`pnpm run build` 构建这些工具与两个产品。`test` 在单元、工具和 integration 测试前构建；`smoke` 在打包消费者测试前构建。`docs:build` 使用本地构建／提交信息，以 `/` 为 base 构建双语文档。
+[根脚本](../../../package.json)定义构建顺序。`pnpm run build:tools` 先编译私有门禁包，再编译构建工具；`pnpm run build` 构建这些工具与两个产品。`test` 在单元、工具和 integration 测试前构建；`smoke` 在打包消费者测试前构建。`docs:build` 使用本地构建和提交信息构建双语文档。各环境的 base URL 见[基建记录](./infrastructure.md#外部门禁与协作)。
 
 `@limina/gates` 的 ESLint 与 release 导出加载编译产物。共享配置或规则变化后，先从当前源码重建工具，再检查 ESLint 生效配置；产品验收还需要后续产品构建。对代表性的生产、声明、测试和脚本文件使用实际根配置。最终配置检查仅证明组合结果；直接 lint 样例与底层工具检查补充 Limina 自身检查编排，并帮助发现旧构建产物。
 
@@ -57,6 +57,12 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 [仓库门禁](./gates.md)包负责可执行的仓库检查。提交前，跟踪的 pre-commit 钩子通过 `gates:staged` 审查实际暂存区；`gates:check` 审查工作区，并由 CI 必需执行。注释不能确立配置一致性。
 
 ## 验证与交付
+
+[CLI 快照写入失败用例](../../../packages/limina/src/__tests__/cli.spec.ts)在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48955299591/job/150573562478) 上超过 15 秒后，改用测试套件默认的 30 秒时限。保留真实 CLI、占用报告路径的目录，以及流程关闭且失败只报告一次的断言。
+
+三个[缓存恢复用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)各为三个独立进程留出 60 秒。在 Intel macOS 上，[模块解析用例超过 30 秒，托管产物构建用例耗时 28 秒](https://github.com/senaoxi/limina/actions/runs/48955299591/job/150573562478)，[独立构建用例超过 30 秒](https://github.com/senaoxi/limina/actions/runs/48960189143/job/150589260436)。保留冷启动发布、命中磁盘缓存时解析器调用次数为零，以及等长修改清单并恢复原 mtime 后拒绝复用的断言。托管构建后，下一个进程必须能恢复源项目上下文和两个输出投影，且不重新创建 Program。独立构建两次都必须生成产物，冷启动不创建缓存，复用已准备的快照时不改变其字节或 mtime。这些时限只适用于测试。
+
+同一缓存套件中的 JSDoc 损坏矩阵为四个新进程预留 60 秒：冷启动发布、首次恢复、存储损坏后的修复，以及修复快照的再次恢复。其中两个用例在 [Intel macOS / Node 22](https://github.com/senaoxi/limina/actions/runs/48966632248/job/150609588223) 上超过了 30 秒。保留所有损坏变体、首次恢复的正向对照、损坏上下文拒绝、图语义相等、新 revision，以及不创建 Program 或改变快照的最终恢复。[CLI 工作流合同](../../../packages/limina/src/__tests__/cli-check-contract.spec.ts)将具名选择、内置 graph 检查和缺失 pipeline 拒绝拆为使用新 fixture 的独立用例，每例只调用一次 CLI。原来合并五次调用的用例在 [Windows / Node 22](https://github.com/senaoxi/limina/actions/runs/48966632248/job/150609588297) 上超过了 30 秒。保留两个工作流名称、命令执行标记及精确的缺失 pipeline 诊断；每例与子进程的时限保持不变。
 
 [Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)将共享声明的歧义选择、consumer reference 冲突和 owner reference 冲突分成使用新 fixture 的独立用例，每例最多准备两次 graph。原组合用例在 macOS CI 超过 30 秒。保留默认标准库、显式选择成功及实际生成映射的断言。引用顺序选错所有者时拒绝，隐式引用重复所选所有者时允许。保持原有单例时限。
 

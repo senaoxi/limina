@@ -1,4 +1,3 @@
-import type { cac } from 'cac';
 import type { LiminaCheckIssue } from '../../check-reporting/snapshot';
 import { isRunPackageCheck } from '../../commands/package';
 import { runReleaseCheck } from '../../commands/release';
@@ -12,8 +11,6 @@ import {
 } from '../parse';
 import { isRunStandaloneIssueFlow } from '../standalone';
 import type { CheckFlags, PackageFlags } from '../types';
-
-type LiminaCli = ReturnType<typeof cac>;
 
 function assertCheckAction(action: string, domain: string): void {
   if (action === 'check') return;
@@ -63,7 +60,7 @@ async function isExecutePackageCheck(options: {
   });
 }
 
-async function runPackageAction(
+export async function runPackageAction(
   action: string,
   flags: PackageFlags,
 ): Promise<void> {
@@ -122,7 +119,7 @@ async function isExecuteReleaseCheck(options: {
   });
 }
 
-async function runReleaseAction(
+export async function runReleaseAction(
   action: string,
   flags: CheckFlags,
 ): Promise<void> {
@@ -138,19 +135,4 @@ async function runReleaseAction(
     },
   });
   if (!isPassed) process.exitCode = 1;
-}
-
-export function registerPackageCommands(cli: LiminaCli): void {
-  cli
-    .command('package <action>', 'Check configured published package outputs')
-    .option('-p, --package <name>', 'Run one package check entry')
-    .option('--tool <tool>', 'Run one package check tool')
-    .option('--attw-profile <profile>', 'Override the configured ATTW profile')
-    .option('--verbose', 'Show full package check issue details')
-    .action(runPackageAction);
-  cli
-    .command('release <action>', 'Check package release readiness')
-    .option('-p, --package <name>', 'Run one release check package entry')
-    .option('--verbose', 'Show full release check issue details')
-    .action(runReleaseAction);
 }

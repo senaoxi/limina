@@ -372,6 +372,60 @@ it('rejects changed directory membership when a later context binds an old resol
   await expectDrift(scope, AnalysisInputDriftError, new Set([unrelated]));
 });
 
+it('reads type package metadata once per replay and rejects a replaced manifest', async () => {
+  const f = fixture();
+  const cache = createCache();
+  const root = f.file('a');
+  const member = f.file('a/probe');
+  const manifest = f.file('a/probe/package.json');
+  mkdirSync(member);
+  writeFileSync(manifest, '{}');
+  const scope = createBoundScope(cache, [
+    cache.inputs.observe(root, 'type-packages'),
+    cache.inputs.observe(member, 'directory-identity'),
+    cache.inputs.observe(manifest, 'manifest'),
+  ]);
+  const stats = syncSpy(vi.spyOn(fs, 'statSync'));
+  const lstats = syncSpy(vi.spyOn(fs, 'lstatSync'));
+
+  await scope.assertStable();
+  for (const file of [root, member, manifest]) {
+    expect(
+      countCallsForPath(stats.mock.calls, file) +
+        countCallsForPath(lstats.mock.calls, file),
+    ).toBe(1);
+  }
+
+  replaceAtomically(f.file('replacement.json'), manifest, '{}');
+  await expectDrift(scope, AnalysisInputDriftError);
+});
+
+it('rejects a linked package replacement between local type root scans in one replay', () => {
+  const f = fixture();
+  const root = f.file('types');
+  const installed = f.file('node_modules/probe');
+  const manifest = f.file('node_modules/probe/package.json');
+  mkdirSync(root);
+  mkdirSync(installed, { recursive: true });
+  writeFileSync(manifest, '{}');
+  symlinkSync(installed, f.file('types/probe'), 'junction');
+  const cache = createCache();
+  cache.inputs.observe(root, 'tree');
+  cache.inputs.assertStable();
+
+  const readDirectory = fs.readdirSync;
+  let scans = 0;
+  syncSpy(
+    vi.spyOn(fs, 'readdirSync').mockImplementation((...parameters) => {
+      if (parameters[0] === root && ++scans === 2)
+        replaceAtomically(f.file('replacement.json'), manifest, '{}');
+      return readDirectory(...parameters);
+    }),
+  );
+  expect(() => cache.inputs.assertStable()).toThrow(AnalysisInputDriftError);
+  expect(scans).toBe(2);
+});
+
 it('shares restoration observations while retaining each context receipt and later drift checks', async () => {
   const f = fixture();
   const records = f.scopes[0]!.snapshot()!;
@@ -552,6 +606,65 @@ it('shares sibling ancestor reads in one round and reads them again in the next'
   await expectDrift(inputs);
 });
 
+it('shares ancestor reads across managed outputs while checking each file independently', async () => {
+  const f = fixture();
+  const files = Array.from({ length: 16 }, (_, index) =>
+    f.file('view', `${index}.d.ts`),
+  );
+  for (const file of files) writeFileSync(file, VALUE_ONE);
+  const probe = syncSpy(vi.spyOn(fs, 'lstatSync'));
+  const paths = new Set(files);
+  const before = EpochInputs.managedOutputs(paths);
+  expect(countCallsForPath(probe.mock.calls, f.file('view'))).toBe(1);
+  expect(before.keys().toArray()).toEqual(files);
+
+  const changed = files[0]!;
+  writePreservingMtime(changed, VALUE_TWO);
+  await expectDrift(before.get(changed)!, AnalysisInputDriftError);
+  await before.get(files[1]!)!.assertStable();
+  const after = EpochInputs.managedOutputs(paths);
+  await after.get(changed)!.assertStable();
+});
+
+it('recaptures managed output bindings after an equal-content directory retarget', async () => {
+  const f = fixture();
+  const paths = new Set([f.target]);
+  const before = EpochInputs.managedOutputs(paths);
+  f.retargetView();
+  const after = EpochInputs.managedOutputs(paths);
+
+  await expectDrift(before.get(f.target)!, AnalysisInputDriftError);
+  await after.get(f.target)!.assertStable();
+});
+
+it('bounds sibling misses per replay and rejects a newly present candidate', async () => {
+  const f = fixture();
+  const host = observedResolutionHost(ts, f.file('tsconfig.json'));
+  const files = Array.from({ length: 96 }, (_, index) =>
+    f.file('view', `missing-${index}.ts`),
+  );
+  const inputs = new EpochInputs();
+  inputs.run(() => {
+    for (const file of files) expect(host.fileExists(file)).toBe(false);
+    expect(host.fileExists(f.target)).toBe(true);
+  });
+  const probe = syncSpy(vi.spyOn(fs, 'lstatSync'));
+  const replay = new EpochInputReplay();
+  await inputs.assertStable(undefined, replay);
+  if (process.platform !== 'win32') {
+    const probes = probe.mock.calls.filter(([file]) =>
+      files.includes(String(file)),
+    );
+    expect(probes.length).toBeLessThan(files.length);
+    const tooLong = f.file('view', 'x'.repeat(300));
+    expect(() => replay.runBindings(() => host.fileExists(tooLong))).toThrow(
+      expect.objectContaining({ code: 'ENAMETOOLONG' }),
+    );
+  }
+  writeFileSync(files.at(-1)!, VALUE_ONE);
+  await expectDrift(inputs, AnalysisInputDriftError);
+});
+
 it('preserves native canonical spelling and missing-path results in a shared replay', async () => {
   const f = fixture();
   writeFileSync(f.file('a/é.ts'), 'export {};');
@@ -571,6 +684,21 @@ it('preserves native canonical spelling and missing-path results in a shared rep
 
   await expect(inputs.assertStable()).resolves.toBeUndefined();
   expect(await new EpochInputs().validate(inputs.snapshot()!)).toBe(true);
+});
+
+it('preserves native Unicode lookup when checking a batch of sibling bindings', () => {
+  const f = fixture();
+  const inputs = createCache().inputs;
+  for (let index = 0; index < 12; index += 1) {
+    const file = f.file('view', `${index}.ts`);
+    writeFileSync(file, VALUE_ONE);
+    inputs.observe(file, 'binding');
+  }
+  writeFileSync(f.file('view/ſ.ts'), VALUE_ONE);
+  inputs.observe(f.file('view/s.ts'), 'binding');
+  expect(() => inputs.assertStable()).not.toThrow();
+  f.retargetView();
+  expect(() => inputs.assertStable()).toThrow(AnalysisInputDriftError);
 });
 
 it('reuses published framework source versions and detects undecodable bytes during the current analysis', async () => {

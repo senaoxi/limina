@@ -199,6 +199,15 @@ async function onlyProfile(f: Fixture, output: string) {
 
 type Profile = Awaited<ReturnType<typeof onlyProfile>>;
 
+function completedInterval(profile: Profile, op: string) {
+  const work = profile.work.find((entry) => entry.op === op);
+  expect(work, op).toMatchObject({
+    end: 'performed',
+    time: [expect.any(Number), expect.any(Number)],
+  });
+  return work!.time!;
+}
+
 function sourceConfigProjection(profile: Profile, sourceConfig: string) {
   return profile.decisions.filter(
     (decision) =>
@@ -252,6 +261,21 @@ it('records separate prepared and receipt milestones for cold and warm graph pre
       const profile = await onlyProfile(f, output);
       expect(profile.invocation.result).toBe('passed');
       expect(profile.summary.mode).toBe(mode);
+      const [open, ready] = completedInterval(profile, 'preflight.open-cache');
+      const [, toolsReady] = completedInterval(
+        profile,
+        'preflight.tool-identity',
+      );
+      expect(toolsReady).toBeLessThanOrEqual(open);
+      if (mode === 'warm') {
+        const [start, end] = completedInterval(profile, 'snapshot.restore');
+        expect(start).toBeGreaterThanOrEqual(open);
+        expect(end).toBeLessThanOrEqual(ready);
+      } else {
+        expect(profile.work.some(({ op }) => op === 'snapshot.restore')).toBe(
+          false,
+        );
+      }
       expect(profile.projects).toEqual([
         expect.objectContaining({ path: 'tsconfig.json' }),
       ]);
@@ -394,6 +418,14 @@ it('reports a cold cache and the cause of a failed graph preparation in the defa
     expect(report).toContain('Missing external checker');
     expect(report).toContain('vue-tsc');
     const profile = await onlyProfile(f, output);
+    const [, loaded] = completedInterval(profile, 'cli.check-load');
+    const [start, ready] = completedInterval(profile, 'cli.preflight');
+    const [publish] = completedInterval(profile, 'check.publish-attempt');
+    expect(loaded).toBeLessThanOrEqual(start);
+    expect(ready).toBeLessThanOrEqual(publish);
+    expect(
+      profile.work.some(({ op }) => op === 'checker.acquire-build-lease'),
+    ).toBe(false);
     expect(profile.summary.firstCompleteGraphPrepared).toBeNull();
     expect(profile.summary.firstCompleteReceiptCommittedUs).toBeNull();
     expect(profile.work).toContainEqual(

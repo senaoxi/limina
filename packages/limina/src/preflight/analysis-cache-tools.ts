@@ -1,9 +1,14 @@
-import { digestFile } from '#utils/file-digest';
-import { statSync } from 'node:fs';
+import { digestAnalysisTool, nodeExecutableIdentity } from '#utils/file-digest';
+import { isNormalizedPosixAbsolutePath } from '#utils/path';
+import {
+  canonicalFileBinding,
+  pathBinding,
+  PathBindingReplay,
+} from '#utils/path-binding';
+import { realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'pathe';
-import { pathBinding } from '../core/analysis-cache/directory-fingerprint';
 import { analysisHash } from '../core/analysis-cache/identity';
 import { findNearestPackageManifest } from '../utils/governance-manifest';
 
@@ -15,16 +20,35 @@ interface ToolFile {
   version: string;
   observation: string;
 }
-function observation(file: string): string {
+function observation(file: string) {
+  const runtime = nodeExecutableIdentity(file);
+  if (runtime !== null) {
+    const version = analysisHash(runtime);
+    // nodeExecutableIdentity has already verified the canonical file path.
+    const binding = isNormalizedPosixAbsolutePath(file)
+      ? canonicalFileBinding(file)
+      : pathBinding(file);
+    return { binding: analysisHash([binding, version]), version };
+  }
   const stat = statSync(file);
-  return analysisHash([pathBinding(file), stat.size, stat.mtimeMs]);
+  const binding =
+    process.platform !== 'win32' &&
+    stat.isFile() &&
+    isNormalizedPosixAbsolutePath(file) &&
+    realpathSync.native(file) === file
+      ? canonicalFileBinding(file)
+      : pathBinding(file);
+  return {
+    binding: analysisHash([binding, stat.size, stat.mtimeMs]),
+    version: undefined,
+  };
 }
 function capture(file: string): ToolFile {
   const before = observation(file);
-  const version = digestFile(file).hash;
-  if (observation(file) !== before)
+  const version = before.version ?? digestAnalysisTool(file).hash;
+  if (observation(file).binding !== before.binding)
     throw new Error('Analysis tool changed during observation.');
-  return { path: file, version, observation: before };
+  return { path: file, version, observation: before.binding };
 }
 function optionalFile(name: string, resolver = requireFromLimina): string[] {
   try {
@@ -110,7 +134,7 @@ export class AnalysisToolObservation {
     this.identity = { files: this.#files, selection: this.#selection };
   }
   #assertFile(file: ToolFile): void {
-    if (observation(file.path) !== file.observation)
+    if (observation(file.path).binding !== file.observation)
       throw new Error(
         'Limina analysis tool identity changed during execution. Run the command again.',
       );
@@ -127,7 +151,9 @@ export class AnalysisToolObservation {
       throw new Error(
         'Analysis resolver selection changed. Run the command again.',
       );
-    for (const file of this.#files) this.#assertFile(file);
+    new PathBindingReplay().run(() => {
+      for (const file of this.#files) this.#assertFile(file);
+    });
   }
 }
 export function analysisToolIdentity(): unknown {

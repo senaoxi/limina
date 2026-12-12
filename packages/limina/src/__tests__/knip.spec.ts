@@ -4,6 +4,7 @@ import { resolveGovernanceRoot } from '#utils/workspace-root';
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -198,20 +199,80 @@ describe('collectKnipSourceIssues', () => {
     }
   });
 
-  it('isolates concurrent analysis configs and cleans them after a failed run', async () => {
-    const fixture = await createKnipFixture();
+  it('keeps Knip project membership exact across siblings and special names', async () => {
+    const unused = [
+      'src/a.ts',
+      'src/b.test.ts',
+      'src/c.mts',
+      'src/a,extra.ts',
+      'src/01..03.ts',
+      'src/.hidden.ts',
+      'src/嵌套/a.ts',
+      'src/嵌套/b.ts',
+    ];
+    const selected = [...unused, 'src/entry.ts', 'src/ignored.ts'];
+    const fixture = await createKnipFixture(
+      Object.fromEntries(
+        [...selected, 'src/extra.ts', 'src/02.ts', 'src/嵌套/other.ts'].map(
+          (file) => [file, 'export const value = 1;'],
+        ),
+      ),
+    );
+    try {
+      const issues = await collectKnipSourceIssues({
+        ...fixture,
+        ignoredKeys: new Set(),
+        includeFiles: true,
+        ownerProjects: [
+          {
+            directory: fixture.path(),
+            entryFiles: ['src/entry.ts'],
+            ignoreFiles: ['src/ignored.ts'],
+            projectFiles: selected,
+            virtualEntrySourceFiles: [],
+          },
+        ],
+      });
+      expect(
+        new Set(issues.unusedSourceFiles.map((issue) => issue.filePath)),
+      ).toEqual(new Set(unused.map((file) => fixture.path(file))));
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('isolates concurrent configs and virtual entries and cleans both after failure', async () => {
+    const fixture = await createKnipFixture({
+      'src/app.ts': 'export const app = 1;',
+    });
+    await mkdir(fixture.path('.tsbuild'));
     const configs: string[] = [];
+    const entries: string[] = [];
     const { promise: ready, resolve: release } = Promise.withResolvers<void>();
     const run = (isFail: boolean) =>
       collectKnipSourceIssues({
         ...fixture,
         ignoredKeys: new Set(),
         includeFiles: false,
-        ownerProjects: [],
+        ownerProjects: [
+          {
+            directory: fixture.path(),
+            entryFiles: [],
+            ignoreFiles: [],
+            projectFiles: [],
+            virtualEntrySourceFiles: [fixture.path('src/app.ts')],
+          },
+        ],
         knipRunner: async (invocation) => {
           configs.push(invocation.configPath);
           if (configs.length === 2) release();
           await ready;
+          const config = JSON.parse(
+            await readFile(invocation.configPath, 'utf8'),
+          );
+          const entry = fixture.path(config.workspaces['.'].entry[0]);
+          entries.push(entry);
+          expect(await readFile(entry, 'utf8')).toContain('src/app.ts');
           if (isFail) throw new Error('controlled Knip failure');
           return '{"issues":[]}';
         },
@@ -224,6 +285,12 @@ describe('collectKnipSourceIssues', () => {
           .sort((left, right) => Number(left > right) - Number(left < right)),
       ).toEqual(['fulfilled', 'rejected']);
       expect(new Set(configs).size).toBe(2);
+      expect(new Set(entries).size).toBe(2);
+      expect(results[1]).toMatchObject({
+        status: 'rejected',
+        reason: new Error('controlled Knip failure'),
+      });
+      expect(await readdir(fixture.path('.tsbuild'))).toEqual([]);
       for (const configPath of configs)
         await expect(readFile(configPath)).rejects.toMatchObject({
           code: 'ENOENT',

@@ -23,12 +23,6 @@ export type MeasureSupportInput = <T>(
 
 const runOperation: MeasureSupportInput = (_phase, operation) => operation();
 
-export interface ParsedSupportSourceFile {
-  readonly languageVersion: ts.ScriptTarget;
-  readonly impliedNodeFormat: ts.ResolutionMode;
-  readonly sourceFile: ts.SourceFile;
-}
-
 interface SupportInputOptions {
   admission: TypeScriptInclusionLedger;
   host: ts.ModuleResolutionHost;
@@ -36,7 +30,6 @@ interface SupportInputOptions {
   tsModule: typeof ts;
   measure?: MeasureSupportInput;
   moduleResolutionCache?: ts.ModuleResolutionCache;
-  parsedSourceFiles?: Map<string, ParsedSupportSourceFile>;
   resolveModules?: (
     file: ts.SourceFile,
     literals: ts.StringLiteralLike[],
@@ -225,17 +218,22 @@ function expandSupportInput(
       true,
     ),
   );
-  options.parsedSourceFiles?.set(fileName, {
-    languageVersion,
-    impliedNodeFormat,
-    sourceFile: file,
+  measure('resolve-references', () => {
+    admitDirectives(options, file, caches);
+    if (!options.project.options.noResolve)
+      admitModuleTargets(options, file, caches);
   });
-  measure('resolve-references', () =>
-    admitFileReferences(options, file, caches),
-  );
 }
 
-function admitFileReferences(
+export function createSupportDirectiveReader(
+  options: SupportInputOptions,
+): (file: ts.SourceFile) => void {
+  const caches = createSupportResolutionCaches(options);
+  seedTypeEnvironment(options, caches);
+  return (file) => admitDirectives(options, file, caches);
+}
+
+function admitDirectives(
   options: SupportInputOptions,
   file: ts.SourceFile,
   caches: SupportResolutionCaches,
@@ -245,7 +243,6 @@ function admitFileReferences(
   } else {
     admitPathAndLibraryReferences(options, file);
     admitTypeReferences(options, file, caches);
-    admitModuleTargets(options, file, caches);
   }
 }
 function admitLibraries(

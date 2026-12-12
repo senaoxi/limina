@@ -191,6 +191,11 @@ export class TypeScriptInclusionLedger {
     return this.#revision;
   }
 
+  // The Program expands this input. A new inclusion reason queues it again.
+  beginProgramInput(fileName: string): void {
+    this.#pending.delete(normalizeAbsolutePath(fileName));
+  }
+
   takePendingInputs(): string[] {
     const pending = [...this.#pending];
     this.#pending.clear();

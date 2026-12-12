@@ -1,237 +1,128 @@
-# 从导入解析到声明构建图
+# 追踪一条导入，找出项目为什么互相引用
 
-一条导入可能消费已有声明文件，也可能需要另一个源码项目先生成声明。Limina 结合检查器的解析结果和 `tsconfig` 判断是否需要项目引用，再分别检查这条关系是否符合规则、构建是否可以执行。
+给组件库改了类型，应用为什么还读到旧版本？或者只加了一行 `import`，怎么会出现一条新的项目引用？这两个问题都可以从同一处入手，先找到检查器实际读到的文件。
 
-先看几种可能的结果。`app` 导入 `@acme/core` 时，如果检查器使用的是 `core/dist/index.d.ts`，它正在消费已有声明。如果检查器使用另一受管配置中的实现源码，且当前声明构建确实需要该配置提供声明，Limina 才可能生成项目引用。后者还需要满足源码归属和检查器的要求。如果已有声明本身作为源码管理，也可能需要引用负责检查它的配置。下文会详细解释。图规则另行检查引用是否允许。
-
-本页解释这些判断的细节。若还不清楚包依赖、源码导入和 `references` 的区别，先读[为什么导入不能直接等于引用](./why-import-is-not-references.md)。
-
-## Limina 如何判断一条导入是否需要项目引用
-
-以 `app` 中的一条导入为例：
+下面接着用[跨包导入示例](./monorepo-constraints.md)里的 `app` 和 `ui`。应用已经改用公开入口。先读懂这行代码，再看三种不同的结果。
 
 ```ts
-import { createClient } from '@acme/core';
+// packages/app/src/main.ts
+import { Button } from '@acme/ui';
 ```
 
-Limina 先找到写下导入的源码配置，再使用该项目的检查器解析导入。接着，它区分当前项目源码、其他受管源码和已有声明，并判断声明构建是否确实需要另一个项目。如果需要，还要根据源码归属和检查器判断是否能生成引用。图规则会另外检查这条关系是否允许。
+## 第一步，找到 TypeScript 读到的文件 {#limina-如何判断一条导入是否需要项目引用}
 
-::: details 进一步了解 TypeScript 的判断依据
+在工作区根目录运行下面的命令。`--traceResolution` 会打印 TypeScript 查找模块的过程。搜 `@acme/ui`，找到从 `main.ts` 出发的那一次查找，看最后选中了哪个文件。
 
-对于原生 TypeScript 依赖，Limina 会分别保留下列信息，避免把某一种观察结果误当成完整的构建需求：
+```sh
+pnpm exec tsc -p packages/app/tsconfig.json --traceResolution --noEmit
+```
 
-| 事实                                   | 回答的问题                                          | 为什么不能单独决定引用                                       |
-| -------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------ |
-| 解析目标                               | 当前检查器把说明符解析到哪个文件，或没有目标？      | 目标可能是现有声明、当前项目源码或其他项目源码               |
-| 编译器输入情况                         | 原始解析目标是否进入当前有界 TypeScript `Program`？ | 被编译器读到不等于归当前源码叶子所有，也不等于它实际提供类型 |
-| 类型证据（`TypeEvidence`）             | 类型来自检查器源码、具体声明、环境声明，还是缺失？  | 类型来源与原始解析路径可能不同                               |
-| 编译关系需求（`referenceRequirement`） | 是否已证明存在编译义务，引用结构是否满足？          | 义务、结构和产物状态独立；还需合法投影和构建准入             |
+这里的 `tsconfig.json` 直接包含 `main.ts`。如果你的项目已拆分，请换成[实际选择这个文件的配置](./concepts.md)。使用 Vue 等框架时，还要看[对应检查器](./config/checkers.md)如何处理组件。
 
-这里的 `Program` 是检查器用于分析一组文件的 TypeScript 程序上下文。“声明提供者”是生成声明的受管源码叶子，也可以是被选中来检查受管声明的源码叶子。
+| 查找结果                       | 应该继续查什么                                                 |
+| ------------------------------ | -------------------------------------------------------------- |
+| `packages/ui/src/Button.ts`    | [谁负责给应用构建类型声明](#source)                            |
+| `packages/ui/dist/Button.d.ts` | [谁来更新已有的声明文件](#declaration)                         |
+| 找不到目标                     | [包是否已安装，入口是否真的存在](#unresolved-workspace-import) |
 
-:::
+## 解析到另一份配置负责的源码 {#source}
 
-### 先收集具有源码来源的依赖
+TypeScript 的项目引用（`references`）可以让使用方读取上游项目生成的类型声明。声明文件（`.d.ts`）告诉使用方有哪些导出、参数和返回值是什么类型。它能让两个项目各自维护自己的编译选项。
 
-对于 TypeScript 项目，Limina 以编译器实际处理的请求为准，包括静态导入、再导出、类型导入、字面量动态导入，以及编译器隐式引入的类型、库和 JSX 请求。JavaScript 中的 `require` 按编译器行为观察。TypeScript 中的普通 `require`、`createRequire` 和 `require.resolve` 仍可用于运行时和包边界检查，但不会自动生成 TypeScript 项目引用。导入属于写下它的源码配置。测试配置中的导入不会仅因为与库同包，就变成库配置的引用。
+在示例中，`ui` 是唯一直接包含 `Button.ts` 的项目。`app` 构建时需要它提供声明，双方又都能用 `tsc` 构建。Limina 因此在为 `app` 生成的配置中引用 `ui`。同一个项目内部两个文件相互导入则无需增加项目引用。
 
-Vue、Astro 和 Svelte 的解析语义确定后，Limina 会分析相应工具链生成的 TypeScript 表示。依赖必须能够可靠地映射回用户源码，才能参与图推导。没有源码位置的生成依赖不会创建源码关系。映射损坏或存在歧义时，分析会失败。
+### 看包之间的导入
 
-语义表示中的说明符可能不同于源码文本。例如 Vue 的 `<script src="./entry.ts">` 可能被报告为 `./entry.js`，但文件与行号仍指向原始源码。工具链条件见[检查器配置](./config/checkers.md)。
+先检查工作区入口、生成的引用和[团队配置的规则](./config/graph-rules.md)。第二条命令把跨包源码依赖打印为 JSON。
 
-### 再判断是否存在编译关系需求
+```sh
+pnpm exec limina graph check
+pnpm exec limina graph export --view source
+```
 
-对于 TypeScript 项目，Limina 会分别判断三个问题：是否需要另一项目参与编译、现有引用结构是否满足这个需求，以及所需声明产物是否可用。解析到另一项目的文件、找到文件归属，或获得类型证据，都不能单独证明需要生成构建引用。
-
-| 已有证据                     | 摘要                |
-| ---------------------------- | ------------------- |
-| 已证明存在义务，结构尚未满足 | `required`          |
-| 已证明存在义务，结构已经满足 | `already-satisfied` |
-| 已证明不存在该项义务         | `not-required`      |
-| 其余证据不足的情况           | `unknown`           |
-
-`already-satisfied` 只说明引用结构，不意味着声明已经构建。产物可能缺失、过期或状态未知，文件存在也不等于可用。源码配置和生成声明配置中的选项都会影响判断。使用 `noResolve` 或模块扩展时，即使解析成功，也不会自动产生引用。找到类型来源与证明编译需要另一项目，是两个独立的问题。
-
-预期的无覆盖边界、解析失败或无法确定的需求，只会停止相应部分的分析，不会自动导致整次运行失败。配置解析、文件读取或编译器初始化失败可能影响构建计划。相互独立的分析仍可保留已有信息，但输入不可靠时，Limina 不能将构建计划报告为成功。实际编译错误由检查器报告。
-
-### 最后校验目标并生成关系
-
-投影已证明的编译关系时，Limina 检查：
-
-1. 目标是否属于另一个受管源码叶子，且归属唯一。
-2. 目标能否提供声明构建输出。
-3. 两端最终是否由同一个 `tsc`、`tsgo` 或 `vue-tsc` 检查器负责。
-
-合格关系将源码叶子映射到 `.limina/tsconfig/checkers/<checker>/projects/` 下的声明配置及其生成的 `references`。同一叶子内部的依赖不生成自引用；没有受管源码归属的外部依赖也不因此获得工作区内部引用。
-
-图规则会单独检查这些关系。被规则禁止的关系仍会保留在分析结果中并报告违规，不会通过删除关系来掩盖问题。无法确定的关系也不会凭空变成引用；执行前还会检查构建计划是否具备可靠的输入。
-
-`package.json` 中的依赖声明负责包导入授权，不能代替以上证据。仅有包依赖、文件存在或运行时解析成功，都不足以生成声明引用。
-
-## 解析到现有声明时，谁负责更新它
-
-假设 `core` 的公开入口同时包含类型和运行时分支：
-
-`packages/core/package.json`：
+在 `edges` 数组里找从 `pkg:@acme/app` 到 `pkg:@acme/ui` 的那一项。下面摘出其中一条 `evidence` 记录。根据文件名和包名就可以找到对应的导入。
 
 ```json
 {
-  "name": "@acme/core",
+  "importer": "packages/app/src/main.ts",
+  "resolvedPath": "packages/ui/src/Button.ts",
+  "specifier": "@acme/ui"
+}
+```
+
+导出按**包**汇总，所以同一包里的两份配置即使互相依赖，`edges` 也可能为空。跨包关系的两端都需要有包名。`--view artifact` 只看导入其他包构建产物的关系，`--view all` 同时看两种。只有没有源码配置直接负责、又位于已识别输出目录里的目标，才可能作为产物被记录。目录取名 `dist` 没有这种作用。
+
+### 看真正交给检查器的项目引用
+
+`graph check` 在内存中计算关系，`graph export` 只展示包之间的依赖。要看检查器实际接收的配置，单独运行以下命令。它会刷新 `.limina/` 里的生成文件。
+
+```sh
+pnpm exec limina graph prepare
+```
+
+打开示例中的 `.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.dts.json`。在 `references` 中可以看到 `../ui/tsconfig.dts.json`。这个路径指向 `ui` 的生成配置。平时 `limina check` 会自动做准备工作，不需要你维护这些文件。
+
+如果某个项目无法生成声明，或两边强制指定了不同的构建检查器，先查看[检查器的选择条件](./config/checkers.md)。Astro 和 Svelte 有时只需要等上游检查完成，这样的先后顺序不会写成 TypeScript 项目引用。
+
+## 解析到已有的声明文件 {#declaration}
+
+换一种情况。假设你先[构建了组件库](./build-and-package.md#outputs)，并让工作区的 `packages/ui/package.json` 改用以下 `exports`。注意这里的路径是从 `packages/ui` 算起，指向已经存在的 `dist` 文件。
+
+```json
+{
+  "name": "@acme/ui",
   "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./src/index.ts"
-    }
+    ".": { "types": "./dist/Button.d.ts", "default": "./dist/Button.js" }
   }
 }
 ```
 
-检查器选中 `dist/index.d.ts` 时，未选中的 default 源码分支不产生引用，也不能从声明路径反推出生产者。
+在解析日志里找到 `types` 指向的声明后，按文件的来源决定下一步。
 
-受管声明可能由某份源码配置负责。对 TypeScript 和 Vue 项目，如果完整的覆盖结果只指向一份配置，Limina 会自动选择它。如果多个有效编译单元都覆盖该声明，使用 `liminaOptions.declarationContexts` 选择解释声明内部请求的配置。没有入向导入的声明根也遵循这条规则。每个消费方保留自身源码的独立依赖。覆盖不完整时，声明上下文不可用。
+- **声明由打包工具生成**，没有源码配置直接包含它。检查器读到的就是现有文件。即使组件源码改了，应用也可能继续读到旧类型。先[重新构建组件库](./build-and-package.md#outputs)，核对文件路径，再检查应用。Limina 无法从一个声明路径推断是谁生成了它。
+- **声明是你手写并放进 `tsconfig` 的源码**。Limina 还要判断该用哪份配置解释声明内部的导入。多份配置共用时，可以[指定 `declarationContexts`](./concepts.md#选择声明的配置上下文)。
 
-选择上下文不会使重叠的源码归属变得合规。归属要求和环境声明共享规则见[声明上下文说明](./monorepo-constraints.md#选择声明的配置上下文)。
+## 入口找不到，先修哪一边？ {#unresolved-workspace-import}
 
-选定的项目会使用自己的检查器独立分析声明依赖，消费方则保留自己的类型检查选项，也保留自身源码导入所用的解析设置。完整覆盖结果证明某份声明没有受管配置覆盖时，该声明的请求使用消费方的解析环境。Limina 沿消费方实际加载的声明继续检查必要的实现或 JSON 输入。实现输入必须是消费方的根文件，或通过既有的可达引用获得已证明的映射。JSON 必须已是生成配置的根文件。如果源码检查器已经观察到必要的实现输入，它可以据此推导引用。生成消费方的检查使用这些已建立的引用和既有根文件列表。
+假设 `ui` 额外导出了 `"./extra": "./src/missing.ts"`，这个文件却不存在。没有源码使用 `@acme/ui/extra` 时，`graph check` 可能通过。一旦应用导入它，检查器找不到对应文件，图检查就可能报告 `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`。导出也可能以 `Unresolved workspace import` 失败，此时拿不到一份完整的依赖图。
 
-例如，`app` 使用由项目 B 负责的 `index.d.ts`，而该声明又依赖 `feature.ts`。选择 B 后，`app` 可以引用 B。B 是否需要引用 `feature.ts` 所属项目，仍由 B 的独立分析判断。Limina 会核对完整的可达引用映射是否指向已选项目，并比较消费方实际加载的声明请求与选定项目的分析结果。嵌套声明和只包含声明的项目也在检查范围内。符合资格的工具链需要编译器观察来证明映射或请求时，Limina 观察生成配置下的消费方，并与选定项目原有的分析比较。TypeScript 5.9.3 和已验证的 6.0 版本可通过固定的引用顺序实现显式选择，仍有覆盖冲突时会阻止构建。TypeScript 5.4–5.8 要求可达映射唯一，5.9.0–5.9.2 无法证明跨项目声明映射。配置方法和工具链限制见[声明上下文](./monorepo-constraints.md#选择声明的配置上下文)。
+1. 看错误里的导入文件和包名。检查 `app/package.json` 的依赖和实际安装的工作区包。
+2. 看 `ui/package.json` 的 `exports` 是否提供对应的子路径。没有导出该子路径时，准备阶段就可能报 `is not exported`。如果已经导出，再检查目标文件是否存在，构建产物有没有准备好。
+3. 再看第一步的解析日志。检查 `moduleResolution`、`paths` 和包入口的条件分支。运行时能加载 JavaScript，并不保证检查器也能读到类型。
 
-引用结构和产物状态是两回事。输出缺失不会抹掉真实引用，引用存在也不保证输出已经准备好。项目的构建工作流和检查器负责实际构建、诊断及输出更新。
+## 还有其他引用错误时
 
-## 声明引用与框架调度
+### 入口缺少类型 {#workspace-source-import-uses-package-export-without-a-type-entry}
 
-Limina 分别记录两种执行关系：
+看到 `Workspace source import uses package export without a type entry`，请为使用到的导出提供可解析的声明或受支持的源码入口。如果只想载入运行时资源，请检查导入方式和[资源模块的处理](./config/source-checks.md)。
 
-| 边类型                               | 用途                                   | 是否写入生成的 `references`    |
-| ------------------------------------ | -------------------------------------- | ------------------------------ |
-| `declaration-provider`（声明提供者） | 上游项目提供声明或选定的声明配置上下文 | 是；两端必须使用同一构建检查器 |
-| `framework-schedule`（框架调度）     | 安排受支持框架目标的检查或构建顺序     | 否；可以跨检查器身份           |
+### 缺少引用 {#missing-project-reference-for-workspace-import}
 
-例如，Astro 源码导入 Vue 组件，且 Astro 工具链确认目标后，这条关系可以把目标的 Vue 工作安排在消费方之前。它不会给 Astro 叶子制造一个声明项目。Astro 和 Svelte 检查器按叶子运行类型检查，本身不生成声明；如果其中的 TypeScript 代码需要独立声明输出，应拆到可构建的源码配置。
+遇到 `Missing project reference for workspace import`，先检查提供方和使用方能否从各自的 `tsconfig.json` 入口找到。具名配置如 `tsconfig.lib.json` 需要由[聚合入口](./concepts.md#聚合器配置)列出。再核对实际读到的文件及负责它的配置。
 
-纯框架调度循环可以按一个调度连通分量处理。声明项目引用循环仍然失败，因为它不能作为独立声明项目的先后关系执行。
+### 有一条无法解释的引用 {#extra-project-reference-not-proven-by-static-imports}
 
-### 检查器身份为何会传播
+看到 `Extra project reference not proven by static imports`，检查导入和显式配置。`allow.refs` 只能解释已有关系。确实需要构建另一项目、但源码里看不到这条依赖时，才考虑下面的设置。
 
-在生成路径和执行目标之前，通过已证明的编译关系、选定的声明上下文或 `implicitRefs` 连接，且需要共享声明缓存的可构建配置会组成一组。只有一个已知检查器身份时，它会用于整组；没有已知身份时，使用普通 TypeScript 的默认检查器；同时存在不同身份时，图准备失败。仅仅同属一个聚合配置，不会要求这些项目使用同一个检查器。成功的声明提供者边记录 `cacheReuse: "reusable"`。
+## 生成的代码才会用到另一个项目 {#implicit}
 
-这里的已知身份来自具名检查器约束或已确认的框架等归属证据。普通 TypeScript 的默认值只在整组仍无已知身份时采用：自动发现的 shared 叶子连接 Vue 叶子时，可以一起使用 `vue-tsc`；若把 shared 显式固定为 `tsc`，同一组同时需要 `tsc` 与 `vue-tsc` 就会冲突。
-
-执行身份与解析语义分开确定。普通 TypeScript 项目可以因为与 Vue 项目共享声明缓存而由 `vue-tsc` 构建，其已确定的依赖语义仍然是 TypeScript，不会重新按 Vue 解释。
-
-## 检查器解析失败不能由运行时解析补救
-
-项目的解析语义一旦确定，检查器没有解析目标就是没有目标。Oxc 是 Limina 在有限场景下使用的另一套解析器，但它不能在声明引用推断中补出新目标。工作区导出解析、文件存在性、资源后缀和虚拟模块允许清单也不能做到这一点。
-
-在磁盘上找到框架组件不会选定 consumer 的语义检查器。其归属由配置决定。物理资源检查和运行时视角的源码检查各有用途。见[检查器配置](./config/checkers.md#框架推导)。
-
-对实际观察到的具名工作区包导入，优先修复类型入口、`moduleResolution`、`paths`、`customConditions` 或检查器工具链。仅有环境声明的语义观察记录属于另一种情况，不能据此断言运行时目标存在。
-
-## 静态分析看不到的关系
-
-代码生成、路由清单或插件装配可能形成静态分析暂时看不到的声明构建关系。这时在源码叶子中添加带原因的 `liminaOptions.implicitRefs`。它补充图关系，但仍须满足目标、检查器和规则约束，不提供缺失的解析能力。
-
-配置示例见[静态导入看不到的边要显式声明](./why-import-is-not-references.md#静态-import-看不到的边要显式声明)。用户仍维护聚合入口的成员 `references`；这里补充的是源码叶子之间的声明关系。
-
-## 为什么没有对引用图做裁剪
-
-**当前实现不分析最终 `.d.ts` 来删除引用。** 生成图依据经过校验的源码编译关系、声明上下文政策和显式 `implicitRefs`，因此可能比最终声明文件的依赖图更宽。
-
-例如，这条导入只出现在函数实现中：
-
-```ts
-import { initCore } from '@acme/core';
-
-export function startApp() {
-  initCore();
-}
-```
-
-最终声明可能只剩：
-
-```ts
-export declare function startApp(): void;
-```
-
-但生成这份声明之前，检查器仍需理解源码关系。不能仅看导入是否标为 `type` 或是否出现在导出语句，就判断它对声明无影响。类型推断可能把实现中使用的类型带到公开接口：
-
-```ts
-import { createClient } from '@acme/core';
-
-export const client = createClient();
-```
-
-其声明可能包含 `import('@acme/core').Client`。再导出、类成员、泛型约束和条件类型等也可能保留上游类型。可靠裁剪需要另行分析声明语义、输出来源与新鲜度，并处理框架和声明打包器差异；当前没有提供这项能力。
-
-这个取舍有两个直接影响：上游源码变化可能影响更宽的增量检查范围；跨叶子运行时循环即使没有出现在最终声明中，也可能形成生成引用循环。显式收窄公开 API 类型有助于控制声明泄漏，却不会自动删除仍由源码关系推导的引用。
-
-处理这类循环需要调整源码或声明边界，而不是手动删除 `.limina` 引用。合并包内强耦合范围、抽出共享契约、上移运行时装配等示例见[循环处理](./why-import-is-not-references.md#运行时循环不等于项目引用循环)。
-
-## 图检查如何使用这套判断
-
-图检查会在内存中计算声明构建图，再对照源码导入事实检查是否一致；它不会写出 `.limina` 下的检查器文件。`graph prepare` 和需要生成检查器配置的执行路径才会把同一张图物化到磁盘。
-
-在 `references` 完整性检查中，图检查也使用声明提供者分类：
-
-- 单独的声明目标不要求到其生产配置的引用；合法声明闭包可以在第一个实现终点贡献编译需求。
-- 如果依赖具有非空声明关系需求并到达有效源码提供者，图检查会验证对应项目引用。
-- 如果 `TypeScript` 不能确认声明提供者，图检查不会根据 `Oxc` 的运行时解析结果补出项目引用。
-- 多余引用检查针对可达且含文件的声明项目，跳过生成的检查器根、已预期的边、可达项目集合之外的目标、同一生成检查器命名空间内的引用和允许规则；剩余引用可能被报告为多余。
-- 如果生成声明项目之间形成循环，图检查会报告项目引用循环。
-
-同一检查器下的合法生成引用属于上述跳过范围，因此这项“多余引用”检查不证明当前生成图逐边最小。额外引用诊断只针对筛选后剩余的可达声明目标；不要为了触发或消除该诊断去手改生成文件。
-
-不过，图检查不只关心声明提供者。和包入口、运行时解析、依赖声明、边界规则相关的检查，仍可能使用其他解析结果作为证据。这里讨论的是 `references` 推断和 `references` 完整性检查这条主线。
-
-## 常见诊断怎么理解
-
-### 无法解析工作区导入 {#unresolved-workspace-import}
-
-原始诊断消息为 `Unresolved workspace import`。这个诊断适用于实际观察到的具名工作区包导入：消费方检查器没有解析目标。它不报告 Oxc 和 TypeScript 的比较。
-
-优先检查包类型入口、`tsconfig` 的模块解析配置、路径别名和检查器配置。只有环境声明的语义观察记录和未观察到的生成依赖，不按未解析工作区消费处理。
-
-### 工作区源码导入使用的包导出缺少类型入口 {#workspace-source-import-uses-package-export-without-a-type-entry}
-
-原始诊断消息为 `Workspace source import uses package export without a type entry`。这个诊断表示：受治理的工作区源码导入通过 `package.json#exports` 进入包入口，但这个入口没有稳定的 `TypeScript` 类型入口或检查器源码入口。
-
-如果这是面向源码治理的入口，建议补充类型声明分支，或改为导入稳定的公开类型入口。如果它只是运行时资源，应避免把它作为受治理源码的类型依赖入口。
-
-### 工作区导入缺少项目引用 {#missing-project-reference-for-workspace-import}
-
-原始诊断消息为 `Missing project reference for workspace import`。这个诊断表示：静态导入到达了另一个需要声明输出的源码提供者，但当前生成声明配置中没有对应项目引用。
-
-先检查两份源码配置是否都能从预期的 `tsconfig.json` 入口找到。入口可以通过自动发现或具名检查器范围选中，不一定要显式填写检查器的 `include`。`tsconfig.lib.json`、`tsconfig.test.json` 等命名源码配置必须能从已选入口的 `references` 找到，直接把叶子配置路径放进检查器的 `include` 会被拒绝。
-
-例如，假设 `packages/app` 是已激活的工作区包，下面两份命名源码配置也已存在。根 `tsconfig.json` 被自动发现或显式选中后，可以用成员引用纳入它们：
-
-`tsconfig.json`：
+假设 `app` 的声明构建还需要 `contracts` 的类型，相关导入在稍后生成的代码里。两个包已纳入工作区，各自的 `tsconfig.json` 直接包含源码，使用同一个构建检查器。`app` 的清单已经声明了对 `contracts` 的依赖。在 `packages/app/tsconfig.json` 合并下面的字段。
 
 ```json
 {
-  "files": [],
-  "references": [
-    { "path": "./packages/app/tsconfig.lib.json" },
-    { "path": "./packages/app/tsconfig.test.json" }
-  ]
+  "liminaOptions": {
+    "implicitRefs": [
+      {
+        "path": "../contracts/tsconfig.json",
+        "reason": "Generated routes require types from contracts during declaration build."
+      }
+    ]
+  }
 }
 ```
 
-```sh
-pnpm exec limina graph prepare
-pnpm exec limina graph check
-```
+`path` 从填写这段配置的目录算起。它应指向另一个已参与检查、能生成声明的源码配置。补充引用不会运行生成器、解决模块路径错误或绕过图规则。像 `import('./module.js')` 这样直接写出路径的动态导入已参与分析，无需为它重复添加引用。
 
-也支持经过另一个默认聚合配置的链路（`tsconfig.json → packages/app/tsconfig.json → tsconfig.lib.json`）。中间聚合配置必须使用默认名称 `tsconfig.json`。终端源码配置不要手工维护构建引用；Limina 根据提供者证据推导它们的声明引用。选择与闭包规则见[检查器配置](./config/checkers.md)。如果诊断仍然存在，重新生成不能代替检查实际提供者证据。
+## 两份配置在等对方先构建 {#generated-project-reference-cycle}
 
-### 额外项目引用缺少静态导入证明 {#extra-project-reference-not-proven-by-static-imports}
-
-原始诊断消息为 `Extra project reference not proven by static imports`。这个诊断表示：某条引用经过上述有范围限制的多余引用检查后，仍未获得对应证明。
-
-如果它是真实但源码分析看不到的声明关系，用源码叶子配置的 `implicitRefs` 表达；`graph.rules.<label>.allow.refs` 只解释图中已有的额外引用，不创建引用；否则修正不正确的源码关系并重新生成。`.limina` 中的配置继续由工具维护。
-
-### 生成的项目引用形成循环 {#generated-project-reference-cycle}
-
-原始诊断消息为 `Generated project reference cycle`。这个诊断表示：生成的声明项目 `references` 形成了循环。循环可能来自互相依赖的源码声明关系或显式 `implicitRefs`。成功的 `declaration-provider` 边使用相同的最终检查器身份；相冲突的构建检查器身份会使准备失败。
-
-优先检查循环中的源码边界是否过细、共享类型是否应该下沉、运行时装配是否应该上移。完整修复示例见[运行时循环不等于项目引用循环](./why-import-is-not-references.md#运行时循环不等于项目引用循环)。
+如果出现 `Generated project reference cycle`，请逐条检查循环里的导入和 `implicitRefs`。先找出是哪两份配置互相需要，再看[怎样拆开项目引用循环](./why-import-is-not-references.md)。调整后重新运行 `pnpm exec limina check`。

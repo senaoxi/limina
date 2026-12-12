@@ -34,13 +34,6 @@ function hasConflict(active: Reservation, pending: Reservation): boolean {
   );
 }
 
-/**
-A completed managed write has a new output receipt, never a rebased input proof.
-*/
-function observeManagedOutput(file: string): EpochInputs {
-  return EpochInputs.managedOutput(file);
-}
-
 function protectedInputPaths(graph: PreparedTsconfigGraph): Set<string> {
   const roots = graph.governedSources
     .values()
@@ -74,10 +67,7 @@ export class ExecutionInputCoordinator {
     { closure: ExecutionReferenceClosure; inputs: ExecutionInputScope }
   >();
   readonly #writes = new Set<string>();
-  readonly #outputObservations = new Map<
-    string,
-    ReturnType<typeof observeManagedOutput>
-  >();
+  readonly #outputObservations = new Map<string, EpochInputs>();
   readonly #active = new Map<string, Reservation>();
   #change = Promise.withResolvers<void>();
   #writeBatch = 0;
@@ -262,9 +252,9 @@ export class ExecutionInputCoordinator {
   }
   #recordWrites(outputs: ReadonlySet<string>): void {
     const roots = protectedInputPaths(this.#original);
-    for (const file of outputs.difference(roots)) {
+    const receipts = EpochInputs.managedOutputs(outputs.difference(roots));
+    for (const [file, observation] of receipts) {
       this.#writes.add(file);
-      const observation = observeManagedOutput(file);
       this.#outputObservations.set(file, observation);
       this.#preflight.recordManagedOutput(this.#snapshot, file, observation);
     }

@@ -2,9 +2,11 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import {
   mkdir,
   mkdtemp,
+  readFile,
   realpath,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -343,25 +345,87 @@ describe('managed checker mutation proof', () => {
     }
   });
 
-  it('rejects a final output symlink inserted after the layer barrier', async () => {
+  it.each(['before', 'after'])(
+    'rejects a final output symlink inserted %s the layer barrier',
+    async (stage) => {
+      const fixture = await createFixture();
+      const markerPath = path.join(fixture.rootDir, 'external/marker.txt');
+      const { coordinator, manager, target } =
+        await prepareManagedTarget(fixture);
+      const authorize = vi.fn(() => Promise.resolve());
+      try {
+        if (stage === 'after')
+          await coordinator.beforeLayerRun([target], authorize);
+        await writeText(markerPath, 'external marker bytes\n');
+        await mkdir(path.join(fixture.rootDir, 'packages/app/dist'), {
+          recursive: true,
+        });
+        await symlink(
+          markerPath,
+          path.join(fixture.rootDir, 'packages/app/dist/index.d.ts'),
+        );
+
+        const check =
+          stage === 'before'
+            ? coordinator.beforeLayerRun([target], authorize)
+            : coordinator.beforeTargetRun(target);
+        await expect(check).rejects.toThrow(
+          /symbolic link|drifted after preflight/u,
+        );
+        expect(authorize).toHaveBeenCalledTimes(stage === 'before' ? 0 : 1);
+        await expect(readFile(markerPath, 'utf8')).resolves.toBe(
+          'external marker bytes\n',
+        );
+      } finally {
+        manager.dispose();
+        await fixture.cleanup();
+      }
+    },
+  );
+
+  it('checks output drift against the state observed after layer authorization', async () => {
     const fixture = await createFixture();
-    const markerPath = path.join(fixture.rootDir, 'external/marker.txt');
+    const output = path.join(fixture.rootDir, 'packages/app/dist/index.js');
+    const time = new Date('2018-02-03T04:05:06Z');
+    const { coordinator, manager, target } =
+      await prepareManagedTarget(fixture);
     try {
-      const { coordinator, target } = await prepareManagedTarget(fixture);
-      await coordinator.beforeLayerRun([target]);
-      await writeText(markerPath, 'external marker bytes\n');
-      await mkdir(path.join(fixture.rootDir, 'packages/app/dist'), {
-        recursive: true,
+      await writeText(output, 'export const value = 1;');
+      await utimes(output, time, time);
+      await coordinator.beforeLayerRun([target], async () => {
+        await writeText(output, 'export const value = 2;');
+        await utimes(output, time, time);
       });
-      await symlink(
-        markerPath,
-        path.join(fixture.rootDir, 'packages/app/dist/index.d.ts'),
-      );
+      await writeText(output, 'export const value = 1;');
+      await utimes(output, time, time);
 
       await expect(coordinator.beforeTargetRun(target)).rejects.toThrow(
-        /symbolic link|drifted after preflight/u,
+        'drifted after preflight',
       );
     } finally {
+      manager.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it('captures the target boundary after removing stale build info for a missing output', async () => {
+    const fixture = await createFixture();
+    const { coordinator, manager, target } =
+      await prepareManagedTarget(fixture);
+    try {
+      const buildInfo = coordinator
+        .projectedOutputPaths(target)
+        .find((output) => output.endsWith('.tsbuildinfo'))!;
+      await writeText(buildInfo, 'stale');
+      await coordinator.beforeLayerRun([target]);
+      await expect(readFile(buildInfo)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      await expect(
+        coordinator.beforeTargetRun(target),
+      ).resolves.toBeUndefined();
+    } finally {
+      manager.dispose();
       await fixture.cleanup();
     }
   });

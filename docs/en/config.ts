@@ -9,116 +9,119 @@ const footerMessage = commitId
 
 const sidebar: DefaultTheme.SidebarItem[] = [
   {
-    text: 'Introduction',
+    text: 'Get started',
     items: [
       {
-        text: 'Why Limina',
+        text: 'When to use Limina',
         link: '/why',
       },
       {
-        text: 'Getting Started',
+        text: 'Try a small project',
         link: '/getting-started',
       },
-    ],
-  },
-  {
-    text: 'Guide',
-    items: [
       {
-        text: 'Core Concepts',
-        link: '/concepts',
+        text: 'Add to an existing project',
+        link: '/existing-project',
       },
       {
-        text: 'Built-in Tasks',
+        text: 'Read a check report',
         link: '/built-in-tasks',
       },
       {
-        text: 'Workflows',
-        link: '/workflows',
-      },
-      {
-        text: 'Troubleshooting',
+        text: 'Troubleshoot a failure',
         link: '/troubleshooting',
       },
     ],
   },
   {
-    text: 'In Depth',
-    collapsed: true,
+    text: 'Common tasks',
     items: [
       {
-        text: 'Monorepo Constraints',
+        text: 'Run locally and in CI',
+        link: '/workflows',
+      },
+      {
+        text: 'Separate app and script configs',
+        link: '/concepts',
+      },
+      {
+        text: 'Checkers and frameworks',
+        link: '/config/checkers',
+      },
+      {
+        text: 'Check imports between packages',
         link: '/monorepo-constraints',
       },
       {
-        text: 'Why Import Is Not References',
-        link: '/why-import-is-not-references',
-      },
-      {
-        text: 'Import Resolution to Declaration Build Graph',
-        link: '/import-resolution-to-declaration-build-graph',
+        text: 'Build and check a package',
+        link: '/build-and-package',
       },
     ],
   },
   {
-    text: 'Config Reference',
+    text: 'Project references',
+    collapsed: true,
     items: [
       {
-        text: 'Overview',
+        text: 'Trace an import to a reference',
+        link: '/import-resolution-to-declaration-build-graph',
+      },
+      {
+        text: 'Resolve reference cycles',
+        link: '/why-import-is-not-references',
+      },
+    ],
+  },
+  {
+    text: 'Configuration and CLI',
+    items: [
+      {
+        text: 'Which config should I edit?',
         link: '/config/',
       },
       {
-        text: 'Config File',
+        text: 'CLI reference',
+        link: '/cli',
+      },
+      {
+        text: 'Config files and defaults',
         link: '/config/config-file',
       },
       {
-        text: 'Checker Entries',
-        link: '/config/checkers',
-      },
-      {
-        text: 'Source Boundary',
-        link: '/config/source-boundary',
-      },
-      {
-        text: 'Regions',
+        text: 'Select packages and directories',
         link: '/config/regions',
       },
       {
-        text: 'Source Checks',
+        text: 'Select expected files',
+        link: '/config/source-boundary',
+      },
+      {
+        text: 'Imports and dependencies',
         link: '/config/source-checks',
       },
       {
-        text: 'Graph Rules',
+        text: 'Dependency rules',
         link: '/config/graph-rules',
       },
       {
-        text: 'Proof Allowlist',
+        text: 'Coverage exceptions',
         link: '/config/proof-allowlist',
-      },
-      {
-        text: 'Package Checks',
-        link: '/config/package-checks',
-      },
-      {
-        text: 'Release Checks',
-        link: '/config/release-checks',
       },
       {
         text: 'Pipelines',
         link: '/config/pipelines',
       },
       {
-        text: 'Execution Concurrency',
+        text: 'Concurrency',
         link: '/config/execution',
       },
-    ],
-  },
-  {
-    text: 'CLI Reference',
-    items: [
       {
-        text: 'CLI Commands',
-        link: '/cli',
+        text: 'Package checks',
+        link: '/config/package-checks',
+      },
+      {
+        text: 'Release checks',
+        link: '/config/release-checks',
       },
     ],
   },

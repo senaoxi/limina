@@ -1,10 +1,26 @@
-# Package Checks
+# Check package entries and types
 
-When publishing a package, consumers see the built package manifest, JavaScript, and declarations. They may differ from the source: for example, a file named in `exports` may be missing from the artifact. Package checks help find such problems.
+Your tests may import `src/index.ts` directly. Someone who installs the package gets only the files you ship. If `exports` points to `./index.d.ts` and the build leaves it out, every test can pass while the user's editor cannot find the types. Before publishing, use `limina package check` to inspect entries and types as a consumer would, and to catch Node imports left in browser output.
 
-Suppose `packages/core/dist` is an installable package directory containing `package.json` after your build. Register it in the Limina config first. If you already have a config, merge the `package` field into it:
+## Choose the directory and tools
 
-`limina.config.mjs`:
+If you don't have a directory ready to pack, [build the example package](../build-and-package.md) first. The following example uses a project with an existing build script.
+
+Locate the directory you intend to pack. Suppose your own build command produces this layout.
+
+```text
+packages/core/
+  package.json
+  src/index.ts
+  dist/
+    package.json
+    index.js
+    index.d.ts
+```
+
+There are two `package.json` files here. Open the one in `dist` and follow its entry paths from that directory. If `dist` contains only compiled JavaScript, have your packaging step assemble the complete package first.
+
+Merge the following `package` field into `limina.config.mjs` at the workspace root to give the directory a name you can select.
 
 ```js
 import { defineConfig } from 'limina';
@@ -23,7 +39,15 @@ pnpm build
 pnpm exec limina package check --package @acme/core
 ```
 
-`publint`, `attw`, and `boundary` are enabled by default. Install `publint` and `@arethetypeswrong/core` separately. If an analyzer is missing, its check is `skipped`; a skipped analyzer alone can still yield a successful exit. Check the report to see which tools actually ran, especially when CI requires them. See [tool selection](#checks).
+Read the status of each of the three default checks. Packing requires pnpm and skips package scripts, so build the files first.
+
+| Check      | Files inspected                                                                | Where to look first                                                          |
+| ---------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| `publint`  | Packed manifest and entries                                                    | Did the files named in `exports` make it into the package?                   |
+| `attw`     | Packed runtime entries and types                                               | Can a consumer's resolution mode find the corresponding declarations?        |
+| `boundary` | JavaScript throughout the output directory, even files left out of the tarball | Does browser code import Node modules? Do relative paths escape the package? |
+
+The first two checks need separate tools. A `skipped` result means the analysis did not run even if the command exited successfully. Install the tools and inspect the report if CI depends on their results.
 
 For example, install the two analyzers supported by this source version in a single-package project:
 
@@ -33,9 +57,38 @@ pnpm add -D 'publint@^0.3.0' '@arethetypeswrong/core@^0.18.3'
 
 At a pnpm workspace root, add `-w`. Run the package check again and confirm both analyzers executed.
 
-::: tip
-Package checks analyze metadata and types in the packed artifact, and scan import boundaries in the configured output directory. Results cover the analyzers that ran and the files scanned; they do not prove every runtime or consumer environment. [Release Checks](./release-checks.md) inspect required files and release content separately.
-:::
+Append `--tool boundary` to focus on browser imports. For the README, license, and published contents of workspace dependencies, continue to [Release Checks](./release-checks.md).
+
+## How do I fix an entry or type error?
+
+Suppose the build leaves an incorrect type entry and a Node import in browser output:
+
+```jsonc
+// packages/core/dist/package.json
+{
+  "name": "@acme/core",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./missing.d.ts",
+      "import": "./index.js",
+    },
+  },
+  "types": "./missing.d.ts",
+}
+```
+
+```js
+// packages/core/dist/index.js
+import { readFileSync } from 'node:fs';
+
+export const ok = true;
+```
+
+After running `limina package check --package @acme/core` on this output, enabled publint / ATTW analyzers that actually run can report type-entry problems; exact diagnostics depend on the tool versions and checked entries. The root `index.js` is treated as browser output by default, so the boundary check also reports its `node:fs` import. You can explicitly set `boundary.environment: 'browser'` when appropriate for the whole entry.
+
+If publint is disabled or skipped because it is missing, export-target existence remains unchecked. Passing the boundary scan cannot replace type-resolution checks; inspect the execution status of every tool.
 
 ## entries
 
@@ -161,34 +214,3 @@ The boundary scan reads `.js`, `.mjs`, and `.cjs` throughout `outDir`, including
 - **Type:** `string[]`
 
 `boundary.ignoredExternalPackages` allows listed external package imports without a declaration in the built package manifest.
-
-## Example: Source Passes, but Output Still Has Problems
-
-Suppose the build leaves an incorrect type entry and a Node import in browser output:
-
-```jsonc
-// packages/core/dist/package.json
-{
-  "name": "@acme/core",
-  "version": "1.0.0",
-  "type": "module",
-  "exports": {
-    ".": {
-      "types": "./missing.d.ts",
-      "import": "./index.js",
-    },
-  },
-  "types": "./missing.d.ts",
-}
-```
-
-```js
-// packages/core/dist/index.js
-import { readFileSync } from 'node:fs';
-
-export const ok = true;
-```
-
-After running `limina package check --package @acme/core` on this output, enabled publint / ATTW analyzers that actually run can report type-entry problems; exact diagnostics depend on the tool versions and checked entries. The root `index.js` is treated as browser output by default, so the boundary check also reports its `node:fs` import. You can explicitly set `boundary.environment: 'browser'` when appropriate for the whole entry.
-
-If publint is disabled or skipped because it is missing, export-target existence remains unchecked. Passing the boundary scan cannot replace type-resolution checks; inspect the execution status of every tool.

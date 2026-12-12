@@ -46,6 +46,21 @@ describe('active governance task reads', () => {
     await fixture.cleanup();
   });
 
+  it('rejects governance drift while committing task inputs', async () => {
+    const view = preflight.captureTaskReadView('graph')!;
+    try {
+      await view.commitInputs();
+      const pending = view.commitInputs();
+      writeFileSync(
+        fixture.path('limina.config.mjs'),
+        'export default { cache: false };',
+      );
+      await expect(pending).rejects.toThrow(/changed during execution/);
+    } finally {
+      view.release();
+    }
+  });
+
   function options(onStats = vi.fn()) {
     return {
       clearScreen: false,

@@ -1,62 +1,58 @@
-# Troubleshooting
+# Troubleshoot a failed check
 
-When something fails, start with the task name, issue code, file path, and config path. This page begins with general troubleshooting, then covers common issues such as JSON imports and region exclusions.
+## Identify the failing task
 
-## Identify the Failing Task
+If you only have a task name, [open the details for this run](./built-in-tasks.md#issues). If several tasks are `blocked`, start with the preparation error near the top. Edit the files you maintain and rerun the original command. Limina rewrites generated configs under `.limina/`.
 
-The current terminal output is the first clue. To revisit saved issues, use:
+| Symptom                                                                | Check first                                                                                                                   |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| A new file reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`                | [Which config should include it](#uncovered)                                                                                  |
+| An excluded file reports `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`       | [Which config still includes it](#mismatch)                                                                                   |
+| An implementation file has two owners or a declaration needs a context | [How to assign files to projects](./concepts.md)                                                                              |
+| An import crosses a package boundary or lacks authorization            | [Relative paths](#relative) and [dependency declarations](#unauthorized) have different fixes                                 |
+| `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`                             | [Where the checker resolved the package entry](./import-resolution-to-declaration-build-graph.md#unresolved-workspace-import) |
+| `Generated project reference cycle`                                    | [Whether two projects each need the other to build first](./why-import-is-not-references.md)                                  |
+| A component was missed or you only have a compiler exit code           | [Framework dependencies](#framework) and [compiler diagnostics](#checker-build-diagnostics)                                   |
+| JSON imports report `TS6307`                                           | [How to include JSON explicitly](#json)                                                                                       |
+| pnpm refuses to install at the root                                    | [Whether to install in the workspace root](#pnpm-root)                                                                        |
+| An error mentions `scope.regions.exclude`                              | [Which directory or config the rule matched](#regions)                                                                        |
 
-```sh
-pnpm exec limina check --issues
-pnpm exec limina check --issues --task source:check
-```
+## Why do I see an old report after editing a file?
 
 `--issues` does not rerun checks. It reads saved records from the selected governance root. If the latest registered attempt is incomplete, interrupted, or corrupt, it does not return older issues. Errors before attempt registration, such as config-loading failures, can leave the previous completed record available, so compare its timestamp with the current terminal error. See [issue queries](./cli.md#limina-check-pipeline) for scope and options.
 
-A successful query can still show issues from a failed check, and a query reporting no snapshot can also exit successfully. For a CI check, use `limina check` and inspect its task statuses.
+## A new file reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` {#uncovered}
 
-| Failing task                      | Inspect first                                                                                                              |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `workspace:validate`              | Governance root, package regions, duplicate package identities, and unsafe output directories                              |
-| `graph:check`                     | Declaration providers, resolution of consumed entries, package dependency declarations, and graph rules                    |
-| `source:check`                    | Source owner, cross-package relative imports, `#imports`, and bare-import authorization; usage findings if Knip is enabled |
-| `proof:check`                     | Coverage of expected source, duplicate ownership, and agreement between source and checker configs                         |
-| `checker:build`                   | Responsible build checker, config path, exit code, and raw logs                                                            |
-| `checker:typecheck`               | Astro or Svelte checker dependencies, generated framework types, and source diagnostics                                    |
-| `package:check` / `release:check` | Configured output directories, packed files, analyzers, and release dependencies                                           |
-
-Fix structural problems before addressing checker errors that depend on them. This is troubleshooting guidance, not a strict task execution order. `disabled`, `blocked`, and `skipped` mean no applicable work, a failed prerequisite, or work not run. None means the corresponding check passed.
-
-When changing source scope or rules, edit the config you maintain and rerun the relevant command. Do not patch generated configs under `.limina/` by hand.
-
-## Common issues
-
-### A new file reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`
-
-The file is in the source scope expected to be checked but does not have the required coverage. Run `pnpm exec limina check --issues --task proof:check --verbose` to see the file and candidate configs, then decide based on its purpose:
+The file is in the source scope expected to be checked but does not have the required coverage. After a default check, run `pnpm exec limina check --issues --task proof:check --verbose` to find the file path. Choose the fix based on the file's purpose.
 
 - If an existing config should check it, inspect that `tsconfig`'s `files`, `include`, and `exclude` and add the file to an appropriate source config.
 - If it needs a separate type environment, create a source config and let a selected `tsconfig.json` entry reach it through an aggregator reference.
 - If it should not be governed in this run, adjust [`scope.source`](./config/source-boundary.md) and check whether a checker still includes it.
 - If it remains in scope but is intentionally not covered, use a reasoned [allowlist](./config/proof-allowlist.md) entry for that specific file.
 
-For example, `limina.config.mts` itself matches the default TypeScript source scope. If the project's `tsconfig` only includes `src`, the config may be uncovered. [Getting Started](./getting-started.md#see-how-a-check-finds-an-omission) has a complete example.
+For example, `limina.config.mts` itself matches the default TypeScript source scope. If the project's `tsconfig` only includes `src`, the config may be uncovered. Include it in an appropriate config or [exclude this config file explicitly](./existing-project.md#config-coverage).
 
-### A relative import crosses a package boundary
+## Excluding a file triggers `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` {#mismatch}
 
-`LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE` is reported when `source.forbidCrossPackageRelativeImports` is enabled and a relative source import crosses the nearest `package.json` package boundary. Inspect the importing file, target, and both manifests in the report. If the code uses another package, expose a public entry in the provider, declare the dependency in the consumer's `package.json`, and import by package name. See [Source Checks](./built-in-tasks.md#relative-imports-and-package-boundaries) for details.
+Suppose `tsconfig.json` includes `scripts/tool.ts` and you set `scope.source.include` to `['src/**/*.ts']`. The checker still covers the script, but Limina no longer expects it. This is the reverse of an uncovered file.
 
-### A package import is not authorized
+If the script belongs in the check, restore the default scope or add it to `scope.source.include`. Otherwise, inspect the `tsconfig` and imports to see how it got included. A coverage exception cannot fix this mismatch. Run `pnpm exec limina check` after editing.
+
+## A relative import crosses a package boundary {#relative}
+
+`LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE` means a relative import crosses the package boundary defined by the nearest `package.json`. Inspect the importing file, target, and both manifests in the report. If the code uses another package, expose a public entry in the provider, declare the dependency in the consumer's `package.json`, and import by package name. See [Source Checks](./monorepo-constraints.md) for details.
+
+## A package import is not authorized {#unauthorized}
 
 `LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED` means the import cannot be explained by the owning package's dependency declarations or an applicable grant. Inspect the package name and manifest path, and prefer declaring the dependency in the package that uses it. If you intentionally share a root dependency, see [import authorization](./config/source-checks.md#importauthority) and configure a limited grant as needed.
 
-### A framework checker is missing dependencies or source coverage
+## A framework checker is missing dependencies or source coverage {#framework}
 
 Use the error to check whether the Vue, Astro, or Svelte checker and its dependencies are available in the corresponding execution scope. Astro also needs framework types generated ahead of time.
 
-Automatic checker discovery does not add `.vue`, `.astro`, or `.svelte` to Limina's default source scope. For example, if a `tsconfig` includes Vue components but `scope.source` does not, `proof:check` may report `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`. Adjust the source scope and framework `tsconfig` to match your project. See [Getting Started](./getting-started.md#using-vue-astro-or-svelte) and [Framework Prerequisites](./config/checkers.md#framework-prerequisites) for examples and dependencies.
+Automatic checker discovery does not add `.vue`, `.astro`, or `.svelte` to Limina's default source scope. For example, if a `tsconfig` includes Vue components but `scope.source` does not, `proof:check` may report `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`. Adjust the source scope and framework `tsconfig` to match your project. See [the component walkthrough](./config/checkers.md#components) and [Framework Prerequisites](./config/checkers.md#framework-prerequisites) for examples and dependencies.
 
-### A checker build fails without source diagnostics {#checker-build-diagnostics}
+## A checker build fails without source diagnostics {#checker-build-diagnostics}
 
 The `limina check` summary or saved issue may identify a failed checker and exit code without showing the compiler's diagnostic. To run the applicable internal declaration builds again and inspect their output, use:
 
@@ -66,11 +62,11 @@ pnpm exec limina checker build
 
 This command reruns the build checkers and may update generated files and caches under `.limina/`. It does not build production artifacts. If workspace or graph preparation fails first, resolve that error before investigating checker output.
 
-### pnpm rejects installation at the workspace root
+## pnpm rejects installation at the workspace root {#pnpm-root}
 
-If installing the local build at a pnpm workspace root reports `ERR_PNPM_ADDING_TO_ROOT`, and the dependency should be installed at the root, add `-w`. For example, when the source directory is a sibling of the workspace, use `pnpm add -D -w file:../limina/packages/limina/dist`. To install in a child package instead, run the command there or use the package manager's filter to select it.
+If pnpm reports `ERR_PNPM_ADDING_TO_ROOT`, decide where you want to run the check. To check the whole workspace, run `pnpm add -D -w limina@latest` at its root. The `-w` flag adds the dependency to the root `package.json`. To check a single package, enter its directory and run `pnpm add -D limina@latest` there.
 
-## JSON imports report `TS6307` after adopting Limina
+## JSON imports report `TS6307` after adopting Limina {#json}
 
 If the TypeScript output from `checker:build` reports that an imported JSON file is not listed in the project, first inspect the `tsconfig` responsible for the importing source.
 
@@ -136,7 +132,7 @@ export default defineConfig({
 
 Merge this field into an existing Limina config. `...` retains the default TypeScript source patterns; the JSON path is relative to the project root determined by the Limina config. Run `pnpm exec limina check` again. If there are multiple JSON files, add paths or patterns that fit the project.
 
-## Region exclusions
+## Errors excluding a package or config {#regions}
 
 ### `scope.regions.exclude[...].kind is required`
 

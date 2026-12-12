@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   type BigIntStats,
   lstatSync,
+  opendirSync,
   readdirSync,
   realpathSync,
   statSync,
@@ -29,12 +30,16 @@ export interface PhysicalDirectoryListing {
   readonly isDir: boolean;
   readonly names: ReadonlySet<string>;
   foldedNames?: ReadonlySet<string>;
+  asciiNamesOnly?: boolean;
+  maxMissingPathLength?: number;
 }
 
 interface PhysicalRound {
   readonly reuseAbsentListings: boolean;
   paths: Map<string, string>;
   parentHits: Map<string, number>;
+  parentMisses?: Map<string, number>;
+  siblingCounts?: ReadonlyMap<string, number>;
   parents: Map<string, string>;
   listings: Map<string, PhysicalDirectoryListing | null>;
   identities: Map<string, PhysicalFileIdentity>;
@@ -43,6 +48,8 @@ interface PhysicalRound {
 }
 const physicalRounds = new AsyncLocalStorage<PhysicalRound>();
 const PARENT_AMORTIZE_THRESHOLD = 8;
+const SIBLING_MISS_THRESHOLD = 32;
+const MAX_MISS_LISTING_ENTRIES = 64;
 const emptyDirectoryNames: ReadonlySet<string> = new Set();
 
 function isMissingDirectoryError(error: unknown): boolean {
@@ -66,7 +73,12 @@ function ensureFoldedNames(
 ): ReadonlySet<string> {
   if (listing.foldedNames !== undefined) return listing.foldedNames;
   const folded = new Set<string>();
-  for (const name of listing.names) folded.add(foldDirectoryName(name));
+  let hasOnlyAsciiNames = true;
+  for (const name of listing.names) {
+    folded.add(foldDirectoryName(name));
+    if (hasOnlyAsciiNames && !isAsciiName(name)) hasOnlyAsciiNames = false;
+  }
+  listing.asciiNamesOnly = hasOnlyAsciiNames;
   listing.foldedNames = folded;
   return folded;
 }
@@ -97,6 +109,17 @@ export class PhysicalFileReplay {
   run<T>(operation: () => T): T {
     return physicalRounds.run(this.#round, operation);
   }
+}
+
+export function preparePhysicalPathBatch(files: Iterable<string>): void {
+  const round = physicalRounds.getStore();
+  if (round === undefined || process.platform === 'win32') return;
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const parent = normalizedParentDirectory(file);
+    counts.set(parent, (counts.get(parent) ?? 0) + 1);
+  }
+  round.siblingCounts = counts;
 }
 
 function readListing(
@@ -133,6 +156,56 @@ export function readPhysicalDirectoryListing(
   return listing;
 }
 
+function smallDirectoryNames(parent: string): Set<string> | undefined {
+  const directory = opendirSync(parent);
+  try {
+    const names = new Set<string>();
+    for (let count = 0; count <= MAX_MISS_LISTING_ENTRIES; count++) {
+      const entry = directory.readSync();
+      if (entry === null) return names;
+      if (!isAsciiName(entry.name)) break;
+      names.add(entry.name);
+    }
+    return undefined;
+  } finally {
+    directory.closeSync();
+  }
+}
+
+function noteMissingChild(file: string, round: PhysicalRound): void {
+  if (
+    !round.reuseAbsentListings ||
+    process.platform === 'win32' ||
+    file !== normalizeAbsolutePath(file)
+  )
+    return;
+  const parent = normalizedParentDirectory(file);
+  const listing = round.listings.get(parent);
+  if (listing !== undefined) {
+    if (listing?.maxMissingPathLength !== undefined)
+      listing.maxMissingPathLength = Math.max(
+        listing.maxMissingPathLength,
+        file.length,
+      );
+    return;
+  }
+  round.parentMisses ??= new Map();
+  const count = (round.parentMisses.get(parent) ?? 0) + 1;
+  round.parentMisses.set(parent, count);
+  if (count !== SIBLING_MISS_THRESHOLD) return;
+  try {
+    const names = smallDirectoryNames(parent);
+    if (names !== undefined)
+      round.listings.set(parent, {
+        isDir: true,
+        names,
+        maxMissingPathLength: file.length,
+      });
+  } catch {
+    // A directory may be searchable without being readable.
+  }
+}
+
 /**
 Return true only when an already-cached parent directory listing in the active
 replay round proves that `file` does not exist on disk (even case-insensitively).
@@ -156,9 +229,15 @@ export function isKnownAbsentInPhysicalReplay(file: string): boolean {
   return (
     base !== '.' &&
     base !== '..' &&
+    // A symlink can expand a short parent beyond the native path limit.
+    (listing.maxMissingPathLength === undefined ||
+      file.length <= listing.maxMissingPathLength) &&
+    !base.includes('\0') &&
     isAsciiName(base) &&
     !listing.names.has(base) &&
-    !ensureFoldedNames(listing).has(base.toLowerCase())
+    !ensureFoldedNames(listing).has(base.toLowerCase()) &&
+    // Filesystem case folding can equate non-ASCII names with ASCII spellings.
+    listing.asciiNamesOnly === true
   );
 }
 
@@ -203,8 +282,10 @@ export function readReplayLstat(file: string): BigIntStats | undefined {
   }
   const stat = rawLstatBigInt(file);
   round.lstats.set(file, stat ?? null);
-  if (stat === undefined) round.stats.set(file, null);
-  else if (!stat.isSymbolicLink()) round.stats.set(file, stat);
+  if (stat === undefined) {
+    round.stats.set(file, null);
+    noteMissingChild(file, round);
+  } else if (!stat.isSymbolicLink()) round.stats.set(file, stat);
   return stat;
 }
 
@@ -298,7 +379,11 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
   // Avoid expensive readdirSync on large lightly-queried directories;
   // amortize parent canonicalization + readdirSync once enough siblings are queried.
   const hits = round.parentHits.get(parent) ?? 0;
-  if (hits < PARENT_AMORTIZE_THRESHOLD) {
+  const nativeLookups =
+    (round.siblingCounts?.get(parent) ?? 0) >= PARENT_AMORTIZE_THRESHOLD
+      ? 1
+      : PARENT_AMORTIZE_THRESHOLD;
+  if (hits < nativeLookups) {
     round.parentHits.set(parent, hits + 1);
     const canonical = normalizeAbsolutePath(realpathSync.native(file));
     recordCanonicalPath(round, file, canonical, false);

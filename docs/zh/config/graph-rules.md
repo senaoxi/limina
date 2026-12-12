@@ -1,6 +1,8 @@
-# 图规则
+# 限制项目之间的依赖方向
 
-当项目有明确的依赖方向时，可以用图规则让 Limina 帮你发现违背约定的导入。例如，浏览器代码不应依赖 Node 内置模块。
+浏览器代码里误写了 `import { readFileSync } from 'node:fs'`，装有 Node 类型的项目可能照样通过类型检查。你可以让 Limina 在代码合并前指出这行导入，并告诉作者为什么浏览器不能读取服务器上的文件。
+
+先看你想限制什么。禁止某类代码导入指定的包或模块，用 `deny.deps`。允许同一个包里的两个目录各自编译，但禁止客户端依赖服务端生成的声明，用 `deny.refs`。下面先试第一种。
 
 先在 Limina 配置中定义一条名为 `browser` 的规则：
 
@@ -47,30 +49,30 @@ export default defineConfig({
 
 每个 `rules` 键名对应一个标签。源码配置在 `liminaOptions.graphRules` 中列出该标签时，才使用它的规则；同一配置可以列出多个标签并使用各自匹配的规则。未使用的标签不作用于任何源码配置。
 
-配合源码配置中的标签：
+想看清标签的作用，可以保留同一行 `node:fs` 导入，比较这三次检查。
 
-```jsonc
-{
-  "liminaOptions": {
-    "graphRules": ["browser"],
-  },
-  "include": ["src/**/*.ts"],
-}
+| 条件                                           | 运行命令                        | 看这条导入的结果                                    |
+| ---------------------------------------------- | ------------------------------- | --------------------------------------------------- |
+| 只在 Limina 中定义了 `browser`                 | `pnpm exec limina graph check`  | 规则还没有应用到任何源码                            |
+| 负责该文件的配置写了 `graphRules: ["browser"]` | `pnpm exec limina graph check`  | 报 `LIMINA_GRAPH_ACCESS_DENIED` 并显示 `reason`     |
+| 保留标签，使用默认源码检查配置                 | `pnpm exec limina source check` | Node 内置模块默认免查包依赖声明，这一步不执行图规则 |
+
+一种修法是让服务端读文件，把浏览器需要的内容通过接口传给它。移除客户端的导入后重跑图检查。
+
+## `deny.deps`
+
+- **类型：** `Array<{ name: string; reason: string }>`
+
+`deny.deps` 禁止源码导入某些包、`#imports` 或 `Node` 内置模块。`name` 可以是包名、`#subpath`（例如 `#server/*`）、`fs`、`node:fs`，也可以用 `node:*` 匹配所有 `Node` 内置模块。
+
+例如，本页开头的 `browser` 规则使用 `node:*`。如果带有该标签的 `apps/web/tsconfig.json` 覆盖了下面的文件：
+
+```ts
+// apps/web/src/load.ts
+import { readFileSync } from 'node:fs';
 ```
 
-这个配置覆盖的源码会套用 `graph.rules.browser`。
-
-## `allow.refs`
-
-- **类型：** `Array<{ path: string; reason: string }>`
-
-`allow.refs` 用于图检查中的“额外引用”判定：当待检查的声明图中已经存在某个引用，但静态导入分析无法证明它时，可以用允许规则承认这个引用。这里的引用属于声明构建图，无需在源码叶子配置中手写 `references`。
-
-每个 `path` 都相对 `config.rootDir` 解析，必须能映射到可达的生成声明叶子。可以填写原源码叶子路径，外部激活包可使用 `../`。聚合配置或未治理配置不能作为规则目标。`allow.refs` 不会创建引用，也不会让被拒绝的引用合规。同一路径同时被 `allow` 和 `deny` 命中时，以 `deny.refs` 为准。
-
-生成引用可以来自源码关系、[受管声明的检查上下文](../monorepo-constraints.md#选择声明的配置上下文)，或源码配置中的 `liminaOptions.implicitRefs`。字面量动态导入已经参与分析。计算后的运行时导入、生成清单或其他未被观察的代码如果形成明确的声明构建关系，可以用 `implicitRefs` 补充。它不会新增模块解析器，也不会让不支持的虚拟模块变为可消费。
-
-`allow.refs` 只解释已有关系。需要新增静态分析看不到的关系时，使用 `implicitRefs`，无需同时添加一份允许规则。两者都不能覆盖禁止规则，也不要求修改 `.limina` 中的生成文件。`implicitRefs.path` 相对声明它的源码配置解析，完整形状见[补充声明关系示例](../concepts.md#源码配置)。
+这个导入会命中 `graph.rules.browser.deny.deps` 中的 `node:*` 规则。也可以按同样的方式增加一条 `name: '@acme/internal-node'`，禁止导入指定的服务端包。处理源码导入或重新审视规则适用的标签范围后，再运行检查。
 
 ## `deny.refs`
 
@@ -179,21 +181,18 @@ import { read } from '../node/read-file.js';
 export const message = read();
 ```
 
-运行 `pnpm exec limina graph check` 时，Limina 会把源码提供者关系与 `graph.rules.runtime-client.deny.refs` 对比，同时检查实际项目引用。即使只运行检查器，适用的禁止引用也会在执行前被拒绝。
+运行 `pnpm exec limina graph check`。虽然导入写的是 `.js`，NodeNext 可以将它解析到 `read-file.ts`。客户端需要 Node 项目提供声明，这条关系命中了 `deny.refs`，所以报告会显示“客户端不能依赖 Node 源码”。即使单独运行检查器，Limina 也会在启动编译器前检查这类禁止引用。
 
-需要 Node 叶子配置的客户端导入会被报告为图访问遭拒，并显示配置中的 `reason`。应处理源码关系或规则，而不是修改生成文件。
+如果 `read` 实际只做字符串处理，可以把这部分移到双方都能依赖的共享项目。若它确实需要 Node，则在服务端调用它。两种修法都只需改源码及相应配置，生成文件会在下次准备时更新。
 
-## `deny.deps`
+## `allow.refs`
 
-- **类型：** `Array<{ name: string; reason: string }>`
+- **类型：** `Array<{ path: string; reason: string }>`
 
-`deny.deps` 禁止源码导入某些包、`#imports` 或 `Node` 内置模块。`name` 可以是包名、`#subpath`（例如 `#server/*`）、`fs`、`node:fs`，也可以用 `node:*` 匹配所有 `Node` 内置模块。
+`allow.refs` 用于图检查中的“额外引用”判定：当待检查的声明图中已经存在某个引用，但静态导入分析无法证明它时，可以用允许规则承认这个引用。这里的引用属于声明构建图，无需在源码叶子配置中手写 `references`。
 
-例如，本页开头的 `browser` 规则使用 `node:*`。如果带有该标签的 `apps/web/tsconfig.json` 覆盖了下面的文件：
+每个 `path` 都相对 `config.rootDir` 解析，必须能映射到可达的生成声明叶子。可以填写原源码叶子路径，外部激活包可使用 `../`。聚合配置或未治理配置不能作为规则目标。`allow.refs` 不会创建引用，也不会让被拒绝的引用合规。同一路径同时被 `allow` 和 `deny` 命中时，以 `deny.refs` 为准。
 
-```ts
-// apps/web/src/load.ts
-import { readFileSync } from 'node:fs';
-```
+生成引用可以来自源码关系、[受管声明的检查上下文](../concepts.md#选择声明的配置上下文)，或源码配置中的 `liminaOptions.implicitRefs`。字面量动态导入已经参与分析。计算后的运行时导入、生成清单或其他未被观察的代码如果形成明确的声明构建关系，可以用 `implicitRefs` 补充。它不会新增模块解析器，也不会让不支持的虚拟模块变为可消费。
 
-这个导入会命中 `graph.rules.browser.deny.deps` 中的 `node:*` 规则。也可以按同样的方式增加一条 `name: '@acme/internal-node'`，禁止导入指定的服务端包。处理源码导入或重新审视规则适用的标签范围后，再运行检查。
+`allow.refs` 只解释已有关系。需要新增静态分析看不到的关系时，使用 `implicitRefs`，无需同时添加一份允许规则。两者都不能覆盖禁止规则，也不要求修改 `.limina` 中的生成文件。`implicitRefs.path` 相对声明它的源码配置解析，完整形状见[补充声明关系示例](../import-resolution-to-declaration-build-graph.md#implicit)。

@@ -1,6 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { planCapabilitySubscriptions } from '#core';
-import type { cac } from 'cac';
 import path from 'pathe';
 import { currentProfile } from '../../application/analysis/observability';
 import type { LiminaCheckIssue } from '../../check-reporting/snapshot';
@@ -18,7 +17,6 @@ import { parseDependencyGraphView } from '../parse';
 import { isRunStandaloneIssueFlow } from '../standalone';
 import type { GraphFlags, RegisterStandaloneIssueSession } from '../types';
 
-type LiminaCli = ReturnType<typeof cac>;
 type GraphAction = 'check' | 'export' | 'prepare';
 type GraphValidationAction = Exclude<GraphAction, 'export'>;
 
@@ -166,7 +164,7 @@ async function runGraphValidationAction(options: {
   if (!isPassed) process.exitCode = 1;
 }
 
-async function runGraphAction(
+export async function runGraphAction(
   action: string,
   flags: GraphFlags,
 ): Promise<void> {
@@ -176,16 +174,4 @@ async function runGraphAction(
     return;
   }
   await runGraphValidationAction({ action: parsed, flags });
-}
-
-export function registerGraphCommand(cli: LiminaCli): void {
-  cli
-    .command(
-      'graph <action>',
-      'Prepare, check, or export TypeScript graph architecture',
-    )
-    .option('--view <view>', 'Dependency graph view: all, source, or artifact')
-    .option('--output <path>', 'Write graph export JSON to this file')
-    .option('--verbose', 'Show full graph check issue details')
-    .action(runGraphAction);
 }

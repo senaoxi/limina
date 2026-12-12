@@ -1,6 +1,6 @@
-# Source Boundary
+# Choose which files should be checked
 
-`scope.source` selects governed source files. `proof check` compares this set with checker entries, generated graph projects, and the allowlist to find missing files or inconsistent coverage. `source` instead configures import authorization, ambient declarations, and optional Knip checks; see [Source Checks](./source-checks.md).
+Suppose you just added `packages/ui/src/Button.vue`. You want each new component checked without maintaining a list of filenames. Put a pattern in `scope.source` to tell Limina which files should have coverage. This example keeps the default TypeScript patterns and adds Vue components under each package's `src`.
 
 ```js
 import { defineConfig } from 'limina';
@@ -14,6 +14,14 @@ export default defineConfig({
 });
 ```
 
+Save the config and run `pnpm exec limina proof check`. If the report lists `Button.vue` as uncovered, Limina found it. Check the Vue project's `tsconfig` and checker next. For restrictions on the packages a component may import, see [Source Checks](./source-checks.md).
+
+| Setting                                        | What you decide                                                        |
+| ---------------------------------------------- | ---------------------------------------------------------------------- |
+| `scope.source.include` and `exclude`           | Which files you expect to have coverage                                |
+| TypeScript's `files`, `include`, and `exclude` | Which files a specific project starts checking from                    |
+| `source`                                       | How to check imports, package dependencies, and optionally unused code |
+
 ## `include`
 
 - **Type:** `string[]`
@@ -22,7 +30,7 @@ export default defineConfig({
 
 Explicit `include` and `exclude` values must be non-empty arrays of non-empty strings, with at most one `...` in each array.
 
-Patterns are relative to `config.rootDir` and may contain `../`. They only filter source candidates already discovered within each activated package's independent governance scope, or package island. Patterns cannot make inactive directories or paths behind an owner-local boundary visible. Default discovery also runs for external activated packages.
+Paths start at the selected project root (`config.rootDir`). For example, `packages/**/src/**/*.vue` matches `packages/ui/src/Button.vue`. Use `../` for participating packages outside the root. Patterns only filter files discovered within each package. They cannot add an inactive package or reach through an excluded directory.
 
 ::: details Default `include` globs
 `**/*.ts`, `**/*.tsx`, `**/*.d.ts`, `**/*.cts`, `**/*.d.cts`, `**/*.mts`, and `**/*.d.mts`.
@@ -30,7 +38,7 @@ Patterns are relative to `config.rootDir` and may contain `../`. They only filte
 
 Checker extensions are not added automatically. To govern both the default TypeScript source and Vue files under `packages/**/src`, expand the defaults and explicitly add the Vue glob. New matching files then enter source and coverage-proof checks automatically.
 
-This only changes the files Limina expects to be covered. A suitable `tsconfig` and a compatible checker must also include them. See [Getting Started](../getting-started.md#using-vue-astro-or-svelte) for the Vue setup.
+This only changes the files Limina expects to be covered. A suitable `tsconfig` and a compatible checker must also include them. See [Include framework components](./checkers.md#components) for the Vue setup.
 
 ## `exclude`
 

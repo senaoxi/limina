@@ -1,9 +1,14 @@
+import {
+  currentProfile,
+  observeAsyncWork,
+} from '../../application/analysis/observability';
 import type { TaskProgressReporter } from '../../execution/progress';
 import type { ExecutionAdmission } from '../admission/execution-admission';
 import type { ProducerPreparation } from '../admission/execution-prerequisites';
 import { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import {
   type MeasuredPhaseInterval,
+  prepareTypecheckRunnerHost,
   resolveTypecheckRunner,
   runCheckerTargetProcess,
   startCheckerTargetAdmission,
@@ -34,6 +39,10 @@ export async function executeAuthorizedBuild(
     options.progress,
     options.onAdmissionInterval,
   );
+  const host =
+    options.watch !== true && options.targets.length === 1
+      ? prepareTypecheckRunnerHost(options.runnerOptions)
+      : undefined;
   try {
     let initial: Awaited<ReturnType<typeof prepare>>;
     return await admission.withReadOnlyValidation(() =>
@@ -45,7 +54,11 @@ export async function executeAuthorizedBuild(
           initial =
             options.preparation?.graph === admission.graph
               ? options.preparation.coordinator
-              : await prepare();
+              : await observeAsyncWork(
+                  currentProfile(),
+                  'checker.prepare-mutation',
+                  prepare,
+                );
           return new Set(initial.projectedOutputPaths(target));
         },
         async (recordWrites, releaseAtLaunch) => {
@@ -74,7 +87,7 @@ export async function executeAuthorizedBuild(
               return runCheckerTargetProcess({
                 finishAdmission: admissionTiming,
                 progress: options.progress,
-                runner: resolveTypecheckRunner(options.runnerOptions),
+                runner: resolveTypecheckRunner(options.runnerOptions, host),
                 target,
               });
             },
@@ -100,6 +113,7 @@ export async function executeAuthorizedBuild(
       ],
     };
   } finally {
+    if (host !== undefined) await host.dispose();
     finishAdmission?.('fail');
   }
 }

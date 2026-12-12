@@ -74,6 +74,8 @@ package-island walk 仅对 descriptor 文件（`package.json` 与 `pnpm-workspac
 
 Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 `source.knip.workspaces[name]` 配置已激活的非根命名包。根包名称和 `"."` 入口均被拒绝，即使没有声明 `root`；迁移时把原根包名称块整体移到 `root`。root 配置不能重新激活已排除包。对象形式至少含 root/workspaces 之一，布尔形式保留。Limina 内部把已验证 owner 映射为 Knip 的 `"."`、相对 workspace key 和目标，不修改包的 workspace 声明。
 
+对已验证的包，[Knip 适配器](../../../packages/limina/src/source-check/knip/config.ts)可将同目录下相邻的简单 ASCII 文件名合并为 `project` 中有长度限制的花括号表达式。每个选项都对应一个已选文件。含 glob 语法的路径保留原写法。入口、忽略项、包归属和 tsconfig 分组保持不变。
+
 [PackageOwnerIdentity](../../../packages/limina/src/core/workspace/owner-identity.ts) 来源于已经验证的 canonical package identity。dependency declaration key、源码 owner/module 集合、ignore 匹配、分析分组、generated config 匹配及 finding 去重都使用该身份。lexical manifest/file path 保留为 provenance 与显示路径，名称只是可选元信息。manifest symlink 不会移动 owner：报告查询将目录与已验证的 package identity 匹配。不建立独立 lexical-path identity system，也不伪造包名。[Dependency authority](../../../packages/limina/src/core/packages/dependency-authority.ts) 包含无名称 importer，但 target 仍限定为命名 workspace dependency，不扩展到所有外部依赖。构建脚本包含无名称 owner；持久化的 generated config metadata 保留原目录字段，不导出 canonical owner ID。source snapshot 的 owner name 可缺省，manifest/file path 保留无名称 issue 的来源。
 
 | 现存 pnpm-specific 位置                                                                    | 影响                         | 当前策略                                                                                                             |
@@ -89,6 +91,10 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 可执行 guards：[根契约](../../../packages/limina/src/__tests__/governance-root.spec.ts)、[无名称 Knip](../../../packages/limina/src/__tests__/single-package-knip.spec.ts)、[实际查询回放](../../../packages/limina/src/__tests__/single-package-cli.spec.ts)。测试包含 resolved generation 内 manifest 变化、配置选择与 cwd、祖先变化、canonical alias 冲突和无名称分析。已有 package scope、boundary 与 output authority suites 仍是必需回归。
 
 ## Validated region 的内部查询索引
+
+判断 Limina 应当追踪哪些源码的语义，以校验后的 `scope.regions` 归属为准。仅凭 `node_modules` 之类的目录名无法判定归属。域内文件的导入可能仍需解析、读取外部声明或检查依赖是否变化。为导入方取得这些证据后，语义追踪应在区域边界停止。只有依赖项目自身也在治理区域内，才继续按受治理项目分析它的导入。参见[引用推断](../../../packages/limina/src/core/build-graph/reference-inference.ts)和[区域边界测试](../../../packages/limina/src/__tests__/workspace-directory-index.spec.ts)。
+
+中小型项目的开发者和编程智能体需要低成本地反复运行检查。[持久化缓存复用](./semantics.md#持久化-importer-有效性)借鉴 TypeScript 增量构建的取舍，优先使用足以支撑当前判断且获取成本低的证据。为少见场景增加每次运行都要承担的工作前，先衡量常见项目的开销，并指出缺少这项检查会导致哪种误判。把额外检查限定在受影响的输入上。
 
 [WorkspaceRegionPathIndex](../../../packages/limina/src/core/workspace/validated/path-index.ts) 只消费最终 `ValidatedWorkspaceContext`。validation 负责确认 activated package identities、stable boundaries 与 source configs；[索引构建器](../../../packages/limina/src/core/workspace/validated/path-index-build.ts) 不重新扫描 manifest/workspace、不重新解释 exclusions 或 extended scopes。否则一次查询就可能重新赋予 validation 已经排除的 authority。
 
@@ -131,7 +137,7 @@ flowchart TB
   Command --> Workspace
 ```
 
-[steps](../../../packages/limina/src/pipeline/steps.ts) 按报告顺序定义五项默认任务。Checker Build 之后是 Graph、Source、Proof 和 Checker Typecheck。在[默认计划](../../../packages/limina/src/pipeline/plan.ts)中，`core:analyze`（Flow 展示为 `core analyze`）直接运行在 `workspace:validate` 之后，负责执行 Stage B1 Limina Core 语义、依赖与检查器归属解析（`discover checker ownership`、`analyze workspace dependencies`、`finalize checker ownership`）并发布 `WorkspaceSourceBoundary`；随后 `graph:materialize`（Flow 展示为 `prepare reference graph`）复用已产出的 Core 事实，在 `checker:build` 之前推导并物化引用图。当不存在 Svelte 生产者目标时，`graph:materialize` 一次性完成完整引用图的构建与物化，随后 `checker:build`、`graph:check` 与 `proof:check` 基于同一份已物化图并行启动（治理任务通过 `retainActiveProviders()` 持有活跃 provider 租约，避免并发的受管输出刷新提前销毁在用 provider；`source:check` 仍保留其工作区写锁屏障），若无框架类型检查目标则 `checker:typecheck` 立即标为 disabled。当存在 Svelte 目标时，`graph:materialize` 物化生产者引用图，下游检查按条件等待（`waitOnlyWhenMatched: true`）`checker:build` 签发生产者 receipt 并完成完整图最终化，若生产者构建失败则阻塞下游检查。准备阶段（`workspace:validate`、`core:analyze` 或 `graph:materialize`）失败会阻塞所有依赖任务。没有目标的 Checker Typecheck 标为 disabled。
+[steps](../../../packages/limina/src/pipeline/steps.ts) 按报告顺序定义五项默认任务。Checker Build 之后是 Graph、Source、Proof 和 Checker Typecheck。在[默认计划](../../../packages/limina/src/pipeline/plan.ts)中，`core:analyze`（Flow 展示为 `core analyze`）直接运行在 `workspace:validate` 之后，负责执行 Stage B1 Limina Core 语义、依赖与检查器归属解析（`discover checker ownership`、`analyze workspace dependencies`、`finalize checker ownership`）并发布 `WorkspaceSourceBoundary`；随后 `graph:materialize`（Flow 展示为 `prepare reference graph`）复用已产出的 Core 事实，在 `checker:build` 之前推导并物化引用图。当不存在 Svelte 生产者目标时，`graph:materialize` 一次性完成完整引用图的构建与物化，随后 `checker:build`、`graph:check` 与 `proof:check` 基于同一份已物化图并行启动（治理任务通过 `retainActiveProviders()` 持有活跃 provider 租约，避免并发的受管输出刷新提前销毁在用 provider），若无框架类型检查目标则 `checker:typecheck` 立即标为 disabled。当冻结的配置未启用 Knip 且与之冲突的 Checker 写入已经结束时，[Source](../../../packages/limina/src/pipeline/resources.ts) 可以与 Graph、Proof 并行。当存在 Svelte 目标时，`graph:materialize` 物化生产者引用图，下游检查按条件等待（`waitOnlyWhenMatched: true`）`checker:build` 签发生产者 receipt 并完成完整图最终化，若生产者构建失败则阻塞下游检查。准备阶段（`workspace:validate`、`core:analyze` 或 `graph:materialize`）失败会阻塞所有依赖任务。没有目标的 Checker Typecheck 标为 disabled。
 
 [B1 归属提供者](../../../packages/limina/src/core/facts/ownership.ts)启动本次采集，解析检查器归属并发布工作区源码边界。[完整图准备](../../../packages/limina/src/core/build-graph/prepare.ts)复用该归属结果，继续同一次采集。独立调用建图且没有预先解析的归属结果时，建图流程启动新的采集，在最终准入之前完成归属解析。
 
