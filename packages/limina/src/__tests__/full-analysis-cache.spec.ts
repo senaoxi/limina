@@ -1345,7 +1345,7 @@ it('stops at a linked declaration outside the regions and expands its in-region 
   expect(targets()).toContain(workspace.file('vendor/detail.d.ts'));
 });
 
-it('revalidates the containing scope when a manifest shadows and releases a source subtree', () => {
+function nestedPackageFixture() {
   const workspace = fixture();
   rmSync(workspace.file('package-lock.json'));
   workspace.writeFiles({
@@ -1354,21 +1354,54 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
     'src/inner/index.ts': 'export const inner = 1;',
   });
   const seed = workspace.runCache();
+  const options = { module: 'NodeNext', noLib: true, types: [] };
+  function addNestedProject() {
+    workspace.write('src/inner/package.json', '{}');
+    workspace.writeJson('tsconfig.json', {
+      compilerOptions: options,
+      files: ['src/a.ts', 'src/value.d.ts'],
+    });
+    workspace.writeJson('src/inner/tsconfig.json', {
+      compilerOptions: options,
+      files: ['index.ts'],
+    });
+    return workspace.profileGraph();
+  }
+  return { workspace, seed, addNestedProject, options };
+}
+
+function expectPackageScopeInvalidations(profile: AnalysisProfile): void {
+  const invalidations = profile.decisions
+    .filter(
+      (decision) =>
+        decision.layer === 'package-scope' &&
+        decision.stage === 'admission' &&
+        decision.outcome === 'rejected',
+    )
+    .map(({ subject, causes }) => [subject, causes?.[0].code]);
+  expect(invalidations).toEqual(
+    expect.arrayContaining([
+      ['tsconfig.json', 'package-scope-containing-boundary-changed'],
+      ['src/inner/tsconfig.json', 'package-scope-binding-changed'],
+    ]),
+  );
+}
+
+it('rejects restored source roots that cross a new package boundary', () => {
+  const { workspace } = nestedPackageFixture();
   expectRestoredFacts(workspace.runCache());
+  const expectUnchangedStore = workspace.captureStore();
   workspace.write('src/inner/package.json', '{}');
   expect(() => workspace.runCache()).toThrow(
     /crosses its nearest package.json scope/u,
   );
-  const options = { module: 'NodeNext', noLib: true, types: [] };
-  workspace.writeJson('tsconfig.json', {
-    compilerOptions: options,
-    files: ['src/a.ts', 'src/value.d.ts'],
-  });
-  workspace.writeJson('src/inner/tsconfig.json', {
-    compilerOptions: options,
-    files: ['index.ts'],
-  });
-  const warm = workspace.profileGraph();
+  expectUnchangedStore();
+}, 60_000);
+
+it('revalidates the containing scope when a manifest shadows a source subtree', () => {
+  const { workspace, addNestedProject } = nestedPackageFixture();
+  const warm = addNestedProject();
+  expectPackageScopeInvalidations(warm.profile);
   const cold = workspace.runCache({ cache: false });
   expect(graphMeaning(warm.graph)).toEqual(graphMeaning(cold.graph));
   const bindings = workspace.readSnapshot().header.packageScopes;
@@ -1376,22 +1409,6 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
     role: 'source',
     scope: workspace.file('src/inner/package.json'),
   });
-  const invalidation = (profile: AnalysisProfile) =>
-    profile.decisions
-      .filter(
-        (decision) =>
-          decision.layer === 'package-scope' &&
-          decision.stage === 'admission' &&
-          decision.outcome === 'rejected',
-      )
-      .map(({ subject, causes }) => [subject, causes?.[0].code]);
-  const expectedInvalidations = [
-    ['tsconfig.json', 'package-scope-containing-boundary-changed'],
-    ['src/inner/tsconfig.json', 'package-scope-binding-changed'],
-  ];
-  expect(invalidation(warm.profile)).toEqual(
-    expect.arrayContaining(expectedInvalidations),
-  );
   const innerProject = warm.profile.projects.find(
     (project) => project.path === 'src/inner/tsconfig.json',
   );
@@ -1408,6 +1425,11 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
       kind: 'counter',
       unit: 'items',
     });
+}, 60_000);
+
+it('revalidates the containing scope when a manifest releases a source subtree', () => {
+  const { workspace, seed, addNestedProject, options } = nestedPackageFixture();
+  addNestedProject();
   rmSync(workspace.file('src/inner/package.json'));
   rmSync(workspace.file('src/inner/tsconfig.json'));
   workspace.writeJson('tsconfig.json', {
@@ -1415,9 +1437,7 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
     include: ['src/**/*'],
   });
   const reflow = workspace.profileGraph();
-  expect(invalidation(reflow.profile)).toEqual(
-    expect.arrayContaining(expectedInvalidations),
-  );
+  expectPackageScopeInvalidations(reflow.profile);
   expect(reflow.profile.projects.map(({ path: p }) => p)).not.toContain(
     'src/inner/tsconfig.json',
   );
