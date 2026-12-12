@@ -1,15 +1,8 @@
 import assert from 'node:assert/strict';
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
+import { testDirectory } from './directory.test-helper.ts';
 import { contentIdentity } from './identity.ts';
 import {
   captureSnapshot,
@@ -18,8 +11,7 @@ import {
 } from './snapshot.ts';
 
 test('Agent delta starts after setup and includes ignored files, binary edits and deletions', async (t) => {
-  const root = await mkdtemp(path.join(tmpdir(), 'eval-snapshot-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectory(t, 'eval-snapshot-');
   await writeFile(path.join(root, 'source.ts'), 'export const value = 1;');
   const fixture = await captureSnapshot(root, 'F0');
   await writeFile(path.join(root, 'package.json'), '{"private":true}');
@@ -48,8 +40,7 @@ test('Agent delta starts after setup and includes ignored files, binary edits an
 });
 
 test('capture loss cannot be interpreted as an empty successful diff', async (t) => {
-  const root = await mkdtemp(path.join(tmpdir(), 'eval-capture-loss-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectory(t, 'eval-capture-loss-');
   await writeFile(path.join(root, 'input.txt'), 'original');
   const start = await captureSnapshot(root, 'S0');
   const limited = await captureSnapshot(root, 'S1', { maxBytes: 1 });
@@ -69,8 +60,7 @@ test('capture loss cannot be interpreted as an empty successful diff', async (t)
 });
 
 test('links are recorded without following targets and transmitted content is checked', async (t) => {
-  const root = await mkdtemp(path.join(tmpdir(), 'eval-snapshot-link-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectory(t, 'eval-snapshot-link-');
   await mkdir(path.join(root, 'project'));
   await writeFile(path.join(root, 'secret.txt'), 'outside project');
   await symlink('../secret.txt', path.join(root, 'project', 'link'));

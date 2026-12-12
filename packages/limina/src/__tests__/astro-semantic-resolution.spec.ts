@@ -17,14 +17,13 @@ import {
   type ImportRecord,
   type ImportResolveContextFields,
 } from '#core/import-analysis/runner';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { rm } from 'node:fs/promises';
 import semver from 'semver';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AstroSemanticContextManager } from '../core/astro-semantic/context';
 import { LiminaDependencyError } from '../dependency-contract';
+import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { createFixturePathResolver } from './helpers/path';
 
 interface FakeToolchainState {
@@ -48,11 +47,6 @@ const cleanupTasks: (() => Promise<void>)[] = [];
 afterEach(async () => {
   await Promise.all(cleanupTasks.splice(0).map((cleanup) => cleanup()));
 });
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
 
 function frontmatter(...lines: string[]): string {
   return ['---', ...lines, '---', ''].join('\n');
@@ -349,10 +343,9 @@ async function setupAstroScenario(options: {
   specifier?: string;
   toolchainError?: Error;
 }) {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-astro-semantic-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-astro-semantic-',
   );
-  const rootDirectory = await realpath(temporaryDirectory);
   cleanupTasks.push(() => rm(rootDirectory, { force: true, recursive: true }));
   const fixturePath = createFixturePathResolver(rootDirectory);
   const fixture = { path: fixturePath, rootDir: rootDirectory };

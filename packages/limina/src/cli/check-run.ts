@@ -31,7 +31,8 @@ import {
 } from '../profiling/runtime-expectations';
 import { loadCliConfig } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
-import { createSourceIssueReportOptions, parsePackageNames } from './parse';
+import { createGlobalQueryContext } from './issue-inventory';
+import { createSourceIssueReportOptions, parseRepeatedStrings } from './parse';
 import { observeCliPhase } from './profiling';
 import type { CheckFlags } from './types';
 
@@ -56,86 +57,34 @@ interface CheckExecutionContext {
   preflight: LiminaPreflightManager;
 }
 
-function getConfigLoaderField(flags: CheckFlags): { configLoader?: string } {
-  return flags.configLoader === undefined
-    ? {}
-    : { configLoader: flags.configLoader };
-}
-
-function getConfigPathField(options: {
-  configPath: string;
-  flags: CheckFlags;
-}): { configPath?: string } {
-  return options.flags.config === undefined
-    ? {}
-    : { configPath: normalizeAbsolutePathIdentity(options.configPath) };
-}
-
-function getModeField(flags: CheckFlags): { mode?: string } {
-  return flags.mode === undefined ? {} : { mode: flags.mode };
-}
-
-function createSummaryGlobalContext(options: {
-  configPath: string;
-  flags: CheckFlags;
-}): {
-  configLoader?: string;
-  configPath?: string;
-  mode?: string;
-} {
-  return {
-    ...getConfigLoaderField(options.flags),
-    ...getConfigPathField(options),
-    ...getModeField(options.flags),
-  };
-}
-
-function getRecordedRun(
-  state: CheckRunState,
-):
-  | ReturnType<ReturnType<typeof createCheckRunRecorder>['getRunSummary']>
-  | undefined {
-  return state.recorder === undefined
-    ? undefined
-    : state.recorder.getRunSummary();
-}
-
-function getSummaryState(state: CheckRunState): {
-  execution: RunExecutionResult;
-  run: NonNullable<ReturnType<typeof getRecordedRun>>;
-} | null {
-  const run = getRecordedRun(state);
-  return run === undefined || state.executionResult === undefined
-    ? null
-    : { execution: state.executionResult, run };
-}
-
 function writeCheckSummary(options: {
   configPath: string;
   flags: CheckFlags;
   rootDir: string;
   state: CheckRunState;
 }): void {
-  const summary = getSummaryState(options.state);
-  if (summary === null) return;
+  const run = options.state.recorder?.getRunSummary();
+  const execution = options.state.executionResult;
+  if (run === undefined || execution === undefined) return;
   const isVerbose = options.flags.verbose === true;
+  const configPath =
+    options.flags.config === undefined
+      ? undefined
+      : normalizeAbsolutePathIdentity(options.configPath);
   process.stdout.write(
     `\n${formatCheckRunSummaryHuman({
       color: shouldUseColor(),
-      issues: summary.execution.issues,
+      issues: execution.issues,
       queryContext: {
         effectiveFormat: 'human',
         filters: {},
-        global: createSummaryGlobalContext({
-          configPath: options.configPath,
-          flags: options.flags,
-        }),
+        global: createGlobalQueryContext(options.flags, configPath),
         limit: DEFAULT_VISIBLE_ISSUE_LIMIT,
         limitExplicit: false,
         verbose: isVerbose,
       },
       rootDir: options.rootDir,
-      run: summary.run,
+      run,
       verbose: options.flags.verbose,
     })}\n`,
   );
@@ -225,7 +174,7 @@ function finalizeCheckRun(
     try {
       const work = observer.start('profile.task-projection');
       context.trace.reportProfileTasks(observer, context.plan.tasks);
-      const durationMs = getRecordedRun(state)?.durationMs;
+      const durationMs = state.recorder?.getRunSummary()?.durationMs;
       if (durationMs !== undefined)
         observer.runDuration(Math.round(durationMs * 1000));
       observer.finish(work);
@@ -277,7 +226,7 @@ async function createExecutionContext(options: {
         verbose: options.flags.verbose,
       },
       cwd: process.cwd(),
-      packageNames: parsePackageNames(options.flags.package),
+      packageNames: parseRepeatedStrings(options.flags.package),
       preflight,
       sourceIssueReport,
     };

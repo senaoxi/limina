@@ -1,21 +1,17 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
+import {
+  createTemporaryDirectory,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import {
@@ -65,23 +61,8 @@ const overlapFixtureFiles: Record<string, string> = {
   'packages/parent/package.json': privateManifest('@fixture/parent'),
 };
 
-async function writeText(filePath: string, content: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, content);
-}
-
-async function writeFiles(
-  baseDirectory: string,
-  files: Record<string, string>,
-): Promise<void> {
-  for (const [relativePath, content] of Object.entries(files)) {
-    await writeText(path.join(baseDirectory, relativePath), content);
-  }
-}
-
-async function createTemporaryDirectory(prefix: string): Promise<string> {
-  const temporaryPath = await mkdtemp(path.join(tmpdir(), prefix));
-  const rootDirectory = await realpath(temporaryPath);
+async function createManagedDirectory(prefix: string): Promise<string> {
+  const rootDirectory = await createTemporaryDirectory(prefix);
   cleanups.push(() => rm(rootDirectory, { force: true, recursive: true }));
   return rootDirectory;
 }
@@ -96,7 +77,7 @@ function createGovernanceConfig(rootDirectory: string): ResolvedLiminaConfig {
 async function createFixture(
   files: Record<string, string> = {},
 ): Promise<ValidationFixture> {
-  const rootDirectory = await createTemporaryDirectory(
+  const rootDirectory = await createManagedDirectory(
     'limina-workspace-validation-',
   );
   const fixturePath = createFixturePathResolver(rootDirectory);
@@ -149,7 +130,7 @@ async function createExternalOutputContainer(prefix: string): Promise<{
   packageRoot: string;
   repoRoot: string;
 }> {
-  const container = await createTemporaryDirectory(prefix);
+  const container = await createManagedDirectory(prefix);
   const repoRoot = path.join(container, 'repo');
   const packageRoot = path.join(repoRoot, 'packages/a');
   await writeFiles(repoRoot, {
@@ -278,7 +259,7 @@ describe('validated workspace context', () => {
 
   it('keeps config-relative parent selectors for external package exclusions', async () => {
     const fixture = await createFixture();
-    const externalRoot = await createTemporaryDirectory(
+    const externalRoot = await createManagedDirectory(
       'limina-external-package-',
     );
     await writeText(
@@ -302,7 +283,7 @@ describe('validated workspace context', () => {
 
   it('uses canonical identity for owner lookup while preserving lexical package display', async () => {
     const fixture = await createFixture();
-    const physicalRoot = await createTemporaryDirectory(
+    const physicalRoot = await createManagedDirectory(
       'limina-physical-package-',
     );
     await writeFiles(physicalRoot, {
@@ -558,7 +539,7 @@ describe('validated workspace context', () => {
 
   it('rejects a mechanically discovered output parent symlink', async () => {
     const fixture = await createFixture();
-    const physicalRoot = await createTemporaryDirectory(
+    const physicalRoot = await createManagedDirectory(
       'limina-output-physical-package-',
     );
     await writeFiles(physicalRoot, {
@@ -578,7 +559,7 @@ describe('validated workspace context', () => {
   });
 
   it('authenticates a package-local output through a symlinked workspace root', async () => {
-    const container = await createTemporaryDirectory(
+    const container = await createManagedDirectory(
       'limina-symlinked-workspace-',
     );
     const physicalRoot = path.join(container, 'workspace');

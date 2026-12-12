@@ -1,13 +1,5 @@
 import { compareCodeUnits } from '#utils/collections';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
@@ -23,15 +15,13 @@ import { readExplicitSourceCompilerTarget } from '../core/build-graph/generated/
 import { createNativeSemanticContext } from '../core/typescript-semantic/native-semantic-factory';
 import { resolveModuleWithOrigin } from '../core/typescript-semantic/resolution-origin';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createFixturePathResolver } from './helpers/path';
 
 async function createFixture(files: Record<string, unknown>) {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-inherits-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory('limina-inherits-');
   const fixturePath = createFixturePathResolver(rootDirectory);
   for (const [file, content] of Object.entries(files)) {
     await mkdir(path.dirname(fixturePath(file)), { recursive: true });

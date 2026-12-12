@@ -4,33 +4,22 @@ import {
   freezeOwnedNativeData,
   isPublishedNativeData,
 } from '../../domain/analysis/native-evidence-freeze';
-import { hasDeclarationReceipt } from './declaration-schema';
+import { INPUT_KINDS } from './contracts';
+import {
+  hasDeclarationReceipt,
+  RESOLUTION_ORIGIN_ROUTES,
+} from './declaration-schema';
 import { isSharedValidatedDependency } from './dependency-schema';
-import { parseImmutableFast } from './immutable-schema';
+import { isStringArray, parseImmutableFast } from './immutable-schema';
 import { nativeEvidenceSchema } from './native-evidence-schema';
 import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { isRecordTableData } from './record-table';
 import type { SnapshotRecordGroups } from './snapshot-shards';
+import { VUE_QUERY_KINDS } from './vue-contracts';
 import { VUE_ANALYSIS_ADAPTER } from './vue-identity';
 import { isQualifiedVueModuleResult } from './vue-module-result';
 
-const INPUT_KINDS = new Set([
-  'config-mtime',
-  'affecting-mtime',
-  'content',
-  'file',
-  'directory',
-  'directories',
-  'entries',
-  'realpath',
-  'binding',
-  'manifest',
-  'type-packages',
-  'directory-identity',
-  'tree',
-  'bytes',
-  'missing-child',
-]);
+const INPUT_KIND_SET = new Set<string>(INPUT_KINDS);
 const RESOLUTION_CHANNELS = new Set([
   'module',
   'jsx-runtime',
@@ -39,26 +28,8 @@ const RESOLUTION_CHANNELS = new Set([
   'triple-slash-path',
   'triple-slash-types',
 ]);
-const RESOLUTION_ORIGIN_ROUTES = new Set([
-  'local',
-  'package',
-  'type-root',
-  'incomplete',
-]);
 const ADMISSIONS = new Set(['admitted', 'excluded', 'unresolved']);
-const VUE_QUERY_KINDS = new Set([
-  'request-inventory',
-  'compiler-source',
-  'preparation',
-  'runtime-preparation',
-  'runtime-source-syntax',
-  'runtime-resolution',
-  'resolution',
-  'evidence',
-  'dependency-observation',
-  'support-inputs',
-  'type-environment-entries',
-]);
+const VUE_QUERY_KIND_SET = new Set<string>(VUE_QUERY_KINDS);
 const COVERAGE_STATES = new Set([
   'uncovered',
   'unavailable',
@@ -83,14 +54,6 @@ const RAW_RESULT_KNOWN_KEYS = new Set([
 
 export function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
-}
-
-function isStringArray(value: unknown): value is string[] {
-  if (!Array.isArray(value)) return false;
-  for (const item of value) {
-    if (typeof item !== 'string') return false;
-  }
-  return true;
 }
 
 function isJsonValue(value: unknown): boolean {
@@ -164,7 +127,7 @@ function isValidInputRecord(value: unknown): boolean {
     Object.keys(value).length === expectedKeys &&
     typeof value.path === 'string' &&
     typeof value.kind === 'string' &&
-    INPUT_KINDS.has(value.kind) &&
+    INPUT_KIND_SET.has(value.kind) &&
     typeof value.version === 'string'
   );
 }
@@ -577,7 +540,7 @@ function isValidVueContextRecord(
       !isPlainRecord(query) ||
       Object.keys(query).length !== 2 ||
       typeof query.kind !== 'string' ||
-      !VUE_QUERY_KINDS.has(query.kind)
+      !VUE_QUERY_KIND_SET.has(query.kind)
     )
       return false;
   }
@@ -1156,54 +1119,15 @@ function parseGroupWithFastPath(
   if (!isPlainRecord(group)) return undefined;
   const entries = Object.entries(group);
   if (entries.length === 0) return {};
-  let parsed: Record<string, unknown> | undefined;
-  for (let index = 0; index < entries.length; index += 1) {
-    const [key, item] = entries[index]!;
-    if (isValid(item)) {
-      if (parsed !== undefined) {
-        if (Object.hasOwn(Object.prototype, key)) {
-          Object.defineProperty(parsed, key, {
-            value: item,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        } else {
-          parsed[key] = item;
-        }
-      }
-      continue;
-    }
-    const result = schema.safeParse(item);
+  let hasChanges = false;
+  for (const entry of entries) {
+    if (isValid(entry[1])) continue;
+    const result = schema.safeParse(entry[1]);
     if (!result.success) return undefined;
-    if (parsed === undefined) {
-      parsed = {};
-      for (let prior = 0; prior < index; prior += 1) {
-        const [priorKey, priorItem] = entries[prior]!;
-        if (Object.hasOwn(Object.prototype, priorKey)) {
-          Object.defineProperty(parsed, priorKey, {
-            value: priorItem,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        } else {
-          parsed[priorKey] = priorItem;
-        }
-      }
-    }
-    if (Object.hasOwn(Object.prototype, key)) {
-      Object.defineProperty(parsed, key, {
-        value: result.data,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    } else {
-      parsed[key] = result.data;
-    }
+    entry[1] = result.data;
+    hasChanges = true;
   }
-  return parsed ?? group;
+  return hasChanges ? Object.fromEntries(entries) : group;
 }
 
 export function tryFastParseStoredSnapshotRecords(

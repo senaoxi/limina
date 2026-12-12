@@ -2,17 +2,8 @@ import type { GraphConfig, ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { parseProject } from '#core/import-graph/context';
 import { normalizeAbsolutePath } from '#utils/path';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
@@ -33,17 +24,24 @@ import * as runtimeGovernance from '../graph-check/runtime-dependency-governance
 import { GraphLogger } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
+import {
+  addFixtureEntryConfigs,
+  solutionConfig,
+} from './helpers/fixture-config';
+import {
+  createTemporaryDirectory,
+  stringifyConfig,
+  writeFiles,
+} from './helpers/fixture-files';
+import { createFixtureToolchain } from './helpers/fixture-toolchain';
 import { prepareAndMaterializeGeneratedTsconfigGraph as prepareGeneratedTsconfigGraph } from './helpers/generated-graph';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createFixturePathResolver } from './helpers/path';
+import { stripAnsi } from './helpers/terminal';
 
 const requireFromTest = createRequire(import.meta.url);
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
+const { linkVueToolchain } = createFixtureToolchain(requireFromTest);
 const defaultCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] =
   {
     tsc: {
@@ -56,66 +54,6 @@ const vueCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] = {
   },
 };
 const PACKAGES_WORKSPACE_YAML = '\npackages:\n  - packages/*\n';
-
-function stripAnsi(value: string): string {
-  return value.replaceAll(ANSI_PATTERN, '');
-}
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-function isFixtureSourceLeafConfig(relativePath: string): boolean {
-  const fileName = path.posix.basename(relativePath);
-
-  return (
-    /^tsconfig(?:\..+)?\.json$/u.test(fileName) &&
-    fileName !== 'tsconfig.json' &&
-    !/\.dts\.json$/u.test(fileName) &&
-    !/\.build\.json$/u.test(fileName) &&
-    !/\.base\.json$/u.test(fileName) &&
-    !/\.check\.json$/u.test(fileName)
-  );
-}
-
-function addFixtureEntryConfigs(
-  files: Record<string, string>,
-): Record<string, string> {
-  const output = { ...files };
-  const referencesByDirectory = new Map<string, string[]>();
-
-  for (const relativePath of Object.keys(files)) {
-    if (!isFixtureSourceLeafConfig(relativePath)) {
-      continue;
-    }
-
-    const directory = path.posix.dirname(relativePath);
-    const references = referencesByDirectory.get(directory) ?? [];
-
-    references.push(`./${path.posix.basename(relativePath)}`);
-    referencesByDirectory.set(directory, references);
-  }
-
-  for (const [directory, references] of referencesByDirectory) {
-    const entryPath =
-      directory === '.'
-        ? 'tsconfig.json'
-        : path.posix.join(directory, 'tsconfig.json');
-
-    if (Object.hasOwn(output, entryPath)) {
-      continue;
-    }
-
-    output[entryPath] = solutionConfig(
-      references.sort(
-        (left, right) => Number(left > right) - Number(left < right),
-      ),
-    );
-  }
-
-  return output;
-}
 
 interface GraphFixture {
   cleanup: () => Promise<void>;
@@ -131,10 +69,7 @@ async function createFixture(
     ResolvedLiminaConfig['scope']
   >['checkers'] = defaultCheckers,
 ): Promise<GraphFixture> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-graph-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory('limina-graph-');
   const fixtureFiles = addFixtureEntryConfigs({
     'package.json': stringifyConfig({
       name: 'root',
@@ -144,25 +79,11 @@ async function createFixture(
     ...files,
   });
 
-  for (const [relativePath, text] of Object.entries(fixtureFiles)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
-  const vueTscPackagePath = requireFromTest.resolve('vue-tsc/package.json');
-  const nodeModulesDirectory = path.join(rootDirectory, 'node_modules');
-  await mkdir(nodeModulesDirectory, { recursive: true });
-  await symlink(
-    path.dirname(vueTscPackagePath),
-    path.join(nodeModulesDirectory, 'vue-tsc'),
-    'junction',
-  );
+  await writeFiles(rootDirectory, fixtureFiles);
+  await linkVueToolchain(rootDirectory);
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
@@ -238,17 +159,6 @@ function linkInternalPackage(rootDirectory: string): Promise<void> {
     'packages/internal',
     '@example/internal',
   );
-}
-
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
-
-function solutionConfig(references: string[]): string {
-  return stringifyConfig({
-    files: [],
-    references: references.map((reference) => ({ path: reference })),
-  });
 }
 
 const buildCompilerOptions = {

@@ -23,19 +23,17 @@ function metricKey(measurement: AnalysisMetricMeasurement): string {
   ]);
 }
 
-function addMetricValue(
-  current: number | undefined,
-  next: number | undefined,
-  defaultIncrement: number,
+export function metricCount(
+  snapshot: readonly AnalysisMetricAggregate[],
+  name: AnalysisMetricAggregate['name'],
+  kind?: string,
 ): number {
-  return (current ?? 0) + (next ?? defaultIncrement);
-}
-
-function readAggregateValue(
-  current: AnalysisMetricAggregate | undefined,
-  select: (aggregate: AnalysisMetricAggregate) => number,
-): number | undefined {
-  return current === undefined ? undefined : select(current);
+  return snapshot
+    .filter(
+      (metric) =>
+        metric.name === name && (kind === undefined || metric.kind === kind),
+    )
+    .reduce((total, metric) => total + metric.count, 0);
 }
 
 function aggregateMeasurement(
@@ -43,29 +41,14 @@ function aggregateMeasurement(
   measurement: AnalysisMetricMeasurement,
 ): AnalysisMetricAggregate {
   return {
-    count: addMetricValue(
-      readAggregateValue(current, (aggregate) => aggregate.count),
-      measurement.count,
-      1,
-    ),
-    durationMs: addMetricValue(
-      readAggregateValue(current, (aggregate) => aggregate.durationMs),
-      measurement.durationMs,
-      0,
-    ),
-    estimatedBytes: addMetricValue(
-      readAggregateValue(current, (aggregate) => aggregate.estimatedBytes),
-      measurement.estimatedBytes,
-      0,
-    ),
+    count: (current?.count ?? 0) + (measurement.count ?? 1),
+    durationMs: (current?.durationMs ?? 0) + (measurement.durationMs ?? 0),
+    estimatedBytes:
+      (current?.estimatedBytes ?? 0) + (measurement.estimatedBytes ?? 0),
     kind: measurement.kind,
     name: measurement.name,
     provider: measurement.provider,
-    reports: addMetricValue(
-      readAggregateValue(current, (aggregate) => aggregate.reports),
-      measurement.reports,
-      1,
-    ),
+    reports: (current?.reports ?? 0) + (measurement.reports ?? 1),
   };
 }
 

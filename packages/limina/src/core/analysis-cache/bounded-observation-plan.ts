@@ -11,7 +11,6 @@ import {
 import { NativeProgramFrontier } from '../typescript-semantic/native-program-frontier';
 import { readAnalysisRecord } from './analysis-record-origin';
 import { hasValidBoundedContext } from './bounded-context-validity';
-import { isCompleteImporter } from './context-capture';
 import { hasCurrentTypeEnvironment } from './context-environment';
 import { hasCurrentStagedOutput } from './context-shape';
 import type {
@@ -22,6 +21,7 @@ import type {
 } from './contracts';
 import { type EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { nativeContextId } from './identity';
+import { isCompleteImporter } from './importer-facts';
 import type { NativeAnalysisCache } from './native-cache';
 import {
   hasSameCoverageSemantics,

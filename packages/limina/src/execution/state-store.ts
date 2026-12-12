@@ -67,10 +67,6 @@ export class ExecutionStateStore {
     }
   }
 
-  get runState(): RunLifecycleState {
-    return this.#runState;
-  }
-
   get(taskId: TaskId): TaskLifecycleState {
     const state = this.#states.get(taskId);
 

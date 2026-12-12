@@ -5,6 +5,7 @@ import {
   ANALYSIS_ADAPTER,
   ANALYSIS_SCHEMA,
   type AnalysisSnapshot,
+  INPUT_KINDS,
 } from './contracts';
 import {
   hasDeclarationReceipt,
@@ -123,23 +124,7 @@ const rawResult = z
 const coverage = z.enum(['complete', 'unknown']);
 const inputsRecord = z.object({
   path: text,
-  kind: z.enum([
-    'config-mtime',
-    'affecting-mtime',
-    'content',
-    'file',
-    'directory',
-    'directories',
-    'entries',
-    'realpath',
-    'binding',
-    'manifest',
-    'type-packages',
-    'directory-identity',
-    'tree',
-    'bytes',
-    'missing-child',
-  ]),
+  kind: z.enum(INPUT_KINDS),
   version: text,
   contentStamp: text.optional(),
   textVersions: z

@@ -147,27 +147,9 @@ export type CheckerPackageResolver = (options: {
   projectRootDir: string;
 }) => string | undefined;
 
-export interface VueLanguageCore {
-  createParsedCommandLine: (
-    tsModule: typeof ts,
-    host: typeof ts.sys,
-    configFileName: string,
-  ) => {
-    errors?: readonly ts.Diagnostic[];
-    vueOptions?: unknown;
-  };
-  getAllExtensions: (vueOptions: unknown) => string[];
-}
-
 export type CheckerBuildEngine =
   | 'tsc'
   | 'tsgo'
   | 'vue-tsc'
   | 'typecheck-only'
-  | 'unknown';
-
-export type CheckerCapabilityFamily =
-  | 'typescript-native'
-  | 'vue'
-  | 'svelte'
   | 'unknown';

@@ -18,22 +18,25 @@ export interface InputDependency {
   expectedVersion: string;
 }
 
-export type InputKind =
-  | 'config-mtime'
-  | 'affecting-mtime'
-  | 'content'
-  | 'file'
-  | 'directory'
-  | 'directories'
-  | 'entries'
-  | 'realpath'
-  | 'binding'
-  | 'manifest'
-  | 'type-packages'
-  | 'directory-identity'
-  | 'tree'
-  | 'bytes'
-  | 'missing-child';
+// Shard v6 stores the index of each input kind.
+export const INPUT_KINDS = [
+  'config-mtime',
+  'affecting-mtime',
+  'content',
+  'file',
+  'directory',
+  'directories',
+  'entries',
+  'realpath',
+  'binding',
+  'manifest',
+  'type-packages',
+  'directory-identity',
+  'tree',
+  'bytes',
+  'missing-child',
+] as const;
+export type InputKind = (typeof INPUT_KINDS)[number];
 
 export interface AnalysisInput {
   path: string;

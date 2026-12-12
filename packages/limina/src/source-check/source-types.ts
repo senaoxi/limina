@@ -43,7 +43,7 @@ export interface PackageImportValidationOptions {
 
 export interface ValidatedPackageImport extends PackageImportValidationOptions {
   match: PackageImportMatch;
-  packageScope: NearestPackageInfo | null;
+  packageScope: NearestPackageInfo;
   resolvedFilePath: string;
 }
 

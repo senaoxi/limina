@@ -3,6 +3,7 @@ import { freezeTaskIdentity, taskCatalog } from './experiment.ts';
 import { contentIdentity } from './identity.ts';
 import { createModelProfile } from './model-profile.ts';
 import { type BankRevision, createTaskBank } from './task-bank.ts';
+import { fixedInputs, offlineInstallPlan } from './task.test-helper.ts';
 import type { TaskSpec } from './task.ts';
 
 export function campaignFixture(revision: BankRevision = 'v2') {
@@ -25,14 +26,7 @@ export function campaignFixture(revision: BankRevision = 'v2') {
         },
       ],
     },
-    installPlan: {
-      toolchainDigest: fixed,
-      manager: 'pnpm',
-      managerVersion: '12.10.1',
-      offline: true,
-      ignoreScripts: true,
-      setupSteps: [],
-    },
+    installPlan: offlineInstallPlan(fixed),
     gradingContract: {
       graderDigest: contentIdentity({ grader: t.id }),
       requiredAssertions: ['semantic'],
@@ -70,13 +64,7 @@ export function campaignFixture(revision: BankRevision = 'v2') {
     suiteAdmissionId: fixed,
     budgetAnchorId: fixed,
     profiles,
-    common: {
-      preparedInputsDigest: fixed,
-      runnerDigest: fixed,
-      toolchainDigest: fixed,
-      contextDigest: fixed,
-      imageDigest: fixed,
-    },
+    common: fixedInputs(fixed),
     skillDigest: fixed,
     comparability: 'strict',
   });

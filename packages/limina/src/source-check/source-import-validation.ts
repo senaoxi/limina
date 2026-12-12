@@ -56,14 +56,12 @@ function processCollectedImport(options: {
   }
   addImportRecordProblems({
     config: base.config,
-    filePath,
     importAuthorityAllowRules: base.importAuthorityAllowRules,
     importRecord,
     owner,
     packages: base.packages,
     pathIndex: base.pathIndex,
     findings: base.findings,
-    project,
     resolvedFilePath:
       'resolvedFilePath' in collected ? collected.resolvedFilePath : null,
     rootPackage: base.rootPackage,

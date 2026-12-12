@@ -3,16 +3,8 @@ import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import { readAstroTestToolchain } from '@limina/gates/test-support/astro-toolchain';
 import { existsSync, readFileSync } from 'node:fs';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
@@ -37,6 +29,12 @@ import {
 } from '../proof/findings';
 import { isRunProofCheckImpl } from '../proof/runner';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
+import {
+  createTemporaryDirectory,
+  stringifyConfig,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import { prepareAndMaterializeGeneratedTsconfigGraph } from './helpers/generated-graph';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import {
@@ -68,15 +66,6 @@ function resolveInstalledPackageRoot(
     }
     directory = parent;
   }
-}
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
 }
 
 const BASE_COMPILER_OPTIONS = {
@@ -298,15 +287,10 @@ interface ProofFixture {
 async function createFixture(
   files: Record<string, string>,
 ): Promise<ProofFixture> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-proof-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory('limina-proof-');
   const fixtureFiles = createFixtureFiles(files);
 
-  for (const [relativePath, text] of Object.entries(fixtureFiles)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
+  await writeFiles(rootDirectory, fixtureFiles);
   await Promise.all(
     getSvelteFixtureRoots(files, rootDirectory).map(
       linkSvelteSemanticToolchain,
@@ -321,12 +305,7 @@ async function createFixture(
   );
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
@@ -910,10 +889,9 @@ describe('runProofCheck dts config semantics', () => {
           violation: 'solution-kind-mismatch',
         });
 
-        const temporaryDirectory = await mkdtemp(
-          path.join(tmpdir(), 'limina-proof-missing-deps-'),
+        const missingDependencyRoot = await createTemporaryDirectory(
+          'limina-proof-missing-deps-',
         );
-        const missingDependencyRoot = await realpath(temporaryDirectory);
         try {
           const missingTarget = cloneFrameworkProofGraph(graph);
           missingTarget.governedSources
@@ -2731,10 +2709,9 @@ describe('runProofCheck dts config semantics', () => {
     await withFixture(
       createPassingFiles({ '.gitignore': '**/*.ts\n' }),
       async (fixture) => {
-        const temporaryDirectory = await mkdtemp(
-          path.join(tmpdir(), 'limina-proof-external-'),
+        const externalRoot = await createTemporaryDirectory(
+          'limina-proof-external-',
         );
-        const externalRoot = await realpath(temporaryDirectory);
         try {
           const externalSourcePath = path.join(externalRoot, 'src/index.ts');
           const externalDotDirectorySourcePath = path.join(

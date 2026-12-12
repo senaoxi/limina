@@ -84,9 +84,3 @@ export function resolveAstroSemanticAdapter(
     reason: `Unsupported Astro semantic toolchain: ${formatAstroSemanticVersionTuple(tuple)}.`,
   };
 }
-
-export function isSupportedAstroSemanticVersionTuple(
-  tuple: AstroSemanticVersionTuple,
-): boolean {
-  return resolveAstroSemanticAdapter(tuple).kind === 'supported';
-}

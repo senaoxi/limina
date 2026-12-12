@@ -228,10 +228,6 @@ export class TypeScriptInclusionLedger {
     );
   }
 
-  addResolvedLibrary(fileName: string): void {
-    this.#addTransitiveFile(fileName, 'lib-environment');
-  }
-
   addTypeReference(fileName: string): void {
     this.#addTransitiveFile(fileName, 'type-reference');
   }

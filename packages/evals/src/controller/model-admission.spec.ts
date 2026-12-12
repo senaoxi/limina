@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { chmod, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
 import { campaignFixture } from '../core/campaign.test-helper.ts';
+import { canonicalTestDirectory } from '../core/directory.test-helper.ts';
 import { createModelProfile } from '../core/model-profile.ts';
 import { sha256 } from '../core/snapshot.ts';
 import {
@@ -13,9 +13,7 @@ import {
 } from '../runner/local-codex.ts';
 
 test('profile overrides reach native invocation and paginated account discovery without fallback', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-model-discovery-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-model-discovery-');
   const executable = path.join(root, 'codex');
   const helper = 'synthetic helper identity';
   const source = `#!${process.execPath}\nif(process.argv.includes('--version')){console.log('codex-cli 0.166.0');process.exit(0)}\nconst rl=require('node:readline').createInterface({input:process.stdin});rl.on('line',l=>{const q=JSON.parse(l);if(!q.id)return;let result={};switch(q.method){case 'account/read':result={account:{type:'chatgpt',planType:'pro'}};break;case 'account/rateLimits/read':result={ordinaryUsageAllowed:true,rateLimits:{credits:{balance:'0',hasCredits:false,unlimited:false},spendControlReached:false}};break;case 'model/list':result=q.params.cursor?{data:[{model:'model-two',supportedReasoningEfforts:[{reasoningEffort:'high'}]}],nextCursor:null}:{data:[{model:'model-one',supportedReasoningEfforts:[{reasoningEffort:'low'}]}],nextCursor:'page2'};break;case 'skills/list':result={data:[{errors:[],skills:[]}]};break;}console.log(JSON.stringify({id:q.id,result}))});\n`;

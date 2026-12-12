@@ -30,27 +30,10 @@ const CHECKER_OPTIONS = new Set([
   'watch',
   'verbose',
 ]);
-const BUILD_OPTIONS = new Set([
-  '--',
-  'config',
-  'configLoader',
-  'mode',
-  'preset',
-  'raw',
-  'verbose',
-  'w',
-  'watch',
-]);
-
-function getUnknownOption(
-  flags: object,
-  known: ReadonlySet<string>,
-): string | undefined {
-  return Object.keys(flags).find((option) => !known.has(option));
-}
+const BUILD_OPTIONS = new Set([...CHECKER_OPTIONS, 'raw']);
 
 function rejectUnknownOptions(flags: object, known: ReadonlySet<string>): void {
-  const unknown = getUnknownOption(flags, known);
+  const unknown = Object.keys(flags).find((option) => !known.has(option));
   if (unknown === undefined) return;
   throw new Error(`Unknown option: --${unknown}.`);
 }
@@ -67,10 +50,6 @@ export function getCheckerWatchFlag(flags: CheckerFlags): boolean | undefined {
   return flags.watch === undefined ? flags.w : flags.watch;
 }
 
-export function getBuildWatchFlag(flags: BuildFlags): boolean | undefined {
-  return flags.watch === undefined ? flags.w : flags.watch;
-}
-
 const CONFIG_LOADERS = new Set<string>(['native', 'tsx']);
 const PACKAGE_TOOLS = new Set<string>(['all', 'publint', 'attw', 'boundary']);
 const BUILD_PRESETS = new Set<string>(['tsc', 'vue-tsc', 'tsgo']);
@@ -81,25 +60,23 @@ function hasOptionalValue(value: string | undefined): value is string {
   return value !== undefined && value.length > 0;
 }
 
-function parseOptionalEnum<T extends string>(options: {
-  allowed: ReadonlySet<string>;
-  error: (value: string) => Error;
-  value: string | undefined;
-}): T | undefined {
-  if (!hasOptionalValue(options.value)) return undefined;
-  if (options.allowed.has(options.value)) return options.value as T;
-  throw options.error(options.value);
+function parseOptionalEnum<T extends string>(
+  value: string | undefined,
+  allowed: ReadonlySet<string>,
+  label: string,
+): T | undefined {
+  if (!hasOptionalValue(value)) return undefined;
+  if (allowed.has(value)) return value as T;
+  throw new Error(
+    `${label} "${value}". Expected one of: ${[...allowed].join(', ')}.`,
+  );
 }
 
-function toRepeatedValues(value: string | string[]): string[] {
-  return Array.isArray(value) ? value : [value];
-}
-
-function normalizeRepeatedValue(
+export function parseRepeatedStrings(
   value: string | string[] | undefined,
 ): string[] | undefined {
   if (value === undefined) return undefined;
-  const values = toRepeatedValues(value)
+  const values = (Array.isArray(value) ? value : [value])
     .map((item) => item.trim())
     .filter(Boolean);
   return values.length === 0 ? undefined : values;
@@ -108,66 +85,42 @@ function normalizeRepeatedValue(
 export function parseConfigLoader(
   value: string | undefined,
 ): LiminaConfigLoader | undefined {
-  return parseOptionalEnum<LiminaConfigLoader>({
-    allowed: CONFIG_LOADERS,
-    error: (loader) =>
-      new Error(
-        `Unsupported Limina config loader "${loader}". Expected one of: native, tsx.`,
-      ),
+  return parseOptionalEnum(
     value,
-  });
+    CONFIG_LOADERS,
+    'Unsupported Limina config loader',
+  );
 }
 
 export function parsePackageTool(
   value: string | undefined,
 ): PackageCheckToolSelection | undefined {
-  return parseOptionalEnum<PackageCheckToolSelection>({
-    allowed: PACKAGE_TOOLS,
-    error: (tool) =>
-      new Error(
-        `Invalid package check --tool "${tool}". Expected one of: all, publint, attw, boundary.`,
-      ),
+  return parseOptionalEnum(
     value,
-  });
+    PACKAGE_TOOLS,
+    'Invalid package check --tool',
+  );
 }
 
 export function parseBuildPreset(
   value: string | undefined,
   commandLabel = 'checker build',
 ): BuildCheckerPreset | undefined {
-  return parseOptionalEnum<BuildCheckerPreset>({
-    allowed: BUILD_PRESETS,
-    error: (preset) =>
-      new Error(
-        `Invalid ${commandLabel} --preset "${preset}". Expected one of: tsc, vue-tsc, tsgo.`,
-      ),
+  return parseOptionalEnum(
     value,
-  });
+    BUILD_PRESETS,
+    `Invalid ${commandLabel} --preset`,
+  );
 }
 
 export function parsePackageAttwProfile(
   value: string | undefined,
 ): PackageAttwProfile | undefined {
-  return parseOptionalEnum<PackageAttwProfile>({
-    allowed: ATTW_PROFILES,
-    error: (profile) =>
-      new Error(
-        `Invalid package check --attw-profile "${profile}". Expected one of: strict, node16, esm-only.`,
-      ),
+  return parseOptionalEnum(
     value,
-  });
-}
-
-export function parsePackageNames(
-  value: string | string[] | undefined,
-): string[] | undefined {
-  return normalizeRepeatedValue(value);
-}
-
-export function parseRepeatedStrings(
-  value: string | string[] | undefined,
-): string[] | undefined {
-  return normalizeRepeatedValue(value);
+    ATTW_PROFILES,
+    'Invalid package check --attw-profile',
+  );
 }
 
 export function createSourceIssueReportOptions(
@@ -177,7 +130,7 @@ export function createSourceIssueReportOptions(
   return {
     command,
     files: parseRepeatedStrings(flags.file),
-    packageNames: parsePackageNames(flags.package),
+    packageNames: parseRepeatedStrings(flags.package),
     rules: parseRepeatedStrings(flags.rule),
     scopes: parseRepeatedStrings(flags.scope),
     verbose: flags.verbose,
@@ -187,12 +140,5 @@ export function createSourceIssueReportOptions(
 export function parseDependencyGraphView(
   value: string | undefined,
 ): DependencyGraphView | undefined {
-  return parseOptionalEnum<DependencyGraphView>({
-    allowed: GRAPH_VIEWS,
-    error: (view) =>
-      new Error(
-        `Invalid graph export --view "${view}". Expected one of: all, artifact, source.`,
-      ),
-    value,
-  });
+  return parseOptionalEnum(value, GRAPH_VIEWS, 'Invalid graph export --view');
 }

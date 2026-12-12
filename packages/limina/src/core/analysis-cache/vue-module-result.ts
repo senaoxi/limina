@@ -2,7 +2,11 @@ import { isPlainRecord } from '#utils/values';
 import type ts from 'typescript';
 import { z } from 'zod';
 import { decodeData, encodeData } from './data-codec';
-import { resolutionOriginSchema } from './declaration-schema';
+import {
+  RESOLUTION_ORIGIN_ROUTES,
+  resolutionOriginSchema,
+} from './declaration-schema';
+import { isStringArray } from './immutable-schema';
 import { isRecordTableData } from './record-table';
 import type { VueModuleRecord } from './vue-contracts';
 
@@ -10,13 +14,6 @@ type LiteralResolver = NonNullable<
   ts.LanguageServiceHost['resolveModuleNameLiterals']
 >;
 export type ModuleResult = ReturnType<LiteralResolver>[number];
-
-const RESOLUTION_ORIGIN_ROUTES = new Set([
-  'local',
-  'package',
-  'type-root',
-  'incomplete',
-]);
 
 function isValidResolutionOrigin(value: unknown): boolean {
   return (
@@ -39,14 +36,6 @@ function isValidPackageId(value: unknown): boolean {
     (value.peerDependencies === undefined ||
       typeof value.peerDependencies === 'string')
   );
-}
-
-function isStringArray(value: unknown): value is string[] {
-  if (!Array.isArray(value)) return false;
-  for (const item of value) {
-    if (typeof item !== 'string') return false;
-  }
-  return true;
 }
 
 function isValidResolvedModule(value: unknown): boolean {

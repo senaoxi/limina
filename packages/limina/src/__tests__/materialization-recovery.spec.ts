@@ -2,14 +2,11 @@ import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import {
   access,
   mkdir,
-  mkdtemp,
   readFile,
-  realpath,
   rm,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
@@ -38,6 +35,7 @@ import {
   acquireCrossProcessWriteLease,
   CrossProcessLeaseTimeoutError,
 } from '../utils/mutation/cross-process-lease';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 
 const execFileAsync = promisify(execFile);
 const TSX_EVAL_ARGUMENTS = [
@@ -255,10 +253,9 @@ async function createArtifactSetPlan(
 }
 
 async function createFixture() {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-materialization-recovery-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-materialization-recovery-',
   );
-  const rootDirectory = await realpath(temporaryDirectory);
   cleanupPaths.add(rootDirectory);
   await writeFile(
     path.join(rootDirectory, 'package.json'),

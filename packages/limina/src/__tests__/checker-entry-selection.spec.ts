@@ -1,10 +1,10 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { glob } from 'tinyglobby';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveCheckerEntrySelection } from '../core/checkers/entry-selection';
+import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { toPortablePath } from './helpers/path';
 
@@ -22,10 +22,9 @@ async function createFixture(): Promise<{
   config: ResolvedLiminaConfig;
   rootDir: string;
 }> {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-entry-selection-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-entry-selection-',
   );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
   roots.add(rootDirectory);
   const files = [
     'packages/a/tsconfig.json',
@@ -36,9 +35,7 @@ async function createFixture(): Promise<{
   ];
 
   for (const relativePath of files) {
-    const filePath = path.join(rootDirectory, relativePath);
-    await mkdir(path.dirname(filePath), { recursive: true });
-    await writeFile(filePath, '{}\n');
+    await writeText(path.join(rootDirectory, relativePath), '{}\n');
   }
 
   return {
@@ -207,10 +204,9 @@ describe('checker entry selection across activated islands', () => {
 
   it('matches external activated-island candidates in config-root coordinates', async () => {
     const fixture = await createFixture();
-    const externalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-entry-external-'),
+    const externalRoot = await createTemporaryDirectory(
+      'limina-entry-external-',
     );
-    const externalRoot = await realpath(externalRootTemporaryPath);
     roots.add(externalRoot);
     const externalConfigPath = path.join(externalRoot, 'tsconfig.json');
     await writeFile(externalConfigPath, '{}\n');

@@ -7,234 +7,93 @@ import {
   getIssueSeverityRank,
 } from './location';
 
-const NO_PACKAGE = Symbol('no-package');
-type PackageBucketKey = string | typeof NO_PACKAGE;
-
-interface PackageBucket {
+interface PackageCursor {
   issues: LiminaCheckIssue[];
-  key: PackageBucketKey;
-  representative: LiminaCheckIssue;
+  index: number;
 }
 
-interface RootCauseBucket {
+interface RootCauseCursor {
   key: string;
-  packageBuckets: PackageBucket[];
+  packages: PackageCursor[];
+  nextPackage: number;
   representative: LiminaCheckIssue;
   severity: LiminaCheckIssueSeverity | undefined;
 }
 
-interface PackageBucketCursor {
-  bucket: PackageBucket;
-  issueIndex: number;
-}
-
-interface RootCauseBucketCursor {
-  bucket: RootCauseBucket;
-  nextPackageIndex: number;
-  packages: PackageBucketCursor[];
-}
-
-function getPackageBucketRank(key: PackageBucketKey): number {
-  return key === NO_PACKAGE ? 0 : 1;
-}
-
-function comparePackageBucketKeys(
-  left: PackageBucketKey,
-  right: PackageBucketKey,
+function comparePackageNames(
+  left: string | undefined,
+  right: string | undefined,
 ): number {
-  const rankDifference =
-    getPackageBucketRank(left) - getPackageBucketRank(right);
-  if (rankDifference !== 0) return rankDifference;
-  return typeof left === 'string' ? compareCodeUnits(left, right as string) : 0;
+  if (left === right) return 0;
+  if (left === undefined) return -1;
+  return right === undefined ? 1 : compareCodeUnits(left, right);
 }
 
-function firstNonZero(comparisons: readonly number[]): number {
-  return comparisons.find((value) => value !== 0) ?? 0;
-}
-
-function comparePackageBuckets(
-  left: PackageBucket,
-  right: PackageBucket,
-): number {
-  return firstNonZero([
-    comparePackageBucketKeys(left.key, right.key),
-    compareCanonicalIssues(left.representative, right.representative),
-  ]);
-}
-
-function createPackageBucket(
-  key: PackageBucketKey,
-  issues: readonly LiminaCheckIssue[],
-): PackageBucket {
-  const sortedIssues = [...issues].sort(compareCanonicalIssues);
-  return {
-    issues: sortedIssues,
-    key,
-    representative: sortedIssues[0]!,
-  };
-}
-
-function getPackageBucketKey(issue: LiminaCheckIssue): PackageBucketKey {
-  return issue.packageName === undefined ? NO_PACKAGE : issue.packageName;
-}
-
-function getOrCreateIssueGroup<K>(
-  groups: Map<K, LiminaCheckIssue[]>,
-  key: K,
-): LiminaCheckIssue[] {
-  const existing = groups.get(key);
-  if (existing !== undefined) return existing;
-  const created: LiminaCheckIssue[] = [];
-  groups.set(key, created);
-  return created;
-}
-
-function groupByPackage(
-  issues: readonly LiminaCheckIssue[],
-): Map<PackageBucketKey, LiminaCheckIssue[]> {
-  const groups = new Map<PackageBucketKey, LiminaCheckIssue[]>();
-  for (const issue of issues) {
-    getOrCreateIssueGroup(groups, getPackageBucketKey(issue)).push(issue);
-  }
-  return groups;
-}
-
-function createPackageBuckets(
-  issues: readonly LiminaCheckIssue[],
-): PackageBucket[] {
-  return [...groupByPackage(issues)]
-    .map(([key, group]) => createPackageBucket(key, group))
-    .sort(comparePackageBuckets);
-}
-
-function groupByRootCause(
-  issues: readonly LiminaCheckIssue[],
-): Map<string, LiminaCheckIssue[]> {
-  const groups = new Map<string, LiminaCheckIssue[]>();
-  for (const issue of issues) {
-    const key = createRootCauseKey(issue);
-    getOrCreateIssueGroup(groups, key).push(issue);
-  }
-  return groups;
-}
-
-function createRootCauseBucket(
+function createRootCauseCursor(
   key: string,
   issues: readonly LiminaCheckIssue[],
-): RootCauseBucket {
-  const sortedIssues = [...issues].sort(compareCanonicalIssues);
+): RootCauseCursor {
+  const byPackage = Map.groupBy(issues, (issue) => issue.packageName);
+  const packages = [...byPackage]
+    .sort(([left], [right]) => comparePackageNames(left, right))
+    .map(([, group]) => ({
+      issues: group.sort(compareCanonicalIssues),
+      index: 0,
+    }));
   return {
     key,
-    packageBuckets: createPackageBuckets(issues),
-    representative: sortedIssues[0]!,
+    packages,
+    nextPackage: 0,
+    representative: [...issues].sort(compareCanonicalIssues)[0]!,
     severity: getHighestSeverity(issues),
   };
 }
 
-function compareRootCauseBuckets(
-  left: RootCauseBucket,
-  right: RootCauseBucket,
+function compareRootCauses(
+  left: RootCauseCursor,
+  right: RootCauseCursor,
 ): number {
-  return firstNonZero([
-    getIssueSeverityRank(right.severity) - getIssueSeverityRank(left.severity),
-    compareCanonicalIssues(left.representative, right.representative),
-    compareCodeUnits(left.key, right.key),
-  ]);
-}
-
-function createRootCauseBuckets(
-  issues: readonly LiminaCheckIssue[],
-): RootCauseBucket[] {
-  return [...groupByRootCause(issues)]
-    .map(([key, group]) => createRootCauseBucket(key, group))
-    .sort(compareRootCauseBuckets);
-}
-
-function createRootCauseCursor(bucket: RootCauseBucket): RootCauseBucketCursor {
-  return {
-    bucket,
-    nextPackageIndex: 0,
-    packages: bucket.packageBuckets.map((packageBucket) => ({
-      bucket: packageBucket,
-      issueIndex: 0,
-    })),
-  };
+  return (
+    getIssueSeverityRank(right.severity) -
+      getIssueSeverityRank(left.severity) ||
+    compareCanonicalIssues(left.representative, right.representative) ||
+    compareCodeUnits(left.key, right.key)
+  );
 }
 
 function takeNextRootCauseIssue(
-  cursor: RootCauseBucketCursor,
+  cursor: RootCauseCursor,
 ): LiminaCheckIssue | undefined {
-  const packageCount = cursor.packages.length;
-  for (let attempt = 0; attempt < packageCount; attempt += 1) {
-    const packageIndex = cursor.nextPackageIndex % packageCount;
-    const packageCursor = cursor.packages[packageIndex]!;
-    cursor.nextPackageIndex = (packageIndex + 1) % packageCount;
-    if (packageCursor.issueIndex >= packageCursor.bucket.issues.length) {
-      continue;
-    }
-    const issue = packageCursor.bucket.issues[packageCursor.issueIndex];
-    packageCursor.issueIndex += 1;
+  const count = cursor.packages.length;
+  for (let attempt = 0; attempt < count; attempt += 1) {
+    const current = cursor.packages[cursor.nextPackage]!;
+    cursor.nextPackage = (cursor.nextPackage + 1) % count;
+    if (current.index >= current.issues.length) continue;
+    const issue = current.issues[current.index];
+    current.index += 1;
     return issue;
   }
   return undefined;
-}
-
-function isSelectCursorIssue(options: {
-  cursor: RootCauseBucketCursor;
-  selected: LiminaCheckIssue[];
-  selectionLimit: number;
-}): boolean {
-  if (options.selected.length >= options.selectionLimit) return false;
-  const issue = takeNextRootCauseIssue(options.cursor);
-  if (issue === undefined) return false;
-  options.selected.push(issue);
-  return true;
-}
-
-function isSelectRound(options: {
-  cursors: readonly RootCauseBucketCursor[];
-  selected: LiminaCheckIssue[];
-  selectionLimit: number;
-}): boolean {
-  let isSelectedInRound = false;
-  for (const cursor of options.cursors) {
-    if (isSelectCursorIssue({ ...options, cursor })) {
-      isSelectedInRound = true;
-    }
-  }
-  return isSelectedInRound;
-}
-
-function getSelectionLimit(
-  issues: readonly LiminaCheckIssue[],
-  maxIssues: number | null,
-): number {
-  return maxIssues === null ? issues.length : maxIssues;
-}
-
-function isDisabledSelection(maxIssues: number | null): boolean {
-  return maxIssues !== null && maxIssues <= 0;
-}
-
-function collectSelectedIssues(options: {
-  cursors: readonly RootCauseBucketCursor[];
-  selectionLimit: number;
-}): LiminaCheckIssue[] {
-  const selected: LiminaCheckIssue[] = [];
-  while (selected.length < options.selectionLimit) {
-    const isChanged = isSelectRound({ ...options, selected });
-    if (!isChanged) break;
-  }
-  return selected;
 }
 
 export function selectInventoryIssues(
   issues: readonly LiminaCheckIssue[],
   maxIssues: number | null,
 ): LiminaCheckIssue[] {
-  if (isDisabledSelection(maxIssues)) return [];
-  return collectSelectedIssues({
-    cursors: createRootCauseBuckets(issues).map(createRootCauseCursor),
-    selectionLimit: getSelectionLimit(issues, maxIssues),
-  });
+  const limit = maxIssues ?? issues.length;
+  if (limit <= 0) return [];
+  const cursors = [...Map.groupBy(issues, createRootCauseKey)]
+    .map(([key, group]) => createRootCauseCursor(key, group))
+    .sort(compareRootCauses);
+  const selected: LiminaCheckIssue[] = [];
+  while (selected.length < limit) {
+    const before = selected.length;
+    for (const cursor of cursors) {
+      const issue = takeNextRootCauseIssue(cursor);
+      if (issue !== undefined) selected.push(issue);
+      if (selected.length >= limit) return selected;
+    }
+    if (selected.length === before) break;
+  }
+  return selected;
 }

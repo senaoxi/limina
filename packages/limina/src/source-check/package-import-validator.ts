@@ -1,26 +1,16 @@
-import type { ResolvedLiminaConfig } from '#config/runner';
-import type { ImportRecord } from '#core/import-graph/context';
-import {
-  getPackageRootSpecifier,
-  type PackageOwner,
-  type WorkspacePackage,
-} from '#core/workspace/actions';
+import { getPackageRootSpecifier } from '#core/workspace/actions';
 import {
   isBarePackageSpecifier,
   isRelativeSpecifier,
 } from '#utils/module-specifier';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import {
-  findPackageImportMatch,
-  type PackageImportMatch,
-} from '../core/packages/authority';
+import { findPackageImportMatch } from '../core/packages/authority';
 import { expandPackageImportTargets } from '../core/packages/import-targets';
 import type {
   NearestPackageInfo,
   ResolvedPackageTarget,
 } from '../core/packages/owners';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
-import type { SourceFinding } from './findings';
 import { addPackageImportAuthorizationProblem } from './import-authorization-finding';
 import { resolvePackageImportAuthorization } from './import-authorization-resolution';
 import {
@@ -34,52 +24,9 @@ import {
   addResolvedPackageWithoutNameProblem,
 } from './package-import-target-findings';
 import type {
-  CompiledImportAuthorityAllowRule,
   PackageImportValidationOptions,
   ValidatedPackageImport,
 } from './source-types';
-
-type PackageImportOptions = PackageImportValidationOptions;
-
-function getMatchedImport(options: PackageImportOptions): {
-  match: PackageImportMatch;
-  packageScope: NearestPackageInfo | null;
-} | null {
-  const packageScope = options.workspaceLookup.findNearestPackageScopeInfo(
-    options.importRecord.filePath,
-  );
-  const match = findPackageImportMatch(
-    packageScope ? packageScope.manifest.imports : undefined,
-    options.importRecord.specifier,
-  );
-  if (!match) {
-    addUnauthorizedPackageImportSpecifier({ ...options, packageScope });
-    return null;
-  }
-
-  return { match, packageScope };
-}
-
-function getResolvedImport(options: {
-  base: PackageImportOptions;
-  match: PackageImportMatch;
-  packageScope: NearestPackageInfo | null;
-}): ValidatedPackageImport | null {
-  if (!options.base.resolvedFilePath) {
-    addUnresolvedPackageImportSpecifier({
-      ...options.base,
-      packageScope: options.packageScope,
-    });
-    return null;
-  }
-
-  return {
-    ...options.base,
-    match: options.match,
-    packageScope: options.packageScope,
-    resolvedFilePath: options.base.resolvedFilePath,
-  };
-}
 
 function isResolvedInsidePackageScope(options: {
   packageScope: NearestPackageInfo;
@@ -96,23 +43,10 @@ function isResolvedInsidePackageScope(options: {
   return target?.packageJsonPath === options.packageScope.packageJsonPath;
 }
 
-function shouldTreatAsRelativeTarget(
-  match: ValidatedPackageImport['match'],
-): boolean {
-  return match.targetKind === 'relative';
-}
-
-function shouldTreatAsPackageTarget(
-  match: ValidatedPackageImport['match'],
-): boolean {
-  return ['package', 'mixed'].includes(match.targetKind);
-}
-
 function escapedRelativeTarget(
   context: ValidatedPackageImport,
 ): string | undefined {
   const scope = context.packageScope;
-  if (!scope) return undefined;
   const isInside = (file: string) =>
     isResolvedInsidePackageScope({
       packageScope: scope,
@@ -142,8 +76,7 @@ function escapedRelativeTarget(
     if (!isInside(file)) return file;
   }
   if (isInside(context.resolvedFilePath)) return undefined;
-  if (shouldTreatAsRelativeTarget(context.match))
-    return context.resolvedFilePath;
+  if (context.match.targetKind === 'relative') return context.resolvedFilePath;
   if (context.match.targetKind === 'mixed') {
     const actual = context.workspaceLookup.findNearestPackageScopeInfo(
       context.resolvedFilePath,
@@ -153,238 +86,101 @@ function escapedRelativeTarget(
   return undefined;
 }
 
-function addRelativeScopeFinding(context: ValidatedPackageImport): void {
-  addPackageImportRelativeScopeProblem({
-    config: context.config,
-    findings: context.findings,
-    importRecord: context.importRecord,
-    owner: context.owner,
-    packageScope: context.packageScope!,
-    resolvedFilePath: context.resolvedFilePath,
-    targetPackageScope: context.workspaceLookup.findNearestPackageScopeInfo(
-      context.resolvedFilePath,
-    ),
-  });
-}
-
-function rejectEscapedRelativeTarget(
-  context: ValidatedPackageImport | null,
-): ValidatedPackageImport | null {
-  if (!context) {
-    return null;
-  }
-
-  const escaped = escapedRelativeTarget(context);
-  if (escaped === undefined) {
-    return context;
-  }
-
-  addRelativeScopeFinding({ ...context, resolvedFilePath: escaped });
-  return null;
-}
-
-function getValidatedPackageImport(
-  options: PackageImportOptions,
-): ValidatedPackageImport | null {
-  const matched = getMatchedImport(options);
-  return matched
-    ? rejectEscapedRelativeTarget(
-        getResolvedImport({ base: options, ...matched }),
-      )
-    : null;
-}
-
-function shouldCurrentOwnerStayInScope(
+function addRelativeScopeFinding(
   context: ValidatedPackageImport,
-): boolean {
-  if (!context.packageScope) {
-    return true;
-  }
-
-  const conditions = [
-    shouldTreatAsPackageTarget(context.match),
-    isResolvedInsidePackageScope({
-      packageScope: context.packageScope,
-      resolvedFilePath: context.resolvedFilePath,
-      workspaceLookup: context.workspaceLookup,
-    }),
-  ];
-
-  return conditions.includes(true);
+  resolvedFilePath: string,
+): void {
+  addPackageImportRelativeScopeProblem({
+    ...context,
+    resolvedFilePath,
+    targetPackageScope:
+      context.workspaceLookup.findNearestPackageScopeInfo(resolvedFilePath),
+  });
 }
 
-function handleCurrentOwnerContext(context: ValidatedPackageImport): void {
-  if (!shouldCurrentOwnerStayInScope(context)) {
-    addRelativeScopeFinding(context);
-  }
-}
-
-function isHandleCurrentOwnerTarget(options: {
-  context: ValidatedPackageImport;
-  target: ResolvedPackageTarget;
-}): boolean {
-  if (options.target.kind !== 'current-owner') {
-    return false;
-  }
-
-  handleCurrentOwnerContext(options.context);
-  return true;
-}
-
-function addPackageImportArtifactAuthorizationProblem(options: {
-  config: ResolvedLiminaConfig;
-  findings: SourceFinding[];
-  importAuthorityAllowRules: CompiledImportAuthorityAllowRule[];
-  importRecord: ImportRecord;
-  owner: PackageOwner;
-  packages: WorkspacePackage[];
-  packageInfo: NearestPackageInfo;
-  rootPackage: WorkspacePackage | null;
-  workspacePackage: WorkspacePackage | null;
-}): void {
-  const packageName = options.packageInfo.name;
+function checkPackageTarget(
+  context: ValidatedPackageImport,
+  target: Extract<
+    ResolvedPackageTarget,
+    { kind: 'other-owner' | 'artifact-package' }
+  >,
+): void {
+  const { packageInfo } = target;
+  const packageName = packageInfo.name;
   if (!packageName) {
-    addResolvedPackageWithoutNameProblem({
-      config: options.config,
-      findings: options.findings,
-      importRecord: options.importRecord,
-      owner: options.owner,
-      packageInfo: options.packageInfo,
+    addResolvedPackageWithoutNameProblem({ ...context, packageInfo });
+    return;
+  }
+  const authorization = resolvePackageImportAuthorization(context, packageName);
+  if (!authorization.authorized) {
+    addPackageImportAuthorizationProblem({
+      ...context,
+      authorization,
+      packageName,
+      workspacePackage:
+        target.kind === 'other-owner' ? target.workspacePackage : null,
     });
-    return;
   }
-
-  const authorization = resolvePackageImportAuthorization({
-    config: options.config,
-    importAuthorityAllowRules: options.importAuthorityAllowRules,
-    importRecord: options.importRecord,
-    owner: options.owner,
-    packageName,
-    packages: options.packages,
-    rootPackage: options.rootPackage,
-  });
-  if (authorization.authorized) {
-    return;
-  }
-
-  addPackageImportAuthorizationProblem({
-    authorization,
-    config: options.config,
-    importRecord: options.importRecord,
-    owner: options.owner,
-    packageName,
-    findings: options.findings,
-    workspacePackage: options.workspacePackage,
-  });
 }
 
-function addOtherOwnerAuthorization(options: {
-  context: ValidatedPackageImport;
-  target: Extract<ResolvedPackageTarget, { kind: 'other-owner' }>;
-}): void {
-  addPackageImportArtifactAuthorizationProblem({
-    config: options.context.config,
-    findings: options.context.findings,
-    importAuthorityAllowRules: options.context.importAuthorityAllowRules,
-    importRecord: options.context.importRecord,
-    owner: options.context.owner,
-    packages: options.context.packages,
-    packageInfo: options.target.packageInfo,
-    rootPackage: options.context.rootPackage,
-    workspacePackage: options.target.workspacePackage,
-  });
-}
-
-function handleOtherOwnerContext(options: {
-  context: ValidatedPackageImport;
-  target: Extract<ResolvedPackageTarget, { kind: 'other-owner' }>;
-}): void {
-  if (shouldTreatAsPackageTarget(options.context.match)) {
-    addOtherOwnerAuthorization(options);
-    return;
-  }
-
-  addPackageImportOtherOwnerProblem({
-    config: options.context.config,
-    findings: options.context.findings,
-    importRecord: options.context.importRecord,
-    owner: options.context.owner,
-    resolvedFilePath: options.context.resolvedFilePath,
-    targetOwner: options.target.targetOwner,
-    workspacePackage: options.target.workspacePackage,
-  });
-}
-
-function isHandleOtherOwnerTarget(options: {
-  context: ValidatedPackageImport;
-  target: ResolvedPackageTarget;
-}): boolean {
-  if (options.target.kind !== 'other-owner') {
-    return false;
-  }
-
-  handleOtherOwnerContext({
-    context: options.context,
-    target: options.target,
-  });
-  return true;
-}
-
-function isHandleOwnedTarget(options: {
-  context: ValidatedPackageImport;
-  target: ResolvedPackageTarget;
-}): boolean {
-  return (
-    isHandleCurrentOwnerTarget(options) || isHandleOtherOwnerTarget(options)
+export function addPackageImportProblem(
+  options: PackageImportValidationOptions,
+): void {
+  const { importRecord, owner, resolvedFilePath, workspaceLookup } = options;
+  const packageScope = workspaceLookup.findNearestPackageScopeInfo(
+    importRecord.filePath,
   );
-}
-
-function isHandleArtifactTarget(options: {
-  context: ValidatedPackageImport;
-  target: ResolvedPackageTarget;
-}): boolean {
-  if (options.target.kind !== 'artifact-package') {
-    return false;
+  const match = findPackageImportMatch(
+    packageScope?.manifest.imports,
+    importRecord.specifier,
+  );
+  if (!match || !packageScope) {
+    addUnauthorizedPackageImportSpecifier({ ...options, packageScope });
+    return;
   }
-
-  addPackageImportArtifactAuthorizationProblem({
-    config: options.context.config,
-    findings: options.context.findings,
-    importAuthorityAllowRules: options.context.importAuthorityAllowRules,
-    importRecord: options.context.importRecord,
-    owner: options.context.owner,
-    packages: options.context.packages,
-    packageInfo: options.target.packageInfo,
-    rootPackage: options.context.rootPackage,
-    workspacePackage: null,
-  });
-  return true;
-}
-
-function processUnownedTarget(options: {
-  context: ValidatedPackageImport;
-  target: ResolvedPackageTarget;
-}): void {
-  if (!isHandleArtifactTarget(options)) {
-    addPackageImportOutsideSourceOwnership(options.context);
-  }
-}
-
-function processResolvedTarget(context: ValidatedPackageImport): void {
-  const target = context.workspaceLookup.classifyResolvedPackageTarget({
-    owner: context.owner,
-    resolvedFilePath: context.resolvedFilePath,
-  });
-  if (!isHandleOwnedTarget({ context, target })) {
-    processUnownedTarget({ context, target });
-  }
-}
-
-export function addPackageImportProblem(options: PackageImportOptions): void {
-  const context = getValidatedPackageImport(options);
-  if (!context) {
+  if (!resolvedFilePath) {
+    addUnresolvedPackageImportSpecifier({ ...options, packageScope });
     return;
   }
 
-  processResolvedTarget(context);
+  const context = { ...options, match, packageScope, resolvedFilePath };
+  const escaped = escapedRelativeTarget(context);
+  if (escaped !== undefined) {
+    addRelativeScopeFinding(context, escaped);
+    return;
+  }
+
+  const target = workspaceLookup.classifyResolvedPackageTarget({
+    owner,
+    resolvedFilePath,
+  });
+  const isPackage =
+    match.targetKind === 'package' || match.targetKind === 'mixed';
+  switch (target.kind) {
+    case 'current-owner': {
+      if (!isPackage && !isResolvedInsidePackageScope(context)) {
+        addRelativeScopeFinding(context, resolvedFilePath);
+      }
+      return;
+    }
+    case 'other-owner': {
+      if (!isPackage) {
+        addPackageImportOtherOwnerProblem({
+          ...context,
+          targetOwner: target.targetOwner,
+          workspacePackage: target.workspacePackage,
+        });
+        return;
+      }
+      checkPackageTarget(context, target);
+      return;
+    }
+    case 'artifact-package': {
+      checkPackageTarget(context, target);
+      return;
+    }
+    case 'unowned': {
+      addPackageImportOutsideSourceOwnership(context);
+    }
+  }
 }

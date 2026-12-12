@@ -4,17 +4,8 @@ import {
   type AstroTestPackage,
   readAstroTestToolchain,
 } from '@limina/gates/test-support/astro-toolchain';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rename,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -41,6 +32,7 @@ import { LiminaDependencyError } from '../dependency-contract';
 import { LiminaPreflightManager } from '../preflight/manager';
 import type { SourceCheckIssue } from '../source-check/report';
 import { roundTripAnalysisSnapshot } from './helpers/analysis-snapshot';
+import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
@@ -123,8 +115,7 @@ function createContextManager(): AstroSemanticContextManager {
 }
 
 async function createTemporaryFixtureRoot(prefix: string) {
-  const temporaryDirectory = await mkdtemp(path.join(tmpdir(), prefix));
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory(prefix);
   directoryCleanups.push(() =>
     rm(rootDirectory, { force: true, recursive: true }),
   );
@@ -132,11 +123,6 @@ async function createTemporaryFixtureRoot(prefix: string) {
     path: createFixturePathResolver(rootDirectory),
     rootDir: rootDirectory,
   };
-}
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
 }
 
 async function writeFixtureFiles(

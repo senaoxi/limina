@@ -24,6 +24,7 @@ import {
   type TypecheckRunnerResult,
   type TypecheckTarget,
 } from '../typecheck/targets';
+import { writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 
 const processHostSourceUrl = new URL(
@@ -68,11 +69,6 @@ function spawnTsxParent(driver: string, environment?: NodeJS.ProcessEnv) {
     await closed;
   };
   return { closed, parent, stopParent };
-}
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
 }
 
 function createScriptTarget(name: string, script: string): TypecheckTarget {
