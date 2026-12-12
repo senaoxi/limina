@@ -39,7 +39,9 @@ import {
   preparePhysicalTypeScriptContentObservation,
 } from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { QueryTrace } from '../core/analysis-cache/query-trace';
 import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
+import { observeVueToolFile } from '../core/analysis-cache/vue-toolchain-inputs';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../core/typescript-semantic/virtual-resolution-host';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
@@ -317,6 +319,29 @@ it('captures new resolution path bindings when a symlink is retargeted between s
   const replay = new EpochInputReplay();
   await published.assertStable(undefined, replay);
   await expectDrift(before, AnalysisInputDriftError, undefined, replay);
+});
+
+it('rechecks changed tool bytes below the published mtime even when the binding is unchanged', () => {
+  const f = fixture();
+  writeFileSync(f.target, VALUE_ONE);
+  utimesSync(f.target, 1_700_000_000, 1_700_000_000);
+  const seed = createCache();
+  const observe = (cache: NativeAnalysisCache) => {
+    observeVueToolFile(f.target, new QueryTrace(cache.inputs));
+    return cache.inputs.observe(f.target, 'bytes');
+  };
+  const first = observe(seed);
+  const snapshot = seed.snapshot();
+  snapshot.inputs = { ...seed.inputs.records };
+  snapshot.header.baselineTime = Date.now();
+  const warm = createCache(snapshot);
+  expect(observe(warm)).toEqual(first);
+  if (configFileStamp(f.target) !== undefined)
+    expect(warm.inputs.metrics.hashes).toBe(0);
+  writePreservingMtime(f.target, VALUE_TWO);
+  const changed = createCache(snapshot);
+  expect(observe(changed).expectedVersion).toBe(digestFile(f.target).hash);
+  expect(changed.inputs.toolchainChanged).toBe(true);
 });
 
 it('preserves each observed dependency version for a single input ID', () => {

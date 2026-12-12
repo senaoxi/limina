@@ -3,6 +3,7 @@ import { readPhysicalFileBinding } from '#utils/physical-file-identity';
 import path from 'node:path';
 import type ts from 'typescript';
 import { observePathRead } from '../analysis-cache/physical-probe';
+import { inDeclarationRegion } from '../declaration-governance/regions';
 import type { ProjectReferenceRedirect } from '../dependency-semantics';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import type { TypeScriptSemanticProject } from './contracts';
@@ -131,12 +132,7 @@ export class NativeProgramLoads {
   private isSkippedExternalDeclaration(file: string): boolean {
     if (!this.#skipExternalDeclarations) return false;
     const target = normalizeAbsolutePath(file);
-    if (!isDeclarationFile(target) || !isInsideNodeModules(target))
-      return false;
-    // Always consult Source Config Coverage and physical identity before
-    // skipping an external declaration: symlinked workspace packages and
-    // in-repo unmanaged declarations whose realpath leaves node_modules remain
-    // expanded, and any governed declaration still hits the coverage frontier.
+    if (!isDeclarationFile(target)) return false;
     const attempt = this.frontier.inspect(target);
     if (
       this.frontier.isProjectRoot(attempt.file.lexicalPath) ||
@@ -144,6 +140,11 @@ export class NativeProgramLoads {
       attempt.coverage.completeness !== 'complete'
     )
       return false;
+    const local = inDeclarationRegion(this.frontier.index, target);
+    if (local !== undefined) return !local;
+    // Standalone observations can lack workspace authority. Retain their
+    // narrower installed-declaration proof in that case.
+    if (!isInsideNodeModules(target)) return false;
     const binding = observePathRead(target, 'file-binding', () =>
       readPhysicalFileBinding(target),
     );

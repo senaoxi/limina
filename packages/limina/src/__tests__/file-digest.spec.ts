@@ -71,6 +71,36 @@ describe('bounded file hashing', () => {
     },
   );
 
+  it.skipIf(process.platform === 'win32')(
+    'uses a precise tool stamp for analysis and rejects equal-size rewrites with a restored mtime',
+    () => {
+      const file = fixture();
+      const entry = file('node_modules/typescript/index.js');
+      mkdirSync(path.dirname(entry), { recursive: true });
+      writeFileSync(entry, 'module.exports = 1;');
+      utimesSync(entry, 1, 1);
+      const canStamp =
+        configFileStamp(entry) !== undefined && statSync(entry).dev !== 0;
+      const opens = vi.spyOn(fs, 'openSync');
+      syncBuiltinESMExports();
+      try {
+        const capture = () =>
+          new AnalysisToolObservation(file('limina.config.mjs'));
+        const tools = capture();
+        if (canStamp)
+          expect(opens.mock.calls.some(([name]) => name === entry)).toBe(false);
+        writeFileSync(entry, 'module.exports = 2;');
+        utimesSync(entry, 1, 1);
+        expect(capture().identity).not.toEqual(tools.identity);
+        if (canStamp)
+          expect(() => tools.assertStable()).toThrow(/tool identity changed/);
+      } finally {
+        opens.mockRestore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
   it('checks the interpreter entry independently of the running Node executable', async () => {
     const file = fixture();
     const entry = file('checker.js');

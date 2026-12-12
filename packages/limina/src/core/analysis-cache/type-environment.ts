@@ -48,9 +48,18 @@ export function observeTypeEnvironment(
   let reason: string | undefined;
   try {
     for (const root of roots) {
-      dependencies.push(
-        inputs.observe(root, typeRootInput(root, project.options.types)),
-      );
+      // Disabled automatic inclusion needs no recursive tree or per-package
+      // manifests. Launch still watches installed type package membership.
+      // Explicit directives and imports retain their resolver reads.
+      if (project.options.types?.length === 0) {
+        dependencies.push(inputs.observe(root, 'directory-identity'));
+        if (path.basename(root) === '@types' && inputStat(root)?.isDirectory())
+          dependencies.push(inputs.observe(root, 'directories'));
+      } else {
+        dependencies.push(
+          inputs.observe(root, typeRootInput(root, project.options.types)),
+        );
+      }
     }
   } catch (error) {
     if (error instanceof AnalysisInputDriftError) throw error;

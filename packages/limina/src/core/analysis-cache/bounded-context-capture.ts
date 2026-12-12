@@ -1,4 +1,6 @@
 import { nativeCollectionStatus } from '../../domain/analysis/native-collection';
+import { inDeclarationRegion } from '../declaration-governance/regions';
+import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import type {
   TypeScriptSemanticDependencyContext,
@@ -158,7 +160,16 @@ function captureCandidate(input: Capture): BoundedCandidate | undefined {
       queryIds: [],
       version: analysisHash(snapshot.contexts),
     },
-    boundary: [],
+    boundary: snapshot.coverage.flatMap<[string, boolean]>((coverage) => {
+      if (coverage.state !== 'uncovered') return [];
+      const file = coverage.target.lexicalPath;
+      if (!isDeclarationFile(file)) return [];
+      const local = inDeclarationRegion(
+        project.workspaceSourceBoundary.sourceConfigCoverage,
+        file,
+      );
+      return local === undefined ? [] : [[file, local]];
+    }),
     sources,
     complete:
       status.execution === 'completed' &&

@@ -32,7 +32,9 @@
 
 **阶段资格：**[上下文合同](../../../packages/limina/src/domain/analysis/native-context.ts)将观察绑定到 TypeScript 实现、host、roots、选项、引用、输入、epoch 和 collection。评估编译义务需要来自对应上下文的证据。物理候选、Program 成员和依赖事实均不参与选择语义权威。
 
-**物理边界：**Bounded Host 接纳真实实现 roots，以及具有当前源配置成员资格的声明 roots。共享声明仍分别作为各项目的独立输入。外部受管声明在创建 SourceFile 前物理截断，保留进入声明的请求与解析结果。生成上下文显式携带源配置身份。候选验证为已选择声明授予独立的 bounded 加载资格，其观察不回写源码分析事实，也不生成消费者的编译边。非 root 实现保持有界。仓内未受治理声明与已校验规范路径跳出 `node_modules` 的符号链接保留消费者上下文加载；普通有界 Native Program（`type-evidence` 与 `declarationContextValidation` 之外）跳过编译器内置 `lib.*.d.ts` 以及词法路径和已校验规范路径均位于 `node_modules` 内且完整 Coverage 为零的非根未受管声明加载，同时保留首跳请求、原始解析、Coverage 证明与 `libReplacement` 替换库；受治理声明只有候选验证通过后才能完成委派。恢复已安装的声明事实时，必须验证类型根、解析观测和物理路径绑定。完整 Program 仍仅作测试 Oracle。
+**物理边界：**Bounded Host 接纳真实实现 roots，以及具有当前源配置成员资格的声明 roots。共享声明仍分别作为各项目的独立输入。外部受管声明在创建 SourceFile 前物理截断，保留进入声明的请求与解析结果。生成上下文显式携带源配置身份。候选验证为已选择声明授予独立的 bounded 加载资格，其观察不回写源码分析事实，也不生成消费者的编译边。非 root 实现保持有界。受治理声明只有通过候选验证后才能完成委派。完整 Program 仍仅作测试 Oracle。
+
+Native 和 Vue 在普通建图时，按当前[治理区域索引](../../../packages/limina/src/core/declaration-governance/regions.ts)判断完整 Coverage 为零的非根声明。消费方继续追踪活动包内的声明。对包下已安装依赖和 `scope.regions` 之外的目标，只保留首跳请求、解析、物理绑定与失效证据。软链接按规范目标归属判断，包括重新进入活动工作区包的情况。Native 仍跳过编译器内置库，保留替换库的加载许可。类型证据和声明候选验证分别使用各自的加载许可。最终 Checker 保留完整输入。
 
 Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版本变化的默认值。省略选项不能把已选择的 JSON 输入变成已证明不存在；未证明的 JSON emit 保留 unknown，并按候选影响执行准入。Native adapter 身份使旧选择回执失效。
 
@@ -282,7 +284,7 @@ Managed-output lookup 可解释明确管理的输出，但不能将声明消费�
 
 [公共声明治理合同](../../../packages/limina/src/domain/analysis/declaration-governance.ts)分离 Checker 权威、Coverage、消费、责任与按用途限定的加载。Native 和 Vue 使用同一套上下文选择、政策投影及候选验证器。声明根输入观察和实现文件中的私有声明消费仅约束自身候选上下文。责任传播沿已有声明请求 Inventory 继续，包括未归属声明中间节点，不从引用闭包中的所有项目复制声明消费。每个消费方对同一受管声明使用统一的权威上下文，只有完整 roots 引入该声明时也适用。生成候选的实际映射必须匹配该上下文。其他环境中的原始观察保留来源信息。只有当前有效入口可达的请求贡献边，包括消费方独立进入同一支持声明的请求。完整 Coverage 证明某份声明没有受管成员时，该声明保留实际消费方环境。遍历沿已加载声明的请求继续，并区分请求实际引入的输入。必要的实现必须已是消费方根文件，或通过既有可达引用保留合格的声明输出映射。如果多个配置覆盖同一个非根实现，候选还需要该文件已通过独立证据建立的引用输入。必要的 JSON 必须已是生成配置的根文件。锁定的源码观察可以贡献独立证明的引用。暂存消费方按已有图和根文件列表核对选定声明的闭包，不增加根文件、源码事实或图边。文件名或解析命中均不能证明责任完成。Adapter 保留各自的 Program 与 Resolver 实现。Svelte/Astro 保持既有默认加载行为，不能兑换 Native/Vue 的委派凭据。
 
-Vue 分析 Adapter 在屏蔽 Program 加载前观察 Volar 原始解析结果，登记实际 module/type/path/lib 请求并保留生成脚本归因。候选验证在隔离、只读进程中运行已安装 `vue-tsc` 的 Program 创建路径，以覆盖层提供暂存配置，不执行 emit。配置元数据读取不受源码 Frontier 限制。这保留 Volar 的扩展名与输出命名；不能用 Language Service Map 代替 CLI 的 `.vue.d.ts` 映射。候选观察不得增加图边。 对没有逐文件选项访问器的旧版 TypeScript，仅当 Program 的 noResolve 明确抑制 type directive、且没有需要缺失回调的模块请求时，才能通过实际 Reference Map 取得其上下文；这不授权为未观察到的模块解析补造默认环境。公共投影消费已登记事实，不再扫描声明或重新解析模块标识符。
+Vue 分析 Adapter 在屏蔽 Program 加载前观察 Volar 原始解析结果，登记实际 module/type/path/lib 请求并保留生成脚本归因。[请求清单](../../../packages/limina/src/core/vue-semantic/request-inventory.ts)按源文件和字面量对象索引最后一次重定向。[根文件集合](../../../packages/limina/src/core/framework-semantic/compiler-requests.ts)只供同一 Program 和编译器路径策略使用。候选验证在隔离、只读进程中运行已安装 `vue-tsc` 的 Program 创建路径，以覆盖层提供暂存配置，不执行 emit。配置元数据读取不受源码 Frontier 限制。这保留 Volar 的扩展名与输出命名；不能用 Language Service Map 代替 CLI 的 `.vue.d.ts` 映射。候选观察不得增加图边。 对没有逐文件选项访问器的旧版 TypeScript，仅当 Program 的 noResolve 明确抑制 type directive、且没有需要缺失回调的模块请求时，才能通过实际 Reference Map 取得其上下文；这不授权为未观察到的模块解析补造默认环境。公共投影消费已登记事实，不再扫描声明或重新解析模块标识符。
 
 [上下文决策](../../../packages/limina/src/core/build-graph/declaration-context-decisions.ts)将声明消费连接到当前 Coverage。完整且唯一的 Coverage 自动选择 B，不要求 Emit 资格。显式选择必须绑定到当前激活且已发现的普通编译单元，Coverage 需证明编译器路径和物理声明身份。唯一有效选择对所有消费方生效。多个有效选择冲突，或多个候选缺少选择时保留 `awaiting-selection`。Coverage 不完整时为 unavailable。无效选择保留诊断，剩余唯一有效单元仍可自动选定。本地消费无需自引用。绑定到请求的 noResolve 证明只排除受影响 occurrence 的声明政策贡献。Program 级 noResolve 也会抑制逐文件 path/type directives；被抑制请求与 Resolver 未命中分别记录。roots 和 configured/automatic types 请求保留各自的输入责任。解析命中、不产生 emit 义务与输入引入资格不能互相替代。Native module 加载授权使用源文件的有效选项；实际 configured/automatic types 请求保留独立授权路径。file/config 路径相对消费者 ordinary source config，不支持 glob，也不继承全局 owner；implicitRefs 是独立的项目关系。
 

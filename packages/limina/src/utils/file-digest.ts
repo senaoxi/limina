@@ -30,8 +30,8 @@ interface NodeExecutableIdentity {
   mode: number;
 }
 
-// Only the running interpreter can use its live POSIX change stamp as a
-// version. Scripts and other tools still need their full content digest.
+// For managed execution only the running interpreter can use its live
+// POSIX stamp. The analysis cache qualifies its own inputs separately.
 export function nodeExecutableIdentity(
   file: string,
 ): NodeExecutableIdentity | null {

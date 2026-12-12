@@ -14,9 +14,9 @@ export function observeVueToolFile(file: string, trace: QueryTrace): void {
     const before = inputStat(file);
     return before === undefined
       ? trace.inputs.observe(file, 'bytes')
-      : trace.inputs.observeBytes({
+      : trace.inputs.observeToolBytes({
           path: file,
-          bytes: readFileSync(file),
+          read: () => readFileSync(file),
           beforeMtime: before.mtimeMs,
           beforeStamp,
         });
