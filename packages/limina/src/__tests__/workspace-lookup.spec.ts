@@ -5,8 +5,7 @@ import {
   type WorkspacePackage,
 } from '#core/workspace/actions';
 import { normalizeAbsolutePath } from '#utils/path';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createWorkspaceLookupIndex } from '../core/workspace/lookup';
@@ -14,38 +13,26 @@ import {
   type WorkspaceIndexMetricsRecorder,
   WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
+import {
+  createTemporaryDirectory,
+  stringifyConfig,
+  writeFiles,
+} from './helpers/fixture-files';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import { toPortablePath } from './helpers/path';
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
 
 async function createFixture(files: Record<string, string>): Promise<{
   cleanup: () => Promise<void>;
   rootDir: string;
 }> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-workspace-lookup-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-workspace-lookup-',
   );
-  const rootDirectory = await realpath(temporaryDirectory);
 
-  for (const [relativePath, text] of Object.entries(files)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
+  await writeFiles(rootDirectory, files);
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     rootDir: rootDirectory,
   };
 }

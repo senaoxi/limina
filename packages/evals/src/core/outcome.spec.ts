@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AttemptFacts } from './outcome.ts';
 import { deriveOutcome } from './outcome.ts';
+import { offlineInstallPlan } from './task.test-helper.ts';
 import type { TaskSpec } from './task.ts';
 
 const task: TaskSpec = {
@@ -14,14 +15,7 @@ const task: TaskSpec = {
   capturePolicy: { excludedRoots: [], requiredRoots: [] },
   mutationPolicy: { rules: [], protectedRoots: [] },
   dependencyPolicy: { inputs: [], variants: [] },
-  installPlan: {
-    toolchainDigest: 'tools',
-    manager: 'pnpm',
-    managerVersion: '12.10.1',
-    offline: true,
-    ignoreScripts: true,
-    setupSteps: [],
-  },
+  installPlan: offlineInstallPlan('tools'),
   gradingContract: {
     graderDigest: 'frozen-grader',
     requiredAssertions: ['coverage', 'behavior'],

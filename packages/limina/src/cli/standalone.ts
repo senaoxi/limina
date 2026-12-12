@@ -1,3 +1,9 @@
+import type {
+  BuiltinTaskName,
+  LiminaCommand,
+  ResolvedLiminaConfig,
+} from '#config/runner';
+import { planCapabilitySubscriptions } from '#core';
 import { shouldUseColor } from '#utils/reporting';
 import { currentProfile } from '../application/analysis/observability';
 import { defaultTaskFailureCode } from '../check-reporting/codes';
@@ -6,25 +12,54 @@ import {
   formatFrameworkInferenceWarnings,
 } from '../check-reporting/framework-inference';
 import { writeStandaloneFailureInvocation } from '../check-reporting/invocation-snapshot';
-import { createTaskFailureIssue } from '../check-reporting/snapshot';
+import {
+  createTaskFailureIssue,
+  type LiminaCheckIssue,
+} from '../check-reporting/snapshot';
 import {
   createStandaloneInvocationCommand,
   renderGeneratedCommandVariants,
 } from '../check-reporting/standalone-invocation-command';
 import { runObservedTask } from '../execution/task-observers';
 import { formatErrorMessage } from '../logger';
-import type { CliFlowBoundary } from './flow';
-import { isRunCliFlowWithCleanup } from './flow';
-import type {
-  RegisterStandaloneIssueSession,
-  StandaloneIssueSession,
-} from './types';
+import { LiminaPreflightManager } from '../preflight';
+import { loadStandaloneContext } from './command-runtime';
+import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
+import type { GlobalFlags, StandaloneIssueSession } from './types';
+
+interface StandaloneOptions {
+  clearScreen: false;
+  deferSnapshot: true;
+  flow: ReturnType<typeof createCliFlow>;
+  issues: LiminaCheckIssue[];
+  preflight: LiminaPreflightManager;
+  report: { command: string; verbose?: boolean };
+}
+
+interface StandaloneCommand {
+  domain:
+    | 'build'
+    | 'checker'
+    | 'graph'
+    | 'package'
+    | 'proof'
+    | 'release'
+    | 'source';
+  task: BuiltinTaskName;
+  title: string;
+  flags: GlobalFlags & { verbose?: boolean };
+  configCommand?: LiminaCommand;
+  analysisCache?: boolean | 'read-only';
+  validate?(): void;
+  run(
+    config: ResolvedLiminaConfig,
+    options: StandaloneOptions,
+  ): Promise<boolean>;
+}
 
 interface StandaloneFlowState {
   commandError?: unknown;
   commandPassed: boolean;
-  commandSettled: boolean;
-  finalizationAttempted: boolean;
   profileTaskStartedAt?: number;
   session?: StandaloneIssueSession;
 }
@@ -81,59 +116,87 @@ async function writeStandaloneFailureSession(
   );
 }
 
-async function finalizeStandaloneFailure(
+async function isExecuteStandaloneCommand(
+  options: StandaloneCommand,
+  flow: StandaloneOptions['flow'],
   state: StandaloneFlowState,
-  error?: unknown,
-): Promise<void> {
-  if (state.session === undefined || state.finalizationAttempted) return;
-  state.finalizationAttempted = true;
-  await writeStandaloneFailureSession(state.session, error);
-}
-
-function registerSession(
-  state: StandaloneFlowState,
-): RegisterStandaloneIssueSession {
-  const observer = currentProfile();
-  return (session) => {
-    state.session = session;
-    if (observer !== undefined) state.profileTaskStartedAt = performance.now();
-  };
-}
-
-async function isExecuteStandaloneCommand(options: {
-  execute: (register: RegisterStandaloneIssueSession) => Promise<boolean>;
-  state: StandaloneFlowState;
-}): Promise<boolean> {
+): Promise<boolean> {
   const observer = currentProfile();
   const taskId = 'standalone-task';
-  const register = registerSession(options.state);
+  const isExecute = async () => {
+    const { domain, task, title, flags, analysisCache } = options;
+    const command =
+      domain === 'build' ? 'limina build' : `limina ${task.replace(':', ' ')}`;
+    flow.intro(command);
+    options.validate?.();
+    const { commandContext, config } = await loadStandaloneContext(
+      flags,
+      options.configCommand ?? domain,
+    );
+    if (analysisCache !== undefined) {
+      observer?.setPolicy(
+        !analysisCache || config.cache === false
+          ? 'disabled'
+          : analysisCache === true
+            ? 'read-write'
+            : 'read-only',
+      );
+    }
+    const preflight = new LiminaPreflightManager({
+      config,
+      ...(analysisCache && { analysisCache }),
+      ...(analysisCache !== false &&
+        domain !== 'package' &&
+        domain !== 'release' && {
+          subscriptionPlan: planCapabilitySubscriptions([task]),
+        }),
+    });
+    const issues: LiminaCheckIssue[] = [];
+    state.session = {
+      command,
+      commandContext,
+      config,
+      issues,
+      preflight,
+      task,
+      title,
+    };
+    if (observer !== undefined) state.profileTaskStartedAt = performance.now();
+    return options.run(config, {
+      clearScreen: false,
+      deferSnapshot: true,
+      flow,
+      issues,
+      preflight,
+      report: { command, verbose: flags.verbose },
+    });
+  };
   let runnerCompletedAt: number | undefined;
   try {
-    options.state.commandPassed = await (observer === undefined
-      ? options.execute(register)
+    state.commandPassed = await (observer === undefined
+      ? isExecute()
       : runObservedTask({
           observer,
           operation: 'execution.standalone-action',
           taskId,
           execute: async () => {
             try {
-              return await options.execute(register);
+              return await isExecute();
             } finally {
               runnerCompletedAt = performance.now();
             }
           },
           isPassed: Boolean,
         }));
-    options.state.commandSettled = true;
-    return options.state.commandPassed;
+    return state.commandPassed;
   } catch (error) {
-    options.state.commandError = error;
+    state.commandError = error;
     throw error;
   } finally {
-    const { profileTaskStartedAt, session } = options.state;
+    const { profileTaskStartedAt, session } = state;
     if (observer !== undefined)
       try {
-        const isPassed = options.state.commandPassed;
+        const isPassed = state.commandPassed;
         observer.task(taskId, {
           name: session?.task,
           runnerUs:
@@ -149,48 +212,21 @@ async function isExecuteStandaloneCommand(options: {
   }
 }
 
-function shouldFinalizeCaughtFailure(state: StandaloneFlowState): boolean {
-  return (
-    state.session !== undefined &&
-    (!state.commandSettled || !state.commandPassed)
-  );
-}
-
-async function finalizeFailedResult(
-  state: StandaloneFlowState,
-  isPassedValue: boolean,
+export async function runStandaloneCommand(
+  options: StandaloneCommand,
 ): Promise<void> {
-  if (!isPassedValue) await finalizeStandaloneFailure(state);
-}
-
-async function finalizeCaughtFailure(
-  state: StandaloneFlowState,
-): Promise<void> {
-  if (!shouldFinalizeCaughtFailure(state)) return;
-  await finalizeStandaloneFailure(state, state.commandError);
-}
-
-export async function isRunStandaloneIssueFlow(options: {
-  execute: (register: RegisterStandaloneIssueSession) => Promise<boolean>;
-  flow: CliFlowBoundary;
-  messages: { failed: string; passed: string };
-}): Promise<boolean> {
-  const state: StandaloneFlowState = {
-    commandPassed: false,
-    commandSettled: false,
-    finalizationAttempted: false,
-  };
+  const flow = createCliFlow();
+  const state: StandaloneFlowState = { commandPassed: false };
   try {
-    const isPassed = await isRunCliFlowWithCleanup(
-      options.flow,
-      options.messages,
-      () => isExecuteStandaloneCommand({ execute: options.execute, state }),
-    );
-    await finalizeFailedResult(state, isPassed);
-    return isPassed;
-  } catch (error) {
-    await finalizeCaughtFailure(state);
-    throw error;
+    try {
+      await runCheckWithCliFlowCleanup(flow, `limina ${options.domain}`, () =>
+        isExecuteStandaloneCommand(options, flow, state),
+      );
+    } finally {
+      if (!state.commandPassed && state.session !== undefined) {
+        await writeStandaloneFailureSession(state.session, state.commandError);
+      }
+    }
   } finally {
     if (state.session !== undefined) {
       const warnings = formatFrameworkInferenceWarnings(
@@ -201,4 +237,5 @@ export async function isRunStandaloneIssueFlow(options: {
       state.session.preflight.dispose();
     }
   }
+  if (!state.commandPassed) process.exitCode = 1;
 }

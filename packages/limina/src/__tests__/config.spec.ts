@@ -9,18 +9,18 @@ import {
 } from '#config/runner';
 import { prepareGeneratedTsconfigGraph } from '#core/build-graph/runner';
 import { collectGraphProjectRoutes } from '#core/tsconfig/actions';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import {
+  stringifyConfig,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { toPortablePath, toPortableRelativePaths } from './helpers/path';
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
 
 async function writeWorkspaceMetadata(rootDirectory: string): Promise<void> {
   await writeText(
@@ -41,10 +41,6 @@ async function writeWorkspaceMetadata(rootDirectory: string): Promise<void> {
       private: true,
     }),
   );
-}
-
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
 }
 
 async function withTemporaryDirectory<T>(
@@ -75,9 +71,7 @@ async function withConfigWorkspace<T>(
       );
       await writeText(path.join(rootDirectory, 'package.json'), '{}');
     }
-    for (const [relativePath, content] of Object.entries(files)) {
-      await writeText(path.join(rootDirectory, relativePath), content);
-    }
+    await writeFiles(rootDirectory, files);
     return run(rootDirectory);
   });
 }

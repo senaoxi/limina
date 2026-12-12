@@ -12,12 +12,6 @@ export type FactProduct =
   | 'ownership'
   | 'graph';
 
-export type PackageArtifactProduct =
-  | 'workspace'
-  | 'manifest'
-  | 'distribution'
-  | 'archive';
-
 export type FactStage = 'stage-a' | 'stage-b1' | 'stage-b2';
 
 export type GovernanceCapabilityId = BuiltinTaskName | 'dependency-graph';

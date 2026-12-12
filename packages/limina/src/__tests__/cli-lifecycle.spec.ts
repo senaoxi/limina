@@ -1,43 +1,14 @@
 import type { cac } from 'cac';
 import readline from 'node:readline';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { executeCli } from '../cli';
 import * as cliFactory from '../cli/factory';
 import { createCliFlow } from '../cli/flow';
-
-interface TerminalDescriptors {
-  isTTY: PropertyDescriptor | undefined;
-  rows: PropertyDescriptor | undefined;
-}
-
-function setTerminal(options: {
-  isTTY: boolean;
-  rows: number | undefined;
-}): void {
-  Object.defineProperties(process.stdout, {
-    isTTY: {
-      configurable: true,
-      value: options.isTTY,
-    },
-    rows: {
-      configurable: true,
-      value: options.rows,
-    },
-  });
-}
-
-function restoreProperty(
-  target: object,
-  key: string,
-  descriptor: PropertyDescriptor | undefined,
-): void {
-  if (descriptor === undefined) {
-    delete (target as Record<string, unknown>)[key];
-    return;
-  }
-
-  Object.defineProperty(target, key, descriptor);
-}
+import {
+  setTerminal,
+  spyOnTerminal,
+  useTestTerminal,
+} from './helpers/terminal';
 
 function createFakeCli(options: {
   command: string;
@@ -53,44 +24,7 @@ function createFakeCli(options: {
 }
 
 describe('CLI lifecycle screen clearing', () => {
-  let descriptors: TerminalDescriptors;
-  let originalCI: string | undefined;
-  let originalCodexCI: string | undefined;
-  let originalTerm: string | undefined;
-  beforeEach(() => {
-    descriptors = {
-      isTTY: Object.getOwnPropertyDescriptor(process.stdout, 'isTTY'),
-      rows: Object.getOwnPropertyDescriptor(process.stdout, 'rows'),
-    };
-    originalCI = process.env.CI;
-    originalCodexCI = process.env.CODEX_CI;
-    originalTerm = process.env.TERM;
-    delete process.env.CI;
-    delete process.env.CODEX_CI;
-    delete process.env.TERM;
-    setTerminal({ isTTY: true, rows: 24 });
-  });
-
-  afterEach(() => {
-    if (originalCI === undefined) {
-      delete process.env.CI;
-    } else {
-      process.env.CI = originalCI;
-    }
-    if (originalCodexCI === undefined) {
-      delete process.env.CODEX_CI;
-    } else {
-      process.env.CODEX_CI = originalCodexCI;
-    }
-    if (originalTerm === undefined) {
-      delete process.env.TERM;
-    } else {
-      process.env.TERM = originalTerm;
-    }
-    restoreProperty(process.stdout, 'isTTY', descriptors.isTTY);
-    restoreProperty(process.stdout, 'rows', descriptors.rows);
-    vi.restoreAllMocks();
-  });
+  useTestTerminal();
 
   it.each(['graph export'])(
     'clears once before the %s command action',
@@ -100,15 +34,7 @@ describe('CLI lifecycle screen clearing', () => {
       const createCli = vi
         .spyOn(cliFactory, 'createLiminaCli')
         .mockReturnValue(cli);
-      const stdoutWrite = vi
-        .spyOn(process.stdout, 'write')
-        .mockImplementation(() => true);
-      const cursorTo = vi
-        .spyOn(readline, 'cursorTo')
-        .mockImplementation(() => true);
-      const clearScreenDown = vi
-        .spyOn(readline, 'clearScreenDown')
-        .mockImplementation(() => true);
+      const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
 
       await executeCli(['node', 'limina', ...command.split(' ')]);
 
@@ -124,15 +50,7 @@ describe('CLI lifecycle screen clearing', () => {
   );
 
   it('clears before issue filter help without creating a CLI action', async () => {
-    const stdoutWrite = vi
-      .spyOn(process.stdout, 'write')
-      .mockImplementation(() => true);
-    const cursorTo = vi
-      .spyOn(readline, 'cursorTo')
-      .mockImplementation(() => true);
-    const clearScreenDown = vi
-      .spyOn(readline, 'clearScreenDown')
-      .mockImplementation(() => true);
+    const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
 
     await executeCli([
       'node',
@@ -152,15 +70,7 @@ describe('CLI lifecycle screen clearing', () => {
   });
 
   it('clears before argument validation errors', async () => {
-    const stdoutWrite = vi
-      .spyOn(process.stdout, 'write')
-      .mockImplementation(() => true);
-    const cursorTo = vi
-      .spyOn(readline, 'cursorTo')
-      .mockImplementation(() => true);
-    const clearScreenDown = vi
-      .spyOn(readline, 'clearScreenDown')
-      .mockImplementation(() => true);
+    const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
 
     await expect(
       executeCli(['node', 'limina', 'check', '--issues', '--limit', '0']),
@@ -178,15 +88,7 @@ describe('CLI lifecycle screen clearing', () => {
     });
     const cli = createFakeCli({ command: 'graph', run: action });
     vi.spyOn(cliFactory, 'createLiminaCli').mockReturnValue(cli);
-    const stdoutWrite = vi
-      .spyOn(process.stdout, 'write')
-      .mockImplementation(() => true);
-    const cursorTo = vi
-      .spyOn(readline, 'cursorTo')
-      .mockImplementation(() => true);
-    const clearScreenDown = vi
-      .spyOn(readline, 'clearScreenDown')
-      .mockImplementation(() => true);
+    const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
 
     await executeCli(['node', 'limina', 'graph']);
 
@@ -203,15 +105,7 @@ describe('CLI lifecycle screen clearing', () => {
     const action = vi.fn().mockImplementation(async () => {});
     const cli = createFakeCli({ command: 'graph', run: action });
     vi.spyOn(cliFactory, 'createLiminaCli').mockReturnValue(cli);
-    const stdoutWrite = vi
-      .spyOn(process.stdout, 'write')
-      .mockImplementation(() => true);
-    const cursorTo = vi
-      .spyOn(readline, 'cursorTo')
-      .mockImplementation(() => true);
-    const clearScreenDown = vi
-      .spyOn(readline, 'clearScreenDown')
-      .mockImplementation(() => true);
+    const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
 
     await executeCli(['node', 'limina', 'graph']);
 

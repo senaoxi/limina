@@ -23,6 +23,5 @@ export {
   type InventoryFilterHelpKind,
   type InventoryGlobalCommandContext,
   type InventoryQueryContext,
-  type MutableHumanPrimaryBlocker,
   type RootCauseTuple,
 } from './inventory/types';

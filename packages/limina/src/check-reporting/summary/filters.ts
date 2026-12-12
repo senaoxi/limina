@@ -58,105 +58,38 @@ export function formatFilters(
   ];
 }
 
-function getEntryNames(entries: readonly CountEntry[]): ReadonlySet<string> {
-  return new Set(entries.map((entry) => entry.name));
-}
-
-function findUnavailableFilterValues(
-  selectedValues: readonly string[] | undefined,
-  availableValues: ReadonlySet<string>,
-): string[] {
-  const selected = selectedValues ?? [];
-  return selected.filter((value) => !availableValues.has(value));
-}
-
-function formatUnavailableFilterLines(options: {
-  availableValues: ReadonlySet<string>;
-  filterLabel: 'checker' | 'package' | 'task';
-  helpCommand: string;
-  selectedValues: readonly string[] | undefined;
-}): string[] {
-  const unavailable = findUnavailableFilterValues(
-    options.selectedValues,
-    options.availableValues,
-  );
-  return unavailable.flatMap((value) => [
-    `  - ${options.filterLabel} "${value}" has no issues in the last snapshot.`,
-    `    Help: ${options.helpCommand}`,
-  ]);
-}
-
-function formatUnavailableRuleLines(options: {
-  availableValues: ReadonlySet<string>;
-  helpCommand: string;
-  selectedValues: readonly string[] | undefined;
-}): string[] {
-  const unavailable = findUnavailableFilterValues(
-    options.selectedValues,
-    options.availableValues,
-  );
-  return unavailable.flatMap((value) => [
-    `  - Supported rule "${value}" is absent from the last snapshot.`,
-    `    Help: ${options.helpCommand}`,
-  ]);
-}
-
-function createFilterHelpCommand(
-  queryContext: InventoryQueryContext,
-  filterHelp: 'checker' | 'package' | 'rule' | 'task',
-): string {
-  return formatInventoryQueryCommand(queryContext, { filterHelp });
-}
-
-function createValueDiagnostics(options: {
-  filters: CheckIssueInventoryFilters;
-  queryContext: InventoryQueryContext;
-  snapshot: CheckIssueSnapshot;
-}): string[] {
-  const overview = createHumanIssueOverview(options.snapshot.issues);
-  return [
-    ...formatUnavailableFilterLines({
-      availableValues: getEntryNames(overview.tasks),
-      filterLabel: 'task',
-      helpCommand: createFilterHelpCommand(options.queryContext, 'task'),
-      selectedValues: options.filters.tasks,
-    }),
-    ...formatUnavailableFilterLines({
-      availableValues: getEntryNames(overview.packages),
-      filterLabel: 'package',
-      helpCommand: createFilterHelpCommand(options.queryContext, 'package'),
-      selectedValues: options.filters.packageNames,
-    }),
-    ...formatUnavailableRuleLines({
-      availableValues: getEntryNames(overview.rules),
-      helpCommand: createFilterHelpCommand(options.queryContext, 'rule'),
-      selectedValues: options.filters.rules,
-    }),
-    ...formatUnavailableFilterLines({
-      availableValues: getEntryNames(overview.checkers),
-      filterLabel: 'checker',
-      helpCommand: createFilterHelpCommand(options.queryContext, 'checker'),
-      selectedValues: options.filters.checkerNames,
-    }),
-  ];
-}
-
-function addDiagnosticsHeading(diagnostics: readonly string[]): string[] {
-  return diagnostics.length === 0
-    ? []
-    : ['Filter diagnostics:', ...diagnostics];
-}
-
 export function formatFilterDiagnostics(options: {
   filters: CheckIssueInventoryFilters | undefined;
   queryContext: InventoryQueryContext;
   snapshot: CheckIssueSnapshot;
 }): string[] {
-  if (!hasFilters(options.filters)) return [];
-  const diagnostics = createValueDiagnostics({
-    filters: options.filters,
-    queryContext: options.queryContext,
-    snapshot: options.snapshot,
-  });
-  return addDiagnosticsHeading(diagnostics);
+  const { filters, queryContext, snapshot } = options;
+  if (!hasFilters(filters)) return [];
+  const overview = createHumanIssueOverview(snapshot.issues);
+  const diagnostics: string[] = [];
+  function appendUnavailable(
+    filterHelp: 'checker' | 'package' | 'rule' | 'task',
+    selected: readonly string[] | undefined,
+    entries: readonly CountEntry[],
+  ): void {
+    if (selected === undefined || selected.length === 0) return;
+    const available = new Set(entries.map((entry) => entry.name));
+    const command = formatInventoryQueryCommand(queryContext, { filterHelp });
+    for (const value of selected) {
+      if (available.has(value)) continue;
+      diagnostics.push(
+        filterHelp === 'rule'
+          ? `  - Supported rule "${value}" is absent from the last snapshot.`
+          : `  - ${filterHelp} "${value}" has no issues in the last snapshot.`,
+        `    Help: ${command}`,
+      );
+    }
+  }
+  appendUnavailable('task', filters.tasks, overview.tasks);
+  appendUnavailable('package', filters.packageNames, overview.packages);
+  appendUnavailable('rule', filters.rules, overview.rules);
+  appendUnavailable('checker', filters.checkerNames, overview.checkers);
+  return diagnostics.length === 0
+    ? []
+    : ['Filter diagnostics:', ...diagnostics];
 }

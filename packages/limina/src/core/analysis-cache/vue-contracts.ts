@@ -42,6 +42,20 @@ export interface VueQueryResults {
   evidence: Exclude<TypeEvidence, { kind: 'unsupported-checker' }>;
 }
 export type VueQueryKind = keyof VueQueryResults;
+export const VUE_QUERY_KINDS: readonly VueQueryKind[] = [
+  'request-inventory',
+  'compiler-source',
+  'preparation',
+  'runtime-preparation',
+  'runtime-source-syntax',
+  'runtime-resolution',
+  'resolution',
+  'evidence',
+  'dependency-observation',
+  'support-inputs',
+  'type-environment-entries',
+];
+
 export interface VueQuery<K extends VueQueryKind> {
   identity: VueProjectSemanticIdentity;
   kind: K;

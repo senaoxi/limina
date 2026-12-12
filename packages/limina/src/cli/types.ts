@@ -49,13 +49,8 @@ export interface CheckerFlags extends GlobalFlags {
   watch?: boolean;
 }
 
-export interface BuildFlags extends GlobalFlags {
-  '--'?: string[];
-  preset?: string;
+export interface BuildFlags extends CheckerFlags {
   raw?: boolean;
-  verbose?: boolean;
-  w?: boolean;
-  watch?: boolean;
 }
 
 export interface GraphFlags extends GlobalFlags {
@@ -81,7 +76,3 @@ export interface StandaloneIssueSession {
   task: LiminaCheckTaskName;
   title: string;
 }
-
-export type RegisterStandaloneIssueSession = (
-  session: StandaloneIssueSession,
-) => void;

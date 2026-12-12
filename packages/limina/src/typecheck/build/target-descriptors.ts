@@ -16,12 +16,6 @@ export interface BuildTargetDescriptor {
 
 export type ManagedDeclarationBuildTarget = BuildTargetDescriptor;
 
-export function getBuildTargetDescriptorKey(
-  descriptor: BuildTargetDescriptor,
-): string {
-  return `${descriptor.checker.name}\0${descriptor.sourceConfigPath}`;
-}
-
 export function createRawBuildChecker(options: {
   preset: BuildCheckerPreset;
   projectRootDir: string;

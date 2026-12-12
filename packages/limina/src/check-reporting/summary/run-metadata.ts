@@ -6,16 +6,7 @@ import type {
   CheckIssueSnapshot,
   LiminaCheckIssue,
   LiminaCheckRunSummary,
-  LiminaCheckRunTaskSummary,
 } from '../snapshot';
-
-interface CheckRunExecutionStats {
-  disabled: number;
-  executed: number;
-  notReached: number;
-  planned: number;
-  passed: number;
-}
 
 function formatLongDuration(durationMs: number): string {
   const precision = durationMs < 60_000 ? 1 : 0;
@@ -88,92 +79,33 @@ export function getCheckSummaryBorderColor(options: {
   return isPassed ? 'green' : 'red';
 }
 
-function selectCountedTasks(
-  run: LiminaCheckRunSummary,
-): readonly LiminaCheckRunTaskSummary[] {
-  const userTasks = run.tasks.filter((task) => task.kind !== 'preparation');
-  return userTasks.length > 0 ? userTasks : run.tasks;
-}
-
-function isExecutedTask(task: LiminaCheckRunTaskSummary): boolean {
-  return task.state === 'failed' || task.state === 'passed';
-}
-
-function isDisabledTask(task: LiminaCheckRunTaskSummary): boolean {
-  return task.state === 'disabled';
-}
-
-function isPassedTask(task: LiminaCheckRunTaskSummary): boolean {
-  return task.state === 'passed';
-}
-
-function getEmptyExecutionStats(): CheckRunExecutionStats {
-  return { disabled: 0, executed: 0, notReached: 0, passed: 0, planned: 0 };
-}
-
-function getCheckRunExecutionStats(
-  run: LiminaCheckRunSummary | undefined,
-): CheckRunExecutionStats {
-  if (run === undefined) return getEmptyExecutionStats();
-  const countedTasks = selectCountedTasks(run);
-  const executed = countedTasks.filter(isExecutedTask).length;
-  const disabled = countedTasks.filter(isDisabledTask).length;
-  return {
-    disabled,
-    executed,
-    notReached: Math.max(0, countedTasks.length - executed - disabled),
-    passed: countedTasks.filter(isPassedTask).length,
-    planned: countedTasks.length,
-  };
-}
-
-function getBlockedTaskLabel(
-  run: LiminaCheckRunSummary | undefined,
-): string | undefined {
-  return run === undefined ? undefined : run.blockedBy?.label;
-}
-
-function createNotReachedLine(label: string, count: number): string {
-  return `Not reached after: ${label} (${count} ${plural(
-    count,
-    'task',
-    'tasks',
-  )})`;
-}
-
-function formatNotReachedLine(options: {
-  notReached: number;
-  run: LiminaCheckRunSummary | undefined;
-}): string[] {
-  if (options.notReached === 0) return [];
-  const label = getBlockedTaskLabel(options.run);
-  return label === undefined
-    ? []
-    : [createNotReachedLine(label, options.notReached)];
-}
-
-function formatExecutedTasksLine(stats: CheckRunExecutionStats): string {
-  const base = `Executed tasks: ${stats.executed} / ${stats.planned}`;
-  return stats.disabled === 0 ? base : `${base} (${stats.disabled} disabled)`;
-}
-
-function formatPassedTasksLine(stats: CheckRunExecutionStats): string {
-  const denominator = stats.executed > 0 ? stats.executed : stats.planned;
-  return `Passed tasks: ${stats.passed} / ${denominator}`;
-}
-
 export function formatRunExecutionLines(options: {
   issueCount: number;
   run: LiminaCheckRunSummary | undefined;
 }): string[] {
-  const stats = getCheckRunExecutionStats(options.run);
-  return [
-    formatExecutedTasksLine(stats),
-    formatPassedTasksLine(stats),
+  const tasks = options.run?.tasks ?? [];
+  const userTasks = tasks.filter((task) => task.kind !== 'preparation');
+  const counted = userTasks.length > 0 ? userTasks : tasks;
+  let disabled = 0;
+  let executed = 0;
+  let passed = 0;
+  for (const task of counted) {
+    if (task.state === 'passed') passed += 1;
+    if (task.state === 'passed' || task.state === 'failed') executed += 1;
+    else if (task.state === 'disabled') disabled += 1;
+  }
+  const disabledLabel = disabled === 0 ? '' : ` (${disabled} disabled)`;
+  const lines = [
+    `Executed tasks: ${executed} / ${counted.length}${disabledLabel}`,
+    `Passed tasks: ${passed} / ${executed > 0 ? executed : counted.length}`,
     `Open issues: ${options.issueCount}`,
-    ...formatNotReachedLine({
-      notReached: stats.notReached,
-      run: options.run,
-    }),
   ];
+  const notReached = counted.length - executed - disabled;
+  const label = options.run?.blockedBy?.label;
+  if (label !== undefined && notReached > 0) {
+    lines.push(
+      `Not reached after: ${label} (${notReached} ${plural(notReached, 'task', 'tasks')})`,
+    );
+  }
+  return lines;
 }

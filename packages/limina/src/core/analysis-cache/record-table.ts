@@ -67,20 +67,15 @@ export function isRecordTableData(value: unknown): value is object {
 }
 
 class RecordTableWriter {
-  readonly #ids = new Map<string | number, number | Map<string, number>>();
+  readonly #ids = new Map<number, number | Map<string, number>>();
   readonly #decoded = new WeakMap<object, number>();
   readonly #active = new Set<object>();
   readonly #scalars = new Map<string | number, number>();
-  #nextId = 0;
-  readonly #store: (entry: RecordEntry) => void;
-  readonly #packedEntries: readonly RecordEntry[] | undefined;
+  readonly #values: unknown[] | undefined;
+  readonly entries: RecordEntry[] = [];
 
-  constructor(
-    store: (entry: RecordEntry) => void,
-    packedEntries?: readonly RecordEntry[],
-  ) {
-    this.#store = store;
-    this.#packedEntries = packedEntries;
+  constructor(values?: unknown[]) {
+    this.#values = values;
   }
 
   #object(value: object): number {
@@ -98,14 +93,14 @@ class RecordTableWriter {
     return id;
   }
   #append(entry: RecordEntry): number {
-    const id = this.#nextId++;
-    this.#store(entry);
+    const id = this.entries.length;
+    this.entries.push(entry);
+    if (this.#values !== undefined)
+      this.#values.push(readOwnedEntry(entry, this.#values, []));
     return id;
   }
   #intern(entry: RecordFields): number {
-    const packed = this.#packedEntries;
-    const key =
-      packed === undefined ? JSON.stringify(entry) : recordHash(entry);
+    const key = recordHash(entry);
     const prior = this.#ids.get(key);
     if (prior === undefined) {
       const id = this.#append(entry);
@@ -113,13 +108,12 @@ class RecordTableWriter {
       return id;
     }
     if (typeof prior === 'number') {
-      if (packed === undefined || hasSameRecordFields(packed[prior], entry))
-        return prior;
+      if (hasSameRecordFields(this.entries[prior], entry)) return prior;
       const id = this.#append(entry);
       this.#ids.set(
         key,
         new Map([
-          [JSON.stringify(packed[prior]), prior],
+          [JSON.stringify(this.entries[prior]), prior],
           [JSON.stringify(entry), id],
         ]),
       );
@@ -204,12 +198,9 @@ export function packRecordRoots(values: Iterable<unknown>): {
   roots: RecordReference[];
   entries: RecordEntry[];
 } {
-  const entries: RecordEntry[] = [];
-  const writer = new RecordTableWriter((entry) => {
-    entries.push(entry);
-  }, entries);
+  const writer = new RecordTableWriter();
   const roots = Array.from(values, (value) => writer.value(value));
-  return { roots, entries };
+  return { roots, entries: writer.entries };
 }
 
 export function packRecordTable(value: unknown): RecordTable {
@@ -279,12 +270,7 @@ function readOwnedEntry(
  * value retains its ordered tags, and only private immutable arrays are shared. */
 export function createQueryDataPool(): (value: DataNode) => DataNode {
   const values: unknown[] = [];
-  const packed: RecordEntry[] = [];
-  const writer = new RecordTableWriter((entry) => {
-    packed.push(entry);
-    const value = readOwnedEntry(entry, values, []);
-    values.push(value);
-  }, packed);
+  const writer = new RecordTableWriter(values);
   return (value) => readReference(writer.value(value), values, []) as DataNode;
 }
 

@@ -1,15 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  utimes,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rm, symlink, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { LiminaPreflightManager } from '../preflight';
@@ -21,12 +11,8 @@ import {
   type TypecheckTarget,
 } from '../typecheck/targets';
 import { normalizeAbsolutePath } from '../utils/path';
+import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
-
-async function writeText(filePath: string, content: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, content);
-}
 
 async function createFixture(): Promise<{
   cleanup: () => Promise<void>;
@@ -34,11 +20,8 @@ async function createFixture(): Promise<{
   rootDir: string;
   sourceConfigPath: string;
 }> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-managed-mutation-'),
-  );
   const rootDirectory = normalizeAbsolutePath(
-    await realpath(temporaryDirectory),
+    await createTemporaryDirectory('limina-managed-mutation-'),
   );
   const sourceConfigPath = normalizeAbsolutePath(
     path.join(rootDirectory, 'packages/app/tsconfig.json'),

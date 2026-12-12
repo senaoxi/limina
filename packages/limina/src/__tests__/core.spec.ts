@@ -2,16 +2,8 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { type AnalysisProviderSet, createAnalysisProviders } from '#core';
 import { readAstroTestToolchain } from '@limina/gates/test-support/astro-toolchain';
 import { existsSync, readFileSync } from 'node:fs';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { nativeAnalysisContexts } from '../core/build-graph/native-analysis-payload';
@@ -19,6 +11,11 @@ import { runPipeline } from '../pipeline/runner';
 import { LiminaPreflightManager } from '../preflight';
 import { collectCoverage } from '../proof/coverage-collection';
 import { createSourceCheckState } from '../source-check/run-state';
+import {
+  createTemporaryDirectory,
+  stringifyConfig as stringifyJson,
+  writeText,
+} from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import {
@@ -43,11 +40,6 @@ const buildCompilerOptions = {
   target: 'ES2023',
   types: [],
 };
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
 
 async function linkInstalledPackage(options: {
   installedName: string;
@@ -138,20 +130,13 @@ async function linkFrameworkToolchains(
   ]);
 }
 
-function stringifyJson(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
-
 async function createCoreFixture(): Promise<{
   cleanup: () => Promise<void>;
   config: ResolvedLiminaConfig;
   core: AnalysisProviderSet;
   rootDir: string;
 }> {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-core-'),
-  );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
+  const rootDirectory = await createTemporaryDirectory('limina-core-');
   const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
@@ -216,12 +201,7 @@ async function createCoreFixture(): Promise<{
   );
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, {
-        force: true,
-        recursive: true,
-      });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     config,
     core: createAnalysisProviders(config),
     rootDir: rootDirectory,

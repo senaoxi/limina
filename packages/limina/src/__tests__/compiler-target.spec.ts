@@ -1,9 +1,8 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { readExplicitSourceCompilerTarget } from '../core/build-graph/generated/compiler-target';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -49,10 +48,7 @@ describe('effective output compiler target', () => {
   ])(
     'agrees with TypeScript for $name',
     async ({ right, bases, own, expected }) => {
-      const temporaryDirectory = await mkdtemp(
-        path.join(tmpdir(), 'limina-target-'),
-      );
-      const rootDirectory = await realpath(temporaryDirectory);
+      const rootDirectory = await createTemporaryDirectory('limina-target-');
       const fixturePath = createFixturePathResolver(rootDirectory);
       const configs = {
         'base.json': { compilerOptions: { target: 'ES2020' } },

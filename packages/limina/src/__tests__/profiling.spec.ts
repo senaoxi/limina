@@ -1,15 +1,8 @@
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { collectRuntimeTreeIdentity } from '../profiling/identity';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 
 async function createRuntimeFixture(): Promise<{
   cleanup(): Promise<void>;
@@ -17,10 +10,7 @@ async function createRuntimeFixture(): Promise<{
   packageRoot: string;
   rootDir: string;
 }> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-profile-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory('limina-profile-');
   const packageRoot = path.join(rootDirectory, 'runtime');
   const executablePath = path.join(packageRoot, 'bin', 'limina.js');
   await mkdir(path.join(packageRoot, 'bin'), { recursive: true });

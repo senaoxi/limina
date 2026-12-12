@@ -8,6 +8,7 @@ import {
   verifyExperiment,
 } from './experiment.ts';
 import { contentIdentity } from './identity.ts';
+import { offlineInstallPlan } from './task.test-helper.ts';
 import type { TaskSpec } from './task.ts';
 
 function taskSpec(id: string): TaskSpec {
@@ -29,14 +30,7 @@ function taskSpec(id: string): TaskSpec {
         },
       ],
     },
-    installPlan: {
-      toolchainDigest: contentIdentity({ toolchain: 'fixture' }),
-      manager: 'pnpm',
-      managerVersion: '12.10.1',
-      offline: true,
-      ignoreScripts: true,
-      setupSteps: [],
-    },
+    installPlan: offlineInstallPlan(contentIdentity({ toolchain: 'fixture' })),
     gradingContract: {
       graderDigest: contentIdentity({ grader: id }),
       requiredAssertions: ['semantic'],
