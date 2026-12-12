@@ -606,6 +606,37 @@ it('shares sibling ancestor reads in one round and reads them again in the next'
   await expectDrift(inputs);
 });
 
+it('shares ancestor reads across managed outputs while checking each file independently', async () => {
+  const f = fixture();
+  const files = Array.from({ length: 16 }, (_, index) =>
+    f.file('view', `${index}.d.ts`),
+  );
+  for (const file of files) writeFileSync(file, VALUE_ONE);
+  const probe = syncSpy(vi.spyOn(fs, 'lstatSync'));
+  const paths = new Set(files);
+  const before = EpochInputs.managedOutputs(paths);
+  expect(countCallsForPath(probe.mock.calls, f.file('view'))).toBe(1);
+  expect(before.keys().toArray()).toEqual(files);
+
+  const changed = files[0]!;
+  writePreservingMtime(changed, VALUE_TWO);
+  await expectDrift(before.get(changed)!, AnalysisInputDriftError);
+  await before.get(files[1]!)!.assertStable();
+  const after = EpochInputs.managedOutputs(paths);
+  await after.get(changed)!.assertStable();
+});
+
+it('recaptures managed output bindings after an equal-content directory retarget', async () => {
+  const f = fixture();
+  const paths = new Set([f.target]);
+  const before = EpochInputs.managedOutputs(paths);
+  f.retargetView();
+  const after = EpochInputs.managedOutputs(paths);
+
+  await expectDrift(before.get(f.target)!, AnalysisInputDriftError);
+  await after.get(f.target)!.assertStable();
+});
+
 it('bounds sibling misses per replay and rejects a newly present candidate', async () => {
   const f = fixture();
   const host = observedResolutionHost(ts, f.file('tsconfig.json'));
