@@ -1002,10 +1002,26 @@ function receiptSequence(rows: Observation[]): ReceiptSequence {
 Discovery and runtime observations protect this epoch independently of native reuse.
 */
 export class EpochInputs {
-  static managedOutput(path: string): EpochInputs {
+  static managedOutputs(
+    paths: ReadonlySet<string>,
+  ): ReadonlyMap<string, EpochInputs> {
+    // Share path bindings only during synchronous capture of one completed
+    // write batch. Each output keeps its own content and validation scope.
+    const bindings = new PathBindingReplay({ reuseLeafBindings: true });
+    const outputs = new Map<string, EpochInputs>();
+    for (const path of paths)
+      outputs.set(path, EpochInputs.#managedOutput(path, bindings));
+    return outputs;
+  }
+  static #managedOutput(
+    path: string,
+    bindings: PathBindingReplay,
+  ): EpochInputs {
     const receipts = new EpochInputs();
     const read = () => ts.sys.readFile(path);
-    receipts.run(() => readAnalysisInput(path, read, 'typescript-content'));
+    receipts.#runWithBindings(bindings, () =>
+      readAnalysisInput(path, read, 'typescript-content'),
+    );
     if (workflowMode() === 'active') {
       for (const receipt of receipts.#reads.values()) {
         if (receipt.input.read === read)
@@ -1110,6 +1126,18 @@ export class EpochInputs {
     }
     emitToSelf();
   }
+  #runWithBindings<T>(bindings: PathBindingReplay, operation: () => T): T {
+    return new DirectoryChildrenReplay().run(() =>
+      bindings.run(() =>
+        withAnalysisReads(
+          (input) => this.#observe(input),
+          operation,
+          (source, emitToSelf) =>
+            this.#acceptPublishedBatch(source, emitToSelf),
+        ),
+      ),
+    );
+  }
   bind(input: AnalysisRead, replay: EpochInputReplay): void {
     this.#recordObservation(replay.observe(input));
   }
@@ -1156,15 +1184,9 @@ export class EpochInputs {
       this.#reads = receiptSequence(this.#reads.values().toArray());
   }
   run<T>(operation: () => T): T {
-    return new DirectoryChildrenReplay().run(() =>
-      new PathBindingReplay({ reuseLeafBindings: true }).run(() =>
-        withAnalysisReads(
-          (input) => this.#observe(input),
-          operation,
-          (source, emitToSelf) =>
-            this.#acceptPublishedBatch(source, emitToSelf),
-        ),
-      ),
+    return this.#runWithBindings(
+      new PathBindingReplay({ reuseLeafBindings: true }),
+      operation,
     );
   }
   collect<T>(operation: () => T): T {
