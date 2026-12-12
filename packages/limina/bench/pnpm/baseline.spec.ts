@@ -17,6 +17,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
 import { runLimina } from '../../integration/helpers/run-limina';
+import { runFixturePreparation } from '../fixture-shell';
 import {
   assertCompliantBuildOutputs,
   cleanBuildOutputs,
@@ -337,11 +338,6 @@ test('codspeed pnpm fixture job consolidates check, graph prepare, and build in 
     return { jobName, run: step.run };
   });
 
-  const bashExecutable = ['/bin/bash', '/usr/bin/bash'].find((candidate) =>
-    existsSync(candidate),
-  );
-  assert.ok(bashExecutable, 'expected bash executable on POSIX host');
-
   const mvExecutable = ['/bin/mv', '/usr/bin/mv'].find((candidate) =>
     existsSync(candidate),
   );
@@ -423,20 +419,12 @@ process.exit(99);
       writeStub(path.join(bin, 'npm'), 'npm');
     }
 
-    const environment: NodeJS.ProcessEnv = {
-      CAPTURE: capture,
-      PATH: bin,
-      RUNNER_TEMP: runnerTemporary,
-    };
-    if (options.storePath !== undefined) {
-      environment.PNPM_STORE_PATH = options.storePath;
-    }
-
-    execFileSync(bashExecutable, ['-c', options.script], {
-      cwd: workspace,
-      encoding: 'utf8',
-      env: environment,
-      stdio: 'pipe',
+    runFixturePreparation(options.script, {
+      workspace,
+      bin,
+      capture,
+      runnerTemporary,
+      storePath: options.storePath,
     });
 
     const fixturePath = path.join(runnerTemporary, 'pnpm-fixture');
