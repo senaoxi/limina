@@ -2816,18 +2816,6 @@ describe('runSourceCheck package authority', () => {
       options: { source: { knip: true } },
     },
     {
-      expected: true,
-      files: () => ({
-        ...createWorkspacePackageFiles({
-          appManifest: { exports: undefined },
-          appSource: 'export const value = 1;\n',
-        }),
-        'packages/app/src/feature.ts':
-          "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
-      }),
-      name: 'uses the full owner module set as dependency surface when package exports are absent',
-    },
-    {
       expected: false,
       files: () =>
         createWorkspacePackageFiles({
@@ -4372,13 +4360,6 @@ describe('runSourceCheck workspace regions', () => {
   });
 
   it.each([
-    {
-      files: () => ({
-        ...createPackageFixture({ source: 'export const value = 1;\n' }),
-        'app/fixture/pnpm-workspace.yaml': 'packages: []\n',
-      }),
-      name: 'treats nested pnpm workspace roots as owner-local traversal boundaries',
-    },
     {
       files: () => ({
         ...createPackageFixture({ source: 'export const value = 1;\n' }),

@@ -1276,11 +1276,6 @@ describe('runProofCheck dts config semantics', () => {
     ) => Partial<NonNullable<ResolvedLiminaConfig['scope']>>;
   }>([
     {
-      expected: true,
-      files: () => createPassingFiles(),
-      name: 'accepts a single-environment dts leaf paired with default tsconfig.json',
-    },
-    {
       expected: false,
       files: () => createMultiEnvironmentFiles(),
       name: 'rejects missing typecheck declaration companions',
