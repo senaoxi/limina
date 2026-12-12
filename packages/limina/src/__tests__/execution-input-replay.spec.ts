@@ -372,6 +372,60 @@ it('rejects changed directory membership when a later context binds an old resol
   await expectDrift(scope, AnalysisInputDriftError, new Set([unrelated]));
 });
 
+it('reads type package metadata once per replay and rejects a replaced manifest', async () => {
+  const f = fixture();
+  const cache = createCache();
+  const root = f.file('a');
+  const member = f.file('a/probe');
+  const manifest = f.file('a/probe/package.json');
+  mkdirSync(member);
+  writeFileSync(manifest, '{}');
+  const scope = createBoundScope(cache, [
+    cache.inputs.observe(root, 'type-packages'),
+    cache.inputs.observe(member, 'directory-identity'),
+    cache.inputs.observe(manifest, 'manifest'),
+  ]);
+  const stats = syncSpy(vi.spyOn(fs, 'statSync'));
+  const lstats = syncSpy(vi.spyOn(fs, 'lstatSync'));
+
+  await scope.assertStable();
+  for (const file of [root, member, manifest]) {
+    expect(
+      countCallsForPath(stats.mock.calls, file) +
+        countCallsForPath(lstats.mock.calls, file),
+    ).toBe(1);
+  }
+
+  replaceAtomically(f.file('replacement.json'), manifest, '{}');
+  await expectDrift(scope, AnalysisInputDriftError);
+});
+
+it('rejects a linked package replacement between local type root scans in one replay', () => {
+  const f = fixture();
+  const root = f.file('types');
+  const installed = f.file('node_modules/probe');
+  const manifest = f.file('node_modules/probe/package.json');
+  mkdirSync(root);
+  mkdirSync(installed, { recursive: true });
+  writeFileSync(manifest, '{}');
+  symlinkSync(installed, f.file('types/probe'), 'junction');
+  const cache = createCache();
+  cache.inputs.observe(root, 'tree');
+  cache.inputs.assertStable();
+
+  const readDirectory = fs.readdirSync;
+  let scans = 0;
+  syncSpy(
+    vi.spyOn(fs, 'readdirSync').mockImplementation((...parameters) => {
+      if (parameters[0] === root && ++scans === 2)
+        replaceAtomically(f.file('replacement.json'), manifest, '{}');
+      return readDirectory(...parameters);
+    }),
+  );
+  expect(() => cache.inputs.assertStable()).toThrow(AnalysisInputDriftError);
+  expect(scans).toBe(2);
+});
+
 it('shares restoration observations while retaining each context receipt and later drift checks', async () => {
   const f = fixture();
   const records = f.scopes[0]!.snapshot()!;

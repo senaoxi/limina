@@ -13,7 +13,10 @@ import type {
   ConfigModuleFile,
   ConfigModuleSnapshot,
 } from '../core/analysis-cache/contracts';
-import { pathBinding } from '../core/analysis-cache/directory-fingerprint';
+import {
+  pathBinding,
+  PathBindingReplay,
+} from '../core/analysis-cache/directory-fingerprint';
 import { analysisHash } from '../core/analysis-cache/identity';
 import { CliLogger } from '../logger';
 import {
@@ -157,12 +160,14 @@ export class ConfigObservation {
   assertStable(): void {
     assertExecutionConfigVersion(this.#config, this.#executionVersion);
     assertGovernanceBinding(this.#config);
-    for (const [file, text] of this.#inputs)
-      assertInputStable(
-        { file, text, binding: this.#bindings.get(file) },
-        this.#evidence,
-      );
-    assertConfigRequestBindings(this.#evidence);
+    new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
+      for (const [file, text] of this.#inputs)
+        assertInputStable(
+          { file, text, binding: this.#bindings.get(file) },
+          this.#evidence,
+        );
+      assertConfigRequestBindings(this.#evidence);
+    });
   }
 }
 interface ObservedInput {
