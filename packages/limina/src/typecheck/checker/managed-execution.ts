@@ -1,3 +1,7 @@
+import {
+  currentProfile,
+  observeAsyncWork,
+} from '../../application/analysis/observability';
 import type { TaskProgressReporter } from '../../execution/progress';
 import type { ExecutionAdmission } from '../admission/execution-admission';
 import type { ProducerPreparation } from '../admission/execution-prerequisites';
@@ -45,7 +49,11 @@ export async function executeAuthorizedBuild(
           initial =
             options.preparation?.graph === admission.graph
               ? options.preparation.coordinator
-              : await prepare();
+              : await observeAsyncWork(
+                  currentProfile(),
+                  'checker.prepare-mutation',
+                  prepare,
+                );
           return new Set(initial.projectedOutputPaths(target));
         },
         async (recordWrites, releaseAtLaunch) => {

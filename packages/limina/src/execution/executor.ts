@@ -1,5 +1,9 @@
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
+import {
+  currentProfile,
+  observeAsyncWork,
+} from '../application/analysis/observability';
 import { collectFrameworkInferenceIssues } from '../check-reporting/framework-inference';
 import {
   abortCheckAttempt,
@@ -152,10 +156,15 @@ async function runExecutionPlanWithController(
   controller: SchedulerContext['controller'],
 ): Promise<RunExecutionResult> {
   validateExecutionPlan(plan);
-  const attempt = await publishCheckAttempt({
-    command: options.command,
-    namespace: options.preflight.artifactNamespace,
-  });
+  const attempt = await observeAsyncWork(
+    currentProfile(),
+    'check.publish-attempt',
+    () =>
+      publishCheckAttempt({
+        command: options.command,
+        namespace: options.preflight.artifactNamespace,
+      }),
+  );
   const execution = await (async () => {
     try {
       const context = createSchedulerContext(plan, options, controller);
@@ -204,16 +213,18 @@ async function runExecutionPlanWithController(
       throw error;
     }
   })();
-  await writeSnapshotsPreservingFailure({
-    attempt,
-    completedState: execution.completedOutcome.state,
-    execution: options,
-    finalRepositoryGeneration: execution.context.controller.generation,
-    issues: execution.issues,
-    sourceOutcome: execution.source.sourceOutcome,
-    sourceTask: execution.source.sourceTask,
-    tasks: execution.context.orderedTasks,
-  });
+  await observeAsyncWork(currentProfile(), 'check.write-snapshots', () =>
+    writeSnapshotsPreservingFailure({
+      attempt,
+      completedState: execution.completedOutcome.state,
+      execution: options,
+      finalRepositoryGeneration: execution.context.controller.generation,
+      issues: execution.issues,
+      sourceOutcome: execution.source.sourceOutcome,
+      sourceTask: execution.source.sourceTask,
+      tasks: execution.context.orderedTasks,
+    }),
+  );
   return createExecutionResult({
     issues: execution.issues,
     orderedTasks: execution.context.orderedTasks,

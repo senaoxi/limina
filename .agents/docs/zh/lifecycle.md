@@ -44,6 +44,8 @@ Flow 的 `default check` 和命名流水线行计量从执行已准备的计划�
 
 进程外计时覆盖模块加载、性能报告写入、摘要输出和进程退出。[运行时身份](../../../packages/limina/src/profiling/identity.ts)区分精确源码入口的 source/bin/manifest 清单与已安装二进制的完整包清单。两者均保留 canonical containment 和预期身份检查；源码身份不为 workspace 配置或依赖内容建立指纹。[Profiling 回归](../../../packages/limina/src/__tests__/profiling.spec.ts)保护入口、符号链接和内容检查。
 
+开启性能报告后，`check` 的 [CLI 工作区间](../../../packages/limina/src/cli/check-run.ts)分别记录执行模块加载、配置加载、订阅、预检、计划、资源释放和摘要渲染。预检包含工具身份计算和首次打开缓存。`snapshot.restore` 记录快照头与配置通过准入后的恢复尝试，是否采用要看采用决策。检查尝试的发布和最终问题快照写入都在运行记录器的计时范围外。构建写租约区间只记录获取过程。目标复用已有初始变更证明时会跳过对应的准备区间。[集成用例](../../../packages/limina/integration/tests/analysis-observation.spec.ts)覆盖冷启动、热启动和构建准入前失败的检查。
+
 [调用观测器](../../../packages/limina/src/application/analysis/observability.ts)在主进程内用单调时钟记录时间点和区间，以微秒表示。启用性能报告期间，每 50 ms 采样一次主进程 RSS。[摘要](../../../packages/limina/src/application/analysis/observability-summary.ts)区分建图请求交付、Core 和 Preflight 就绪、工件应用，以及完整凭据提交。每次成功请求都有自己的交付时间，共享生产者的调用也各自计时。首次就绪取决于生产者通过的准备阶段。工件应用计时覆盖准备或重新规划完成后实际应用选定计划的区间。后续物化失败时，报告仍保留已就绪的时间点，完整凭据可以缺失。
 
 终端 Profile 同时展示分析缓存状态和图准备结果。在完整图建立之前，缺少旧快照即可说明从冷状态启动。JSON 的图复用分类依赖已完成图自身的证据。图准备失败时，终端显示实测阶段和耗时，并在 stderr 输出可用的诊断。JSON 工作记录保留阶段和原因代码。工件应用失败代码对应选定计划后的应用区间。Inline profile overhead 仅统计显式计时的 `profile.*` 区间并集。逐条观测记账和最终报告生成及输出都在该计量范围之外。

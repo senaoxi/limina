@@ -1,5 +1,9 @@
 import type { ResolvedCheckerConfig } from '#config/runner';
 import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
+import {
+  currentProfile,
+  observeAsyncWork,
+} from '../../application/analysis/observability';
 import type { ExecutionPhaseItemSnapshot } from '../../check-reporting/snapshot';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import { measureTaskProgress } from '../../execution/progress';
@@ -76,9 +80,14 @@ export async function executeCheckerBuildTargets(
 
   // Prerequisite proofs also scan compiler outputs. Keep the lease through
   // both admission and declaration delivery.
-  const lease = await acquireCrossProcessWriteLease(
-    options.preflight.artifactNamespace.canonicalRootDir,
-    CHECKER_BUILD_LEASE,
+  const lease = await observeAsyncWork(
+    currentProfile(),
+    'checker.acquire-build-lease',
+    () =>
+      acquireCrossProcessWriteLease(
+        options.preflight.artifactNamespace.canonicalRootDir,
+        CHECKER_BUILD_LEASE,
+      ),
   );
   try {
     return await executeBuildTargets(options);
