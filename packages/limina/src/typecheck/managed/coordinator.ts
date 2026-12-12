@@ -95,11 +95,12 @@ export class ManagedCheckerMutationCoordinator {
 
   async #captureLayerSnapshots(
     proofs: readonly ProvenManagedCheckerMutationContext[],
+    previous?: MutationBoundarySnapshot,
   ): Promise<void> {
     for (const proof of proofs) {
       this.#layerSnapshots.set(
         proof.targetId,
-        await preflightMutationBoundary(proof.mutationTargets),
+        await preflightMutationBoundary(proof.mutationTargets, previous),
       );
     }
   }
@@ -136,12 +137,17 @@ export class ManagedCheckerMutationCoordinator {
       this.#layerProofs.set(target.id, current);
       layerProofs.push(current);
     }
-    await preflightMutationBoundary(
+    const layerSnapshot = await preflightMutationBoundary(
       layerProofs.flatMap((proof) => proof.mutationTargets),
     );
     await authorize?.();
-    await invalidateStaleBuildInfo(layerProofs);
-    await this.#captureLayerSnapshots(layerProofs);
+    const buildInfo = await invalidateStaleBuildInfo(layerProofs);
+    await this.#captureLayerSnapshots(
+      layerProofs,
+      buildInfo === 'unchanged' && layerProofs.length === 1
+        ? layerSnapshot
+        : undefined,
+    );
   }
 
   async beforeTargetRun(target: TypecheckTarget): Promise<void> {

@@ -220,8 +220,10 @@ async function captureBoundarySnapshot(
 
 export async function preflightMutationBoundary(
   targets: readonly MutationBoundaryTarget[],
+  previous?: MutationBoundarySnapshot,
 ): Promise<MutationBoundarySnapshot> {
   const prepared = await captureBoundarySnapshot(targets);
+  if (prepared.fingerprint === previous?.fingerprint) return prepared;
   const rechecked = await captureBoundarySnapshot(targets);
 
   if (prepared.fingerprint !== rechecked.fingerprint) {
