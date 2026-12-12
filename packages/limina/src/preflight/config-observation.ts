@@ -20,8 +20,7 @@ import {
 import { analysisHash } from '../core/analysis-cache/identity';
 import { CliLogger } from '../logger';
 import {
-  assertGovernanceBinding,
-  configInputs,
+  observeGovernanceBinding,
   readConfigInput,
 } from './analysis-cache-identity';
 import { captureConfigModuleSnapshot } from './config-module-snapshot';
@@ -116,6 +115,7 @@ Invocation validity is independent of persistent cache read/write policy.
 */
 export class ConfigObservation {
   readonly #config: ResolvedLiminaConfig;
+  readonly #assertGovernanceBinding: () => void;
   readonly #executionVersion: string | undefined;
   readonly #inputs: Map<string, string | null>;
   readonly #bindings: Map<string, string>;
@@ -124,8 +124,9 @@ export class ConfigObservation {
   constructor(config: ResolvedLiminaConfig) {
     this.#config = config;
     this.#executionVersion = executionConfigVersion(config);
-    assertGovernanceBinding(config);
-    this.#inputs = configInputs(config);
+    const governance = observeGovernanceBinding(config);
+    this.#inputs = governance.inputs;
+    this.#assertGovernanceBinding = governance.assertSelection;
     const loaded = getConfigBindings(config);
     this.#bindings = new Map(
       this.#inputs
@@ -159,7 +160,7 @@ export class ConfigObservation {
   }
   assertStable(): void {
     assertExecutionConfigVersion(this.#config, this.#executionVersion);
-    assertGovernanceBinding(this.#config);
+    this.#assertGovernanceBinding();
     new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
       for (const [file, text] of this.#inputs)
         assertInputStable(
