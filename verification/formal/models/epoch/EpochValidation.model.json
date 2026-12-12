@@ -61,9 +61,9 @@
   "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule.",
   "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property.",
   "driftReview": {
-    "baseline": "2b5631efc19b44744224ff740d97c88115fa84d7",
-    "committedSourceHash": "9b2a0110726587cea805e4f04570a55b1c63d320e5153167be120b05ede89a9c",
-    "sourceHash": "efb022382c0a961a3c9b5ef8158eb186c32873df772d848da53bf4b79b56ccf6",
+    "baseline": "ec82f0a055bbf237b1e3ea139d9358e898010aa4",
+    "committedSourceHash": "efb022382c0a961a3c9b5ef8158eb186c32873df772d848da53bf4b79b56ccf6",
+    "sourceHash": "dcfd4820966b090e768cef5f4030f2a521666de9301391d3c9cb8d45918e541a",
     "modelHash": "c18826cd9513536248a83e18b1607ea4835c3673ea605e9e639daa36b8390e07"
   }
 }
