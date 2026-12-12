@@ -8,6 +8,9 @@ import package_ from './package.json' with { type: 'json' };
 import packagePlugin from './packagePlugin';
 
 const packageDirectory = fileURLToPath(new URL('.', import.meta.url));
+const typescriptPeer = fileURLToPath(
+  new URL('src/cli/typescript-peer.ts', import.meta.url),
+);
 const distributionState = { hasCleaned: false };
 const packageExternalDependencies = [
   ...Object.keys(package_.dependencies || {}),
@@ -50,9 +53,17 @@ const moduleConfig: RolldownOptions = defineConfig({
   },
   platform: 'node',
   preserveEntrySignatures: 'strict',
-  external: isPackageExternal,
+  external: (id) => id !== 'typescript' && isPackageExternal(id),
   plugins: [
     cleanDistributionPlugin(),
+    {
+      name: 'typescript-peer',
+      resolveId(source, _importer, { kind }) {
+        return source === 'typescript'
+          ? kind === 'import-statement' && typescriptPeer
+          : null;
+      },
+    },
     packagePlugin(),
     licensePlugin(
       path.resolve(packageDirectory, 'LICENSE.md'),
