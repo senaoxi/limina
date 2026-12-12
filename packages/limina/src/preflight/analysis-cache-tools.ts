@@ -1,4 +1,4 @@
-import { digestFile } from '#utils/file-digest';
+import { digestAnalysisTool } from '#utils/file-digest';
 import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +24,7 @@ function observation(file: string): string {
 }
 function capture(file: string): ToolFile {
   const before = observation(file);
-  const version = digestFile(file).hash;
+  const version = digestAnalysisTool(file).hash;
   if (observation(file) !== before)
     throw new Error('Analysis tool changed during observation.');
   return { path: file, version, observation: before };

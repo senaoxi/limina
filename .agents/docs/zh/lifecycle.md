@@ -161,7 +161,7 @@ checker 的 `.tsbuildinfo` 等构建缓存和 check-result query 保留各自合
 
 [Cache identity](../../../packages/limina/src/preflight/analysis-cache-identity.ts)绑定 adapter、实际 compiler/checker/resolver 文件、host 语义、配置入口和治理根。实际模块所属包的 manifest 是工具观测输入，包括字节与绑定；内嵌 migration 不会仅为缓存身份要求安装 Limina 包。[工具观测](../../../packages/limina/src/preflight/analysis-cache-tools.ts)每次调用捕获一次文件字节及绑定，再在消费和发布边界复查绑定、package-scope 选择与元信息。[Context identity](../../../packages/limina/src/core/analysis-cache/identity.ts)绑定 effective compiler options、原始 references、admission 及 pending/locked checker identity。运行时 generation 和完整 workspace 清单不充当 importer version。
 
-[文件摘要](../../../packages/limina/src/utils/file-digest.ts)使用有界缓冲区读取全部字节并计算哈希。[受管 Checker 身份校验](../../../packages/limina/src/typecheck/managed/identity.ts)可在同一进程内复用文件摘要和长度。只有计算前后的设备号、inode、大小、mtime 和高精度 ctime 全部一致时，才记录结果。下次校验时，元数据变化或无法取得有效标记都会触发重读。每次校验仍采集当前路径绑定和链接元数据。[摘要回归](../../../packages/limina/src/__tests__/file-digest.spec.ts)覆盖分块边界、末尾字节变化、硬链接和符号链接。
+[文件摘要](../../../packages/limina/src/utils/file-digest.ts)使用有界缓冲区读取全部字节并计算哈希。[受管 Checker 身份校验](../../../packages/limina/src/typecheck/managed/identity.ts)可在同一进程内复用文件摘要和长度。每次 CLI `check` 使用独立的摘要表。工具预检始终读取文件内容，受管身份校验可在同次调用中复用其结果。只有已打开文件的设备号、inode、大小、mtime 和高精度 ctime 在计算前后完全一致，才记录结果。复用时按路径重新查询元数据，标记变化或不可用都触发重读。每次校验仍采集当前路径绑定和链接元数据。[摘要回归](../../../packages/limina/src/__tests__/file-digest.spec.ts)覆盖分块边界、末尾字节变化、硬链接和符号链接。
 
 每次命令在发布前校验治理锚点。配置显式加载或声明的治理清单也属于配置模块快照。已启用的 PnP 运行时通过实际 PnP API 识别入口，其加载器与数据文件参与缓存校验。持久化分析支持无锁文件项目。清单观测包含目标文件身份、修改时间和状态变更时间，因此原地覆盖后还原归档 mtime 也会使对应记录失效。区域内包清单的修改或物理绑定变化会使直接绑定到它的源码配置失效。增删边界还会使受遮蔽或回流影响的外层配置失效。其他消费方仅重放观测文件、清单或负向候选已变化的模块和类型查询。本地 type roots 保留目录指纹。已安装的 type roots 跟踪直接类型包、清单及符号链接。原地修改安装内容而保留包元数据和路径绑定时，运行 `limina check --force`。
 
