@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import {
+import fs, {
   linkSync,
   mkdtempSync,
   realpathSync,
@@ -9,11 +9,17 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { captureConfigDependencyIdentity } from '../typecheck/managed/identity';
-import { digestFile } from '../utils/file-digest';
+import { configFileStamp } from '../utils/config-file-stamp';
+import {
+  digestAnalysisTool,
+  digestFile,
+  withCheckFileDigests,
+} from '../utils/file-digest';
 import { createFixturePathResolver } from './helpers/path';
 
 const roots: string[] = [];
@@ -44,6 +50,69 @@ describe('bounded file hashing', () => {
       });
     },
   );
+
+  it('shares a stable tool read only within the originating check', async () => {
+    const file = fixture()('command');
+    writeFileSync(file, 'original');
+    const expected = createHash('sha256').update('original').digest('hex');
+    const opens = vi.spyOn(fs, 'openSync');
+    syncBuiltinESMExports();
+    const reads = () =>
+      opens.mock.calls.filter(([name]) => name === file).length;
+    try {
+      await withCheckFileDigests(async () => {
+        expect(digestAnalysisTool(file).hash).toBe(expected);
+        await Promise.resolve();
+        expect(captureConfigDependencyIdentity(file).hash).toBe(expected);
+        expect(reads()).toBe(configFileStamp(file) === undefined ? 2 : 1);
+      });
+      const before = reads();
+      await withCheckFileDigests(async () => {
+        expect(captureConfigDependencyIdentity(file).hash).toBe(expected);
+        expect(reads()).toBe(before + 1);
+        expect(digestAnalysisTool(file).hash).toBe(expected);
+        expect(reads()).toBe(before + 2);
+      });
+    } finally {
+      opens.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('checks the opened tool even if a link switches back before use', async () => {
+    const file = fixture();
+    const link = file('command');
+    writeFileSync(file('selected'), 'selected');
+    writeFileSync(file('switched'), 'switched');
+    symlinkSync(file('selected'), link, 'file');
+    const open = fs.openSync;
+    const opens = vi
+      .spyOn(fs, 'openSync')
+      .mockImplementationOnce((target, flags, mode) => {
+        rmSync(link);
+        symlinkSync(file('switched'), link, 'file');
+        try {
+          return open(target, flags, mode);
+        } finally {
+          rmSync(link);
+          symlinkSync(file('selected'), link, 'file');
+        }
+      });
+    syncBuiltinESMExports();
+    try {
+      await withCheckFileDigests(async () => {
+        expect(digestAnalysisTool(link).hash).toBe(
+          createHash('sha256').update('switched').digest('hex'),
+        );
+        expect(captureConfigDependencyIdentity(link).targetHash).toBe(
+          createHash('sha256').update('selected').digest('hex'),
+        );
+      });
+    } finally {
+      opens.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
 
   it('retains byte-sensitive identities with unchanged size and mtime', () => {
     const file = fixture()('command');

@@ -1,4 +1,4 @@
-import { type BigIntStats, statSync } from 'node:fs';
+import { type BigIntStats, fstatSync, statSync } from 'node:fs';
 import { readReplayStat } from './physical-file-identity';
 
 function formatConfigFileStamp(
@@ -25,10 +25,12 @@ export function configFileStamp(path: string): string | undefined {
   }
 }
 
-function liveConfigFileStamp(path: string): string | undefined {
+export function liveConfigFileStamp(path: string | number): string | undefined {
   try {
     return formatConfigFileStamp(
-      statSync(path, { bigint: true, throwIfNoEntry: false }),
+      typeof path === 'number'
+        ? fstatSync(path, { bigint: true })
+        : statSync(path, { bigint: true, throwIfNoEntry: false }),
     );
   } catch {
     return undefined;

@@ -1,8 +1,7 @@
 import { getCheckerAdapter } from '#checkers';
 import type { ResolvedCheckerConfig } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
-import { configFileStamp } from '#utils/config-file-stamp';
-import { digestFile } from '#utils/file-digest';
+import { digestFile, stampedDigestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
 import { createHash } from 'node:crypto';
 import type { Stats } from 'node:fs';
@@ -90,24 +89,6 @@ function getSymlinkTargetKind(
   throw new ManagedCheckerEmitBoundaryError(
     `Checker config dependency link has an unsupported target: ${logicalPath}.`,
   );
-}
-
-const stampedDigests = new Map<
-  string,
-  { stamp: string; content: ReturnType<typeof digestFile> }
->();
-
-function stampedDigestFile(logicalPath: string): ReturnType<typeof digestFile> {
-  const before = configFileStamp(logicalPath);
-  if (before !== undefined) {
-    const cached = stampedDigests.get(logicalPath);
-    if (cached !== undefined && cached.stamp === before) return cached.content;
-  }
-  const content = digestFile(logicalPath);
-  if (before !== undefined && before === configFileStamp(logicalPath)) {
-    stampedDigests.set(logicalPath, { stamp: before, content });
-  }
-  return content;
 }
 
 function addSymlinkFileIdentity(options: {
