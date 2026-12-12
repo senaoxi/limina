@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import fs, {
   linkSync,
+  mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -41,6 +43,34 @@ function fixture() {
 }
 
 describe('bounded file hashing', () => {
+  it.skipIf(process.platform === 'win32')(
+    'avoids walking a canonical tool path and detects a newly linked ancestor',
+    () => {
+      const file = fixture();
+      const folder = file('node_modules/typescript');
+      const entry = file('node_modules/typescript/index.js');
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(entry, 'module.exports = {};');
+      const tools = new AnalysisToolObservation(file('limina.config.mjs'));
+      const stats = vi.spyOn(fs, 'lstatSync');
+      syncBuiltinESMExports();
+      try {
+        tools.assertStable();
+        expect(
+          stats.mock.calls.some(
+            ([name]) => toPortablePath(String(name)) === folder,
+          ),
+        ).toBe(false);
+      } finally {
+        stats.mockRestore();
+        syncBuiltinESMExports();
+      }
+      renameSync(folder, file('moved'));
+      symlinkSync(file('moved'), folder, 'dir');
+      expect(() => tools.assertStable()).toThrow(/tool identity changed/);
+    },
+  );
+
   it('checks the interpreter entry independently of the running Node executable', async () => {
     const file = fixture();
     const entry = file('checker.js');
