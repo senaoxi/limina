@@ -27,6 +27,7 @@ import {
 } from '../core/analysis-cache/snapshot-schema';
 import { validatedSnapshot } from '../core/analysis-cache/snapshot-validation';
 import { createImportAnalysisContext } from '../core/import-analysis/runner';
+import { projectNativeReferenceFacts } from '../core/project-dependencies/native-reference-facts';
 import {
   createTypeScriptDependencyContext,
   createWorkspaceSourceBoundary,
@@ -389,7 +390,7 @@ it.each(['member-version', 'target-identity'] as const)(
   },
 );
 
-it.each(['query', 'project', 'importer'] as const)(
+it.each(['query', 'project', 'importer', 'facts'] as const)(
   'revalidates a stored Native context when its %s binding changes',
   (change) => {
     const { file, project: makeProject } = fixture({
@@ -411,23 +412,35 @@ it.each(['query', 'project', 'importer'] as const)(
     ).toMatchObject({ resolvedFileName: file('dep.ts') });
     expect(control.metrics.semanticPrograms).toBe(0);
 
-    const altered = newCache(
-      change === 'importer'
-        ? missingStoredImporter(snapshot, record.sources[file('a.ts')]!)
-        : snapshot,
-    );
-    if (change === 'query') {
-      const key = record.queryIds[0]!;
-      altered.queries[key] = {
-        ...snapshot.queries[key],
-        contextId: 'another-context',
-      };
-    } else if (change === 'project') {
-      const state = snapshot.projects[id];
-      altered.projects[id] = {
-        ...state,
-        members: state.members.filter((entry) => entry !== file('dep.ts')),
-      };
+    let altered = newCache(snapshot);
+    switch (change) {
+      case 'query': {
+        const key = record.queryIds[0]!;
+        altered.queries[key] = {
+          ...snapshot.queries[key],
+          contextId: 'another-context',
+        };
+        break;
+      }
+      case 'project': {
+        const state = snapshot.projects[id];
+        altered.projects[id] = {
+          ...state,
+          members: state.members.filter((entry) => entry !== file('dep.ts')),
+        };
+        break;
+      }
+      case 'facts': {
+        const key = record.sources[file('a.ts')]!;
+        altered.importers[key] = { ...snapshot.importers[key], facts: {} };
+        break;
+      }
+      case 'importer': {
+        altered = newCache(
+          missingStoredImporter(snapshot, record.sources[file('a.ts')]!),
+        );
+        break;
+      }
     }
     expect(altered.restoreContext(project)).toBeUndefined();
     expect(altered.metrics.restoredContexts ?? 0).toBe(0);
@@ -1014,6 +1027,33 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     expect(replay?.getImportRecords(file)).toEqual([original]);
     expect(replay?.findDependencyFact!(alternate)).toEqual(exact);
     expect(restored.metrics.semanticPrograms).toBe(0);
+  });
+
+  it('protects repeated restored graph occurrences while callers edit their copies', () => {
+    const f = fixture({
+      'a.ts': 'import "./value";\nimport "./value";',
+      'value.ts': 'export {};',
+    });
+    const project = f.project(['a.ts', 'value.ts']);
+    const snapshot = parseStoredAnalysisSnapshot(
+      serializedSnapshot(collect(project).cache),
+      'test',
+      'config',
+    )!;
+    const context = newCache(snapshot).restoreContext(project)!;
+    const facts = projectNativeReferenceFacts(context, {
+      fileNames: project.fileNames,
+      compilerOptions: project.options,
+      extensions: [],
+    })!;
+    const file = f.file('a.ts');
+    const requests = context.getNativeFileRequests!(file);
+    requests[0]!.record.locator.occurrence = 99;
+    const records = facts.dependencies.map(({ importRecord }) => importRecord);
+    expect(records.map(({ locator }) => locator.occurrence)).toEqual([0, 1]);
+    expect(Reflect.set(records[0]!.locator, 'occurrence', 99)).toBe(false);
+    expect(Reflect.set(records[1]!, 'specifier', './other')).toBe(false);
+    expect(context.getImportRecords(file)).toEqual(records);
   });
 
   it('rebuilds only subscribers of a changed type package manifest', () => {

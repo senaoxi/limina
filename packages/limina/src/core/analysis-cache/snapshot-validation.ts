@@ -9,7 +9,7 @@ import type { AnalysisSnapshot, InputDependency } from './contracts';
 import { hasValidDeclarationCandidateIntegrity } from './declaration-candidate-cache';
 import { analysisHash } from './identity';
 import { hasResolutionReceipt } from './resolution-queries';
-import { occurrenceKey } from './semantic-state';
+import { hasAllOccurrenceFacts } from './semantic-state';
 import { physicalInputId } from './shard-codec';
 import type { SnapshotRecordGroups } from './snapshot-shards';
 import { hasVueModuleContextId } from './vue-identity';
@@ -121,10 +121,7 @@ function hasBrokenSources(
 function hasBrokenFacts(snapshot: SnapshotRecordGroups): boolean {
   return Object.values(snapshot.importers).some(
     (importer) =>
-      importer.coverage === 'complete' &&
-      importer.occurrences.some(
-        (record) => importer.facts[occurrenceKey(record)] === undefined,
-      ),
+      importer.coverage === 'complete' && !hasAllOccurrenceFacts(importer),
   );
 }
 

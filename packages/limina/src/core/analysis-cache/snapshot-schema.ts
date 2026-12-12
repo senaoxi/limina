@@ -17,6 +17,7 @@ import { nativeContextSchema } from './environment-schema';
 import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { occurrenceSchema } from './occurrence-schema';
 import { isDecodedRecord } from './record-table';
+import { indexStoredImporterFacts } from './semantic-state';
 import type { SnapshotRecordGroups } from './snapshot-shards';
 import { validatedSnapshot } from './snapshot-validation';
 import { tryFastParseStoredSnapshotRecords } from './stored-records-validation';
@@ -290,6 +291,8 @@ export function parseStoredAnalysisSnapshot(
   const parsed = parseAnalysisSnapshot(value, identity, configVersion);
   if (parsed === undefined) return undefined;
   freezeStoredAnalysisRecords(parsed);
+  for (const row of Object.values(parsed.importers))
+    indexStoredImporterFacts(row);
   return markStoredSnapshot(parsed);
 }
 
@@ -306,6 +309,8 @@ export function parseStoredSnapshotRecords(
     }) ??
     (snapshotRecordsSchema.parse(value) as unknown as SnapshotRecordGroups);
   freezeStoredAnalysisRecords(parsed);
+  for (const row of Object.values(parsed.importers))
+    indexStoredImporterFacts(row);
   return parsed;
 }
 
