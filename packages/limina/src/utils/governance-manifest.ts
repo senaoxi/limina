@@ -44,19 +44,23 @@ Root location and contents are one fact for this config-resolution generation.
 */
 export function resolveGovernanceManifest(
   startDirectory: string,
+  sources?: Map<string, string>,
 ): GovernanceRootBase {
   const manifestPath = findNearestPackageManifest(startDirectory);
   if (manifestPath === null)
     throw new Error(
       `No package.json found from ${startDirectory} or its ancestors.`,
     );
-  return readGovernanceManifest(manifestPath);
+  return readGovernanceManifest(manifestPath, sources);
 }
 
 export function readGovernanceManifest(
   manifestPath: string,
+  sources?: Map<string, string>,
 ): GovernanceRootBase {
-  const manifest = freezeManifest(readWorkspaceRootManifest(manifestPath));
+  const manifest = freezeManifest(
+    readWorkspaceRootManifest(manifestPath, sources),
+  );
   return Object.freeze({
     rootDir: path.dirname(manifestPath),
     manifestPath,
@@ -74,19 +78,36 @@ export function isManifestObject(
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function readWorkspaceRootManifest(filePath: string): PackageManifest {
-  const value: unknown = readRootManifestValue(filePath);
+export function readWorkspaceRootManifest(
+  filePath: string,
+  sources?: Map<string, string>,
+): PackageManifest {
+  const value: unknown = readRootManifestValue(filePath, sources);
   if (!isManifestObject(value)) {
     throw new Error(`Invalid package.json object at ${filePath}.`);
   }
   return value as PackageManifest;
 }
 
-function readRootManifestValue(filePath: string): unknown {
+export function readGovernanceText(
+  filePath: string,
+  sources?: Map<string, string>,
+): string {
+  const text = readFileSync(filePath, 'utf8');
+  sources?.set(filePath, text);
+  return text;
+}
+
+function readRootManifestValue(
+  filePath: string,
+  sources?: Map<string, string>,
+): unknown {
   try {
     if (!statSync(filePath).isFile())
       throw new Error('Expected a regular file.');
-    return JSON.parse(readFileSync(filePath, 'utf8').replace(/^\u{FEFF}/u, ''));
+    return JSON.parse(
+      readGovernanceText(filePath, sources).replace(/^\u{FEFF}/u, ''),
+    );
   } catch (error) {
     throw new Error(
       `Unable to read root package.json at ${filePath}: ${String(error)}`,

@@ -1,5 +1,8 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { resolveGovernanceRoot } from '#utils/workspace-root';
+import {
+  isCurrentGovernanceSelection,
+  resolveGovernanceRoot,
+} from '#utils/workspace-root';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'pathe';
@@ -18,7 +21,7 @@ export function readConfigInput(file: string): string | null {
   }
 }
 
-export function configInputs(
+function configInputs(
   config: ResolvedLiminaConfig,
 ): Map<string, string | null> {
   const inputs = new Map<string, string | null>(getConfigInputs(config));
@@ -65,10 +68,38 @@ export function analysisCacheIdentity(
   });
 }
 
-export function assertGovernanceBinding(config: ResolvedLiminaConfig): void {
-  const current = resolveGovernanceRoot(config.configPath);
-  if (analysisHash(current) !== analysisHash(config.governanceRoot))
+function assertRootVersion(
+  config: ResolvedLiminaConfig,
+  version: string,
+): void {
+  if (analysisHash(config.governanceRoot) !== version)
     throw new Error(
       'Limina governance root binding changed during execution. Run the command again to load the new configuration.',
     );
+}
+
+// Keep root selection live. Only the parsing of the exact texts covered
+// by the invocation's byte and binding checks can be reused.
+export function observeGovernanceBinding(config: ResolvedLiminaConfig): {
+  inputs: Map<string, string | null>;
+  assertSelection(): void;
+} {
+  const sources = new Map<string, string>();
+  const root = resolveGovernanceRoot(config.configPath, sources);
+  const version = analysisHash(root);
+  assertRootVersion(config, version);
+  const inputs = configInputs(config);
+  const canReuse = sources
+    .entries()
+    .every(([file, text]) => inputs.get(file) === text);
+  return {
+    inputs,
+    assertSelection() {
+      const current =
+        canReuse && isCurrentGovernanceSelection(config.configPath, root)
+          ? version
+          : analysisHash(resolveGovernanceRoot(config.configPath));
+      assertRootVersion(config, current);
+    },
+  };
 }

@@ -1,11 +1,13 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import path from 'pathe';
 import { parseDocument } from 'yaml';
 import type { PackageManifest } from '../core/workspace/package-types';
 import {
+  findNearestPackageManifest,
   type GovernanceRootBase,
   hasManifestEntry,
   isManifestObject,
+  readGovernanceText,
   readWorkspaceRootManifest,
   resolveGovernanceManifest,
 } from './governance-manifest';
@@ -40,19 +42,39 @@ export type ResolvedWorkspaceRoot = Extract<
 
 export function resolveGovernanceRoot(
   configPath: string,
+  sources?: Map<string, string>,
 ): ResolvedGovernanceRoot {
   return classifyGovernanceRoot(
-    resolveGovernanceManifest(path.dirname(configPath)),
+    resolveGovernanceManifest(path.dirname(configPath), sources),
+    sources,
   );
 }
 
 export function classifyGovernanceRoot(
   root: GovernanceRootBase,
+  sources?: Map<string, string>,
 ): ResolvedGovernanceRoot {
   const descriptor = findWorkspaceRootDescriptor(root.rootDir, root.manifest);
   return descriptor === null
     ? Object.freeze({ ...root, kind: 'single-package' })
-    : Object.freeze(resolveWorkspaceDescriptor(root, descriptor));
+    : Object.freeze(resolveWorkspaceDescriptor(root, descriptor, sources));
+}
+
+// Only for a root whose manifest and descriptor contents are independently
+// guarded. A closer package boundary or an inferred manager can still change.
+export function isCurrentGovernanceSelection(
+  configPath: string,
+  root: ResolvedGovernanceRoot,
+): boolean {
+  const manifest = findNearestPackageManifest(path.dirname(configPath));
+  if (manifest !== root.manifestPath || !statSync(manifest).isFile())
+    return false;
+  const descriptor = findWorkspaceRootDescriptor(root.rootDir, root.manifest);
+  return root.kind === 'single-package'
+    ? descriptor === null
+    : descriptor?.kind === root.descriptor.kind &&
+        (descriptor.kind === 'pnpm-workspace' ||
+          resolveManifestManager(root) === root.packageManager);
 }
 
 export function hasWorkspaceDeclaration(manifest: object): boolean {
@@ -188,10 +210,11 @@ export function resolveGovernancePackageManager(
 function resolveWorkspaceDescriptor(
   root: GovernanceRootBase,
   descriptor: WorkspaceRootDescriptor,
+  sources?: Map<string, string>,
 ): ResolvedWorkspaceRoot {
   const packageManager =
     descriptor.kind === 'pnpm-workspace'
-      ? inspectPnpmWorkspace(root, descriptor)
+      ? inspectPnpmWorkspace(root, descriptor, sources)
       : inspectManifestWorkspace(root);
   return { ...root, kind: 'workspace', descriptor, packageManager };
 }
@@ -199,8 +222,9 @@ function resolveWorkspaceDescriptor(
 function inspectPnpmWorkspace(
   root: GovernanceRootBase,
   descriptor: WorkspaceRootDescriptor,
+  sources?: Map<string, string>,
 ): SupportedPackageManager {
-  const document = parseDocument(readFileSync(descriptor.path, 'utf8'));
+  const document = parseDocument(readGovernanceText(descriptor.path, sources));
   if (document.errors.length > 0) throw document.errors[0];
   validatePnpmPackages(document.toJSON());
   return resolvePnpmManager(root);
