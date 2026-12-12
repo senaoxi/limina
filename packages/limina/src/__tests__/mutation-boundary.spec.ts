@@ -4,6 +4,7 @@ import {
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   unlink,
@@ -186,6 +187,37 @@ describe('mutation boundary', () => {
 });
 
 describe('mutation boundary file identity', () => {
+  it('rejects an equal-content replacement between inspecting and opening a directory entry', async () => {
+    const fixture = await createFixture();
+    const directory = fixture.path('out');
+    const target = fixture.path('out', 'index.d.ts');
+    const replacement = fixture.path('replacement.d.ts');
+    try {
+      await mkdir(directory);
+      await writeFile(target, 'export {};');
+      await writeFile(replacement, 'export {};');
+      const authority = await createExplicitMutationAuthority({
+        logicalMutationRoot: directory,
+        scope: 'directory',
+        trustedBasePath: fixture.rootDir,
+      });
+      filesystem.beforeOpen = async (filePath) => {
+        if (toPortablePath(filePath) !== toPortablePath(target)) return;
+        filesystem.beforeOpen = undefined;
+        await rename(replacement, target);
+      };
+
+      await expect(
+        preflightMutationBoundary([
+          { authority, kind: 'directory', path: directory, recursive: true },
+        ]),
+      ).rejects.toThrow('Regular file identity drifted while it was inspected');
+    } finally {
+      filesystem.beforeOpen = undefined;
+      await fixture.cleanup();
+    }
+  });
+
   it('rejects a final file symlink before mutation', async () => {
     const fixture = await createFixture();
     const markerPath = fixture.path('external-marker.txt');

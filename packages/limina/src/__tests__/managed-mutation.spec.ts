@@ -2,9 +2,11 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import {
   mkdir,
   mkdtemp,
+  readFile,
   realpath,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -362,6 +364,53 @@ describe('managed checker mutation proof', () => {
         /symbolic link|drifted after preflight/u,
       );
     } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('checks output drift against the state observed after layer authorization', async () => {
+    const fixture = await createFixture();
+    const output = path.join(fixture.rootDir, 'packages/app/dist/index.js');
+    const time = new Date('2018-02-03T04:05:06Z');
+    const { coordinator, manager, target } =
+      await prepareManagedTarget(fixture);
+    try {
+      await writeText(output, 'export const value = 1;');
+      await utimes(output, time, time);
+      await coordinator.beforeLayerRun([target], async () => {
+        await writeText(output, 'export const value = 2;');
+        await utimes(output, time, time);
+      });
+      await writeText(output, 'export const value = 1;');
+      await utimes(output, time, time);
+
+      await expect(coordinator.beforeTargetRun(target)).rejects.toThrow(
+        'drifted after preflight',
+      );
+    } finally {
+      manager.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it('captures the target boundary after removing stale build info for a missing output', async () => {
+    const fixture = await createFixture();
+    const { coordinator, manager, target } =
+      await prepareManagedTarget(fixture);
+    try {
+      const buildInfo = coordinator
+        .projectedOutputPaths(target)
+        .find((output) => output.endsWith('.tsbuildinfo'))!;
+      await writeText(buildInfo, 'stale');
+      await coordinator.beforeLayerRun([target]);
+      await expect(readFile(buildInfo)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      await expect(
+        coordinator.beforeTargetRun(target),
+      ).resolves.toBeUndefined();
+    } finally {
+      manager.dispose();
       await fixture.cleanup();
     }
   });
