@@ -1,8 +1,14 @@
-# Checker Configuration
+# Choose a checker and include components
 
-When Limina checks or builds a project, it needs to know which checker handles each TypeScript config. `scope.checkers` selects the project's `tsconfig.json` entries and, when needed, assigns checkers to them.
+If you normally run `tsc -p tsconfig.json`, try `pnpm exec limina check` with `scope.checkers` omitted. Limina looks for `tsconfig.json` in active [regions](./regions.md) and uses `tsc` by default for ordinary TypeScript projects.
 
-Limina automatically finds entries in the activated [regions](./regions.md). If each source config directly declares its intended framework, you can omit `scope.checkers`. Use this field to select a checker explicitly, set the default TypeScript build checker, or exclude an automatic entry.
+When you add Vue, Astro, or Svelte, follow one component, such as `apps/web/src/Button.vue`, through three decisions.
+
+1. Should Limina flag it if it gets missed? Include components in [`scope.source`](./source-boundary.md).
+2. Which `tsconfig` covers it? Check that config's `files` or `include`.
+3. Which tool can read it? Writing `src/**/*.vue` directly in that config can select `vue-tsc`. You can also choose the tool explicitly through `scope.checkers` below.
+
+This helps distinguish a missing file from the wrong tool. Use `scope.checkers` to assign a checker, switch to `tsgo`, or exclude an entry from automatic discovery.
 
 Limina supports these fixed names:
 
@@ -14,61 +20,77 @@ Limina supports these fixed names:
 | `svelte-check` | Type checking for Svelte projects | No                              |
 | `astro`        | Type checking for Astro projects  | No                              |
 
-The key identifies the checker, its execution tool, and its associated caches. These declaration files are internal build artifacts used by Limina. See [CLI Reference](../cli.md) for the commands.
+The example uses Vue. To change the default build tool for ordinary TypeScript, skip to [switching to tsgo](#tsgo). To assign a specific checker to an entry, see [manual selection](#named-entry-constraints-and-solution-closures).
+
+## Include framework components {#components}
+
+<span id="configure-checker-ownership"></span>
+
+Selecting a framework checker and selecting files that need coverage are separate steps. The default source scope does **not** include `.vue`, `.astro`, or `.svelte` files. Add them explicitly when needed. If a managed `tsconfig` includes Vue components but Limina's source scope does not, the coverage check may report a boundary mismatch. Make the two scopes agree.
+
+For example, to check `src/App.vue` in an existing single-package Vue and TypeScript project:
+
+1. Install a supported `vue-tsc` in the checker's execution scope. This version is supported by the current source version. In a pnpm workspace, choose the installation location according to the project's dependency management:
+
+   ```sh
+   pnpm add -D vue-tsc@3.2.4
+   ```
+
+2. Include the components in the `tsconfig` responsible for Vue source. This fragment shows only `include`; retain the existing compiler options and other necessary patterns. If `tsconfig.json` is an aggregator, edit the Vue source config it references:
+
+   ```json
+   {
+     "include": ["src/**/*.ts", "src/**/*.vue"]
+   }
+   ```
+
+3. Add Vue files to the expected source scope in the Limina config:
+
+   `limina.config.mjs`:
+
+   ```js
+   import { defineConfig } from 'limina';
+
+   export default defineConfig({
+     scope: {
+       source: {
+         include: ['...', '**/*.vue'],
+       },
+     },
+   });
+   ```
+
+Run `pnpm exec limina check` and inspect both coverage and the `vue-tsc` build result. `...` retains the default TypeScript patterns. Vue uses `checker:build`. If there are no Astro or Svelte targets, `checker:typecheck` being `disabled` does not mean Vue was skipped.
+
+::: details If the Vue check fails
+
+If `proof:check` reports `App.vue` as uncovered, first check that the responsible source `tsconfig` includes it. If it reports a source-boundary mismatch instead, compare the files included by `scope.source` and the `tsconfig`. A successful coverage check alone does not mean the component passed type checking.
+
+If `checker:build` fails but the summary does not show the compiler error, run `pnpm exec limina checker build` to rerun the internal declaration builds and inspect their output. This can write under `.limina/`; it is not a production build. See [Troubleshooting](../troubleshooting.md#checker-build-diagnostics) for details.
+
+:::
+
+For Astro or Svelte, add `**/*.astro` or `**/*.svelte` as needed and include the files in the corresponding framework config. They require different checker dependencies, and projects that rely on framework-generated types should run their sync step before checking. See [Checker Configuration](#framework-prerequisites) for dependency locations, supported versions, and prerequisites. `scope.source` alone does not change a framework checker's own file selection.
+
+## Framework Prerequisites
+
+Besides Limina, framework checkers and their dependencies must be available in the appropriate execution scope. This is the package scope where Limina looks for checker dependencies. If a dependency is missing, use the scope identified in the error. Versions must be within Limina's supported ranges. Installing Limina does not install these dependencies for every framework project.
+
+- **Vue:** Install a supported `vue-tsc` in its build execution scope. For toolchain compatibility problems, see [Vue semantic import analysis](#vue-semantic-import-analysis).
+- **Astro:** Each package owned by the Astro checker needs `astro` (or the leaf package itself when its name is `astro`), `@astrojs/check`, and `typescript`. Limina runs `astro check --noSync --root <leaf> --tsconfig <source-config>` (or `astro-check --root <leaf> --tsconfig <source-config>` when the owning leaf package is `astro` itself) and does not run `astro sync`. If a project depends on generated types such as `.astro/types.d.ts`, run its sync step before checking (for example, as a pipeline command step).
+- **Svelte:** Each package owned by the Svelte checker needs `svelte-check`, `svelte2tsx`, `svelte`, and `typescript`. Limina runs `svelte-check --workspace <leaf> --tsconfig <source-config>` without running SvelteKit sync, enabling incremental mode, writing a `.svelte-check` cache, or overriding the output format.
+
+`@astrojs/check`, `vue-tsc`, `svelte-check`, `svelte2tsx`, and `@typescript/native-preview` are optional Limina peers. `typescript` is a required runtime peer. Missing framework dependencies cause an error before the corresponding checker process starts. Astro and Svelte commands and runtimes resolve from the package owning the source config; other external checkers resolve from their target's execution scope.
+
+Astro and Svelte checkers perform type checking and do not generate declaration projects. TypeScript that also needs declaration output belongs in a separate config handled by `tsc`, `tsgo`, or `vue-tsc`. See [the task list](../built-in-tasks.md) for execution options.
+
+When `limina checker typecheck` has applicable targets and preparation succeeds, it reruns Astro and Svelte checks; it is not watch mode. With no such target, it records `disabled` and exits successfully. That means no applicable work, not that framework checking ran. The command still validates the workspace and prepares the graph before deciding whether targets exist, so those steps can fail first.
 
 ## Automatic discovery {#automatic-discovery}
 
 Automatic entry discovery continues when you configure named checkers. For source configs without an explicit selection, Limina reads the direct configuration triggers below. Ordinary TypeScript projects default to `tsc` for execution unless a declaration-build relationship or `auto.useTsgo` selects another build checker.
 
-| Project                           | Typical checker |
-| --------------------------------- | --------------- |
-| Ordinary TypeScript               | `tsc`           |
-| Project requiring Vue checking    | `vue-tsc`       |
-| Project requiring Astro checking  | `astro`         |
-| Project requiring Svelte checking | `svelte-check`  |
-
-To use `tsgo` as the default for ordinary TypeScript projects, set:
-
-```ts
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  scope: { checkers: { auto: { useTsgo: true } } },
-});
-```
-
-`useTsgo` defaults to `false`. When enabled, ordinary TypeScript projects whose checker has not already been determined by a framework or declaration-build relationship default to `tsgo`. It does not change Astro or Svelte projects to `tsgo`. Install a supported `@typescript/native-preview` in the checker's execution scope first.
-
-Limina derives the TypeScript Reference Graph using the supported host `typescript` Compiler API (5.4–6.0). `tsgo` is an independent build executor. Limina guarantees compilation relationships under that host semantic authority within its supported scope; this does not guarantee a successful type check or equivalent resolution, input membership and emit behavior in a different compiler version. If your project depends on v7-specific resolution, Limina currently cannot provide that strict semantic guarantee. Choose `tsc` when you need execution under the current host TypeScript authority.
-
-The observed TypeScript 6.0.3 / `@typescript/native-preview` 7.0.0-dev.20260707.2 combination illustrates two boundaries:
-
-| Trigger                                                   | Possible effect                                                                                                                                                        |
-| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A relative path such as `../node_modules/../shared/index` | The compilers can select the same implementation but treat external inputs differently; tsgo may report composite file-list/root-directory errors or emit differently. |
-| Versioned `typesVersions` or `types@>=6.1` branches       | Each compiler can select its own version's types, changing diagnostics or inputs. This is normal versioned type selection.                                             |
-
-These are bounded observations, not a claim about every v7 version or an official compiler bug. Limina does not reject a build solely to prove those versions equivalent, and does not rewrite the host graph to fit tsgo. Ordinary reference governance, Checker identity and declaration constraints still apply; the selected Checker reports its actual build result. External source type changes still trigger the existing managed incremental recheck protection.
-
-To exclude `packages/playground/tsconfig.json` only from automatic discovery, use `exclude`:
-
-```ts
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  scope: {
-    checkers: {
-      auto: { exclude: ['packages/playground/tsconfig.json'] },
-    },
-  },
-});
-```
-
-Paths and patterns are relative to `config.rootDir`. This excludes only the **automatically discovered entry**: a named checker can still select it, and another selected entry can still reach it through project references. This is different from excluding files from the expected source scope. See [Source Boundary](./source-boundary.md) to exclude source files.
-
-If no selected entry covers the playground's source, `proof:check` may report those files as uncovered. Select an appropriate checker entry for them, or adjust the source scope if they should not be governed in this run. When changing the source scope, also check whether another selected config still includes those files.
-
-### Framework inference
+### Which config selects the framework? {#framework-inference}
 
 A named checker fixes the source analysis semantics for its selected config. Otherwise, Limina reads the terminal source config and counts the distinct checkers selected by its own JSONC fields.
 
@@ -88,15 +110,41 @@ The following settings express framework ownership when declared directly in the
 | `vue-tsc`      | A `vueCompilerOptions` object, including `{}`, or a `files` or `include` entry ending in `.vue`.                                                                                                                                                                                                                               |
 | `svelte-check` | An `extends` entry whose final path components are `.svelte-kit/tsconfig` or `.svelte-kit/tsconfig.json`, or a `files` or `include` entry ending in `.svelte`.                                                                                                                                                                 |
 
-If you previously relied on a component file or import to select the framework, choose a named checker or add the relevant selector to the source config. For example, keep `src/**/*` and add `src/**/*.vue` to express Vue ownership without dropping the project's other inputs. Install the [framework prerequisites](#framework-prerequisites). To include components in coverage checks, also set [the expected source scope](../getting-started.md#using-vue-astro-or-svelte).
+If you previously relied on a component file or import to select the framework, choose a named checker or add the relevant selector to the source config. For example, keep `src/**/*` and add `src/**/*.vue` to express Vue ownership without dropping the project's other inputs. Install the [framework prerequisites](#framework-prerequisites). To include components in coverage checks, also set [the expected source scope](#components).
 
 A directly named Astro preset can select `astro` in a TypeScript-only project. An unfilled `**/*.vue` selector can select `vue-tsc`. The whole selector must end in the framework suffix. Adding a component under `**/*` or `**/*.{ts,vue}`, importing a component, or installing a framework package leaves the checker choice unchanged.
 
 Each source config makes its own choice. A framework setting in a shared base or a solution does not select a checker for a leaf. If a leaf previously relied on an inherited trigger, declare a trigger in that leaf or select a named checker. After the choice, the selected toolchain resolves inheritance, effective options, and actual roots as usual.
 
-Vue custom-extension inputs keep their normal discovery path even when Native TypeScript finds no roots. Their discovery does not add them to Native roots.
+If a config matches only Vue components, plain TypeScript may find no files at all. The Vue toolchain can still discover those components. Conversely, choosing `tsc` does not teach it to read `.vue` files. Type checking can still report `TS2307` after project references have been generated successfully.
 
-To choose the checker yourself, use a named selection:
+### What if several frameworks match?
+
+Suppose the same config lists both `src/**/*.vue` and `src/**/*.svelte`. Without an explicit choice, the Warnings section of `limina check` lists `LIMINA_GRAPH_FRAMEWORK_INFERENCE_AMBIGUOUS`, the config path, and the candidate checkers. Limina analyzes imports using TypeScript rules, then selects the build tool from declaration dependencies and defaults. Standalone commands write this warning to standard error so you can save graph JSON from standard output.
+
+The warning itself does not affect the exit status. If you need both frameworks checked, give each its own source config. Remove any stale pattern. If exactly one framework matches and its tool is missing, install that tool. Limina will not switch to `tsc` automatically.
+
+### Switch to tsgo {#tsgo}
+
+To use `tsgo` as the default for ordinary TypeScript projects, set:
+
+```ts
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  scope: { checkers: { auto: { useTsgo: true } } },
+});
+```
+
+`useTsgo` defaults to `false`. When enabled, ordinary TypeScript projects whose checker has not already been determined by a framework or declaration-build relationship default to `tsgo`. It does not change Astro or Svelte projects to `tsgo`. Install a supported `@typescript/native-preview` in the checker's execution scope first.
+
+**Check your TypeScript versions before switching.** Even with `tsgo` selected, Limina resolves imports and derives project references with the project's `typescript` package (5.4 through 5.9 or 6.0). The compiler that runs the build, `tsgo`, may pick different types or report different errors.
+
+For instance, a package can use `typesVersions` to serve different declarations to TypeScript 6.0 and 7.0. After switching, run `pnpm exec limina checker build` and compare the diagnostics and outputs you rely on. Keep `tsc` if you need the same TypeScript rules for analysis and compilation.
+
+### Skip an automatically discovered entry
+
+To exclude `packages/playground/tsconfig.json` only from automatic discovery, use `exclude`:
 
 ```ts
 import { defineConfig } from 'limina';
@@ -104,19 +152,15 @@ import { defineConfig } from 'limina';
 export default defineConfig({
   scope: {
     checkers: {
-      'vue-tsc': { include: ['apps/site/tsconfig.json'] },
+      auto: { exclude: ['packages/playground/tsconfig.json'] },
     },
   },
 });
 ```
 
-Named selections and their terminal solution constraints take precedence. To remove an implicit choice, change the direct setting that selects it. Automatic inference has no separate global switch.
+Paths and patterns are relative to `config.rootDir`. This excludes only the **automatically discovered entry**: a named checker can still select it, and another selected entry can still reach it through project references. This is different from excluding files from the expected source scope. See [Source Boundary](./source-boundary.md) to exclude source files.
 
-The `LIMINA_GRAPH_FRAMEWORK_INFERENCE_AMBIGUOUS` warning identifies the source config and sorted checker names, states that TypeScript semantics were retained, and explains that the local owner was pending before build coloring. Each affected source config produces one warning in the final report, including when another independent problem fails the workflow. `limina check` lists these in its final Warnings section; standalone commands print them to stderr after completion, preserving machine-readable graph JSON on stdout. The warning itself does not change admission, governance results or the command's exit status.
-
-The warning supplies no missing compilation capability. Independently established framework input requirements, missing inputs, declaration obligations and real checker failures retain their existing diagnostics and admission rules. A uniquely inferred checker that is unavailable does not silently fall back to TypeScript. Framework discovery never adds `.vue`, `.astro`, `.svelte` or custom extensions to Native TypeScript roots.
-
-A complete Reference Graph does not guarantee a successful type check. An explicitly selected `tsc` can finish resolving a `.vue` import without selecting a file input, so no project reference is required for that request, while the actual type check can still report `TS2307`. A physical file or another project's `vue-tsc` owner alone does not justify adding an edge. Separately established necessary framework inputs that the selected semantics cannot handle still follow admission rules.
+If no selected entry covers the playground's source, `proof:check` may report those files as uncovered. Select an appropriate checker entry for them, or adjust the source scope if they should not be governed in this run. When changing the source scope, also check whether another selected config still includes those files.
 
 ## Choose a checker for an entry {#named-entry-constraints-and-solution-closures}
 
@@ -166,7 +210,7 @@ apps/web/tsconfig.json          aggregator entry
 └── tsconfig.node.json          ordinary TypeScript source config
 ```
 
-If automatic discovery selects the entry, Limina determines the checker for each source config. Assuming they do not need to share a declaration-build cache, the first can use `vue-tsc` and the second can use `tsc`. Belonging to the same aggregator does not itself require a shared checker.
+If automatic discovery selects the entry, Limina determines the checker for each source config. Assuming no chain of declaration builds connects them, the first can use `vue-tsc` and the second can use `tsc`. Belonging to the same aggregator does not itself require a shared checker.
 
 If you explicitly select the aggregator through `vue-tsc.include`, as in the earlier example, both source configs must use `vue-tsc`. Explicit selection constrains the entire reference chain and is not overridden by framework config, actual files, or automatic discovery.
 
@@ -174,62 +218,34 @@ Limina recursively expands nested aggregators and deduplicates source configs re
 
 A valid empty aggregator can remain in the project, but has no checker owner or build target. Running `limina checker build <config>` for it does not start a checker.
 
-## Framework Prerequisites
-
-Besides Limina, framework checkers and their dependencies must be available in the appropriate execution scope. This is the package scope where Limina looks for checker dependencies. If a dependency is missing, use the scope identified in the error. Versions must be within Limina's supported ranges. Installing Limina does not install these dependencies for every framework project.
-
-- **Vue:** Install a supported `vue-tsc` in its build execution scope. For toolchain compatibility problems, see [Vue semantic import analysis](#vue-semantic-import-analysis).
-- **Astro:** Each package owned by the Astro checker needs `astro` (or the leaf package itself when its name is `astro`), `@astrojs/check`, and `typescript`. Limina runs `astro check --noSync --root <leaf> --tsconfig <source-config>` (or `astro-check --root <leaf> --tsconfig <source-config>` when the owning leaf package is `astro` itself) and does not run `astro sync`. If a project depends on generated types such as `.astro/types.d.ts`, run its sync step before checking (for example, as a pipeline command step).
-- **Svelte:** Each package owned by the Svelte checker needs `svelte-check`, `svelte2tsx`, `svelte`, and `typescript`. Limina runs `svelte-check --workspace <leaf> --tsconfig <source-config>` without running SvelteKit sync, enabling incremental mode, writing a `.svelte-check` cache, or overriding the output format.
-
-`@astrojs/check`, `vue-tsc`, `svelte-check`, `svelte2tsx`, and `@typescript/native-preview` are optional Limina peers. `typescript` is a required runtime peer. Missing framework dependencies cause an error before the corresponding checker process starts. Astro and Svelte commands and runtimes resolve from the package owning the source config; other external checkers resolve from their target's execution scope.
-
-Astro and Svelte checkers perform type checking and do not generate declaration projects. TypeScript that also needs declaration output belongs in a separate config handled by `tsc`, `tsgo`, or `vue-tsc`. See [Workflows](../workflows.md) for execution options.
-
-When `limina checker typecheck` has applicable targets and preparation succeeds, it reruns Astro and Svelte checks; it is not watch mode. With no such target, it records `disabled` and exits successfully. That means no applicable work, not that framework checking ran. The command still validates the workspace and prepares the graph before deciding whether targets exist, so those steps can fail first.
-
-## Framework ownership and dependency boundaries
+## Why did a different checker run?
 
 Keep two questions separate:
 
 1. **How are source imports interpreted?** Limina analyzes dependencies using the project's TypeScript or framework semantics.
 2. **Which checker ultimately builds or typechecks the project?** Declaration-build relationships can also affect this choice.
 
-For example, an ordinary TypeScript project and a Vue project that need to share declaration caches can both be built by `vue-tsc`. Imports in the ordinary project still use its established TypeScript semantics.
+For example, a TypeScript project and the Vue project that builds declarations for it can both be built by `vue-tsc`. Imports in the ordinary project still use its established TypeScript semantics.
 
 An explicitly selected `astro` checker covers TypeScript and `.astro` files; `svelte-check` covers TypeScript and `.svelte`; `vue-tsc` covers TypeScript and Vue extensions actually recognized by the checker. Selecting one framework checker does not make it cover other frameworks' files. If a file is in the proof source scope but the responsible checker cannot handle it, `limina proof check` reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`. The file's presence alone does not make `graph prepare` fail.
 
-::: details When dependency analysis is uncertain
+Framework tools often convert components into TypeScript before analyzing their imports. Limina uses imports that it can trace back to the original source to establish source dependencies. If a diagnostic reports an ambiguous location or incompatible tool, find the component and package it names, then check the requirements below.
 
-The configuration rules above determine the semantics for dependency analysis. An unrelated change such as toggling `strict` can change diagnostics while leaving the semantic checker unchanged.
+For more on imports, declaration builds, and execution order, see [Trace an import to a project reference](../import-resolution-to-declaration-build-graph.md).
 
-Declaration dependencies can change which checker executes a build. A project's imports, the resolved targets and their execution checkers cannot change its frozen source semantics. Conflicting named selections remain errors.
+### Projects that need to build together
 
-Once the framework is determined, dependency resolution uses that framework's toolchain. If Limina cannot reliably resolve a dependency, identify its source location, or use the toolchain, it reports failure rather than inventing an approximate project dependency. Framework-generated imports that cannot be uniquely mapped to user source do not create source dependency relationships.
+Suppose `app` needs `ui` to produce `.d.ts` files before `app` can compile. Limina builds `ui` first, then `app`. Projects connected by these declaration dependencies must use the same build checker.
 
-:::
+- If `ui` uses `vue-tsc` and `app` has no explicit choice, Limina can build both with `vue-tsc`.
+- If the group has no established checker, it defaults to `tsc`, or `tsgo` with `auto.useTsgo`.
+- If you explicitly select `tsc` for `app` and `vue-tsc` for `ui`, `limina graph prepare` reports a conflict. Check whether `include` selected an aggregator with more projects than intended, then remove any unnecessary assignment.
 
-For more on imports, declaration builds, and execution order, see [Import Resolution to Declaration Build Graph](../import-resolution-to-declaration-build-graph.md).
+Choosing a declaration context or adding a valid `liminaOptions.implicitRefs` entry can also create such a dependency. Reading an existing declaration or appearing in the same aggregator alone need not tie two builds together.
 
-## Astro semantic import resolution
+A framework tool may simply need another task to finish first. That ordering can cross checkers without creating TypeScript project references. A cycle made up solely of framework scheduling constraints can run as a group. Two builds waiting for each other's declarations still fail.
 
-Limina uses the Astro toolchain to understand imports in `.astro` files and schedules other projects' checks or builds from actual source dependencies. For example, when `A.astro` imports `B.vue`, Astro analyzes the import in `A.astro`. The Vue toolchain is used only when analyzing `B.vue` itself.
-
-The Astro checker does not emit declarations, but cross-project imports can still affect execution order. Imports in generated files must map reliably to user source before they can establish source dependencies. Mapping errors, ambiguity, or incompatible toolchains stop analysis with a diagnostic.
-
-The Astro adapter enforces version ranges only on direct peer and Astro framework contracts:
-
-| Component                             | Supported range                       |
-| ------------------------------------- | ------------------------------------- |
-| Astro                                 | `>=7.0.0 <8.0.0`                      |
-| `@astrojs/check`                      | `>=0.9.6 <0.10.0`                     |
-| Project- and check-visible TypeScript | `>=5.4.0 <5.10.0` or `>=6.0.0 <6.1.0` |
-
-Astro `7.0.0` is the supported floor, not the only supported version. The runtime version check for `@astrojs/check` permits prereleases satisfying the range, such as `0.9.7-beta.1` and `0.10.0-beta.1`. The installation must also satisfy each dependency's own peer requirements.
-
-Internal dependencies of `@astrojs/check` — `@astrojs/language-server`, its declared transform backend (`@astrojs/compiler` or `@astrojs/astro2tsx`), `@volar/language-core`, `@volar/kit`, `@volar/typescript`, and `vscode-uri` — are not pinned by version number in Limina. Instead, Limina resolves them strictly from their owning package scopes (without workspace-root fallback), requires an unambiguous transform backend (`@astrojs/compiler` or `@astrojs/astro2tsx`), and checks their runtime API shape; incompatible or missing internal exports fail with a diagnostic. Limina does not depend on those transitive packages directly. Dependencies do not need identical physical paths, and different TypeScript installations can use different supported versions.
-
-## Vue semantic import analysis
+## Vue versions and common checker errors {#vue-semantic-import-analysis}
 
 Limina uses the project's `vue-tsc` toolchain to analyze dependencies in `.vue` files. Because the toolchain transforms component code, an import in a report can differ from the source spelling. For example, source `<script src="./entry.ts">` may be reported as `./entry.js`, while the file and line still point to the original `.vue` file.
 
@@ -251,28 +267,32 @@ The Vue toolchain resolves TypeScript through `vue-tsc`; it need not be the same
 
 Vue checkers and editor tools handle single-file component structure issues such as duplicate script blocks or `<script setup src>`. Limina reports source-location, resolution, and graph issues within its own dependency analysis.
 
-## Svelte semantic dependency analysis
+## Astro versions and component imports {#astro-semantic-import-resolution}
+
+Limina uses the Astro toolchain to understand imports in `.astro` files and schedules other projects' checks or builds from actual source dependencies. For example, when `A.astro` imports `B.vue`, Astro analyzes the import in `A.astro`. The Vue toolchain is used only when analyzing `B.vue` itself.
+
+The Astro checker does not emit declarations, but cross-project imports can still affect execution order. Imports in generated files must map reliably to user source before they can establish source dependencies. Mapping errors, ambiguity, or incompatible toolchains stop analysis with a diagnostic.
+
+The Astro adapter enforces version ranges only on direct peer and Astro framework contracts:
+
+| Component                             | Supported range                       |
+| ------------------------------------- | ------------------------------------- |
+| Astro                                 | `>=7.0.0 <8.0.0`                      |
+| `@astrojs/check`                      | `>=0.9.6 <0.10.0`                     |
+| Project- and check-visible TypeScript | `>=5.4.0 <5.10.0` or `>=6.0.0 <6.1.0` |
+
+Astro `7.0.0` is the supported floor, not the only supported version. The runtime version check for `@astrojs/check` permits prereleases satisfying the range, such as `0.9.7-beta.1` and `0.10.0-beta.1`. The installation must also satisfy each dependency's own peer requirements.
+
+If Astro reports an incompatible toolchain, check the installation of `@astrojs/check` and its dependencies in the affected package. Limina resolves these tools from their owning packages and cannot fill gaps from another installation at the workspace root.
+
+## TypeScript and preprocessing in Svelte {#svelte-semantic-dependency-analysis}
 
 Limina resolves `svelte/compiler`, `svelte2tsx`, and TypeScript from the Svelte project's package and analyzes component dependencies through the transformed TypeScript representation. Only dependencies that can be reliably mapped to original component source establish project relationships. Incomplete or ambiguous source mappings cause an error.
 
 This analysis does not load `svelte.config.js` or run preprocessors or default-language hooks. It recognizes only explicit `lang="ts"` or `lang="typescript"` as transformation input. Do not assume other preprocessing runs here. The Svelte typecheck command still runs as described above.
 
-## Declaration dependencies and checker identity
-
-When Limina establishes a declaration-build relationship that requires two managed projects to share a cache, the declaration provider must run before the consumer. Both must use the same build checker: `tsc`, `tsgo`, or `vue-tsc`. Consuming an existing declaration artifact does not necessarily create such a relationship; use the relationship Limina identifies.
-
-For example, if a library already uses `vue-tsc` and a dependent project needs to share its declaration cache, Limina can use `vue-tsc` for both. If two projects that must share a cache are explicitly assigned different checkers, `limina graph prepare` fails. Review the named rules and declaration relationship instead of assigning a checker to every project mechanically.
-
-Qualified declaration dependencies, selected declaration contexts, and valid `liminaOptions.implicitRefs` can impose this requirement. In a connected group that must share a cache, one established build checker is used for the group; with none, the `tsc` or `auto.useTsgo` default is used; conflicting established checkers cause an error. Aggregation alone does not impose this requirement.
-
-Framework checks or builds may also require an order. These **framework scheduling relationships** can cross checker identities and do not become TypeScript project references. A cycle consisting only of framework scheduling can be scheduled as a group. A declaration dependency cycle still fails.
-
 ## Generated graph and manifest
 
 You normally do not need to generate checker configs by hand. Limina-managed builds, typechecks, and pipelines prepare them when needed. To refresh files on disk separately, run `limina graph prepare`. It generates `.limina/manifest.json` and checker configs. Graph, source, and proof checks calculate the graph in memory.
 
-The generated manifest records source-config checker ownership, source configs referenced by aggregators, dependencies, and execution targets. Malformed or unsupported manifests cause an error. Configs and diagnostics use the paths of the project's source configs.
-
-Generated declaration and output configs preserve the source's selected `compilerOptions.types`, including relative paths and inherited `typeRoots`. Source and output can use different `target` values, including for `vue-tsc` projects, and default libraries may differ. Governed dependencies actually needed by the output must still be covered by output relationships. Incomplete analysis or uncovered dependencies produce a limitation and source chain instead of automatically expanding the source graph or adding source references.
-
-An expected declaration file required by an explicit project reference can be absent before an ordered build and generated later in reference order, for example by `tsc -b`. This does not apply to arbitrary missing declarations and does not use stale output in place of source discovery. Limina does not infer a producer project, build tool, or task solely from a `.d.ts`; declare additional artifact dependencies explicitly.
+To compare generated `references` with source imports, see [inspect project references](../import-resolution-to-declaration-build-graph.md#source). To emit files for users, see [library outputs](../build-and-package.md#outputs).

@@ -1,74 +1,43 @@
-# Configuration Reference
+# Which config should I edit?
 
-An empty config is enough to run the default checks. Add fields as you encounter specific needs; you do not have to learn every option first. The default checks analyze project relationships, source imports, and coverage, then run applicable checkers. Package and release checks run separately.
+Suppose a report mentions `scripts/tool.ts`. First, find out whether the file **was missed** or **was checked and contains an error**. That distinction tells you which file to open. You may be able to leave your Limina config alone.
 
-`limina.config.mjs`:
+## Go from a finding to the right file
 
-```js
-import { defineConfig } from 'limina';
+| Symptom                                                 | Open first                                                          | Why                                                                                                                                                       |
+| ------------------------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The script reports `TS2322`                             | `scripts/tool.ts`                                                   | The checker already read that line. Compare the types in the assignment.                                                                                  |
+| The script reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` | The script's intended `tsconfig`                                    | Inspect `files`, `include` and `exclude`. With multiple configs, check [whether the entry reaches it](../concepts.md).                                    |
+| An entire package seems to be missing                   | The workspace declaration and [`scope.regions`](./regions.md)       | A package must participate before you can select its files.                                                                                               |
+| You want to know when checks miss a `.vue` file         | [`scope.source`](./source-boundary.md) and the framework `tsconfig` | One specifies the files you expect to check and the other selects inputs. Also [install a tool that understands the component](./checkers.md#components). |
+| An import from `@acme/ui` lacks authorization           | The nearest `package.json` to the importing file                    | Usually the package using the dependency should declare it. For shared root dependencies, see [import authorization](./source-checks.md#importauthority). |
+| Checks pass but installed types are missing             | The manifest in the output directory                                | Check whether the type entry points to [the declaration you actually ship](../build-and-package.md).                                                      |
 
-export default defineConfig({});
-```
+Unsure which symptom fits? [Open the saved findings](../built-in-tasks.md#issues) first.
 
-## First, distinguish packages, files, and checkers
+## When should I edit the Limina config?
 
-Suppose the config is at the workspace root, the repository has `packages/core` and `apps/web`, and the web project contains `apps/web/src/App.vue`:
+Start with `defineConfig({})` when [adding Limina to a project](../existing-project.md). The default check already covers files, imports, project references and applicable type checks. Add options as a need arises.
 
-```text
-limina.config.mjs
-packages/core/tsconfig.json
-packages/core/src/index.ts
-apps/web/tsconfig.json
-apps/web/src/App.vue
-```
+### Change the scope of checks
 
-The following fields answer different questions and can be adjusted separately:
+- To run from another directory, select environment-specific rules or control caching, see [config files, discovery and defaults](./config-file.md).
+- Choose packages and decide which subdirectories to handle separately with [`scope.regions`](./regions.md).
+- Select files you expect to check with [`scope.source`](./source-boundary.md). To pick the checker as well, see [`scope.checkers`](./checkers.md).
+- If a particular file needs to stay in scope without ordinary coverage for a reason, use [`proof.allowlist`](./proof-allowlist.md).
 
-| What do I want to decide?                                  | Configuration                          | Effect in this example                                                                                                    |
-| ---------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Which packages and areas within them participate?          | [`scope.regions`](./regions.md)        | Discovers and activates packages from the workspace declaration. You can also exclude an area and record a reason.        |
-| Which files need source and coverage checks?               | [`scope.source`](./source-boundary.md) | Matches TypeScript files by default. To include `App.vue`, add `**/*.vue` to `include`.                                   |
-| Which `tsconfig.json` entries and checkers should be used? | [`scope.checkers`](./checkers.md)      | Discovers entries automatically by default. To fix ownership, you can select `vue-tsc` for the web entry.                 |
-| How should source imports and other rules be checked?      | [`source`](./source-checks.md)         | Configures import authorization or optional unused-code analysis. It does not select the source file set described above. |
+### Apply team conventions on every check
 
-These fields are not interchangeable. `scope.source` patterns only filter files in activated regions; they cannot bring an inactive package into scope. Selecting `vue-tsc` does not automatically add `.vue` to `scope.source`. If a `tsconfig` includes components but the source scope does not, the coverage check may report a mismatch. Conversely, adding `.vue` still requires a checker and its source config to cover the files. Excluding an automatically discovered entry does not cut references from another selected entry.
+- For cross-package relative paths, shared dependencies or unused files, see [`source`](./source-checks.md).
+- To restrict imports in browser code or prevent references between particular projects, see [`graph.rules`](./graph-rules.md). Apply the rule's label to the `tsconfig` that owns the source.
 
-For example, this config retains the default TypeScript scope and requires additional coverage for Vue files. It does not change the file list in the project's `tsconfig`:
+### Arrange steps and inspect deliverables
 
-`limina.config.mjs`:
+- Combine build scripts and built-in tasks with [`pipelines`](./pipelines.md). Limit how much work runs in parallel with [`concurrency`](./execution.md).
+- Register output directories with [`package.entries`](./package-checks.md#entries). To check packed contents and compare published workspace dependencies, see [`release`](./release-checks.md). Run both checks separately.
 
-```js
-import { defineConfig } from 'limina';
+## Why is liminaOptions in my tsconfig?
 
-export default defineConfig({
-  scope: {
-    source: {
-      include: ['...', '**/*.vue'],
-    },
-  },
-});
-```
+Some settings belong to a specific TypeScript project. For instance, a script can use Node.js modules while a browser app should avoid them. Define a rule once in `limina.config.mjs`, then select it with `liminaOptions.graphRules` in the browser project's `tsconfig`.
 
-Prepare the framework checker as needed, then run `pnpm exec limina check` and use the report to adjust file ownership. See [Getting Started](../getting-started.md#using-vue-astro-or-svelte) for the complete steps.
-
-## Read by Configuration Goal
-
-| What you need to decide                                                                            | Configuration entry                                                             |
-| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| Which config to use, which package is the governance root, and what to return for each environment | [Config File](./config-file.md): `defineConfig`, loaders, `mode`, and `command` |
-| Whether to persist analysis and which additional files affect validity                             | [Analysis Cache](./config-file.md#cache): `cache` and `cache.dependencies`      |
-| Which packages and nested package scopes belong to the run                                         | [Regions](./regions.md): `scope.regions`                                        |
-| Which source files need checking coverage                                                          | [Source Boundary](./source-boundary.md): `scope.source`                         |
-| Which checker owns each source config                                                              | [Checker Configuration](./checkers.md): `scope.checkers`                        |
-| Who authorizes source imports, and how to check unused code                                        | [Source Checks](./source-checks.md): `source`                                   |
-| Which project references, packages, or built-in module dependencies are forbidden                  | [Graph Rules](./graph-rules.md): `graph.rules` and labels in source configs     |
-| Which specific files temporarily do not require ordinary checking coverage                         | [Proof Allowlist](./proof-allowlist.md): `proof.allowlist`                      |
-| Which built outputs need checking                                                                  | [Package Checks](./package-checks.md): `package.entries`                        |
-| How to check packed files and workspace publish dependencies                                       | [Release Checks](./release-checks.md): `release`                                |
-| How to combine tasks and control execution resources                                               | [Pipelines](./pipelines.md) and [Execution Concurrency](./execution.md)         |
-
-## Suggested Configuration Order
-
-First choose the project root for the config and run the default checks. Use the report to review the package scope, expected source files, and checkers. Add graph rules when you need to constrain dependency directions. When you need to publish packages, configure output entries and artifact checks. Omitting top-level `graph`, `source`, and `proof` does not disable their default tasks.
-
-Source tsconfigs use `liminaOptions` for labels, declaration relationships invisible to static analysis, and user artifact outputs. If you need to split TypeScript configurations, start with [Core Concepts](../concepts.md).
+Other project-specific choices include [who checks shared declarations](../concepts.md#choose-a-declaration-configuration-context), [references that generated code needs](../import-resolution-to-declaration-build-graph.md#implicit) and [where to emit library files](../build-and-package.md#outputs). Put those settings in the source config you maintain. Running `pnpm exec limina check` prepares the necessary files in `.limina/` again.

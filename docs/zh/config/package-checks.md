@@ -1,10 +1,26 @@
-# 包检查
+# 检查构建后的包入口和类型
 
-准备发布一个包时，消费者看到的是构建后的包清单、JavaScript 和类型声明。这些文件可能与源码中的内容不同。例如，`exports` 指向的文件可能没有被打进产物。包检查帮助发现这类问题。
+你的测试直接导入 `src/index.ts`，用户安装后却只能读到包里的文件。如果 `exports` 指向 `./index.d.ts`，构建脚本却漏掉了它，你的测试可以全过，用户的编辑器仍然找不到类型。发布前运行 `limina package check`，可以从安装者的角度检查入口和类型，还能查出浏览器产物里残留的 Node 导入。
 
-假设项目构建后，`packages/core/dist` 是带有 `package.json` 的可安装包目录。先在 Limina 配置中登记它。如果已有配置，请将 `package` 字段合并进去：
+## 选择要检查的目录和工具
 
-`limina.config.mjs`：
+如果还没有用于发布的目录，请先[构建一个示例包](../build-and-package.md)。下面看已有构建脚本的项目怎样选目录和分析器。
+
+先找到准备发布的目录。假设运行项目自己的构建命令后，你会从下面这个 `dist` 目录打包。
+
+```text
+packages/core/
+  package.json
+  src/index.ts
+  dist/
+    package.json
+    index.js
+    index.d.ts
+```
+
+这里有两份 `package.json`。打开 `dist` 里的那份，看它的入口路径是否能从这个目录找到对应文件。如果 `dist` 里只有编译后的 JavaScript，请先让项目的打包步骤生成完整的包。
+
+把下面的 `package` 字段合并到工作区根目录的 `limina.config.mjs`，让 Limina 知道用哪个名字选择这个目录。
 
 ```js
 import { defineConfig } from 'limina';
@@ -19,11 +35,19 @@ export default defineConfig({
 在工作区根先运行项目自己的生产构建，再按条目名称检查输出：
 
 ```sh
-pnpm build # 示例：使用项目已有的构建脚本
+pnpm build
 pnpm exec limina package check --package @acme/core
 ```
 
-默认启用 `publint`、`attw` 和 `boundary`。其中 `publint` 和 `@arethetypeswrong/core` 需要另行安装。工具缺失时，相应检查显示 `skipped`，仅发生跳过也可能返回成功退出码。请在报告中核对每项工具是否实际运行，尤其是 CI 要求这些检查时。字段和选择方式见下方[工具选择](#checks)。
+先看报告中三项默认检查的状态。打包时需要可用的 pnpm，Limina 会跳过打包脚本，因此需要提前构建好文件。
+
+| 检查       | 检查哪些文件                                      | 遇到问题先看哪里                                     |
+| ---------- | ------------------------------------------------- | ---------------------------------------------------- |
+| `publint`  | 打包后的包清单和入口                              | `exports` 指向的文件是否真的打进包里                 |
+| `attw`     | 打包后的运行时入口和类型                          | 使用者的解析方式能否找到配套声明                     |
+| `boundary` | 整个输出目录下的 JavaScript，包括没被打进包的文件 | 浏览器代码是否导入 Node 模块，相对路径是否越出包目录 |
+
+前两项需要另装工具。看到 `skipped` 时，即使命令成功退出，相应分析也没执行。若 CI 依赖这些结果，务必安装工具并核对报告。
 
 例如，在安装 Limina 的单包项目中，可以安装当前源码版支持的两个分析器：
 
@@ -33,9 +57,38 @@ pnpm add -D 'publint@^0.3.0' '@arethetypeswrong/core@^0.18.3'
 
 如果在 pnpm 工作区根目录安装，请加上 `-w`。安装后重新运行包检查，确认报告中的两项检查已经执行。
 
-::: tip 提示
-包检查分析打包产物的元数据和类型，并扫描配置输出目录的导入边界。结果覆盖实际运行的分析器和扫描的文件，不保证所有运行时或消费环境都可用。[发布检查](./release-checks.md)另行检查必需文件和发布内容。
-:::
+如果只打算排查浏览器导入，可以追加 `--tool boundary`。要检查 README、许可证和工作区依赖的发布内容，接着看[发布检查](./release-checks.md)。
+
+## 报告入口或类型错误时，怎么修？
+
+假设构建后留下了错误的类型入口和浏览器产物中的 Node 导入：
+
+```jsonc
+// packages/core/dist/package.json
+{
+  "name": "@acme/core",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./missing.d.ts",
+      "import": "./index.js",
+    },
+  },
+  "types": "./missing.d.ts",
+}
+```
+
+```js
+// packages/core/dist/index.js
+import { readFileSync } from 'node:fs';
+
+export const ok = true;
+```
+
+对这个输出运行 `limina package check --package @acme/core` 后，已启用且实际运行的 publint / ATTW 可以报告类型入口问题。具体诊断取决于工具版本和检查入口。根目录下的 `index.js` 默认按浏览器产物处理，因此边界检查也会报告 `node:fs` 导入。如果整个产物条目都面向浏览器，也可以显式设置 `boundary.environment: 'browser'`。
+
+如果 publint 被禁用或因缺失而跳过，导出目标存在性仍未得到检查。边界扫描通过也不能替代类型解析检查；应同时查看每项工具的执行状态。
 
 ## `entries`
 
@@ -165,34 +218,3 @@ CLI 的 `--tool` 只筛选最终已启用的工具，不能重新启用被关闭
 - **类型：** `string[]`
 
 `boundary.ignoredExternalPackages` 允许导入此字段列出的外部包，即使构建后包清单没有声明它们。
-
-## 示例：源码通过，产物仍有问题
-
-假设构建后留下了错误的类型入口和浏览器产物中的 Node 导入：
-
-```jsonc
-// packages/core/dist/package.json
-{
-  "name": "@acme/core",
-  "version": "1.0.0",
-  "type": "module",
-  "exports": {
-    ".": {
-      "types": "./missing.d.ts",
-      "import": "./index.js",
-    },
-  },
-  "types": "./missing.d.ts",
-}
-```
-
-```js
-// packages/core/dist/index.js
-import { readFileSync } from 'node:fs';
-
-export const ok = true;
-```
-
-对这个输出运行 `limina package check --package @acme/core` 后，已启用且实际运行的 publint / ATTW 可以报告类型入口问题。具体诊断取决于工具版本和检查入口。根目录下的 `index.js` 默认按浏览器产物处理，因此边界检查也会报告 `node:fs` 导入。如果整个产物条目都面向浏览器，也可以显式设置 `boundary.environment: 'browser'`。
-
-如果 publint 被禁用或因缺失而跳过，导出目标存在性仍未得到检查。边界扫描通过也不能替代类型解析检查；应同时查看每项工具的执行状态。
