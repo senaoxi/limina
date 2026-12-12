@@ -74,6 +74,8 @@ package-island walk 仅对 descriptor 文件（`package.json` 与 `pnpm-workspac
 
 Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 `source.knip.workspaces[name]` 配置已激活的非根命名包。根包名称和 `"."` 入口均被拒绝，即使没有声明 `root`；迁移时把原根包名称块整体移到 `root`。root 配置不能重新激活已排除包。对象形式至少含 root/workspaces 之一，布尔形式保留。Limina 内部把已验证 owner 映射为 Knip 的 `"."`、相对 workspace key 和目标，不修改包的 workspace 声明。
 
+对已验证的包，[Knip 适配器](../../../packages/limina/src/source-check/knip/config.ts)可将同目录下相邻的简单 ASCII 文件名合并为 `project` 中有长度限制的花括号表达式。每个选项都对应一个已选文件。含 glob 语法的路径保留原写法。入口、忽略项、包归属和 tsconfig 分组保持不变。
+
 [PackageOwnerIdentity](../../../packages/limina/src/core/workspace/owner-identity.ts) 来源于已经验证的 canonical package identity。dependency declaration key、源码 owner/module 集合、ignore 匹配、分析分组、generated config 匹配及 finding 去重都使用该身份。lexical manifest/file path 保留为 provenance 与显示路径，名称只是可选元信息。manifest symlink 不会移动 owner：报告查询将目录与已验证的 package identity 匹配。不建立独立 lexical-path identity system，也不伪造包名。[Dependency authority](../../../packages/limina/src/core/packages/dependency-authority.ts) 包含无名称 importer，但 target 仍限定为命名 workspace dependency，不扩展到所有外部依赖。构建脚本包含无名称 owner；持久化的 generated config metadata 保留原目录字段，不导出 canonical owner ID。source snapshot 的 owner name 可缺省，manifest/file path 保留无名称 issue 的来源。
 
 | 现存 pnpm-specific 位置                                                                    | 影响                         | 当前策略                                                                                                             |
