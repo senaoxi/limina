@@ -1,12 +1,14 @@
 import { digestAnalysisTool, nodeExecutableIdentity } from '#utils/file-digest';
-import { statSync } from 'node:fs';
+import { isNormalizedPosixAbsolutePath } from '#utils/path';
+import {
+  canonicalFileBinding,
+  pathBinding,
+  PathBindingReplay,
+} from '#utils/path-binding';
+import { realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'pathe';
-import {
-  pathBinding,
-  PathBindingReplay,
-} from '../core/analysis-cache/directory-fingerprint';
 import { analysisHash } from '../core/analysis-cache/identity';
 import { findNearestPackageManifest } from '../utils/governance-manifest';
 
@@ -22,11 +24,22 @@ function observation(file: string) {
   const runtime = nodeExecutableIdentity(file);
   if (runtime !== null) {
     const version = analysisHash(runtime);
-    return { binding: analysisHash([pathBinding(file), version]), version };
+    // nodeExecutableIdentity has already verified the canonical file path.
+    const binding = isNormalizedPosixAbsolutePath(file)
+      ? canonicalFileBinding(file)
+      : pathBinding(file);
+    return { binding: analysisHash([binding, version]), version };
   }
   const stat = statSync(file);
+  const binding =
+    process.platform !== 'win32' &&
+    stat.isFile() &&
+    isNormalizedPosixAbsolutePath(file) &&
+    realpathSync.native(file) === file
+      ? canonicalFileBinding(file)
+      : pathBinding(file);
   return {
-    binding: analysisHash([pathBinding(file), stat.size, stat.mtimeMs]),
+    binding: analysisHash([binding, stat.size, stat.mtimeMs]),
     version: undefined,
   };
 }
