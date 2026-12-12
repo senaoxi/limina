@@ -73,6 +73,12 @@ const declarationDigests = new WeakMap<ProducerDeclaration, string>();
 const hash = (value: string) =>
   createHash('sha256').update(value).digest('hex');
 
+export function isIssuedProducerDeclaration(
+  declaration: ProducerDeclaration,
+): boolean {
+  return declarationDigests.has(declaration);
+}
+
 function assertFileDigest(
   file: string,
   expected: string,

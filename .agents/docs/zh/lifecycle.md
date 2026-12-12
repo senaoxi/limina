@@ -305,6 +305,8 @@ Generated config 身份相对 active workspace root 判定；更高目录里的 
 
 生产者与完整图准备使用独立的 in-flight 槽及物化 receipt。`ensureBuilt` 在当前任务 generation 内共享实际构建执行；失败可重试，外部命令使 generation 失效。生产者成功签发本次调用的输入／输出证据，不能持久化为 `built: true` 权限。声明发布先于消费者 provider 替换，使 unresolved 观察不能进入最终解析视图。输入或输出变化在消费者准入和启动前撤销 receipt。
 
+生产者镜像计划、[Svelte 视图](../../../packages/limina/src/core/build-graph/svelte-consumer-view.ts)和候选检查各自建立映射表。只有签发的声明对象和工作区绝对根目录都相同时，才复用冻结的镜像绑定。候选准入仍按值比较替换后的绑定，并核对暂存内容和消费者视图中的字节。
+
 当 `prepareConsumerPhase` 收到同一个默认 preflight manager 当前 generation 签发的已准入 receipt 时，[生产者交接复用](../../../packages/limina/src/core/build-graph/producer-handoff.ts)可将本次调用内的已验证工作区上下文、Stage B1 锁定框架／Vue 依赖集合以及声明上下文验证证明传递至替换后的消费者 provider generation，同时不延续已退役的 `CollectionGeneration`。替换 provider 仍会立即撤销生产者 seal，并建立全新的 provider generation、`SourceCompletenessSeal`、`EvidenceReader` 与实时的 checker ownership discovery。每次复用前均会重新校验输入稳定性（`EpochInputs.assertStable`）、精确语义与 staged 签名以及已观察 staged 文件字节，任何漂移都会回退到完整重新收集或缓存刷新；`AnalysisCacheController.tryContinueProducerHandoff` 仅在所有已观察输入零漂移时延续当前分析 epoch（以保留完整项目记录供缓存发布），[Svelte 消费者投影](../../../packages/limina/src/core/build-graph/svelte-consumer-view.ts)则在首轮按锁定源引用预判 `sourceCheckRoot`，并保留推断后的逐字节比对作为最终校验器。[交接复用回归](../../../packages/limina/src/__tests__/producer-handoff-reuse.spec.ts)覆盖工作区／锁定事实／声明证明／Svelte 单轮投影复用、I09 seal 隔离、glob 漂移拒绝以及缓存发布恢复。
 
 内部产物所有权清单与完整 manifest 分离。生产者准备保留其他阶段拥有的产物，不发布完整图 manifest。源目录下的检查配置使用各自认证的 namespace 和 plan，执行时与根 plan 一起持有读租约。完整图发布记录检查执行路径和声明绑定。生产者交接按冻结的权威和所有权字段值计算指纹，字段插入顺序不影响身份。有序根集、生成配置内容及声明的关系仍参与比较。运行时 producer receipt 与 namespace capability 属于本次调用。
