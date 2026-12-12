@@ -72,25 +72,7 @@ export function observeContextRestore<T extends object>(
   }
 }
 
-export { observeWork } from '../application/analysis/observability';
-
-export function observeAsyncWork<T>(
-  observer: AnalysisObserver | undefined,
-  op: string,
-  action: () => Promise<T>,
-  failureReason?: string,
-  scope?: ProfileScope,
-): Promise<T> {
-  if (observer === undefined) return action();
-  const work = observer.start(op, scope);
-  return observer.inWork(work, async () => {
-    try {
-      const result = await action();
-      observer.finish(work);
-      return result;
-    } catch (error) {
-      observer.fail(work, error, failureReason);
-      throw error;
-    }
-  });
-}
+export {
+  observeAsyncWork,
+  observeWork,
+} from '../application/analysis/observability';

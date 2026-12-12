@@ -169,9 +169,9 @@
   "counterexamples": "Mutants model stale admission or wrong effects. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence. Reusing the issue-time read skips a source edit. Promoting a failed replay accepts unqualified observations. Promoting a replay overtaken by invalidation can displace the newer read-only baseline.",
   "empiricalVerification": "Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for read-only baseline preservation during a pending replay, failed and successful promotion, and same-mtime edits during mutation and launch. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target.",
   "driftReview": {
-    "baseline": "5ab1eeada25dc42840ec70a0d8420e4f7c1698ca",
-    "committedSourceHash": "3966810e48bb25b87f6300a03d169856c1444bcc0f427bf6b7157fa370d33ac7",
-    "sourceHash": "04a245dca8c9958f477e249310c02ada4d3841548b7474639827c7a1d9af232b",
+    "baseline": "6f0f6a670a868ebbfd19e71b61f371e8ae9a9f48",
+    "committedSourceHash": "04a245dca8c9958f477e249310c02ada4d3841548b7474639827c7a1d9af232b",
+    "sourceHash": "9444a913d4bd9eb71dd89bc8fbdab2a856452580b009bcdc9d0e0fab1e2442cb",
     "modelHash": "d3e637245fced3bdacd346d534066684dce5f86a173381021b5f1396b228e11f"
   }
 }

@@ -1,7 +1,10 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { normalizeAbsolutePathIdentity } from '#utils/path';
 import { shouldUseColor } from '#utils/reporting';
-import { currentProfile } from '../application/analysis/observability';
+import {
+  currentProfile,
+  observeWork,
+} from '../application/analysis/observability';
 import {
   collectFrameworkInferenceIssues,
   formatFrameworkInferenceWarnings,
@@ -216,8 +219,8 @@ function finalizeCheckRun(
   context: CheckExecutionContext,
   state: CheckRunState,
 ): void {
-  context.preflight.dispose();
   const observer = currentProfile();
+  observeWork(observer, 'cli.dispose', () => context.preflight.dispose());
   if (observer !== undefined && context.trace !== undefined) {
     try {
       const work = observer.start('profile.task-projection');
@@ -239,24 +242,29 @@ async function createExecutionContext(options: {
 }): Promise<CheckExecutionContext> {
   const config = await loadCliConfig(options.flags, 'check');
   const command = createCommandLabel(options.pipeline);
-  const subscriptionPlan = planPipelineSubscriptions(config, options.pipeline);
+  const profile = currentProfile();
+  const subscriptionPlan = observeWork(profile, 'cli.subscriptions', () =>
+    planPipelineSubscriptions(config, options.pipeline),
+  );
   const requiresSemanticCache = requiresPipelineSemanticFacts(
     config,
     options.pipeline,
   );
-  currentProfile()?.setPolicy(
+  profile?.setPolicy(
     !requiresSemanticCache || config.cache === false
       ? 'disabled'
       : options.flags.force === true
         ? 'forced'
         : 'read-write',
   );
-  const preflight = LiminaPreflightManager.forCliCheck({
-    config,
-    analysisCache: requiresSemanticCache,
-    forceAnalysisCache: options.flags.force === true,
-    subscriptionPlan,
-  });
+  const preflight = observeWork(profile, 'cli.preflight', () =>
+    LiminaPreflightManager.forCliCheck({
+      config,
+      analysisCache: requiresSemanticCache,
+      forceAnalysisCache: options.flags.force === true,
+      subscriptionPlan,
+    }),
+  );
   try {
     const sourceIssueReport = {
       ...createSourceIssueReportOptions(options.flags, command),
@@ -273,11 +281,13 @@ async function createExecutionContext(options: {
       preflight,
       sourceIssueReport,
     };
-    const plan = createPlan({
-      config,
-      pipeline: options.pipeline,
-      planOptions,
-    });
+    const plan = observeWork(profile, 'cli.check-plan', () =>
+      createPlan({
+        config,
+        pipeline: options.pipeline,
+        planOptions,
+      }),
+    );
     const flow = createCliFlow({ check: true });
     await observeExpectedProfileRuntime();
     return {
@@ -323,10 +333,12 @@ export async function runConfiguredCheck(options: {
     throw error;
   }
   if (!state.passed) process.exitCode = 1;
-  writeCheckSummary({
-    configPath: context.config.configPath,
-    flags: options.flags,
-    rootDir: context.config.rootDir,
-    state,
-  });
+  observeWork(currentProfile(), 'cli.summary', () =>
+    writeCheckSummary({
+      configPath: context.config.configPath,
+      flags: options.flags,
+      rootDir: context.config.rootDir,
+      state,
+    }),
+  );
 }
