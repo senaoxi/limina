@@ -8,6 +8,7 @@ import type { ProducerPreparation } from '../admission/execution-prerequisites';
 import { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import {
   type MeasuredPhaseInterval,
+  prepareTypecheckRunnerHost,
   resolveTypecheckRunner,
   runCheckerTargetProcess,
   startCheckerTargetAdmission,
@@ -38,6 +39,10 @@ export async function executeAuthorizedBuild(
     options.progress,
     options.onAdmissionInterval,
   );
+  const host =
+    options.watch !== true && options.targets.length === 1
+      ? prepareTypecheckRunnerHost(options.runnerOptions)
+      : undefined;
   try {
     let initial: Awaited<ReturnType<typeof prepare>>;
     return await admission.withReadOnlyValidation(() =>
@@ -82,7 +87,7 @@ export async function executeAuthorizedBuild(
               return runCheckerTargetProcess({
                 finishAdmission: admissionTiming,
                 progress: options.progress,
-                runner: resolveTypecheckRunner(options.runnerOptions),
+                runner: resolveTypecheckRunner(options.runnerOptions, host),
                 target,
               });
             },
@@ -108,6 +113,7 @@ export async function executeAuthorizedBuild(
       ],
     };
   } finally {
+    if (host !== undefined) await host.dispose();
     finishAdmission?.('fail');
   }
 }

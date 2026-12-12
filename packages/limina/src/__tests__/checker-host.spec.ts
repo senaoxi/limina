@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -15,6 +16,7 @@ import {
   resolveCheckerHostEntryForTesting,
   runCheckerHostProtocolProbeForTesting,
 } from '../typecheck/process-host';
+import { CheckerProcessHost } from '../typecheck/process-host-core';
 import { toCheckerTargetOutcome } from '../typecheck/target-types';
 import {
   createCheckerTargetId,
@@ -178,6 +180,109 @@ async function runProtocolProbe(entryScript: string) {
   });
   return { onDegraded, result };
 }
+
+describe.skipIf(process.platform === 'win32')('idle checker supervisor', () => {
+  async function startSupervisor(signal?: AbortSignal) {
+    const directory = await createTemporaryDirectory('limina-idle-host-');
+    const marker = path.join(directory, 'requests');
+    const entry = resolveCheckerHostEntryForTesting()!;
+    const startedAt = performance.now();
+    const child = spawn(entry.command, entry.args, {
+      detached: true,
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
+    const host = new CheckerProcessHost(child, { startedAt, signal });
+    const spec = {
+      args: [
+        '-e',
+        "require('node:fs').appendFileSync(process.env.MARKER, String(process.ppid) + '\\n'); process.exit(7);",
+      ],
+      command: process.execPath,
+      cwd: directory,
+      env: { ...process.env, MARKER: marker },
+      shell: false,
+      stdio: 'ignore' as const,
+    };
+    return { child, host, marker, spec, startedAt };
+  }
+
+  it.each(['ready', 'request'])(
+    'runs exactly once when %s arrives first',
+    async (first) => {
+      const { child, host, marker, spec, startedAt } = await startSupervisor();
+      const onDegraded = vi.fn();
+      try {
+        if (first === 'ready') {
+          const [message] = await once(child, 'message');
+          expect(message).toEqual({ type: 'ready' });
+          expect(existsSync(marker)).toBe(false);
+        }
+        const preparationMs = performance.now() - startedAt;
+        const pending = host.spawnMeasured(spec, onDegraded);
+        expect(() => host.spawnMeasured(spec, onDegraded)).toThrow(
+          /already has a request/,
+        );
+        const result = await pending;
+        expect(result.status).toBe(7);
+        expect(result.commandDurationMs).toBeGreaterThan(0);
+        expect(result.durationMs).toBeGreaterThanOrEqual(
+          preparationMs + result.commandDurationMs!,
+        );
+        expect(await readFile(marker, 'utf8')).toBe(`${child.pid}\n`);
+        expect(onDegraded).not.toHaveBeenCalled();
+      } finally {
+        await host.dispose();
+      }
+    },
+  );
+
+  it('joins an unused ready supervisor without consuming the degradation notice', async () => {
+    const { child, host } = await startSupervisor();
+    try {
+      const [message] = await once(child, 'message');
+      expect(message).toEqual({ type: 'ready' });
+    } finally {
+      await host.dispose();
+    }
+    expect(isProcessRunning(child.pid!)).toBe(false);
+    process.env.LIMINA_CHECKER_HOST = 'off';
+    const onDegraded = vi.fn();
+    const runner = createDefaultRunner({ onDegraded, stdio: 'ignore' });
+    expect((await runner(createSleepTarget(0, 'direct'))).status).toBe(0);
+    expect(onDegraded).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    'defers fallback after early host loss until a live request (cancelled %s)',
+    async (cancelled) => {
+      const controller = new AbortController();
+      const { child, host, marker, spec } = await startSupervisor(
+        controller.signal,
+      );
+      const onDegraded = vi.fn();
+      try {
+        const closed = once(child, 'close');
+        child.kill('SIGKILL');
+        await closed;
+        expect(existsSync(marker)).toBe(false);
+        if (cancelled) controller.abort(new Error('cancelled before request'));
+        const result = await host.spawnMeasured(spec, onDegraded);
+        expect(result.commandDurationMs).toBeUndefined();
+        if (cancelled) {
+          expect(result.error).toBe(controller.signal.reason);
+          expect(existsSync(marker)).toBe(false);
+          expect(onDegraded).not.toHaveBeenCalled();
+        } else {
+          expect(result.status).toBe(7);
+          expect(await readFile(marker, 'utf8')).toBe(`${process.pid}\n`);
+          expect(onDegraded).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        await host.dispose();
+      }
+    },
+  );
+});
 
 describe('createDefaultRunner duration measurement', () => {
   it('executes the package sibling host bundle instead of consumer cwd candidates', async () => {
