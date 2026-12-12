@@ -373,7 +373,7 @@ Holder 发布的 rename 返回 `EEXIST` 或 `ENOTEMPTY` 时已经证明发生争
 
 [输入协调](../../../packages/limina/src/typecheck/admission/input-coordinator.ts) 比较已证明的受管写入集合与活动 target 的观察。普通 emit、build info 更新和复制目的文件不会仅因是文件就成为冻结语义输入。同时提供证据的已映射声明仍保留输入用途。完成的写入建立独立输出 receipt；只有与待执行 target 的内容、存在性或目录成员观察相交的 receipt 参与该 target 的交接。复制源仍是受保护输入。同一次 invocation 在图刷新期间保留同一协调器，撤销旧 permit，并在相关任务和旧 lease 结束后允许每个写入批次刷新一次。新预约等待刷新屏障；preflight 提前发布的新图不能创建第二个协调器。普通源码和治理输入仍必须匹配原始基线。刷新在私有 provider 生命周期中重新收集／验证事实、物化新计划，然后一起发布 graph、snapshot token、providers 与 artifact revision；不增加未选命令，也不重跑已经完成的 Checker。无法证明交接或输入发生漂移时，拒绝受影响的剩余工作。复制使用既有认证 copy plan。独立作用域可并发运行。watch 授权覆盖启动，其 reservation 在进程启动时释放，不承诺持续授权内部 watch 重建或提供原子文件系统快照。
 
-[输出校验](../../../packages/limina/src/typecheck/managed/coordinator.ts)在读取内容前后核对已打开的文件与目录条目。只有一个目标且未清理构建信息时，授权后新扫描的结果可与上一轮构建层扫描比较。指纹发生变化、执行清理或有多个目标时，都要重新扫描两次。Runner 在启动前仍独立复查。
+[输出校验](../../../packages/limina/src/typecheck/managed/coordinator.ts)在读取内容前后核对已打开的文件与目录条目。协调器只处理一个目标时，构建层的新扫描可与初始边界指纹比较。如果没有清理构建信息，授权后的新扫描可与该构建层指纹比较。任一轮指纹不匹配时，都要求两次新扫描结果一致。同一协调器处理多个目标或在清理后校验时，仍使用两次新扫描。按位置读取小文件时，如果返回的字节不足，就从头完整读取。Runner 在启动前仍独立复查。
 
 一次性受管构建在证明前提之前取得 canonical artifact namespace 的写租约，持有至 mutation snapshot 校验、编译执行和声明交付结束。共享该 namespace 的第二次构建等待租约，最长十分钟。同一次构建内的独立 target 仍可并行。Watch 遵循启动时的授权约定。物理 mutation snapshot 继续拒绝租约之外的文件系统写入造成的漂移。递归扫描遇到首个错误即停止派发新条目，等已启动的条目关闭句柄后再返回该错误。[构建执行](../../../packages/limina/src/typecheck/checker/build-execution.ts) · [受管 mutation 回归](../../../packages/limina/src/__tests__/managed-mutation.spec.ts)
 

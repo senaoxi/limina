@@ -4,7 +4,6 @@ import path from 'pathe';
 import {
   lstatIfPresent,
   projectedCanonicalPath,
-  stableJson,
   statsIdentity,
 } from './boundary-shared';
 import {
@@ -23,10 +22,10 @@ function isIdentitiesMatch(options: {
   expected: FileSystemStats;
 }): boolean {
   return (
-    stableJson(statsIdentity(options.expected)) ===
-      stableJson(statsIdentity(options.before)) &&
-    stableJson(statsIdentity(options.before)) ===
-      stableJson(statsIdentity(options.after))
+    options.expected.dev === options.before.dev &&
+    options.expected.ino === options.before.ino &&
+    options.before.dev === options.after.dev &&
+    options.before.ino === options.after.ino
   );
 }
 
@@ -53,13 +52,26 @@ function assertStableFileIdentity(options: {
   }
 }
 
+async function readFileContents(
+  handle: FileHandle,
+  size: number,
+): Promise<Buffer> {
+  if (size <= 0 || size > 64 * 1024) return handle.readFile();
+
+  // Reuse the open handle's stat for small outputs. A positioned short read
+  // leaves the cursor at zero for the full read.
+  const buffer = Buffer.allocUnsafe(size);
+  const { bytesRead } = await handle.read(buffer, 0, size, 0);
+  return bytesRead === size ? buffer : handle.readFile();
+}
+
 async function readStableFile(options: {
   handle: FileHandle;
   pathStats: FileSystemStats;
   targetPath: string;
 }): Promise<{ before: FileSystemStats; content: Buffer }> {
   const before = await options.handle.stat();
-  const content = await options.handle.readFile();
+  const content = await readFileContents(options.handle, before.size);
   const after = await options.handle.stat();
   assertStableFileIdentity({
     after,
