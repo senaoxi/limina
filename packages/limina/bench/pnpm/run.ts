@@ -14,7 +14,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import v8 from 'node:v8';
-import { codeIdentity, physicalPath, writeJson } from '../cli-benchmark';
+import {
+  cliRepo,
+  codeIdentity,
+  physicalPath,
+  writeJson,
+} from '../cli-benchmark';
 import {
   type GraphPrepareVerification,
   invokeBenchmarkLimina,
@@ -35,7 +40,7 @@ import {
 } from './baseline';
 
 const repo = path.resolve(import.meta.dirname, '../../../..');
-const distribution = path.join(repo, 'packages/limina/dist');
+const distribution = path.join(cliRepo, 'packages/limina/dist');
 const cli = path.join(distribution, 'bin/limina.js');
 const leafEditRelativePath = 'pnpm/src/formatError.ts';
 const leafEditMarker = '\n// limina-benchmark-leaf-edit\n';
@@ -474,7 +479,7 @@ async function main(): Promise<void> {
   );
 
   removeStaleTypecheckConfig(fixtureRoot);
-  const identity = codeIdentity(repo, 'dist');
+  const identity = codeIdentity(cliRepo, 'dist');
   mkdirSync(outputRoot, { recursive: true });
   const runDirectory = mkdtempSync(path.join(outputRoot, 'pnpm-bench-'));
   process.stdout.write(`${runDirectory}\n`);
@@ -522,7 +527,7 @@ async function main(): Promise<void> {
   }
 
   assert.equal(
-    codeIdentity(repo, 'dist'),
+    codeIdentity(cliRepo, 'dist'),
     identity,
     'built Limina CLI changed during measurement',
   );

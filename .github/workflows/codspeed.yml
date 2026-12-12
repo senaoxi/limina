@@ -6,6 +6,11 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Optional full BASE commit SHA for paired CLI runs (defaults to the first parent)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -33,49 +38,57 @@ jobs:
           run: pnpm run bench
 
   vue-walltime:
-    name: Vue CLI walltime (CodSpeed)
+    name: Vue CLI walltime (paired)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - uses: ./.github/actions/setup-env
       - run: pnpm run build
-      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
-        env:
-          CODSPEED_PROFILER_ENABLED: "false"
+      - uses: ./.github/actions/paired-walltime
         with:
-          mode: walltime
-          run: pnpm run bench:vue-incremental --walltime --output "$RUNNER_TEMP/vue-walltime"
+          suite: vue
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: vue-walltime
           retention-days: 14
           path: |
-            ${{ runner.temp }}/vue-walltime/*/environment.json
-            ${{ runner.temp }}/vue-walltime/*/summary.json
-            ${{ runner.temp }}/vue-walltime/*/*/sample.json
-            ${{ runner.temp }}/vue-walltime/*/*/child.log
-            ${{ runner.temp }}/vue-walltime/*/*/last-run.json
-            ${{ runner.temp }}/vue-walltime/*/*/checker-build-diagnostic.log
+            ${{ runner.temp }}/vue-walltime/environment.json
+            ${{ runner.temp }}/vue-walltime/comparison.json
+            ${{ runner.temp }}/vue-walltime/pair-*/*/environment.json
+            ${{ runner.temp }}/vue-walltime/pair-*/*/summary.json
+            ${{ runner.temp }}/vue-walltime/pair-*/*/*/sample.json
+            ${{ runner.temp }}/vue-walltime/pair-*/*/*/child.log
+            ${{ runner.temp }}/vue-walltime/pair-*/*/*/last-run.json
+            ${{ runner.temp }}/vue-walltime/pair-*/*/*/checker-build-diagnostic.log
+      - uses: ./.github/actions/walltime-trend
+        continue-on-error: true
+        timeout-minutes: 15
+        with:
+          run: pnpm run bench:vue-incremental --walltime
 
   pnpm-walltime:
-    name: pnpm walltime & output compliance (CodSpeed)
+    name: pnpm walltime & output compliance (paired)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 180 || 90 }}
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Checkout pnpm benchmark fixture
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -124,15 +137,14 @@ jobs:
       - run: pnpm run build
       - name: Verify output compliance harness unit tests
         run: pnpm run test:pnpm-outputs
-      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
-        env:
-          CODSPEED_PROFILER_ENABLED: "false"
+      - uses: ./.github/actions/paired-walltime
         with:
-          mode: walltime
-          run: pnpm run bench:pnpm --walltime --suite all --fixture "$RUNNER_TEMP/pnpm-fixture" --output "$RUNNER_TEMP/pnpm-walltime"
+          suite: pnpm
+          # Full suites take several minutes per arm. A dispatch repeats them for comparison.
+          pairs: ${{ github.event_name == 'workflow_dispatch' && '3' || '1' }}
       - name: Run pnpm output compliance integration test
         env:
-          LIMINA_PNPM_FIXTURE: ${{ runner.temp }}/pnpm-fixture
+          LIMINA_PNPM_FIXTURE: ${{ runner.temp }}/pnpm-walltime/work/fixture
           LIMINA_PNPM_SKIP_BUILD: "1"
         run: pnpm --filter limina exec vitest run --config vitest.integration.config.ts integration/tests/pnpm-output-compliance.spec.ts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -141,24 +153,33 @@ jobs:
           name: pnpm-walltime
           retention-days: 14
           path: |
-            ${{ runner.temp }}/pnpm-walltime/*/environment.json
-            ${{ runner.temp }}/pnpm-walltime/*/summary.json
-            ${{ runner.temp }}/pnpm-walltime/*/*/verify-build-outputs.json
-            ${{ runner.temp }}/pnpm-walltime/*/*/child.log
-            ${{ runner.temp }}/pnpm-walltime/*/*/last-run.json
-            ${{ runner.temp }}/pnpm-walltime/*/*/checker-build-diagnostic.log
+            ${{ runner.temp }}/pnpm-walltime/environment.json
+            ${{ runner.temp }}/pnpm-walltime/comparison.json
+            ${{ runner.temp }}/pnpm-walltime/pair-*/*/environment.json
+            ${{ runner.temp }}/pnpm-walltime/pair-*/*/summary.json
+            ${{ runner.temp }}/pnpm-walltime/pair-*/*/*/verify-build-outputs.json
+            ${{ runner.temp }}/pnpm-walltime/pair-*/*/*/child.log
+            ${{ runner.temp }}/pnpm-walltime/pair-*/*/*/last-run.json
+            ${{ runner.temp }}/pnpm-walltime/pair-*/*/*/checker-build-diagnostic.log
+      - uses: ./.github/actions/walltime-trend
+        continue-on-error: true
+        timeout-minutes: 30
+        with:
+          run: pnpm run bench:pnpm --walltime --suite all --fixture "$RUNNER_TEMP/pnpm-fixture"
 
   astro-check-walltime:
-    name: astro check walltime (CodSpeed)
+    name: astro check walltime (paired)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 180 || 90 }}
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Checkout astro benchmark fixture
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -213,35 +234,43 @@ jobs:
               npm exec --yes --package="$fixture_pm_pkg" -- pnpm -r --filter=astro --filter=create-astro --filter='@astrojs/*' exec sh -c '[ ! -f tsconfig.build.json ] || tsc -b tsconfig.build.json'
             )
           fi
-      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
-        env:
-          CODSPEED_PROFILER_ENABLED: "false"
+      - uses: ./.github/actions/paired-walltime
         with:
-          mode: walltime
-          run: pnpm run bench:astro --walltime --suite check --fixture "$RUNNER_TEMP/astro-fixture" --output "$RUNNER_TEMP/astro-check-walltime"
+          suite: astro
+          # Full suites take several minutes per arm. A dispatch repeats them for comparison.
+          pairs: ${{ github.event_name == 'workflow_dispatch' && '3' || '1' }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: astro-check-walltime
           retention-days: 14
           path: |
-            ${{ runner.temp }}/astro-check-walltime/*/environment.json
-            ${{ runner.temp }}/astro-check-walltime/*/summary.json
-            ${{ runner.temp }}/astro-check-walltime/*/*/child.log
-            ${{ runner.temp }}/astro-check-walltime/*/*/last-run.json
-            ${{ runner.temp }}/astro-check-walltime/*/*/checker-build-diagnostic.log
+            ${{ runner.temp }}/astro-check-walltime/environment.json
+            ${{ runner.temp }}/astro-check-walltime/comparison.json
+            ${{ runner.temp }}/astro-check-walltime/pair-*/*/environment.json
+            ${{ runner.temp }}/astro-check-walltime/pair-*/*/summary.json
+            ${{ runner.temp }}/astro-check-walltime/pair-*/*/*/child.log
+            ${{ runner.temp }}/astro-check-walltime/pair-*/*/*/last-run.json
+            ${{ runner.temp }}/astro-check-walltime/pair-*/*/*/checker-build-diagnostic.log
+      - uses: ./.github/actions/walltime-trend
+        continue-on-error: true
+        timeout-minutes: 30
+        with:
+          run: pnpm run bench:astro --walltime --suite check --fixture "$RUNNER_TEMP/astro-fixture"
 
   xyflow-walltime:
-    name: xyflow walltime (CodSpeed)
+    name: xyflow walltime (paired)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Checkout xyflow benchmark fixture
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -294,35 +323,41 @@ jobs:
               npm exec --yes --package="$fixture_pm_pkg" -- pnpm --filter @xyflow/svelte exec svelte-kit sync
             )
           fi
-      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
-        env:
-          CODSPEED_PROFILER_ENABLED: "false"
+      - uses: ./.github/actions/paired-walltime
         with:
-          mode: walltime
-          run: pnpm run bench:xyflow --walltime --suite all --fixture "$RUNNER_TEMP/xyflow-fixture" --output "$RUNNER_TEMP/xyflow-walltime"
+          suite: xyflow
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: xyflow-walltime
           retention-days: 14
           path: |
-            ${{ runner.temp }}/xyflow-walltime/*/environment.json
-            ${{ runner.temp }}/xyflow-walltime/*/summary.json
-            ${{ runner.temp }}/xyflow-walltime/*/*/child.log
-            ${{ runner.temp }}/xyflow-walltime/*/*/last-run.json
-            ${{ runner.temp }}/xyflow-walltime/*/*/checker-build-diagnostic.log
+            ${{ runner.temp }}/xyflow-walltime/environment.json
+            ${{ runner.temp }}/xyflow-walltime/comparison.json
+            ${{ runner.temp }}/xyflow-walltime/pair-*/*/environment.json
+            ${{ runner.temp }}/xyflow-walltime/pair-*/*/summary.json
+            ${{ runner.temp }}/xyflow-walltime/pair-*/*/*/child.log
+            ${{ runner.temp }}/xyflow-walltime/pair-*/*/*/last-run.json
+            ${{ runner.temp }}/xyflow-walltime/pair-*/*/*/checker-build-diagnostic.log
+      - uses: ./.github/actions/walltime-trend
+        continue-on-error: true
+        timeout-minutes: 15
+        with:
+          run: pnpm run bench:xyflow --walltime --suite all --fixture "$RUNNER_TEMP/xyflow-fixture"
 
   typescript-walltime:
-    name: TypeScript check walltime (CodSpeed)
+    name: TypeScript check walltime (paired)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Checkout TypeScript benchmark fixture
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -348,23 +383,27 @@ jobs:
           npm --prefix "$RUNNER_TEMP/typescript-fixture" ci --ignore-scripts --legacy-peer-deps
           node "$RUNNER_TEMP/typescript-fixture/scripts/processDiagnosticMessages.mjs" "$RUNNER_TEMP/typescript-fixture/src/compiler/diagnosticMessages.json"
       - run: pnpm run build
-      - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
-        env:
-          CODSPEED_PROFILER_ENABLED: "false"
+      - uses: ./.github/actions/paired-walltime
         with:
-          mode: walltime
-          run: pnpm run bench:typescript --walltime --suite all --fixture "$RUNNER_TEMP/typescript-fixture" --output "$RUNNER_TEMP/typescript-walltime"
+          suite: typescript
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: typescript-walltime
           retention-days: 14
           path: |
-            ${{ runner.temp }}/typescript-walltime/*/environment.json
-            ${{ runner.temp }}/typescript-walltime/*/summary.json
-            ${{ runner.temp }}/typescript-walltime/*/*/child.log
-            ${{ runner.temp }}/typescript-walltime/*/*/last-run.json
-            ${{ runner.temp }}/typescript-walltime/*/*/checker-build-diagnostic.log
+            ${{ runner.temp }}/typescript-walltime/environment.json
+            ${{ runner.temp }}/typescript-walltime/comparison.json
+            ${{ runner.temp }}/typescript-walltime/pair-*/*/environment.json
+            ${{ runner.temp }}/typescript-walltime/pair-*/*/summary.json
+            ${{ runner.temp }}/typescript-walltime/pair-*/*/*/child.log
+            ${{ runner.temp }}/typescript-walltime/pair-*/*/*/last-run.json
+            ${{ runner.temp }}/typescript-walltime/pair-*/*/*/checker-build-diagnostic.log
+      - uses: ./.github/actions/walltime-trend
+        continue-on-error: true
+        timeout-minutes: 15
+        with:
+          run: pnpm run bench:typescript --walltime --suite all --fixture "$RUNNER_TEMP/typescript-fixture"
 
   cli-baseline:
     if: github.event_name == 'workflow_dispatch'

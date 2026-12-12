@@ -14,7 +14,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import v8 from 'node:v8';
-import { codeIdentity, physicalPath, writeJson } from '../cli-benchmark';
+import {
+  cliRepo,
+  codeIdentity,
+  physicalPath,
+  writeJson,
+} from '../cli-benchmark';
 import {
   type GraphPrepareVerification,
   invokeBenchmarkLimina,
@@ -29,7 +34,7 @@ const XYFLOW_BENCHMARK_REPO = 'senaoxi/xyflow';
 const XYFLOW_BENCHMARK_REF = 'benchmark/limina';
 
 const repo = path.resolve(import.meta.dirname, '../../../..');
-const distribution = path.join(repo, 'packages/limina/dist');
+const distribution = path.join(cliRepo, 'packages/limina/dist');
 const cli = path.join(distribution, 'bin/limina.js');
 const leafEditRelativePath =
   'packages/svelte/src/lib/components/Attribution/Attribution.svelte';
@@ -415,7 +420,7 @@ async function main(): Promise<void> {
     'output directory must be outside both limina and xyflow checkouts',
   );
 
-  const identity = codeIdentity(repo, 'dist');
+  const identity = codeIdentity(cliRepo, 'dist');
   mkdirSync(outputRoot, { recursive: true });
   const runDirectory = mkdtempSync(path.join(outputRoot, 'xyflow-bench-'));
   process.stdout.write(`${runDirectory}\n`);
@@ -477,7 +482,7 @@ async function main(): Promise<void> {
   }
 
   assert.equal(
-    codeIdentity(repo, 'dist'),
+    codeIdentity(cliRepo, 'dist'),
     identity,
     'built Limina CLI changed during measurement',
   );

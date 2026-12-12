@@ -261,6 +261,8 @@ test('codspeed pnpm fixture job consolidates check, graph prepare, and build in 
         steps?: {
           name?: string;
           run?: string;
+          uses?: string;
+          env?: Record<string, string>;
           with?: Record<string, string>;
         }[];
       }
@@ -294,20 +296,22 @@ test('codspeed pnpm fixture job consolidates check, graph prepare, and build in 
       `${jobName} must checkout ${PNPM_BENCHMARK_REF}`,
     );
 
-    const benchStep = workflow.jobs[jobName]?.steps?.find((entry) =>
-      entry.with?.run?.includes('bench:pnpm'),
+    const steps = workflow.jobs[jobName]!.steps!;
+    const paired = steps.findIndex(
+      (entry) =>
+        entry.uses === './.github/actions/paired-walltime' &&
+        entry.with?.suite === 'pnpm',
     );
-    assert.ok(
-      benchStep?.with?.run?.includes('--suite all'),
-      `${jobName} must run --suite all (graph prepare, check, and build) in one prepared fixture`,
-    );
-
-    const complianceStep = workflow.jobs[jobName]?.steps?.find(
+    const compliance = steps.findIndex(
       (entry) => entry.name === 'Run pnpm output compliance integration test',
     );
     assert.ok(
-      complianceStep,
-      `${jobName} must run pnpm output compliance integration test after build`,
+      paired !== -1 && compliance > paired,
+      'check the final HEAD build after pairing',
+    );
+    assert.equal(
+      steps[compliance]!.env?.LIMINA_PNPM_FIXTURE,
+      '${{ runner.temp }}/pnpm-walltime/work/fixture',
     );
 
     const step = workflow.jobs[jobName]?.steps?.find(

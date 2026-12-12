@@ -42,7 +42,11 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 分析本次计算的图时，从首份完整凭据所属图的 `producer` 找到 `graph.prepare.core`，从其最后一个 `vue-declaration-candidate-process` 结束计到该 Core 区间结束。`graph.validate.declaration-contexts` 只计落在窗口内的余段。`graph.finish.analysis-outcome` 包含 `graph.assess.compilation-prerequisites`，统计其余分析收尾工作时要扣除这个子区间。`graph.finalize.artifacts`、`graph.validate.reference-bindings`、`graph.capture.live-contexts` 分别记录产物规划、生成引用绑定校验和缓存上下文捕获。预检和凭据提交发生在 Core 区间之后。没有 Vue 声明候选的图没有对应测量区间。
 
-PR 趋势作业在固定版本的 CodSpeed runner 下运行 `bench:vue-incremental --walltime`。runner 自带的 `exec-harness` 对每个场景计时一次关闭 `--profile` 的 dist CLI 进程，预热为零，采样一轮，并通过 [cli-benchmark.ts](../../../packages/limina/bench/cli-benchmark.ts) 隔离 `PATH`。共上报六个场景：`Vue graph prepare (cold)`、`Vue graph prepare (warm)`、`Vue check (cold)`、`Vue check (warm)`、`Vue check (existing project dependency edit)` 和 `Vue check (cross-project dependency edit)`。共享 [Walltime 驱动层](../../../packages/limina/bench/walltime-harness.ts)核对生成的项目引用、预期 app 声明、实际通过的任务数、热运行未重发持久化缓存修订号以及编辑后修订号更新，不在被计时 Walltime 区间内混入剖析开销。本地配对运行和手动 `cli-baseline` 作业保留开启 profile 的 `firstReceiptUs` 与 `appDependencyUs` 测量。如果缓存状态、生成图、声明或任务结果不符合预期，驱动会在 CodSpeed 上传前报错。
+[CI 配对工作流](./infrastructure.md#codspeed-基准)直接计时关闭 profile 的 dist CLI 子进程，将项目准备、驱动初始化与正确性断言排除在计时区间外。Vue、TypeScript 和 xyflow 跑三轮，先 BASE 后 HEAD，第二轮反转顺序，第三轮恢复。pnpm 和 Astro 的整套测试耗时较长，自动任务只跑一对，供初步观察，手动触发跑三对。逐场景计算每轮 HEAD 耗时除以 BASE 耗时，再取比值中位数，正的百分比表示变慢。两列绝对耗时中位数各自独立计算。变化方向不一致时应复测，两份 CLI 产物、包清单和锁文件摘要相同的对比用于观察噪声。`comparison.json` 只采用 `local-walltime` 样本。CodSpeed 记录 HEAD 的绝对耗时，供查看历史趋势。
+
+构建两份 checkout 后，在 HEAD 使用仓库固定的 Node 运行 `pnpm run bench:paired --suite vue --baseline BASE --output OUTPUT`。使用检出目录外尚不存在的输出目录。其他套件还需通过 `--fixture` 提供已准备好的独立 Git checkout。Vue 配对使用 `bench:vue-incremental --local-walltime`。
+
+Vue 趋势采集在 CodSpeed 下单独运行 `bench:vue-incremental --walltime`。`exec-harness` 对每个场景计时一次关闭 profile 的 HEAD CLI 进程，预热为零，采样一轮，并[隔离 PATH](../../../packages/limina/bench/cli-benchmark.ts)。两种模式覆盖相同的六个场景：`Vue graph prepare (cold)`、`Vue graph prepare (warm)`、`Vue check (cold)`、`Vue check (warm)`、`Vue check (existing project dependency edit)` 和 `Vue check (cross-project dependency edit)`。共享 [Walltime 驱动层](../../../packages/limina/bench/walltime-harness.ts)核对生成的项目引用、预期 app 声明、实际通过的任务数、热运行未重发持久化缓存修订号以及编辑后修订号更新，不在被计时 Walltime 区间内混入剖析开销。本地默认的 `bench:vue-incremental` 命令和手动 `cli-baseline` 作业保留开启 profile 的 `firstReceiptUs` 与 `appDependencyUs` 测量。如果缓存状态、生成图、声明或任务结果不符合预期，驱动会在生成比较结果前报错。
 
 ## 复现边界
 
