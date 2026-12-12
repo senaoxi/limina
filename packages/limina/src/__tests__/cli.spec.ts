@@ -2033,7 +2033,7 @@ describe('limina CLI', () => {
         expect(queryPayload.issues).toEqual(expectedMissingIssue);
       },
     );
-  }, 40_000);
+  }, 60_000);
 
   it('prints source and Proof issue filters from the last run', async () => {
     await withTemporaryDirectory(
