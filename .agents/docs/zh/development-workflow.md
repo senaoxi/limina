@@ -62,6 +62,8 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 三个[缓存恢复用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)各为三个独立进程留出 60 秒。在 Intel macOS 上，[模块解析用例超过 30 秒，托管产物构建用例耗时 28 秒](https://github.com/senaoxi/limina/actions/runs/48955299591/job/150573562478)，[独立构建用例超过 30 秒](https://github.com/senaoxi/limina/actions/runs/48960189143/job/150589260436)。保留冷启动发布、命中磁盘缓存时解析器调用次数为零，以及等长修改清单并恢复原 mtime 后拒绝复用的断言。托管构建后，下一个进程必须能恢复源项目上下文和两个输出投影，且不重新创建 Program。独立构建两次都必须生成产物，冷启动不创建缓存，复用已准备的快照时不改变其字节或 mtime。这些时限只适用于测试。
 
+同一缓存套件中的 JSDoc 损坏矩阵为四个新进程预留 60 秒：冷启动发布、首次恢复、存储损坏后的修复，以及修复快照的再次恢复。其中两个用例在 [Intel macOS / Node 22](https://github.com/senaoxi/limina/actions/runs/48966632248/job/150609588223) 上超过了 30 秒。保留所有损坏变体、首次恢复的正向对照、损坏上下文拒绝、图语义相等、新 revision，以及不创建 Program 或改变快照的最终恢复。[CLI 工作流合同](../../../packages/limina/src/__tests__/cli-check-contract.spec.ts)将具名选择、内置 graph 检查和缺失 pipeline 拒绝拆为使用新 fixture 的独立用例，每例只调用一次 CLI。原来合并五次调用的用例在 [Windows / Node 22](https://github.com/senaoxi/limina/actions/runs/48966632248/job/150609588297) 上超过了 30 秒。保留两个工作流名称、命令执行标记及精确的缺失 pipeline 诊断；每例与子进程的时限保持不变。
+
 [Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)将共享声明的歧义选择、consumer reference 冲突和 owner reference 冲突分成使用新 fixture 的独立用例，每例最多准备两次 graph。原组合用例在 macOS CI 超过 30 秒。保留默认标准库、显式选择成功及实际生成映射的断言。引用顺序选错所有者时拒绝，隐式引用重复所选所有者时允许。保持原有单例时限。
 
 [CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)中的输出隐藏用例为数值导出 fixture 省略默认标准库。其编译器 shim 用于观察进程报告。断言退出状态和输出隐藏之前，检查 shim 的启动标记，防止较早的准备失败让测试误通过。保留真实的隔离 CLI 和编译器进程。精简后的 fixture 在 [Windows CI](https://github.com/senaoxi/limina/actions/runs/48818403608/job/150105639366) 仍超过 30 秒，因此该用例的时限为 60 秒。

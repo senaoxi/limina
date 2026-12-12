@@ -1993,6 +1993,8 @@ try {
       expectNoSemanticProgramsBuilt(recovered);
       expect(readStoredAnalysisSnapshot(storePath)).toEqual(repaired);
     },
+    // Cold, warm, repaired and restored states each run in a fresh process.
+    60_000,
   );
 
   it.each(['missing', 'extra', 'redirected'] as const)(
