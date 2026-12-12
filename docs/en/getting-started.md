@@ -1,48 +1,30 @@
-# Getting Started
+# Getting started
 
-This guide starts with a small TypeScript project. You'll run a check, introduce an uncovered file, and use the report to fix it. Then you'll see how to adopt Limina in an existing project. Limina checks source scope and dependencies and runs checkers. Your existing tools still handle production builds.
+Limina can help you spot a gap in your TypeScript checks. As your project grows, `tsc` keeps passing. How can you tell if some files were never checked?
 
-## Requirements
+Start with a function, add a script and compare what `tsc` and Limina report. Then introduce a type error in the script. You'll see when to change your `tsconfig` and when to fix the code.
 
-This documentation describes the development version in the current repository. The npm release may not include the configuration shown here, even if its version number is the same. First build and install the source version that matches this documentation. If you use a published release, consult the documentation for that release instead.
+Deciding whether it fits your needs? See [when to use Limina](./why.md). If you already have a project in mind, skip the exercise and [add Limina to your project](./existing-project.md).
 
-This source version requires Node.js `^22.22.3 || ^24.15.0 || >=26.0` and TypeScript `>=5.4.0 <5.10.0 || >=6.0.0 <6.1.0`. Other Limina releases declare their own peer dependency ranges.
+## Set up the example project {#requirements}
 
-The examples use pnpm and ESM. Limina also supports npm, Yarn, and Bun workspaces and single-package projects. In an existing project, use its usual package manager.
+Have Node.js and pnpm ready. The example uses ES modules (`import` and `export`). Limina supports Node.js `^22.22.3 || ^24.15.0 || >=26.0` and TypeScript `>=5.4.0 <5.10.0 || >=6.0.0 <6.1.0`. If your project already uses npm, Yarn or Bun, you can keep using its package manager.
 
-### Build the development version {#install}
+### Create a practice directory
 
-Clone Limina into a directory that is not part of another workspace:
-
-```sh
-git clone https://github.com/senaoxi/limina.git
-cd limina
-```
-
-If the documentation footer shows a commit ID, check out that commit first: run `git checkout <commit>` with the actual ID. If you are reading a local development preview, you can use the source directory that produced it.
-
-In the Limina source directory, use the pnpm version specified by the repository's `packageManager` field to install dependencies and build:
+Choose a directory outside any existing workspace and create a small project there. You can experiment without changing your application.
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm run build
-```
-
-This produces the Limina and migration-tool build directories in the repository. It does not publish either package.
-
-Next, create an example project alongside the `limina` directory:
-
-```sh
-cd ..
 mkdir limina-example
 cd limina-example
+mkdir src scripts
 ```
 
-## Try a small project
+### Create three files
 
 <span id="run-the-first-check"></span>
 
-Create these files in the new `limina-example` directory:
+Run the following commands in `limina-example`. Create three files there. The manifest declares an ESM package, and `tsconfig.json` selects source files under `src`. Leave `scripts` empty for now.
 
 `package.json`:
 
@@ -77,15 +59,21 @@ export function greet(name: string): string {
 }
 ```
 
-The example uses `types: []` so it does not depend on other environment types. Keep the type environment your existing project needs. Install the Limina build and a compatible TypeScript version:
+The example uses `types: []` to avoid automatically including global types from other packages. Keep the type environment your existing project needs.
+
+### Install Limina and TypeScript {#install}
+
+Run this command in `limina-example`. The example uses TypeScript 6.0 to stay within the supported range.
 
 ```sh
-pnpm add -D file:../limina/packages/limina/dist typescript@~6.0.3
+pnpm add -D limina@latest typescript@~6.0.3
 ```
 
-The `file:` path installs the built package. It assumes the `limina` source directory and `limina-example` are siblings; adjust it if your directories differ.
+`limina@latest` installs the Limina release tagged `latest` on npm. The `-D` flag records both tools in `devDependencies` in `package.json`. Use `pnpm exec limina` to run the version installed in this project.
 
-Create a config in the same directory:
+## Run your first check
+
+Create this file next to `package.json`. Using `.mjs` here keeps the config itself out of the example's TypeScript file patterns.
 
 `limina.config.mjs`:
 
@@ -95,15 +83,23 @@ import { defineConfig } from 'limina';
 export default defineConfig({});
 ```
 
-The empty config enables the default checks. Limina discovers this project's `tsconfig.json` and uses the TypeScript checker. Add `.limina/` to the project's `.gitignore`, then run:
+`defineConfig({})` selects the defaults. Limina finds this project's `tsconfig.json` and invokes TypeScript. Add `.limina/` on its own line in `.gitignore`, then run your first check.
 
 ```sh
 pnpm exec limina check
 ```
 
-The check creates internal configs, declarations, build caches, and check records under `.limina/`. When the example succeeds, the output includes `limina check passed` and a task summary. The framework typecheck is `disabled` because the example has no Astro or Svelte targets. That status means there was no applicable work, not that a framework check ran.
+Look for `limina check passed` and read these lines in the summary.
 
-### See how a check finds an omission
+| Task                | What to expect in this example                                                                                                                              |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `proof:check`       | `src/index.ts` is in scope and covered by the project. Coverage here means a config is responsible for checking the file. It says nothing about unit tests. |
+| `checker:build`     | TypeScript builds internal type declarations using generated configs. You'll see this build even if you only want type checking.                            |
+| `checker:typecheck` | Expect `disabled` because there are no Astro or Svelte targets. The preceding build task handles ordinary TypeScript.                                       |
+
+Limina keeps generated configs, internal declarations, caches, and check records in `.limina/`. Edit your own configs to change the scope. Keep your existing production build command.
+
+## See how a check finds an omission
 
 Add `scripts/tool.ts`:
 
@@ -111,15 +107,24 @@ Add `scripts/tool.ts`:
 export const tool = true;
 ```
 
-Run `pnpm exec limina check` again. By default, Limina expects this TypeScript file to be covered, but the example's `tsconfig.json` includes only `src`. The `proof:check` task reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`.
+Run these commands in order and see which one mentions the new script.
 
-To see the file in the saved result:
+```sh
+pnpm exec tsc --noEmit -p tsconfig.json
+pnpm exec limina check
+```
+
+The first command succeeds. Your `tsconfig.json` selects only files under `src`, and none of them imports the script. TypeScript has no reason to read it.
+
+The second command is expected to fail. Limina lists `scripts/tool.ts` among the TypeScript files it expects to be checked and compares that list with actual coverage. The `proof:check` task reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` to tell you a file was missed.
+
+Expand the saved finding and look for `scripts/tool.ts` in the report.
 
 ```sh
 pnpm exec limina check --issues --task proof:check --verbose
 ```
 
-If the script belongs to the project source, add it to `tsconfig.json` and rerun the check:
+This project should check the script. Replace only the `include` field of `tsconfig.json` and keep the original `compilerOptions`.
 
 ```json
 {
@@ -127,133 +132,25 @@ If the script belongs to the project source, add it to `tsconfig.json` and rerun
 }
 ```
 
-This fragment shows only the field to change; keep the existing `compilerOptions`. If the script needs a different type environment, you can give it a separate source config and include that config through an entry. If the file should not be governed in this run, adjust the [source scope](./config/source-boundary.md) rather than adding an allowlist entry just to remove the error.
+Run `pnpm exec limina check` again. Now a config covers `scripts/tool.ts` and the finding should disappear. Rerun the check after each change. Using `--issues` only reads a saved result.
 
-## Adopt Limina in an existing project
+If the script needs a different type environment, [give it a separate config](./concepts.md). If it doesn't belong to the project's source at all, consider adjusting the [source scope](./config/source-boundary.md).
 
-<span id="pick-an-adoption-path"></span>
+## Tell a missing file from a type error
 
-Build the development version as described above, then install it in the root of the project you want to check. Keep an existing compatible TypeScript version. These examples assume your project and the `limina` source directory are siblings:
-
-::: code-group
-
-```bash [pnpm single package]
-pnpm add -D file:../limina/packages/limina/dist
-```
-
-```bash [pnpm workspace root]
-pnpm add -D -w file:../limina/packages/limina/dist
-```
-
-:::
-
-Adjust the `file:` path for your layout. For other package managers, use their local-package installation method.
-
-### Choose the workspace scope {#selecting-a-config-inside-a-monorepo}
-
-<span id="governance-root"></span>
-
-When installing at a workspace root, use the package manager's root-dependency option. Limina uses the directory of the selected config's nearest `package.json` as its root and reads that root's own workspace declaration. A config in a child package selects that package's scope; an ancestor workspace does not automatically expand it. See [Config File](./config/config-file.md#governance-root) for discovery rules.
-
-### Create a config {#minimal-manual-config}
-
-<span id="initialize-an-existing-project"></span>
-
-If the project already has a Limina config, start with that config. During default discovery, `limina.config.mts` takes precedence over `limina.config.mjs`. Otherwise, create the `limina.config.mjs` shown above in the selected root, or use the initialization command.
-
-::: warning Initialization changes project files
-`limina init` may create or modify `limina.config.mts`, `.gitignore`, `package.json`, and dependencies. It also deletes the root `.limina/`, including saved check and migration records. A new `.mts` config takes precedence over an existing `.mjs` config in the same directory. Review and save anything you need first. `--yes` accepts core initialization confirmations, including overwriting an existing config or conflicting script.
-:::
-
-In the selected project directory, run:
-
-```sh
-pnpm exec limina init
-```
-
-Initialization searches upward for the nearest `package.json` and creates a config beside it. It does not add workspace declarations or rewrite source tsconfigs. If it changes dependencies or creates a manifest, reinstall dependencies as prompted. The generated `limina:build` script runs Limina's internal declaration build, not a production bundle. See [CLI Reference](./cli.md#limina-init) for other initialization behavior.
-
-The default source scope includes `.ts`, `.tsx`, `.mts`, `.cts`, and corresponding declaration files. A `limina.config.mts` therefore also needs coverage by a suitable `tsconfig`, or an exclusion from `scope.source` when appropriate. Otherwise it may be reported as uncovered, like the script above. A manually created `.mjs` config does not match those default TypeScript patterns by extension.
-
-For example, if the `.mts` file created by `limina init` should not be checked and is not included by a `tsconfig`, add an exclusion under `scope.source`:
-
-`limina.config.mts`:
+Keep the expanded `include` and replace the contents of `scripts/tool.ts` with this line.
 
 ```ts
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  scope: {
-    source: { exclude: ['...', 'limina.config.mts'] },
-  },
-});
+export const tool: number = 'wrong';
 ```
 
-The `...` keeps the default exclusions and adds this config file. Merge the exclusion into any existing source-scope config. If `scope.source.exclude` already has an array, add `limina.config.mts` to that array. Alternatively, include the file in an appropriate `tsconfig` and run the check again.
-
-### Existing project references {#migrate-existing-project-references-first}
-
-If a `tsconfig` that **directly includes source** declares native `references` by hand, first organize those configs. Use the separate `limina-migrate` package built from the same source as `limina`. Assuming the project and source directory are siblings, run this at a pnpm workspace root:
+Run these commands separately. Expect the second to fail.
 
 ```sh
-pnpm add -D -w file:../limina/packages/migrate/dist
-pnpm exec limina-migrate --dry-run --yes
+pnpm exec limina proof check
+pnpm exec limina checker build
 ```
 
-For a single-package project, omit `-w` and adjust the path as needed. Review the preview's scope and write plan. The migration tool does not write project files during the preview, but the config module still executes. When ready, run `pnpm exec limina-migrate`, review the result, and run `pnpm exec limina check`. Migration does not replace a full check or guarantee equivalence to native `tsc -b`. See [Migration](./cli.md#limina-migration) for eligibility, writes, and recovery.
+The first still passes because the project covers the script. The second invokes TypeScript, which reports `TS2322` because the string cannot be assigned to a `number`. This time the code needs fixing. Change the line to `export const tool: number = 1;` and run `pnpm exec limina check` to finish the exercise.
 
-### Use Vue, Astro, or Svelte {#using-vue-astro-or-svelte}
-
-<span id="configure-checker-ownership"></span>
-
-Selecting a framework checker and selecting files that need coverage are separate steps. The default source scope does **not** include `.vue`, `.astro`, or `.svelte` files. Add them explicitly when needed. If a managed `tsconfig` includes Vue components but Limina's source scope does not, the coverage check may report a boundary mismatch. Make the two scopes agree.
-
-For example, to check `src/App.vue` in an existing single-package Vue and TypeScript project:
-
-1. Install a supported `vue-tsc` in the checker's execution scope. This version is supported by the current source version. In a pnpm workspace, choose the installation location according to the project's dependency management:
-
-   ```sh
-   pnpm add -D vue-tsc@3.2.4
-   ```
-
-2. Include the components in the `tsconfig` responsible for Vue source. This fragment shows only `include`; retain the existing compiler options and other necessary patterns. If `tsconfig.json` is an aggregator, edit the Vue source config it references:
-
-   ```json
-   {
-     "include": ["src/**/*.ts", "src/**/*.vue"]
-   }
-   ```
-
-3. Add Vue files to the expected source scope in the Limina config:
-
-   `limina.config.mjs`:
-
-   ```js
-   import { defineConfig } from 'limina';
-
-   export default defineConfig({
-     scope: {
-       source: {
-         include: ['...', '**/*.vue'],
-       },
-     },
-   });
-   ```
-
-Run `pnpm exec limina check` and inspect both coverage and the `vue-tsc` build result. `...` retains the default TypeScript patterns. Vue uses `checker:build`. If there are no Astro or Svelte targets, `checker:typecheck` being `disabled` does not mean Vue was skipped.
-
-::: details If the Vue check fails
-
-If `proof:check` reports `App.vue` as uncovered, first check that the responsible source `tsconfig` includes it. If it reports a source-boundary mismatch instead, compare the files included by `scope.source` and the `tsconfig`. A successful coverage check alone does not mean the component passed type checking.
-
-If `checker:build` fails but the summary does not show the compiler error, run `pnpm exec limina checker build` to rerun the internal declaration builds and inspect their output. This can write under `.limina/`; it is not a production build. See [Troubleshooting](./troubleshooting.md#checker-build-diagnostics) for details.
-
-:::
-
-For Astro or Svelte, add `**/*.astro` or `**/*.svelte` as needed and include the files in the corresponding framework config. They require different checker dependencies, and projects that rely on framework-generated types should run their sync step before checking. See [Checker Configuration](./config/checkers.md#framework-prerequisites) for dependency locations, supported versions, and prerequisites. `scope.source` alone does not change a framework checker's own file selection.
-
-## Read the result and continue
-
-The default `limina check` examines project references, source ownership, package imports, and expected source coverage, then runs applicable checkers. It does not include package or release checks. Tasks may run concurrently; see [Built-in Tasks](./built-in-tasks.md) for their responsibilities and statuses.
-
-On failure, start with the task name, issue code, and file path, then consult [Troubleshooting](./troubleshooting.md). To change which packages, files, or checkers participate, start with [Configuration Reference](./config/index.md). For the motivation behind these constraints, read [Why Limina](./why.md).
+You can now try the same check in your project. [Choose where to install Limina](./existing-project.md), then [use the report to find the file to fix](./built-in-tasks.md).

@@ -1,18 +1,16 @@
-# 源码检查
+# 检查导入和依赖声明
 
-`source` 用来配置源码导入规则和可选的未使用代码分析。比如，`packages/app` 导入 `@acme/core` 时，Limina 会检查这条导入能否由 `app` 的包清单授权。默认检查已经包含这些基础规则，不需要为了启用它们而填写配置。
+假设你在 `packages/app/src/main.ts` 中写了 `import { format } from '@acme/core'`。编辑器能跳转到 `format`，但如果只有工作区根目录安装了这个包，单独安装 `app` 的人可能拿不到它。`pnpm exec limina source check` 会沿着这行导入找到使用它的包，检查依赖声明。
 
-如果报告导入未授权，通常应先在实际使用依赖的包中声明它。只有确实需要共享工作区根目录的依赖声明时，再考虑下文的 `importAuthority`。
+遇到未授权的导入，先打开 `packages/app/package.json`。如果 `app` 运行时需要 `@acme/core`，通常应把它加入这里的 `dependencies`，再跑一次命令。只有模板、工具脚本等有意共用根目录依赖的代码，才需要考虑下文的 `importAuthority`。
 
-省略 `source` 时，Limina 仍会执行基础源码检查。`source: { knip: false }` 同样执行适用的基础检查，但不运行 Knip。`source: { knip: true }` 还会启用 Knip。单独运行 `limina source check` 时使用相同策略。
-
-空的导入授权集合写作 `importAuthority: { allow: {} }`。
+默认的 `limina check` 已包含源码检查。省略 `source` 或写 `source: { knip: false }` 都会检查导入。想进一步找出没人用的工作区依赖和文件，再安装并启用 [Knip](#knip)。
 
 | 字段                                       | 用途                                     | 未配置时                                 |
 | ------------------------------------------ | ---------------------------------------- | ---------------------------------------- |
-| `source.importAuthority`                   | 为指定源码授予使用治理根依赖声明的权限   | 裸包依赖须由源码所属包声明               |
+| `source.importAuthority`                   | 为指定源码授予使用治理根依赖声明的权限   | 通常由使用方的包声明依赖                 |
 | `source.runtimeModules`                    | 配置豁免裸包依赖授权检查的运行时环境模块 | Node.js 内置模块与未解析的运行时协议模块 |
-| `source.forbidCrossPackageRelativeImports` | 限制普通相对导入跨包                     | `false`                                  |
+| `source.forbidCrossPackageRelativeImports` | 限制普通相对导入跨包                     | 支持这个开关时为 `false`                 |
 | `source.knip`                              | 检查未使用工作区依赖和未使用源码模块     | 关闭；启用后须安装 `knip`                |
 
 这些字段不选择全局源码集合。文件范围由 [`scope.source`](./source-boundary.md) 决定。
@@ -23,9 +21,21 @@ Limina 从每个已验证、已激活包的独立治理范围发现源码，包�
 
 默认情况下，嵌套 `package.json` 会停止外层包的遍历。启用 [`scope.regions.extendNestedPackageScopes`](./regions.md#extendnestedpackagescopes) 后，符合条件的无名嵌套作用域可以继续留在外层区域。其中源码使用外层包的依赖声明，嵌套清单仍负责严格相对导入和 `#imports` 的包作用域。嵌套工作区边界与区域排除的完整规则见[治理区域](./regions.md)。
 
-每个普通源码配置及其直接管辖的 roots 必须共享最近的 `package.json`。一个包可以有多个源码配置，包括由 solution 引用的命名叶子。实现文件只能归属一个叶子，同一作用域的多个叶子可共享 `.d.ts`、`.d.mts`、`.d.cts` 声明根。多个叶子都有资格解释同一声明时，通过源码 tsconfig 的 `liminaOptions.declarationContexts` 选择语义上下文。独立运行源码检查也会在图准备阶段使用这一声明上下文决策。纯引用 solution 负责组织叶子。导入文件与相对 `compilerOptions.types` 条目是编译输入，消费它们不会取得 root 归属。相对类型条目可以选中其他激活包中的声明，由源码 tsconfig 确定其解析。即使该请求不产生项目引用，图准备也会拒绝位于停止或排除区域的目标。
+同一个包里可以有多份 `tsconfig`。区分文件是怎样进入项目的，就能看懂“归属”报错。
+
+- 由 `files`、`include` 或默认规则直接选入的文件叫根文件。源码配置与它的根文件必须归属同一份最近的 `package.json`。一个实现文件只能由一份源码配置直接负责。
+- 同一包作用域里的多份配置可以共用 `.d.ts`、`.d.mts`、`.d.cts` 根文件。如果这些配置都能解释声明里的导入，可用 [`liminaOptions.declarationContexts`](../concepts.md#选择声明的配置上下文) 选出一份。
+- 通过 `import` 或相对路径形式的 `compilerOptions.types` 读到文件，不会让导入方自动拥有它。相对类型路径可以指向其他已启用包里的声明。若目标所在区域被排除或停止遍历，即使无需生成项目引用，准备项目图时也会报错。
 
 普通叶子配置本身及其每个直接 root 都按 TypeScript 使用的路径和物理路径校验最近清单。即使当前 root 集为空，配置也须有唯一绑定。指向整个包的目录链接可以满足这一条件。若链接只暴露另一包的源码子目录，编译器可能采用链接所在包的模块格式或 `#imports`，图准备会拒绝这种归属。
+
+## 相对导入
+
+先按[跨包导入示例](../monorepo-constraints.md#relative)检查项目。如果默认配置就报告了 `LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE`，直接修改导入即可。有些发行版默认拦截这种写法，也不接受额外的配置开关。
+
+在支持 `source.forbidCrossPackageRelativeImports` 的版本中，默认允许普通相对导入在激活区域内跨包。这也适用于类型导入、字面量 CommonJS 调用和三斜杠 path 引用。启用 `source.forbidCrossPackageRelativeImports: true` 后，导入方与目标必须共享最近的 `package.json`。清单 `imports` 中的相对 target 必须留在声明它的作用域内。导入停止或排除的区域始终报错。
+
+想知道打开这条规则后哪些代码会报错，可以在[两个工作区包的练习](../monorepo-constraints.md#relative)里，比较相对路径和包名导入的结果。
 
 ## 资源模块导入
 
@@ -41,7 +51,9 @@ Limina 不定义运行环境如何处理这些查询参数。环境声明也不�
 
 `source.importAuthority` 用于处理源码所属包没有直接声明、但需要使用工作区根目录依赖的情况。
 
-默认情况下，源码所属包的 `package.json` 必须在 `dependencies`、`devDependencies`、`peerDependencies` 或 `optionalDependencies` 中声明所导入的包。你可以按源码所属包添加授权，让指定范围使用治理根目录 `package.json` 中的依赖声明。根清单本身仍必须声明该依赖。
+对于 `import ... from 'foo'` 这类直接用包名的导入，Limina 通常从使用方的 `dependencies`、`devDependencies`、`peerDependencies` 或 `optionalDependencies` 中找包名。授权规则可以让特定文件使用根目录相同字段中已声明的依赖。空授权集合写作 `importAuthority: { allow: {} }`。
+
+有一种容易混淆的情况。对于 `import type { Foo } from 'foo'` 这样的纯类型导入，如果 TypeScript 找到的是 `@types/foo` 提供的声明，或者没有解析到任何物理文件，Limina 也会看使用方是否获准使用 `@types/foo`。如果找到的是 `foo` 自带的声明，只声明 `@types/foo` 仍然不够。即使授权通过，缺少实际类型时编译器仍可能报 `TS2307`。
 
 这里的“源码导入”包括 Limina 能收集到的静态导入、类型导入、再导出、字面量动态导入及受支持的 CommonJS 调用。虚拟模块、`URL` / `data` / `file` 说明符、注释中的说明符，以及命中 [`source.runtimeModules`](#runtimemodules) 的模块不按普通裸包依赖处理。
 
@@ -115,7 +127,7 @@ export default defineConfig({
 });
 ```
 
-如果希望替换默认集合，仅允许带 `node:` 前缀的内置模块（从而拒绝裸写 `fs` 以及其他协议模块）：
+也可以用 `['node:*']` 替换默认集合。这样 `node:fs` 会匹配，裸写的 `fs` 不再享受这条豁免，继续按其他适用规则判断。若要禁止浏览器代码使用 Node 内置模块，请用[图规则](./graph-rules.md)中的 `deny.deps`。
 
 ```js
 import { defineConfig } from 'limina';
@@ -132,10 +144,6 @@ export default defineConfig({
 自定义 `runtimeModules` 规则仅在模块未解析到物理文件，或解析到独立类型包提供的声明文件（例如 `node_modules/@types/vscode/index.d.ts`）时生效。它不会绕过治理区域边界、工作区包依赖，或 `node_modules` 中真实安装的运行时三方包（例如未在清单中声明却自带 `.d.ts` 的 `zod`）。
 
 打包器与框架虚拟模块（`virtual:*`、`\0*`、`astro:*`、`$app/*`、`$env/*`、`$service-worker`）、`URL` / `data` / `file` 说明符以及注释中的说明符，独立于 `source.runtimeModules` 保持豁免。`source.runtimeModules` 不影响 TypeScript 项目引用推导、[`graph.rules`](./graph-rules.md) 的依赖禁止规则（例如禁止前端项目引入 `node:*`）、[`package.entries[].boundary`](./package-checks.md)，也不替代类型检查器诊断。
-
-## 相对导入
-
-普通相对导入可以在激活区域内跨包作用域，适用于类型导入、字面量 CommonJS 调用和三斜杠 path 引用。启用 `source.forbidCrossPackageRelativeImports: true` 后，导入方与目标必须共享最近的 `package.json`。清单 `imports` 中的相对 target 必须留在声明它的作用域内。导入停止或排除的区域始终报错。
 
 ## `knip`
 
@@ -165,6 +173,79 @@ export default defineConfig({
 ```
 
 运行 `pnpm exec limina source check` 查看结果。分析结果取决于项目入口。报告文件未使用时，应先判断它是否由测试运行器、生成代码或其他工具加载，再决定如何处理。
+
+### Knip 报告未使用，能直接删文件吗？
+
+先看看从哪些文件开始分析。比如测试运行器会自己查找测试文件，业务源码里通常没有对应的 `import`。这时可以给运行器实际加载的文件补上 `entry`。如果依赖由生成代码加载，清楚原因后再决定是否需要 `ignoreDependencies`。
+
+`source.knip.root` 是单包项目和工作区中配置治理根包的唯一方式，有无包名均可。根包入口、忽略规则、构建脚本推导、多 `tsconfig` 分组和检查结果都保留该包已经验证的归属关系。根包必须已经激活：`root` 不能重新激活已排除的根包。
+
+`source.knip.workspaces` 的键名是已激活的具名非根工作区包名称，例如 `@acme/app`。未知或已排除的名称会让 `source check` 失败。根包请配置在 `root` 下，不能在 `workspaces` 中使用 `"."` 或根包名称。相对目录也不是这里支持的键名。没有名称的非根包仍有源码归属，但不能通过包名配置这个选项。
+
+Limina 会把参与检查的源码交给 Knip，不用另外填写 `project`。例如，下面的 `@acme/app` 需要补充测试入口，并说明为什么有一项依赖和一个文件仍然需要保留。请根据项目实际情况选用这些字段。
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    knip: {
+      workspaces: {
+        '@acme/app': {
+          entry: [
+            {
+              files: ['packages/app/src/**/*.spec.ts'],
+              reason: 'Vitest 会直接加载测试模块。',
+            },
+          ],
+          ignoreDependencies: [
+            {
+              dep: '@acme/runtime',
+              reason: '由入口图之外的生成代码加载。',
+            },
+          ],
+          ignoreFiles: [
+            {
+              file: 'packages/app/src/generated/runtime.ts',
+              reason: '框架会加载这个生成的运行时模块。',
+            },
+          ],
+        },
+      },
+    },
+  },
+});
+```
+
+### `root.entry` / `workspaces[pkg].entry`
+
+- **类型：** `Array<{ files: string[]; reason: string }>`
+
+`entry` 用于补充包导出之外的直接源码入口。例如测试运行器可能会直接加载 `*.spec.ts` 文件。
+
+`entry` 配置必须使用相对于 `config.rootDir` 的正向通配模式，且必须位于 `root` 或 `workspaces[pkg]` 对应的包目录内，并提供非空 `reason`。外部激活包使用 `../`；模式仍然只能过滤对应源码归属方已发现的源码模块集合。
+
+### `root.ignoreDependencies` / `workspaces[pkg].ignoreDependencies`
+
+- **类型：** `Array<{ dep: string; reason: string }>`
+
+`source check` 会验证 `package.json` 中声明的工作区依赖能从导入方包的公开入口图触达。这个规则适用于每个工作区包，包括工作区根目录。
+
+如果依赖确实由生成代码、运行时字符串或 `Knip` 看不见的路径使用，可以添加带原因的忽略条目：治理根包写在 `source.knip.root`，具名非根包写在 `source.knip.workspaces[pkg]`。
+
+这个设置只处理 Knip 的“未使用”报告。它不会给源码增加导入权限，也不会让缺少声明的依赖通过检查。
+
+忽略条目的 `dep` 必须是已存在的工作区包，并且这个依赖关系仍然声明在 `root` 或 `workspaces[pkg]` 对应的导入方包清单中。确实需要保留时，把 `reason` 写在配置旁；不再需要时，应该删除依赖。
+
+### `root.ignoreFiles` / `workspaces[pkg].ignoreFiles`
+
+- **类型：** `Array<{ file: string; reason: string }>`
+
+`ignoreFiles` 只用于确实要保留、但 `Knip` 看不见的源码模块。
+
+忽略条目必须使用相对于 `config.rootDir` 的文件路径，并提供非空 `reason`。路径可以包含 `../`，但该文件还必须属于 `root` 或 `workspaces[pkg]` 对应包的已知源码模块集合。
+
+::: details Knip 配置的 TypeScript 类型
 
 写 `knip: true` 时，Limina 使用自动生成的默认 `Knip` 配置。省略该选项或写 `knip: false` 时，会关闭这些 `Knip` 驱动的检查。对象形式会启用检查，并且至少声明 `root` 或 `workspaces` 之一，也可同时声明。治理根包使用 `{ root: {} }`，不需要额外规则时也可使用 `{ workspaces: {} }`：
 
@@ -197,9 +278,9 @@ type SourceKnipCheckConfig =
 
 `source.knip` 只接受 `true`、`false` 或上面的对象形式。空对象、`null`、数组、标量、未知字段，以及不是对象的 `root` 或 `workspaces` 值，都会被判定为无效配置。
 
-`source.knip.root` 是单包项目和工作区中配置治理根包的唯一方式，有无包名均可。根包入口、忽略规则、构建脚本推导、多 `tsconfig` 分组和检查结果都保留该包已经验证的归属关系。根包必须已经激活：`root` 不能重新激活已排除的根包。
+:::
 
-`source.knip.workspaces` 的键名是已激活的具名非根工作区包名称，例如 `@acme/app`。未知或已排除的名称会让 `source check` 失败。根包请配置在 `root` 下，不能在 `workspaces` 中使用 `"."` 或根包名称。相对目录也不是这里支持的键名。没有名称的非根包仍有源码归属，但不能通过包名配置这个选项。
+### 包入口指向 dist，怎样找到原来的源码？
 
 `source.knip.root` 和 `source.knip.workspaces[pkg]` 只配置额外可达入口和忽略规则。包级 `Knip tsconfig` 由静态、直接的 `limina build <config>` 脚本推导；没有这类脚本时，Limina 不传 `--tsConfig`，交给 `Knip` 使用自己的默认 `tsconfig` 行为。
 
@@ -253,64 +334,3 @@ Limina 会为受治理的源码归属方工作区写入 `entry: []`，从而关�
 配合前面的 `"build": "limina build tsconfig.json"` 包脚本，Limina 才会选择该配置作为包入口分析的依据。
 
 如果推导出的 `Knip tsconfig` 未能说明 `outDir` / `rootDir`，`Knip` 可能看到 `dist` 入口却找不到对应源码，进而将源码文件报告为未使用模块。遇到这种情况，优先修正 `liminaOptions.outputs`，或使用显式原始构建的 `limina build <config> --raw --preset <checker>` 包内配置，而不是为了让 `Knip` 通过而给 `package.json` 补只给工具看的导出条件。
-
-`Knip` 的 `project` 文件集合也由 Limina 根据受治理源码模块自动确定；用户不配置 `project`。
-
-```js
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  source: {
-    knip: {
-      workspaces: {
-        '@acme/app': {
-          entry: [
-            {
-              files: ['packages/app/src/**/*.spec.ts'],
-              reason: 'Vitest 会直接加载测试模块。',
-            },
-          ],
-          ignoreDependencies: [
-            {
-              dep: '@acme/runtime',
-              reason: '由入口图之外的生成代码加载。',
-            },
-          ],
-          ignoreFiles: [
-            {
-              file: 'packages/app/src/generated/runtime.ts',
-              reason: '框架会加载这个生成的运行时模块。',
-            },
-          ],
-        },
-      },
-    },
-  },
-});
-```
-
-### `root.entry` / `workspaces[pkg].entry`
-
-- **类型：** `Array<{ files: string[]; reason: string }>`
-
-`entry` 用于补充包导出之外的直接源码入口。例如测试运行器可能会直接加载 `*.spec.ts` 文件。
-
-`entry` 配置必须使用相对于 `config.rootDir` 的正向通配模式，且必须位于 `root` 或 `workspaces[pkg]` 对应的包目录内，并提供非空 `reason`。外部激活包使用 `../`；模式仍然只能过滤对应源码归属方已发现的源码模块集合。
-
-### `root.ignoreDependencies` / `workspaces[pkg].ignoreDependencies`
-
-- **类型：** `Array<{ dep: string; reason: string }>`
-
-`source check` 会验证 `package.json` 中声明的工作区依赖能从导入方包的公开入口图触达。这个规则适用于每个工作区包，包括工作区根目录。
-
-如果依赖确实由生成代码、运行时字符串或 `Knip` 看不见的路径使用，可以添加带原因的忽略条目：治理根包写在 `source.knip.root`，具名非根包写在 `source.knip.workspaces[pkg]`。
-
-忽略条目的 `dep` 必须是已存在的工作区包，并且这个依赖关系仍然声明在 `root` 或 `workspaces[pkg]` 对应的导入方包清单中。确实需要保留时，把 `reason` 写在配置旁；不再需要时，应该删除依赖。
-
-### `root.ignoreFiles` / `workspaces[pkg].ignoreFiles`
-
-- **类型：** `Array<{ file: string; reason: string }>`
-
-`ignoreFiles` 只用于确实要保留、但 `Knip` 看不见的源码模块。
-
-忽略条目必须使用相对于 `config.rootDir` 的文件路径，并提供非空 `reason`。路径可以包含 `../`，但该文件还必须属于 `root` 或 `workspaces[pkg]` 对应包的已知源码模块集合。

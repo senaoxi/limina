@@ -1,233 +1,128 @@
-# From Import Resolution to the Declaration Build Graph
+# Trace an import to a project reference
 
-An import may consume an existing declaration file, or it may need another source project to generate declarations first. Limina uses checker resolution and `tsconfig` information to decide whether a project reference is needed. It then separately checks whether the relationship follows the rules and whether the build can run.
+You changed a library's types, but the app still sees the old version. Or you added one import and a new project reference appeared. Both investigations start with the file the checker actually read.
 
-For example, when `app` imports `@acme/core`, a checker that uses `core/dist/index.d.ts` consumes an existing declaration. If it instead uses implementation source in another managed config, Limina may generate a project reference when the declaration build needs that config to provide declarations. Source ownership and checker compatibility must also hold. An existing declaration that is itself managed as source may require a reference to its checking context, as explained below. Graph rules separately decide whether a reference is allowed.
-
-This page explains the decision process. If package dependencies, source imports, and `references` are still unfamiliar distinctions, start with [Why Imports Cannot Directly Become References](./why-import-is-not-references.md).
-
-## How Limina Decides Whether an Import Needs a Project Reference
-
-Consider an import in `app`:
+Use `app` and `ui` from the [workspace example](./monorepo-constraints.md) after switching to the public entry. Start with this line in the app and compare three possible outcomes.
 
 ```ts
-import { createClient } from '@acme/core';
+// packages/app/src/main.ts
+import { Button } from '@acme/ui';
 ```
 
-Limina first finds the source config containing the import and resolves it with that project's checker. It distinguishes current-project source, other managed source, and existing declarations, then decides whether another project is needed for the declaration build. If it is, ownership and checker compatibility determine whether a reference can be generated. Graph rules separately check whether the relationship is allowed.
+## Find the file TypeScript reads {#how-limina-decides-whether-an-import-needs-a-project-reference}
 
-::: details How TypeScript's evidence contributes
+Run this from the workspace root. The `--traceResolution` flag prints how TypeScript looks up modules. Search for `@acme/ui`, find the lookup starting in `main.ts` and read the final resolved path.
 
-For native TypeScript dependencies, Limina preserves four separate facts:
+```sh
+pnpm exec tsc -p packages/app/tsconfig.json --traceResolution --noEmit
+```
 
-| Fact                                                   | Question it answers                                                                                     | Why it cannot decide a reference on its own                                                                     |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Resolution target                                      | Which file does the current checker resolve the specifier to, or is there no target?                    | The target may be an existing declaration, current-project source, or another project's source                  |
-| Compiler input admission                               | Did the original resolved target enter the current bounded TypeScript `Program`?                        | Being read by the compiler does not mean the current leaf owns it or that it actually supplies the types        |
-| Type evidence (`TypeEvidence`)                         | Do types come from checker source, a concrete declaration, an ambient declaration, or are they missing? | The type source can differ from the original resolution path                                                    |
-| Compiler relation requirement (`referenceRequirement`) | Is a compilation obligation proved, and is its reference structure satisfied?                           | Obligation, structure and output state are independent; valid projection and build admission are still required |
+Here `tsconfig.json` includes `main.ts` directly. If you split your project, substitute [the config that selects this file](./concepts.md). With a framework such as Vue, also consider how [its checker](./config/checkers.md) handles components.
 
-Here, `Program` is the TypeScript program context the checker uses to analyze a set of files. A “declaration provider” is a managed source leaf that produces declarations or is selected to check a managed declaration.
+| Resolved path                  | Next question                                                                      |
+| ------------------------------ | ---------------------------------------------------------------------------------- |
+| `packages/ui/src/Button.ts`    | [Which project builds the types the app needs?](#source)                           |
+| `packages/ui/dist/Button.d.ts` | [Who updates the existing declaration?](#declaration)                              |
+| No target                      | [Is the package installed and does the entry exist?](#unresolved-workspace-import) |
 
-:::
+## The import resolves to another project's source {#source}
 
-### Collect source dependencies {#collect-dependencies-with-source-provenance}
+A TypeScript project reference (`references`) lets a consumer read declarations built by another project. A declaration file (`.d.ts`) describes exports, parameter types and return types. Each project can keep its own compiler settings.
 
-For TypeScript projects, Limina considers requests the compiler actually handles. These include static imports, re-exports, type imports, literal dynamic imports, and types, libraries, or JSX requests introduced by the compiler. JavaScript `require` follows compiler behavior. Ordinary `require`, `createRequire`, and `require.resolve` in TypeScript can still be used for runtime and package-boundary checks, but do not automatically generate TypeScript project references. An import belongs to the source config that contains it. An import in a test config does not become a library reference just because both configs are in the same package.
+In the example, `ui` is the only project that directly includes `Button.ts`. Building `app` requires declarations from `ui` and both projects can build with `tsc`. Limina therefore adds a reference to `ui` in the config it generates for `app`. Two files importing one another inside a single project need no project reference.
 
-Once Vue, Astro, or Svelte resolution is established, Limina analyzes the TypeScript representation generated by that framework's toolchain. A dependency must map reliably back to user source before it can contribute to the graph. Generated dependencies with no source location do not create source-derived edges. Damaged or ambiguous mappings cause analysis to fail.
+### Inspect imports between packages
 
-A specifier in the semantic representation can differ from the source text. For example, Vue's `<script src="./entry.ts">` may be reported as `./entry.js`, while file and line locations still point to the original source. See [Checker Configuration](./config/checkers.md) for toolchain requirements.
+Check the workspace entries, generated references and [team rules](./config/graph-rules.md). The second command prints cross-package source dependencies as JSON.
 
-### Determine whether another project is required {#determine-whether-a-compiler-relation-is-required}
+```sh
+pnpm exec limina graph check
+pnpm exec limina graph export --view source
+```
 
-For TypeScript projects, Limina distinguishes three questions: whether another project is needed for compilation, whether the existing reference structure satisfies that need, and whether the required declaration output is available. Resolving another project's file, finding its owner, or finding type evidence alone does not prove that a build reference is needed.
+In `edges`, look for the item from `pkg:@acme/app` to `pkg:@acme/ui`. Here's one record from its `evidence` array. The paths identify the import that connects these packages.
 
-| Evidence                                 | Summary             |
-| ---------------------------------------- | ------------------- |
-| Proven obligation, unsatisfied structure | `required`          |
-| Proven obligation, satisfied structure   | `already-satisfied` |
-| Proven absence of this obligation        | `not-required`      |
-| Other insufficient evidence              | `unknown`           |
-
-`already-satisfied` describes the reference structure, not whether declarations have been built. Outputs can still be missing, stale, or of unknown status; a file's presence alone does not prove it is usable. Source and generated declaration options both affect the decision. Successful resolution under `noResolve` or an augmentation does not automatically create a reference. Finding a source of types is also separate from proving that compilation requires another project.
-
-An expected uncovered boundary, a resolution miss, or an unknown requirement stops that part of the analysis without automatically failing the entire run. Config parsing, file reading, or compiler initialization can fail and affect the build plan. Independent contexts may still retain evidence, but Limina cannot report a successful build plan when the transaction is not reliable. The checker reports actual compiler errors.
-
-### Validate the Target and Generate the Relationship
-
-To project a proved compiler relation, Limina checks:
-
-1. Whether the target belongs uniquely to another managed source leaf.
-2. Whether the target can provide declaration build output.
-3. Whether both ends have the same final `tsc`, `tsgo`, or `vue-tsc` checker.
-
-Qualified relationships map source leaves to declaration configs under `.limina/tsconfig/checkers/<checker>/projects/` and their generated `references`. Dependencies within one leaf do not produce self-references. External dependencies without managed source ownership do not acquire internal workspace references from this process either.
-
-Graph rules are checked independently. A denied relationship remains in the analysis and generated-reference plan so its violation stays visible; it is not deleted to make the graph appear valid. When a relationship is unknown, Limina does not invent a reference. Before running a checker, Limina also checks whether the build plan has reliable inputs.
-
-Dependency declarations in `package.json` authorize package imports; they cannot replace this evidence. A package dependency, an existing file, or successful runtime resolution alone is insufficient to generate a declaration reference.
-
-## Who Updates an Existing Declaration Target?
-
-Suppose the public entry of `core` has both type and runtime branches:
-
-```json [packages/core/package.json]
+```json
 {
-  "name": "@acme/core",
+  "importer": "packages/app/src/main.ts",
+  "resolvedPath": "packages/ui/src/Button.ts",
+  "specifier": "@acme/ui"
+}
+```
+
+The export groups dependencies by **package**. Two configs in one package can depend on each other while `edges` remains empty. Both packages on a cross-package link need names. Use `--view artifact` for dependencies on another package's build outputs or `--view all` for both kinds. An artifact target must be outside direct source ownership and inside a recognized output directory. The name `dist` alone has no special meaning.
+
+### Inspect the actual project references
+
+The `graph check` command computes relationships in memory, and `graph export` shows dependencies between packages. To read the configs the checker uses, refresh the generated files under `.limina/` with this command.
+
+```sh
+pnpm exec limina graph prepare
+```
+
+Open `.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.dts.json` in the example. Its `references` include `../ui/tsconfig.dts.json`, the generated config for `ui`. Routine `limina check` runs prepare the files for you. Leave those files to Limina.
+
+If a project can't emit declarations or the two sides explicitly select different build checkers, review [checker selection](./config/checkers.md). Astro and Svelte sometimes only need an upstream check to finish first. This scheduling requirement creates no TypeScript project reference.
+
+## The import resolves to an existing declaration {#declaration}
+
+Now suppose you've [built the library](./build-and-package.md#outputs) and changed `exports` in the workspace manifest at `packages/ui/package.json`. These paths start at `packages/ui` and point to existing files in `dist`.
+
+```json
+{
+  "name": "@acme/ui",
   "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./src/index.ts"
-    }
+    ".": { "types": "./dist/Button.d.ts", "default": "./dist/Button.js" }
   }
 }
 ```
 
-When the checker selects `dist/index.d.ts`, the unselected default source branch creates no reference, and the declaration path does not identify its producer.
+Once the trace shows that the checker selected the declaration under `types`, find out where it came from.
 
-For TypeScript and Vue projects, a managed declaration can be covered by a source config. If complete coverage identifies exactly one config, Limina selects it automatically. If several active units cover the declaration, use `liminaOptions.declarationContexts` to select the config whose options govern its requests. This also applies to declaration roots with no incoming import. Every consumer retains its own source dependencies. Incomplete coverage leaves the declaration context unavailable.
+- **A packaging tool generated the declaration** and no source config directly includes it. The checker sees the file on disk. The app may keep seeing old types after the component changes. [Rebuild the library](./build-and-package.md#outputs), check the path and then check the app. A declaration path alone cannot tell Limina which project generated it.
+- **You wrote the declaration and included it in a `tsconfig`**. Limina needs to know which settings to use for imports inside it. When several projects share the declaration, [select a context with `declarationContexts`](./concepts.md#choose-a-declaration-configuration-context).
 
-Context selection does not authorize overlapping source ownership. See the [declaration-context guidance](./monorepo-constraints.md#choose-a-declaration-configuration-context) for the ownership and ambient-sharing rules.
+## Where to start if an entry is missing {#unresolved-workspace-import}
 
-The selected project independently analyzes its declaration dependencies using its own checker. The consumer keeps its own type-checking options and the resolution settings for its own source imports. When complete coverage proves that no managed config covers a declaration, its requests use the consumer's resolution environment. Limina follows the declarations the consumer loads and checks any necessary implementation or JSON input. An implementation must be a consumer root or have a proved mapping through an existing reachable reference. JSON must already be a root in the generated config. A necessary implementation seen by the source checker can already have contributed a reference. Checks in the generated consumer use those established references and the existing root list.
+Suppose `ui` also exports `"./extra": "./src/missing.ts"` but the file doesn't exist. The graph check may pass until someone imports `@acme/ui/extra`. Once the app imports it and the checker can't find it, the graph check can report `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`. An export can also fail with `Unresolved workspace import`, leaving you without a complete graph.
 
-For example, suppose `app` uses `index.d.ts`, which is handled by project B, and that declaration depends on `feature.ts`. After B is selected, `app` can reference B. Whether B needs a reference to the project owning `feature.ts` is still decided by B's own analysis. Limina checks the full reachable reference map against the selected project and compares requests in the declarations the consumer actually loads with the selected project’s analysis. This includes nested declarations and projects that contain only declarations. When a qualified toolchain needs a compiler observation to prove the map or requests, Limina observes the generated consumer and compares it with the selected project’s original analysis. TypeScript 5.9.3 and qualified 6.0 versions can realize an explicit selection with a fixed reference order. An unresolved overlap blocks the build. TypeScript 5.4–5.8 requires a unique reachable mapping, and 5.9.0–5.9.2 cannot prove cross-project declaration mappings. See [declaration contexts](./monorepo-constraints.md#choose-a-declaration-configuration-context) for configuration and toolchain limits.
+1. Read the importing file and package name in the diagnostic. Check the dependencies in `app/package.json` and the installed workspace package.
+2. Check that `exports` in `ui/package.json` exposes that subpath. An unlisted subpath may fail during preparation with `is not exported`. For a listed subpath, look for the target file and any build outputs it needs.
+3. Return to the resolution trace. Check `moduleResolution`, `paths` and conditional entries. Loading JavaScript at runtime doesn't guarantee the checker can find types.
 
-Reference structure and output status remain separate. Missing output does not erase a real reference, and an existing reference does not prove the output is ready. The project's build workflow and the checker handle actual builds, diagnostics, and output freshness.
+## Other project reference errors
 
-## Declaration References and Framework Scheduling
+### A package entry lacks types {#workspace-source-import-uses-package-export-without-a-type-entry}
 
-Limina records two execution relationships separately:
+For `Workspace source import uses package export without a type entry`, give the consumed export a resolvable declaration or supported source entry. If you're loading a runtime asset, review the import and [asset module handling](./config/source-checks.md).
 
-| Edge type              | Purpose                                                                           | Written to generated `references`?             |
-| ---------------------- | --------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `declaration-provider` | An upstream project supplies declarations or their selected configuration context | Yes; both ends must use the same build checker |
-| `framework-schedule`   | Orders checking or building of supported framework targets                        | No; it may cross checker identities            |
+### A reference is missing {#missing-project-reference-for-workspace-import}
 
-For example, when Astro source imports a Vue component and the Astro toolchain confirms the target, the relationship can schedule the target's Vue work before the consumer. It does not create a declaration project for the Astro leaf. Astro and Svelte checkers type-check per leaf without generating declarations. TypeScript code that needs independent declaration output should be split into a build-capable source config.
+For `Missing project reference for workspace import`, check that both projects are reachable from their respective `tsconfig.json` entries. List named configs such as `tsconfig.lib.json` in [an aggregator](./concepts.md#aggregator-config). Then check the file that actually resolved and the config responsible for it.
 
-Pure framework-scheduling cycles can be handled as one scheduling component. Declaration project-reference cycles still fail because they cannot express an execution order between independent declaration projects.
+### A reference has no apparent source {#extra-project-reference-not-proven-by-static-imports}
 
-### Why Checker Identity Propagates
+For `Extra project reference not proven by static imports`, check the imports and explicit settings. The `allow.refs` option only explains existing relationships. Use the option below if building this project genuinely requires another project and the dependency isn't visible in the source.
 
-Before generated paths and execution targets are created, build-capable configs connected through proved compiler relationships, selected declaration contexts, or `implicitRefs`, and needing to share declaration caches, form a group. A single known checker identity propagates to the whole group. With no known identity, the ordinary TypeScript default is used. Multiple different identities cause graph preparation to fail. Sharing an aggregator alone does not require the same checker. Successful declaration-provider edges record `cacheReuse: "reusable"`.
+## When only generated code imports another project {#implicit}
 
-A known identity comes from ownership evidence such as named checker constraints or a confirmed framework. The ordinary TypeScript default is applied only if the whole group still has no known identity. An automatically discovered shared TypeScript leaf connected to a Vue leaf can therefore use `vue-tsc` with it. Explicitly fixing the shared leaf to `tsc` instead creates a conflict when the same group requires both `tsc` and `vue-tsc`.
+Suppose the app's declarations also require types from `contracts`, but only code generated later imports them. Both workspace packages have a `tsconfig.json` that directly selects source and uses the same build checker. The app already declares a dependency on `contracts`. Merge these fields into `packages/app/tsconfig.json`.
 
-Execution identity and resolution semantics are determined separately. An ordinary TypeScript project can be built by `vue-tsc` because it shares declaration caches with a Vue project while keeping its established TypeScript dependency semantics. Its dependencies are not reinterpreted as Vue.
-
-## Runtime Resolution Cannot Repair a Checker Resolution Failure
-
-Once a project's resolution semantics are established, a missing checker target remains missing. Oxc, a separate resolver Limina uses in limited cases, cannot supply a new target on the declaration-inference path. Workspace export resolution, file existence, resource suffixes, and virtual-module allowlists cannot supply one either.
-
-Finding a framework component on disk does not select the consumer’s semantic checker. The consumer’s resolved configuration supplies that choice. Physical-resource checks and runtime-oriented source checks have separate purposes. See [Checker Configuration](./config/checkers.md#framework-inference).
-
-For an actually observed named workspace-package import, start by fixing type entries, `moduleResolution`, `paths`, `customConditions`, or the checker toolchain. A semantic observation with only ambient declaration evidence is a different case and does not establish that a runtime target exists.
-
-## Relationships Static Analysis Cannot See
-
-Code generation, route manifests, or plugin assembly can create declaration-build relationships that static analysis cannot currently observe. Add `liminaOptions.implicitRefs` with a reason to the source leaf in that case. It supplements the graph, but still requires valid targets, compatible checkers, and permitted rules; it does not supply missing resolution capabilities.
-
-See [Edges Invisible to Static Import Analysis](./why-import-is-not-references.md#edges-invisible-to-static-import-analysis-must-be-declared-explicitly) for a configuration example. Users still maintain aggregator membership `references`; the relationships added here are declaration relationships between source leaves.
-
-## Why the Reference Graph Is Not Pruned
-
-**The current implementation does not analyze final `.d.ts` output to remove references.** The generated graph uses validated source compiler relationships, declaration-context policies and explicit `implicitRefs`, so it can be wider than the final declaration-file dependency graph.
-
-For example, this import appears only in a function implementation:
-
-```ts
-import { initCore } from '@acme/core';
-
-export function startApp() {
-  initCore();
-}
-```
-
-The final declaration may contain only:
-
-```ts
-export declare function startApp(): void;
-```
-
-But the checker still needs to understand the source relationship before emitting that declaration. Whether an import is marked `type` or appears in an export statement alone cannot determine its effect on declarations. Type inference can expose a type used in an implementation through a public interface:
-
-```ts
-import { createClient } from '@acme/core';
-
-export const client = createClient();
-```
-
-Its declaration may contain `import('@acme/core').Client`. Re-exports, class members, generic constraints, and conditional types can also retain upstream types. Reliable pruning would require separate analysis of declaration semantics, output provenance and freshness, and differences between frameworks and declaration bundlers. That capability is not currently provided.
-
-This tradeoff has two direct effects: upstream source changes may affect a wider incremental checking scope, and runtime cycles between leaves may become generated reference cycles even when absent from final declarations. Narrowing public API types can help control declaration leakage, but does not automatically remove references still derived from source relationships.
-
-Resolving these cycles requires changes to source or declaration boundaries, not manual deletion of `.limina` references. See [cycle handling](./why-import-is-not-references.md#runtime-cycles-are-not-project-reference-cycles) for merging tightly coupled scopes within a package, extracting shared contracts, and moving runtime assembly to a higher-level entry.
-
-## How Graph Check Uses These Decisions
-
-Graph check computes the declaration build graph in memory and checks it against source import facts; it does not write checker files under `.limina`. `graph prepare` and execution paths that need generated checker configs materialize the same graph on disk.
-
-Reference-completeness checking also uses declaration-provider classification:
-
-- A declaration target alone does not require a reference to its producer. Eligible declaration closures can contribute requirements at their first implementation endpoints.
-- A dependency with a non-null declaration relationship requirement that reaches a valid source provider is checked for its corresponding project reference.
-- If TypeScript cannot confirm a declaration provider, graph check does not add a project reference from Oxc's runtime resolution result.
-- Extra-reference checks cover reachable declaration projects with files. They skip generated checker roots, expected edges, targets outside the reachable project set, references within the same generated checker namespace, and allowed references. Remaining references may be reported as extra.
-- Cycles between generated declaration projects are reported as project-reference cycles.
-
-Valid generated references within one checker are among those skipped, so this extra-reference check does not prove that every edge in the current generated graph is minimal. The extra-reference diagnostic applies only to reachable declaration targets left after filtering. Do not edit generated files to trigger or suppress it.
-
-Graph check also covers more than declaration providers. Checks involving package entries, runtime resolution, dependency declarations, and boundary rules may use other resolution results as evidence. This section concerns reference inference and reference-completeness checking.
-
-## Understanding Common Diagnostics
-
-### Unresolved workspace import {#unresolved-workspace-import}
-
-`Unresolved workspace import` applies to an actually observed named workspace-package import for which the consuming checker has no resolved target. It does not report an Oxc-versus-TypeScript comparison.
-
-Start with package type entries, tsconfig module-resolution options, path aliases, and checker configuration. Semantic observations with only ambient declaration evidence and unobserved generated dependencies are not treated as unresolved workspace consumption.
-
-### Workspace source import uses package export without a type entry {#workspace-source-import-uses-package-export-without-a-type-entry}
-
-`Workspace source import uses package export without a type entry` means governed workspace source imports a package entry through `package.json#exports`, but that entry lacks a stable TypeScript type entry or checker source entry.
-
-For an entry intended for source governance, add a type-declaration branch or import a stable public type entry. If it is only a runtime resource, avoid using it as a type-dependency entry for governed source.
-
-### Missing project reference for workspace import {#missing-project-reference-for-workspace-import}
-
-`Missing project reference for workspace import` means a static import reaches another source provider that needs declaration output, but the current generated declaration config has no corresponding project reference.
-
-First check that both source configs are reachable from the intended `tsconfig.json` entries, selected either automatically or by a named checker scope. An explicit checker `include` is not required. Named terminal configs such as `tsconfig.lib.json` and `tsconfig.test.json` must be reachable through references from a selected entry. Placing those leaf paths directly in a checker `include` is rejected.
-
-For example, suppose `packages/app` is an activated workspace package and the two named source configs exist. Once a root `tsconfig.json` is automatically discovered or explicitly selected, its membership references can include those leaves:
-
-```json [tsconfig.json]
+```json
 {
-  "files": [],
-  "references": [
-    { "path": "./packages/app/tsconfig.lib.json" },
-    { "path": "./packages/app/tsconfig.test.json" }
-  ]
+  "liminaOptions": {
+    "implicitRefs": [
+      {
+        "path": "../contracts/tsconfig.json",
+        "reason": "Generated routes require types from contracts during declaration build."
+      }
+    ]
+  }
 }
 ```
 
-```sh
-pnpm exec limina graph prepare
-pnpm exec limina graph check
-```
+Resolve `path` relative to the config declaring it. Point to another participating source config that can emit declarations. This setting doesn't run a generator, repair resolution or bypass dependency rules. Literal dynamic imports such as `import('./module.js')` already participate in analysis and need no duplicate reference.
 
-A chain through another default aggregator is also supported: `tsconfig.json → packages/app/tsconfig.json → tsconfig.lib.json`. Intermediate aggregators must use the default `tsconfig.json` name. Do not maintain build references by hand in terminal source configs; Limina derives their declaration references from provider evidence. See [Checker Configuration](./config/checkers.md) for selection and closure rules. If the diagnostic remains, regeneration is no substitute for inspecting the actual provider evidence.
+## Two projects each need the other to build first {#generated-project-reference-cycle}
 
-### Extra project reference not proven by static imports {#extra-project-reference-not-proven-by-static-imports}
-
-`Extra project reference not proven by static imports` means a reference remains unproven after the scoped extra-reference checks described above.
-
-If it is a real declaration relationship that source analysis cannot see, express it through `implicitRefs` in the source leaf. `graph.rules.<label>.allow.refs` only explains an existing extra reference; it does not create one. Otherwise, correct the source relationship and regenerate. Configs in `.limina` remain tool-maintained.
-
-### Generated project reference cycle {#generated-project-reference-cycle}
-
-`Generated project reference cycle` means generated declaration-project `references` form a cycle. It may come from mutually dependent source declaration relationships or explicit `implicitRefs`. Successful `declaration-provider` edges share the same final checker identity; conflicting build-checker identities fail preparation.
-
-Check whether source boundaries in the cycle are too fine-grained, whether shared types belong in a lower-level module, or whether runtime assembly belongs in a higher-level entry. See [Runtime Cycles Are Not Project Reference Cycles](./why-import-is-not-references.md#runtime-cycles-are-not-project-reference-cycles) for complete repair examples.
+For `Generated project reference cycle`, follow the imports and `implicitRefs` around the cycle. Identify which configs depend on each other, then [break the reference cycle](./why-import-is-not-references.md). Rerun `pnpm exec limina check` after the change.

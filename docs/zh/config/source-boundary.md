@@ -1,6 +1,6 @@
-# 源码边界
+# 选择哪些文件应该被检查
 
-`scope.source` 决定哪些文件需要纳入源码治理。`proof check` 会将这些文件与检查器入口、生成图和允许清单比较，找出没有得到预期覆盖的文件。导入授权、环境声明和可选的未使用代码检查则在 [`source`](./source-checks.md) 中配置。
+假设刚新增了 `packages/ui/src/Button.vue`。你希望以后每个新组件都有人检查，又不想逐个维护文件列表。把路径模式写进 `scope.source`，就能告诉 Limina 哪些文件应该获得检查覆盖。下面的配置保留默认 TypeScript 范围，再加入各包 `src` 下的 Vue 组件。
 
 ```js
 import { defineConfig } from 'limina';
@@ -14,6 +14,14 @@ export default defineConfig({
 });
 ```
 
+保存后运行 `pnpm exec limina proof check`。如果 `Button.vue` 被列为未覆盖，说明 Limina 已经找到了它。下一步应检查 Vue 项目的 `tsconfig` 和检查器。要限制组件能从哪些包导入，另看[源码检查](./source-checks.md)。
+
+| 设置                                          | 你在决定什么                           |
+| --------------------------------------------- | -------------------------------------- |
+| `scope.source.include` 和 `exclude`           | 哪些文件应该有人检查                   |
+| TypeScript 的 `files`、`include` 和 `exclude` | 某个项目从哪些文件开始检查             |
+| `source`                                      | 怎样检查导入、包依赖和可选的未使用代码 |
+
 ## `include`
 
 - **类型：** `string[]`
@@ -22,7 +30,7 @@ export default defineConfig({
 
 `include` 和 `exclude` 都必须是非空字符串数组，且各自最多使用一次 `...`。
 
-模式相对于 `config.rootDir`，可以包含 `../`。Limina 会分别发现每个已激活包中的源码候选，再用这些模式过滤结果，包括位于根目录之外的激活包。模式不能让未激活的目录进入治理范围，也不能跨越只对所属包生效的边界。
+路径从 Limina 选定的项目根目录（`config.rootDir`）算起。例如，`packages/**/src/**/*.vue` 会选中 `packages/ui/src/Button.vue`。可以用 `../` 指向根目录外已纳入工作区的包。模式只筛选各包中已发现的文件，无法把未参与的包或已隔开的目录重新加进来。
 
 ::: details 默认 `include` 通配模式集合
 `**/*.ts`、`**/*.tsx`、`**/*.d.ts`、`**/*.cts`、`**/*.d.cts`、`**/*.mts` 和 `**/*.d.mts`。
@@ -30,7 +38,7 @@ export default defineConfig({
 
 检查器支持的扩展名不会自动加入。如果希望默认 TypeScript 源码和 `packages/**/src` 下的 `.vue` 文件都进入治理，应像上例一样展开默认集合，并显式加入 Vue 文件的通配模式。之后新增的匹配文件也会进入源码和覆盖证明检查范围。
 
-这个配置只改变 Limina 期望获得覆盖的文件。还需要让合适的 `tsconfig` 和兼容的检查器包含这些文件。Vue 的完整设置见[快速开始](../getting-started.md#使用-vue-astro-或-svelte)。
+这个配置只改变 Limina 期望获得覆盖的文件。还需要让合适的 `tsconfig` 和兼容的检查器包含这些文件。Vue 的完整设置见[把框架组件加入检查](./checkers.md#components)。
 
 ## `exclude`
 

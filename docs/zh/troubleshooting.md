@@ -1,62 +1,58 @@
-# 故障排查
-
-遇到错误时，先看是哪项任务失败，再根据问题代码、文件路径和配置路径缩小范围。下面先介绍通用排查方法，再处理 JSON 导入和治理区域等具体问题。
+# 按报错排查问题
 
 ## 先定位失败任务
 
-本次运行的终端输出是首要线索。重新查看已经保存的问题时，使用：
+如果终端只有任务名，先[展开这次失败的记录](./built-in-tasks.md#issues)。如果好几项都显示 `blocked`，先读报告开头的准备错误。修改自己维护的文件，重新运行原命令。`.limina/` 下生成的配置会被重写。
 
-```sh
-pnpm exec limina check --issues
-pnpm exec limina check --issues --task source:check
-```
+| 我遇到的情况                                           | 先检查什么                                                                                                  |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| 新文件报 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`          | [哪份配置应该包含它](#uncovered)                                                                            |
+| 刚排除的文件报 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` | [哪份配置仍在检查它](#mismatch)                                                                             |
+| 一个实现文件有多份配置负责，或共用的声明需要选择配置   | [分别指定项目的文件范围](./concepts.md)                                                                     |
+| 相对路径越过包边界，或包名导入缺少授权                 | [相对路径](#relative)和[依赖声明](#unauthorized)分别处理                                                    |
+| `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`             | [检查器把包入口解析到了哪里](./import-resolution-to-declaration-build-graph.md#unresolved-workspace-import) |
+| `Generated project reference cycle`                    | [两个项目是否都在等对方先构建](./why-import-is-not-references.md)                                           |
+| 组件没有参与检查，或者只看到编译器退出码               | [框架依赖](#framework)和[编译器原始诊断](#checker-build-diagnostics)                                        |
+| 导入 JSON 出现 `TS6307`                                | [如何明确包含 JSON](#json)                                                                                  |
+| pnpm 拒绝把依赖装到根目录                              | [是否应在工作区根安装](#pnpm-root)                                                                          |
+| `scope.regions.exclude` 报错                           | [规则有没有匹配到目标目录或配置](#regions)                                                                  |
+
+## 改了文件，为什么还看到旧报告？
 
 `--issues` 不会重新运行检查，它读取选定治理根保存的检查记录。最新已登记的检查未完成、被中断或记录损坏时，查询不会退回旧问题。配置加载等发生在尝试登记之前的错误，可能保留上一份完成记录，因此还应核对记录时间与本次终端错误。查询范围和参数见[问题查询](./cli.md#limina-check-pipeline)。
 
-查询成功时，显示的记录仍可能包含失败的检查和问题。即使提示没有快照，查询也可能成功退出。持续集成中应运行 `limina check`，并查看任务状态。
+## 新增文件后出现 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` {#uncovered}
 
-| 失败任务                          | 优先查看                                                                      |
-| --------------------------------- | ----------------------------------------------------------------------------- |
-| `workspace:validate`              | 治理根、包区域、重复包身份和不安全的输出目录                                  |
-| `graph:check`                     | 声明提供者、被消费入口的解析、包依赖声明与图规则                              |
-| `source:check`                    | 源码所属包、跨包相对导入、`#imports` 与裸包导入授权；启用 Knip 时再看使用情况 |
-| `proof:check`                     | 期望源码是否有检查覆盖，是否重复归属，源码与检查器配置是否一致                |
-| `checker:build`                   | 负责构建的检查器、配置路径、退出码和原始日志                                  |
-| `checker:typecheck`               | Astro / Svelte 检查器依赖、框架生成类型和源码诊断                             |
-| `package:check` / `release:check` | 已配置的输出目录、打包文件、分析器与发布依赖                                  |
-
-修复结构问题后，再处理依赖这些结构的检查器错误。这是排查建议，不代表任务严格按表中顺序运行。`disabled`、`blocked`、`skipped` 分别表示无适用工作、前提受阻或跳过，均不代表相应检查通过。
-
-修改源码范围和规则时，请编辑自己维护的配置，再重新运行相关命令。不要手工修补 `.limina/` 中的生成配置。
-
-## 常见问题
-
-### 新增文件后出现 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`
-
-这表示文件在期望检查的源码范围中，但没有获得要求的覆盖。先运行 `pnpm exec limina check --issues --task proof:check --verbose` 查看文件和候选配置，再根据文件用途处理：
+这表示文件在期望检查的源码范围中，但没有获得要求的覆盖。如果刚才运行的是默认检查，先用 `pnpm exec limina check --issues --task proof:check --verbose` 找到文件路径，再根据文件用途处理：
 
 - 应由现有配置检查：检查该 `tsconfig` 的 `files`、`include` 和 `exclude`，把文件纳入合适的源码配置。
 - 需要单独的类型环境：准备独立源码配置，并让已选 `tsconfig.json` 入口能够通过聚合引用找到它。
 - 不应属于本次治理：调整 [`scope.source`](./config/source-boundary.md)，同时检查类型检查器是否仍会包含它。
 - 留在治理范围但有意不覆盖：仅对具体文件使用有原因的[允许清单](./config/proof-allowlist.md)。
 
-例如，`limina.config.mts` 本身也会匹配默认 TypeScript 源码范围。如果项目只让 `tsconfig` 包含 `src`，它可能成为未覆盖文件。[快速开始](./getting-started.md#看一次检查如何发现遗漏)展示了一个完整例子。
+例如，`limina.config.mts` 本身也会匹配默认 TypeScript 源码范围。如果项目只让 `tsconfig` 包含 `src`，它可能成为未覆盖文件。可以让合适的配置检查它，或[明确排除这个配置文件](./existing-project.md#config-coverage)。
 
-### 相对导入跨过包边界
+## 排除文件后出现 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` {#mismatch}
 
-`LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE` 表示已启用 `source.forbidCrossPackageRelativeImports`，且源码的相对导入跨过了最近的 `package.json` 包边界。查看报告中的导入文件、目标文件和两侧清单。如果确实是在使用另一个包，应让提供方暴露公开入口，在使用方的 `package.json` 声明依赖，并改用包名导入。更完整的说明见[源码检查](./built-in-tasks.md#相对导入与包边界)。
+假设 `tsconfig.json` 已经包含 `scripts/tool.ts`，你又把 `scope.source.include` 限制为 `['src/**/*.ts']`。检查器仍在检查脚本，Limina 期望的文件里却没有它。这个方向和“文件遗漏”正好相反。
 
-### 包导入没有获得授权
+如果脚本应该接受检查，恢复默认范围或把脚本加入 `scope.source.include`。如果它确实不属于项目，检查 `tsconfig` 和导入路径，找出它是怎样被包含进来的。允许清单解决不了这种不一致。修改后重新运行 `pnpm exec limina check`。
+
+## 相对导入跨过包边界 {#relative}
+
+`LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE` 表示相对导入跨过了最近的 `package.json` 所划定的包边界。查看报告中的导入文件、目标文件和两侧清单。如果确实是在使用另一个包，应让提供方暴露公开入口，在使用方的 `package.json` 声明依赖，并改用包名导入。更完整的说明见[源码检查](./monorepo-constraints.md)。
+
+## 包导入没有获得授权 {#unauthorized}
 
 `LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED` 表示导入无法由源码所属包的依赖声明或适用授权解释。查看报告中的包名和清单路径，优先在实际使用该依赖的包中声明它。确实需要共享根目录依赖的场景，再阅读[导入授权](./config/source-checks.md#importauthority)，按需要配置有限的授权。
 
-### 框架检查器缺少依赖或源码未覆盖
+## 框架检查器缺少依赖或源码未覆盖 {#framework}
 
 先根据报错检查 Vue、Astro 或 Svelte 检查器及其依赖是否位于对应执行范围。Astro 项目还需要提前生成框架类型。
 
-检查器自动发现不会自动把 `.vue`、`.astro`、`.svelte` 加入 Limina 默认源码范围。例如，`tsconfig` 已包含 Vue 组件而 `scope.source` 未包含时，`proof:check` 可能报告 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`。应按实际需要调整源码范围和框架 `tsconfig`，使两者一致。示例和依赖要求见[快速开始](./getting-started.md#使用-vue-astro-或-svelte)和[框架前置条件](./config/checkers.md#框架前置条件)。
+检查器自动发现不会自动把 `.vue`、`.astro`、`.svelte` 加入 Limina 默认源码范围。例如，`tsconfig` 已包含 Vue 组件而 `scope.source` 未包含时，`proof:check` 可能报告 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`。应按实际需要调整源码范围和框架 `tsconfig`，使两者一致。示例和依赖要求见[组件接入示例](./config/checkers.md#components)和[框架前置条件](./config/checkers.md#框架前置条件)。
 
-### 检查器构建失败，但摘要没有具体诊断 {#checker-build-diagnostics}
+## 检查器构建失败，但摘要没有具体诊断 {#checker-build-diagnostics}
 
 `limina check` 的摘要或保存的问题记录可能只显示失败的检查器和退出码，没有给出编译器的具体诊断。可以运行下面的命令，重新执行适用的内部声明构建并查看输出：
 
@@ -66,11 +62,11 @@ pnpm exec limina checker build
 
 这个命令会重新运行构建型检查器，可能更新 `.limina/` 下的生成文件和缓存，不会构建生产产物。如果工作区或图准备先报错，应先处理该错误，再查看检查器输出。
 
-### pnpm 提示工作区根目录安装限制
+## pnpm 提示工作区根目录安装限制 {#pnpm-root}
 
-如果在 pnpm 工作区根目录安装本地构建包时出现 `ERR_PNPM_ADDING_TO_ROOT`，并且确实要把依赖安装在根目录，请加上 `-w`。例如，源码目录与当前工作区同级时，使用 `pnpm add -D -w file:../limina/packages/limina/dist`。若要安装到某个子包，应在该包或通过包管理器的过滤方式选择正确的包。
+看到 `ERR_PNPM_ADDING_TO_ROOT` 时，先看你想在哪个目录运行检查。如果要一起检查整个工作区，在根目录运行 `pnpm add -D -w limina@latest`。其中 `-w` 表示要把依赖写入根目录的 `package.json`。如果只检查某个子包，进入该包目录运行 `pnpm add -D limina@latest`。
 
-## 接入 Limina 后导入 JSON 报 `TS6307`
+## 接入 Limina 后导入 JSON 报 `TS6307` {#json}
 
 如果 `checker:build` 的 TypeScript 输出报告导入的 JSON 没有列在项目文件列表中，先检查负责该源码的 `tsconfig` 是否显式包含这个 JSON。
 
@@ -136,7 +132,7 @@ export default defineConfig({
 
 如果已有 Limina 配置，将这个字段合并进去。`...` 保留默认的 TypeScript 文件范围，JSON 路径相对于 Limina 配置确定的项目根目录。调整后重新运行 `pnpm exec limina check`。有多个 JSON 文件时，可按实际范围添加路径或匹配模式。
 
-## 治理区域排除
+## 排除包或配置时出现错误 {#regions}
 
 ### 排除规则缺少 `kind` {#regions-exclude-kind-is-required}
 
