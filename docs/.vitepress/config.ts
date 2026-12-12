@@ -5,8 +5,11 @@ import zhConfig from '../zh/config';
 import { resolveDocumentationOrigin } from './build-metadata';
 import { configureReadingMarkdown } from './reading-markdown';
 
-const base = '/repos/limina/';
-const documentationOrigin = resolveDocumentationOrigin();
+const isPreview = process.env.VERCEL_ENV === 'preview';
+const base = isPreview ? '/' : '/repos/limina/';
+const documentationOrigin = isPreview
+  ? undefined
+  : resolveDocumentationOrigin();
 
 export default defineConfig({
   base,
