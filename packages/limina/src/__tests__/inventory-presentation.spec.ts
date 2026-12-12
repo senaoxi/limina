@@ -21,16 +21,7 @@ import {
   type LiminaCheckTaskName,
 } from '../check-reporting/snapshot';
 import { createLiminaCheckIssue } from '../check-reporting/structured';
-
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
-
-function stripAnsi(value: string): string {
-  return value.replaceAll(ANSI_PATTERN, '');
-}
+import { stripAnsi } from './helpers/terminal';
 
 function createIssue(options: {
   checkerName?: string;

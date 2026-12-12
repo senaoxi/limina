@@ -1,37 +1,33 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { initializationTask } from '../tasks/I01.ts';
 import {
   assertFixtureCaptureScope,
   captureRoots,
   captureTaskSnapshot,
 } from './capture-policy.ts';
+import { testDirectory } from './directory.test-helper.ts';
 import { freezeTaskIdentity } from './experiment.ts';
 import { contentIdentity } from './identity.ts';
 import { validateMutations } from './mutation.ts';
 import { captureSnapshot, compareAgentSnapshots } from './snapshot.ts';
+import { taskIdentities } from './task.test-helper.ts';
 
-async function fixture() {
-  const root = await mkdtemp(path.join(tmpdir(), 'eval-capture-policy-'));
+async function fixture(t: TestContext) {
+  const root = await testDirectory(t, 'eval-capture-policy-');
   await mkdir(path.join(root, 'src'));
   await writeFile(path.join(root, 'package.json'), '{"private":true}');
   await writeFile(path.join(root, 'src/index.ts'), 'export const value=1;');
   const frozen = await captureSnapshot(root, 'F0');
   const identity = contentIdentity('offline capture test');
-  const task = initializationTask(frozen, {
-    closure: identity,
-    toolchain: identity,
-    grader: identity,
-  });
+  const task = initializationTask(frozen, taskIdentities(identity));
   return { root, frozen, task, identity };
 }
 
 test('frozen exclusions omit runtime caches but cannot hide ignored source changes', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   assertFixtureCaptureScope(f.task, f.frozen);
   const start = await captureTaskSnapshot(f.root, 'S0', f.task);
   await mkdir(path.join(f.root, '.limina'));
@@ -57,8 +53,7 @@ test('frozen exclusions omit runtime caches but cannot hide ignored source chang
 });
 
 test('meaningful cache state and generated delivery roots cannot be excluded', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   const task = structuredClone(f.task);
   task.capturePolicy.excludedRoots = ['.eval-tmp', 'node_modules'];
   task.capturePolicy.requiredRoots = ['.limina', 'dist'];
@@ -89,8 +84,7 @@ test('meaningful cache state and generated delivery roots cannot be excluded', a
 });
 
 test('capture changes alter execution and grading identity and never exclude Skill', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   const original = freezeTaskIdentity(f.task, f.identity, f.identity);
   const task = structuredClone(f.task);
   task.capturePolicy.excludedRoots = ['node_modules'];

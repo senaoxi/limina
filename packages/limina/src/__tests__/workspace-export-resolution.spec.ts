@@ -14,16 +14,16 @@ import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import { collectTypeScriptSourceTextImports } from '../core/import-analysis/typescript-imports';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { toPortablePath } from './helpers/path';
 
 describe('workspace export resolver proof', () => {
   it.each(['astro-v7-min', 'astro'])(
     'retains actual Astro resolver authority (%s)',
     async (astroPackage) => {
-      const directoryTemporaryPath = await mkdtemp(
-        path.join(tmpdir(), 'limina-astro-export-proof-'),
+      const directory = await createTemporaryDirectory(
+        'limina-astro-export-proof-',
       );
-      const directory = await realpath(directoryTemporaryPath);
       const request = createRequire(import.meta.url);
       const importAnalysis = createImportAnalysisContext();
       try {

@@ -62,29 +62,30 @@ function toRootRelativePath(rootDirectory: string, targetPath: string): string {
   return toPosixPath(toRelativePath(rootDirectory, targetPath));
 }
 
+function mapPackageConfigPaths(
+  config: GeneratedKnipPackageConfig,
+  mapPath: (filePath: string) => string,
+): GeneratedKnipPackageConfig {
+  return {
+    ...config,
+    configPath: mapPath(config.configPath),
+    packageDirectory: mapPath(config.packageDirectory),
+    packageJsonPath: mapPath(config.packageJsonPath),
+    references: config.references.map(mapPath),
+    scripts: config.scripts.map((script) => ({
+      ...script,
+      configPath: mapPath(script.configPath),
+    })),
+  };
+}
+
 export function toManifestRelativePackageConfig(options: {
   config: GeneratedKnipPackageConfig;
   rootDir: string;
 }): GeneratedKnipPackageConfig {
-  return {
-    ...options.config,
-    configPath: toRootRelativePath(options.rootDir, options.config.configPath),
-    packageDirectory: toRootRelativePath(
-      options.rootDir,
-      options.config.packageDirectory,
-    ),
-    packageJsonPath: toRootRelativePath(
-      options.rootDir,
-      options.config.packageJsonPath,
-    ),
-    references: options.config.references.map((reference) =>
-      toRootRelativePath(options.rootDir, reference),
-    ),
-    scripts: options.config.scripts.map((script) => ({
-      ...script,
-      configPath: toRootRelativePath(options.rootDir, script.configPath),
-    })),
-  };
+  return mapPackageConfigPaths(options.config, (filePath) =>
+    toRootRelativePath(options.rootDir, filePath),
+  );
 }
 
 function resolveRootRelativePath(rootDirectory: string, value: string): string {
@@ -95,25 +96,11 @@ export function resolveGeneratedKnipPackageConfigs(options: {
   configs: GeneratedKnipPackageConfig[];
   rootDir: string;
 }): GeneratedKnipPackageConfig[] {
-  return options.configs.map((config) => ({
-    ...config,
-    configPath: resolveRootRelativePath(options.rootDir, config.configPath),
-    packageDirectory: resolveRootRelativePath(
-      options.rootDir,
-      config.packageDirectory,
+  return options.configs.map((config) =>
+    mapPackageConfigPaths(config, (filePath) =>
+      resolveRootRelativePath(options.rootDir, filePath),
     ),
-    packageJsonPath: resolveRootRelativePath(
-      options.rootDir,
-      config.packageJsonPath,
-    ),
-    references: config.references.map((reference) =>
-      resolveRootRelativePath(options.rootDir, reference),
-    ),
-    scripts: config.scripts.map((script) => ({
-      ...script,
-      configPath: resolveRootRelativePath(options.rootDir, script.configPath),
-    })),
-  }));
+  );
 }
 
 export function resolveGeneratedKnipPackageDiagnostics(options: {

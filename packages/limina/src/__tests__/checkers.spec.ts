@@ -4,20 +4,19 @@ import {
   resolveModuleNameWithCheckersDetailed,
 } from '#checkers';
 import type { CheckerPreset } from '#config/runner';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { bindVirtualFileSources } from '../domain/artifacts/virtual-files';
+import {
+  createTemporaryDirectory,
+  stringifyConfig as tsconfig,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
+import { createFixtureToolchain } from './helpers/fixture-toolchain';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import {
   createFixturePathResolver,
@@ -27,44 +26,23 @@ import {
 
 const requireFromTest = createRequire(import.meta.url);
 
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
 async function createFixture(files: Record<string, string>): Promise<{
   cleanup: () => Promise<void>;
   path: (...segments: string[]) => string;
   rootDir: string;
 }> {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-checkers-'),
-  );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
+  const rootDirectory = await createTemporaryDirectory('limina-checkers-');
 
-  for (const [relativePath, text] of Object.entries(files)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
+  await writeFiles(rootDirectory, files);
 
   return {
-    cleanup: async () => {
-      await rm(rootDirectory, { force: true, recursive: true });
-    },
+    cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     path: createFixturePathResolver(rootDirectory),
     rootDir: rootDirectory,
   };
 }
 
-async function linkVueToolchain(rootDirectory: string): Promise<void> {
-  const manifestPath = requireFromTest.resolve('vue-tsc/package.json');
-  const targetPath = path.join(rootDirectory, 'node_modules', 'vue-tsc');
-  await mkdir(path.dirname(targetPath), { recursive: true });
-  await symlink(path.dirname(manifestPath), targetPath, 'junction');
-}
-
-function tsconfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
+const { linkVueToolchain } = createFixtureToolchain(requireFromTest);
 
 async function assertCheckerModuleResolution(options: {
   expectedRawCalls: number;

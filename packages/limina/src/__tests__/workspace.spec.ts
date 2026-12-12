@@ -9,15 +9,7 @@ import {
   collectRawWorkspacePackages,
   collectWorkspacePackages,
 } from '#core/workspace/actions';
-import {
-  access,
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { access, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -30,6 +22,11 @@ import {
   type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
+import {
+  createTemporaryDirectory,
+  stringifyConfig,
+  writeFiles,
+} from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import {
   createFixturePathResolver,
@@ -63,10 +60,6 @@ const nestedWorkspaceExclusionReason =
 
 function workspaceYaml(...patterns: string[]): string {
   return `packages:\n${patterns.map((pattern) => `  - ${pattern}\n`).join('')}`;
-}
-
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
 }
 
 function privateManifest(
@@ -112,11 +105,6 @@ const overlapAppFiles: Record<string, string> = {
   'pnpm-workspace.yaml': workspaceYaml('packages/app'),
 };
 
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
 function createWorkspacePackageFixture(
   rootDirectory: string,
   relativeDirectory: string,
@@ -142,10 +130,7 @@ function withRegions(
 async function createFixture(
   files: Record<string, string> = {},
 ): Promise<WorkspaceFixture> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-workspace-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory('limina-workspace-');
   cleanups.push(() => rm(rootDirectory, { force: true, recursive: true }));
 
   const fixturePath = createFixturePathResolver(rootDirectory);
@@ -154,9 +139,7 @@ async function createFixture(
     'pnpm-workspace.yaml': defaultWorkspaceYaml,
     ...files,
   };
-  for (const [relativePath, text] of Object.entries(allFiles)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
+  await writeFiles(rootDirectory, allFiles);
 
   return {
     config: withFixtureGovernanceRoot({

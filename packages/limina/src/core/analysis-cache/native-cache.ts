@@ -10,8 +10,6 @@ import type {
   TypeScriptSemanticDependencyContext,
   TypeScriptSemanticProject,
 } from '../typescript-semantic/contracts';
-import type { DeclarationEntry } from '../typescript-semantic/declaration-closure';
-import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
 import {
   extractFileDependencyFacts,
   type FileDependencyFacts,
@@ -33,9 +31,7 @@ import type {
   AnalysisCacheMetrics,
   AnalysisSnapshot,
   ConfigModuleSnapshot,
-  InputDependency,
   NativeContextRecord,
-  ProjectRecord,
   ResolutionRecord,
   SourceConfigAuthority,
 } from './contracts';
@@ -43,7 +39,6 @@ import { AnalysisInputDriftError } from './contracts';
 import { DeclarationCandidateCache } from './declaration-candidate-cache';
 import { type EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { nativeContextId } from './identity';
-import { type FactRequest, ImporterFacts } from './importer-facts';
 import { AnalysisInputs } from './inputs';
 import { AnalysisInvalidation } from './invalidation';
 import { InvocationConfigReads } from './invocation-config-reads';
@@ -65,7 +60,6 @@ import type { InvocationAnchors, ProjectRows } from './project-row-page';
 import { effectiveAnalysisRecords } from './record-iteration';
 import { ResolutionQueries, type ResolutionQuery } from './resolution-queries';
 import { ScopedAnalysisRecords } from './scoped-records';
-import { SemanticState } from './semantic-state';
 import {
   type ConfigCacheOptions,
   configCacheState,
@@ -73,7 +67,6 @@ import {
   emptySnapshot,
   isUnchangedCache,
   newSnapshot,
-  retainData,
 } from './snapshot-records';
 import { SourceConfigProjectionCache } from './source-config-projection';
 import type { StoredSourceScopeSummary } from './stored-scope-summary';
@@ -99,17 +92,10 @@ export class NativeAnalysisCache {
   readonly #resolutions: ResolutionQueries;
   readonly #runtimeResolutions: ResolutionQueries;
   readonly #runtimeMetrics: AnalysisCacheMetrics;
-  readonly #facts: ImporterFacts;
   readonly #contexts: NativeContextRecords;
-  #resolving = 0;
   #snapshotDecision?: CacheDecisionReference;
   readonly #executableContexts = new Set<string>();
   readonly #incompleteCollections = new Set<string>();
-  readonly #captures = new Map<
-    string,
-    { program: ts.Program; capture(): void }
-  >();
-  readonly #states = new Map<string, SemanticState>();
   readonly epoch: EpochInputs;
   readonly metrics: AnalysisCacheMetrics = emptyMetrics();
   readonly configReads: InvocationConfigReads;
@@ -203,14 +189,6 @@ export class NativeAnalysisCache {
       dirty: this.invalidation.runtimeResolutionDirty,
       origin: this.previousOrigin,
     });
-    this.#facts = new ImporterFacts({
-      records: this.#records.borrowed.importers,
-      inputs: this.inputs,
-      metrics: this.metrics,
-      previous: state.importers,
-      dirty: this.invalidation.semanticDirty,
-      origin: this.previousOrigin,
-    });
     this.runtimeQueries = this.#runtimeResolutions.records;
     this.retainedQueryIds = this.#resolutions.retained;
     this.#contexts = new NativeContextRecords(this);
@@ -219,13 +197,6 @@ export class NativeAnalysisCache {
     this.declarationCandidates = new DeclarationCandidateCache(this.previous);
   }
 
-  #recordProject(id: string, record: ProjectRecord): void {
-    this.#records.write(
-      'projects',
-      id,
-      retainData(readAnalysisRecord(this.previous?.projects, id), record),
-    );
-  }
   #physicalProject(project: TypeScriptSemanticProject): boolean {
     return (project.virtualFiles?.size ?? 0) === 0;
   }
@@ -402,9 +373,6 @@ export class NativeAnalysisCache {
       if (!owners.has(id) && record.queryIds.every((key) => !stale.has(key)))
         continue;
       this.#contexts.evict(id);
-      this.#facts.prepare(id);
-      this.#captures.delete(id);
-      this.#states.delete(id);
       this.#syntaxWitnesses.delete(id);
       if (owners.has(id)) {
         for (const file of Object.keys(record.sources))
@@ -625,15 +593,7 @@ export class NativeAnalysisCache {
   hasReusableFacts(project: TypeScriptSemanticProject): boolean {
     return !this.#executableContexts.has(nativeContextId(project));
   }
-  registerContextCapture(
-    project: TypeScriptSemanticProject,
-    program: ts.Program,
-    capture: () => void,
-  ): void {
-    this.#captures.set(nativeContextId(project), { program, capture });
-  }
   captureLiveContexts(): void {
-    for (const record of this.#captures.values()) record.capture();
     this.vue.capture();
   }
   recordProgram(): void {
@@ -643,29 +603,6 @@ export class NativeAnalysisCache {
     project: TypeScriptSemanticProject,
   ): ReturnType<NativeContextRecords['plan']> {
     return this.#contexts.plan(project);
-  }
-  beginContext(project: TypeScriptSemanticProject): void {
-    this.#contexts.begin(project);
-  }
-  observeCompilerInput(
-    project: TypeScriptSemanticProject,
-    dependency: InputDependency,
-  ): void {
-    if (this.#resolving === 0) this.#contexts.observe(project, dependency);
-  }
-  captureContext(
-    project: TypeScriptSemanticProject,
-    program: ts.Program,
-    observation: { isCovered(): boolean; entries: DeclarationEntry[] },
-  ): void {
-    const state = this.#states.get(nativeContextId(project));
-    if (state?.options.program !== program) return;
-    const isComplete = observation.isCovered();
-    this.#facts.finish(state.contextId);
-    this.#contexts.capture(project, state, {
-      isComplete,
-      entries: observation.entries,
-    });
   }
   restoreContext(
     project: TypeScriptSemanticProject,
@@ -693,22 +630,15 @@ export class NativeAnalysisCache {
   }
 
   query<T>(query: ResolutionQuery<T>): T {
-    this.#resolving += 1;
-    try {
-      return this.#resolutions.query(query);
-    } finally {
-      this.#resolving -= 1;
-    }
+    return this.#resolutions.query(query);
   }
 
   queryRuntime<T>(query: ResolutionQuery<T>): T {
     const beforeCalls = this.#runtimeMetrics.resolverCalls;
     const beforeHits = this.#runtimeMetrics.queryHits;
-    this.#resolving += 1;
     try {
       return this.#runtimeResolutions.query(query);
     } finally {
-      this.#resolving -= 1;
       const callsDelta = this.#runtimeMetrics.resolverCalls - beforeCalls;
       const hitsDelta = this.#runtimeMetrics.queryHits - beforeHits;
       if (callsDelta > 0) {
@@ -720,44 +650,6 @@ export class NativeAnalysisCache {
           (this.metrics.runtimeQueryHits ?? 0) + hitsDelta;
       }
     }
-  }
-
-  prepare(
-    project: TypeScriptSemanticProject,
-    program: ts.Program,
-    tsModule: typeof ts,
-  ): () => void {
-    const id = nativeContextId(project);
-    const state = new SemanticState({
-      project,
-      program,
-      tsModule,
-      inputs: this.inputs,
-      queries: this.#records.borrowed.queries,
-      queriesByFile: this.#resolutions.byFile(id),
-      environmentDependencies:
-        this.#contexts.environment(id)?.dependencies ?? [],
-    });
-    this.#states.set(id, state);
-    this.#facts.prepare(id);
-    this.#recordProject(id, state.projectRecord);
-    return () => {
-      if (this.#states.get(id) !== state) return;
-
-      this.#states.delete(id);
-      this.#captures.delete(id);
-    };
-  }
-
-  fact(request: FactRequest): NativeDependencyFact {
-    if (!this.hasReusableFacts(request.project)) {
-      this.metrics.factQueries += 1;
-      return request.collect();
-    }
-    return this.#facts.fact(
-      request,
-      this.#states.get(nativeContextId(request.project))!,
-    );
   }
 
   snapshotRecords(): Omit<AnalysisSnapshot, 'header'> {

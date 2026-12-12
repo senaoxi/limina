@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { stripAnsi } from './helpers/terminal';
 
 import {
   getLiminaCheckIssueRuleMetadata,
@@ -14,16 +15,6 @@ import {
   type ProofFindingForCode,
   type ProofSemanticIssueCode,
 } from '../proof/findings';
-
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
-
-function stripAnsi(value: string): string {
-  return value.replaceAll(ANSI_PATTERN, '');
-}
 
 function commonFindingFields(title: string) {
   return {

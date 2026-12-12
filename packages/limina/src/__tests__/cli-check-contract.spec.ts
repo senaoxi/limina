@@ -1,28 +1,19 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const execFileAsync = promisify(execFile);
 const cliPath = fileURLToPath(new URL('../../bin/limina.js', import.meta.url));
 
 async function createFixture() {
-  const temporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina check contract '),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina check contract ',
   );
-  const rootDirectory = await realpath(temporaryPath);
   const fixturePath = createFixturePathResolver(rootDirectory);
   await writeFile(
     fixturePath('package.json'),

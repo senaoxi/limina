@@ -3,16 +3,12 @@ import {
   chmod,
   link,
   mkdir,
-  mkdtemp,
   readFile,
-  realpath,
   rename,
-  rm,
   stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { copyOutputDeclarationInputs } from '../typecheck/output/copy';
@@ -21,28 +17,10 @@ import {
   isDeclarationInputFile,
 } from '../typecheck/output/plan';
 import { OutputDeclarationCopyError } from '../typecheck/output/types';
+import { withTemporaryDirectory, writeText } from './helpers/fixture-files';
 
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-async function withTemporaryRoot<T>(
-  callback: (rootDirectory: string) => Promise<T>,
-) {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-output-dts-'),
-  );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
-
-  try {
-    return await callback(rootDirectory);
-  } finally {
-    await rm(rootDirectory, {
-      force: true,
-      recursive: true,
-    });
-  }
+function withTemporaryRoot<T>(callback: (rootDirectory: string) => Promise<T>) {
+  return withTemporaryDirectory('limina-output-dts-', callback);
 }
 
 describe('output declaration copy planning', () => {

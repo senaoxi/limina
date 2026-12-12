@@ -3,16 +3,17 @@ import { normalizeAbsolutePath } from '#utils/path';
 import { isPlainRecord } from '#utils/values';
 import path from 'pathe';
 import type { FileDependencyFacts } from '../typescript-semantic/file-dependency-facts';
-import type {
-  AnalysisInput,
-  AstroContextRecord,
-  DeclarationCandidateRecord,
-  InputDependency,
-  InputKind,
-  ModuleProjectionRecord,
-  ProjectRecord,
-  ResolutionRecord,
-  SourceConfigRecord,
+import {
+  type AnalysisInput,
+  type AstroContextRecord,
+  type DeclarationCandidateRecord,
+  INPUT_KINDS,
+  type InputDependency,
+  type InputKind,
+  type ModuleProjectionRecord,
+  type ProjectRecord,
+  type ResolutionRecord,
+  type SourceConfigRecord,
 } from './contracts';
 import { shareValidatedDependency } from './dependency-schema';
 import {
@@ -24,13 +25,13 @@ import {
 import {
   type CompactNativeTables,
   decodeDiscoveryList,
-  type DecodedNativeContextReference,
   decodeImporterRecord,
   decodeNativeContextRecord,
   encodeDiscoveryList,
   type EncodedNativeContextReference,
   encodeImporterRecord,
   encodeNativeContextRecord,
+  type NativeContextReference,
   NativeTableReader,
   NativeTableWriter,
   type ShardCodecContext,
@@ -58,23 +59,6 @@ export const SHARD_PAYLOAD_GROUPS = [
 type GroupName = (typeof SHARD_PAYLOAD_GROUPS)[number];
 const ALLOWED_GROUPS = new Set<string>(SHARD_PAYLOAD_GROUPS);
 
-const INPUT_KINDS: readonly InputKind[] = [
-  'config-mtime',
-  'affecting-mtime',
-  'content',
-  'file',
-  'directory',
-  'directories',
-  'entries',
-  'realpath',
-  'binding',
-  'manifest',
-  'type-packages',
-  'directory-identity',
-  'tree',
-  'bytes',
-  'missing-child',
-];
 const INPUT_KIND_TO_CODE = new Map<InputKind, number>(
   INPUT_KINDS.map((kind, code) => [kind, code]),
 );
@@ -1538,7 +1522,7 @@ export function decodeShardPayload(
     declarationCandidates: {},
   };
 
-  const contextReferences = new Map<string, DecodedNativeContextReference>();
+  const contextReferences = new Map<string, NativeContextReference>();
   if (payload.g.contexts !== undefined) {
     if (!isPlainRecord(payload.g.contexts))
       throw new Error('Invalid contexts group.');

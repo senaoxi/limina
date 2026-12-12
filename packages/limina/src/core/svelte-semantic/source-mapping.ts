@@ -1,220 +1,11 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import { decodedMappings, type TraceMap } from '@jridgewell/trace-mapping';
-import type { ImportRecord } from '../import-analysis/runner';
-
-interface LineColumn {
-  column: number;
-  line: number;
-}
-
-interface SourceRange {
-  end: number;
-  start: number;
-}
+import { getLine, type ImportRecord } from '../import-analysis/records';
 
 export type SvelteGeneratedRangeMapping =
-  | { kind: 'mapped'; range: SourceRange }
+  | { kind: 'mapped'; range: { end: number; start: number } }
   | { kind: 'source-map-mismatch'; reason: string }
   | { kind: 'unmapped' };
-
-type DecodedSegment = readonly number[];
-
-function offsetToLineColumn(
-  lineStarts: readonly number[],
-  offset: number,
-): LineColumn {
-  let low = 0;
-  let high = lineStarts.length - 1;
-  while (low < high) {
-    const middle = (low + high + 1) >> 1;
-    if (lineStarts[middle]! <= offset) low = middle;
-    else high = middle - 1;
-  }
-  return { column: offset - lineStarts[low]!, line: low };
-}
-
-function lineColumnToOffset(
-  lineStarts: readonly number[],
-  line: number,
-  column: number,
-): number | null {
-  const lineStart = lineStarts[line];
-  return lineStart === undefined ? null : lineStart + column;
-}
-
-function findExactSegment(options: {
-  column: number;
-  line: number;
-  mappings: ReturnType<typeof decodedMappings>;
-}): DecodedSegment | null {
-  const line = options.mappings[options.line];
-  return line === undefined
-    ? null
-    : (line.find((segment) => segment[0] === options.column) ?? null);
-}
-
-function isMappedSegment(
-  segment: DecodedSegment | null,
-): segment is readonly [number, number, number, number, ...number[]] {
-  return segment !== null && segment.length >= 4;
-}
-
-function getExactMappedSegment(options: {
-  column: number;
-  line: number;
-  mappings: ReturnType<typeof decodedMappings>;
-}) {
-  const segment = findExactSegment(options);
-  return isMappedSegment(segment) ? segment : null;
-}
-
-function isMapsToCurrentSource(
-  resolvedSource: string | undefined,
-  sourceFilePath: string,
-): boolean {
-  return (
-    resolvedSource !== undefined &&
-    normalizeAbsolutePath(resolvedSource) === sourceFilePath
-  );
-}
-
-function mapOriginalPosition(options: {
-  segment: readonly [number, number, number, number, ...number[]];
-  sourceLineStarts: readonly number[];
-}):
-  | { kind: 'mapped'; offset: number }
-  | { kind: 'source-map-mismatch'; reason: string } {
-  const originalOffset = lineColumnToOffset(
-    options.sourceLineStarts,
-    options.segment[2],
-    options.segment[3],
-  );
-  return originalOffset === null
-    ? {
-        kind: 'source-map-mismatch',
-        reason: 'Svelte dependency mapping referenced an invalid source line.',
-      }
-    : { kind: 'mapped', offset: originalOffset };
-}
-
-function mapSegmentToSource(options: {
-  segment: readonly [number, number, number, number, ...number[]];
-  sourceFilePath: string;
-  sourceLineStarts: readonly number[];
-  trace: TraceMap;
-}):
-  | { kind: 'mapped'; offset: number }
-  | { kind: 'source-map-mismatch'; reason: string } {
-  const resolvedSource = options.trace.resolvedSources[options.segment[1]];
-  if (!isMapsToCurrentSource(resolvedSource, options.sourceFilePath)) {
-    return {
-      kind: 'source-map-mismatch',
-      reason: 'Svelte dependency mapping crossed into a different source file.',
-    };
-  }
-  return mapOriginalPosition(options);
-}
-
-function mapExactOffset(options: {
-  generatedLineStarts: readonly number[];
-  mappings: ReturnType<typeof decodedMappings>;
-  offset: number;
-  sourceFilePath: string;
-  sourceLineStarts: readonly number[];
-  trace: TraceMap;
-}):
-  | { kind: 'mapped'; offset: number }
-  | { kind: 'unmapped' }
-  | { kind: 'source-map-mismatch'; reason: string } {
-  const generated = offsetToLineColumn(
-    options.generatedLineStarts,
-    options.offset,
-  );
-  const segment = getExactMappedSegment({
-    ...generated,
-    mappings: options.mappings,
-  });
-  return segment === null
-    ? { kind: 'unmapped' }
-    : mapSegmentToSource({ ...options, segment });
-}
-
-interface DenseOffsetState {
-  offsets: number[];
-  sawMapped: boolean;
-  sawUnmapped: boolean;
-}
-
-function appendMappedOffset(
-  state: DenseOffsetState,
-  mapped: ReturnType<typeof mapExactOffset>,
-): Extract<
-  SvelteGeneratedRangeMapping,
-  { kind: 'source-map-mismatch' }
-> | null {
-  if (mapped.kind === 'source-map-mismatch') return mapped;
-  if (mapped.kind === 'unmapped') {
-    state.sawUnmapped = true;
-    return null;
-  }
-  state.sawMapped = true;
-  state.offsets.push(mapped.offset);
-  return null;
-}
-
-function finalizeDenseOffsets(
-  state: DenseOffsetState,
-): SvelteGeneratedRangeMapping | number[] {
-  if (!state.sawMapped) return { kind: 'unmapped' };
-  if (state.sawUnmapped) {
-    return {
-      kind: 'source-map-mismatch',
-      reason:
-        'Svelte dependency range was only partially covered by explicit source-map segments.',
-    };
-  }
-  return state.offsets;
-}
-
-function collectDenseOffsets(options: {
-  generatedLineStarts: readonly number[];
-  generatedRecord: ImportRecord;
-  sourceFilePath: string;
-  sourceLineStarts: readonly number[];
-  trace: TraceMap;
-}): SvelteGeneratedRangeMapping | number[] {
-  const mappings = decodedMappings(options.trace);
-  const state: DenseOffsetState = {
-    offsets: [],
-    sawMapped: false,
-    sawUnmapped: false,
-  };
-  for (
-    let offset = options.generatedRecord.locator.sourceStart;
-    offset < options.generatedRecord.locator.sourceEnd;
-    offset += 1
-  ) {
-    const mapped = mapExactOffset({ ...options, mappings, offset });
-    const failure = appendMappedOffset(state, mapped);
-    if (failure !== null) return failure;
-  }
-  return finalizeDenseOffsets(state);
-}
-
-function validateOffsetPairs(offsets: readonly number[]): string | null {
-  for (let index = 1; index < offsets.length; index += 1) {
-    if (offsets[index]! - offsets[index - 1]! !== 1) {
-      return 'Svelte dependency mapping was not monotonic and contiguous.';
-    }
-  }
-  return null;
-}
-
-function validateContinuousOffsets(offsets: readonly number[]): string | null {
-  return offsets.length === 0
-    ? 'Svelte dependency mapping produced an empty source range.'
-    : validateOffsetPairs(offsets);
-}
 
 export function mapGeneratedRange(options: {
   generatedLineStarts: readonly number[];
@@ -223,12 +14,60 @@ export function mapGeneratedRange(options: {
   sourceLineStarts: readonly number[];
   trace: TraceMap;
 }): SvelteGeneratedRangeMapping {
-  const offsets = collectDenseOffsets(options);
-  if (!Array.isArray(offsets)) return offsets;
-  const reason = validateContinuousOffsets(offsets);
-  if (reason !== null) return { kind: 'source-map-mismatch', reason };
-  return {
-    kind: 'mapped',
-    range: { end: offsets.at(-1)! + 1, start: offsets[0]! },
-  };
+  const { generatedLineStarts, generatedRecord, sourceLineStarts, trace } =
+    options;
+  const { sourceStart, sourceEnd } = generatedRecord.locator;
+  const mappings = decodedMappings(trace);
+  let first: number | undefined;
+  let previous: number | undefined;
+  let hasUnmapped = false;
+  let isContiguous = true;
+  for (let offset = sourceStart; offset < sourceEnd; offset++) {
+    const line = getLine(generatedLineStarts, offset) - 1;
+    const column = offset - generatedLineStarts[line]!;
+    const segment = mappings[line]?.find((entry) => entry[0] === column);
+    if (segment === undefined || segment.length < 4) {
+      hasUnmapped = true;
+      continue;
+    }
+    const source = trace.resolvedSources[segment[1]!];
+    if (
+      source === undefined ||
+      normalizeAbsolutePath(source) !== options.sourceFilePath
+    ) {
+      return {
+        kind: 'source-map-mismatch',
+        reason:
+          'Svelte dependency mapping crossed into a different source file.',
+      };
+    }
+    const start = sourceLineStarts[segment[2]!];
+    if (start === undefined) {
+      return {
+        kind: 'source-map-mismatch',
+        reason: 'Svelte dependency mapping referenced an invalid source line.',
+      };
+    }
+    const original = start + segment[3]!;
+    first ??= original;
+    if (previous !== undefined && original - previous !== 1)
+      isContiguous = false;
+    previous = original;
+  }
+  if (first === undefined || previous === undefined)
+    return { kind: 'unmapped' };
+  if (hasUnmapped) {
+    return {
+      kind: 'source-map-mismatch',
+      reason:
+        'Svelte dependency range was only partially covered by explicit source-map segments.',
+    };
+  }
+  if (!isContiguous) {
+    return {
+      kind: 'source-map-mismatch',
+      reason: 'Svelte dependency mapping was not monotonic and contiguous.',
+    };
+  }
+  return { kind: 'mapped', range: { end: previous + 1, start: first } };
 }

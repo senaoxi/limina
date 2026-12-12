@@ -30,7 +30,6 @@ export {
 export {
   createExtraFileExtensions,
   getNativeTypeScriptProjectExtensions,
-  getSvelteCheckerExtensions,
   getTypeScriptCheckerExtensions,
   isNativeTypeScriptProjectInput,
   normalizeExtensions,
@@ -38,7 +37,6 @@ export {
 } from './checker/extensions';
 export {
   resolveCheckerSourceModuleName,
-  resolveModuleNameWithCheckers,
   resolveModuleNameWithCheckersDetailed,
   resolveTypeScriptModuleName,
   resolveTypeScriptModuleNameDetailed,
@@ -51,14 +49,12 @@ export {
   getBuildCheckerSupportedExtensions,
   getCheckerAdapter,
   getCheckerBuildEngine,
-  getCheckerCapabilityFamily,
   isBuildCapablePreset,
   isCheckerCacheReusable,
 } from './checker/registry';
 export type {
   CheckerAdapter,
   CheckerBuildEngine,
-  CheckerCapabilityFamily,
   CheckerCommandTarget,
   CheckerCommandTargetOptions,
   CheckerDependencies,
@@ -72,7 +68,6 @@ export type {
   MissingCheckerPeerDependency,
   ParsedCheckerProjectConfig,
   ResolvedCheckerModuleName,
-  VueLanguageCore,
 } from './checker/types';
 export {
   isSupportedVueSemanticVersionTuple,

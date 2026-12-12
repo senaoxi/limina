@@ -1,26 +1,19 @@
 import assert from 'node:assert/strict';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { canonicalTestDirectory } from './directory.test-helper.ts';
 import { dependencyInputsIdentity } from './mutation.ts';
 import {
   reconstructForVerifier,
   verifyReconstructedProject,
 } from './reconstruction.ts';
 import { captureSnapshot } from './snapshot.ts';
+import { offlineInstallPlan } from './task.test-helper.ts';
 import type { TaskSpec } from './task.ts';
 
-async function fixture() {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-rebuild-'));
-  const root = await realpath(temporary);
+async function fixture(t: TestContext) {
+  const root = await canonicalTestDirectory(t, 'eval-rebuild-');
   const source = path.join(root, 'source');
   await mkdir(source);
   await writeFile(path.join(source, 'package.json'), '{"private":true}');
@@ -57,14 +50,7 @@ async function fixture() {
         },
       ],
     },
-    installPlan: {
-      toolchainDigest: 'fixed',
-      manager: 'pnpm',
-      managerVersion: '12.10.1',
-      offline: true,
-      ignoreScripts: true,
-      setupSteps: [],
-    },
+    installPlan: offlineInstallPlan('fixed'),
     gradingContract: {
       graderDigest: 'fixed-grader',
       requiredAssertions: ['renamed'],
@@ -79,8 +65,7 @@ async function fixture() {
 }
 
 test('reconstructs only validated binary additions and deletions from an identical prepared baseline', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   const result = await reconstructForVerifier({
     ...f,
     destination: path.join(f.root, 'verifier'),
@@ -111,8 +96,7 @@ test('reconstructs only validated binary additions and deletions from an identic
 });
 
 test('refuses executable dependency inputs before invoking preparation', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   await writeFile(
     path.join(f.source, 'package.json'),
     '{"private":true,"scripts":{"preinstall":"touch sentinel"}}',
@@ -135,8 +119,7 @@ test('refuses executable dependency inputs before invoking preparation', async (
 });
 
 test('rejects incorrect setup and incomplete final capture without synthesizing a successful state', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   await assert.rejects(
     reconstructForVerifier({
       ...f,
