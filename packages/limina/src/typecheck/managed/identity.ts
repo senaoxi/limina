@@ -1,7 +1,7 @@
 import { getCheckerAdapter } from '#checkers';
 import type { ResolvedCheckerConfig } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
-import { digestFile, stampedDigestFile } from '#utils/file-digest';
+import { nodeExecutableIdentity, stampedDigestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
 import { createHash } from 'node:crypto';
 import type { Stats } from 'node:fs';
@@ -54,7 +54,7 @@ function calculateCompilerIdentity(): string {
   const stats = statSync(implementationPath);
   return hashValue({
     dev: String(stats.dev),
-    hash: digestFile(implementationPath).hash,
+    hash: stampedDigestFile(implementationPath).hash,
     ino: String(stats.ino),
     path: implementationPath,
     version: ts.version,
@@ -248,7 +248,10 @@ function getCommandIdentity(options: {
   target: TypecheckTarget;
 }): unknown {
   try {
-    return captureConfigDependencyIdentity(getCommandPath(options));
+    return (
+      nodeExecutableIdentity(options.target.command) ??
+      captureConfigDependencyIdentity(getCommandPath(options))
+    );
   } catch (error) {
     if (isMissingPathError(error)) {
       return { command: options.target.command, resolution: 'path-search' };

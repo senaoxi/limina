@@ -13,14 +13,19 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { captureConfigDependencyIdentity } from '../typecheck/managed/identity';
+import { AnalysisToolObservation } from '../preflight/analysis-cache-tools';
+import {
+  captureConfigDependencyIdentity,
+  getCheckerImplementationFingerprint,
+} from '../typecheck/managed/identity';
+import { createCheckerTargetId } from '../typecheck/target-types';
 import { configFileStamp } from '../utils/config-file-stamp';
 import {
   digestAnalysisTool,
   digestFile,
   withCheckFileDigests,
 } from '../utils/file-digest';
-import { createFixturePathResolver } from './helpers/path';
+import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -36,6 +41,52 @@ function fixture() {
 }
 
 describe('bounded file hashing', () => {
+  it('checks the interpreter entry independently of the running Node executable', async () => {
+    const file = fixture();
+    const entry = file('checker.js');
+    writeFileSync(entry, 'first');
+    const before = statSync(entry);
+    const fingerprint = () =>
+      getCheckerImplementationFingerprint({
+        checker: { name: 'tsc' },
+        projectRootDir: file(),
+        target: {
+          args: [entry],
+          command: process.execPath,
+          configPath: file('tsconfig.json'),
+          cwd: file(),
+          id: createCheckerTargetId([entry]),
+        },
+      });
+    const opens = vi.spyOn(fs, 'openSync');
+    syncBuiltinESMExports();
+    try {
+      await withCheckFileDigests(async () => {
+        const tools = new AnalysisToolObservation();
+        const first = fingerprint();
+        writeFileSync(entry, 'other');
+        utimesSync(entry, before.atime, before.mtime);
+        expect(fingerprint()).not.toBe(first);
+        tools.assertStable();
+      });
+      const node = process.execPath;
+      const didReadNode = opens.mock.calls.some(
+        ([name]) => toPortablePath(String(name)) === toPortablePath(node),
+      );
+      const stats = statSync(node);
+      const canUseStamp =
+        process.platform !== 'win32' &&
+        configFileStamp(node) !== undefined &&
+        toPortablePath(realpathSync.native(node)) === toPortablePath(node) &&
+        stats.nlink === 1 &&
+        stats.dev !== 0;
+      expect(didReadNode).toBe(!canUseStamp);
+    } finally {
+      opens.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
   it.each([0, 1, 4095, 4096, 262_143, 262_144, 262_145, 1_048_593])(
     'hashes all %i binary bytes including the final partial read',
     (length) => {
