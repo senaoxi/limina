@@ -131,20 +131,23 @@ export async function verifyMigrationFromDisk(
   };
   try {
     const locator = verificationLocator(config, options);
-    result.topologies = [
-      ...(await readFromFreshProcess({
+    const [checkOutcome, graphOutcome] = await Promise.allSettled([
+      readFromFreshProcess({
         config,
         options,
         command: 'check',
         locator,
-      })),
-      ...(await readFromFreshProcess({
+      }),
+      readFromFreshProcess({
         config,
         options,
         command: 'graph',
         locator,
-      })),
-    ];
+      }),
+    ]);
+    if (checkOutcome.status === 'rejected') throw checkOutcome.reason;
+    if (graphOutcome.status === 'rejected') throw graphOutcome.reason;
+    result.topologies = [...checkOutcome.value, ...graphOutcome.value];
     result.diagnostics = result.topologies.flatMap((topology) =>
       topologyDiagnostics(expected, topology),
     );
