@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import v8 from 'node:v8';
+import { parse as parseYaml } from 'yaml';
 import {
   cliRepo,
   codeIdentity,
@@ -105,7 +106,6 @@ export const graphCases = casesFor({ kind: 'graph' });
 
 interface Fixture {
   readonly checkout: string;
-  readonly fixtureRef: string;
   readonly usage: string;
   readonly suites: {
     readonly all: readonly BenchmarkCase[];
@@ -121,6 +121,26 @@ interface Fixture {
   readonly metadata: (
     version: (packageDirectory: string) => string | null,
   ) => Record<string, number | string | null | undefined>;
+}
+
+// Keep the checkout SHA in one place for Actions and local benchmarks.
+function pinnedCommit(fixtureRepo: string): string {
+  const { jobs } = parseYaml(
+    readFileSync(path.join(repo, '.github/workflows/codspeed.yml'), 'utf8'),
+  ) as {
+    jobs: Record<
+      string,
+      { steps?: { with?: { repository?: string; ref?: string } }[] }
+    >;
+  };
+  const sha = Object.values(jobs)
+    .flatMap((job) => job.steps ?? [])
+    .find((step) => step.with?.repository === fixtureRepo)?.with?.ref;
+  assert.ok(
+    sha && /^[0-9a-f]{40}$/u.test(sha),
+    `Missing pinned commit for ${fixtureRepo}`,
+  );
+  return sha;
 }
 
 export function memoryStats() {
@@ -295,19 +315,30 @@ export async function runFixtureBenchmark(
       walltime: { default: false, type: 'boolean' },
     },
   });
-  const { checkout, fixtureRef } = fixture;
+  const { checkout } = fixture;
+  const fixtureRepo = `senaoxi/${checkout}`;
   if (values.help) {
     process.stdout.write(
-      `Usage: pnpm run bench:${fixture.usage} [--cases c1,c2] [--fixture DIRECTORY] [--walltime] [--output DIRECTORY] [--dry-run]\nFixture: ${fixtureRef}\n`,
+      `Usage: pnpm run bench:${fixture.usage} [--cases c1,c2] [--fixture DIRECTORY] [--walltime] [--output DIRECTORY] [--dry-run]\nFixture: ${fixtureRepo}@${pinnedCommit(fixtureRepo)}\n`,
     );
     return;
   }
 
   const fixtureInput =
     values.fixture ??
-    parentEnvironment[`LIMINA_${checkout.toUpperCase()}_FIXTURE`] ??
-    path.resolve(repo, '..', checkout);
-  const fixtureRoot = realpathSync(path.resolve(fixtureInput));
+    parentEnvironment[`LIMINA_${checkout.toUpperCase()}_FIXTURE`];
+  const fixtureRoot = realpathSync(
+    path.resolve(fixtureInput ?? path.join(repo, '..', checkout)),
+  );
+  const fixtureCommit = readGitHead(fixtureRoot);
+  if (fixtureInput === undefined) {
+    const expected = pinnedCommit(fixtureRepo);
+    assert.equal(
+      fixtureCommit,
+      expected,
+      `Expected ${fixtureRepo}@${expected}. Use --fixture DIRECTORY to benchmark a different checkout.`,
+    );
+  }
   assert.ok(
     existsSync(path.join(fixtureRoot, fixture.config ?? 'limina.config.mjs')),
     `Expected Limina-configured ${checkout} checkout at ${fixtureRoot}`,
@@ -343,8 +374,8 @@ export async function runFixtureBenchmark(
 
   const metadata = {
     codeHash: identity,
-    fixtureCommit: readGitHead(fixtureRoot),
-    fixtureRef,
+    fixtureCommit,
+    fixtureRef: fixtureCommit ? `${fixtureRepo}@${fixtureCommit}` : null,
     fixtureRoot,
     instrument: isWalltime ? 'codspeed-walltime' : 'local-walltime',
     liminaVersion: readJsonVersion(path.join(distribution, 'package.json')),

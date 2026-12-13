@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Optional full BASE commit SHA for paired CLI runs (defaults to the first parent)
+        description: Optional full BASE commit SHA for paired CLI runs (defaults to Limina 0.6.0)
         type: string
         required: false
 
@@ -49,7 +49,6 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 2
           persist-credentials: false
       - uses: ./.github/actions/setup-env
       - run: pnpm run build
@@ -88,13 +87,12 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 2
           persist-credentials: false
       - name: Checkout pnpm benchmark fixture
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: senaoxi/pnpm
-          ref: benchmark/limina
+          ref: 34475704df1ec139ad8e1fb0f954c08746da6c70 # benchmark/limina, limina@0.6.0
           path: .pnpm-benchmark-fixture
           persist-credentials: false
       - uses: ./.github/actions/setup-env
@@ -180,13 +178,12 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 2
           persist-credentials: false
       - name: Checkout astro benchmark fixture
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: senaoxi/astro
-          ref: benchmark/limina
+          ref: 9d0a4ed3550f5b61796176367f36eb33aaf2b09b # benchmark/limina, limina@0.6.0
           path: .astro-benchmark-fixture
           persist-credentials: false
       - uses: ./.github/actions/setup-env
@@ -205,8 +202,6 @@ jobs:
         run: |
           set -euo pipefail
           mv .astro-benchmark-fixture "$RUNNER_TEMP/astro-fixture"
-          mkdir -p "$RUNNER_TEMP/limina/packages/limina"
-          ln -sfn "$PWD/packages/limina/dist" "$RUNNER_TEMP/limina/packages/limina/dist"
           fixture_pm="$(node -p "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')).packageManager ?? ''" -- "$RUNNER_TEMP/astro-fixture/package.json")"
           if [[ "$fixture_pm" != pnpm@* ]]; then
             echo "Expected pnpm packageManager in $RUNNER_TEMP/astro-fixture/package.json, got: ${fixture_pm:-<missing>}" >&2
@@ -271,13 +266,12 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 2
           persist-credentials: false
       - name: Checkout xyflow benchmark fixture
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: senaoxi/xyflow
-          ref: benchmark/limina
+          ref: eccfbdc0e660b330391d577a4ca1ebc7a1b6c69f # benchmark/limina, limina@0.6.0
           path: .xyflow-benchmark-fixture
           persist-credentials: false
       - uses: ./.github/actions/setup-env
@@ -294,8 +288,6 @@ jobs:
         run: |
           set -euo pipefail
           mv .xyflow-benchmark-fixture "$RUNNER_TEMP/xyflow-fixture"
-          mkdir -p "$RUNNER_TEMP/limina/packages/limina"
-          ln -sfn "$PWD/packages/limina/dist" "$RUNNER_TEMP/limina/packages/limina/dist"
           fixture_pm="$(node -p "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')).packageManager ?? ''" -- "$RUNNER_TEMP/xyflow-fixture/package.json")"
           if [[ "$fixture_pm" != pnpm@* ]]; then
             echo "Expected pnpm packageManager in $RUNNER_TEMP/xyflow-fixture/package.json, got: ${fixture_pm:-<missing>}" >&2
@@ -358,13 +350,12 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 2
           persist-credentials: false
       - name: Checkout TypeScript benchmark fixture
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: senaoxi/TypeScript
-          ref: benchmark/limina
+          ref: 135a0883d6f1bae1fc1ef8a7660d3d113f5c27f6 # benchmark/limina, limina@0.6.0
           path: .typescript-benchmark-fixture
           persist-credentials: false
       - uses: ./.github/actions/setup-env

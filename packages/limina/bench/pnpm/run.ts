@@ -12,8 +12,6 @@ import {
 import {
   assertCompliantBuildOutputs,
   cleanBuildOutputs,
-  PNPM_BENCHMARK_REF,
-  PNPM_BENCHMARK_REPO,
   PNPM_BUILD_TARGET,
   resolveBaselinePath,
   verifyBuildOutputs,
@@ -51,7 +49,6 @@ const build = casesFor({
 await runFixtureBenchmark(process.env, {
   checkout: 'pnpm',
   config: 'limina.config.mts',
-  fixtureRef: `${PNPM_BENCHMARK_REPO}@${PNPM_BENCHMARK_REF}`,
   usage: 'pnpm -- [--suite graph|check|build|all]',
   suites: { all: [...check, ...build], build, check, graph: graphCases },
   validate(fixtureRoot) {

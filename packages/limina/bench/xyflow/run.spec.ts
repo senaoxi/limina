@@ -41,30 +41,15 @@ function readCodSpeedWorkflow(): CodSpeedWorkflow {
   ) as CodSpeedWorkflow;
 }
 
-test('codspeed xyflow fixture job links built Limina, installs with fixture packageManager, builds @xyflow/system, and syncs SvelteKit', (t) => {
+test('codspeed xyflow fixture job installs with fixture packageManager, builds @xyflow/system, and syncs SvelteKit', (t) => {
   const workflow = readCodSpeedWorkflow();
   const job = workflow.jobs['xyflow-walltime'];
   assert.ok(job?.steps, 'codspeed.yml must define xyflow-walltime');
 
-  const checkoutStep = job.steps.find(
-    (entry) => entry.name === 'Checkout xyflow benchmark fixture',
-  );
-  assert.equal(checkoutStep?.with?.repository, 'senaoxi/xyflow');
-  assert.equal(checkoutStep?.with?.ref, 'benchmark/limina');
-
-  const buildIndex = job.steps.findIndex(
-    (entry) => entry.run === 'pnpm run build',
-  );
-  const prepareIndex = job.steps.findIndex(
+  const prepareStep = job.steps.find(
     (entry) =>
       entry.name === 'Prepare xyflow benchmark fixture outside checkout',
   );
-  assert.ok(
-    buildIndex !== -1 && prepareIndex > buildIndex,
-    'xyflow-walltime must build Limina before preparing the linked xyflow fixture',
-  );
-
-  const prepareStep = job.steps[prepareIndex];
   assert.ok(
     prepareStep?.run,
     'xyflow-walltime must define the fixture preparation step',
@@ -77,16 +62,6 @@ test('codspeed xyflow fixture job links built Limina, installs with fixture pack
     existsSync(candidate),
   );
   assert.ok(mvExecutable, 'expected mv executable on POSIX host');
-
-  const mkdirExecutable = ['/bin/mkdir', '/usr/bin/mkdir'].find((candidate) =>
-    existsSync(candidate),
-  );
-  assert.ok(mkdirExecutable, 'expected mkdir executable on POSIX host');
-
-  const lnExecutable = ['/bin/ln', '/usr/bin/ln'].find((candidate) =>
-    existsSync(candidate),
-  );
-  assert.ok(lnExecutable, 'expected ln executable on POSIX host');
 
   interface RecordedInvocation {
     readonly args: string[];
@@ -130,28 +105,20 @@ process.exit(99);
   }): {
     readonly calls: RecordedInvocation[];
     readonly fixtureRealpath: string;
-    readonly linkedDistributionRealpath: string;
-    readonly workspaceDistributionRealpath: string;
   } => {
     const work = mkdtempSync(path.join(tmpdir(), 'limina-codspeed-xyflow-'));
     t.after(() => rmSync(work, { force: true, recursive: true }));
 
     const workspace = path.join(work, 'workspace');
-    const workspaceDistribution = path.join(workspace, 'packages/limina/dist');
     const fixtureCheckout = path.join(workspace, '.xyflow-benchmark-fixture');
     const runnerTemporary = path.join(work, 'runner-temp');
     const bin = path.join(work, 'bin');
     const capture = path.join(work, 'calls.jsonl');
 
-    mkdirSync(workspaceDistribution, { recursive: true });
     mkdirSync(fixtureCheckout, { recursive: true });
     mkdirSync(runnerTemporary, { recursive: true });
     mkdirSync(bin, { recursive: true });
     writeFileSync(capture, '');
-    writeFileSync(
-      path.join(workspaceDistribution, 'package.json'),
-      JSON.stringify({ name: 'limina', version: '0.0.0-test' }),
-    );
     writeFileSync(
       path.join(fixtureCheckout, 'package.json'),
       JSON.stringify(
@@ -163,8 +130,6 @@ process.exit(99);
 
     symlinkSync(process.execPath, path.join(bin, 'node'));
     symlinkSync(mvExecutable, path.join(bin, 'mv'));
-    symlinkSync(mkdirExecutable, path.join(bin, 'mkdir'));
-    symlinkSync(lnExecutable, path.join(bin, 'ln'));
     writeForbiddenStub(path.join(bin, 'pnpm'), 'pnpm');
     if (options.includeCorepack) {
       writeStub(path.join(bin, 'corepack'), 'corepack');
@@ -182,33 +147,15 @@ process.exit(99);
     });
 
     const fixturePath = path.join(runnerTemporary, 'xyflow-fixture');
-    const linkedDistribution = path.join(
-      runnerTemporary,
-      'limina/packages/limina/dist',
-    );
     assert.equal(existsSync(fixtureCheckout), false);
     assert.equal(existsSync(fixturePath), true);
-    assert.equal(
-      existsSync(path.join(linkedDistribution, 'package.json')),
-      true,
-    );
-
     const fixtureRealpath = realpathSync.native(fixturePath);
-    const linkedDistributionRealpath = realpathSync.native(linkedDistribution);
-    const workspaceDistributionRealpath = realpathSync.native(
-      workspaceDistribution,
-    );
     const calls = readFileSync(capture, 'utf8')
       .trim()
       .split('\n')
       .filter(Boolean)
       .map((line) => JSON.parse(line) as RecordedInvocation);
-    return {
-      calls,
-      fixtureRealpath,
-      linkedDistributionRealpath,
-      workspaceDistributionRealpath,
-    };
+    return { calls, fixtureRealpath };
   };
 
   const storePath = '/tmp/limina-codspeed-store/xyflow';
@@ -217,11 +164,6 @@ process.exit(99);
     packageManager: 'pnpm@12.21.0',
     storePath,
   });
-  assert.equal(
-    corepackRun.linkedDistributionRealpath,
-    corepackRun.workspaceDistributionRealpath,
-    'xyflow fixture link target must point to the built Limina dist directory',
-  );
   assert.deepEqual(
     corepackRun.calls.map(({ args, tool }) => ({ args, tool })),
     [

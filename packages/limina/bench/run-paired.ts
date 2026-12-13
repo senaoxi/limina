@@ -9,7 +9,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -98,7 +97,6 @@ const results = measurePairs(count, (round, arm) => {
     // links, to the same physical path for each arm. Never share mutable outputs.
     const target = path.join(work, 'fixture');
     mkdirSync(work);
-    symlinkSync(roots[arm], path.join(work, 'limina'), 'dir');
     cpSync(fixture, target, {
       mode: constants.COPYFILE_FICLONE,
       recursive: true,
