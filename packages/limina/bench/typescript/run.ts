@@ -44,7 +44,6 @@ const tsgo = casesFor({ kind: 'check', mode: 'tsgo', edits });
 
 await runFixtureBenchmark(process.env, {
   checkout: 'TypeScript',
-  fixtureRef: 'senaoxi/TypeScript@benchmark/limina',
   usage: 'typescript [--suite graph|tsc|tsgo|all]',
   suites: {
     all: [...graphCases, ...tsc, ...tsgo],

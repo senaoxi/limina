@@ -88,7 +88,6 @@ const check = casesFor({
 
 await runFixtureBenchmark(process.env, {
   checkout: 'astro',
-  fixtureRef: 'senaoxi/astro@benchmark/limina',
   usage: 'astro -- [--suite check|all]',
   suites: { all: check, check },
   invocation() {

@@ -219,6 +219,51 @@ test('observeCheckSnapshot enforces passed tasks, semantic cache presence, and r
   );
 });
 
+test('paired CLI runs default to the Limina 0.6.0 release and accept only full commit overrides', (t) => {
+  const action = parseYaml(
+    readFileSync(
+      new URL(
+        '../../../.github/actions/paired-walltime/action.yml',
+        import.meta.url,
+      ),
+      'utf8',
+    ),
+  );
+  const [resolve, checkout] = action.runs.steps;
+  assert.equal(resolve.env.BASE_SHA, '${{ github.event.inputs.baseline }}');
+  assert.equal(checkout.with.ref, `\${{ steps.${resolve.id}.outputs.sha }}`);
+  if (process.platform === 'win32') return;
+
+  const work = mkdtempSync(path.join(tmpdir(), 'limina-base-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const output = path.join(work, 'output');
+  function select(sha: string) {
+    execFileSync('bash', ['-c', resolve.run], {
+      cwd: work,
+      env: { BASE_SHA: sha, GITHUB_OUTPUT: output },
+      stdio: 'pipe',
+    });
+  }
+  select('');
+  const override = 'a'.repeat(40);
+  select(override);
+  for (const invalid of [
+    'main',
+    'b9566b76',
+    '0'.repeat(40),
+    `${override}\nsha=main`,
+  ]) {
+    assert.throws(
+      () => select(invalid),
+      /Expected a full baseline commit SHA/u,
+    );
+  }
+  assert.equal(
+    readFileSync(output, 'utf8'),
+    `sha=b9566b76713a556d48787b3620e9dd927367979d\nsha=${override}\n`,
+  );
+});
+
 test('each CLI suite preserves the same-runner comparison before recording an independent HEAD trend', () => {
   const { jobs } = readCodSpeedWorkflow();
   const simulation = jobs.simulation.steps?.find((step) =>
@@ -237,6 +282,26 @@ test('each CLI suite preserves the same-runner comparison before recording an in
     assert.equal(job['continue-on-error'], undefined);
     assert.equal(job.permissions?.['id-token'], 'write');
     const steps = job.steps!;
+    if (suite !== 'vue') {
+      const checkout = steps.find(
+        (step) =>
+          step.uses?.startsWith('actions/checkout@') && step.with?.repository,
+      )?.with;
+      const repo = suite === 'typescript' ? 'TypeScript' : suite;
+      assert.equal(checkout?.repository, `senaoxi/${repo}`);
+      assert.match(checkout.ref, /^[0-9a-f]{40}$/u);
+      const help = execFileSync(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          path.join(import.meta.dirname, suite, 'run.ts'),
+          '--help',
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.ok(help.includes(`${checkout.repository}@${checkout.ref}`));
+    }
     const paired = steps.find(
       (step) => step.uses === './.github/actions/paired-walltime',
     );

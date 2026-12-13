@@ -25,7 +25,6 @@ const check = casesFor({
 
 await runFixtureBenchmark(process.env, {
   checkout: 'xyflow',
-  fixtureRef: 'senaoxi/xyflow@benchmark/limina',
   usage: 'xyflow -- [--suite graph|check|all]',
   suites: { all: [...graphCases, ...check], check, graph: graphCases },
   metadata: (version) => ({

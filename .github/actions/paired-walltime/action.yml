@@ -14,13 +14,15 @@ runs:
       id: base
       shell: bash
       env:
-        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.event.inputs.baseline }}
+        BASE_SHA: ${{ github.event.inputs.baseline }}
       run: |
         set -euo pipefail
-        if [[ -z "$BASE_SHA" || "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
-          BASE_SHA=$(git rev-parse HEAD^)
+        # limina/v0.6.0
+        BASE_SHA="${BASE_SHA:-b9566b76713a556d48787b3620e9dd927367979d}"
+        if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+          echo "Expected a full baseline commit SHA" >&2
+          exit 1
         fi
-        [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full baseline commit SHA" >&2; exit 1; }
         echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
     - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
       with:
