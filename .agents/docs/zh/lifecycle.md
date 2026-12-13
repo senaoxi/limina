@@ -229,6 +229,8 @@ provider 刷新后若仍采用同一个存储快照，preflight 会复用已冻�
 
 发布保留授权 namespace、跨进程 lease、输入／配置／epoch 检查及精确物理 index 基线。[块 I/O](../../../packages/limina/src/preflight/analysis-cache-blocks.ts)先验证内容再复用，先写块，最后完成漂移与基线检查后才原子替换 index。中断发布后旧 index 仍可用；旧 writer 不能替换较新 index。未变化块保留字节与 mtime。严格 clean 发布仍检查输入，不 clone 或序列化模型。Provider 刷新不更新 writer 基线。替换索引后，store 在写租约内调用 [`sweepUnreachable`](../../../packages/limina/src/preflight/analysis-cache-blocks.ts)，尽力回收 mtime 已超过默认十分钟宽限期的不可达块。指标分别报告当前索引引用的字节数和磁盘保留的总字节数。旧 `analysis-v1` 数据在此 store 的管理范围之外。存储 I/O 失败可省略更新；观测、漂移和权限失败继续传播，包括携带 filesystem code 的错误。原子替换同时提交 revision 及其时间。即使语义事实有效，较新但字节相同的输入也可能需要推进该时间基准。
 
+文件被短暂占用时，新块可能无法写入，下次运行也可能无法读取已发布的块。[块 I/O](../../../packages/limina/src/preflight/analysis-cache-blocks.ts) 在重命名块或为有界读取打开块时，如果遇到 `EACCES`、`EBUSY` 或 `EPERM`，会短暂等待并有限重试。每次重命名前都重新检查目标路径和临时文件归属。打开后仍须核对原设备号、inode 和大小。[分片测试](../../../packages/limina/src/__tests__/analysis-cache-shards.spec.ts)覆盖短暂错误、持续错误和文件替换。[Vue 测试](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)先检查修改后是否发布了新快照，再要求新进程恢复缓存。
+
 未变化模型的发布只校验一次输入。模型变化时，在取得写锁后和原子替换 index 前分别检查当前输入；controller 不再在这些检查之前增加重复扫描。只读、无发布资格和缺少物理基线的分支即使不发布，也继续校验本次调用的输入。[生命周期回归](../../../packages/limina/src/__tests__/analysis-cache-lifecycle.spec.ts)保留晚期漂移拒绝和存储错误边界。
 
 实现复用 Node compression／crypto、既有 DTO codec、namespace、原子 writer 和 lease owner，不新增依赖或第二套语义权威。[存储回归](../../../packages/limina/src/__tests__/analysis-cache-shards.spec.ts)、[Native context 恢复](../../../packages/limina/src/__tests__/native-context-incremental.spec.ts)、native／Vue 恢复及配置／进程测试保护各自边界。存储体积减少本身不能证明完整命令延迟或峰值 RSS 改善。公开配置变化仍执行 namespace 级有效版本失效和[分析实现身份](../../../packages/limina/src/core/analysis-cache/contracts.ts)检查，不清理其他 namespace 或 checker 缓存。配置目录相对 dependencies、模块观测、missing／link 失效及 invocation 漂移规则不变。
