@@ -9,20 +9,20 @@ import type { CommandResult, GovernanceCommand } from '../cli/invocation';
 import { clientProfile } from '../cli/profiling';
 import {
   daemonEntry,
+  type Endpoint,
   endpoint,
   protocol,
   readOwner,
   runtimeIdentity,
-  type Endpoint,
 } from './endpoint';
-import { messages, send, type Control, type Request } from './protocol';
+import { type Control, messages, type Request, send } from './protocol';
 
 function start(location: Endpoint): Promise<void> {
   const entry = daemonEntry();
   if (!entry) throw new Error('Daemon entry not installed.');
-  const args =
+  const arguments_ =
     entry.args.length === 1 ? [...process.execArgv, ...entry.args] : entry.args;
-  const child = spawn(entry.command, [...args, location.root], {
+  const child = spawn(entry.command, [...arguments_, location.root], {
     detached: true,
     windowsHide: true,
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
@@ -30,7 +30,7 @@ function start(location: Endpoint): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(
       () => finish(new Error('Daemon startup timed out.')),
-      10000,
+      10_000,
     );
     function finish(error?: Error) {
       clearTimeout(timer);
@@ -51,14 +51,14 @@ function start(location: Endpoint): Promise<void> {
 
 function liveOwner(location: Endpoint) {
   const owner = readOwner(location);
-  if (!owner) return undefined;
+  if (!owner) return null;
   try {
     process.kill(owner.pid, 0);
     return owner;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
     if (readOwner(location)?.token === owner.token) unlinkSync(location.file);
-    return undefined;
+    return null;
   }
 }
 
@@ -68,9 +68,9 @@ async function connect(location: Endpoint, operation: Control) {
     await start(location);
     owner = liveOwner(location);
   }
-  if (!owner) return undefined;
+  if (!owner) return null;
   const socket = createConnection(location.address(owner.token));
-  socket.setTimeout(10000, () =>
+  socket.setTimeout(10_000, () =>
     socket.destroy(new Error('Daemon handshake timed out.')),
   );
   try {
@@ -94,7 +94,7 @@ async function connect(location: Endpoint, operation: Control) {
 }
 
 async function ready(location: Endpoint) {
-  for (let i = 0; i < 2; i++) {
+  for (let index = 0; index < 2; index++) {
     const connection = await connect(location, 'run');
     if (!connection) break;
     if (connection.response.kind === 'ready') return connection;
@@ -107,7 +107,7 @@ async function ready(location: Endpoint) {
 export async function manage(
   root: string,
   action: string,
-  json: boolean,
+  isJson: boolean,
 ): Promise<void> {
   const location = endpoint(root);
   if (action === 'start') {
@@ -125,11 +125,11 @@ export async function manage(
     response?.kind === 'status'
       ? response.status
       : { running: false, root: location.root };
-  if (json) process.stdout.write(JSON.stringify(status) + '\n');
+  if (isJson) process.stdout.write(`${JSON.stringify(status)}\n`);
   else
     process.stdout.write(
       status.running
-        ? 'Limina daemon running\n' + JSON.stringify(status, null, 2) + '\n'
+        ? `Limina daemon running\n${JSON.stringify(status, null, 2)}\n`
         : 'Limina daemon stopped\n',
     );
 }
@@ -148,8 +148,8 @@ async function receive(
     for await (const message of input) {
       if (message.kind === 'stream')
         process[message.target].write(Buffer.from(message.data, 'base64'));
-      if (message.kind === 'failed') throw new Error(message.message);
-      if (message.kind === 'done' && message.id === request.id)
+      else if (message.kind === 'failed') throw new Error(message.message);
+      else if (message.kind === 'done' && message.id === request.id)
         return message.result;
     }
     throw new Error(

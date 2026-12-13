@@ -12,7 +12,7 @@ import path from 'node:path';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
 
 export const protocol = 1;
-const windows = process.platform === 'win32';
+const isWindows = process.platform === 'win32';
 
 function digest(data: unknown): string {
   return createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -46,7 +46,7 @@ export function runtimeIdentity(root: string): string {
   const manifest = local.resolve('limina/package.json');
   const project = createRequire(path.join(root, 'package.json'));
   const environment = Object.keys(process.env)
-    .sort()
+    .sort((a, b) => a.localeCompare(b))
     .filter((key) => key !== 'LIMINA_DAEMON')
     .map((key) => [key, process.env[key]]);
   const entry = daemonEntry()?.args.at(-1);
@@ -60,7 +60,7 @@ export function runtimeIdentity(root: string): string {
   ];
   const dependencies = names.map((name) => {
     try {
-      return fileStamp(project.resolve(name + '/package.json'));
+      return fileStamp(project.resolve(`${name}/package.json`));
     } catch {
       return null;
     }
@@ -90,30 +90,31 @@ export interface Endpoint {
 }
 export function endpoint(workspace: string): Endpoint {
   const root = realpathSync(workspace);
-  const uid = process.getuid?.();
-  const directory = windows
+  const uid =
+    typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const directory = isWindows
     ? path.join(homedir(), '.limina-runtime')
-    : '/tmp/limina-' + String(uid);
+    : `/tmp/limina-${String(uid)}`;
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const stat = lstatSync(directory);
   if (
     !stat.isDirectory() ||
-    (!windows && (stat.uid !== uid || (stat.mode & 0o077) !== 0))
+    (!isWindows && (stat.uid !== uid || (stat.mode & 0o077) !== 0))
   )
     throw new Error(
       'Daemon directory must be private and owned by the current user.',
     );
   const key = digest(root).slice(0, 24);
-  const file = path.join(directory, key + '.json');
+  const file = path.join(directory, `${key}.json`);
   return {
     root,
     file,
     address(token: string) {
       if (!/^[a-f0-9]{32}$/u.test(token))
         throw new Error('Invalid daemon address.');
-      return windows
-        ? '\\\\.\\pipe\\limina-' + token
-        : path.join(directory, token + '.sock');
+      return isWindows
+        ? String.raw`\\.\pipe\limina-` + token
+        : path.join(directory, `${token}.sock`);
     },
   };
 }

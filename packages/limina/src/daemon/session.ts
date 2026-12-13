@@ -1,5 +1,5 @@
 import { ResidentAnalysis } from '#utils/resident-analysis';
-import { watch, type FSWatcher } from 'node:fs';
+import { type FSWatcher, watch } from 'node:fs';
 import path from 'pathe';
 
 // Directory notifications are eviction hints. Missed events cannot bypass
@@ -22,8 +22,11 @@ export class WorkspaceSession {
         directory,
         { persistent: false },
         (_event, leaf) => {
-          if (!leaf) this.cache.clear();
-          else this.cache.invalidate(path.join(directory, leaf));
+          if (leaf) {
+            this.cache.invalidate(path.join(directory, leaf));
+          } else {
+            this.cache.clear();
+          }
         },
       );
       watcher.once('error', () => {

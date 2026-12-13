@@ -55,6 +55,7 @@ catalogMode: strict
 catalogs:
   dev:
     '@langfuse/tracing': 6.2.0
+    '@modelcontextprotocol/server': 2.5.0
     '@opentelemetry/api': 1.10.0
     '@opentelemetry/exporter-trace-otlp-http': 0.302.0
     '@opentelemetry/sdk-trace': 3.1.2

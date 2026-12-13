@@ -393,7 +393,7 @@ export async function runResidentProfile<T extends { passed: boolean }>(
     result = await runWithProfile(active.observer, () => {
       bindCliProfileRoot(options.root);
       for (const [name, value] of Object.entries(options.metrics))
-        active.observer.metric('daemon.' + name, ['invocation'], 'us', value);
+        active.observer.metric(`daemon.${name}`, ['invocation'], 'us', value);
       return execute();
     });
     return result;

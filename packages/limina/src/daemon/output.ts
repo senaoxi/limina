@@ -22,11 +22,11 @@ export function installOutputChannels(): void {
                 typeof encoding === 'string' ? encoding : 'utf8',
               )
             : Buffer.from(chunk);
-        for (let i = 0; i < bytes.length; i += 65536)
+        for (let index = 0; index < bytes.length; index += 65_536)
           send(socket, {
             kind: 'stream',
             target,
-            data: bytes.subarray(i, i + 65536).toString('base64'),
+            data: bytes.subarray(index, index + 65_536).toString('base64'),
           });
       }
       const callback = typeof encoding === 'function' ? encoding : done;

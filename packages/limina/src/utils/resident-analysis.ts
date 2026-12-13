@@ -26,6 +26,17 @@ export class ResidentAnalysis {
   constructor(observe: (file: string) => void) {
     this.#observe = observe;
   }
+  #remove(key: string): void {
+    const entry = this.#entries.get(key);
+    if (!entry) return;
+    this.#entries.delete(key);
+    this.#bytes -= entry.bytes;
+    for (const file of entry.paths) {
+      const records = this.#byPath.get(file)!;
+      records.delete(key);
+      if (records.size === 0) this.#byPath.delete(file);
+    }
+  }
   run<T>(operation: () => T): T {
     this.#revision = this.#generation;
     return scopes.run(this, operation);
@@ -44,13 +55,13 @@ export class ResidentAnalysis {
   retain(
     key: string,
     value: unknown,
-    bytes: number,
+    estimate: number,
     files: Iterable<string>,
   ): void {
-    if (this.#revision !== this.#generation || bytes > this.#budget) return;
+    if (this.#revision !== this.#generation || estimate > this.#budget) return;
     this.#remove(key);
     const paths = new Set(files);
-    bytes += paths.size * 160 + key.length * 2 + 128;
+    const bytes = estimate + paths.size * 160 + key.length * 2 + 128;
     if (bytes > this.#budget) return;
     while (this.#bytes + bytes > this.#budget)
       this.#remove(this.#entries.keys().next().value!);
@@ -61,17 +72,6 @@ export class ResidentAnalysis {
       records.add(key);
       this.#byPath.set(file, records);
       this.#observe(file);
-    }
-  }
-  #remove(key: string): void {
-    const entry = this.#entries.get(key);
-    if (!entry) return;
-    this.#entries.delete(key);
-    this.#bytes -= entry.bytes;
-    for (const file of entry.paths) {
-      const records = this.#byPath.get(file)!;
-      records.delete(key);
-      if (records.size === 0) this.#byPath.delete(file);
     }
   }
   invalidate(file: string): void {

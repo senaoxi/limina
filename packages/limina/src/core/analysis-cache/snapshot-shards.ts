@@ -639,6 +639,15 @@ export function analysisBlockReader(
     }
   }
 
+  function withVerifiedBlock<T>(
+    block: AnalysisBlockReference,
+    decode: (bytes: Buffer) => T,
+  ): T {
+    return readReserved(block, (bytes) => {
+      checkBlockDigest(block, bytes);
+      return decode(bytes);
+    });
+  }
   const allowedScopes = options?.filter?.scopes;
   return {
     root,
@@ -649,15 +658,10 @@ export function analysisBlockReader(
         allowedScopes.has(scope),
     ),
     read(block) {
-      return this.withVerifiedBlock(block, (bytes) =>
+      return withVerifiedBlock(block, (bytes) =>
         decodeCheckedBlock(block, bytes),
       );
     },
-    withVerifiedBlock(block, decode) {
-      return readReserved(block, (bytes) => {
-        checkBlockDigest(block, bytes);
-        return decode(bytes);
-      });
-    },
+    withVerifiedBlock,
   };
 }

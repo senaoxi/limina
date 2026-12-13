@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { createBenchmarkChildEnvironment } from './cli-benchmark';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -15,25 +16,28 @@ const { values, positionals } = parseArgs({
     cli: { type: 'string' },
   },
 });
-assert(values.standalone && values.resident && positionals.length);
+assert.ok(values.standalone && values.resident && positionals.length > 0);
 const roots = [realpathSync(values.standalone), realpathSync(values.resident)];
 assert.notEqual(roots[0], roots[1]);
 const cli = path.resolve(
   values.cli ?? path.join(import.meta.dirname, '../dist/bin/limina.js'),
 );
 const count = Number(values.pairs);
-assert(Number.isSafeInteger(count) && count > 0);
+assert.ok(Number.isSafeInteger(count) && count > 0);
 
-function invoke(resident: boolean, args: string[]) {
+function invoke(isResident: boolean, arguments_: string[]) {
   const start = performance.now();
-  const result = spawnSync(process.execPath, [cli, ...args], {
-    cwd: roots[Number(resident)],
-    env: { ...process.env, LIMINA_DAEMON: String(resident) },
+  const result = spawnSync(process.execPath, [cli, ...arguments_], {
+    cwd: roots[Number(isResident)],
+    env: {
+      ...createBenchmarkChildEnvironment(),
+      LIMINA_DAEMON: String(isResident),
+    },
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
   });
-  const ms = performance.now() - start;
   if (result.error) throw result.error;
+  const ms = performance.now() - start;
   assert.equal(result.status, 0, result.stderr + result.stdout);
   return { ms, stdout: result.stdout };
 }
@@ -48,9 +52,10 @@ function percentile(samples: number[], fraction: number): number {
 
 try {
   for (let pair = 0; pair <= count; pair++) {
-    for (const resident of pair % 2 ? [true, false] : [false, true]) {
-      const { ms } = invoke(resident, positionals);
-      const side = resident ? 'resident' : 'standalone';
+    const order = pair % 2 ? [true, false] : [false, true];
+    for (const isResident of order) {
+      const { ms } = invoke(isResident, positionals);
+      const side = isResident ? 'resident' : 'standalone';
       if (pair > 0) times[side].push(ms);
       console.log(JSON.stringify({ pair, warmup: pair === 0, side, ms }));
     }
@@ -58,7 +63,7 @@ try {
   const status = JSON.parse(
     invoke(true, ['daemon', 'status', '--json']).stdout,
   );
-  assert(
+  assert.ok(
     status.requests >= count + 1,
     'A daemon invocation fell back or the service restarted',
   );
