@@ -7,9 +7,12 @@ interface Entry {
   bytes: number;
   paths: Set<string>;
 }
-const scopes = new AsyncLocalStorage<ResidentAnalysis>();
+const scopes = new AsyncLocalStorage<{
+  cache: ResidentAnalysis;
+  revision: number;
+}>();
 export function residentAnalysis(): ResidentAnalysis | undefined {
-  return scopes.getStore();
+  return scopes.getStore()?.cache;
 }
 
 export class ResidentAnalysis {
@@ -22,7 +25,6 @@ export class ResidentAnalysis {
   #hits = 0;
   #misses = 0;
   #invalidations = 0;
-  #revision = 0;
   constructor(observe: (file: string) => void) {
     this.#observe = observe;
   }
@@ -38,8 +40,7 @@ export class ResidentAnalysis {
     }
   }
   run<T>(operation: () => T): T {
-    this.#revision = this.#generation;
-    return scopes.run(this, operation);
+    return scopes.run({ cache: this, revision: this.#generation }, operation);
   }
   get<T>(key: string): T | undefined {
     const entry = this.#entries.get(key);
@@ -58,7 +59,13 @@ export class ResidentAnalysis {
     estimate: number,
     files: Iterable<string>,
   ): void {
-    if (this.#revision !== this.#generation || estimate > this.#budget) return;
+    const request = scopes.getStore();
+    if (
+      request?.cache !== this ||
+      request.revision !== this.#generation ||
+      estimate > this.#budget
+    )
+      return;
     this.#remove(key);
     const paths = new Set(files);
     const bytes = estimate + paths.size * 160 + key.length * 2 + 128;

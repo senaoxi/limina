@@ -1,6 +1,5 @@
 import type { cac } from 'cac';
 import { isDaemonEnabled } from '../daemon-policy';
-import { showIssueInventory } from '../issue-query';
 import { loadCliActions } from '../load-actions';
 import { assertStandaloneIssuesFlag } from '../parse';
 import { observeCliPhase } from '../profiling';
@@ -67,12 +66,12 @@ async function runCheckAction(
   assertStandaloneIssuesFlag(pipeline, flags);
   assertAnalysisCacheFlags(flags);
   if (flags.issues === true) {
-    await showIssueInventory(flags);
+    await (await import('../issue-query')).showIssueInventory(flags);
     return;
   }
   if (pipeline === undefined && isDaemonEnabled()) {
     await (
-      await import('../daemon')
+      await import('../../daemon/commands')
     ).runDaemonCommand({
       name: 'check',
       flags,

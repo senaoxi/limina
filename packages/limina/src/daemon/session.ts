@@ -36,7 +36,14 @@ export class WorkspaceSession {
         this.cache.clear();
       });
       this.#directories.set(directory, watcher);
-    } catch {
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // A missing lookup candidate has no directory to watch yet. Track its
+      // nearest existing ancestor and still qualify the lookup on every use.
+      if (directory !== file && (code === 'ENOENT' || code === 'ENOTDIR')) {
+        this.#observe(directory);
+        return;
+      }
       this.#degraded = true;
     }
   }

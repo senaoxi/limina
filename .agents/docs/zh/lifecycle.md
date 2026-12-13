@@ -123,6 +123,18 @@ Native 建图通过有界 Program 取得编译器的完整请求清单。每份�
 
 Vue compiler request 回执属于单个语义 context/generation。面向 Program 的 module/type 回调在 bounded masking 前记录真实 SourceFile 与 redirect 生效选项；support preparation 不能填充这些回执。SourceFile 身份阻止同路径替换文件继承旧回执，context 销毁时释放回执。合格持久化重放只保存可序列化的请求身份与证明，不保存 Host 回调或编译器对象。[缓存回归](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)覆盖同一 SFC 的两个不同合成请求、编辑、adapter 失效及不新建 Program 的恢复。
 
+## 工作区 Daemon
+
+[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和协议定位本机私有端点。显式启用时可以启动缺失的服务。试用阶段，本地自动模式可以连接手动启动的服务，CI 默认独立运行。开放自动启动前要检查端到端配对耗时、尾延迟和 RSS 重启情况。复用分析引擎仍需承担所选 Checker 的成本。[CLI 集成测试](../../../packages/limina/integration/tests/daemon.spec.ts) 区分发送执行指令前后的断线。只有发送前允许回退独立执行。请求标识用于关联响应，不能据此重放有副作用的请求。
+
+[服务端](../../../packages/limina/src/daemon/server.ts) 串行调度已接收的命令，保留任务内部并发。运行时不匹配或回收后 RSS 仍超过 512 MiB 时，服务结束已有请求并退出。空闲十分钟后自动退出。客户端只求值一次配置，MCP 每次调用使用独立 worker。[传输层](../../../packages/limina/src/config/transfer.ts) 保留输入绑定，序列化前后的有效数据版本必须一致。值不透明或传输有损时，命令留在原求值环境中执行。请求不得改写共享工作目录、环境变量和退出码。
+
+[会话](../../../packages/limina/src/daemon/session.ts) 拥有目录监听和预算估算为 128 MiB 的 LRU。事件使相关候选失效并推进代次。[请求内捕获的代次](../../../packages/limina/src/utils/resident-analysis.ts) 阻止迟到的异步操作写回已失效条目。文件事件不触发分析。即使事件丢失，也要按原合同检查当前字节、查找证据、成员关系和发布条件。配置解析、根文件、订阅、Preflight、执行权限与结果都属于当前请求。语义追踪受治理区域约束，域外输入只提供实际消费的证据。
+
+物理索引和本次需要的每个块仍须通过存储层检查。[独立保存的记录](../../../packages/limina/src/core/analysis-cache/resident-block.ts) 不得引用请求持有的分页文件。磁盘记录缺失时，只读分析可以贡献内存候选，无法提供物理版本、写租约或成功结果。强制冷分析仍要读取发布基线。[有限状态模型](../../../verification/formal/models/daemon/DaemonDispatch.model.json) 覆盖执行重放、代次与物理替换。监听期间没有事件不能证明输入仍然有效。
+
+[stdio 适配器](../../../packages/limina/src/mcp/server.ts) 动态加载官方 [MCP SDK](https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/%40modelcontextprotocol%2Fserver%402.5.0)。外置可选 peer 从 2.5.0 开始，开发测试使用 2.5.0（Apache-2.0，Node 20 以上）。普通 CLI 启动无需加载它及其引入的 SDK core、OpenTelemetry API 等依赖。SDK 承担传输、协商和工具校验，避免维护另一套协议实现。[安装包测试](../../../smoke/consumer.spec.ts) 在缺少该 peer 时检查普通命令和安装提示。适配器只接受固定工具，限制问题明细数量。配置、模式和工作区由启动参数绑定。
+
 ## 单次分析内的读取
 
 `limina check` 是一次性命令，不承诺观察执行期间由编辑器、用户或外部进程造成的文件修改、删除、创建或修改后恢复。有界分析可以复用首次读取结果；这既不是冻结文件系统，也不是整次命令的原子快照。既有输入／配置漂移检查、发布前校验与错误传播在检测到变化时仍然生效。Memo 命中不会额外读取、stat 或 hash，以恢复对外部编辑的偶然可见性。

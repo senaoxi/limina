@@ -26,13 +26,18 @@ export function readVerifiedRecords(
   ]);
   const previous = resident.get<SnapshotRecordGroups>(key);
   if (previous) {
-    currentProfile()?.metric(
-      'daemon.restored-blocks',
-      ['invocation'],
-      'calls',
-      1,
-    );
-    return parseStoredSnapshotRecords(structuredClone(previous));
+    const profile = currentProfile();
+    const began = profile && performance.now();
+    profile?.metric('daemon.restored-blocks', ['invocation'], 'calls', 1);
+    const restored = parseStoredSnapshotRecords(structuredClone(previous));
+    if (began !== undefined)
+      profile?.metric(
+        'daemon.memory-restore',
+        ['invocation'],
+        'us',
+        Math.round((performance.now() - began) * 1000),
+      );
+    return restored;
   }
   const rows = parseStoredSnapshotRecords(decodeCheckedBlock(block, bytes));
   const size = inspectShardContainerHeader(bytes).rawByteLength * 8;

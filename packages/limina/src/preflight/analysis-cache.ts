@@ -175,11 +175,20 @@ export class AnalysisCacheController {
     const epoch = this.cache;
     const result = await epoch.configReads.run(() => epoch.epoch.run(analyze));
     this.#assertEpoch(epoch);
+    const observer = currentProfile();
+    const validationStarted = observer && performance.now();
     this.assertConfigurationStable();
     await epoch.epoch.assertStable();
     epoch.inputs.assertStable();
     this.#assertEpoch(epoch);
     this.#analyzed = true;
+    if (validationStarted !== undefined)
+      observer?.metric(
+        'preflight.input-validation',
+        ['invocation'],
+        'us',
+        Math.round((performance.now() - validationStarted) * 1000),
+      );
     if (!this.#canPublish) this.#store.remember(epoch);
     return result;
   }

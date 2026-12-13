@@ -1,0 +1,68 @@
+{
+  "scope": "One client decision, one serialized server invocation, one relevant invalidation and one cooperating external writer.",
+  "sourceMapping": {
+    "packages/limina/src/daemon/client.ts": "async function receive",
+    "packages/limina/src/daemon/server.ts": "async function enqueue",
+    "packages/limina/src/utils/resident-analysis.ts": "class ResidentAnalysis",
+    "packages/limina/src/preflight/analysis-cache-store.ts": "physicalRevision(bytes)",
+    "packages/limina/src/__tests__/resident-analysis.spec.ts": "keeps late continuations",
+    "packages/limina/integration/tests/daemon.spec.ts": "permits fallback only before dispatch",
+    "packages/limina/src/__tests__/analysis-cache-lifecycle.spec.ts": "bounds repeated drift"
+  },
+  "stateVariables": {
+    "phase,attempts": "Client dispatch and number of executions, including a hypothetical replay.",
+    "generation,captured,retained": "Observed invalidation and eligibility to retain a detached candidate.",
+    "disk,baseline,overwritten": "Physical baseline change and wrongful replacement."
+  },
+  "initialState": "Connecting, no execution, empty session and initial physical version.",
+  "actions": {
+    "Fallback": "packages/limina/src/daemon/client.ts::return local()",
+    "Dispatch": "packages/limina/src/daemon/client.ts::kind: 'execute', request",
+    "Begin": "packages/limina/src/daemon/server.ts::session.cache.run(invoke)",
+    "Invalidate": "packages/limina/src/utils/resident-analysis.ts::this.#generation++",
+    "ExternalWrite": "packages/limina/src/preflight/analysis-cache-store.ts::physicalRevision(bytes)",
+    "Commit": "packages/limina/src/preflight/analysis-cache-store.ts::if (!this.#isBaselineCurrent())",
+    "Disconnect": "packages/limina/src/daemon/client.ts::The command was not replayed.",
+    "Reply": "packages/limina/src/daemon/server.ts::kind: 'done'",
+    "Stay": "packages/limina/src/daemon/server.ts::state.active = false"
+  },
+  "assumptions": "The disconnect schedule bounds attempts, regardless of partial effects. Commit projects two independent admission decisions. Disk publication additionally needs current input and writer authority. A watcher notification is an eviction hint. A quiet watcher cannot qualify any input. Model starts at a single request and excludes compiler behavior and uncooperative writers.",
+  "safety": {
+    "TypeOK": "Small finite value domains.",
+    "NoReplay": "No request starts twice.",
+    "CurrentGeneration": "Retention cannot overtake an observed generation change.",
+    "NoStaleReplacement": "A changed physical baseline prevents replacement."
+  },
+  "liveness": "None: no service availability or cancellation latency guarantee.",
+  "fairness": "None; terminal stuttering represents completion.",
+  "profiles": {
+    "governed.cfg": {
+      "breaks": [],
+      "stable": true
+    },
+    "mutation-replay.cfg": {
+      "breaks": ["NoReplay"],
+      "stable": true
+    },
+    "mutation-stale-memory.cfg": {
+      "breaks": ["CurrentGeneration"],
+      "stable": true
+    },
+    "mutation-stale-disk.cfg": {
+      "breaks": ["NoStaleReplacement"],
+      "stable": true
+    }
+  },
+  "bounds": {
+    "maxStates": 1000,
+    "dimensions": "One attempted command, a possible notification and one concurrent replacement.",
+    "pruning": "None."
+  },
+  "counterexamples": "Replay after Begin duplicates execution. Ignoring invalidation retains obsolete facts. Ignoring a physical change supersedes a concurrent publication.",
+  "empiricalVerification": "Run the daemon integration suite against the built CLI, the resident analysis unit tests, and the independent-writer controls in analysis-cache-lifecycle.spec.ts.",
+  "driftReview": {
+    "baseline": "ca3b0cfae59af5c5f2716047e302f761949f27ab",
+    "sourceHash": "f40751d16690e681628ee2863110f5c657b5ec3a6e7a76f9e9ca9b035e1b3642",
+    "modelHash": "9a968861ee051233f5ec28168bb169a124c5ad00030180f42d79400794466f8c"
+  }
+}

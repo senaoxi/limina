@@ -104,7 +104,7 @@ export function endpoint(workspace: string): Endpoint {
     throw new Error(
       'Daemon directory must be private and owned by the current user.',
     );
-  const key = digest(root).slice(0, 24);
+  const key = digest([root, protocol]).slice(0, 24);
   const file = path.join(directory, `${key}.json`);
   return {
     root,

@@ -38,7 +38,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .command('daemon <action>', 'Start, inspect or stop the workspace daemon')
     .option('--json', 'Print machine-readable daemon status')
     .action(async (action, flags) =>
-      (await import('./daemon')).runDaemonAction(action, flags),
+      (await import('../daemon/commands')).runDaemonAction(action, flags),
     );
   cli
     .command(
@@ -50,7 +50,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .option('--verbose', 'Show full graph check issue details')
     .action(async (action: string, flags: GraphFlags) => {
       if (isGraphAction(action) && isDaemonEnabled())
-        return (await import('./daemon')).runDaemonCommand({
+        return (await import('../daemon/commands')).runDaemonCommand({
           name: 'graph',
           action,
           flags,
@@ -62,7 +62,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .option('--verbose', 'Show full proof check issue details')
     .action(async (action: string, flags: ProofFlags) => {
       if (action === 'check' && isDaemonEnabled())
-        return (await import('./daemon')).runDaemonCommand({
+        return (await import('../daemon/commands')).runDaemonCommand({
           name: 'proof',
           action,
           flags,
@@ -78,7 +78,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .option('--scope <glob>', 'Filter source issue details by path scope')
     .action(async (action: string, flags: SourceFlags) => {
       if (action === 'check' && isDaemonEnabled())
-        return (await import('./daemon')).runDaemonCommand({
+        return (await import('../daemon/commands')).runDaemonCommand({
           name: 'source',
           action,
           flags,

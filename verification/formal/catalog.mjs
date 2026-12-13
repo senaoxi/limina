@@ -10,12 +10,13 @@ export const tool = json(path.join(base, 'toolchain.json'));
 export const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export const suites = {
   pilot: ['receipt', 'epoch'],
+  daemon: ['daemon'],
   admission: ['admission'],
   cache: ['cache', 'publication'],
   phase1: ['receipt', 'epoch', 'admission', 'cache', 'publication'],
   'graph-ownership': ['projection', 'ownership'],
 };
-suites.all = [...suites.phase1, ...suites['graph-ownership']];
+suites.all = [...suites.daemon, ...suites.phase1, ...suites['graph-ownership']];
 suites.stable = suites.all;
 const read = (file) => readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
 export function check(ok, message) {

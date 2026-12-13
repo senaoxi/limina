@@ -1,3 +1,4 @@
+import { assertConfigLoaderStartup } from '#config/loader-identity';
 import { resolveExecutionConfigLocation } from '#config/loader-paths';
 import { resolveGovernanceRoot } from '#utils/workspace-root';
 import { realpathSync } from 'node:fs';
@@ -10,6 +11,7 @@ import {
 } from '../check-reporting/snapshot';
 import { queryLatestCheckAttempt } from '../check-reporting/snapshot/check-attempt-query';
 import type { CommandResult, GovernanceCommand } from '../cli/invocation';
+import { parseConfigLoader } from '../cli/parse';
 import type { GlobalFlags } from '../cli/types';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
 
@@ -90,13 +92,16 @@ function response(value: Record<string, unknown>, isError = false) {
     isError,
   };
 }
-async function answer(operation: () => Promise<Record<string, unknown>>) {
+async function answer(
+  operation: () => Promise<Record<string, unknown>>,
+  signal?: AbortSignal,
+) {
   try {
     return response(await operation());
   } catch (error) {
     return response(
       {
-        status: 'error',
+        status: signal?.aborted ? 'cancelled' : 'error',
         message: error instanceof Error ? error.message : String(error),
       },
       true,
@@ -115,6 +120,7 @@ export async function serveMcp(flags: GlobalFlags): Promise<void> {
       { cause: error },
     );
   }
+  assertConfigLoaderStartup(parseConfigLoader(flags.configLoader) ?? 'native');
   const { McpServer } = await import('@modelcontextprotocol/server');
   const { serveStdio } = await import('@modelcontextprotocol/server/stdio');
   const { configPath } = resolveExecutionConfigLocation({
@@ -132,16 +138,20 @@ export async function serveMcp(flags: GlobalFlags): Promise<void> {
     flags: globals,
   };
   const version = createRequire(import.meta.url)('limina/package.json').version;
+  const connection = new AbortController();
+  process.stdin.once('end', () => connection.abort());
   serveStdio(() => {
     const server = new McpServer(
       { name: 'limina', version },
       { capabilities: { tools: {} } },
     );
-    const execute = (command: GovernanceCommand, signal: AbortSignal) =>
-      answer(async () => {
+    const execute = (command: GovernanceCommand, request: AbortSignal) => {
+      const signal = AbortSignal.any([request, connection.signal]);
+      return answer(async () => {
         const result = await runTool(binding, command, signal);
         return { status: result.passed ? 'passed' : 'failed', ...result };
-      });
+      }, signal);
+    };
     server.registerTool(
       'limina_check',
       {

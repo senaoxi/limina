@@ -1,6 +1,7 @@
 {
   "scope": "Qualified adoption of semantic facts, runtime queries and parsed source configs, scoped reads, cooperative publication, failed-write rollback and post-commit reclamation (I09–I11).",
   "sourceMapping": {
+    "packages/limina/src/core/analysis-cache/resident-block.ts": "readVerifiedRecords",
     "packages/limina/src/core/analysis-cache/physical-entry.ts": "physicalEntry",
     "packages/limina/src/core/analysis-cache/package-scopes.ts": "invalidatedPackageConfigs",
     "packages/limina/src/core/analysis-cache/resolution-queries.ts": "class ResolutionQueries",
@@ -11,7 +12,8 @@
     "packages/limina/integration/formal/managed-cache.mjs": "writeStoredAnalysisSnapshot",
     "packages/limina/src/__tests__/analysis-cache-shards.spec.ts": "publishes the index last",
     "packages/limina/src/__tests__/analysis-cache-lifecycle.spec.ts": "reuses an unanalyzed snapshot baseline",
-    "packages/limina/src/__tests__/full-analysis-cache.spec.ts": "recollects %s from the real store",
+    "packages/limina/src/__tests__/full-analysis-cache-declarations.spec.ts": "persists ambient declaration-candidate observations",
+    "packages/limina/src/__tests__/full-analysis-cache-publication.spec.ts": "recollects %s from the real store",
     "packages/limina/src/__tests__/astro-semantic-toolchain.spec.ts": "persists Astro semantic contexts across snapshots",
     ".agents/docs/lifecycle.md": "Execution",
     ".agents/docs/invariants.md": "I09",
@@ -38,7 +40,7 @@
     "packages/limina/src/checker/vue-semantic-identity.ts": "parseVueSourceConfig",
     "packages/limina/src/core/build-graph/locked-semantic-project.ts": "freezeSemanticProject",
     "packages/limina/src/__tests__/source-config-projection.spec.ts": "a fresh compiler AST",
-    "packages/limina/src/__tests__/vue-analysis-cache.spec.ts": "keeps the selected Vue module when a lower-priority declaration sibling appears",
+    "packages/limina/src/__tests__/vue-analysis-cache-invalidation.spec.ts": "keeps the selected Vue module when a lower-priority declaration sibling appears",
     "packages/limina/integration/tests/analysis-observation.spec.ts": "attributes Vue output projection work and cache adoption to the source project",
     "packages/limina/src/core/analysis-cache/bounded-context-validity.ts": "hasValidBoundedContext",
     "packages/limina/src/core/build-graph/prepare.ts": "prepareGraph",
@@ -224,11 +226,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Mutants discard one independent qualification or allow cleanup to delete a committed block. Reuse after a competitor replaces the physical index and a hit based only on an unchanged index are distinct failures. Commit fd099d97 made rollback best effort for paths created by the failed attempt. Physical faults outside the cooperative lease and process crashes are outside the model.",
-  "empiricalVerification": "Run evidence/managed-cache/replay.mjs for scoped reopen and refresh with identical bytes, changed input under identical index bytes, and changed bytes with the same logical revision. Run analysis-cache-lifecycle.spec.ts for independent writer replacement. Run analysis-cache-{lifecycle,shards}, full-analysis-cache, and source-config-projection for current parser observation and fallback behavior. Run astro-semantic-toolchain.spec.ts for qualified disk restoration and rejection after Astro input edits. Run the ambient declaration-candidate case in full-analysis-cache.spec.ts for reuse across runs and invalidation on ambient edits. Run the Vue cases in analysis-observation.spec.ts for fresh-process source parse adoption, separate Vue output observation, and fallback when equal-size, equal-mtime inputs change. Run vue-analysis-cache.spec.ts for independent semantic context qualification after a lower-priority sibling appears, and for newly present preferred candidates that change resolution. Run the selective block read, runtime-only invalidation and expired active versus expired unreachable block cases in core-facts-and-subscriptions.spec.ts. The shard suite exercises rollback after a non-storage failure and a destination ENOSPC, comparing prior index bytes and the retained block set.",
+  "empiricalVerification": "Run evidence/managed-cache/replay.mjs for scoped reopen and refresh with identical bytes, changed input under identical index bytes, and changed bytes with the same logical revision. Run analysis-cache-lifecycle.spec.ts for independent writer replacement. Run analysis-cache-{lifecycle,shards}, full-analysis-cache, and source-config-projection for current parser observation and fallback behavior. Run astro-semantic-toolchain.spec.ts for qualified disk restoration and rejection after Astro input edits. Run the ambient declaration-candidate case in full-analysis-cache-declarations.spec.ts for reuse across runs and invalidation on ambient edits. Run the Vue cases in analysis-observation.spec.ts for fresh-process source parse adoption, separate Vue output observation, and fallback when equal-size, equal-mtime inputs change. Run vue-analysis-cache-invalidation.spec.ts for independent semantic context qualification after a lower-priority sibling appears, and for newly present preferred candidates that change resolution. Run the selective block read, runtime-only invalidation and expired active versus expired unreachable block cases in core-facts-and-subscriptions.spec.ts. The shard suite exercises rollback after a non-storage failure and a destination ENOSPC, comparing prior index bytes and the retained block set.",
   "driftReview": {
-    "baseline": "a1dd98d90fa0b4f3e7b95834f18f9ce3e4c8c2b1",
-    "committedSourceHash": "4309e5b65320feef04b732f022ac0103fab9f9c1e85d9518576e16d12a9e66aa",
-    "sourceHash": "cda5ecc9d682bb95a5ae6858ce4e9c27cce473ad2b6eb9b402e8456268842ab1",
+    "baseline": "ca3b0cfae59af5c5f2716047e302f761949f27ab",
+    "committedSourceHash": "ba2f77820042afa108f641056c63f5a28296e9e5fa7ba244c1241e953e09aee4",
+    "sourceHash": "6af13dcba473af259bf2c81b3ba668d2e31e3a771aaa49c494f4314c5620f777",
     "modelHash": "b60764ebfd1c7dcb236038bc14e1214da1b1164d0647394e69e8bfe8a2367f3b"
   }
 }

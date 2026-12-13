@@ -50,6 +50,63 @@ A command can have two config paths. In `pnpm exec limina --config ./limina.conf
 
 The config file can export an object, a `Promise`, or a function that receives `{ command, mode }`. `command` indicates the current command family, such as `check`, `graph`, `source`, `package`, or `release`; the type remains open for other current command values such as `build` and `migration`.
 
+## Reuse a workspace daemon
+
+For a series of local checks, start a service in the project directory. It exits after ten idle minutes. The first request still pays the cost of loading the analysis engine.
+
+```sh
+pnpm exec limina daemon start
+pnpm exec limina check
+pnpm exec limina graph check
+pnpm exec limina daemon status
+pnpm exec limina daemon status --json
+pnpm exec limina daemon stop
+```
+
+During the opt-in rollout, local commands attach to an existing service by default. Set `LIMINA_DAEMON=true` to start it on the first eligible command, including in CI. Set `LIMINA_DAEMON=false` to run independently. CI and CODEX_CI environments default to independent runs. A terminal is optional. Status reports the physical root, process ID, version, memory, queue, watcher health and cache counters. An entry hit still requires input validation.
+
+The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check` and `proof check`. Each full check evaluates the configuration again, runs the selected Checker and publishes its own result. `check --issues` reads existing records directly. Named pipelines and other commands run independently.
+
+- `check --force` skips memory and disk analysis restoration. `cache: false` disables cross-request analysis reuse. Neither clears Checker state such as `.tsbuildinfo`.
+- The service accepts local connections only. Working directory, runtime, installation or environment changes can require a new process. Configurations with opaque values run in their original process.
+- If a service is unavailable before dispatch, the client can run independently. A disconnect after dispatch fails the request. Inspect the latest attempt and any generated files before deciding whether to retry.
+
+Use `--profile` to separate client startup, configuration, connection and queue time (`daemon.startup`, `daemon.config`, `daemon.connect`, `daemon.queue`). Compare `daemon.memory-restore` with the physical read counters `snapshot.read-bytes.elapsed-sum` and `snapshot.read-block.elapsed-sum`. Input validation is recorded separately as `preflight.input-validation`. Phase timings can overlap. Measure the whole client process for end-to-end latency.
+
+### Connect an MCP client
+
+Install the optional server SDK next to Limina, then start the client in the project directory. For example, use the following server entry in your client's configuration.
+
+```sh
+pnpm add -D @modelcontextprotocol/server@^2.5.0
+```
+
+```json
+{
+  "mcpServers": {
+    "limina": {
+      "command": "pnpm",
+      "args": ["exec", "limina", "mcp"],
+      "env": { "LIMINA_DAEMON": "true" }
+    }
+  }
+}
+```
+
+Use `--config` and `--mode` on the server command to bind a particular configuration and mode. Restart the adapter to change them. Standard output carries only protocol messages. A tool cannot supply shell commands, pipelines, environment overrides or export paths.
+
+| Tool                   | Result and effects                                                                            |
+| ---------------------- | --------------------------------------------------------------------------------------------- |
+| `limina_check`         | Runs the Checker and publishes managed files and issues. Accepts an optional `force` boolean. |
+| `limina_graph_prepare` | Writes managed references and eligible analysis data.                                         |
+| `limina_graph_check`   | Checks the graph and records failures.                                                        |
+| `limina_graph_export`  | Returns graph data for `view` set to `all`, `source` or `artifact`.                           |
+| `limina_source_check`  | Checks source boundaries and updates source issue records.                                    |
+| `limina_proof_check`   | Checks coverage and records failures.                                                         |
+| `limina_issues`        | Reads the latest check or a standalone failure selected by `invocation` UUID.                 |
+
+Read `structuredContent.status` before using the summary. A governance failure returns `failed`. An execution error sets `isError`. Incomplete or unavailable inventories do not establish success. Results include at most 50 issue details. Use the issue count and any returned invocation ID for follow-up queries.
+
 ## Check and inspect issues
 
 ### limina check [pipeline]

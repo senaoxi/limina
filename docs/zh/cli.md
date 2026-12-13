@@ -50,6 +50,63 @@ limina [--config <path>] [--config-loader <loader>] [--mode <mode>] <command>
 
 配置文件可以导出对象、`Promise`，或接收 `{ command, mode }` 的函数。`command` 表示当前命令族，例如 `check`、`graph`、`source`、`package` 或 `release`；它也保留开放字符串类型，以覆盖 `build`、`migration` 等当前命令值。
 
+## 复用工作区 Daemon
+
+连续检查同一个项目时，可以在项目目录中启动常驻服务。空闲十分钟后，服务会自动退出。第一次请求仍要加载分析引擎。
+
+```sh
+pnpm exec limina daemon start
+pnpm exec limina check
+pnpm exec limina graph check
+pnpm exec limina daemon status
+pnpm exec limina daemon status --json
+pnpm exec limina daemon stop
+```
+
+当前版本需要主动启用。本地命令默认连接已启动的服务。设置 `LIMINA_DAEMON=true` 后，第一条符合条件的命令就会启动服务，CI 中也适用。设置 `LIMINA_DAEMON=false` 可独立执行。`CI` 或 `CODEX_CI` 开启时默认独立执行。非交互终端也能使用服务。状态信息包括工作区真实路径、进程号、版本、内存、队列、监听健康度和缓存统计。命中缓存条目后仍要校验输入。
+
+服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check` 和 `proof check`。每次完整检查都会重新求值配置，运行选定的 Checker，并发布本次结果。`check --issues` 直接读取已有记录。命名流水线和其他命令独立执行。
+
+- `check --force` 跳过内存和磁盘分析恢复。`cache: false` 关闭跨请求分析复用。两者都保留 Checker 自己的 `.tsbuildinfo` 等记录。
+- 服务只接受本机连接。工作目录、运行时、安装状态或环境变化时，可能需要重新启动进程。含有无法无损传递的值的配置会在原求值进程中执行。
+- 发送执行指令前连接失败，客户端可以独立执行。发送指令后断线，本次命令会报错。请先检查最近一次执行记录和已生成的文件，再决定是否重试。
+
+用 `--profile` 分别查看客户端启动、配置求值、连接和排队时间（`daemon.startup`、`daemon.config`、`daemon.connect`、`daemon.queue`）。`daemon.memory-restore` 记录内存恢复耗时，`snapshot.read-bytes.elapsed-sum` 和 `snapshot.read-block.elapsed-sum` 记录物理读取耗时，`preflight.input-validation` 记录输入校验耗时。阶段可能重叠，端到端延迟应测量整个客户端进程。
+
+### 连接 MCP 客户端
+
+在安装 Limina 的项目中安装可选的服务端 SDK，并让客户端在项目目录启动。以下是客户端的配置示例。
+
+```sh
+pnpm add -D @modelcontextprotocol/server@^2.5.0
+```
+
+```json
+{
+  "mcpServers": {
+    "limina": {
+      "command": "pnpm",
+      "args": ["exec", "limina", "mcp"],
+      "env": { "LIMINA_DAEMON": "true" }
+    }
+  }
+}
+```
+
+可以在启动命令中加入 `--config` 和 `--mode` 指定配置与模式。切换时需重启适配器。标准输出只传输协议消息。工具参数不能传入 shell 命令、自定义流水线、环境变量或导出路径。
+
+| 工具                   | 返回值与影响                                                      |
+| ---------------------- | ----------------------------------------------------------------- |
+| `limina_check`         | 执行 Checker，发布受管文件和问题记录。可传布尔值 `force`。        |
+| `limina_graph_prepare` | 写入受管引用和具备发布资格的分析数据。                            |
+| `limina_graph_check`   | 检查项目图并记录失败。                                            |
+| `limina_graph_export`  | 返回图数据。`view` 可选 `all`、`source` 或 `artifact`。           |
+| `limina_source_check`  | 检查源码边界并更新源码问题记录。                                  |
+| `limina_proof_check`   | 检查覆盖率并记录失败。                                            |
+| `limina_issues`        | 查询最近一次检查，或用 `invocation` UUID 查询独立命令的失败记录。 |
+
+读取摘要前先看 `structuredContent.status`。治理未通过时返回 `failed`，执行异常时设置 `isError`。不能把未完成或不可用的记录视为检查通过。单次最多返回 50 条问题明细，可结合问题总数和返回的调用标识继续查询。
+
 ## 检查和查询问题
 
 ### `limina check [pipeline]`
