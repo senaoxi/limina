@@ -13,6 +13,7 @@ import {
 } from '../analysis-profile';
 import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
+import type { ImportRecord } from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import {
@@ -335,6 +336,18 @@ export class SvelteSemanticContext {
     );
     cache.set(key, { preparation, reads, sourceText });
     return preparation;
+  }
+
+  runtimeProgram(occurrence: ImportRecord): SvelteBoundedProgram {
+    this.assertActive();
+    const shared = this.#sharedComponentProgram;
+    if (
+      this.#boundedProgram !== undefined ||
+      !shared?.bounded.canReuseNativeRequest(occurrence)
+    )
+      return this.boundedProgram;
+    shared.reads.publish();
+    return shared.bounded;
   }
 
   get boundedProgram(): ReturnType<typeof createBoundedProgram> {

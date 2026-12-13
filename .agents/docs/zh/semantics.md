@@ -193,6 +193,8 @@ Astro/Svelte 模块发现使用现有 bounded Program 与共享 Compiler 请求�
 
 [Svelte context manager](../../../packages/limina/src/core/svelte-semantic/context.ts) 在当前 generation 内为每个规范化组件路径保留最近一次成功的 [TSX 转换](../../../packages/limina/src/core/svelte-semantic/transform.ts)。复用要求源码文本（含脚本语言）、namespace、Svelte 编译器实例、parser 函数、编译器版本和 transformer 函数均相同。只有生成代码和 source map 可以跨项目视图复用。每次新的依赖准备都会创建自己的 TypeScript SourceFile 和 Bounded Program，以当前视图的 paths、包模块格式和虚拟文件解析依赖。
 
+同一 Svelte 上下文内，运行时导入可以使用组件预热 Program 为未重定向的物理根文件记录的编译器请求。模块标识符和源码范围必须匹配已解析的请求。查找命中生成脚本、输入被遮蔽或请求不符合条件时，仍使用单独的运行时 Program。复用时会重新发布该 Program 的读取观测，后续输入漂移仍会导致校验失败。[运行时与覆盖测试](../../../packages/limina/src/__tests__/svelte-semantic.spec.ts)覆盖两条路径。
+
 Svelte adapter 的边界是 source transformation、generated host、严格 source mapping 和该 host 的 module resolution；它不加载完整 `svelte.config` / preprocess pipeline，不能据此承诺所有 svelte-check 配置同构。native `.ts/.js` 仍按 native roots/facts 枚举。生成图中 Astro/Svelte 是完整 leaf typecheck targets，不生成 declaration wrappers 或透明 build solutions。
 
 Toolchain 来源、accepted versions 和 capability checks 以 [checker](../../../packages/limina/src/checker) 中具体 resolver/runtime 与各 framework context 为准。source adapter 接受一个版本范围，只证明代码的 admission 条件；已安装 tuple 的测试只证明该 tuple 的样例。跨 minor、Windows、未安装 optional checker 仍需相应验证。
