@@ -37,6 +37,7 @@
     "bench": "pnpm --filter limina run bench",
     "bench:analysis-profile": "node --import tsx packages/limina/bench/analysis-profile/run.ts",
     "bench:astro": "node --import tsx packages/limina/bench/astro/run.ts",
+    "bench:paired": "node --import tsx packages/limina/bench/run-paired.ts",
     "bench:pnpm": "node --import tsx packages/limina/bench/pnpm/run.ts",
     "bench:typescript": "node --import tsx packages/limina/bench/typescript/run.ts",
     "bench:vue-incremental": "node --import tsx packages/limina/bench/vue-incremental/run.ts",

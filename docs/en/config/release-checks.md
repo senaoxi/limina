@@ -1,21 +1,21 @@
-# Release Checks
+# Check files and dependencies before release
 
-Before publishing a package, use `limina release check` to check its configured output. Limina creates an npm tarball, checks the release contents, and compares workspace publish dependencies with the registry. This command runs separately from `package check`; it does not build or publish the package. The following assumes the project has its own `pnpm build` script:
+Suppose you're about to publish `@acme/core`. Your tests use a recent change in the local `@acme/utils` package, but users may still get the older published version. `limina release check` can expose that gap. It also checks the packed files for a missing license, local dependency paths, and source maps.
+
+Register the publish directory in [`package.entries`](./package-checks.md#entries), make pnpm available, and build both the package and the workspace dependencies you want to compare. This example assumes `pnpm build` at the workspace root builds them. The check packs and inspects files without building them, running `package check`, or publishing a version.
 
 ```sh
 pnpm build
 pnpm exec limina release check --package @acme/core
 ```
 
-Configure the corresponding output in [`package.entries`](./package-checks.md#entries) first. Packing uses `pnpm pack --ignore-scripts`, so pnpm must be available. Workspace dependency baseline comparisons also require access to the selected registry.
+Limina first reads `package.json` in the output directory. An invalid manifest or `private: true` can stop this entry before packing. Packing uses `pnpm pack --ignore-scripts`, so generate files and copy licenses ahead of time. Built-in checks run by default. You can also enable `npmPackageJsonLint` below.
 
-Built-in release checks are part of the command and do not depend on enabling an optional analyzer. An early failure, such as an invalid or private output manifest, can stop that entry before packing and later checks. The optional `release.npmPackageJsonLint` integration additionally lints the packed `package.json` with `npm-package-json-lint`.
+::: tip Selecting entries
+Without `--package`, `limina release check` resolves cwd through the validated activated-package index and requires its owner's name to match configured entries. Nearby unactivated manifests cannot select entries. Pass one or more `--package <name>` values to skip cwd matching and select all entries with each name.
+:::
 
-For workspace publish dependencies, Limina compares local packed content with an npm dist-tag baseline (`release.contentHash.baselineTag`, default `latest`). It reports `changed`, `local-only`, and `remote-only` files. Differences that are not ignored fail the release check. Equal content after configured ignores produces no content-difference finding for that comparison; other release checks still apply.
-
-Workspace traversal starts only when the output manifest name matches a named activated source package. It reads that source manifest's `workspace:` dependencies in `dependencies`, `optionalDependencies`, and `peerDependencies`, and rejects `link:` entries. An ordinary semver dependency is not traversed solely because a local package has that name. Without a matching source package, release-file and manifest checks still run, but workspace dependency traversal is absent. For each workspace dependency, Limina uses the first configured output entry whose `name` equals **that dependency package's name**. If no entry exists, it uses `dist` under the dependency's source package directory. It does not compare every same-name output for that dependency.
-
-Before unpacking or comparing a registry baseline tarball, Limina verifies it against `dist.integrity`. If that field is absent, Limina verifies the SHA-1 `dist.shasum` fallback. Missing, malformed, or mismatched integrity metadata fails `release check`; this verification cannot be skipped.
+## Check the archive first
 
 ::: warning Release file requirements
 Release checks reject private outputs (`private: true`), missing `README.md` or `LICENSE.md`, source map files (`.map`), `JavaScript sourceMappingURL` directives, and publish dependency ranges that do not cover local workspace versions.
@@ -29,28 +29,47 @@ The source map directive check uses JavaScript parser context to inspect actual 
 Release checks reject `workspace:`, `link:`, `file:`, and `catalog:` leaks from all dependency sections in both output and packed manifests.
 :::
 
-::: tip Selecting entries
-Without `--package`, `limina release check` resolves cwd through the validated activated-package index and requires its owner's name to match configured entries. Nearby unactivated manifests cannot select entries. Pass one or more `--package <name>` values to skip cwd matching and select all entries with each name.
+## Which dependencies are compared with published versions?
+
+Follow the example of `core` using `utils` through three steps.
+
+1. **Find the source package.** The output manifest's `name` must match an active source package, here `@acme/core`. Without a match, file and manifest checks still run, but workspace dependency comparisons are skipped.
+2. **Read the source dependencies.** Suppose the source manifest of `core` lists `"@acme/utils": "workspace:*"` under `dependencies`. This tells Limina to follow `utils`. The same applies to `optionalDependencies` and `peerDependencies`. An ordinary version range alone does not trigger traversal when a local package happens to share the name. A `link:` entry fails. Keep the two manifests distinct. The publishable output must already use ranges that consumers can install.
+3. **Compare the dependency's packed files.** Limina takes the first output entry named `@acme/utils`, falling back to `dist` under that dependency's package. It compares this with `utils` at the `latest` registry tag. Change the tag with `release.contentHash.baselineTag`. This step needs registry access. Selecting `core` alone does not trigger a comparison with the published contents of `core` itself.
+
+In the report, `changed` means the same file has different contents. `local-only` and `remote-only` identify files found on just one side. Unignored differences fail the check. Look for a dependency change waiting to be released or a file left out during packing.
+
+Before unpacking or comparing a registry baseline tarball, Limina verifies it against `dist.integrity`. If that field is absent, Limina verifies the SHA-1 `dist.shasum` fallback. Missing, malformed, or mismatched integrity metadata fails `release check`; this verification cannot be skipped.
+
+## contentHash.baselineTag
+
+- **Type:** `string | ((args: { importerName: string; dependencyName: string }) => string)`
+- **Default:** `'latest'`
+
+`contentHash.baselineTag` is the `npm dist-tag` used as the online baseline when comparing dependency package output. Pass a function to choose a different baseline per importer/dependency pair.
+
+If `core` and `preview` both depend on `utils`, you may want `latest` for `core` and `next` for `preview`. Limina calls the function for each pair and evaluates ignore rules separately, even after visiting `utils`. The function must return a non-empty string synchronously.
+
+## contentHash.builtinIgnore
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+By default `contentHash.builtinIgnore` is `false`, so no built-in files are ignored. When enabled, the built-in set contains exact root names `README`, `README.md`, `CHANGELOG.md`, `HISTORY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and `SECURITY.md`, plus paths below `docs/` and `examples/`. Other spellings or locations are not added automatically.
+
+Set `builtinIgnore: true` to use that built-in ignore set only as a fallback when `release.contentHash.ignore` is omitted or an ignore function returns `undefined`.
+
+## contentHash.ignore
+
+- **Type:** `string[] | ((args: { importerName: string; dependencyName: string }) => string[] | undefined)`
+
+`contentHash.ignore` can be a package-relative `glob` array such as `client/**` or `dist/*.wasm`, or a function that receives the importer and dependency package names and returns a `glob` array.
+
+Ignored reports are grouped by the matching rule and show counts for `changed`, `local-only`, and `remote-only`.
+
+::: info `[]` vs `undefined`
+For the function form, returning `[]` ignores nothing for that dependency, while returning `undefined` falls back to the built-in ignore set when `builtinIgnore: true`.
 :::
-
-## Registry authority and response limits
-
-Release registry requests must belong to the current effective registry authority; the default authority is the official npm registry (`https://registry.npmjs.org/`). Enterprise and mirror registries are supported when their metadata and tarballs use the same HTTPS origin.
-
-Limina snapshots registry configuration once per release invocation, using the command's effective working directory to locate the npm project or workspace `.npmrc`. It does not read configuration from the output directory being compared. For each key, environment variables take precedence over project, user, then global npmrc files. Both uppercase and lowercase npm configuration environment variables are recognized; lowercase wins when both spellings exist. `NPM_CONFIG_USERCONFIG` and `NPM_CONFIG_GLOBALCONFIG` select the corresponding files. npm's `ini` parser handles npmrc quoting and comments, and registry settings support `${ENV_VAR}` substitution. Missing substitution variables, unreadable configuration, missing explicitly selected config files, and invalid selected registry URLs fail the check.
-
-After merging keys, a dependency's `@scope:registry` takes precedence over the general `registry` key. A general `NPM_CONFIG_REGISTRY` therefore does not replace a distinct scoped registry setting. If neither key exists, Limina uses the official npm default. Registry path prefixes are preserved, for example `https://packages.example.com/npm/team/`.
-
-```ini
-registry=https://packages.example.com/npm/default/
-@team:registry=https://packages.example.com/npm/team/
-```
-
-Registry and tarball URLs must be absolute HTTPS URLs without credentials, query strings, or fragments. Tarballs must have the same origin (scheme, host, and effective port) as the selected registry. Explicitly configured internal HTTPS registries are trusted authorities. Both metadata and tarball requests reject every redirect, including same-origin redirects. Cross-origin CDN tarballs, signed query URLs, and HTTP registries are outside the supported boundary. This registry selection support does not add npmrc authentication, custom CA, or proxy configuration support.
-
-Metadata responses are limited to **16 MiB** and tarball responses to **128 MiB**. Limina checks `Content-Length` when valid, counts the actual response stream bytes after HTTP content decoding, and cancels oversized responses before parsing or integrity checking. Limits also apply to chunked and HTTP-compressed responses; responses exactly at the limit remain accepted. Timeouts and tarball integrity verification remain in effect. `LIMINA_RELEASE_REGISTRY` reports invalid authority, disallowed tarball URL, and oversized metadata/tarball reasons, with the byte limit and observed byte count when available.
-
-These caps bound downloaded response bodies, not the expanded contents of a tar archive or total process memory. A tarball inside the download limit can still have a large decompressed archive.
 
 ## npmPackageJsonLint
 
@@ -85,32 +104,21 @@ pnpm add -D -w npm-package-json-lint@^9.1.0
 
 If the integration is enabled but the package is not installed, `release check` fails with an installation hint. Omit the field or set it to `false` when the workspace does not want this integration. Limina reads rule overrides directly from this field and does not search for a separate `npm-package-json-lint` config file.
 
-## contentHash.baselineTag
+## Registry authority and response limits
 
-- **Type:** `string | ((args: { importerName: string; dependencyName: string }) => string)`
-- **Default:** `'latest'`
+Release registry requests must belong to the current effective registry authority; the default authority is the official npm registry (`https://registry.npmjs.org/`). Enterprise and mirror registries are supported when their metadata and tarballs use the same HTTPS origin.
 
-`contentHash.baselineTag` is the `npm dist-tag` used as the online baseline when comparing dependency package output. Pass a function to choose a different baseline per importer/dependency pair.
+Limina snapshots registry configuration once per release invocation, using the command's effective working directory to locate the npm project or workspace `.npmrc`. It does not read configuration from the output directory being compared. For each key, environment variables take precedence over project, user, then global npmrc files. Both uppercase and lowercase npm configuration environment variables are recognized; lowercase wins when both spellings exist. `NPM_CONFIG_USERCONFIG` and `NPM_CONFIG_GLOBALCONFIG` select the corresponding files. npm's `ini` parser handles npmrc quoting and comments, and registry settings support `${ENV_VAR}` substitution. Missing substitution variables, unreadable configuration, missing explicitly selected config files, and invalid selected registry URLs fail the check.
 
-Each importer → dependency edge evaluates its baseline and ignore policy independently, including shared dependencies reached through different importers. Package-level visited state limits recursion but does not reuse the first importer's policy for later edges. The baseline must resolve synchronously to a non-empty string; invalid callback results are reported as failures. Registry metadata is cached by registry base URL and package name within one selected entry's consistency state; this does not share policy decisions across edges or establish a persistent cache.
+After merging keys, a dependency's `@scope:registry` takes precedence over the general `registry` key. A general `NPM_CONFIG_REGISTRY` therefore does not replace a distinct scoped registry setting. If neither key exists, Limina uses the official npm default. Registry path prefixes are preserved, for example `https://packages.example.com/npm/team/`.
 
-## contentHash.builtinIgnore
+```ini
+registry=https://packages.example.com/npm/default/
+@team:registry=https://packages.example.com/npm/team/
+```
 
-- **Type:** `boolean`
-- **Default:** `false`
+Registry and tarball URLs must be absolute HTTPS URLs without credentials, query strings, or fragments. Tarballs must have the same origin (scheme, host, and effective port) as the selected registry. Explicitly configured internal HTTPS registries are trusted authorities. Both metadata and tarball requests reject every redirect, including same-origin redirects. Cross-origin CDN tarballs, signed query URLs, and HTTP registries are outside the supported boundary. This registry selection support does not add npmrc authentication, custom CA, or proxy configuration support.
 
-By default `contentHash.builtinIgnore` is `false`, so no built-in files are ignored. When enabled, the built-in set contains exact root names `README`, `README.md`, `CHANGELOG.md`, `HISTORY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and `SECURITY.md`, plus paths below `docs/` and `examples/`. Other spellings or locations are not added automatically.
+Metadata responses are limited to **16 MiB** and tarball responses to **128 MiB**. Limina checks `Content-Length` when valid, counts the actual response stream bytes after HTTP content decoding, and cancels oversized responses before parsing or integrity checking. Limits also apply to chunked and HTTP-compressed responses; responses exactly at the limit remain accepted. Timeouts and tarball integrity verification remain in effect. `LIMINA_RELEASE_REGISTRY` reports invalid authority, disallowed tarball URL, and oversized metadata/tarball reasons, with the byte limit and observed byte count when available.
 
-Set `builtinIgnore: true` to use that built-in ignore set only as a fallback when `release.contentHash.ignore` is omitted or an ignore function returns `undefined`.
-
-## contentHash.ignore
-
-- **Type:** `string[] | ((args: { importerName: string; dependencyName: string }) => string[] | undefined)`
-
-`contentHash.ignore` can be a package-relative `glob` array such as `client/**` or `dist/*.wasm`, or a function that receives the importer and dependency package names and returns a `glob` array.
-
-Ignored reports are grouped by the matching rule and show counts for `changed`, `local-only`, and `remote-only`.
-
-::: info `[]` vs `undefined`
-For the function form, returning `[]` ignores nothing for that dependency, while returning `undefined` falls back to the built-in ignore set when `builtinIgnore: true`.
-:::
+These caps bound downloaded response bodies, not the expanded contents of a tar archive or total process memory. A tarball inside the download limit can still have a large decompressed archive.

@@ -31,45 +31,48 @@ export function resetCheckerHostDegradationNotice(): void {
 }
 
 type HostResult = Extract<CheckerHostResponse, { type: 'result' }>;
-type HostPhase = 'awaiting-ready' | 'dispatched' | 'settling' | 'settled';
+type HostPhase =
+  | 'awaiting-ready'
+  | 'ready'
+  | 'dispatched'
+  | 'settling'
+  | 'settled';
+
+export interface CheckerHostOptions {
+  onChild?: (child: ChildProcess) => void;
+  onProtocolMessage?: (message: unknown) => void;
+  signal?: AbortSignal;
+  startedAt: number;
+}
 
 /**
 One already-owned process group, with no retry after a launch attempt.
 */
 export class CheckerProcessHost {
-  readonly #child: ChildProcess;
-  readonly #onChild?: (child: ChildProcess) => void;
-  readonly #releaseOwnership: () => void;
-  readonly #onProtocolMessage: ((message: unknown) => void) | undefined;
-  #cancel: (() => void) | undefined;
-  #completion: Promise<CheckerHostSpawnMeasurement> | undefined;
+  readonly #controller = new AbortController();
+  readonly #completion: Promise<CheckerHostSpawnMeasurement>;
+  readonly #requested = Promise.withResolvers<void>();
+  #request?: {
+    spec: CheckerHostSpawnSpec;
+    onDegraded?: CheckerHostDegradationListener;
+  };
+  #dispatch?: () => void;
 
-  constructor(
-    child: ChildProcess,
-    onProtocolMessage?: (message: unknown) => void,
-    onChild?: (child: ChildProcess) => void,
-  ) {
-    this.#child = child;
-    this.#releaseOwnership = ownChildProcessTree(child);
-    this.#onProtocolMessage = onProtocolMessage;
-    this.#onChild = onChild;
-    onChild?.(child);
+  constructor(child: ChildProcess, options: CheckerHostOptions) {
+    this.#completion = this.#run(child, options);
   }
 
   #run(
-    spec: CheckerHostSpawnSpec,
-    onDegraded: CheckerHostDegradationListener | undefined,
-    externalSignal: AbortSignal | undefined,
-    startedAt: number,
+    child: ChildProcess,
+    options: CheckerHostOptions,
   ): Promise<CheckerHostSpawnMeasurement> {
-    const child = this.#child;
-    const controller = new AbortController();
+    const releaseOwnership = ownChildProcessTree(child);
+    options.onChild?.(child);
     const signal =
-      externalSignal === undefined
-        ? controller.signal
-        : AbortSignal.any([externalSignal, controller.signal]);
+      options.signal === undefined
+        ? this.#controller.signal
+        : AbortSignal.any([options.signal, this.#controller.signal]);
     let phase: HostPhase = 'awaiting-ready';
-    let hasDispatched = false;
     let result: HostResult | undefined;
     let cancelled: CheckerHostSpawnMeasurement | undefined;
     let timer: NodeJS.Timeout;
@@ -78,14 +81,25 @@ export class CheckerProcessHost {
     return new Promise((resolve) => {
       const finish = async (error?: Error): Promise<void> => {
         if (phase === 'settling' || phase === 'settled') return;
+        const hasDispatched = phase === 'dispatched';
         phase = 'settling';
         clearTimeout(timer);
+        // An unused supervisor has no command to shut down gracefully.
+        if (
+          this.#request === undefined &&
+          signal.aborted &&
+          child.pid !== undefined
+        )
+          child.kill('SIGKILL');
         terminateChildProcessTree(child);
         const cleanupError = await waitForChildProcessTreeTermination(child);
         if (cleanupError === undefined) await closed;
-        this.#releaseOwnership();
+        releaseOwnership();
+        // A supervisor can fail before authorization. Only a real request can
+        // authorize a warning or direct fallback. Disposal wakes this wait too.
+        if (this.#request === undefined) await this.#requested.promise;
         let measurement: CheckerHostSpawnMeasurement;
-        if (signal?.aborted)
+        if (signal.aborted)
           cancelled ??= createCancelledCheckerMeasurement(signal);
         if (cleanupError !== undefined) {
           measurement = { status: 1, error: cleanupError, durationMs: 0 };
@@ -96,16 +110,16 @@ export class CheckerProcessHost {
               commandDurationMs: result.commandDurationMs,
             }),
           };
-        } else if (!hasDispatched) {
-          notifyCheckerHostDegraded(
-            `${error?.message ?? 'checker supervisor unavailable'} — executing directly before dispatch`,
-            onDegraded,
-          );
-          // Cleanup can yield. Cancellation must be checked again by the direct owner.
+        } else if (!hasDispatched && this.#request !== undefined) {
           try {
-            measurement = await spawnAndMeasure(spec, {
+            notifyCheckerHostDegraded(
+              `${error?.message ?? 'checker supervisor unavailable'} — executing directly before dispatch`,
+              this.#request.onDegraded,
+            );
+            // Cleanup can yield. Cancellation must be checked again by the direct owner.
+            measurement = await spawnAndMeasure(this.#request.spec, {
               signal,
-              onChild: this.#onChild,
+              onChild: options.onChild,
             });
           } catch (error) {
             measurement = {
@@ -134,43 +148,46 @@ export class CheckerProcessHost {
             }),
           };
         }
-        signal?.removeEventListener('abort', handleAbort);
-        this.#cancel = undefined;
+        signal.removeEventListener('abort', handleAbort);
+        this.#dispatch = undefined;
         phase = 'settled';
-        resolve({ ...measurement, durationMs: performance.now() - startedAt });
+        resolve({
+          ...measurement,
+          durationMs: performance.now() - options.startedAt,
+        });
       };
       const fail = (reason: string): void => {
         finish(new Error(reason));
       };
       const handleAbort = (): void => {
-        cancelled ??= createCancelledCheckerMeasurement(signal!);
+        cancelled ??= createCancelledCheckerMeasurement(signal);
+        this.#requested.resolve();
         finish();
       };
-      this.#cancel = () => {
-        controller.abort(new Error('Checker supervisor disposed.'));
+      this.#dispatch = () => {
+        if (phase !== 'ready' || this.#request === undefined) return;
+        // Even a thrown send can follow partial transport delivery. Never replay.
+        phase = 'dispatched';
+        try {
+          child.send({ ...this.#request.spec, type: 'spawn' }, (error) => {
+            if (error !== null)
+              fail(
+                `Checker supervisor launch transport failed: ${error.message}`,
+              );
+          });
+        } catch (error) {
+          fail(`Checker supervisor launch transport failed: ${String(error)}`);
+        }
       };
       child.on('message', (message: unknown) => {
-        this.#onProtocolMessage?.(message);
+        options.onProtocolMessage?.(message);
         if (phase === 'settling' || phase === 'settled') return;
         if (!isCheckerHostResponse(message)) {
           fail('Checker supervisor sent an invalid protocol message.');
         } else if (phase === 'awaiting-ready' && message.type === 'ready') {
           clearTimeout(timer);
-          phase = 'dispatched';
-          // Even a thrown send can follow partial transport delivery. Never replay.
-          hasDispatched = true;
-          try {
-            child.send({ ...spec, type: 'spawn' }, (error) => {
-              if (error !== null)
-                fail(
-                  `Checker supervisor launch transport failed: ${error.message}`,
-                );
-            });
-          } catch (error) {
-            fail(
-              `Checker supervisor launch transport failed: ${String(error)}`,
-            );
-          }
+          phase = 'ready';
+          this.#dispatch?.();
         } else if (
           phase === 'dispatched' &&
           result === undefined &&
@@ -202,24 +219,24 @@ export class CheckerProcessHost {
         () => fail('Checker supervisor did not become ready.'),
         10_000,
       );
-      signal?.addEventListener('abort', handleAbort, { once: true });
-      if (signal?.aborted) handleAbort();
+      signal.addEventListener('abort', handleAbort, { once: true });
+      if (signal.aborted) handleAbort();
     });
   }
   async dispose(): Promise<void> {
-    this.#cancel?.();
+    this.#controller.abort(new Error('Checker supervisor disposed.'));
     await this.#completion;
   }
 
   spawnMeasured(
     spec: CheckerHostSpawnSpec,
     onDegraded: CheckerHostDegradationListener | undefined,
-    signal?: AbortSignal,
-    startedAt: number = performance.now(),
   ): Promise<CheckerHostSpawnMeasurement> {
-    if (this.#completion !== undefined)
+    if (this.#request !== undefined)
       throw new Error('Checker supervisor already has a request.');
-    this.#completion = this.#run(spec, onDegraded, signal, startedAt);
+    this.#request = { spec, onDegraded };
+    this.#requested.resolve();
+    this.#dispatch?.();
     return this.#completion;
   }
 }

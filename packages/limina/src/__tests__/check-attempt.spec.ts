@@ -17,10 +17,14 @@ import {
   failCheckAttemptPersistence,
   getCheckAttemptPaths,
   publishCheckAttempt,
+  type PublishedCheckAttempt,
 } from '../check-reporting/snapshot/check-attempt-io';
 import { queryLatestCheckAttempt } from '../check-reporting/snapshot/check-attempt-query';
 import { cleanupAttemptRetention } from '../check-reporting/snapshot/check-attempt-retention';
-import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import {
+  createLiminaArtifactNamespace,
+  type LiminaArtifactNamespace,
+} from '../domain/artifacts/namespace';
 
 vi.mock(
   '../check-reporting/snapshot/check-attempt-retention',
@@ -50,6 +54,34 @@ async function withTemporaryRoot(
   }
 }
 
+function namespaceFor(rootDirectory: string) {
+  return createLiminaArtifactNamespace({
+    generation: 0,
+    rootDir: rootDirectory,
+  });
+}
+
+function startAttempt(
+  namespace: LiminaArtifactNamespace,
+  command = 'limina check',
+) {
+  return publishCheckAttempt({ command, namespace });
+}
+
+function completeAttempt(
+  namespace: LiminaArtifactNamespace,
+  attempt: PublishedCheckAttempt,
+  snapshot: CheckIssueSnapshot,
+) {
+  return completeCheckAttempt({
+    attempt,
+    namespace,
+    snapshot,
+    sourceSnapshotPersisted: false,
+    writeSnapshot: writeCheckIssueSnapshotOnly,
+  });
+}
+
 function createSnapshot(label: string): CheckIssueSnapshot {
   return {
     command: `limina check ${label}`,
@@ -68,14 +100,8 @@ async function writeJson(filePath: string, value: unknown): Promise<void> {
 describe('check attempt freshness', () => {
   it('publishes only metadata and reports a started attempt as running', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
-      const attempt = await publishCheckAttempt({
-        command: 'limina check',
-        namespace,
-      });
+      const namespace = namespaceFor(rootDirectory);
+      const attempt = await startAttempt(namespace);
 
       await expect(
         queryLatestCheckAttempt(rootDirectory),
@@ -99,10 +125,7 @@ describe('check attempt freshness', () => {
 
   it('fails closed for corrupt latest-attempt metadata and refuses a new sequence', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
+      const namespace = namespaceFor(rootDirectory);
       const paths = getCheckAttemptPaths(rootDirectory);
       await mkdir(paths.checkDir, { recursive: true });
       await writeFile(paths.latestAttempt, '{broken\n');
@@ -113,29 +136,17 @@ describe('check attempt freshness', () => {
         snapshot: null,
         state: 'latest-attempt-corrupt',
       });
-      await expect(
-        publishCheckAttempt({ command: 'limina check', namespace }),
-      ).rejects.toThrow('cannot be allocated safely');
+      await expect(startAttempt(namespace)).rejects.toThrow(
+        'cannot be allocated safely',
+      );
     });
   });
 
   it('fails closed when latest-attempt is missing but completed metadata exists', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
-      const attempt = await publishCheckAttempt({
-        command: 'limina check',
-        namespace,
-      });
-      await completeCheckAttempt({
-        attempt,
-        namespace,
-        snapshot: createSnapshot('completed'),
-        sourceSnapshotPersisted: false,
-        writeSnapshot: writeCheckIssueSnapshotOnly,
-      });
+      const namespace = namespaceFor(rootDirectory);
+      const attempt = await startAttempt(namespace);
+      await completeAttempt(namespace, attempt, createSnapshot('completed'));
       await rm(getCheckAttemptPaths(rootDirectory).latestAttempt);
 
       await expect(
@@ -149,22 +160,10 @@ describe('check attempt freshness', () => {
 
   it('fails closed on a torn completed pair and a higher sequence repairs it', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
-      const first = await publishCheckAttempt({
-        command: 'limina check first',
-        namespace,
-      });
+      const namespace = namespaceFor(rootDirectory);
+      const first = await startAttempt(namespace, 'limina check first');
       const firstSnapshot = createSnapshot('first');
-      await completeCheckAttempt({
-        attempt: first,
-        namespace,
-        snapshot: firstSnapshot,
-        sourceSnapshotPersisted: false,
-        writeSnapshot: writeCheckIssueSnapshotOnly,
-      });
+      await completeAttempt(namespace, first, firstSnapshot);
       await expect(
         queryLatestCheckAttempt(rootDirectory),
       ).resolves.toMatchObject({
@@ -184,18 +183,9 @@ describe('check attempt freshness', () => {
         state: 'completed-inconsistent',
       });
 
-      const second = await publishCheckAttempt({
-        command: 'limina check second',
-        namespace,
-      });
+      const second = await startAttempt(namespace, 'limina check second');
       const secondSnapshot = createSnapshot('second');
-      await completeCheckAttempt({
-        attempt: second,
-        namespace,
-        snapshot: secondSnapshot,
-        sourceSnapshotPersisted: false,
-        writeSnapshot: writeCheckIssueSnapshotOnly,
-      });
+      await completeAttempt(namespace, second, secondSnapshot);
       await expect(
         queryLatestCheckAttempt(rootDirectory),
       ).resolves.toMatchObject({
@@ -207,22 +197,10 @@ describe('check attempt freshness', () => {
 
   it('names the supported schema when a coherent completed snapshot has an old version', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
-      const attempt = await publishCheckAttempt({
-        command: 'limina check',
-        namespace,
-      });
+      const namespace = namespaceFor(rootDirectory);
+      const attempt = await startAttempt(namespace);
       const snapshot = createSnapshot('version');
-      await completeCheckAttempt({
-        attempt,
-        namespace,
-        snapshot,
-        sourceSnapshotPersisted: false,
-        writeSnapshot: writeCheckIssueSnapshotOnly,
-      });
+      await completeAttempt(namespace, attempt, snapshot);
       const paths = getCheckAttemptPaths(rootDirectory);
       const pointer = JSON.parse(
         await readFile(paths.latestCompleted, 'utf8'),
@@ -245,19 +223,10 @@ describe('check attempt freshness', () => {
           `not a valid v${CHECK_ISSUE_SNAPSHOT_VERSION} snapshot`,
         ),
       });
-      const next = await publishCheckAttempt({
-        command: 'limina check fresh',
-        namespace,
-      });
+      const next = await startAttempt(namespace, 'limina check fresh');
       expect(next.latest.sequence).toBeGreaterThan(attempt.latest.sequence);
       const current = createSnapshot('fresh');
-      await completeCheckAttempt({
-        attempt: next,
-        namespace,
-        snapshot: current,
-        sourceSnapshotPersisted: false,
-        writeSnapshot: writeCheckIssueSnapshotOnly,
-      });
+      await completeAttempt(namespace, next, current);
       await expect(
         queryLatestCheckAttempt(rootDirectory),
       ).resolves.toMatchObject({ state: 'completed', snapshot: current });
@@ -266,26 +235,11 @@ describe('check attempt freshness', () => {
 
   it('does not let a superseded completion replace the latest inventory', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
-      const first = await publishCheckAttempt({
-        command: 'limina check first',
-        namespace,
-      });
-      const second = await publishCheckAttempt({
-        command: 'limina check second',
-        namespace,
-      });
+      const namespace = namespaceFor(rootDirectory);
+      const first = await startAttempt(namespace, 'limina check first');
+      const second = await startAttempt(namespace, 'limina check second');
       const secondSnapshot = createSnapshot('second');
-      await completeCheckAttempt({
-        attempt: second,
-        namespace,
-        snapshot: secondSnapshot,
-        sourceSnapshotPersisted: false,
-        writeSnapshot: writeCheckIssueSnapshotOnly,
-      });
+      await completeAttempt(namespace, second, secondSnapshot);
       const oldWriter = vi.fn(writeCheckIssueSnapshotOnly);
       await completeCheckAttempt({
         attempt: first,
@@ -323,14 +277,11 @@ describe('check attempt freshness', () => {
 
   it('records persistence and infrastructure failures without exposing old issues', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
-      const persistenceAttempt = await publishCheckAttempt({
-        command: 'limina check persistence',
+      const namespace = namespaceFor(rootDirectory);
+      const persistenceAttempt = await startAttempt(
         namespace,
-      });
+        'limina check persistence',
+      );
       await expect(
         completeCheckAttempt({
           attempt: persistenceAttempt,
@@ -349,10 +300,10 @@ describe('check attempt freshness', () => {
         state: 'persistence-failed',
       });
 
-      const abortedAttempt = await publishCheckAttempt({
-        command: 'limina check aborted',
+      const abortedAttempt = await startAttempt(
         namespace,
-      });
+        'limina check aborted',
+      );
       await abortCheckAttempt({
         attempt: abortedAttempt,
         error: new Error('scheduler failed'),
@@ -369,14 +320,8 @@ describe('check attempt freshness', () => {
 
   it('keeps cleanup failure secondary to a successfully published inventory', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
-      const attempt = await publishCheckAttempt({
-        command: 'limina check',
-        namespace,
-      });
+      const namespace = namespaceFor(rootDirectory);
+      const attempt = await startAttempt(namespace);
       const warn = vi.fn();
       vi.mocked(cleanupAttemptRetention).mockRejectedValueOnce(
         new Error('cleanup unavailable'),
@@ -405,10 +350,7 @@ describe('check attempt freshness', () => {
 
   it('retains pointers, newest, recent, live, and unknown attempts while collecting old terminal and dead attempts', async () => {
     await withTemporaryRoot(async (rootDirectory) => {
-      const namespace = createLiminaArtifactNamespace({
-        generation: 0,
-        rootDir: rootDirectory,
-      });
+      const namespace = namespaceFor(rootDirectory);
       const paths = getCheckAttemptPaths(rootDirectory);
       const oldStartedAt = new Date(
         Date.now() - 31 * 24 * 60 * 60 * 1000,
@@ -487,14 +429,8 @@ describe('check attempt freshness', () => {
     'reports unavailable freshness explicitly in %s CLI output and exits one',
     async (format) => {
       await withTemporaryRoot(async (rootDirectory) => {
-        const namespace = createLiminaArtifactNamespace({
-          generation: 0,
-          rootDir: rootDirectory,
-        });
-        const attempt = await publishCheckAttempt({
-          command: 'limina check',
-          namespace,
-        });
+        const namespace = namespaceFor(rootDirectory);
+        const attempt = await startAttempt(namespace);
         await abortCheckAttempt({
           attempt,
           error: new Error('scheduler failed'),
@@ -569,19 +505,13 @@ describe('check attempt freshness', () => {
     'fails filter help closed for a $state latest attempt',
     async ({ expectedMessage, state }) => {
       await withTemporaryRoot(async (rootDirectory) => {
-        const namespace = createLiminaArtifactNamespace({
-          generation: 0,
-          rootDir: rootDirectory,
-        });
+        const namespace = namespaceFor(rootDirectory);
         const paths = getCheckAttemptPaths(rootDirectory);
         if (state === 'latest-attempt-corrupt') {
           await mkdir(path.dirname(paths.latestAttempt), { recursive: true });
           await writeFile(paths.latestAttempt, '{broken\n');
         } else {
-          const attempt = await publishCheckAttempt({
-            command: 'limina check',
-            namespace,
-          });
+          const attempt = await startAttempt(namespace);
           if (state === 'interrupted') {
             await writeJson(
               path.join(

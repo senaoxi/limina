@@ -1,8 +1,10 @@
-# Proof Allowlist
+# Make a coverage exception for one file
 
-When Limina reports a source file that is not covered by the configured checkers or generated graph, first decide whether it belongs in an appropriate `tsconfig`. If it must remain in the governed source scope but is intentionally not covered, use `proof.allowlist` to record an exception and reason for that specific file. The exception only affects this coverage check: it does not add the file to a checker, hide type diagnostics, or authorize cross-package imports.
+When a file is uncovered, ask who should check it. A new script usually belongs in a `tsconfig`'s `include`. For fixtures that don't belong to the project at all, adjust the [source boundary](./source-boundary.md).
 
-Omitting `proof` still runs coverage checking without exceptions. When `proof` is present, `allowlist` is required; `allowlist: []` grants no exceptions. Standalone `limina proof check` and explicit pipeline steps use the same coverage rules.
+Sometimes you want to keep a generated declaration in scope even though this check intentionally leaves it uncovered. Record **that file** and a reason in `proof.allowlist`. A second missing file will still be reported.
+
+## Add an exception to the Limina config
 
 For example, if the following generated declaration exists in the source scope and intentionally has no ordinary coverage:
 
@@ -21,13 +23,19 @@ export default defineConfig({
 });
 ```
 
+## How an Exception Affects Results
+
+Run `pnpm exec limina proof check`. Under the example conditions, the original coverage finding for `runtime.d.ts` should disappear. If you see `LIMINA_PROOF_ALLOWLIST_INVALID`, check the path, whether the file exists, whether it is still in scope, and whether a config now covers it.
+
+Remove the exception once the file has ordinary coverage and check again. The allowlist does not add files to the compiler, hide type errors, resolve duplicate ownership, or authorize cross-package imports.
+
 ## `allowlist`
 
 - **Type:** `Array<{ file: string; reason: string }>`
 
-Declare exceptions per file so they can be reviewed when a file's purpose or checking scope changes. If a file does not belong to this run's governance at all, adjust the [source boundary](./source-boundary.md) first instead of adding a coverage exception.
+Omitting `proof` still runs coverage checking without exceptions. When `proof` is present, `allowlist` is required; `allowlist: []` grants no exceptions. Standalone `limina proof check` and explicit pipeline steps use the same coverage rules.
 
-## `file`
+### `file`
 
 - **Type:** `string`
 
@@ -35,14 +43,8 @@ Declare exceptions per file so they can be reviewed when a file's purpose or che
 
 An entry is invalid if the file does not exist, is already outside the source boundary, or has coverage without the allowlist. Remove the exception when the file regains ordinary coverage.
 
-## `reason`
+### `reason`
 
 - **Type:** non-empty `string`
 
 Explain why the file is kept and why the current checking scope does not cover it. The reason should help maintainers decide whether the exception still applies.
-
-## How an Exception Affects Results
-
-If the `runtime.d.ts` above is inside `scope.source` but has neither checker coverage nor generated-graph project coverage, `proof check` reports it as uncovered source. A valid allowlist entry lets coverage proof accept the exception while retaining its reason in the config.
-
-This does not mean the file has passed type checking. If a checker entry later begins covering it, the allowlist entry becomes redundant. Remove the exception and maintain the file under ordinary coverage rules.

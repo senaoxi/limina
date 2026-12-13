@@ -1,6 +1,6 @@
-# Execution Concurrency
+# Limit how many checks run at once
 
-`concurrency` controls how many tasks or checks Limina runs at once. If checks consume too many resources, reduce the concurrency. This does not change what gets checked.
+If your machine slows down during `limina check`, or a CI worker has limited memory, start by running one top-level task at a time. Merge this `concurrency` setting into your Limina config and rerun `pnpm exec limina check`.
 
 ```js
 import { defineConfig } from 'limina';
@@ -12,11 +12,11 @@ export default defineConfig({
 });
 ```
 
-This example runs the default check's top-level tasks one at a time. Set concurrency within each task separately.
+Still seeing several compiler processes? Check whether they belong to `checker:build`. One top-level task can work on several projects. To limit that work too, add `checkerBuild: 1` to the same object. If checking multiple packages before release causes the load, adjust `packageEntries` or `releaseEntries`. Lower concurrency can increase elapsed time. Compare time and resource usage on the same change.
 
 A concurrency value can be a positive integer or `'auto'`. Actual concurrency cannot exceed the corresponding task or entry count. For example, if only 3 tasks can run, `tasks: 10` still starts at most 3 at once.
 
-## Fields
+## Which limit should I change?
 
 | Field                          | Default  | Scope                                                                                                          |
 | ------------------------------ | -------- | -------------------------------------------------------------------------------------------------------------- |
@@ -26,6 +26,8 @@ A concurrency value can be a positive integer or `'auto'`. Actual concurrency ca
 | `concurrency.packageEntries`   | `'auto'` | How many package output entries `package:check` checks at once.                                                |
 | `concurrency.releaseEntries`   | `2`      | How many release entries `release:check` checks at once.                                                       |
 
+::: details How does auto choose a limit?
+
 The calculation for `'auto'` depends on the field. Here, `availableParallelism` is the parallelism available to the Node.js process:
 
 - `concurrency.tasks` and `packageEntries` use `max(2, floor(availableParallelism / 2))`;
@@ -34,7 +36,9 @@ The calculation for `'auto'` depends on the field. Here, `availableParallelism` 
 
 All results are clamped to the current item count. When there is runnable work, the result is at least `1`; with no items, it is `0`.
 
-`tasks: 1` serializes only top-level tasks; a running task can still use its own worker pool. To also limit internal checker processes or output-entry concurrency, set the corresponding fields separately.
+For example, with 8 available parallel units and enough work, `tasks: 'auto'` resolves to 4 and `checkerBuild: 'auto'` to 8. These are limits. Limina starts only the work available.
+
+:::
 
 ## Scheduling and Failure
 
@@ -42,4 +46,4 @@ The default `limina check` schedules built-in tasks as independent work; when `c
 
 Named pipelines are always scheduled in array order. `concurrency.tasks` does not turn ordered pipeline steps into concurrent work.
 
-Concurrency settings do not change failure policy. A completed built-in task failure fails the final result but does not itself stop other tasks or later ordered steps. Failed required `workspace:validate` or `graph:materialize` preparation blocks dependent tasks. An external command failure stops remaining steps and records them as `skipped`. A disabled task or skipped analyzer does not mean that its checks ran.
+Other independent work can continue after a task fails. In the default check, failures in `workspace:validate`, `core:analyze`, `graph:materialize`, or a required upstream build block dependent tasks. A failing external command in a named pipeline skips the remaining steps. See [task status](../built-in-tasks.md#task-status) and [pipelines](./pipelines.md).

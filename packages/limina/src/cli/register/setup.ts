@@ -1,8 +1,9 @@
 import type { cac } from 'cac';
-import { runInit } from '../../commands/init';
+import { loadCliActions } from '../load-actions';
 import type { InitFlags } from '../types';
 
 async function runInitAction(flags: InitFlags): Promise<void> {
+  const { runInit } = await loadCliActions();
   await runInit({ clearScreen: false, cwd: process.cwd(), yes: flags.yes });
 }
 

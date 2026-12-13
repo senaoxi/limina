@@ -9,116 +9,119 @@ const footerMessage = commitId
 
 const sidebar: DefaultTheme.SidebarItem[] = [
   {
-    text: '入门',
+    text: '开始使用',
     items: [
       {
-        text: '为什么需要 Limina',
+        text: 'Limina 能帮我做什么',
         link: '/zh/why',
       },
       {
         text: '快速开始',
         link: '/zh/getting-started',
       },
-    ],
-  },
-  {
-    text: '指南',
-    items: [
       {
-        text: '核心概念',
-        link: '/zh/concepts',
+        text: '接入已有项目',
+        link: '/zh/existing-project',
       },
       {
-        text: '内置任务',
+        text: '读懂检查报告',
         link: '/zh/built-in-tasks',
       },
       {
-        text: '工作流',
-        link: '/zh/workflows',
-      },
-      {
-        text: '故障排查',
+        text: '按报错排查问题',
         link: '/zh/troubleshooting',
       },
     ],
   },
   {
-    text: '深入',
-    collapsed: true,
+    text: '按场景使用',
     items: [
       {
-        text: '多包仓库约束',
-        link: '/zh/monorepo-constraints',
+        text: '在本地和 CI 运行检查',
+        link: '/zh/workflows',
       },
       {
-        text: '为什么导入不能直接等于引用',
-        link: '/zh/why-import-is-not-references',
+        text: '分开检查应用和脚本',
+        link: '/zh/concepts',
       },
       {
-        text: '从导入解析到声明构建图',
-        link: '/zh/import-resolution-to-declaration-build-graph',
-      },
-    ],
-  },
-  {
-    text: '配置参考',
-    items: [
-      {
-        text: '概览',
-        link: '/zh/config/',
-      },
-      {
-        text: '配置文件',
-        link: '/zh/config/config-file',
-      },
-      {
-        text: '检查器入口',
+        text: '选择检查器和接入框架',
         link: '/zh/config/checkers',
       },
       {
-        text: '源码边界',
-        link: '/zh/config/source-boundary',
+        text: '检查跨包导入',
+        link: '/zh/monorepo-constraints',
       },
       {
-        text: '治理区域',
-        link: '/zh/config/regions',
-      },
-      {
-        text: '源码检查',
-        link: '/zh/config/source-checks',
-      },
-      {
-        text: '图规则',
-        link: '/zh/config/graph-rules',
-      },
-      {
-        text: '覆盖证明允许清单',
-        link: '/zh/config/proof-allowlist',
-      },
-      {
-        text: '包检查',
-        link: '/zh/config/package-checks',
-      },
-      {
-        text: '发布检查',
-        link: '/zh/config/release-checks',
-      },
-      {
-        text: '流水线',
-        link: '/zh/config/pipelines',
-      },
-      {
-        text: '执行并发',
-        link: '/zh/config/execution',
+        text: '构建和检查发布包',
+        link: '/zh/build-and-package',
       },
     ],
   },
   {
-    text: '命令行参考',
+    text: '排查项目引用',
+    collapsed: true,
     items: [
       {
-        text: '命令行命令',
+        text: '追踪导入和项目引用',
+        link: '/zh/import-resolution-to-declaration-build-graph',
+      },
+      {
+        text: '解决项目引用循环',
+        link: '/zh/why-import-is-not-references',
+      },
+    ],
+  },
+  {
+    text: '配置与命令',
+    items: [
+      {
+        text: '我该改哪份配置？',
+        link: '/zh/config/',
+      },
+      {
+        text: '命令行参考',
         link: '/zh/cli',
+      },
+      {
+        text: '配置文件与默认值',
+        link: '/zh/config/config-file',
+      },
+      {
+        text: '选择包和子目录',
+        link: '/zh/config/regions',
+      },
+      {
+        text: '选择要检查的文件',
+        link: '/zh/config/source-boundary',
+      },
+      {
+        text: '检查导入和依赖声明',
+        link: '/zh/config/source-checks',
+      },
+      {
+        text: '限制依赖方向',
+        link: '/zh/config/graph-rules',
+      },
+      {
+        text: '设置文件覆盖例外',
+        link: '/zh/config/proof-allowlist',
+      },
+      {
+        text: '组合多个检查步骤',
+        link: '/zh/config/pipelines',
+      },
+      {
+        text: '调整并发数',
+        link: '/zh/config/execution',
+      },
+      {
+        text: '包入口和类型检查',
+        link: '/zh/config/package-checks',
+      },
+      {
+        text: '发布内容检查',
+        link: '/zh/config/release-checks',
       },
     ],
   },

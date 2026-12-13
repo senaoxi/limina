@@ -2,7 +2,11 @@ import { isPlainRecord } from '#utils/values';
 import { z } from 'zod';
 import type { NativeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
-import { immutableNativeSchema, parseImmutableFast } from './immutable-schema';
+import {
+  immutableNativeSchema,
+  isStringArray,
+  parseImmutableFast,
+} from './immutable-schema';
 import {
   nativeCoverageSchema,
   nativeOriginSchema,
@@ -50,13 +54,6 @@ const artifact = z.union([
   z.object({ state: z.enum(['missing', 'stale']), evidenceId: text }),
   unknown,
 ]);
-function isStringList(value: unknown): value is string[] {
-  if (!Array.isArray(value)) return false;
-  for (const item of value) {
-    if (typeof item !== 'string') return false;
-  }
-  return true;
-}
 
 function fastParseObligation(
   value: unknown,
@@ -64,7 +61,7 @@ function fastParseObligation(
   if (!isPlainRecord(value)) return undefined;
   if (
     typeof value.id !== 'string' ||
-    !isStringList(value.requestIds) ||
+    !isStringArray(value.requestIds) ||
     typeof value.consumerContextId !== 'string' ||
     typeof value.consumerConfigId !== 'string' ||
     typeof value.rawReferenceFingerprint !== 'string' ||
@@ -93,7 +90,7 @@ function fastParseObligation(
         ruleOrObservation: p.ruleOrObservation,
       },
     };
-  } else if (ex.state === 'unknown' && isStringList(ex.gapIds)) {
+  } else if (ex.state === 'unknown' && isStringArray(ex.gapIds)) {
     parsedExistence = { state: 'unknown', gapIds: [...ex.gapIds] };
   } else {
     return undefined;
@@ -110,7 +107,7 @@ function fastParseObligation(
       !isPlainRecord(m) ||
       typeof m.consumerConfigId !== 'string' ||
       typeof m.targetConfigId !== 'string' ||
-      !isStringList(m.redirectEvidenceIds)
+      !isStringArray(m.redirectEvidenceIds)
     )
       return undefined;
     parsedStructure = {

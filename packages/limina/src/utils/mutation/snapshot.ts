@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import path from 'pathe';
 import { compareCodeUnits } from '../collections';
-import { normalizeAbsolutePath } from '../path';
+import { normalizeAbsolutePath, normalizedParentDirectory } from '../path';
 import {
   assertMutationAuthority,
   authorityFingerprint,
@@ -32,10 +31,10 @@ function hasWalkedAncestor(
   fingerprint: string,
   walkedDirectories: ReadonlyMap<string, string>,
 ): boolean {
-  let cursor = path.dirname(targetPath);
+  let cursor = normalizedParentDirectory(targetPath);
   while (true) {
     if (walkedDirectories.get(cursor) === fingerprint) return true;
-    const parent = path.dirname(cursor);
+    const parent = normalizedParentDirectory(cursor);
     if (parent === cursor) return false;
     cursor = parent;
   }
@@ -220,8 +219,10 @@ async function captureBoundarySnapshot(
 
 export async function preflightMutationBoundary(
   targets: readonly MutationBoundaryTarget[],
+  previousFingerprint?: string,
 ): Promise<MutationBoundarySnapshot> {
   const prepared = await captureBoundarySnapshot(targets);
+  if (prepared.fingerprint === previousFingerprint) return prepared;
   const rechecked = await captureBoundarySnapshot(targets);
 
   if (prepared.fingerprint !== rechecked.fingerprint) {

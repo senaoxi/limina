@@ -1,74 +1,43 @@
-# 配置参考
+# 我该改哪份配置？
 
-刚开始使用时，一份空配置就能运行默认检查。遇到具体需要时，再增加相应字段，不必先理解所有选项。默认检查会分析项目关系、源码导入和检查覆盖，并运行适用的检查器。包产物与发布检查需要另行运行。
+假设报告提到了 `scripts/tool.ts`。先看它是**没被选中**，还是**选中了却有错误**。这一步能帮你决定要改哪一个文件，有时连 Limina 的配置都不用动。
 
-`limina.config.mjs`：
+## 从报错找到要改的文件
 
-```js
-import { defineConfig } from 'limina';
+| 你看到的现象                                | 先打开                                                     | 为什么                                                                                               |
+| ------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| 脚本报 `TS2322`                             | `scripts/tool.ts`                                          | 检查器已经读到了这行代码，先看赋值两边的类型。                                                       |
+| 脚本报 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` | 应该负责这个脚本的 `tsconfig`                              | 检查 `files`、`include` 和 `exclude`。有多份配置时，确认[入口能找到它](../concepts.md)。             |
+| 想检查的整个包都没有出现                    | 工作区声明和 [`scope.regions`](./regions.md)               | 先让包参与检查，之后才会选择里面的文件。                                                             |
+| 希望漏掉 `.vue` 文件时也能收到提醒          | [`scope.source`](./source-boundary.md) 和框架的 `tsconfig` | 前者列出应检查的文件，后者决定检查器读哪些文件。还要[安装能读组件的工具](./checkers.md#components)。 |
+| 代码导入 `@acme/ui`，却提示没有权限         | 导入方最近的 `package.json`                                | 通常先给使用它的包声明依赖。需要共享根依赖时再看[导入授权](./source-checks.md#importauthority)。     |
+| 检查通过了，安装后却找不到类型              | 打包目录里的 `package.json`                                | 看类型入口能否指向[实际交付的声明文件](../build-and-package.md)。                                    |
 
-export default defineConfig({});
-```
+如果还不清楚报告指的是哪一种情况，先[展开这次检查的记录](../built-in-tasks.md#issues)。
 
-## 先区分：包、文件、检查器
+## 什么时候需要编辑 Limina 配置？
 
-假设配置位于工作区根目录，仓库有 `packages/core` 和 `apps/web` 两个包，Web 项目包含 `apps/web/src/App.vue`：
+[接入已有项目](../existing-project.md)时可以从 `defineConfig({})` 开始。默认检查已经包含文件覆盖、导入、项目引用和相应的类型检查。下面的设置只在你有具体需求时添加。
 
-```text
-limina.config.mjs
-packages/core/tsconfig.json
-packages/core/src/index.ts
-apps/web/tsconfig.json
-apps/web/src/App.vue
-```
+### 改变检查的范围
 
-下面几个字段处理不同的问题，可以分别调整：
+- 从其他目录运行、选用不同环境的规则或控制缓存，先看[配置文件、查找顺序和默认值](./config-file.md)。
+- 决定哪些包参与、哪些子目录单独处理，使用 [`scope.regions`](./regions.md)。
+- 决定哪些文件需要检查覆盖，使用 [`scope.source`](./source-boundary.md)。还需要决定由谁检查时，查看 [`scope.checkers`](./checkers.md)。
+- 一个具体文件有理由留在范围内但暂时不检查，使用 [`proof.allowlist`](./proof-allowlist.md)。
 
-| 我想决定什么                                            | 配置                                   | 对这个例子的影响                                                               |
-| ------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------ |
-| 哪些包及包内区域参与                                    | [`scope.regions`](./regions.md)        | 按工作区声明发现并激活包，也可以填写理由，排除指定区域。                       |
-| 哪些文件需要纳入源码与覆盖检查                          | [`scope.source`](./source-boundary.md) | 默认匹配 TypeScript 文件。要纳入 `App.vue`，可在 `include` 中添加 `**/*.vue`。 |
-| 从哪些 `tsconfig.json` 入口查找源码配置、使用哪个检查器 | [`scope.checkers`](./checkers.md)      | 默认自动发现。需要固定归属时，可为 Web 入口指定 `vue-tsc`。                    |
-| 如何检查源码导入等规则                                  | [`source`](./source-checks.md)         | 配置导入授权或可选的未使用代码分析，不负责选择上面的文件集合。                 |
+### 让团队约定在每次检查中生效
 
-它们不是互相替代的开关。`scope.source` 的模式只过滤已激活区域中的文件，不能把未激活的包拉进来。选择 `vue-tsc` 也不会自动把 `.vue` 加入 `scope.source`。如果 `tsconfig` 已包含组件，而源码范围没有包含，覆盖检查可能报告范围不一致。相反，加入 `.vue` 后，仍需对应检查器及其源码配置覆盖这些文件。排除自动发现的入口也不会切断其他已选入口的项目引用。
+- 控制跨包相对导入、共享依赖或查找未使用的文件，查看 [`source`](./source-checks.md)。
+- 限制浏览器代码能导入哪些包，或规定哪些项目不能相互引用，查看 [`graph.rules`](./graph-rules.md)。定义规则后，还要在负责源码的 `tsconfig` 上使用对应标签。
 
-例如，以下配置保留默认 TypeScript 范围，额外要求 Vue 文件获得检查覆盖。它不改变项目 `tsconfig` 本身的文件列表：
+### 安排检查步骤和交付文件
 
-`limina.config.mjs`：
+- 组合构建脚本与内置任务，查看 [`pipelines`](./pipelines.md)。需要限制同时运行多少项工作，查看 [`concurrency`](./execution.md)。
+- 声明哪些已构建目录需要检查，使用 [`package.entries`](./package-checks.md#entries)。比较打包内容和已发布的工作区依赖，查看 [`release`](./release-checks.md)。两项检查都需要单独运行。
 
-```js
-import { defineConfig } from 'limina';
+## 在 tsconfig 里看到 liminaOptions 是怎么回事？
 
-export default defineConfig({
-  scope: {
-    source: {
-      include: ['...', '**/*.vue'],
-    },
-  },
-});
-```
+有些设置属于某一个 TypeScript 项目。比如脚本可以用 Node.js 内置模块，浏览器应用不能。可以在 `limina.config.mjs` 定义一次规则，再在浏览器的 `tsconfig` 里用 `liminaOptions.graphRules` 选中它。
 
-先按项目需要准备框架检查器，再运行 `pnpm exec limina check`，根据报告调整文件归属。完整步骤见[快速开始](../getting-started.md#使用-vue-astro-或-svelte)。
-
-## 按配置目的阅读
-
-| 你要决定什么                                   | 配置入口                                                                |
-| ---------------------------------------------- | ----------------------------------------------------------------------- |
-| 使用哪份配置、以哪个包为根、按环境返回什么配置 | [配置文件](./config-file.md)：`defineConfig`、加载器、`mode`、`command` |
-| 是否持久化分析、哪些额外文件影响缓存有效性     | [分析缓存](./config-file.md#cache)：`cache` 与 `cache.dependencies`     |
-| 哪些包与嵌套包作用域纳入本次运行               | [治理区域](./regions.md)：`scope.regions`                               |
-| 哪些源码必须获得检查覆盖                       | [源码边界](./source-boundary.md)：`scope.source`                        |
-| 每份源码配置由哪个检查器负责                   | [检查器配置](./checkers.md)：`scope.checkers`                           |
-| 源码导入由谁授权，如何检查未使用代码           | [源码检查](./source-checks.md)：`source`                                |
-| 哪些项目引用、包或内置模块依赖不允许出现       | [图规则](./graph-rules.md)：`graph.rules` 与源码配置中的标签            |
-| 哪些具体文件暂时不要求普通检查覆盖             | [覆盖证明允许清单](./proof-allowlist.md)：`proof.allowlist`             |
-| 哪些已构建输出需要检查                         | [包检查](./package-checks.md)：`package.entries`                        |
-| 如何检查打包文件与工作区发布依赖               | [发布检查](./release-checks.md)：`release`                              |
-| 如何组合任务、控制执行资源                     | [流水线](./pipelines.md)与[执行并发](./execution.md)                    |
-
-## 建议的配置顺序
-
-先选择配置所在的项目根并运行默认检查，再按报告核对包范围、需要检查的源码和检查器。需要约束依赖方向时添加图规则。需要发布包时，再配置输出条目和产物检查。省略顶层 `graph`、`source`、`proof` 不会关闭默认对应任务。
-
-源码 `tsconfig` 中的 `liminaOptions` 则用于标签、静态分析不可见的声明关系和用户产物输出。需要拆分多份 TypeScript 配置时，可先阅读[核心概念](../concepts.md)。
+同样，只有涉及某个项目时才需要指定[共用声明由谁检查](../concepts.md#选择声明的配置上下文)、[生成代码需要的引用](../import-resolution-to-declaration-build-graph.md#implicit)或[生成库文件的目录](../build-and-package.md#outputs)。这些设置写进你维护的源码配置。运行 `pnpm exec limina check` 后，Limina 会重新准备 `.limina/` 中需要的文件。

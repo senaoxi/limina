@@ -12,12 +12,8 @@ import {
   type LiminaFlowReporterOptions,
 } from '../flow';
 import { resolveRendererEntryForTesting } from '../flow/process-renderer';
+import { ANSI_ESCAPE, stripAnsi } from './helpers/terminal';
 
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
 const CURSOR_UP_PATTERN = new RegExp(String.raw`${ANSI_ESCAPE}\[(\d+)A`, 'gu');
 const CLEAR_FRAME_PATTERN = new RegExp(
   String.raw`\r?${ANSI_ESCAPE}\[\d+A${ANSI_ESCAPE}\[J`,
@@ -273,9 +269,6 @@ const getMaxCursorUpLineCount = (output: string): number =>
       Number(match[1]),
     ),
   );
-
-const stripAnsi = (output: string): string =>
-  output.replaceAll(ANSI_PATTERN, '');
 
 const getLastRenderedFrame = (output: string): string =>
   stripAnsi(output.split(CLEAR_FRAME_PATTERN).at(-1) ?? '');

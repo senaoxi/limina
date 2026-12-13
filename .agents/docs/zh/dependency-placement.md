@@ -36,7 +36,7 @@ Peer 可以同时放入 `devDependencies`，供仓库开发和测试使用；这
 
 ## 构建与运行时边界
 
-- **检查实际构建。** 读取受影响包的 manifest、JS 和声明 bundler 配置、包生成 hook 及打包后的 manifest。[核心构建](../../../packages/limina/rolldown.config.ts)中的 `dependencies`、`peerDependencies` 和 `optionalDependencies` 及其子路径共同作为两套 external 规则的输入。其他包须独立检查，包括[迁移包构建](../../../packages/migrate/rolldown.config.ts)。字段变化可能改变运行产物与声明输出，不能仅按元数据调整处理。
+- **检查实际构建。** 读取受影响包的 manifest、JS 和声明 bundler 配置、包生成 hook 及打包后的 manifest。[核心构建](../../../packages/limina/rolldown.config.ts)中的 `dependencies`、`peerDependencies` 和 `optionalDependencies` 及其子路径共同作为两套 external 规则的输入。JavaScript 构建中的 TypeScript 静态导入通过[内部加载器](../../../packages/limina/src/cli/typescript-peer.ts)处理。它按 import 条件解析外部 peer，直接加载 CommonJS 编译器，省去具名导出扫描。传入 Node 启动参数、设置 `NODE_OPTIONS`、使用 Plug’n’Play 或加载 ESM peer 时保留 import 路径。公开声明和迁移包构建不使用该加载器。其他包须独立检查，包括[迁移包构建](../../../packages/migrate/rolldown.config.ts)。字段变化可能改变运行产物与声明输出，不能仅按元数据调整处理。
 - **只在行为保持时打包。** 检查动态 import、`require`、相对原包位置的解析、worker／子进程、原生模块、WASM 和数据文件。Bundler 成功不代表这些路径可用。
 - **覆盖剩余 external。** 每个剩余第三方 import 都须有明确交付合同，包括来自已打包传递依赖代码的 import。保留许可证 notice 和[打包代码许可证门禁](./license-policy.md)。
 - **尊重未打包入口。** 按实际执行方为私有包、仓库脚本和仅经 `tsc` 输出的代码分类。仅供仓库使用的工具可以使用 `devDependencies`；保留运行时 import 的发布入口需要外部交付合同，除非已验证后续构建会将其打包。

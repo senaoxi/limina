@@ -1,3 +1,4 @@
+import type { BigIntStats as FileSystemStats } from 'node:fs';
 import { lstat, readlink, realpath, stat } from 'node:fs/promises';
 import { normalizeAbsolutePath } from '../path';
 import { stableJson, statsIdentity } from './boundary-shared';
@@ -8,7 +9,6 @@ import {
 } from './boundary-types';
 
 const authenticatedAuthorities = new WeakSet<object>();
-type FileSystemStats = Awaited<ReturnType<typeof lstat>>;
 
 function createLogicalEntry(options: {
   identity: { dev: string; ino: string };
@@ -43,7 +43,7 @@ function assertTrustedBaseLogicalType(
 
 function assertCanonicalBaseType(
   logicalPath: string,
-  canonicalStats: Awaited<ReturnType<typeof stat>>,
+  canonicalStats: FileSystemStats,
 ): void {
   if (!canonicalStats.isDirectory()) {
     throw new MutationBoundaryError(
@@ -56,11 +56,11 @@ export async function captureTrustedBaseIdentity(
   trustedBasePath: string,
 ): Promise<TrustedBaseIdentity> {
   const logicalPath = normalizeAbsolutePath(trustedBasePath);
-  const logicalStats = await lstat(logicalPath);
+  const logicalStats = await lstat(logicalPath, { bigint: true });
   assertTrustedBaseLogicalType(logicalPath, logicalStats);
   const isAlias = logicalStats.isSymbolicLink();
   const canonicalPath = normalizeAbsolutePath(await realpath(logicalPath));
-  const canonicalStats = await stat(canonicalPath);
+  const canonicalStats = await stat(canonicalPath, { bigint: true });
   assertCanonicalBaseType(logicalPath, canonicalStats);
 
   return {

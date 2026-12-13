@@ -78,7 +78,6 @@ export type {
   FactStage,
   GovernanceCapabilityId,
   GovernanceRuleId,
-  PackageArtifactProduct,
   RuleSubscription,
   SubscriptionPlan,
 } from './facts/subscription';

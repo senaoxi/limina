@@ -79,7 +79,9 @@ if(process.argv.includes('--transform'))registerHooks({
     return {...result,source:source+'\\nif(false){const target="./never.mjs"; await import(target);}'};
   }
 });
-const config = await loadConfig({cwd:${JSON.stringify(root)},configLoader:process.argv[2]});
+const load = () => loadConfig({cwd:${JSON.stringify(root)},configLoader:process.argv[2]});
+const config = await load();
+if(process.argv.includes('--reload')) await load();
 const namespace = createLiminaArtifactNamespace({rootDir:config.rootDir,generation:0});
 const events=[];
 const controller = new AnalysisCacheController(config,namespace,{force:process.argv.includes('--force'),metrics:{record:event=>events.push(event)}});
@@ -408,6 +410,36 @@ it('makes changed resolution edges cold when members, bytes and effective values
   expect(count(changed.events, 'config-modules-result-resolutions')).toBe(1);
   expect(count(changed.events, 'config-modules-hashes')).toBe(0);
 });
+
+it.each(['native', 'tsx'])(
+  'reuses %s config URLs across processes but isolates loads in one process',
+  (loader) => {
+    const f = fixture();
+    const log = f.path('evaluations.txt');
+    const record = `import { appendFileSync } from 'node:fs';
+      appendFileSync(${JSON.stringify(log)}, import.meta.url + '\\n');`;
+    f.write('helper.mjs', record);
+    f.write(
+      'limina.config.mjs',
+      `import './helper.mjs';
+       import './helper.mjs?liminaConfig=user#explicit';
+       ${record}
+       export default {};`,
+    );
+    f.run(loader, ['--reload']);
+    f.run(loader, ['--reload']);
+    const urls = readFileSync(log, 'utf8').trim().split('\n');
+    // Each load evaluates the entry and both distinct helper URLs.
+    expect(urls).toHaveLength(12);
+    expect(
+      urls.filter(
+        (url) => url.includes('liminaConfig=user') && url.endsWith('#explicit'),
+      ),
+    ).toHaveLength(4);
+    expect(new Set(urls.slice(0, 6)).size).toBe(6);
+    expect(urls.slice(6)).toEqual(urls.slice(0, 6));
+  },
+);
 
 it('preserves explicit user queries, effective values, forced cold publication, and the drift stop boundary', () => {
   const f = fixture();

@@ -6,15 +6,7 @@ import {
   resolveGovernanceRoot,
   type SupportedPackageManager,
 } from '#utils/workspace-root';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { locateCheckIssueWorkspace } from '../cli/workspace-locator';
@@ -23,6 +15,7 @@ import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import {
   createFixturePathResolver,
@@ -37,10 +30,7 @@ afterEach(async () => {
 });
 const json = (value: unknown) => JSON.stringify(value);
 async function fixture(files: Record<string, string>) {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-discovery-'),
-  );
-  const root = await realpath(temporaryDirectory);
+  const root = await createTemporaryDirectory('limina-discovery-');
   roots.push(root);
   const resolve = createFixturePathResolver(root);
   for (const [file, text] of Object.entries(files)) {

@@ -134,7 +134,10 @@ export class TaskReadView {
     if (this.queries === undefined) return;
     this.assertCurrent();
     this.#options.analysisCache?.epoch.append(this.#inputs);
-    await this.assertInputsStable();
+    // Appending captured observations is synchronous. Keep the guard after
+    // replay without repeating the pre-append guard on the same stack.
+    await this.#inputs.assertStable();
+    this.assertCurrent();
   }
 
   async assertInputsStable(replay?: EpochInputReplay): Promise<void> {

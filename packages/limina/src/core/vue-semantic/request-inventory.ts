@@ -29,6 +29,21 @@ export function collectVueRequestInventory(
     compiler,
     collector.optionsBySource,
   );
+  // A reused name can have distinct redirects. Keep the last callback for
+  // each exact source/literal pair, including a final absent redirect.
+  const redirectsBySource = new Map<
+    ts.SourceFile,
+    Map<ts.StringLiteralLike, ts.ResolvedProjectReference | undefined>
+  >();
+  for (const { source, literal, redirect } of collector.moduleResolutions) {
+    let byLiteral = redirectsBySource.get(source);
+    if (byLiteral === undefined) {
+      if (redirect === undefined) continue;
+      byLiteral = new Map();
+      redirectsBySource.set(source, byLiteral);
+    }
+    byLiteral.set(literal, redirect);
+  }
   const requests: DeclarationRequestReceipt[] = [];
   for (const root of program.getRootFileNames()) {
     if (!isDeclarationFile(root)) continue;
@@ -52,9 +67,6 @@ export function collectVueRequestInventory(
       options ?? program.getCompilerOptions(),
     );
     for (const request of collector.collect(program, source)) {
-      const callback = collector.moduleResolutions.findLast(
-        (item) => item.source === source && item.literal === request.literal,
-      );
       const raw = request.raw;
       const target = raw?.resolvedModule;
       requests.push({
@@ -82,7 +94,9 @@ export function collectVueRequestInventory(
                 : target === undefined
                   ? 'unresolved'
                   : 'resolved',
-        redirects: redirects(callback?.redirect),
+        redirects: redirects(
+          redirectsBySource.get(source)?.get(request.literal),
+        ),
         environment,
         externalLibrary: target?.isExternalLibraryImport ?? null,
       });

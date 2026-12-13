@@ -1,6 +1,8 @@
-# Graph Rules
+# Restrict dependencies between projects
 
-If your project has clear dependency directions, graph rules can help Limina find imports that violate them. For example, browser code should not depend on Node built-in modules.
+A browser module can accidentally import `readFileSync` from `node:fs` and still pass a type check when Node types are installed. Limina can flag that line before merge and explain why browser code cannot read files on the server.
+
+Choose a rule based on what you want to restrict. Use `deny.deps` to forbid a package or module in selected code. Use `deny.refs` when two directories in the same package compile separately and the client must never depend on declarations built by the server. Start with the first case.
 
 First, define a rule named `browser` in the Limina config:
 
@@ -47,30 +49,30 @@ The default `limina check` also includes graph checking. Omitting `graph` still 
 
 Each `rules` key names a label. A source config uses the corresponding rule when it lists the label in `liminaOptions.graphRules`. A config can list multiple labels and use their matching rules. An unused label does not apply to any source config.
 
-Pair the rule with a label in the source config:
+Keep the same `node:fs` import and compare these three runs to see what the label controls.
 
-```jsonc
-{
-  "liminaOptions": {
-    "graphRules": ["browser"],
-  },
-  "include": ["src/**/*.ts"],
-}
+| Condition                                                    | Command                         | Result for this import                                                                                      |
+| ------------------------------------------------------------ | ------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Only the Limina config defines `browser`                     | `pnpm exec limina graph check`  | No source config uses the rule yet                                                                          |
+| The config covering the file lists `graphRules: ["browser"]` | `pnpm exec limina graph check`  | Reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured `reason`                                            |
+| Keep the label and use default source settings               | `pnpm exec limina source check` | Node built-ins are exempt from package declaration checks by default. This command does not run graph rules |
+
+One fix is to read the file on the server and send the data the browser needs through an API. Remove the client import and run the graph check again.
+
+## deny.deps
+
+- **Type:** `Array<{ name: string; reason: string }>`
+
+`deny.deps` forbids source imports of selected packages, `#imports`, or Node built-in modules. `name` can be a package name, a `#subpath` such as `#server/*`, `fs`, `node:fs`, or `node:*` for all Node built-ins.
+
+For example, the `browser` rule at the start of this page uses `node:*`. If the labeled `apps/web/tsconfig.json` covers this file:
+
+```ts
+// apps/web/src/load.ts
+import { readFileSync } from 'node:fs';
 ```
 
-Source covered by that config uses `graph.rules.browser`.
-
-## allow.refs
-
-- **Type:** `Array<{ path: string; reason: string }>`
-
-`allow.refs` is used when graph checking classifies extra references. It can acknowledge a reference already present in the declaration graph that static import analysis cannot prove. This is a declaration-build reference; it does not require handwritten `references` in a source leaf.
-
-Each `path` is relative to `config.rootDir` and must map to a reachable generated declaration leaf. You may specify the original source leaf path, including `../` for an external activated package. An aggregator or ungoverned config is not a valid target. `allow.refs` does not create a reference or make a denied reference valid. If the same path matches both `allow` and `deny`, `deny.refs` wins.
-
-Generated references can come from source relationships, a [managed declaration's checking context](../monorepo-constraints.md#choose-a-declaration-configuration-context), or `liminaOptions.implicitRefs` on source configs. Literal dynamic imports are already analyzed. Use `implicitRefs` to add a real declaration-build relationship that computed runtime imports, generated manifests, or other unobserved code cannot expose. It does not add a module resolver or make an unsupported virtual module consumable.
-
-`allow.refs` only explains an existing relationship. To add a relationship static analysis cannot see, use `implicitRefs` without duplicating it in an allow rule. Neither mechanism overrides deny rules or requires edits to generated files in `.limina`. `implicitRefs.path` is relative to the source config declaring it; see the [additional declaration relationship example](../concepts.md#source-config) for the full shape.
+The import matches `node:*` in `graph.rules.browser.deny.deps`. You can also add a rule such as `name: '@acme/internal-node'` to prohibit a particular server-side package. Change the import or reconsider which source configs carry the label, then run the check again.
 
 ## deny.refs
 
@@ -182,21 +184,18 @@ import { read } from '../node/read-file.js';
 export const message = read();
 ```
 
-When you run `pnpm exec limina graph check`, Limina compares the source provider relationship with `graph.rules.runtime-client.deny.refs` and checks actual project references. Applicable prohibited references are rejected before execution even when you run only a checker.
+Run `pnpm exec limina graph check`. Although the import ends in `.js`, NodeNext can resolve it to `read-file.ts`. The client needs declarations from the Node project, so `deny.refs` flags the relationship and displays your reason. Even a standalone checker run checks for prohibited references before starting the compiler.
 
-The client import that requires the Node source config is reported as denied graph access with the configured `reason`. Resolve the source relationship or the rule, rather than editing generated files.
+If `read` only processes strings, move that logic to a shared project both sides may use. If it needs Node, call it on the server. Change the source and its configuration. Limina refreshes generated files the next time it prepares the graph.
 
-## deny.deps
+## allow.refs
 
-- **Type:** `Array<{ name: string; reason: string }>`
+- **Type:** `Array<{ path: string; reason: string }>`
 
-`deny.deps` forbids source imports of selected packages, `#imports`, or Node built-in modules. `name` can be a package name, a `#subpath` such as `#server/*`, `fs`, `node:fs`, or `node:*` for all Node built-ins.
+`allow.refs` is used when graph checking classifies extra references. It can acknowledge a reference already present in the declaration graph that static import analysis cannot prove. This is a declaration-build reference; it does not require handwritten `references` in a source leaf.
 
-For example, the `browser` rule at the start of this page uses `node:*`. If the labeled `apps/web/tsconfig.json` covers this file:
+Each `path` is relative to `config.rootDir` and must map to a reachable generated declaration leaf. You may specify the original source leaf path, including `../` for an external activated package. An aggregator or ungoverned config is not a valid target. `allow.refs` does not create a reference or make a denied reference valid. If the same path matches both `allow` and `deny`, `deny.refs` wins.
 
-```ts
-// apps/web/src/load.ts
-import { readFileSync } from 'node:fs';
-```
+Generated references can come from source relationships, a [managed declaration's checking context](../concepts.md#choose-a-declaration-configuration-context), or `liminaOptions.implicitRefs` on source configs. Literal dynamic imports are already analyzed. Use `implicitRefs` to add a real declaration-build relationship that computed runtime imports, generated manifests, or other unobserved code cannot expose. It does not add a module resolver or make an unsupported virtual module consumable.
 
-The import matches `node:*` in `graph.rules.browser.deny.deps`. You can also add a rule such as `name: '@acme/internal-node'` to prohibit a particular server-side package. Change the import or reconsider which source configs carry the label, then run the check again.
+`allow.refs` only explains an existing relationship. To add a relationship static analysis cannot see, use `implicitRefs` without duplicating it in an allow rule. Neither mechanism overrides deny rules or requires edits to generated files in `.limina`. `implicitRefs.path` is relative to the source config declaring it; see the [additional declaration relationship example](../import-resolution-to-declaration-build-graph.md#implicit) for the full shape.

@@ -149,10 +149,10 @@ export function vueRecordRejection(
       'vue-context-input-stale',
       record.dependencies.every((input) => cache.inputs.valid(input)),
     ],
-    ['vue-coverage-changed', hasCurrentVueCoverage(identity, record)],
   ] as const;
   const rejection = checks.find(([, valid]) => !valid)?.[0];
   if (rejection !== undefined) return rejection;
+  if (!hasCurrentVueCoverage(identity, record)) return 'vue-coverage-changed';
   return isCurrentVueEnvironment(cache, identity, record)
     ? undefined
     : 'vue-environment-unqualified';

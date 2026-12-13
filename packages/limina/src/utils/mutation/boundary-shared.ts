@@ -1,3 +1,4 @@
+import type { BigIntStats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import path from 'pathe';
 import { normalizeAbsolutePath } from '../path';
@@ -33,7 +34,7 @@ export function isInsideOrEqual(
   return relative === '' || isRelativeInside(relative);
 }
 
-export function statsIdentity(stats: Awaited<ReturnType<typeof lstat>>): {
+export function statsIdentity(stats: BigIntStats): {
   dev: string;
   ino: string;
 } {
@@ -42,9 +43,9 @@ export function statsIdentity(stats: Awaited<ReturnType<typeof lstat>>): {
 
 export async function lstatIfPresent(
   targetPath: string,
-): Promise<Awaited<ReturnType<typeof lstat>> | undefined> {
+): Promise<BigIntStats | undefined> {
   try {
-    return await lstat(targetPath);
+    return await lstat(targetPath, { bigint: true });
   } catch (error) {
     if (isMissingError(error)) {
       return undefined;

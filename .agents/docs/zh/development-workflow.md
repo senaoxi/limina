@@ -8,7 +8,7 @@
 
 使用 [`packageManager`](../../../package.json) 固定的 pnpm 版本；版本与兼容策略由[工具链记录](./technology-stack.md)负责。显式运行 `pnpm install --frozen-lockfile` 安装，禁止复制旧 `node_modules`。`verifyDepsBeforeRun: error` 会拒绝不同步的安装状态，因此依赖同步须显式执行。
 
-[根脚本](../../../package.json)定义构建顺序。`pnpm run build:tools` 先编译私有门禁包，再编译构建工具；`pnpm run build` 构建这些工具与两个产品。`test` 在单元、工具和 integration 测试前构建；`smoke` 在打包消费者测试前构建。`docs:build` 使用本地构建／提交信息，以 `/` 为 base 构建双语文档。
+[根脚本](../../../package.json)定义构建顺序。`pnpm run build:tools` 先编译私有门禁包，再编译构建工具；`pnpm run build` 构建这些工具与两个产品。`test` 在单元、工具和 integration 测试前构建；`smoke` 在打包消费者测试前构建。`docs:build` 使用本地构建和提交信息构建双语文档。各环境的 base URL 见[基建记录](./infrastructure.md#外部门禁与协作)。
 
 `@limina/gates` 的 ESLint 与 release 导出加载编译产物。共享配置或规则变化后，先从当前源码重建工具，再检查 ESLint 生效配置；产品验收还需要后续产品构建。对代表性的生产、声明、测试和脚本文件使用实际根配置。最终配置检查仅证明组合结果；直接 lint 样例与底层工具检查补充 Limina 自身检查编排，并帮助发现旧构建产物。
 
@@ -58,6 +58,22 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 ## 验证与交付
 
+[CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)为 `rootDir` 越界、继承 `outFile` 和编译器不可用三组用例各预留每例 60 秒。前两组的受管构建在 [Intel macOS](https://github.com/senaoxi/limina/actions/runs/49068091146/job/150936605392) 上超过 30 秒。保留隔离 CLI，并检查编译器未启动、未生成输出且外部标记文件未变。第三组在 [Windows](https://github.com/senaoxi/limina/actions/runs/49068091146/job/150936605399) 上超过 30 秒。三个新进程须使用相同的加载钩子，帮助和已保存的问题查询要成功，普通 `check` 要报告编译器不可用。
+
+[嵌套包测试](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)分别用独立夹具验证拒绝、新增和移除边界。原先合并七次进程启动的用例在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/49017882605/job/150774323147) 上耗时 83.7 秒。每例最多启动四个独立进程，时限 60 秒。拒绝后须保留已恢复的索引。两种有效变更都要核对两项失效原因，并与禁用缓存的运行结果比较。移除用例须先在同一缓存中新增边界。
+
+[指定源配置的 `checker build` CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)在同一作业中超过 30 秒，因此为数值导出设置 `noLib`，时限为 60 秒。保留隔离 CLI、构建成功断言和编译器 shim 收到的生成声明项目路径。
+
+每个[图配置输入移除用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)的时限为 60 秒。在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48991721924/job/150689670323) 上，移除 `extends` 祖先的用例耗时 32 秒，重新纳入叶项目的用例耗时 45 秒。保留访问同一缓存的三到四个独立进程，区分已不再使用的输入和仍被 `extends` 引用的输入。
+
+[隔离 CLI 缺少 Knip 的用例](../../../packages/limina/src/__tests__/cli.spec.ts)在 [Windows 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48991721924/job/150689670355) 上超过 40 秒，时限改为 60 秒。两次调用必须使用同一份 fixture：`source check` 失败时 Source 快照仍为 `not-run`，下一进程必须能按调用 ID 查到该失败。
+
+[CLI 快照写入失败用例](../../../packages/limina/src/__tests__/cli.spec.ts)在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48955299591/job/150573562478) 上超过 15 秒后，改用测试套件默认的 30 秒时限。保留真实 CLI、占用报告路径的目录，以及流程关闭且失败只报告一次的断言。
+
+三个[缓存恢复用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)各为三个独立进程留出 60 秒。在 Intel macOS 上，[模块解析用例超过 30 秒，托管产物构建用例耗时 28 秒](https://github.com/senaoxi/limina/actions/runs/48955299591/job/150573562478)，[独立构建用例超过 30 秒](https://github.com/senaoxi/limina/actions/runs/48960189143/job/150589260436)。保留冷启动发布、命中磁盘缓存时解析器调用次数为零，以及等长修改清单并恢复原 mtime 后拒绝复用的断言。托管构建后，下一个进程必须能恢复源项目上下文和两个输出投影，且不重新创建 Program。独立构建两次都必须生成产物，冷启动不创建缓存，复用已准备的快照时不改变其字节或 mtime。这些时限只适用于测试。
+
+同一缓存套件中的 JSDoc 损坏矩阵为四个新进程预留 60 秒：冷启动发布、首次恢复、存储损坏后的修复，以及修复快照的再次恢复。其中两个用例在 [Intel macOS / Node 22](https://github.com/senaoxi/limina/actions/runs/48966632248/job/150609588223) 上超过了 30 秒。保留所有损坏变体、首次恢复的正向对照、损坏上下文拒绝、图语义相等、新 revision，以及不创建 Program 或改变快照的最终恢复。[CLI 工作流合同](../../../packages/limina/src/__tests__/cli-check-contract.spec.ts)将具名选择、内置 graph 检查和缺失 pipeline 拒绝拆为使用新 fixture 的独立用例，每例只调用一次 CLI。原来合并五次调用的用例在 [Windows / Node 22](https://github.com/senaoxi/limina/actions/runs/48966632248/job/150609588297) 上超过了 30 秒。保留两个工作流名称、命令执行标记及精确的缺失 pipeline 诊断；每例与子进程的时限保持不变。
+
 [Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)将共享声明的歧义选择、consumer reference 冲突和 owner reference 冲突分成使用新 fixture 的独立用例，每例最多准备两次 graph。原组合用例在 macOS CI 超过 30 秒。保留默认标准库、显式选择成功及实际生成映射的断言。引用顺序选错所有者时拒绝，隐式引用重复所选所有者时允许。保持原有单例时限。
 
 [CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)中的输出隐藏用例为数值导出 fixture 省略默认标准库。其编译器 shim 用于观察进程报告。断言退出状态和输出隐藏之前，检查 shim 的启动标记，防止较早的准备失败让测试误通过。保留真实的隔离 CLI 和编译器进程。精简后的 fixture 在 [Windows CI](https://github.com/senaoxi/limina/actions/runs/48818403608/job/150105639366) 仍超过 30 秒，因此该用例的时限为 60 秒。
@@ -65,6 +81,8 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 [CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)的内部运行目录用例也为数值导出设置 `noLib`。它们通过真实 CLI 检查 build-info 和声明目录中的链接在编译器 shim 启动前被拒绝。保留外部标记文件、目录内容断言及 30 秒时限。
 
 同一 CLI 套件中的受管输出构建成功用例为数值导出设置 `noLib`，并给隔离的 CLI 和编译器 shim 预留 60 秒。[Windows CI](https://github.com/senaoxi/limina/actions/runs/44591937530/job/135804859785)曾触发原先的 30 秒时限。用例仍验证构建成功及 shim 收到的确切生成输出配置参数。公开 `checker build -w` 参数透传用例在 Windows CI 同样超过 30 秒后，也使用相同的 `noLib` fixture 和 60 秒预算；它仍要求 shim 收到 `--watch` 和 `--preserveWatchOutput`。
+
+[Astro LRU 回放测试](../../../packages/limina/src/__tests__/astro-semantic-toolchain.spec.ts)须在同一管理器中准备五个项目，让首个项目从容量为四的缓存中淘汰。首个项目加载 `lib.es5.d.ts`，以验证跨工具链的 Program 读取回放。其余四个数值导出项目设置 `noLib`。该用例在 [Intel macOS](https://github.com/senaoxi/limina/actions/runs/49079705417/job/150973178974) 上耗时 33.3 秒，时限为 60 秒。保留运行时依赖、未加载文件拒绝和回放不再物化上下文的断言。
 
 [Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)中的 Astro owner 路由用例将显式 Astro scope 与自动配置推断分成使用新 fixture 的独立用例，每例只准备一次 graph，并为纯文本和布尔导出项目省略默认标准库。原组合用例在 Windows CI 超过其 120 秒时限。每例保持 120 秒预算、真实的 Astro、Svelte 和 Vue 工具链、全部五条精确的 framework-schedule 与 declaration-provider 关系，以及 Astro 最终 owner；自动推断用例还保留来自配置的 authority 和零推断歧义断言。
 
@@ -96,13 +114,13 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 [CI Git 路径 fixture](../../../packages/gates/src/ci/ci.spec.ts)通过 `mktree -z` 和 `commit-tree` 创建包含控制字符的文件名。Git for Windows 即使通过 `update-index --index-info` 也可能拒绝这些路径，输出忽略路径的诊断却以成功状态退出。Tree object 保留真实 NUL 分隔 diff，无须创建 Windows 不允许的工作树路径，也不关闭路径保护。保留 rename 两端、净回退、新目录及格式错误／特殊 entry 拒绝断言。本地 object 协议重放不替代原生 Windows 验收。
 
-[循环具名 wrapper 迁移回归](../../../packages/migrate/src/__tests__/migration-topology.spec.ts)仅为数值导出源码 leaf 设置 `noLib: true` 和空 `types`，包括独立的健康 sibling。其合同是 solution 成员关系及新进程幂等性，默认标准库发现增加了无关工作。保留两条验证命令、两个保留的源码成员、真实 CLI 重跑及每例 30 秒时限。覆盖普通标准库的其他迁移用例仍保留标准库。
+[循环具名 wrapper 迁移](../../../packages/migrate/src/__tests__/migration-topology.spec.ts)和 [JSONC 保留用例](../../../packages/migrate/src/__tests__/migration.spec.ts)各为两次迁移留出 60 秒，每次迁移都用独立进程运行 `check` 和 `graph`。两例在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48991721924/job/150689670226) 上均超过 30 秒。循环场景保留两个源码成员和真实 CLI 重跑，仅为数值导出的叶项目（包括独立的正常兄弟项目）设置 `noLib: true` 和空 `types`，省去标准库发现。JSONC 用例保留 CRLF、注释、重复字段和第二次迁移后的逐字节比较。
 
 独立的默认／具名 solution 展开用例保留普通标准库及两次完整迁移，每次均由新的 `check` 与 `graph` 进程验证。该用例使用 60 秒预算以容纳四进程合同：[Windows CI](https://github.com/senaoxi/limina/actions/runs/41019655628/job/123943833401)完成首次迁移，但在 30.014 秒时中断了幂等重跑。保留两项 implicit reference、展开后的 wrapper 成员、schema 接纳、输入消费及文件未变化断言。全局测试时限与生产 verifier 行为不变。
 
 fixture 转换 `load` Hook 返回的二进制源码前，先按 UTF-8 解码。Node 22.18.0 和 24.11.0 可能返回 `Uint8Array`；`String(source)` 会生成逗号分隔的字节值，而非 JavaScript 文本，导致配置导出丢失。配置模块缓存回归保留字符串源码，通过 `TextDecoder` 解码二进制源码，并在断言 warm 恢复前确认新发布的源码来源及摘要。旧快照的 complete 状态本身不能证明转换后的配置已发布。将转换开关的两个方向放入使用新 fixture 的独立用例，各自保留变更前后的正向恢复控制，使四次 runner 启动能在未调整的单例时限内完成。
 
-[实现引用映射回归](../../../packages/limina/src/__tests__/implementation-reference-mapping.spec.ts)仅通过 `skipDefaultLibCheck` 跳过默认库诊断，保留真实 Vue 声明、应用／模板检查、实际 `tsc`／`vue-tsc -b`、精确别名归属、产物独立性、恢复映射拒绝及 30 秒时限。默认库检查继续由 library projection 回归负责；不启用 `skipLibCheck`。
+[实现引用映射回归](../../../packages/limina/src/__tests__/implementation-reference-mapping.spec.ts)仅通过 `skipDefaultLibCheck` 跳过默认库诊断。只有精确别名归属参数表为图物化和真实的 `tsc -b` 或 `vue-tsc -b` 构建留出 60 秒。显式指定 Vue 的用例在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/48991721924/job/150689670323) 上超过 30 秒。保留真实 Vue 声明、应用／模板检查、产物独立性和恢复映射拒绝断言。其他映射用例仍限时 30 秒。默认库检查继续由 library projection 回归负责；不启用 `skipLibCheck`。
 
 [Checker 执行测试](../../../packages/limina/src/__tests__/typecheck.spec.ts)中的框架工具缺失用例，为只导出数值的项目使用 ES5 标准库和空 `types` 列表。它保留两次真实生产者编译器执行及随后对框架工具缺失的拒绝，沿用每例 30 秒时限。超出这些输入所需范围的默认标准库发现与该合同无关；缺失工具控制和生产时限均未放宽。
 

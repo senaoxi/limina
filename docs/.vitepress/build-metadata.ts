@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+export const isVercelPreview = process.env.VERCEL_ENV === 'preview';
+
 export function resolveCommitId(): string | null {
   if (process.env.LIMINA_DOCS_BUILD !== '1') return 'dev';
   try {

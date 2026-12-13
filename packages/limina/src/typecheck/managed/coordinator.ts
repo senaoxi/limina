@@ -61,9 +61,17 @@ export class ManagedCheckerMutationCoordinator {
     options: ManagedMutationCoordinatorOptions,
   ): Promise<ManagedCheckerMutationCoordinator> {
     const initialProofs = await collectInitialProofs(options);
-    await preflightMutationBoundary(getAllMutationTargets(initialProofs));
-    return new ManagedCheckerMutationCoordinator(options, initialProofs);
+    const snapshot = await preflightMutationBoundary(
+      getAllMutationTargets(initialProofs),
+    );
+    return new ManagedCheckerMutationCoordinator(
+      options,
+      initialProofs,
+      initialProofs.size === 1 ? snapshot.fingerprint : undefined,
+    );
   }
+
+  readonly #initialBoundaryFingerprint: string | undefined;
 
   readonly #initialProofs: ReadonlyMap<
     TypecheckTarget['id'],
@@ -88,18 +96,24 @@ export class ManagedCheckerMutationCoordinator {
       TypecheckTarget['id'],
       ProvenManagedCheckerMutationContext
     >,
+    initialBoundaryFingerprint: string | undefined,
   ) {
+    this.#initialBoundaryFingerprint = initialBoundaryFingerprint;
     this.#options = options;
     this.#initialProofs = initialProofs;
   }
 
   async #captureLayerSnapshots(
     proofs: readonly ProvenManagedCheckerMutationContext[],
+    previousFingerprint?: string,
   ): Promise<void> {
     for (const proof of proofs) {
       this.#layerSnapshots.set(
         proof.targetId,
-        await preflightMutationBoundary(proof.mutationTargets),
+        await preflightMutationBoundary(
+          proof.mutationTargets,
+          previousFingerprint,
+        ),
       );
     }
   }
@@ -136,12 +150,18 @@ export class ManagedCheckerMutationCoordinator {
       this.#layerProofs.set(target.id, current);
       layerProofs.push(current);
     }
-    await preflightMutationBoundary(
+    const layerSnapshot = await preflightMutationBoundary(
       layerProofs.flatMap((proof) => proof.mutationTargets),
+      layerProofs.length === 1 ? this.#initialBoundaryFingerprint : undefined,
     );
     await authorize?.();
-    await invalidateStaleBuildInfo(layerProofs);
-    await this.#captureLayerSnapshots(layerProofs);
+    const buildInfo = await invalidateStaleBuildInfo(layerProofs);
+    await this.#captureLayerSnapshots(
+      layerProofs,
+      buildInfo === 'unchanged' && layerProofs.length === 1
+        ? layerSnapshot.fingerprint
+        : undefined,
+    );
   }
 
   async beforeTargetRun(target: TypecheckTarget): Promise<void> {

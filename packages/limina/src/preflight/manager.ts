@@ -55,7 +55,6 @@ import {
 } from '../core/facts/source-projects';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
-import type { WorkspaceRegionBoundary } from '../core/workspace/regions';
 import type * as ValidatedWorkspace from '../core/workspace/validated-context';
 import {
   createLiminaArtifactNamespace,
@@ -540,9 +539,6 @@ export class LiminaPreflightManager {
   set providers(value: AnalysisProviderSet) {
     this.#activeTasks.providers = value;
   }
-  get profilingMetrics(): AnalysisMetricsRecorder | undefined {
-    return this.#profilingMetrics;
-  }
   refreshAfterManagedOutputs(
     purpose: PreparedTsconfigGraph['purpose'] = 'complete',
   ): Promise<MaterializationReceipt> {
@@ -945,18 +941,9 @@ export class LiminaPreflightManager {
     );
     return this.#cache.workspacePackages;
   }
-  ensureRawWorkspacePackages(): Promise<Workspace.WorkspacePackage[]> {
-    this.#cache.rawWorkspacePackages ??=
-      this.providers.workspace.getRawPackages();
-    return this.#cache.rawWorkspacePackages;
-  }
   ensurePackageOwners(): Promise<Workspace.PackageOwner[]> {
     this.#cache.packageOwners ??= this.providers.workspace.getPackageOwners();
     return this.#cache.packageOwners;
-  }
-  ensureImporters(): Promise<Workspace.ImporterInfo[]> {
-    this.#cache.importers ??= this.providers.workspace.getImporters();
-    return this.#cache.importers;
   }
   ensureWorkspaceLookupIndex(): Promise<WorkspaceLookupIndex> {
     this.#cache.workspaceLookup ??= this.providers.workspace.getLookupIndex();
@@ -971,11 +958,6 @@ export class LiminaPreflightManager {
     this.#cache.workspaceDependencies ??=
       this.providers.workspace.getWorkspaceDependencyDeclarations();
     return this.#cache.workspaceDependencies;
-  }
-  ensureWorkspaceRegionBoundaries(): Promise<WorkspaceRegionBoundary[]> {
-    this.#cache.workspaceRegionBoundaries ??=
-      this.providers.workspace.getRegionBoundaries();
-    return this.#cache.workspaceRegionBoundaries;
   }
   ensureCoreAnalysisPrepared(options?: {
     onPhase?: CoreAnalysisPhaseObserver;

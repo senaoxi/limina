@@ -12,7 +12,7 @@ import { nativeFileRequest } from '../typescript-semantic/native-file-requests';
 import type { ImporterRecord, NativeContextRecord } from './contracts';
 import { retainContextExecutionInputs } from './execution-inputs';
 import type { NativeAnalysisCache } from './native-cache';
-import { occurrenceKey } from './semantic-state';
+import { hasStoredImporterFacts, importerFact } from './semantic-state';
 
 const EMPTY_RECORDS: readonly ImportRecord[] = Object.freeze([]);
 
@@ -84,7 +84,7 @@ export function storedContextFacts(
     const importer = importerFor(normalized);
     if (importer !== undefined) {
       for (const occurrence of importer.occurrences) {
-        const fact = importer.facts[occurrenceKey(occurrence)];
+        const fact = importerFact(importer, occurrence);
         if (fact === undefined) continue;
         for (const spanKey of nativeOccurrenceSpanKeys(occurrence)) {
           if (!index.has(spanKey)) {
@@ -97,7 +97,7 @@ export function storedContextFacts(
     return index;
   };
   const factFor = (record: ImportRecord) => {
-    const fact = importerFor(record.filePath)?.facts[occurrenceKey(record)];
+    const fact = importerFact(importerFor(record.filePath), record);
     if (fact === undefined)
       throw new Error(
         'Restored native context lacks the requested occurrence.',
@@ -107,7 +107,7 @@ export function storedContextFacts(
   const findFactFor = (
     record: ImportRecord,
   ): NativeDependencyFact | undefined => {
-    const exact = importerFor(record.filePath)?.facts[occurrenceKey(record)];
+    const exact = importerFact(importerFor(record.filePath), record);
     if (exact !== undefined) {
       return restoredFact(exact, record, restoredIdentity);
     }
@@ -138,10 +138,14 @@ export function storedContextFacts(
     getContributionFileNames: () => Object.keys(context.sources),
     hasSourceFile: (file) =>
       Object.hasOwn(context.sources, normalizeAbsolutePath(file)),
-    getNativeFileRequests: (file) =>
-      (importerFor(file)?.occurrences ?? EMPTY_RECORDS).map((record) =>
-        nativeFileRequest(record, factFor(record)),
-      ),
+    getNativeFileRequests(file, access) {
+      const importer = importerFor(file);
+      if (importer === undefined) return [];
+      const mode = hasStoredImporterFacts(importer) ? access : undefined;
+      return importer.occurrences.map((record) =>
+        nativeFileRequest(record, factFor(record), mode),
+      );
+    },
     getImportRecords: (file) =>
       clonePlainValue(importerFor(file)?.occurrences ?? []),
     readImportRecords: (file) =>

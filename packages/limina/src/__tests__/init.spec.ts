@@ -1,14 +1,4 @@
-import {
-  access,
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,6 +6,13 @@ import { runInit } from '../commands/init';
 import { resolveInitWorkspace } from '../commands/init/workspace';
 import { LiminaFlowReporter } from '../flow';
 import { InitLogger } from '../logger';
+import {
+  isFileExists,
+  stringifyConfig,
+  withTemporaryDirectory,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import {
   createFixturePathResolver,
   toPortablePath,
@@ -88,10 +85,6 @@ type RunInitOptions = Omit<
   'clearScreen' | 'cwd'
 >;
 
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
-
 function typecheckConfig(include: string[]): string {
   return stringifyConfig({ compilerOptions, include });
 }
@@ -104,11 +97,6 @@ function createConfiguredWorkspaceFiles(
     'pnpm-workspace.yaml': EMPTY_PNPM_WORKSPACE,
     ...extraFiles,
   };
-}
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
 }
 
 async function readJson<T>(filePath: string): Promise<T> {
@@ -131,37 +119,13 @@ async function readLiminaTypeScriptPeerRange(): Promise<string | undefined> {
   return manifest.peerDependencies?.typescript;
 }
 
-async function isFileExists(filePath: string): Promise<boolean> {
-  try {
-    await access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function withTemporaryDirectory<T>(
-  prefix: string,
-  run: (rootDirectory: string) => Promise<T>,
-): Promise<T> {
-  const temporaryPath = await mkdtemp(path.join(tmpdir(), prefix));
-  const rootDirectory = await realpath(temporaryPath);
-  try {
-    return await run(rootDirectory);
-  } finally {
-    await rm(rootDirectory, { force: true, recursive: true });
-  }
-}
-
 async function withFixture<T>(
   files: Record<string, string>,
   run: (fixture: InitFixture) => Promise<T>,
   options?: { tty?: boolean },
 ): Promise<T> {
   return withTemporaryDirectory('limina-init-', async (rootDirectory) => {
-    for (const [relativePath, text] of Object.entries(files)) {
-      await writeText(path.join(rootDirectory, relativePath), text);
-    }
+    await writeFiles(rootDirectory, files);
     const restoreTty =
       options?.tty === undefined ? undefined : setTty(options.tty);
     const join = (...segments: string[]) =>

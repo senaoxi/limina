@@ -1,7 +1,8 @@
 import type { cac } from 'cac';
-import { runConfiguredCheck } from '../check-run';
 import { showIssueInventory } from '../issue-query';
+import { loadCliActions } from '../load-actions';
 import { assertStandaloneIssuesFlag } from '../parse';
+import { observeCliPhase } from '../profiling';
 import type { CheckFlags } from '../types';
 
 type LiminaCli = ReturnType<typeof cac>;
@@ -68,6 +69,10 @@ async function runCheckAction(
     await showIssueInventory(flags);
     return;
   }
+  const { runConfiguredCheck } = await observeCliPhase(
+    'cli.check-load',
+    loadCliActions,
+  );
   await runConfiguredCheck({ flags, pipeline });
 }
 

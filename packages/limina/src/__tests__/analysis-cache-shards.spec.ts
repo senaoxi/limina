@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import ts from 'typescript';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, assert, expect, it, vi } from 'vitest';
 import {
   AnalysisObserver,
   runWithProfile,
@@ -312,6 +312,9 @@ const CONTAINER_FAULTS = {
 type ContainerFault = keyof typeof CONTAINER_FAULTS;
 
 const PAYLOAD_FAULTS = {
+  'unused-data-node-reference': (payload: ShardPayloadV6) => {
+    payload.dn = [{ file: 'valid' }, { file: ['r', 1] }];
+  },
   'dep-run': (payload: ShardPayloadV6 & { g: Record<string, unknown> }) => {
     (payload.g.queries as Record<string, { dependencies: unknown }>)[
       'source-0'
@@ -1067,7 +1070,7 @@ it('interns Vue DataNode DAGs into dn[] and normalizes importer nativeEvidence t
     map: new Map<string, unknown>([['k', targetFile]]),
   };
   const encodedNodeA = encodeData({ first: sharedLeaf, second: sharedLeaf });
-  const encodedNodeB = encodeData({ reused: sharedLeaf });
+  const encodedNodeB = encodeData({ second: 'changed', first: sharedLeaf });
 
   const snapshot = emptySnapshot('fixture', 'fixture-config');
   snapshot.vueContexts.vue1 = {
@@ -1305,8 +1308,13 @@ it('interns Vue DataNode DAGs into dn[] and normalizes importer nativeEvidence t
   });
   const decodedVue = decoded.vueContexts
     .vue1 as AnalysisSnapshot['vueContexts'][string];
-  expect(decodedVue.queries.q1!.data).toEqual(encodedNodeA);
-  expect(decodedVue.queries.q2!.data).toEqual(encodedNodeB);
+  const a = decodedVue.queries.q1!.data;
+  const b = decodedVue.queries.q2!.data;
+  expect(a).toEqual(encodedNodeA);
+  expect(b).toEqual(encodedNodeB);
+  assert(a[0] === 'object' && b[0] === 'object');
+  expect(b[1][1]).toBe(a[1][0]);
+  expect(Object.isFrozen(a[1][0])).toBe(true);
   expect(decodedVue.moduleResolutions.m1!.result).toBe(
     decodedVue.queries.q2!.data,
   );

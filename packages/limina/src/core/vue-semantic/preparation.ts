@@ -5,7 +5,11 @@ import type {
 import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import type { CompilationObligationProof } from '../dependency-semantics';
-import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
+import type { CompilerCandidate } from '../framework-semantic/compiler-candidate';
+import type {
+  FrameworkSemanticDependencyPreparation,
+  FrameworkSemanticUnmappedGeneratedDependency,
+} from '../framework-semantic/contracts';
 import {
   createPreparationFailure as createFailure,
   mergePreparedDirectSourceRecords,
@@ -21,12 +25,12 @@ import { getResolutionOrigin } from '../typescript-semantic/resolution-origin';
 import { vueCompilationObligation } from './compilation-obligation';
 import type { VueSemanticContext } from './context';
 import { getVueServiceScript } from './dependency';
-import { collectVueMappedCandidates, type VueCandidate } from './projection';
+import { collectVueMappedCandidates } from './projection';
 import { createVueCheckerResolution } from './resolution';
 
 interface ResolvedVueCandidate {
   compilationObligation: CompilationObligationProof;
-  candidate: VueCandidate;
+  candidate: CompilerCandidate;
   resolutionMode: string;
   target: ResolvedCheckerModuleName | null;
 }
@@ -70,7 +74,7 @@ function createTarget(options: {
 }
 
 function resolveCandidates(options: {
-  candidates: readonly VueCandidate[];
+  candidates: readonly CompilerCandidate[];
   context: VueSemanticContext;
 }): ResolvedVueCandidate[] {
   return options.candidates.map((candidate) => {
@@ -104,14 +108,11 @@ function getStructuralProgram(
 }
 
 function prepareMappedCandidates(options: {
-  candidates: readonly VueCandidate[];
+  candidates: readonly CompilerCandidate[];
   context: VueSemanticContext;
   directSourceRecords: ImportRecord[];
   managedOutputLookup?: ManagedOutputDeclarationLookup;
-  unmapped: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['unmapped'];
+  unmapped: FrameworkSemanticUnmappedGeneratedDependency[];
 }): FrameworkSemanticDependencyPreparation {
   const direct = mergePreparedDirectSourceRecords(options.directSourceRecords);
   if (direct.kind === 'unsupported') return direct;
@@ -172,14 +173,8 @@ function prepareUnchecked(options: {
   }
   const { filePath, service, sourceFile } = materialized;
   const sourceText = getSnapshotText(service.sourceScript.snapshot);
-  const directSourceRecords: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['directSourceRecords'] = [];
-  const unmapped: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['unmapped'] = [];
+  const directSourceRecords: ImportRecord[] = [];
+  const unmapped: FrameworkSemanticUnmappedGeneratedDependency[] = [];
   const projected = collectVueMappedCandidates({
     context: options.context,
     directSourceRecords,

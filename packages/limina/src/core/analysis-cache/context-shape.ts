@@ -1,4 +1,5 @@
 import { isNativeTypeScriptProjectInput } from '#checkers';
+import { inDeclarationRegion } from '../declaration-governance/regions';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
 import { getEffectiveImporterRoots } from '../typescript-semantic/effective-roots';
 import type { NativeContextRecord, ProjectRecord } from './contracts';
@@ -24,11 +25,20 @@ export function isCurrentContextShapeWithoutCoverage(
     (project.admissionMode === 'coverage-bounded') ===
       (candidate.record.native !== undefined),
     hasCurrentStagedOutput(project, candidate.record),
-    candidate.record.boundary.every(
-      ([file, allowed]) =>
-        project.workspaceSourceBoundary.has(file) === allowed,
-    ),
+    hasCurrentBoundary(project, candidate.record),
   ].every(Boolean);
+}
+export function hasCurrentBoundary(
+  project: TypeScriptSemanticProject,
+  record: NativeContextRecord,
+): boolean {
+  const boundary = project.workspaceSourceBoundary;
+  return record.boundary.every(
+    ([file, allowed]) =>
+      (record.native === undefined
+        ? boundary.has(file)
+        : inDeclarationRegion(boundary.sourceConfigCoverage, file)) === allowed,
+  );
 }
 export function hasCurrentStagedOutput(
   project: TypeScriptSemanticProject,

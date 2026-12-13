@@ -13,6 +13,7 @@ import {
 } from '../analysis-profile';
 import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
+import type { ImportRecord } from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import {
@@ -20,7 +21,6 @@ import {
   createGeneratedSemanticScript,
   createSvelteSharedResolution,
   type GeneratedSemanticScript,
-  nativeSvelteRequestRoots,
   observeSvelteNativeComponentRequests,
   type SvelteBoundedProgram,
   type SvelteSharedResolution,
@@ -338,6 +338,18 @@ export class SvelteSemanticContext {
     return preparation;
   }
 
+  runtimeProgram(occurrence: ImportRecord): SvelteBoundedProgram {
+    this.assertActive();
+    const shared = this.#sharedComponentProgram;
+    if (
+      this.#boundedProgram !== undefined ||
+      !shared?.bounded.canReuseNativeRequest(occurrence)
+    )
+      return this.boundedProgram;
+    shared.reads.publish();
+    return shared.bounded;
+  }
+
   get boundedProgram(): ReturnType<typeof createBoundedProgram> {
     this.assertActive();
     if (this.#boundedProgram !== undefined) {
@@ -347,7 +359,6 @@ export class SvelteSemanticContext {
     const reads = new EpochInputs();
     this.#boundedProgram = reads.collect(() =>
       createBoundedProgram({
-        physicalRequestRoots: nativeSvelteRequestRoots(this.project),
         project: this.project,
         toolchain: this.toolchain,
       }),

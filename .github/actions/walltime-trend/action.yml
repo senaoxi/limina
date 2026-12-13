@@ -1,0 +1,34 @@
+name: Record HEAD walltime on CodSpeed
+description: Preserve the historical CLI series independently of same-runner comparisons
+inputs:
+  run:
+    description: HEAD benchmark command with the original CodSpeed scenario names
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
+      env:
+        CODSPEED_PROFILER_ENABLED: "false"
+      with:
+        mode: walltime
+        run: ${{ inputs.run }} --output "$RUNNER_TEMP/$GITHUB_JOB/trend"
+    - name: Report missing trend data
+      if: failure()
+      shell: bash
+      run: |
+        echo "::warning::CodSpeed HEAD walltime failed. The same-runner comparison is saved separately."
+        echo "CodSpeed trend collection failed. Use the paired results above for CLI review." >> "$GITHUB_STEP_SUMMARY"
+    - name: Keep diagnostics for failed trend collection
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: ${{ github.job }}-trend-diagnostics
+        retention-days: 14
+        if-no-files-found: ignore
+        path: |
+          ${{ runner.temp }}/${{ github.job }}/trend/*/environment.json
+          ${{ runner.temp }}/${{ github.job }}/trend/*/summary.json
+          ${{ runner.temp }}/${{ github.job }}/trend/*/*/child.log
+          ${{ runner.temp }}/${{ github.job }}/trend/*/*/last-run.json
+          ${{ runner.temp }}/${{ github.job }}/trend/*/*/checker-build-diagnostic.log

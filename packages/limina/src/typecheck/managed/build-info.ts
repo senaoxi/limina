@@ -125,12 +125,13 @@ async function removeStaleTargets(
 
 export async function invalidateStaleBuildInfo(
   proofs: readonly ProvenManagedCheckerMutationContext[],
-): Promise<void> {
+): Promise<'unchanged' | 'invalidated'> {
   const staleTargets = collectStaleBuildInfoTargets(proofs);
-  if (staleTargets.length === 0) return;
+  if (staleTargets.length === 0) return 'unchanged';
   await preflightMutationBoundary(staleTargets);
   await removeStaleTargets(
     staleTargets,
     await captureTargetSnapshots(staleTargets),
   );
+  return 'invalidated';
 }

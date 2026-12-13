@@ -150,7 +150,7 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
     key: 'darwin-22.22.3',
     platform: 'darwin',
     node: '22.22.3',
-    os: 'macos-15',
+    os: 'macos-15-intel',
   };
   const macNode24: Tuple = {
     key: 'darwin-24.15.0',

@@ -2,6 +2,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import type { ImportRecord } from '../import-analysis/records';
 import { compilerModuleRecord } from '../typescript-semantic/compiler-module-record';
+import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import {
   nativeObservedProgram,
   nativeProgramSource,
@@ -49,6 +50,11 @@ function key(
 Only the Program-facing bounded host records raw resolution here.
 */
 export class FrameworkCompilerRequests {
+  #roots?: {
+    program: ts.Program;
+    key: (file: string) => string;
+    names: Set<string>;
+  };
   #raw = new WeakMap<
     ts.SourceFile,
     Map<string, ts.ResolvedModuleWithFailedLookupLocations>
@@ -75,6 +81,20 @@ export class FrameworkCompilerRequests {
     this.compiler = compiler;
     this.configPath = configPath;
   }
+  isRoot(
+    program: ts.Program,
+    file: string,
+    key: (file: string) => string = nativeCompilerPathPolicy().key,
+  ): boolean {
+    if (this.#roots?.program !== program || this.#roots.key !== key) {
+      this.#roots = {
+        program,
+        key,
+        names: new Set(program.getRootFileNames().map(key)),
+      };
+    }
+    return this.#roots.names.has(key(file));
+  }
   observeOptions(
     input: Pick<Resolution, 'source' | 'options' | 'redirect'>,
   ): void {
@@ -84,6 +104,7 @@ export class FrameworkCompilerRequests {
     );
   }
   dispose(): void {
+    this.#roots = undefined;
     this.optionsBySource.clear();
     this.typeResolutions.length = 0;
     this.moduleResolutions.length = 0;

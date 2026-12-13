@@ -2,46 +2,23 @@ import {
   createImportAnalysisContext,
   type ImportResolveContextFields,
 } from '#core/import-analysis/runner';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { collectTypeScriptSourceTextImports } from '../core/import-analysis/typescript-imports';
 import {
-  type AnalysisMetricAggregate,
-  createTestMetricsRecorder,
-} from './helpers/metrics';
+  createFixtureWriter,
+  createTemporaryDirectory,
+} from './helpers/fixture-files';
+import { createTestMetricsRecorder, metricCount } from './helpers/metrics';
 import { toPortablePath } from './helpers/path';
-
-async function writeText(
-  rootDirectory: string,
-  relativePath: string,
-  text: string,
-): Promise<string> {
-  const filePath = path.join(rootDirectory, relativePath);
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-  return filePath;
-}
-
-function metricCount(
-  snapshot: readonly AnalysisMetricAggregate[],
-  name: AnalysisMetricAggregate['name'],
-  kind?: string,
-): number {
-  return snapshot
-    .filter(
-      (metric) =>
-        metric.name === name && (kind === undefined || metric.kind === kind),
-    )
-    .reduce((total, metric) => total + metric.count, 0);
-}
 
 describe('generation-scoped module resolution index', () => {
   let configPath: string;
   let containingFile: string;
   let rootDirectory: string;
+  let write: ReturnType<typeof createFixtureWriter>;
   let targetPath: string;
 
   const resolverContext = (
@@ -55,25 +32,14 @@ describe('generation-scoped module resolution index', () => {
   });
 
   beforeEach(async () => {
-    const rootDirectoryTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-resolution-index-'),
-    );
-    rootDirectory = await realpath(rootDirectoryTemporaryPath);
-    configPath = await writeText(
-      rootDirectory,
+    rootDirectory = await createTemporaryDirectory('limina-resolution-index-');
+    write = createFixtureWriter(rootDirectory);
+    configPath = await write(
       'tsconfig.json',
       JSON.stringify({ compilerOptions: {} }),
     );
-    containingFile = await writeText(
-      rootDirectory,
-      'src/index.ts',
-      "import './target';\n",
-    );
-    targetPath = await writeText(
-      rootDirectory,
-      'src/target.ts',
-      'export const target = true;\n',
-    );
+    containingFile = await write('src/index.ts', "import './target';\n");
+    targetPath = await write('src/target.ts', 'export const target = true;\n');
   });
 
   afterEach(async () => {
@@ -292,13 +258,11 @@ describe('generation-scoped module resolution index', () => {
   });
 
   it('shares only resolver cells that the internal-import policy computed', async () => {
-    const typeOnlyDeclaration = await writeText(
-      rootDirectory,
+    const typeOnlyDeclaration = await write(
       'node_modules/type-only-package/types.d.ts',
       'export declare const value: true;\n',
     );
-    await writeText(
-      rootDirectory,
+    await write(
       'node_modules/type-only-package/package.json',
       JSON.stringify({
         name: 'type-only-package',
@@ -372,13 +336,11 @@ describe('generation-scoped module resolution index', () => {
   });
 
   it('lets source internal-import reuse both raw cells after a graph pair', async () => {
-    const typeOnlyDeclaration = await writeText(
-      rootDirectory,
+    const typeOnlyDeclaration = await write(
       'node_modules/graph-first-package/types.d.ts',
       'export declare const value: true;\n',
     );
-    await writeText(
-      rootDirectory,
+    await write(
       'node_modules/graph-first-package/package.json',
       JSON.stringify({
         name: 'graph-first-package',
@@ -420,13 +382,11 @@ describe('generation-scoped module resolution index', () => {
   });
 
   it('keeps the complete conservative request identity generation-local', async () => {
-    const alternateConfigPath = await writeText(
-      rootDirectory,
+    const alternateConfigPath = await write(
       'configs/alternate.json',
       JSON.stringify({ compilerOptions: {} }),
     );
-    const alternateContainingFile = await writeText(
-      rootDirectory,
+    const alternateContainingFile = await write(
       'other/index.ts',
       'export {};\n',
     );
@@ -526,8 +486,7 @@ describe('generation-scoped module resolution index', () => {
     expect(metricCount(earlySnapshot, 'oxc-resolution')).toBe(0);
     expect(metricCount(earlySnapshot, 'typescript-resolution')).toBe(0);
 
-    const nativeTargetPath = await writeText(
-      rootDirectory,
+    const nativeTargetPath = await write(
       'src/platform.native.ts',
       'export const platform = true;\n',
     );
@@ -549,13 +508,11 @@ describe('generation-scoped module resolution index', () => {
     );
     expect(metricCount(typeScriptOnlySnapshot, 'oxc-resolution')).toBe(0);
 
-    const runtimeEntryPath = await writeText(
-      rootDirectory,
+    const runtimeEntryPath = await write(
       'node_modules/runtime-package/index.js',
       'export const runtime = true;\n',
     );
-    await writeText(
-      rootDirectory,
+    await write(
       'node_modules/runtime-package/package.json',
       JSON.stringify({ main: './index.js', name: 'runtime-package' }),
     );
@@ -575,13 +532,11 @@ describe('generation-scoped module resolution index', () => {
     expect(metricCount(oxcFallbackSnapshot, 'oxc-resolution')).toBe(1);
     expect(metricCount(oxcFallbackSnapshot, 'typescript-resolution')).toBe(0);
 
-    const declarationPath = await writeText(
-      rootDirectory,
+    const declarationPath = await write(
       'node_modules/typescript-fallback/types.d.ts',
       'export declare const typeOnly: true;\n',
     );
-    await writeText(
-      rootDirectory,
+    await write(
       'node_modules/typescript-fallback/package.json',
       JSON.stringify({
         name: 'typescript-fallback',

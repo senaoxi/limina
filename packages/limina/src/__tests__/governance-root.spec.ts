@@ -7,14 +7,18 @@ import {
   resolveGovernancePackageManager,
   resolveGovernanceRoot,
 } from '#utils/workspace-root';
-import { mkdir, rename, rm, symlink } from 'node:fs/promises';
-import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import { mkdir, rename, rm, symlink, utimes } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { locateCheckIssueWorkspace } from '../cli/workspace-locator';
 import { collectPackageBuildScripts } from '../core/packages/build-scripts';
 import { collectWorkspaceDependencyDeclarations } from '../core/packages/dependency-authority';
 import { cloneValidatedWorkspaceContext } from '../core/workspace/clones';
 import { getPackageOwnerIdentity } from '../core/workspace/owner-identity';
 import { collectValidatedWorkspaceContext } from '../core/workspace/validated-context';
+import { ConfigObservation } from '../preflight/config-observation';
+import { toPortablePath } from './helpers/path';
 import { createSinglePackageFixture } from './helpers/single-package';
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -27,6 +31,82 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 const json = JSON.stringify;
+
+describe('execution governance stability', () => {
+  it('reads each pnpm anchor once per guard and rejects backdated edits', async () => {
+    const yaml = 'pnpm-workspace.yaml';
+    const manifest = 'package.json';
+    const initial = 'packages: [b]';
+    const f = await fixture({ [yaml]: initial });
+    const when = new Date('2020-01-01T00:00:00Z');
+    await utimes(f.path(yaml), when, when);
+    const observation = new ConfigObservation(await f.load());
+    const reads = vi.spyOn(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    try {
+      observation.assertStable();
+      observation.assertStable();
+      for (const file of [manifest, yaml]) {
+        const calls = reads.mock.calls.filter(
+          ([path]) => toPortablePath(String(path)) === f.path(file),
+        );
+        expect(calls).toHaveLength(2);
+      }
+    } finally {
+      reads.mockRestore();
+      syncBuiltinESMExports();
+    }
+    await f.write(yaml, 'packages: [a]');
+    await utimes(f.path(yaml), when, when);
+    expect(() => observation.assertStable()).toThrow(
+      /changed during execution/,
+    );
+    await f.write(yaml, initial);
+    observation.assertStable();
+    await f.write(manifest, '{ }');
+    expect(() => observation.assertStable()).toThrow(
+      /changed during execution/,
+    );
+  });
+
+  it('rejects a replacement pnpm descriptor link even with identical bytes', async () => {
+    const f = await fixture({
+      'a.yaml': 'packages: []',
+      'b.yaml': 'packages: []',
+    });
+    const descriptor = f.path('pnpm-workspace.yaml');
+    await symlink(f.path('a.yaml'), descriptor, 'file');
+    const observation = new ConfigObservation(await f.load());
+    observation.assertStable();
+    await rm(descriptor);
+    await symlink(f.path('b.yaml'), descriptor, 'file');
+    expect(() => observation.assertStable()).toThrow(
+      /changed during execution/,
+    );
+  });
+
+  it('rechecks closer manifests and inferred workspace managers with unchanged anchors', async () => {
+    const f = await fixture({
+      'package.json': json({ workspaces: [] }),
+      'package-lock.json': '{}',
+      'nested/limina.config.mjs': 'export default {};',
+    });
+    const observation = new ConfigObservation(
+      await f.load(f.path('nested/limina.config.mjs')),
+    );
+    observation.assertStable();
+    await f.write('nested/package.json', '{}');
+    expect(() => observation.assertStable()).toThrow(
+      /governance root binding changed/,
+    );
+    await rm(f.path('nested/package.json'));
+    observation.assertStable();
+    await rename(f.path('package-lock.json'), f.path('yarn.lock'));
+    expect(() => observation.assertStable()).toThrow(
+      /governance root binding changed/,
+    );
+  });
+});
 
 describe('config-selected governance root', () => {
   it('changes roots with --config and keeps each root across calling directories', async () => {

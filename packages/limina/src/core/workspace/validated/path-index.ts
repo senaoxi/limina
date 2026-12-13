@@ -190,6 +190,19 @@ export class WorkspaceRegionPathIndex {
     return this.findPackageForPath(filePath) !== null;
   }
 
+  /** Workspace discovery skips installed trees beneath each package. Resolve
+   * links first so a workspace dependency keeps its actual region. */
+  isInsideSourceRegion(filePath: string): boolean {
+    const location = this.classifyPath(filePath);
+    if (location.package === null) return false;
+    const installed = location.canonicalPath.lastIndexOf('/node_modules/');
+    return (
+      installed === -1 ||
+      installed <
+        this.#canonicalProjectedPath(location.package.directory).length
+    );
+  }
+
   isSourceConfigPath(filePath: string): boolean {
     return (
       this.isInsideActivatedRegion(filePath) &&

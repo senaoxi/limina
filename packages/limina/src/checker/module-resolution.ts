@@ -44,15 +44,3 @@ export function resolveModuleNameWithCheckersDetailed(options: {
     specifier: options.specifier,
   });
 }
-
-export function resolveModuleNameWithCheckers(options: {
-  compilerOptions: ts.CompilerOptions;
-  containingFile: string;
-  context: CheckerProjectParseContext;
-  metrics?: CheckerModuleResolveOptions['metrics'];
-  moduleResolutionCache?: ts.ModuleResolutionCache;
-  specifier: string;
-}): string | null {
-  const resolved = resolveModuleNameWithCheckersDetailed(options);
-  return resolved === null ? null : resolved.resolvedFileName;
-}

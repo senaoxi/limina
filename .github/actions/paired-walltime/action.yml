@@ -1,0 +1,52 @@
+name: Compare CLI walltime on one runner
+description: Build the baseline and measure both distributions with the same drivers
+inputs:
+  suite:
+    description: CLI benchmark suite
+    required: true
+  pairs:
+    description: Number of alternating BASE and HEAD pairs
+    default: "3"
+runs:
+  using: composite
+  steps:
+    - name: Resolve the baseline commit
+      id: base
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.event.inputs.baseline }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$BASE_SHA" || "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+          BASE_SHA=$(git rev-parse HEAD^)
+        fi
+        [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full baseline commit SHA" >&2; exit 1; }
+        echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        ref: ${{ steps.base.outputs.sha }}
+        path: .benchmark-base
+        persist-credentials: false
+    - name: Build BASE outside the HEAD workspace
+      shell: bash
+      env:
+        HUSKY: "0"
+      run: |
+        set -euo pipefail
+        mv .benchmark-base "$RUNNER_TEMP/benchmark-base"
+        cd "$RUNNER_TEMP/benchmark-base"
+        pnpm install --frozen-lockfile
+        pnpm run build
+    - name: Run paired CLI workloads
+      shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+        PAIRS: ${{ inputs.pairs }}
+      run: |
+        set -euo pipefail
+        args=(--baseline "$RUNNER_TEMP/benchmark-base" --suite "$SUITE"
+              --pairs "$PAIRS" --output "$RUNNER_TEMP/$GITHUB_JOB")
+        if [[ "$SUITE" != vue ]]; then
+          args+=(--fixture "$RUNNER_TEMP/$SUITE-fixture")
+        fi
+        pnpm run bench:paired "${args[@]}"

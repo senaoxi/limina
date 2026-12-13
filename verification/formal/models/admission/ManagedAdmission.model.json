@@ -2,6 +2,8 @@
   "scope": "Selected managed build effects (I05–I10). Excludes raw, diagnostic materialization, watch progress and non-selected labels.",
   "sourceMapping": {
     "packages/limina/src/typecheck/admission/execution-admission.ts": "assertPermit",
+    "packages/limina/src/core/build-graph/library-projection.ts": "assertExecutionLibraryProjections",
+    "packages/limina/src/__tests__/native-output-evidence.spec.ts": "restores physical inputs for the generated output",
     "packages/limina/src/typecheck/admission/input-coordinator.ts": "executionInputCoordinator",
     "packages/limina/src/typecheck/admission/input-validation.ts": "async withFresh",
     "packages/limina/src/typecheck/managed-build-copy.ts": "output-copy",
@@ -169,8 +171,9 @@
   "counterexamples": "Mutants model stale admission or wrong effects. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence. Reusing the issue-time read skips a source edit. Promoting a failed replay accepts unqualified observations. Promoting a replay overtaken by invalidation can displace the newer read-only baseline.",
   "empiricalVerification": "Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for read-only baseline preservation during a pending replay, failed and successful promotion, and same-mtime edits during mutation and launch. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target.",
   "driftReview": {
-    "baseline": "0d634bf0aadff8fdc4edeea6ad2bce181dc7487e",
-    "sourceHash": "6e2f30593927d4e3c7b110a370e0b405a13b1ee99d6fa0d052c1194de8f28326",
+    "baseline": "7613cb8b553bc42f7e1c54ff7d7848de11cebfb2",
+    "committedSourceHash": "67bc9e6332db63a4e2a16c687c0fa2b8ce9fd77e6c8a574b1d7f22fe2d9b5efa",
+    "sourceHash": "36a72ae974d8810c92061cf4307f35782b41d320326ee35a652bd44518f458ca",
     "modelHash": "d3e637245fced3bdacd346d534066684dce5f86a173381021b5f1396b228e11f"
   }
 }

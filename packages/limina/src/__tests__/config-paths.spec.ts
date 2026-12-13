@@ -18,7 +18,9 @@ import {
   readJsonConfigFile,
   TsconfigInputError,
 } from '../core/tsconfig/config-paths';
+import { withRawSourceConfigCache } from '../utils/source-config-text';
 import { createFixturePathResolver } from './helpers/path';
+import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const nestedWorkspaceRoot =
   '/workspace/.limina/integration/limina-integration-fixture/repo';
@@ -90,6 +92,38 @@ describe('workspace-relative Limina artifact paths', () => {
 });
 
 describe('observed raw source config', () => {
+  it('isolates raw results while later read rounds observe changed files and overlays', async () => {
+    const original = '{"include":["src/*.ts"],}';
+    const fixture = await createSemanticRepairFixture({
+      'tsconfig.json': original,
+    });
+    const file = fixture.path('tsconfig.json');
+    const reads = new InvocationConfigReads(emptyMetrics());
+    const raw = (overlay?: ReadonlyMap<string, string>) =>
+      readJsonConfigFile(fixture.root, file, overlay);
+    try {
+      await withRawSourceConfigCache(async () => {
+        const first = raw();
+        if (Array.isArray(first.include)) first.include.push('other.ts');
+        const inputs = new EpochInputs();
+        expect(reads.run(() => inputs.run(raw))).toEqual({
+          include: ['src/*.ts'],
+        });
+        writeFileSync(file, '{"include":["lib/*.ts"],}');
+        await expect(inputs.assertStable()).rejects.toThrow(file);
+        expect(reads.run(raw)).toEqual({ include: ['lib/*.ts'] });
+        const overlay = new Map([[file, original]]);
+        expect(raw(overlay)).toEqual({ include: ['src/*.ts'] });
+        overlay.set(file, '{"include":');
+        expect(() => raw(overlay)).toThrow(TsconfigInputError);
+        overlay.delete(file);
+        expect(raw(overlay)).toEqual({ include: ['lib/*.ts'] });
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('uses one original JSONC input for independent raw and compiler projections', async () => {
     const temporaryDirectory = mkdtempSync(path.join(tmpdir(), 'limina-raw-'));
     const rootDirectory = realpathSync.native(temporaryDirectory);

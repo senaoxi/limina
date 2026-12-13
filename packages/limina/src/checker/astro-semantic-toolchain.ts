@@ -20,10 +20,7 @@ import type {
   LoadedAstroSemanticToolchain,
 } from './astro-semantic-types';
 
-export {
-  isSupportedAstroSemanticVersionTuple,
-  resolveAstroSemanticAdapter,
-} from './astro-semantic-compatibility';
+export { resolveAstroSemanticAdapter } from './astro-semantic-compatibility';
 
 const ASTRO_SEMANTIC_SHAPE_IDENTITY = 'astro-7-check-0.9-shape-v2';
 

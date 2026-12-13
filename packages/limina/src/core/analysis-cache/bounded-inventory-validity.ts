@@ -5,7 +5,7 @@ import type {
   NativeContextRecord,
   ProjectRecord,
 } from './contracts';
-import { occurrenceKey } from './semantic-state';
+import { importerFact } from './semantic-state';
 
 interface Inventory {
   record: NativeContextRecord;
@@ -69,11 +69,11 @@ function hasCompleteOccurrences(
   requests: NativeRequest[],
 ): boolean {
   const remaining = new Map(requests.map((request) => [request.id, request]));
-  const keys = importer.occurrences.map(occurrenceKey);
+  // Consuming each request once also rejects repeated occurrence keys,
+  // which would select the same fact and therefore the same request.
   const isUnique = [
     remaining.size === requests.length,
-    new Set(keys).size === keys.length,
-    Object.keys(importer.facts).length === keys.length,
+    Object.keys(importer.facts).length === importer.occurrences.length,
   ].every(Boolean);
   return isUnique && hasAllOccurrences(importer, remaining);
 }
@@ -93,7 +93,7 @@ function hasConsumedOccurrence(
   remaining: Map<string, NativeRequest>,
   record: ImportRecord,
 ): boolean {
-  const id = occurrenceRequestId(importer, record);
+  const id = importerFact(importer, record)?.nativeEvidence?.requestId;
   return id !== undefined && hasConsumedRequest(remaining, id, record);
 }
 
@@ -121,11 +121,4 @@ function hasMatchingEntry(
   return request.channel === 'module'
     ? record.locator.sourceStart >= request.entry.position
     : record.locator.sourceStart === request.entry.position;
-}
-
-function occurrenceRequestId(
-  importer: ImporterRecord,
-  record: ImportRecord,
-): string | undefined {
-  return importer.facts[occurrenceKey(record)]?.nativeEvidence?.requestId;
 }

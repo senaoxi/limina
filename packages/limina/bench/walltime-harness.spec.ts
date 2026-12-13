@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
+import { measurePairs, type WalltimeRun } from './paired-walltime';
 import {
   observeCheckSnapshot,
   observeGraphPrepareArtifacts,
@@ -23,7 +24,9 @@ interface CodSpeedWorkflow {
     {
       'continue-on-error'?: boolean;
       if?: string;
+      permissions?: Record<string, string>;
       steps?: {
+        'continue-on-error'?: boolean;
         name?: string;
         run?: string;
         uses?: string;
@@ -216,39 +219,85 @@ test('observeCheckSnapshot enforces passed tasks, semantic cache presence, and r
   );
 });
 
-test('codspeed.yml aligns vue-walltime, typescript-walltime diagnostics, and unprofiled exec-harness contract', (t) => {
-  const workflow = readCodSpeedWorkflow();
+test('each CLI suite preserves the same-runner comparison before recording an independent HEAD trend', () => {
+  const { jobs } = readCodSpeedWorkflow();
+  const simulation = jobs.simulation.steps?.find((step) =>
+    step.uses?.startsWith('CodSpeedHQ/action@'),
+  );
+  assert.equal(simulation?.with?.mode, 'simulation');
+  for (const suite of ['vue', 'typescript', 'astro', 'xyflow', 'pnpm']) {
+    const job =
+      jobs[suite === 'astro' ? 'astro-check-walltime' : `${suite}-walltime`];
+    assert.ok(
+      job.if?.includes(
+        'github.event.pull_request.head.repo.full_name == github.repository',
+      ),
+    );
+    assert.ok(job.if?.includes("github.event_name == 'workflow_dispatch'"));
+    assert.equal(job['continue-on-error'], undefined);
+    assert.equal(job.permissions?.['id-token'], 'write');
+    const steps = job.steps!;
+    const paired = steps.find(
+      (step) => step.uses === './.github/actions/paired-walltime',
+    );
+    assert.ok(paired);
+    assert.equal(paired.with?.suite, suite);
+    assert.equal(paired['continue-on-error'], undefined);
+    const upload = steps.find((step) =>
+      step.uses?.startsWith('actions/upload-artifact@'),
+    );
+    assert.ok(upload && steps.indexOf(upload) > steps.indexOf(paired));
+    const trends = steps.filter(
+      (step) => step.uses === './.github/actions/walltime-trend',
+    );
+    assert.equal(trends.length, 1);
+    const [trend] = trends;
+    assert.ok(steps.indexOf(trend) > steps.indexOf(upload));
+    assert.equal(trend['continue-on-error'], true);
+    const driver = suite === 'vue' ? 'vue-incremental' : suite;
+    const fixture =
+      suite === 'vue'
+        ? ''
+        : ` --suite ${suite === 'astro' ? 'check' : 'all'} --fixture "$RUNNER_TEMP/${suite}-fixture"`;
+    assert.equal(
+      trend.with?.run,
+      `pnpm run bench:${driver} --walltime${fixture}`,
+    );
+    for (const artifact of [
+      'comparison.json',
+      'summary.json',
+      'last-run.json',
+      'checker-build-diagnostic.log',
+    ]) {
+      assert.ok(
+        upload?.with?.path?.includes(artifact),
+        `${suite} must retain ${artifact}`,
+      );
+    }
+  }
+});
 
-  const vueJob = workflow.jobs['vue-walltime'];
-  assert.ok(vueJob, 'codspeed.yml must define vue-walltime');
+test('CodSpeed records unprofiled HEAD walltime outside the paired samples', () => {
+  const action = parseYaml(
+    readFileSync(
+      new URL(
+        '../../../.github/actions/walltime-trend/action.yml',
+        import.meta.url,
+      ),
+      'utf8',
+    ),
+  );
+  const [record] = action.runs.steps;
+  assert.match(record.uses, /^CodSpeedHQ\/action@/u);
+  assert.equal(record.env.CODSPEED_PROFILER_ENABLED, 'false');
+  assert.equal(record.with.mode, 'walltime');
   assert.equal(
-    vueJob['continue-on-error'],
-    undefined,
-    'vue-walltime must not silently ignore harness or oracle failures',
+    record.with.run,
+    '${{ inputs.run }} --output "$RUNNER_TEMP/$GITHUB_JOB/trend"',
   );
-  assert.ok(
-    vueJob.if?.includes("github.event_name == 'workflow_dispatch'"),
-    'vue-walltime must run on workflow_dispatch alongside other walltime jobs',
-  );
-  const vueUpload = vueJob.steps?.find((step) =>
-    step.uses?.startsWith('actions/upload-artifact@'),
-  );
-  assert.ok(
-    vueUpload?.with?.path?.includes('summary.json') &&
-      vueUpload.with.path.includes('last-run.json'),
-    'vue-walltime must upload summary.json and last-run.json',
-  );
+});
 
-  const tsJob = workflow.jobs['typescript-walltime'];
-  const tsUpload = tsJob?.steps?.find((step) =>
-    step.uses?.startsWith('actions/upload-artifact@'),
-  );
-  assert.ok(
-    tsUpload?.with?.path?.includes('last-run.json') &&
-      tsUpload.with.path.includes('checker-build-diagnostic.log'),
-    'typescript-walltime must upload check failure diagnostics',
-  );
-
+test('Vue can also run unprofiled under exec-harness with PATH isolation', (t) => {
   // Dry-run vue-incremental --walltime to verify unprofiled exec-harness with PATH isolation and Layer 2 cases.
   const repoRoot = path.resolve(import.meta.dirname, '../../..');
   const outputDirectory = mkdtempSync(
@@ -300,4 +349,81 @@ test('codspeed.yml aligns vue-walltime, typescript-walltime diagnostics, and unp
       `walltime command must not contaminate timed CLI run with --profile: ${line}`,
     );
   }
+});
+
+test('paired walltime alternates execution and takes the median of matched ratios, including outliers', () => {
+  const calls: string[] = [];
+  const results = measurePairs(3, (round, arm) => {
+    calls.push(arm);
+    const elapsedMs = (arm === 'base' ? [100, 200, 1000] : [120, 900, 500])[
+      round - 1
+    ]!;
+    return {
+      environment: {
+        codeHash: arm,
+        instrument: 'local-walltime',
+        node: process.versions.node,
+      },
+      cases: [{ caseId: 'cold', name: 'Cold', elapsedMs }],
+    };
+  });
+  assert.deepEqual(calls, ['base', 'head', 'head', 'base', 'base', 'head']);
+  assert.equal(results.cases[0].medianRatio, 1.2);
+  assert.equal(results.cases[0].mixedDirection, true);
+  assert.equal(results.sameBuild, false);
+  assert.equal(results.cases[0].baseMedianMs, 200);
+  assert.equal(results.cases[0].headMedianMs, 500);
+});
+
+test('paired walltime rejects incomplete, incomparable and zero-duration observations', () => {
+  const sample = {
+    environment: {
+      codeHash: 'same',
+      fixtureCommit: 'original',
+      instrument: 'local-walltime',
+      node: process.versions.node,
+    },
+    cases: [{ caseId: 'cold', name: 'Cold', elapsedMs: 100 }],
+  };
+  const run = (other: WalltimeRun) =>
+    measurePairs(1, (_, arm) => (arm === 'base' ? sample : other));
+  assert.equal(run(sample).cases[0].medianRatio, 1);
+  assert.equal(run(sample).sameBuild, true);
+  assert.throws(
+    () =>
+      run({
+        ...sample,
+        environment: { ...sample.environment, instrument: 'codspeed-walltime' },
+      }),
+    {
+      code: 'ERR_ASSERTION',
+      actual: 'codspeed-walltime',
+      expected: 'local-walltime',
+    },
+  );
+  assert.throws(() => run({ ...sample, cases: [] }), /no walltime samples/u);
+  assert.throws(
+    () => run({ ...sample, cases: [{ ...sample.cases[0], elapsedMs: 0 }] }),
+    /invalid elapsed/u,
+  );
+  assert.throws(
+    () => run({ ...sample, cases: [{ ...sample.cases[0], caseId: 'warm' }] }),
+    /walltime cases/u,
+  );
+  assert.throws(
+    () =>
+      run({
+        ...sample,
+        environment: { ...sample.environment, fixtureCommit: 'changed' },
+      }),
+    /fixture revision/u,
+  );
+  assert.throws(
+    () =>
+      measurePairs(3, (round) => ({
+        ...sample,
+        environment: { ...sample.environment, codeHash: String(round) },
+      })),
+    /CLI changed/u,
+  );
 });

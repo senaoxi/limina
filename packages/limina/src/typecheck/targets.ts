@@ -16,7 +16,10 @@ import type {
   CheckerHostSpawnMeasurement,
   CheckerHostSpawnSpec,
 } from './host-protocol';
-import { runCheckerSpawnMeasured } from './process-host';
+import {
+  type PreparedCheckerHost,
+  runCheckerSpawnMeasured,
+} from './process-host';
 import {
   createCheckerTargetId,
   type TypecheckRunner,
@@ -210,6 +213,7 @@ function createRunnerResult(options: {
 export function createDefaultRunner(
   options: {
     onDegraded?: (reason: string) => void;
+    prepared?: PreparedCheckerHost;
     stdio?: CheckerProcessStdio;
   } = {},
 ): TypecheckRunner {
@@ -230,7 +234,11 @@ export function createDefaultRunner(
         shell: shouldUseShellForCommand(target.command),
         stdio,
       },
-      { onDegraded: options.onDegraded, signal: runOptions?.signal },
+      {
+        onDegraded: options.onDegraded,
+        prepared: options.prepared,
+        signal: runOptions?.signal,
+      },
     );
 
     return createRunnerResult({

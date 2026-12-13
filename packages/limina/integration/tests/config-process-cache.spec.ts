@@ -188,6 +188,43 @@ async function runStandaloneGraph(
   expect(result.code, result.stdout + result.stderr).toBe(0);
 }
 
+it.each(['default', 'disabled', 'coverage', 'unavailable'] as const)(
+  'respects Node compile cache settings during check (%s)',
+  async (mode) => {
+    const f = fixture('mjs', 'project');
+    const temporary = path.dirname(f.root);
+    f.write(
+      f.entry,
+      `import { writeFileSync } from 'node:fs';
+import { getCompileCacheDir } from 'node:module';
+writeFileSync('compile-cache.txt', String(getCompileCacheDir() !== undefined));
+export { default } from './helper.mjs';`,
+    );
+    const result = await runLimina({
+      fixtureName: 'process-cache',
+      cwd: f.root,
+      entry: { executable: process.execPath, args: [cli] },
+      args: ['check', 'probe'],
+      env: {
+        TMPDIR: temporary,
+        TEMP: temporary,
+        TMP: temporary,
+        NODE_OPTIONS: '',
+        NODE_COMPILE_CACHE:
+          mode === 'unavailable' ? f.path('package.json') : undefined,
+        NODE_COMPILE_CACHE_READONLY: undefined,
+        NODE_DISABLE_COMPILE_CACHE: mode === 'disabled' ? '1' : undefined,
+        NODE_V8_COVERAGE:
+          mode === 'coverage' ? path.join(temporary, 'coverage') : undefined,
+      },
+    });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(readFileSync(f.path('compile-cache.txt'), 'utf8')).toBe(
+      String(mode === 'default'),
+    );
+  },
+);
+
 it('rebuilds from analysis facts published by standalone graph prepare', async () => {
   const f = fixture('mjs');
   await runStandaloneGraph(f, 'prepare');
@@ -441,6 +478,36 @@ it.each([
     expect(readFileSync(seed.path)).toEqual(bytes);
   },
 );
+
+it('honors an ESM loader redirect for the compiler in the built CLI', async () => {
+  const f = fixture('mjs');
+  f.write(
+    'compiler-hook.mjs',
+    `import { registerHooks } from 'node:module';
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'typescript' && context.conditions.includes('import'))
+      return { shortCircuit: true, url: 'fixture:compiler' };
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === 'fixture:compiler') throw new Error('fixture compiler blocked');
+    return nextLoad(url, context);
+  },
+});`,
+  );
+  const result = await runLimina({
+    fixtureName: 'compiler-hook',
+    cwd: f.root,
+    entry: { executable: process.execPath, args: [cli] },
+    args: ['check', 'probe'],
+    env: {
+      NODE_OPTIONS: `--import=${pathToFileURL(f.path('compiler-hook.mjs')).href}`,
+    },
+  });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain('fixture compiler blocked');
+});
 
 function expectCache(
   result: Awaited<ReturnType<typeof check>>,

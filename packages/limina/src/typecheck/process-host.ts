@@ -12,6 +12,7 @@ import {
 } from './host-protocol';
 import {
   type CheckerHostDegradationListener,
+  type CheckerHostOptions,
   CheckerProcessHost,
   notifyCheckerHostDegraded,
   resetCheckerHostDegradationNotice,
@@ -34,63 +35,135 @@ export const resolveCheckerHostEntryForTesting: typeof resolveCheckerHostEntry =
   resolveCheckerHostEntry;
 const activeHosts = new Set<CheckerProcessHost>();
 
-async function runSupervisor(options: {
+export interface PreparedCheckerHost {
+  spawnMeasured(
+    spec: CheckerHostSpawnSpec,
+    onDegraded?: CheckerHostDegradationListener,
+  ): Promise<CheckerHostSpawnMeasurement>;
+  dispose(): Promise<void>;
+}
+
+interface SupervisorOptions extends CheckerHostOptions {
   entry: InternalProcessEntry;
-  spec: CheckerHostSpawnSpec;
-  startedAt: number;
-  onChild?: (child: ChildProcess) => void;
-  onDegraded?: CheckerHostDegradationListener;
-  onProtocolMessage?: (message: unknown) => void;
-  signal?: AbortSignal;
-}): Promise<CheckerHostSpawnMeasurement> {
+  release?: () => void;
+}
+
+function startSupervisor(
+  options: SupervisorOptions,
+  stdio: CheckerHostSpawnSpec['stdio'],
+): PreparedCheckerHost {
   let child: ChildProcess;
   try {
     child = spawn(options.entry.command, options.entry.args, {
       detached: true,
       env: process.env,
-      stdio: [options.spec.stdio, 'inherit', 'inherit', 'ipc'],
+      stdio: [stdio, 'inherit', 'inherit', 'ipc'],
     });
   } catch (error) {
-    notifyCheckerHostDegraded(
-      `checker supervisor failed before dispatch: ${String(error)}`,
-      options.onDegraded,
-    );
-    const result = await spawnAndMeasure(options.spec, {
-      signal: options.signal,
-      onChild: options.onChild,
-    });
-    return { ...result, durationMs: performance.now() - options.startedAt };
+    // Like asynchronous pre-dispatch failures, defer fallback until requested.
+    let isClosed = false;
+    return {
+      async spawnMeasured(spec, onDegraded) {
+        if (isClosed)
+          throw new Error('Checker supervisor is no longer available.');
+        isClosed = true;
+        if (options.signal?.aborted)
+          return {
+            ...createCancelledCheckerMeasurement(options.signal),
+            durationMs: performance.now() - options.startedAt,
+          };
+        notifyCheckerHostDegraded(
+          `checker supervisor failed before dispatch: ${String(error)}`,
+          onDegraded,
+        );
+        const result = await spawnAndMeasure(spec, options);
+        return { ...result, durationMs: performance.now() - options.startedAt };
+      },
+      async dispose() {
+        isClosed = true;
+        options.release?.();
+      },
+    };
   }
-  const host = new CheckerProcessHost(
-    child,
-    options.onProtocolMessage,
-    options.onChild,
-  );
+  const host = new CheckerProcessHost(child, options);
   activeHosts.add(host);
+  return {
+    spawnMeasured: (spec, onDegraded) => host.spawnMeasured(spec, onDegraded),
+    async dispose() {
+      try {
+        await host.dispose();
+      } finally {
+        activeHosts.delete(host);
+        options.release?.();
+      }
+    },
+  };
+}
+
+async function runSupervisor(
+  options: SupervisorOptions & {
+    spec: CheckerHostSpawnSpec;
+    onDegraded?: CheckerHostDegradationListener;
+  },
+): Promise<CheckerHostSpawnMeasurement> {
+  const host = startSupervisor(options, options.spec.stdio);
   try {
-    return await host.spawnMeasured(
-      options.spec,
-      options.onDegraded,
-      options.signal,
-      options.startedAt,
-    );
+    return await host.spawnMeasured(options.spec, options.onDegraded);
   } finally {
-    activeHosts.delete(host);
+    await host.dispose();
   }
+}
+
+function isSupervisorDisabled(): boolean {
+  return (
+    process.env.LIMINA_CHECKER_HOST === 'off' || process.platform === 'win32'
+  );
+}
+
+export function prepareCheckerHost(
+  stdio: CheckerHostSpawnSpec['stdio'],
+): PreparedCheckerHost | undefined {
+  // Only run the bundled supervisor ahead of authorization. A source loader
+  // or a Node preload could execute additional code during startup.
+  if (
+    isSupervisorDisabled() ||
+    process.env.NODE_OPTIONS ||
+    process.execArgv.some((argument) =>
+      /^-r|^--(?:import|require|(?:experimental-)?loader)(?:=|$)/u.test(
+        argument,
+      ),
+    )
+  )
+    return undefined;
+  const startedAt = performance.now();
+  const entry = resolveCheckerHostEntry();
+  if (entry === undefined || entry.args.length !== 1) return undefined;
+  let budget: ReturnType<typeof reserveProcessTree>;
+  try {
+    budget = reserveProcessTree(undefined);
+  } catch {
+    // Leave resource admission to the regular request if it cannot start early.
+    return undefined;
+  }
+  return startSupervisor({ entry, startedAt, ...budget }, stdio);
 }
 
 export async function runCheckerSpawnMeasured(
   spec: CheckerHostSpawnSpec,
   options: {
     onDegraded?: CheckerHostDegradationListener;
+    prepared?: PreparedCheckerHost;
     signal?: AbortSignal;
   } = {},
 ): Promise<CheckerHostSpawnMeasurement> {
   if (options.signal?.aborted)
     return createCancelledCheckerMeasurement(options.signal);
+  // The prepared build owns its budget signal from startup. Requests with
+  // their own cancellation lifetime need a supervisor bound to that signal.
+  if (options.prepared !== undefined && options.signal === undefined)
+    return options.prepared.spawnMeasured(spec, options.onDegraded);
   const startedAt = performance.now();
-  const isDisabled =
-    process.env.LIMINA_CHECKER_HOST === 'off' || process.platform === 'win32';
+  const isDisabled = isSupervisorDisabled();
   const entry = isDisabled ? undefined : resolveCheckerHostEntry();
   const budget = reserveProcessTree(options.signal);
   try {

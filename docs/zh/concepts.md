@@ -1,283 +1,136 @@
-# 核心概念
+# 给应用和脚本分别配置 TypeScript
 
-先从熟悉的 TypeScript 配置看起。假设一个包只有 `tsconfig.json` 和 `src/index.ts`：
+假设你已完成[快速开始](./getting-started.md)。现在 `src/index.ts` 和 `scripts/tool.ts` 都能被检查。只要两边需要的类型相同，保留一份 `tsconfig.json` 就够了。
 
-```text
-my-package/
-  package.json
-  tsconfig.json
-  src/index.ts
-```
+接下来让应用运行在浏览器里，脚本只做数据计算。你希望应用能用 `document.title`，脚本如果误用了它，编辑器和检查命令都能提醒你。把 `DOM` 加进双方共用的配置，就会错过这个错误。
 
-`tsconfig.json` 决定哪些文件属于这个类型检查范围，以及使用什么编译选项。Limina 可以自动发现它，判断源码是否得到预期覆盖，并调用 TypeScript 检查器。你继续维护这份配置。Limina 在 `.limina/` 中生成自己需要的声明构建配置。声明文件（如 `.d.ts`）描述导出的类型，供 TypeScript 在其他位置使用。
+下面只改项目根目录的 TypeScript 配置，保留 `limina.config.mjs` 的默认设置。
 
-项目变大后，浏览器代码和 Node 脚本可能需要不同的类型环境。这时可以分成 `tsconfig.app.json` 和 `tsconfig.node.json`，再用一个不直接包含源码的 `tsconfig.json` 把两者组织起来：
+## 把两边都需要的选项放在一起
 
-`tsconfig.json`：
+创建 `tsconfig.base.json`。先把原来的通用选项移到这里，分别留给应用和脚本决定读哪些文件、有哪些全局类型。
 
-```jsonc
-{
-  "files": [],
-  "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.node.json" }],
-}
-```
-
-这里的 `tsconfig.json` 是**聚合配置**，它告诉 Limina 从哪里找到各份源码配置。实际包含源码的 `tsconfig.app.json`、`tsconfig.node.json` 则是**源码配置**。例如，应用导入工具代码与两份配置同时把同一文件当作自身源码，是不同的事情。清楚的源码归属有助于发现遗漏和重复覆盖。
-
-当两份源码配置之间存在需要声明构建的依赖时，Limina 会结合检查器和源码归属推导相应引用，并另外检查图规则。一条 `import` 不一定需要一条项目引用。例如，导入已有声明文件与导入另一份受管源码的含义不同。
-
-直接包含文件的源码配置也称为**源码叶子配置**。聚合配置只组织其他配置，不直接包含源码。它们的职责如下：
-
-| 文件或配置                  | 谁维护 | 作用                                                       |
-| --------------------------- | ------ | ---------------------------------------------------------- |
-| 源码配置                    | 用户   | 定义源码范围与类型环境。                                   |
-| 聚合配置                    | 用户   | 用默认名称 `tsconfig.json` 组织其他源码配置。              |
-| `.limina/` 中的声明构建配置 | Limina | 供支持声明构建的检查器使用，不需要手工编辑。               |
-| 发布产物配置                | 用户   | 按需要指定用户产物输出，也可以继续使用项目自己的构建工具。 |
-
-下面先介绍这些配置，再说明检查器、构建和依赖图的区别。只想完成第一次检查时，可以先读[快速开始](./getting-started.md)，遇到范围问题时再回来查阅。
-
-## 源码配置
-
-源码配置是已激活治理区域内由用户维护的 `tsconfig.json` 或 `tsconfig.*.json`（`.limina/` 不在治理区域内，仅供 Limina 内部产物使用）。用户侧源码叶子可以使用任意合法的 `tsconfig` 命名，包括 `.build.json`、`.dts.json`、`.base.json` 或 `.check.json` 后缀。它决定源码文件集合和类型检查语义，例如 `lib`、`types`、`jsx`、`paths`、`customConditions` 和框架相关设置。
-
-Limina 根据每份配置实际包含的文件确定源码归属，而不是仅凭附近的 `tsconfig` 或包名猜测。如果同一实现文件对应多个可能的源码配置，Limina 会报告归属冲突。
-
-常见结构如下：
-
-```text
-packages/core/tsconfig.json
-packages/core/tsconfig.lib.json
-packages/core/tsconfig.test.json
-packages/core/tsconfig.tools.json
-```
-
-常见布局中，`tsconfig.json` 是入口或聚合配置，`tsconfig.lib.json`、`tsconfig.test.json`、`tsconfig.tools.json` 是源码叶子配置。源码叶子配置描述自己拥有的源码文件，不允许直接声明原生 `references`，空数组也不行。Limina 根据源码导入和受管声明推导声明构建引用，`liminaOptions.implicitRefs` 可以补充分析无法观察到的关系。
-
-::: details 静态分析看不到的声明关系
-
-`import("./module.js")` 这类字面量动态导入已经参与依赖收集。如果声明构建关系来自生成代码、计算后的运行时导入或其他依赖分析无法观察的关系，可以在源码叶子配置里声明 `liminaOptions.implicitRefs`。
-
-例如，假设 `packages/app` 和 `packages/contracts` 都是受治理的工作区包，它们的源码配置都能从检查器入口找到，且 `app` 已声明对 `contracts` 的依赖。如果 `app` 的声明构建需要一条分析无法观察到的关系，可以将以下内容加入 `packages/app/tsconfig.lib.json`：
-
-```jsonc
-{
-  "liminaOptions": {
-    "implicitRefs": [
-      {
-        "path": "../contracts/tsconfig.lib.json",
-        "reason": "本叶子的声明构建需要生成的模式代码引用的 contracts 源码。",
-      },
-    ],
-  },
-}
-```
-
-`implicitRefs.path` 相对声明它的源码配置解析，必须指向已激活治理区域内、同一检查器可达且具有声明构建能力的源码叶子，不能指向区域外路径（包括 `.limina` 生成配置）、非 `tsconfig*.json` 文件、聚合配置或自身。这些关系仍须通过图规则。该配置不会补充模块解析能力。
-
-:::
-
-## 聚合配置 {#聚合器配置}
-
-默认 `tsconfig.json` 直接声明 `references` 且没有非空的 `files` 列表时，Limina 会检查它是否属于聚合配置。解析得到的根文件集合为空时，可以确认聚合角色。检查使用 TypeScript 的配置解析器，并为具名检查器加入适用的框架扩展名。继承的选择器和选项仍可能影响结果。可以用 `files: []` 表达空文件列表。
-
-```jsonc
-{
-  "files": [],
-  "references": [{ "path": "./tsconfig.lib.json" }, { "path": "./tsconfig.test.json" }],
-}
-```
-
-Limina 管理的聚合配置使用文件名 `tsconfig.json`。源码配置直接声明 `references` 时会收到源码引用诊断，包括角色检查后仍含根文件的默认配置，以及 `tsconfig.solution.json` 等具名配置。
-
-运行 `limina graph prepare` 时，Limina 会从检查器入口出发，沿着受支持的 `tsconfig.json` 聚合配置的有效 `references` 展开源码配置，并生成检查器实际消费的构建图。
-
-不要把聚合配置当成源码拥有者。需要区分不同运行环境、测试范围或构建目标时，应让聚合配置引用多个源码叶子配置，而不是让一个配置同时承担聚合和源码归属两种职责。
-
-## 检查器入口
-
-[检查器入口](./config/checkers.md)指定由哪个检查器处理选中的源码 `tsconfig.json`。
-
-自动发现始终启用，即使同时配置了具名检查器范围。它发现普通 `tsconfig.json` 入口，并为每个可达的源码叶子配置在 `tsc`、`tsgo`、`vue-tsc`、`astro`、`svelte-check` 中确定唯一负责的检查器。普通 TypeScript 项目的默认检查器只有在设置 `auto.useTsgo: true` 时才会选择 `tsgo`；具名检查器范围则直接为选中的默认入口提供归属证据。
-
-对于普通 TypeScript 项目，即使构建执行归 tsgo 负责，受支持的宿主 Compiler API 仍是图的语义权威。Checker 归属不代表跨版本解析等价，详见[tsgo 的保证边界](./config/checkers.md)。
-
-例如，默认 `tsconfig.json` 直接包含普通 TypeScript 源码时，可由自动发现交给 `tsc`；若它只引用多个叶子配置，Limina 会沿成员引用递归找到这些叶子，再确定各自的检查器。通常可以先使用默认行为，具体配置见[检查器入口](./config/checkers.md)。
-
-入口选择受治理区域约束。具名检查器范围的 `include` 只选择默认源码 `tsconfig.json` 入口，`auto.exclude` 只过滤自动发现的根入口。不要把具名配置（如 `tsconfig.lib.json`、`tsconfig.test.json`、`tsconfig.build.json`）或 `.limina` 下的生成配置直接写进具名检查器范围。已激活区域内的具名源码配置只有经已选中 `tsconfig.json` 的 `references` 触达时才会进入管理范围；仅通过 `extends` 继承而未被 `references` 纳入的共享配置（如 `tsconfig.base.json`）不会进入受管源码闭包。`auto.exclude` 与具名检查器范围的 `exclude` 都不会切断已经建立的引用闭包；指向已激活区域之外配置（包括 `.limina` 产物）的引用会被报告为区域外或跨区域引用。
-
-各个固定检查器身份的角色不同：
-
-- `tsc`、`tsgo` 和 `vue-tsc` 可以拥有源码配置，并执行 Limina 生成的声明构建入口；
-- `svelte-check` 和 `astro` 负责完整的框架类型配置，按叶子配置执行且不产出声明。
-
-这个区分会影响后续命令。`limina checker build` 运行能生成声明的检查器，`limina checker typecheck` 运行由框架检查器负责的叶子配置。
-
-## 声明构建配置
-
-声明构建配置是 Limina 生成给构建类检查器使用的内部 `tsconfig`。它们位于：
-
-```text
-.limina/tsconfig/checkers/<checker>/projects/.../*.dts.json
-.limina/tsconfig/checkers/<checker>/solutions/.../tsconfig.build.json
-.limina/tsconfig/checkers/<checker>/tsconfig.build.json
-```
-
-项目级声明构建配置会 `extends` 对应的源码配置，并写入明确的 `files`、`compilerOptions`、`references` 和 `liminaOptions`。生成的选项包括：
-
-```jsonc
+```json
 {
   "compilerOptions": {
-    "composite": true,
-    "incremental": true,
-    "noEmit": false,
-    "declaration": true,
-    "emitDeclarationOnly": true,
-    "declarationMap": false,
-    "rootDir": "...",
-    "outDir": "...",
-    "declarationDir": "...",
-    "tsBuildInfoFile": "...",
-  },
-  "liminaOptions": {
-    "generated": true,
-    "checker": "tsc",
-    "sourceConfig": "...",
-  },
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "types": []
+  }
 }
 ```
 
-声明文件会写到 `.limina/dts/checkers/<checker>/...`，构建缓存会写到 `.limina/tsbuildinfo/checkers/<checker>/...`。生成配置保留源码配置解析后的 `outDir`，供 TypeScript 解析包内引用。源码配置未设置或继承 `outDir` 时，生成配置省略该项。内部构建将声明写入受管的 `declarationDir`。这些路径属于 Limina 的内部输出，不应该手工编辑，也不应该写进用户维护的源码配置。
+## 让每份配置负责一组文件 {#源码配置}
 
-生成声明或用户产物的 Checker 当前不支持有效的 `compilerOptions.outFile`，包括继承得到的值：合并声明输出与这种逐文件投影不兼容。Limina 会在写入生成配置前停止图准备，保留源选项不变。不进行这种输出投影的框架检查保留 `outFile`。
+新建 `tsconfig.app.json`。`extends` 让它继承上面的设置，`lib` 加入浏览器类型，`include` 只选择 `src` 下的 TypeScript 文件。
 
-声明目录和缓存分区保留完整源码配置文件名，避免同目录下的叶子共用输出。生成文件由 Limina 维护。需要刷新时运行 `graph prepare` 或相应检查器命令。
-
-生成的 `references` 可以来自通过验证的源码编译关系、受管声明选定的配置上下文，或显式 `liminaOptions.implicitRefs`。对于实现源码之间的关系，仅有源码目标还不足以生成引用：关系还需要非空的编译关系需求、有效的声明提供者归属和声明生成能力，以及相同的最终检查器身份。图规则另行检查关系是否允许，禁止的关系不会通过从分析中删除它来掩盖。声明文件按声明消费，不能仅凭其路径判断由哪个项目生成。受管声明仍可能需要引用负责检查它的配置。
-
-## 用户产物构建配置
-
-声明构建配置只用于 Limina 内部的检查器构建，不等同于用户发布到 `dist` 的产物。
-
-需要通过 Limina 执行用户侧产物构建时，应在源码配置上声明 `liminaOptions.outputs`。例如，假设工作区已包含 `packages/core`，其 `tsconfig.json` 聚合入口引用了 `tsconfig.lib.json`，后者的源码输入都位于 `src` 目录内。可以把下面的字段合并进 `tsconfig.lib.json`，保留原有的 `compilerOptions` 和 `include`：
-
-`packages/core/tsconfig.lib.json`：
-
-```jsonc
+```json
 {
-  "liminaOptions": {
-    "outputs": {
-      "rootDir": "src",
-      "outDir": "dist",
-    },
-  },
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "lib": ["ES2022", "DOM"] },
+  "include": ["src/**/*.ts"]
 }
 ```
 
-然后在工作区根目录运行：
+再新建 `tsconfig.scripts.json`。这里保留 JavaScript 标准库的类型，去掉浏览器才有的类型。
+
+```json
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "lib": ["ES2022"] },
+  "include": ["scripts/**/*.ts"]
+}
+```
+
+这两份直接选中文件的配置，在 Limina 中叫**源码配置**，也称叶子配置。实际项目中，如果脚本需要 `process`，可以在安装兼容的 `@types/node` 后，只给脚本配置加上 `"types": ["node"]`，让应用保持原来的类型环境。
+
+## 让一次检查找到两个项目 {#聚合器配置}
+
+新建文件本身不会让 Limina 自动选择它们。默认情况下，它在参与检查的包里查找 `tsconfig.json`。把原来的 `tsconfig.json` **整个替换**成下面的内容。
+
+```json
+{
+  "files": [],
+  "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.scripts.json" }]
+}
+```
+
+这份配置叫**聚合配置**。`references` 列出从这个入口能找到的项目。它们出现在同一张清单里，并不表示应用依赖脚本。`extends` 只共享选项，所以不用把 `tsconfig.base.json` 加进来。
+
+聚合配置必须叫 `tsconfig.json`，自己不选源码。保留旧的 `include` 或从其他配置继承它，仍可能选中文件，即便写了 `files: []`。直接选择源码的两份配置中也不要写 `references`，包括空数组。涉及旧项目引用时，先看[怎样保留已有关系](./existing-project.md#已有项目引用时先迁移)。
+
+## 试着在两个地方访问浏览器
+
+在项目根目录运行 `pnpm exec limina check`。保留上个练习修好后的文件，先看检查能否通过。然后在 `src/index.ts` 末尾加上一行。
+
+```ts
+export const title = document.title;
+```
+
+再运行检查，应用仍然能通过。把同一行也加到 `scripts/tool.ts` 末尾，分别运行下面两条命令。
 
 ```sh
-pnpm exec limina build packages/core/tsconfig.lib.json
+pnpm exec limina proof check
+pnpm exec limina checker build
 ```
 
-例如，在适合输出 JavaScript 和声明的 TypeScript 配置下，`src/index.ts` 可以生成 `dist/index.js` 和 `dist/index.d.ts`。包清单等发布文件仍需由项目准备，之后才能运行[包检查](./config/package-checks.md)。
+两个文件都有配置负责，所以第一条通过。第二条会在脚本里报告找不到 `document`。这就是拆分的好处，脚本误用了浏览器的功能，在执行前就能发现。删掉脚本里刚加的那一行，再跑 `pnpm exec limina check`。
 
-`liminaOptions.outputs` 支持 `target`、`rootDir`、`outDir` 和 `declarationMap`。路径字段相对声明它们的源码配置解析；没有显式设置时，`rootDir` 默认指向源码配置所在目录，`outDir` 默认指向该目录下的 `dist`，`target` 会优先继承源码配置中的 `compilerOptions.target`，否则使用 `ESNext`，`declarationMap` 默认是 `false`。开启 `declarationMap` 可以生成 `.d.ts.map`，但[发布检查](./config/release-checks.md)会拒绝打包内容中的 `.map` 文件；发布前应决定是否将它们排除在发布包之外。
+这也解释了为什么不该只运行 `tsc -p tsconfig.json`。现在入口自己没有源码。要单独看脚本，可以运行 `pnpm exec tsc --noEmit -p tsconfig.scripts.json`。要同时检查两组文件和它们之间的关系，运行 `pnpm exec limina check`。
 
-使用相同目录结构时，`outputs: {}` 会默认以包目录为 `rootDir`，因此 `src/index.ts` 的产物位于 `dist/src/`。像上例一样设置 `rootDir: 'src'` 后，产物会直接位于 `dist/`。
+## 拆分后还有遗漏或重复怎么办？
 
-Limina 会在 `.limina/tsconfig/checkers/<checker>/outputs/...` 下生成输出构建配置，并用构建类检查器执行它。输出构建缓存会写到 `.limina/tsbuildinfo/build/...`，并由 Limina 管理。没有声明 `liminaOptions.outputs` 的源码配置不能作为 `limina build <config>` 的受管产物构建目标；如果只是想直接调用检查器构建某个原始配置，应使用 `limina build <config> --raw --preset <tsc|tsgo|vue-tsc>`。
+- 新增了 `tsconfig.test.json`，测试文件仍未覆盖。检查 `tsconfig.json` 的成员列表，再看新配置的 `include`。文件名里的 `test` 不会让它自动加入。
+- 看到同一份实现文件被两份配置直接选中。缩小各自的范围。两边都需要的函数可以放到第三份源码配置中，使用方照常导入它。Limina 会根据[实际读到的文件](./import-resolution-to-declaration-build-graph.md)生成检查器需要的引用。无需修改 `.limina/`。
+- 共用的是手写的 `.d.ts` 声明文件。它可以被多份配置包含，但还需要判断该用哪套选项解释它里面的导入。
 
-生成的用户产物配置会把 `outDir` 与 `declarationDir` 同时设为 `liminaOptions.outputs.outDir`。Limina 当前只支持一个受管产物输出根目录，不表达 JavaScript 与声明文件分离的输出目录。Astro/Svelte 框架叶子配置不支持这类受管产物配置投影，应使用相应应用构建流程。
+## 多份配置共用一个声明文件时 {#选择声明的配置上下文}
 
-## 源码边、声明边与产物边
+`.d.ts` 里也可以有导入。例如 `api.d.ts` 引用了 `./model.js`，两份 `tsconfig` 可能用不同的选项解析这条路径。**声明上下文**就是用来解释这份声明里导入的那份配置。
 
-一条 `import` 不一定对应一条项目引用。Limina 先按当前检查器和源码配置解析，再判断关系：
+下面的例子使用 TypeScript 6.0.3。若使用 5.9.0–5.9.2，请先查看下方的版本限制。这几版没有提供跨项目核对声明所需的映射信息，反复修改 `declarationContexts` 也无法补齐。
 
-| 观察到的关系                        | 后续含义                                           |
-| ----------------------------------- | -------------------------------------------------- |
-| 导入当前叶子拥有的源码              | 留在当前项目内部，无需跨项目引用                   |
-| 导入另一受管叶子的源码              | 候选源码关系；满足声明需求和检查器条件时可推导引用 |
-| 解析到已有 `.d.ts` 系列文件         | 消费该声明，受管声明可能还需要引用负责检查它的配置 |
-| Astro / Svelte 等框架间的受支持关系 | 可以形成调度边，不等于声明项目引用                 |
-| 无源码归属的目标位于已验证输出根    | 包依赖导出可记录为产物消费，不能据此安排生产构建   |
+假设一个包里有两份源码配置。`tsconfig.json` 用 `files: []` 和 `references` 组织它们，两份配置都在包根目录。
 
-例如，`app` 通过包名导入 `core/src/index.ts`，两侧都有唯一源码归属、同一构建检查器，且存在声明构建需求时，Limina 可以让 `app` 的生成配置引用 `core` 的生成配置。图规则会另行检查该关系是否允许。若同一导入解析到受管源码覆盖范围之外的构建产物 `core/dist/index.d.ts`，Limina 不会仅凭路径推断生产它的项目。产物更新由项目的构建流程负责。
+| 源码配置          | `files` 直接列出的文件         |
+| ----------------- | ------------------------------ |
+| `tsconfig.a.json` | `src/index.ts`、`src/api.d.ts` |
+| `tsconfig.b.json` | `src/b.ts`、`src/api.d.ts`     |
 
-检查器解析到受管源码目标，只能建立候选源码关系。从实现源码关系推导引用，还要求非空的编译关系需求、有效的源码归属和目标，以及由同一检查器最终负责的声明构建端点。即使原解析保留源码路径，具体声明证据也可能阻止新增源码关系。Astro/Svelte 源码关系可以转为 `framework-schedule`（框架调度）边，这类边绝不会成为声明引用。包依赖授权则单独检查源码所属包的清单。
+两份实现文件都可以写 `import type { Api } from './api.js'` 来读取 `api.d.ts` 导出的类型。只由 A 直接包含声明时，Limina 可以自动选 A。像表中这样两份配置都包含它时，`pnpm exec limina check` 可能提示 `Choose a declaration context`。如果 A 的设置才是这份声明需要的，在 `tsconfig.b.json` 里合并下面的字段，保留原来的文件列表。
 
-如果 TypeScript 解析到 `.d.ts`、`.d.mts` 或 `.d.cts`，说明这次导入消费的是声明文件。Limina 不会仅凭该路径反推出生成它的源码项目。受管声明仍可能按[声明上下文规则](./monorepo-constraints.md#选择声明的配置上下文)形成引用。
-
-对于没有受管源码归属方的跨包依赖，只有检查器解析的目标落在已验证输出根内时，`limina graph export` 才会把它归类为产物边；仅有 `dist` 目录名不够。产物边记录对构建产物的消费，不表示 Limina 受管图中的源码 `references`。
-
-对于声明了 `exports` 的工作区包，Limina 会按相关源码配置的解析条件检查公开入口。受治理源码通过包导入访问这些入口时，TypeScript 应该能解析到稳定的类型入口或检查器支持的源码入口。如果实际受治理的导入经该包的 `exports` 只解析到运行时 JavaScript，或检查器没有解析目标，图检查会报告消费问题；它不会扫描未被消费的导出分支，也不会用 Oxc 修复已锁定检查器的解析失败。
-
-## 依赖图导出
-
-`limina graph export` 会以 JSON 导出包节点和跨包边：
-
-```sh
-pnpm exec limina graph export --view all
-```
-
-可选视图包括：
-
-- `--view source`：只导出源码边；
-- `--view artifact`：只导出产物边；
-- `--view all`：同时导出两类边。
-
-导出结果用于观察 Limina 当前能证明的包级依赖事实。跨包导出边要求两端包清单都有非空包名；无名包仍可以成为源码归属方，但不能提供具名导出节点，涉及无名包的有效候选边会报告身份错误。导出的节点和边不定义构建任务、包管理器依赖清单或构建顺序。构建顺序仍由 TypeScript 项目引用图和具体执行器决定；包发布产物仍需要由构建、测试、包检查和发布流程共同维护。
-
-## 标签与图规则
-
-源码配置可以通过 `liminaOptions.graphRules` 绑定一组图规则标签。Limina 会把这些标签带到对应的生成声明配置上，并在图检查时使用它们判断哪些引用或依赖不允许出现。
-
-```jsonc
+```json
 {
   "liminaOptions": {
-    "graphRules": ["runtime-client"],
-  },
+    "declarationContexts": [{ "file": "./src/api.d.ts", "config": "./tsconfig.a.json" }]
+  }
 }
 ```
 
-规则在 `limina.config.mts` 中声明：
+再运行一次 `pnpm exec limina check`。这次所有使用这份声明的项目都采用 A 解释它。B 自己的 `b.ts` 仍按 B 的选项检查。即使没有代码导入它，直接列出的声明文件本身也是项目输入。`.d.mts` 和 `.d.cts` 同样适用。
 
-```js
-import { defineConfig } from 'limina';
+`file` 和 `config` 都相对于写下这个选项的源码配置，必须是具体路径。选中的配置必须在管理范围内、直接覆盖这份声明，且不能是聚合配置。多个使用方不能指定相互冲突的选择。覆盖信息不完整时，Limina 无法可靠选择。
 
-export default defineConfig({
-  graph: {
-    rules: {
-      'runtime-client': {
-        deny: {
-          deps: [
-            {
-              name: 'node:*',
-              reason: '浏览器运行时不得导入 Node 内置模块',
-            },
-          ],
-        },
-      },
-    },
-  },
-});
-```
+这项设置也不会允许 A 和 B 同时直接包含 `src/index.ts`，或让一个包直接接管另一个包的文件。它只解决共用声明时该用哪份配置的问题。
 
-`deny.refs` 用来禁止项目引用指向某些源码配置，`deny.deps` 用来禁止源码导入某些包、`#imports` 或 Node 内置模块。`allow.refs` 只解释已经存在的额外引用，不会创建引用，也不会覆盖 `deny.refs`。
+::: details 声明检查和工具链的具体要求
 
-图规则适合表达浏览器与 Node、公开 API 与内部工具、生产代码与测试代码这类边界。Limina 会把规则、源码导入和生成声明图一起检查；如果带有 `runtime-client` 标签的源码导入了 `node:fs`，图检查会失败，并显示规则里的 `reason`。
+选择 A 后，Limina 还要核对 B 实际读取的声明是否由 A 负责，以及声明内部的导入在两边是否一致。遇到冲突时先检查两边的文件列表和实际使用的 TypeScript 版本。
 
-## 输入拓扑与依赖图
+| TypeScript 版本     | 核对声明时的限制                                                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 5.4–5.8             | 沿项目引用查找时，每个相关文件只能对应一份配置                                                                                                                  |
+| 5.9.0–5.9.2         | 项目引用映射缺少声明文件信息，无法据此核对跨项目声明，符合条件的实现文件仍可检查                                                                                |
+| 5.9.3、6.0.2、6.0.3 | Limina 把普通引用和 `implicitRefs` 排在前面，直接指向选定声明项目的引用排在后面。每组按路径排序。两者重合时归在后一组。若按此顺序仍选中了其他项目，需要消除重叠 |
 
-只读输入拓扑通过 TypeScript 配置读取器展开已选默认入口与聚合配置引用；它不会锁定解析源码时确定的语义判定依据，也不会建立可执行的检查器图。因此，输入拓扑的 `complete` 状态只证明该次配置与入口拓扑读取没有输入诊断。
+使用 `noResolve` 时，即使解析器找到了某个文件，模块导入和单个文件里被抑制的 path 或 type 引用也不会仅凭这次解析产生项目引用。配置选入的根文件、显式设置或自动发现的类型入口仍各自参与分析。
 
-下面几类关系必须区分：
+如果一份已加载的声明没有受管配置直接覆盖，使用它的项目要能通过已有根文件或项目引用找到必要的实现文件。所需 JSON 也必须在生成配置的根文件列表内。缺少这些输入时，[覆盖例外](./config/proof-allowlist.md)不能让编译器获得它们。
 
-| 图视图         | 事实与边界                                                                                                                                 |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| 原生引用       | 用户书写的 TypeScript `references`；聚合配置引用建立成员关系，原生叶子构建引用必须从受管源码叶子配置中迁出。                               |
-| 补充声明       | `liminaOptions.implicitRefs`；显式声明关系，仍须通过目标、检查器和规则校验。                                                               |
-| 已观察源码关系 | 来自已锁定检查器上下文的依赖分析；已观察到部分关系时，`complete` 仍可能为 `false`。                                                        |
-| 有效生成图     | 执行所用的有效生成声明引用与 `declaration-provider`（声明提供者）或 `framework-schedule`（框架调度）类型边；并非每个已观察目标都变成引用。 |
+`tsc` 和 `vue-tsc` 遵循相同的声明规则。覆盖检查器命令或使用自定义 Vue 插件会限制跨项目选择声明配置的能力。Vue 插件仍可参与本地分析。Astro 和 Svelte 也能检查自己项目里的声明，但不能借用 TypeScript 或 Vue 的解析结果完成这项跨项目映射。
 
-不完整的比较不能证明未观察到的原生关系多余。比较不可用时，迁移会把保留的显式关系转为 `implicitRefs` 并报告分析不完整，而不会把缺少证据当作空依赖图。包依赖图导出则另行提供源码与产物两类视图。
+最后，选择 A 不会改写 A 的 `skipLibCheck`、`skipDefaultLibCheck` 或 `noCheck`，也不会让 B 换用 A 的类型检查选项。构建检查器和输出仍需兼容。增量构建可能复用上次结果。
+
+:::

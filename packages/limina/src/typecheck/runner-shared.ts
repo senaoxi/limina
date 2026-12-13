@@ -9,6 +9,7 @@ import type {
 import type { LiminaFlowReporter, LiminaFlowTask } from '../flow';
 import { formatErrorMessage, TypecheckLogger } from '../logger';
 import { formatCheckIssueSummaryReport } from '../reporting';
+import { prepareCheckerHost, type PreparedCheckerHost } from './process-host';
 import type { CheckerFailureTarget } from './runner-types';
 import {
   type BuildTargetCompletion,
@@ -300,15 +301,29 @@ function getRunnerStdio(
   return report?.defer === true ? 'ignore' : 'inherit';
 }
 
-export function resolveTypecheckRunner(options: {
+interface TypecheckRunnerOptions {
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   report?: CheckIssueReportOptions;
   runner?: TypecheckRunner;
-}): TypecheckRunner {
+}
+
+export function prepareTypecheckRunnerHost(
+  options: TypecheckRunnerOptions,
+): PreparedCheckerHost | undefined {
+  return options.runner === undefined
+    ? prepareCheckerHost(getRunnerStdio(options.report))
+    : undefined;
+}
+
+export function resolveTypecheckRunner(
+  options: TypecheckRunnerOptions,
+  prepared?: PreparedCheckerHost,
+): TypecheckRunner {
   if (options.runner !== undefined) return options.runner;
   return createDefaultRunner({
     onDegraded: (reason) => reportDegradedRunner({ ...options, reason }),
+    prepared,
     stdio: getRunnerStdio(options.report),
   });
 }

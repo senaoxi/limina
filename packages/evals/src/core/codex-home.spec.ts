@@ -1,24 +1,19 @@
 import assert from 'node:assert/strict';
 import {
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
-  realpath,
-  rm,
   symlink,
   unlink,
   writeFile,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { codexEnvironment, prepareCodexHome } from '../runner/local-codex.ts';
+import { canonicalTestDirectory } from './directory.test-helper.ts';
 
 test('isolated Codex home delegates only auth and never follows host instructions or config', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-codex-home-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-codex-home-');
   const host = path.join(root, 'host');
   const client = path.join(root, 'client');
   await mkdir(path.join(host, '.codex'), { recursive: true });
@@ -51,9 +46,7 @@ test('isolated Codex home delegates only auth and never follows host instruction
 });
 
 test('changed credential delegate is rejected and cleanup cannot remove its replacement target', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-codex-delegate-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-codex-delegate-');
   const host = path.join(root, 'host');
   const client = path.join(root, 'client');
   await mkdir(path.join(host, '.codex'), { recursive: true });

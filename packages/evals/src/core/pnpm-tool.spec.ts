@@ -19,6 +19,14 @@ import { test, type TestContext } from 'node:test';
 import { codexEnvironment, taskTools } from '../runner/local-codex.ts';
 import { preparePnpmTool } from '../runner/pnpm-tool.ts';
 
+const guardArguments = [
+  'with',
+  'current',
+  '--config.verify-deps-before-run=false',
+  '--config.ignore-scripts=true',
+  '--config.offline=true',
+];
+
 function fixture(t: TestContext) {
   const temporaryRoot = realpathSync.native(tmpdir());
   const root = mkdtempSync(path.join(temporaryRoot, 'eval-pnpm-tool-'));
@@ -117,25 +125,8 @@ test('native tool PATH guards raw child and nested build invocations in an ESM w
     f.readEvents().map((event) => event.args),
     [
       ['--version'],
-      [
-        'with',
-        'current',
-        '--config.verify-deps-before-run=false',
-        '--config.ignore-scripts=true',
-        '--config.offline=true',
-        'run',
-        'build',
-      ],
-      [
-        'with',
-        'current',
-        '--config.verify-deps-before-run=false',
-        '--config.ignore-scripts=true',
-        '--config.offline=true',
-        'exec',
-        'tsc',
-        '--noEmit',
-      ],
+      [...guardArguments, 'run', 'build'],
+      [...guardArguments, 'exec', 'tsc', '--noEmit'],
     ],
   );
   for (const event of f.readEvents().slice(1)) {
@@ -189,11 +180,7 @@ test('guard normalizes redundant prefixes and config while preserving command ar
   assert.equal(result.stdout, 'input reaches the child\n');
   assert.equal(result.stderr, 'underlying diagnostic\n');
   assert.deepEqual(f.readEvents()[0]!.args, [
-    'with',
-    'current',
-    '--config.verify-deps-before-run=false',
-    '--config.ignore-scripts=true',
-    '--config.offline=true',
+    ...guardArguments,
     '-C',
     f.workspace,
     'exec',
@@ -253,14 +240,7 @@ test('guard executes a pinned Node path containing spaces and a quote without PA
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(f.readEvents().length, 1);
-  assert.deepEqual(f.readEvents()[0]!.args, [
-    'with',
-    'current',
-    '--config.verify-deps-before-run=false',
-    '--config.ignore-scripts=true',
-    '--config.offline=true',
-    '--version',
-  ]);
+  assert.deepEqual(f.readEvents()[0]!.args, [...guardArguments, '--version']);
 });
 
 test('tool preparation reuses exact read-only bytes and refuses changed bytes or permissions', (t) => {

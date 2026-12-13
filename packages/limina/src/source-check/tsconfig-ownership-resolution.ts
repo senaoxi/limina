@@ -136,75 +136,6 @@ function collectReachableOrdinaryTypecheckConfigPaths(options: {
   return reachablePaths;
 }
 
-function collectTsconfigOwnershipMatches(options: {
-  config: ResolvedLiminaConfig;
-  fileName: string;
-  getProjectFileSet: (configPath: string) => Set<string>;
-  rootConfigPath: string;
-  workspaceLookup: WorkspaceLookupIndex;
-}): string[] {
-  if (options.getProjectFileSet(options.rootConfigPath).has(options.fileName)) {
-    return [options.rootConfigPath];
-  }
-
-  return collectReachableOrdinaryTypecheckConfigPaths({
-    config: options.config,
-    rootConfigPath: options.rootConfigPath,
-    workspaceLookup: options.workspaceLookup,
-  }).filter((configPath) =>
-    options.getProjectFileSet(configPath).has(options.fileName),
-  );
-}
-
-function createCandidateResolution(options: {
-  candidatePath: string;
-  config: ResolvedLiminaConfig;
-  fileName: string;
-  getProjectFileSet: (configPath: string) => Set<string>;
-  searchedTsconfigPaths: string[];
-  workspaceLookup: WorkspaceLookupIndex;
-}): TsconfigOwnershipResolution | null {
-  options.searchedTsconfigPaths.push(options.candidatePath);
-  const matchedOwnerConfigPaths = collectTsconfigOwnershipMatches({
-    config: options.config,
-    fileName: options.fileName,
-    getProjectFileSet: options.getProjectFileSet,
-    rootConfigPath: options.candidatePath,
-    workspaceLookup: options.workspaceLookup,
-  });
-  if (matchedOwnerConfigPaths.length === 0) {
-    return null;
-  }
-
-  return {
-    matchedOwnerConfigPaths,
-    searchedTsconfigPaths: options.searchedTsconfigPaths,
-    status: matchedOwnerConfigPaths.length === 1 ? 'matched' : 'multiple',
-    tsconfigPath: options.candidatePath,
-  };
-}
-
-function findCandidateResolution(options: {
-  candidatePaths: string[];
-  config: ResolvedLiminaConfig;
-  fileName: string;
-  getProjectFileSet: (configPath: string) => Set<string>;
-  searchedTsconfigPaths: string[];
-  workspaceLookup: WorkspaceLookupIndex;
-}): TsconfigOwnershipResolution | null {
-  for (const candidatePath of options.candidatePaths) {
-    const resolution = createCandidateResolution({
-      ...options,
-      candidatePath,
-    });
-    if (resolution) {
-      return resolution;
-    }
-  }
-
-  return null;
-}
-
 function createMissingOwnershipResolution(): TsconfigOwnershipResolution {
   return {
     matchedOwnerConfigPaths: [],
@@ -225,27 +156,59 @@ function createUnmatchedOwnershipResolution(
   };
 }
 
-export function resolveTsconfigOwnership(options: {
-  config: ResolvedLiminaConfig;
+export type TsconfigOwnershipResolver = (file: {
   fileName: string;
-  getProjectFileSet: (configPath: string) => Set<string>;
   ownerRootDir: string;
+}) => TsconfigOwnershipResolution;
+
+export function createTsconfigOwnershipResolver(options: {
+  config: ResolvedLiminaConfig;
+  getProjectFileSet: (configPath: string) => ReadonlySet<string>;
   workspaceLookup: WorkspaceLookupIndex;
-}): TsconfigOwnershipResolution {
-  const candidatePaths = collectBareTsconfigPathCandidates({
-    filePath: options.fileName,
-    rootDir: options.ownerRootDir,
-    workspaceLookup: options.workspaceLookup,
-  });
-  if (candidatePaths.length === 0) {
-    return createMissingOwnershipResolution();
+}): TsconfigOwnershipResolver {
+  const reachableByRoot = new Map<string, readonly string[]>();
+
+  function getReachablePaths(rootConfigPath: string): readonly string[] {
+    const cached = reachableByRoot.get(rootConfigPath);
+    if (cached) return cached;
+
+    const paths = collectReachableOrdinaryTypecheckConfigPaths({
+      config: options.config,
+      rootConfigPath,
+      workspaceLookup: options.workspaceLookup,
+    });
+    reachableByRoot.set(rootConfigPath, paths);
+    return paths;
   }
-  const searchedTsconfigPaths: string[] = [];
-  return (
-    findCandidateResolution({
-      ...options,
-      candidatePaths,
-      searchedTsconfigPaths,
-    }) ?? createUnmatchedOwnershipResolution(searchedTsconfigPaths)
-  );
+
+  return ({ fileName, ownerRootDir }) => {
+    const candidatePaths = collectBareTsconfigPathCandidates({
+      filePath: fileName,
+      rootDir: ownerRootDir,
+      workspaceLookup: options.workspaceLookup,
+    });
+    if (candidatePaths.length === 0) return createMissingOwnershipResolution();
+
+    const searchedTsconfigPaths: string[] = [];
+    for (const tsconfigPath of candidatePaths) {
+      searchedTsconfigPaths.push(tsconfigPath);
+      const matchedOwnerConfigPaths = options
+        .getProjectFileSet(tsconfigPath)
+        .has(fileName)
+        ? [tsconfigPath]
+        : getReachablePaths(tsconfigPath).filter((configPath) =>
+            options.getProjectFileSet(configPath).has(fileName),
+          );
+      if (matchedOwnerConfigPaths.length === 0) continue;
+
+      return {
+        matchedOwnerConfigPaths,
+        searchedTsconfigPaths,
+        status: matchedOwnerConfigPaths.length === 1 ? 'matched' : 'multiple',
+        tsconfigPath,
+      };
+    }
+
+    return createUnmatchedOwnershipResolution(searchedTsconfigPaths);
+  };
 }

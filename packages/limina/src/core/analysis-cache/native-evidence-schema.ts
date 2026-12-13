@@ -10,7 +10,11 @@ import { freezeNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { projectNativeReferences } from '../../domain/analysis/native-reference-projection';
 import type { LegacyNativeAnalysisEvidence } from '../build-graph/native-analysis-evidence';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
-import { immutableNativeSchema, parseImmutableFast } from './immutable-schema';
+import {
+  immutableNativeSchema,
+  isStringArray,
+  parseImmutableFast,
+} from './immutable-schema';
 import { nativeObligationSchema } from './native-obligation-schema';
 import {
   nativeContextProofSchema,
@@ -80,6 +84,11 @@ const resolution = z.object({
   compilerLoad: z.enum(['loaded', 'attempted', 'not-observed', 'unknown']),
   evidenceIds: texts,
 });
+const simpleRelationKind = z.enum([
+  'explicit-reference',
+  'framework-schedule',
+  'runtime-use',
+]);
 const relation = z.union([
   z.object({
     kind: z.literal('resolved-project-use'),
@@ -99,40 +108,43 @@ const relation = z.union([
     requestIds: texts,
   }),
   z.object({
-    kind: z.enum(['explicit-reference', 'framework-schedule', 'runtime-use']),
+    kind: simpleRelationKind,
     consumerContextId: text,
     targetConfigId: text.nullable(),
     evidenceIds: texts,
   }),
 ]);
 const scope = { contextId: text, entryId: text, channel, evidenceIds: texts };
+const stopReason = z.enum([
+  'uncovered',
+  'coverage-unavailable',
+  'ambiguous-implementation',
+  'foreign-implementation',
+  'declaration-context-boundary',
+  'outside-declaration-region',
+  'same-owner-non-root',
+  'unresolved',
+  'observation-unavailable',
+  'resolution-disabled',
+]);
+const gapCause = z.enum([
+  'unavailable',
+  'input-drift',
+  'unsupported',
+  'internal-failure',
+]);
 const partition = z.union([
   z.object({ ...scope, state: z.enum(['observed', 'restored']) }),
   z.object({
     ...scope,
     state: z.literal('proven-stop'),
-    stopReason: z.enum([
-      'uncovered',
-      'coverage-unavailable',
-      'ambiguous-implementation',
-      'foreign-implementation',
-      'declaration-context-boundary',
-      'same-owner-non-root',
-      'unresolved',
-      'observation-unavailable',
-      'resolution-disabled',
-    ]),
+    stopReason,
   }),
   z.object({
     ...scope,
     state: z.literal('gap'),
     failureId: text,
-    cause: z.enum([
-      'unavailable',
-      'input-drift',
-      'unsupported',
-      'internal-failure',
-    ]),
+    cause: gapCause,
   }),
 ]);
 const affected = z.discriminatedUnion('kind', [
@@ -175,77 +187,19 @@ const nativeEvidenceSchemaShape = z.object({
   completeness: z.array(partition),
   failures: z.array(failure),
 });
-const NATIVE_RUNS = new Set([
-  'completed',
-  'unavailable',
-  'interrupted',
-  'failed',
-]);
-const NATIVE_CHANNELS = new Set([
-  'module',
-  'type-directive',
-  'path-directive',
-  'library',
-  'ambient',
-  'implicit',
-]);
-const PATH_SELECTION_STATES = new Set([
-  'selected',
-  'missing',
-  'disabled',
-  'unavailable',
-]);
-const RESOLUTION_STATES = new Set([
-  'resolved',
-  'unresolved',
-  'ambient',
-  'unavailable',
-]);
-const COMPILER_LOADS = new Set([
-  'loaded',
-  'attempted',
-  'not-observed',
-  'unknown',
-]);
-const SIMPLE_RELATION_KINDS = new Set([
-  'explicit-reference',
-  'framework-schedule',
-  'runtime-use',
-]);
-const STOP_REASONS = new Set([
-  'uncovered',
-  'coverage-unavailable',
-  'ambiguous-implementation',
-  'foreign-implementation',
-  'declaration-context-boundary',
-  'same-owner-non-root',
-  'unresolved',
-  'observation-unavailable',
-  'resolution-disabled',
-]);
-const GAP_CAUSES = new Set([
-  'unavailable',
-  'input-drift',
-  'unsupported',
-  'internal-failure',
-]);
-const FAILURE_KINDS = new Set([
-  'config-parse',
-  'file-read',
-  'compiler-initialization',
-  'identity',
-  'unsupported',
-  'input-drift',
-  'internal',
-]);
-
-function isStringArray(value: unknown): value is string[] {
-  if (!Array.isArray(value)) return false;
-  for (const item of value) {
-    if (typeof item !== 'string') return false;
-  }
-  return true;
-}
+const NATIVE_RUNS = new Set<string>(
+  nativeEvidenceSchemaShape.shape.run.options,
+);
+const NATIVE_CHANNELS = new Set<string>(channel.options);
+const PATH_SELECTION_STATES = new Set<string>(
+  pathSelection.shape.state.options,
+);
+const RESOLUTION_STATES = new Set<string>(resolution.shape.state.options);
+const COMPILER_LOADS = new Set<string>(resolution.shape.compilerLoad.options);
+const SIMPLE_RELATION_KINDS = new Set<string>(simpleRelationKind.options);
+const STOP_REASONS = new Set<string>(stopReason.options);
+const GAP_CAUSES = new Set<string>(gapCause.options);
+const FAILURE_KINDS = new Set<string>(failure.shape.kind.options);
 
 function fastParseImmutableArray<T>(
   schema: z.ZodType<T>,

@@ -351,6 +351,9 @@ describe('persistent Vue and mixed graph analysis', () => {
 
   it('reuses qualified Vue module requests after a source edit but expires them on a config touch', () => {
     const fixture = createFixture();
+    // Keep a second governed importer unchanged. Requests inside the
+    // installed Vue declarations stop at the region boundary.
+    fixture.write('vue/src/stable.ts', "export { value } from './value.js';");
     const cold = fixture.run();
     expectCold(cold);
     expect(cacheMetric(cold, 'vueModuleResolutions')).toBeGreaterThan(0);
@@ -989,6 +992,33 @@ describe('persistent Vue and mixed graph analysis', () => {
     expect(changed.passed).toBe(true);
     expectCold(changed);
     expect(changed.graph).toEqual(seed.graph);
+  });
+
+  it('keeps the Vue resolution for an installed declaration without following imports back into a provider', () => {
+    const fixture = crossProjectFixture({ noLib: true });
+    fixture.writeFiles({
+      'vue/src/Widget.vue': '<template><div/></template>',
+      'vue/src/index.ts': "export { shared } from 'vendor';",
+      'node_modules/vendor/package.json':
+        '{"name":"vendor","types":"index.d.ts"}',
+      'node_modules/vendor/index.d.ts':
+        "export { shared } from '../../vue/provider/index.js';",
+    });
+    const cold = fixture.run();
+    expect(cold.passed).toBe(true);
+    expect(
+      fixture.modules().map((item) => item.resolvedModule?.resolvedFileName),
+    ).toContain(fixture.path('node_modules/vendor/index.d.ts'));
+    expect(fixture.references(cold)).toEqual([]);
+    fixture.expectRestoredReferences([]);
+    fixture.write(
+      'node_modules/vendor/index.d.ts',
+      'export declare const shared: number;',
+    );
+    const changed = fixture.run();
+    expectCold(changed);
+    expect(changed.passed).toBe(true);
+    expect(fixture.references(changed)).toEqual([]);
   });
 
   it('retains a reference through unmanaged declarations when a sparse Vue query goes live', () => {

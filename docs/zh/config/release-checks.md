@@ -1,23 +1,21 @@
-# 发布检查
+# 检查将要发布的文件和依赖
 
-准备发布包时，可以用 `limina release check` 检查配置的输出：它会生成 npm 打包文件，检查发布内容，并将工作区发布依赖与注册表中的内容比较。这个命令与 `package check` 分别运行，不会替项目构建或发布包。下面假设项目已有生产构建脚本 `pnpm build`：
+假设你准备发布 `@acme/core`。本地测试用到了工作区里刚改好的 `@acme/utils`，但用户可能还只能安装到旧版本。`limina release check` 可以帮你发现这类差异，也会检查打包后是否缺了许可证、夹带本地依赖路径或留下了源码映射。
+
+先在 [`package.entries`](./package-checks.md#entries) 登记要发布的目录，准备好 pnpm，再构建主包和要比较的工作区依赖。下面假设工作区根目录的 `pnpm build` 会完成这些构建。检查命令只打包和检查，不会替你构建、执行 `package check` 或发布版本。
 
 ```sh
 pnpm build
 pnpm exec limina release check --package @acme/core
 ```
 
-先在 [`package.entries`](./package-checks.md#entries) 配置对应输出。打包使用 `pnpm pack --ignore-scripts`，因此需要可用的 pnpm。比较工作区依赖的基线还需要访问所选注册表。
+Limina 先读输出目录的 `package.json`。如果清单无效或标记了 `private: true`，这一项可能在打包前就停止。打包使用 `pnpm pack --ignore-scripts`，请把生成文件、复制许可证等步骤放在检查之前。内置检查默认执行，也可以额外启用下文的 `npmPackageJsonLint`。
 
-内置发布检查属于此命令，不需要启用可选分析器。输出清单无效或标记为私有包（`private: true`）等早期失败，可能使该条目在打包与后续检查前停止。可选的 `release.npmPackageJsonLint` 集成会额外使用 `npm-package-json-lint` 检查打包后的 `package.json`。
+::: tip 选择条目
+没有 `--package` 时，`limina release check` 通过已验证的激活包索引解析当前工作目录，并要求该目录所属包的 `name` 命中配置条目。附近未激活的包清单不能选择条目。传入一个或多个 `--package <name>` 可跳过当前工作目录匹配，并选择每个名称的全部条目。
+:::
 
-对于工作区发布依赖，Limina 会把本地打包内容与 npm 发布标签基线（`release.contentHash.baselineTag`，默认 `latest`）比较，报告 `changed`（已更改）、`local-only`（仅本地存在）、`remote-only`（仅远程存在）文件。存在未被忽略的差异时，发布检查会失败。按配置忽略后内容相同，只表示该次比较没有内容差异诊断。其余发布检查仍然适用。
-
-只有输出清单的 `name` 命中具有名称的激活源码包时，才启动工作区遍历。Limina 会读取该源码包清单中 `dependencies`、`optionalDependencies` 与 `peerDependencies` 的 `workspace:` 依赖，并拒绝 `link:` 条目。普通语义化版本依赖不会仅因本地存在同名包而被遍历。未命中源码包时，发布文件与清单检查仍执行，但不遍历工作区依赖。
-
-对每个工作区依赖，Limina 使用第一个 `name` 等于**该依赖包名称**的配置输出条目。如果没有对应条目，则使用该依赖源码包目录下的 `dist`。Limina 不会逐一比较全部同名依赖输出。
-
-在解包或比较注册表基线的打包文件之前，Limina 会先使用 `dist.integrity` 校验它。若该字段缺失，则回退使用 SHA-1 `dist.shasum`。完整性校验元数据缺失、格式错误或摘要不匹配都会让 `release check` 失败，且不能跳过这项校验。
+## 先检查打包文件
 
 ::: warning 发布文件要求
 发布检查会拒绝私有输出（`private: true`）、缺失 `README.md` 或 `LICENSE.md`、源码映射文件（`.map`）、JavaScript 中的 `sourceMappingURL` 注释，以及不覆盖本地工作区版本的发布依赖范围。
@@ -31,28 +29,47 @@ pnpm exec limina release check --package @acme/core
 发布检查会拒绝输出清单和打包清单所有依赖区间里泄露的 `workspace:`、`link:`、`file:`、`catalog:`。
 :::
 
-::: tip 选择条目
-没有 `--package` 时，`limina release check` 通过已验证的激活包索引解析当前工作目录，并要求该目录所属包的 `name` 命中配置条目。附近未激活的包清单不能选择条目。传入一个或多个 `--package <name>` 可跳过当前工作目录匹配，并选择每个名称的全部条目。
+## 哪些依赖会与已发布的版本比较
+
+沿着 `core` 使用 `utils` 的例子，可以分三步看报告。
+
+1. **找到源码包。** 输出清单中的 `name` 要能找到已启用的同名源码包 `@acme/core`。找不到时仍检查发布文件和清单，跳过工作区依赖比较。
+2. **读取源码包的依赖。** 假设 `core` 源码清单的 `dependencies` 写了 `"@acme/utils": "workspace:*"`。这种写法会让 Limina 继续检查 `utils`。`optionalDependencies` 和 `peerDependencies` 同样适用。只写普通版本范围不会因为本地恰好有同名包而触发比较。`link:` 会报错。注意区分源码清单和输出清单，发布用的清单必须已换成用户能安装的版本范围。
+3. **比较依赖的打包文件。** Limina 选取 `name` 为 `@acme/utils` 的第一条输出配置，缺省时取该依赖包下的 `dist`，与注册表里 `utils` 的 `latest` 版本比较。可以用 `release.contentHash.baselineTag` 改标签。这里需要访问注册表。单独选择 `core` 不会自动拿它自己的内容与线上 `core` 做比较。
+
+报告中的 `changed` 表示两边都有这个文件但内容不同，`local-only` 和 `remote-only` 分别表示只在本地或线上出现。未忽略的差异会使检查失败。先看是否漏发了依赖的改动，或打包时漏了文件。
+
+在解包或比较注册表基线的打包文件之前，Limina 会先使用 `dist.integrity` 校验它。若该字段缺失，则回退使用 SHA-1 `dist.shasum`。完整性校验元数据缺失、格式错误或摘要不匹配都会让 `release check` 失败，且不能跳过这项校验。
+
+## `contentHash.baselineTag`
+
+- **类型：** `string | ((args: { importerName: string; dependencyName: string }) => string)`
+- **默认值：** `'latest'`
+
+`contentHash.baselineTag` 是对比依赖包输出时作为线上基线的 npm 发布标签。传入函数可以按引用方与依赖包的组合返回不同的基线。
+
+假设 `core` 和 `preview` 都依赖 `utils`，前者要对照 `latest`，后者要对照 `next`。Limina 会分别调用函数，即使已经检查过 `utils`，也会按这次的使用方重新决定标签和忽略规则。函数必须同步返回非空字符串。
+
+## `contentHash.builtinIgnore`
+
+- **类型：** `boolean`
+- **默认值：** `false`
+
+默认 `contentHash.builtinIgnore` 是 `false`，不忽略任何内置文件。开启时，内置集合包含根目录下精确名称 `README`、`README.md`、`CHANGELOG.md`、`HISTORY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`SECURITY.md`，以及 `docs/` 和 `examples/` 下的路径；其他大小写或位置不会自动加入。
+
+设置 `builtinIgnore: true` 后，内置忽略集只会在 `release.contentHash.ignore` 未配置或忽略函数返回 `undefined` 时作为默认忽略集。
+
+## `contentHash.ignore`
+
+- **类型：** `string[] | ((args: { importerName: string; dependencyName: string }) => string[] | undefined)`
+
+`contentHash.ignore` 可以是包相对通配模式数组，例如 `client/**` 或 `dist/*.wasm`，也可以写成函数并按引用方与依赖包的名称返回通配模式数组。
+
+被忽略的报告会按命中的规则分组，并统计 `changed`、`local-only`、`remote-only` 三类数量。
+
+::: info `[]` 与 `undefined`
+对于函数形式，返回 `[]` 表示该依赖包不忽略任何文件，而返回 `undefined` 会在 `builtinIgnore: true` 时回退到内置忽略集。
 :::
-
-## 注册表信任范围与响应体限制 {#registry-authority-与响应体限制}
-
-发布检查的注册表请求必须属于当前生效的注册表信任范围；默认使用 npm 官方注册表（`https://registry.npmjs.org/`）。企业注册表与镜像注册表的元数据和打包文件使用同一 HTTPS 源时受支持。
-
-Limina 在每次发布检查调用中创建一份注册表配置快照，以命令的有效工作目录定位 npm 项目或工作区的 `.npmrc`，不会从待比较的输出目录读取配置。同名键按环境变量、项目 npmrc、用户 npmrc、全局 npmrc 的顺序确定优先级。支持大小写 npm 配置环境变量；两种写法同时存在时，小写优先。`NPM_CONFIG_USERCONFIG` 与 `NPM_CONFIG_GLOBALCONFIG` 可指定对应配置文件。npm 的 `ini` 解析器处理 npmrc 引号与注释，注册表设置支持 `${ENV_VAR}` 插值。插值变量缺失、配置不可读、显式指定的配置文件不存在或所选注册表 URL 无效时，检查失败。
-
-完成同名键合并后，优先使用依赖包匹配的 `@scope:registry`，再使用通用 `registry`。因此，通用 `NPM_CONFIG_REGISTRY` 不会覆盖不同键名的作用域注册表设置。两个键均不存在时，使用 npm 官方默认地址。注册表的路径前缀会被保留，例如 `https://packages.example.com/npm/team/`。
-
-```ini
-registry=https://packages.example.com/npm/default/
-@team:registry=https://packages.example.com/npm/team/
-```
-
-注册表和打包文件 URL 必须是绝对 HTTPS URL，且不得包含凭据、查询参数或片段。打包文件必须与所选注册表同源（协议、主机与有效端口相同）。显式配置的企业内部 HTTPS 注册表可以成为受信任的请求来源。元数据与打包文件请求都拒绝所有重定向，包括同源重定向。跨源 CDN 打包文件、带签名查询参数的 URL 和 HTTP 注册表不在允许范围内。注册表选择能力不包括 `.npmrc` 认证、自定义 CA 或代理配置支持。
-
-元数据响应体上限为 **16 MiB**，打包文件响应体上限为 **128 MiB**。Limina 在 `Content-Length` 有效时检查声明长度，同时累计 HTTP 内容解码后响应流的实际字节数；超限后立即取消读取，不进入解析或完整性校验。限制同样适用于分块传输与 HTTP 压缩响应，恰好达到上限的响应仍可接受。请求超时与打包文件完整性校验也会生效。`LIMINA_RELEASE_REGISTRY` 会报告注册表信任范围无效、打包文件 URL 不允许、元数据或打包文件超限等结构化原因，并包含字节上限及可用的实际读取字节数。
-
-这些上限约束下载响应体，不代表 tar 归档解压后的内容大小或进程总内存上限。下载体积未超限的打包文件，解压后仍可能很大。
 
 ## `npmPackageJsonLint`
 
@@ -87,32 +104,21 @@ pnpm add -D -w npm-package-json-lint@^9.1.0
 
 如果已经启用集成但没有安装这个包，`release check` 会失败并给出安装提示。不需要这项集成时，可以省略该字段或显式设为 `false`。Limina 直接读取这里的规则覆盖，不会搜索单独的 `npm-package-json-lint` 配置文件。
 
-## `contentHash.baselineTag`
+## 注册表信任范围与响应体限制 {#registry-authority-与响应体限制}
 
-- **类型：** `string | ((args: { importerName: string; dependencyName: string }) => string)`
-- **默认值：** `'latest'`
+发布检查的注册表请求必须属于当前生效的注册表信任范围；默认使用 npm 官方注册表（`https://registry.npmjs.org/`）。企业注册表与镜像注册表的元数据和打包文件使用同一 HTTPS 源时受支持。
 
-`contentHash.baselineTag` 是对比依赖包输出时作为线上基线的 npm 发布标签。传入函数可以按引用方与依赖包的组合返回不同的基线。
+Limina 在每次发布检查调用中创建一份注册表配置快照，以命令的有效工作目录定位 npm 项目或工作区的 `.npmrc`，不会从待比较的输出目录读取配置。同名键按环境变量、项目 npmrc、用户 npmrc、全局 npmrc 的顺序确定优先级。支持大小写 npm 配置环境变量；两种写法同时存在时，小写优先。`NPM_CONFIG_USERCONFIG` 与 `NPM_CONFIG_GLOBALCONFIG` 可指定对应配置文件。npm 的 `ini` 解析器处理 npmrc 引号与注释，注册表设置支持 `${ENV_VAR}` 插值。插值变量缺失、配置不可读、显式指定的配置文件不存在或所选注册表 URL 无效时，检查失败。
 
-每条引用方到依赖包的边都独立求值基线与忽略策略，包括多个引用方触达的共享依赖。包级已访问状态仅限制递归，不把首个引用方的策略复用于后续边。基线必须同步返回非空字符串，非法回调结果会报告失败。注册表元数据在单个所选条目的一致性检查状态中，按注册表基础 URL 与包名缓存；这不会跨边复用策略决定，也不是持久缓存。
+完成同名键合并后，优先使用依赖包匹配的 `@scope:registry`，再使用通用 `registry`。因此，通用 `NPM_CONFIG_REGISTRY` 不会覆盖不同键名的作用域注册表设置。两个键均不存在时，使用 npm 官方默认地址。注册表的路径前缀会被保留，例如 `https://packages.example.com/npm/team/`。
 
-## `contentHash.builtinIgnore`
+```ini
+registry=https://packages.example.com/npm/default/
+@team:registry=https://packages.example.com/npm/team/
+```
 
-- **类型：** `boolean`
-- **默认值：** `false`
+注册表和打包文件 URL 必须是绝对 HTTPS URL，且不得包含凭据、查询参数或片段。打包文件必须与所选注册表同源（协议、主机与有效端口相同）。显式配置的企业内部 HTTPS 注册表可以成为受信任的请求来源。元数据与打包文件请求都拒绝所有重定向，包括同源重定向。跨源 CDN 打包文件、带签名查询参数的 URL 和 HTTP 注册表不在允许范围内。注册表选择能力不包括 `.npmrc` 认证、自定义 CA 或代理配置支持。
 
-默认 `contentHash.builtinIgnore` 是 `false`，不忽略任何内置文件。开启时，内置集合包含根目录下精确名称 `README`、`README.md`、`CHANGELOG.md`、`HISTORY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`SECURITY.md`，以及 `docs/` 和 `examples/` 下的路径；其他大小写或位置不会自动加入。
+元数据响应体上限为 **16 MiB**，打包文件响应体上限为 **128 MiB**。Limina 在 `Content-Length` 有效时检查声明长度，同时累计 HTTP 内容解码后响应流的实际字节数；超限后立即取消读取，不进入解析或完整性校验。限制同样适用于分块传输与 HTTP 压缩响应，恰好达到上限的响应仍可接受。请求超时与打包文件完整性校验也会生效。`LIMINA_RELEASE_REGISTRY` 会报告注册表信任范围无效、打包文件 URL 不允许、元数据或打包文件超限等结构化原因，并包含字节上限及可用的实际读取字节数。
 
-设置 `builtinIgnore: true` 后，内置忽略集只会在 `release.contentHash.ignore` 未配置或忽略函数返回 `undefined` 时作为默认忽略集。
-
-## `contentHash.ignore`
-
-- **类型：** `string[] | ((args: { importerName: string; dependencyName: string }) => string[] | undefined)`
-
-`contentHash.ignore` 可以是包相对通配模式数组，例如 `client/**` 或 `dist/*.wasm`，也可以写成函数并按引用方与依赖包的名称返回通配模式数组。
-
-被忽略的报告会按命中的规则分组，并统计 `changed`、`local-only`、`remote-only` 三类数量。
-
-::: info `[]` 与 `undefined`
-对于函数形式，返回 `[]` 表示该依赖包不忽略任何文件，而返回 `undefined` 会在 `builtinIgnore: true` 时回退到内置忽略集。
-:::
+这些上限约束下载响应体，不代表 tar 归档解压后的内容大小或进程总内存上限。下载体积未超限的打包文件，解压后仍可能很大。

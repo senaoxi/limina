@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
+import {
+  activation,
+  campaignEvidence,
+  evidenceKinds,
+} from '../core/attempt.test-helper.ts';
 import { campaignFixture } from '../core/campaign.test-helper.ts';
 import { campaignExperiment } from '../core/campaign.ts';
+import { canonicalTestDirectory } from '../core/directory.test-helper.ts';
 import { type EvidenceReference, RunStore } from '../core/run-store.ts';
 import { sha256 } from '../core/snapshot.ts';
 import {
@@ -15,9 +20,7 @@ import {
 } from './campaign-smoke.ts';
 
 test('a failed smoke arm excludes its profile while another complete profile remains admitted', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-smoke-admission-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-smoke-admission-');
   const { campaign, tasks } = campaignFixture();
   const stores = new Map<string, RunStore>();
   const first = campaign.profiles[0]!;
@@ -31,27 +34,9 @@ test('a failed smoke arm excludes its profile while another complete profile rem
     for (const slot of store.manifest.slots) {
       const start = store.startNext()!;
       const evidence: EvidenceReference[] = [];
-      for (const kind of [
-        'fixture',
-        'start',
-        'final',
-        'trace',
-        'assertions',
-      ] as const) {
+      for (const kind of evidenceKinds) {
         const file = `${start.runId}-${kind}.json`;
-        const data = JSON.stringify(
-          kind === 'trace'
-            ? {
-                evidence: {
-                  status: isUnverified ? 'partial' : 'complete',
-                  modelProfileId: profile.id,
-                  observedModelIds: [
-                    isUnverified ? 'another-model' : profile.canonicalModelId,
-                  ],
-                },
-              }
-            : { syntheticOfflineEvidence: true },
-        );
+        const data = campaignEvidence(kind, profile, isUnverified);
         await writeFile(path.join(store.directory, file), data);
         evidence.push({ kind, path: file, sha256: sha256(data) });
       }
@@ -92,11 +77,7 @@ test('a failed smoke arm excludes its profile while another complete profile rem
           settlement: 'unknown',
         },
         time: { agentMs: 1, endToEndMs: 2 },
-        activation: {
-          installed: slot.condition === 'base' ? 'no' : 'yes',
-          discovered: 'unknown',
-          used: 'unknown',
-        },
+        activation: activation(slot.condition === 'base' ? 'no' : 'yes'),
         evidence,
       });
     }

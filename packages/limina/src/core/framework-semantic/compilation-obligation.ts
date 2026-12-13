@@ -2,7 +2,7 @@ import type ts from 'typescript';
 import type { CompilationObligationProof } from '../dependency-semantics';
 import {
   evaluateModuleImpact,
-  independentModuleInputAbsence,
+  independentModuleInputAbsenceForRoot,
 } from '../typescript-semantic/native-module-impact';
 import {
   nativeCompilerApi,
@@ -67,13 +67,15 @@ function requestImpact(
     context.tsModule,
     context.compilerRequests.optionsBySource,
   );
-  const independent = independentModuleInputAbsence({
-    role: request.role,
-    options: program.getCompilerOptionsForFile(request.sourceFile),
-    target: request.raw?.resolvedModule?.resolvedFileName,
-    roots: program.getRootFileNames(),
-    fileKey: context.fileKey,
-  });
+  const independent = independentModuleInputAbsenceForRoot(
+    {
+      role: request.role,
+      options: program.getCompilerOptionsForFile(request.sourceFile),
+      target: request.raw?.resolvedModule?.resolvedFileName,
+    },
+    (target) =>
+      context.compilerRequests.isRoot(context.program, target, context.fileKey),
+  );
   if (independent !== undefined) return independent;
   if (request.ambient)
     return {

@@ -2,7 +2,7 @@ import type { VueProjectSemanticIdentity } from '#checkers';
 import type { AnalysisRead } from '#utils/analysis-input';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import { pathBindingHash } from '#utils/path-binding';
-import ts from 'typescript';
+import type ts from 'typescript';
 import { observedCompilerSystem } from '../typescript-semantic/observed-resolution-host';
 import {
   type AnalysisInput,
@@ -109,14 +109,6 @@ function dependencyRead(
       read: () => readMissingChildVersion(input.path),
     };
   }
-  if (input.kind === 'directory')
-    return structuralRead(input, () => ts.sys.directoryExists(input.path));
-  if (input.kind === 'directories')
-    return structuralRead(input, () =>
-      ts.sys.directoryExists(input.path)
-        ? ts.sys.getDirectories(input.path)
-        : [],
-    );
   if (input.kind === 'config-mtime' || input.kind === 'affecting-mtime') {
     const value = inputs.observedMtime(input.path);
     return {
@@ -165,23 +157,6 @@ function readStampedContent(
   };
 }
 
-function structuralRead(
-  input: AnalysisInput,
-  read: () => unknown,
-): Pick<AnalysisRead, 'read' | 'value' | 'descriptor'> {
-  const value = read();
-  if (analysisHash(value) !== input.version)
-    throw new AnalysisInputDriftError(input.path);
-  return {
-    value,
-    read,
-    descriptor: {
-      kind: input.kind as 'directory' | 'directories',
-      path: input.path,
-    },
-  };
-}
-
 /**
 Rebind only dependencies of this qualified Vue context to live replay.
 */
@@ -209,24 +184,18 @@ export function bindVueExecutionInputs(
         );
         continue;
       }
-      scope.bind(dependencyObservation(inputs, dependency), replay);
+      scope.bind(
+        {
+          path: input.path,
+          key: dependency.inputId,
+          ...dependencyRead(input, inputs),
+        },
+        replay,
+      );
       if (input.kind !== 'content') continue;
       const binding = inputs.observe(input.path, 'binding');
       if (pathBindingHash(input.path, analysisHash) !== binding.expectedVersion)
         throw new AnalysisInputDriftError(input.path);
     }
   });
-}
-function dependencyObservation(
-  inputs: AnalysisInputs,
-  dependency: InputDependency,
-): AnalysisRead {
-  const input = inputs.records[dependency.inputId];
-  if (input?.version !== dependency.expectedVersion)
-    throw new Error('Vue execution input receipt is unbound.');
-  return {
-    path: input.path,
-    key: dependency.inputId,
-    ...dependencyRead(input, inputs),
-  };
 }

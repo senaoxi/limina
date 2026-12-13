@@ -25,10 +25,6 @@ import type {
 } from '../preflight/task-read-view';
 import type { SourceFinding } from './findings';
 import { findWorkspaceRootPackage } from './import-authorization-resolution';
-import {
-  collectOwnerSourceModuleSets,
-  type OwnerSourceModuleSet,
-} from './knip/unused';
 import type { SourceCheckIssue } from './report';
 import {
   type RunSourceCheckImplOptions,
@@ -47,7 +43,6 @@ export interface SourceCheckState {
     ReturnType<LiminaPreflightManager['ensureSourceGraphProjectExtensions']>
   >;
   readonly options: RunSourceCheckImplOptions;
-  readonly ownerModuleSets: OwnerSourceModuleSet[];
   readonly packageOwners: PackageOwner[];
   readonly packages: WorkspacePackage[];
   readonly preflight: LiminaPreflightManager;
@@ -147,12 +142,6 @@ export async function createSourceCheckState(
     generatedGraph,
     graphRoute,
     options,
-    ownerModuleSets: collectOwnerSourceModuleSets({
-      pathIndex: workspacePathIndex,
-      workspaceContext,
-      sourceProjectEntries,
-      workspaceLookup,
-    }),
     packageOwners,
     packages,
     preflight,

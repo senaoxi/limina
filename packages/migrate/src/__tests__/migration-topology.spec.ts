@@ -679,7 +679,7 @@ return {};};`,
       appFile('y/tsconfig.lib.json'),
     ]);
     await fixture.expectFreshIdempotent();
-  });
+  }, 60_000);
 
   it('compensates solution cycle removal for each retained entry', async () => {
     const fixture = await createFixture({

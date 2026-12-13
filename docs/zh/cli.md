@@ -1,29 +1,36 @@
 # CLI 参考
 
-日常运行 `limina check`。默认检查会调用检查器进行构建，并按需写入 `.limina` 配置、内部声明和缓存。如果只需定位图、源码或覆盖问题，可以使用对应的独立检查命令。
+在已经[接入 Limina](./existing-project.md)的项目里，日常先记住两个命令。第一个检查当前代码，第二个展开刚才的结果。改完代码要重新执行第一个命令。
 
-首次安装和初始化见[快速开始](./getting-started.md)。包检查与发布检查读取已构建的消费者产物，生产构建、测试和发布仍由项目命令完成。
+```sh
+pnpm exec limina check
+pnpm exec limina check --issues --verbose
+```
 
-## 决策表
+比如刚加的脚本没有被检查，先看 `proof:check`。脚本已经被选中却报了类型错误，再看 `checker:build`。如果失败的是 `limina proof check` 这样的**独立命令**，请复制终端给出的 `Query:` 或 `PowerShell:` 命令，才能查到那一次失败。
 
-| 目标                             | 推荐命令                                   | 判断依据                                                                                                             |
-| -------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| 初始化选定项目中的 Limina 文件   | `limina init` 或 `limina init --yes`       | 首次接入，或需要生成基础配置与 `limina:build` 脚本                                                                   |
-| 迁移被治理的源码 `tsconfig`      | `limina-migrate`                           | 规范化配置拓扑，并在新进程中检查写入磁盘后的输入                                                                     |
-| 日常检查仓库结构和类型构建入口   | `limina check`                             | 默认组合覆盖工程图、源码、证明和检查器入口                                                                           |
-| 自定义一组按顺序运行的检查       | `limina check <name>`                      | `<name>` 来自配置中的 `pipelines`                                                                                    |
-| 物化或刷新 `.limina` 检查器文件  | `limina graph prepare`                     | 后续流程需要使用磁盘上的生成文件时                                                                                   |
-| 检查项目引用和源码依赖是否一致   | `limina graph check`                       | 关注 `references`、源码导入、包依赖和图规则                                                                          |
-| 导出包依赖图 `JSON`              | `limina graph export`                      | 需要把源码依赖或产物依赖交给外部工具处理                                                                             |
-| 只检查源码边界和归属             | `limina source check`                      | 关注源码包边界、依赖声明和 `Knip` 支撑的源码使用情况                                                                 |
-| 检查源码是否被工程图或检查器覆盖 | `limina proof check`                       | 关注遗漏源码、检查器覆盖和允许清单有效性                                                                             |
-| 运行内部声明图构建入口           | `limina checker build`                     | 使用生成图中的构建型检查器入口，只产出 `.limina` 内部声明文件                                                        |
-| 对指定配置运行内部声明图构建     | `limina checker build <config>`            | 只接受 Limina 管理的源码配置或聚合配置，不执行原始构建                                                               |
-| 构建用户可消费产物               | `limina build <config>`                    | 接受声明 `liminaOptions.outputs` 的受管源码叶子，或递归引用至少一个此类叶子的聚合配置                                |
-| 直接构建用户维护的 `tsconfig`    | `limina build <config> --raw --preset tsc` | 不读取 Limina 输出配置，不使用生成图                                                                                 |
-| 运行框架检查器负责的叶子配置     | `limina checker typecheck`                 | 对最终由 Astro 或 Svelte 检查器负责的类型配置，每个叶子配置执行一次；无目标时记录 `disabled`（无适用工作）并成功退出 |
-| 检查已构建包产物                 | `limina package check`                     | 已有 `package.entries[].outDir`，需要检查清单文件、`publint`、`ATTW` 或产物导入边界                                  |
-| 检查发布前产物一致性             | `limina release check`                     | 已构建产物，且需要检查本地依赖声明、私有包、打包结果或配置的发布一致性                                               |
+默认检查会按需向 `.limina` 写入生成配置、内部声明和缓存。项目的生产构建、测试和发布仍由你安排。下表省略 `pnpm exec`，尖括号里的内容要换成实际值，方括号表示可以省略。
+
+## 按用途查命令
+
+| 目标                                 | 推荐命令                                   | 判断依据                                   |
+| ------------------------------------ | ------------------------------------------ | ------------------------------------------ |
+| 检查改动                             | `limina check`                             | 查找遗漏文件、违规导入、项目引用和类型错误 |
+| 只读上次检查的问题                   | `limina check --issues`                    | 加 `--task proof:check` 可筛选覆盖问题     |
+| 运行自定义步骤                       | `limina check <name>`                      | 名字来自 `pipelines`，按配置顺序执行       |
+| 新文件是否纳入检查                   | `limina proof check`                       | 对照源码范围与检查器实际覆盖的文件         |
+| 这个包能否导入某个依赖               | `limina source check`                      | 看包清单、路径边界及可选的 Knip 分析       |
+| 项目间的依赖方向是否合规             | `limina graph check`                       | 查工作区导入、项目引用、包依赖和图规则     |
+| 把包依赖交给外部工具                 | `limina graph export`                      | 输出 JSON，可以区分源码和产物依赖          |
+| 单独刷新检查器配置                   | `limina graph prepare`                     | 写入 `.limina`，通常由检查命令自动完成     |
+| 检查类型并生成内部声明               | `limina checker build [config]`            | 可指定受管的源码配置或聚合配置             |
+| 检查 Astro 或 Svelte                 | `limina checker typecheck`                 | 没有适用项目时显示 `disabled`              |
+| 给使用者生成文件                     | `limina build <config>`                    | 构建已配置 `liminaOptions.outputs` 的项目  |
+| 直接用自己维护的构建配置             | `limina build <config> --raw --preset tsc` | 使用指定的编译器和原始 `tsconfig`          |
+| 查看构建后的包能否正确提供类型和入口 | `limina package check`                     | 先构建 `package.entries` 指定的输出        |
+| 发布前检查打包内容                   | `limina release check`                     | 检查必需文件、依赖范围及适用的线上基线     |
+| 生成基础配置                         | `limina init`                              | 会修改项目文件并清理 `.limina`，先保存记录 |
+| 预览已有 `tsconfig` 需要的调整       | `limina-migrate --dry-run --yes`           | 需要单独安装迁移工具，预览会执行配置模块   |
 
 ## 命令入口与全局选项
 
@@ -33,7 +40,7 @@
 limina [--config <path>] [--config-loader <loader>] [--mode <mode>] <command>
 ```
 
-全局选项适用于需要加载 Limina 配置文件的命令。`init` 直接面向选定项目，不依赖已有配置。
+同一个命令里可以有两个配置路径。比如 `pnpm exec limina --config ./limina.config.mjs checker build ./tsconfig.json`，前一个路径指定整次运行用的 **Limina 配置**，最后一个位置参数选择要检查的 **TypeScript 项目**。`init` 直接面向选定项目，不需要已有的 Limina 配置。
 
 | 选项                       | 类型             | 默认行为                                 | 相关配置                    | 示例                                        | 边界                                                                     |
 | -------------------------- | ---------------- | ---------------------------------------- | --------------------------- | ------------------------------------------- | ------------------------------------------------------------------------ |
@@ -43,7 +50,7 @@ limina [--config <path>] [--config-loader <loader>] [--mode <mode>] <command>
 
 配置文件可以导出对象、`Promise`，或接收 `{ command, mode }` 的函数。`command` 表示当前命令族，例如 `check`、`graph`、`source`、`package` 或 `release`；它也保留开放字符串类型，以覆盖 `build`、`migration` 等当前命令值。
 
-## 命令参考
+## 检查和查询问题
 
 ### `limina check [pipeline]`
 
@@ -51,7 +58,7 @@ limina [--config <path>] [--config-loader <loader>] [--mode <mode>] <command>
 
 `limina check [pipeline] --force` 跳过已有的持久化分析事实，重新分析项目，并在结果符合条件时更新缓存。修复安装状态、修改源码却保留或回退了时间戳，或者在 Limina 之前未观察过的路径新增影响解析的 `package.json` 后，可使用此参数。检查器的 `.tsbuildinfo` 等构建缓存仍按各自的规则处理。该参数不能与只查询结果的 `--issues` 合用。
 
-持久化分析缓存默认启用。[`cache: false`](./config/config-file.md#cache) 会关闭缓存读取和写入，`--force` 也不能重新开启；检查记录和检查器缓存仍按各自的规则处理。
+默认会跨命令复用分析结果。设置 [`cache: false`](./config/config-file.md#cache) 可以停止读取和保存这些结果，已有缓存文件、问题记录和检查器自己的缓存仍然保留。
 
 以下带 `ci` 的示例要求配置中存在 `pipelines.ci`：
 
@@ -63,17 +70,13 @@ pnpm exec limina check ci --force
 pnpm exec limina check --package @scope/pkg
 ```
 
-默认 `limina check` 包含 `graph:check`、`source:check`、`proof:check`、`checker:build` 和 `checker:typecheck`。`scope` 选择输入和检查器。`graph`、`source`、`proof` 用于补充规则和例外，省略它们不会关闭对应任务。包检查和发布检查需要另行运行。
+默认检查会安排 `graph:check`、`source:check`、`proof:check`、`checker:build` 和 `checker:typecheck`。省略 `graph`、`source` 或 `proof` 仍然会执行对应的基础检查。`source.knip` 只控制额外的未使用代码分析。包检查和发布检查需要另行运行。
 
-将 `source.knip` 设为 `true` 可增加 Knip 分析。`false` 保留源码归属、tsconfig 治理、导入边界及包依赖授权检查。
+**读报告时先找失败的那一行。** `Preparation` 列出各任务共用的工作，例如读取工作区和生成配置。这里失败时，依赖它的检查会显示 `blocked`。`Checks` 列出各项检查的结果。如果项目没有 Astro 或 Svelte，`checker:typecheck` 显示 `disabled` 是正常的。启用缓存时还可以在 `Finalize` 看到保存分析缓存的步骤。
 
-默认检查会计划上述五项任务。必要准备失败时，依赖它的任务标记为 `blocked`；没有目标的框架检查标记为 `disabled`。命名流水线只记录它声明的任务及必要准备。`check --issues` 读取已保存的结果，不重新检查；配置加载错误应根据终端输出排查。独立的 `graph check`、`source check`、`proof check` 也可以在省略对应顶层配置时执行。
+默认检查准备好后可以并行执行，所以不能把每行耗时相加当成总时间。`--verbose` 可以展开准备、复用已有结果和运行检查器的耗时。`<1ms` 表示不到一毫秒，`outside reported phases` 是没有归入已列阶段的时间。
 
-默认组合中的任务按可用资源独立调度。命名流水线来自配置中的 `pipelines`，通过 `limina check <name>` 运行，步骤按配置顺序执行。流水线步骤可以是内置任务，也可以是外部命令。外部命令支持以对象形式配置 `command`、`args`、`cwd` 和 `env`。
-
-终端显示流水线和各任务的墙钟耗时，缩进的子行显示各阶段耗时。任务并行或等待同一项工作时，这些区间可以重叠。子阶段没有覆盖的明显耗时显示为 `outside reported phases`。实测不足一毫秒在实时进度和最终摘要中均显示为 `<1ms`。禁用、跳过或阻塞的任务显示原因，实际执行过的准备阶段保留自己的耗时。最终的 `Limina check summary` 分区展示共享 `Preparation`、用户 `Checks`（按真实领域单位计数并显式呈现禁用任务）以及 `Finalize`（启用缓存时的 `publish analysis cache`）；传入 `--verbose` 可展开准备阶段子项、细粒度准备耗时、复用的生产者回执以及检查器命令耗时。
-
-`limina graph check` 运行内置的图检查命令。`limina check graph` 则只选择 `pipelines.graph`。命名流水线接受下方已声明的 Limina 选项，但拒绝额外的位置参数、未知选项和 `--` 透传。这些选项由 Limina 使用，传给外部命令的参数需要在[流水线配置](./config/pipelines.md)中定义。
+注意命令中两个词的顺序。`limina graph check` 直接检查项目图，`limina check graph` 查找你定义的 `pipelines.graph`。命名流水线只执行声明的步骤和必要准备，按配置顺序运行。它拒绝额外的位置参数、未知选项和 `--` 透传。要给外部命令传参，在[流水线配置](./config/pipelines.md)中写 `args`。
 
 常用选项：
 
@@ -95,36 +98,6 @@ pnpm exec limina check --package @scope/pkg
 
 命令结束后还应查看[任务与分析器状态](./built-in-tasks.md#任务状态)。例如没有框架目标时 `checker:typecheck` 为 `disabled`；可选包分析器缺失可能为 `skipped`，同时进程正常退出。这些情况都不代表该项检查实际通过。
 
-#### 分析性能报告
-
-在执行 `check [pipeline]`、`graph check`、`graph prepare`、`graph export` 或 `source check` 时，可以添加 `--profile`。Limina 会将摘要打印到 stderr，并为每次调用写入一个 JSON 报告。问题查询不会执行分析，也不接受这些选项。
-
-```sh
-pnpm exec limina check --profile
-pnpm exec limina check --profile --verbose
-pnpm exec limina graph prepare --profile-output ../profiles
-```
-
-默认将报告写到治理根目录下的 `.limina/profiles/<invocation-id>.json`。默认写入成功后，Limina 会从该目录清理可识别的七天前报告。`--profile-output <dir>` 会开启性能报告，并从当前工作目录解析指定目录。请选择专用的 `.limina/profiles` 目录，或治理根目录以外的位置。如需延长保留时间，请选择单独的目录。
-
-报告分别记录建图准备和第一份完整的物化凭据，以及观测到的工作、复用和缓存决策。时间戳和耗时以微秒表示。并发或嵌套的持续时间可能重叠。缺少里程碑或耗时为 `null`，表示观测器无法提供该值。要测量从启动到退出的耗时，请在进程外计时。
-
-暖跑仍会发现项目、选择检查器，并用已保存的事实推导引用。`schemaVersion: 2`、`metricRevision: 3` 的报告区分以下操作。比较多次运行时，应按指标修订版本分组。
-
-| 要回答的问题             | 读取的指标                                                                                                                                                                                                                                                                                    |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 哪些工作生成了图？       | `graph.reference-facts.native.projections` 统计完成的 Native 事实投影。`graph.reference-facts.native.memo-hits` 统计本次调用直接返回已有投影的次数。`graph.reference-facts.adapter.collections` 统计进入适配器收集路径的次数。                                                                |
-| 为什么重新解析？         | `cache.package-scope.configs-invalidated` 统计包作用域比较发现的配置失效次数。准入决策给出配置及原因。`cache.native-resolution.resolve` 统计实际调用底层有界解析器的次数，采用决策记录复用答案的来源。                                                                                        |
-| 实际创建了多少 Program？ | 工作记录区分 Native 分析、标准库选择、候选校验和框架执行输入。Vue 声明候选在独立进程中运行，尝试数、创建数和失败数来自该子进程。子进程观测不可用时，数量为未知。                                                                                                                              |
-| 快照有多少 I/O？         | 用 `.bytes` 统计已完成的读写字节。索引和分块的恢复读取对应 `snapshot.read-bytes` 和 `snapshot.read-block`，发布前核对对应 `snapshot.check-baseline` 和 `snapshot.check-block`，临时写入对应 `snapshot.write-index` 和 `snapshot.write-block`。`snapshot.write.calls` 统计成功替换索引的次数。 |
-| 任务在哪里等待？         | 对调度任务，`queueWaitUs` 从调度器启动计时，`readyQueueUs` 从依赖和执行代次均就绪时计时，两者均到派发为止。`dispatchToRunnerUs` 从派发计至进入 runner，`runnerUs` 覆盖任务体。未进入 runner 的任务没有 runner 耗时。                                                                          |
-
-顶层指标按作用域各计一次。项目与上下文摘要展示同一组观测的不同视图。`coverage.workDetail` 为 `partial` 时，明细中的 Program 数量只是下限。主进程经过时间使用主进程的工作区间计算，子进程耗时使用其自身时钟。
-
-安装的包在 `limina/schemas/analysis-profile.schema.json` 提供机器可读的 schema。报告使用项目相对路径，外部路径以不透明的标识符表示。stderr 报告包含项目行。添加 `--verbose` 可查看上下文工作、已记录操作和缓存分类原因。报告写入失败不会改变检查结果。若尚未确定治理根目录时就发生配置加载错误，可显式指定调用工作目录以外的安全目录来记录这次失败。
-
-执行 `check [pipeline]` 时，可用 `LIMINA_PROFILE=1` 写入性能报告并省略终端摘要。
-
 #### 查询已有问题
 
 ```sh
@@ -134,13 +107,11 @@ pnpm exec limina check --issues --verbose --limit all
 pnpm exec limina check --issues --format json
 ```
 
-`--issues` 不会重新运行检查。不带 `--invocation` 时，它会按最新已发布的 `limina check` 检查尝试验证问题清单。新尝试正在运行或已中断时，以前完成的 `last-run.json` 可能仍留在磁盘上，但查询不会把它作为当前结果返回。独立命令使用各自的调用记录。工作区验证失败也可以记录：可信的 `.limina` 快照命名空间在验证前创建，因此结构性失败可出现在 `workspace:validate` 任务下。首次读取检查问题清单前，先让一次 `limina check` 完成。
+先看你刚才运行了哪条命令。`limina check` 和 `limina check ci` 共用最近一次检查记录。`limina graph check`、`limina checker build` 等独立命令则各有自己的失败记录，需要下文的 `--invocation`。两种查询都不会重新运行检查。
 
-即使保存的检查已经失败并包含问题，或者查询提示没有快照，查询命令也可能以成功状态退出。它的退出状态反映查询本身，不代表记录中的检查已通过。在 CI 中应运行 `limina check` 并查看任务状态，判断检查结果。
-
-若本次错误发生在配置发现、加载或执行计划建立阶段，检查尝试可能尚未登记，查询仍可能返回上一次完成记录。请先对照记录时间与本次终端错误；“当前结果不可用”也不等于“零问题”。
-
-最新已登记的检查未完成，或其问题记录无法可靠读取时，`--issues` 会报告结果不可用，并以退出码 `1` 结束。不可用不表示检查成功且没有问题。重新运行 `limina check`，生成完整的检查记录。
+- 如果报告里的错误出现在 `workspace:validate`，可以用第二条命令直接查看。更早的配置发现、加载或计划错误可能还没登记，这时看到的可能是上一次结果。请对照时间和终端错误。
+- 如果最新登记的检查还在运行、被中断或记录无法可靠读取，查询会报告结果不可用并返回 `1`，不会拿旧的完成记录充数。让 `limina check` 完整跑一次再查。
+- 查询成功只说明查询命令执行完毕。即使查到的检查失败了，或首次查询还没有保存记录，查询也可能返回 `0`。CI 应使用实际检查的退出状态。
 
 问题输出分为四档：
 
@@ -155,13 +126,11 @@ pnpm exec limina check --issues --format json
 
 `--limit` 只能用于 `check --issues` 的人类可读格式（`human`）。JSON 与 NDJSON 会拒绝该选项，并始终返回全部过滤结果；`--verbose` 不改变机器输出。`limina check --verbose` 与 `limina check --issues --verbose` 的作用不同：前者扩展运行级聚合行、耗时、规则、阻塞项和包计数，但不会输出原始问题诊断；后者选择详细问题卡片视图。
 
-配置加载并注册独立调用会话后，如果失败产生了问题且记录成功发布，Limina 会打印调用 ID 和适用于当前命令行环境的查询。会话建立前的失败或持久化失败不保证存在这份记录。查询使用当前绝对 Node 路径与已安装 Limina 的 `bin/limina.js`，携带绝对配置路径、实际加载器和运行模式，并选择 `check --issues --invocation <uuid>`。Windows 命令还通过 PowerShell `Set-Location -LiteralPath` 切换到治理根。查询可从其他目录回放，无需检测项目包管理器。记录保存在该治理根的 `.limina/check/invocations/`。
+**查询一次独立命令的失败。** 如果终端打印了 `Query:`，复制它后面的整条命令。在 Windows 上复制 `PowerShell:` 后面的命令，放到 PowerShell 5.1 或 7 运行。可以在末尾加 `--format json` 或 `--file src/index.ts`。这些命令已经带上绝对路径、运行选项和 `--invocation <uuid>`，换个目录也能定位到原来的记录。
 
-查询的显式 `--config` 是按词法路径定位的锚点：模块可以已经删除或重命名，它最近的包清单仍须存在且为合法对象。查询不导入配置、不解析包管理器适配器、不重新构建包集合、不执行预检。未给出 `--config` 时，需要发现当前默认配置。缺少记录不会回退到祖先工作区。
+Limina 把这类记录保存在 `.limina/check/invocations/`，查询标题会列出调用 ID、类型、结果和完成时间。如果配置加载前就出错，或记录未能保存，可能没有查询命令，请以当时的终端错误为准。
 
-在 POSIX 系统上，命令标签为 `Query:`。在 Windows 上，Limina 输出适用于 Windows PowerShell 5.1 或 PowerShell 7 的 `PowerShell:` 命令；即使从 CMD 启动 Limina，也应在 PowerShell 中执行这条命令。可以在打印的命令后追加 `--format json` 或 `--file src/index.ts` 等查询选项。
-
-调用记录用于选择查询对象，不是问题过滤条件，因此默认人类可读视图会进入精简档。人类可读输出的标题会显示调用 ID、调用种类、结果和完成时间。生成的细化、详细、完整、JSON 与过滤帮助命令会保留同一个调用 ID、当前全部过滤条件和显式全局配置上下文。记录中的原始命令只作为元数据显示，不会用于拼接新查询。
+查询不会执行配置模块。显式传入 `--config` 时，Limina 用这个路径定位记录。原配置文件可以已被移动或删除，但它上方最近的 `package.json` 仍须存在且有效。省略 `--config` 则需要能发现默认配置。找不到记录时不会改查上层工作区。
 
 `--file` 做精确匹配，`--scope` 接受目录或通配模式。两者都接受工作区相对路径、`./` 路径、绝对路径以及两种斜杠形式。它们只匹配问题文件、包清单等带路径的候选；配置字段范围等诊断标签不会被当作路径。同一过滤项重复传入时，只需匹配其中任一项。
 
@@ -175,6 +144,26 @@ pnpm exec limina check --issues --rule --help
 ```
 
 第一次检查之前，任务过滤帮助也能列出受支持的任务。列表显示零个问题，并不表示这些任务已经执行。所选记录可读取时，列表还会包含该记录中的任务和问题数量。包与检查器过滤帮助使用所选记录中的值，规则过滤帮助则列出受支持的规则。如果最近一次检查的元数据不可用，任务、包和检查器过滤帮助不会提供旧记录中的值。
+
+#### 分析性能报告
+
+在执行 `check [pipeline]`、`graph check`、`graph prepare`、`graph export` 或 `source check` 时，可以添加 `--profile`。Limina 会将摘要打印到 stderr，并为每次调用写入一个 JSON 报告。问题查询不会执行分析，也不接受这些选项。
+
+```sh
+pnpm exec limina check --profile
+pnpm exec limina check --profile --verbose
+pnpm exec limina graph prepare --profile-output ../profiles
+```
+
+默认将报告写到治理根目录下的 `.limina/profiles/<invocation-id>.json`。默认写入成功后，Limina 会从该目录清理可识别的七天前报告。`--profile-output <dir>` 会开启性能报告，并从当前工作目录解析指定目录。请选择专用的 `.limina/profiles` 目录，或治理根目录以外的位置。如需延长保留时间，请选择单独的目录。
+
+第一次看性能报告，先对照终端里的慢任务，再看 JSON 里的耗时。报告会区分“已算出项目之间的关系”和“已写好一整套可供检查器使用的配置”。时间戳和耗时单位都是微秒，重叠的工作不能重复相加，`null` 或缺失的时间点表示没有测到。需要从进程启动算到退出时，请在命令外计时。
+
+安装的包在 `limina/schemas/analysis-profile.schema.json` 提供机器可读的 schema。报告使用项目相对路径，外部路径以不透明的标识符表示。stderr 报告包含项目行。添加 `--verbose` 可查看上下文工作、已记录操作和缓存分类原因。报告写入失败不会改变检查结果。若尚未确定治理根目录时就发生配置加载错误，可显式指定调用工作目录以外的安全目录来记录这次失败。
+
+执行 `check [pipeline]` 时，可用 `LIMINA_PROFILE=1` 写入性能报告并省略终端摘要。
+
+## 检查源码和项目引用
 
 ### `limina graph <action>`
 
@@ -209,7 +198,7 @@ pnpm exec limina source check --scope 'packages/app/**' --verbose
 
 `limina source check --scope` 还接受相对于所选源码归属方的范围。例如，源码归属方位于 `packages/app` 时，`src/theme` 可以匹配 `packages/app/src/theme`；工作区相对路径、绝对路径和通配模式也继续有效。
 
-每个源码叶子配置与它直接管辖的文件必须共享最近的激活 `package.json`。源码检查校验裸包导入授权、`#imports` 相对目标的声明作用域，以及停止或排除的区域。启用 `source.forbidCrossPackageRelativeImports` 后，普通相对导入也必须位于同一包作用域内。启用 Knip 时还会检查源码使用情况。
+每个源码叶子配置与它直接管辖的文件必须共享最近的激活 `package.json`。源码检查校验裸包导入授权、`#imports` 相对目标的声明作用域，以及停止或排除的区域。如果希望普通相对导入也留在同一个包内，请按[跨包导入示例](./monorepo-constraints.md#relative)检查当前设置。启用 Knip 时还会检查源码使用情况。
 
 `Knip` 相关检查依赖 `knip` 这个对等依赖，只有在 `source.knip` 明确写为 `true` 或拥有 `root` 或 `workspaces` 的对象时才运行。省略 `source.knip` 或写为 `false` 会关闭这部分源码使用检查，但不会关闭图检查、覆盖证明检查或检查器执行。启用后缺少 `knip` 对等依赖，会在源码分析开始前让 `source check` 失败。
 
@@ -224,13 +213,27 @@ pnpm exec limina proof check
 pnpm exec limina proof check --verbose
 ```
 
-它基于生成工程图、检查器入口、项目路由、源码边界和 `proof.allowlist`，检查源码文件是否被工程图或检查器覆盖，并报告检查器覆盖目标、默认 `tsconfig`、声明配置、本地配套配置或允许清单相关的问题。它还会验证配置归属唯一性、聚合配置一致性、框架叶子配置可执行性、目标覆盖、声明提供者投影与带类型标记的依赖边完整性。
+拿 `scripts/tool.ts` 举例。若它在 [`scope.source`](./config/source-boundary.md) 范围内，却没有检查器覆盖，先看负责脚本的 `tsconfig` 是否包含它。反过来，检查器直接包含了它，源码范围却把它排除在外，也可能报告范围不一致。
 
-覆盖结论针对 Limina 受治理的源码集合及其图或检查器入口，不表示已经证明完整类型安全。
+这一步还会检查项目归属、聚合配置、检查器目标、声明关系和 [`proof.allowlist`](./config/proof-allowlist.md)。它不会编译脚本。即使这里通过，`const n: number = 'wrong'` 仍会在 `limina checker build` 中触发类型错误。
+
+## 构建和检查类型
 
 ### `limina build <config>`
 
-`build` 构建用户可消费产物。托管模式只接受 Limina 管理的配置：源码叶子必须声明 `liminaOptions.outputs`；聚合配置下递归引用的源码叶子至少要有一个声明了 `liminaOptions.outputs`。
+想在 `dist` 里得到 JavaScript 和声明文件时，用 `build`。默认的受管模式要求所选源码配置声明 `liminaOptions.outputs`。如果选择的是聚合配置，至少有一份直接或间接引用的源码配置要声明输出。只想让编译器查错并生成内部声明，可以用下一节的 `checker build`。
+
+例如，一个直接包含 `src/index.ts` 的项目在 `tsconfig.json` 顶层加入下面的字段后，运行 `pnpm exec limina build tsconfig.json`，就可以在 `dist/src` 查看输出。请保留原有的编译选项和其他 `liminaOptions` 字段。
+
+```jsonc
+{
+  "liminaOptions": {
+    "outputs": { "rootDir": ".", "outDir": "./dist" },
+  },
+}
+```
+
+下面是选择不同目标或编译器时的几种写法。
 
 ```sh
 pnpm exec limina build packages/app/tsconfig.json
@@ -256,7 +259,7 @@ pnpm exec limina checker build packages/app/tsconfig.json --preset tsc
 pnpm exec limina checker build packages/app/tsconfig.json --preset vue-tsc --watch
 ```
 
-不带 `config` 时，命令使用生成工程图中的所有构建型检查器入口。带 `config` 时，Limina 只解析已管理配置对应的内部声明目标；如果配置不由 Limina 管理，会立即失败。该命令不读取 `liminaOptions.outputs`，不会生成 `dist` 等用户产物，也不会对用户维护的 `tsconfig` 执行原始构建。
+不带路径时构建所有适用的内部声明入口。指定路径可以缩小目标，但它必须指向 Limina 已管理的源码配置或聚合配置。这里无需声明 `liminaOptions.outputs`。即使已有输出配置，这条命令也只写内部声明，不会更新给使用者的 `dist`。
 
 `--watch` 只允许和配置路径一起使用。`--preset` 也需要配置路径。
 
@@ -275,11 +278,13 @@ pnpm exec limina checker typecheck --verbose
 
 自动发现的 Astro 目标执行 `astro check --noSync --root <leaf> --tsconfig <source-config>`（当所属叶子包本身就是 `astro` 时为 `astro-check --root <leaf> --tsconfig <source-config>`），要求叶子包内存在 `astro`（或自身名为 `astro`）、`@astrojs/check` 和 `typescript`。自动发现的 Svelte 目标执行 `svelte-check --workspace <leaf> --tsconfig <source-config>`，要求叶子包安装 `svelte-check`、`svelte2tsx`、`svelte` 和 `typescript`。Limina 不会运行 `astro sync`，也不会启用 Svelte 增量缓存行为。
 
-`checker typecheck` 不接受配置路径、`--preset` 或 `--watch`。框架目标不支持监听；源码配置、解析器包、框架生成类型或框架源码变化后，需要重新运行命令。执行器返回无目标的 `disabled`（无适用工作）结果前，仍会执行工作区验证和生成产物物化，并取得校验修订版本的读租约。如果没有框架检查器负责的叶子配置，执行器会记录 `disabled` 并正常退出，不执行检查器对等依赖预检或检查器。
+这条命令不接受配置路径、`--preset` 或 `--watch`。改过组件、生成类型、框架依赖或配置后请重新运行。纯 TypeScript 项目通常会看到 `disabled` 并正常退出，因为没有 Astro 或 Svelte 检查目标。判断有无目标之前仍会检查工作区、准备生成配置，这两步都可能提前报错。
+
+## 检查准备发布的文件
 
 ### `limina package check`
 
-`package check` 检查已构建的包输出。
+先构建 [`package.entries`](./config/package-checks.md#entries) 中的目录。用 `--package` 可以选中全部同名条目。省略时，Limina 优先选取当前目录所属包的同名条目，找不到匹配时检查全部条目。看报告时注意 `skipped`，可选工具没安装时，命令可能正常退出但少做了对应的分析。
 
 ```sh
 pnpm exec limina package check
@@ -296,7 +301,7 @@ pnpm exec limina package check --tool attw --attw-profile strict
 
 ### `limina release check`
 
-`release check` 检查发布前的包产物一致性。
+准备发布时，用这条命令检查打包文件和工作区发布依赖。省略 `--package` 时必须能用当前目录所属的包名选中条目，找不到就会报错。在工作区根目录运行时，通常直接写出包名更清楚。
 
 ```sh
 pnpm exec limina release check
@@ -304,52 +309,37 @@ pnpm exec limina release check --package @scope/pkg
 pnpm exec limina release check --package @scope/pkg --verbose
 ```
 
-它同样基于 `package.entries` 选择产物目录，并要求被检查的包与当前工作目录或 `--package` 选择匹配。命令会读取输出目录中的 `package.json`，检查不应出现在发布产物中的本地依赖声明，例如 `workspace:`、`link:`、`file:` 或 `catalog:`；如果输出清单标记为 `private: true`，也会作为发布前问题报告。随后它会打包产物，并执行发布一致性检查，包括打包文件、清单文件、注册表基线或内容哈希相关的检查，具体取决于配置和当前产物状态。启用 `release.npmPackageJsonLint` 后，还会使用工作区另行安装的 `npm-package-json-lint` 检查打包清单。
-
-`release check` 不执行 `npm publish`，也不替代包管理器或注册表侧校验。它适合在发布命令前作为本地一致性检查运行。
+先核对输出清单中的 `private` 和本地路径，再看打包后是否包含 `README.md` 和 `LICENSE.md`。当输出包能对应到工作区源码包时，Limina 还会沿源码清单中的 `workspace:` 发布依赖比较本地与线上内容。详见[发布检查](./config/release-checks.md)。命令不会执行 `npm publish`。
 
 包检查与发布检查使用 `pnpm pack --ignore-scripts` 打包配置的输出目录，因此需要可用的 pnpm，不受项目声明的包管理器或单包、工作区分类影响。检查结果针对这份 pnpm 打包产物；其他包管理器可能产生不同内容。名称、版本、输出文件及可选工具要求适用于所选产物和检查。
 
+## 初始化和迁移
+
 ### `limina init`
 
-`init` 在选定项目中生成 Limina 的基础接入文件。它可能修改配置、`.gitignore`、包清单和依赖，并清理根目录的 `.limina/`（包括已有检查和迁移记录）；`--yes` 会接受覆盖相关确认。请先保存需要保留的内容。
+想让 Limina 帮你创建基础配置时，在目标包或工作区根目录运行下面的命令。**先保存需要保留的文件。** 初始化会修改项目文件，还会清理所选根目录里的 `.limina/`，其中可能包括你要回看的检查结果和迁移报告。
 
 ```sh
 pnpm exec limina init
-pnpm exec limina init --yes
 ```
 
-它从当前工作目录找到最近的 `package.json`，验证后在其旁边写入 `limina.config.mts`。完全没有包清单时，才提供在当前工作目录创建文件的流程；最近清单无效时停止。它不添加工作区声明，无包管理器元信息时 `--yes` 仍能完成。`init` 检查该根的包，写入或更新配置与 `.gitignore`，添加 `limina:build` 脚本及缺失的 Limina/TypeScript 开发依赖，清理根下已有的 `.limina` 生成目录，并可在交互模式下安装智能体技能。
+先核对命令找到的 `package.json`。它使用从当前目录往上找到的最近一份清单。在工作区的子包里运行，可能选中的是子包。完全找不到清单时，命令才会提供在当前目录创建清单的流程。最近的清单无效时会停止。
 
-`--yes` 会接受默认确认，并跳过交互式技能安装提示。非交互环境中如果不使用 `--yes`，需要用户确认的步骤会失败。
+初始化会在清单旁写入 `limina.config.mts`，按需更新 `.gitignore`，并为包补充 `limina:build` 脚本和缺少的 Limina、TypeScript 开发依赖。它不会添加工作区声明。接下来检查文件改动，并在项目里运行 `pnpm exec limina check`。
+
+只有在接受默认确认和覆盖操作时才使用 `pnpm exec limina init --yes`。这个选项会跳过可选的智能体技能安装提示，即使没有包管理器元信息也可以使用。非交互运行遇到需要确认的步骤时，若没传 `--yes` 就会失败。
 
 初始化后，按仓库结构配置图规则和允许的包边界；`init` 不会从业务结构推断这些规则。
 
-需要单独安装初始化流程提供的可选智能体技能时，可运行同一安装命令：
-
-```sh
-npx --yes skills add senaoxi/limina --skill limina
-```
-
-此步骤安装技能，不改写源码 `tsconfig`；已有源码项目引用需按下一节判断是否迁移。
-
 ### `limina-migrate` {#limina-migration}
 
-`limina-migrate` 帮助现有 TypeScript 项目整理配置，使 Limina 能读取和管理源码关系。它是独立的 CLI 包，没有主包运行时依赖。对于本文档介绍的开发版，请使用与 `limina` 来自同一份源码构建的迁移工具，安装步骤见[快速开始](./getting-started.md#已有项目引用时先迁移)。发行版本的配置和用法请以对应版本的文档为准。它支持 `--config`、`--config-loader`、`--mode`、`--yes` 和 `--dry-run`；配置函数收到 `command: 'migration'`。
+`limina-migrate` 帮助现有 TypeScript 项目整理配置，使 Limina 能读取和管理源码关系。它是单独发布的命令行工具。需要迁移时，请按[安装与预览步骤](./existing-project.md#已有项目引用时先迁移)安装 `limina-migrate@latest`，先查看工具计划修改哪些文件。它支持 `--config`、`--config-loader`、`--mode`、`--yes` 和 `--dry-run`。配置函数收到 `command: 'migration'`。
 
 像 `export default {}` 这样不导入 Limina 的配置，只需要迁移工具及其必需的 TypeScript 对等依赖。如果配置导入了 `limina`，还需要在配置能够解析到的位置安装主包；迁移工具不会提供或改写这些导入。使用可选加载器或检查器时，也需要安装它们受支持的对等依赖。
 
 CLI 会报告工具版本和能够观察到的项目包版本。项目版本不同或无法确定只会产生提示，不能据此判断项目安装版能否正常运行；工具自身的构建版本与安装版本不一致时，迁移会在写入前失败。保存的 `$schema` 仍指向 `node_modules/limina/schemas/tsconfig-schema.json`，安装主包前编辑器可能无法解析它。
 
-`limina-migrate` 将现有 TypeScript 配置规范化为 Limina 能够从磁盘重新发现和读取的输入。先在目标项目中预览范围和写入计划：
-
-```sh
-pnpm exec limina-migrate --dry-run --yes
-```
-
-阅读计划并准备好后，再运行 `pnpm exec limina-migrate`。预览不会由迁移器写入文件，但会执行配置模块。
-
-命令分别报告处理完成与输入可消费性。架构规则、包依赖、检查器归属和类型错误仍由 `limina check` 检查。迁移不承诺原生 `tsc -b` 行为等价。
+先用预览了解哪些文件会变动。确认计划后再运行会写入文件的 `pnpm exec limina-migrate`。迁移工具会重新读取写好的配置，但不会替代 `limina check`，也不保证保留原生 `tsc -b` 的全部行为。
 
 #### 范围与写入计划预览
 
@@ -367,23 +357,31 @@ pnpm exec limina-migrate --dry-run --yes
 pnpm exec limina-migrate --dry-run --yes
 ```
 
-规划完成后，**Write Plan Summary (planned)** 汇总预计新建、更新、无需修改、被阻止和隔离保留的文件数。预计写入数量来自准备好的补丁。`scope.checkers.auto.exclude` 控制检查器的自动选择，已激活的源码仍可纳入迁移。
+阅读计划时，先核对项目根目录和文件数，再看哪些项目需要你处理。
 
-后续写入检查与决定可能减少实际写入数量。**Write decisions** 统计因写入预检被阻止或因硬链接被跳过的组数。**Applied** 摘要报告实际修改的文件数，摘要所示路径下的审计报告记录逐文件的决策和写入。预览中存在阻塞目标时，会显示首条阻塞诊断。
+| 报告中的位置                   | 怎么读                                                                 |
+| ------------------------------ | ---------------------------------------------------------------------- |
+| `Write Plan Summary (planned)` | 预计新建、修改、保留、受阻或隔离的文件数。如果有阻塞项，先查第一条诊断 |
+| `Write decisions`              | 正式写入时，有多少组因为预检失败或硬链接被跳过                         |
+| `Applied`                      | 实际修改了多少文件。需要逐个核对时，打开摘要列出的审计报告             |
 
-没有配置文件时，迁移会在内存中使用默认配置，不会执行 `init`、添加依赖或脚本，也不会创建空配置。只有安全隔离需要保存 `scope.regions.exclude` 时，才会计划创建 `${rootDir}/limina.config.mjs`；文件只包含必要的静态字段，不导入 `limina`。无法解析的 `tsconfig` 保持原样。
+预览不会让迁移器写入项目文件、创建备份、生成图、发布缓存或审计报告，也不会进行写后检查。它不要求目录属于 Git 工作树，也不要求工作树干净。不过，配置模块和它导入的代码仍然会执行。如果配置代码本身会改文件，`--dry-run` 拦不住这类操作。
 
-创建配置不会覆盖已有目录项。如果创建失败、其他写入者发生竞争，或必要的一致性组被跳过，工具不会报告成功接入。回滚时若发现目标身份或内容已经改变，工具会保留现场，避免覆盖其他修改。
+计划完整、输入可读且有源码可处理时，预览返回 `0`。必要改动无法生成、结构仍有问题、没有可处理的源码或规划失败时会返回非零。遇到“依赖比较不完整”，工具会保守地保留相关引用。先核对生成代码等输入是否齐全，再决定下一步。正式迁移会重新规划，预览通过不能保证实际写入成功。
 
-`--dry-run` 展示计划摘要和规划诊断后结束，不由迁移器写入项目文件、创建备份、生成图或缓存、发布审计结果，也不进行写后读取。预览不要求项目属于 Git 工作树或工作树干净，也不会请求未提交更改和硬链接的写入授权。
+::: details 还没有 Limina 配置，或者有配置无法读取时
 
-计划完整、输入可读且包含受治理源码时，预览返回零。规划失败、必要修改无法形成、结构仍不完整或没有受治理源码时返回非零。依赖比较不完整时会保守保留引用。预览成功只能说明计划可以展示，不能证明实际写入会成功或写入后的文件可读取。
+没有配置文件时，迁移工具在内存中使用默认值。它不会运行 `init`、添加依赖或脚本，也不会为了迁移而创建空配置。只有需要保存 `scope.regions.exclude` 来隔离有问题的配置时，才会计划在根目录创建 `limina.config.mjs`。新文件只包含必要的静态字段，不会导入 `limina`。无法读取的 `tsconfig` 留在原处。
 
-用户配置与现有第三方入口仍是可执行代码；dry-run 不是 JavaScript 副作用沙箱。之后每次 CLI 调用都会独立重新规划，预览不构成未来写入授权。
+如果目标已存在、其他进程抢先创建了文件，或者相关改动没能一起完成，工具不会报告接入成功。回滚时发现目标已被其他人修改，会保留现场。`scope.checkers.auto.exclude` 只影响日常查找检查器入口，包里已启用的源码仍可能参加迁移。
+
+:::
 
 #### 配置与关系
 
-只有默认 `tsconfig.json` 能作为检查器入口。具名源码配置通过聚合配置的 `references` 获得检查器归属。迁移仅处理已激活治理区域内 `tsconfig.json` 入口可达闭包（沿区域内的 `references` 与 `liminaOptions.implicitRefs` 展开）；未被入口引用的具名配置（如仅用于 `extends` 继承的 `tsconfig.base.json`）保持原样，不会被修改或隔离。当默认 `tsconfig.json` 同时包含源码文件并持有指向同目录或子目录的域内 `references` 时，迁移会在成员与关系规划前将其原地拆分为纯聚合配置 `tsconfig.json` 与同目录源码配置（默认命名为 `tsconfig.source.json`，若存在重名则依次递增为 `tsconfig.source1.json`、`tsconfig.source2.json` 等）。迁移会移除普通源码配置的 `references`，修剪无效或域外的聚合成员，并保留其余源码的纳管关系。域外引用会被记录，不读取或迁移其目标。
+阅读计划时，先沿项目的 `tsconfig.json` 往下看。迁移工具从已启用区域里的这些入口出发，沿区域内的 `references` 和 `liminaOptions.implicitRefs` 查找要处理的配置。只用来 `extends` 的 `tsconfig.base.json` 如果没有被这些关系引用，就会保持原样。域外引用会记录下来，不读取或迁移它指向的配置。
+
+常见的改动是拆分一份同时选入源码、又引用同目录或下级目录内其他配置的 `tsconfig.json`。如果引用目标在迁移范围内，原文件会留下来组织项目，源码设置移到同目录的 `tsconfig.source.json`。如果这个名字被占用，工具会依次尝试 `tsconfig.source1.json`、`tsconfig.source2.json`。检查拆分结果时，先看原入口是否还能找到原来的源码，再看项目之间需要的声明依赖是否保留。
 
 被改写的 `references` 仅含 `path`、且没有实质 Limina 声明时，纯具名聚合包装节点可以展开到所有父节点。路径按每个父文件重定位，包装文件保留。带附加属性的关系需要手动转换。具名包装节点的回边在展开时删除；默认聚合配置环在删除环边后补回源码成员关系，两种改写都保持每个保留聚合配置的源码可达集合。空聚合配置保留聚合角色及显式 `references: []`。
 
@@ -405,7 +403,7 @@ Limina 对比原生配置声明的域内源码关系与独立推导的源码关�
 | 仅输出声明、声明与 JavaScript 目录分离、只有 `declarationDir` 或存在 `outFile` | 不创建；保留原生选项并记录未承接行为 |
 | 聚合配置                                                                       | 不创建                               |
 
-每个可选候选必须通过输出路径和写入权限检查、稳定的配置描述符发现，以及入口和源码闭包保留检查。候选按配置路径稳定排序后各尝试一次。隐藏声明者自身的输出，或能够稳定下来但隐藏其他正常源码的输出，都会被拒绝，不会因此隔离这些源码。拒绝不会取消其他源码转换或独立安全输出。迁移不会把继承的源码 `target` 重复写入输出配置，也不会删除已有输出文件。
+例如，把输出目录设为包含源码的目录，可能会让检查器下次找不到原来的文件。迁移工具会按配置路径依次尝试每项输出设置，检查路径、写入权限和调整后仍能找到的项目及源码。如果某项设置会隐藏配置本身或其他正常源码，就放弃这一项。其他安全的调整仍会继续。迁移不会把继承的 `target` 再抄一遍，也不会删除已有的输出文件。
 
 #### 写入与结果
 
@@ -413,13 +411,13 @@ Limina 对比原生配置声明的域内源码关系与独立推导的源码关�
 
 JSONC 编辑保留无关文本、注释和换行符。受管字段存在重复键等歧义时，保留该目标并报告，独立目标继续。文件系统预检检查规范路径范围、普通文件、可写性、物理别名及身份漂移。单链接文件使用原子替换。硬链接文件需要统一选择：通过现有 inode 原地改写、跳过相关一致性组，或取消。原地写入保持别名关系，但不具备原子性，所有别名都会观察到变化。
 
-混合配置拆分对的修改、同一聚合配置环的修改，以及共享必要持久化排除项的修改，组成一致性组。可恢复失败会恢复该组，然后继续独立组。文件系统状态不确定时停止并保留恢复证据。迁移没有跨进程写租约，写入开始后也不会重新执行语义规划。
+有些修改需要一起完成。例如，把一个项目拆成两份配置时，写好其中一份却漏了另一份，就会让入口指向不存在的文件。因此这两份配置作为一组处理。涉及同一个引用环或共用必要排除设置的修改也会分组。可以恢复的错误只回滚受影响的一组，其他组继续。文件状态无法判断时会停止并保留恢复信息。迁移开始写入后不会重新规划，请避免同时运行另一次迁移或修改同一批配置。
 
-写入后，迁移工具会启动独立进程，使用同次发行内嵌的输入读取逻辑重新读取磁盘上的配置。如果没有创建配置，它会在默认上下文中读取项目；普通 `limina check` 仍需要配置。这个结果只说明内嵌实现能够读取输入，不代表完整类型检查、图治理或项目安装版 Limina 运行时已经通过。
+写入后，工具会启动独立进程，分别用迁移工具内置的 `check` 和 `graph` 读取逻辑重新读取磁盘文件。如果没有生成配置，就用默认值读取。**正式运行 `limina check` 仍然需要 Limina 配置。** 如果项目还没有配置，先按[现有项目接入步骤](./existing-project.md)创建，再运行检查。
 
-只有必要写入完成、重新读取成功、源码纳管关系保留且仍有可治理源码时，工具才报告接入成功。必要写入失败、结构性错误未解决或无法完成重新读取时会返回非零；单独拒绝可选输出不一定使迁移失败。
+只有必要的改动都写入成功、配置可以重新读取、原有源码仍能从入口找到且还有源码可检查，工具才会报告接入成功。必要写入失败、仍有结构错误或无法重新读取时，命令返回非零。单独放弃一项可选输出不一定让迁移失败。
 
-终端摘要包含隔离、域外引用删除、比较完整性、诊断及失败／跳过组数量与审计路径。规划阶段和输出候选计数显示进度。审计报告位于 `.limina/migration/latest.json`，包含目标、隔离、修剪关系、比较完整性、输出决策、写入、最终验证、阶段耗时，以及报告位置仍可写时的致命失败尝试。报告发布失败会警告，不撤销已经写入的配置。核心和后续迁移都不将报告作为输入事实来源。
+最后，对照 `git diff` 和 `.limina/migration/latest.json` 检查实际改动。报告列出处理过的文件、隔离项、移除的引用、依赖比较是否完整、输出选择、写入结果和耗时。报告写入失败只会给出警告，不会撤销已经写好的配置。后续运行会重新读取项目，不依赖这份报告。
 
 迁移不会安装框架依赖、运行 `astro sync` 或改写框架源码。
 

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { lstat, open, opendir } from 'node:fs/promises';
+import type { BigIntStats as FileSystemStats } from 'node:fs';
+import { open, opendir } from 'node:fs/promises';
 import path from 'pathe';
 import {
   lstatIfPresent,
   projectedCanonicalPath,
-  stableJson,
   statsIdentity,
 } from './boundary-shared';
 import {
@@ -14,23 +14,7 @@ import {
   type RegularFileMutationIdentity,
 } from './boundary-types';
 
-type FileSystemStats = Awaited<ReturnType<typeof lstat>>;
 type FileHandle = Awaited<ReturnType<typeof open>>;
-
-function isOrdinaryFileStats(stats: FileSystemStats): boolean {
-  return !stats.isSymbolicLink() && stats.isFile();
-}
-
-function assertOrdinaryFileStats(
-  targetPath: string,
-  stats: FileSystemStats,
-): void {
-  if (!isOrdinaryFileStats(stats)) {
-    throw new MutationBoundaryError(
-      `Mutation file target is not an ordinary regular file: ${targetPath}.`,
-    );
-  }
-}
 
 function isIdentitiesMatch(options: {
   after: FileSystemStats;
@@ -38,10 +22,10 @@ function isIdentitiesMatch(options: {
   expected: FileSystemStats;
 }): boolean {
   return (
-    stableJson(statsIdentity(options.expected)) ===
-      stableJson(statsIdentity(options.before)) &&
-    stableJson(statsIdentity(options.before)) ===
-      stableJson(statsIdentity(options.after))
+    options.expected.dev === options.before.dev &&
+    options.expected.ino === options.before.ino &&
+    options.before.dev === options.after.dev &&
+    options.before.ino === options.after.ino
   );
 }
 
@@ -68,14 +52,27 @@ function assertStableFileIdentity(options: {
   }
 }
 
+async function readFileContents(
+  handle: FileHandle,
+  size: bigint,
+): Promise<Buffer> {
+  if (size <= 0n || size > 64n * 1024n) return handle.readFile();
+
+  // Reuse the open handle's stat for small outputs. A positioned short read
+  // leaves the cursor at zero for the full read.
+  const buffer = Buffer.allocUnsafe(Number(size));
+  const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+  return bytesRead === buffer.length ? buffer : handle.readFile();
+}
+
 async function readStableFile(options: {
   handle: FileHandle;
   pathStats: FileSystemStats;
   targetPath: string;
 }): Promise<{ before: FileSystemStats; content: Buffer }> {
-  const before = await options.handle.stat();
-  const content = await options.handle.readFile();
-  const after = await options.handle.stat();
+  const before = await options.handle.stat({ bigint: true });
+  const content = await readFileContents(options.handle, before.size);
+  const after = await options.handle.stat({ bigint: true });
   assertStableFileIdentity({
     after,
     before,
@@ -85,11 +82,10 @@ async function readStableFile(options: {
   return { before, content };
 }
 
-export async function captureRegularFileIdentity(
+async function captureRegularFileIdentity(
   targetPath: string,
+  pathStats: FileSystemStats,
 ): Promise<RegularFileMutationIdentity> {
-  const pathStats = await lstat(targetPath);
-  assertOrdinaryFileStats(targetPath, pathStats);
   const handle = await open(targetPath, 'r');
 
   try {
@@ -161,7 +157,7 @@ async function captureExistingNodeIdentity(options: {
   }
 
   if (options.stats.isFile()) {
-    return captureRegularFileIdentity(options.path);
+    return captureRegularFileIdentity(options.path, options.stats);
   }
 
   throw new MutationBoundaryError(

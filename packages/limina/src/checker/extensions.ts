@@ -55,10 +55,6 @@ export function getNativeTypeScriptProjectExtensions(): string[] {
   return getCompilerExtensions({ allowJs: true, resolveJsonModule: true });
 }
 
-export function getSvelteCheckerExtensions(): string[] {
-  return normalizeExtensions([...getTypeScriptCheckerExtensions(), '.svelte']);
-}
-
 export function isNativeTypeScriptProjectInput(fileName: string): boolean {
   const normalizedFileName = fileName.toLowerCase();
   return getNativeTypeScriptProjectExtensions().some((extension) =>

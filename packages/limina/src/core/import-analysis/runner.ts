@@ -15,7 +15,6 @@ export type {
   ImportRecord,
   ImportRecordKind,
 } from './records';
-export { createOxcResolverProfileIdentity } from './resolver-profile';
 export type { SemanticEligibility } from './semantic-eligibility';
 export type {
   CanonicalImportResolutionEvidence,

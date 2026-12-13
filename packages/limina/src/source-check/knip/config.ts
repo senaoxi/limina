@@ -104,28 +104,48 @@ function ensureWorkspaceConfig(
   return created;
 }
 
-function getKnipWorkspaceConfig(options: {
-  directory: string;
-  knipConfig: KnipConfig;
-  rootDir: string;
-}): KnipWorkspaceConfig {
-  return ensureWorkspaceConfig(
-    ensureWorkspaceMap(options.knipConfig),
-    toRelativePath(options.rootDir, options.directory),
-  );
-}
+const literalProjectFile = /^((?:[\w-]+\/)*)([\w-]+(?:\.[\w-]+)+)$/u;
+const maxProjectPatternLength = 1024;
 
-function applyOwnerProjectConfig(
-  workspaceConfig: KnipWorkspaceConfig,
-  ownerProject: KnipOwnerProject,
-): void {
-  workspaceConfig.entry = ownerProject.entryFiles;
-  if (ownerProject.projectFiles.length > 0) {
-    workspaceConfig.project = ownerProject.projectFiles;
+// Knip matches each project pattern against the file list even with hints
+// disabled. Only plain ASCII siblings can share a bounded brace alternative.
+function createProjectPatterns(workspace: string, files: string[]): string[] {
+  if (workspace !== '.' && !/^[\w-]+(?:\/[\w-]+)*$/u.test(workspace)) {
+    return files;
   }
-  if (ownerProject.ignoreFiles.length > 0) {
-    workspaceConfig.ignoreFiles = ownerProject.ignoreFiles;
+  const patterns: string[] = [];
+  let directory = '';
+  let names: string[] = [];
+  let length = 0;
+  function flush() {
+    if (names.length === 0) return;
+    const pattern = names.length === 1 ? names[0] : `{${names.join(',')}}`;
+    patterns.push(`${directory}${pattern}`);
+    names = [];
   }
+  for (const file of files) {
+    const match = literalProjectFile.exec(file);
+    if (match === null) {
+      flush();
+      patterns.push(file);
+      continue;
+    }
+    const name = match[2]!;
+    if (
+      directory !== match[1] ||
+      length + name.length + 1 > maxProjectPatternLength
+    ) {
+      flush();
+    }
+    if (names.length === 0) {
+      directory = match[1]!;
+      length = directory.length + 1;
+    }
+    names.push(name);
+    length += name.length + 1;
+  }
+  flush();
+  return patterns;
 }
 
 function addOwnerProjectsToKnipConfig(options: {
@@ -134,12 +154,18 @@ function addOwnerProjectsToKnipConfig(options: {
   rootDir: string;
 }): void {
   for (const ownerProject of options.ownerProjects) {
-    const workspaceConfig = getKnipWorkspaceConfig({
-      directory: ownerProject.directory,
-      knipConfig: options.knipConfig,
-      rootDir: options.rootDir,
-    });
-    applyOwnerProjectConfig(workspaceConfig, ownerProject);
+    const key = toRelativePath(options.rootDir, ownerProject.directory);
+    const workspace = ensureWorkspaceConfig(
+      ensureWorkspaceMap(options.knipConfig),
+      key,
+    );
+    workspace.entry = ownerProject.entryFiles;
+    if (ownerProject.projectFiles.length > 0) {
+      workspace.project = createProjectPatterns(key, ownerProject.projectFiles);
+    }
+    if (ownerProject.ignoreFiles.length > 0) {
+      workspace.ignoreFiles = ownerProject.ignoreFiles;
+    }
   }
 }
 

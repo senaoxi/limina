@@ -1,7 +1,10 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { performance } from 'node:perf_hooks';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
-import { currentProfile } from '../application/analysis/observability';
+import {
+  currentProfile,
+  observeWork,
+} from '../application/analysis/observability';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import {
   AnalysisInputDriftError,
@@ -50,7 +53,11 @@ export class AnalysisCacheController {
   ) {
     const metrics = injectedAnalysisMetrics(options.metrics);
     const toolStart = metrics === undefined ? undefined : performance.now();
-    this.#tools = new AnalysisToolObservation(config.configPath);
+    this.#tools = observeWork(
+      currentProfile(),
+      'preflight.tool-identity',
+      () => new AnalysisToolObservation(config.configPath),
+    );
     if (toolStart !== undefined)
       metrics?.record({
         name: 'analysis-cache',
@@ -74,7 +81,9 @@ export class AnalysisCacheController {
       metrics: options.metrics,
       configuration: this.#configuration,
     });
-    this.cache = this.#openCache();
+    this.cache = observeWork(currentProfile(), 'preflight.open-cache', () =>
+      this.#openCache(),
+    );
     if (this.#configVersion === undefined)
       this.cache.fallback('configuration-version-unknown');
   }

@@ -19,5 +19,10 @@
     "noUnusedLocals": false,
     "stripInternal": false
   },
-  "exclude": ["node_modules", "**/dist/**", "**/coverage/**"]
+  "exclude": [
+    "node_modules",
+    "**/dist/**",
+    "**/coverage/**",
+    "packages/limina/fixtures/detectors/**/repo/**"
+  ]
 }

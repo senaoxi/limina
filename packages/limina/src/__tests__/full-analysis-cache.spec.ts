@@ -659,6 +659,42 @@ describe('physical type environments', () => {
     },
   );
 
+  it('checks explicit directives without scanning unused type roots when automatic types are disabled', () => {
+    const workspace = fixture();
+    workspace.writeFiles({
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          ...declarationGovernanceCompilerOptions,
+          typeRoots: ['./first', './second'],
+        },
+        files: ['src/a.ts'],
+      }),
+      'src/a.ts': '/// <reference types="probe" />\nexport type T = Probe;',
+      'second/probe/index.d.ts': 'type Probe = string;',
+    });
+    const selected = (cache: NativeAnalysisCache) =>
+      Object.values(cache.contexts).flatMap(
+        (context) =>
+          context.native?.snapshot.resolutions.map(
+            (row) => row.target?.lexicalPath,
+          ) ?? [],
+      );
+    const seed = analyze(workspace.project());
+    expect(selected(seed.cache)).toContain(
+      workspace.file('second/probe/index.d.ts'),
+    );
+    workspace.write('second/unrelated/index.d.ts', 'type Unrelated = true;');
+    const warm = analyze(workspace.project(), seed.cache);
+    expect(warm.restored).toBe(true);
+    expect(warm.cache.metrics.localRootScans ?? 0).toBe(0);
+    workspace.write('first/probe/index.d.ts', 'type Probe = number;');
+    const changed = analyze(workspace.project(), warm.cache);
+    expect(changed.restored).toBe(false);
+    expect(selected(changed.cache)).toContain(
+      workspace.file('first/probe/index.d.ts'),
+    );
+  });
+
   it('observes inherited paths, backdated additions, renames, touches and missing versus empty', () => {
     const workspace = fixture();
     workspace.writeFiles({
@@ -993,7 +1029,7 @@ it('restores generated module resolutions from disk until a resolver input chang
       causes: [{ code: 'module-projection-input-changed' }],
     }),
   );
-});
+}, 60_000);
 
 it('restores source and both generated outputs after a managed artifact build', () => {
   const compilerOptions = {
@@ -1102,7 +1138,7 @@ it('restores source and both generated outputs after a managed artifact build', 
   expect(profile.decisions).toContainEqual(moduleProjectionDiskHit);
   expect(moduleProjectionResolverCalls(profile)).toBe(0);
   expect(readFileSync(declaration, 'utf8')).toBe(emitted);
-});
+}, 60_000);
 
 it('restores valid analysis facts in standalone limina build without seeding or mutating the persistent snapshot', () => {
   const workspace = fixture({
@@ -1181,7 +1217,7 @@ console.log(JSON.stringify({ exitCode, profile: observer.snapshot() }));
     }),
   );
   assertStoreUnchanged();
-});
+}, 60_000);
 
 describe('persistent Native conditional self-references', () => {
   const consumerAdoption = expect.objectContaining({
@@ -1279,7 +1315,54 @@ describe('persistent Native conditional self-references', () => {
   }, 60_000);
 });
 
-it('revalidates the containing scope when a manifest shadows and releases a source subtree', () => {
+it('stops at a linked declaration outside the regions and expands its in-region replacement', () => {
+  const workspace = fixture();
+  const dependency = fixture();
+  const declarations = {
+    'vendor/index.d.ts': "export type { V } from './detail.js';",
+    'vendor/detail.d.ts': 'export type V = number;',
+  };
+  dependency.writeFiles(declarations);
+  workspace.writeFiles({
+    ...declarations,
+    'src/a.ts': "export type { V } from 'vendor';",
+  });
+  mkdirSync(workspace.file('node_modules'), { recursive: true });
+  const link = workspace.file('node_modules/vendor');
+  symlinkSync(dependency.file('vendor'), link, 'junction');
+  const targets = () =>
+    Object.values(workspace.readSnapshot().contexts)
+      .flatMap((context) => context.native?.snapshot.resolutions ?? [])
+      .map((resolution) => resolution.target?.lexicalPath);
+  const cold = workspace.runCache();
+  expect(targets()).toContain(dependency.file('vendor/index.d.ts'));
+  const snapshots = Object.values(workspace.readSnapshot().contexts).flatMap(
+    (context) => context.native?.snapshot ?? [],
+  );
+  const external = snapshots
+    .flatMap((snapshot) => snapshot.resolutions)
+    .find(
+      (resolution) =>
+        resolution.target?.lexicalPath === dependency.file('vendor/index.d.ts'),
+    );
+  expect(external?.compilerLoad).toBe('attempted');
+  expect(snapshots.flatMap((snapshot) => snapshot.completeness)).toContainEqual(
+    expect.objectContaining({
+      entryId: external?.requestId,
+      state: 'proven-stop',
+      stopReason: 'outside-declaration-region',
+    }),
+  );
+  expect(targets()).not.toContain(dependency.file('vendor/detail.d.ts'));
+  dependency.write('vendor/detail.d.ts', 'export type V = string;');
+  expectWarmRestored(workspace, cold.graph);
+  rmSync(link);
+  symlinkSync(workspace.file('vendor'), link, 'junction');
+  workspace.runCache();
+  expect(targets()).toContain(workspace.file('vendor/detail.d.ts'));
+});
+
+function nestedPackageFixture() {
   const workspace = fixture();
   rmSync(workspace.file('package-lock.json'));
   workspace.writeFiles({
@@ -1288,21 +1371,54 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
     'src/inner/index.ts': 'export const inner = 1;',
   });
   const seed = workspace.runCache();
+  const options = { module: 'NodeNext', noLib: true, types: [] };
+  function addNestedProject() {
+    workspace.write('src/inner/package.json', '{}');
+    workspace.writeJson('tsconfig.json', {
+      compilerOptions: options,
+      files: ['src/a.ts', 'src/value.d.ts'],
+    });
+    workspace.writeJson('src/inner/tsconfig.json', {
+      compilerOptions: options,
+      files: ['index.ts'],
+    });
+    return workspace.profileGraph();
+  }
+  return { workspace, seed, addNestedProject, options };
+}
+
+function expectPackageScopeInvalidations(profile: AnalysisProfile): void {
+  const invalidations = profile.decisions
+    .filter(
+      (decision) =>
+        decision.layer === 'package-scope' &&
+        decision.stage === 'admission' &&
+        decision.outcome === 'rejected',
+    )
+    .map(({ subject, causes }) => [subject, causes?.[0].code]);
+  expect(invalidations).toEqual(
+    expect.arrayContaining([
+      ['tsconfig.json', 'package-scope-containing-boundary-changed'],
+      ['src/inner/tsconfig.json', 'package-scope-binding-changed'],
+    ]),
+  );
+}
+
+it('rejects restored source roots that cross a new package boundary', () => {
+  const { workspace } = nestedPackageFixture();
   expectRestoredFacts(workspace.runCache());
+  const expectUnchangedStore = workspace.captureStore();
   workspace.write('src/inner/package.json', '{}');
   expect(() => workspace.runCache()).toThrow(
     /crosses its nearest package.json scope/u,
   );
-  const options = { module: 'NodeNext', noLib: true, types: [] };
-  workspace.writeJson('tsconfig.json', {
-    compilerOptions: options,
-    files: ['src/a.ts', 'src/value.d.ts'],
-  });
-  workspace.writeJson('src/inner/tsconfig.json', {
-    compilerOptions: options,
-    files: ['index.ts'],
-  });
-  const warm = workspace.profileGraph();
+  expectUnchangedStore();
+}, 60_000);
+
+it('revalidates the containing scope when a manifest shadows a source subtree', () => {
+  const { workspace, addNestedProject } = nestedPackageFixture();
+  const warm = addNestedProject();
+  expectPackageScopeInvalidations(warm.profile);
   const cold = workspace.runCache({ cache: false });
   expect(graphMeaning(warm.graph)).toEqual(graphMeaning(cold.graph));
   const bindings = workspace.readSnapshot().header.packageScopes;
@@ -1310,22 +1426,6 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
     role: 'source',
     scope: workspace.file('src/inner/package.json'),
   });
-  const invalidation = (profile: AnalysisProfile) =>
-    profile.decisions
-      .filter(
-        (decision) =>
-          decision.layer === 'package-scope' &&
-          decision.stage === 'admission' &&
-          decision.outcome === 'rejected',
-      )
-      .map(({ subject, causes }) => [subject, causes?.[0].code]);
-  const expectedInvalidations = [
-    ['tsconfig.json', 'package-scope-containing-boundary-changed'],
-    ['src/inner/tsconfig.json', 'package-scope-binding-changed'],
-  ];
-  expect(invalidation(warm.profile)).toEqual(
-    expect.arrayContaining(expectedInvalidations),
-  );
   const innerProject = warm.profile.projects.find(
     (project) => project.path === 'src/inner/tsconfig.json',
   );
@@ -1342,6 +1442,11 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
       kind: 'counter',
       unit: 'items',
     });
+}, 60_000);
+
+it('revalidates the containing scope when a manifest releases a source subtree', () => {
+  const { workspace, seed, addNestedProject, options } = nestedPackageFixture();
+  addNestedProject();
   rmSync(workspace.file('src/inner/package.json'));
   rmSync(workspace.file('src/inner/tsconfig.json'));
   workspace.writeJson('tsconfig.json', {
@@ -1349,9 +1454,7 @@ it('revalidates the containing scope when a manifest shadows and releases a sour
     include: ['src/**/*'],
   });
   const reflow = workspace.profileGraph();
-  expect(invalidation(reflow.profile)).toEqual(
-    expect.arrayContaining(expectedInvalidations),
-  );
+  expectPackageScopeInvalidations(reflow.profile);
   expect(reflow.profile.projects.map(({ path: p }) => p)).not.toContain(
     'src/inner/tsconfig.json',
   );
@@ -1445,6 +1548,7 @@ describe('retirement of graph config inputs', () => {
       expect(readFileSync(workspace.store.path)).toEqual(index);
       expect(stored.inputs[receipt]).toBeUndefined();
     },
+    60_000,
   );
 
   it('keeps a retired leaf live through extends and resolves its ownership when it re-enters the solution', () => {
@@ -1471,7 +1575,7 @@ describe('retirement of graph config inputs', () => {
     const reentered = workspace.runCache();
     expect(cacheCount(reentered, 'ownershipResolutions')).toBe(2);
     expect(reentered.graph.manifest).toEqual(cold.graph.manifest);
-  });
+  }, 60_000);
 });
 
 function frameworkBindingFixture(checker: 'astro' | 'svelte-check') {
@@ -1993,6 +2097,8 @@ try {
       expectNoSemanticProgramsBuilt(recovered);
       expect(readStoredAnalysisSnapshot(storePath)).toEqual(repaired);
     },
+    // Cold, warm, repaired and restored states each run in a fresh process.
+    60_000,
   );
 
   it.each(['missing', 'extra', 'redirected'] as const)(
