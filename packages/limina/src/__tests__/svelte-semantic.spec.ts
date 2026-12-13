@@ -14,6 +14,7 @@ import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
+import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import type { ImportRecord } from '../core/import-analysis/runner';
 import { SvelteSemanticContextManager } from '../core/svelte-semantic/context';
@@ -613,6 +614,75 @@ describe('Svelte public bounded semantic adapter', () => {
 });
 
 describe('Svelte bounded Program inputs', () => {
+  it.each([false, true])(
+    'keeps physical runtime resolution and input reads after component prewarm (generated alias: %s)',
+    async (generatedAlias) => {
+      const { appPath, project } = await createProject();
+      const file = createFixturePathResolver(project.packageRootDir);
+      await linkSvelteToolchain(project.packageRootDir);
+      const main = file('main.ts');
+      const peer = file('peer.ts');
+      await writeFile(main, 'import "alias";');
+      await writeFile(peer, 'export const value = 1;');
+      const view = {
+        ...project,
+        fileNames: [appPath, main, peer],
+        options: {
+          ...project.options,
+          noLib: true,
+          types: [],
+          jsx: ts.JsxEmit.Preserve,
+          paths: { alias: generatedAlias ? [`${appPath}.tsx`, peer] : [peer] },
+        },
+      };
+      const analysis = createImportAnalysisContext();
+      const observer = new AnalysisObserver(
+        'svelte-runtime',
+        performance.now(),
+      );
+      const reads = new EpochInputs();
+      try {
+        const [importRecord] = analysis.collectImportsFromFile(
+          main,
+          project.packageRootDir,
+        );
+        const evidence = runWithProfile(observer, () => {
+          analysis.prewarmSvelteComponents!({
+            fileNames: [appPath],
+            project: view,
+          });
+          return reads.run(() =>
+            analysis.resolveCheckerRuntimeImportEvidence!({
+              compilerOptions: view.options,
+              context: {
+                checkerPresets: [],
+                extensions: [...view.extensions],
+                semanticFamily: 'svelte',
+                svelteSemanticProject: view,
+              },
+              importRecord: importRecord!,
+            }),
+          );
+        });
+        observer.stop(true);
+        expect(evidence?.semanticEvidence?.target?.resolvedFileName).toBe(peer);
+        if (!generatedAlias)
+          expect(
+            observer
+              .snapshot()
+              .work.filter((entry) => entry.op === 'svelte-program-create'),
+          ).toHaveLength(1);
+      } finally {
+        analysis.dispose?.();
+      }
+      await reads.assertStable();
+      await writeFile(main, 'import "changed";');
+      await expect(reads.assertStable()).rejects.toThrow(
+        AnalysisInputDriftError,
+      );
+    },
+  );
+
   it('reads a transitive declaration once and propagates input drift', async () => {
     const { project } = await createProject();
     const file = createFixturePathResolver(project.packageRootDir);
