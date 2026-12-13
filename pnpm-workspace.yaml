@@ -111,7 +111,7 @@ catalogs:
   lint:
     '@commitlint/cli': ^21.2.3
     '@commitlint/config-conventional': ^21.2.3
-    '@arethetypeswrong/core': ^0.18.3
+    '@arethetypeswrong/core': ^0.18.5
     '@eslint/js': ^10.0.1
     '@html-eslint/eslint-plugin': ^0.66.1
     '@html-eslint/parser': ^0.66.1
