@@ -398,6 +398,8 @@ const higherCheckSubsystems = [
   'commands',
   'pipeline',
   'cli',
+  'daemon',
+  'mcp',
 ];
 
 const forbiddenByLayer = new Map<string, ReadonlySet<string>>([
@@ -413,6 +415,7 @@ const forbiddenByLayer = new Map<string, ReadonlySet<string>>([
     ]),
   ],
   ['preflight', new Set(['execution', ...higherCheckSubsystems])],
+  ['core', new Set(['cli', 'daemon', 'mcp'])],
   ['execution', new Set(higherCheckSubsystems)],
 ]);
 

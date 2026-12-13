@@ -5,7 +5,7 @@ import {
   parseCheckIssueFilterHelpKind,
 } from './cli/argv';
 import { createLiminaCli } from './cli/factory';
-import { isPrintCheckIssueFilterHelpIfRequested } from './cli/filter-help';
+import { enableCliCompileCache } from './cli/load-actions';
 import { isForwardMigrationIfRequested } from './cli/migration-forward';
 import {
   assertCliProfileArgv,
@@ -93,7 +93,10 @@ async function executeMatchedProductCli(
   assertIssueInventoryLimitArgv(argv);
   if (
     isDisplayedCommandHelp ||
-    (await isPrintCheckIssueFilterHelpIfRequested(argv))
+    (parseCheckIssueFilterHelpKind(argv) !== null &&
+      (await (
+        await import('./cli/filter-help')
+      ).isPrintCheckIssueFilterHelpIfRequested(argv)))
   )
     return;
   assertMatchedCommand(cli);
@@ -102,6 +105,7 @@ async function executeMatchedProductCli(
 }
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {
+  enableCliCompileCache();
   const profiling = beginCliProfiling(argv, import.meta.url);
   let failure: unknown;
   try {

@@ -1,18 +1,25 @@
+import { assertConfigLoaderStartup } from '#config/loader-identity';
 import { resolveExecutionConfigLocation } from '#config/loader-paths';
 import { resolveGovernanceRoot } from '#utils/workspace-root';
-import { dispatch, manage } from '../daemon/client';
-import { loadCliConfig } from './command-runtime';
-import type { GovernanceCommand } from './invocation';
-import type { GlobalFlags } from './types';
+import { loadCliConfig } from '../cli/command-runtime';
+import type { GovernanceCommand } from '../cli/invocation';
+import type { GlobalFlags } from '../cli/types';
+import { locateCheckIssueWorkspace } from '../cli/workspace-locator';
+import { dispatch, manage } from './client';
 
 export async function runDaemonAction(
   action: string,
   flags: GlobalFlags & { json?: boolean },
 ): Promise<void> {
+  if (action === 'status' || action === 'stop') {
+    const { rootDir } = locateCheckIssueWorkspace({ configPath: flags.config });
+    return manage(rootDir, action, flags.json === true);
+  }
+  assertConfigLoaderStartup('native');
   const { configPath } = resolveExecutionConfigLocation({
     configPath: flags.config,
   });
-  await manage(
+  return manage(
     resolveGovernanceRoot(configPath).rootDir,
     action,
     flags.json === true,

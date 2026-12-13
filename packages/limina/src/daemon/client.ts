@@ -134,6 +134,8 @@ export async function manage(
     );
 }
 
+class ExecutionFailure extends Error {}
+
 async function receive(
   socket: Socket,
   input: ReturnType<typeof messages>,
@@ -148,13 +150,20 @@ async function receive(
     for await (const message of input) {
       if (message.kind === 'stream')
         process[message.target].write(Buffer.from(message.data, 'base64'));
-      else if (message.kind === 'failed') throw new Error(message.message);
+      else if (message.kind === 'failed')
+        throw new ExecutionFailure(message.message);
       else if (message.kind === 'done' && message.id === request.id)
         return message.result;
     }
-    throw new Error(
-      'Daemon disconnected after dispatch. The command was not replayed.',
-    );
+    throw new Error('No response from server.');
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!(error instanceof ExecutionFailure))
+      throw new Error(
+        'Daemon disconnected after dispatch. The command was not replayed.',
+        { cause: error },
+      );
+    throw error;
   } finally {
     signal.removeEventListener('abort', cancel);
     socket.destroy();
@@ -175,7 +184,12 @@ export async function dispatch(options: {
   if (!data || data.length > 32 * 1024 * 1024) return local();
   let connection;
   try {
-    connection = await ready(endpoint(config.rootDir));
+    const location = endpoint(config.rootDir);
+    // During the opt-in rollout, local auto mode may attach to a manually
+    // started service. Starting one implicitly still requires explicit opt-in.
+    if (process.env.LIMINA_DAEMON !== 'true' && !liveOwner(location))
+      return local();
+    connection = await ready(location);
   } catch {
     // Before execute, this request cannot have acquired mutation authority.
     return local();

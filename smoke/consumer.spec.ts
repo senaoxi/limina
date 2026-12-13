@@ -10,6 +10,7 @@ import {
   type DistributionPackageJson,
   getPeerDependencyRange,
   packLiminaDistribution,
+  runCommand,
   runNodeScript,
   runPnpm,
 } from './helpers';
@@ -17,6 +18,10 @@ import {
 async function assertDefaultCheckWorkflow(
   fixture: ConsumerFixture,
 ): Promise<void> {
+  const binary = path.join(
+    fixture.fixtureDir,
+    'node_modules/limina/bin/limina.js',
+  );
   const cwd = path.join(fixture.fixtureDir, 'default-workflow');
   await mkdir(path.join(cwd, 'src'), { recursive: true });
   await writeFile(
@@ -51,9 +56,10 @@ async function assertDefaultCheckWorkflow(
           : { scope: { source: { include: ['src/**/*.ts'] } } },
       )};`,
     );
-    await runPnpm(['exec', 'limina', 'check'], { cwd });
-    const query = await runPnpm(
-      ['exec', 'limina', 'check', '--issues', '--format', 'json'],
+    await runCommand(process.execPath, [binary, 'check'], { cwd });
+    const query = await runCommand(
+      process.execPath,
+      [binary, 'check', '--issues', '--format', 'json'],
       { cwd },
     );
     const result = JSON.parse(query.stdout) as {
@@ -71,21 +77,51 @@ async function assertDefaultCheckWorkflow(
       ['checker:typecheck', 'disabled'],
     ]);
   }
+  const missingPeer = await runCommand(process.execPath, [binary, 'mcp'], {
+    cwd,
+    reject: false,
+  });
+  expect(missingPeer.exitCode, missingPeer.stdout + missingPeer.stderr).toBe(1);
+  expect(missingPeer.stderr + missingPeer.stdout).toContain(
+    '@modelcontextprotocol/server',
+  );
+  const environment = { LIMINA_DAEMON: 'true', NODE_OPTIONS: '' };
+  try {
+    await runCommand(process.execPath, [binary, 'graph', 'check'], {
+      cwd,
+      env: environment,
+    });
+    const status = await runCommand(
+      process.execPath,
+      [binary, 'daemon', 'status', '--json'],
+      { cwd, env: environment },
+    );
+    expect(JSON.parse(status.stdout)).toMatchObject({
+      running: true,
+      requests: 1,
+    });
+  } finally {
+    await runCommand(process.execPath, [binary, 'daemon', 'stop'], {
+      cwd,
+      env: environment,
+    });
+  }
   for (const command of ['graph', 'source'])
-    await runPnpm(['exec', 'limina', command, 'check'], { cwd });
-  await runPnpm(['exec', 'limina', 'proof', 'check'], { cwd });
+    await runCommand(process.execPath, [binary, command, 'check'], { cwd });
+  await runCommand(process.execPath, [binary, 'proof', 'check'], { cwd });
   await writeFile(
     path.join(cwd, 'uncovered.ts'),
     'export const uncovered = 1;\n',
   );
   await writeFile(config, 'export default {};');
-  const empty = await runPnpm(['exec', 'limina', 'check'], {
+  const empty = await runCommand(process.execPath, [binary, 'check'], {
     cwd,
     reject: false,
   });
   expect(empty.exitCode, empty.stdout + empty.stderr).toBe(1);
-  const query = await runPnpm(
-    ['exec', 'limina', 'check', '--issues', '--format', 'json'],
+  const query = await runCommand(
+    process.execPath,
+    [binary, 'check', '--issues', '--format', 'json'],
     { cwd },
   );
   const inventory = JSON.parse(query.stdout);
