@@ -73,6 +73,7 @@ export async function visitGraphProjectDependencies(
   const leafProjection = new GeneratedLeafProjectionIndex(
     generatedGraph,
     projects,
+    providers,
   );
   const requiresOwnership =
     leafProjection.isAdmitted &&
