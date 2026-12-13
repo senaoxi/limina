@@ -319,6 +319,8 @@ Generated config 身份相对 active workspace root 判定；更高目录里的 
 
 当 `prepareConsumerPhase` 收到同一个默认 preflight manager 当前 generation 签发的已准入 receipt 时，[生产者交接复用](../../../packages/limina/src/core/build-graph/producer-handoff.ts)可将本次调用内的已验证工作区上下文、Stage B1 锁定框架／Vue 依赖集合以及声明上下文验证证明传递至替换后的消费者 provider generation，同时不延续已退役的 `CollectionGeneration`。替换 provider 仍会立即撤销生产者 seal，并建立全新的 provider generation、`SourceCompletenessSeal`、`EvidenceReader` 与实时的 checker ownership discovery。每次复用前均会重新校验输入稳定性（`EpochInputs.assertStable`）、精确语义与 staged 签名以及已观察 staged 文件字节，任何漂移都会回退到完整重新收集或缓存刷新；`AnalysisCacheController.tryContinueProducerHandoff` 仅在所有已观察输入零漂移时延续当前分析 epoch（以保留完整项目记录供缓存发布），[Svelte 消费者投影](../../../packages/limina/src/core/build-graph/svelte-consumer-view.ts)则在首轮按锁定源引用预判 `sourceCheckRoot`，并保留推断后的逐字节比对作为最终校验器。[交接复用回归](../../../packages/limina/src/__tests__/producer-handoff-reuse.spec.ts)覆盖工作区／锁定事实／声明证明／Svelte 单轮投影复用、I09 seal 隔离、glob 漂移拒绝以及缓存发布恢复。
 
+交接 provider 时若保留原分析周期，即将释放的 Astro 管理器可为新管理器留下[序列化记录](../../../packages/limina/src/core/analysis-cache/astro-context-cache.ts)。当前记录优先于上一次快照。[恢复流程](../../../packages/limina/src/core/astro-semantic/persistence.ts)先校验记录完整性、项目与工具链身份以及原始读取观测，新管理器才能使用记录。活动 Program 仍归原管理器所有。记录失效或输入变更时必须重新收集。[交接测试](../../../packages/limina/src/__tests__/astro-semantic-toolchain.spec.ts)还要求记录未覆盖的执行根文件单独取得证据。
+
 内部产物所有权清单与完整 manifest 分离。生产者准备保留其他阶段拥有的产物，不发布完整图 manifest。源目录下的检查配置使用各自认证的 namespace 和 plan，执行时与根 plan 一起持有读租约。完整图发布记录检查执行路径和声明绑定。生产者交接按冻结的权威和所有权字段值计算指纹，字段插入顺序不影响身份。有序根集、生成配置内容及声明的关系仍参与比较。运行时 producer receipt 与 namespace capability 属于本次调用。
 
 Svelte 子项目遇到未完成标记时，在该命名空间的写租约内重新读取自己的 ledger 和 revision，再用当前图选定的配置恢复。发生冲突时须以新图重试。已退出 scope 的子项目先完成清理，根 manifest 随后才移除定位信息；新的活动子项目则由已发布的根 manifest 定位。仅有部分写入和事务标记时也可恢复。
