@@ -5,6 +5,7 @@ import {
   ANALYSIS_ADAPTER,
   ANALYSIS_SCHEMA,
   type AnalysisSnapshot,
+  INPUT_KINDS,
 } from './contracts';
 import {
   hasDeclarationReceipt,
@@ -17,6 +18,7 @@ import { nativeContextSchema } from './environment-schema';
 import { nativeFactEvidenceSchema } from './native-obligation-schema';
 import { occurrenceSchema } from './occurrence-schema';
 import { isDecodedRecord } from './record-table';
+import { indexStoredImporterFacts } from './semantic-state';
 import type { SnapshotRecordGroups } from './snapshot-shards';
 import { validatedSnapshot } from './snapshot-validation';
 import { tryFastParseStoredSnapshotRecords } from './stored-records-validation';
@@ -122,23 +124,7 @@ const rawResult = z
 const coverage = z.enum(['complete', 'unknown']);
 const inputsRecord = z.object({
   path: text,
-  kind: z.enum([
-    'config-mtime',
-    'affecting-mtime',
-    'content',
-    'file',
-    'directory',
-    'directories',
-    'entries',
-    'realpath',
-    'binding',
-    'manifest',
-    'type-packages',
-    'directory-identity',
-    'tree',
-    'bytes',
-    'missing-child',
-  ]),
+  kind: z.enum(INPUT_KINDS),
   version: text,
   contentStamp: text.optional(),
   textVersions: z
@@ -290,6 +276,8 @@ export function parseStoredAnalysisSnapshot(
   const parsed = parseAnalysisSnapshot(value, identity, configVersion);
   if (parsed === undefined) return undefined;
   freezeStoredAnalysisRecords(parsed);
+  for (const row of Object.values(parsed.importers))
+    indexStoredImporterFacts(row);
   return markStoredSnapshot(parsed);
 }
 
@@ -306,6 +294,8 @@ export function parseStoredSnapshotRecords(
     }) ??
     (snapshotRecordsSchema.parse(value) as unknown as SnapshotRecordGroups);
   freezeStoredAnalysisRecords(parsed);
+  for (const row of Object.values(parsed.importers))
+    indexStoredImporterFacts(row);
   return parsed;
 }
 

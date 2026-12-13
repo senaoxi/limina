@@ -4,39 +4,23 @@ import type {
   LiminaCheckIssueLocation,
 } from '../snapshot';
 
-function optionalString(value: string | undefined): string {
-  return value === undefined ? '' : value;
-}
-
-function optionalNumber(value: number | undefined): number | null {
-  return value === undefined ? null : value;
-}
-
-function optionalArray<T>(value: readonly T[] | undefined): readonly T[] {
-  return value === undefined ? [] : value;
-}
-
 function createLocationFingerprint(
   location: LiminaCheckIssueLocation,
 ): readonly unknown[] {
   return [
-    optionalString(location.label),
-    optionalString(location.filePath),
-    optionalString(location.packageManifestPath),
-    optionalString(location.scope),
-    optionalNumber(location.line),
-    optionalNumber(location.column),
+    location.label ?? '',
+    location.filePath ?? '',
+    location.packageManifestPath ?? '',
+    location.scope ?? '',
+    location.line ?? null,
+    location.column ?? null,
   ];
 }
 
 function createEvidenceFingerprint(
   evidence: LiminaCheckIssueEvidence,
 ): readonly unknown[] {
-  return [
-    optionalString(evidence.label),
-    optionalString(evidence.value),
-    optionalArray(evidence.lines),
-  ];
+  return [evidence.label ?? '', evidence.value ?? '', evidence.lines ?? []];
 }
 
 function createExternalFingerprint(
@@ -45,44 +29,10 @@ function createExternalFingerprint(
   const external = issue.external;
   if (external === undefined) return [];
   return [
-    optionalString(external.code),
-    optionalString(external.message),
-    optionalString(external.tool),
-    optionalString(external.url),
-  ];
-}
-
-function createIssueIdentityFields(
-  issue: LiminaCheckIssue,
-): readonly unknown[] {
-  return [
-    optionalString(issue.id),
-    issue.task,
-    issue.code,
-    issue.title,
-    issue.reason,
-    optionalString(issue.severity),
-    optionalString(issue.summary),
-    optionalString(issue.domain),
-    optionalString(issue.detector),
-    optionalString(issue.checkerName),
-    optionalString(issue.tool),
-    optionalString(issue.packageName),
-    optionalString(issue.filePath),
-    optionalString(issue.packageManifestPath),
-    optionalString(issue.scope),
-    optionalString(issue.fix),
-  ];
-}
-
-function createIssueDetailFields(issue: LiminaCheckIssue): readonly unknown[] {
-  return [
-    optionalArray(issue.detailLines),
-    optionalArray(issue.fixSteps),
-    optionalArray(issue.verifyCommands),
-    optionalArray(issue.locations).map(createLocationFingerprint),
-    optionalArray(issue.evidence).map(createEvidenceFingerprint),
-    createExternalFingerprint(issue),
+    external.code ?? '',
+    external.message ?? '',
+    external.tool ?? '',
+    external.url ?? '',
   ];
 }
 
@@ -90,7 +40,27 @@ export function createCanonicalIssueFingerprint(
   issue: LiminaCheckIssue,
 ): string {
   return JSON.stringify([
-    ...createIssueIdentityFields(issue),
-    ...createIssueDetailFields(issue),
+    issue.id ?? '',
+    issue.task,
+    issue.code,
+    issue.title,
+    issue.reason,
+    issue.severity ?? '',
+    issue.summary ?? '',
+    issue.domain ?? '',
+    issue.detector ?? '',
+    issue.checkerName ?? '',
+    issue.tool ?? '',
+    issue.packageName ?? '',
+    issue.filePath ?? '',
+    issue.packageManifestPath ?? '',
+    issue.scope ?? '',
+    issue.fix ?? '',
+    issue.detailLines ?? [],
+    issue.fixSteps ?? [],
+    issue.verifyCommands ?? [],
+    (issue.locations ?? []).map(createLocationFingerprint),
+    (issue.evidence ?? []).map(createEvidenceFingerprint),
+    createExternalFingerprint(issue),
   ]);
 }

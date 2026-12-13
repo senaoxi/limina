@@ -1,7 +1,7 @@
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { reachableNativeSources } from '../typescript-semantic/native-program-inclusions';
 import type { ImporterRecord, NativeContextRecord } from './contracts';
-import { occurrenceKey } from './semantic-state';
+import { importerFact } from './semantic-state';
 
 /** Validate consumer projections against the receipt captured from the live
  * compiler, including import-free members and redirected load aliases. */
@@ -88,8 +88,8 @@ function hasBoundPremises(
     Object.values(record.sources).flatMap((id) => {
       const importer = id === null ? undefined : importers[id];
       return (importer?.occurrences ?? []).flatMap((occurrence) => {
-        const requestId =
-          importer?.facts[occurrenceKey(occurrence)]?.nativeEvidence?.requestId;
+        const requestId = importerFact(importer, occurrence)?.nativeEvidence
+          ?.requestId;
         return requestId === undefined
           ? []
           : [[requestId, occurrence] as const];
@@ -184,8 +184,7 @@ function hasBoundOccurrences(
   if (sources.includes(undefined)) return false;
   const retained = sources.flatMap((importer) =>
     importer!.occurrences.map((occurrence) => ({
-      requestId:
-        importer!.facts[occurrenceKey(occurrence)]?.nativeEvidence?.requestId,
+      requestId: importerFact(importer, occurrence)?.nativeEvidence?.requestId,
       record: occurrence,
     })),
   );

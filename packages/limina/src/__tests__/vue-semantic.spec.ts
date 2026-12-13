@@ -1,16 +1,8 @@
 import { parseCheckerProjectConfigForContext } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { createAnalysisProviders, planCapabilitySubscriptions } from '#core';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -25,6 +17,11 @@ import { prepareVueSemanticDependencies } from '../core/vue-semantic/preparation
 import { resolveVueSemanticImport } from '../core/vue-semantic/resolution';
 import { isRunGraphCheckImpl, runGraphExportImpl } from '../graph-check/runner';
 import { LiminaPreflightManager } from '../preflight/manager';
+import {
+  createTemporaryDirectory,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
@@ -54,11 +51,6 @@ function createManager(
   return trackDisposable(new VueSemanticContextManager(metrics));
 }
 
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
 async function createFixture(
   files: Record<string, string>,
   options: { linkVueTsc?: boolean } = {},
@@ -66,21 +58,15 @@ async function createFixture(
   path: (...segments: string[]) => string;
   rootDir: string;
 }> {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-vue-semantic-'),
-  );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
+  const rootDirectory = await createTemporaryDirectory('limina-vue-semantic-');
   cleanups.push(() => rm(rootDirectory, { force: true, recursive: true }));
-  const fixtureEntries = Object.entries({
+  await writeFiles(rootDirectory, {
     'node_modules/vue/index.d.ts': 'export {}\n',
     'node_modules/vue/package.json':
       '{"name":"vue","version":"3.5.0","types":"index.d.ts"}\n',
     'package.json': '{"name":"fixture","private":true}\n',
     ...files,
   });
-  for (const [relativePath, text] of fixtureEntries) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
   if (options.linkVueTsc !== false) {
     const vueTscManifest = requireFromTest.resolve('vue-tsc/package.json');
     const vueTscTarget = path.dirname(vueTscManifest);

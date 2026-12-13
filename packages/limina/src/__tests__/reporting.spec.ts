@@ -8,16 +8,7 @@ import {
   formatCheckIssueSummaryReport as formatCheckIssueSummaryReportWithColor,
   formatCheckSummaryBlock as formatCheckSummaryBlockWithColor,
 } from '../reporting';
-
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
-
-function stripAnsi(value: string): string {
-  return value.replaceAll(ANSI_PATTERN, '');
-}
+import { ANSI_PATTERN, stripAnsi } from './helpers/terminal';
 
 function countOccurrences(value: string, search: string): number {
   return value.split(search).length - 1;

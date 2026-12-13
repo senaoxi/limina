@@ -1,7 +1,9 @@
 import type { CheckerPreset } from '#config/runner';
 import { compareCodeUnits, uniqueValues } from '#utils/collections';
+import { VirtualFileHashCache } from '../domain/artifacts/virtual-files';
 import {
   createParsedProjectConfigCacheKey,
+  readRootConfigIdentity,
   resolveContextCheckerPresets,
 } from './context-cache-key';
 import { normalizeExtensions } from './extensions';
@@ -45,6 +47,7 @@ function mergeConfigClosure(
 }
 
 export class CheckerProjectConfigCache {
+  readonly #virtualFileHashes = new VirtualFileHashCache();
   readonly #entries = new Map<string, ParsedCheckerProjectConfig>();
   readonly #observe:
     | ((
@@ -63,6 +66,12 @@ export class CheckerProjectConfigCache {
   ) {
     this.generation = generation;
     this.#observe = observe;
+  }
+
+  key(
+    options: Parameters<typeof createParsedProjectConfigCacheKey>[0],
+  ): string {
+    return createParsedProjectConfigCacheKey(options, this.#virtualFileHashes);
   }
 
   get(cacheKey: string): ParsedCheckerProjectConfig | undefined {
@@ -243,38 +252,6 @@ function resolveParsedProjectConfig(options: {
   return resolveCachedProjectConfig({ ...options, cached });
 }
 
-function createContextParseRequest(options: {
-  allowNoInputDiagnostics?: boolean;
-  cache?: CheckerProjectConfigCache;
-  configPath: string;
-  context: CheckerProjectParseContext;
-  projectRootDir: string;
-  virtualFiles?: ReadonlyMap<string, string>;
-}): {
-  allowNoInputDiagnostics?: boolean;
-  cacheKey: string;
-  checkerPresets: CheckerPreset[];
-  configPath: string;
-  context: CheckerProjectParseContext;
-  generation: number;
-  projectRootDir: string;
-  virtualFiles?: ReadonlyMap<string, string>;
-} {
-  const checkerPresets = resolveContextCheckerPresets(options.context);
-  const generation = options.cache?.generation ?? 0;
-  const cacheKey = createParsedProjectConfigCacheKey({
-    allowNoInputDiagnostics: options.allowNoInputDiagnostics,
-    checkerPresets,
-    configPath: options.configPath,
-    extensions: options.context.extensions,
-    generation,
-    projectRootDir: options.projectRootDir,
-    virtualFiles: options.virtualFiles,
-    vueSemanticIdentity: options.context.vueSemanticIdentity,
-  });
-  return { ...options, cacheKey, checkerPresets, generation };
-}
-
 export function parseCheckerProjectConfigForContext(options: {
   allowNoInputDiagnostics?: boolean;
   cache?: CheckerProjectConfigCache;
@@ -283,8 +260,23 @@ export function parseCheckerProjectConfigForContext(options: {
   projectRootDir: string;
   virtualFiles?: ReadonlyMap<string, string>;
 }): ParsedCheckerProjectConfig {
-  const request = createContextParseRequest(options);
-  return options.cache === undefined
-    ? createParsedProjectConfig(request)
-    : resolveParsedProjectConfig({ ...request, cache: options.cache });
+  const request = {
+    ...options,
+    checkerPresets: resolveContextCheckerPresets(options.context),
+    generation: options.cache?.generation ?? 0,
+  };
+  if (options.cache === undefined) {
+    readRootConfigIdentity(options);
+    return createParsedProjectConfig(request);
+  }
+  const cacheKey = options.cache.key({
+    ...request,
+    extensions: options.context.extensions,
+    vueSemanticIdentity: options.context.vueSemanticIdentity,
+  });
+  return resolveParsedProjectConfig({
+    ...request,
+    cache: options.cache,
+    cacheKey,
+  });
 }

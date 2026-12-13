@@ -191,6 +191,11 @@ export class TypeScriptInclusionLedger {
     return this.#revision;
   }
 
+  // The Program expands this input. A new inclusion reason queues it again.
+  beginProgramInput(fileName: string): void {
+    this.#pending.delete(normalizeAbsolutePath(fileName));
+  }
+
   takePendingInputs(): string[] {
     const pending = [...this.#pending];
     this.#pending.clear();
@@ -223,10 +228,6 @@ export class TypeScriptInclusionLedger {
     );
   }
 
-  addResolvedLibrary(fileName: string): void {
-    this.#addTransitiveFile(fileName, 'lib-environment');
-  }
-
   addTypeReference(fileName: string): void {
     this.#addTransitiveFile(fileName, 'type-reference');
   }
@@ -238,7 +239,7 @@ export class TypeScriptInclusionLedger {
     )
       return false;
     this.addDefaultLib(fileName);
-    return true;
+    return this.has(fileName);
   }
 
   allowModuleTarget(

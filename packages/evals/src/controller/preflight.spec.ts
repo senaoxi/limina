@@ -2,24 +2,21 @@ import assert from 'node:assert/strict';
 import {
   chmod,
   mkdir,
-  mkdtemp,
   readFile,
-  realpath,
   rm,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { canonicalTestDirectory } from '../core/directory.test-helper.ts';
 import { contentIdentity } from '../core/identity.ts';
 import { captureSnapshot, sha256 } from '../core/snapshot.ts';
 import { verifyPreparedInputs } from './preflight.ts';
 import type { PreparedInputs } from './prepare.ts';
 
-async function fixture() {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-preflight-'));
-  const root = await realpath(temporary);
+async function fixture(t: TestContext) {
+  const root = await canonicalTestDirectory(t, 'eval-preflight-');
   const directory = path.join(root, 'prepared');
   const source = path.join(directory, 'source');
   await mkdir(path.join(source, 'skills/limina/references'), {
@@ -97,8 +94,7 @@ async function fixture() {
 }
 
 test('preflight rechecks both product bytes and manifest identity before accepting frozen input', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   const verified = await verifyPreparedInputs(f.directory);
   assert.equal(verified.identity, f.prepared.identity);
   for (const artifact of f.body.artifacts) {
@@ -122,42 +118,33 @@ test('preflight rechecks both product bytes and manifest identity before accepti
 });
 
 test('preflight rejects added, deleted, chmod and Skill-reference drift despite an unchanged Git HEAD', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
+  const rejectDrift = () =>
+    assert.rejects(
+      verifyPreparedInputs(f.directory),
+      /repository bytes or modes changed/,
+    );
   const reference = path.join(f.source, 'skills/limina/references/config.md');
   const original = await readFile(reference);
   await writeFile(reference, 'changed reference only');
-  await assert.rejects(
-    verifyPreparedInputs(f.directory),
-    /repository bytes or modes changed/,
-  );
+  await rejectDrift();
   await writeFile(reference, original);
   const untracked = path.join(f.source, 'untracked.bin');
   await chmod(untracked, 0o755);
-  await assert.rejects(
-    verifyPreparedInputs(f.directory),
-    /repository bytes or modes changed/,
-  );
+  await rejectDrift();
   await chmod(
     untracked,
     f.body.repository.files.find((file) => file.path === 'untracked.bin')!.mode,
   );
   await writeFile(path.join(f.source, 'deleted.ts'), 'resurrected input');
-  await assert.rejects(
-    verifyPreparedInputs(f.directory),
-    /repository bytes or modes changed/,
-  );
+  await rejectDrift();
   await rm(path.join(f.source, 'deleted.ts'));
   await rm(untracked);
-  await assert.rejects(
-    verifyPreparedInputs(f.directory),
-    /repository bytes or modes changed/,
-  );
+  await rejectDrift();
 });
 
 test('preflight rejects external product aliases and traversal even with matching hashes', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   const original = f.body.artifacts[0]!;
   const target = path.join(f.directory, original.path);
   const outside = path.join(f.root, 'external.tgz');

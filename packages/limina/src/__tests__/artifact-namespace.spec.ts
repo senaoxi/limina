@@ -1,16 +1,12 @@
 import {
-  access,
   mkdir,
-  mkdtemp,
   readFile,
-  realpath,
   rm,
   stat,
   symlink,
   utimes,
   writeFile,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -38,6 +34,10 @@ import {
   createFixtureMaterializationPlan,
   fixtureArtifactLedgerContent,
 } from './helpers/artifact-plan';
+import {
+  createTemporaryDirectory,
+  isFileExists,
+} from './helpers/fixture-files';
 import { createTestMetricsRecorder } from './helpers/metrics';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -63,10 +63,9 @@ async function createFixture(): Promise<{
   path: (...segments: string[]) => string;
   rootDir: string;
 }> {
-  const rootDirectoryTemporaryPath = await mkdtemp(
-    path.join(tmpdir(), 'limina-artifact-namespace-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-artifact-namespace-',
   );
-  const rootDirectory = await realpath(rootDirectoryTemporaryPath);
   return {
     cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     path: createFixturePathResolver(rootDirectory),
@@ -104,15 +103,6 @@ function createUnchangedChange(
   };
 }
 
-async function isFileExists(filePath: string): Promise<boolean> {
-  try {
-    await access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 describe('trusted artifact namespace', () => {
   it('rejects distinct projects assigned the same generated configuration path', async () => {
     const fixture = await createFixture();
@@ -148,10 +138,9 @@ describe('trusted artifact namespace', () => {
 
   it('maps every external generated path through external/<stable-id> without dot-dot segments', async () => {
     const fixture = await createFixture();
-    const externalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-external-package-'),
+    const externalRoot = await createTemporaryDirectory(
+      'limina-external-package-',
     );
-    const externalRoot = await realpath(externalRootTemporaryPath);
     const sourceConfigPath = path.join(
       externalRoot,
       'configs/tsconfig.lib.json',
@@ -196,14 +185,12 @@ describe('trusted artifact namespace', () => {
 
   it('rejects an external source config outside its activated package root', async () => {
     const fixture = await createFixture();
-    const externalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-external-package-'),
+    const externalRoot = await createTemporaryDirectory(
+      'limina-external-package-',
     );
-    const externalRoot = await realpath(externalRootTemporaryPath);
-    const outsideRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-external-outside-'),
+    const outsideRoot = await createTemporaryDirectory(
+      'limina-external-outside-',
     );
-    const outsideRoot = await realpath(outsideRootTemporaryPath);
 
     try {
       expect(() =>
@@ -341,10 +328,9 @@ describe('trusted artifact namespace', () => {
 
   it('rejects a symlinked .limina root without touching its destination', async () => {
     const fixture = await createFixture();
-    const externalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-artifact-destination-'),
+    const externalRoot = await createTemporaryDirectory(
+      'limina-artifact-destination-',
     );
-    const externalRoot = await realpath(externalRootTemporaryPath);
     const namespace = createLiminaArtifactNamespace({
       generation: 0,
       rootDir: fixture.rootDir,
@@ -374,10 +360,9 @@ describe('trusted artifact namespace', () => {
 
   it('rejects an intermediate directory symlink before any plan mutation', async () => {
     const fixture = await createFixture();
-    const externalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-artifact-destination-'),
+    const externalRoot = await createTemporaryDirectory(
+      'limina-artifact-destination-',
     );
-    const externalRoot = await realpath(externalRootTemporaryPath);
     const namespace = createLiminaArtifactNamespace({
       generation: 0,
       rootDir: fixture.rootDir,
@@ -460,10 +445,9 @@ describe('trusted artifact namespace', () => {
 
   it('rejects a symlinked .limina root for an all-unchanged plan', async () => {
     const fixture = await createFixture();
-    const externalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-artifact-destination-'),
+    const externalRoot = await createTemporaryDirectory(
+      'limina-artifact-destination-',
     );
-    const externalRoot = await realpath(externalRootTemporaryPath);
     const namespace = createLiminaArtifactNamespace({
       generation: 0,
       rootDir: fixture.rootDir,
@@ -494,10 +478,9 @@ describe('trusted artifact namespace', () => {
 
   it('rejects a symlinked intermediate directory for an all-unchanged plan', async () => {
     const fixture = await createFixture();
-    const externalRootTemporaryPath = await mkdtemp(
-      path.join(tmpdir(), 'limina-artifact-destination-'),
+    const externalRoot = await createTemporaryDirectory(
+      'limina-artifact-destination-',
     );
-    const externalRoot = await realpath(externalRootTemporaryPath);
     const namespace = createLiminaArtifactNamespace({
       generation: 0,
       rootDir: fixture.rootDir,

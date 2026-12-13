@@ -7,30 +7,9 @@ import type {
 import { createCanonicalIssueFingerprint } from './fingerprint';
 import type { RootCauseTuple } from './types';
 
-type CanonicalLocationTuple = readonly [
-  label: string,
-  filePath: string,
-  packageManifestPath: string,
-  scope: string,
-  line: number | null,
-  column: number | null,
-];
-
 interface CanonicalLocationCandidate {
   display: string;
   key: string;
-}
-
-function optionalString(value: string | undefined): string {
-  return value === undefined ? '' : value;
-}
-
-function optionalNumber(value: number | undefined): number | null {
-  return value === undefined ? null : value;
-}
-
-function optionalArray<T>(value: readonly T[] | undefined): readonly T[] {
-  return value === undefined ? [] : value;
 }
 
 export { compareCodeUnits } from '#utils/collections';
@@ -42,107 +21,29 @@ export function getIssueSeverityRank(
   return severity === 'info' ? 1 : 3;
 }
 
-function createLocationTuple(
-  location: LiminaCheckIssueLocation,
-): CanonicalLocationTuple {
-  return [
-    optionalString(location.label),
-    optionalString(location.filePath),
-    optionalString(location.packageManifestPath),
-    optionalString(location.scope),
-    optionalNumber(location.line),
-    optionalNumber(location.column),
-  ];
-}
-
-function getLocationPath(tuple: CanonicalLocationTuple): string {
-  return tuple[1].length > 0 ? tuple[1] : tuple[2];
-}
-
-function formatColumn(column: number | null): string {
-  return column === null ? '' : `:${column}`;
-}
-
-function formatPosition(options: {
-  column: number | null;
-  line: number | null;
-  pathValue: string;
-}): string {
-  return options.pathValue.length === 0 || options.line === null
-    ? ''
-    : `:${options.line}${formatColumn(options.column)}`;
-}
-
-function getLocationValue(tuple: CanonicalLocationTuple): string {
-  const pathValue = getLocationPath(tuple);
-  return pathValue.length > 0 ? pathValue : tuple[3];
-}
-
-function formatLocationTuple(tuple: CanonicalLocationTuple): string {
-  const value = `${getLocationValue(tuple)}${formatPosition({
-    column: tuple[5],
-    line: tuple[4],
-    pathValue: getLocationPath(tuple),
-  })}`;
-  return [tuple[0], value].filter(Boolean).join(': ');
-}
-
-function getLocationKind(tuple: CanonicalLocationTuple): number {
-  const index = [tuple[1], tuple[2], tuple[3]].findIndex(
-    (value) => value.length > 0,
-  );
-  return index === -1 ? 3 : index;
-}
-
-function createCandidateKey(tuple: CanonicalLocationTuple): string {
-  return JSON.stringify([
-    getLocationKind(tuple),
-    getLocationValue(tuple),
-    tuple[0],
-    tuple[4],
-    tuple[5],
-  ]);
-}
-
 function createCanonicalLocationCandidate(
   location: LiminaCheckIssueLocation,
 ): CanonicalLocationCandidate | null {
-  const tuple = createLocationTuple(location);
-  const display = formatLocationTuple(tuple);
-  return display.length === 0
-    ? null
-    : { display, key: createCandidateKey(tuple) };
-}
-
-function addIssueLocation(
-  locations: LiminaCheckIssueLocation[],
-  field: 'filePath' | 'packageManifestPath' | 'scope',
-  value: string | undefined,
-): void {
-  if (value === undefined) return;
-  locations.push({ [field]: value });
-}
-
-function collectIssueLocations(
-  issue: LiminaCheckIssue,
-): LiminaCheckIssueLocation[] {
-  const locations: LiminaCheckIssueLocation[] = [];
-  addIssueLocation(locations, 'filePath', issue.filePath);
-  addIssueLocation(locations, 'packageManifestPath', issue.packageManifestPath);
-  addIssueLocation(locations, 'scope', issue.scope);
-  locations.push(...optionalArray(issue.locations));
-  return locations;
-}
-
-function addUniqueCandidate(options: {
-  candidate: CanonicalLocationCandidate | null;
-  candidates: CanonicalLocationCandidate[];
-  seenKeys: Set<string>;
-}): void {
-  if (options.candidate === null || options.seenKeys.has(options.candidate.key))
-    return;
-  options.seenKeys.add(options.candidate.key);
-  options.candidates.push(options.candidate);
+  const {
+    label = '',
+    filePath = '',
+    packageManifestPath = '',
+    scope = '',
+    line = null,
+    column = null,
+  } = location;
+  const path = filePath || packageManifestPath;
+  const value = path || scope;
+  if (!value && !label) return null;
+  const kind = filePath ? 0 : packageManifestPath ? 1 : scope ? 2 : 3;
+  const position =
+    path && line !== null
+      ? `:${line}${column === null ? '' : `:${column}`}`
+      : '';
+  return {
+    display: [label, `${value}${position}`].filter(Boolean).join(': '),
+    key: JSON.stringify([kind, value, label, line, column]),
+  };
 }
 
 function getCanonicalLocationCandidates(
@@ -150,33 +51,31 @@ function getCanonicalLocationCandidates(
 ): CanonicalLocationCandidate[] {
   const candidates: CanonicalLocationCandidate[] = [];
   const seenKeys = new Set<string>();
-  for (const location of collectIssueLocations(issue)) {
-    addUniqueCandidate({
-      candidate: createCanonicalLocationCandidate(location),
-      candidates,
-      seenKeys,
-    });
+  function add(location: LiminaCheckIssueLocation): void {
+    const candidate = createCanonicalLocationCandidate(location);
+    if (candidate === null || seenKeys.has(candidate.key)) return;
+    seenKeys.add(candidate.key);
+    candidates.push(candidate);
   }
+  if (issue.filePath !== undefined) add({ filePath: issue.filePath });
+  if (issue.packageManifestPath !== undefined)
+    add({ packageManifestPath: issue.packageManifestPath });
+  if (issue.scope !== undefined) add({ scope: issue.scope });
+  const locations = issue.locations ?? [];
+  for (const location of locations) add(location);
   return candidates.sort((left, right) =>
     compareCodeUnits(left.key, right.key),
   );
 }
 
-function getFirstCandidate(
-  issue: LiminaCheckIssue,
-): CanonicalLocationCandidate | undefined {
-  return getCanonicalLocationCandidates(issue)[0];
-}
-
 export function getCanonicalIssueLocationKey(issue: LiminaCheckIssue): string {
-  const candidate = getFirstCandidate(issue);
-  return candidate === undefined ? '' : candidate.key;
+  return getCanonicalLocationCandidates(issue)[0]?.key ?? '';
 }
 
 export function getCanonicalIssueLocation(
   issue: LiminaCheckIssue,
 ): string | undefined {
-  return getFirstCandidate(issue)?.display;
+  return getCanonicalLocationCandidates(issue)[0]?.display;
 }
 
 export function getAllCanonicalIssueLocations(
@@ -195,47 +94,37 @@ export function getAllIssueFilePaths(issue: LiminaCheckIssue): string[] {
   const paths: string[] = [];
   addDefinedPath(paths, issue.filePath);
   addDefinedPath(paths, issue.packageManifestPath);
-  for (const location of optionalArray(issue.locations)) {
+  const locations = issue.locations ?? [];
+  for (const location of locations) {
     addDefinedPath(paths, location.filePath);
     addDefinedPath(paths, location.packageManifestPath);
   }
   return paths;
 }
 
-function firstNonZero(comparisons: readonly number[]): number {
-  return comparisons.find((value) => value !== 0) ?? 0;
-}
-
-function compareOptionalStrings(
-  left: string | undefined,
-  right: string | undefined,
-): number {
-  return compareCodeUnits(optionalString(left), optionalString(right));
-}
-
 export function compareCanonicalIssues(
   left: LiminaCheckIssue,
   right: LiminaCheckIssue,
 ): number {
-  const comparisons = [
-    getIssueSeverityRank(right.severity) - getIssueSeverityRank(left.severity),
-    compareCodeUnits(left.task, right.task),
-    compareCodeUnits(left.code, right.code),
-    compareCodeUnits(left.title, right.title),
-    compareOptionalStrings(left.packageName, right.packageName),
-    compareOptionalStrings(left.checkerName, right.checkerName),
-    compareOptionalStrings(left.tool, right.tool),
+  return (
+    getIssueSeverityRank(right.severity) -
+      getIssueSeverityRank(left.severity) ||
+    compareCodeUnits(left.task, right.task) ||
+    compareCodeUnits(left.code, right.code) ||
+    compareCodeUnits(left.title, right.title) ||
+    compareCodeUnits(left.packageName ?? '', right.packageName ?? '') ||
+    compareCodeUnits(left.checkerName ?? '', right.checkerName ?? '') ||
+    compareCodeUnits(left.tool ?? '', right.tool ?? '') ||
     compareCodeUnits(
       getCanonicalIssueLocationKey(left),
       getCanonicalIssueLocationKey(right),
-    ),
-    compareOptionalStrings(left.id, right.id),
+    ) ||
+    compareCodeUnits(left.id ?? '', right.id ?? '') ||
     compareCodeUnits(
       createCanonicalIssueFingerprint(left),
       createCanonicalIssueFingerprint(right),
-    ),
-  ];
-  return firstNonZero(comparisons);
+    )
+  );
 }
 
 export function createRootCauseTuple(issue: LiminaCheckIssue): RootCauseTuple {
@@ -243,10 +132,10 @@ export function createRootCauseTuple(issue: LiminaCheckIssue): RootCauseTuple {
     issue.task,
     issue.code,
     issue.title,
-    optionalString(issue.checkerName),
-    optionalString(issue.tool),
-    optionalString(issue.domain),
-    optionalString(issue.detector),
+    issue.checkerName ?? '',
+    issue.tool ?? '',
+    issue.domain ?? '',
+    issue.detector ?? '',
   ];
 }
 

@@ -1,7 +1,19 @@
-import type { BuiltinTaskName } from '#config/runner';
+import {
+  type BuiltinTaskName,
+  isSourceKnipEnabled,
+  type ResolvedLiminaConfig,
+} from '#config/runner';
 import type { ResourceRequest } from '../execution/resources';
 
 const repoRead = ['repository:snapshot', 'workspace:manifest'] as const;
+
+const sourceRead = [
+  'repository:snapshot',
+  'preflight:generated-graph',
+  'preflight:workspace-packages',
+  'preflight:package-owners',
+  'preflight:workspace-dependency-declarations',
+] as const;
 
 const builtinTaskResources: Record<BuiltinTaskName, ResourceRequest> = {
   'checker:build': {
@@ -53,19 +65,30 @@ const builtinTaskResources: Record<BuiltinTaskName, ResourceRequest> = {
     write: ['release-tarball'],
   },
   'source:check': {
-    read: [
-      'repository:snapshot',
-      'preflight:generated-graph',
-      'preflight:workspace-packages',
-      'preflight:package-owners',
-      'preflight:workspace-dependency-declarations',
-    ],
+    read: sourceRead,
     write: ['workspace:manifest', 'workspace:temporary-files'],
   },
 };
 
 export function getBuiltinTaskResources(
   taskName: BuiltinTaskName,
+  config: ResolvedLiminaConfig,
 ): ResourceRequest {
+  if (
+    taskName === 'source:check' &&
+    Object.isFrozen(config) &&
+    Object.isFrozen(config.source) &&
+    !isSourceKnipEnabled(config)
+  ) {
+    return {
+      read: [
+        ...sourceRead,
+        'workspace:manifest',
+        'workspace:generated-files',
+        'checker:build-cache',
+        'checker:typecheck-cache',
+      ],
+    };
+  }
   return builtinTaskResources[taskName];
 }

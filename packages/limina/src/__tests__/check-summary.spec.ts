@@ -20,15 +20,10 @@ import {
   formatCheckRunSummaryHuman as formatCheckRunSummaryHumanWithColor,
   selectTopBlockers,
 } from '../check-reporting/summary';
+import { ANSI_ESCAPE, stripAnsi } from './helpers/terminal';
 
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
 const CODES = LIMINA_CHECK_ISSUE_CODES;
 
-const stripAnsi = (value: string): string => value.replaceAll(ANSI_PATTERN, '');
 const ansi = (code: number, text: string): string =>
   `${ANSI_ESCAPE}[${code}m${text}${ANSI_ESCAPE}[0m`;
 

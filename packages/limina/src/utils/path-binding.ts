@@ -147,6 +147,12 @@ function realBinding(file: string, isLink: boolean): string | null {
     throw error;
   }
 }
+// A fresh POSIX realpath equal to the normalized input already proves
+// that the path contains no symlinks, including in its ancestors.
+export function canonicalFileBinding(file: string): unknown {
+  return [file, 'file', file, emptyLinks];
+}
+
 export function pathBinding(file: string): unknown {
   const leaves = bindingRounds.getStore()?.leaves;
   const previous = leaves?.get(file);

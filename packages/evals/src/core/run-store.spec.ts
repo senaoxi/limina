@@ -5,12 +5,12 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { initializationFiles, initializationTask } from '../tasks/I01.ts';
+import { activation, evidenceKinds } from './attempt.test-helper.ts';
 import { captureTaskSnapshot } from './capture-policy.ts';
+import { canonicalTestDirectory } from './directory.test-helper.ts';
 import { createExperiment, freezeTaskIdentity } from './experiment.ts';
 import { contentIdentity } from './identity.ts';
 import { validateMutations } from './mutation.ts';
@@ -21,10 +21,10 @@ import {
   RunStore,
 } from './run-store.ts';
 import { captureSnapshot, sha256 } from './snapshot.ts';
+import { fixedInputs, taskIdentities } from './task.test-helper.ts';
 
-async function fixture() {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-journal-'));
-  const root = await realpath(temporary);
+async function fixture(t: TestContext) {
+  const root = await canonicalTestDirectory(t, 'eval-journal-');
   const source = path.join(root, 'source');
   mkdirSync(source);
   for (const [file, contents] of Object.entries(initializationFiles)) {
@@ -34,22 +34,14 @@ async function fixture() {
   }
   const snapshot = await captureSnapshot(source, 'F0');
   const fixed = contentIdentity('fixed offline fixture');
-  const task = initializationTask(snapshot, {
-    closure: fixed,
-    toolchain: fixed,
-    grader: fixed,
-  });
+  const task = initializationTask(snapshot, taskIdentities(fixed));
   const start = await captureTaskSnapshot(source, 'S0', task);
   writeFileSync(path.join(source, '.gitignore'), '.limina/\n');
   const final = await captureTaskSnapshot(source, 'S1', task);
   const plan = createExperiment({
     kind: 'smoke',
     seed: 'fixed-seed',
-    preparedInputsDigest: fixed,
-    runnerDigest: fixed,
-    toolchainDigest: fixed,
-    contextDigest: fixed,
-    imageDigest: fixed,
+    ...fixedInputs(fixed),
     tasks: [freezeTaskIdentity(task, fixed, fixed)],
     conditions: [
       { id: 'base', skillDigest: null },
@@ -74,18 +66,21 @@ async function fixture() {
       })),
     },
   };
-  const evidence: EvidenceReference[] = [];
-  for (const kind of [
-    'fixture',
-    'start',
-    'final',
-    'trace',
-    'assertions',
-  ] as const) {
-    const name = `${kind}.json`;
-    const content = JSON.stringify({ kind, syntheticOfflineTest: true });
+  function writeEvidence(
+    kind: EvidenceReference['kind'],
+    name: string,
+    value: unknown,
+  ): EvidenceReference {
+    const content = JSON.stringify(value);
     writeFileSync(path.join(directory, name), content);
-    evidence.push({ kind, path: name, sha256: sha256(content) });
+    return { kind, path: name, sha256: sha256(content) };
+  }
+  const evidence: EvidenceReference[] = [];
+  for (const kind of evidenceKinds) {
+    const name = `${kind}.json`;
+    evidence.push(
+      writeEvidence(kind, name, { kind, syntheticOfflineTest: true }),
+    );
   }
   const data: Pick<
     AttemptRecord,
@@ -94,15 +89,11 @@ async function fixture() {
     facts,
     usage: null,
     time: { agentMs: null, endToEndMs: null },
-    activation: {
-      installed: 'unknown',
-      discovered: 'unknown',
-      used: 'unknown',
-    },
+    activation: activation(),
     evidence,
   };
   return {
-    root,
+    writeEvidence,
     directory,
     store,
     plan,
@@ -115,8 +106,8 @@ async function fixture() {
   };
 }
 
-async function gradingReviewFixture(isKnownFailure = false) {
-  const f = await fixture();
+async function gradingReviewFixture(t: TestContext, isKnownFailure = false) {
+  const f = await fixture(t);
   const data = structuredClone(f.data);
   data.facts.grade = { ...data.facts.grade!, status: 'error', assertions: [] };
   if (isKnownFailure)
@@ -135,21 +126,12 @@ async function gradingReviewFixture(isKnownFailure = false) {
     const reference = data.evidence.find(
       (reference) => reference.kind === kind,
     )!;
-    const bytes = JSON.stringify(snapshot);
-    writeFileSync(path.join(f.directory, reference.path), bytes);
-    reference.sha256 = sha256(bytes);
+    reference.sha256 = f.writeEvidence(kind, reference.path, snapshot).sha256;
   }
   const original = f.store.finish(f.store.startNext()!.runId, f.task, data);
   const grade = {
     report: f.data.facts.grade!,
     commands: [{ exitCode: 0, timedOut: false }],
-  };
-  const bytes = JSON.stringify(grade);
-  writeFileSync(path.join(f.directory, 'review-assertions.json'), bytes);
-  const assertions: EvidenceReference = {
-    kind: 'assertions',
-    path: 'review-assertions.json',
-    sha256: sha256(bytes),
   };
   const proof = {
     version: 1,
@@ -162,29 +144,30 @@ async function gradingReviewFixture(isKnownFailure = false) {
     gradingToolchain: 'fixed offline fixture',
     gradingTimeoutMs: 300_000,
     elapsedMs: 10,
-    assertionsSha256: assertions.sha256,
   };
-  const proofBytes = JSON.stringify(proof);
-  writeFileSync(path.join(f.directory, 'review-proof.json'), proofBytes);
-  const review = {
-    runId: original.runId,
-    task: f.task,
-    originalRecordDigest: contentIdentity(original),
-    setupDigest: f.fixed,
-    gradingToolchainDigest: f.fixed,
-    assertions,
-    evidence: {
-      kind: 'grading-review' as const,
-      path: 'review-proof.json',
-      sha256: sha256(proofBytes),
-    },
-  };
-  return { ...f, original, review, proof, grade };
+  const writeProof = (value: typeof proof & { assertionsSha256: string }) =>
+    f.writeEvidence('grading-review', 'review-proof.json', value);
+  function reviewFor(report: typeof grade.report) {
+    const assertions = f.writeEvidence('assertions', 'review-assertions.json', {
+      ...grade,
+      report,
+    });
+    return {
+      runId: original.runId,
+      task: f.task,
+      originalRecordDigest: proof.originalRecordDigest,
+      setupDigest: f.fixed,
+      gradingToolchainDigest: f.fixed,
+      assertions,
+      evidence: writeProof({ ...proof, assertionsSha256: assertions.sha256 }),
+    };
+  }
+  const review = reviewFor(grade.report);
+  return { ...f, original, review, reviewFor, writeProof, proof, grade };
 }
 
 test('appends a grading review without another execution and preserves the original journal prefix', async (t) => {
-  const f = await gradingReviewFixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await gradingReviewFixture(t);
   const file = path.join(f.directory, 'attempts.jsonl');
   const before = readFileSync(file);
   const result = f.store.reviewGrading(f.review);
@@ -222,8 +205,7 @@ test('appends a grading review without another execution and preserves the origi
 });
 
 test('rejects a grading review with foreign inputs, missing assertions or changed evidence', async (t) => {
-  const f = await gradingReviewFixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await gradingReviewFixture(t);
   const before = readFileSync(path.join(f.directory, 'attempts.jsonl'));
   for (const changes of [
     { runId: 'foreign' },
@@ -236,22 +218,7 @@ test('rejects a grading review with foreign inputs, missing assertions or change
       () => f.store.reviewGrading({ ...f.review, ...changes }),
       /grading review/,
     );
-  const assertionsFile = path.join(f.directory, f.review.assertions.path);
-  const missing = JSON.stringify({
-    ...f.grade,
-    report: { ...f.grade.report, assertions: [] },
-  });
-  writeFileSync(assertionsFile, missing);
-  const proof = JSON.stringify({
-    ...f.proof,
-    assertionsSha256: sha256(missing),
-  });
-  writeFileSync(path.join(f.directory, f.review.evidence.path), proof);
-  const changed = {
-    ...f.review,
-    assertions: { ...f.review.assertions, sha256: sha256(missing) },
-    evidence: { ...f.review.evidence, sha256: sha256(proof) },
-  };
+  const changed = f.reviewFor({ ...f.grade.report, assertions: [] });
   assert.throws(() => f.store.reviewGrading(changed), /grading review/);
   assert.deepEqual(
     readFileSync(path.join(f.directory, 'attempts.jsonl')),
@@ -260,48 +227,33 @@ test('rejects a grading review with foreign inputs, missing assertions or change
 });
 
 test('keeps review failures final and rejects changes to its resource and provenance contract', async (t) => {
-  const f = await gradingReviewFixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await gradingReviewFixture(t);
   for (const changes of [
     { gradingTimeoutMs: 300_001 },
     { modelCalls: 1 },
     { gradingToolchain: 'different runtime' },
     { originalEvidence: [] },
   ]) {
-    const bytes = JSON.stringify({ ...f.proof, ...changes });
-    writeFileSync(path.join(f.directory, f.review.evidence.path), bytes);
+    const evidence = f.writeProof({
+      ...f.proof,
+      assertionsSha256: f.review.assertions.sha256,
+      ...changes,
+    });
     assert.throws(
-      () =>
-        f.store.reviewGrading({
-          ...f.review,
-          evidence: { ...f.review.evidence, sha256: sha256(bytes) },
-        }),
+      () => f.store.reviewGrading({ ...f.review, evidence }),
       /grading review/,
     );
   }
-  const failedGrade = {
-    ...f.grade,
-    report: {
-      ...f.grade.report,
-      assertions: f.grade.report.assertions.map((a, index) => ({
-        ...a,
-        passed: index !== 0,
-      })),
-    },
-  };
-  const bytes = JSON.stringify(failedGrade);
-  writeFileSync(path.join(f.directory, f.review.assertions.path), bytes);
-  const proof = JSON.stringify({ ...f.proof, assertionsSha256: sha256(bytes) });
-  writeFileSync(path.join(f.directory, f.review.evidence.path), proof);
-  const input = {
-    ...f.review,
-    assertions: { ...f.review.assertions, sha256: sha256(bytes) },
-    evidence: { ...f.review.evidence, sha256: sha256(proof) },
-  };
+  const input = f.reviewFor({
+    ...f.grade.report,
+    assertions: f.grade.report.assertions.map((a, index) => ({
+      ...a,
+      passed: index !== 0,
+    })),
+  });
   assert.equal(f.store.reviewGrading(input).outcome.status, 'assertion_failed');
   assert.throws(() => f.store.reviewGrading(input), /grading review/);
-  const known = await gradingReviewFixture(true);
-  t.after(() => rm(known.root, { recursive: true, force: true }));
+  const known = await gradingReviewFixture(t, true);
   assert.equal(known.original.outcome.status, 'assertion_failed');
   assert.throws(
     () => known.store.reviewGrading(known.review),
@@ -310,8 +262,7 @@ test('keeps review failures final and rejects changes to its resource and proven
 });
 
 test('journal resumes remaining slots, never retries an Agent failure or overwrites a result', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   assert.throws(
     () => f.store.startNext({ slotId: 'stale-claim', ordinal: 1 }),
     /slot claim changed/,
@@ -362,8 +313,7 @@ test('journal resumes remaining slots, never retries an Agent failure or overwri
 });
 
 test('only captured infrastructure evidence authorizes one replacement; all attempts remain recorded', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   const first = f.store.startNext()!;
   const facts: AttemptFacts = {
     ...f.data.facts,
@@ -407,8 +357,7 @@ test('only captured infrastructure evidence authorizes one replacement; all atte
 });
 
 test('unfinished state, lost artifacts and partial journal cannot become successful empty attempts', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   const started = f.store.startNext()!;
   const resumed = new RunStore(f.directory, f.plan);
   assert.throws(() => resumed.startNext(), /reconciliation/);

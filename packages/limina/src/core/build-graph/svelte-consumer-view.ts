@@ -23,6 +23,7 @@ import { readImplicitReferences } from './generated/config-readers';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import {
   assertProducerBuildReceipt,
+  isIssuedProducerDeclaration,
   type ProducerBuildReceipt,
   type ProducerDeclaration,
 } from './producer-receipt';
@@ -32,8 +33,9 @@ import {
 } from './svelte-check-config';
 import type { SourceProject } from './types';
 
-export interface SvelteDeclarationBinding extends ProducerDeclaration {
-  mirrorFile: string;
+export interface SvelteDeclarationBinding
+  extends Readonly<ProducerDeclaration> {
+  readonly mirrorFile: string;
 }
 export interface SvelteConsumerView {
   receipt: ProducerBuildReceipt;
@@ -64,6 +66,43 @@ export function createSvelteConsumerView(
   };
 }
 
+const declarationMirrors = new WeakMap<
+  ProducerDeclaration,
+  { root: string; binding: SvelteDeclarationBinding }
+>();
+
+function projectDeclarationMirror(
+  declaration: ProducerDeclaration,
+  root: string,
+  mirrorRoot: string,
+): SvelteDeclarationBinding {
+  const prior = declarationMirrors.get(declaration);
+  if (prior?.root === root) return prior.binding;
+  if (!isPathInsideDirectory(declaration.sourceFile, root))
+    throw new Error(
+      `Cannot mirror a declaration outside the workspace: ${declaration.sourceFile}`,
+    );
+  // Preserve the source directory and the compiler's actual output name.
+  const relativeDirectory = path.relative(
+    root,
+    path.dirname(declaration.sourceFile),
+  );
+  const mirrorFile = normalizeAbsolutePath(
+    path.join(
+      mirrorRoot,
+      relativeDirectory,
+      path.basename(declaration.outputFile),
+    ),
+  );
+  const binding = { ...declaration, mirrorFile };
+  if (isIssuedProducerDeclaration(declaration) && path.isAbsolute(root))
+    declarationMirrors.set(declaration, {
+      root,
+      binding: Object.freeze(binding),
+    });
+  return binding;
+}
+
 export function createSvelteDeclarationBindings(
   receipt: ProducerBuildReceipt,
   root: string,
@@ -73,30 +112,15 @@ export function createSvelteDeclarationBindings(
   );
   const bindings = new Map<string, SvelteDeclarationBinding>();
   for (const declaration of receipt.declarations) {
-    if (!isPathInsideDirectory(declaration.sourceFile, root))
-      throw new Error(
-        `Cannot mirror a declaration outside the workspace: ${declaration.sourceFile}`,
-      );
-    // The compiler supplies the emitted filename. Source-relative directories
-    // retain relative import structure across independently emitted projects.
-    const relativeDirectory = path.relative(
-      root,
-      path.dirname(declaration.sourceFile),
-    );
-    const mirrorFile = normalizeAbsolutePath(
-      path.join(
-        mirrorRoot,
-        relativeDirectory,
-        path.basename(declaration.outputFile),
-      ),
-    );
+    const binding = projectDeclarationMirror(declaration, root, mirrorRoot);
+    const { mirrorFile } = binding;
     const previous = bindings.get(mirrorFile);
     if (
       previous !== undefined &&
       previous.sourceFile !== declaration.sourceFile
     )
       throw new Error(`Ambiguous declaration mirror: ${mirrorFile}`);
-    bindings.set(mirrorFile, { ...declaration, mirrorFile });
+    bindings.set(mirrorFile, binding);
   }
   return bindings;
 }

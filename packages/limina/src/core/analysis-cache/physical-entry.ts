@@ -1,7 +1,7 @@
-import { statSync } from 'node:fs';
+import { readReplayStat } from '#utils/physical-file-identity';
 
 export function physicalEntry(file: string): unknown {
-  const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+  const stat = readReplayStat(file);
   return stat === undefined
     ? null
     : [

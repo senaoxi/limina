@@ -6,10 +6,7 @@ import {
   type HumanPrimaryBlocker,
   type InventoryQueryContext,
 } from '../inventory-presentation';
-import type {
-  LiminaCheckRunSummary,
-  LiminaCheckRunTaskSummary,
-} from '../snapshot';
+import type { LiminaCheckRunSummary } from '../snapshot';
 
 export interface FailedTaskSelection {
   label: string;
@@ -28,75 +25,25 @@ function withQueryTask(
   return queryTask === undefined ? { label } : { label, queryTask };
 }
 
-function isMatchesBlockedTask(options: {
-  blockedId: string | undefined;
-  blockedLabel: string;
-  task: LiminaCheckRunTaskSummary;
-}): boolean {
-  return (
-    options.task.label === options.blockedLabel ||
-    options.task.id === options.blockedId
-  );
-}
-
-interface BlockedTaskContext {
-  id: string | undefined;
-  label: string;
-  run: LiminaCheckRunSummary;
-}
-
-function getBlockedTaskContext(
-  run: LiminaCheckRunSummary | undefined,
-): BlockedTaskContext | null {
-  return run === undefined || run.blockedBy === undefined
-    ? null
-    : { id: run.blockedBy.id, label: run.blockedBy.label, run };
-}
-
-function getIssueTask(
-  task: LiminaCheckRunTaskSummary | undefined,
-): string | undefined {
-  return task === undefined ? undefined : task.issueTask;
-}
-
-function getBlockedTaskSelection(
-  run: LiminaCheckRunSummary | undefined,
-): FailedTaskSelection | null {
-  const blocked = getBlockedTaskContext(run);
-  if (blocked === null) return null;
-  const blockedTask = blocked.run.tasks.find((task) =>
-    isMatchesBlockedTask({
-      blockedId: blocked.id,
-      blockedLabel: blocked.label,
-      task,
-    }),
-  );
-  return withQueryTask(blocked.label, getIssueTask(blockedTask));
-}
-
-function getFailedTasks(
-  run: LiminaCheckRunSummary | undefined,
-): LiminaCheckRunTaskSummary[] {
-  return run === undefined
-    ? []
-    : run.tasks.filter((task) => task.state === 'failed');
-}
-
-function getUniqueFailedTaskSelection(
-  run: LiminaCheckRunSummary | undefined,
-): FailedTaskSelection | null {
-  const failedTasks = getFailedTasks(run);
-  const labels = uniqueValues(failedTasks.map((task) => task.label));
-  if (labels.length !== 1) return null;
-  const issueTasks = uniqueValues(failedTasks.map((task) => task.issueTask));
-  const queryTask = issueTasks.length === 1 ? issueTasks[0] : undefined;
-  return withQueryTask(labels[0]!, queryTask);
-}
-
 export function getFailedTask(
   run: LiminaCheckRunSummary | undefined,
 ): FailedTaskSelection | null {
-  return getBlockedTaskSelection(run) ?? getUniqueFailedTaskSelection(run);
+  if (run === undefined) return null;
+  if (run.blockedBy !== undefined) {
+    const { id, label } = run.blockedBy;
+    const blocked = run.tasks.find(
+      (task) => task.label === label || task.id === id,
+    );
+    return withQueryTask(label, blocked?.issueTask);
+  }
+  const failedTasks = run.tasks.filter((task) => task.state === 'failed');
+  const labels = uniqueValues(failedTasks.map((task) => task.label));
+  if (labels.length !== 1) return null;
+  const issueTasks = uniqueValues(failedTasks.map((task) => task.issueTask));
+  return withQueryTask(
+    labels[0]!,
+    issueTasks.length === 1 ? issueTasks[0] : undefined,
+  );
 }
 
 export function formatNextCommandEntries(
@@ -121,104 +68,40 @@ export function createDefaultInventoryQueryContext(): InventoryQueryContext {
   };
 }
 
-function getFailedTaskFilters(
-  failedTask: FailedTaskSelection | null,
-): string[] | undefined {
-  return failedTask?.queryTask === undefined
-    ? undefined
-    : [failedTask.queryTask];
-}
-
-function createRuleCommand(options: {
-  queryContext: InventoryQueryContext;
-  topBlocker: HumanPrimaryBlocker | undefined;
-}): NextCommandEntry[] {
-  if (options.topBlocker === undefined) return [];
-  return [
-    {
-      command: formatInventoryQueryCommand(options.queryContext, {
-        additionalFilters: { rules: [options.topBlocker.code] },
-        limit: 'preserve',
-        verbose: true,
-      }),
-      label: 'By rule',
-    },
-  ];
-}
-
 export function createCheckRunNextCommands(options: {
   failedTask: FailedTaskSelection | null;
   queryContext: InventoryQueryContext;
   topBlocker: HumanPrimaryBlocker | undefined;
 }): NextCommandEntry[] {
-  return [
+  const { queryContext, topBlocker } = options;
+  const queryTask = options.failedTask?.queryTask;
+  const entries = [
     {
-      command: formatInventoryQueryCommand(options.queryContext, {
-        additionalFilters: { tasks: getFailedTaskFilters(options.failedTask) },
+      command: formatInventoryQueryCommand(queryContext, {
+        additionalFilters: {
+          tasks: queryTask === undefined ? undefined : [queryTask],
+        },
         limit: 'preserve',
         verbose: true,
       }),
       label: 'Verbose',
     },
-    ...createRuleCommand(options),
-    {
-      command: formatInventoryQueryCommand(options.queryContext, {
-        format: 'json',
-      }),
-      label: 'JSON',
-    },
   ];
-}
-
-function createShowIssuesCommand(options: {
-  presentation: CheckIssueInventoryPresentationOptions;
-  queryContext: InventoryQueryContext;
-}): NextCommandEntry[] {
-  if (options.presentation.view !== 'summary') return [];
-  return [
-    {
-      command: formatInventoryQueryCommand(options.queryContext, {
-        limit: options.presentation.maxIssues ?? 'all',
-      }),
-      label: 'Show issues',
-    },
-  ];
-}
-
-function createRefineCommand(options: {
-  primaryBlocker: HumanPrimaryBlocker | undefined;
-  queryContext: InventoryQueryContext;
-}): NextCommandEntry[] {
-  if (options.primaryBlocker === undefined) return [];
-  return [
-    {
-      command: formatInventoryQueryCommand(options.queryContext, {
-        additionalFilters: {
-          rules: [options.primaryBlocker.code],
-          tasks: [options.primaryBlocker.task],
-        },
-        limit: 'preserve',
-        verbose: options.queryContext.verbose,
-      }),
-      label: 'Refine',
-    },
-  ];
-}
-
-function createDetailedCommand(options: {
-  presentation: CheckIssueInventoryPresentationOptions;
-  queryContext: InventoryQueryContext;
-}): NextCommandEntry[] {
-  if (options.presentation.view === 'detailed') return [];
-  return [
-    {
-      command: formatInventoryQueryCommand(options.queryContext, {
+  if (topBlocker !== undefined) {
+    entries.push({
+      command: formatInventoryQueryCommand(queryContext, {
+        additionalFilters: { rules: [topBlocker.code] },
         limit: 'preserve',
         verbose: true,
       }),
-      label: 'Detailed',
-    },
-  ];
+      label: 'By rule',
+    });
+  }
+  entries.push({
+    command: formatInventoryQueryCommand(queryContext, { format: 'json' }),
+    label: 'JSON',
+  });
+  return entries;
 }
 
 export function createIssueSnapshotNextCommands(options: {
@@ -226,22 +109,50 @@ export function createIssueSnapshotNextCommands(options: {
   primaryBlocker: HumanPrimaryBlocker | undefined;
   queryContext: InventoryQueryContext;
 }): NextCommandEntry[] {
-  return [
-    ...createShowIssuesCommand(options),
-    ...createRefineCommand(options),
-    ...createDetailedCommand(options),
+  const { presentation, primaryBlocker, queryContext } = options;
+  const entries: NextCommandEntry[] = [];
+  if (presentation.view === 'summary') {
+    entries.push({
+      command: formatInventoryQueryCommand(queryContext, {
+        limit: presentation.maxIssues ?? 'all',
+      }),
+      label: 'Show issues',
+    });
+  }
+  if (primaryBlocker !== undefined) {
+    entries.push({
+      command: formatInventoryQueryCommand(queryContext, {
+        additionalFilters: {
+          rules: [primaryBlocker.code],
+          tasks: [primaryBlocker.task],
+        },
+        limit: 'preserve',
+        verbose: queryContext.verbose,
+      }),
+      label: 'Refine',
+    });
+  }
+  if (presentation.view !== 'detailed') {
+    entries.push({
+      command: formatInventoryQueryCommand(queryContext, {
+        limit: 'preserve',
+        verbose: true,
+      }),
+      label: 'Detailed',
+    });
+  }
+  entries.push(
     {
-      command: formatInventoryQueryCommand(options.queryContext, {
+      command: formatInventoryQueryCommand(queryContext, {
         limit: 'all',
-        verbose: options.queryContext.verbose,
+        verbose: queryContext.verbose,
       }),
       label: 'Complete',
     },
     {
-      command: formatInventoryQueryCommand(options.queryContext, {
-        format: 'json',
-      }),
+      command: formatInventoryQueryCommand(queryContext, { format: 'json' }),
       label: 'JSON',
     },
-  ];
+  );
+  return entries;
 }

@@ -446,10 +446,9 @@ function replaySignature(
     : signature;
 }
 
-function isCurrentPhysicalProbe(
+function isPhysicalReceipt(
   input: AnalysisRead,
   receipt: { readonly version: string },
-  current: Observation,
 ): receipt is Observation {
   return (
     workflowMode() === 'active' &&
@@ -459,10 +458,7 @@ function isCurrentPhysicalProbe(
       RestoredProbe.owns(receipt)) &&
     'input' in receipt &&
     receipt.input === input &&
-    'binding' in receipt &&
-    receipt.binding === current.binding &&
-    receipt.version === current.version &&
-    input.value === current.input.value
+    'binding' in receipt
   );
 }
 
@@ -817,14 +813,41 @@ export class EpochInputReplay {
       this.#reads.set(key, promise);
       return promise;
     }
-    const current = isBound
-      ? replayCurrentObservation(input, raw, receipt.version)
-      : this.runBindings(() =>
-          replayCurrentObservation(input, raw, receipt.version),
-        );
-    const result = isCurrentPhysicalProbe(input, receipt, current)
-      ? receipt
-      : current;
+    const priorVersion = isBound ? receipt.version : undefined;
+    let result: Observation;
+    if (
+      isBound &&
+      typeof raw === 'boolean' &&
+      (hasCanonicalProbeKey(input) || RestoredProbe.owns(input)) &&
+      (descriptor?.kind === 'file' || descriptor?.kind === 'directory')
+    ) {
+      const binding = pathBindingHash(path, analysisHash);
+      const version = analysisHash(raw);
+      result =
+        isPhysicalReceipt(input, receipt) &&
+        receipt.binding === binding &&
+        receipt.version === version &&
+        input.value === raw
+          ? receipt
+          : {
+              binding,
+              version,
+              input: { ...input, configStamp: undefined, value: raw },
+            };
+    } else {
+      const current = isBound
+        ? replayCurrentObservation(input, raw, priorVersion)
+        : this.runBindings(() =>
+            replayCurrentObservation(input, raw, receipt.version),
+          );
+      result =
+        isPhysicalReceipt(input, receipt) &&
+        receipt.binding === current.binding &&
+        receipt.version === current.version &&
+        input.value === current.input.value
+          ? receipt
+          : current;
+    }
     observations.set(key, result);
     return result;
   }
@@ -979,10 +1002,26 @@ function receiptSequence(rows: Observation[]): ReceiptSequence {
 Discovery and runtime observations protect this epoch independently of native reuse.
 */
 export class EpochInputs {
-  static managedOutput(path: string): EpochInputs {
+  static managedOutputs(
+    paths: ReadonlySet<string>,
+  ): ReadonlyMap<string, EpochInputs> {
+    // Share path bindings only during synchronous capture of one completed
+    // write batch. Each output keeps its own content and validation scope.
+    const bindings = new PathBindingReplay({ reuseLeafBindings: true });
+    const outputs = new Map<string, EpochInputs>();
+    for (const path of paths)
+      outputs.set(path, EpochInputs.#managedOutput(path, bindings));
+    return outputs;
+  }
+  static #managedOutput(
+    path: string,
+    bindings: PathBindingReplay,
+  ): EpochInputs {
     const receipts = new EpochInputs();
     const read = () => ts.sys.readFile(path);
-    receipts.run(() => readAnalysisInput(path, read, 'typescript-content'));
+    receipts.#runWithBindings(bindings, () =>
+      readAnalysisInput(path, read, 'typescript-content'),
+    );
     if (workflowMode() === 'active') {
       for (const receipt of receipts.#reads.values()) {
         if (receipt.input.read === read)
@@ -1087,6 +1126,18 @@ export class EpochInputs {
     }
     emitToSelf();
   }
+  #runWithBindings<T>(bindings: PathBindingReplay, operation: () => T): T {
+    return new DirectoryChildrenReplay().run(() =>
+      bindings.run(() =>
+        withAnalysisReads(
+          (input) => this.#observe(input),
+          operation,
+          (source, emitToSelf) =>
+            this.#acceptPublishedBatch(source, emitToSelf),
+        ),
+      ),
+    );
+  }
   bind(input: AnalysisRead, replay: EpochInputReplay): void {
     this.#recordObservation(replay.observe(input));
   }
@@ -1133,15 +1184,9 @@ export class EpochInputs {
       this.#reads = receiptSequence(this.#reads.values().toArray());
   }
   run<T>(operation: () => T): T {
-    return new DirectoryChildrenReplay().run(() =>
-      new PathBindingReplay({ reuseLeafBindings: true }).run(() =>
-        withAnalysisReads(
-          (input) => this.#observe(input),
-          operation,
-          (source, emitToSelf) =>
-            this.#acceptPublishedBatch(source, emitToSelf),
-        ),
-      ),
+    return this.#runWithBindings(
+      new PathBindingReplay({ reuseLeafBindings: true }),
+      operation,
     );
   }
   collect<T>(operation: () => T): T {

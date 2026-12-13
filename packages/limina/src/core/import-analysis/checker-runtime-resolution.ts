@@ -113,7 +113,7 @@ function svelteRuntimeAdapter(
   if (project === undefined) return undefined;
   const context = dependencies.svelteSemanticContexts?.acquire(project);
   if (context === undefined) return undefined;
-  const bounded = context.boundedProgram;
+  const bounded = context.runtimeProgram(options.importRecord);
   return {
     compiler: context.toolchain.tsModule,
     compilerRequests: bounded.compilerRequests,

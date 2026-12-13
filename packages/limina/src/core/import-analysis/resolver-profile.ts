@@ -222,27 +222,6 @@ function getResolverConfigPath(context: ResolvedImportContext): string | null {
   return context.configPath === undefined ? null : context.configPath;
 }
 
-export function createOxcResolverProfileIdentity(options: {
-  compilerOptions: ts.CompilerOptions;
-  context: ImportResolveContextFields;
-}): OxcResolverProfileIdentity {
-  const context = normalizeContextInput(options.context);
-  const configPath = getResolverConfigPath(context);
-  if (configPath === null) {
-    throw new Error(
-      'Unable to create Oxc resolver identity without a configPath.',
-    );
-  }
-  return createOxcResolverProfileIdentityFromResolvedOptions({
-    compilerOptions: options.compilerOptions,
-    configPath,
-    extensions: getResolverExtensions({
-      compilerOptions: options.compilerOptions,
-      context,
-    }),
-  });
-}
-
 export function getRequiredOxcConfigPath(options: {
   containingFile: string;
   context: ResolvedImportContext;

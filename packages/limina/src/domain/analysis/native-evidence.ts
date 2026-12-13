@@ -83,6 +83,7 @@ export type NativeStopReason =
   | 'ambiguous-implementation'
   | 'foreign-implementation'
   | 'declaration-context-boundary'
+  | 'outside-declaration-region'
   | 'same-owner-non-root'
   | 'unresolved'
   | 'observation-unavailable'

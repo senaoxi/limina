@@ -14,10 +14,12 @@ import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
+import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import type { ImportRecord } from '../core/import-analysis/runner';
 import { SvelteSemanticContextManager } from '../core/svelte-semantic/context';
 import {
+  createBoundedProgram,
   createGeneratedSemanticScript,
   observeSvelteNativeComponentRequests,
 } from '../core/svelte-semantic/generated-script';
@@ -608,6 +610,142 @@ describe('Svelte public bounded semantic adapter', () => {
     expect(
       isSvelteTypeScriptSource('<script type="text/typescript"></script>'),
     ).toBe(false);
+  });
+});
+
+describe('Svelte bounded Program inputs', () => {
+  it.each([false, true])(
+    'keeps physical runtime resolution and input reads after component prewarm (generated alias: %s)',
+    async (generatedAlias) => {
+      const { appPath, project } = await createProject();
+      const file = createFixturePathResolver(project.packageRootDir);
+      await linkSvelteToolchain(project.packageRootDir);
+      const main = file('main.ts');
+      const peer = file('peer.ts');
+      await writeFile(main, 'import "alias";');
+      await writeFile(peer, 'export const value = 1;');
+      const view = {
+        ...project,
+        fileNames: [appPath, main, peer],
+        options: {
+          ...project.options,
+          noLib: true,
+          types: [],
+          jsx: ts.JsxEmit.Preserve,
+          paths: { alias: generatedAlias ? [`${appPath}.tsx`, peer] : [peer] },
+        },
+      };
+      const analysis = createImportAnalysisContext();
+      const observer = new AnalysisObserver(
+        'svelte-runtime',
+        performance.now(),
+      );
+      const reads = new EpochInputs();
+      try {
+        const [importRecord] = analysis.collectImportsFromFile(
+          main,
+          project.packageRootDir,
+        );
+        const evidence = runWithProfile(observer, () => {
+          analysis.prewarmSvelteComponents!({
+            fileNames: [appPath],
+            project: view,
+          });
+          return reads.run(() =>
+            analysis.resolveCheckerRuntimeImportEvidence!({
+              compilerOptions: view.options,
+              context: {
+                checkerPresets: [],
+                extensions: [...view.extensions],
+                semanticFamily: 'svelte',
+                svelteSemanticProject: view,
+              },
+              importRecord: importRecord!,
+            }),
+          );
+        });
+        observer.stop(true);
+        expect(evidence?.semanticEvidence?.target?.resolvedFileName).toBe(peer);
+        if (!generatedAlias)
+          expect(
+            observer
+              .snapshot()
+              .work.filter((entry) => entry.op === 'svelte-program-create'),
+          ).toHaveLength(1);
+      } finally {
+        analysis.dispose?.();
+      }
+      await reads.assertStable();
+      await writeFile(main, 'import "changed";');
+      await expect(reads.assertStable()).rejects.toThrow(
+        AnalysisInputDriftError,
+      );
+    },
+  );
+
+  it('reads a transitive declaration once and propagates input drift', async () => {
+    const { project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    const main = file('main.ts');
+    const peer = file('peer.d.ts');
+    const text = 'export declare const peer: number;';
+    await writeFile(main, 'import "./peer.js"; import "./foreign.js";');
+    await writeFile(peer, text);
+    await writeFile(file('foreign.ts'), 'export {};');
+    const view = {
+      ...project,
+      fileNames: [main],
+      options: { ...project.options, noLib: true, types: [] },
+    };
+    const toolchain = createToolchain();
+    const collect = (onRead: () => void) =>
+      withAnalysisReads(
+        (input) => {
+          if (
+            input.path === peer &&
+            input.descriptor?.kind === 'typescript-content'
+          )
+            onRead();
+        },
+        () => createBoundedProgram({ project: view, toolchain }).program,
+      );
+    const read = vi.fn();
+    expect(collect(read).getSourceFile(peer)?.text).toBe(text);
+    expect(read).toHaveBeenCalledTimes(1);
+    const drift = new AnalysisInputDriftError(peer);
+    expect(() =>
+      collect(() => {
+        throw drift;
+      }),
+    ).toThrow(drift);
+  });
+
+  it('revisits a root granted support by a later reference without expanding unrelated implementations', async () => {
+    const { project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    await writeFile(
+      file('main.ts'),
+      'import "./owned.js"; import "./chain.js"; import "./foreign.js";',
+    );
+    await writeFile(file('owned.ts'), 'import "./later.js";');
+    await writeFile(file('chain.d.ts'), '/// <reference path="./owned.ts" />');
+    await writeFile(file('later.ts'), 'export {};');
+    await writeFile(file('foreign.ts'), 'export {};');
+    const { program, compilerRequests } = createBoundedProgram({
+      project: {
+        ...project,
+        fileNames: [file('main.ts'), file('owned.ts')],
+        options: { ...project.options, noLib: true, types: [] },
+      },
+      toolchain: createToolchain(),
+    });
+    expect(program.getSourceFile(file('later.ts'))).toBeDefined();
+    expect(program.getSourceFile(file('foreign.ts'))).toBeUndefined();
+    expect(
+      compilerRequests.moduleResolutions
+        .filter(({ literal }) => literal.text === './foreign.js')
+        .map(({ result }) => result.resolvedModule?.resolvedFileName),
+    ).toEqual([file('foreign.ts')]);
   });
 });
 

@@ -4,6 +4,7 @@ import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { frameworkCompilationObligation } from '../framework-semantic/compilation-obligation';
 import type {
   FrameworkSemanticDependencyPreparation,
+  FrameworkSemanticUnmappedGeneratedDependency,
   PreparedDependencyFact,
 } from '../framework-semantic/contracts';
 import { enumerateGeneratedSemanticDependencies } from '../framework-semantic/generated-dependencies';
@@ -19,7 +20,7 @@ import {
   collectFrameworkSupportContributions,
   type SupportContributionObserver,
 } from '../framework-semantic/support-contributions';
-import { buildLineStarts } from '../import-analysis/records';
+import type { ImportRecord } from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import type { DeclarationEntry } from '../typescript-semantic/declaration-closure';
@@ -37,9 +38,9 @@ import {
 import { svelteVirtualFilesIdentity } from './project';
 import {
   collectSvelteMappedCandidates,
-  createSvelteMappedSourceRecord,
+  createSvelteProjector,
+  type MappedCandidate,
 } from './projection';
-import { mapGeneratedRange } from './source-mapping';
 import type { SvelteSemanticToolchain } from './toolchain';
 import {
   type SvelteTransformCache,
@@ -74,10 +75,7 @@ function createIdentity(options: {
 function getStructuralProgram(options: {
   bounded: SvelteBoundedProgram;
   supportInputBoundary?: WorkspaceSourceBoundary;
-  resolved: Extract<
-    ReturnType<typeof collectSvelteMappedCandidates>,
-    { kind: 'supported' }
-  >['resolved'];
+  resolved: MappedCandidate[];
 }): ts.Program | undefined {
   return options.supportInputBoundary !== undefined ||
     options.resolved.some((item) => requiresReferenceStructure(item.target))
@@ -88,24 +86,15 @@ function getStructuralProgram(options: {
 function prepareProjectedCandidates(options: {
   bounded: SvelteBoundedProgram;
   supportInputBoundary?: WorkspaceSourceBoundary;
-  directSourceRecords: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['directSourceRecords'];
+  directSourceRecords: ImportRecord[];
   generated: GeneratedSemanticScript;
   managedOutputLookup?: ManagedOutputDeclarationLookup;
   project: SvelteSemanticProject;
   identity: string;
-  resolved: Extract<
-    ReturnType<typeof collectSvelteMappedCandidates>,
-    { kind: 'supported' }
-  >['resolved'];
+  resolved: MappedCandidate[];
   supportSnapshot?: SvelteSupportSnapshot;
   toolchain: SvelteSemanticToolchain;
-  unmapped: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['unmapped'];
+  unmapped: FrameworkSemanticUnmappedGeneratedDependency[];
 }): FrameworkSemanticDependencyPreparation {
   const direct = mergePreparedDirectSourceRecords(options.directSourceRecords);
   if (direct.kind === 'unsupported') return direct;
@@ -157,14 +146,8 @@ export interface SvelteComponentProjection {
   readonly sourceText: string;
   readonly reads: EpochInputs;
   readonly identity: string;
-  readonly directSourceRecords: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['directSourceRecords'];
-  readonly unmapped: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['unmapped'];
+  readonly directSourceRecords: ImportRecord[];
+  readonly unmapped: FrameworkSemanticUnmappedGeneratedDependency[];
   readonly projected: ReturnType<typeof collectSvelteMappedCandidates>;
 }
 
@@ -221,14 +204,8 @@ function projectGeneratedComponent(options: {
       tsModule: options.toolchain.tsModule,
     }).filter((dependency) => dependency.literal === null),
   ];
-  const directSourceRecords: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['directSourceRecords'] = [];
-  const unmapped: Extract<
-    FrameworkSemanticDependencyPreparation,
-    { kind: 'supported' }
-  >['unmapped'] = [];
+  const directSourceRecords: ImportRecord[] = [];
+  const unmapped: FrameworkSemanticUnmappedGeneratedDependency[] = [];
   const identity = createIdentity(options);
   const projected = collectSvelteMappedCandidates({
     dependencies,
@@ -436,7 +413,11 @@ function prepareUnchecked(
     });
     if (!options.includeRuntimeOnly || preparation.kind === 'unsupported')
       return preparation;
-    const sourceLineStarts = buildLineStarts(options.sourceText);
+    const projectOccurrence = createSvelteProjector(
+      generated,
+      filePath,
+      options.sourceText,
+    );
     const runtime = collectGeneratedRuntimeFacts({
       framework: 'svelte',
       compiler: options.toolchain.tsModule,
@@ -446,26 +427,7 @@ function prepareUnchecked(
       source: generated.sourceFile,
       target: (resolved) =>
         createSvelteModuleTarget(resolved, options.toolchain.tsModule)!,
-      projectOccurrence: (dependency) => {
-        const mapped = mapGeneratedRange({
-          generatedLineStarts: generated.lineStarts,
-          generatedRecord: dependency.record,
-          sourceFilePath: filePath,
-          sourceLineStarts,
-          trace: generated.trace,
-        });
-        return mapped.kind === 'mapped'
-          ? {
-              kind: 'mapped',
-              sourceRecord: createSvelteMappedSourceRecord({
-                generatedRecord: dependency.record,
-                range: mapped.range,
-                sourceFilePath: filePath,
-                sourceText: options.sourceText,
-              }),
-            }
-          : mapped;
-      },
+      projectOccurrence,
     });
     if (runtime.kind === 'unsupported') return runtime;
     const merged = mergePreparedRuntimeFacts('svelte', runtime.facts);

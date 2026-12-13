@@ -2,6 +2,14 @@ import { z } from 'zod';
 import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { isDecodedRecord } from './record-table';
 
+export function isStringArray(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  for (const item of value) {
+    if (typeof item !== 'string') return false;
+  }
+  return true;
+}
+
 const fastParsers = new WeakMap<
   z.ZodType<unknown>,
   (value: unknown) => unknown
@@ -37,18 +45,8 @@ export function immutableNativeSchema<T>(
     return data;
   };
   const wrapped = z.transform((value, context): T => {
-    if (value !== null && typeof value === 'object' && results.has(value))
-      return value as T;
-    if (isDecodedRecord(value) && parsed.has(value)) return parsed.get(value)!;
-    if (fastParse !== undefined) {
-      const raw = fastParse(value);
-      if (raw !== undefined) {
-        const data = freezeOwnedNativeData(raw);
-        if (data !== null && typeof data === 'object') results.add(data);
-        if (isDecodedRecord(value)) parsed.set(value, data);
-        return data;
-      }
-    }
+    const fast = tryFast(value);
+    if (fast !== undefined) return fast;
     const result = schema.safeParse(value);
     if (!result.success) {
       context.issues.push(

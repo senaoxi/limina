@@ -1,5 +1,4 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { ImportRecord } from '#core/import-graph/context';
 import type { PackageOwner } from '#core/workspace/actions';
 import { normalizeSlashes, toRelativePath } from '#utils/path';
 import type { CheckCounter } from '../execution/stats';
@@ -9,24 +8,17 @@ import {
   compileOwnerGrants,
   isPlainConfigRecord,
 } from './import-authority-grant-parser';
-import type { CompiledImportAuthorityAllowRule } from './source-types';
-
-function getRawAllow(config: ResolvedLiminaConfig): unknown {
-  const source = config.source;
-  if (!source) {
-    return undefined;
-  }
-
-  const authority = source.importAuthority;
-  return authority ? authority.allow : undefined;
-}
+import type {
+  CompiledImportAuthorityAllowRule,
+  PackageImportValidationOptions,
+} from './source-types';
 
 function parseAllowRecord(options: {
   checks: CheckCounter;
   config: ResolvedLiminaConfig;
   findings: SourceFinding[];
 }): Record<string, unknown> | null {
-  const rawAllow = getRawAllow(options.config);
+  const rawAllow = options.config.source?.importAuthority?.allow;
   if (rawAllow === undefined) {
     return {};
   }
@@ -47,16 +39,6 @@ function parseAllowRecord(options: {
   return null;
 }
 
-function compileAllowEntry(options: {
-  checks: CheckCounter;
-  findings: SourceFinding[];
-  grants: unknown;
-  ownerIdentity: string;
-}): CompiledImportAuthorityAllowRule[] {
-  options.checks.add();
-  return compileOwnerGrants(options);
-}
-
 export function collectImportAuthorityAllowRules(options: {
   checks: CheckCounter;
   config: ResolvedLiminaConfig;
@@ -67,14 +49,15 @@ export function collectImportAuthorityAllowRules(options: {
     return [];
   }
 
-  return Object.entries(rawAllow).flatMap(([ownerIdentity, grants]) =>
-    compileAllowEntry({
+  return Object.entries(rawAllow).flatMap(([ownerIdentity, grants]) => {
+    options.checks.add();
+    return compileOwnerGrants({
       checks: options.checks,
       findings: options.findings,
       grants,
       ownerIdentity,
-    }),
-  );
+    });
+  });
 }
 
 export function getSourceOwnerIdentity(options: {
@@ -88,86 +71,23 @@ export function getSourceOwnerIdentity(options: {
   return options.owner.name ?? relativeDirectory;
 }
 
-function getImportAuthorityRuleContext(options: {
-  config: ResolvedLiminaConfig;
-  importRecord: ImportRecord;
-  owner: PackageOwner;
-}): {
-  configRootRelativeFilePath: string;
-  ownerIdentity: string;
-} {
-  return {
-    configRootRelativeFilePath: normalizeSlashes(
-      toRelativePath(options.config.rootDir, options.importRecord.filePath),
-    ),
-    ownerIdentity: getSourceOwnerIdentity(options),
-  };
-}
-
-function isMatchesRuleOwner(
-  rule: CompiledImportAuthorityAllowRule,
-  ownerIdentity: string,
-): boolean {
-  return rule.ownerIdentity === ownerIdentity;
-}
-
-function isMatchesRuleFile(
-  rule: CompiledImportAuthorityAllowRule,
-  filePath: string,
-): boolean {
-  return (
-    rule.appliesToAllGovernedOwnerSources ||
-    rule.includeMatchers.some((matches) => matches(filePath))
-  );
-}
-
-function isImportAuthorityRuleInScope(
-  rule: CompiledImportAuthorityAllowRule,
-  context: {
-    configRootRelativeFilePath: string;
-    ownerIdentity: string;
-  },
-): boolean {
-  return (
-    isMatchesRuleOwner(rule, context.ownerIdentity) &&
-    isMatchesRuleFile(rule, context.configRootRelativeFilePath)
-  );
-}
-
-function isMatchesPackage(
-  rule: CompiledImportAuthorityAllowRule,
+export function findMatchingWorkspaceRootDependencyGrant(
+  options: PackageImportValidationOptions,
   packageName: string,
-): boolean {
-  return rule.packageMatchers.some((matches) => matches(packageName));
-}
+): CompiledImportAuthorityAllowRule | undefined {
+  const { config, importAuthorityAllowRules, importRecord } = options;
+  if (importAuthorityAllowRules.length === 0) return undefined;
 
-function isMatchesGrant(options: {
-  context: ReturnType<typeof getImportAuthorityRuleContext>;
-  packageName: string;
-  rule: CompiledImportAuthorityAllowRule;
-}): boolean {
-  const conditions = [
-    isImportAuthorityRuleInScope(options.rule, options.context),
-    isMatchesPackage(options.rule, options.packageName),
-  ];
-
-  return conditions.every(Boolean);
-}
-
-export function findMatchingWorkspaceRootDependencyGrant(options: {
-  config: ResolvedLiminaConfig;
-  importAuthorityAllowRules: CompiledImportAuthorityAllowRule[];
-  importRecord: ImportRecord;
-  owner: PackageOwner;
-  packageName: string;
-}): CompiledImportAuthorityAllowRule | undefined {
-  if (options.importAuthorityAllowRules.length === 0) {
-    return undefined;
-  }
-
-  const context = getImportAuthorityRuleContext(options);
-  return options.importAuthorityAllowRules.find((rule) =>
-    isMatchesGrant({ context, packageName: options.packageName, rule }),
+  const file = normalizeSlashes(
+    toRelativePath(config.rootDir, importRecord.filePath),
+  );
+  const owner = getSourceOwnerIdentity(options);
+  return importAuthorityAllowRules.find(
+    (rule) =>
+      rule.ownerIdentity === owner &&
+      (rule.appliesToAllGovernedOwnerSources ||
+        rule.includeMatchers.some((matches) => matches(file))) &&
+      rule.packageMatchers.some((matches) => matches(packageName)),
   );
 }
 

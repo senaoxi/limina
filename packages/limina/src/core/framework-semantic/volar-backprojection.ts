@@ -1,20 +1,21 @@
+import { buildLineStarts, type ImportRecord } from '../import-analysis/records';
 import {
-  buildLineStarts,
-  createImportRecord,
-  type ImportRecord,
-} from '../import-analysis/records';
-import type { GeneratedSemanticDependency } from './generated-dependencies';
+  type CompilerCandidate,
+  projectCompilerCandidate,
+  type ProjectionFailure,
+  type ProjectionInput,
+} from './compiler-candidate';
+import {
+  createMappedSourceRecord,
+  type GeneratedSemanticDependency,
+  rangeIdentity,
+} from './generated-dependencies';
 
 export type StrictBackprojection =
   | { kind: 'mapped'; sourceRecord: ImportRecord }
   | { kind: 'source-map-ambiguity' }
   | { kind: 'source-map-mismatch'; reason: string }
   | { kind: 'unmapped' };
-
-interface SourceRange {
-  end: number;
-  start: number;
-}
 
 interface StrictSourceMapper {
   toSourceRange(
@@ -24,107 +25,25 @@ interface StrictSourceMapper {
   ): Iterable<readonly [number, number, unknown, unknown]>;
 }
 
-function rangeIdentity(range: SourceRange): string {
-  return JSON.stringify([range.start, range.end]);
+function collectRanges(mapper: StrictSourceMapper, from: number, to: number) {
+  const byIdentity = new Map<string, { start: number; end: number }>();
+  for (const [start, end] of mapper.toSourceRange(from, to, false))
+    byIdentity.set(rangeIdentity(start, end), { start, end });
+  return byIdentity;
 }
 
-function collectRanges(options: {
-  end: number;
-  mapper: StrictSourceMapper;
-  start: number;
-}): SourceRange[] {
-  const byIdentity = new Map<string, SourceRange>();
-  for (const [start, end] of options.mapper.toSourceRange(
-    options.start,
-    options.end,
-    false,
-  )) {
-    const range = { end, start };
-    byIdentity.set(rangeIdentity(range), range);
-  }
-  return byIdentity.values().toArray();
-}
-
-function selectOrderedRanges(options: {
-  dependency: GeneratedSemanticDependency;
-  mapper: StrictSourceMapper;
-}): SourceRange[] {
-  const record = options.dependency.record;
-  const full = collectRanges({
-    end: record.locator.sourceEnd,
-    mapper: options.mapper,
-    start: record.locator.sourceStart,
-  });
-  if (full.length > 0) return full;
-  return collectRanges({
-    end: record.locator.sourceEnd - 1,
-    mapper: options.mapper,
-    start: record.locator.sourceStart + 1,
-  });
-}
-
-function validateIntegerRange(range: SourceRange): string | null {
-  return [range.start, range.end].every(Number.isInteger)
-    ? null
-    : 'Strict source-map projection returned non-integer source offsets.';
-}
-
-function validateOrderedRange(range: SourceRange): string | null {
-  return [range.start >= 0, range.end > range.start].every(Boolean)
-    ? null
-    : 'Strict source-map projection returned an unordered source range.';
-}
-
-function validateContainedRange(
-  range: SourceRange,
+function validateRange(
+  start: number,
+  end: number,
   sourceText: string,
 ): string | null {
-  return range.end > sourceText.length
+  if (![start, end].every(Number.isInteger))
+    return 'Strict source-map projection returned non-integer source offsets.';
+  if (start < 0 || end <= start)
+    return 'Strict source-map projection returned an unordered source range.';
+  return end > sourceText.length
     ? 'Strict source-map projection escaped the current source snapshot.'
     : null;
-}
-
-function validateRange(range: SourceRange, sourceText: string): string | null {
-  return (
-    [
-      validateIntegerRange(range),
-      validateOrderedRange(range),
-      validateContainedRange(range, sourceText),
-    ].find((reason) => reason !== null) ?? null
-  );
-}
-
-function createSourceRecord(options: {
-  dependency: GeneratedSemanticDependency;
-  filePath: string;
-  range: SourceRange;
-  sourceText: string;
-}): ImportRecord {
-  const collected = createImportRecord({
-    end: options.range.end,
-    filePath: options.filePath,
-    kind: options.dependency.record.kind,
-    lineOffset: 0,
-    lineStarts: buildLineStarts(options.sourceText),
-    pos: options.range.start,
-    sourceOffset: 0,
-    specifier: options.dependency.record.specifier,
-  });
-  return {
-    domain: collected.domain,
-    filePath: collected.filePath,
-    kind: collected.kind,
-    line: collected.line,
-    locator: collected.locator,
-    specifier: collected.specifier,
-  };
-}
-
-function classifyRanges(
-  ranges: readonly SourceRange[],
-): SourceRange | StrictBackprojection {
-  if (ranges.length === 0) return { kind: 'unmapped' };
-  return ranges.length > 1 ? { kind: 'source-map-ambiguity' } : ranges[0]!;
 }
 
 export function strictBackprojectVolarDependency(options: {
@@ -132,19 +51,58 @@ export function strictBackprojectVolarDependency(options: {
   mapper: StrictSourceMapper;
   sourceFilePath: string;
   sourceText: string;
+  getLineStarts?: () => readonly number[];
 }): StrictBackprojection {
-  const selected = classifyRanges(selectOrderedRanges(options));
-  if ('kind' in selected) return selected;
-  const range = selected;
-  const reason = validateRange(range, options.sourceText);
+  const { dependency, mapper, sourceFilePath, sourceText } = options;
+  const { sourceStart, sourceEnd } = dependency.record.locator;
+  let ranges = collectRanges(mapper, sourceStart, sourceEnd);
+  if (ranges.size === 0)
+    ranges = collectRanges(mapper, sourceStart + 1, sourceEnd - 1);
+  if (ranges.size === 0) return { kind: 'unmapped' };
+  if (ranges.size > 1) return { kind: 'source-map-ambiguity' };
+  const range = ranges.values().next().value!;
+  const reason = validateRange(range.start, range.end, sourceText);
   if (reason !== null) return { kind: 'source-map-mismatch', reason };
   return {
     kind: 'mapped',
-    sourceRecord: createSourceRecord({
-      dependency: options.dependency,
-      filePath: options.sourceFilePath,
+    sourceRecord: createMappedSourceRecord(
+      dependency.record,
       range,
-      sourceText: options.sourceText,
-    }),
+      sourceFilePath,
+      options.getLineStarts?.() ?? buildLineStarts(sourceText),
+    ),
   };
+}
+
+export function collectVolarCandidates(
+  input: ProjectionInput & {
+    framework: 'vue' | 'astro';
+    dependencies: readonly GeneratedSemanticDependency[];
+    mapper: StrictSourceMapper;
+    sourceText: string;
+  },
+): ProjectionFailure | { candidates: CompilerCandidate[]; kind: 'supported' } {
+  const { dependencies, framework, mapper, sourceText, filePath } = input;
+  const candidates: CompilerCandidate[] = [];
+  let lineStarts: number[] | undefined;
+  const getLineStarts = () => (lineStarts ??= buildLineStarts(sourceText));
+  for (const dependency of dependencies) {
+    const projection =
+      framework === 'vue' &&
+      dependency.literal !== null &&
+      dependency.literal.pos < 0
+        ? ({ kind: 'unmapped' } as const)
+        : strictBackprojectVolarDependency({
+            dependency,
+            mapper,
+            sourceText,
+            sourceFilePath: filePath,
+            getLineStarts,
+          });
+    const candidate = projectCompilerCandidate(input, dependency, projection);
+    if (candidate === null) continue;
+    if ('kind' in candidate) return candidate;
+    candidates.push(candidate);
+  }
+  return { candidates, kind: 'supported' };
 }

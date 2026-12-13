@@ -15,21 +15,36 @@ interface SourceConfigTextScope {
     ReadonlyMap<string, string>,
     { id: string; observed: Map<string, string | undefined> }
   >;
-  raw: Map<
-    string,
-    { text: string | undefined; result: ReturnType<typeof ts.readConfigFile> }
-  >;
 }
 
-const scopes = new AsyncLocalStorage<SourceConfigTextScope>();
+interface SourceConfigScope {
+  raw: Map<string, { text: string; config: unknown }>;
+  snapshot?: SourceConfigTextScope;
+}
+
+const scopes = new AsyncLocalStorage<SourceConfigScope>();
+
+export async function withRawSourceConfigCache<T>(
+  operation: () => Promise<T>,
+): Promise<T> {
+  const raw: SourceConfigScope['raw'] = new Map();
+  try {
+    return await scopes.run({ raw }, operation);
+  } finally {
+    raw.clear();
+  }
+}
 
 export function withSourceConfigTextScope<T>(operation: () => T): T {
-  return scopes.getStore() === undefined
-    ? scopes.run(
-        { disk: new Map(), overlays: new WeakMap(), raw: new Map() },
-        operation,
-      )
-    : operation();
+  const scope = scopes.getStore();
+  if (scope?.snapshot !== undefined) return operation();
+  return scopes.run(
+    {
+      raw: scope?.raw ?? new Map(),
+      snapshot: { disk: new Map(), overlays: new WeakMap() },
+    },
+    operation,
+  );
 }
 
 export function withoutSourceConfigTextScope<T>(operation: () => T): T {
@@ -68,7 +83,7 @@ export function readSourceConfigText(
   readFile: typeof ts.sys.readFile = ts.sys.readFile,
 ): string | undefined {
   const file = normalizeAbsolutePath(fileName);
-  const scope = scopes.getStore();
+  const scope = scopes.getStore()?.snapshot;
   const overlay =
     virtualFiles === undefined || scope === undefined
       ? virtualFiles?.get(file)
@@ -97,16 +112,19 @@ export function readRawSourceConfig(
   // Snapshot acquisition can reject drift. Do it outside TypeScript's read
   // callback so that the invocation can distinguish drift from JSONC errors.
   const text = readSourceConfigText(configPath, virtualFiles);
-  const raw = scopes.getStore()?.raw;
+  const scope = scopes.getStore();
   const parse = () => ts.readConfigFile(configPath, () => text);
-  if (raw === undefined) return parse();
-  let cached = raw.get(configPath);
+  if (scope === undefined || text === undefined) return parse();
+  // TypeScript assigns even escaped "__proto__" keys. Outside a snapshot,
+  // preserve inherited values that structuredClone would discard.
+  if (scope.snapshot === undefined && /__proto__|\\/u.test(text))
+    return parse();
+  let cached = scope.raw.get(configPath);
   if (cached === undefined || cached.text !== text) {
-    cached = { text, result: parse() };
-    raw.set(configPath, cached);
+    const result = parse();
+    if (result.error !== undefined) return result;
+    cached = { text, config: result.config };
+    scope.raw.set(configPath, cached);
   }
-  const { result } = cached;
-  return result.error === undefined
-    ? { config: structuredClone(result.config) }
-    : result;
+  return { config: structuredClone(cached.config) };
 }

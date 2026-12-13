@@ -95,6 +95,10 @@ export class VueInputTrace extends QueryTrace {
     const normalized = normalizeAbsolutePath(file);
     this.declarationCoverage[normalized] = decision;
     this.add(normalized, 'binding');
+    // An external declaration can change without moving. Keep the direct
+    // target's timestamp even when the graph skips its script and imports.
+    if (!decision.allowed && decision.state === 'uncovered')
+      this.add(normalized, 'affecting-mtime');
   }
 
   protected override record(dependency: InputDependency): void {

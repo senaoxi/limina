@@ -76,10 +76,3 @@ export type RootCauseTuple = readonly [
   domain: string,
   detector: string,
 ];
-
-export interface MutableHumanPrimaryBlocker {
-  files: Set<string>;
-  issues: LiminaCheckIssue[];
-  key: string;
-  packageCounts: Map<string, number>;
-}

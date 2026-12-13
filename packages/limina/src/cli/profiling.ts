@@ -5,6 +5,7 @@ import {
   AnalysisObserver,
   type AnalysisProfile,
   currentProfile,
+  observeAsyncWork,
   runWithProfile,
 } from '../application/analysis/observability';
 import {
@@ -335,19 +336,9 @@ export function bindCliProfileRoot(rootDirectory: string): void {
   }
 }
 
-export async function observeCliPhase<T>(
+export function observeCliPhase<T>(
   operation: string,
   execute: () => Promise<T>,
 ): Promise<T> {
-  const observer = currentProfile();
-  if (observer === undefined) return execute();
-  const work = observer.start(operation);
-  try {
-    const result = await observer.inWork(work, execute);
-    observer.finish(work);
-    return result;
-  } catch (error) {
-    observer.fail(work, error);
-    throw error;
-  }
+  return observeAsyncWork(currentProfile(), operation, execute);
 }

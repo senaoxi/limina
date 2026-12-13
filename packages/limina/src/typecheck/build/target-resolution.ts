@@ -273,7 +273,6 @@ export async function resolveBuildTarget(
 export {
   collectManagedDeclarationBuildTargets,
   createRawBuildChecker,
-  getBuildTargetDescriptorKey,
   getOutputDeclarationCopyContexts,
 } from './target-descriptors';
 export type {

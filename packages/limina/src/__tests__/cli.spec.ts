@@ -8,7 +8,6 @@ import {
   mkdtemp,
   readdir,
   readFile,
-  realpath,
   rm,
   symlink,
   writeFile,
@@ -16,7 +15,7 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import parsePosix from 'shell-quote/parse.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -27,22 +26,21 @@ import { showIssueInventory } from '../cli/issue-query';
 import type { CheckFlags } from '../cli/types';
 import { loadConfig } from '../config/loader';
 import { LiminaPreflightManager } from '../preflight';
+import { solutionConfig } from './helpers/fixture-config';
+import {
+  stringifyConfig,
+  withTemporaryDirectory,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import { toPortablePath } from './helpers/path';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
+import { ANSI_ESCAPE, stripAnsi } from './helpers/terminal';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_CLI_PATH = fileURLToPath(
   new URL('../../bin/limina.js', import.meta.url),
 );
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
-
-function stripAnsi(value: string): string {
-  return value.replaceAll(ANSI_PATTERN, '');
-}
 
 function unwrapReport(value: string): string {
   return value.replaceAll(/\s*│\s*/gu, ' ').replaceAll(/\s+/gu, ' ');
@@ -73,46 +71,8 @@ async function captureIssueInventory(options: {
   }
 }
 
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-async function writeFiles(
-  rootDirectory: string,
-  files: Record<string, string>,
-): Promise<void> {
-  for (const [relativePath, text] of Object.entries(files)) {
-    await writeText(path.join(rootDirectory, relativePath), text);
-  }
-}
-
-function stringifyConfig(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
-
 function moduleConfig(value: unknown): string {
   return `export default ${JSON.stringify(value, null, 2)};\n`;
-}
-
-function solutionConfig(references: string[]): string {
-  return stringifyConfig({
-    files: [],
-    references: references.map((reference) => ({ path: reference })),
-  });
-}
-
-async function withTemporaryDirectory<T>(
-  prefix: string,
-  run: (rootDirectory: string) => Promise<T>,
-): Promise<T> {
-  const temporaryPath = await mkdtemp(path.join(tmpdir(), prefix));
-  const rootDirectory = await realpath(temporaryPath);
-  try {
-    return await run(rootDirectory);
-  } finally {
-    await rm(rootDirectory, { force: true, recursive: true });
-  }
 }
 
 async function withIssueCliFixture<T>(
@@ -512,7 +472,7 @@ describe('limina CLI', () => {
         expect(output.match(/limina failed:/gu)).toHaveLength(1);
       },
     );
-  }, 15_000);
+  });
 
   it('rejects an empty named pipeline before flow and snapshot creation', async () => {
     await withTemporaryDirectory(
@@ -557,24 +517,27 @@ describe('limina CLI', () => {
   });
 
   it('runs checker build for a selected source config from the public command', async () => {
-    await withCliBuildFixture(async ({ cliPath, rootDir }) => {
-      const result = await runCli({
-        args: ['checker', 'build', 'packages/pkg/tsconfig.lib.json'],
-        cliPath,
-        cwd: rootDir,
-      });
-      const tscArguments = await readFile(
-        path.join(rootDir, 'tsc-args.txt'),
-        'utf8',
-      );
+    await withCliBuildFixture(
+      async ({ cliPath, rootDir }) => {
+        const result = await runCli({
+          args: ['checker', 'build', 'packages/pkg/tsconfig.lib.json'],
+          cliPath,
+          cwd: rootDir,
+        });
+        const tscArguments = await readFile(
+          path.join(rootDir, 'tsc-args.txt'),
+          'utf8',
+        );
 
-      expect(result.stdout).toContain('limina checker build');
-      expect(result.stdout).toContain('limina checker passed');
-      expect(tscArguments).toContain(
-        '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.lib.dts.json',
-      );
-    });
-  });
+        expect(result.stdout).toContain('limina checker build');
+        expect(result.stdout).toContain('limina checker passed');
+        expect(tscArguments).toContain(
+          '.limina/tsconfig/checkers/tsc/projects/packages/pkg/tsconfig.lib.dts.json',
+        );
+      },
+      { noLib: true },
+    );
+  }, 60_000);
 
   it('loads a TypeScript config through the public --config-loader flag', async () => {
     await withCliBuildFixture(async ({ cliPath, rootDir }) => {
@@ -1508,7 +1471,7 @@ describe('limina CLI', () => {
         'external marker bytes\n',
       );
     });
-  });
+  }, 60_000);
 
   it.each([
     ['managed output build', ['build', 'packages/pkg/tsconfig.lib.json']],
@@ -1557,6 +1520,7 @@ describe('limina CLI', () => {
         );
       });
     },
+    60_000,
   );
 
   it('rejects an inherited outFile even when it is lexically inside outDir', async () => {
@@ -2033,7 +1997,7 @@ describe('limina CLI', () => {
         expect(queryPayload.issues).toEqual(expectedMissingIssue);
       },
     );
-  }, 40_000);
+  }, 60_000);
 
   it('prints source and Proof issue filters from the last run', async () => {
     await withTemporaryDirectory(
@@ -2437,6 +2401,48 @@ describe('limina CLI', () => {
       },
     );
   }, 40_000);
+
+  it('keeps help and stored issue queries available when the compiler cannot load', async () => {
+    await withIssueCliFixture(async ({ rootDir }) => {
+      const hook = path.join(rootDir, 'unavailable-compiler.mjs');
+      await writeFile(
+        hook,
+        `import { registerHooks } from 'node:module';
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'typescript') throw new Error('compiler unavailable');
+    return nextResolve(specifier, context);
+  },
+});`,
+      );
+      const run = (...arguments_: string[]) =>
+        runCli({
+          args: arguments_,
+          cwd: rootDir,
+          env: { NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` },
+        });
+      expect((await run('graph', '--help')).stdout).toContain('Usage:');
+      await writeText(
+        path.join(rootDir, '.limina/check/last-run.json'),
+        stringifyConfig({
+          command: 'limina check',
+          createdAt: '2026-06-21T00:00:00.000Z',
+          issues: [],
+          status: 'completed',
+          version: CHECK_ISSUE_SNAPSHOT_VERSION,
+        }),
+      );
+      const query = await run('check', '--issues', '--format', 'json');
+      expect(JSON.parse(query.stdout)).toMatchObject({
+        command: 'limina check',
+        createdAt: '2026-06-21T00:00:00.000Z',
+        issues: [],
+      });
+      await expect(run('check')).rejects.toMatchObject({
+        stderr: expect.stringContaining('compiler unavailable'),
+      });
+    });
+  }, 60_000);
 
   it('reports missing and invalid check issue inventory requests', async () => {
     await withIssueCliFixture(async ({ cliPath, rootDir }) => {

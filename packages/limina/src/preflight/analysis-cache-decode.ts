@@ -1,6 +1,9 @@
 import { performance } from 'node:perf_hooks';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
-import { currentProfile } from '../application/analysis/observability';
+import {
+  currentProfile,
+  observeWork,
+} from '../application/analysis/observability';
 import type {
   AnalysisSnapshot,
   CaptureStoredStartup,
@@ -180,7 +183,9 @@ export class AnalysisSnapshotDecoder {
       { stage: 'admission', outcome: 'admitted', basis },
       profile.path(this.#options.configPath),
     );
-    const snapshot = this.#restore(value);
+    const snapshot = observeWork(profile, 'snapshot.restore', () =>
+      this.#restore(value),
+    );
     if (snapshot === undefined)
       this.decision = profile?.decision(
         'analysis-snapshot',

@@ -28,33 +28,15 @@ const close = (actual: number | null, expected: number) =>
     `${actual} differs from ${expected}`,
   );
 test('API estimates charge cache reads once and apply the published full-request context boundary', () => {
-  close(
-    estimateRequestUsd({
-      ...request,
-      input: 100_000,
-      cachedInput: 80_000,
-      output: 10_000,
-    }),
-    0.074,
-  );
-  close(
-    estimateRequestUsd({
-      ...request,
-      input: 272_000,
-      cachedInput: 200_000,
-      output: 1000,
-    }),
-    0.087,
-  );
-  close(
-    estimateRequestUsd({
-      ...request,
-      input: 272_001,
-      cachedInput: 200_000,
-      output: 1000,
-    }),
-    0.171502,
-  );
+  for (const [input, cachedInput, output, expected] of [
+    [100_000, 80_000, 10_000, 0.074],
+    [272_000, 200_000, 1000, 0.087],
+    [272_001, 200_000, 1000, 0.171502],
+  ] as const)
+    close(
+      estimateRequestUsd({ ...request, input, cachedInput, output }),
+      expected,
+    );
   for (const change of [
     { model: 'unknown-model' },
     { model: 'toString' },
@@ -76,16 +58,8 @@ test('Sol uses its own reviewed standard rates and preserves the frozen Terra-on
     [272_001, 200_000, 1000, 0.343004],
     [100_000, 100_000, 0, 0.01],
     [0, 0, 0, 0],
-  ])
-    close(
-      estimateRequestUsd({
-        ...sol,
-        input: input!,
-        cachedInput: cachedInput!,
-        output: output!,
-      }),
-      expected!,
-    );
+  ] as const)
+    close(estimateRequestUsd({ ...sol, input, cachedInput, output }), expected);
   for (const change of [
     { tier: 'priority' },
     { cacheWrite: 1 },

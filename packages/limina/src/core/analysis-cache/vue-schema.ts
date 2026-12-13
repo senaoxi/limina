@@ -17,7 +17,11 @@ import {
   isValidOccurrence,
   isValidResolutionOrigin,
 } from './stored-records-validation';
-import type { VueQueryKind, VueQueryResults } from './vue-contracts';
+import {
+  VUE_QUERY_KINDS,
+  type VueQueryKind,
+  type VueQueryResults,
+} from './vue-contracts';
 import { VUE_ANALYSIS_ADAPTER } from './vue-identity';
 import { vueModuleResultSchema } from './vue-module-result';
 const redirectSchema = z.object({
@@ -588,19 +592,7 @@ export function hasValidVueQuery(
 }
 
 const querySchema = z.object({
-  kind: z.enum([
-    'request-inventory',
-    'compiler-source',
-    'preparation',
-    'runtime-preparation',
-    'runtime-source-syntax',
-    'runtime-resolution',
-    'resolution',
-    'evidence',
-    'dependency-observation',
-    'support-inputs',
-    'type-environment-entries',
-  ]),
+  kind: z.enum(VUE_QUERY_KINDS),
   data: z.unknown(),
 });
 const moduleResolutionSchema = z.object({

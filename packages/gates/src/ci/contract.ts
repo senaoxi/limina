@@ -103,7 +103,8 @@ export function tuples(rollingNode: string): Tuple[] {
     make('linux', '24.15.0'),
     make('linux', '26.0.0'),
     make('linux', rollingNode),
-    make('darwin', fixedNode),
+    // Keep Node 22 builds and consumers on the same Intel runner architecture.
+    { ...make('darwin', fixedNode), os: 'macos-15-intel' },
     make('win32', fixedNode),
     make('darwin', '24.15.0'),
     make('win32', '24.15.0'),

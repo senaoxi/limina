@@ -1,13 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
-import {
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,6 +8,7 @@ import {
   createWorkspaceSourceBoundary,
 } from '../core/typescript-semantic';
 import type { TypeScriptSemanticContext } from '../core/typescript-semantic/contracts';
+import { createTemporaryDirectory } from './helpers/fixture-files';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -52,10 +45,7 @@ function externalPackageFiles(): FixtureFiles {
 }
 
 async function createFixture(files: FixtureFiles) {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-ts-semantic-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory('limina-ts-semantic-');
   temporaryRoots.push(rootDirectory);
   for (const [relativePath, content] of Object.entries(files)) {
     const filePath = path.join(rootDirectory, relativePath);

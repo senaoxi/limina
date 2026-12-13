@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { runCampaignSchedule } from '../controller/campaign.ts';
 import { bindRunBudget } from '../controller/run-budget.ts';
+import {
+  activation,
+  campaignEvidence,
+  evidenceKinds,
+} from './attempt.test-helper.ts';
 import { appendAttribution } from './attribution.ts';
 import { BudgetManager, type UsageRecord } from './budget.ts';
 import { buildCampaignReport } from './campaign-report.ts';
@@ -15,6 +18,7 @@ import {
   campaignSchedule,
   createCampaign,
 } from './campaign.ts';
+import { canonicalTestDirectory } from './directory.test-helper.ts';
 import {
   createExperiment,
   freezeTaskIdentity,
@@ -229,9 +233,7 @@ test('campaign balances model position and arm order while isolating model ident
 });
 
 test('actual stores and one ledger resume a campaign without replacing Agent failures', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-campaign-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-campaign-');
   const { campaign: c, tasks, fixed } = campaignFixture();
   const budgetFile = path.join(root, 'budget.jsonl');
   writeFileSync(budgetFile, '');
@@ -283,25 +285,9 @@ test('actual stores and one ledger resume a campaign without replacing Agent fai
     const isFailed =
       next.slot.taskId === 'C01' && next.slot.condition === 'skill';
     const evidence: EvidenceReference[] = [];
-    for (const kind of [
-      'fixture',
-      'start',
-      'final',
-      'trace',
-      'assertions',
-    ] as const) {
+    for (const kind of evidenceKinds) {
       const relative = `${runId}-${kind}.json`;
-      const text = JSON.stringify(
-        kind === 'trace'
-          ? {
-              evidence: {
-                status: 'complete',
-                modelProfileId: profile.id,
-                observedModelIds: [profile.canonicalModelId],
-              },
-            }
-          : { syntheticOfflineEvidence: true },
-      );
+      const text = campaignEvidence(kind, profile);
       writeFileSync(path.join(store.directory, relative), text);
       evidence.push({ kind, path: relative, sha256: sha256(text) });
     }
@@ -328,11 +314,7 @@ test('actual stores and one ledger resume a campaign without replacing Agent fai
       },
       usage,
       time: { agentMs: 1, endToEndMs: 2 },
-      activation: {
-        installed: next.slot.condition === 'base' ? 'no' : 'yes',
-        discovered: 'unknown',
-        used: 'unknown',
-      },
+      activation: activation(next.slot.condition === 'base' ? 'no' : 'yes'),
       evidence,
     });
   };
@@ -397,9 +379,7 @@ test('actual stores and one ledger resume a campaign without replacing Agent fai
 });
 
 test('missing model and unresolved slots retain the assigned denominator and no cross-model rank', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-missing-model-'));
-  const root = await realpath(temporary);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await canonicalTestDirectory(t, 'eval-missing-model-');
   const { campaign: c, fixed } = campaignFixture();
   const store = new RunStore(
     path.join(root, 'run'),

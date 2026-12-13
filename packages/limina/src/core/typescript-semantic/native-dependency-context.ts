@@ -149,9 +149,12 @@ export class NativeDependencyContext
     return undefined;
   }
 
-  getNativeFileRequests(file: string): readonly NativeFileRequest[] {
+  getNativeFileRequests(
+    file: string,
+    access?: 'borrow-owned',
+  ): readonly NativeFileRequest[] {
     return (this.#records.get(normalizeAbsolutePath(file)) ?? []).map(
-      (record) => nativeFileRequest(record, this.#fact(record)),
+      (record) => nativeFileRequest(record, this.#fact(record), access),
     );
   }
 

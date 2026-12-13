@@ -1,8 +1,4 @@
-import type {
-  BuildCheckerName,
-  CheckerName,
-  CheckerPreset,
-} from '#config/runner';
+import type { BuildCheckerName, CheckerPreset } from '#config/runner';
 import {
   createTscCommandTarget,
   createTsgoCommandTarget,
@@ -19,11 +15,7 @@ import {
   parseVueProjectConfig,
   resolveVueProjectExtensionsForChecker,
 } from './project-vue';
-import type {
-  CheckerAdapter,
-  CheckerBuildEngine,
-  CheckerCapabilityFamily,
-} from './types';
+import type { CheckerAdapter, CheckerBuildEngine } from './types';
 import { resolveTypeScriptModuleName } from './typescript-resolution';
 
 function getTypeScriptCommandTarget(
@@ -152,16 +144,6 @@ const checkerBuildEngines = {
   'vue-tsc': 'vue-tsc',
 } satisfies Record<BuildCheckerName, CheckerBuildEngine>;
 
-// Capability families select analysis behavior, not cross-version execution
-// equivalence. tsgo executes independently of the host TypeScript authority.
-const checkerCapabilityFamilies = {
-  astro: 'unknown',
-  'svelte-check': 'svelte',
-  tsc: 'typescript-native',
-  tsgo: 'typescript-native',
-  'vue-tsc': 'vue',
-} satisfies Record<CheckerName, CheckerCapabilityFamily>;
-
 function getKnownBuildEngine(
   preset: CheckerPreset,
 ): CheckerBuildEngine | undefined {
@@ -173,21 +155,6 @@ export function getCheckerBuildEngine(
 ): CheckerBuildEngine {
   const engine = getKnownBuildEngine(preset);
   return engine === undefined ? 'unknown' : engine;
-}
-
-function getKnownCapabilityFamily(
-  preset: CheckerPreset,
-): CheckerCapabilityFamily | undefined {
-  return Object.hasOwn(checkerCapabilityFamilies, preset)
-    ? checkerCapabilityFamilies[preset as CheckerName]
-    : undefined;
-}
-
-export function getCheckerCapabilityFamily(
-  preset: CheckerPreset,
-): CheckerCapabilityFamily {
-  const family = getKnownCapabilityFamily(preset);
-  return family === undefined ? 'unknown' : family;
 }
 
 export function isBuildCapablePreset(preset: CheckerPreset): boolean {

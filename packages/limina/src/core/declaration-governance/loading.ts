@@ -6,6 +6,7 @@ import {
 } from '../../domain/analysis/native-coverage';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { observeNativeFileIdentity } from '../typescript-semantic/native-file-identity';
+import { inDeclarationRegion } from './regions';
 
 export interface DeclarationLoadingDecision {
   readonly allowed: boolean;
@@ -29,7 +30,10 @@ export function evaluateDeclarationLoading(
   });
   return {
     allowed:
-      responsibility?.kind === 'consumer' || responsibility?.kind === 'local',
+      responsibility.kind === 'local' ||
+      (responsibility.kind === 'consumer' &&
+        (plan.purpose !== 'graph' ||
+          inDeclarationRegion(plan.coverage, file) !== false)),
     state: coverage.state,
     completeness: coverage.completeness,
     members: coverage.members.map((member) => member.configId),

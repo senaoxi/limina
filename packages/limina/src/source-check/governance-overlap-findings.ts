@@ -16,7 +16,10 @@ import type {
   GovernanceUnitsByFile,
 } from './tsconfig-governance-types';
 import { addNearestTsconfigOwnershipProblem } from './tsconfig-ownership-finding';
-import { resolveTsconfigOwnership } from './tsconfig-ownership-resolution';
+import {
+  createTsconfigOwnershipResolver,
+  type TsconfigOwnershipResolver,
+} from './tsconfig-ownership-resolution';
 
 function createProjectFileSetReader(options: {
   cache: Map<string, Set<string>>;
@@ -64,18 +67,14 @@ function addOwnershipResolutionFinding(options: {
   config: ResolvedLiminaConfig;
   fileName: string;
   findings: SourceFinding[];
-  getProjectFileSet: (configPath: string) => Set<string>;
+  resolveOwnership: TsconfigOwnershipResolver;
   units: Map<string, GovernanceUnit>;
-  workspaceLookup: WorkspaceLookupIndex;
 }): void {
   const ownerRootDirectory = options.units.values().toArray()[0]!.owner
     .directory;
-  const resolution = resolveTsconfigOwnership({
-    config: options.config,
+  const resolution = options.resolveOwnership({
     fileName: options.fileName,
-    getProjectFileSet: options.getProjectFileSet,
     ownerRootDir: ownerRootDirectory,
-    workspaceLookup: options.workspaceLookup,
   });
   if (resolution.status === 'matched') {
     return;
@@ -211,9 +210,8 @@ function addFileGovernanceFindings(options: {
   config: ResolvedLiminaConfig;
   fileName: string;
   findings: SourceFinding[];
-  getProjectFileSet: (configPath: string) => Set<string>;
+  resolveOwnership: TsconfigOwnershipResolver;
   units: Map<string, GovernanceUnit>;
-  workspaceLookup: WorkspaceLookupIndex;
 }): void {
   options.checks.add();
   addOwnershipResolutionFinding(options);
@@ -237,6 +235,11 @@ export function addGovernanceOverlapFindings(options: {
     context: options.context,
     projectConfigCache: options.projectConfigCache,
   });
+  const resolveOwnership = createTsconfigOwnershipResolver({
+    config: options.config,
+    getProjectFileSet,
+    workspaceLookup: options.workspaceLookup,
+  });
   const entries = [...options.governanceUnitsByFile].sort(([left], [right]) =>
     compareCodeUnits(
       toRelativePath(options.config.rootDir, left),
@@ -250,9 +253,8 @@ export function addGovernanceOverlapFindings(options: {
       config: options.config,
       fileName,
       findings: options.findings,
-      getProjectFileSet,
+      resolveOwnership,
       units,
-      workspaceLookup: options.workspaceLookup,
     });
   }
 }

@@ -1,8 +1,11 @@
 import { configResolved } from '#utils/workflow-notifications';
 import { resolveGovernanceRoot } from '#utils/workspace-root';
-import { randomUUID } from 'node:crypto';
 import path from 'pathe';
-import { bindConfigInputs, observeConfigLoad } from './input-observation';
+import {
+  bindConfigInputs,
+  nextConfigLoadId,
+  observeConfigLoad,
+} from './input-observation';
 import { captureInvocationData } from './invocation-data';
 import { configLoaderIdentity } from './loader-identity';
 import { loadConfigModule, resolveConfigLoader } from './loader-import';
@@ -47,7 +50,7 @@ export async function loadConfig(
   observeRoot?.(governanceRoot.rootDir);
   const loader = resolveConfigLoader(options.configLoader);
   const loaderIdentity = configLoaderIdentity(loader);
-  const namespace = loader === 'tsx' ? randomUUID() : undefined;
+  const namespace = loader === 'tsx' ? nextConfigLoadId() : undefined;
   const loaded = await observeConfigLoad(
     location.configPath,
     async (entryURL) =>

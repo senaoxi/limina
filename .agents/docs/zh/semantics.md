@@ -12,7 +12,7 @@
 
 普通叶子配置本身及其每个直接 root 都按 TypeScript 使用的路径和物理路径校验最近清单。即使当前 root 集为空，配置也须有唯一绑定。指向整个包的目录链接可以满足这一条件。若链接只暴露另一包的源码子目录，编译器可能采用链接所在包的模块格式或 `#imports`，图准备会拒绝这种归属。
 
-**当前实现：**[Native Evidence v5](../../../packages/limina/src/domain/analysis/native-evidence.ts) 已接入 Native provider 和 schema 21；领域合同本身不携带 Program、AST、Host 或执行权限，也没有新增用户 API。它保留请求、原始解析、Coverage、停止原因、项目关系、编译义务、完整性与执行失败。[发布](../../../packages/limina/src/domain/analysis/native-evidence-freeze.ts)复制并冻结 JSON 数据，拒绝编译器句柄、可变集合、accessor 和循环。生产切换验收与版本兼容性仍须通过各自门禁，接入代码本身不证明验收通过。
+**当前实现：**[Native Evidence v5](../../../packages/limina/src/domain/analysis/native-evidence.ts) 已接入 Native provider 和[原生持久化分析缓存](./lifecycle.md#原生持久化分析缓存)；领域合同本身不携带 Program、AST、Host 或执行权限，也没有新增用户 API。它保留请求、原始解析、Coverage、停止原因、项目关系、编译义务、完整性与执行失败。[发布](../../../packages/limina/src/domain/analysis/native-evidence-freeze.ts)复制并冻结 JSON 数据，拒绝编译器句柄、可变集合、accessor 和循环。生产切换验收与版本兼容性仍须通过各自门禁，接入代码本身不证明验收通过。
 
 **Coverage 证明：**[索引合同](../../../packages/limina/src/domain/analysis/native-coverage.ts)先从已激活入口和 solution traversal 建立全集，再判断解析成功。成员查询只针对当前 Checker 的实际目标（`resolvedFileName`），使用该 Compiler 的 `toPath`、Host 当前目录与 canonical-name 策略；实际解析输入必须具有相同 key。物理身份和输入版本只校验已有的键关联，物理别名与 Resolver `originalPath` 都不能增加成员。发现闭合且当前枚举有效时才能证明零/唯一成员。同键绑定冲突即使遇到 local root 也为 unavailable；无关的未闭合发现仍保留独立 root 责任。多个已确认成员保留 ambiguity，但不完整证据不能授权委托。完整零成员是 uncovered，继续走 consumer 政策，不选择别名 Owner。
 
@@ -32,7 +32,9 @@
 
 **阶段资格：**[上下文合同](../../../packages/limina/src/domain/analysis/native-context.ts)将观察绑定到 TypeScript 实现、host、roots、选项、引用、输入、epoch 和 collection。评估编译义务需要来自对应上下文的证据。物理候选、Program 成员和依赖事实均不参与选择语义权威。
 
-**物理边界：**Bounded Host 接纳真实实现 roots，以及具有当前源配置成员资格的声明 roots。共享声明仍分别作为各项目的独立输入。外部受管声明在创建 SourceFile 前物理截断，保留进入声明的请求与解析结果。生成上下文显式携带源配置身份。候选验证为已选择声明授予独立的 bounded 加载资格，其观察不回写源码分析事实，也不生成消费者的编译边。非 root 实现保持有界。仓内未受治理声明与已校验规范路径跳出 `node_modules` 的符号链接保留消费者上下文加载；普通有界 Native Program（`type-evidence` 与 `declarationContextValidation` 之外）跳过编译器内置 `lib.*.d.ts` 以及词法路径和已校验规范路径均位于 `node_modules` 内且完整 Coverage 为零的非根未受管声明加载，同时保留首跳请求、原始解析、Coverage 证明与 `libReplacement` 替换库；受治理声明只有候选验证通过后才能完成委派。恢复已安装的声明事实时，必须验证类型根、解析观测和物理路径绑定。完整 Program 仍仅作测试 Oracle。
+**物理边界：**Bounded Host 接纳真实实现 roots，以及具有当前源配置成员资格的声明 roots。共享声明仍分别作为各项目的独立输入。外部受管声明在创建 SourceFile 前物理截断，保留进入声明的请求与解析结果。生成上下文显式携带源配置身份。候选验证为已选择声明授予独立的 bounded 加载资格，其观察不回写源码分析事实，也不生成消费者的编译边。非 root 实现保持有界。受治理声明只有通过候选验证后才能完成委派。完整 Program 仍仅作测试 Oracle。
+
+Native 和 Vue 在普通建图时，按当前[治理区域索引](../../../packages/limina/src/core/declaration-governance/regions.ts)判断完整 Coverage 为零的非根声明。消费方继续追踪活动包内的声明。对包下已安装依赖和 `scope.regions` 之外的目标，只保留首跳请求、解析、物理绑定与失效证据。软链接按规范目标归属判断，包括重新进入活动工作区包的情况。[Native 加载边界](../../../packages/limina/src/core/typescript-semantic/native-program-frontier.ts)对编译器选中的标准库应用同一规则，包括 `libReplacement`。在这里停止的加载尝试会记录 `outside-declaration-region`。域外文件内部的请求不会带来指回工作区的项目引用。独立的域内请求或 `liminaOptions.implicitRefs` 仍可提供这条引用。类型证据和声明候选验证分别使用各自的加载许可。最终 Checker 保留完整输入。
 
 Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版本变化的默认值。省略选项不能把已选择的 JSON 输入变成已证明不存在；未证明的 JSON emit 保留 unknown，并按候选影响执行准入。Native adapter 身份使旧选择回执失效。
 
@@ -110,7 +112,7 @@ Checker 归属阶段的工具链／语义脚本失败保留为执行失败和受
 
 [Bounded context capture](../../../packages/limina/src/core/analysis-cache/bounded-context-capture.ts)保存编译器 inventory、occurrence 事实及实际输入回执。[快照 header](../../../packages/limina/src/core/analysis-cache/contracts.ts)和 Native 适配器／领域版本校验兼容性。恢复按当前根集、选项、原始引用、配置全集、lexical/canonical 绑定、正负探测、目录成员、影响解析的清单及安装环境校验旧事实。
 
-Bounded capture 保留采集上下文的不可变 occurrence 和依赖事实。`getImportRecords`、`getDependencyFact` 和 `findDependencyFact` 返回独立副本。编译器、文本和物理输入的版本一致时，上下文可共享不可变的中立语法数据。每个 Native 上下文独立拥有其解析、Coverage、编译义务和来源证据。
+Bounded capture 保留采集上下文的不可变 occurrence 和依赖事实。[持久化 importer 索引](../../../packages/limina/src/core/analysis-cache/semantic-state.ts)只为每条冻结的 importer 记录关联一次其自身的 occurrence 和事实，供完整性校验、采用和图投影复用。独立复制的 occurrence 和替换后的记录按值查找。图可借用所属上下文的不可变 occurrence。`getImportRecords`、`getDependencyFact` 和 `findDependencyFact` 返回独立副本。编译器、文本和物理输入的版本一致时，上下文可共享不可变的中立语法数据。每个 Native 上下文独立拥有其解析、Coverage、编译义务和来源证据。
 
 [Native context 采用](../../../packages/limina/src/core/analysis-cache/context-records.ts)在使用前校验上下文、编译器 inventory 和 occurrence 事实。完整 clean context 可恢复正常的 Coverage stop，无需创建 Program。通道不完整、类型环境证据不完整或绑定失效时重新观察。当前编译需求及政策判定在同一条建图路径上使用合格事实。参见[生命周期](./lifecycle.md#原生持久化分析缓存)和[独立进程回归](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)。
 
@@ -191,6 +193,8 @@ Astro/Svelte 模块发现使用现有 bounded Program 与共享 Compiler 请求�
 
 [Svelte context manager](../../../packages/limina/src/core/svelte-semantic/context.ts) 在当前 generation 内为每个规范化组件路径保留最近一次成功的 [TSX 转换](../../../packages/limina/src/core/svelte-semantic/transform.ts)。复用要求源码文本（含脚本语言）、namespace、Svelte 编译器实例、parser 函数、编译器版本和 transformer 函数均相同。只有生成代码和 source map 可以跨项目视图复用。每次新的依赖准备都会创建自己的 TypeScript SourceFile 和 Bounded Program，以当前视图的 paths、包模块格式和虚拟文件解析依赖。
 
+同一 Svelte 上下文内，运行时导入可以使用组件预热 Program 为未重定向的物理根文件记录的编译器请求。模块标识符和源码范围必须匹配已解析的请求。查找命中生成脚本、输入被遮蔽或请求不符合条件时，仍使用单独的运行时 Program。复用时会重新发布该 Program 的读取观测，后续输入漂移仍会导致校验失败。[运行时与覆盖测试](../../../packages/limina/src/__tests__/svelte-semantic.spec.ts)覆盖两条路径。
+
 Svelte adapter 的边界是 source transformation、generated host、严格 source mapping 和该 host 的 module resolution；它不加载完整 `svelte.config` / preprocess pipeline，不能据此承诺所有 svelte-check 配置同构。native `.ts/.js` 仍按 native roots/facts 枚举。生成图中 Astro/Svelte 是完整 leaf typecheck targets，不生成 declaration wrappers 或透明 build solutions。
 
 Toolchain 来源、accepted versions 和 capability checks 以 [checker](../../../packages/limina/src/checker) 中具体 resolver/runtime 与各 framework context 为准。source adapter 接受一个版本范围，只证明代码的 admission 条件；已安装 tuple 的测试只证明该 tuple 的样例。跨 minor、Windows、未安装 optional checker 仍需相应验证。
@@ -233,7 +237,7 @@ Svelte 执行投影在 `rootDirs` 中保留 Windows 盘符的两种大小写：�
 
 [标准库投影](../../../packages/limina/src/core/build-graph/library-projection.ts)在生成配置改变查找起点时保持 TypeScript 的库选择。它复用当前编译器的 `libMap` 和 `resolveLibrary`。准备阶段直接使用 Limina 导入的 TypeScript 6.0.3 所提供的标准库清单和辅助函数，取得请求名称、查找起点和内置回退路径。其他编译器实例、其他版本和辅助函数不可用的情况继续使用 Program 探测。不加载源码的目录探测向编译器查询全部合法库名，使显式、隐式及声明引入的库请求保持逐名称的选择；这些探测不增加源 roots、Native facts 或 references。`outputs.target` 仍可激活不同的默认库集合。受影响的包族通过生成的 package manifest，将 `types` 指向原来选中的文件，包括同族入口的内置库回退。TypeScript 仍以库角色加载这些文件，保留文件身份、相对依赖及 `skipDefaultLibCheck` 行为。不复制声明内容、不把库改成普通 configured type，`libReplacement` 继续继承。
 
-库回执独立于类型指令回执，绑定实际编译器、源／生成配置及选中目标。源查找查询保留已观察的正负候选；投影探测验证暂存映射，不把生成目录物化前的状态保留为不可变的源证据。每次建图根据当前配置和解析输入推导标准库选择及暂存 manifest。没有暂存转发文件时，生成配置探测已经观察到准备阶段的最终文件视图。包含转发文件的 overlay 需要单独探测。执行准入检查已物化 manifest 的字节，并通过 Program 探测重新计算源配置与生成配置的实际库选择，然后才允许 Checker 启动。[标准库回归](../../../packages/limina/src/__tests__/library-projection.spec.ts)比较暂存视图与 Program 探测的有序选择结果，检验其他编译器实例的回退，并检查冷准备和跨进程恢复是否创建零个库 Program。用例也覆盖真实 Checker 产物、默认库检查、配置／指令／默认入口、输出 target、候选变化及 manifest 篡改拒绝。
+库回执独立于类型指令回执，绑定实际编译器、源／生成配置及选中目标。[执行检查](../../../packages/limina/src/__tests__/native-output-evidence.spec.ts)将每个转发的替换库的内容摘要与准备阶段的回执比对。即使建图没有加载该声明，启动前也能发现文件改动。源查找查询保留已观察的正负候选；投影探测验证暂存映射，不把生成目录物化前的状态保留为不可变的源证据。每次建图根据当前配置和解析输入推导标准库选择及暂存 manifest。没有暂存转发文件时，生成配置探测已经观察到准备阶段的最终文件视图。包含转发文件的 overlay 需要单独探测。执行准入检查已物化 manifest 的字节，并通过 Program 探测重新计算源配置与生成配置的实际库选择，然后才允许 Checker 启动。[标准库回归](../../../packages/limina/src/__tests__/library-projection.spec.ts)比较暂存视图与 Program 探测的有序选择结果，检验其他编译器实例的回退，并检查冷准备和跨进程恢复是否创建零个库 Program。用例也覆盖真实 Checker 产物、默认库检查、配置／指令／默认入口、输出 target、候选变化及 manifest 篡改拒绝。
 
 `TypeInputProjectionReceipt` 仅证明 `config-type-directives` 入口保持，不代表完整类型环境或全部请求关系等价。声明 Proof 在图已证明有序类型指令选择一致、且回执绑定两份当前配置的路径与解析选项时，接受生成配置中的 `types` 写法。缺少该绑定时仍执行原有的选项比较。现有 `outputs.target` 选择及默认值继续有效，默认库集合不同本身不是错误。独立的[输出投影](../../../packages/limina/src/core/build-graph/output-projection.ts)检查实际输出治理依赖是否被既有输出关系覆盖；未覆盖或无法观察的输入报告能力限制和来源链，不扩张源图、不推断任意声明生产者。Native 输出观察同时保留 unknown 义务：发布前按当前 output context 身份、候选影响与编译器证明的引用满足状态执行准入，不能因只过滤 source config 而丢弃。版本 2 输出回执撤销缺少此检查的旧准入。新进程分别校验类型入口保持与输出有效性。类型入口选择和证明查询使用同一观察解析缓存；图回执保留生成入口选择所用的查询，使后续局部变化在干净恢复后仍可复用它们。
 
@@ -282,7 +286,7 @@ Managed-output lookup 可解释明确管理的输出，但不能将声明消费�
 
 [公共声明治理合同](../../../packages/limina/src/domain/analysis/declaration-governance.ts)分离 Checker 权威、Coverage、消费、责任与按用途限定的加载。Native 和 Vue 使用同一套上下文选择、政策投影及候选验证器。声明根输入观察和实现文件中的私有声明消费仅约束自身候选上下文。责任传播沿已有声明请求 Inventory 继续，包括未归属声明中间节点，不从引用闭包中的所有项目复制声明消费。每个消费方对同一受管声明使用统一的权威上下文，只有完整 roots 引入该声明时也适用。生成候选的实际映射必须匹配该上下文。其他环境中的原始观察保留来源信息。只有当前有效入口可达的请求贡献边，包括消费方独立进入同一支持声明的请求。完整 Coverage 证明某份声明没有受管成员时，该声明保留实际消费方环境。遍历沿已加载声明的请求继续，并区分请求实际引入的输入。必要的实现必须已是消费方根文件，或通过既有可达引用保留合格的声明输出映射。如果多个配置覆盖同一个非根实现，候选还需要该文件已通过独立证据建立的引用输入。必要的 JSON 必须已是生成配置的根文件。锁定的源码观察可以贡献独立证明的引用。暂存消费方按已有图和根文件列表核对选定声明的闭包，不增加根文件、源码事实或图边。文件名或解析命中均不能证明责任完成。Adapter 保留各自的 Program 与 Resolver 实现。Svelte/Astro 保持既有默认加载行为，不能兑换 Native/Vue 的委派凭据。
 
-Vue 分析 Adapter 在屏蔽 Program 加载前观察 Volar 原始解析结果，登记实际 module/type/path/lib 请求并保留生成脚本归因。候选验证在隔离、只读进程中运行已安装 `vue-tsc` 的 Program 创建路径，以覆盖层提供暂存配置，不执行 emit。配置元数据读取不受源码 Frontier 限制。这保留 Volar 的扩展名与输出命名；不能用 Language Service Map 代替 CLI 的 `.vue.d.ts` 映射。候选观察不得增加图边。 对没有逐文件选项访问器的旧版 TypeScript，仅当 Program 的 noResolve 明确抑制 type directive、且没有需要缺失回调的模块请求时，才能通过实际 Reference Map 取得其上下文；这不授权为未观察到的模块解析补造默认环境。公共投影消费已登记事实，不再扫描声明或重新解析模块标识符。
+Vue 分析 Adapter 在屏蔽 Program 加载前观察 Volar 原始解析结果，登记实际 module/type/path/lib 请求并保留生成脚本归因。[请求清单](../../../packages/limina/src/core/vue-semantic/request-inventory.ts)按源文件和字面量对象索引最后一次重定向。[根文件集合](../../../packages/limina/src/core/framework-semantic/compiler-requests.ts)只供同一 Program 和编译器路径策略使用。候选验证在隔离、只读进程中运行已安装 `vue-tsc` 的 Program 创建路径，以覆盖层提供暂存配置，不执行 emit。配置元数据读取不受源码 Frontier 限制。这保留 Volar 的扩展名与输出命名；不能用 Language Service Map 代替 CLI 的 `.vue.d.ts` 映射。候选观察不得增加图边。 对没有逐文件选项访问器的旧版 TypeScript，仅当 Program 的 noResolve 明确抑制 type directive、且没有需要缺失回调的模块请求时，才能通过实际 Reference Map 取得其上下文；这不授权为未观察到的模块解析补造默认环境。公共投影消费已登记事实，不再扫描声明或重新解析模块标识符。
 
 [上下文决策](../../../packages/limina/src/core/build-graph/declaration-context-decisions.ts)将声明消费连接到当前 Coverage。完整且唯一的 Coverage 自动选择 B，不要求 Emit 资格。显式选择必须绑定到当前激活且已发现的普通编译单元，Coverage 需证明编译器路径和物理声明身份。唯一有效选择对所有消费方生效。多个有效选择冲突，或多个候选缺少选择时保留 `awaiting-selection`。Coverage 不完整时为 unavailable。无效选择保留诊断，剩余唯一有效单元仍可自动选定。本地消费无需自引用。绑定到请求的 noResolve 证明只排除受影响 occurrence 的声明政策贡献。Program 级 noResolve 也会抑制逐文件 path/type directives；被抑制请求与 Resolver 未命中分别记录。roots 和 configured/automatic types 请求保留各自的输入责任。解析命中、不产生 emit 义务与输入引入资格不能互相替代。Native module 加载授权使用源文件的有效选项；实际 configured/automatic types 请求保留独立授权路径。file/config 路径相对消费者 ordinary source config，不支持 glob，也不继承全局 owner；implicitRefs 是独立的项目关系。
 

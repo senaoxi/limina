@@ -99,12 +99,33 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
     expect(mirror!.contentIdentity).toBe(
       createHash('sha256').update(encoded).digest('hex'),
     );
+    Reflect.set(mirror!, 'content', 'changed in a previous view');
+    bindings.clear();
+    expect(
+      createSvelteDeclarationBindings(reissued, fixture.root).get(
+        fixture.path('.limina/declarations/svelte/src/index.d.ts'),
+      )?.content,
+    ).toBe(ts.sys.readFile(outputFile));
+    expect(
+      createSvelteDeclarationBindings(reissued, fixture.path('src')).has(
+        fixture.path('src/.limina/declarations/svelte/index.d.ts'),
+      ),
+    ).toBe(true);
+    expect(() =>
+      createSvelteDeclarationBindings(reissued, fixture.path('unrelated')),
+    ).toThrow(/outside the workspace/u);
     await replace(outputFile, encoded);
     expect(() => assertProducerBuildReceipt(reissued)).not.toThrow();
     await replace(outputFile, toBigEndian(outputText.replace('裿', '觿')));
     expect(() => assertProducerBuildReceipt(reissued)).toThrow(
       /Producer declaration changed after build/u,
     );
+    await expect(preflight.prepareConsumerPhase(reissued)).rejects.toThrow(
+      /Producer declaration changed after build/u,
+    );
+    await expect(readFile(mirror!.mirrorFile)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
     await replace(outputFile, originalOutput);
     expect(() => assertProducerBuildReceipt(receipt)).not.toThrow();
     const generated = receipt.plan.sourceToDts
@@ -167,6 +188,9 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
     const originalBase = await readFile(fixture.path('base.json'));
     await writeFile(fixture.path('base'), originalBase);
     await preflight.prepareConsumerPhase(receipt);
+    expect(await readFile(mirror!.mirrorFile, 'utf8')).toBe(
+      receipt.declarations[0]!.content,
+    );
     await expect(preflight.ensureGeneratedGraph()).rejects.toThrow(
       /changes the frozen Source Config closure/u,
     );

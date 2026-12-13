@@ -23,7 +23,6 @@ import {
   cloneWorkspaceDependencyDeclaration,
   cloneWorkspacePackage,
   cloneWorkspacePackages,
-  cloneWorkspaceRegionBoundaries,
   cloneWorkspaceRegionTopology,
 } from './workspace/clones';
 import {
@@ -32,7 +31,6 @@ import {
 } from './workspace/lookup';
 import {
   collectWorkspaceRegionTopology,
-  type WorkspaceRegionBoundary,
   type WorkspaceRegionTopology,
 } from './workspace/regions';
 import {
@@ -143,12 +141,6 @@ export class WorkspaceCore {
   getPackages(): Promise<WorkspacePackage[]> {
     return mapPromise(this.getRegionTopology(), (topology) =>
       cloneWorkspacePackages(topology.packages),
-    );
-  }
-
-  getRegionBoundaries(): Promise<WorkspaceRegionBoundary[]> {
-    return mapPromise(this.getRegionTopology(), (topology) =>
-      cloneWorkspaceRegionBoundaries(topology.boundaries),
     );
   }
 

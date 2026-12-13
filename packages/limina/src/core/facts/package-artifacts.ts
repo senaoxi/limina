@@ -19,10 +19,6 @@ export class PackageArtifactProvider {
   #packCount = 0;
   #reuseCount = 0;
 
-  getTarball(outDirectory: string): CachedPackedTarball | undefined {
-    return this.#tarballs.get(normalizeAbsolutePath(outDirectory));
-  }
-
   recordTarball(
     outDirectory: string,
     tarball: Buffer,

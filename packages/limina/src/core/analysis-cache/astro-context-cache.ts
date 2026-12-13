@@ -67,12 +67,11 @@ export class AstroContextCache {
     for (const collect of this.#collectors) collect();
   }
 
-  readPrevious(configPath: string): AstroContextRecord | undefined {
+  readCandidate(configPath: string): AstroContextRecord | undefined {
     if (this.#invalidated.has(configPath)) return undefined;
-    const record = readAnalysisRecord(
-      this.#previous?.astroContexts,
-      configPath,
-    );
+    const record =
+      this.#records[configPath] ??
+      readAnalysisRecord(this.#previous?.astroContexts, configPath);
     if (record === undefined) return undefined;
     return record.configPath === configPath &&
       hasValidAstroContextIntegrity(record)

@@ -91,8 +91,9 @@
   "counterexamples": "Physical index bytes can change without changing their semantic content. A writer retired during the final await must not publish even when the input and index both match.",
   "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection.",
   "driftReview": {
-    "baseline": "34b13e2a6b0eb1bb793903a33a69db64b0b96cc0",
-    "sourceHash": "d758924ef8f20f1df900375be7004377efa76cad733761f9009351877a6fe6b2",
+    "baseline": "7613cb8b553bc42f7e1c54ff7d7848de11cebfb2",
+    "committedSourceHash": "e74528b9bda09fcd457415598a17a6580ef69c7c5023d9e8ac87c0daf8f22f3d",
+    "sourceHash": "6a173cf6dd297f6dfaaa420a43d9e7c944ed922c5ba783af92aa1985054ec6d1",
     "modelHash": "c650001388f6c2af237dd260432bef303fe7e4f381735e421d101869ec568e11"
   }
 }

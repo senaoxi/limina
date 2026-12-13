@@ -10,30 +10,33 @@ import type { NativeContextInventory } from '../typescript-semantic/native-conte
 import type { TypeEnvironmentRecord } from './type-environment';
 import type { VueContextRecord } from './vue-contracts';
 
-export const ANALYSIS_ADAPTER = 'analysis-facts-v3';
-export const ANALYSIS_SCHEMA = 22;
+export const ANALYSIS_ADAPTER = 'analysis-facts-v4';
+export const ANALYSIS_SCHEMA = 23;
 
 export interface InputDependency {
   inputId: string;
   expectedVersion: string;
 }
 
-export type InputKind =
-  | 'config-mtime'
-  | 'affecting-mtime'
-  | 'content'
-  | 'file'
-  | 'directory'
-  | 'directories'
-  | 'entries'
-  | 'realpath'
-  | 'binding'
-  | 'manifest'
-  | 'type-packages'
-  | 'directory-identity'
-  | 'tree'
-  | 'bytes'
-  | 'missing-child';
+// Shard v6 stores the index of each input kind.
+export const INPUT_KINDS = [
+  'config-mtime',
+  'affecting-mtime',
+  'content',
+  'file',
+  'directory',
+  'directories',
+  'entries',
+  'realpath',
+  'binding',
+  'manifest',
+  'type-packages',
+  'directory-identity',
+  'tree',
+  'bytes',
+  'missing-child',
+] as const;
+export type InputKind = (typeof INPUT_KINDS)[number];
 
 export interface AnalysisInput {
   path: string;

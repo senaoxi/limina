@@ -1,14 +1,6 @@
-import type { ResolvedLiminaConfig } from '#config/runner';
+import { loadConfig, type ResolvedLiminaConfig } from '#config/runner';
 import { createAnalysisProviders } from '#core';
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { chmod, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -35,6 +27,12 @@ import {
 import { createCheckerTaskStats } from '../pipeline/stats';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { createCheckerTargetId } from '../typecheck/targets';
+import {
+  createTemporaryDirectory,
+  stringifyConfig as stringifyJson,
+  writeFiles,
+  writeText,
+} from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 
 type ExecutionPlanTask = ReturnType<
@@ -71,24 +69,6 @@ const green = (message: string): string => `\u{1B}[32m${message}\u{1B}[0m`;
 
 function deferred<T>() {
   return Promise.withResolvers<T>();
-}
-
-function stringifyJson(value: unknown): string {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}
-
-async function writeText(filePath: string, text: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, text);
-}
-
-async function writeFiles(
-  rootDirectory: string,
-  files: Record<string, string>,
-): Promise<void> {
-  for (const [relativePath, content] of Object.entries(files)) {
-    await writeText(path.join(rootDirectory, relativePath), content);
-  }
 }
 
 function nodeCommandStep(script: string) {
@@ -151,10 +131,7 @@ function expectChunksContain(
 async function withConfigFixture<T>(
   run: (config: ResolvedLiminaConfig) => Promise<T>,
 ): Promise<T> {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-pipeline-'),
-  );
-  const rootDirectory = await realpath(temporaryDirectory);
+  const rootDirectory = await createTemporaryDirectory('limina-pipeline-');
   const configPath = path.join(rootDirectory, 'limina.config.mjs');
 
   await writeFiles(rootDirectory, {
@@ -659,6 +636,47 @@ describe('ExecutionPlan construction', () => {
       expect(commands[0]!.id).not.toBe(commands[1]!.id);
     });
   });
+
+  it.each([
+    { knip: undefined, canShare: true },
+    { knip: false, canShare: true },
+    { knip: true, canShare: false },
+    { knip: { root: {} }, canShare: false },
+  ])(
+    'shares the source manifest read only when Knip is disabled ($knip)',
+    async ({ knip, canShare }) => {
+      await withConfigFixture(async ({ configPath, rootDir }) => {
+        const source = knip === undefined ? {} : { source: { knip } };
+        await writeText(
+          configPath,
+          `export default ${JSON.stringify(source)};`,
+        );
+        const config = await loadConfig({ configPath, cwd: rootDir });
+        const { tasks } = createDefaultExecutionPlan(config);
+        const task = findTaskByIssueTask(tasks, 'source:check');
+        const locks = new ResourceLockSet();
+        locks.acquire(task.id, task.resources);
+        for (const name of ['graph:check', 'proof:check']) {
+          expect(
+            locks.canAcquire(findTaskByIssueTask(tasks, name).resources),
+          ).toBe(canShare);
+        }
+        for (const name of [
+          'graph:materialize',
+          'checker:build',
+          'checker:typecheck',
+        ]) {
+          expect(
+            locks.canAcquire(findTaskByIssueTask(tasks, name).resources),
+          ).toBe(false);
+        }
+        expect(locks.canAcquire({ write: ['workspace:manifest'] })).toBe(false);
+        expect(locks.canAcquire({ exclusive: ['repository:snapshot'] })).toBe(
+          false,
+        );
+      });
+    },
+  );
 
   it('uses repository and manifest barriers conservatively', async () => {
     await withConfigFixture(async (config) => {

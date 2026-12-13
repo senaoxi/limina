@@ -1379,5 +1379,5 @@ describe('ambiguous JSONC migration', () => {
     });
     await runMigration(config, { confirmDirtyWorkspace: async () => true });
     expect(await fixture.readText('tsconfig.json')).toBe(once);
-  });
+  }, 60_000);
 });

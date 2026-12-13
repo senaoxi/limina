@@ -1,67 +1,97 @@
-import type { PackageOwnerIdentity } from '../../../core/workspace/owner-identity';
-import type {
-  SourceFinding,
-  SourceKnipConfigInvalidFacts,
+import { formatUnknownValue, isPlainRecord } from '#utils/values';
+import {
+  createSourceKnipConfigFinding,
+  type SourceFinding,
 } from '../../findings';
-import { createSourceKnipConfigFinding } from '../../findings';
-import type { UnusedModuleConfigContext } from './config-types';
 
-export function addKnipConfigFinding(options: {
-  dependencyName?: string;
-  details?: readonly string[];
+export interface ConfigField {
   field: string;
-  file?: string;
   findings: SourceFinding[];
-  importerName?: string;
-  kind: SourceKnipConfigInvalidFacts['kind'];
+  kind: 'dependency-ignore' | 'entry' | 'file-ignore';
   packageJsonPath?: string;
   packageName?: string;
-  reason: string;
-  title: string;
-  value?: unknown;
-}): void {
-  const lines = [
-    `${options.title}:`,
-    `  field: ${options.field}`,
-    ...(options.details ?? []),
-    `  reason: ${options.reason}`,
-  ];
+}
+
+const titles = {
+  'dependency-ignore': 'Invalid source Knip dependency ignore config',
+  entry: 'Invalid source Knip entry config',
+  'file-ignore': 'Invalid source Knip file ignore config',
+};
+
+export function addKnipConfigFinding(
+  options: ConfigField & {
+    dependencyName?: string;
+    details: readonly string[];
+    file?: string;
+    importerName?: string;
+    reason: string;
+    value?: unknown;
+  },
+): void {
+  const title = titles[options.kind];
   options.findings.push(
     createSourceKnipConfigFinding({
-      dependencyName: options.dependencyName,
-      field: options.field,
-      file: options.file,
-      importerName: options.importerName,
-      kind: options.kind,
-      lines,
-      packageJsonPath: options.packageJsonPath,
-      packageName: options.packageName,
-      reason: options.reason,
-      title: options.title,
-      value: options.value,
+      ...options,
+      title,
+      lines: [
+        `${title}:`,
+        `  field: ${options.field}`,
+        ...options.details,
+        `  reason: ${options.reason}`,
+      ],
     }),
   );
 }
-export function addKnipEntryFinding(options: {
-  context: UnusedModuleConfigContext;
-  details: readonly string[];
-  field: string;
-  ownerIdentity: PackageOwnerIdentity;
-  reason: string;
-  value?: unknown;
-}): void {
-  const moduleSet = options.context.moduleSetByOwnerIdentity.get(
-    options.ownerIdentity,
-  );
+
+export function invalidValue(
+  site: ConfigField,
+  value: unknown,
+  reason: string,
+): void {
   addKnipConfigFinding({
-    details: options.details,
-    field: options.field,
-    findings: options.context.findings,
-    kind: 'entry',
-    packageJsonPath: moduleSet?.owner.packageJsonPath,
-    packageName: moduleSet?.owner.name,
-    reason: options.reason,
-    title: 'Invalid source Knip entry config',
-    value: options.value,
+    ...site,
+    details: [`  value: ${formatUnknownValue(value)}`],
+    reason,
+    value,
   });
+}
+
+export function hasReason(site: ConfigField, value: unknown): boolean {
+  if (typeof value === 'string' && value.trim().length > 0) return true;
+  invalidValue(
+    { ...site, field: `${site.field}.reason` },
+    value,
+    'reason must be a non-empty string.',
+  );
+  return false;
+}
+
+export function parseIgnore(
+  site: ConfigField,
+  entry: unknown,
+  key: 'file' | 'dep',
+): string | null {
+  if (!isPlainRecord(entry)) {
+    invalidValue(
+      site,
+      entry,
+      key === 'file'
+        ? 'ignoreFiles entries must be objects with non-empty file and reason fields.'
+        : 'ignoreDependencies entries must be objects with non-empty dep and reason fields.',
+    );
+    return null;
+  }
+  const value = entry[key];
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name) {
+    invalidValue(
+      { ...site, field: `${site.field}.${key}` },
+      value,
+      key === 'file'
+        ? 'file must be a non-empty config-root-relative path.'
+        : 'dep must be a non-empty workspace package name.',
+    );
+  }
+  const isReasonValid = hasReason(site, entry.reason);
+  return name && isReasonValid ? name : null;
 }

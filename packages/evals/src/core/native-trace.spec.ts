@@ -1,18 +1,11 @@
 import assert from 'node:assert/strict';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { collectNativeTrace } from '../runner/native-trace.ts';
 import { usageFromEvents } from '../runner/usage.ts';
 import type { UsageRecord } from './budget.ts';
+import { canonicalTestDirectory } from './directory.test-helper.ts';
 import { createModelProfile } from './model-profile.ts';
 
 test('complete CLI token measurements do not establish a monetary settlement', () => {
@@ -44,75 +37,46 @@ const reference = (id: number) => ({
 });
 
 test('new isolated trace policy rejects host AGENTS while legacy trace replay remains readable', async (t) => {
-  const fixture = await traceFixture();
-  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const fixture = await traceFixture(t);
   const file = path.join(fixture.root, 'trace-one/payloads/2.json');
   const original = JSON.parse(await readFile(file, 'utf8'));
-  await writeFile(
-    file,
-    JSON.stringify({
-      ...original,
-      input: [
-        {
-          role: 'user',
-          content: [{ type: 'input_text', text: 'Assess the fixture.' }],
-        },
-      ],
-    }),
-  );
-  const valid = await collectNativeTrace(
-    fixture.root,
-    fixture.thread,
-    fixture.usage,
-    undefined,
-    { forbidAgentInstructions: true },
-  );
+  const writeInput = (text: string) =>
+    writeFile(
+      file,
+      JSON.stringify({
+        ...original,
+        input: [{ role: 'user', content: [{ type: 'input_text', text }] }],
+      }),
+    );
+  const inspect = () =>
+    collectNativeTrace(fixture.root, fixture.thread, fixture.usage, undefined, {
+      forbidAgentInstructions: true,
+    });
+  await writeInput('Assess the fixture.');
+  const valid = await inspect();
   assert.equal(valid.evidence.status, 'complete');
   for (const heading of [
     '# AGENTS.md instructions for /synthetic/host',
     '# AGENTS.md instructions',
   ]) {
-    await writeFile(
-      file,
-      JSON.stringify({
-        ...original,
-        input: [
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'input_text',
-                text: `${heading}\n<INSTRUCTIONS>HOST_CANARY</INSTRUCTIONS>`,
-              },
-            ],
-          },
-        ],
-      }),
-    );
-    const rejected = await collectNativeTrace(
-      fixture.root,
-      fixture.thread,
-      fixture.usage,
-      undefined,
-      { forbidAgentInstructions: true },
-    );
+    await writeInput(`${heading}\n<INSTRUCTIONS>HOST_CANARY</INSTRUCTIONS>`);
+    const rejected = await inspect();
     assert.ok(
       rejected.evidence.errors.includes('TRACE_UNEXPECTED_AGENT_INSTRUCTIONS'),
     );
-    const legacy = await collectNativeTrace(
-      fixture.root,
-      fixture.thread,
-      fixture.usage,
-    );
+    const legacy = await fixture.collect();
     assert.equal(legacy.evidence.status, 'complete');
   }
 });
 
 // Synthetic schema-2 wire fixture: no SDK behavior or model output is mocked.
 // Actual native tool dispatch and usage evidence is checked by the local repro.
-async function traceFixture(model = 'gpt-6.1-terra', effort = 'high') {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-native-trace-'));
-  const root = await realpath(temporary);
+async function traceFixture(
+  t: TestContext,
+  model = 'gpt-6.1-terra',
+  effort = 'high',
+) {
+  const root = await canonicalTestDirectory(t, 'eval-native-trace-');
   const bundle = path.join(root, 'trace-one');
   await mkdir(bundle);
   await mkdir(path.join(bundle, 'payloads'));
@@ -212,7 +176,13 @@ async function traceFixture(model = 'gpt-6.1-terra', effort = 'high') {
     source: 'synthetic-test',
     settlement: 'included',
   };
-  return { root, bundle, thread, usage };
+  return {
+    root,
+    bundle,
+    thread,
+    usage,
+    collect: () => collectNativeTrace(root, thread, usage),
+  };
 }
 
 test('native configuration uses the selected model profile and independently checks sandbox permissions', async (t) => {
@@ -237,10 +207,10 @@ test('native configuration uses the selected model profile and independently che
     },
   });
   const f = await traceFixture(
+    t,
     profile.canonicalModelId,
     profile.reasoningEffort,
   );
-  t.after(() => rm(f.root, { recursive: true, force: true }));
   const collect = () => collectNativeTrace(f.root, f.thread, f.usage, profile);
   const initial = await collect();
   assert.equal(initial.evidence.status, 'complete');
@@ -269,14 +239,13 @@ test('native configuration uses the selected model profile and independently che
 });
 
 test('native evidence rejects missing tool payloads, session substitution and duplicated cumulative usage', async (t) => {
-  const f = await traceFixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
-  const baseline = await collectNativeTrace(f.root, f.thread, f.usage);
+  const f = await traceFixture(t);
+  const baseline = await f.collect();
   assert.equal(baseline.evidence.status, 'complete');
   const file = path.join(f.bundle, 'payloads', '4.json');
   const original = await readFile(file);
   await rm(file);
-  const missing = await collectNativeTrace(f.root, f.thread, f.usage);
+  const missing = await f.collect();
   assert.deepEqual(missing.evidence.errors, ['TRACE_PAYLOAD_MISSING']);
   await writeFile(file, original);
   const changed = await collectNativeTrace(f.root, 'other-thread', f.usage);
@@ -286,15 +255,14 @@ test('native evidence rejects missing tool payloads, session substitution and du
     inputTokens: 200,
   });
   assert.deepEqual(duplicated.evidence.errors, ['TRACE_USAGE_MISMATCH']);
-  const result = await collectNativeTrace(f.root, f.thread, f.usage);
+  const result = await f.collect();
   assert.equal(result.evidence.status, 'complete');
   assert.equal(result.evidence.inferenceCalls, 1);
   assert.equal(result.evidence.toolCalls, 1);
 });
 
 test('a recorded failed inference closes the trace without claiming complete token coverage', async (t) => {
-  const f = await traceFixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await traceFixture(t);
   const file = path.join(f.bundle, 'trace.jsonl');
   const raw = await readFile(file, 'utf8');
   const original = raw
@@ -332,7 +300,7 @@ test('a recorded failed inference closes the trace without claiming complete tok
     ...events.slice(2),
   ];
   await write(closed);
-  const captured = await collectNativeTrace(f.root, f.thread, f.usage);
+  const captured = await f.collect();
   assert.equal(captured.evidence.status, 'complete');
   assert.equal(captured.evidence.tokensComplete, false);
   assert.equal(captured.evidence.failedInferenceCalls, 1);
@@ -343,16 +311,15 @@ test('a recorded failed inference closes the trace without claiming complete tok
     output: 10,
   });
   await write(closed.filter((event) => event !== failedEnd));
-  const missing = await collectNativeTrace(f.root, f.thread, f.usage);
+  const missing = await f.collect();
   assert.deepEqual(missing.evidence.errors, ['TRACE_LIFECYCLE_INCOMPLETE']);
   await write([...closed.slice(0, -1), failedEnd, closed.at(-1)]);
-  const duplicate = await collectNativeTrace(f.root, f.thread, f.usage);
+  const duplicate = await f.collect();
   assert.deepEqual(duplicate.evidence.errors, ['TRACE_INFERENCE_PAIR']);
 });
 
 test('request model and reasoning cannot contradict an otherwise complete native rollout', async (t) => {
-  const f = await traceFixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await traceFixture(t);
   const target = path.join(f.bundle, 'payloads', '2.json');
   for (const [request, expected] of [
     [{ model: 'another-model', reasoning: { effort: 'high' } }, 'partial'],
@@ -368,27 +335,26 @@ test('request model and reasoning cannot contradict an otherwise complete native
     [{ model: 'gpt-6.1-terra', reasoning: { effort: 'high' } }, 'complete'],
   ] as const) {
     await writeFile(target, JSON.stringify(request));
-    const captured = await collectNativeTrace(f.root, f.thread, f.usage);
+    const captured = await f.collect();
     assert.equal(captured.evidence.status, expected);
   }
 });
 
 test('provider response identity is checked when supplied, without inventing missing receipts', async (t) => {
-  const f = await traceFixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await traceFixture(t);
   const file = path.join(f.bundle, 'payloads', '3.json');
   const original = JSON.parse(await readFile(file, 'utf8'));
   await writeFile(
     file,
     JSON.stringify({ ...original, model: 'another-model' }),
   );
-  const wrong = await collectNativeTrace(f.root, f.thread, f.usage);
+  const wrong = await f.collect();
   assert.deepEqual(wrong.evidence.errors, ['TRACE_RESPONSE_MODEL_CHANGED']);
   assert.ok(wrong.evidence.observedModelIds?.includes('another-model'));
   await writeFile(
     file,
     JSON.stringify({ ...original, model: 'gpt-6.1-terra' }),
   );
-  const restored = await collectNativeTrace(f.root, f.thread, f.usage);
+  const restored = await f.collect();
   assert.equal(restored.evidence.status, 'complete');
 });

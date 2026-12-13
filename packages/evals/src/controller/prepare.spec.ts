@@ -3,24 +3,21 @@ import { execFile } from 'node:child_process';
 import {
   chmod,
   mkdir,
-  mkdtemp,
   readFile,
-  realpath,
   rm,
   stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
+import { canonicalTestDirectory } from '../core/directory.test-helper.ts';
 import { freezeRepo } from './prepare.ts';
 
 const exec = promisify(execFile);
-async function fixture() {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'eval-freeze-'));
-  const root = await realpath(temporary);
+async function fixture(t: TestContext) {
+  const root = await canonicalTestDirectory(t, 'eval-freeze-');
   const repo = path.join(root, 'repository');
   await mkdir(repo);
   const git = (...arguments_: string[]) =>
@@ -45,8 +42,7 @@ async function fixture() {
 }
 
 test('freezes actual dirty and untracked bytes, deletion and modes independently of HEAD', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   await writeFile(path.join(f.repository, 'tracked.txt'), 'uncommitted');
   await chmod(path.join(f.repository, 'tracked.txt'), 0o755);
   await writeFile(
@@ -84,8 +80,7 @@ test('freezes actual dirty and untracked bytes, deletion and modes independently
 });
 
 test('rejects output inside checkout through lexical and symlink aliases before creating it', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   const alias = path.join(f.root, 'alias');
   await symlink(f.repository, alias);
   for (const destination of [
@@ -104,8 +99,7 @@ test('rejects output inside checkout through lexical and symlink aliases before 
 });
 
 test('rejects repository symlinks instead of following an external input', async (t) => {
-  const f = await fixture();
-  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const f = await fixture(t);
   await writeFile(path.join(f.root, 'external'), 'not a repository input');
   await symlink(path.join(f.root, 'external'), path.join(f.repository, 'link'));
   await assert.rejects(

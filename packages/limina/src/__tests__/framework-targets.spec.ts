@@ -5,22 +5,19 @@ import type {
   GovernedSourceUnit,
 } from '#core/build-graph/runner';
 import { spawnSync } from 'node:child_process';
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
+import { chmod, mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCheckerFailureIssues } from '../commands/checker-failure-issues';
 import { runCheckerTypecheck } from '../commands/typecheck';
+import {
+  collectFrameworkExecutionInputs,
+  frameworkExecutionInputs,
+} from '../core/analysis-cache/framework-execution-inputs';
+import { createImportAnalysisContext } from '../core/import-analysis/context';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type {
   TaskProgressItem,
@@ -36,6 +33,7 @@ import {
   type TypecheckTarget,
 } from '../typecheck/targets';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
+import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
@@ -53,11 +51,6 @@ const cleanupTasks: (() => Promise<void>)[] = [];
 afterEach(async () => {
   await Promise.all(cleanupTasks.splice(0).map((cleanup) => cleanup()));
 });
-
-async function writeText(filePath: string, value: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, value);
-}
 
 async function writeFiles(
   fixturePath: (...segments: string[]) => string,
@@ -79,10 +72,9 @@ function expectContainsAll(text: string, fragments: readonly string[]): void {
 }
 
 async function createFixture() {
-  const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-framework-target-'),
+  const rootDirectory = await createTemporaryDirectory(
+    'limina-framework-target-',
   );
-  const rootDirectory = await realpath(temporaryDirectory);
   cleanupTasks.push(() => rm(rootDirectory, { force: true, recursive: true }));
   const fixturePath = createFixturePathResolver(rootDirectory);
   await writeFiles(fixturePath, {
@@ -282,6 +274,87 @@ describe('framework checker targets', () => {
       '--tsconfig',
       '--diagnostic-sources',
     ]);
+  });
+
+  it('tracks JSDoc imports through an execution overlay and rejects root drift during collection', async () => {
+    const fixture = await createFixture();
+    const descriptor = fixture.leafDescriptor('a', 'svelte');
+    const graph = fixture.createGraph({
+      descriptorsByChecker: { tsc: [descriptor] },
+    });
+    const source = graph.governedSources
+      .get('tsc')!
+      .get(descriptor.sourceConfigPath)!;
+    const root = fixture.path('packages/a/src/main.ts');
+    const bridge = fixture.path('packages/a/src/bridge.js');
+    const types = fixture.path('packages/a/src/only.d.ts');
+    await writeText(root, 'import "./bridge.js";');
+    await writeText(bridge, 'export {};');
+    await writeText(types, 'export type T = 1;');
+    const analysis = createImportAnalysisContext();
+    const options = {
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      noLib: true,
+      types: [],
+      allowJs: true,
+    };
+    const collect = (duringCollection?: () => void) => {
+      collectFrameworkExecutionInputs(
+        {
+          analysis,
+          source,
+          project: {
+            ...source,
+            checkerName: source.primaryCheckerName,
+            configClosure: [],
+            dtsConfigPath: fixture.path('packages/a/dts.json'),
+            fileNames: [root],
+            graphRules: [],
+            outputConfigPath: fixture.path('packages/a/output.json'),
+            outputOptions: null,
+            outputReferences: new Set(),
+            options,
+            references: new Set(),
+            sourceConfigReferences: [],
+            executionConfig: {
+              configPath: fixture.path('packages/a/check.json'),
+              options,
+              references: [],
+              virtualFiles: new Map([
+                [
+                  bridge,
+                  '/** @type {import("./only.js").T} */ export let item;',
+                ],
+              ]),
+            },
+          },
+        },
+        () => {
+          duringCollection?.();
+          return { dependencies: [], observations: [] };
+        },
+      );
+      return frameworkExecutionInputs(source);
+    };
+    try {
+      const inputs = collect();
+      await writeText(bridge, 'export const other = true;');
+      await inputs.assertStable();
+      await writeText(types, 'export type T = 2;');
+      await expect(inputs.assertStable()).rejects.toMatchObject({
+        name: 'AnalysisInputDriftError',
+        inputPath: types,
+      });
+      expect(() => collect(() => writeFileSync(root, 'export {};'))).toThrow(
+        expect.objectContaining({
+          name: 'AnalysisInputDriftError',
+          inputPath: root,
+        }),
+      );
+    } finally {
+      analysis.dispose?.();
+    }
   });
 
   it('deduplicates descriptors and creates separate Astro and Svelte targets for one config', async () => {

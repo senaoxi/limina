@@ -1,6 +1,11 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
-import { entryKind, optionalLstat, pathBinding } from '#utils/path-binding';
+import {
+  entryKind,
+  optionalLstat,
+  pathBinding,
+  PathBindingReplay,
+} from '#utils/path-binding';
 import { readdirSync, realpathSync, type Stats } from 'node:fs';
 import path from 'pathe';
 import { AnalysisInputDriftError } from './contracts';
@@ -81,9 +86,13 @@ function inventory(root: string): {
 export function directoryObservation(root: string): {
   version: string;
 } {
-  const first = inventory(root);
-  if (inventory(root).version !== first.version)
-    throw new AnalysisInputDriftError(root);
+  // Each scan needs fresh bindings and linked manifests, even inside a replay.
+  const scan = () =>
+    new PathBindingReplay({ reuseLeafBindings: true }).run(() =>
+      inventory(root),
+    );
+  const first = scan();
+  if (scan().version !== first.version) throw new AnalysisInputDriftError(root);
   return first;
 }
 export function directoryFingerprint(root: string): string {

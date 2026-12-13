@@ -30,22 +30,13 @@ import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { sortCollectedIssues } from '../execution/issues';
 import { SOURCE_ISSUE_CODES } from '../source-check/report';
 import { createCheckerTargetId } from '../typecheck/targets';
-
-const ANSI_ESCAPE = String.fromCodePoint(0x1b);
-const ANSI_PATTERN = new RegExp(
-  String.raw`${ANSI_ESCAPE}\[[\d:;<=>?]*[\u0020-\u002F]*[\u0040-\u007E]`,
-  'gu',
-);
+import { ANSI_ESCAPE, ANSI_PATTERN, stripAnsi } from './helpers/terminal';
 
 type CheckRunTask = LiminaCheckRunSummary['tasks'][number];
 type CheckerTargetItem = Extract<
   NonNullable<CheckRunTask['checkItems']>[number],
   { itemKind: 'checker-target' }
 >;
-
-function stripAnsi(value: string): string {
-  return value.replaceAll(ANSI_PATTERN, '');
-}
 
 function normalizeBoxOutput(value: string): string {
   return value.replaceAll(/\s*│\s*/gu, ' ').replaceAll(/\s+/gu, ' ');

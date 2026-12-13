@@ -4,8 +4,7 @@ import {
   readAnalysisFileDigest,
   readAnalysisInput,
 } from '#utils/analysis-input';
-import { configFileStamp } from '#utils/config-file-stamp';
-import { normalizeAbsolutePath } from '#utils/path';
+import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import {
   hasActivePathBindingReplay,
   PathBindingReplay,
@@ -25,10 +24,7 @@ import type {
 import type { ImportRecord } from '../import-analysis/records';
 import type { ImportAnalysisContext } from '../import-analysis/types';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
-import {
-  observeNativeHostInputs,
-  observePhysicalTypeScriptReads,
-} from '../typescript-semantic/native-host-inputs';
+import { observeNativeHostInputs } from '../typescript-semantic/native-host-inputs';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import {
@@ -77,19 +73,14 @@ interface FrameworkInput {
   project: SourceProject;
   analysis: ImportAnalysisContext;
 }
-interface StampedContentMemoEntry {
-  readonly configStamp: string;
-  observe(): void;
-}
-const stampedContentMemos = new WeakMap<
-  EpochInputs,
-  Map<string, StampedContentMemoEntry>
->();
+type ContentMemo = Map<
+  string,
+  ReturnType<typeof preparePhysicalTypeScriptContentObservation>
+>;
+const stampedContentMemos = new WeakMap<EpochInputs, ContentMemo>();
 
-function contentMemoForEpoch(
-  epoch: EpochInputs | undefined,
-): Map<string, StampedContentMemoEntry> | undefined {
-  if (epoch === undefined) return undefined;
+function contentMemoForEpoch(epoch: EpochInputs | undefined): ContentMemo {
+  if (epoch === undefined) return new Map();
   let memo = stampedContentMemos.get(epoch);
   if (memo === undefined) {
     memo = new Map();
@@ -98,25 +89,25 @@ function contentMemoForEpoch(
   return memo;
 }
 
-function readContent(
-  file: string,
-  memo?: Map<string, StampedContentMemoEntry>,
-): void {
-  const before = configFileStamp(file);
-  const cached = before === undefined ? undefined : memo?.get(file);
-  if (cached !== undefined && cached.configStamp === before) {
+function readContent(file: string, memo?: ContentMemo): string | undefined {
+  const cached = memo?.get(file);
+  if (
+    cached !== undefined &&
+    readStampedConfig(file, () => cached.value, cached.configStamp)
+      .configStamp !== undefined
+  ) {
     cached.observe();
-    return;
+    return cached.value;
   }
-  const observation = preparePhysicalTypeScriptContentObservation(file, before);
+  const observation = preparePhysicalTypeScriptContentObservation(
+    file,
+    configFileStamp(file),
+  );
   observation.observe();
-  if (memo !== undefined && observation.configStamp !== undefined) {
-    memo.set(file, {
-      configStamp: observation.configStamp,
-      observe: observation.observe,
-    });
-  }
+  if (observation.configStamp !== undefined) memo?.set(file, observation);
+  return observation.value;
 }
+
 function isFrameworkComponent(file: string): boolean {
   return /\.(?:svelte|astro)$/u.test(file);
 }
@@ -127,7 +118,7 @@ function collectFrameworkImports(
   ownedFiles: ReadonlySet<string>,
   observeImport: (record: ImportRecord) => void,
   alreadyRead: ReadonlySet<string>,
-  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
+  contentMemo: ContentMemo,
 ): string[] {
   const execution = input.project.executionConfig;
   const virtualFiles = execution?.virtualFiles ?? input.project.virtualFiles;
@@ -169,7 +160,7 @@ function collectFrameworkClosure(
   roots: Set<string>,
   observeImport: (record: ImportRecord) => void,
   alreadyRead: ReadonlySet<string>,
-  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
+  contentMemo: ContentMemo,
 ): void {
   const pending = [...roots];
   const ownedFiles = new Set(input.source.ownedFileNames);
@@ -194,7 +185,7 @@ function collectConsumption(
   input: FrameworkInput,
   result: Pick<ReferenceGraphFacts, 'dependencies' | 'observations'>,
   alreadyRead: ReadonlySet<string>,
-  contentMemo: Map<string, StampedContentMemoEntry> | undefined,
+  contentMemo: ContentMemo,
 ): void {
   const execution = input.project.executionConfig;
   const options = execution?.options ?? input.project.options;
@@ -255,16 +246,18 @@ function collectConsumption(
   ) {
     return;
   }
-  const physicalHost = ts.createCompilerHost(options, true);
+  if (nonFrameworkRoots.length === 0) return;
+  const physicalHost = ts.createCompilerHost(options);
+  physicalHost.jsDocParsingMode = ts.JSDocParsingMode.ParseForTypeErrors;
   observeNativeHostInputs(physicalHost, true);
-  observePhysicalTypeScriptReads(physicalHost, virtualFiles);
+  physicalHost.readFile = (file) =>
+    readContent(file, roots.has(file) ? contentMemo : undefined);
   const host = withVirtualResolutionFiles(physicalHost, virtualFiles);
-  const original = host.getSourceFile.bind(host);
-  host.getSourceFile = (...arguments_) => {
-    const virtual = virtualFiles?.get(normalizeAbsolutePath(arguments_[0]));
-    return virtual === undefined
-      ? original(...arguments_)
-      : ts.createSourceFile(arguments_[0], virtual, arguments_[1], true);
+  host.getSourceFile = (file, languageVersionOrOptions) => {
+    const text = host.readFile(file);
+    return text === undefined
+      ? undefined
+      : ts.createSourceFile(file, text, languageVersionOrOptions);
   };
   const observer = currentProfile();
   const scope = profileContextScope(observer, {

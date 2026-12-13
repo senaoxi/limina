@@ -11,6 +11,13 @@ import {
 import path from 'node:path';
 import type { AnalysisProfile } from '../src/application/analysis/observability';
 
+// Both arms use the candidate's drivers and fixture tools. Only the measured
+// distribution and its identity come from the selected checkout.
+export const cliRepo = realpathSync(
+  process.env.LIMINA_BENCH_CLI_ROOT ??
+    path.resolve(import.meta.dirname, '../../..'),
+);
+
 export function createBenchmarkCliEntry(
   cli: string,
   name: string,

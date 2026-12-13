@@ -1,5 +1,5 @@
 import { toRelativePath } from '#utils/path';
-import { access, mkdir, mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'pathe';
 import { createVirtualEntryContent } from './config';
@@ -8,15 +8,6 @@ import type { KnipConfig, KnipOwnerProject } from './types';
 interface VirtualEntryState {
   createdParentDirectories: Set<string>;
   tempDirectories: string[];
-}
-
-async function isPathExists(filePath: string): Promise<boolean> {
-  try {
-    await access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 async function createVirtualEntryProject(options: {
@@ -28,9 +19,8 @@ async function createVirtualEntryProject(options: {
   }
 
   const parentDirectory = path.join(options.ownerProject.directory, '.tsbuild');
-  const isParentAlreadyExists = await isPathExists(parentDirectory);
-  await mkdir(parentDirectory, { recursive: true });
-  if (!isParentAlreadyExists) {
+  const created = await mkdir(parentDirectory, { recursive: true });
+  if (created !== undefined) {
     options.state.createdParentDirectories.add(parentDirectory);
   }
 
@@ -83,8 +73,15 @@ async function cleanupVirtualEntries(state: VirtualEntryState): Promise<void> {
 
 export async function withTemporaryVirtualEntries<T>(
   ownerProjects: readonly KnipOwnerProject[],
-  run: (ownerProjects: KnipOwnerProject[]) => Promise<T>,
+  run: (ownerProjects: readonly KnipOwnerProject[]) => Promise<T>,
 ): Promise<T> {
+  if (
+    ownerProjects.every(
+      (project) => project.virtualEntrySourceFiles.length === 0,
+    )
+  ) {
+    return run(ownerProjects);
+  }
   const state: VirtualEntryState = {
     createdParentDirectories: new Set(),
     tempDirectories: [],
