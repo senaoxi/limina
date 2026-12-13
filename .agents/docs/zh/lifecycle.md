@@ -265,7 +265,7 @@ Runtime Hook 是一等依赖观测机制。配置加载／求值阶段的请求�
 
 每轮调用读取当前 JSONC，发现入口和 solution。普通源码配置先选择语义权威，再使用授权解析器。对于直接声明 references 且没有非空字面 `files` 的默认入口，可以用有界解析判定 solution 角色。角色结果提供遍历依据。授权解析提供有效选项、引用、诊断、实际 extends 闭包和根文件选择器。自动发现时，角色检查使用 TypeScript 的常规扩展名。具名检查器可以扩充角色解析器的扩展名。
 
-[源码配置文本读取](../../../packages/limina/src/utils/source-config-text.ts)在本次建图准备或输入读取轮次内共享解码文本和物理输入回执。读取原始配置的调用方各自获得 JSONC 对象副本。编译器解析创建各自的 AST 和已解析项目数据。虚拟覆盖保留独立的实时观测。
+[源码配置文本读取](../../../packages/limina/src/utils/source-config-text.ts)在一次建图准备或输入读取轮次内共享解码文本和物理输入回执。[check 和 graph 命令](../../../packages/limina/src/cli/actions.ts)在同一路径重新观测到完全相同的文本时，可跨轮次复用成功的原始 JSONC 解析结果。每个读取方获得独立对象。新轮次重新读取磁盘或虚拟覆盖层的输入，仍能观察到内容变更和读取失败。编译器解析仍创建各自的 AST 和项目数据。[配置测试](../../../packages/limina/src/__tests__/config-paths.spec.ts)覆盖副本隔离、输入漂移和格式错误的覆盖内容。
 
 [源码 Checker 选择](../../../packages/limina/src/core/build-graph/source-config-authorities.ts)使用具名约束和直接框架声明。当前语义类型、provider 和工具链约束语义复用。每轮独立记录选择来源和语义身份。执行提升和染色使用冻结源码输入采集的事实。
 
