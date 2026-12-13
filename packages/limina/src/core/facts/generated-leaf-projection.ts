@@ -1,6 +1,8 @@
+import type { AnalysisProviderSet } from '#core';
 import { readAnalysisInput } from '#utils/analysis-input';
 import { normalizeAbsolutePath } from '#utils/path';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
+import type ts from 'typescript';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type {
   CheckerSelectionResolution,
@@ -26,6 +28,18 @@ import type { CoreFactSession } from './session';
 
 const JSON_PROJECTION_GAP = 'json-emission-requires-output-projection-proof';
 
+function isUnwritten(path: string): boolean {
+  try {
+    return !readAnalysisInput(
+      path,
+      () => lstatSync(path, { throwIfNoEntry: false }) !== undefined,
+      'file',
+    );
+  } catch {
+    return false;
+  }
+}
+
 function areSameFileLists(
   left: readonly string[],
   right: readonly string[],
@@ -46,6 +60,7 @@ export class GeneratedLeafProjectionIndex {
   readonly #checkerByDtsPath: Map<string, string>;
   readonly #uniqueProjectByResolverPath: Map<string, string | null>;
   readonly #verifiedConfigs = new Map<string, boolean>();
+  readonly #newConfigs = new Map<string, string>();
   readonly #transitiveReferences = new Map<
     string,
     ReadonlySet<string> | null
@@ -55,11 +70,34 @@ export class GeneratedLeafProjectionIndex {
   constructor(
     generatedGraph: GeneratedTsconfigGraphResult,
     projects: readonly ProjectInfo[],
+    providers: Pick<AnalysisProviderSet, 'artifactNamespace' | 'facts'>,
   ) {
+    const { artifactPlan, dependencyAnalysis } = generatedGraph;
     this.#admitted =
-      generatedGraph.dependencyAnalysis?.declarationValidation?.state ===
-      'admitted';
+      dependencyAnalysis?.declarationValidation?.state === 'admitted';
     this.#generatedGraph = generatedGraph;
+    const capabilities = providers.facts.getSubscriptionPlan()?.capabilities;
+    if (
+      this.#admitted &&
+      capabilities?.length === 1 &&
+      capabilities[0] === 'graph:check' &&
+      dependencyAnalysis?.complete &&
+      dependencyAnalysis.referenceValidation?.state === 'admitted' &&
+      dependencyAnalysis.outcome?.buildAdmission.state === 'admitted' &&
+      artifactPlan.generationToken ===
+        providers.artifactNamespace.generationToken &&
+      artifactPlan.baseOwnedPaths.length === 0 &&
+      isUnwritten(generatedGraph.manifestPath)
+    ) {
+      for (const change of artifactPlan.changes) {
+        if (
+          change.status === 'create' &&
+          change.artifact.kind === 'generated-config' &&
+          typeof change.artifact.content === 'string'
+        )
+          this.#newConfigs.set(change.artifact.path, change.artifact.content);
+      }
+    }
     this.#projectsByPath = new Map(
       projects.map((project) => [project.configPath, project]),
     );
@@ -78,6 +116,24 @@ export class GeneratedLeafProjectionIndex {
         this.#uniqueProjectByResolverPath.set(key, project.configPath);
       }
     }
+  }
+
+  #isUnwrittenLeaf(project: ProjectInfo, unit: GovernedSourceUnit): boolean {
+    const planned = this.#newConfigs.get(project.configPath);
+    const parsed = project.options.configFile as
+      | ts.TsConfigSourceFile
+      | undefined;
+    return (
+      planned !== undefined &&
+      project.references.size === 0 &&
+      project.resolverProjectReferences.length === 0 &&
+      unit.declarationReferences.size === 0 &&
+      this.#isCompositeDeclarationProject(project) &&
+      parsed?.fileName === project.configPath &&
+      parsed.text === planned &&
+      this.#generatedGraph.generatedFiles.get(project.configPath) === planned &&
+      isUnwritten(project.configPath)
+    );
   }
 
   #isVerifiedGeneratedConfig(configPath: string): boolean {
@@ -213,7 +269,8 @@ export class GeneratedLeafProjectionIndex {
       unit.buildProjection.dtsConfigPath !== project.configPath ||
       unit.configPath !== project.resolverConfigPath ||
       (project.virtualFiles?.size ?? 0) !== 0 ||
-      !this.#isVerifiedGeneratedConfig(project.configPath)
+      (!this.#isUnwrittenLeaf(project, unit) &&
+        !this.#isVerifiedGeneratedConfig(project.configPath))
     )
       return undefined;
     const transitiveReferences = this.#getVerifiedTransitiveReferences(project);

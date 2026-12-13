@@ -22,7 +22,7 @@ import * as graphPhases from '../graph-check/phases';
 import { isRunGraphCheckImpl } from '../graph-check/runner';
 import * as runtimeGovernance from '../graph-check/runtime-dependency-governance';
 import { GraphLogger } from '../logger';
-import { LiminaPreflightManager } from '../preflight';
+import { LiminaPreflightManager, resolvePreflight } from '../preflight';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
 import {
   addFixtureEntryConfigs,
@@ -3008,6 +3008,63 @@ describe('runGraphCheck graph rules', () => {
             },
           },
         },
+      );
+    },
+  );
+
+  it.each(['new', 'changed', 'removed'])(
+    'checks a %s declaration leaf without treating missing references as satisfied',
+    async (state) => {
+      await withFixture(
+        createLocalBoundaryFiles({ limina: 'runtime' }),
+        async (fixture) => {
+          const config = { ...fixture.config, cache: false as const };
+          const preflight = resolvePreflight(config, {}, 'graph:check');
+          try {
+            const graph = await preflight.ensureGeneratedGraph();
+            const source = fixture.path('app/tsconfig.node.json');
+            const leaf = graph.sourceToDts.get('tsc')!.get(source)!;
+            if (state === 'removed') {
+              await preflight.ensureGeneratedArtifactsMaterialized();
+              await rm(leaf);
+            } else if (state === 'changed') {
+              await mkdir(path.dirname(leaf), { recursive: true });
+              await writeFile(leaf, `${graph.generatedFiles.get(leaf)!}\n`);
+            }
+            const prepare = vi.spyOn(
+              preflight.providers.facts,
+              'prepareSemanticProjectDependencies',
+            );
+            const { issues, passed } = await runGraphCheckWithIssues(config, {
+              preflight,
+            });
+            expect(passed).toBe(false);
+            const denied = issues.filter(
+              (issue) =>
+                issue.code === LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+            );
+            expect(denied).toHaveLength(2);
+            const evidence = denied.flatMap((issue) => issue.evidence ?? []);
+            expect(evidence.map((item) => item.label)).toEqual(
+              expect.arrayContaining(['import', 'referenced project']),
+            );
+            const contexts = prepare.mock.calls.map(
+              ([request]) => request.context.configPath,
+            );
+            if (state === 'new') {
+              expect(contexts).toContain(source);
+              expect(contexts).not.toContain(leaf);
+              await expect(readFile(leaf)).rejects.toMatchObject({
+                code: 'ENOENT',
+              });
+            } else {
+              expect(contexts).toContain(leaf);
+            }
+          } finally {
+            preflight.dispose();
+          }
+        },
+        { graph: denyNodeReference },
       );
     },
   );
