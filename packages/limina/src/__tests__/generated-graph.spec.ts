@@ -451,7 +451,7 @@ describe('framework promotion in graph preparation', () => {
     } finally {
       await fixture.cleanup();
     }
-  }, 60_000);
+  });
 
   it('does not suppress a configured type input with noResolve or invent its provider mapping', async () => {
     const fixture = await createAstroPromotionFixture('export {};', {
@@ -4411,7 +4411,7 @@ export default component;
         expect(importedSpecifiers).not.toContain('./hero.png?url');
       },
     );
-  }, 120_000);
+  });
 
   // These text-only and boolean-export projects omit default libraries: their
   // contract is framework routing, while repeated library discovery pushed one
@@ -4541,7 +4541,7 @@ export default component;
     } finally {
       await fixture.cleanup();
     }
-  }, 120_000);
+  });
 
   it('infers Astro config authority without ambiguity while routing Astro, Svelte, Vue, and TypeScript targets through their owning policies', async () => {
     const fixture = await createAstroRoutingFixture();
@@ -4567,7 +4567,7 @@ export default component;
     } finally {
       await fixture.cleanup();
     }
-  }, 120_000);
+  });
 
   it('deduplicates one Astro execution failure without reporting a governance violation', async () => {
     await withFixture(
@@ -7959,7 +7959,6 @@ describe('reference graph repair compiler differentials', () => {
         await fixture.cleanup();
       }
     },
-    30_000,
   );
 
   it.each([
@@ -8088,7 +8087,6 @@ describe('reference graph repair compiler differentials', () => {
         await expect(build).resolves.toMatchObject({ stderr: '' });
       });
     },
-    30_000,
   );
 
   it.each(['path', 'types'])(
@@ -8139,7 +8137,6 @@ describe('reference graph repair compiler differentials', () => {
         },
       );
     },
-    30_000,
   );
 
   it.each(
@@ -8204,7 +8201,6 @@ describe('reference graph repair compiler differentials', () => {
         ).toBe(true);
       });
     },
-    30_000,
   );
 
   async function createFrameworkRequirementFixture(
@@ -8408,7 +8404,6 @@ describe('reference graph repair compiler differentials', () => {
     },
   );
 
-  // Keep the standalone compiler control within its own unchanged case budget.
   it.each(['svelte', 'astro'])(
     'compiles %s ambient membership independently of graph preparation',
     async (framework) => {
@@ -9734,7 +9729,6 @@ describe('ambient references and compiler membership', () => {
         await fixture.cleanup();
       }
     },
-    30_000,
   );
 
   it.each([
@@ -11827,7 +11821,6 @@ describe('checker-neutral declaration governance', () => {
         },
       );
     },
-    60_000,
   );
   it.each([
     'unused',
@@ -11943,7 +11936,6 @@ describe('checker-neutral declaration governance', () => {
         },
       );
     },
-    60_000,
   );
   it.each([
     { kind: 'path', noResolve: false },
@@ -12027,7 +12019,6 @@ describe('checker-neutral declaration governance', () => {
         await fixture.cleanup();
       }
     },
-    60_000,
   );
   it('keeps custom-plugin declaration delegation unavailable after a successful Vue checker control', async () => {
     const compilerOptions = bundlerOptions;
@@ -12066,7 +12057,7 @@ describe('checker-neutral declaration governance', () => {
         );
       },
     );
-  }, 60_000);
+  });
   it.each([
     'typescript',
     'vue',
@@ -12214,7 +12205,6 @@ describe('checker-neutral declaration governance', () => {
         },
       );
     },
-    60_000,
   );
   it('rejects an implementation reached through a retained Vue declaration without a reference', async () => {
     const compilerOptions = compositeOptions;
@@ -12247,7 +12237,7 @@ describe('checker-neutral declaration governance', () => {
         );
       },
     );
-  }, 60_000);
+  });
 });
 
 describe('declaration consumer frontier', () => {
@@ -12441,7 +12431,7 @@ describe('declaration consumer frontier', () => {
         }
       },
     );
-  }, 60_000);
+  });
 
   it.each(['module', 'library'] as const)(
     'rejects an unbound implementation reached through a new uncovered %s request with skipLibCheck',
@@ -12496,7 +12486,6 @@ describe('declaration consumer frontier', () => {
         },
       );
     },
-    60_000,
   );
 });
 

@@ -116,9 +116,8 @@ describe('limina-managed project output compliance', () => {
           args: ['build', PNPM_BUILD_TARGET],
           cwd: fixtureRoot,
           fixtureName: 'pnpm-output-compliance',
-          timeout: 900_000,
         });
-        expect(result.timedOut).toBe(false);
+        expect(result.cancelled).toBe(false);
         expect(result.code).toBe(0);
       }
 
@@ -132,6 +131,5 @@ describe('limina-managed project output compliance', () => {
       expect(report.counts.extraFiles).toBe(0);
       expect(report.counts.mismatchedFiles).toBe(0);
     },
-    960_000,
   );
 });

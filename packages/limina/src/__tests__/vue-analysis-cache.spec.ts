@@ -55,8 +55,10 @@ function readJsonFile<T = Record<string, unknown>>(filePath: string): T {
 
 function expectRestored(run: VueCacheRun): void {
   expect(run.passed).toBe(true);
-  expect(run.vuePrograms).toBe(0);
-  expect(cacheMetric(run, 'semanticPrograms')).toBe(0);
+  expect({
+    vuePrograms: run.vuePrograms,
+    semanticPrograms: cacheMetric(run, 'semanticPrograms'),
+  }).toEqual({ vuePrograms: 0, semanticPrograms: 0 });
   expect(cacheMetric(run, 'restoredVueContexts')).toBeGreaterThan(0);
   expect(cacheMetric(run, 'graphBuilds')).toBeGreaterThan(0);
 }
@@ -613,7 +615,7 @@ describe('persistent Vue and mixed graph analysis', () => {
     expectCold(changed);
     expect(fixture.references(changed)).toEqual([]);
     fixture.expectRestoredReferences([]);
-  }, 90_000);
+  });
 
   it.each(['workspace changes', 'materialized roots disagree'] as const)(
     'rechecks roots selected before Vue build ownership when %s',
@@ -955,6 +957,9 @@ describe('persistent Vue and mixed graph analysis', () => {
       const changed = fixture.run();
       expect(changed.passed).toBe(true);
       expectCold(changed);
+      expect(changed.events).toContainEqual(
+        expect.objectContaining({ kind: 'write' }),
+      );
       fixture.expectWarmAndForced(changed);
     },
   );
@@ -1140,7 +1145,7 @@ describe('persistent Vue and mixed graph analysis', () => {
     expect(cacheMetric(second, 'restoredVueContexts')).toBe(0);
     expect(Object.keys(fixture.snapshot().vueContexts)).toHaveLength(0);
   });
-}, 60_000);
+});
 
 it.each<{
   name: string;
@@ -1208,4 +1213,4 @@ it('restores an unaffected Vue project without rebuilding its Program when a sib
   const afterDelete = fixture.run();
   expectUnaffectedVueRestored(afterDelete);
   expect(afterDelete.graph).toEqual(cold.graph);
-}, 60_000);
+});

@@ -1029,7 +1029,7 @@ it('restores generated module resolutions from disk until a resolver input chang
       causes: [{ code: 'module-projection-input-changed' }],
     }),
   );
-}, 60_000);
+});
 
 it('restores source and both generated outputs after a managed artifact build', () => {
   const compilerOptions = {
@@ -1138,7 +1138,7 @@ it('restores source and both generated outputs after a managed artifact build', 
   expect(profile.decisions).toContainEqual(moduleProjectionDiskHit);
   expect(moduleProjectionResolverCalls(profile)).toBe(0);
   expect(readFileSync(declaration, 'utf8')).toBe(emitted);
-}, 60_000);
+});
 
 it('restores valid analysis facts in standalone limina build without seeding or mutating the persistent snapshot', () => {
   const workspace = fixture({
@@ -1217,7 +1217,7 @@ console.log(JSON.stringify({ exitCode, profile: observer.snapshot() }));
     }),
   );
   assertStoreUnchanged();
-}, 60_000);
+});
 
 describe('persistent Native conditional self-references', () => {
   const consumerAdoption = expect.objectContaining({
@@ -1283,7 +1283,7 @@ describe('persistent Native conditional self-references', () => {
     expectZeroSemanticProgramsEvent(warm);
     expectConditionalReferenceEdges(warm.graph.edges, workspace.file, modes);
     expectMaterializedReferences(workspace, modes);
-  }, 60_000);
+  });
 
   it('rebuilds a consumer when its conditional self-reference switches resolution mode', () => {
     const workspace = fixture(conditionalReferenceFiles(['require']));
@@ -1312,7 +1312,7 @@ describe('persistent Native conditional self-references', () => {
       'import',
     ]);
     expectMaterializedReferences(workspace, ['import']);
-  }, 60_000);
+  });
 });
 
 it('stops at a linked declaration outside the regions and expands its in-region replacement', () => {
@@ -1413,7 +1413,7 @@ it('rejects restored source roots that cross a new package boundary', () => {
     /crosses its nearest package.json scope/u,
   );
   expectUnchangedStore();
-}, 60_000);
+});
 
 it('revalidates the containing scope when a manifest shadows a source subtree', () => {
   const { workspace, addNestedProject } = nestedPackageFixture();
@@ -1442,7 +1442,7 @@ it('revalidates the containing scope when a manifest shadows a source subtree', 
       kind: 'counter',
       unit: 'items',
     });
-}, 60_000);
+});
 
 it('revalidates the containing scope when a manifest releases a source subtree', () => {
   const { workspace, seed, addNestedProject, options } = nestedPackageFixture();
@@ -1466,7 +1466,7 @@ it('revalidates the containing scope when a manifest releases a source subtree',
       workspace.file('src/inner/package.json')
     ],
   ).toBeUndefined();
-}, 60_000);
+});
 
 function solutionRetirementFixture() {
   const workspace = fixture();
@@ -1548,7 +1548,6 @@ describe('retirement of graph config inputs', () => {
       expect(readFileSync(workspace.store.path)).toEqual(index);
       expect(stored.inputs[receipt]).toBeUndefined();
     },
-    60_000,
   );
 
   it('keeps a retired leaf live through extends and resolves its ownership when it re-enters the solution', () => {
@@ -1575,7 +1574,7 @@ describe('retirement of graph config inputs', () => {
     const reentered = workspace.runCache();
     expect(cacheCount(reentered, 'ownershipResolutions')).toBe(2);
     expect(reentered.graph.manifest).toEqual(cold.graph.manifest);
-  }, 60_000);
+  });
 });
 
 function frameworkBindingFixture(checker: 'astro' | 'svelte-check') {
@@ -1704,7 +1703,7 @@ describe('framework graph binding', () => {
       authorityChangedRejection,
     );
     expectRestoredFacts(warm);
-  }, 60_000);
+  });
 
   it('recomputes framework scheduling when the materialized manifest is corrupted', () => {
     const workspace = frameworkBindingFixture('svelte-check');
@@ -1732,7 +1731,7 @@ describe('framework graph binding', () => {
       expect(graphMeaning(result.graph)).toEqual(graphMeaning(initial.graph));
       expect(readFileSync(manifest)).toEqual(initialManifest);
     }
-  }, 60_000);
+  });
 
   it('exports from a fresh process after Astro graph checking observes another compiler boundary', () => {
     const workspace = frameworkBindingFixture('astro');
@@ -1750,7 +1749,7 @@ finally { preflight.dispose(); }
 `);
     expect(exportGraph('read-only')).toEqual(exportGraph(false));
     expect(readFileSync(storePath)).toEqual(original);
-  }, 120_000);
+  });
 });
 
 describe('persistent analysis facts and publication', () => {
@@ -2097,8 +2096,6 @@ try {
       expectNoSemanticProgramsBuilt(recovered);
       expect(readStoredAnalysisSnapshot(storePath)).toEqual(repaired);
     },
-    // Cold, warm, repaired and restored states each run in a fresh process.
-    60_000,
   );
 
   it.each(['missing', 'extra', 'redirected'] as const)(
@@ -2580,7 +2577,6 @@ function createDeclarationPairFixture(
 }
 
 // These cases start up to five Node runners plus candidate Checker processes.
-// Give slow Windows starts a case budget independent of the global default.
 it.each(['Coverage', 'explicit choice'] as const)(
   'revokes a cached declaration context when %s changes',
   (change) => {
@@ -2628,7 +2624,6 @@ it.each(['Coverage', 'explicit choice'] as const)(
     ]);
     expectWarmRestored(workspace, selected.graph);
   },
-  60_000,
 );
 
 it('revalidates declaration candidates and revokes the last independent types reference', () => {
@@ -2661,7 +2656,7 @@ it('revalidates declaration candidates and revokes the last independent types re
   const removed = workspace.runCache();
   expect(removed.graph.edges).toEqual([]);
   expectWarmRestored(workspace, removed.graph);
-}, 60_000);
+});
 
 it('persists ambient declaration-candidate observations across runs and invalidates on ambient edits', () => {
   const { workspace } = createDeclarationPairFixture();
@@ -2691,7 +2686,7 @@ it('persists ambient declaration-candidate observations across runs and invalida
     expect.objectContaining({ name: 'bounded-program-create', count: 1 }),
   );
   expectWarmRestored(workspace, edited.graph);
-}, 60_000);
+});
 
 it.each(['skipLibCheck', 'noCheck'] as const)(
   'rebuilds and restores an external declaration owner after enabling %s',
@@ -2713,7 +2708,6 @@ it.each(['skipLibCheck', 'noCheck'] as const)(
     const restored = expectWarmRestored(workspace, updated.graph);
     expect(restored.events).toContainEqual(declarationCandidateGenerationEvent);
   },
-  60_000,
 );
 
 it.each(['analysis-v29', 'canonical-membership', 'host-policy'] as const)(
@@ -2757,7 +2751,6 @@ it.each(['analysis-v29', 'canonical-membership', 'host-policy'] as const)(
     expectRestoredFacts(warm);
     expectNoSemanticProgramsBuilt(warm);
   },
-  60_000,
 );
 
 it('recomputes logical declaration membership after alias retargeting across fresh processes', () => {
@@ -2794,7 +2787,7 @@ it('recomputes logical declaration membership after alias retargeting across fre
     }));
   expect(decisions(changed)).toEqual(decisions(cold));
   expectRestoredFacts(workspace.runCache());
-}, 60_000);
+});
 
 it.skipIf(ts.sys.useCaseSensitiveFileNames)(
   'caches and restores a consumer project with a case-variant root import across fresh processes',
@@ -2820,7 +2813,6 @@ it.skipIf(ts.sys.useCaseSensitiveFileNames)(
     const warm = expectWarmRestored(workspace, cold.graph);
     expect(cacheCount(warm, 'semanticPrograms')).toBe(0);
   },
-  60_000,
 );
 
 it('reassesses a missing Native import without creating a Program after warm adoption', () => {
@@ -2860,7 +2852,7 @@ console.log(JSON.stringify({ ...result, programs, freshLookups }));`;
   expect(warm.programs).toBe(0);
   expect(warm.freshLookups).toBeGreaterThan(0);
   expect(graphMeaning(warm.graph)).toEqual(graphMeaning(cold.graph));
-}, 60_000);
+});
 
 it('restores unaffected sibling projects and runs incremental observation when a peer adds or deletes a governed file', () => {
   const workspace = fixture({
@@ -2921,4 +2913,4 @@ it('restores unaffected sibling projects and runs incremental observation when a
   const settled = workspace.runCache();
   expectRestoredFacts(settled);
   expect(cacheCount(settled, 'semanticPrograms')).toBe(0);
-}, 60_000);
+});

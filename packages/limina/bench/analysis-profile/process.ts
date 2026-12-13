@@ -60,7 +60,6 @@ export async function runProcess(
   arguments_: string[],
   cwd: string,
   log: string,
-  timeoutMs = 120_000,
 ) {
   const environment = Object.fromEntries(
     Object.entries(process.env).filter(
@@ -94,46 +93,24 @@ export async function runProcess(
       {
         cwd,
         env: { ...environment, NODE_OPTIONS: '', NO_COLOR: '1' },
-        detached: Boolean(report),
         stdio: ['ignore', fd, fd],
         windowsHide: true,
       },
     );
-    const timer = setTimeout(() => {
-      if (!child.pid) return;
-      if (process.platform === 'win32') {
-        const killer = spawn(
-          'taskkill',
-          ['/F', '/T', '/PID', String(child.pid)],
-          { stdio: 'ignore', windowsHide: true },
-        );
-        killer.once('error', () => child.kill());
-      } else {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-        }
-      }
-    }, timeoutMs);
-    try {
-      const [code, signal] = await once(child, 'close');
-      const end = process.hrtime.bigint();
-      if (!report)
-        return {
-          exit: Number(code ?? 1),
-          elapsedMs: Number(end - start) / 1e6,
-          cpuMs: null,
-          maxRssBytes: null,
-        };
-      assert.ok(
-        code === 0 && !signal,
-        `Hyperfine failed (${signal ?? code}); see ${log}`,
-      );
-      return readMeasurement(report);
-    } finally {
-      clearTimeout(timer);
-    }
+    const [code, signal] = await once(child, 'close');
+    const end = process.hrtime.bigint();
+    if (!report)
+      return {
+        exit: Number(code ?? 1),
+        elapsedMs: Number(end - start) / 1e6,
+        cpuMs: null,
+        maxRssBytes: null,
+      };
+    assert.ok(
+      code === 0 && !signal,
+      `Hyperfine failed (${signal ?? code}); see ${log}`,
+    );
+    return readMeasurement(report);
   } finally {
     closeSync(fd);
     if (report) rmSync(report, { force: true });

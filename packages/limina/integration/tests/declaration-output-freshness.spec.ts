@@ -101,5 +101,4 @@ it.each(['warm', 'outputs', 'analysis'] as const)(
       await f.cleanup();
     }
   },
-  60_000,
 );

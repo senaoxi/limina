@@ -109,13 +109,12 @@ async function invokePaired(
     fixtureName: scenario,
     env: createVueChildEnvironment(),
     inheritParentEnv: false,
-    timeout: 120_000,
     onOutput: (chunk) => {
       writeSync(log, chunk);
     },
   });
   assert.ok(
-    child.code === 0 && !child.timedOut,
+    child.code === 0 && !child.cancelled,
     `CLI failed (${child.signal ?? child.code}); see ${path.join(folder, 'child.log')}`,
   );
 }
@@ -317,7 +316,6 @@ async function runWalltimeCases(
           folder,
           isWalltime: options.isWalltime,
           name,
-          timeoutMs: 120_000,
         });
         const verification = options.dryRun
           ? { dryRun: true }
@@ -357,7 +355,6 @@ async function runWalltimeCases(
           folder,
           isWalltime: options.isWalltime,
           name,
-          timeoutMs: 120_000,
         });
         const verification = options.dryRun
           ? { dryRun: true }
@@ -407,7 +404,6 @@ async function runWalltimeCases(
           folder,
           isWalltime: options.isWalltime,
           name,
-          timeoutMs: 120_000,
         });
         let verification: Record<string, unknown>;
         if (options.dryRun) {

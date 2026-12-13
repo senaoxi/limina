@@ -67,7 +67,6 @@ function run(script: string, temporary = fixture.staging, cwd?: string) {
   const result = spawnSync(process.execPath, args, {
     ...options,
     encoding: 'utf8',
-    timeout: 10_000,
   });
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);

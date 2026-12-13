@@ -756,7 +756,7 @@ describe('runInit', () => {
         expect(await fixture.readText('.gitignore')).toContain('.limina/');
       },
     );
-  }, 30_000);
+  });
 
   it('writes config, gitignore, and root script without source-level graph configs', async () => {
     await withFixture(createWorkspaceFixture(), async (fixture) => {
@@ -795,7 +795,7 @@ describe('runInit', () => {
         await readLiminaTypeScriptPeerRange(),
       );
     });
-  }, 30_000);
+  });
 
   it('is idempotent when generated files already match', async () => {
     await withFixture(

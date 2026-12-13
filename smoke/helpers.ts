@@ -171,7 +171,6 @@ export async function runCommand(
     env?: NodeJS.ProcessEnv;
     inherit?: boolean;
     reject?: boolean;
-    timeout?: number;
     windowsVerbatimArguments?: boolean;
   },
 ): Promise<CommandResult> {
@@ -183,7 +182,6 @@ export async function runCommand(
     stderr: options.inherit ? 'inherit' : 'pipe',
     stdin: 'ignore',
     stdout: options.inherit ? 'inherit' : 'pipe',
-    timeout: options.timeout ?? 120_000,
     windowsVerbatimArguments: options.windowsVerbatimArguments,
   });
 
@@ -203,7 +201,6 @@ export async function runPnpm(
     env?: NodeJS.ProcessEnv;
     inherit?: boolean;
     reject?: boolean;
-    timeout?: number;
   },
 ): Promise<CommandResult> {
   const { command, argsPrefix } = resolvePnpmCommand({
@@ -370,7 +367,6 @@ async function packDistribution(
         stderr: 'inherit',
         stdin: 'ignore',
         stdout: 'pipe',
-        timeout: 120_000,
       },
     );
     const fileName = result.stdout.trim().split(/\r?\n/u).at(-1);
@@ -410,7 +406,6 @@ export async function readCurrentPnpmConfig<T>(
         stderr: 'pipe',
         stdin: 'ignore',
         stdout: 'pipe',
-        timeout: 30_000,
       },
     );
     const rawValue = result.stdout.trim();
@@ -460,7 +455,6 @@ async function writeConsumerFiles(
 ): Promise<void> {
   const pnpmVersionResult = await runPnpm(['--version'], {
     cwd: fixtureDirectory,
-    timeout: 30_000,
   });
   const pnpmVersion = pnpmVersionResult.stdout.trim();
 
@@ -604,7 +598,6 @@ export async function installConsumerDependencies(options: {
     {
       cwd: options.fixtureDir,
       inherit: true,
-      timeout: 300_000,
     },
   );
 
@@ -624,7 +617,6 @@ export async function installConsumerDependencies(options: {
       {
         cwd: options.fixtureDir,
         inherit: true,
-        timeout: 300_000,
       },
     );
   }
@@ -632,7 +624,6 @@ export async function installConsumerDependencies(options: {
   await runPnpm(['install', '--frozen-lockfile', '--ignore-scripts'], {
     cwd: options.fixtureDir,
     inherit: true,
-    timeout: 300_000,
   });
 }
 

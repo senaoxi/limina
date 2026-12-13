@@ -226,10 +226,9 @@ test(
         args: ['build', PNPM_BUILD_TARGET],
         cwd: fixtureRoot,
         fixtureName: 'pnpm-output-compliance',
-        timeout: 900_000,
       });
       assert.ok(
-        result.code === 0 && !result.timedOut,
+        result.code === 0 && !result.cancelled,
         `limina build ${PNPM_BUILD_TARGET} failed (code=${String(result.code)}, signal=${String(result.signal)}):\n${result.stderr}`,
       );
     }

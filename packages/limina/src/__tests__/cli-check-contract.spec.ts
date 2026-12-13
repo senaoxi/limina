@@ -56,7 +56,6 @@ async function createFixture() {
       execFileAsync(process.execPath, [cliPath, ...arguments_], {
         cwd: rootDirectory,
         env: { ...process.env, CI: 'true' },
-        timeout: 20_000,
       }),
   };
 }

@@ -405,7 +405,7 @@ return {};};`,
       report,
     );
     await fixture.expectNoChanges();
-  }, 60_000);
+  });
 
   it('rejects self-hiding output while adopting the source and accepting an independent safe output', async () => {
     const fixture = await createFixture({
@@ -679,7 +679,7 @@ return {};};`,
       appFile('y/tsconfig.lib.json'),
     ]);
     await fixture.expectFreshIdempotent();
-  }, 60_000);
+  });
 
   it('compensates solution cycle removal for each retained entry', async () => {
     const fixture = await createFixture({
@@ -1098,7 +1098,7 @@ return {};};`,
       report,
     );
     await fixture.expectNoChanges();
-  }, 60_000);
+  });
 
   it('increments tsconfig.sourceN.json on naming collisions when splitting a mixed default tsconfig.json', async () => {
     const fixture = await createFixture({
@@ -1138,7 +1138,7 @@ return {};};`,
     expect(existingSource.files).toEqual(['./a.ts']);
     expect(existingSource1.files).toEqual(['./b.ts']);
     await fixture.expectNoChanges();
-  }, 60_000);
+  });
 
   it('does not split a default source tsconfig.json that only references outside directories', async () => {
     const fixture = await createFixture({
@@ -1162,7 +1162,7 @@ return {};};`,
       expect.objectContaining({ path: '../shared/tsconfig.json' }),
     ]);
     await fixture.expectNoChanges();
-  }, 60_000);
+  });
 
   it('sees post-split mixed configs as solutions so callers drop references without creating invalid implicitRefs', async () => {
     const fixture = await createFixture({
@@ -1190,7 +1190,7 @@ return {};};`,
       target: fixture.path(appConfig('mixed')),
     });
     await fixture.expectNoChanges();
-  }, 60_000);
+  });
 
   it('flattens downward named wrappers into the split solution while preserving external source references on tsconfig.source.json', async () => {
     const fixture = await createFixture({
@@ -1223,5 +1223,5 @@ return {};};`,
       expect.objectContaining({ path: '../ext/tsconfig.json' }),
     ]);
     await fixture.expectNoChanges();
-  }, 60_000);
+  });
 });

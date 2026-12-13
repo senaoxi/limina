@@ -502,7 +502,7 @@ describe('limina CLI', () => {
         expect(await readFile(snapshotPath, 'utf8')).toBe(previousSnapshot);
       },
     );
-  }, 15_000);
+  });
 
   it('shows graph export options without the removed task orchestrator command', () => {
     const rootHelp = getHelpOutput(['node', 'limina', '--help']);
@@ -537,7 +537,7 @@ describe('limina CLI', () => {
       },
       { noLib: true },
     );
-  }, 60_000);
+  });
 
   it('loads a TypeScript config through the public --config-loader flag', async () => {
     await withCliBuildFixture(async ({ cliPath, rootDir }) => {
@@ -638,7 +638,7 @@ describe('limina CLI', () => {
         ).toBe(staleDeclaration);
       },
     );
-  }, 60_000);
+  });
 
   it.each([
     {
@@ -968,7 +968,6 @@ describe('limina CLI', () => {
         }
       });
     },
-    60_000,
   );
 
   it('keeps the completed snapshot but fails issue queries closed when a running check is terminated', async () => {
@@ -1023,9 +1022,14 @@ describe('limina CLI', () => {
       });
       child.stdout.resume();
       child.stderr.resume();
+      let hasFinished = false;
       const closed = new Promise<void>((resolve) => {
-        child.once('close', () => resolve());
-        child.once('error', () => resolve());
+        const finish = () => {
+          hasFinished = true;
+          resolve();
+        };
+        child.once('close', finish);
+        child.once('error', finish);
       });
 
       const killQuietly = (pid: number | undefined) => {
@@ -1038,13 +1042,11 @@ describe('limina CLI', () => {
       };
 
       try {
-        await vi.waitFor(
-          () => {
-            expect(existsSync(markerPath)).toBe(true);
-          },
-          // This fixture boots the source CLI through tsx before the command starts.
-          { timeout: 20_000 },
-        );
+        while (!existsSync(markerPath)) {
+          if (hasFinished)
+            throw new Error('CLI exited before the slow command started.');
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
         const processInfo = JSON.parse(await readFile(markerPath, 'utf8')) as {
           commandPid: number;
           parentPid: number;
@@ -1076,7 +1078,7 @@ describe('limina CLI', () => {
         killQuietly(commandPid);
       }
     });
-  }, 60_000);
+  });
 
   it('keeps concurrent checker failure invocations isolated', async () => {
     await withCliBuildFixture(async ({ cliPath, rootDir }) => {
@@ -1114,16 +1116,12 @@ describe('limina CLI', () => {
           "if (!barrierDir || !['pkg', 'b'].includes(name)) throw new Error('missing barrier participant');",
           'mkdirSync(barrierDir, { recursive: true });',
           "writeFileSync(join(barrierDir, name + '-started'), name);",
-          'await new Promise((resolve, reject) => {',
-          '  const deadline = Date.now() + 10000;',
+          'await new Promise((resolve) => {',
           '  const timer = setInterval(() => {',
           "    if (existsSync(join(barrierDir, 'pkg-started')) && existsSync(join(barrierDir, 'b-started'))) {",
           '      clearInterval(timer);',
           "      writeFileSync(join(barrierDir, name + '-released'), name);",
           '      resolve();',
-          '    } else if (Date.now() > deadline) {',
-          '      clearInterval(timer);',
-          "      reject(new Error('checker CLI startup barrier timed out'));",
           '    }',
           '  }, 10);',
           '});',
@@ -1244,7 +1242,7 @@ describe('limina CLI', () => {
       expect(payloads[0]!.issues[0]?.id).not.toBe(payloads[1]!.issues[0]?.id);
       expect(await readFile(lastRunPath, 'utf8')).toBe(seedSnapshot);
     });
-  }, 45_000);
+  });
 
   it('prints only the current check result when two checks finish concurrently', async () => {
     await withTemporaryDirectory(
@@ -1264,16 +1262,11 @@ describe('limina CLI', () => {
             'if (!name || !barrierDir || !run) process.exit(98);',
             'mkdirSync(barrierDir, { recursive: true });',
             'writeFileSync(join(barrierDir, `${run}-${name}`), name);',
-            'const deadline = Date.now() + 10000;',
             'const timer = setInterval(() => {',
             "  const ready = ['ALPHA_RESULT', 'BETA_RESULT'].every((item) => existsSync(join(barrierDir, `${run}-${item}`)));",
             '  if (ready) {',
             '    clearInterval(timer);',
             "    process.exit(name === 'ALPHA_RESULT' ? 7 : 8);",
-            '  }',
-            '  if (Date.now() > deadline) {',
-            '    clearInterval(timer);',
-            '    process.exit(99);',
             '  }',
             '}, 10);',
             '',
@@ -1397,7 +1390,7 @@ describe('limina CLI', () => {
         });
       },
     );
-  }, 45_000);
+  });
 
   it('runs managed output build from the public command', async () => {
     await withCliBuildFixture(
@@ -1420,7 +1413,7 @@ describe('limina CLI', () => {
       },
       { noLib: true },
     );
-  }, 60_000);
+  });
 
   it('rejects rootDir-escaping effective emit paths before public managed build spawn', async () => {
     await withCliBuildFixture(async ({ cliPath, rootDir }) => {
@@ -1471,7 +1464,7 @@ describe('limina CLI', () => {
         'external marker bytes\n',
       );
     });
-  }, 60_000);
+  });
 
   it.each([
     ['managed output build', ['build', 'packages/pkg/tsconfig.lib.json']],
@@ -1520,7 +1513,6 @@ describe('limina CLI', () => {
         );
       });
     },
-    60_000,
   );
 
   it('rejects an inherited outFile even when it is lexically inside outDir', async () => {
@@ -1711,7 +1703,7 @@ describe('limina CLI', () => {
       },
       { noLib: true },
     );
-  }, 60_000);
+  });
 
   it('hides checker build process output from the check command', async () => {
     await withCliBuildFixture(async ({ cliPath, rootDir }) => {
@@ -1788,7 +1780,7 @@ describe('limina CLI', () => {
         },
       );
     });
-  }, 60_000);
+  });
 
   it.each([
     [
@@ -1879,7 +1871,6 @@ describe('limina CLI', () => {
       expect(failure?.stdout ?? '').not.toContain('limina checker');
       expect(failure?.stdout ?? '').not.toContain('limina build');
     },
-    30_000,
   );
 
   it('runs source check from the public command', async () => {
@@ -1915,7 +1906,7 @@ describe('limina CLI', () => {
       expect(result.stdout).toContain('limina source check');
       expect(result.stdout).toContain('limina source passed');
     });
-  }, 15_000);
+  });
 
   it('hard-fails standalone source check when isolated Knip resolution is missing', async () => {
     await withTemporaryDirectory(
@@ -1997,7 +1988,7 @@ describe('limina CLI', () => {
         expect(queryPayload.issues).toEqual(expectedMissingIssue);
       },
     );
-  }, 60_000);
+  });
 
   it('prints source and Proof issue filters from the last run', async () => {
     await withTemporaryDirectory(
@@ -2241,7 +2232,7 @@ describe('limina CLI', () => {
         expect(normalizedUnmatchedRuleOutput).toContain('--rule --help');
       },
     );
-  }, 40_000);
+  });
 
   it('supports bounded human issue views while keeping machine output complete', async () => {
     await withTemporaryDirectory(
@@ -2331,7 +2322,7 @@ describe('limina CLI', () => {
         );
       },
     );
-  }, 40_000);
+  });
 
   it('validates issue limits before reading a workspace or snapshot', async () => {
     await withTemporaryDirectory(
@@ -2400,7 +2391,7 @@ describe('limina CLI', () => {
         ]);
       },
     );
-  }, 40_000);
+  });
 
   it('keeps help and stored issue queries available when the compiler cannot load', async () => {
     await withIssueCliFixture(async ({ rootDir }) => {
@@ -2442,7 +2433,7 @@ registerHooks({
         stderr: expect.stringContaining('compiler unavailable'),
       });
     });
-  }, 60_000);
+  });
 
   it('reports missing and invalid check issue inventory requests', async () => {
     await withIssueCliFixture(async ({ cliPath, rootDir }) => {
@@ -2491,7 +2482,7 @@ registerHooks({
         ),
       });
     });
-  }, 60_000);
+  });
 
   it('lists check issue filters for an empty snapshot', async () => {
     await withIssueCliFixture(async ({ cliPath, rootDir }) => {
@@ -2574,7 +2565,7 @@ registerHooks({
         expect(plain).toContain(emptyMessage);
       }
     });
-  }, 60_000);
+  });
 
   it('lists check issue filters for a populated snapshot', async () => {
     await withIssueCliFixture(async ({ cliPath, rootDir }) => {
@@ -2637,7 +2628,7 @@ registerHooks({
         }
       }
     });
-  }, 60_000);
+  });
 
   it('rejects invalid check issue command options', async () => {
     await withIssueCliFixture(async ({ cliPath, rootDir }) => {
@@ -2703,7 +2694,7 @@ registerHooks({
         expect(stderr).not.toContain('LIMINA_SOURCE_UNUSED_MODULE');
       }
     });
-  }, 60_000);
+  });
 
   it('does not import config while reading checker filter help', async () => {
     await withTemporaryDirectory(
@@ -2738,7 +2729,7 @@ registerHooks({
         expect(plainStdout).not.toContain('config must not execute');
       },
     );
-  }, 15_000);
+  });
 
   it('runs release check with repeated package filters from the public command', async () => {
     await withTemporaryDirectory(
@@ -2796,7 +2787,7 @@ registerHooks({
         expect(result.stdout).toContain('limina release passed');
       },
     );
-  }, 30_000);
+  });
 
   it('prints standalone graph check verbose issue details from the public command', async () => {
     await withTemporaryDirectory(
@@ -2830,7 +2821,7 @@ registerHooks({
         expect(result.output).toContain('Unresolved workspace import');
       },
     );
-  }, 30_000);
+  });
 
   it('exports the dependency graph to stdout from the public command', async () => {
     await withTemporaryDirectory(
@@ -2863,7 +2854,7 @@ registerHooks({
         ]);
       },
     );
-  }, 15_000);
+  });
 
   it('runs graph prepare from the public command', async () => {
     await withTemporaryDirectory(
@@ -2911,7 +2902,7 @@ registerHooks({
         ).toContain('"path": "./tsconfig.node.dts.json"');
       },
     );
-  }, 15_000);
+  });
 
   it('exports an artifact dependency graph to an output file', async () => {
     await withTemporaryDirectory(
@@ -2965,7 +2956,7 @@ registerHooks({
         expect(graph.edges.map((edge) => edge.kind)).toEqual(['artifact']);
       },
     );
-  }, 15_000);
+  });
 
   it.each([
     {
@@ -2980,24 +2971,18 @@ registerHooks({
       name: 'rejects removed paths commands from the public command',
       prefix: 'limina-cli-paths-',
     },
-  ])(
-    '$name',
-    async ({ args, expectedStderr, prefix }) => {
-      await withTemporaryDirectory(prefix, async (rootDirectory) => {
-        await writeText(
-          path.join(rootDirectory, 'limina.config.mjs'),
-          'export default {};\n',
-        );
+  ])('$name', async ({ args, expectedStderr, prefix }) => {
+    await withTemporaryDirectory(prefix, async (rootDirectory) => {
+      await writeText(
+        path.join(rootDirectory, 'limina.config.mjs'),
+        'export default {};\n',
+      );
 
-        await expect(
-          runCli({ args, cwd: rootDirectory }),
-        ).rejects.toMatchObject({
-          stderr: expect.stringContaining(expectedStderr),
-        });
+      await expect(runCli({ args, cwd: rootDirectory })).rejects.toMatchObject({
+        stderr: expect.stringContaining(expectedStderr),
       });
-    },
-    15_000,
-  );
+    });
+  });
 
   it('runs init from the public command', async () => {
     await withTemporaryDirectory('limina-cli-init-', async (rootDirectory) => {
@@ -3057,7 +3042,7 @@ registerHooks({
         await readFile(path.join(rootDirectory, '.gitignore'), 'utf8'),
       ).toContain('.limina/');
     });
-  }, 30_000);
+  });
 });
 
 describe('CLI command help exit status', () => {

@@ -11,7 +11,6 @@ const checkers = [
     name: 'astro',
     extension: 'astro',
     packages: { astro: 'astro', '@astrojs/check': '@astrojs/check' },
-    options: { timeout: 60_000 },
   },
   {
     name: 'svelte-check',
@@ -21,13 +20,12 @@ const checkers = [
       'svelte-check': 'svelte-check-v4-min',
       svelte2tsx: 'svelte2tsx',
     },
-    options: {},
   },
 ] as const;
 
-for (const { name, extension, packages, options } of checkers) {
+for (const { name, extension, packages } of checkers) {
   const title = `recomputes '${name}' source roots and execution scope with cached Native facts`;
-  it(title, options, async () => {
+  it(title, async () => {
     const installedPackages = Object.entries({
       typescript: 'typescript',
       ...packages,

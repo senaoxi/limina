@@ -70,7 +70,7 @@ describe('workspace exports consumption', () => {
       if (entry.passes) {
         expectLiminaSuccess(result);
       } else {
-        expect(result.timedOut).toBe(false);
+        expect(result.cancelled).toBe(false);
         expect(result.code, result.stdout + result.stderr).toBe(1);
         const invocation = /Standalone issue invocation: ([a-f0-9-]+)/u.exec(
           result.stdout,

@@ -245,7 +245,7 @@ async function run(
       '--',
       ...argv,
     ],
-    { env: environment, timeout: 60_000 },
+    { env: environment },
   );
   const { exitCode, chunks } = JSON.parse(
     await readFile(capturePath, 'utf8'),

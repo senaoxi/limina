@@ -7,7 +7,6 @@ import fcntl
 import json
 import os
 import pty
-import select
 import signal
 import struct
 import termios
@@ -15,7 +14,7 @@ import time
 from pathlib import Path
 
 
-def capture(command, directory, columns, rows, timeout):
+def capture(command, directory, columns, rows):
     started = time.monotonic()
     decoder = codecs.getincrementaldecoder("utf-8")()
     chunks = []
@@ -26,11 +25,6 @@ def capture(command, directory, columns, rows, timeout):
         os.execvp(command[0], command)
     try:
         while True:
-            if time.monotonic() - started > timeout:
-                raise TimeoutError(f"Terminal capture exceeded {timeout} seconds")
-            ready, _, _ = select.select([descriptor], [], [], 0.1)
-            if not ready:
-                continue
             try:
                 data = os.read(descriptor, 65536)
             except OSError as error:
@@ -65,7 +59,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--columns", type=int, default=100)
     parser.add_argument("--rows", type=int, default=80)
-    parser.add_argument("--timeout", type=int, default=50)
     parser.add_argument("directory")
     parser.add_argument("output")
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -75,7 +68,7 @@ def main():
         command = command[1:]
     if not command or args.columns < 1 or args.rows < 1:
         parser.error("A command and positive terminal dimensions are required")
-    result = capture(command, args.directory, args.columns, args.rows, args.timeout)
+    result = capture(command, args.directory, args.columns, args.rows)
     Path(args.output).write_text(
         json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8"
     )

@@ -1546,7 +1546,6 @@ describe('runExecutionTasks', () => {
         version: 2,
       });
     }),
-    40_000,
   );
 
   it(

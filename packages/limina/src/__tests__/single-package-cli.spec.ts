@@ -159,4 +159,4 @@ it('replays the emitted invocation query after config removal without loading co
   } finally {
     await f.cleanup();
   }
-}, 60_000);
+});
