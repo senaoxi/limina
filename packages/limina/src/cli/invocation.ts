@@ -27,17 +27,17 @@ export function currentInvocation(): Invocation | undefined {
 }
 
 export function finishCommand(
-  passed: boolean,
+  isPassed: boolean,
   issues: readonly unknown[],
   summary?: unknown,
 ): void {
   const invocation = currentInvocation();
   if (!invocation) {
-    if (!passed) process.exitCode = 1;
+    if (!isPassed) process.exitCode = 1;
     return;
   }
   Object.assign(invocation.result, {
-    passed,
+    passed: isPassed,
     issueCount: issues.length,
     issues: issues.slice(0, 50),
     summary,

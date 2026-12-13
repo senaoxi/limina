@@ -121,7 +121,7 @@ export function readRawSourceConfig(
   if (scope.snapshot === undefined && /__proto__|\\/u.test(text))
     return parse();
   const resident = residentAnalysis();
-  const key = 'tsconfig:' + configPath;
+  const key = `tsconfig:${configPath}`;
   let cached =
     scope.raw.get(configPath) ??
     resident?.get<{ text: string; config: unknown }>(key);

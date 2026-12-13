@@ -12,7 +12,7 @@ import {
   runtimeIdentity,
 } from './endpoint';
 import { installOutputChannels, withOutput } from './output';
-import { messages, send, type Request } from './protocol';
+import { messages, type Request, send } from './protocol';
 import { WorkspaceSession } from './session';
 
 const location = endpoint(process.argv[2]!);
@@ -32,14 +32,16 @@ const state = {
   tail: Promise.resolve(),
 };
 installOutputChannels();
-const server = createServer((socket) => {
+const server = createServer(async (socket) => {
   socket.on('error', () => socket.destroy());
-  void serve(socket)
-    .catch((error) => {
-      if (socket.writable)
-        send(socket, { kind: 'failed', message: String(error) });
-    })
-    .finally(() => socket.end());
+  try {
+    await serve(socket);
+  } catch (error) {
+    if (socket.writable)
+      send(socket, { kind: 'failed', message: String(error) });
+  } finally {
+    socket.end();
+  }
 });
 const idle = setTimeout(shutdown, idleMs).unref();
 
@@ -103,7 +105,7 @@ async function execute(
           command:
             command.name === 'check'
               ? 'limina check'
-              : 'limina ' + command.name + ' ' + command.action,
+              : `limina ${command.name} ${command.action}`,
           root: config.rootDir,
           stderr: profile.stderr,
           directory: profile.directory,
@@ -129,7 +131,11 @@ async function enqueue(socket: Socket, request: Request) {
   socket.once('end', cancel);
   const queuedAt = performance.now();
   state.queued++;
-  const operation = state.tail.then(async () => {
+  const previous = state.tail;
+  const next = Promise.withResolvers<void>();
+  state.tail = next.promise;
+  await previous;
+  try {
     state.queued--;
     if (controller.signal.aborted || socket.destroyed) return;
     state.active = true;
@@ -150,9 +156,9 @@ async function enqueue(socket: Socket, request: Request) {
         if (process.memoryUsage.rss() > rssLimit) shutdown();
       }
     }
-  });
-  state.tail = operation.catch(() => undefined);
-  await operation;
+  } finally {
+    next.resolve();
+  }
 }
 
 async function serve(socket: Socket) {
@@ -191,7 +197,7 @@ async function serve(socket: Socket) {
 }
 
 function publish() {
-  const candidate = location.file + '.' + token;
+  const candidate = `${location.file}.${token}`;
   try {
     writeFileSync(candidate, JSON.stringify({ pid: process.pid, token }), {
       mode: 0o600,
@@ -207,10 +213,10 @@ server.once('error', () => shutdown());
 server.listen(address, () => {
   try {
     publish();
-    process.send?.('ready');
+    if (process.send) process.send('ready');
   } catch {
     shutdown();
-    process.send?.('unavailable');
+    if (process.send) process.send('unavailable');
   } finally {
     if (process.connected) process.disconnect();
   }

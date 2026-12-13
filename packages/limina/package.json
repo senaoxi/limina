@@ -62,6 +62,7 @@
     "oxc-resolver": "catalog:prod"
   },
   "devDependencies": {
+    "@modelcontextprotocol/server": "catalog:dev",
     "@limina/gates": "workspace:*",
     "ini": "catalog:dev",
     "@types/ini": "catalog:dev",
@@ -111,6 +112,7 @@
     "jsdom": "catalog:test"
   },
   "peerDependencies": {
+    "@modelcontextprotocol/server": "^2.5.0",
     "@arethetypeswrong/core": "^0.18.3",
     "knip": ">=6.0.0 <7.0.0",
     "npm-package-json-lint": ">=9.1.0 <10.0.0",
@@ -124,6 +126,9 @@
     "svelte2tsx": "^0.7.61"
   },
   "peerDependenciesMeta": {
+    "@modelcontextprotocol/server": {
+      "optional": true
+    },
     "@arethetypeswrong/core": {
       "optional": true
     },

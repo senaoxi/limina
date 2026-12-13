@@ -53,7 +53,7 @@ export class AnalysisSnapshotDecoder {
     try {
       const resident = residentAnalysis();
       if (!resident) return JSON.parse(bytes!.toString('utf8'));
-      const key = 'index:' + this.#options.configPath;
+      const key = `index:${this.#options.configPath}`;
       const prior = resident.get<{ bytes: Buffer; value: unknown }>(key);
       if (prior?.bytes.equals(bytes!)) return prior.value;
       const value = JSON.parse(bytes!.toString('utf8'));

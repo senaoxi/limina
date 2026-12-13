@@ -28,8 +28,9 @@ export function transferConfig(
   // V8 carries Maps, Sets, Buffers and undefined. Non-enumerable fields, opaque
   // configuration or other lossy shapes must execute in their original realm.
   const data = deserialize(serialize(config)) as ResolvedLiminaConfig;
-  if (invocationDataVersion(data) !== version) return undefined;
-  return serialize({ data, inputs, evidence, version } satisfies Transfer);
+  return invocationDataVersion(data) === version
+    ? serialize({ data, inputs, evidence, version } satisfies Transfer)
+    : undefined;
 }
 
 export function receiveConfig(payload: Buffer): ResolvedLiminaConfig {

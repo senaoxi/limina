@@ -112,7 +112,7 @@ function readRootManifestValue(
     );
     const resident = residentAnalysis();
     if (!resident) return JSON.parse(text);
-    const key = 'manifest:' + filePath;
+    const key = `manifest:${filePath}`;
     const previous = resident.get<{ text: string; value: unknown }>(key);
     if (previous?.text === text) return structuredClone(previous.value);
     const value = JSON.parse(text);

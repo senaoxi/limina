@@ -31,7 +31,7 @@ export type Message =
   | { kind: 'status'; status: Record<string, unknown> };
 
 export function send(socket: Socket, message: Message): void {
-  socket.write(JSON.stringify(message) + '\n');
+  socket.write(`${JSON.stringify(message)}\n`);
 }
 
 export async function* messages(socket: Socket): AsyncGenerator<Message> {

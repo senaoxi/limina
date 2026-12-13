@@ -22,13 +22,13 @@ import {
 } from '../core/analysis-cache/snapshot-records';
 import {
   ANALYSIS_STORAGE,
-  captureProjectBlocks,
   type AnalysisBlockReadFilter,
+  captureProjectBlocks,
 } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathOperationSafe,
-  resolveArtifactNamespacePath,
   type LiminaArtifactNamespace,
+  resolveArtifactNamespacePath,
 } from '../domain/artifacts/namespace';
 import {
   acquireCrossProcessWriteLease,
@@ -364,47 +364,6 @@ export class AnalysisCacheStore {
     ]);
   }
 
-  // Read-only commands can populate an absent store in memory only. The
-  // receiving epoch must pass the exact same decoder and input checks as disk.
-  remember(cache: NativeAnalysisCache): void {
-    const resident = residentAnalysis();
-    if (
-      !resident ||
-      this.#baseline !== undefined ||
-      this.#publicationBlocker(cache) !== undefined ||
-      !cache.configModules.complete
-    )
-      return;
-    if (cache.previous && cache.isUnchanged()) return;
-    try {
-      const snapshot = snapshotPublication(cache);
-      const bytes = new Map<string, Buffer>();
-      let size = 0;
-      const blocks = captureProjectBlocks(snapshot, (block) => {
-        size += block.bytes.length;
-        if (size > 32 * 1024 * 1024)
-          throw new Error('Resident candidate too large.');
-        bytes.set(block.reference.digest, Buffer.from(block.bytes));
-        return block.reference;
-      });
-      const index = Buffer.from(
-        JSON.stringify({
-          header: { ...snapshot.header, baselineTime: Date.now() },
-          configModules: snapshot.configModules,
-          storage: { version: ANALYSIS_STORAGE, blocks },
-        }),
-      );
-      resident.retain(
-        this.#candidateKey(),
-        { index, blocks: bytes },
-        size + index.length,
-        [this.path, this.#options.configPath],
-      );
-    } catch {
-      // A non-publishable read-only projection cannot fail a completed analysis.
-    }
-  }
-
   #decodeSnapshot(
     bytes: Buffer | undefined,
     shouldRestore: boolean,
@@ -467,6 +426,47 @@ export class AnalysisCacheStore {
     }
     await this.#publishChanged(cache, assertCurrent, assertEpoch);
   }
+  // Read-only commands can populate an absent store in memory only. The
+  // receiving epoch must pass the exact same decoder and input checks as disk.
+  remember(cache: NativeAnalysisCache): void {
+    const resident = residentAnalysis();
+    if (
+      !resident ||
+      this.#baseline !== undefined ||
+      this.#publicationBlocker(cache) !== undefined ||
+      !cache.configModules.complete
+    )
+      return;
+    if (cache.previous && cache.isUnchanged()) return;
+    try {
+      const snapshot = snapshotPublication(cache);
+      const bytes = new Map<string, Buffer>();
+      let size = 0;
+      const blocks = captureProjectBlocks(snapshot, (block) => {
+        size += block.bytes.length;
+        if (size > 32 * 1024 * 1024)
+          throw new Error('Resident candidate too large.');
+        bytes.set(block.reference.digest, Buffer.from(block.bytes));
+        return block.reference;
+      });
+      const index = Buffer.from(
+        JSON.stringify({
+          header: { ...snapshot.header, baselineTime: Date.now() },
+          configModules: snapshot.configModules,
+          storage: { version: ANALYSIS_STORAGE, blocks },
+        }),
+      );
+      resident.retain(
+        this.#candidateKey(),
+        { index, blocks: bytes },
+        size + index.length,
+        [this.path, this.#options.configPath],
+      );
+    } catch {
+      // A non-publishable read-only projection cannot fail a completed analysis.
+    }
+  }
+
   canReuseUnanalyzedBaseline(): boolean {
     return this.#baseline !== undefined && this.#isBaselineCurrent();
   }
@@ -541,8 +541,8 @@ export class AnalysisCacheStore {
     const shouldRestore = options.restore !== false;
     const candidate =
       shouldRestore &&
-      this.#hasBaseline &&
       !bytes &&
+      this.#hasBaseline &&
       !this.#options.blockReadFilter
         ? residentAnalysis()?.get<MemoryCandidate>(this.#candidateKey())
         : undefined;
