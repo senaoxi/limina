@@ -555,16 +555,21 @@ function mergeRecords(target: Records, source: Record<string, unknown>): void {
   }
 }
 
-function readBlock(
+export function checkBlockDigest(
   block: AnalysisBlockReference,
   bytes: Buffer,
-): Record<string, unknown> {
+): void {
   const matches = [
     bytes.length === block.bytes,
     analysisBlockDigest(bytes) === block.digest,
   ];
   if (!matches.every(Boolean))
     throw new Error('Analysis block content changed.');
+}
+export function decodeCheckedBlock(
+  block: AnalysisBlockReference,
+  bytes: Buffer,
+): Record<string, unknown> {
   const raw = decodeShardContainer(bytes);
   return decodeShardPayload(raw, { scope: block.scope, kind: block.kind });
 }
@@ -592,6 +597,10 @@ export interface AnalysisBlockReader {
   readonly root: Record<string, unknown>;
   readonly facts: readonly AnalysisBlockReference[];
   read(reference: AnalysisBlockReference): Record<string, unknown>;
+  withVerifiedBlock<T>(
+    reference: AnalysisBlockReference,
+    decode: (bytes: Buffer) => T,
+  ): T;
 }
 
 export function analysisBlockKey(block: AnalysisBlockReference): string | null {
@@ -639,6 +648,16 @@ export function analysisBlockReader(
         scope === null ||
         allowedScopes.has(scope),
     ),
-    read: (block) => readReserved(block, (bytes) => readBlock(block, bytes)),
+    read(block) {
+      return this.withVerifiedBlock(block, (bytes) =>
+        decodeCheckedBlock(block, bytes),
+      );
+    },
+    withVerifiedBlock(block, decode) {
+      return readReserved(block, (bytes) => {
+        checkBlockDigest(block, bytes);
+        return decode(bytes);
+      });
+    },
   };
 }

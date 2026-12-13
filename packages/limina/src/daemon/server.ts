@@ -13,6 +13,7 @@ import {
 } from './endpoint';
 import { installOutputChannels, withOutput } from './output';
 import { messages, send, type Request } from './protocol';
+import { WorkspaceSession } from './session';
 
 const location = endpoint(process.argv[2]!);
 const token = newToken();
@@ -21,6 +22,7 @@ const address = location.address(token);
 const version = createRequire(import.meta.url)('limina/package.json').version;
 const idleMs = 600_000;
 const rssLimit = 512 * 1024 * 1024;
+const session = new WorkspaceSession();
 const state = {
   requests: 0,
   queued: 0,
@@ -55,12 +57,14 @@ function shutdown(): void {
   if (state.stopping) return;
   state.stopping = true;
   clearTimeout(idle);
+  session.close();
   releaseOwner();
   server.close();
 }
 
 function status() {
   return {
+    ...session.status(),
     running: true,
     protocol,
     version,
@@ -87,8 +91,12 @@ async function execute(
     !['check', 'graph', 'source', 'proof'].includes(command.name)
   )
     throw new Error('Invalid workspace command.');
-  const run = () =>
+  const invoke = () =>
     executeGovernance(command, config, signal, request.structured);
+  const run = () =>
+    config.cache === false || (command.name === 'check' && command.flags.force)
+      ? invoke()
+      : session.cache.run(invoke);
   const result = profile
     ? await runResidentProfile(
         {
@@ -137,7 +145,10 @@ async function enqueue(socket: Socket, request: Request) {
       socket.off('close', cancel);
       socket.off('end', cancel);
       idle.refresh();
-      if (process.memoryUsage.rss() > rssLimit) shutdown();
+      if (process.memoryUsage.rss() > rssLimit) {
+        session.close();
+        if (process.memoryUsage.rss() > rssLimit) shutdown();
+      }
     }
   });
   state.tail = operation.catch(() => undefined);

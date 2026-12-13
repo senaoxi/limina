@@ -20,11 +20,11 @@ import {
   retainEvidenceReservation,
 } from './evidence-scope';
 import { PagedAnalysisRecords } from './paged-analysis-records';
+import { readVerifiedRecords } from './resident-block';
 import {
   freezeStoredAnalysisRecords,
   markStoredSnapshot,
   parseAnalysisSnapshotRoot,
-  parseStoredSnapshotRecords,
 } from './snapshot-schema';
 import {
   analysisBlockKey,
@@ -258,8 +258,12 @@ export function openStoredAnalysisSnapshot(
   const blocks = new Map(
     source.facts.map((block) => [analysisBlockKey(block), block]),
   );
-  const load = (key: PageKey): SnapshotRecordGroups =>
-    parseStoredSnapshotRecords(source.read(blocks.get(key)!));
+  const load = (key: PageKey): SnapshotRecordGroups => {
+    const block = blocks.get(key)!;
+    return source.withVerifiedBlock(block, (bytes) =>
+      readVerifiedRecords(block, bytes),
+    );
+  };
   const pages = new PagedAnalysisRecords(load, undefined, {
     maxLoadedScopes: MAX_STORED_LOADED_SCOPES,
     maxLoadedBytes: MAX_STORED_DECODED_BYTES,

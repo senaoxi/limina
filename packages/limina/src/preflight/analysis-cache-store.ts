@@ -1,3 +1,4 @@
+import { residentAnalysis } from '#utils/resident-analysis';
 import { createHash } from 'node:crypto';
 import { renameSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
@@ -19,11 +20,15 @@ import {
   snapshotPublication,
   type SnapshotPublication,
 } from '../core/analysis-cache/snapshot-records';
-import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-shards';
+import {
+  ANALYSIS_STORAGE,
+  captureProjectBlocks,
+  type AnalysisBlockReadFilter,
+} from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathOperationSafe,
-  type LiminaArtifactNamespace,
   resolveArtifactNamespacePath,
+  type LiminaArtifactNamespace,
 } from '../domain/artifacts/namespace';
 import {
   acquireCrossProcessWriteLease,
@@ -42,6 +47,10 @@ import {
   snapshotWriteObserver,
 } from './profile-metrics';
 
+interface MemoryCandidate {
+  index: Buffer;
+  blocks: Map<string, Buffer>;
+}
 interface CacheStoreOptions {
   blockReadFilter?: AnalysisBlockReadFilter;
   governanceRoot?: string;
@@ -346,10 +355,61 @@ export class AnalysisCacheStore {
       });
     return bytes;
   }
+  #candidateKey(): string {
+    return JSON.stringify([
+      'unpublished',
+      this.path,
+      this.identity,
+      this.#options.configVersion,
+    ]);
+  }
+
+  // Read-only commands can populate an absent store in memory only. The
+  // receiving epoch must pass the exact same decoder and input checks as disk.
+  remember(cache: NativeAnalysisCache): void {
+    const resident = residentAnalysis();
+    if (
+      !resident ||
+      this.#baseline !== undefined ||
+      this.#publicationBlocker(cache) !== undefined ||
+      !cache.configModules.complete
+    )
+      return;
+    if (cache.previous && cache.isUnchanged()) return;
+    try {
+      const snapshot = snapshotPublication(cache);
+      const bytes = new Map<string, Buffer>();
+      let size = 0;
+      const blocks = captureProjectBlocks(snapshot, (block) => {
+        size += block.bytes.length;
+        if (size > 32 * 1024 * 1024)
+          throw new Error('Resident candidate too large.');
+        bytes.set(block.reference.digest, Buffer.from(block.bytes));
+        return block.reference;
+      });
+      const index = Buffer.from(
+        JSON.stringify({
+          header: { ...snapshot.header, baselineTime: Date.now() },
+          configModules: snapshot.configModules,
+          storage: { version: ANALYSIS_STORAGE, blocks },
+        }),
+      );
+      resident.retain(
+        this.#candidateKey(),
+        { index, blocks: bytes },
+        size + index.length,
+        [this.path, this.#options.configPath],
+      );
+    } catch {
+      // A non-publishable read-only projection cannot fail a completed analysis.
+    }
+  }
+
   #decodeSnapshot(
     bytes: Buffer | undefined,
     shouldRestore: boolean,
     options?: {
+      candidate?: MemoryCandidate;
       physicalLookup?: string;
       skipCode?: string;
       captureStartup?: CaptureStoredStartup;
@@ -362,7 +422,9 @@ export class AnalysisCacheStore {
       readBlock: (reference) => {
         const start =
           this.#diagnosticMetrics === undefined ? undefined : performance.now();
-        const bytes = this.#blocks.read(reference, 'read-block');
+        const bytes =
+          options?.candidate?.blocks.get(reference.digest) ??
+          this.#blocks.read(reference, 'read-block');
         if (start !== undefined)
           this.#record({
             name: 'analysis-cache',
@@ -477,14 +539,26 @@ export class AnalysisCacheStore {
     );
     // A forced cold start still needs the physical publication baseline.
     const shouldRestore = options.restore !== false;
-    const snapshot = this.#decodeSnapshot(bytes, shouldRestore, {
-      captureStartup: options.captureStartup,
-      physicalLookup,
-      skipCode: shouldRestore ? undefined : 'force-skip-restore',
-    });
-    this.candidateOrigin = 'prior-disk';
+    const candidate =
+      shouldRestore &&
+      this.#hasBaseline &&
+      !bytes &&
+      !this.#options.blockReadFilter
+        ? residentAnalysis()?.get<MemoryCandidate>(this.#candidateKey())
+        : undefined;
+    const snapshot = this.#decodeSnapshot(
+      candidate?.index ?? bytes,
+      shouldRestore,
+      {
+        candidate,
+        captureStartup: options.captureStartup,
+        physicalLookup,
+        skipCode: shouldRestore ? undefined : 'force-skip-restore',
+      },
+    );
+    this.candidateOrigin = candidate ? 'invocation-memory' : 'prior-disk';
     this.#publishedIndex = undefined;
-    this.#storedRevision = snapshot?.header.revision;
+    this.#storedRevision = candidate ? undefined : snapshot?.header.revision;
     if (start !== undefined)
       this.#diagnosticMetrics?.record({
         name: 'analysis-cache',

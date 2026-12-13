@@ -180,6 +180,7 @@ export class AnalysisCacheController {
     epoch.inputs.assertStable();
     this.#assertEpoch(epoch);
     this.#analyzed = true;
+    if (!this.#canPublish) this.#store.remember(epoch);
     return result;
   }
 
