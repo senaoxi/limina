@@ -3350,7 +3350,7 @@ describe('runSourceCheck package authority', () => {
     },
   );
 
-  it('rejects modules when upward tsconfig search reaches no owner', async () => {
+  it('reports unreachable owners and follows updated references on the next check', async () => {
     await withSourceErrorSpy(
       {
         ...createCheckedPackageFiles(),
@@ -3402,6 +3402,14 @@ describe('runSourceCheck package authority', () => {
           }),
         ]);
         expect(checkIssue?.detailLines).toBeUndefined();
+
+        await writeText(
+          fixture.path('app/tsconfig.json'),
+          solutionConfig(['./tsconfig.lib.json', './tsconfig.tools.json']),
+        );
+        await expect(
+          isRunSourceCheck(fixture.config, DEFERRED_REPORT),
+        ).resolves.toBe(true);
       },
     );
   });
