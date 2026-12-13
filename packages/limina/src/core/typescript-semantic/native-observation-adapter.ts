@@ -78,6 +78,7 @@ export class NativeObservationAdapter {
       coverage,
       project.declarationContextValidation,
       fileKey,
+      options.profileRole,
     );
     const observationRootNames = [
       ...(options.observationRootNames ?? project.fileNames),

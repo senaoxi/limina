@@ -3,7 +3,6 @@ import { readPhysicalFileBinding } from '#utils/physical-file-identity';
 import path from 'node:path';
 import type ts from 'typescript';
 import { observePathRead } from '../analysis-cache/physical-probe';
-import { inDeclarationRegion } from '../declaration-governance/regions';
 import type { ProjectReferenceRedirect } from '../dependency-semantics';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import type { TypeScriptSemanticProject } from './contracts';
@@ -38,7 +37,6 @@ export class NativeProgramLoads {
   readonly #candidates = new Set<string>();
   readonly #redirects = new Map<string, NativeReferenceObservation>();
   readonly #skipBuiltInLibraries: boolean;
-  readonly #skipExternalDeclarations: boolean;
   readonly #defaultLibraryDirectory: string;
   readonly #defaultLibraryDirectoryKey: string;
   #referenceProgram: ts.Program | undefined;
@@ -56,7 +54,6 @@ export class NativeProgramLoads {
     frontier: NativeProgramFrontier;
     failures: NativeHostFailures;
     skipBuiltInLibraries?: boolean;
-    skipExternalDeclarations?: boolean;
   }) {
     const { project, observationRootNames, compiler, frontier, failures } =
       input;
@@ -65,7 +62,6 @@ export class NativeProgramLoads {
     this.frontier = frontier;
     this.failures = failures;
     this.#skipBuiltInLibraries = input.skipBuiltInLibraries === true;
-    this.#skipExternalDeclarations = input.skipExternalDeclarations === true;
     this.#defaultLibraryDirectory = normalizeAbsolutePath(
       path.dirname(compiler.getDefaultLibFilePath(project.options)),
     );
@@ -130,21 +126,22 @@ export class NativeProgramLoads {
   }
 
   private isSkippedExternalDeclaration(file: string): boolean {
-    if (!this.#skipExternalDeclarations) return false;
-    const target = normalizeAbsolutePath(file);
-    if (!isDeclarationFile(target)) return false;
-    const attempt = this.frontier.inspect(target);
     if (
-      this.frontier.isProjectRoot(attempt.file.lexicalPath) ||
-      attempt.coverage.members.length > 0 ||
-      attempt.coverage.completeness !== 'complete'
+      this.frontier.declarationScope === undefined ||
+      !isDeclarationFile(file)
     )
       return false;
-    const local = inDeclarationRegion(this.frontier.index, target);
-    if (local !== undefined) return !local;
-    // Standalone observations can lack workspace authority. Retain their
-    // narrower installed-declaration proof in that case.
-    if (!isInsideNodeModules(target)) return false;
+    const { decision, file: identity } = this.frontier.inspect(file);
+    if (decision.action === 'stop')
+      return decision.reason === 'outside-declaration-region';
+    // Without a workspace, only skip a verified installed dependency.
+    const target = identity.lexicalPath;
+    if (
+      this.frontier.declarationScope !== 'standalone' ||
+      decision.basis !== 'consumer-declaration' ||
+      !isInsideNodeModules(target)
+    )
+      return false;
     const binding = observePathRead(target, 'file-binding', () =>
       readPhysicalFileBinding(target),
     );
@@ -260,7 +257,12 @@ export class NativeProgramLoads {
   }
 
   grant(file: string | undefined): void {
-    if (file === undefined || this.isSkippedExternalDeclaration(file)) return;
+    if (
+      file !== undefined &&
+      this.frontier.declarationScope === 'standalone' &&
+      this.isSkippedExternalDeclaration(file)
+    )
+      return;
     this.grantAdmitted(file);
   }
 
@@ -274,6 +276,11 @@ export class NativeProgramLoads {
   }
 
   resolved(file: string | undefined): void {
+    if (!hasProjectReferences(this.project)) {
+      this.grant(file);
+      return;
+    }
+    // A redirect must not expand a declaration already outside the region.
     if (file === undefined || this.isSkippedExternalDeclaration(file)) return;
     const redirect = this.redirect(file);
     this.grantRedirect(file, redirect);

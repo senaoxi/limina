@@ -34,7 +34,7 @@
 
 **物理边界：**Bounded Host 接纳真实实现 roots，以及具有当前源配置成员资格的声明 roots。共享声明仍分别作为各项目的独立输入。外部受管声明在创建 SourceFile 前物理截断，保留进入声明的请求与解析结果。生成上下文显式携带源配置身份。候选验证为已选择声明授予独立的 bounded 加载资格，其观察不回写源码分析事实，也不生成消费者的编译边。非 root 实现保持有界。受治理声明只有通过候选验证后才能完成委派。完整 Program 仍仅作测试 Oracle。
 
-Native 和 Vue 在普通建图时，按当前[治理区域索引](../../../packages/limina/src/core/declaration-governance/regions.ts)判断完整 Coverage 为零的非根声明。消费方继续追踪活动包内的声明。对包下已安装依赖和 `scope.regions` 之外的目标，只保留首跳请求、解析、物理绑定与失效证据。软链接按规范目标归属判断，包括重新进入活动工作区包的情况。Native 仍跳过编译器内置库，保留替换库的加载许可。类型证据和声明候选验证分别使用各自的加载许可。最终 Checker 保留完整输入。
+Native 和 Vue 在普通建图时，按当前[治理区域索引](../../../packages/limina/src/core/declaration-governance/regions.ts)判断完整 Coverage 为零的非根声明。消费方继续追踪活动包内的声明。对包下已安装依赖和 `scope.regions` 之外的目标，只保留首跳请求、解析、物理绑定与失效证据。软链接按规范目标归属判断，包括重新进入活动工作区包的情况。[Native 加载边界](../../../packages/limina/src/core/typescript-semantic/native-program-frontier.ts)对编译器选中的标准库应用同一规则，包括 `libReplacement`。在这里停止的加载尝试会记录 `outside-declaration-region`。域外文件内部的请求不会带来指回工作区的项目引用。独立的域内请求或 `liminaOptions.implicitRefs` 仍可提供这条引用。类型证据和声明候选验证分别使用各自的加载许可。最终 Checker 保留完整输入。
 
 Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版本变化的默认值。省略选项不能把已选择的 JSON 输入变成已证明不存在；未证明的 JSON emit 保留 unknown，并按候选影响执行准入。Native adapter 身份使旧选择回执失效。
 
@@ -235,7 +235,7 @@ Svelte 执行投影在 `rootDirs` 中保留 Windows 盘符的两种大小写：�
 
 [标准库投影](../../../packages/limina/src/core/build-graph/library-projection.ts)在生成配置改变查找起点时保持 TypeScript 的库选择。它复用当前编译器的 `libMap` 和 `resolveLibrary`。准备阶段直接使用 Limina 导入的 TypeScript 6.0.3 所提供的标准库清单和辅助函数，取得请求名称、查找起点和内置回退路径。其他编译器实例、其他版本和辅助函数不可用的情况继续使用 Program 探测。不加载源码的目录探测向编译器查询全部合法库名，使显式、隐式及声明引入的库请求保持逐名称的选择；这些探测不增加源 roots、Native facts 或 references。`outputs.target` 仍可激活不同的默认库集合。受影响的包族通过生成的 package manifest，将 `types` 指向原来选中的文件，包括同族入口的内置库回退。TypeScript 仍以库角色加载这些文件，保留文件身份、相对依赖及 `skipDefaultLibCheck` 行为。不复制声明内容、不把库改成普通 configured type，`libReplacement` 继续继承。
 
-库回执独立于类型指令回执，绑定实际编译器、源／生成配置及选中目标。源查找查询保留已观察的正负候选；投影探测验证暂存映射，不把生成目录物化前的状态保留为不可变的源证据。每次建图根据当前配置和解析输入推导标准库选择及暂存 manifest。没有暂存转发文件时，生成配置探测已经观察到准备阶段的最终文件视图。包含转发文件的 overlay 需要单独探测。执行准入检查已物化 manifest 的字节，并通过 Program 探测重新计算源配置与生成配置的实际库选择，然后才允许 Checker 启动。[标准库回归](../../../packages/limina/src/__tests__/library-projection.spec.ts)比较暂存视图与 Program 探测的有序选择结果，检验其他编译器实例的回退，并检查冷准备和跨进程恢复是否创建零个库 Program。用例也覆盖真实 Checker 产物、默认库检查、配置／指令／默认入口、输出 target、候选变化及 manifest 篡改拒绝。
+库回执独立于类型指令回执，绑定实际编译器、源／生成配置及选中目标。[执行检查](../../../packages/limina/src/__tests__/native-output-evidence.spec.ts)将每个转发的替换库的内容摘要与准备阶段的回执比对。即使建图没有加载该声明，启动前也能发现文件改动。源查找查询保留已观察的正负候选；投影探测验证暂存映射，不把生成目录物化前的状态保留为不可变的源证据。每次建图根据当前配置和解析输入推导标准库选择及暂存 manifest。没有暂存转发文件时，生成配置探测已经观察到准备阶段的最终文件视图。包含转发文件的 overlay 需要单独探测。执行准入检查已物化 manifest 的字节，并通过 Program 探测重新计算源配置与生成配置的实际库选择，然后才允许 Checker 启动。[标准库回归](../../../packages/limina/src/__tests__/library-projection.spec.ts)比较暂存视图与 Program 探测的有序选择结果，检验其他编译器实例的回退，并检查冷准备和跨进程恢复是否创建零个库 Program。用例也覆盖真实 Checker 产物、默认库检查、配置／指令／默认入口、输出 target、候选变化及 manifest 篡改拒绝。
 
 `TypeInputProjectionReceipt` 仅证明 `config-type-directives` 入口保持，不代表完整类型环境或全部请求关系等价。声明 Proof 在图已证明有序类型指令选择一致、且回执绑定两份当前配置的路径与解析选项时，接受生成配置中的 `types` 写法。缺少该绑定时仍执行原有的选项比较。现有 `outputs.target` 选择及默认值继续有效，默认库集合不同本身不是错误。独立的[输出投影](../../../packages/limina/src/core/build-graph/output-projection.ts)检查实际输出治理依赖是否被既有输出关系覆盖；未覆盖或无法观察的输入报告能力限制和来源链，不扩张源图、不推断任意声明生产者。Native 输出观察同时保留 unknown 义务：发布前按当前 output context 身份、候选影响与编译器证明的引用满足状态执行准入，不能因只过滤 source config 而丢弃。版本 2 输出回执撤销缺少此检查的旧准入。新进程分别校验类型入口保持与输出有效性。类型入口选择和证明查询使用同一观察解析缓存；图回执保留生成入口选择所用的查询，使后续局部变化在干净恢复后仍可复用它们。
 

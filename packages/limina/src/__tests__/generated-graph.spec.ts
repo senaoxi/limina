@@ -18,7 +18,15 @@ import { workflowMode } from '#utils/workflow-mode';
 import { readAstroTestToolchain } from '@limina/gates/test-support/astro-toolchain';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { link, mkdir, readdir, readFile, rm, symlink } from 'node:fs/promises';
+import {
+  cp,
+  link,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+} from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9799,7 +9807,7 @@ describe('ambient references and compiler membership', () => {
             tsc: { include: ['tsconfig.json'] },
           };
 
-          const preparation = fixture.prepare();
+          const preparation = prepareWithWorkspaceLibraries(fixture);
           switch (variant) {
             case 'unowned': {
               await expect(preparation).rejects.toThrow(
@@ -10234,9 +10242,20 @@ describe('ambient references and compiler membership', () => {
     },
   );
 
-  it.each([false, true])(
-    'governs workspace implementations reached through replacement libraries: explicit lib=%s',
-    async (explicitLibrary) => {
+  it.each([
+    { explicitLibrary: false, installed: false },
+    { explicitLibrary: true, installed: false },
+    { explicitLibrary: false, installed: true },
+    { explicitLibrary: true, installed: true },
+  ])(
+    'bounds replacement libraries by their resolved location (explicit lib=$explicitLibrary, installed=$installed)',
+    async ({ explicitLibrary, installed }) => {
+      const library = installed
+        ? 'node_modules/@typescript/lib-es2022/index.d.ts'
+        : 'library/es2022.d.ts';
+      const target = installed
+        ? '../../../packages/b/src/index'
+        : '../packages/b/src/index';
       await withFixture(
         {
           'packages/a/package.json': json({
@@ -10263,10 +10282,9 @@ describe('ambient references and compiler membership', () => {
           'node_modules/@typescript/lib-es2022/package.json': json({
             name: '@typescript/lib-es2022',
             version: '1.0.0',
-            types: 'index.d.ts',
+            types: installed ? 'index.d.ts' : '../../../library/es2022.d.ts',
           }),
-          'node_modules/@typescript/lib-es2022/index.d.ts':
-            '/// <reference lib="es2020" />\nimport type { Value } from "../../../packages/b/src/index"; export declare const value: Value;',
+          [library]: `/// <reference lib="es2020" />\nimport type { Value } from "${target}"; export declare const value: Value;`,
           'packages/b/tsconfig.json': json({
             compilerOptions: STANDARD_COMPILER_OPTIONS,
             files: ['src/index.ts'],
@@ -10275,19 +10293,19 @@ describe('ambient references and compiler membership', () => {
           'packages/b/src/index.ts': 'export interface Value { value: number }',
         },
         async (fixture) => {
-          if (!explicitLibrary) {
-            await expect(fixture.prepare()).rejects.toThrow(
-              /Output projection capability is incomplete: an output dependency is not covered by existing output references/u,
-            );
-            return;
-          }
+          // An implicit ES2022 request first loads the compiler's external
+          // lib.es2022.full.d.ts. Its references stay outside graph traversal.
           const graph = await fixture.prepare();
-          expect(edgePairs(graph)).toEqual([
-            [
-              fixture.path('packages/a/tsconfig.json'),
-              fixture.path('packages/b/tsconfig.json'),
-            ],
-          ]);
+          expect(edgePairs(graph)).toEqual(
+            installed || !explicitLibrary
+              ? []
+              : [
+                  [
+                    fixture.path('packages/a/tsconfig.json'),
+                    fixture.path('packages/b/tsconfig.json'),
+                  ],
+                ],
+          );
           const source = fixture.path('packages/a/tsconfig.json');
           const output = graph.configToOutputBuild
             .get('tsc')!
@@ -10308,6 +10326,27 @@ describe('ambient references and compiler membership', () => {
     },
   );
 });
+
+async function prepareWithWorkspaceLibraries(
+  fixture: Awaited<ReturnType<typeof createFixture>>,
+) {
+  // A vendored TypeScript library can introduce output-only requests.
+  // Keep its actual default entries and their directives inside the region.
+  const compiler = path.dirname(ts.sys.getExecutingFilePath());
+  await cp(compiler, fixture.path('compiler'), {
+    recursive: true,
+    filter: (file) =>
+      file === compiler || /^lib\..*d\.ts$/u.test(path.basename(file)),
+  });
+  const executable = vi
+    .spyOn(ts.sys, 'getExecutingFilePath')
+    .mockReturnValue(fixture.path('compiler/typescript.js'));
+  try {
+    return await fixture.prepare();
+  } finally {
+    executable.mockRestore();
+  }
+}
 
 function declarationPolicyFiles(
   shared = 'export interface Value { value: string }\n',

@@ -1,3 +1,4 @@
+import { stampedDigestFile } from '#utils/file-digest';
 import path from 'pathe';
 import ts from 'typescript';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
@@ -17,8 +18,16 @@ export interface LibraryProjectionReceipt {
   sourceConfig: string;
   generatedConfig: string;
   libReplacement?: boolean;
-  selections: LibrarySelection[];
+  selections: (LibrarySelection & { digest?: string })[];
   families: string[];
+}
+
+// A replacement can be an execution input even when the graph stops before
+// its SourceFile. Bind the forwarded bytes without parsing its dependencies.
+function bindReplacement(entry: LibrarySelection) {
+  return entry.replacement
+    ? { ...entry, digest: stampedDigestFile(entry.target).hash }
+    : entry;
 }
 
 function family(entry: LibrarySelection): string {
@@ -106,7 +115,7 @@ export function projectLibraryInputs(input: {
     sourceConfig: project.configPath,
     generatedConfig: generatedConfigPath,
     libReplacement: project.options.libReplacement,
-    selections,
+    selections: selections.map(bindReplacement),
     families,
   };
   const files = libraryProjectionFiles(receipt);
@@ -147,7 +156,10 @@ function isValidLibraryProjection(input: {
     ...base,
     configPath: receipt.sourceConfig,
   });
-  if (JSON.stringify(source) !== JSON.stringify(receipt.selections))
+  if (
+    JSON.stringify(source.map(bindReplacement)) !==
+    JSON.stringify(receipt.selections)
+  )
     return false;
   return hasSameTargets(
     source,

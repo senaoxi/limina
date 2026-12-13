@@ -1336,6 +1336,23 @@ it('stops at a linked declaration outside the regions and expands its in-region 
       .map((resolution) => resolution.target?.lexicalPath);
   const cold = workspace.runCache();
   expect(targets()).toContain(dependency.file('vendor/index.d.ts'));
+  const snapshots = Object.values(workspace.readSnapshot().contexts).flatMap(
+    (context) => context.native?.snapshot ?? [],
+  );
+  const external = snapshots
+    .flatMap((snapshot) => snapshot.resolutions)
+    .find(
+      (resolution) =>
+        resolution.target?.lexicalPath === dependency.file('vendor/index.d.ts'),
+    );
+  expect(external?.compilerLoad).toBe('attempted');
+  expect(snapshots.flatMap((snapshot) => snapshot.completeness)).toContainEqual(
+    expect.objectContaining({
+      entryId: external?.requestId,
+      state: 'proven-stop',
+      stopReason: 'outside-declaration-region',
+    }),
+  );
   expect(targets()).not.toContain(dependency.file('vendor/detail.d.ts'));
   dependency.write('vendor/detail.d.ts', 'export type V = string;');
   expectWarmRestored(workspace, cold.graph);

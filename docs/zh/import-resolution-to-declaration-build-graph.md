@@ -82,6 +82,10 @@ pnpm exec limina graph prepare
 - **声明由打包工具生成**，没有源码配置直接包含它。检查器读到的就是现有文件。即使组件源码改了，应用也可能继续读到旧类型。先[重新构建组件库](./build-and-package.md#outputs)，核对文件路径，再检查应用。Limina 无法从一个声明路径推断是谁生成了它。
 - **声明是你手写并放进 `tsconfig` 的源码**。Limina 还要判断该用哪份配置解释声明内部的导入。多份配置共用时，可以[指定 `declarationContexts`](./concepts.md#选择声明的配置上下文)。
 
+如果没有源码配置直接包含这份声明，建图时还要看它实际落在哪个[治理区域](./config/regions.md)。域内声明按使用方的配置继续解析。遇到域外声明，Limina 保留这次解析的结果，停止追踪文件里的导入。普通安装在 `node_modules` 下的声明属于域外。软链接指向已激活的工作区包时，按目标文件的位置判断。
+
+例如，`app` 只通过域外的 `bridge/index.d.ts` 间接引用 `contracts` 的源码。Limina 不会据此生成 `app → contracts`，检查器仍会读取这份声明。如果构建时因此出现 `TS6059` 或 `TS6307`，请先核对解析路径和项目输入。确实需要先构建 `contracts` 时，可以用 [`liminaOptions.implicitRefs`](#implicit) 补充引用。
+
 ## 入口找不到，先修哪一边？ {#unresolved-workspace-import}
 
 假设 `ui` 额外导出了 `"./extra": "./src/missing.ts"`，这个文件却不存在。没有源码使用 `@acme/ui/extra` 时，`graph check` 可能通过。一旦应用导入它，检查器找不到对应文件，图检查就可能报告 `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`。导出也可能以 `Unresolved workspace import` 失败，此时拿不到一份完整的依赖图。
