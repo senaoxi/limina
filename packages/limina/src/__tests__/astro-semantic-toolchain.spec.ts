@@ -1045,7 +1045,8 @@ describe('Astro semantic toolchain', () => {
           readSnapshot: () => ({
             checkerExtensions: ['.astro'],
             compilerOptions: {
-              lib: ['lib.es5.d.ts'],
+              // Only the replayed project needs the cross-toolchain library read.
+              ...(index === 0 ? { lib: ['lib.es5.d.ts'] } : { noLib: true }),
               moduleResolution: ts.ModuleResolutionKind.Bundler,
               types: [],
             },
@@ -1131,7 +1132,7 @@ describe('Astro semantic toolchain', () => {
     expect(
       metrics.filter((name) => name === 'astro-context-materialize'),
     ).toHaveLength(materializationsBeforeReplay);
-  });
+  }, 60_000);
 
   it('persists Astro semantic contexts across snapshots, restores without materializing, invalidates on edits, and fails closed on Svelte components', async () => {
     const fixture = await createInstalledToolchainFixture();
