@@ -141,9 +141,9 @@
   "counterexamples": "Last-wins makes implicit authority depend on order. Inherited intent changes a leaf's authority. A failed role probe drops an unenumerated scope. Generic pending collection duplicates locked collection. Detached companion analysis loses its owning framework. A shared solution can consume multiple exact checkers. Bypassing the source seal allows ownership publication after an issued source receipt is missing.",
   "empiricalVerification": "Run generated-graph.spec.ts (direct and ambiguous intent, solution discovery, Vue promotion and shared solutions), typecheck.spec.ts (inherited named ownership), analysis-observation.spec.ts (source and companion purposes), independent-core-governance.spec.ts (scoped failure), and analysis-completion.spec.ts (Core outcome and admission boundaries). Exercise standalone Stage B1 ownership in core-facts-and-subscriptions.spec.ts. Run active-completeness.spec.ts for a missing source receipt and generated-graph.spec.ts for mixed automatic solutions after promotion and named source leaves. Run astro-semantic-toolchain.spec.ts for post-eviction fact/read replay and framework-analysis-cache.spec.ts for live Astro execution inputs.",
   "driftReview": {
-    "baseline": "87c2c8b9adcbeca3d20200be7829031ae85230eb",
+    "baseline": "72a42feb21bfba3a8ac3a57c5531981281c4f2a7",
     "committedSourceHash": "44bd231cdf3c5573688cc36760b9b4f0455cf2242c78ce74927d02a76030c147",
-    "sourceHash": "44bd231cdf3c5573688cc36760b9b4f0455cf2242c78ce74927d02a76030c147",
+    "sourceHash": "b3a75a4ce493ca4022007e601bb3f2d656100c04590bf972ee7e92f70a962f6c",
     "modelHash": "f29b2d7aaf7a171641c1467070b8d5f38fb4bcac936ccc9ddf8bc57a7a95a9a9"
   }
 }

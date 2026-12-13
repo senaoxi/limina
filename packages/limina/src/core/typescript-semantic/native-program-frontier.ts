@@ -8,6 +8,10 @@ import {
   decideNativeFrontier,
   type NativeFrontierDecision,
 } from '../../domain/analysis/native-evidence';
+import {
+  hasDeclarationRegions,
+  inDeclarationRegion,
+} from '../declaration-governance/regions';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { deriveCompilerCoverage } from './compiler-coverage';
 import { nativeCompilerPathPolicy } from './compiler-path-key';
@@ -33,6 +37,7 @@ export class NativeProgramFrontier {
   readonly isProjectRoot: (file: string) => boolean;
   readonly identities: NativeIdentityObservations;
   readonly configId: string;
+  readonly declarationScope?: 'regions' | 'standalone';
   readonly index: SourceConfigCoverageIndex;
   readonly validation?: TypeScriptSemanticProject['declarationContextValidation'];
 
@@ -42,6 +47,7 @@ export class NativeProgramFrontier {
     index: SourceConfigCoverageIndex,
     validation?: TypeScriptSemanticProject['declarationContextValidation'],
     fileKey: (file: string) => string = nativeCompilerPathPolicy().key,
+    role?: 'type-evidence',
   ) {
     const coverageMemo = nativeCoverageMemo(index, fileKey);
     this.#coverageMemo = coverageMemo;
@@ -52,6 +58,10 @@ export class NativeProgramFrontier {
     this.configId = configId;
     this.index = index;
     this.validation = validation;
+    if (role === undefined && validation === undefined)
+      this.declarationScope = hasDeclarationRegions(index)
+        ? 'regions'
+        : 'standalone';
     this.fileKey = fileKey;
     const rootKeys = new Set(roots.map(fileKey));
     this.isProjectRoot = (file) => rootKeys.has(fileKey(file));
@@ -78,6 +88,18 @@ export class NativeProgramFrontier {
         coverage,
       }),
     };
+    // All load channels, including compiler-selected replacement libraries,
+    // share this decision. Resolution and Coverage survive a region stop.
+    if (
+      this.declarationScope === 'regions' &&
+      observation.decision.action === 'expand' &&
+      observation.decision.basis === 'consumer-declaration' &&
+      inDeclarationRegion(this.index, path) === false
+    )
+      observation.decision = {
+        action: 'stop',
+        reason: 'outside-declaration-region',
+      };
     if (
       this.validation?.allowedDeclarations.some(
         (file) => this.fileKey(file) === this.fileKey(path),

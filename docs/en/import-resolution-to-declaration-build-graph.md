@@ -82,6 +82,10 @@ Once the trace shows that the checker selected the declaration under `types`, fi
 - **A packaging tool generated the declaration** and no source config directly includes it. The checker sees the file on disk. The app may keep seeing old types after the component changes. [Rebuild the library](./build-and-package.md#outputs), check the path and then check the app. A declaration path alone cannot tell Limina which project generated it.
 - **You wrote the declaration and included it in a `tsconfig`**. Limina needs to know which settings to use for imports inside it. When several projects share the declaration, [select a context with `declarationContexts`](./concepts.md#choose-a-declaration-configuration-context).
 
+If no source config directly includes the declaration, check its physical location against the [active regions](./config/regions.md). Inside a region, Limina follows imports using the consumer's config. Outside, it records the resolution and stops there. Installed dependencies under `node_modules` are outside the regions. For a symlink to an active workspace package, the target file's location decides.
+
+Suppose `app` reaches source in `contracts` only through an external `bridge/index.d.ts`. Limina won't infer an `app → contracts` reference from that path. The checker still reads the declaration. If the build reports `TS6059` or `TS6307`, check the resolved path and the project's inputs. If `contracts` needs to build first, add the reference with [`liminaOptions.implicitRefs`](#implicit).
+
 ## Where to start if an entry is missing {#unresolved-workspace-import}
 
 Suppose `ui` also exports `"./extra": "./src/missing.ts"` but the file doesn't exist. The graph check may pass until someone imports `@acme/ui/extra`. Once the app imports it and the checker can't find it, the graph check can report `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`. An export can also fail with `Unresolved workspace import`, leaving you without a complete graph.

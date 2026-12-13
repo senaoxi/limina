@@ -76,11 +76,13 @@ async function writeLibraryReplacement(
   fixture: { path: (...segments: string[]) => string },
   libraryName: string,
   declarationBody: string,
+  isInstalled = false,
 ) {
   const packageDirectory = `a/node_modules/@typescript/lib-${libraryName}`;
+  const directory = isInstalled ? packageDirectory : 'a/library';
   const libraryPath = path
     .relative(
-      fixture.path(packageDirectory),
+      fixture.path(directory),
       require.resolve(`typescript/lib/lib.${libraryName}.d.ts`),
     )
     .split(path.sep)
@@ -89,9 +91,9 @@ async function writeLibraryReplacement(
     [`${packageDirectory}/package.json`]: JSON.stringify({
       name: `@typescript/lib-${libraryName}`,
       version: '1.0.0',
-      types: 'index.d.ts',
+      types: isInstalled ? 'index.d.ts' : '../../../library/index.d.ts',
     }),
-    [`${packageDirectory}/index.d.ts`]: `/// <reference path="${libraryPath}" />\n${declarationBody}`,
+    [`${directory}/index.d.ts`]: `/// <reference path="${libraryPath}" />\n${declarationBody}`,
   });
 }
 
@@ -163,7 +165,7 @@ async function createFixture(
     await writeLibraryReplacement(
       fixture,
       'es5',
-      "import type { Value } from '../../../../b/index'; declare global { interface LibraryValue extends Value {} }",
+      "import type { Value } from '../../b/index'; declare global { interface LibraryValue extends Value {} }",
     );
   }
   return {
@@ -199,8 +201,8 @@ async function withFixture<Result>(
   }
 }
 
-function build(root: string, entry: string, checker = 'tsgo') {
-  const result = spawnSync(
+function runBuild(root: string, entry: string, checker = 'tsgo') {
+  return spawnSync(
     process.execPath,
     [
       checker === 'tsgo'
@@ -214,6 +216,10 @@ function build(root: string, entry: string, checker = 'tsgo') {
     ],
     { cwd: root, encoding: 'utf8', timeout: 15_000 },
   );
+}
+
+function build(root: string, entry: string, checker = 'tsgo') {
+  const result = runBuild(root, entry, checker);
   expect(result.status, result.stdout + result.stderr).toBe(0);
 }
 
@@ -512,7 +518,7 @@ describe('external-library semantic authority and Checker execution', () => {
     });
   });
 
-  it('rejects an uncovered governed implementation introduced only by the output library', async () => {
+  it('leaves an installed output library to tsgo without inferring a reference', async () => {
     await withFixture('path', async (fixture) => {
       const outputCompilerOptions = {
         target: 'ES2020',
@@ -529,10 +535,18 @@ describe('external-library semantic authority and Checker execution', () => {
         fixture,
         'es2022',
         "import '../../../../b/index';",
+        true,
       );
-      await expect(managedBuild(fixture, 'tsgo', ['a'], true)).rejects.toThrow(
-        /Output projection capability is incomplete: an output dependency is not covered by existing output references/u,
-      );
+      const outcome = await managedBuild(fixture, 'tsgo', ['a'], true);
+      expect(outcome.graph.dependencyEdges).toEqual([]);
+      expect(outcome.started).toEqual([fixture.path('a/tsconfig.json')]);
+      expectNoAdmissionRejection(outcome.result);
+      expect(outcome.result.passed).toBe(false);
+      const output = outcome.graph.configToOutputBuild
+        .get('tsgo')!
+        .get(fixture.path('a/tsconfig.json'))!;
+      const direct = runBuild(fixture.root, output.path);
+      expect(direct.stdout + direct.stderr).toContain('TS6307');
       // The identical source succeeds when it has no output projection.
       await writeFile(
         fixture.path('a/tsconfig.json'),
