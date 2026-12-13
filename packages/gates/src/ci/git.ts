@@ -3,12 +3,17 @@ import { readFileSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
 import { digest, hashObject, invariant, sha } from './io.ts';
 
-export function git(arguments_: string[], cwd = process.cwd()): Buffer {
+export function git(
+  arguments_: string[],
+  cwd = process.cwd(),
+  input?: Buffer | string,
+): Buffer {
   return execFileSync('git', arguments_, {
     cwd,
-    maxBuffer: 32 * 1024 * 1024,
+    input,
+    maxBuffer: 128 * 1024 * 1024,
     timeout: 15_000,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
   });
 }
@@ -132,29 +137,83 @@ export function diff(
   }
   return { paths, diffDigest: digest(bytes) };
 }
-export function contractHash(target: string, rollingNode: string): string {
-  const paths = nul(git(['ls-tree', '-r', '--name-only', '-z', sha(target)]));
-  const controls = paths.filter(
-    (name) =>
-      name.startsWith('.github/') ||
-      name.startsWith('packages/gates/src/ci/') ||
-      /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig[^/]*\.jsonc?)$/.test(
-        name,
-      ) ||
-      /(?:^|\/)[^/]*\.config\.[^/]+$/.test(name) ||
-      name.startsWith('scripts/') ||
-      [
-        'packages/limina/packagePlugin.ts',
-        'packages/migrate/packagePlugin.ts',
-      ].includes(name),
+function isControlPath(name: string): boolean {
+  return (
+    name.startsWith('.github/') ||
+    name.startsWith('packages/gates/src/ci/') ||
+    /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig[^/]*\.jsonc?)$/.test(
+      name,
+    ) ||
+    /(?:^|\/)[^/]*\.config\.[^/]+$/.test(name) ||
+    name.startsWith('scripts/') ||
+    [
+      'packages/limina/packagePlugin.ts',
+      'packages/migrate/packagePlugin.ts',
+    ].includes(name)
+  );
+}
+function hashGitBlobs(oids: string[], cwd?: string): Map<string, string> {
+  const unique = [...new Set(oids)];
+  const hashes = new Map<string, string>();
+  if (unique.length === 0) return hashes;
+  for (const oid of unique) sha(oid);
+  const output = git(
+    ['cat-file', '--batch'],
+    cwd,
+    Buffer.from(unique.join('\n') + '\n', 'utf8'),
+  );
+  let offset = 0;
+  for (const expectedOid of unique) {
+    const newline = output.indexOf(0x0a, offset);
+    invariant(newline > offset, 'Truncated Git batch header');
+    const header = output.subarray(offset, newline).toString('utf8');
+    const parts = header.split(' ');
+    invariant(
+      parts.length === 3 && parts[0] === expectedOid && parts[1] === 'blob',
+      'Unexpected Git batch entry: ' + header,
+    );
+    const size = Number(parts[2]);
+    invariant(Number.isSafeInteger(size) && size >= 0, 'Invalid Git blob size');
+    const start = newline + 1;
+    const end = start + size;
+    invariant(
+      end < output.length && output[end] === 0x0a,
+      'Truncated Git batch blob payload',
+    );
+    hashes.set(expectedOid, digest(output.subarray(start, end)));
+    offset = end + 1;
+  }
+  invariant(offset === output.length, 'Unexpected trailing Git batch output');
+  return hashes;
+}
+export function contractHash(
+  target: string,
+  rollingNode: string,
+  cwd?: string,
+): string {
+  const entries = nul(git(['ls-tree', '-r', '-z', sha(target)], cwd)).map(
+    (entry) => {
+      const tab = entry.indexOf('\t');
+      invariant(tab > 0, 'Malformed Git tree');
+      const [mode, type, oid] = entry.slice(0, tab).split(' ', 3);
+      invariant(mode && type && oid, 'Malformed Git tree entry');
+      return { mode, type, oid, path: entry.slice(tab + 1) };
+    },
+  );
+  const controls = entries.filter((entry) => isControlPath(entry.path));
+  for (const entry of controls)
+    invariant(
+      entry.type === 'blob',
+      'Unsupported control Git entry: ' + entry.path,
+    );
+  const blobHashes = hashGitBlobs(
+    controls.map((entry) => entry.oid),
+    cwd,
   );
   return hashObject({
     version: 1,
     rollingNode,
-    files: controls.map((name) => [
-      name,
-      digest(git(['show', target + ':' + name])),
-    ]),
+    files: controls.map((entry) => [entry.path, blobHashes.get(entry.oid)!]),
   });
 }
 export function lockHash(): string {
