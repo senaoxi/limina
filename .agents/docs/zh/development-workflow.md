@@ -82,6 +82,8 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 同一 CLI 套件中的受管输出构建成功用例为数值导出设置 `noLib`，并给隔离的 CLI 和编译器 shim 预留 60 秒。[Windows CI](https://github.com/senaoxi/limina/actions/runs/44591937530/job/135804859785)曾触发原先的 30 秒时限。用例仍验证构建成功及 shim 收到的确切生成输出配置参数。公开 `checker build -w` 参数透传用例在 Windows CI 同样超过 30 秒后，也使用相同的 `noLib` fixture 和 60 秒预算；它仍要求 shim 收到 `--watch` 和 `--preserveWatchOutput`。
 
+[Astro LRU 回放测试](../../../packages/limina/src/__tests__/astro-semantic-toolchain.spec.ts)须在同一管理器中准备五个项目，让首个项目从容量为四的缓存中淘汰。首个项目加载 `lib.es5.d.ts`，以验证跨工具链的 Program 读取回放。其余四个数值导出项目设置 `noLib`。该用例在 [Intel macOS](https://github.com/senaoxi/limina/actions/runs/49079705417/job/150973178974) 上耗时 33.3 秒，时限为 60 秒。保留运行时依赖、未加载文件拒绝和回放不再物化上下文的断言。
+
 [Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)中的 Astro owner 路由用例将显式 Astro scope 与自动配置推断分成使用新 fixture 的独立用例，每例只准备一次 graph，并为纯文本和布尔导出项目省略默认标准库。原组合用例在 Windows CI 超过其 120 秒时限。每例保持 120 秒预算、真实的 Astro、Svelte 和 Vue 工具链、全部五条精确的 framework-schedule 与 declaration-provider 关系，以及 Astro 最终 owner；自动推断用例还保留来自配置的 authority 和零推断歧义断言。
 
 [外部库缓存测试](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)为执行器替换和 Native API 缺失分别使用新夹具。执行器用例先验证暖跑语义事实复用，再要求替换执行器后重新收集事实，并保留 tsgo 执行成功和失败的对照。API 缺失用例使用真实 tsgo 二进制文件构建并验证事实复用，期间修改未使用的观察器文件。每例最多启动三个 runner，时限为 60 秒，因为成功的执行器替换用例和 API 缺失用例在 [Windows CI](https://github.com/senaoxi/limina/actions/runs/48807667657/job/150073137459) 上超过了 30 秒。每个子进程仍受 20 秒超时限制。

@@ -168,7 +168,7 @@ For automatic Git previews and production deployments, [Vercel](../../vercel.jso
 
 [VitePress](../../docs/.vitepress/config.ts) uses `/` for `VERCEL_ENV=preview` so each PR opens at its own deployment URL. Preview builds omit the sitemap even when `DOCS_ORIGIN` is set. Production and local builds use `/repos/limina/` and generate a sitemap under that path when `DOCS_ORIGIN` is set. Senao forwards `https://senao.me/repos/limina/` to the root of the Limina production deployment on `main`. [Vercel](../../vercel.json) serves extensionless page URLs in both environments so deep links work on refresh.
 
-PR titles are checked through a metadata-only workflow without PR checkout. Templates collect package/command/cwd/checker/reproduction/actual checks. English contribution/security policies and project-only editor settings are provided, without automatic fixture formatting.
+The [PR title check](../../.github/workflows/pr-metadata.yml) runs on `pull_request` with only `pull-requests: read` and no PR checkout. Public repositories with [GitHub’s default event policy](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target) block `pull_request_target`. Verify the migration by event type while the base branch still defines the old trigger. Templates collect package/command/cwd/checker/reproduction/actual checks. English contribution/security policies and project-only editor settings are provided, without automatic fixture formatting.
 
 The tracked [pre-commit hook](../../.husky/pre-commit) invokes the [staged repository gate](./gates.md#commit-and-ci-entry-points) before commit-message validation. It checks the intended index, independently of unstaged repairs, and blocks inconsistent license policy/configuration.
 

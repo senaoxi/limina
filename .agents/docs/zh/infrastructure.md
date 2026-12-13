@@ -168,7 +168,7 @@ Git 自动触发预览和生产部署时，[Vercel](../../../vercel.json) 独立
 
 当 `VERCEL_ENV=preview` 时，[VitePress](../../../docs/.vitepress/config.ts) 使用 `/` 作为 base，各 PR 可直接从各自的部署域名根路径打开。即使设置了 `DOCS_ORIGIN`，预览构建也不生成 sitemap。生产和本地构建使用 `/repos/limina/`，设置 `DOCS_ORIGIN` 后在该路径下生成 sitemap。Senao 将 `https://senao.me/repos/limina/` 转发到 Limina 的 `main` 分支生产部署的根路径。[Vercel](../../../vercel.json) 在生产和预览环境中都支持无扩展名的页面 URL，直接刷新深层页面也能正常加载。
 
-PR 标题通过仅处理 metadata 的 workflow 检查，不 checkout PR。模板收集包／命令／cwd／checker／复现／实际检查。提供英文贡献／安全政策及仅涉及项目的编辑器设置，不自动格式化 fixtures。
+[PR 标题检查](../../../.github/workflows/pr-metadata.yml)使用 `pull_request`，仅授予 `pull-requests: read`，不检出 PR 代码。启用 [GitHub 默认事件策略](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)的公开仓库会阻止 `pull_request_target`。验证迁移时须按事件区分新检查和目标分支上仍配置的旧触发器。模板收集包／命令／cwd／checker／复现／实际检查。提供英文贡献／安全政策及仅涉及项目的编辑器设置，不自动格式化 fixtures。
 
 跟踪的 [pre-commit 钩子](../../../.husky/pre-commit)在消息校验前调用[暂存区仓库门禁](./gates.md#提交与-ci-入口)。它独立于未暂存修复，检查预期暂存区，阻止许可证策略与配置不一致的提交。
 
