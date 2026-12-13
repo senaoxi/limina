@@ -19,7 +19,7 @@ import { readdir, rmdir, unlink } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
-import { readExactly } from '../core/analysis-cache/evidence-spool-io';
+import { hasCode, readExactly } from '../core/analysis-cache/evidence-spool-io';
 import { analysisHash } from '../core/analysis-cache/identity';
 import type { SnapshotPublication } from '../core/analysis-cache/snapshot-records';
 import {
@@ -43,6 +43,23 @@ import {
   type SnapshotReadOperation,
   snapshotWriteObserver,
 } from './profile-metrics';
+
+const blockRetryDelaysMs = [10, 25, 50] as const;
+const blockWaitSlot = new Int32Array(new SharedArrayBuffer(4));
+
+function retryBlockIo<T>(operation: () => T, beforeAttempt?: () => void): T {
+  for (let attempt = 0; ; attempt++) {
+    beforeAttempt?.();
+    try {
+      return operation();
+    } catch (error) {
+      const delay = blockRetryDelaysMs[attempt];
+      if (delay === undefined || !hasCode(error, 'EACCES', 'EBUSY', 'EPERM'))
+        throw error;
+      Atomics.wait(blockWaitSlot, 0, 0, delay);
+    }
+  }
+}
 
 function inspectFile(
   namespace: LiminaArtifactNamespace,
@@ -95,23 +112,33 @@ function writeImmutableBlock(
     } finally {
       closeSync(descriptor);
     }
-    inspectFile(namespace, file, false);
-    if (!isOwnedTemporary())
-      throw new Error('Analysis block temporary changed.');
-    renameSync(temporary, file);
+    retryBlockIo(
+      () => renameSync(temporary, file),
+      () => {
+        inspectFile(namespace, file, false);
+        if (!isOwnedTemporary())
+          throw new Error('Analysis block temporary changed.');
+      },
+    );
   } catch (error) {
     if (isOwnedTemporary()) unlinkSync(temporary);
     throw error;
   }
 }
 
-function readBoundedFile(file: string, expected: Stats): Buffer {
-  const descriptor = openSync(
-    file,
+function readBoundedFile(
+  file: string,
+  expected: Stats,
+  operation: SnapshotReadOperation,
+): Buffer {
+  const flags =
     constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
-  );
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0);
+  const descriptor =
+    operation === 'read-block' || operation === 'check-block'
+      ? retryBlockIo(() => openSync(file, flags))
+      : openSync(file, flags);
   try {
     const opened = fstatSync(descriptor);
     if (
@@ -156,7 +183,7 @@ export function readAnalysisCacheFile(
     bytes =
       reservation === undefined
         ? readFileSync(file)
-        : readBoundedFile(file, stats);
+        : readBoundedFile(file, stats, operation);
     return bytes;
   } finally {
     reservation?.release();
