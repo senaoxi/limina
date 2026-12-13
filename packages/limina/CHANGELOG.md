@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+Run `limina check` after upgrading. `limina check --issues` cannot read reports saved by 0.5.0.
+
+### Breaking Changes
+
+- **Framework selection.** Component files, imports, and inherited settings no longer select a checker. [Declare framework settings in each source `tsconfig`](../../docs/en/config/checkers.md#framework-inference) or use `scope.checkers`. If multiple frameworks match, Limina warns and uses TypeScript to resolve imports.
+- **Package boundaries.** Relative imports can cross packages within active regions. Restore the old default with `source.forbidCrossPackageRelativeImports: true`. The `limina package check` boundary scan rejects relative imports escaping the published package.
+- **Project references.** Limina now follows `node_modules` symlinks to governed workspace source. TypeScript and Vue reference inference stops at declarations outside `scope.regions`, including replacement libraries. Review new cycles and declare missing build dependencies with [`liminaOptions.implicitRefs`](../../docs/en/import-resolution-to-declaration-build-graph.md#implicit).
+- **Declarations.** Remove `source.declarations.ambient` and any empty parent sections. Unowned declarations in active regions use each consumer's config. Keep [`liminaOptions.declarationContexts`](../../docs/en/concepts.md#choose-a-declaration-configuration-context) consistent across consumers. On TypeScript 5.4–5.8, avoid overlapping providers reachable from one consumer.
+- **Incremental builds.** Limina retains `.tsbuildinfo` when unmanaged declarations change. If a checker misses an edit, clear `.limina/tsbuildinfo` and rerun `limina check`.
+- **Public API.** `defineConfig` is the only runtime export from `limina`. Remove imports of `ConfigurationError`, `ExecutionFailure`, `CancelledFailure`, `SourceAmbientDeclarationConfig`, and `SourceDeclarationsConfig`.
+
+### Added
+
+- `limina check` groups results by phase and reports independent findings even after build failures when the graph is complete.
+- [`--profile`](../../docs/en/cli.md#profile-analysis) shows timings and per-project cache decisions for `check`, graph commands, and `source check`. Per-run JSON files in `.limina/profiles/` replace `.limina/check/last-profile.json`.
+- [`source.runtimeModules`](../../docs/en/config/source-checks.md#runtimemodules) exempts host-provided modules such as `vscode` from package dependency checks. Include `'...'` to keep the defaults.
+- `limina-migrate` can [split a mixed `tsconfig.json`](../../docs/en/cli.md#configuration-and-relationships) into solution and source configs. Limina now accepts source configs named `tsconfig.build.json` or `tsconfig.check.json`.
+- Added support for `@astrojs/astro2tsx` and widened the `vue-tsc` peer range to `^2.2.0 || ^3.2.0`.
+
+### Performance
+
+`limina check` shares analysis across tasks and runs independent graph and proof checks alongside builds. `limina graph prepare` now saves analysis for reuse. TypeScript projects can reanalyze just the affected files, and Astro projects can reuse analysis across runs.
+
+| Command                                |   0.5.0 |  0.6.0 | Time saved |
+| -------------------------------------- | ------: | -----: | ---------: |
+| `limina check` with an empty `.limina` | 275.9 s | 45.3 s |        84% |
+| `limina check` on an unchanged rerun   | 295.2 s | 13.8 s |        95% |
+| `limina check --issues --format json`  |  266 ms |  86 ms |        68% |
+
+Measured end to end on [Limina's 0.5.0 workspace](https://github.com/senaoxi/limina/tree/1c0433cb348748eb5500403086ee81cbfcef7415) with an Apple M1 and Node.js 26.15.0. Each built CLI ran one initial check and one rerun with `--config-loader tsx`. Issue queries show the median of five runs per version.
+
 ## [0.5.0] - 2026-11-12
 
 This release consolidates `0.5.0-beta.0` through `0.5.0-beta.4`. If you are upgrading from `0.4.0`, review the Node.js and configuration changes before running `limina check`.
