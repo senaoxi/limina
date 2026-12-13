@@ -1,0 +1,207 @@
+import { receiveConfig } from '#config/transfer';
+import { linkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createServer, type Socket } from 'node:net';
+import { executeGovernance } from '../cli/governance';
+import { runResidentProfile } from '../cli/profiling';
+import {
+  endpoint,
+  newToken,
+  protocol,
+  readOwner,
+  runtimeIdentity,
+} from './endpoint';
+import { installOutputChannels, withOutput } from './output';
+import { messages, send, type Request } from './protocol';
+
+const location = endpoint(process.argv[2]!);
+const token = newToken();
+const identity = runtimeIdentity(location.root);
+const address = location.address(token);
+const version = createRequire(import.meta.url)('limina/package.json').version;
+const idleMs = 600_000;
+const rssLimit = 512 * 1024 * 1024;
+const state = {
+  requests: 0,
+  queued: 0,
+  active: false,
+  stopping: false,
+  owner: false,
+  tail: Promise.resolve(),
+};
+installOutputChannels();
+const server = createServer((socket) => {
+  socket.on('error', () => socket.destroy());
+  void serve(socket)
+    .catch((error) => {
+      if (socket.writable)
+        send(socket, { kind: 'failed', message: String(error) });
+    })
+    .finally(() => socket.end());
+});
+const idle = setTimeout(shutdown, idleMs).unref();
+
+function releaseOwner(): void {
+  if (state.owner && readOwner(location)?.token === token)
+    unlinkSync(location.file);
+  state.owner = false;
+}
+
+function shutdown(): void {
+  if (state.active || state.queued) {
+    idle.refresh();
+    return;
+  }
+  if (state.stopping) return;
+  state.stopping = true;
+  clearTimeout(idle);
+  releaseOwner();
+  server.close();
+}
+
+function status() {
+  return {
+    running: true,
+    protocol,
+    version,
+    root: location.root,
+    pid: process.pid,
+    uptime: process.uptime(),
+    rss: process.memoryUsage.rss(),
+    requests: state.requests,
+    queued: state.queued,
+    active: state.active,
+  };
+}
+
+async function execute(
+  socket: Socket,
+  request: Request,
+  signal: AbortSignal,
+  queuedAt: number,
+) {
+  const config = receiveConfig(Buffer.from(request.config, 'base64'));
+  const { command, profile } = request;
+  if (
+    endpoint(config.rootDir).root !== location.root ||
+    !['check', 'graph', 'source', 'proof'].includes(command.name)
+  )
+    throw new Error('Invalid workspace command.');
+  const run = () =>
+    executeGovernance(command, config, signal, request.structured);
+  const result = profile
+    ? await runResidentProfile(
+        {
+          command:
+            command.name === 'check'
+              ? 'limina check'
+              : 'limina ' + command.name + ' ' + command.action,
+          root: config.rootDir,
+          stderr: profile.stderr,
+          directory: profile.directory,
+          metrics: {
+            queue: Math.round((performance.now() - queuedAt) * 1000),
+            connect: profile.connectionUs,
+            config: profile.configUs,
+            startup: profile.startupUs,
+          },
+        },
+        run,
+      )
+    : await run();
+  signal.throwIfAborted();
+  send(socket, { kind: 'done', id: request.id, result });
+}
+
+async function enqueue(socket: Socket, request: Request) {
+  const controller = new AbortController();
+  const cancel = () =>
+    controller.abort(new Error('Daemon client disconnected.'));
+  socket.once('close', cancel);
+  socket.once('end', cancel);
+  const queuedAt = performance.now();
+  state.queued++;
+  const operation = state.tail.then(async () => {
+    state.queued--;
+    if (controller.signal.aborted || socket.destroyed) return;
+    state.active = true;
+    state.requests++;
+    try {
+      if (runtimeIdentity(location.root) !== identity)
+        throw new Error('Daemon runtime changed while waiting.');
+      await withOutput(socket, () =>
+        execute(socket, request, controller.signal, queuedAt),
+      );
+    } finally {
+      state.active = false;
+      socket.off('close', cancel);
+      socket.off('end', cancel);
+      idle.refresh();
+      if (process.memoryUsage.rss() > rssLimit) shutdown();
+    }
+  });
+  state.tail = operation.catch(() => undefined);
+  await operation;
+}
+
+async function serve(socket: Socket) {
+  socket.setTimeout(10_000, () => socket.destroy());
+  const input = messages(socket);
+  const hello = (await input.next()).value;
+  if (hello?.kind !== 'hello' || hello.root !== location.root) return;
+  if (hello.operation === 'status') {
+    send(socket, { kind: 'status', status: status() });
+    return;
+  }
+  if (hello.operation === 'stop') {
+    if (state.active || state.queued) throw new Error('Daemon is busy.');
+    shutdown();
+    send(socket, { kind: 'stopped' });
+    return;
+  }
+  if (
+    state.stopping ||
+    hello.operation !== 'run' ||
+    hello.protocol !== protocol ||
+    hello.identity !== identity ||
+    runtimeIdentity(location.root) !== identity
+  ) {
+    send(socket, { kind: 'incompatible' });
+    shutdown();
+    return;
+  }
+  send(socket, { kind: 'ready' });
+  const next = (await input.next()).value;
+  if (next?.kind !== 'execute') return;
+  socket.setTimeout(0);
+  // Resume EOF detection while the command runs, even with the iterator paused.
+  socket.resume();
+  await enqueue(socket, next.request);
+}
+
+function publish() {
+  const candidate = location.file + '.' + token;
+  try {
+    writeFileSync(candidate, JSON.stringify({ pid: process.pid, token }), {
+      mode: 0o600,
+      flag: 'wx',
+    });
+    linkSync(candidate, location.file);
+    state.owner = true;
+  } finally {
+    unlinkSync(candidate);
+  }
+}
+server.once('error', () => shutdown());
+server.listen(address, () => {
+  try {
+    publish();
+    process.send?.('ready');
+  } catch {
+    shutdown();
+    process.send?.('unavailable');
+  } finally {
+    if (process.connected) process.disconnect();
+  }
+});
+process.on('exit', releaseOwner);

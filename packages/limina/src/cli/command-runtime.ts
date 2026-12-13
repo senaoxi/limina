@@ -1,9 +1,6 @@
+import { loadConfig } from '#config/loader';
 import { assertConfigLoaderStartup } from '#config/loader-identity';
-import {
-  type LiminaCommand,
-  loadConfig,
-  type ResolvedLiminaConfig,
-} from '#config/runner';
+import { type LiminaCommand, type ResolvedLiminaConfig } from '#config/runner';
 import { createRequire } from 'node:module';
 import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
