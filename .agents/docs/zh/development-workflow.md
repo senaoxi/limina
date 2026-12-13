@@ -64,7 +64,7 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 [CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)保留真实的 `outDir` 嵌套目录链接和末端文件链接。隔离 CLI 必须指出链接、保持外部标记不变并在编译器启动前拒绝构建。`rootDir` 越界和继承的 `outFile` 也须在编译器启动前被拒绝，且不生成输出。编译器不可用时，三个新进程使用同一加载钩子，帮助和已保存问题查询要成功，普通 `check` 要报告编译器缺失。
 
-[嵌套包测试](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)分别用独立夹具检查拒绝、新增和移除边界，每例最多启动四个独立进程。拒绝后须保留已恢复的索引。两种有效变更都要核对两项失效原因，并与禁用缓存的结果比较。移除用例先在同一缓存中新增边界。[图配置输入移除用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)用访问同一缓存的三到四个独立进程区分已不再使用的输入和仍被 `extends` 引用的输入。
+[嵌套包测试](../../../packages/limina/src/__tests__/full-analysis-cache-graph.spec.ts)分别用独立夹具检查拒绝、新增和移除边界，每例最多启动四个独立进程。拒绝后须保留已恢复的索引。两种有效变更都要核对两项失效原因，并与禁用缓存的结果比较。移除用例先在同一缓存中新增边界。[图配置输入移除用例](../../../packages/limina/src/__tests__/full-analysis-cache-graph.spec.ts)用访问同一缓存的三到四个独立进程区分已不再使用的输入和仍被 `extends` 引用的输入。
 
 [指定源配置的 `checker build` CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)和受管输出构建为数值导出设置 `noLib`。检查构建成功以及编译器 shim 收到的生成声明项目或输出配置的确切路径。公开 `checker build -w` 用例要求透传 `--watch` 和 `--preserveWatchOutput`。输出隐藏用例先检查 shim 已启动，再断言退出状态和输出隐藏。内部 build-info 与声明目录中的链接必须在 shim 启动前被拒绝。检查目录内容和外部标记。
 
@@ -74,11 +74,11 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 JSDoc 每种损坏变体均使用四个新进程，依次冷启动发布、首次恢复、修复损坏和恢复修复后的快照。断言拒绝损坏的上下文、图语义相等、生成新 revision，并在最终恢复时不创建 Program 或更改快照。
 
-[Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)将共享声明的歧义选择、consumer reference 冲突和 owner reference 冲突分成使用新 fixture 的独立用例，每例最多准备两次 graph。保留默认标准库、显式选择成功及实际生成映射的断言。引用顺序选错所有者时拒绝，隐式引用重复所选所有者时允许。
+[Generated-graph 声明测试](../../../packages/limina/src/__tests__/generated-graph-declarations.spec.ts)将共享声明的歧义选择、consumer reference 冲突和 owner reference 冲突分成使用新 fixture 的独立用例，每例最多准备两次 graph。保留默认标准库、显式选择成功及实际生成映射的断言。引用顺序选错所有者时拒绝，隐式引用重复所选所有者时允许。
 
 [Astro LRU 回放测试](../../../packages/limina/src/__tests__/astro-semantic-toolchain.spec.ts)须在同一管理器中准备五个项目，让首个项目从容量为四的缓存中淘汰。首个项目加载 `lib.es5.d.ts`，以验证跨工具链的 Program 读取回放。其余四个数值导出项目设置 `noLib`。保留运行时依赖、未加载文件拒绝和回放不再物化上下文的断言。
 
-[Generated-graph 测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)中的 Astro owner 路由用例将显式 Astro scope 与自动配置推断分成使用新 fixture 的独立用例，每例只准备一次 graph，并为纯文本和布尔导出项目省略默认标准库。每例保留真实的 Astro、Svelte 和 Vue 工具链、全部五条精确的 framework-schedule 与 declaration-provider 关系，以及 Astro 最终 owner；自动推断用例还保留来自配置的 authority 和零推断歧义断言。
+[Generated-graph 场景测试](../../../packages/limina/src/__tests__/generated-graph-scenarios.spec.ts)中的 Astro owner 路由用例将显式 Astro scope 与自动配置推断分成使用新 fixture 的独立用例，每例只准备一次 graph，并为纯文本和布尔导出项目省略默认标准库。每例保留真实的 Astro、Svelte 和 Vue 工具链、全部五条精确的 framework-schedule 与 declaration-provider 关系，以及 Astro 最终 owner；自动推断用例还保留来自配置的 authority 和零推断歧义断言。
 
 [外部库缓存测试](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)为执行器替换和 Native API 缺失分别使用新夹具。执行器用例先验证暖跑语义事实复用，再要求替换执行器后重新收集事实，并保留 tsgo 执行成功和失败的对照。API 缺失用例使用真实 tsgo 二进制文件构建并验证事实复用，期间修改未使用的观察器文件。每例最多启动三个 runner。
 
@@ -96,11 +96,11 @@ JSDoc 每种损坏变体均使用四个新进程，依次冷启动发布、首�
 
 [标准库投影回归](../../../packages/limina/src/__tests__/library-projection.spec.ts)分别覆盖未变化时的恢复、更高优先级替换后的跨进程失效，以及失效后发布的新事实复用。各自使用新 fixture、精确的库选择检查，每例最多启动两个 runner。发布对照在同一个子进程内通过分别 dispose 的 manager 建立和替换绑定，再用新的子进程验证恢复及库选择身份；独立的失效用例仍保留真实进程边界。Teardown 在删除工作目录前终止并等待尚未结束的子进程，避免清理与仍在运行的 Windows 进程竞争。
 
-[Full-analysis-cache](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts) 的声明治理用例省略本地声明输入不使用的默认标准库，同时保留 Coverage、显式选择、独立 types 贡献及 owner 检查选项变更后的重建与恢复断言。保留三到五个独立 runner 及候选 Checker 进程。[Execution-admission](../../../packages/limina/src/__tests__/execution-admission.spec.ts) 中真实 CommonJS 受管刷新用例保留 Node loader 和真实框架生成。[Vue 缓存回归](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts) 将 Pending 出现／消失与 output target 恢复／变化分别放入新 fixture，每例两到三次 runner 启动。Adapter 版本拒绝保留冷启动 seed 及重建后的恢复控制；普通未变化恢复已有独立覆盖。
+[Full-analysis-cache 声明测试](../../../packages/limina/src/__tests__/full-analysis-cache-declarations.spec.ts)的声明治理用例省略本地声明输入不使用的默认标准库，同时保留 Coverage、显式选择、独立 types 贡献及 owner 检查选项变更后的重建与恢复断言。保留三到五个独立 runner 及候选 Checker 进程。[Execution-admission](../../../packages/limina/src/__tests__/execution-admission.spec.ts) 中真实 CommonJS 受管刷新用例保留 Node loader 和真实框架生成。[Vue 缓存回归](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts) 将 Pending 出现／消失与 output target 恢复／变化分别放入新 fixture，每例两到三次 runner 启动。Adapter 版本拒绝保留冷启动 seed 及重建后的恢复控制；普通未变化恢复已有独立覆盖。
 
 [执行输入交接 fixture](../../../packages/limina/src/__tests__/execution-input-handoff.spec.ts)使用 `noLib: true`，保留既有空 `types` 列表。四个项目只使用基础类型与本地声明；反复发现标准库与受管输出 receipt 合同无关。保留源码漂移及相关输出拒绝控制、无关输出接纳、独立 target 并发与刷新发布屏障。生产输入验证及标准库专项测试保持既有行为。
 
-[Vue 缓存用例](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)为数值源码省略默认标准库。归属迁移保留精确引用和强制冷分析对照。移除最后一条导入使用四个新进程及变更前后两次暖恢复对照。[Astro 导出用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)检查图并比较两次独立导出，要求只读快照字节不变。
+[Vue 缓存用例](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)为数值源码省略默认标准库。归属迁移保留精确引用和强制冷分析对照。移除最后一条导入使用四个新进程及变更前后两次暖恢复对照。[Astro 导出用例](../../../packages/limina/src/__tests__/full-analysis-cache-graph.spec.ts)检查图并比较两次独立导出，要求只读快照字节不变。
 
 [Astro 执行作用域用例](../../../packages/limina/src/__tests__/framework-analysis-cache.spec.ts)使用两个独立进程，为纯文本组件和数值 companion 省略默认标准库。保留跨进程 Native 事实复用、当前根文件和配置身份，以及执行作用域漂移拒绝断言。
 
