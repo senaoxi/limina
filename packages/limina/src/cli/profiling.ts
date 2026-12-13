@@ -20,6 +20,8 @@ const RSS_SAMPLE_INTERVAL_MS = 50;
 
 class CliAnalysisObserver extends AnalysisObserver {
   namespace?: LiminaArtifactNamespace;
+  delegated = false;
+  options?: Pick<CliProfileState, 'outputDirectory' | 'stderr'>;
 }
 
 export interface CliProfiling {
@@ -206,6 +208,7 @@ function createCliProfileState(options: {
       options.profiling.startedAt,
     );
     recordRuntime(observer, options.profiling.entry);
+    observer.options = { outputDirectory, stderr: options.stderr };
     return {
       cwd,
       finishRss: sampleRss(observer),
@@ -285,6 +288,10 @@ export async function finishCliProfiling(
   const active = profiling.active;
   if (active === undefined) return;
   const { observer } = active;
+  if (observer.delegated) {
+    active.finishRss();
+    return;
+  }
   let profile: AnalysisProfile;
   try {
     try {
@@ -341,4 +348,59 @@ export function observeCliPhase<T>(
   execute: () => Promise<T>,
 ): Promise<T> {
   return observeAsyncWork(currentProfile(), operation, execute);
+}
+
+export function clientProfile():
+  | (Pick<CliProfileState, 'outputDirectory' | 'stderr'> & { delegate(): void })
+  | undefined {
+  const observer = currentProfile();
+  if (!(observer instanceof CliAnalysisObserver) || !observer.options)
+    return undefined;
+  return {
+    ...observer.options,
+    delegate() {
+      observer.delegated = true;
+    },
+  };
+}
+
+export async function runResidentProfile<T extends { passed: boolean }>(
+  options: {
+    command: string;
+    root: string;
+    stderr: CliProfileState['stderr'];
+    directory?: string;
+    metrics: Record<string, number>;
+  },
+  execute: () => Promise<T>,
+): Promise<T> {
+  const profiling: CliProfiling = {
+    entry: import.meta.url.endsWith('.ts') ? 'source' : 'distribution',
+    fromEnvironment: false,
+    startedAt: performance.now(),
+  };
+  const active = createCliProfileState({
+    command: options.command,
+    directory: options.directory,
+    profiling,
+    stderr: options.stderr,
+  });
+  if (!active) return execute();
+  profiling.active = active;
+  let result: T | undefined;
+  let failure: unknown;
+  try {
+    result = await runWithProfile(active.observer, () => {
+      bindCliProfileRoot(options.root);
+      for (const [name, value] of Object.entries(options.metrics))
+        active.observer.metric('daemon.' + name, ['invocation'], 'us', value);
+      return execute();
+    });
+    return result;
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    await finishCliProfiling(profiling, result?.passed === true, failure);
+  }
 }

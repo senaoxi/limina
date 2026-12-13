@@ -33,3 +33,9 @@ export function validateLiminaConfig(config: LiminaConfig): void {
     problems.map((message) => ({ message, path: [] })),
   );
 }
+
+export function normalizeConfig(value: unknown): LiminaConfig {
+  const config = value as LiminaConfig;
+  validateLiminaConfig(config);
+  return config;
+}

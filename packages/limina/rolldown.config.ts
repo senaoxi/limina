@@ -47,6 +47,7 @@ const moduleConfig: RolldownOptions = defineConfig({
   input: {
     cli: 'src/cli.ts',
     'checker-host-process': 'src/typecheck/host-process.ts',
+    'daemon-process': 'src/daemon/server.ts',
     'flow-renderer-process': 'src/flow/renderer-process.ts',
     index: 'src/index.ts',
     'bin/limina': 'bin/limina.js',
