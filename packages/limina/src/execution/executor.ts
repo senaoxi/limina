@@ -1,3 +1,4 @@
+import { requestSignal } from '#utils/request-signal';
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -169,7 +170,9 @@ async function runExecutionPlanWithController(
     try {
       const context = createSchedulerContext(plan, options, controller);
       await runScheduler(context);
+      requestSignal()?.throwIfAborted();
       await publishAnalysisCacheObserved(options);
+      requestSignal()?.throwIfAborted();
       const publicationInputs = {
         diagnostics: collectFrameworkInferenceIssues(options.preflight),
         orderedTasks: context.orderedTasks,

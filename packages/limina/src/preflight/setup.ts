@@ -1,4 +1,5 @@
 import { type AnalysisProviderSet, createAnalysisProviders } from '#core';
+import { requestSignal } from '#utils/request-signal';
 import {
   type AnalysisMetricsRecorder,
   type AnalysisRun,
@@ -28,7 +29,7 @@ export function resolveSignal(
   options: LiminaPreflightManagerOptions,
 ): AbortSignal {
   return options.signal === undefined
-    ? new AbortController().signal
+    ? (requestSignal() ?? new AbortController().signal)
     : options.signal;
 }
 

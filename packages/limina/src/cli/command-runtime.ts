@@ -11,6 +11,7 @@ import {
   createGlobalQueryCommandContext,
   type GlobalQueryCommandContext,
 } from '../check-reporting/standalone-invocation-command';
+import { currentInvocation } from './invocation';
 import { parseConfigLoader } from './parse';
 import { bindCliProfileRoot, observeCliPhase } from './profiling';
 import type { GlobalFlags } from './types';
@@ -46,6 +47,8 @@ export async function loadCliConfig(
 function loadObservedConfig(
   options: Parameters<typeof loadConfig>[0],
 ): Promise<ResolvedLiminaConfig> {
+  const existing = currentInvocation();
+  if (existing) return Promise.resolve(existing.config);
   const observer = currentProfile();
   return observer === undefined
     ? loadConfig(options)

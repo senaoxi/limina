@@ -16,7 +16,7 @@ const bindings = new WeakMap<
 >();
 const observations = new WeakMap<
   ReadonlyMap<string, string | null>,
-  ConfigLoadEvidence
+  ConfigModuleEvidence
 >();
 const activeObservations = new Set<ConfigLoadEvidence>();
 
@@ -377,4 +377,14 @@ function resolveEntryResult<T extends { url: string }>(
     normalizeAbsolutePath(request.entryPath)
     ? urls.observedResult(entry, request.conditions)
     : entry;
+}
+
+// A receiving invocation owns these copies. No loader hooks or module instances cross the boundary.
+export function bindObservedConfig(
+  config: ResolvedLiminaConfig,
+  inputs: ReadonlyMap<string, string | null>,
+  evidence: ConfigModuleEvidence,
+): ResolvedLiminaConfig {
+  observations.set(inputs, evidence);
+  return bindConfigInputs(config, inputs);
 }
