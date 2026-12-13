@@ -1,8 +1,10 @@
+import { compareCodeUnits } from '#utils/collections';
 import { execFileSync } from 'node:child_process';
 import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -11,14 +13,45 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import type { AnalysisSnapshot } from '../../core/analysis-cache/contracts';
+import { fileURLToPath } from 'node:url';
+import { expect } from 'vitest';
+import type {
+  AnalysisSnapshot,
+  InputDependency,
+} from '../../core/analysis-cache/contracts';
+import { decodeData } from '../../core/analysis-cache/data-codec';
 import type { GeneratedTsconfigGraphManifest } from '../../core/build-graph/manifest-types';
 import {
   readStoredAnalysisSnapshot,
   writeStoredAnalysisSnapshot,
 } from './analysis-snapshot';
-import { createFixturePathResolver } from './path';
+import {
+  type BundledTestRunner,
+  bundleLiminaTestEntries,
+} from './bundled-runner';
+import { graphMeaning } from './native-meaning';
+import { createFixturePathResolver, toPortablePath } from './path';
+import type { VueRunnerOptions } from './vue-cache-runner';
+
+const runnerState: { current?: BundledTestRunner } = {};
+
+export async function prepareVueCacheRunner(): Promise<BundledTestRunner> {
+  if (runnerState.current === undefined) {
+    runnerState.current = await bundleLiminaTestEntries({
+      entries: {
+        runner: fileURLToPath(new URL('vue-cache-runner.ts', import.meta.url)),
+      },
+      name: 'vue-cache',
+      primaryEntry: 'runner',
+    });
+  }
+  return runnerState.current;
+}
+
+export function cleanupVueCacheRunner(): void {
+  runnerState.current?.cleanup();
+  runnerState.current = undefined;
+}
 
 export interface VueCacheRun {
   events: { name: string; kind: string; count: number }[];
@@ -104,77 +137,47 @@ export function createVueCacheFixture(options: { noLib?: boolean } = {}) {
     'vue/src/ambient.d.ts',
     'declare module "*.css" { const value: string; export default value; }',
   );
-  const url = (name: string) =>
-    new URL(`../../${name}.ts`, import.meta.url).href;
-  write(
-    'runner.mjs',
-    `
-import {loadConfig} from ${JSON.stringify(url('config/loader'))};
-import {LiminaPreflightManager} from ${JSON.stringify(url('preflight/manager'))};
-import {createPreflightGenerationController} from ${JSON.stringify(url('preflight/generation'))};
-import {isRunGraphCheckImpl} from ${JSON.stringify(url('graph-check/runner'))};
-import {VueSemanticContext} from ${JSON.stringify(url('core/vue-semantic/context-handle'))};
-import {createCheckerTarget} from ${JSON.stringify(url('typecheck/targets'))};
-import {ExecutionAdmission} from ${JSON.stringify(url('typecheck/admission/execution-admission'))};
-import {executeAuthorizedTypecheck} from ${JSON.stringify(url('typecheck/checker/typecheck-execution'))};
-import {statSync,utimesSync,writeFileSync} from 'node:fs';
-import {channel as lifecycleChannel} from 'node:diagnostics_channel';
-const restored=[];
-lifecycleChannel('limina.workflow.lifecycle').subscribe(event=>{
-  if(event.stage==='projectCacheResolved')restored.push({configPath:event.configPath,contextId:event.contextId,frozen:Object.isFrozen(event)});
-});
-const descriptor=Object.getOwnPropertyDescriptor(VueSemanticContext.prototype,'program');
-const seen=new WeakSet();let vuePrograms=0;
-Object.defineProperty(VueSemanticContext.prototype,'program',{...descriptor,get(){const program=descriptor.get.call(this);if(!seen.has(program)){seen.add(program);vuePrograms++;}return program;}});
-const options=JSON.parse(process.argv[2]);
-const config=await loadConfig({configPath:${JSON.stringify(file('limina.config.mjs'))}});
-const events=[];
-const manager=new LiminaPreflightManager({config,analysisCache:options.cache??true,forceAnalysisCache:options.force,metrics:{record:event=>events.push(event)}});
-try {
-  await manager.ensureGeneratedArtifactsMaterialized();
-  if(options.refresh)createPreflightGenerationController(manager).startNextGeneration();
-  const graph=await manager.ensureGeneratedGraph();
-  const passed=await isRunGraphCheckImpl(config,{preflight:manager});
-  await manager.publishAnalysisCache();
-  let execution;
-  if(options.executionDrift) {
-    const target=createCheckerTarget({checker:graph.checkers.find(checker=>checker.name==='vue-tsc'), configPath:graph.checkerEntries.get('vue-tsc'), executionKind:'build',projectRootDir:config.rootDir});
-    const admission=new ExecutionAdmission(manager,graph,[target]);let starts=0;
-    const run=()=>executeAuthorizedTypecheck({admission:admission},target,()=>{starts++;return {configPath:target.configPath,status:0};});
-    const before=(await run()).status;
-    const times=options.executionDrift.restoreMtime?statSync(options.executionDrift.path):undefined;
-    writeFileSync(options.executionDrift.path,options.executionDrift.content);
-    if(times)utimesSync(options.executionDrift.path,times.atime,times.mtime);
-    execution={before,after:(await run()).status,starts};
-  }
-  const identities=[...graph.governedSources.values()].flatMap(units=>[...units.values()]).flatMap(unit=>unit.context.vueSemanticIdentity ? [{generation:unit.context.vueSemanticIdentity.generation,hasRuntime:typeof unit.context.vueSemanticIdentity.toolchain.tsModule.createProgram==='function'}] : []);
-  const analysis=graph.dependencyAnalysis;
-  const diagnostics=analysis?.diagnostics??[];
-  const declarationAdapters=analysis?.declarationValidation?.receipts.map(receipt=>receipt.authority.adapter)??[];
-  const outputConfigs=graph.outputProjections?.map(receipt=>receipt.generatedConfig)??[];
-  console.log(JSON.stringify({events,graph:{manifest:graph.manifest,ownershipPlan:graph.ownershipPlan},passed,vuePrograms,identities,execution,diagnostics,declarationAdapters,outputConfigs,restored}));
-}finally{manager.dispose();}
-`,
-  );
   const run = (
-    options: {
-      cache?: boolean | 'read-only';
-      force?: boolean;
-      refresh?: boolean;
-      executionDrift?: {
-        path: string;
-        content: string;
-        restoreMtime?: boolean;
-      };
-    } = {},
+    options: Omit<VueRunnerOptions, 'handoff'> = {},
   ): VueCacheRun => {
+    if (runnerState.current === undefined) {
+      throw new Error(
+        'Call prepareVueCacheRunner() in beforeAll before running Vue cache fixtures.',
+      );
+    }
     const output = execFileSync(
       process.execPath,
       [
-        '--import',
-        pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
-        file('runner.mjs'),
+        runnerState.current.entryPath,
+        file('limina.config.mjs'),
         JSON.stringify(options),
+      ],
+      { encoding: 'utf8' },
+    );
+    return JSON.parse(output.trim().split('\n').at(-1)!);
+  };
+  const runHandoff = (options: {
+    dependency: InputDependency;
+    oldTime: number;
+    tool: string;
+  }): {
+    before: boolean;
+    wasDependency: boolean;
+    same: boolean;
+    changed: boolean;
+    newVersion: boolean;
+  } => {
+    if (runnerState.current === undefined) {
+      throw new Error(
+        'Call prepareVueCacheRunner() in beforeAll before running Vue cache fixtures.',
+      );
+    }
+    const output = execFileSync(
+      process.execPath,
+      [
+        runnerState.current.entryPath,
+        file('limina.config.mjs'),
+        JSON.stringify({ handoff: options }),
       ],
       { encoding: 'utf8' },
     );
@@ -197,6 +200,7 @@ try {
     path: file,
     write,
     run,
+    runHandoff,
     snapshot,
     writeSnapshot: (value: AnalysisSnapshot) =>
       writeStoredAnalysisSnapshot(snapshotFile(), value),
@@ -209,4 +213,172 @@ export function cacheMetric(run: VueCacheRun, kind: string): number {
   return run.events
     .filter((event) => event.kind === kind)
     .reduce((sum, event) => sum + event.count, 0);
+}
+
+const fixtures: ReturnType<typeof createVueCacheFixture>[] = [];
+
+export function cleanupVueCacheFixtures(): void {
+  for (const current of fixtures.splice(0)) current.cleanup();
+}
+
+export const bundlerOptions = {
+  composite: true,
+  types: [],
+  module: 'ESNext',
+  moduleResolution: 'Bundler',
+};
+
+export const es2022BundlerOptions = { ...bundlerOptions, target: 'ES2022' };
+
+export const compositeDistributionOptions = {
+  ...es2022BundlerOptions,
+  declaration: true,
+  outDir: 'dist',
+};
+
+export function tsconfigJson(
+  compilerOptions: Record<string, unknown>,
+  extra: Record<string, unknown> = {},
+): string {
+  return JSON.stringify({ compilerOptions, ...extra });
+}
+
+export function readJsonFile<T = Record<string, unknown>>(filePath: string): T {
+  return JSON.parse(readFileSync(filePath, 'utf8')) as T;
+}
+
+export function expectRestored(run: VueCacheRun): void {
+  expect(run.passed).toBe(true);
+  expect({
+    vuePrograms: run.vuePrograms,
+    semanticPrograms: cacheMetric(run, 'semanticPrograms'),
+  }).toEqual({ vuePrograms: 0, semanticPrograms: 0 });
+  expect(cacheMetric(run, 'restoredVueContexts')).toBeGreaterThan(0);
+  expect(cacheMetric(run, 'graphBuilds')).toBeGreaterThan(0);
+}
+
+export function expectCold(run: VueCacheRun): void {
+  expect(run.vuePrograms).toBeGreaterThan(0);
+  expect(cacheMetric(run, 'graphBuilds')).toBeGreaterThan(0);
+}
+
+export function expectExecutionDriftRejected(run: VueCacheRun): void {
+  expectRestored(run);
+  expect(run.execution).toEqual({
+    before: 0,
+    after: 'admission-rejected',
+    starts: 1,
+  });
+}
+
+export function expectUnaffectedVueRestored(run: VueCacheRun): void {
+  expect(run.passed).toBe(true);
+  expect(run.vuePrograms).toBe(0);
+  expect(cacheMetric(run, 'restoredVueContexts')).toBeGreaterThan(0);
+}
+
+export function createFixture(
+  options?: Parameters<typeof createVueCacheFixture>[0],
+) {
+  const base = createVueCacheFixture(options);
+  fixtures.push(base);
+  const writeFiles = (files: Record<string, string>) => {
+    for (const [relativePath, content] of Object.entries(files))
+      base.write(relativePath, content);
+  };
+  const updateJson = <T = Record<string, unknown>>(
+    relativePath: string,
+    mutate: (value: T) => T | void,
+  ): T => {
+    const current = readJsonFile<T>(base.path(relativePath));
+    const updated = mutate(current) ?? current;
+    base.write(relativePath, JSON.stringify(updated));
+    return updated;
+  };
+  const references = (run: VueCacheRun, source = 'vue/tsconfig.json') => {
+    const checker = run.graph.manifest.checkers['vue-tsc']!;
+    const output = base.path(checker.sourceToDts[source]!);
+    const config = readJsonFile<{ references?: { path: string }[] }>(output);
+    return (config.references ?? [])
+      .map((reference) =>
+        toPortablePath(path.resolve(path.dirname(output), reference.path)),
+      )
+      .sort(compareCodeUnits);
+  };
+  const provider = (run: VueCacheRun, name = 'vue/provider/tsconfig.json') =>
+    base.path(run.graph.manifest.checkers['vue-tsc']!.sourceToDts[name]!);
+  const contexts = (snapshot: AnalysisSnapshot = base.snapshot()) => {
+    const rows = Object.values(snapshot.vueContexts);
+    return {
+      source: rows.find(
+        (context) =>
+          context.project.configPath === base.path('vue/tsconfig.json'),
+      ),
+      projected: rows.filter(
+        (context) => context.project.sourceConfigPath !== undefined,
+      ),
+    };
+  };
+  const modules = () => {
+    const snapshot = base.snapshot();
+    return Object.values(snapshot.vueContexts).flatMap((context) =>
+      Object.values(context.moduleResolutions).map(
+        ({ result, dependencies }) => ({
+          ...(decodeData(result) as {
+            resolvedModule?: { resolvedFileName: string };
+            failedLookupLocations?: string[];
+          }),
+          inputs: dependencies.map(({ inputId }) => snapshot.inputs[inputId]),
+        }),
+      ),
+    );
+  };
+  const expectRestoredReferences = (expected: string[]): VueCacheRun => {
+    const warm = base.run();
+    expectRestored(warm);
+    expect(references(warm)).toEqual(expected);
+    return warm;
+  };
+  const expectWarmAndForced = (
+    baseline: VueCacheRun,
+    shouldCompareMeaning = false,
+  ): [VueCacheRun, VueCacheRun] => {
+    const project = shouldCompareMeaning
+      ? graphMeaning
+      : (graph: VueCacheRun['graph']) => graph;
+    const warm = base.run();
+    expectRestored(warm);
+    expect(project(warm.graph)).toEqual(project(baseline.graph));
+    const forced = base.run({ force: true });
+    expectCold(forced);
+    expect(project(forced.graph)).toEqual(project(baseline.graph));
+    return [warm, forced];
+  };
+  return {
+    ...base,
+    writeFiles,
+    updateJson,
+    references,
+    provider,
+    contexts,
+    modules,
+    expectRestoredReferences,
+    expectWarmAndForced,
+  };
+}
+
+export function crossProjectFixture(options: { noLib?: boolean } = {}) {
+  const fixture = createFixture(options);
+  fixture.writeFiles({
+    'limina.config.mjs':
+      "export default {scope:{source:{include:['vue/src/**/*.{ts,vue}','vue/provider/*.ts','native/src/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']},tsc:{include:['native/tsconfig.json']}}}};",
+    'vue/provider/index.ts': 'export const shared = 1;',
+    'vue/provider/tsconfig.json': tsconfigJson(
+      { ...compositeDistributionOptions, noLib: options.noLib },
+      { include: ['index.ts'] },
+    ),
+    'vue/src/Widget.vue':
+      '<script setup lang="ts">import { shared } from \'../provider/index.js\';</script><template>{{shared}}</template>',
+  });
+  return fixture;
 }

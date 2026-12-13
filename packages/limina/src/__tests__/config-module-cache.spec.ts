@@ -14,12 +14,46 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import type { AnalysisMetricMeasurement } from '../application/analysis/analysis-run';
 import { type AnalysisSnapshot } from '../core/analysis-cache/contracts';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
+import {
+  type BundledTestRunner,
+  bundleLiminaTestEntries,
+  createBundledLiminaCli,
+} from './helpers/bundled-runner';
+import type { ConfigModuleCacheLoader } from './helpers/config-module-cache-runner';
 import { createFixturePathResolver } from './helpers/path';
+
+const runnerSourcePath = fileURLToPath(
+  new URL('helpers/config-module-cache-runner.ts', import.meta.url),
+);
+const runnerState: {
+  cli?: BundledTestRunner & { readonly cliPath: string };
+  runner?: BundledTestRunner;
+} = {};
+
+beforeAll(async () => {
+  const [runner, cli] = await Promise.all([
+    bundleLiminaTestEntries({
+      entries: { runner: runnerSourcePath },
+      name: 'config-module-cache',
+      primaryEntry: 'runner',
+    }),
+    createBundledLiminaCli('config-module-cli'),
+  ]);
+  runnerState.runner = runner;
+  runnerState.cli = cli;
+});
+
+afterAll(() => {
+  runnerState.runner?.cleanup();
+  runnerState.cli?.cleanup();
+  runnerState.runner = undefined;
+  runnerState.cli = undefined;
+});
 
 const roots: string[] = [];
 afterEach(() => {
@@ -59,72 +93,35 @@ function fixture(extension = 'mjs') {
   );
   write('analysis-input.ts', 'export {};');
   write(`limina.config.${extension}`, 'export default {pipelines:{probe:[]}};');
-  const url = (name: string) => new URL(`../${name}.ts`, import.meta.url).href;
   const entryURL = pathToFileURL(file(`limina.config.${extension}`)).href;
-  write(
-    'runner.mjs',
-    `
-import {loadConfig} from ${JSON.stringify(url('config/loader'))};
-import {parseProjectConfigWithExtensions} from ${JSON.stringify(url('checker/project-base'))};
-import {AnalysisCacheController} from ${JSON.stringify(url('preflight/analysis-cache'))};
-import {AnalysisCacheStore} from ${JSON.stringify(url('preflight/analysis-cache-store'))};
-import {createLiminaArtifactNamespace} from ${JSON.stringify(url('domain/artifacts/namespace'))};
-import {readFileSync,rmSync,writeFileSync} from 'node:fs';
-import {registerHooks} from 'node:module';
-if(process.argv.includes('--transform'))registerHooks({
-  load(url,context,next){
-    const result=next(url,context);
-    if(!url.startsWith(${JSON.stringify(entryURL)}))return result;
-    const source=typeof result.source==='string'?result.source:new TextDecoder().decode(result.source);
-    return {...result,source:source+'\\nif(false){const target="./never.mjs"; await import(target);}'};
-  }
-});
-const load = () => loadConfig({cwd:${JSON.stringify(root)},configLoader:process.argv[2]});
-const config = await load();
-if(process.argv.includes('--reload')) await load();
-const namespace = createLiminaArtifactNamespace({rootDir:config.rootDir,generation:0});
-const events=[];
-const controller = new AnalysisCacheController(config,namespace,{force:process.argv.includes('--force'),metrics:{record:event=>events.push(event)}});
-const restored=controller.cache.previous!==undefined;
-const adoptedInputs=[...new Set(Object.values(controller.cache.inputs.records)
-  .filter(input=>input.path!==${JSON.stringify(file('pnpm-lock.yaml'))})
-  .map(input=>input.path))];
-const analyzedEpochs=[];
-let analyses=0;
-let error;
-try {
-  await controller.analyze({analyze:async()=>{
-    analyses++;
-    if(analyses===1 && process.argv.includes('--remove-lock'))rmSync(${JSON.stringify(file('pnpm-lock.yaml'))});
-    if(process.argv.includes('--leaf'))controller.cache.observeProjectLock(${JSON.stringify(file('leaf', 'tsconfig.json'))});
-    analyzedEpochs.push(controller.cache.previous!==undefined);
-    controller.cache.inputs.observeConfig(parseProjectConfigWithExtensions({configPath:${JSON.stringify(file('tsconfig.json'))},projectRootDir:${JSON.stringify(root)}},[]).configClosure);
-    if(process.argv.includes('--drift'))writeFileSync(config.configPath,'export default {}; // changed during invocation');
-    if(process.argv.includes('--dependency-drift'))writeFileSync(config.cache.dependencies[0],'changed while analyzing');
-  },refresh:()=>controller.refresh()});
-  await controller.publish();
-}catch(caught){error=caught.message;}
-const store=new AnalysisCacheStore({namespace,identity:'path-only',configPath:config.configPath});
-let snapshot;
-try{snapshot=JSON.parse(readFileSync(store.path,'utf8'));}catch{}
-console.log(JSON.stringify({restored,events,snapshot,cachePath:store.path,adoptedInputs,analyses,analyzedEpochs,error}));`,
-  );
-  const run = (
-    loader = 'native',
+  const tsxEntryURL = pathToFileURL(
+    createRequire(import.meta.url).resolve('tsx'),
+  ).href;
+  const runRaw = (
+    loader: ConfigModuleCacheLoader | string = 'native',
     arguments_: string[] = [],
     environment: Record<string, string> = {},
-  ) => {
-    const result = spawnSync(
+    options?: { withTsxPreload?: boolean },
+  ) =>
+    spawnSync(
       process.execPath,
       [
-        '--import',
-        pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
-        file('runner.mjs'),
+        ...(options?.withTsxPreload ? ['--import', tsxEntryURL] : []),
+        runnerState.runner!.entryPath,
+        root,
+        entryURL,
         loader,
         ...arguments_,
       ],
       { encoding: 'utf8', env: { ...process.env, ...environment } },
     );
+  const run = (
+    loader: ConfigModuleCacheLoader | string = 'native',
+    arguments_: string[] = [],
+    environment: Record<string, string> = {},
+    options?: { withTsxPreload?: boolean },
+  ) => {
+    const result = runRaw(loader, arguments_, environment, options);
     expect(result.status, result.stderr).toBe(0);
     return {
       ...(JSON.parse(result.stdout) as {
@@ -140,7 +137,7 @@ console.log(JSON.stringify({restored,events,snapshot,cachePath:store.path,adopte
       stderr: result.stderr,
     };
   };
-  return { path: file, write, run, root };
+  return { path: file, write, run, runRaw, root };
 }
 
 function count(events: AnalysisMetricMeasurement[], kind: string): number {
@@ -228,20 +225,7 @@ it('retains tsx support for TypeScript imports from continuing callbacks after c
     'limina.config.mts',
     `export default {package:{entries:[{name:'fixture',outDir:'dist',boundary:{environment:()=>{globalThis.late=import('./late.mts');return 'node';}}}]}};`,
   );
-  const loader = new URL('../config/loader.ts', import.meta.url).href;
-  f.write(
-    'late-runner.mjs',
-    `import {loadConfig} from ${JSON.stringify(loader)}; const config=await loadConfig({cwd:${JSON.stringify(f.root)},configLoader:'tsx'}); const environment=config.package.entries[0].boundary.environment(); const late=await globalThis.late; console.log(JSON.stringify({environment,answer:late.answer}));`,
-  );
-  const output = spawnSync(
-    process.execPath,
-    [
-      '--import',
-      pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
-      f.path('late-runner.mjs'),
-    ],
-    { encoding: 'utf8' },
-  );
+  const output = f.runRaw('tsx', ['--late']);
   expect(output.status, output.stderr).toBe(0);
   expect(JSON.parse(output.stdout)).toEqual({
     environment: 'node',
@@ -268,16 +252,7 @@ it.each(['native', 'tsx'])(
       'limina.config.mjs',
       "const name='./missing.mjs'; export default (await import(name)).default;",
     );
-    const failed = spawnSync(
-      process.execPath,
-      [
-        '--import',
-        pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
-        f.path('runner.mjs'),
-        loader,
-      ],
-      { encoding: 'utf8' },
-    );
+    const failed = f.runRaw(loader);
     expect(failed.status).not.toBe(0);
     expect(failed.stderr).toContain('missing.mjs');
   },
@@ -366,16 +341,7 @@ it.each(['native', 'tsx'])(
       'limina.config.mjs',
       "import {createRequire} from 'node:module'; import {writeFileSync} from 'node:fs'; const require=createRequire(import.meta.url); export default ()=>{require('./helper.cjs'); writeFileSync(new URL('./helper.cjs',import.meta.url),'module.exports={}; // changed'); return {};};",
     );
-    const failed = spawnSync(
-      process.execPath,
-      [
-        '--import',
-        pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href,
-        f.path('runner.mjs'),
-        backend,
-      ],
-      { encoding: 'utf8' },
-    );
+    const failed = f.runRaw(backend);
     expect(failed.status).not.toBe(0);
     expect(failed.stderr).toContain(
       'configuration module changed during evaluation',
@@ -474,7 +440,7 @@ it.each(['json', 'ndjson'])(
       'limina.config.mjs',
       "await import('data:text/javascript,export default {}'); export default {pipelines:{probe:['graph:check']}};",
     );
-    const cli = fileURLToPath(new URL('../../bin/limina.js', import.meta.url));
+    const cli = runnerState.cli!.cliPath;
     const result = spawnSync(process.execPath, [cli, 'check', 'probe'], {
       cwd: f.root,
       encoding: 'utf8',
@@ -693,11 +659,14 @@ it.each([
     const f = fixture();
     const before = initiallyTransformed ? ['--transform'] : [];
     const after = initiallyTransformed ? [] : ['--transform'];
-    const initial = f.run(loader, before);
+    // Native configLoader only treats transformed source as known when a known
+    // transforming startup loader (tsx) is present in process.execArgv.
+    const runOptions = { withTsxPreload: loader === 'native' };
+    const initial = f.run(loader, before, {}, runOptions);
     expect(initial.restored).toBe(false);
     expect(initial.snapshot.configModules.complete).toBe(true);
-    expect(f.run(loader, before).restored).toBe(true);
-    const changed = f.run(loader, after);
+    expect(f.run(loader, before, {}, runOptions).restored).toBe(true);
+    const changed = f.run(loader, after, {}, runOptions);
     expect(changed.restored).toBe(false);
     expect(changed.adoptedInputs).toEqual([]);
     expect(changed.snapshot.configModules.complete).toBe(true);
@@ -712,7 +681,7 @@ it.each([
     expect(count(changed.events, 'config-modules-loaderSourceHashes')).toBe(
       initiallyTransformed ? 0 : 1,
     );
-    expect(f.run(loader, after).restored).toBe(true);
+    expect(f.run(loader, after, {}, runOptions).restored).toBe(true);
   },
 );
 
