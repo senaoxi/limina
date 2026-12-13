@@ -58,6 +58,8 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 ## 验证与交付
 
+[CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)为 `rootDir` 越界、继承 `outFile` 和编译器不可用三组用例各预留每例 60 秒。前两组的受管构建在 [Intel macOS](https://github.com/senaoxi/limina/actions/runs/49068091146/job/150936605392) 上超过 30 秒。保留隔离 CLI，并检查编译器未启动、未生成输出且外部标记文件未变。第三组在 [Windows](https://github.com/senaoxi/limina/actions/runs/49068091146/job/150936605399) 上超过 30 秒。三个新进程须使用相同的加载钩子，帮助和已保存的问题查询要成功，普通 `check` 要报告编译器不可用。
+
 [嵌套包测试](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)分别用独立夹具验证拒绝、新增和移除边界。原先合并七次进程启动的用例在 [Intel macOS 和 Node 22](https://github.com/senaoxi/limina/actions/runs/49017882605/job/150774323147) 上耗时 83.7 秒。每例最多启动四个独立进程，时限 60 秒。拒绝后须保留已恢复的索引。两种有效变更都要核对两项失效原因，并与禁用缓存的运行结果比较。移除用例须先在同一缓存中新增边界。
 
 [指定源配置的 `checker build` CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)在同一作业中超过 30 秒，因此为数值导出设置 `noLib`，时限为 60 秒。保留隔离 CLI、构建成功断言和编译器 shim 收到的生成声明项目路径。

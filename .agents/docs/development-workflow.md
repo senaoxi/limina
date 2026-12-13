@@ -58,6 +58,8 @@ The [repository gates](./gates.md) package owns executable repository checks. Be
 
 ## Validation and handoff
 
+The [CLI tests](../../packages/limina/src/__tests__/cli.spec.ts) allow 60 seconds per case for `rootDir` escapes, inherited `outFile` and an unavailable compiler. Both managed build rejections exceeded 30 seconds on [Intel macOS](https://github.com/senaoxi/limina/actions/runs/49068091146/job/150936605392). Keep the isolated CLI and check that the compiler never starts, outputs stay absent and the external marker stays intact. The unavailable compiler case exceeded 30 seconds on [Windows](https://github.com/senaoxi/limina/actions/runs/49068091146/job/150936605399). Keep the same loader hook across three fresh processes. Help and stored issue queries must succeed and ordinary `check` must report the unavailable compiler.
+
 The [nested package tests](../../packages/limina/src/__tests__/full-analysis-cache.spec.ts) use separate fixtures for rejection, insertion and removal. The combined seven-process case took 83.7 seconds on [Intel macOS with Node 22](https://github.com/senaoxi/limina/actions/runs/49017882605/job/150774323147). Keep each case within four fresh processes and 60 seconds. Rejection must preserve the restored index. Check both invalidation reasons and compare each valid transition with a cache-disabled run. Removal must follow insertion on the same store.
 
 The [selected `checker build` CLI test](../../packages/limina/src/__tests__/cli.spec.ts) uses `noLib` for its numeric export and allows 60 seconds after the same job exceeded 30 seconds. Keep the isolated CLI, successful completion and the generated declaration project path observed by the compiler shim.

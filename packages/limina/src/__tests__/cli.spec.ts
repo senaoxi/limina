@@ -1471,7 +1471,7 @@ describe('limina CLI', () => {
         'external marker bytes\n',
       );
     });
-  });
+  }, 60_000);
 
   it.each([
     ['managed output build', ['build', 'packages/pkg/tsconfig.lib.json']],
@@ -1520,6 +1520,7 @@ describe('limina CLI', () => {
         );
       });
     },
+    60_000,
   );
 
   it('rejects an inherited outFile even when it is lexically inside outDir', async () => {
@@ -2441,7 +2442,7 @@ registerHooks({
         stderr: expect.stringContaining('compiler unavailable'),
       });
     });
-  });
+  }, 60_000);
 
   it('reports missing and invalid check issue inventory requests', async () => {
     await withIssueCliFixture(async ({ cliPath, rootDir }) => {
