@@ -1134,6 +1134,71 @@ describe('Astro semantic toolchain', () => {
     ).toHaveLength(materializationsBeforeReplay);
   }, 60_000);
 
+  it('revalidates Astro reads when a producer hands its analysis cache to a new provider', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const component = fixture.path('src/Page.astro');
+    const render = fixture.path('src/render.ts');
+    const outside = fixture.path('shared.ts');
+    await writeFixtureFiles(fixture.path, {
+      'src/Page.astro': '---\nimport { value } from "./render";\n---\n{value}',
+      'src/render.ts': 'export const value = 1;',
+      'shared.ts': 'export const shared = 1;',
+    });
+    const configPath = fixture.path('tsconfig.json');
+    const project = (analysisGeneration: number, roots = [component, render]) =>
+      createAstroSemanticProject({
+        analysisGeneration,
+        configPath,
+        packageRootDir: fixture.rootDir,
+        projectFingerprint: configPath,
+        readSnapshot: () => ({
+          checkerExtensions: ['.astro'],
+          compilerOptions: {
+            moduleResolution: ts.ModuleResolutionKind.Bundler,
+            noLib: true,
+            types: [],
+          },
+          configClosure: [],
+          fileNames: roots,
+          projectReferences: undefined,
+        }),
+      });
+    const analysisCache = new NativeAnalysisCache('astro-handoff');
+    const manager = () => {
+      const instance = new AstroSemanticContextManager({ analysisCache });
+      disposers.push(() => instance.dispose());
+      return instance;
+    };
+    const producer = manager();
+    const prepared = prepareAstroSemanticDependenciesWithManager({
+      filePath: component,
+      manager: producer,
+      project: project(0),
+    });
+    expect(prepared.kind).toBe('supported');
+    producer.dispose();
+
+    const consumer = manager();
+    const next = project(1);
+    const inputs = new EpochInputs();
+    expect(
+      inputs.collect(() => consumer.replayProgramReads(next, [render])),
+    ).toBe(true);
+    expect(consumer.hasActiveContext(next)).toBe(false);
+    expect(consumer.replayProgramReads(next, [render, outside])).toBe(false);
+    expect(
+      manager().replayProgramReads(project(2, [component, render, outside]), [
+        render,
+      ]),
+    ).toBe(false);
+    await inputs.assertStable();
+    await writeFile(render, 'export const value = 2;');
+    await expect(inputs.assertStable()).rejects.toThrow(
+      AnalysisInputDriftError,
+    );
+    expect(manager().replayProgramReads(project(3), [render])).toBe(false);
+  });
+
   it('persists Astro semantic contexts across snapshots, restores without materializing, invalidates on edits, and fails closed on Svelte components', async () => {
     const fixture = await createInstalledToolchainFixture();
     const configPath = fixture.path('tsconfig.json');

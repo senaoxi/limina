@@ -205,13 +205,12 @@ export function tryRestorePersistedAstroProject(options: {
   cache: AstroSemanticCacheStore;
   identity: string;
   project: AstroSemanticProject;
+  record: AstroContextRecord;
   replay: EpochInputReplay;
 }): AstroContextRecord | undefined {
-  const { analysisCache, cache, identity, project, replay } = options;
+  const { analysisCache, cache, identity, project, record, replay } = options;
   if (analysisCache.inputs.toolchainChanged) return undefined;
-  const configPath = normalizeAbsolutePath(project.seed.configPath);
-  const record = analysisCache.astro.readPrevious(configPath);
-  if (record === undefined || record.identity !== identity) return undefined;
+  if (record.identity !== identity) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(record.data);
@@ -233,7 +232,7 @@ export function tryRestorePersistedAstroProject(options: {
     projectId: project.seed.id,
     validatedReads,
   });
-  analysisCache.astro.retain(configPath, record);
+  analysisCache.astro.retain(record.configPath, record);
   return record;
 }
 

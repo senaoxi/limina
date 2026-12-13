@@ -530,8 +530,8 @@ export class AstroSemanticContextManager {
     }
     this.#restoreAttempted.add(projectId);
     const configPath = normalizeAbsolutePath(project.seed.configPath);
-    if (analysisCache.astro.readPrevious(configPath) === undefined)
-      return false;
+    const record = analysisCache.astro.readCandidate(configPath);
+    if (record === undefined) return false;
     try {
       const toolchain = this.#getToolchain(project.seed.packageRootDir);
       const materialized = materializeAstroSemanticProject(project, toolchain);
@@ -544,6 +544,7 @@ export class AstroSemanticContextManager {
         cache: this.cache,
         identity,
         project,
+        record,
         replay: this.#restoreReplay,
       });
       if (restored === undefined) return false;
