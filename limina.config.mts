@@ -84,7 +84,15 @@ export default defineConfig({
     // Framework typecheck runs in the default check after Astro sync.
     typecheck: ['checker:build'],
     format: [checkCommand('prettier', ['--check', '.'])],
-    lint: [checkCommand('eslint', ['.', '--config', './eslint.config.mjs'])],
+    lint: [
+      checkCommand('eslint', [
+        '.',
+        '--concurrency',
+        'auto',
+        '--config',
+        './eslint.config.mjs',
+      ]),
+    ],
     packages: ['package:check'],
     privacy: [
       checkCommand(process.execPath, ['packages/gates/src/privacy/check.ts']),
