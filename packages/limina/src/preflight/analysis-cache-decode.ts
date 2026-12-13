@@ -1,3 +1,4 @@
+import { residentAnalysis } from '#utils/resident-analysis';
 import { performance } from 'node:perf_hooks';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
 import {
@@ -50,7 +51,19 @@ export class AnalysisSnapshotDecoder {
     if ([!shouldRestore, bytes === undefined].some(Boolean)) return undefined;
     const start = this.#startMeasurement();
     try {
-      return JSON.parse(bytes!.toString('utf8'));
+      const resident = residentAnalysis();
+      if (!resident) return JSON.parse(bytes!.toString('utf8'));
+      const key = 'index:' + this.#options.configPath;
+      const prior = resident.get<{ bytes: Buffer; value: unknown }>(key);
+      if (prior?.bytes.equals(bytes!)) return prior.value;
+      const value = JSON.parse(bytes!.toString('utf8'));
+      resident.retain(
+        key,
+        { bytes: Buffer.from(bytes!), value },
+        bytes!.length * 8,
+        [this.#options.configPath],
+      );
+      return value;
     } catch {
       return undefined;
     } finally {
