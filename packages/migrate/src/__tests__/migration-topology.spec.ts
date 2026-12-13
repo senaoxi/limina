@@ -18,7 +18,10 @@ import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runMigration } from '../migration/command';
 import type { RunMigrationOptions } from '../migration/types';
+import { useBundledVerifyProcess } from './helpers/bundled-verify-process';
 import { createFixturePathResolver } from './helpers/path';
+
+const bundledMigrate = useBundledVerifyProcess('migration-topology-spec');
 
 interface MigrationReport {
   records: {
@@ -147,13 +150,13 @@ async function createFixture(
     );
   const rerunFresh = async () => {
     await commitAll(rootDirectory, 'after adoption');
-    const cli = path.resolve(
-      import.meta.dirname,
-      '../../bin/limina-migrate.js',
+    await execFileAsync(
+      process.execPath,
+      [bundledMigrate.getCliPath(), '--yes'],
+      {
+        cwd: rootDirectory,
+      },
     );
-    await execFileAsync(process.execPath, [cli, '--yes'], {
-      cwd: rootDirectory,
-    });
     return JSON.parse(await readText('.limina/migration/latest.json'));
   };
 

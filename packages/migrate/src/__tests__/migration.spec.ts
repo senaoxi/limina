@@ -21,11 +21,14 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createMigrationCli } from '../cli';
 import { runMigration } from '../migration/command';
+import { useBundledVerifyProcess } from './helpers/bundled-verify-process';
 import {
   createFixturePathResolver,
   toPortablePaths,
   toPortableRelativePath,
 } from './helpers/path';
+
+useBundledVerifyProcess('migration-spec');
 
 type MigrationFixture = Awaited<ReturnType<typeof createFixture>>;
 
