@@ -115,7 +115,8 @@ jobs:
             echo "Expected pnpm packageManager in $RUNNER_TEMP/pnpm-fixture/package.json, got: ${fixture_pm:-<missing>}" >&2
             exit 1
           fi
-          install_args=(install --frozen-lockfile --ignore-scripts)
+          # The paired driver copies the fixture deeper, breaking relative links to a global virtual store.
+          install_args=(install --frozen-lockfile --ignore-scripts --config.enable-global-virtual-store=false)
           if [[ -n "${PNPM_STORE_PATH:-}" ]]; then
             install_args+=(--store-dir "$PNPM_STORE_PATH")
           fi
