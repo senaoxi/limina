@@ -25,6 +25,7 @@ import { formatErrorMessage } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
 import { loadStandaloneContext } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
+import { currentInvocation, finishCommand } from './invocation';
 import type { GlobalFlags, StandaloneIssueSession } from './types';
 
 interface StandaloneOptions {
@@ -107,6 +108,8 @@ async function writeStandaloneFailureSession(
     ],
     rootDir: session.config.rootDir,
   });
+  const active = currentInvocation();
+  if (active) active.result.invocationId = invocation.invocationId;
   const queryLines = formatInvocationQueryLines(
     session,
     invocation.invocationId,
@@ -237,5 +240,5 @@ export async function runStandaloneCommand(
       state.session.preflight.dispose();
     }
   }
-  if (!state.commandPassed) process.exitCode = 1;
+  finishCommand(state.commandPassed, state.session?.issues ?? []);
 }

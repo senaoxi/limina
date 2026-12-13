@@ -31,6 +31,7 @@ import {
 } from '../profiling/runtime-expectations';
 import { loadCliConfig } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
+import { finishCommand } from './invocation';
 import { createGlobalQueryContext } from './issue-inventory';
 import { createSourceIssueReportOptions, parseRepeatedStrings } from './parse';
 import { observeCliPhase } from './profiling';
@@ -281,7 +282,11 @@ export async function runConfiguredCheck(options: {
     if (warnings.length > 0) process.stderr.write(`\n${warnings}\n`);
     throw error;
   }
-  if (!state.passed) process.exitCode = 1;
+  finishCommand(
+    state.passed,
+    state.executionResult?.issues ?? [],
+    state.recorder?.getRunSummary(),
+  );
   observeWork(currentProfile(), 'cli.summary', () =>
     writeCheckSummary({
       configPath: context.config.configPath,
