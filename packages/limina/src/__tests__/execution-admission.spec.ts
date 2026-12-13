@@ -348,7 +348,7 @@ console.log(JSON.stringify({statuses: [afterRefresh.status, changed.status], sta
     statuses: [0, 'admission-rejected'],
     starts: 1,
   });
-}, 60_000);
+});
 
 it.runIf(workflowMode() === 'active')(
   'retains frozen Svelte producer manifest bytes across repeated managed refresh without caching',
@@ -385,7 +385,6 @@ it.runIf(workflowMode() === 'active')(
       expect(view?.get(manifest)).toBe(saved);
     }
   },
-  120_000,
 );
 
 it.each([

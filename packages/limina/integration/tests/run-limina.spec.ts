@@ -17,14 +17,12 @@ interface FakeChild {
   stdout: PassThrough;
 }
 
-const commandTimeout = 100;
 const forceDelay = 20;
 const watchdogDelay = 30;
 const runOptions: RunLiminaOptions = {
   args: ['--config', '/fixture/limina.config.mts', 'graph', 'prepare'],
   cwd: '/fixture/repo',
   fixtureName: 'stuck-fixture',
-  timeout: commandTimeout,
 };
 
 function createFakeChild(): FakeChild {
@@ -67,8 +65,9 @@ async function observeSettlement(
   }
 }
 
-async function reachFinalWatchdog(): Promise<void> {
-  await vi.advanceTimersByTimeAsync(commandTimeout);
+async function reachFinalWatchdog(controller: AbortController): Promise<void> {
+  controller.abort();
+  await vi.advanceTimersByTimeAsync(0);
   await vi.advanceTimersByTimeAsync(forceDelay);
   await vi.advanceTimersByTimeAsync(watchdogDelay);
 }
@@ -81,8 +80,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('runLimina bounded completion', () => {
+describe('runLimina cancellation cleanup', () => {
   it('rejects within the final watchdog when the child never closes', async () => {
+    const controller = new AbortController();
     const fakeChild = createFakeChild();
     const terminate = vi.fn((_child: ChildProcess, isForce: boolean) =>
       isForce
@@ -98,8 +98,10 @@ describe('runLimina bounded completion', () => {
     fakeChild.stdout.write('captured stdout');
     fakeChild.stderr.write('captured stderr');
 
-    const outcomePromise = observeSettlement(run(runOptions));
-    await reachFinalWatchdog();
+    const outcomePromise = observeSettlement(
+      run({ ...runOptions, signal: controller.signal }),
+    );
+    await reachFinalWatchdog(controller);
     const outcome = await outcomePromise;
 
     expect(terminate).toHaveBeenNthCalledWith(1, fakeChild.child, false);
@@ -131,6 +133,7 @@ describe('runLimina bounded completion', () => {
   });
 
   it('does not depend on a termination promise completing', async () => {
+    const controller = new AbortController();
     const fakeChild = createFakeChild();
     const neverCompletes = new Promise<void>(() => {});
     const terminate = vi.fn(() => neverCompletes);
@@ -141,8 +144,10 @@ describe('runLimina bounded completion', () => {
       terminateProcessTree: terminate,
     });
 
-    const outcomePromise = observeSettlement(run(runOptions));
-    await reachFinalWatchdog();
+    const outcomePromise = observeSettlement(
+      run({ ...runOptions, signal: controller.signal }),
+    );
+    await reachFinalWatchdog(controller);
     const outcome = await outcomePromise;
 
     expect(terminate).toHaveBeenCalledTimes(2);
@@ -162,6 +167,7 @@ describe('runLimina bounded completion', () => {
 
 describe('runLimina settlement races', () => {
   it('ignores close, error, and termination completion after watchdog settlement', async () => {
+    const controller = new AbortController();
     const fakeChild = createFakeChild();
     const { promise: termination, resolve: completeTermination } =
       Promise.withResolvers<void>();
@@ -173,12 +179,14 @@ describe('runLimina settlement races', () => {
     });
     const settlement = vi.fn();
     const outcomePromise = (async () => {
-      const outcome = await observeSettlement(run(runOptions));
+      const outcome = await observeSettlement(
+        run({ ...runOptions, signal: controller.signal }),
+      );
       settlement(outcome.kind);
       return outcome;
     })();
 
-    await reachFinalWatchdog();
+    await reachFinalWatchdog(controller);
     const outcome = await outcomePromise;
     expect(outcome.kind).toBe('rejected');
     expect(settlement).toHaveBeenCalledTimes(1);
@@ -191,7 +199,8 @@ describe('runLimina settlement races', () => {
     expect(settlement).toHaveBeenCalledTimes(1);
   });
 
-  it('returns a timed-out result when the child closes during termination', async () => {
+  it('returns a cancelled result when the child closes during termination', async () => {
+    const controller = new AbortController();
     const fakeChild = createFakeChild();
     const termination = new Promise<void>(() => {});
     const run = createRunLimina({
@@ -203,13 +212,15 @@ describe('runLimina settlement races', () => {
     const output: string[] = [];
     const resultPromise = run({
       ...runOptions,
+      signal: controller.signal,
       onOutput: (chunk) => {
         output.push(chunk);
       },
     });
     fakeChild.stderr.write('partial stderr');
     fakeChild.stdout.write('partial stdout');
-    await vi.advanceTimersByTimeAsync(commandTimeout);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
     expect(output).toEqual(['partial stderr', 'partial stdout']);
     fakeChild.emitClose(143, 'SIGTERM');
     const result = await resultPromise;
@@ -223,11 +234,11 @@ describe('runLimina settlement races', () => {
       signal: 'SIGTERM',
       stderr: 'partial stderr',
       stdout: 'partial stdout',
-      timedOut: true,
+      cancelled: true,
     });
   });
 
-  it('settles a normal exit without requesting termination', async () => {
+  it('waits for a normal exit regardless of elapsed time', async () => {
     const fakeChild = createFakeChild();
     const terminate = vi.fn(() => Promise.resolve());
     const run = createRunLimina({
@@ -238,13 +249,11 @@ describe('runLimina settlement races', () => {
     });
 
     const resultPromise = run(runOptions);
+    await vi.advanceTimersByTimeAsync(3_600_000);
     fakeChild.emitClose(0, null);
     const result = await resultPromise;
-    await vi.advanceTimersByTimeAsync(
-      commandTimeout + forceDelay + watchdogDelay,
-    );
 
-    expect(result.timedOut).toBe(false);
+    expect(result.cancelled).toBe(false);
     expect(result.code).toBe(0);
     expect(terminate).not.toHaveBeenCalled();
   });

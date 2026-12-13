@@ -75,7 +75,7 @@ export class CheckerProcessHost {
     let phase: HostPhase = 'awaiting-ready';
     let result: HostResult | undefined;
     let cancelled: CheckerHostSpawnMeasurement | undefined;
-    let timer: NodeJS.Timeout;
+    let cleanupTimer: NodeJS.Timeout | undefined;
     const closed = new Promise<void>((resolve) => child.once('close', resolve));
 
     return new Promise((resolve) => {
@@ -83,7 +83,7 @@ export class CheckerProcessHost {
         if (phase === 'settling' || phase === 'settled') return;
         const hasDispatched = phase === 'dispatched';
         phase = 'settling';
-        clearTimeout(timer);
+        clearTimeout(cleanupTimer);
         // An unused supervisor has no command to shut down gracefully.
         if (
           this.#request === undefined &&
@@ -185,7 +185,6 @@ export class CheckerProcessHost {
         if (!isCheckerHostResponse(message)) {
           fail('Checker supervisor sent an invalid protocol message.');
         } else if (phase === 'awaiting-ready' && message.type === 'ready') {
-          clearTimeout(timer);
           phase = 'ready';
           this.#dispatch?.();
         } else if (
@@ -196,7 +195,7 @@ export class CheckerProcessHost {
           result = message;
           // A well-behaved supervisor exits after sending. A stuck one still has
           // a bounded cleanup path; receipt alone never releases the target.
-          timer = setTimeout(() => {
+          cleanupTimer = setTimeout(() => {
             finish();
           }, 1000);
         } else {
@@ -215,10 +214,6 @@ export class CheckerProcessHost {
             'Checker supervisor channel closed before a result; execution status is unknown.',
           );
       });
-      timer = setTimeout(
-        () => fail('Checker supervisor did not become ready.'),
-        10_000,
-      );
       signal.addEventListener('abort', handleAbort, { once: true });
       if (signal.aborted) handleAbort();
     });

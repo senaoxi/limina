@@ -86,7 +86,6 @@ describe('Knip governance root contract', () => {
         expect(JSON.stringify(snapshot)).not.toContain('workspaces[undefined]');
       }
     },
-    30_000,
   );
 
   it.each([false, true])(

@@ -264,7 +264,6 @@ async function assertReleaseChecks(
     {
       cwd: fixture.fixtureDir,
       inherit: true,
-      timeout: 300_000,
     },
   );
 

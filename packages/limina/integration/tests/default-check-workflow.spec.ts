@@ -223,7 +223,7 @@ it('runs default governance after a compiler error on the complete graph', async
     'export const checkerBuildValue: string = 1;\n',
   );
   const result = await f.run(['check']);
-  expect(result.timedOut).toBe(false);
+  expect(result.cancelled).toBe(false);
   expect(result.code, result.stdout + result.stderr).toBe(1);
   const preparation = result.stdout.indexOf(
     '[pass] materialize complete reference graph',
