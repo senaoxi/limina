@@ -156,7 +156,7 @@
 - **Problem**：路径看起来在 `.limina` 或 outDir 下，实际沿 symlink 指向其他目录；复制结构相同的 plan 可能使用另一代权限。
 - **Root cause**：字符串 containment、文件系统 identity 和 object provenance 属于三种身份。
 - **Enforcement / Why it works**：[namespace-core](../../../packages/limina/src/domain/artifacts/namespace-core.ts) 与 [plan](../../../packages/limina/src/domain/artifacts/plan.ts) 认证 object/token；[authority-create](../../../packages/limina/src/utils/mutation/authority-create.ts) 与 [identity](../../../packages/limina/src/utils/mutation/identity.ts) 检查 trusted base、scope、symlink chain 和 binding drift。
-- **Concrete example**：给同 root、generation=0 的新 namespace 使用旧 namespace 的 plan，被拒绝；trusted base 内的 `link/result` 经过 symlink 时不能创建隐含写权限。
+- **Concrete example**：给同 root、generation=0 的新 namespace 使用旧 namespace 的 plan，被拒绝；trusted base 内的 `link/result` 经过 symlink 时不能创建隐含写权限。即使文件内容相同，inode 从 `2^53` 变为 `2^53 + 1` 时也必须拒绝写入。
 - **Protected property**：写入范围受控、权限不因名称相似或 stale object 扩大。
 - **Evidence / Strength / Confidence**：[mutation tests](../../../packages/limina/src/__tests__/mutation-boundary.spec.ts)、[materialization recovery](../../../packages/limina/src/__tests__/materialization-recovery.spec.ts)；**Strongly executable / Confirmed**。
 - **Boundaries**：raw external build、export 用户文件和 migration 是不同 writer contract；不能推广成所有写入经过同一个 namespace，或绝无 OS race。
