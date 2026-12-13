@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { type lstat, open, opendir } from 'node:fs/promises';
+import type { BigIntStats as FileSystemStats } from 'node:fs';
+import { open, opendir } from 'node:fs/promises';
 import path from 'pathe';
 import {
   lstatIfPresent,
@@ -13,7 +14,6 @@ import {
   type RegularFileMutationIdentity,
 } from './boundary-types';
 
-type FileSystemStats = Awaited<ReturnType<typeof lstat>>;
 type FileHandle = Awaited<ReturnType<typeof open>>;
 
 function isIdentitiesMatch(options: {
@@ -54,15 +54,15 @@ function assertStableFileIdentity(options: {
 
 async function readFileContents(
   handle: FileHandle,
-  size: number,
+  size: bigint,
 ): Promise<Buffer> {
-  if (size <= 0 || size > 64 * 1024) return handle.readFile();
+  if (size <= 0n || size > 64n * 1024n) return handle.readFile();
 
   // Reuse the open handle's stat for small outputs. A positioned short read
   // leaves the cursor at zero for the full read.
-  const buffer = Buffer.allocUnsafe(size);
-  const { bytesRead } = await handle.read(buffer, 0, size, 0);
-  return bytesRead === size ? buffer : handle.readFile();
+  const buffer = Buffer.allocUnsafe(Number(size));
+  const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+  return bytesRead === buffer.length ? buffer : handle.readFile();
 }
 
 async function readStableFile(options: {
@@ -70,9 +70,9 @@ async function readStableFile(options: {
   pathStats: FileSystemStats;
   targetPath: string;
 }): Promise<{ before: FileSystemStats; content: Buffer }> {
-  const before = await options.handle.stat();
+  const before = await options.handle.stat({ bigint: true });
   const content = await readFileContents(options.handle, before.size);
-  const after = await options.handle.stat();
+  const after = await options.handle.stat({ bigint: true });
   assertStableFileIdentity({
     after,
     before,

@@ -1,4 +1,4 @@
-import type { lstat } from 'node:fs/promises';
+import type { BigIntStats as FileSystemStats } from 'node:fs';
 import path from 'pathe';
 import { normalizeAbsolutePath } from '../path';
 import {
@@ -14,8 +14,6 @@ import {
   type MutationAuthority,
   MutationBoundaryError,
 } from './boundary-types';
-
-type FileSystemStats = Awaited<ReturnType<typeof lstat>>;
 
 /**
 Per-snapshot-pass memo; never retained across separate capture rounds.

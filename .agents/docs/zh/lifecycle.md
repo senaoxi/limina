@@ -301,7 +301,7 @@ Native 生产入口不以独立 AST cache 或 Programless 扫描器作为编译�
 
 Generated config 身份相对 active workspace root 判定；更高目录里的 `.limina` 名称不应误伤嵌套 workspace 的 source config。[mutation authority](../../../packages/limina/src/utils/mutation/authority-create.ts) 对可信 base 取 canonical identity，检查 logical chain、scope 和 containment；输出定位不自动赋予 mutation 权限。
 
-[identity checks](../../../packages/limina/src/utils/mutation/identity.ts) 使用 lstat/open/fstat、content/hash、device/inode、link/metadata 等组合验证 binding。逻辑 symlink/junction、物理 escape、binding drift 分别有拒绝路径。它们是具体执行 guard，不是对任何操作系统并发攻击都绝对无竞态的证明。
+[身份检查](../../../packages/limina/src/utils/mutation/identity.ts)将路径的 `lstat` 结果与读取前后的文件句柄状态进行比较，并记录内容哈希和链接等元数据。[受信任根目录](../../../packages/limina/src/utils/mutation/authority-base.ts)、目录项和文件句柄都以 `bigint` 读取设备号和 inode，生成快照时再转成十进制字符串。若先转成 `number`，超过安全整数范围的不同编号可能合并，导致同内容替换漏检。符号链接或联接点、物理路径越界和绑定变化各有拒绝路径。这些检查无法排除所有操作系统竞态。
 
 框架补充发现从当前锁定 Native 清单中的未解析模块请求开始。实时收集或通过资格检查的恢复提供请求前提，评估将这些前提绑定到当前候选和运行期投影。建图准备会根据当前发现的目标和选定能力重新判边。见[生成图测试](../../../packages/limina/src/__tests__/generated-graph.spec.ts)及 [Vue 缓存测试](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)。
 

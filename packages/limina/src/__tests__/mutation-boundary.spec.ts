@@ -24,12 +24,21 @@ import { toPortablePath } from './helpers/path';
 
 const filesystem = vi.hoisted(() => ({
   beforeOpen: undefined as ((filePath: string) => Promise<void>) | undefined,
+  inodes: new Map<string, bigint>(),
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    lstat: async (...arguments_: Parameters<typeof actual.lstat>) => {
+      const stats = await actual.lstat(...arguments_);
+      const ino = filesystem.inodes.get(toPortablePath(String(arguments_[0])));
+      if (ino !== undefined) {
+        stats.ino = typeof stats.ino === 'bigint' ? ino : Number(ino);
+      }
+      return stats;
+    },
     open: async (...arguments_: Parameters<typeof actual.open>) => {
       await filesystem.beforeOpen?.(String(arguments_[0]));
       return actual.open(...arguments_);
@@ -187,6 +196,33 @@ describe('mutation boundary', () => {
 });
 
 describe('mutation boundary file identity', () => {
+  it('rejects a directory inode change that rounds to the same number', async () => {
+    const fixture = await createFixture();
+    const directory = toPortablePath(fixture.path('out'));
+    const inode = 2n ** 53n;
+    try {
+      await mkdir(directory);
+      const authority = await createExplicitMutationAuthority({
+        logicalMutationRoot: directory,
+        scope: 'directory',
+        trustedBasePath: fixture.rootDir,
+      });
+      filesystem.inodes.set(directory, inode);
+      const snapshot = await preflightMutationBoundary([
+        { authority, kind: 'directory', path: directory },
+      ]);
+      await expect(recheckMutationBoundary(snapshot)).resolves.toBeUndefined();
+
+      filesystem.inodes.set(directory, inode + 1n);
+      await expect(recheckMutationBoundary(snapshot)).rejects.toThrow(
+        'drifted after preflight',
+      );
+    } finally {
+      filesystem.inodes.delete(directory);
+      await fixture.cleanup();
+    }
+  });
+
   it('rejects an equal-content replacement between inspecting and opening a directory entry', async () => {
     const fixture = await createFixture();
     const directory = fixture.path('out');
