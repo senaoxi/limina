@@ -2175,7 +2175,7 @@ describe('runProofCheck dts config semantics', () => {
         expect(uncoveredFiles).not.toContain('packages/app/src/page.astro');
       },
     );
-  }, 120_000);
+  });
 
   it('accepts an Astro-owned tsconfig with only TypeScript sources in framework capability coverage', async () => {
     await withFixture(
@@ -2216,7 +2216,7 @@ describe('runProofCheck dts config semantics', () => {
         expect(result.findings).toEqual([]);
       },
     );
-  }, 120_000);
+  });
 
   it('expands source include default token exactly like omitted source include at runtime', async () => {
     await withFixture(

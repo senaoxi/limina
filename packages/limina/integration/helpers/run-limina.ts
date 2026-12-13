@@ -26,7 +26,6 @@ const sourceBinPath = fileURLToPath(
 export const liminaBinPath = existsSync(builtBinPath)
   ? builtBinPath
   : sourceBinPath;
-const defaultTimeout = 60_000;
 const forceTerminationDelay = 2000;
 const finalWatchdogDelay = 5000;
 
@@ -41,7 +40,7 @@ export interface RunLiminaOptions {
   fixtureName: string;
   onOutput?: (chunk: string) => void;
   inheritParentEnv?: boolean;
-  timeout?: number;
+  signal?: AbortSignal;
 }
 
 export interface RunLiminaResult {
@@ -53,7 +52,7 @@ export interface RunLiminaResult {
   signal: NodeJS.Signals | null;
   stderr: string;
   stdout: string;
-  timedOut: boolean;
+  cancelled: boolean;
 }
 
 export interface LiminaSpawnSpec {
@@ -137,7 +136,7 @@ export function createLiminaSpawnSpec(
     executable: entry.executable,
     options: {
       cwd: options.cwd,
-      detached: process.platform !== 'win32',
+      detached: options.signal !== undefined && process.platform !== 'win32',
       env: {
         ...(options.inheritParentEnv !== false && process.env),
         CI: 'true',
@@ -227,6 +226,7 @@ function runLiminaWithDependencies(
       completed: false,
       requested: false,
     };
+    options.signal?.throwIfAborted();
     let child: ChildProcess;
     try {
       child = dependencies.spawnChild(options);
@@ -250,19 +250,15 @@ function runLiminaWithDependencies(
 
     let finalWatchdogTimer: NodeJS.Timeout | undefined;
     let forceTimer: NodeJS.Timeout | undefined;
-    let timeoutTimer: NodeJS.Timeout | undefined;
     let isSettled = false;
     let stderr = '';
     let stdout = '';
-    let isTimedOut = false;
+    let isCancelled = false;
 
     const stdoutStream = child.stdout;
     const stderrStream = child.stderr;
 
     const clearTimers = (): void => {
-      if (timeoutTimer) {
-        clearTimeout(timeoutTimer);
-      }
       if (forceTimer) {
         clearTimeout(forceTimer);
       }
@@ -286,6 +282,7 @@ function runLiminaWithDependencies(
       }
 
       isSettled = true;
+      options.signal?.removeEventListener('abort', cancel);
       clearTimers();
       stdoutStream.off('data', onStdout);
       stderrStream.off('data', onStderr);
@@ -327,8 +324,8 @@ function runLiminaWithDependencies(
       });
     });
 
-    timeoutTimer = setTimeout(() => {
-      isTimedOut = true;
+    const cancel = (): void => {
+      isCancelled = true;
       requestTermination(gracefulStatus, false);
       forceTimer = setTimeout(() => {
         requestTermination(forceStatus, true);
@@ -349,7 +346,9 @@ function runLiminaWithDependencies(
           });
         }, dependencies.finalWatchdogDelay);
       }, dependencies.forceTerminationDelay);
-    }, options.timeout ?? defaultTimeout);
+    };
+    options.signal?.addEventListener('abort', cancel, { once: true });
+    if (options.signal?.aborted) cancel();
 
     child.on('close', (code, signal) => {
       settle(() => {
@@ -363,7 +362,7 @@ function runLiminaWithDependencies(
           signal,
           stderr,
           stdout,
-          timedOut: isTimedOut,
+          cancelled: isCancelled,
         });
       });
     });

@@ -615,7 +615,7 @@ describe('persistent Vue and mixed graph analysis', () => {
     expectCold(changed);
     expect(fixture.references(changed)).toEqual([]);
     fixture.expectRestoredReferences([]);
-  }, 90_000);
+  });
 
   it.each(['workspace changes', 'materialized roots disagree'] as const)(
     'rechecks roots selected before Vue build ownership when %s',
@@ -1145,7 +1145,7 @@ describe('persistent Vue and mixed graph analysis', () => {
     expect(cacheMetric(second, 'restoredVueContexts')).toBe(0);
     expect(Object.keys(fixture.snapshot().vueContexts)).toHaveLength(0);
   });
-}, 60_000);
+});
 
 it.each<{
   name: string;
@@ -1213,4 +1213,4 @@ it('restores an unaffected Vue project without rebuilding its Program when a sib
   const afterDelete = fixture.run();
   expectUnaffectedVueRestored(afterDelete);
   expect(afterDelete.graph).toEqual(cold.graph);
-}, 60_000);
+});

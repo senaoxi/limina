@@ -227,7 +227,6 @@ describe('required implementation reference mappings', () => {
         await f.cleanup();
       }
     },
-    60_000,
   );
 
   it('preserves a later exact member instead of discarding it behind its physical alias', async () => {

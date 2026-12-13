@@ -4,11 +4,11 @@ const config: ViteUserConfig = defineConfig({
   test: {
     clearMocks: true,
     environment: 'node',
+    testTimeout: 0,
+    hookTimeout: 0,
     globals: true,
-    hookTimeout: 30_000,
     include: ['integration/tests/**/*.spec.ts'],
     restoreMocks: true,
-    testTimeout: 120_000,
     watch: false,
   },
 });

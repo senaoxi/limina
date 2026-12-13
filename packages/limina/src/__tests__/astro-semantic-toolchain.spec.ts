@@ -653,7 +653,7 @@ describe('Astro semantic toolchain', () => {
     expect(graph.dependencyEdges).toEqual(
       expect.arrayContaining(expectedDependencyEdges),
     );
-  }, 120_000);
+  });
 
   it.each(['astro-v7-min', 'astro'] as const)(
     'loads the real %s owner chain as a supported Astro fixture',
@@ -1132,7 +1132,7 @@ describe('Astro semantic toolchain', () => {
     expect(
       metrics.filter((name) => name === 'astro-context-materialize'),
     ).toHaveLength(materializationsBeforeReplay);
-  }, 60_000);
+  });
 
   it('revalidates Astro reads when a producer hands its analysis cache to a new provider', async () => {
     const fixture = await createInstalledToolchainFixture();

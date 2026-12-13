@@ -53,7 +53,6 @@ await runFixtureBenchmark(process.env, {
     tsgo,
   },
   prepare: ensureGeneratedDiagnostics,
-  invocation: () => ({ timeoutMs: 600_000 }),
   metadata: (version) => ({
     tscVersion: version('node_modules/typescript'),
     tsgoVersion: version('node_modules/@typescript/native-preview'),

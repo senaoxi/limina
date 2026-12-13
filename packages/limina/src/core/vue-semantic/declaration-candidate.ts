@@ -244,7 +244,6 @@ export interface VueCandidateProcessJob<TResult> {
 }
 
 const VUE_CANDIDATE_MAX_BUFFER = 32 * 1024 * 1024;
-const VUE_CANDIDATE_TIMEOUT_MS = 120_000;
 
 export function prepareVueDeclarationCandidateJob(
   input: DeclarationCandidateInput,
@@ -338,7 +337,6 @@ function spawnVueCandidateProcessAsync(options: {
   cwd: string;
   payload: string;
   maxBuffer: number;
-  timeoutMs: number;
 }): Promise<VueWorkerProcessResult> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ['-e', vueCandidateWorker], {
@@ -355,7 +353,6 @@ function spawnVueCandidateProcessAsync(options: {
     const finish = (status: number | null) => {
       if (isSettled) return;
       isSettled = true;
-      clearTimeout(timer);
       resolve({
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
@@ -368,10 +365,6 @@ function spawnVueCandidateProcessAsync(options: {
       failure ??= error;
       if (!child.killed) child.kill();
     };
-
-    const timer = setTimeout(() => {
-      fail(new Error('Vue declaration candidate timed out.'));
-    }, options.timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.length;
@@ -615,7 +608,6 @@ function prepareVueCompilerJob(
                 cwd: prepared.cwd,
                 payload: prepared.payload,
                 maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
-                timeoutMs: VUE_CANDIDATE_TIMEOUT_MS,
               }),
               start,
             ),
@@ -671,7 +663,6 @@ function observeVueCompiler(
             cwd: prepared.cwd,
             input: prepared.payload,
             encoding: 'utf8',
-            timeout: VUE_CANDIDATE_TIMEOUT_MS,
             maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
           },
         );

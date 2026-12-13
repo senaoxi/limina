@@ -116,7 +116,7 @@ interface Fixture {
   readonly prepare?: (fixtureRoot: string, isDryRun: boolean) => void;
   readonly invocation?: () => Pick<
     Parameters<typeof invokeBenchmarkLimina>[0],
-    'basePath' | 'diagnosticTimeoutMs' | 'env' | 'timeoutMs'
+    'basePath' | 'env'
   >;
   readonly metadata: (
     version: (packageDirectory: string) => string | null,

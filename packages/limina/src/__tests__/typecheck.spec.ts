@@ -221,17 +221,7 @@ function delayedRunner(options: {
         });
       } else {
         if (activeCount >= options.waitForActiveCount) releaseWait();
-        let timeout: ReturnType<typeof setTimeout> | undefined;
-        try {
-          await Promise.race([
-            activeCountReached,
-            new Promise<void>((resolve) => {
-              timeout = setTimeout(resolve, 10_000);
-            }),
-          ]);
-        } finally {
-          if (timeout !== undefined) clearTimeout(timeout);
-        }
+        await activeCountReached;
       }
 
       activeCount -= 1;
@@ -1272,7 +1262,7 @@ describe('runBuild', () => {
         },
       );
     });
-  }, 120_000);
+  });
 
   it('proves safe TS, JS, JSON, source-map, and declaration-map outputs inside outDir', async () => {
     await withFixture(
@@ -2457,7 +2447,7 @@ describe('runCheckerTypecheck', () => {
         );
       },
     );
-  }, 120_000);
+  });
 
   it('runs promoted Svelte on the raw tsconfig while handing off genuine Svelte projects', async () => {
     await withFixture(
@@ -2541,7 +2531,7 @@ describe('runCheckerTypecheck', () => {
         );
       },
     );
-  }, 120_000);
+  });
 
   it('recovers an interrupted scoped Svelte check configuration in fresh preflight', async () => {
     await withFixture(

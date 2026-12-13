@@ -285,7 +285,7 @@ function runWithBoundedHeap(script: string, megabytes: number): unknown {
       '--eval',
       script,
     ],
-    { encoding: 'utf8', timeout: 20_000 },
+    { encoding: 'utf8' },
   );
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);

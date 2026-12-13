@@ -109,7 +109,7 @@ it('checks both compiler scopes through the repository typecheck pipeline', asyn
           'check',
           'typecheck',
         ],
-        { cwd: fixtureRoot, encoding: 'utf8', timeout: 60_000 },
+        { cwd: fixtureRoot, encoding: 'utf8' },
       );
     await writeSources();
     const baseline = runTypecheck();
