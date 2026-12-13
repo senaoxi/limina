@@ -349,7 +349,7 @@ describe.runIf(workflowMode() === 'active')(
         preflight.dispose();
         await fixture.cleanup();
       }
-    }, 60_000);
+    });
 
     it('rejects handoff reuse when a new consumer source file joins a Svelte include glob between build and consumer handoff', async () => {
       const { fixture, config } = await createSvelteProducerWorkspace();
@@ -382,7 +382,7 @@ describe.runIf(workflowMode() === 'active')(
         preflight.dispose();
         await fixture.cleanup();
       }
-    }, 60_000);
+    });
 
     it('continues the analysis cache epoch cleanly across unchanged handoff and publishes a complete restorable snapshot', async () => {
       const { fixture } = await createSvelteProducerWorkspace();
@@ -432,7 +432,7 @@ describe.runIf(workflowMode() === 'active')(
       } finally {
         await fixture.cleanup();
       }
-    }, 60_000);
+    });
 
     it('reuses Vue declaration candidate proofs across unchanged warm handoff without spawning duplicate candidate workers', async () => {
       const { fixture, config } = await createVueProducerWorkspace();
@@ -517,6 +517,6 @@ describe.runIf(workflowMode() === 'active')(
         seed.dispose();
         await fixture.cleanup();
       }
-    }, 90_000);
+    });
   },
 );

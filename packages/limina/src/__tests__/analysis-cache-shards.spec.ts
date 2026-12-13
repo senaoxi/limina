@@ -285,7 +285,7 @@ function runWithBoundedHeap(script: string, megabytes: number): unknown {
       '--eval',
       script,
     ],
-    { encoding: 'utf8', timeout: 20_000 },
+    { encoding: 'utf8' },
   );
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
@@ -832,6 +832,51 @@ it.each(['missing', 'corrupt', 'traversal'] as const)(
     expect(cold.read()).toBeUndefined();
     await cold.publish(workspace.cache());
     expect(readParsedSnapshot(store.path)).toBeDefined();
+  },
+);
+
+it.each(['transient', 'persistent', 'replaced'] as const)(
+  'handles sharing errors during analysis block reads (%s)',
+  async (fault) => {
+    const { options, seedStore } = createFixture();
+    const store = await seedStore();
+    const index = JSON.parse(
+      readFileSync(store.path, 'utf8'),
+    ) as AnalysisSnapshotIndex;
+    const block = index.storage.blocks[0]!;
+    const target = analysisBlockPath(store.path, block);
+    const bytes = readFileSync(target);
+    if (fault === 'replaced') writeFileSync(`${target}.replacement`, bytes);
+    const blocks = new AnalysisCacheBlocks(
+      options.namespace,
+      path.dirname(store.path),
+    );
+    const open = fs.openSync;
+    let attempts = 0;
+    const spy = vi
+      .spyOn(fs, 'openSync')
+      .mockImplementation((file, flags, mode) => {
+        if (String(file).endsWith(`${block.digest}.liminainfo`)) {
+          attempts++;
+          if (attempts === 1 && fault === 'replaced')
+            fs.renameSync(`${target}.replacement`, target);
+          if (attempts === 1 || fault === 'persistent')
+            throw Object.assign(new Error('Block is busy'), { code: 'EBUSY' });
+        }
+        return open(file, flags, mode);
+      });
+    syncBuiltinESMExports();
+    try {
+      const read = () => blocks.read(block, 'read-block');
+      if (fault === 'transient') expect(read()).toEqual(bytes);
+      else if (fault === 'persistent')
+        expect(read).toThrow(expect.objectContaining({ code: 'EBUSY' }));
+      else expect(read).toThrow('Analysis file changed before reading.');
+      expect(attempts).toBeGreaterThan(0);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
   },
 );
 
@@ -1393,6 +1438,50 @@ it('propagates non-storage ENOENT during snapshot serialization and rolls back u
   expect(readFileSync(store.path, 'utf8')).toBe(baselineIndex);
   expect(listFiles(cacheDirectory)).toEqual(baselineFiles);
 });
+
+it.each([
+  ['transient', 'EPERM'],
+  ['transient', 'EACCES'],
+  ['transient', 'EBUSY'],
+  ['persistent', 'EPERM'],
+] as const)(
+  'handles a %s %s during analysis block publication',
+  async (kind, code) => {
+    const { file, cache, seedStore } = createFixture();
+    const store = await seedStore();
+    const baseline = readFileSync(store.path);
+    const next = cache();
+    next.projects.changed = createProjectRecord();
+    next.contexts.changed = createContextRecord(file('vue', 'tsconfig.json'));
+    const rename = fs.renameSync;
+    let attempts = 0;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to).endsWith('.src.liminainfo')) {
+        attempts++;
+        if (attempts === 1 || kind === 'persistent')
+          throw Object.assign(new Error('Block is busy'), { code });
+      }
+      rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await store.publish(next);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(attempts).toBeGreaterThan(0);
+    if (kind === 'persistent') {
+      expect(store.lastWriteFailed).toBe(true);
+      expect(readFileSync(store.path)).toEqual(baseline);
+    } else {
+      expect(store.lastWriteFailed).toBe(false);
+      expect(readStoredAnalysisSnapshot(store.path).contexts.changed).toEqual(
+        next.contexts.changed,
+      );
+    }
+  },
+);
 
 it('marks lastWriteFailed and rolls back newly written blocks when destination cache storage fails', async () => {
   const { file, cache, seedStore } = createFixture();

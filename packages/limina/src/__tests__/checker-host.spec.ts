@@ -119,9 +119,7 @@ async function waitUntil(isReady: () => boolean): Promise<void> {
 }
 
 async function waitForFile(filePath: string): Promise<void> {
-  await waitUntil(() => existsSync(filePath));
-  if (existsSync(filePath)) return;
-  throw new Error(`Timed out waiting for ${filePath}.`);
+  while (!existsSync(filePath)) await waitForMacrotasks(20);
 }
 
 function isProcessRunning(pid: number): boolean {
@@ -380,7 +378,6 @@ describe('createDefaultRunner duration measurement', () => {
             STDIN_TOKEN: 'preserved',
           },
           input: 'exact stdin\n',
-          timeout: 10_000,
         },
       );
       expect(result.status).toBe(7);

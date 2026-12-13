@@ -94,7 +94,6 @@ await runFixtureBenchmark(process.env, {
     const environment = createAstroChildEnvironment();
     return {
       basePath: environment[resolvePathKey(environment)],
-      diagnosticTimeoutMs: 300_000,
       env: environment,
     };
   },

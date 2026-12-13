@@ -429,20 +429,19 @@ describe.each(['stdout', 'stderr'] as const)(
 
 describe('fault helper executable', () => {
   const entry = { args: [helperPath], executable: process.execPath };
-  const runHelper = (arguments_: readonly string[], timeout = 2000) =>
+  const runHelper = (arguments_: readonly string[]) =>
     runLimina({
       args: arguments_,
       cwd: process.cwd(),
       entry,
       fixtureName: `fault-helper-${arguments_[0]}`,
-      timeout,
     });
 
   it('exits with a controlled non-zero code', async () => {
     await expect(runHelper(['exit', '17'])).resolves.toMatchObject({
       code: 17,
       signal: null,
-      timedOut: false,
+      cancelled: false,
     });
   });
 
@@ -466,13 +465,25 @@ describe('fault helper executable', () => {
     } else {
       expect(result).toMatchObject({ code: null, signal: 'SIGTERM' });
     }
-    expect(result.timedOut).toBe(false);
+    expect(result.cancelled).toBe(false);
   });
 
-  it('is reliably terminated by the integration watchdog', async () => {
-    const result = await runHelper(['timeout'], 1000);
+  it('cancels the waiting helper after it reports readiness', async () => {
+    const controller = new AbortController();
+    let output = '';
+    const result = await runLimina({
+      args: ['timeout'],
+      cwd: process.cwd(),
+      entry,
+      fixtureName: 'fault-helper-cancel',
+      signal: controller.signal,
+      onOutput(chunk) {
+        output += chunk;
+        if (output.includes('helper-waiting')) controller.abort();
+      },
+    });
 
-    expect(result.timedOut).toBe(true);
+    expect(result.cancelled).toBe(true);
     expect(result.stdout).toContain('helper-waiting');
     expect(result.code !== null || result.signal !== null).toBe(true);
   });
@@ -484,7 +495,7 @@ describe('fault helper executable', () => {
       code: 0,
       signal: null,
       stdout: '{invalid',
-      timedOut: false,
+      cancelled: false,
     });
   });
 });

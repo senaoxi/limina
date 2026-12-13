@@ -371,7 +371,6 @@ if (process.argv[2] === 'publish-replacement') {
   return JSON.parse(result.stdout.trim().split('\n').at(-1)!);
 }
 
-// Two fresh Node/TypeScript processes need their own Windows startup budget.
 it('restores library bindings across processes', async () => {
   const input = fixture();
   const first = replacement(input, '.', 'workspace');
@@ -382,7 +381,7 @@ it('restores library bindings across processes', async () => {
   expect(warm.restored).toBe(true);
   expect(warm.libraryPrograms).toBe(0);
   expect(program(warm.generated).getSourceFile(first)).toBeDefined();
-}, 60_000);
+});
 
 it('invalidates a new higher-priority library replacement across processes', async () => {
   const input = fixture();
@@ -394,7 +393,7 @@ it('invalidates a new higher-priority library replacement across processes', asy
   const compiled = program(changed.generated);
   expect(compiled.getSourceFile(second)).toBeDefined();
   expect(compiled.getSourceFile(first)).toBeUndefined();
-}, 60_000);
+});
 
 it('reuses the library bindings published after a library replacement', async () => {
   const input = fixture();
@@ -411,7 +410,7 @@ it('reuses the library bindings published after a library replacement', async ()
   const compiled = program(restored.generated);
   expect(compiled.getSourceFile(second)).toBeDefined();
   expect(compiled.getSourceFile(first)).toBeUndefined();
-}, 60_000);
+});
 
 it('refuses a modified library forwarding manifest before launching the Checker', async () => {
   const input = fixture();

@@ -46,7 +46,7 @@ export function formatLiminaResult(result: RunLiminaResult): string {
     `cwd: ${result.cwd}`,
     `exit code: ${String(result.code)}`,
     `signal: ${String(result.signal)}`,
-    `timed out: ${String(result.timedOut)}`,
+    `cancelled: ${String(result.cancelled)}`,
     `stdout:\n${result.stdout}`,
     `stderr:\n${result.stderr}`,
   ].join('\n');
@@ -55,7 +55,7 @@ export function formatLiminaResult(result: RunLiminaResult): string {
 export function expectLiminaSuccess(result: RunLiminaResult): void {
   const diagnostic = formatLiminaResult(result);
 
-  expect(result.timedOut, diagnostic).toBe(false);
+  expect(result.cancelled, diagnostic).toBe(false);
   expect(result.signal, diagnostic).toBeNull();
   expect(result.code, diagnostic).toBe(0);
 }
@@ -68,7 +68,6 @@ export async function runFixtureLimina(
     args: ['--config', fixture.configPath, ...arguments_],
     cwd: fixture.cwd,
     fixtureName: fixture.fixtureName,
-    timeout: 90_000,
   });
 }
 

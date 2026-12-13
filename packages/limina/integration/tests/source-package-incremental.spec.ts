@@ -31,7 +31,7 @@ async function expectTypeFailure(
   arguments_: string[],
 ) {
   const result = await runFixtureLimina(prepared, arguments_);
-  expect(result.timedOut).toBe(false);
+  expect(result.cancelled).toBe(false);
   expect(result.code, result.stdout + result.stderr).toBe(1);
   return result;
 }

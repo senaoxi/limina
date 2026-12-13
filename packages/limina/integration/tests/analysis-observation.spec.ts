@@ -179,7 +179,7 @@ async function run(
       PROFILE_TEST_SECRET: probeSecret,
     },
   });
-  expect(result.timedOut, result.stdout + result.stderr).toBe(false);
+  expect(result.cancelled, result.stdout + result.stderr).toBe(false);
   return result;
 }
 

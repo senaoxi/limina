@@ -214,7 +214,7 @@ function runBuild(root: string, entry: string, checker = 'tsgo') {
       '--pretty',
       'false',
     ],
-    { cwd: root, encoding: 'utf8', timeout: 15_000 },
+    { cwd: root, encoding: 'utf8' },
   );
 }
 
@@ -298,7 +298,7 @@ try {
         const output = execFileSync(
           process.execPath,
           ['--import', loader, runner],
-          { encoding: 'utf8', timeout: 20_000 },
+          { encoding: 'utf8' },
         );
         return JSON.parse(output.trim()) as CacheRunnerResult;
       },
@@ -712,7 +712,6 @@ describe('external-library semantic authority and Checker execution', () => {
         }
       });
     },
-    60_000,
   );
 
   it('restores host facts without the Native API when an unused observer changes', async () => {
@@ -734,5 +733,5 @@ describe('external-library semantic authority and Checker execution', () => {
         expect(result.outcome.status).toBe(0);
       }
     });
-  }, 60_000);
+  });
 });

@@ -632,7 +632,7 @@ describe('generated artifact materialization recovery', () => {
       writer.kill('SIGKILL');
       contender?.kill('SIGKILL');
     }
-  }, 20_000);
+  });
 
   it('lets a fresh independent writer recover after a materializer process is killed', async () => {
     const fixture = await createFixture();
@@ -683,5 +683,5 @@ describe('generated artifact materialization recovery', () => {
     } finally {
       crashed.kill('SIGKILL');
     }
-  }, 20_000);
+  });
 });

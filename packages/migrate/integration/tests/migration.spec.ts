@@ -87,7 +87,6 @@ it('published CLI rejects hiding outputs, persists isolation, prepares the real 
       ],
       {
         cwd: rootDirectory,
-        timeout: 60_000,
         env: { ...process.env, CI: 'true', FORCE_COLOR: '0' },
       },
     );
@@ -162,4 +161,4 @@ it('published CLI rejects hiding outputs, persists isolation, prepares the real 
   } finally {
     await rm(rootDirectory, { recursive: true, force: true });
   }
-}, 120_000);
+});

@@ -46,7 +46,7 @@ it('starts releases without an activation switch and retains ordinary preflight 
         path.join(root, 'scripts/release.ts'),
         ...arguments_,
       ],
-      { cwd: root, env: environment, encoding: 'utf8', timeout: 30_000 },
+      { cwd: root, env: environment, encoding: 'utf8' },
     );
   const run = (...arguments_: string[]) => {
     const result = invoke(...arguments_);

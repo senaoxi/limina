@@ -76,7 +76,7 @@ Artifact 绑定仓库、Run、producer attempt、plan/contract hash、目标 SHA
 
 既有 Windows focused job 还选择路径 helper、框架配置收集和 type-evidence 回归，随后执行两个 Svelte 执行准入用例，覆盖已消费输入及受管刷新间的实时 CommonJS 证明。[`ci-workflow.spec.ts`](../../../packages/limina/src/__tests__/ci-workflow.spec.ts)保护这一选择。快速 job 补充完整平台 matrix；macOS 或 Linux 上的合成 Windows 路径不能替代原生 Windows loader、文件系统和进程验收。
 
-完整矩阵的 Unit Tests 步骤通过 `VITEST_MAX_WORKERS` 将 Vitest 限制为两个 worker，为 CLI 子进程和框架宿主留出资源。独立的 integration 步骤不会继承这个步骤级环境，因此 [integration 配置](../../../packages/limina/vitest.integration.config.ts)也直接将 worker 限制为两个。每个 worker 可能启动多个真实编译器进程；本地复现应使用同一上限，不依赖宿主 CPU 数量。这项限制约束进程扇出，不改变测试选择、默认时限或 invocation 内部的 checker 并发。隔离 CLI 夹具实际复制运行时源码，排除 `__tests__` 目录；依赖链接、编译器 shim 和仓库边界仍由夹具自身持有。安全断言保持不变。
+完整矩阵的 Unit Tests 步骤通过 `VITEST_MAX_WORKERS` 将 Vitest 限制为两个 worker，为 CLI 子进程和框架宿主留出资源。独立的 integration 步骤不会继承这个步骤级环境，因此 [integration 配置](../../../packages/limina/vitest.integration.config.ts)也直接将 worker 限制为两个。每个 worker 可能启动多个真实编译器进程；本地复现应使用同一上限，不依赖宿主 CPU 数量。这项限制约束进程扇出，不改变测试选择或 invocation 内部的 checker 并发。隔离 CLI 夹具实际复制运行时源码，排除 `__tests__` 目录；依赖链接、编译器 shim 和仓库边界仍由夹具自身持有。安全断言保持不变。
 
 集成夹具遵循生产者优先的默认计划，以及命名 pipeline 的步骤内准备。[故障 launcher](../../../packages/limina/integration/helpers/fault-injection-launcher.ts)通过真实默认计划覆盖默认物化；命名步骤故障不要求存在该独立支撑任务。[默认工作流授权夹具](../../../packages/limina/integration/tests/default-check-workflow.spec.ts)提供物理可解析但未声明的包，防止编译器失败遮蔽 Source 权限拒绝。[构建缓存夹具](../../../packages/limina/integration/tests/config-process-cache.spec.ts)区分已恢复的完整图与生产者阶段的新 Program，并在 force 和禁用分析缓存时保留精确的 build-info 字节及 mtime 检查。
 
@@ -84,9 +84,9 @@ Artifact 绑定仓库、Run、producer attempt、plan/contract hash、目标 SHA
 
 Windows 保留四份互补 Limina Unit 分片，macOS 保留两份，每份均为两个 worker。[控制器测试](../../../packages/gates/src/ci/ci.spec.ts)与 [Workflow 清单守卫](../../../packages/gates/src/ci/workflow.spec.ts)保护覆盖完整性以及缺失／取消拒绝。Migrate、Tooling 和 Integration 在每个验证环境只执行一次，不再随 Limina 分片重复。Linux 保持不分片。原生验收分别测量排队、依赖等待、Step 执行和 Runner 总消耗。
 
-Limina Unit 与 Validation Job 保留 90 分钟期限，不增加单例测试或子进程时限。成功及失败运行均保留可用测试报告和执行收据；[开发工作流](./development-workflow.md#验证与交付)继续负责 fixture 预算。
+Limina Unit 与 Validation Job 用各自的 90 分钟期限限制整个作业。成功及失败运行均保留可用测试报告和执行收据；[开发工作流](./development-workflow.md#验证与交付)说明 Vitest 和 CLI、编译器子进程的等待与取消方式。
 
-六个使用真实 Astro 声明图的跨领域用例各有 120 秒时限，分别覆盖 package imports、核心治理域、两类跨配置边、Proof 的观察集合以及 Build 目标选择。[Windows / Node 22.22.3 日志](https://github.com/senaoxi/limina/actions/runs/40097787173/job/120883562891)记录了 31.713–93.150 秒耗时，超出默认 30 秒预算。全局时限、两 worker 上限、原断言和 Svelte 核心治理用例的 30 秒时限保留。较大的有限时限适用于这些真实工具链用例，在所有平台一致执行；它不修复或证明 Windows 性能，也不替代修改后的原生 Windows CI 验收。
+六个使用真实 Astro 声明图的跨领域用例覆盖 package imports、核心治理域、两类跨配置边、Proof 的观察集合以及 Build 目标选择。[Windows / Node 22.22.3 日志](https://github.com/senaoxi/limina/actions/runs/40097787173/job/120883562891)记录了 31.713–93.150 秒耗时。保留原断言、Svelte 对照和两个 worker 的上限。Windows 性能仍须以原生 CI 为准。
 
 [License plugin](../../../packages/build-tools/src/license.ts)校验 bundler 提供的依赖记录，包含实际打包的开发依赖，并生成各产品的 `LICENSE.md`。它拒绝这些记录中缺失／冲突／禁止的 metadata，不再生成或发布 `bundled-dependencies.json`。这保留 bundle license 门禁与 notices，同时移除独立的机器可读版本清单；其他报告并未因此等价于逐产物 bundle inventory。安全工作流为 `pnpm licenses list --prod --json` 显式选择 limina 和 limina-migrate；这份基于源码 manifest 的依赖报告不替代 bundle license 门禁。构建两个产品后，固定版本的 Anchore／Syft Action 扫描工作目录，在 .reports/sbom 生成 CycloneDX SBOM。扫描范围是目录，不是逐 tarball 依赖 inventory，也不保证消费者最终解析结果。原始审计数据与 Markdown 报告位于 .reports/security，许可证数据与报告位于 .reports/licenses。自制的包体积、SHA-512 和逐包 SBOM 报告已移除。
 
@@ -130,7 +130,7 @@ Core 随包提供 linux-x64、linux-arm64、darwin-arm64 的原生预编译产�
 
 Vercel 65.4.0 保持未打补丁状态。已删除内嵌 Zod 版本及超限容器提前拒绝的专项测试，以及仅服务于它的私有 chunk 加载代码与测试 schema 类型。该检查依赖带 hash 的内部产物，而非稳定公开接口。新增第三方 CI 门禁应优先采用受支持的公开接口与实际使用行为。删除后会失去对 Vercel 内嵌副本的专项预警，但不改变产品或部署执行逻辑；此前实验未证明实际部署路径存在可利用漏洞。[Gates 测试池](../../../packages/gates/vitest.config.ts)将 worker 限制为两个，避免 lockfile／准入检查放大并发 ESLint project-service 启动；默认 timeout 保持不变，[根配置冷启动用例](./gates.md#回归归属)单独持有其限定预算。
 
-[Smoke 测试池](../../../smoke/vitest.config.ts)也将 worker 限为两个，约束并发消费者安装和语义 checker 进程，不增加子进程或测试时限。其 pnpm launcher 同时识别点号与连字符形式的原生可执行文件名，使临时消费者在尚无清单时仍沿用调用方固定的版本。消费者 workspace 使用 `packageImportMethod: copy`：其他安装或清理可能在内容与 `mtime` 不变时修改共享硬链接的 `ctime`，使物理身份证据失效。夹具使用独立 inode，避免这种跨测试变更，同时保留 inode、时间戳及同 mtime 篡改检查。
+[Smoke 测试池](../../../smoke/vitest.config.ts)也将 worker 限为两个，约束并发消费者安装和语义 checker 进程。其 pnpm launcher 同时识别点号与连字符形式的原生可执行文件名，使临时消费者在尚无清单时仍沿用调用方固定的版本。消费者 workspace 使用 `packageImportMethod: copy`：其他安装或清理可能在内容与 `mtime` 不变时修改共享硬链接的 `ctime`，使物理身份证据失效。夹具使用独立 inode，避免这种跨测试变更，同时保留 inode、时间戳及同 mtime 篡改检查。
 
 当前 `zod` override 将 registry 声明的依赖解析为 4.6.7；依赖图中已没有 Zod 3，也没有 `GHSA-mrhx-c7xc-m3w5` audit 排除项。[依赖守卫](../../../packages/gates/src/__tests__/dependency-admission.spec.ts)拒绝低于经过审阅的 4.6.7 下限的任何 Zod 版本，包括重新引入的 Zod 3，不再要求存在旧版本或维护 builder 专属消费者例外。依赖图也可以完全移除 Zod，无须保留过时例外。该守卫覆盖解析后的依赖图，不检查 Vercel 内嵌副本，也不证明所有消费者的兼容性。依赖维护者在 Vercel／Zod 变更及 advisory 更新时重新评估该边界。
 

@@ -962,6 +962,7 @@ pipelines:{probe:[
   expect(computedGraphs(touched.profile)).toBe(2);
   const seed = await check(f, 'native');
   const old = readFileSync(seed.path);
+  let hasFinished = false;
   const stale = (async () => {
     try {
       return await runProfile(f, 'native', {
@@ -970,13 +971,16 @@ pipelines:{probe:[
       });
     } catch (error) {
       return { error };
+    } finally {
+      hasFinished = true;
     }
   })();
   try {
-    const deadline = Date.now() + 20_000;
     while (!existsSync(f.path('writer-ready'))) {
-      if (Date.now() > deadline)
-        throw new Error('Forced writer did not reach its command barrier.');
+      if (hasFinished)
+        throw new Error(
+          'Forced writer exited before reaching its command barrier.',
+        );
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     const current = await check(f, 'native', { args: ['--force'] });

@@ -211,7 +211,7 @@ describe('host type directive authority with independent Checker execution', () 
             '--pretty',
             'false',
           ],
-          { cwd: fixture.root, encoding: 'utf8', timeout: 15_000 },
+          { cwd: fixture.root, encoding: 'utf8' },
         );
         expect(built.error).toBeUndefined();
         // A versioned branch alone does not imply a failure in the selected
@@ -317,7 +317,7 @@ describe('host type directive authority with independent Checker execution', () 
             '--pretty',
             'false',
           ],
-          { cwd: fixture.root, encoding: 'utf8', timeout: 15_000 },
+          { cwd: fixture.root, encoding: 'utf8' },
         );
         expect(built.status, built.stdout + built.stderr).toBe(0);
       } finally {
@@ -337,7 +337,7 @@ describe('host type directive authority with independent Checker execution', () 
       const built = spawnSync(
         process.execPath,
         [path.join(nativeRoot, 'bin/tsgo'), '-b', entry!, '--pretty', 'false'],
-        { cwd: fixture.root, encoding: 'utf8', timeout: 15_000 },
+        { cwd: fixture.root, encoding: 'utf8' },
       );
       expect(built.status).not.toBe(0);
       expect(built.stdout + built.stderr).toContain('TS2688');

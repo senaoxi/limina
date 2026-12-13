@@ -154,7 +154,7 @@ function contextualizeFailure(options: {
       `argv: ${JSON.stringify([...entry.args, ...options.invocationArgs])}`,
       `exit code: ${String(options.cli?.code ?? 'unavailable')}`,
       `signal: ${options.cli?.signal ?? 'unavailable'}`,
-      `timed out: ${String(options.cli?.timedOut ?? false)}`,
+      `cancelled: ${String(options.cli?.cancelled ?? false)}`,
       `structured snapshot: ${options.snapshotPath}`,
       `${PRESERVE_INTEGRATION_ARTIFACTS_ENV}=1 preserves this sandbox for inspection.`,
       `stdout:\n${truncateOutput(options.cli?.stdout ?? '')}`,
@@ -178,8 +178,8 @@ function assertCliResult(options: {
   readonly fixtureId: string;
   readonly result: RunLiminaResult;
 }): void {
-  if (options.result.timedOut) {
-    throw new Error(`Detector fixture ${options.fixtureId} CLI timed out.`);
+  if (options.result.cancelled) {
+    throw new Error(`Detector fixture ${options.fixtureId} CLI was cancelled.`);
   }
   if (options.result.signal !== null) {
     throw new Error(
@@ -566,7 +566,6 @@ export async function runDetectorFixture(
         env: environment,
         fixtureName: fixture.id,
         inheritParentEnv: false,
-        timeout: 90_000,
       });
       assertCliResult({
         expectedExitCode: fixture.definition.expected.exitCode,

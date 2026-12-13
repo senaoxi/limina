@@ -103,13 +103,11 @@ async function resolveBareLimina(
         cwd,
         env: environment,
         reject: false,
-        timeout: 30_000,
       })
     : runCommand('/bin/sh', ['-c', 'command -v limina'], {
         cwd,
         env: environment,
         reject: false,
-        timeout: 30_000,
       });
 }
 
@@ -183,7 +181,6 @@ async function assertGeneratedCommandRoundTrip(options: {
         NODE_OPTIONS: nodeOptions,
       }),
       reject: false,
-      timeout: 180_000,
     },
   );
 
@@ -279,9 +276,6 @@ async function getPowerShellEvidence(
     {
       cwd: outsideCwd,
       env: environment,
-      // Include hosted-runner shell startup in the same bounded budget used
-      // by the real shell replay. A failed probe must still reject the test.
-      timeout: 180_000,
     },
   );
   return parsePowerShellEvidence(result.stdout);
@@ -407,7 +401,6 @@ describe('standalone invocation generated command', () => {
           cwd: fixture.fixtureDir,
           env: environment,
           reject: false,
-          timeout: 180_000,
         },
       );
 
@@ -505,5 +498,5 @@ describe('standalone invocation generated command', () => {
       await packedDistribution.cleanup();
       await rm(outsideCwd, { force: true, recursive: true });
     }
-  }, 600_000);
+  });
 });

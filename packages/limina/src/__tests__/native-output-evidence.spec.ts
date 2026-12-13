@@ -881,7 +881,7 @@ try {
         file('runner.mjs'),
         mode,
       ],
-      { cwd: root, timeout: 30_000 },
+      { cwd: root },
     );
     return JSON.parse(result.stdout.trim().split('\n').at(-1)!);
   };
@@ -916,4 +916,4 @@ try {
     compiled: 0,
   });
   expect(existsSync(emitted)).toBe(false);
-}, 60_000);
+});

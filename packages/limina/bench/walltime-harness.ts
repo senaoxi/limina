@@ -122,7 +122,6 @@ export function captureFailedCheckSnapshot(
 async function captureCheckerBuildDiagnostic(options: {
   readonly caseId: string;
   readonly cli: string;
-  readonly diagnosticTimeoutMs: number;
   readonly env: NodeJS.ProcessEnv;
   readonly fixtureRoot: string;
   readonly folder: string;
@@ -138,7 +137,6 @@ async function captureCheckerBuildDiagnostic(options: {
     env: options.env,
     fixtureName: `${options.caseId}-checker-build-diagnostic`,
     inheritParentEnv: false,
-    timeout: options.diagnosticTimeoutMs,
   });
   const combined = [diagnostic.stdout, diagnostic.stderr]
     .filter((part) => part.length > 0)
@@ -155,7 +153,6 @@ export async function formatInvokeFailureMessage(options: {
   readonly caseId: string;
   readonly child: Awaited<ReturnType<typeof runLimina>>;
   readonly cli: string;
-  readonly diagnosticTimeoutMs?: number;
   readonly env: NodeJS.ProcessEnv;
   readonly fixtureRoot: string;
   readonly folder: string;
@@ -194,7 +191,6 @@ export async function formatInvokeFailureMessage(options: {
               {
                 caseId: options.caseId,
                 cli: options.cli,
-                diagnosticTimeoutMs: options.diagnosticTimeoutMs ?? 180_000,
                 env: options.env,
                 fixtureRoot: options.fixtureRoot,
                 folder: options.folder,
@@ -217,14 +213,12 @@ export async function invokeBenchmarkLimina(options: {
   readonly basePath?: string;
   readonly caseId: string;
   readonly cli: string;
-  readonly diagnosticTimeoutMs?: number;
   readonly dryRun: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly fixtureRoot: string;
   readonly folder: string;
   readonly isWalltime: boolean;
   readonly name: string;
-  readonly timeoutMs?: number;
 }): Promise<{
   readonly command: readonly string[];
   readonly elapsedMs: number;
@@ -258,20 +252,18 @@ export async function invokeBenchmarkLimina(options: {
       onOutput: (chunk) => {
         writeSync(logFd, chunk);
       },
-      timeout: options.timeoutMs ?? 1_200_000,
     });
   } finally {
     closeSync(logFd);
   }
   const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
-  if (child.code !== 0 || child.timedOut) {
+  if (child.code !== 0 || child.cancelled) {
     assert.fail(
       await formatInvokeFailureMessage({
         args: options.args,
         caseId: options.caseId,
         child,
         cli: options.cli,
-        diagnosticTimeoutMs: options.diagnosticTimeoutMs,
         env: childEnvironment,
         fixtureRoot: options.fixtureRoot,
         folder: options.folder,
