@@ -162,3 +162,31 @@ it('keeps evicted rows charged through the last reader and drops abandoned stagi
   await pending;
   expect(cache.status()).toMatchObject({ bytes: 0, stagedBytes: 0 });
 });
+
+it('reclaims only unborrowed history for staging and preserves entries on refusal', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const unit = 1024 * 1024;
+  cache.run(() => {
+    cache.retain('pinned', 1, 60 * unit, []);
+    cache.retain('history', 2, 50 * unit, []);
+    expect(cache.borrow('pinned')).toBe(1);
+    expect(cache.reserveStaging(70 * unit)).toBeUndefined();
+    expect(cache.status()).toMatchObject({ entries: 2, evictions: 0 });
+    const release = cache.reserveStaging(40 * unit)!;
+    try {
+      expect(cache.get('history')).toBeUndefined();
+      expect(cache.get('pinned')).toBe(1);
+      expect(cache.status()).toMatchObject({
+        entries: 1,
+        evictions: 1,
+        stagedBytes: 40 * unit,
+      });
+    } finally {
+      release();
+    }
+  });
+  expect(cache.status()).toMatchObject({
+    stagedBytes: 0,
+    peakStagedBytes: 40 * unit,
+  });
+});

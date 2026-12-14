@@ -129,11 +129,15 @@ Vue compiler request 回执属于单个语义 context/generation。面向 Progra
 
 [服务端](../../../packages/limina/src/daemon/server.ts) 串行调度已接收的命令，保留任务内部并发。运行时不匹配或回收后 RSS 仍超过 512 MiB 时，服务结束已有请求并退出。空闲十分钟后自动退出。客户端只求值一次配置，MCP 每次调用使用独立 worker。[传输层](../../../packages/limina/src/config/transfer.ts) 保留输入绑定，序列化前后的有效数据版本必须一致。值不透明或传输有损时，命令留在原求值环境中执行。请求不得改写共享工作目录、环境变量和退出码。
 
-[会话](../../../packages/limina/src/daemon/session.ts) 拥有目录监听和预算估算为 128 MiB 的 LRU。事件使相关候选失效并推进代次。[请求内捕获的代次](../../../packages/limina/src/utils/resident-analysis.ts) 阻止迟到的异步操作写回已失效条目。文件事件不触发分析。即使事件丢失，也要按原合同检查当前字节、查找证据、成员关系和发布条件。配置解析、根文件、订阅、Preflight、执行权限与结果都属于当前请求。语义追踪受治理区域约束，域外输入只提供实际消费的证据。
+[会话](../../../packages/limina/src/daemon/session.ts) 拥有目录监听和预算估算为 128 MiB 的 LRU。相关事件推进代次并移除依赖路径的候选。按内容摘要保存的不可变历史记录可以保留，以便重新校验和比较。[请求内捕获的代次](../../../packages/limina/src/utils/resident-analysis.ts) 阻止迟到的异步操作写回已失效条目。文件事件不触发分析。即使事件丢失，也要按原合同检查当前字节、查找证据、成员关系和发布条件。配置解析、根文件、订阅、Preflight、执行权限与结果都属于当前请求。语义追踪受治理区域约束，域外输入只提供实际消费的证据。
 
 请求持有的小型[证据分片](../../../packages/limina/src/core/analysis-cache/evidence-spool.ts)可以合计借用最多 4 MiB 的会话空闲容量，减少只读命令反复创建私有文件和加锁的开销。同一份字节同时计入证据内存预算，任一预算不足便沿用磁盘暂存。每个暂存区独立持有副本、校验摘要，并向读取者返回副本。即使代次失效，也要等暂存区关闭且[最后一个借用者归还](../../../packages/limina/src/__tests__/resident-analysis.spec.ts)后才释放额度。会话只记录用量，不保留分片。
 
-物理索引和本次需要的每个块仍须通过存储层检查。[独立保存的记录](../../../packages/limina/src/core/analysis-cache/resident-block.ts) 不得引用请求持有的分页文件。磁盘记录缺失时，只读分析可以贡献内存候选，无法提供物理版本、写租约或成功结果。强制冷分析仍要读取发布基线。[有限状态模型](../../../verification/formal/models/daemon/DaemonDispatch.model.json) 覆盖执行重放、代次与物理替换。监听期间没有事件不能证明输入仍然有效。
+[存储层](../../../packages/limina/src/preflight/analysis-cache-store.ts) 分开维护写入所需的物理基线与本次读取候选。写入时，编码器将[独立记录](../../../packages/limina/src/core/analysis-cache/resident-block.ts) 放进有预算的暂存区。仅当索引替换成功且当前代次仍有效时才允许留存。失败或取消时释放预留空间。暂存与留存共用淘汰策略。只在未借出的旧记录足以腾出所需空间时才淘汰，防止连续编辑后旧块占满预算，使新块反复解码。重开时先检查索引、物理字节及摘要，再借用已冻结的块。淘汰立即移除查找入口，最后一个借用方退出后才退还预算。Native 快照根、行身份和证据分页文件归当前请求所有，执行回执与临时资源不会随数据共享。
+
+只有自包含的块能复用结构校验结果。跨块引用要对照本次选中的页面检查，每次调用都要观测当前输入。[失效判断](../../../packages/limina/src/core/analysis-cache/invalidation.ts) 直接消费此次观测得到的变更集。只在扫描变更时按需构建有预算上限的反向查询索引，并绑定有序块清单。证据不足时回到原有扫描或重新分析。
+
+只读命令可以在磁盘记录缺失或完整时保留一层内存差量。重用前要重新检查磁盘记录仍然缺失，或检查实际物理版本及所有父块，包括已被差量替代的块。过滤恢复不提供这类差量。只有具备发布资格的写入方才能发布新磁盘索引。强制冷分析仍须读取发布基线。[有限状态模型](../../../verification/formal/models/daemon/DaemonDispatch.model.json) 覆盖取消、执行重放、迟到写回、父版本替换和借用期间淘汰。
 
 [stdio 适配器](../../../packages/limina/src/mcp/server.ts) 动态加载官方 [MCP SDK](https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/%40modelcontextprotocol%2Fserver%402.5.0)。外置可选 peer 从 2.5.0 开始，开发测试使用 2.5.0（Apache-2.0，Node 20 以上）。普通 CLI 启动无需加载它及其引入的 SDK core、OpenTelemetry API 等依赖。SDK 承担传输、协商和工具校验，避免维护另一套协议实现。[安装包测试](../../../smoke/consumer.spec.ts) 在缺少该 peer 时检查普通命令和安装提示。适配器只接受固定工具，限制问题明细数量。配置、模式和工作区由启动参数绑定。
 

@@ -127,6 +127,7 @@ it('checks every revision in one server, with fresh config and independent issue
       'preflight.input-validation',
       'snapshot.read-block.elapsed-sum',
       'snapshot.validate-pages',
+      'snapshot.verify-digest',
       'snapshot.observe-inputs',
       'snapshot.invalidation',
     ]),
@@ -183,6 +184,40 @@ it('reuses a read-only edit while keeping the physical baseline for the next wri
   } finally {
     rmSync(output, { recursive: true, force: true });
   }
+});
+
+it('rejects a read-only delta after an independent process replaces its parent', async () => {
+  const { root, file, run, status } = fixture();
+  await run('check');
+  const first = await status();
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 30;');
+  await run('graph', 'check');
+  const cache = file('.limina', 'cache', 'analysis-v2');
+  const [name] = readdirSync(cache);
+  const index = path.join(cache, name!, 'index.liminainfo');
+  const parent = readFileSync(index);
+  const independent = await runLimina({
+    cwd: root,
+    args: ['check', '--force'],
+    env: { ...environment, LIMINA_DAEMON: 'false' },
+    fixtureName: 'daemon',
+  });
+  expect(independent.code, independent.stderr + independent.stdout).toBe(0);
+  const replacement = readFileSync(index);
+  expect(replacement.equals(parent)).toBe(false);
+  await run('graph', 'check', '--profile');
+  const profile = await readAnalysisProfile(file('.limina', 'profiles'));
+  expect(profileMetric(profile, 'snapshot.session-candidate')).toBe(0);
+  expect(profile.decisions).toContainEqual(
+    expect.objectContaining({
+      layer: 'analysis-snapshot',
+      stage: 'adoption',
+      origin: 'prior-disk',
+      outcome: 'adopted',
+    }),
+  );
+  expect(await status()).toMatchObject({ pid: first.pid, requests: 3 });
+  expect(readFileSync(index)).toEqual(replacement);
 });
 
 it('renders Flow for the requesting terminal even when a pipe shares the daemon', async () => {

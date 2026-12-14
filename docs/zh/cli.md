@@ -76,6 +76,8 @@ pnpm exec limina daemon stop
 
 用 `--profile` 分别查看客户端启动、配置求值、连接和排队时间（`daemon.startup`、`daemon.config`、`daemon.connect`、`daemon.queue`）。`daemon.memory-restore` 记录内存恢复耗时，`snapshot.read-bytes.elapsed-sum` 和 `snapshot.read-block.elapsed-sum` 记录物理读取耗时，`preflight.input-validation` 记录输入校验耗时。阶段可能重叠，端到端延迟应测量整个客户端进程。
 
+连续执行两次 `pnpm exec limina check --profile`，中间不修改文件。第二份报告中的 `daemon.restored-blocks` 统计从内存借用的块数，`daemon.decoded-blocks` 统计未命中后重新解码的块数。内存命中仍要读取并核对物理缓存，`snapshot.verify-digest` 记录摘要校验耗时。`snapshot.reused-structure` 统计复用块内结构校验的次数。执行 `graph check` 等只读命令后，后续报告中的 `snapshot.session-candidate` 表示本次请求已对照磁盘基线打开内存差量。下一次完整检查仍会执行选定的 Checker 并发布自己的结果。
+
 ### 连接 MCP 客户端
 
 在安装 Limina 的项目中安装可选的服务端 SDK，并让客户端在项目目录启动。以下是客户端的配置示例。

@@ -76,6 +76,8 @@ The service handles default `check`, `graph prepare`, `graph check`, `graph expo
 
 Use `--profile` to separate client startup, configuration, connection and queue time (`daemon.startup`, `daemon.config`, `daemon.connect`, `daemon.queue`). Compare `daemon.memory-restore` with the physical read counters `snapshot.read-bytes.elapsed-sum` and `snapshot.read-block.elapsed-sum`. Input validation is recorded separately as `preflight.input-validation`. Phase timings can overlap. Measure the whole client process for end-to-end latency.
 
+Run `pnpm exec limina check --profile` twice without edits. In the second report, `daemon.restored-blocks` counts blocks borrowed from memory and `daemon.decoded-blocks` counts blocks decoded on a miss. A hit still reads and verifies the physical cache. See `snapshot.verify-digest` for digest verification time. `snapshot.reused-structure` counts local structural checks that Limina could reuse. After a read-only command such as `graph check`, `snapshot.session-candidate` indicates that a later request opened an in-memory change against its checked disk baseline. The next full check still runs the selected Checkers and publishes its own result.
+
 ### Connect an MCP client
 
 Install the optional server SDK next to Limina, then start the client in the project directory. For example, use the following server entry in your client's configuration.

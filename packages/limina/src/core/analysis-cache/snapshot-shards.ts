@@ -11,6 +11,7 @@ import type {
   AnalysisSnapshot,
   InputDependency,
 } from './contracts';
+import { profileSnapshot } from './profile-decisions';
 import {
   type AnalysisBlockKind,
   decodeShardPayload,
@@ -561,7 +562,9 @@ export function checkBlockDigest(
 ): void {
   const matches = [
     bytes.length === block.bytes,
-    analysisBlockDigest(bytes) === block.digest,
+    profileSnapshot('snapshot.verify-digest', () =>
+      analysisBlockDigest(bytes),
+    ) === block.digest,
   ];
   if (!matches.every(Boolean))
     throw new Error('Analysis block content changed.');

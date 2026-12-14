@@ -2,6 +2,7 @@ import { PathBindingReplay } from '#utils/path-binding';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
+import { currentProfile } from '../../application/analysis/observability';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import type { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
 import type { ImportRecord } from '../import-analysis/records';
@@ -166,6 +167,12 @@ export class NativeAnalysisCache {
           this.inputs.validatePrevious(),
         );
       }),
+    );
+    currentProfile()?.metric(
+      'snapshot.changed-inputs',
+      ['invocation'],
+      'calls',
+      changed.size,
     );
     this.invalidation = profileSnapshot(
       'snapshot.invalidation',
