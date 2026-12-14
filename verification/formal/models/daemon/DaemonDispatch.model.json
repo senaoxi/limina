@@ -1,5 +1,5 @@
 {
-  "scope": "One client decision, one serialized server invocation, one relevant invalidation and one cooperating external writer.",
+  "scope": "One dispatch, one observed generation change and one competing writer. A later read can reopen a read-only delta or borrow retained rows until disposal.",
   "sourceMapping": {
     "packages/limina/src/daemon/client.ts": "async function receive",
     "packages/limina/src/daemon/server.ts": "async function enqueue",
@@ -7,12 +7,15 @@
     "packages/limina/src/preflight/analysis-cache-store.ts": "physicalRevision(bytes)",
     "packages/limina/src/__tests__/resident-analysis.spec.ts": "keeps late continuations",
     "packages/limina/integration/tests/daemon.spec.ts": "permits fallback only before dispatch",
-    "packages/limina/src/__tests__/analysis-cache-lifecycle.spec.ts": "bounds repeated drift"
+    "packages/limina/src/__tests__/analysis-cache-lifecycle.spec.ts": "bounds repeated drift",
+    "packages/limina/src/core/analysis-cache/resident-block.ts": "class ResidentPublication",
+    "packages/limina/src/__tests__/analysis-cache-paged-reader.spec.ts": "discards the staged publication"
   },
   "stateVariables": {
     "phase,attempts": "Client dispatch and number of executions, including a hypothetical replay.",
     "generation,captured,retained": "Observed invalidation and eligibility to retain a detached candidate.",
-    "disk,baseline,overwritten": "Physical baseline change and wrongful replacement."
+    "disk,baseline,overwritten": "Physical baseline change and wrongful replacement.",
+    "cancelled,staleDelta,charged": "Observed cancellation before commit, wrongful adoption against a replaced parent and memory still charged to a reader."
   },
   "initialState": "Connecting, no execution, empty session and initial physical version.",
   "actions": {
@@ -24,14 +27,24 @@
     "Commit": "packages/limina/src/preflight/analysis-cache-store.ts::if (!this.#isBaselineCurrent())",
     "Disconnect": "packages/limina/src/daemon/client.ts::The command was not replayed.",
     "Reply": "packages/limina/src/daemon/server.ts::kind: 'done'",
-    "Stay": "packages/limina/src/daemon/server.ts::state.active = false"
+    "Stay": "packages/limina/src/daemon/server.ts::state.active = false",
+    "Stage": "packages/limina/src/core/analysis-cache/resident-block.ts::this.#staged.push",
+    "Cancel": "packages/limina/src/core/analysis-cache/resident-block.ts::requestSignal()?.aborted",
+    "Remember": "packages/limina/src/preflight/analysis-cache-store.ts::remember(cache:",
+    "Reopen": "packages/limina/src/preflight/analysis-cache-store.ts::candidate.parent !== parent",
+    "Borrow": "packages/limina/src/utils/resident-analysis.ts::entry.borrowers++",
+    "Evict": "packages/limina/src/utils/resident-analysis.ts::if (!entry.borrowers)",
+    "Release": "packages/limina/src/utils/resident-analysis.ts::entry.borrowers--"
   },
-  "assumptions": "The disconnect schedule bounds attempts, regardless of partial effects. Commit projects two independent admission decisions. Disk publication additionally needs current input and writer authority. A watcher notification is an eviction hint. A quiet watcher cannot qualify any input. Model starts at a single request and excludes compiler behavior and uncooperative writers.",
+  "assumptions": "The disconnect schedule bounds attempts, regardless of partial effects. Commit projects two independent admission decisions. Disk publication additionally needs current input and writer authority. A watcher notification is an eviction hint. A quiet watcher cannot qualify any input. Model starts at a single request and excludes compiler behavior and uncooperative writers. Staging has no authority. Cancellation denotes a signal already visible at the last synchronous boundary. The later read projects only the parent comparison and one borrower. Digest and input proofs, actual byte sizes and independent disk write authority are tested separately.",
   "safety": {
     "TypeOK": "Small finite value domains.",
     "NoReplay": "No request starts twice.",
     "CurrentGeneration": "Retention cannot overtake an observed generation change.",
-    "NoStaleReplacement": "A changed physical baseline prevents replacement."
+    "NoStaleReplacement": "A changed physical baseline prevents replacement.",
+    "DiscardCancelled": "Staged facts cannot be retained after observed cancellation.",
+    "CurrentParent": "A read-only delta cannot conceal a subsequent physical replacement.",
+    "ReaderCharge": "Removing a borrowed entry from the lookup table cannot refund its bytes early."
   },
   "liveness": "None: no service availability or cancellation latency guarantee.",
   "fairness": "None; terminal stuttering represents completion.",
@@ -51,19 +64,31 @@
     "mutation-stale-disk.cfg": {
       "breaks": ["NoStaleReplacement"],
       "stable": true
+    },
+    "mutation-cancelled.cfg": {
+      "breaks": ["DiscardCancelled"],
+      "stable": true
+    },
+    "mutation-parent.cfg": {
+      "breaks": ["CurrentParent"],
+      "stable": true
+    },
+    "mutation-refund.cfg": {
+      "breaks": ["ReaderCharge"],
+      "stable": true
     }
   },
   "bounds": {
     "maxStates": 1000,
-    "dimensions": "One attempted command, a possible notification and one concurrent replacement.",
+    "dimensions": "One attempted command, one staged publication or delta, one notification, one concurrent replacement and a single later reader.",
     "pruning": "None."
   },
-  "counterexamples": "Replay after Begin duplicates execution. Ignoring invalidation retains obsolete facts. Ignoring a physical change supersedes a concurrent publication.",
-  "empiricalVerification": "Run the daemon integration suite against the built CLI, the resident analysis unit tests, and the independent-writer controls in analysis-cache-lifecycle.spec.ts.",
+  "counterexamples": "Replay after Begin duplicates execution. Ignoring invalidation retains obsolete facts. Ignoring a physical change supersedes a concurrent publication. Additional controls retain a cancelled stage, reopen a stale delta or refund an evicted row before the borrower releases it.",
+  "empiricalVerification": "Run daemon.spec.ts with the built CLI for disconnection and parent replacement. Replay cancellation and a single eviction with analysis-cache-paged-reader.spec.ts, late writes and borrower lifetimes with resident-analysis.spec.ts and competing publication with analysis-cache-lifecycle.spec.ts.",
   "driftReview": {
-    "baseline": "7a0e53e6c0b1f8f27f3de8f0270fea4ac67b0f7d",
-    "committedSourceHash": "62f84f55b7d9bb38d261b495762c35ab48e30524289f91e6d303b7dabd6ed009",
-    "sourceHash": "babc3ea0e07bbfc0b18ec8faba919f483414cf0ea3dc6e9734cd5ecdd4deaab0",
-    "modelHash": "9a968861ee051233f5ec28168bb169a124c5ad00030180f42d79400794466f8c"
+    "baseline": "407e7786c18b1ea6c149f6aa11559e0ba44121f2",
+    "committedSourceHash": "96a8631a0d9eb0b3f05797b5fbc034f6d86d878a7001db14ce0142e92ac98c22",
+    "sourceHash": "1d3c87135640bbe527482238efbbfef798095114c05681a3ce1e3171e43f9cc4",
+    "modelHash": "754cbedbe73dd9f8c4895ea3841a4105c9270d0e58d2c17b9f23b1d35fb33d7d"
   }
 }

@@ -1,4 +1,6 @@
 import * as evidenceBudget from '#utils/evidence-budget';
+import { withRequestSignal } from '#utils/request-signal';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
@@ -15,12 +17,18 @@ import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { materializePagedAnalysisSnapshot } from '../core/analysis-cache/paged-analysis-records';
 import { analysisRecordEntries } from '../core/analysis-cache/record-iteration';
+import {
+  readVerifiedRecords,
+  stageResidentPublication,
+} from '../core/analysis-cache/resident-block';
 import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
 import { emptySnapshot } from '../core/analysis-cache/snapshot-records';
 import { hasStoredNativeBindings } from '../core/analysis-cache/snapshot-schema';
 import {
   ANALYSIS_STORAGE,
   type AnalysisBlockReference,
+  captureProjectBlocks,
+  checkBlockDigest,
   emptyRecords,
   encodeAnalysisBlocks,
   encodeScopedAnalysisBlocks,
@@ -299,3 +307,110 @@ it.each([false, true])(
     expect(() => open('ledger')).toThrow('Duplicate analysis record');
   },
 );
+
+function stageScopes(cache: ResidentAnalysis, signal?: AbortSignal) {
+  const filePath = fileURLToPath(
+    new URL('shared%20%23输入.ts', import.meta.url),
+  );
+  const shared = { path: filePath, kind: 'content' as const, version: 'v1' };
+  const scopes = ['zeta', 'alpha'];
+  return cache.run(() => {
+    const staged = stageResidentPublication()!;
+    try {
+      const blocks = captureProjectBlocks(
+        {
+          projectScopes: scopes,
+          readScope(scope) {
+            const rows = emptyRecords();
+            if (scope === null) return rows;
+            rows.inputs.shared = shared;
+            rows.inputs[scope] = {
+              ...shared,
+              path: fileURLToPath(new URL(`${scope}.ts`, import.meta.url)),
+            };
+            rows.files[filePath] = {
+              version: 1,
+              compilerVersion: 'compiler',
+              filePath,
+              sourceVersion: 'source',
+              physicalVersion: 'physical',
+              externalModule: true,
+              declaration: false,
+              containsJsx: false,
+              noDefaultLib: false,
+              jsxRuntime: undefined,
+              requests: [],
+              libraries: [],
+            };
+            return rows;
+          },
+        },
+        (block, rows) => {
+          staged.capture(block, rows!);
+          return block;
+        },
+      );
+      expect(cache.status().stagedBytes).toBeGreaterThan(0);
+      expect(cache.status().entries).toBe(0);
+      shared.version = 'producer-released';
+      if (signal) withRequestSignal(signal, () => staged.commit());
+      else staged.commit();
+      return blocks;
+    } finally {
+      staged.close();
+    }
+  });
+}
+
+it('discards the staged publication when cancellation reaches the commit boundary', () => {
+  const cache = new ResidentAnalysis(() => {});
+  stageScopes(cache, AbortSignal.abort());
+  expect(cache.status()).toMatchObject({
+    entries: 0,
+    bytes: 0,
+    stagedBytes: 0,
+  });
+});
+
+it('matches the physical decoder across shared inputs and reloads only the evicted page', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const blocks = stageScopes(cache);
+  expect(blocks).toHaveLength(3);
+  expect(cache.status()).toMatchObject({ entries: 3, stagedBytes: 0 });
+  const read = () =>
+    blocks.map(({ reference, bytes }) => {
+      checkBlockDigest(reference, bytes);
+      return readVerifiedRecords(reference, bytes);
+    });
+  const independent = read();
+  const shared = cache.run(read);
+  expect(shared).toStrictEqual(independent);
+  for (const [index, page] of shared.entries()) {
+    expect(Object.keys(page.inputs)).toEqual(
+      Object.keys(independent[index]!.inputs),
+    );
+    if (!page.inputs.shared) {
+      continue;
+    }
+
+    expect(page.inputs.shared.version).toBe('v1');
+    expect(Object.isFrozen(page.inputs.shared)).toBe(true);
+  }
+  expect(cache.status()).toMatchObject({ hits: 3, misses: 0 });
+  cache.run(() => {
+    // Reclaim just the oldest page, then dispose the temporary reservation.
+    const release = cache.reserveStaging(
+      128 * 1024 * 1024 - cache.status().bytes! + 1,
+    )!;
+    release();
+  });
+  expect(cache.status()).toMatchObject({ entries: 2, evictions: 1 });
+  expect(cache.run(read)).toStrictEqual(independent);
+  expect(cache.status()).toMatchObject({ entries: 3, misses: 1, evictions: 1 });
+  const hits = cache.status().hits!;
+  expect(cache.run(read)).toStrictEqual(independent);
+  expect(cache.status()).toMatchObject({ hits: hits + 3, misses: 1 });
+  cache.clear();
+  expect(cache.status().bytes).toBe(0);
+  expect(cache.run(read)).toStrictEqual(independent);
+});

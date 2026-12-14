@@ -43,6 +43,8 @@ export class ResidentAnalysis {
   #bytes = 0;
   #temporaryBytes = 0;
   #stagedBytes = 0;
+  #peakStagedBytes = 0;
+  #evictions = 0;
   #hits = 0;
   #misses = 0;
   #invalidations = 0;
@@ -59,6 +61,25 @@ export class ResidentAnalysis {
       records.delete(key);
       if (records.size === 0) this.#byPath.delete(file);
     }
+  }
+  // A new publication needs room before it can be retained. Plan the
+  // entire eviction first: unlinking borrowed rows cannot refund their bytes.
+  #makeRoom(bytes: number): boolean {
+    const capacity = this.#budget - this.#temporaryBytes - this.#stagedBytes;
+    if (bytes > capacity) return false;
+    let needed = this.#bytes + bytes - capacity;
+    if (needed <= 0) return true;
+    const victims: string[] = [];
+    for (const [key, entry] of this.#entries) {
+      if (entry.borrowers) continue;
+      victims.push(key);
+      needed -= entry.bytes;
+      if (needed <= 0) break;
+    }
+    if (needed > 0) return false;
+    for (const key of victims) this.#remove(key);
+    this.#evictions += victims.length;
+    return true;
   }
   run<T>(operation: () => T): T {
     const borrowed = new Map<Entry, string>();
@@ -110,11 +131,11 @@ export class ResidentAnalysis {
       request?.cache !== this ||
       request.closed ||
       request.revision !== this.#generation ||
-      bytes >
-        this.#budget - this.#temporaryBytes - this.#stagedBytes - this.#bytes
+      !this.#makeRoom(bytes)
     )
       return undefined;
     this.#stagedBytes += bytes;
+    this.#peakStagedBytes = Math.max(this.#peakStagedBytes, this.#stagedBytes);
     let isReleased = false;
     return () => {
       if (isReleased) return;
@@ -166,13 +187,7 @@ export class ResidentAnalysis {
     this.#remove(key);
     const paths = new Set(files);
     const bytes = estimate + paths.size * 160 + key.length * 2 + 128;
-    const capacity = this.#budget - this.#temporaryBytes - this.#stagedBytes;
-    if (bytes > capacity) return;
-    while (this.#bytes + bytes > capacity) {
-      const oldest = this.#entries.keys().next();
-      if (oldest.done) return;
-      this.#remove(oldest.value);
-    }
+    if (!this.#makeRoom(bytes)) return;
     this.#entries.set(key, {
       value,
       bytes,
@@ -207,6 +222,8 @@ export class ResidentAnalysis {
       bytes: this.#bytes,
       temporaryBytes: this.#temporaryBytes,
       stagedBytes: this.#stagedBytes,
+      peakStagedBytes: this.#peakStagedBytes,
+      evictions: this.#evictions,
       entries: this.#entries.size,
       hits: this.#hits,
       misses: this.#misses,
