@@ -1298,6 +1298,29 @@ it('hashes control blobs identically to individual git show across duplicate and
   }
 });
 
+it('hashes distinct control blobs whose combined output exceeds one Git buffer', () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'affected-large-contract-'));
+  const run = (arguments_: string[], input?: Buffer) =>
+    execFileSync('git', arguments_, { cwd, input, encoding: 'utf8' }).trim();
+  try {
+    run(['init', '-q']);
+    const content = Buffer.alloc(16 * 1024 * 1024);
+    const files = Array.from({ length: 8 }, (_, index) => {
+      content[0] = index;
+      const name = `scripts/input-${index}`;
+      const oid = run(['hash-object', '-w', '--stdin'], content);
+      run(['update-index', '--add', '--cacheinfo', '100644', oid, name]);
+      return [name, digest(content)];
+    });
+    assert.equal(
+      contractHash(run(['write-tree']), '24.22.1', cwd),
+      hashObject({ version: 1, rollingNode: '24.22.1', files }),
+    );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 it('stops resolving older commits once every domain has a verified recent checkpoint', async (context) => {
   const directory = mkdtempSync(
     path.join(os.tmpdir(), 'affected-history-stop-'),

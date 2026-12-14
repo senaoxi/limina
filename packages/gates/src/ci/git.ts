@@ -152,28 +152,28 @@ function isControlPath(name: string): boolean {
     ].includes(name)
   );
 }
-function hashGitBlobs(oids: string[], cwd?: string): Map<string, string> {
-  const unique = [...new Set(oids)];
-  const hashes = new Map<string, string>();
-  if (unique.length === 0) return hashes;
-  for (const oid of unique) sha(oid);
-  const output = git(
-    ['cat-file', '--batch'],
-    cwd,
-    Buffer.from(unique.join('\n') + '\n', 'utf8'),
+function blobSize(header: string, oid: string): number {
+  const parts = header.split(' ');
+  invariant(
+    parts.length === 3 && parts[0] === oid && parts[1] === 'blob',
+    'Unexpected Git batch entry: ' + header,
   );
+  const size = Number(parts[2]);
+  invariant(Number.isSafeInteger(size) && size >= 0, 'Invalid Git blob size');
+  return size;
+}
+function hashBlobBatch(
+  oids: string[],
+  hashes: Map<string, string>,
+  cwd?: string,
+): void {
+  const output = git(['cat-file', '--batch'], cwd, oids.join('\n') + '\n');
   let offset = 0;
-  for (const expectedOid of unique) {
+  for (const expectedOid of oids) {
     const newline = output.indexOf(0x0a, offset);
     invariant(newline > offset, 'Truncated Git batch header');
     const header = output.subarray(offset, newline).toString('utf8');
-    const parts = header.split(' ');
-    invariant(
-      parts.length === 3 && parts[0] === expectedOid && parts[1] === 'blob',
-      'Unexpected Git batch entry: ' + header,
-    );
-    const size = Number(parts[2]);
-    invariant(Number.isSafeInteger(size) && size >= 0, 'Invalid Git blob size');
+    const size = blobSize(header, expectedOid);
     const start = newline + 1;
     const end = start + size;
     invariant(
@@ -184,6 +184,37 @@ function hashGitBlobs(oids: string[], cwd?: string): Map<string, string> {
     offset = end + 1;
   }
   invariant(offset === output.length, 'Unexpected trailing Git batch output');
+}
+function hashGitBlobs(oids: string[], cwd?: string): Map<string, string> {
+  const unique = [...new Set(oids)];
+  const hashes = new Map<string, string>();
+  if (unique.length === 0) return hashes;
+  for (const oid of unique) sha(oid);
+  const headers = git(
+    ['cat-file', '--batch-check'],
+    cwd,
+    unique.join('\n') + '\n',
+  )
+    .toString('utf8')
+    .trimEnd()
+    .split('\n');
+  invariant(headers.length === unique.length, 'Incomplete Git blob inventory');
+  // Only preflight control blobs. Large single blobs keep the normal Git buffer limit.
+  const batchBytes = 32 * 1024 * 1024;
+  let batch: string[] = [];
+  let bytes = 0;
+  for (const [index, oid] of unique.entries()) {
+    const header = headers[index]!;
+    const length = blobSize(header, oid) + header.length + 2;
+    if (batch.length > 0 && bytes + length > batchBytes) {
+      hashBlobBatch(batch, hashes, cwd);
+      batch = [];
+      bytes = 0;
+    }
+    batch.push(oid);
+    bytes += length;
+  }
+  hashBlobBatch(batch, hashes, cwd);
   return hashes;
 }
 export function contractHash(
