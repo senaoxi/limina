@@ -163,7 +163,7 @@ describe('persistent Vue and mixed graph analysis', () => {
   });
 
   it('reuses qualified Vue module requests after a source edit but expires them on a config touch', () => {
-    const fixture = createFixture();
+    const fixture = createFixture({ noLib: true });
     // Keep a second governed importer unchanged. Requests inside the
     // installed Vue declarations stop at the region boundary.
     fixture.write('vue/src/stable.ts', "export { value } from './value.js';");
@@ -371,7 +371,7 @@ describe('persistent Vue and mixed graph analysis', () => {
   );
 
   it('invalidates producer facts from the previous analysis adapter', () => {
-    const fixture = crossProjectFixture();
+    const fixture = crossProjectFixture({ noLib: true });
     expectCold(fixture.run());
     const snapshot = fixture.snapshot();
     snapshot.header.implementation = 'checker-declaration-supplements-v29';
@@ -501,7 +501,7 @@ describe('persistent Vue and mixed graph analysis', () => {
   it.each([false, true])(
     'recomputes erased generated Vue references (erase roots=%s)',
     (eraseRoots) => {
-      const fixture = crossProjectFixture();
+      const fixture = crossProjectFixture({ noLib: true });
       const cold = fixture.run();
       expectCold(cold);
       const expected = [fixture.provider(cold)];
@@ -524,7 +524,7 @@ describe('persistent Vue and mixed graph analysis', () => {
   );
 
   it('binds restored declaration inputs before Vue execution', () => {
-    const fixture = createFixture();
+    const fixture = createFixture({ noLib: true });
     fixture.writeFiles({
       'vue/dist/input.d.ts': 'export declare const value:number;',
       'vue/src/index.ts':
@@ -542,7 +542,7 @@ describe('persistent Vue and mixed graph analysis', () => {
   });
 
   it('rejects changed source bytes during restored Vue execution with equal mtime and compiler text', () => {
-    const fixture = createFixture();
+    const fixture = createFixture({ noLib: true });
     const file = fixture.path('vue/src/index.ts');
     const text = `${readFileSync(file, 'utf8')}\n// `;
     writeFileSync(
