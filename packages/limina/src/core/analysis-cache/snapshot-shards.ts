@@ -433,7 +433,7 @@ function filterLedgerRecords(
  */
 export function captureProjectBlocks<T>(
   source: SnapshotScopes,
-  capture: (block: EncodedBlock) => T,
+  capture: (block: EncodedBlock, rows?: SnapshotRecordGroups) => T,
 ): T[] {
   const emittedInputs = new Set<string>();
   const emittedFiles = new Set<string>();
@@ -450,7 +450,7 @@ export function captureProjectBlocks<T>(
         for (const group of PROJ_GROUPS) proj[group] = projRows[group] as never;
         if (source.resolveInput !== undefined)
           collectProjShardEvidence(proj, source.resolveInput, emittedInputs);
-        capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+        capturedProjects.push(capture(encodeShard(scope, 'proj', proj), proj));
       }
       continue;
     }
@@ -463,16 +463,16 @@ export function captureProjectBlocks<T>(
       emittedFiles,
     );
     if (src !== undefined)
-      capturedProjects.push(capture(encodeShard(scope, 'src', src)));
+      capturedProjects.push(capture(encodeShard(scope, 'src', src), src));
     if (proj !== undefined)
-      capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+      capturedProjects.push(capture(encodeShard(scope, 'proj', proj), proj));
   }
   const ledger = filterLedgerRecords(
     source.readScope(null, { inputs: emittedInputs, files: emittedFiles }),
     emittedInputs,
     emittedFiles,
   );
-  const capturedLedger = capture(encodeShard(null, 'ledger', ledger));
+  const capturedLedger = capture(encodeShard(null, 'ledger', ledger), ledger);
   return [capturedLedger, ...capturedProjects];
 }
 

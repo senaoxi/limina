@@ -27,6 +27,7 @@ export class ResidentAnalysis {
   #generation = 0;
   #bytes = 0;
   #temporaryBytes = 0;
+  #stagedBytes = 0;
   #hits = 0;
   #misses = 0;
   #invalidations = 0;
@@ -52,7 +53,7 @@ export class ResidentAnalysis {
   reserveTemporaryBytes(bytes: number): (() => void) | undefined {
     const available = Math.min(
       4 * 1024 * 1024 - this.#temporaryBytes,
-      this.#budget - this.#bytes - this.#temporaryBytes,
+      this.#budget - this.#bytes - this.#temporaryBytes - this.#stagedBytes,
       availableEvidenceMemoryBytes(),
     );
     if (bytes > available) return undefined;
@@ -63,6 +64,24 @@ export class ResidentAnalysis {
       reservation.release();
     };
   }
+  reserveStaging(bytes: number): (() => void) | undefined {
+    const request = scopes.getStore();
+    if (
+      request?.cache !== this ||
+      request.revision !== this.#generation ||
+      bytes >
+        this.#budget - this.#temporaryBytes - this.#stagedBytes - this.#bytes
+    )
+      return undefined;
+    this.#stagedBytes += bytes;
+    let isReleased = false;
+    return () => {
+      if (isReleased) return;
+      isReleased = true;
+      this.#stagedBytes -= bytes;
+    };
+  }
+
   get<T>(key: string): T | undefined {
     const entry = this.#entries.get(key);
     if (!entry) {
@@ -90,7 +109,7 @@ export class ResidentAnalysis {
     this.#remove(key);
     const paths = new Set(files);
     const bytes = estimate + paths.size * 160 + key.length * 2 + 128;
-    const capacity = this.#budget - this.#temporaryBytes;
+    const capacity = this.#budget - this.#temporaryBytes - this.#stagedBytes;
     if (bytes > capacity) return;
     while (this.#bytes + bytes > capacity)
       this.#remove(this.#entries.keys().next().value!);
@@ -120,6 +139,7 @@ export class ResidentAnalysis {
     return {
       bytes: this.#bytes,
       temporaryBytes: this.#temporaryBytes,
+      stagedBytes: this.#stagedBytes,
       entries: this.#entries.size,
       hits: this.#hits,
       misses: this.#misses,
