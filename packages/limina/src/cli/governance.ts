@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { withRequestSignal } from '#utils/request-signal';
+import type { FlowRenderer } from '../flow/reporter/types';
 import {
   type CommandResult,
   type GovernanceCommand,
@@ -13,10 +14,12 @@ export function executeGovernance(
   config: ResolvedLiminaConfig,
   signal: AbortSignal,
   isStructured = false,
+  flowRenderer?: FlowRenderer,
 ): Promise<CommandResult> {
   const result: CommandResult = { passed: true, issueCount: 0, issues: [] };
+  const invocation = { config, result, structured: isStructured, flowRenderer };
   return withRequestSignal(signal, () =>
-    withInvocation({ config, result, structured: isStructured }, async () => {
+    withInvocation(invocation, async () => {
       signal.throwIfAborted();
       const actions =
         command.name === 'check'

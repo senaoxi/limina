@@ -11,7 +11,11 @@ import {
   readOwner,
   runtimeIdentity,
 } from './endpoint';
-import { installOutputChannels, withOutput } from './output';
+import {
+  createClientRenderer,
+  installOutputChannels,
+  withOutput,
+} from './output';
 import { messages, type Request, send } from './protocol';
 import { WorkspaceSession } from './session';
 
@@ -97,8 +101,12 @@ async function execute(
     !['check', 'graph', 'source', 'proof'].includes(command.name)
   )
     throw new Error('Invalid workspace command.');
+  const renderer =
+    request.interactive === true && !request.structured
+      ? createClientRenderer(socket, signal)
+      : undefined;
   const invoke = () =>
-    executeGovernance(command, config, signal, request.structured);
+    executeGovernance(command, config, signal, request.structured, renderer);
   const run = () =>
     config.cache === false || (command.name === 'check' && command.flags.force)
       ? invoke()
