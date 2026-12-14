@@ -53,6 +53,7 @@ import {
   type CacheDecisionReference,
   type CacheOrigin,
   keepCacheDecision,
+  profileSnapshot,
   recordCacheHit,
   recordCacheMiss,
 } from './profile-decisions';
@@ -161,13 +162,19 @@ export class NativeAnalysisCache {
         reuseAbsentListings: true,
       }).run(() => {
         observePreviousVueBytes(state, this.inputs, startup?.vueToolCandidates);
-        this.inputs.validatePrevious();
+        profileSnapshot('snapshot.observe-inputs', () =>
+          this.inputs.validatePrevious(),
+        );
       }),
     );
-    this.invalidation = new AnalysisInvalidation(
-      this.previous,
-      this.inputs,
-      startup?.importerVersions,
+    this.invalidation = profileSnapshot(
+      'snapshot.invalidation',
+      () =>
+        new AnalysisInvalidation(
+          this.previous,
+          this.inputs,
+          startup?.importerVersions,
+        ),
     );
     this.#resolutions = new ResolutionQueries({
       records: this.#records.borrowed.queries,

@@ -20,6 +20,7 @@ import {
   retainEvidenceReservation,
 } from './evidence-scope';
 import { PagedAnalysisRecords } from './paged-analysis-records';
+import { profileSnapshot } from './profile-decisions';
 import { readVerifiedRecords } from './resident-block';
 import {
   freezeStoredAnalysisRecords,
@@ -282,8 +283,10 @@ export function openStoredAnalysisSnapshot(
   let isOpen = false;
   try {
     if (
-      !withNativeFingerprintRecords(() =>
-        hasValidPages(blocks, pages, summaries, startup),
+      !profileSnapshot('snapshot.validate-pages', () =>
+        withNativeFingerprintRecords(() =>
+          hasValidPages(blocks, pages, summaries, startup),
+        ),
       )
     )
       return undefined;
