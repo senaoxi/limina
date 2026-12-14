@@ -299,6 +299,15 @@ export function parseStoredSnapshotRecords(
   return parsed;
 }
 
+// Only freshly parsed detached data enters a resident block. Include inputs,
+// configuration and framework groups that the ordinary pager owns locally.
+export function sealResidentRecords(
+  rows: SnapshotRecordGroups,
+): SnapshotRecordGroups {
+  freezeStoredBinding(rows);
+  return rows;
+}
+
 export function freezeStoredAnalysisRecords(
   parsed: SnapshotRecordGroups,
 ): void {

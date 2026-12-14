@@ -5,15 +5,80 @@ import {
   residentAnalysis,
 } from '#utils/resident-analysis';
 import { currentProfile } from '../../application/analysis/observability';
+import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { profileSnapshot } from './profile-decisions';
 import { inspectShardContainerHeader } from './shard-container';
-import { parseStoredSnapshotRecords } from './snapshot-schema';
+import {
+  parseStoredSnapshotRecords,
+  sealResidentRecords,
+} from './snapshot-schema';
 import {
   type AnalysisBlockReference,
   decodeCheckedBlock,
   type EncodedBlock,
   type SnapshotRecordGroups,
 } from './snapshot-shards';
+import { hasValidSnapshotRecords } from './snapshot-validation';
+
+// Only a self-contained proof belongs to a block. Joins through a ledger
+// or another scope are rechecked against that request's selected pages.
+const templates = new WeakMap<SnapshotRecordGroups, SnapshotRecordGroups>();
+const selfContained = new WeakSet<SnapshotRecordGroups>();
+
+export function hasValidLocalRecords(
+  rows: SnapshotRecordGroups,
+  isValid: () => boolean,
+): boolean {
+  const template = templates.get(rows);
+  if (!template) return isValid();
+  if (selfContained.has(template)) {
+    currentProfile()?.metric(
+      'snapshot.reused-structure',
+      ['invocation'],
+      'calls',
+      1,
+    );
+    return true;
+  }
+  if (!isValid()) return false;
+  selfContained.add(template);
+  return true;
+}
+
+// Only the root of a Native snapshot can receive an execution receipt or
+// evidence spool binding. Give the request its own root and share frozen data.
+function requestRecords(template: SnapshotRecordGroups): SnapshotRecordGroups {
+  const contexts = Object.fromEntries(
+    Object.entries(template.contexts).map(([id, record]) => {
+      const native = record.native;
+      if (!native) return [id, record];
+      const snapshot = freezeOwnedNativeData({ ...native.snapshot });
+      return [
+        id,
+        Object.freeze({
+          ...record,
+          native: Object.freeze({ ...native, snapshot }),
+        }),
+      ];
+    }),
+  );
+  const view = { ...template, contexts: Object.freeze(contexts) };
+  templates.set(view, template);
+  return view;
+}
+
+function prepareTemplate(copy: SnapshotRecordGroups): SnapshotRecordGroups {
+  const template = profileSnapshot('snapshot.stage-schema', () =>
+    sealResidentRecords(parseStoredSnapshotRecords(copy)),
+  );
+  if (
+    profileSnapshot('snapshot.stage-structure', () =>
+      hasValidSnapshotRecords(template, template),
+    )
+  )
+    selfContained.add(template);
+  return template;
+}
 
 function blockKey(block: AnalysisBlockReference): string {
   return JSON.stringify([
@@ -84,7 +149,7 @@ export class ResidentPublication {
       }
       this.#staged.push({
         key: blockKey(block.reference),
-        rows: copy,
+        rows: prepareTemplate(copy),
         size,
         release,
       });
@@ -122,9 +187,7 @@ function decodeRecords(block: AnalysisBlockReference, bytes: Buffer) {
   );
 }
 
-// Verify the physical digest before looking up a decoded block. Never expose a
-// resident copy to the pager: it can acquire invocation-owned spool references
-// through side tables even when the records themselves have been frozen.
+// Called only after verifying the requested physical block and its digest.
 export function readVerifiedRecords(
   block: AnalysisBlockReference,
   bytes: Buffer,
@@ -132,47 +195,31 @@ export function readVerifiedRecords(
   const resident = residentAnalysis();
   if (!resident) return decodeRecords(block, bytes);
   const key = blockKey(block);
-  const previous = resident.get<SnapshotRecordGroups>(key);
+  const previous = resident.borrow<SnapshotRecordGroups>(key);
   if (previous) {
-    const profile = currentProfile();
-    const began = profile && performance.now();
-    profile?.metric('daemon.restored-blocks', ['invocation'], 'calls', 1);
-    profile?.metric(
-      'snapshot.clone-raw-bytes',
+    currentProfile()?.metric(
+      'daemon.restored-blocks',
       ['invocation'],
-      'bytes',
-      inspectShardContainerHeader(bytes).rawByteLength,
+      'calls',
+      1,
     );
-    const copy = profileSnapshot('snapshot.clone', () =>
-      structuredClone(previous),
+    return profileSnapshot('daemon.memory-restore', () =>
+      requestRecords(previous),
     );
-    const restored = profileSnapshot('snapshot.schema', () =>
-      parseStoredSnapshotRecords(copy),
-    );
-    if (began !== undefined)
-      profile?.metric(
-        'daemon.memory-restore',
-        ['invocation'],
-        'us',
-        Math.round((performance.now() - began) * 1000),
-      );
-    return restored;
   }
   const rows = decodeRecords(block, bytes);
-  const size = blockSize(bytes);
-  if (size <= 128 * 1024 * 1024) {
-    try {
-      const copy = structuredClone(rows);
-      resident.retain(
-        key,
-        copy,
-        size,
-        Object.values(copy.inputs).map((input) => input.path),
-      );
-    } catch {
-      // Non-transferable or paged representations remain invocation-local.
-    }
-  }
   currentProfile()?.metric('daemon.decoded-blocks', ['invocation'], 'calls', 1);
-  return rows;
+  const size = blockSize(bytes);
+  const release = resident.reserveStaging(size);
+  if (!release) return rows;
+  release();
+  const sealed = sealResidentRecords(rows);
+  resident.retain(
+    key,
+    sealed,
+    size,
+    Object.values(rows.inputs).map((input) => input.path),
+  );
+  const template = resident.borrow<SnapshotRecordGroups>(key);
+  return template ? requestRecords(template) : rows;
 }

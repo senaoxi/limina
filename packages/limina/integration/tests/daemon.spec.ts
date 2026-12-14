@@ -114,6 +114,10 @@ it('checks every revision in one server, with fresh config and independent issue
   const profile = await readAnalysisProfile(file('.limina', 'profiles'));
   expect(profileMetric(profile, 'daemon.restored-blocks')).toBeGreaterThan(0);
   expect(profileMetric(profile, 'daemon.decoded-blocks')).toBe(0);
+  expect(profileMetric(profile, 'snapshot.schema')).toBe(0);
+  expect(profileMetric(profile, 'snapshot.reused-structure')).toBeGreaterThan(
+    0,
+  );
   expect(profileMetric(profile, 'daemon.connect')).toBeGreaterThan(0);
   await run('graph', 'check');
   expect(profile.metrics.map((metric) => metric.key)).toEqual(

@@ -21,7 +21,7 @@ import {
 } from './evidence-scope';
 import { PagedAnalysisRecords } from './paged-analysis-records';
 import { profileSnapshot } from './profile-decisions';
-import { readVerifiedRecords } from './resident-block';
+import { hasValidLocalRecords, readVerifiedRecords } from './resident-block';
 import {
   freezeStoredAnalysisRecords,
   markStoredSnapshot,
@@ -156,7 +156,9 @@ function hasValidPages(
     }
     startup?.collect(rows, mergedInputs);
 
-    let isValidated = hasValidSnapshotRecords(rows, rows);
+    let isValidated = hasValidLocalRecords(rows, () =>
+      hasValidSnapshotRecords(rows, rows),
+    );
     if (!isValidated) {
       let hasOutsideLookup = false;
       const available = lookup((group, id) => {
