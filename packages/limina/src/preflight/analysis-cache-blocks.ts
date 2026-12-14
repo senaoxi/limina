@@ -21,6 +21,7 @@ import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
 import { hasCode, readExactly } from '../core/analysis-cache/evidence-spool-io';
 import { analysisHash } from '../core/analysis-cache/identity';
+import type { ResidentPublication } from '../core/analysis-cache/resident-block';
 import type { SnapshotPublication } from '../core/analysis-cache/snapshot-records';
 import {
   ANALYSIS_STORAGE,
@@ -263,7 +264,10 @@ export class AnalysisCacheBlocks {
       block.bytes,
     );
   }
-  async write(snapshot: SnapshotPublication): Promise<{
+  async write(
+    snapshot: SnapshotPublication,
+    staged?: ResidentPublication,
+  ): Promise<{
     index: AnalysisSnapshotIndex;
     writtenBytes: number;
     writtenPaths: readonly string[];
@@ -284,7 +288,9 @@ export class AnalysisCacheBlocks {
           }
         : undefined;
     try {
-      const blocks = captureProjectBlocks(snapshot, ({ reference, bytes }) => {
+      const blocks = captureProjectBlocks(snapshot, (block, rows) => {
+        const { reference, bytes } = block;
+        if (rows) staged?.capture(block, rows);
         if (proposal !== undefined) {
           proposal.storage.blocks.push({
             scope: reference.scope,

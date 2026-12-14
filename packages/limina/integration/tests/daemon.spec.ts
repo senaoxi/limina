@@ -110,11 +110,12 @@ it('checks every revision in one server, with fresh config and independent issue
   await run('check');
   const first = await status();
   expect(first).toMatchObject({ running: true, requests: 1 });
-  await run('graph', 'check');
   await run('check', '--profile');
   const profile = await readAnalysisProfile(file('.limina', 'profiles'));
   expect(profileMetric(profile, 'daemon.restored-blocks')).toBeGreaterThan(0);
+  expect(profileMetric(profile, 'daemon.decoded-blocks')).toBe(0);
   expect(profileMetric(profile, 'daemon.connect')).toBeGreaterThan(0);
+  await run('graph', 'check');
   expect(profile.metrics.map((metric) => metric.key)).toEqual(
     expect.arrayContaining([
       'daemon.memory-restore',
@@ -139,8 +140,8 @@ it('checks every revision in one server, with fresh config and independent issue
   expect(await status()).toMatchObject({ pid: first.pid, requests: 5 });
   expect(readFileSync(file('calls'), 'utf8').trim().split('\n')).toEqual([
     'check',
-    'graph',
     'check',
+    'graph',
     'check',
     'check',
   ]);

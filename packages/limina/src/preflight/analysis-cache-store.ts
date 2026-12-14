@@ -15,6 +15,7 @@ import { analysisHash } from '../core/analysis-cache/identity';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import type { CacheOrigin } from '../core/analysis-cache/profile-decisions';
 import { analysisRecordEntries } from '../core/analysis-cache/record-iteration';
+import { stageResidentPublication } from '../core/analysis-cache/resident-block';
 import {
   invocationSnapshot,
   snapshotPublication,
@@ -145,8 +146,9 @@ export class AnalysisCacheStore {
     let bookkeeping: string | undefined;
     let writtenPaths: readonly string[] = [];
     this.lastWriteFailed = false;
+    const staged = stageResidentPublication();
     try {
-      const written = await this.#blocks.write(snapshot);
+      const written = await this.#blocks.write(snapshot, staged);
       const { index, writtenBytes } = written;
       writtenPaths = written.writtenPaths;
       try {
@@ -203,6 +205,7 @@ export class AnalysisCacheStore {
         revision: physicalRevision(this.#publishedIndex)!,
       };
       this.#storedRevision = snapshot.header.revision;
+      staged?.commit();
       const gcReport = await this.#blocks.sweepUnreachable(
         index.storage.blocks,
       );
@@ -260,6 +263,8 @@ export class AnalysisCacheStore {
         kind: 'write-failure',
         count: 1,
       });
+    } finally {
+      staged?.close();
     }
   }
 
