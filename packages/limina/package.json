@@ -109,6 +109,7 @@
     "vue": "catalog:prod",
     "vue-tsc": "catalog:dev",
     "@typescript/native-preview": "catalog:dev",
+    "@xterm/headless": "catalog:dev",
     "jsdom": "catalog:test"
   },
   "peerDependencies": {

@@ -451,6 +451,8 @@ Checker `durationMs` 从主进程 request 计到等待清理完成，包括 supe
 
 命令帮助是已经完成的 CLI 结果。CAC 打印帮助后会清除 matched command，因此 CLI 在渲染帮助时记录匹配状态，再应用未知命令守卫。全局与嵌套帮助不加载配置、不创建治理产物；未知命令仍失败，包括同时请求帮助的情况。[CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)覆盖真实进程及这些副作用对照。
 
+[终端渲染器](../../../packages/limina/src/flow/terminal-renderer.ts)立即显示首帧，将后续待绘快照合并到一次延迟 16 ms 的绘制中。若 spinner 先推进一帧，就提前绘制最新快照。暂停时取消待绘任务，恢复和关闭时立即绘制各自的快照，防止延迟帧覆盖交互提示或摘要。inline 重绘也使用同一个[帧跟踪器](../../../packages/limina/src/flow/terminal-frame.ts)。它一次写入有变化的行，替换后清除残留内容，列宽改变时重新测量上一帧。写满最后一列后，直到下个可打印字符到来才会折行。此处多算一行可能擦掉 Flow 上方的 shell 输出。[屏幕测试](../../../packages/limina/src/__tests__/flow-terminal.spec.ts)回放光标移动、窗口缩放和残留内容清理。
+
 inline 终端写入跟踪转发 chunk 时保留原 Writable 接收者，结束后恢复同一个原始方法。stdout 和 stderr 共用一个流时只包装一次。Buffer/string 编码、callback 和回压仍由流本身负责。[真实 Writable 测试](../../../packages/limina/src/__tests__/terminal-frame.spec.ts)覆盖两种 write 重载及完整 inline reporter。正常的子进程 renderer 与仅状态 reporter 是不同路径；该修复保护子进程 renderer 不可用时的 inline fallback。
 
 Finding producer 保留 typed semantic facts，issue projector 按域组成稳定 identity、去重与排序；同一位置的不同 semantic finding 不能因展示字段相同而吞掉。[check-reporting](../../../packages/limina/src/check-reporting) 定义 canonical issue inventory；terminal presentation 不决定事实 identity。

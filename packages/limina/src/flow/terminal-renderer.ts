@@ -16,6 +16,8 @@ import {
   TerminalFrameTracker,
 } from './terminal-frame';
 
+const SNAPSHOT_INTERVAL_MS = 16;
+
 function readPositiveInteger(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const parsed = parseIntegerPrefix(value);
@@ -28,6 +30,7 @@ export class FlowTerminalRenderer {
   #snapshot: FlowRenderSnapshot = { entries: [], treeRoots: [] };
   #spinnerFrameIndex = 0;
   #timer?: NodeJS.Timeout;
+  #pendingRender?: NodeJS.Timeout;
   #isSuspended = false;
 
   constructor(reservedTopRows = 0) {
@@ -61,19 +64,33 @@ export class FlowTerminalRenderer {
     this.#frame.reset();
   }
 
+  #cancelRender(): void {
+    clearTimeout(this.#pendingRender);
+    this.#pendingRender = undefined;
+  }
+
   #render(): void {
+    this.#cancelRender();
     if (this.#isSuspended) return;
-    this.#clear();
+    const rows = this.#rows();
     const lines = renderSnapshotLinesForTerminal(
       this.#snapshot,
       this.#spinnerFrameIndex,
-      { columns: this.#columns(), rows: this.#rows() },
+      { columns: this.#columns(), rows },
     );
-    for (const line of lines) {
-      const text = `${line}\n`;
-      this.#frame.record(text);
-      process.stdout.write(text);
+    this.#frame.redraw(lines, (text) => process.stdout.write(text), rows);
+  }
+
+  #scheduleRender(): void {
+    if (this.#isSuspended || this.#pendingRender !== undefined) return;
+    if (this.#frame.lineCount === 0) {
+      this.#render();
+      return;
     }
+    this.#pendingRender = setTimeout(
+      () => this.#render(),
+      SNAPSHOT_INTERVAL_MS,
+    );
   }
 
   #stopSpinner(): void {
@@ -119,13 +136,15 @@ export class FlowTerminalRenderer {
         if (message.type !== 'snapshot') this.#isSuspended = false;
         if (message.type === 'close') this.#stopSpinner();
         else this.#syncSpinner();
-        this.#render();
+        if (message.type === 'snapshot') this.#scheduleRender();
+        else this.#render();
       }
     }
   }
 
   suspend(): void {
     this.#isSuspended = true;
+    this.#cancelRender();
     this.#stopSpinner();
     this.#clear();
   }

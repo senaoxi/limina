@@ -145,15 +145,18 @@ function emitInteractive(options: {
       state: options.state,
     });
   }
-  writeRenderedLine(
-    options.state,
-    formatInteractiveLine(
-      options.input.status,
-      options.message,
-      options.depth,
-      options.state.spinnerFrameIndex,
-    ),
-  );
+  if (options.input.meta?.redrawHistory || options.state.statusOnly) {
+    redrawInteractiveHistory(options.state);
+  } else
+    writeRenderedLine(
+      options.state,
+      formatInteractiveLine(
+        options.input.status,
+        options.message,
+        options.depth,
+        options.state.spinnerFrameIndex,
+      ),
+    );
   syncSpinnerTimer(options.state);
   return reference;
 }
@@ -186,22 +189,19 @@ export function emitFlow(
   return undefined;
 }
 
-function redrawFrameLines(state: FlowReporterState): void {
+export function redrawInteractiveHistory(state: FlowReporterState): void {
+  if (isSendProcessSnapshot(state)) return;
+  const dimensions = getTerminalDimensions(state);
   const lines = renderSnapshotLinesForTerminal(
     createRenderSnapshot(state),
     state.spinnerFrameIndex,
-    getTerminalDimensions(state),
+    dimensions,
   );
-  for (const line of lines) writeRenderedLine(state, line);
-}
-
-export function redrawInteractiveHistory(state: FlowReporterState): void {
-  if (isSendProcessSnapshot(state)) return;
-  if (state.terminalFrame.lineCount > 0) {
-    writeControl(state, `\r\u{1B}[${state.terminalFrame.lineCount}A\u{1B}[J`);
-  }
-  state.terminalFrame.reset();
-  redrawFrameLines(state);
+  state.terminalFrame.redraw(
+    lines,
+    (text) => state.output.write(text),
+    dimensions.rows,
+  );
 }
 
 function replaceHistoryEntry(options: {
@@ -238,8 +238,7 @@ export function replaceInteractiveHistoryLine(options: {
     reference: options.reference,
     state: options.state,
   });
-  if (isSendProcessSnapshot(options.state)) return;
-  syncSpinnerTimer(options.state);
+  if (!options.state.processRenderer?.active) syncSpinnerTimer(options.state);
 }
 
 export function stopSpinner(state: FlowReporterState): void {
