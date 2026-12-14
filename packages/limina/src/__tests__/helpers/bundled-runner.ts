@@ -42,8 +42,9 @@ function createRunnerDirectory(prefix: string): {
   let isCleaned = false;
   const cleanup = (): void => {
     if (isCleaned) return;
-    isCleaned = true;
     rmSync(directory, { recursive: true, force: true });
+    isCleaned = true;
+    process.off('exit', cleanup);
   };
   process.once('exit', cleanup);
   return { dir: directory, cleanup };

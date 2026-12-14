@@ -21,8 +21,9 @@ export interface FaultInjectionRuntimeEntry {
 const launcherState: { promise?: Promise<BundledTestRunner> } = {};
 
 async function buildBundledFaultLauncher(): Promise<BundledTestRunner> {
+  let bundled: BundledTestRunner | undefined;
   try {
-    const bundled = await bundleLiminaTestEntries({
+    bundled = await bundleLiminaTestEntries({
       entries: {
         'checker-host-process': fileURLToPath(
           new URL('../../src/typecheck/host-process.ts', import.meta.url),
@@ -43,6 +44,7 @@ async function buildBundledFaultLauncher(): Promise<BundledTestRunner> {
     return bundled;
   } catch (error) {
     launcherState.promise = undefined;
+    bundled?.cleanup();
     throw error;
   }
 }
@@ -54,13 +56,16 @@ async function ensureBundledFaultLauncher(): Promise<BundledTestRunner> {
 
 export async function cleanupFaultInjectionRuntimeEntry(): Promise<void> {
   const pending = launcherState.promise;
-  launcherState.promise = undefined;
   if (pending === undefined) return;
+  let bundled: BundledTestRunner;
   try {
-    (await pending).cleanup();
+    bundled = await pending;
   } catch {
-    // Ignore build errors during teardown.
+    // The caller already receives the build failure.
+    return;
   }
+  bundled.cleanup();
+  if (launcherState.promise === pending) launcherState.promise = undefined;
 }
 
 export async function createFaultInjectionRuntimeEntry(): Promise<FaultInjectionRuntimeEntry> {
