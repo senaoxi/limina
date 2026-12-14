@@ -136,3 +136,29 @@ it('preserves resident entries and falls back to disk when either memory budget 
     spool.dispose();
   }
 });
+
+it('keeps evicted rows charged through the last reader and drops abandoned staging', async () => {
+  const cache = new ResidentAnalysis(() => {});
+  const barrier = Promise.withResolvers<void>();
+  cache.run(() => cache.retain('facts', 'old', 1024, ['input']));
+  const pending = cache.run(async () => {
+    expect(cache.borrow('facts')).toBe('old');
+    expect(cache.borrow('facts')).toBe('old');
+    await barrier.promise;
+  });
+  const bytes = cache.status().bytes;
+  cache.invalidate('input');
+  expect(cache.status()).toMatchObject({ entries: 0, bytes });
+  cache.run(() => {
+    expect(cache.borrow('facts')).toBeUndefined();
+    expect(cache.reserveStaging(128 * 1024 * 1024)).toBeUndefined();
+    const release = cache.reserveStaging(1024)!;
+    cache.clear();
+    expect(cache.status().stagedBytes).toBe(1024);
+    release();
+    release();
+  });
+  barrier.resolve();
+  await pending;
+  expect(cache.status()).toMatchObject({ bytes: 0, stagedBytes: 0 });
+});

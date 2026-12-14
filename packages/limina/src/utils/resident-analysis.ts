@@ -10,13 +10,27 @@ interface Entry {
   value: unknown;
   bytes: number;
   paths: Set<string>;
+  borrowers: number;
 }
 const scopes = new AsyncLocalStorage<{
   cache: ResidentAnalysis;
   revision: number;
+  borrowed: Map<Entry, string>;
+  closed: boolean;
 }>();
 export function residentAnalysis(): ResidentAnalysis | undefined {
   return scopes.getStore()?.cache;
+}
+
+async function withBorrowedRows<T>(
+  result: Promise<T>,
+  release: () => void,
+): Promise<T> {
+  try {
+    return await result;
+  } finally {
+    release();
+  }
 }
 
 export class ResidentAnalysis {
@@ -38,7 +52,7 @@ export class ResidentAnalysis {
     const entry = this.#entries.get(key);
     if (!entry) return;
     this.#entries.delete(key);
-    this.#bytes -= entry.bytes;
+    if (!entry.borrowers) this.#bytes -= entry.bytes;
     for (const file of entry.paths) {
       const records = this.#byPath.get(file)!;
       records.delete(key);
@@ -46,7 +60,32 @@ export class ResidentAnalysis {
     }
   }
   run<T>(operation: () => T): T {
-    return scopes.run({ cache: this, revision: this.#generation }, operation);
+    const borrowed = new Map<Entry, string>();
+    const request = {
+      cache: this,
+      revision: this.#generation,
+      borrowed,
+      closed: false,
+    };
+    const release = () => {
+      request.closed = true;
+      for (const [entry, key] of borrowed) {
+        entry.borrowers--;
+        if (!entry.borrowers && this.#entries.get(key) !== entry)
+          this.#bytes -= entry.bytes;
+      }
+      borrowed.clear();
+    };
+    try {
+      const result = scopes.run(request, operation);
+      if (result instanceof Promise)
+        return withBorrowedRows(result, release) as T;
+      release();
+      return result;
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
   // Lend unused capacity to the active spool without retaining its contents.
   // An outstanding borrower still owns its bytes after a generation change.
@@ -68,6 +107,7 @@ export class ResidentAnalysis {
     const request = scopes.getStore();
     if (
       request?.cache !== this ||
+      request.closed ||
       request.revision !== this.#generation ||
       bytes >
         this.#budget - this.#temporaryBytes - this.#stagedBytes - this.#bytes
@@ -93,6 +133,20 @@ export class ResidentAnalysis {
     this.#entries.set(key, entry);
     return entry.value as T;
   }
+  // Shared immutable rows stay charged even when a concurrent invalidation
+  // unlinks the entry before the consuming request has disposed its pager.
+  borrow<T>(key: string): T | undefined {
+    const request = scopes.getStore();
+    if (request?.cache !== this || request.closed) return undefined;
+    const value = this.get<T>(key);
+    const entry = this.#entries.get(key);
+    if (entry && !request.borrowed.has(entry)) {
+      request.borrowed.set(entry, key);
+      entry.borrowers++;
+    }
+    return value;
+  }
+
   retain(
     key: string,
     value: unknown,
@@ -102,6 +156,7 @@ export class ResidentAnalysis {
     const request = scopes.getStore();
     if (
       request?.cache !== this ||
+      request.closed ||
       request.revision !== this.#generation ||
       estimate > this.#budget
     )
@@ -111,9 +166,12 @@ export class ResidentAnalysis {
     const bytes = estimate + paths.size * 160 + key.length * 2 + 128;
     const capacity = this.#budget - this.#temporaryBytes - this.#stagedBytes;
     if (bytes > capacity) return;
-    while (this.#bytes + bytes > capacity)
-      this.#remove(this.#entries.keys().next().value!);
-    this.#entries.set(key, { value, bytes, paths });
+    while (this.#bytes + bytes > capacity) {
+      const oldest = this.#entries.keys().next();
+      if (oldest.done) return;
+      this.#remove(oldest.value);
+    }
+    this.#entries.set(key, { value, bytes, paths, borrowers: 0 });
     this.#bytes += bytes;
     for (const file of paths) {
       const records = this.#byPath.get(file) ?? new Set();
@@ -130,9 +188,7 @@ export class ResidentAnalysis {
     for (const key of keys) this.#remove(key);
   }
   clear(): void {
-    this.#entries.clear();
-    this.#byPath.clear();
-    this.#bytes = 0;
+    for (const key of this.#entries.keys()) this.#remove(key);
     this.#generation++;
   }
   status(): Record<string, number> {
