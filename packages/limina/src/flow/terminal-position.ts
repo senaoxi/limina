@@ -7,6 +7,7 @@ const graphemeSegmenter = new Intl.Segmenter(undefined, {
 });
 
 export interface TerminalPosition {
+  // A full row keeps column === columns until the next printable character.
   column: number;
   rowsAdvanced: number;
 }
@@ -27,10 +28,13 @@ function advanceColumns(
 
   position.column += width;
 
-  while (position.column >= columns) {
-    position.rowsAdvanced += 1;
-    position.column -= columns;
+  if (position.column <= columns) {
+    return;
   }
+
+  const wraps = Math.ceil(position.column / columns) - 1;
+  position.rowsAdvanced += wraps;
+  position.column -= wraps * columns;
 }
 
 export function stripTerminalControlSequences(text: string): string {
@@ -43,10 +47,8 @@ export function advanceTerminalPosition(
   initialColumn = 0,
 ): TerminalPosition {
   const normalizedColumns = Math.max(1, columns);
-  const position: TerminalPosition = {
-    column: Math.max(0, initialColumn) % normalizedColumns,
-    rowsAdvanced: Math.floor(Math.max(0, initialColumn) / normalizedColumns),
-  };
+  const position: TerminalPosition = { column: 0, rowsAdvanced: 0 };
+  advanceColumns(position, initialColumn, normalizedColumns);
   const visibleText = stripTerminalControlSequences(text);
 
   for (const { segment } of graphemeSegmenter.segment(visibleText)) {

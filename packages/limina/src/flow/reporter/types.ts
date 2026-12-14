@@ -135,6 +135,7 @@ export interface FlowReporterState {
 }
 
 export interface FlowEmitMeta {
+  redrawHistory?: boolean;
   persistInteractive?: boolean;
   transientTaskId?: number;
 }
