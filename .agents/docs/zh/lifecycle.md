@@ -125,11 +125,13 @@ Vue compiler request 回执属于单个语义 context/generation。面向 Progra
 
 ## 工作区 Daemon
 
-[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和协议定位本机私有端点。显式启用时可以启动缺失的服务。试用阶段，本地自动模式可以连接手动启动的服务，CI 默认独立运行。开放自动启动前要检查端到端配对耗时、尾延迟和 RSS 重启情况。复用分析引擎仍需承担所选 Checker 的成本。[CLI 集成测试](../../../packages/limina/integration/tests/daemon.spec.ts) 区分发送执行指令前后的断线。只有发送前允许回退独立执行。请求标识用于关联响应，不能据此重放有副作用的请求。
+[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和协议定位本机私有端点。[路由策略](../../../packages/limina/src/cli/daemon-policy.ts) 允许第一条符合条件的本地命令自动启动缺失的服务。CI 和 CODEX_CI 默认独立运行。加载器兼容时，显式设置 true 或 false 优先于环境默认值。[CLI 入口](../../../packages/limina/src/cli.ts) 应避免提前加载终端渲染器。服务端加载命令，客户端转发输出。如果每个客户端都加载同一套渲染器，热图命令也要承担这笔开销。用同一构建和等价磁盘缓存进行[命令配对计时](../../../packages/limina/bench/daemon.ts)，覆盖进程启动、IPC 和客户端退出。复用分析引擎仍需承担所选 Checker 的成本。[CLI 集成测试](../../../packages/limina/integration/tests/daemon.spec.ts) 区分发送执行指令前后的断线。只有发送前允许回退独立执行。请求标识用于关联响应，不能据此重放有副作用的请求。
 
 [服务端](../../../packages/limina/src/daemon/server.ts) 串行调度已接收的命令，保留任务内部并发。运行时不匹配或回收后 RSS 仍超过 512 MiB 时，服务结束已有请求并退出。空闲十分钟后自动退出。客户端只求值一次配置，MCP 每次调用使用独立 worker。[传输层](../../../packages/limina/src/config/transfer.ts) 保留输入绑定，序列化前后的有效数据版本必须一致。值不透明或传输有损时，命令留在原求值环境中执行。请求不得改写共享工作目录、环境变量和退出码。
 
 [会话](../../../packages/limina/src/daemon/session.ts) 拥有目录监听和预算估算为 128 MiB 的 LRU。事件使相关候选失效并推进代次。[请求内捕获的代次](../../../packages/limina/src/utils/resident-analysis.ts) 阻止迟到的异步操作写回已失效条目。文件事件不触发分析。即使事件丢失，也要按原合同检查当前字节、查找证据、成员关系和发布条件。配置解析、根文件、订阅、Preflight、执行权限与结果都属于当前请求。语义追踪受治理区域约束，域外输入只提供实际消费的证据。
+
+请求持有的小型[证据分片](../../../packages/limina/src/core/analysis-cache/evidence-spool.ts)可以合计借用最多 4 MiB 的会话空闲容量，减少只读命令反复创建私有文件和加锁的开销。同一份字节同时计入证据内存预算，任一预算不足便沿用磁盘暂存。每个暂存区独立持有副本、校验摘要，并向读取者返回副本。即使代次失效，也要等暂存区关闭且[最后一个借用者归还](../../../packages/limina/src/__tests__/resident-analysis.spec.ts)后才释放额度。会话只记录用量，不保留分片。
 
 物理索引和本次需要的每个块仍须通过存储层检查。[独立保存的记录](../../../packages/limina/src/core/analysis-cache/resident-block.ts) 不得引用请求持有的分页文件。磁盘记录缺失时，只读分析可以贡献内存候选，无法提供物理版本、写租约或成功结果。强制冷分析仍要读取发布基线。[有限状态模型](../../../verification/formal/models/daemon/DaemonDispatch.model.json) 覆盖执行重放、代次与物理替换。监听期间没有事件不能证明输入仍然有效。
 

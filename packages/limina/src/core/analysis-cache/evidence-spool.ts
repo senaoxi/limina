@@ -2,6 +2,7 @@ import {
   EVIDENCE_DISK_BYTES,
   EvidenceBudgetError,
 } from '#utils/evidence-budget';
+import { residentAnalysis } from '#utils/resident-analysis';
 import { createHash, randomUUID } from 'node:crypto';
 import { fstatSync, lstatSync, writeFileSync } from 'node:fs';
 import path from 'pathe';
@@ -26,7 +27,7 @@ export interface EvidenceShard {
   borrow(): () => void;
 }
 
-interface StoredShard {
+interface FileShard {
   readonly archive: SpoolArchive;
   readonly file: string;
   readonly identity: string;
@@ -34,8 +35,54 @@ interface StoredShard {
   readonly byteLength: number;
 }
 
+interface BufferedShard {
+  readonly byteLength: number;
+  readonly digest: string;
+  readonly release: () => void;
+  bytes: Buffer | undefined;
+}
+
+type StoredShard = FileShard | BufferedShard;
+
 function digestBytes(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function accessFile(
+  { archive, file, identity, digest, byteLength }: FileShard,
+  shouldRead: boolean,
+): Buffer | undefined {
+  assertSpoolArchive(archive);
+  return withPrivateFile(file, (descriptor, stat) => {
+    if (physicalIdentity(stat) !== identity || stat.size !== BigInt(byteLength))
+      throw new Error('Private evidence shard identity or length changed.');
+    const value = shouldRead ? Buffer.allocUnsafe(byteLength) : undefined;
+    if (value) readExactly(descriptor, value);
+    const actual = value
+      ? digestBytes(value)
+      : hashFile(descriptor, byteLength);
+    if (
+      actual !== digest ||
+      fstatSync(descriptor, { bigint: true }).size !== stat.size
+    )
+      throw new Error('Private evidence shard digest changed.');
+    return value;
+  });
+}
+
+function bufferShard(bytes: Buffer, digest: string): BufferedShard | undefined {
+  const release = residentAnalysis()?.reserveTemporaryBytes(bytes.length);
+  if (!release) return undefined;
+  try {
+    // A pooled slice would pin an uncharged backing store. Keep the private
+    // copy unreachable by both the writer and every subsequent reader.
+    const owned = Buffer.allocUnsafeSlow(bytes.length);
+    bytes.copy(owned);
+    return { bytes: owned, digest, byteLength: owned.length, release };
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 export class EvidenceSpool {
@@ -45,54 +92,37 @@ export class EvidenceSpool {
   #borrowers = 0;
 
   #closeIfDrained(): void {
-    if (!this.#closed || this.#borrowers !== 0 || this.#archive === undefined)
-      return;
+    if (!this.#closed || this.#borrowers !== 0) return;
+    for (const shard of this.#stored.values()) {
+      if (!('bytes' in shard)) {
+        continue;
+      }
+
+      shard.bytes = undefined;
+      shard.release();
+    }
+    this.#stored.clear();
+    if (this.#archive === undefined) return;
     closeSpoolArchive(this.#archive);
     this.#archive = undefined;
   }
 
-  #issue({
-    archive,
-    file,
-    identity,
-    digest,
-    byteLength,
-  }: StoredShard): EvidenceShard {
+  #issue(shard: StoredShard): EvidenceShard {
     let borrowers = 0;
-    const verifyOrRead = <T>(
-      read: (descriptor: number) => { digest: string; value: T },
-    ): T => {
+    const access = (shouldRead: boolean) => {
       if (borrowers === 0 && this.#closed)
         throw new Error('Private evidence shard is closed.');
-      assertSpoolArchive(archive);
-      return withPrivateFile(file, (descriptor, stat) => {
-        if (
-          physicalIdentity(stat) !== identity ||
-          stat.size !== BigInt(byteLength)
-        )
-          throw new Error('Private evidence shard identity or length changed.');
-        const result = read(descriptor);
-        if (
-          result.digest !== digest ||
-          fstatSync(descriptor, { bigint: true }).size !== stat.size
-        )
-          throw new Error('Private evidence shard digest changed.');
-        return result.value;
-      });
+      if (!('bytes' in shard)) return accessFile(shard, shouldRead);
+      if (!shard.bytes || digestBytes(shard.bytes) !== shard.digest)
+        throw new Error('Private evidence shard digest changed.');
+      return shouldRead ? Buffer.from(shard.bytes) : undefined;
     };
     return Object.freeze({
-      byteLength,
-      read: () =>
-        verifyOrRead((descriptor) => {
-          const value = Buffer.allocUnsafe(byteLength);
-          readExactly(descriptor, value);
-          return { digest: digestBytes(value), value };
-        }),
-      verify: () =>
-        verifyOrRead((descriptor) => ({
-          digest: hashFile(descriptor, byteLength),
-          value: undefined,
-        })),
+      byteLength: shard.byteLength,
+      read: () => access(true)!,
+      verify: () => {
+        access(false);
+      },
       borrow: () => {
         if (this.#closed) throw new Error('Private evidence spool is closed.');
         borrowers += 1;
@@ -126,6 +156,11 @@ export class EvidenceSpool {
       shard.verify();
       return shard;
     }
+    const buffered = bufferShard(bytes, digest);
+    if (buffered) {
+      this.#stored.set(key, buffered);
+      return this.#issue(buffered);
+    }
     const archive = reserveSpoolBytes(this.#archive, byteLength);
     this.#archive = archive;
     assertSpoolArchive(archive);
@@ -141,7 +176,6 @@ export class EvidenceSpool {
 
   dispose(): void {
     this.#closed = true;
-    this.#stored.clear();
     this.#closeIfDrained();
   }
 }

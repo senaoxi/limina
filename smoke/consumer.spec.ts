@@ -23,6 +23,7 @@ async function assertDefaultCheckWorkflow(
     'node_modules/limina/bin/limina.js',
   );
   const cwd = path.join(fixture.fixtureDir, 'default-workflow');
+  const ci = { cwd, env: { CI: 'true', LIMINA_DAEMON: 'auto' } };
   await mkdir(path.join(cwd, 'src'), { recursive: true });
   await writeFile(
     path.join(cwd, 'package.json'),
@@ -56,7 +57,7 @@ async function assertDefaultCheckWorkflow(
           : { scope: { source: { include: ['src/**/*.ts'] } } },
       )};`,
     );
-    await runCommand(process.execPath, [binary, 'check'], { cwd });
+    await runCommand(process.execPath, [binary, 'check'], ci);
     const query = await runCommand(
       process.execPath,
       [binary, 'check', '--issues', '--format', 'json'],
@@ -85,8 +86,19 @@ async function assertDefaultCheckWorkflow(
   expect(missingPeer.stderr + missingPeer.stdout).toContain(
     '@modelcontextprotocol/server',
   );
-  const environment = { LIMINA_DAEMON: 'true', NODE_OPTIONS: '' };
+  const environment = {
+    CI: '0',
+    CODEX_CI: '0',
+    LIMINA_DAEMON: undefined,
+    NODE_OPTIONS: '',
+  };
   try {
+    const before = await runCommand(
+      process.execPath,
+      [binary, 'daemon', 'status', '--json'],
+      ci,
+    );
+    expect(JSON.parse(before.stdout)).toMatchObject({ running: false });
     await runCommand(process.execPath, [binary, 'graph', 'check'], {
       cwd,
       env: environment,
@@ -106,16 +118,15 @@ async function assertDefaultCheckWorkflow(
       env: environment,
     });
   }
-  for (const command of ['graph', 'source'])
-    await runCommand(process.execPath, [binary, command, 'check'], { cwd });
-  await runCommand(process.execPath, [binary, 'proof', 'check'], { cwd });
+  for (const command of ['graph', 'source', 'proof'])
+    await runCommand(process.execPath, [binary, command, 'check'], ci);
   await writeFile(
     path.join(cwd, 'uncovered.ts'),
     'export const uncovered = 1;\n',
   );
   await writeFile(config, 'export default {};');
   const empty = await runCommand(process.execPath, [binary, 'check'], {
-    cwd,
+    ...ci,
     reject: false,
   });
   expect(empty.exitCode, empty.stdout + empty.stderr).toBe(1);

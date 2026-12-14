@@ -1,4 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  availableEvidenceMemoryBytes,
+  reserveEvidenceBytes,
+} from './evidence-budget';
 
 // Only detached, immutable data belongs here. The caller must always supply
 // the version obtained by observing the current input, even after a quiet watch.
@@ -22,6 +26,7 @@ export class ResidentAnalysis {
   readonly #observe: (file: string) => void;
   #generation = 0;
   #bytes = 0;
+  #temporaryBytes = 0;
   #hits = 0;
   #misses = 0;
   #invalidations = 0;
@@ -41,6 +46,22 @@ export class ResidentAnalysis {
   }
   run<T>(operation: () => T): T {
     return scopes.run({ cache: this, revision: this.#generation }, operation);
+  }
+  // Lend unused capacity to the active spool without retaining its contents.
+  // An outstanding borrower still owns its bytes after a generation change.
+  reserveTemporaryBytes(bytes: number): (() => void) | undefined {
+    const available = Math.min(
+      4 * 1024 * 1024 - this.#temporaryBytes,
+      this.#budget - this.#bytes - this.#temporaryBytes,
+      availableEvidenceMemoryBytes(),
+    );
+    if (bytes > available) return undefined;
+    const reservation = reserveEvidenceBytes('buffer', bytes);
+    this.#temporaryBytes += bytes;
+    return () => {
+      this.#temporaryBytes -= bytes;
+      reservation.release();
+    };
   }
   get<T>(key: string): T | undefined {
     const entry = this.#entries.get(key);
@@ -69,8 +90,9 @@ export class ResidentAnalysis {
     this.#remove(key);
     const paths = new Set(files);
     const bytes = estimate + paths.size * 160 + key.length * 2 + 128;
-    if (bytes > this.#budget) return;
-    while (this.#bytes + bytes > this.#budget)
+    const capacity = this.#budget - this.#temporaryBytes;
+    if (bytes > capacity) return;
+    while (this.#bytes + bytes > capacity)
       this.#remove(this.#entries.keys().next().value!);
     this.#entries.set(key, { value, bytes, paths });
     this.#bytes += bytes;
@@ -97,6 +119,7 @@ export class ResidentAnalysis {
   status(): Record<string, number> {
     return {
       bytes: this.#bytes,
+      temporaryBytes: this.#temporaryBytes,
       entries: this.#entries.size,
       hits: this.#hits,
       misses: this.#misses,
