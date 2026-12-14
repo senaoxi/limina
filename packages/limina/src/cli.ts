@@ -16,10 +16,9 @@ import {
   finishCliProfiling,
   getCliProfileOptionsError,
 } from './cli/profiling';
-import { clearCliScreen, CliLogger, formatErrorMessage } from './logger';
+import { clearCliScreen } from './terminal-screen';
 
 export { createLiminaCli } from './cli/factory';
-export { runCheckWithCliFlowCleanup } from './cli/flow';
 
 function assertMatchedCommand(cli: ReturnType<typeof createLiminaCli>): void {
   const commandName = cli.args[0];
@@ -112,6 +111,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     await executeCli(argv, profiling);
   } catch (error) {
     failure = error;
+    const { CliLogger, formatErrorMessage } = await import('./logger');
     CliLogger.error(`limina failed: ${formatErrorMessage(error)}`);
     process.exitCode = 1;
   } finally {

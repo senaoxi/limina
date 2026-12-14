@@ -184,12 +184,7 @@ export async function dispatch(options: {
   if (!data || data.length > 32 * 1024 * 1024) return local();
   let connection;
   try {
-    const location = endpoint(config.rootDir);
-    // During the opt-in rollout, local auto mode may attach to a manually
-    // started service. Starting one implicitly still requires explicit opt-in.
-    if (process.env.LIMINA_DAEMON !== 'true' && !liveOwner(location))
-      return local();
-    connection = await ready(location);
+    connection = await ready(endpoint(config.rootDir));
   } catch {
     // Before execute, this request cannot have acquired mutation authority.
     return local();

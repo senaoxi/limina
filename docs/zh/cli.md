@@ -52,10 +52,9 @@ limina [--config <path>] [--config-loader <loader>] [--mode <mode>] <command>
 
 ## 复用工作区 Daemon
 
-连续检查同一个项目时，可以在项目目录中启动常驻服务。空闲十分钟后，服务会自动退出。第一次请求仍要加载分析引擎。
+第一条符合条件的本地命令会自动启动工作区 Daemon 并加载分析引擎。后续命令复用同一服务，非交互终端也适用。服务空闲十分钟后自动退出。
 
 ```sh
-pnpm exec limina daemon start
 pnpm exec limina check
 pnpm exec limina graph check
 pnpm exec limina daemon status
@@ -63,7 +62,9 @@ pnpm exec limina daemon status --json
 pnpm exec limina daemon stop
 ```
 
-当前版本需要主动启用。本地命令默认连接已启动的服务。设置 `LIMINA_DAEMON=true` 后，第一条符合条件的命令就会启动服务，CI 中也适用。设置 `LIMINA_DAEMON=false` 可独立执行。`CI` 或 `CODEX_CI` 开启时默认独立执行。非交互终端也能使用服务。状态信息包括工作区真实路径、进程号、版本、内存、队列、监听健康度和缓存统计。命中缓存条目后仍要校验输入。
+当 `LIMINA_DAEMON` 未设置或设为 `auto` 时，如果 `CI` 或 `CODEX_CI` 为 `true` 或 `1`，命令会独立执行。设置 `LIMINA_DAEMON=true` 可在 CI 中启用服务。设置 `LIMINA_DAEMON=false` 后，即使服务已运行，命令也会独立执行。
+
+可以用 `limina daemon start` 手动启动服务。停止服务不会更改启动策略，下一条符合条件的本地命令仍可自动启动新进程。状态信息包括工作区真实路径、进程号、版本、内存、队列、监听健康度和缓存统计。命中缓存条目后仍要校验输入。
 
 服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check` 和 `proof check`。每次完整检查都会重新求值配置，运行选定的 Checker，并发布本次结果。`check --issues` 直接读取已有记录。命名流水线和其他命令独立执行。
 
@@ -86,8 +87,7 @@ pnpm add -D @modelcontextprotocol/server@^2.5.0
   "mcpServers": {
     "limina": {
       "command": "pnpm",
-      "args": ["exec", "limina", "mcp"],
-      "env": { "LIMINA_DAEMON": "true" }
+      "args": ["exec", "limina", "mcp"]
     }
   }
 }

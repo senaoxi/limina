@@ -52,10 +52,9 @@ The config file can export an object, a `Promise`, or a function that receives `
 
 ## Reuse a workspace daemon
 
-For a series of local checks, start a service in the project directory. It exits after ten idle minutes. The first request still pays the cost of loading the analysis engine.
+The first eligible local command starts a daemon for the workspace and loads the analysis engine. Subsequent commands reuse the service, even without an interactive terminal. It exits after ten idle minutes.
 
 ```sh
-pnpm exec limina daemon start
 pnpm exec limina check
 pnpm exec limina graph check
 pnpm exec limina daemon status
@@ -63,7 +62,9 @@ pnpm exec limina daemon status --json
 pnpm exec limina daemon stop
 ```
 
-During the opt-in rollout, local commands attach to an existing service by default. Set `LIMINA_DAEMON=true` to start it on the first eligible command, including in CI. Set `LIMINA_DAEMON=false` to run independently. CI and CODEX_CI environments default to independent runs. A terminal is optional. Status reports the physical root, process ID, version, memory, queue, watcher health and cache counters. An entry hit still requires input validation.
+With `LIMINA_DAEMON` unset or set to `auto`, commands run independently when `CI` or `CODEX_CI` is `true` or `1`. Set `LIMINA_DAEMON=true` to opt in even in CI. Set `LIMINA_DAEMON=false` to run independently even if a service is running.
+
+Use `limina daemon start` to start the service explicitly. Stopping it leaves the startup policy unchanged. The next eligible local command can start a new process. Status reports the physical root, process ID, version, memory, queue, watcher health and cache counters. An entry hit still requires input validation.
 
 The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check` and `proof check`. Each full check evaluates the configuration again, runs the selected Checker and publishes its own result. `check --issues` reads existing records directly. Named pipelines and other commands run independently.
 
@@ -86,8 +87,7 @@ pnpm add -D @modelcontextprotocol/server@^2.5.0
   "mcpServers": {
     "limina": {
       "command": "pnpm",
-      "args": ["exec", "limina", "mcp"],
-      "env": { "LIMINA_DAEMON": "true" }
+      "args": ["exec", "limina", "mcp"]
     }
   }
 }

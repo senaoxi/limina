@@ -61,8 +61,9 @@
   "counterexamples": "Replay after Begin duplicates execution. Ignoring invalidation retains obsolete facts. Ignoring a physical change supersedes a concurrent publication.",
   "empiricalVerification": "Run the daemon integration suite against the built CLI, the resident analysis unit tests, and the independent-writer controls in analysis-cache-lifecycle.spec.ts.",
   "driftReview": {
-    "baseline": "ca3b0cfae59af5c5f2716047e302f761949f27ab",
-    "sourceHash": "f40751d16690e681628ee2863110f5c657b5ec3a6e7a76f9e9ca9b035e1b3642",
+    "baseline": "6b90a52699f9c47e3f3f4365832fcbbb994b4164",
+    "committedSourceHash": "f40751d16690e681628ee2863110f5c657b5ec3a6e7a76f9e9ca9b035e1b3642",
+    "sourceHash": "62f84f55b7d9bb38d261b495762c35ab48e30524289f91e6d303b7dabd6ed009",
     "modelHash": "9a968861ee051233f5ec28168bb169a124c5ad00030180f42d79400794466f8c"
   }
 }

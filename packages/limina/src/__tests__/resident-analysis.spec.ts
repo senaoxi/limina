@@ -1,4 +1,9 @@
 import { expect, it } from 'vitest';
+import { EvidenceSpool } from '../core/analysis-cache/evidence-spool';
+import {
+  availableEvidenceMemoryBytes,
+  reserveEvidenceBytes,
+} from '../utils/evidence-budget';
 import { ResidentAnalysis, residentAnalysis } from '../utils/resident-analysis';
 
 it('prevents work started before invalidation from reinserting stale evidence', () => {
@@ -51,4 +56,83 @@ it('keeps late continuations bound to their original generation', async () => {
   barrier.resolve();
   await pending;
   expect(cache.get('candidate')).toBe('fresh');
+});
+
+it('isolates temporary evidence and accounts for it until the last borrower releases it', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const memory = availableEvidenceMemoryBytes();
+  const spool = new EvidenceSpool();
+  const input = Buffer.from('evidence');
+  const [held, other] = cache.run(
+    () => [spool.write(input), spool.write(input)] as const,
+  );
+  const release = held.borrow();
+  try {
+    input.fill(0);
+    held.read().fill(1);
+    expect(other.read().toString()).toBe('evidence');
+    expect(availableEvidenceMemoryBytes()).toBe(memory - input.length);
+    cache.clear();
+    spool.dispose();
+    expect(held.read().toString()).toBe('evidence');
+    expect(() => other.read()).toThrow(/closed/u);
+    expect(() => held.borrow()).toThrow(/closed/u);
+    expect(cache.status().temporaryBytes).toBe(input.length);
+  } finally {
+    release();
+    release();
+    spool.dispose();
+  }
+  expect(() => held.verify()).toThrow(/closed/u);
+  expect(availableEvidenceMemoryBytes()).toBe(memory);
+  expect(cache.status().temporaryBytes).toBe(0);
+});
+
+it('spills excess evidence to disk when a different spool uses the temporary allowance', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const first = new EvidenceSpool();
+  const second = new EvidenceSpool();
+  const full = Buffer.alloc(4 * 1024 * 1024, 42);
+  try {
+    cache.run(() => {
+      const original = first.write(full);
+      const overflow = second.write(Buffer.from('spill'));
+      expect(cache.status().temporaryBytes).toBe(full.length);
+      original.verify();
+      first.dispose();
+      expect(cache.status().temporaryBytes).toBe(0);
+      expect(overflow.read().toString()).toBe('spill');
+    });
+  } finally {
+    second.dispose();
+    first.dispose();
+  }
+});
+
+it('preserves resident entries and falls back to disk when either memory budget is full', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const spool = new EvidenceSpool();
+  try {
+    cache.run(() => {
+      cache.retain('existing', 1, 128 * 1024 * 1024 - 1024, []);
+      const large = spool.write(Buffer.alloc(1024, 42));
+      expect(cache.get('existing')).toBe(1);
+      expect(cache.status().temporaryBytes).toBe(0);
+      cache.clear();
+      const reservation = reserveEvidenceBytes(
+        'buffer',
+        availableEvidenceMemoryBytes(),
+      );
+      try {
+        const small = spool.write(Buffer.from('small'));
+        expect(cache.status().temporaryBytes).toBe(0);
+        expect(small.read().toString()).toBe('small');
+      } finally {
+        reservation.release();
+      }
+      large.verify();
+    });
+  } finally {
+    spool.dispose();
+  }
 });

@@ -1,3 +1,4 @@
+import { compareCodeUnits } from '#utils/collections';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   lstatSync,
@@ -46,7 +47,7 @@ export function runtimeIdentity(root: string): string {
   const manifest = local.resolve('limina/package.json');
   const project = createRequire(path.join(root, 'package.json'));
   const environment = Object.keys(process.env)
-    .sort((a, b) => a.localeCompare(b))
+    .sort(compareCodeUnits)
     .filter((key) => key !== 'LIMINA_DAEMON')
     .map((key) => [key, process.env[key]]);
   const entry = daemonEntry()?.args.at(-1);

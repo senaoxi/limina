@@ -294,13 +294,13 @@ it('starts a compatible runtime on the first request after the environment chang
   expect(second.pid).not.toBe(first.pid);
 });
 
-it('attaches locally to a manually started server and honors opt-out and CI', async () => {
+it('starts on the first local command and respects CI and explicit opt-out', async () => {
   const { root, status } = fixture();
   const local = {
     CI: '0',
     CODEX_CI: '0',
     NODE_OPTIONS: '',
-    LIMINA_DAEMON: 'auto',
+    LIMINA_DAEMON: undefined,
   };
   const processCommand = async (
     arguments_: string[],
@@ -316,13 +316,19 @@ it('attaches locally to a manually started server and honors opt-out and CI', as
   };
   await processCommand(['graph', 'check'], { ...local, CI: 'true' });
   expect(await status()).toMatchObject({ running: false });
-  await processCommand(['daemon', 'start'], local);
+  await processCommand(['graph', 'export'], { ...local, CODEX_CI: '1' });
+  expect(await status()).toMatchObject({ running: false });
   await processCommand(['graph', 'check'], local);
   const started = await status();
-  expect(started).toMatchObject({ requests: 1 });
+  expect(started).toMatchObject({ running: true, requests: 1 });
+  await processCommand(['graph', 'export'], {
+    ...local,
+    LIMINA_DAEMON: 'auto',
+  });
+  await processCommand(['graph', 'check'], { ...local, CI: '1' });
   await processCommand(['graph', 'check'], {
     ...local,
     LIMINA_DAEMON: 'false',
   });
-  expect(await status()).toMatchObject({ pid: started.pid, requests: 1 });
+  expect(await status()).toMatchObject({ pid: started.pid, requests: 2 });
 });
