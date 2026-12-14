@@ -131,19 +131,14 @@ export async function verifyMigrationFromDisk(
   };
   try {
     const locator = verificationLocator(config, options);
+    const read = (command: 'check' | 'graph') =>
+      readFromFreshProcess({ config, options, command, locator });
+    const check = read('check');
+    // Executable configurations can share files across the two processes.
+    if (locator.source.kind === 'file') await check;
     const [checkOutcome, graphOutcome] = await Promise.allSettled([
-      readFromFreshProcess({
-        config,
-        options,
-        command: 'check',
-        locator,
-      }),
-      readFromFreshProcess({
-        config,
-        options,
-        command: 'graph',
-        locator,
-      }),
+      check,
+      read('graph'),
     ]);
     if (checkOutcome.status === 'rejected') throw checkOutcome.reason;
     if (graphOutcome.status === 'rejected') throw graphOutcome.reason;
