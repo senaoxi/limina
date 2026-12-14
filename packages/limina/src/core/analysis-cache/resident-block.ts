@@ -167,6 +167,7 @@ export class ResidentPublication {
         rows,
         size,
         Object.values(rows.inputs).map((input) => input.path),
+        true,
       );
     }
     this.#staged.length = 0;
@@ -219,6 +220,7 @@ export function readVerifiedRecords(
     sealed,
     size,
     Object.values(rows.inputs).map((input) => input.path),
+    true,
   );
   const template = resident.borrow<SnapshotRecordGroups>(key);
   return template ? requestRecords(template) : rows;

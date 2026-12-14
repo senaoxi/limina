@@ -569,12 +569,17 @@ export class AnalysisInputs {
     );
   }
 
-  validatePrevious(): void {
+  validatePrevious(): ReadonlySet<string> {
+    const changed = new Set<string>();
     const run = () => {
-      for (const [, input] of analysisRecordEntries(this.previous))
-        if (workflowMode() === 'active')
-          this.#observeInput(input.path, input.kind);
-        else this.observe(input.path, input.kind);
+      for (const [id, input] of analysisRecordEntries(this.previous)) {
+        const current =
+          workflowMode() === 'active'
+            ? this.#observeInput(input.path, input.kind)
+            : this.observe(input.path, input.kind).inputId;
+        if (current !== id || this.records[current].version !== input.version)
+          changed.add(id);
+      }
     };
     const inBindings = () =>
       hasActivePathBindingReplay(true)
@@ -585,6 +590,7 @@ export class AnalysisInputs {
           }).run(run);
     if (hasActiveDirectoryChildrenReplay()) inBindings();
     else new DirectoryChildrenReplay().run(inBindings);
+    return changed;
   }
 
   assertStable(managedOutputs?: ReadonlySet<string>): void {

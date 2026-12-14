@@ -19,6 +19,7 @@ import {
   currentEvidenceSpool,
   retainEvidenceReservation,
 } from './evidence-scope';
+import { bindInvalidationManifest } from './invalidation';
 import { PagedAnalysisRecords } from './paged-analysis-records';
 import { profileSnapshot } from './profile-decisions';
 import { hasValidLocalRecords, readVerifiedRecords } from './resident-block';
@@ -296,6 +297,7 @@ export function openStoredAnalysisSnapshot(
     const snapshot = markStoredSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),
     );
+    bindInvalidationManifest(snapshot, source.facts);
     registerStoredSourceScopeSummaries(snapshot, summaries, readCapturedBytes);
     if (startup !== undefined)
       options?.captureStartup?.({
