@@ -156,13 +156,13 @@ export class NativeAnalysisCache {
       config.liveConfigTimes,
     );
     this.epoch = new EpochInputs(this.inputs);
-    new DirectoryChildrenReplay().run(() =>
+    const changed = new DirectoryChildrenReplay().run(() =>
       new PathBindingReplay({
         reuseLeafBindings: true,
         reuseAbsentListings: true,
       }).run(() => {
         observePreviousVueBytes(state, this.inputs, startup?.vueToolCandidates);
-        profileSnapshot('snapshot.observe-inputs', () =>
+        return profileSnapshot('snapshot.observe-inputs', () =>
           this.inputs.validatePrevious(),
         );
       }),
@@ -173,6 +173,7 @@ export class NativeAnalysisCache {
         new AnalysisInvalidation(
           this.previous,
           this.inputs,
+          changed,
           startup?.importerVersions,
         ),
     );

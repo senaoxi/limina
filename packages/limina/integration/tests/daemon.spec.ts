@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -149,6 +150,39 @@ it('checks every revision in one server, with fresh config and independent issue
     'check',
     'check',
   ]);
+});
+
+it('reuses a read-only edit while keeping the physical baseline for the next writer', async () => {
+  const { file, run } = fixture();
+  const output = mkdtempSync(path.join(tmpdir(), 'limina-profiles-'));
+  const report = createFixturePathResolver(output);
+  try {
+    await run('check');
+    const cache = file('.limina', 'cache', 'analysis-v2');
+    const [name] = readdirSync(cache);
+    const index = path.join(cache, name!, 'index.liminainfo');
+    const before = readFileSync(index);
+    writeFileSync(file('src', 'index.ts'), 'export const value: number = 234;');
+    await run('graph', 'check');
+    await run('graph', 'check', '--profile-output', report('read-profile'));
+    const profile = await readAnalysisProfile(report('read-profile'));
+    expect(
+      profileMetric(profile, 'snapshot.session-candidate'),
+    ).toBeGreaterThan(0);
+    expect(profileMetric(profile, 'daemon.decoded-blocks')).toBe(0);
+    expect(readFileSync(index)).toEqual(before);
+    await run('check', '--profile-output', report('write-profile'));
+    const writer = await readAnalysisProfile(report('write-profile'));
+    expect(profileMetric(writer, 'snapshot.session-candidate')).toBeGreaterThan(
+      0,
+    );
+    expect(readFileSync(index).equals(before)).toBe(false);
+    await run('check', '--profile-output', report('after-profile'));
+    const after = await readAnalysisProfile(report('after-profile'));
+    expect(profileMetric(after, 'snapshot.session-candidate')).toBe(0);
+  } finally {
+    rmSync(output, { recursive: true, force: true });
+  }
 });
 
 it('renders Flow for the requesting terminal even when a pipe shares the daemon', async () => {

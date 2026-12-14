@@ -128,7 +128,7 @@ export class AnalysisCacheController {
       startup,
       liveConfigTimes:
         candidate !== undefined && candidate.header.baselineTime === undefined
-          ? previous?.inputs.configTimes()
+          ? (previous?.inputs.configTimes() ?? this.#store.sessionConfigTimes)
           : undefined,
     });
     this.#storedImporters =

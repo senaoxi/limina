@@ -1,3 +1,4 @@
+import { requestSignal } from '#utils/request-signal';
 import { residentAnalysis } from '#utils/resident-analysis';
 import { createHash } from 'node:crypto';
 import { renameSync } from 'node:fs';
@@ -23,8 +24,11 @@ import {
 } from '../core/analysis-cache/snapshot-records';
 import {
   ANALYSIS_STORAGE,
+  analysisBlockKey,
   type AnalysisBlockReadFilter,
+  type AnalysisBlockReference,
   captureProjectBlocks,
+  checkBlockDigest,
 } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathOperationSafe,
@@ -60,6 +64,9 @@ type SnapshotSource =
   | ({ kind: 'session' } & MemoryCandidate);
 
 interface MemoryCandidate {
+  parent: string | undefined;
+  baseBlocks: readonly AnalysisBlockReference[];
+  configTimes: ReadonlyMap<string, number>;
   index: Buffer;
   blocks: ReadonlyMap<string, Buffer>;
 }
@@ -81,8 +88,10 @@ export class AnalysisCacheStore {
   // physical comparisons still have to establish that absence.
   #baseline: PhysicalBaseline = { kind: 'absent' };
   #publishedIndex: Buffer | undefined;
+  #baseBlocks: readonly AnalysisBlockReference[] | undefined;
   #storedRevision: string | undefined;
   readonly #blocks: AnalysisCacheBlocks;
+  sessionConfigTimes: ReadonlyMap<string, number> | undefined;
   admissionDecision?: string;
   candidateOrigin: CacheOrigin = 'unknown';
   lastWriteFailed = false;
@@ -390,17 +399,39 @@ export class AnalysisCacheStore {
   }
 
   #source(index: Buffer | undefined, shouldRestore: boolean): SnapshotSource {
+    const disk = { kind: 'disk', index } as const;
     if (
-      shouldRestore &&
-      this.#baseline.kind === 'absent' &&
-      !this.#options.blockReadFilter
-    ) {
-      const candidate = residentAnalysis()?.get<MemoryCandidate>(
-        this.#candidateKey(),
-      );
-      if (candidate) return { kind: 'session', ...candidate };
+      !shouldRestore ||
+      this.#baseline.kind === 'unavailable' ||
+      this.#options.blockReadFilter
+    )
+      return disk;
+    const candidate = residentAnalysis()?.borrow<MemoryCandidate>(
+      this.#candidateKey(),
+    );
+    if (!candidate) return disk;
+    const parent =
+      this.#baseline.kind === 'present' ? this.#baseline.revision : undefined;
+    if (candidate.parent !== parent) return disk;
+    // A session delta may replace a corrupt block. Verify the complete
+    // physical parent, including replaced blocks, before using the delta.
+    const blocks = new Map(candidate.blocks);
+    try {
+      for (const reference of candidate.baseBlocks) {
+        const bytes = this.#blocks.read(reference, 'read-block');
+        checkBlockDigest(reference, bytes);
+        blocks.set(reference.digest, bytes);
+      }
+    } catch {
+      return disk;
     }
-    return { kind: 'disk', index };
+    currentProfile()?.metric(
+      'snapshot.session-candidate',
+      ['invocation'],
+      'calls',
+      1,
+    );
+    return { kind: 'session', ...candidate, blocks };
   }
 
   #decodeSnapshot(
@@ -412,6 +443,12 @@ export class AnalysisCacheStore {
       captureStartup?: CaptureStoredStartup;
     },
   ): AnalysisSnapshot | undefined {
+    const physical =
+      source.kind === 'disk' &&
+      residentAnalysis() &&
+      !this.#options.blockReadFilter
+        ? new Map<string, AnalysisBlockReference>()
+        : undefined;
     const decoder = new AnalysisSnapshotDecoder({
       ...this.#options,
       captureStartup: options?.captureStartup,
@@ -425,6 +462,7 @@ export class AnalysisCacheStore {
             : this.#blocks.read(reference, 'read-block');
         if (bytes === undefined)
           throw new Error('Missing session analysis block.');
+        physical?.set(reference.digest, reference);
         if (start !== undefined)
           this.#record({
             name: 'analysis-cache',
@@ -437,6 +475,13 @@ export class AnalysisCacheStore {
       },
     });
     const result = decoder.decode(source.index, shouldRestore, options);
+    this.#baseBlocks = result
+      ? source.kind === 'session'
+        ? source.baseBlocks
+        : physical && physical.values().toArray()
+      : undefined;
+    this.sessionConfigTimes =
+      source.kind === 'session' ? source.configTimes : undefined;
     this.admissionDecision = decoder.decision;
     return result;
   }
@@ -467,44 +512,89 @@ export class AnalysisCacheStore {
     }
     await this.#publishChanged(cache, assertCurrent, assertEpoch);
   }
-  // Read-only commands can populate an absent store in memory only. The
-  // receiving epoch must pass the exact same decoder and input checks as disk.
+  // A read-only projection owns one flat set of replacement blocks. It
+  // never changes the writer baseline or inherits publication authority.
   remember(cache: NativeAnalysisCache): void {
     const resident = residentAnalysis();
+    const base = this.#baseline;
     if (
       !resident ||
-      this.#baseline.kind !== 'absent' ||
+      base.kind === 'unavailable' ||
+      (base.kind === 'present' && !this.#baseBlocks) ||
       this.#publicationBlocker(cache) !== undefined ||
-      !cache.configModules.complete
+      !cache.configModules.complete ||
+      requestSignal()?.aborted
     )
       return;
     if (cache.previous && cache.isUnchanged()) return;
+    const limit = 32 * 1024 * 1024;
+    const baseBlocks = this.#baseBlocks ?? [];
+    if (baseBlocks.reduce((sum, block) => sum + block.bytes, 0) > limit) return;
+    const reservations: (() => void)[] = [];
+    const staged = stageResidentPublication();
     try {
       const snapshot = snapshotPublication(cache);
+      const inherited = new Set(baseBlocks.map((block) => block.digest));
       const bytes = new Map<string, Buffer>();
       let size = 0;
-      const blocks = captureProjectBlocks(snapshot, (block) => {
+      const blocks = captureProjectBlocks(snapshot, (block, rows) => {
         size += block.bytes.length;
-        if (size > 32 * 1024 * 1024)
-          throw new Error('Resident candidate too large.');
-        bytes.set(block.reference.digest, Buffer.from(block.bytes));
+        if (size > limit) throw new Error('Resident candidate too large.');
+        if (!inherited.has(block.reference.digest)) {
+          const release = resident.reserveStaging(block.bytes.length);
+          if (!release) throw new Error('Resident delta budget exhausted.');
+          reservations.push(release);
+          bytes.set(block.reference.digest, Buffer.from(block.bytes));
+          if (rows) staged?.capture(block, rows);
+        }
         return block.reference;
       });
+      const keys = new Set(blocks.map(analysisBlockKey));
+      if (
+        baseBlocks.some((block) => !keys.has(analysisBlockKey(block))) ||
+        !this.#isBaselineCurrent() ||
+        requestSignal()?.aborted
+      )
+        return;
       const index = Buffer.from(
         JSON.stringify({
-          header: { ...snapshot.header, baselineTime: Date.now() },
+          header: {
+            ...snapshot.header,
+            baselineTime: cache.previous?.header.baselineTime,
+          },
           configModules: snapshot.configModules,
           storage: { version: ANALYSIS_STORAGE, blocks },
         }),
       );
-      resident.retain(
-        this.#candidateKey(),
-        { index, blocks: bytes },
-        size + index.length,
-        [this.path, this.#options.configPath],
+      const candidate: MemoryCandidate = {
+        parent: base.kind === 'present' ? base.revision : undefined,
+        baseBlocks,
+        configTimes: cache.inputs.configTimes(),
+        index,
+        blocks: bytes,
+      };
+      staged?.commit();
+      const estimate =
+        index.length +
+        candidate.configTimes.size * 256 +
+        baseBlocks.length * 256 +
+        bytes.values().reduce((sum, block) => sum + block.length, 0);
+      for (const release of reservations) release();
+      resident.retain(this.#candidateKey(), candidate, estimate, [
+        this.path,
+        this.#options.configPath,
+      ]);
+      currentProfile()?.metric(
+        'snapshot.delta-bytes',
+        ['invocation'],
+        'bytes',
+        estimate,
       );
     } catch {
       // A non-publishable read-only projection cannot fail a completed analysis.
+    } finally {
+      for (const release of reservations) release();
+      staged?.close();
     }
   }
 
@@ -593,7 +683,11 @@ export class AnalysisCacheStore {
       skipCode: shouldRestore ? undefined : 'force-skip-restore',
     });
     this.candidateOrigin =
-      source.kind === 'session' ? 'invocation-memory' : 'prior-disk';
+      source.kind === 'disk'
+        ? 'prior-disk'
+        : source.parent === undefined
+          ? 'invocation-memory'
+          : 'mixed';
     this.#publishedIndex = undefined;
     this.#storedRevision =
       source.kind === 'session' ? undefined : snapshot?.header.revision;

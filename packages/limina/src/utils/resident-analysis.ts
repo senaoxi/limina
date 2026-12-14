@@ -11,6 +11,7 @@ interface Entry {
   bytes: number;
   paths: Set<string>;
   borrowers: number;
+  isContentAddressed: boolean;
 }
 const scopes = new AsyncLocalStorage<{
   cache: ResidentAnalysis;
@@ -152,6 +153,7 @@ export class ResidentAnalysis {
     value: unknown,
     estimate: number,
     files: Iterable<string>,
+    isContentAddressed = false,
   ): void {
     const request = scopes.getStore();
     if (
@@ -171,7 +173,13 @@ export class ResidentAnalysis {
       if (oldest.done) return;
       this.#remove(oldest.value);
     }
-    this.#entries.set(key, { value, bytes, paths, borrowers: 0 });
+    this.#entries.set(key, {
+      value,
+      bytes,
+      paths,
+      borrowers: 0,
+      isContentAddressed,
+    });
     this.#bytes += bytes;
     for (const file of paths) {
       const records = this.#byPath.get(file) ?? new Set();
@@ -185,7 +193,10 @@ export class ResidentAnalysis {
     if (!keys) return;
     this.#generation++;
     this.#invalidations += keys.size;
-    for (const key of keys) this.#remove(key);
+    // Keep immutable historical data for comparison. Its reader must still
+    // verify the current physical digest and validate the observed inputs.
+    for (const key of keys)
+      if (!this.#entries.get(key)?.isContentAddressed) this.#remove(key);
   }
   clear(): void {
     for (const key of this.#entries.keys()) this.#remove(key);
