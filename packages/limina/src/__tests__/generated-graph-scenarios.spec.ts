@@ -1136,6 +1136,7 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
           extends: './tsconfig.base.json',
           compilerOptions: {
             ...STANDARD_COMPILER_OPTIONS,
+            lib: ['es5'],
             outDir: './legacy-output',
           },
           include: ['src/**/*.ts'],
@@ -1654,6 +1655,7 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
           'packages/pkg/tsconfig.base.json': json({
             compilerOptions: {
               ...STANDARD_COMPILER_OPTIONS,
+              lib: ['es5'],
               declaration: true,
               declarationMap: true,
               mapRoot,

@@ -1221,6 +1221,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
           'packages/pkg/src/value.ts': 'export const value = 1;\n',
           'packages/pkg/tsconfig.json': tsConfig(['src/**/*.ts'], {
             allowImportingTsExtensions,
+            lib: ['es5'],
             noEmit: true,
             rewriteRelativeImportExtensions: true,
           }),
