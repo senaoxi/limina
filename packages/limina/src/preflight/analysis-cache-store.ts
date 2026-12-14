@@ -47,9 +47,20 @@ import {
   snapshotWriteObserver,
 } from './profile-metrics';
 
+// A physical publication baseline is independent of the candidate used for
+// analysis. In particular, an unreadable index never grants create permission.
+type PhysicalBaseline =
+  | { kind: 'unavailable' }
+  | { kind: 'absent' }
+  | { kind: 'present'; revision: string };
+
+type SnapshotSource =
+  | { kind: 'disk'; index: Buffer | undefined }
+  | ({ kind: 'session' } & MemoryCandidate);
+
 interface MemoryCandidate {
   index: Buffer;
-  blocks: Map<string, Buffer>;
+  blocks: ReadonlyMap<string, Buffer>;
 }
 interface CacheStoreOptions {
   blockReadFilter?: AnalysisBlockReadFilter;
@@ -65,10 +76,11 @@ interface CacheStoreOptions {
 export class AnalysisCacheStore {
   readonly #options: CacheStoreOptions;
   readonly #diagnosticMetrics: AnalysisMetricsRecorder | undefined;
-  #hasBaseline = true;
+  // A direct publisher may only create a missing index. The lease and both
+  // physical comparisons still have to establish that absence.
+  #baseline: PhysicalBaseline = { kind: 'absent' };
   #publishedIndex: Buffer | undefined;
   #storedRevision: string | undefined;
-  #baseline: string | undefined;
   readonly #blocks: AnalysisCacheBlocks;
   admissionDecision?: string;
   candidateOrigin: CacheOrigin = 'unknown';
@@ -100,14 +112,17 @@ export class AnalysisCacheStore {
         operation,
       );
     } catch (error) {
-      if (!isAbsent(error)) this.#hasBaseline = false;
+      if (!isAbsent(error)) this.#baseline = { kind: 'unavailable' };
       return undefined;
     }
   }
 
   #isBaselineCurrent(): boolean {
     const bytes = this.#readBytes('check-baseline');
-    return this.#hasBaseline && physicalRevision(bytes) === this.#baseline;
+    const baseline = this.#baseline;
+    return baseline.kind === 'present'
+      ? physicalRevision(bytes) === baseline.revision
+      : baseline.kind === 'absent' && bytes === undefined;
   }
 
   #record(measurement: Parameters<AnalysisMetricsRecorder['record']>[0]): void {
@@ -149,9 +164,10 @@ export class AnalysisCacheStore {
               throw error;
             }
             if (!this.#isBaselineCurrent()) {
-              rejection = this.#hasBaseline
-                ? 'baseline-changed-before-replacement'
-                : 'baseline-unreadable-before-replacement';
+              rejection =
+                this.#baseline.kind === 'unavailable'
+                  ? 'baseline-unreadable-before-replacement'
+                  : 'baseline-changed-before-replacement';
               throw new Error(
                 'Analysis snapshot revision changed before publication.',
               );
@@ -182,7 +198,10 @@ export class AnalysisCacheStore {
         throw error;
       }
       this.#publishedIndex = Buffer.from(`${encoded}\n`);
-      this.#baseline = physicalRevision(this.#publishedIndex);
+      this.#baseline = {
+        kind: 'present',
+        revision: physicalRevision(this.#publishedIndex)!,
+      };
       this.#storedRevision = snapshot.header.revision;
       const gcReport = await this.#blocks.sweepUnreachable(
         index.storage.blocks,
@@ -263,9 +282,9 @@ export class AnalysisCacheStore {
       if (!this.#isBaselineCurrent()) {
         this.#recordPublication(
           'not-published',
-          this.#hasBaseline
-            ? 'writer-superseded'
-            : 'baseline-unreadable-before-write',
+          this.#baseline.kind === 'unavailable'
+            ? 'baseline-unreadable-before-write'
+            : 'writer-superseded',
         );
         return;
       }
@@ -343,6 +362,7 @@ export class AnalysisCacheStore {
     );
   }
   #readMeasuredBytes(): Buffer | undefined {
+    this.#baseline = { kind: 'absent' };
     const start =
       this.#diagnosticMetrics === undefined ? undefined : performance.now();
     const bytes = this.#readBytes('read-bytes');
@@ -364,11 +384,24 @@ export class AnalysisCacheStore {
     ]);
   }
 
+  #source(index: Buffer | undefined, shouldRestore: boolean): SnapshotSource {
+    if (
+      shouldRestore &&
+      this.#baseline.kind === 'absent' &&
+      !this.#options.blockReadFilter
+    ) {
+      const candidate = residentAnalysis()?.get<MemoryCandidate>(
+        this.#candidateKey(),
+      );
+      if (candidate) return { kind: 'session', ...candidate };
+    }
+    return { kind: 'disk', index };
+  }
+
   #decodeSnapshot(
-    bytes: Buffer | undefined,
+    source: SnapshotSource,
     shouldRestore: boolean,
     options?: {
-      candidate?: MemoryCandidate;
       physicalLookup?: string;
       skipCode?: string;
       captureStartup?: CaptureStoredStartup;
@@ -382,8 +415,11 @@ export class AnalysisCacheStore {
         const start =
           this.#diagnosticMetrics === undefined ? undefined : performance.now();
         const bytes =
-          options?.candidate?.blocks.get(reference.digest) ??
-          this.#blocks.read(reference, 'read-block');
+          source.kind === 'session'
+            ? source.blocks.get(reference.digest)
+            : this.#blocks.read(reference, 'read-block');
+        if (bytes === undefined)
+          throw new Error('Missing session analysis block.');
         if (start !== undefined)
           this.#record({
             name: 'analysis-cache',
@@ -395,7 +431,7 @@ export class AnalysisCacheStore {
         return bytes;
       },
     });
-    const result = decoder.decode(bytes, shouldRestore, options);
+    const result = decoder.decode(source.index, shouldRestore, options);
     this.admissionDecision = decoder.decision;
     return result;
   }
@@ -403,7 +439,7 @@ export class AnalysisCacheStore {
   #publicationBlocker(cache: NativeAnalysisCache): string | undefined {
     if (this.#options.blockReadFilter !== undefined)
       return 'partial-restore-read-only';
-    if (!this.#hasBaseline) return 'baseline-unreadable';
+    if (this.#baseline.kind === 'unavailable') return 'baseline-unreadable';
     if (this.#options.configVersion === undefined)
       return 'configuration-version-unknown';
     if (cache.configVersion !== this.#options.configVersion)
@@ -432,7 +468,7 @@ export class AnalysisCacheStore {
     const resident = residentAnalysis();
     if (
       !resident ||
-      this.#baseline !== undefined ||
+      this.#baseline.kind !== 'absent' ||
       this.#publicationBlocker(cache) !== undefined ||
       !cache.configModules.complete
     )
@@ -468,7 +504,7 @@ export class AnalysisCacheStore {
   }
 
   canReuseUnanalyzedBaseline(): boolean {
-    return this.#baseline !== undefined && this.#isBaselineCurrent();
+    return this.#baseline.kind === 'present' && this.#isBaselineCurrent();
   }
 
   refresh(
@@ -478,9 +514,13 @@ export class AnalysisCacheStore {
   ): AnalysisSnapshot | undefined {
     this.admissionDecision = undefined;
     if (this.#publishedIndex !== undefined) {
-      const committed = this.#decodeSnapshot(this.#publishedIndex, true, {
-        captureStartup,
-      });
+      const committed = this.#decodeSnapshot(
+        { kind: 'disk', index: this.#publishedIndex },
+        true,
+        {
+          captureStartup,
+        },
+      );
       this.#publishedIndex = undefined;
       this.candidateOrigin = 'invocation-memory';
       return committed;
@@ -516,21 +556,23 @@ export class AnalysisCacheStore {
   ): AnalysisSnapshot | undefined {
     const start =
       this.#diagnosticMetrics === undefined ? undefined : performance.now();
-    this.#hasBaseline = true;
     const bytes = this.#readMeasuredBytes();
-    this.#baseline = physicalRevision(bytes);
+    if (bytes !== undefined)
+      this.#baseline = { kind: 'present', revision: physicalRevision(bytes)! };
     const profile = currentProfile();
     const physicalLookup = profile?.decision(
       'analysis-snapshot',
       bytes === undefined
         ? {
             stage: 'lookup',
-            outcome: this.#hasBaseline ? 'absent' : 'unavailable',
+            outcome:
+              this.#baseline.kind === 'unavailable' ? 'unavailable' : 'absent',
             causes: [
               {
-                code: this.#hasBaseline
-                  ? 'no-physical-baseline'
-                  : 'baseline-unreadable',
+                code:
+                  this.#baseline.kind === 'unavailable'
+                    ? 'baseline-unreadable'
+                    : 'no-physical-baseline',
               },
             ],
           }
@@ -539,26 +581,17 @@ export class AnalysisCacheStore {
     );
     // A forced cold start still needs the physical publication baseline.
     const shouldRestore = options.restore !== false;
-    const candidate =
-      shouldRestore &&
-      !bytes &&
-      this.#hasBaseline &&
-      !this.#options.blockReadFilter
-        ? residentAnalysis()?.get<MemoryCandidate>(this.#candidateKey())
-        : undefined;
-    const snapshot = this.#decodeSnapshot(
-      candidate?.index ?? bytes,
-      shouldRestore,
-      {
-        candidate,
-        captureStartup: options.captureStartup,
-        physicalLookup,
-        skipCode: shouldRestore ? undefined : 'force-skip-restore',
-      },
-    );
-    this.candidateOrigin = candidate ? 'invocation-memory' : 'prior-disk';
+    const source = this.#source(bytes, shouldRestore);
+    const snapshot = this.#decodeSnapshot(source, shouldRestore, {
+      captureStartup: options.captureStartup,
+      physicalLookup,
+      skipCode: shouldRestore ? undefined : 'force-skip-restore',
+    });
+    this.candidateOrigin =
+      source.kind === 'session' ? 'invocation-memory' : 'prior-disk';
     this.#publishedIndex = undefined;
-    this.#storedRevision = candidate ? undefined : snapshot?.header.revision;
+    this.#storedRevision =
+      source.kind === 'session' ? undefined : snapshot?.header.revision;
     if (start !== undefined)
       this.#diagnosticMetrics?.record({
         name: 'analysis-cache',
