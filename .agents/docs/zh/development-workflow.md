@@ -62,6 +62,8 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 [CLI 运行器](../../../packages/limina/integration/helpers/run-limina.ts)等待进程关闭、启动失败或显式取消。等待 [Checker 监督进程](../../../packages/limina/src/typecheck/process-host-core.ts)发出就绪信号，等待 [Vue 工作进程](../../../packages/limina/src/core/vue-semantic/declaration-candidate.ts)完成。保留退出码、信号和诊断。取消或收到最终结果后的清理、获取锁和刻意触发的协议超时仍保留各自的时限。并发操作通过就绪信号同步。
 
+[Limina 单元测试的全局准备](../../../packages/limina/src/__tests__/helpers/unit-compile-cache.ts)在 Vitest 项目的临时目录中启用 Node 编译缓存。独立的 worker 和子进程可以复用编译后的模块代码，各自加载模块并维护独立的运行时状态。Vitest 关闭项目时清理该目录。保留显式的缓存目录、禁用和只读设置。Vitest 或 V8 收集覆盖率时不自动启用缓存，以免降低覆盖率精度。
+
 [CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)保留真实的 `outDir` 嵌套目录链接和末端文件链接。隔离 CLI 必须指出链接、保持外部标记不变并在编译器启动前拒绝构建。`rootDir` 越界和继承的 `outFile` 也须在编译器启动前被拒绝，且不生成输出。编译器不可用时，三个新进程使用同一加载钩子，帮助和已保存问题查询要成功，普通 `check` 要报告编译器缺失。
 
 [嵌套包测试](../../../packages/limina/src/__tests__/full-analysis-cache-graph.spec.ts)分别用独立夹具检查拒绝、新增和移除边界，每例最多启动四个独立进程。拒绝后须保留已恢复的索引。两种有效变更都要核对两项失效原因，并与禁用缓存的结果比较。移除用例先在同一缓存中新增边界。[图配置输入移除用例](../../../packages/limina/src/__tests__/full-analysis-cache-graph.spec.ts)用访问同一缓存的三到四个独立进程区分已不再使用的输入和仍被 `extends` 引用的输入。

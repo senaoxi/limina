@@ -141,6 +141,7 @@ const config: ViteUserConfig = defineConfig({
     hookTimeout: 0,
     globals: true,
     include: ['src/**/__tests__/**/*.spec.ts'],
+    globalSetup: ['src/__tests__/helpers/unit-compile-cache.ts'],
     setupFiles: ['src/__tests__/helpers/checker-host-cleanup.ts'],
     sequence: {
       sequencer: WeightedShardSequencer,
