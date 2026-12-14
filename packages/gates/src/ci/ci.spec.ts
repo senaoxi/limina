@@ -11,6 +11,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { selectArtifact } from './artifacts.ts';
@@ -797,6 +798,61 @@ it('closes same-SHA history without a created/success filter and keeps later fai
     rmSync(directory, { recursive: true, force: true });
   }
 });
+it('bounds concurrent history reads through body consumption and releases failed reads', async (context) => {
+  const token = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'local-fixture';
+  try {
+    const api = new GitHub('example/ci');
+    let active = 0;
+    let peak = 0;
+    context.mock.method(api, 'response', async (endpoint: string) => {
+      peak = Math.max(peak, ++active);
+      if (endpoint.endsWith('/zip')) {
+        await nextTurn();
+        active--;
+        throw new Error('artifact unavailable');
+      }
+      const response = Response.json({
+        total_count: 0,
+        jobs: [],
+        artifacts: [],
+      });
+      const json = response.json.bind(response);
+      response.json = async () => {
+        await nextTurn();
+        active--;
+        return json();
+      };
+      return response;
+    });
+    const runs = Array.from({ length: 4 }, (_, index) => index + 1);
+    await Promise.all(
+      runs.flatMap((id) => [
+        api.artifacts(id),
+        assert.rejects(
+          api.jsonArtifact(
+            {
+              id,
+              name: 'plan',
+              expired: false,
+              created_at: new Date().toISOString(),
+            },
+            'plan.json',
+          ),
+          /artifact unavailable/,
+        ),
+        ...Array.from({ length: 25 }, (_, index) => api.jobs(id, index + 1)),
+      ]),
+    );
+    assert.equal(active, 0);
+    assert.ok(peak > 1 && peak <= 8, `observed ${peak} concurrent reads`);
+    assert.deepEqual(await api.jobs(5, 1), []);
+  } finally {
+    if (token === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = token;
+  }
+});
+
 it('paginates API evidence and fails closed on record limits, truncation and timeouts', async (context) => {
   const token = process.env.GH_TOKEN;
   process.env.GH_TOKEN = 'local-fixture';
