@@ -25,13 +25,24 @@ export interface FlowOutput {
   write: (message: string) => void;
 }
 
+export type FlowRenderer = Pick<
+  FlowProcessRenderer,
+  | 'active'
+  | 'ready'
+  | 'close'
+  | 'sendSnapshot'
+  | 'suspend'
+  | 'resume'
+  | 'writeOutput'
+>;
+
 export interface LiminaFlowReporterOptions {
   clack?: ClackAdapter;
   env?: NodeJS.ProcessEnv;
   forceTty?: boolean;
   output?: FlowOutput;
   reservedTopRows?: number;
-  renderer?: 'auto' | 'inline' | 'process';
+  renderer?: 'auto' | 'inline' | 'process' | FlowRenderer;
   stderr?: FlowWriteStream;
   stdout?: FlowWriteStream;
 }
@@ -108,7 +119,7 @@ export interface FlowReporterState {
   nextProcessTransientTaskId: number;
   outroMessage: string | undefined;
   output: FlowOutput;
-  processRenderer: FlowProcessRenderer | undefined;
+  processRenderer: FlowRenderer | undefined;
   processTransientHistory: ProcessTransientHistoryEntry[];
   reservedTopRows: number;
   restoreWriteStreams: (() => void) | undefined;

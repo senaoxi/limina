@@ -7,6 +7,11 @@ import { createConnection, type Socket } from 'node:net';
 import { executeGovernance } from '../cli/governance';
 import type { CommandResult, GovernanceCommand } from '../cli/invocation';
 import { clientProfile } from '../cli/profiling';
+import type { FlowTerminalRenderer } from '../flow/terminal-renderer';
+import {
+  CLI_RESERVED_TOP_ROWS,
+  isSupportsInteractiveTerminal,
+} from '../terminal-environment';
 import {
   daemonEntry,
   type Endpoint,
@@ -143,14 +148,26 @@ async function receive(
   signal: AbortSignal,
 ): Promise<CommandResult> {
   const cancel = () => socket.destroy();
+  let renderer: FlowTerminalRenderer | undefined;
   signal.addEventListener('abort', cancel, { once: true });
   try {
     signal.throwIfAborted();
     send(socket, { kind: 'execute', request });
     for await (const message of input) {
-      if (message.kind === 'stream')
-        process[message.target].write(Buffer.from(message.data, 'base64'));
-      else if (message.kind === 'failed')
+      if (message.kind === 'flow' && request.interactive) {
+        if (!renderer) {
+          const { FlowTerminalRenderer } = await import(
+            '../flow/terminal-renderer'
+          );
+          renderer = new FlowTerminalRenderer(CLI_RESERVED_TOP_ROWS);
+        }
+        renderer.update(message.message);
+        if (message.message.type === 'close') renderer = undefined;
+      } else if (message.kind === 'stream') {
+        const bytes = Buffer.from(message.data, 'base64');
+        if (renderer) renderer.write(bytes, message.target);
+        else process[message.target].write(bytes);
+      } else if (message.kind === 'failed')
         throw new ExecutionFailure(message.message);
       else if (message.kind === 'done' && message.id === request.id)
         return message.result;
@@ -167,6 +184,7 @@ async function receive(
   } finally {
     signal.removeEventListener('abort', cancel);
     socket.destroy();
+    renderer?.suspend();
   }
 }
 
@@ -195,6 +213,10 @@ export async function dispatch(options: {
     config: data.toString('base64'),
     command,
     structured,
+    interactive:
+      (!structured &&
+        isSupportsInteractiveTerminal(process.env, process.stdout)) ||
+      undefined,
     profile: profile && {
       directory: profile.outputDirectory,
       stderr: profile.stderr,

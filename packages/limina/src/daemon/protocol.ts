@@ -1,11 +1,13 @@
 import type { Socket } from 'node:net';
 import type { CommandResult, GovernanceCommand } from '../cli/invocation';
+import type { FlowRendererProcessMessage } from '../flow/render-model';
 
 export interface Request {
   id: string;
   command: GovernanceCommand;
   config: string;
   structured: boolean;
+  interactive?: true;
   profile?: {
     configUs: number;
     connectionUs: number;
@@ -25,6 +27,7 @@ export type Message =
     }
   | { kind: 'ready' | 'incompatible' | 'stopped' }
   | { kind: 'execute'; request: Request }
+  | { kind: 'flow'; message: FlowRendererProcessMessage }
   | { kind: 'stream'; target: 'stdout' | 'stderr'; data: string }
   | { kind: 'done'; id: string; result: CommandResult }
   | { kind: 'failed'; message: string }

@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { FlowRenderer } from '../flow/reporter/types';
 import type { CheckFlags, GraphFlags, ProofFlags, SourceFlags } from './types';
 
 export type GovernanceCommand =
@@ -20,6 +21,7 @@ interface Invocation {
   config: ResolvedLiminaConfig;
   result: CommandResult;
   structured: boolean;
+  flowRenderer?: FlowRenderer;
 }
 const invocations = new AsyncLocalStorage<Invocation>();
 export function currentInvocation(): Invocation | undefined {

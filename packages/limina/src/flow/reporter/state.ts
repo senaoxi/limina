@@ -18,6 +18,7 @@ import {
 import { cloneFlowTreeNode } from '../tree-state';
 import type {
   FlowOutput,
+  FlowRenderer,
   FlowReporterState,
   LiminaFlowReporterOptions,
 } from './types';
@@ -66,7 +67,7 @@ function createProcessRenderer(options: {
 
 function isUnrenderedInteractive(options: {
   interactive: boolean;
-  processRenderer: FlowProcessRenderer | undefined;
+  processRenderer: FlowRenderer | undefined;
 }): boolean {
   return options.interactive && options.processRenderer === undefined;
 }
@@ -74,7 +75,7 @@ function isUnrenderedInteractive(options: {
 function shouldTrackProcessWrites(options: {
   interactive: boolean;
   outputInjected: boolean;
-  processRenderer: FlowProcessRenderer | undefined;
+  processRenderer: FlowRenderer | undefined;
   statusOnly: boolean;
 }): boolean {
   return (
@@ -147,15 +148,21 @@ export function createFlowReporterState(options: {
 }): FlowReporterState {
   const environment = resolveEnvironment(options.reporterOptions);
   const stdout = resolveStdout(options.reporterOptions);
-  const isInteractive = isResolveInteractive({
-    env: environment,
-    reporterOptions: options.reporterOptions,
-    stdout,
-  });
-  const processRenderer = createProcessRenderer({
-    interactive: isInteractive,
-    reporterOptions: options.reporterOptions,
-  });
+  const { renderer } = options.reporterOptions;
+  const injected = typeof renderer === 'object' ? renderer : undefined;
+  const isInteractive =
+    injected !== undefined ||
+    isResolveInteractive({
+      env: environment,
+      reporterOptions: options.reporterOptions,
+      stdout,
+    });
+  const processRenderer =
+    injected ??
+    createProcessRenderer({
+      interactive: isInteractive,
+      reporterOptions: options.reporterOptions,
+    });
   return {
     clack: resolveClack(options.reporterOptions),
     env: environment,

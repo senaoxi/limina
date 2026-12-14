@@ -1,6 +1,37 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Socket } from 'node:net';
+import type { FlowRendererProcessMessage } from '../flow/render-model';
+import type { FlowRenderer } from '../flow/reporter/types';
 import { send } from './protocol';
+
+export function createClientRenderer(
+  socket: Socket,
+  signal: AbortSignal,
+): FlowRenderer {
+  let isClosed = false;
+  function forward(message: FlowRendererProcessMessage): void {
+    if (isClosed || signal.aborted || !socket.writable) return;
+    send(socket, { kind: 'flow', message });
+  }
+  return {
+    get active() {
+      return !isClosed;
+    },
+    ready: Promise.resolve(true),
+    sendSnapshot: (snapshot) => forward({ type: 'snapshot', snapshot }),
+    writeOutput: (output) => forward({ type: 'output', output }),
+    resume: (snapshot) => forward({ type: 'resume', snapshot }),
+    suspend() {
+      forward({ type: 'suspend' });
+      return Promise.resolve(true);
+    },
+    close(snapshot) {
+      forward({ type: 'close', snapshot });
+      isClosed = true;
+      return Promise.resolve(true);
+    },
+  };
+}
 
 const channels = new AsyncLocalStorage<Socket>();
 // Installed once only in the private server. Keep late async writes attached

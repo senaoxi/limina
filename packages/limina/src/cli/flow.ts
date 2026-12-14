@@ -3,8 +3,8 @@ import {
   createLiminaFlowReporter,
   type LiminaFlowReporter,
 } from '../flow';
-
-const CLI_RESERVED_TOP_ROWS = 1;
+import { CLI_RESERVED_TOP_ROWS } from '../terminal-environment';
+import { currentInvocation } from './invocation';
 
 export interface CliFlowBoundary {
   close(): Promise<void>;
@@ -31,7 +31,10 @@ export function createCliFlow(
     options.check === true
       ? createLiminaCheckFlowReporter
       : createLiminaFlowReporter;
-  return createReporter({ reservedTopRows: CLI_RESERVED_TOP_ROWS });
+  return createReporter({
+    reservedTopRows: CLI_RESERVED_TOP_ROWS,
+    renderer: currentInvocation()?.flowRenderer,
+  });
 }
 
 export async function closeCliFlow(

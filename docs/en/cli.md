@@ -64,6 +64,8 @@ pnpm exec limina daemon stop
 
 With `LIMINA_DAEMON` unset or set to `auto`, commands run independently when `CI` or `CODEX_CI` is `true` or `1`. Set `LIMINA_DAEMON=true` to opt in even in CI. Set `LIMINA_DAEMON=false` to run independently even if a service is running.
 
+Each CLI invocation uses its own terminal settings. In an interactive terminal, `limina check` shows a live task tree. If you redirect stdout, run in CI or set `TERM=dumb`, progress appears as plain text even when the same daemon handles both requests.
+
 Use `limina daemon start` to start the service explicitly. Stopping it leaves the startup policy unchanged. The next eligible local command can start a new process. Status reports the physical root, process ID, version, memory, queue, watcher health and cache counters. An entry hit still requires input validation.
 
 The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check` and `proof check`. Each full check evaluates the configuration again, runs the selected Checker and publishes its own result. `check --issues` reads existing records directly. Named pipelines and other commands run independently.

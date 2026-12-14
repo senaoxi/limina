@@ -64,6 +64,8 @@ pnpm exec limina daemon stop
 
 当 `LIMINA_DAEMON` 未设置或设为 `auto` 时，如果 `CI` 或 `CODEX_CI` 为 `true` 或 `1`，命令会独立执行。设置 `LIMINA_DAEMON=true` 可在 CI 中启用服务。设置 `LIMINA_DAEMON=false` 后，即使服务已运行，命令也会独立执行。
 
+每次调用都按当前终端选择显示方式。在交互式终端中，`limina check` 会实时显示任务树。重定向标准输出、在 CI 中运行或设置 `TERM=dumb` 时，进度会以纯文本显示。两种输出方式可以共用同一个 Daemon。
+
 可以用 `limina daemon start` 手动启动服务。停止服务不会更改启动策略，下一条符合条件的本地命令仍可自动启动新进程。状态信息包括工作区真实路径、进程号、版本、内存、队列、监听健康度和缓存统计。命中缓存条目后仍要校验输入。
 
 服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check` 和 `proof check`。每次完整检查都会重新求值配置，运行选定的 Checker，并发布本次结果。`check --issues` 直接读取已有记录。命名流水线和其他命令独立执行。
