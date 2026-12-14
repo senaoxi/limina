@@ -1,5 +1,6 @@
 import { residentAnalysis } from '#utils/resident-analysis';
 import { currentProfile } from '../../application/analysis/observability';
+import { profileSnapshot } from './profile-decisions';
 import { inspectShardContainerHeader } from './shard-container';
 import { parseStoredSnapshotRecords } from './snapshot-schema';
 import {
@@ -7,6 +8,15 @@ import {
   decodeCheckedBlock,
   type SnapshotRecordGroups,
 } from './snapshot-shards';
+
+function decodeRecords(block: AnalysisBlockReference, bytes: Buffer) {
+  const value = profileSnapshot('snapshot.decode', () =>
+    decodeCheckedBlock(block, bytes),
+  );
+  return profileSnapshot('snapshot.schema', () =>
+    parseStoredSnapshotRecords(value),
+  );
+}
 
 // Verify the physical digest before looking up a decoded block. Never expose a
 // resident copy to the pager: it can acquire invocation-owned spool references
@@ -16,8 +26,7 @@ export function readVerifiedRecords(
   bytes: Buffer,
 ): SnapshotRecordGroups {
   const resident = residentAnalysis();
-  if (!resident)
-    return parseStoredSnapshotRecords(decodeCheckedBlock(block, bytes));
+  if (!resident) return decodeRecords(block, bytes);
   const key = JSON.stringify([
     'records',
     block.kind,
@@ -29,7 +38,18 @@ export function readVerifiedRecords(
     const profile = currentProfile();
     const began = profile && performance.now();
     profile?.metric('daemon.restored-blocks', ['invocation'], 'calls', 1);
-    const restored = parseStoredSnapshotRecords(structuredClone(previous));
+    profile?.metric(
+      'snapshot.clone-raw-bytes',
+      ['invocation'],
+      'bytes',
+      inspectShardContainerHeader(bytes).rawByteLength,
+    );
+    const copy = profileSnapshot('snapshot.clone', () =>
+      structuredClone(previous),
+    );
+    const restored = profileSnapshot('snapshot.schema', () =>
+      parseStoredSnapshotRecords(copy),
+    );
     if (began !== undefined)
       profile?.metric(
         'daemon.memory-restore',
@@ -39,7 +59,7 @@ export function readVerifiedRecords(
       );
     return restored;
   }
-  const rows = parseStoredSnapshotRecords(decodeCheckedBlock(block, bytes));
+  const rows = decodeRecords(block, bytes);
   const size = inspectShardContainerHeader(bytes).rawByteLength * 8;
   if (size <= 128 * 1024 * 1024) {
     try {

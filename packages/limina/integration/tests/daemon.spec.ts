@@ -120,6 +120,9 @@ it('checks every revision in one server, with fresh config and independent issue
       'daemon.memory-restore',
       'preflight.input-validation',
       'snapshot.read-block.elapsed-sum',
+      'snapshot.validate-pages',
+      'snapshot.observe-inputs',
+      'snapshot.invalidation',
     ]),
   );
   writeFileSync(file('src', 'index.ts'), "export const value: number = '';");
