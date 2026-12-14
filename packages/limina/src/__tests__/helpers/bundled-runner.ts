@@ -1,4 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rolldown } from 'rolldown';
@@ -142,13 +148,14 @@ export async function createBundledLiminaCli(
     primaryEntry: 'cli',
     useTypeScriptPeerPlugin: true,
   });
-  const binDirectory = path.join(bundled.dir, 'bin');
-  mkdirSync(binDirectory, { recursive: true });
-  const cliPath = path.join(binDirectory, 'limina.js');
-  writeFileSync(
-    cliPath,
-    "#!/usr/bin/env node\nimport { runCli } from '../cli.js';\nawait runCli(process.argv);\n",
-    'utf8',
-  );
-  return { ...bundled, cliPath };
+  try {
+    const binDirectory = path.join(bundled.dir, 'bin');
+    mkdirSync(binDirectory, { recursive: true });
+    const cliPath = path.join(binDirectory, 'limina.js');
+    copyFileSync(path.join(packageRoot, 'bin/limina.js'), cliPath);
+    return { ...bundled, cliPath };
+  } catch (error) {
+    bundled.cleanup();
+    throw error;
+  }
 }
