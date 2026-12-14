@@ -8,12 +8,16 @@ import type { ApiArtifact, ApiJob, ApiRun } from './types.ts';
 
 class PaginationDriftError extends Error {}
 
+const MAX_CONCURRENT_READS = 8;
+
 /**
 Read-only, deadline-bounded access. Never send credentials to artifact redirects.
 */
 export class GitHub {
   private records = new Set<number>();
   private cache = new Map<string, unknown>();
+  private activeReads = 0;
+  private readonly waitingReads: (() => void)[] = [];
   readonly repository: string;
   readonly deadline: number;
   readonly token: string;
@@ -70,94 +74,26 @@ export class GitHub {
       throw new PaginationDriftError('Duplicate API records');
     return result;
   }
-  remaining(): number {
-    const remaining = this.deadline - Date.now();
-    invariant(remaining > 0, 'GitHub evidence budget exhausted');
-    return remaining;
-  }
-  async response(
-    endpoint: string,
-    redirect: 'follow' | 'manual' = 'follow',
-  ): Promise<Response> {
-    invariant(
-      endpoint.startsWith('/repos/' + this.repository + '/') &&
-        !endpoint.includes('..'),
-      'Invalid API endpoint',
-    );
-    const response = await fetch(this.api + endpoint, {
-      headers: {
-        Authorization: 'Bearer ' + this.token,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-      redirect,
-      signal: AbortSignal.timeout(this.remaining()),
-    });
-    invariant(
-      response.ok || response.status === 302,
-      'GitHub read failed: ' + response.status,
-    );
-    return response;
-  }
-  async get<T>(suffix: string): Promise<T> {
-    this.remaining();
-    if (!this.cache.has(suffix))
-      this.cache.set(
-        suffix,
-        await (
-          await this.response('/repos/' + this.repository + suffix)
-        ).json(),
-      );
-    return this.cache.get(suffix) as T;
-  }
-  async pages<T>(suffix: string, key: string, maximum = 1000): Promise<T[]> {
-    const maxAttempts = 5;
-    const baseDelayMs = 150;
-    for (let attempt = 1; ; attempt++) {
-      const fetched: string[] = [];
-      try {
-        return await this.collectPages<T>(suffix, key, maximum, fetched);
-      } catch (error) {
-        for (const pageSuffix of fetched) this.cache.delete(pageSuffix);
-        if (!(error instanceof PaginationDriftError) || attempt >= maxAttempts)
-          throw error;
-        const waitMs = baseDelayMs * 2 ** (attempt - 1);
-        if (this.remaining() <= waitMs) throw error;
-        await delay(waitMs);
-      }
+  private async withReadSlot<T>(read: () => Promise<T>): Promise<T> {
+    if (this.activeReads < MAX_CONCURRENT_READS) this.activeReads++;
+    else
+      await new Promise<void>((resolve) => {
+        this.waitingReads.push(resolve);
+      });
+    try {
+      this.remaining();
+      return await read();
+    } finally {
+      // Hand the slot directly to the next reader, even when this read failed.
+      const next = this.waitingReads.shift();
+      if (next) next();
+      else this.activeReads--;
     }
   }
-  async runs(query: Record<string, string>): Promise<ApiRun[]> {
-    const runs = await this.pages<ApiRun>(
-      '/actions/workflows/ci.yml/runs?' +
-        new URLSearchParams({ event: 'push', branch: 'main', ...query }),
-      'workflow_runs',
-    );
-    for (const run of runs) this.records.add(run.id);
-    invariant(this.records.size <= 1000, 'Resolver Run budget exceeded');
-    return runs;
-  }
-  run(id: number): Promise<ApiRun> {
-    return this.get('/actions/runs/' + positiveInteger(id, 'Run ID'));
-  }
-  jobs(id: number, attempt: number): Promise<ApiJob[]> {
-    return this.pages(
-      `/actions/runs/${positiveInteger(id, 'Run ID')}/attempts/${positiveInteger(attempt, 'attempt')}/jobs`,
-      'jobs',
-    );
-  }
-  artifacts(id: number): Promise<ApiArtifact[]> {
-    return this.pages(
-      `/actions/runs/${positiveInteger(id, 'Run ID')}/artifacts`,
-      'artifacts',
-      4000,
-    );
-  }
-  async jsonArtifact<T>(
+  private async readArtifact<T>(
     artifact: ApiArtifact,
     filename: 'plan.json' | 'audit.json' | 'receipt.json',
   ): Promise<T> {
-    invariant(!artifact.expired, 'Expired evidence artifact');
     const response = await this.response(
       `/repos/${this.repository}/actions/artifacts/${positiveInteger(artifact.id, 'Artifact ID')}/zip`,
       'manual',
@@ -215,6 +151,99 @@ export class GitHub {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  }
+  remaining(): number {
+    const remaining = this.deadline - Date.now();
+    invariant(remaining > 0, 'GitHub evidence budget exhausted');
+    return remaining;
+  }
+  async response(
+    endpoint: string,
+    redirect: 'follow' | 'manual' = 'follow',
+  ): Promise<Response> {
+    invariant(
+      endpoint.startsWith('/repos/' + this.repository + '/') &&
+        !endpoint.includes('..'),
+      'Invalid API endpoint',
+    );
+    const response = await fetch(this.api + endpoint, {
+      headers: {
+        Authorization: 'Bearer ' + this.token,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      redirect,
+      signal: AbortSignal.timeout(this.remaining()),
+    });
+    invariant(
+      response.ok || response.status === 302,
+      'GitHub read failed: ' + response.status,
+    );
+    return response;
+  }
+  async get<T>(suffix: string): Promise<T> {
+    this.remaining();
+    if (!this.cache.has(suffix))
+      this.cache.set(
+        suffix,
+        await this.withReadSlot(async () => {
+          const response = await this.response(
+            '/repos/' + this.repository + suffix,
+          );
+          return response.json();
+        }),
+      );
+    return this.cache.get(suffix) as T;
+  }
+  async pages<T>(suffix: string, key: string, maximum = 1000): Promise<T[]> {
+    const maxAttempts = 5;
+    const baseDelayMs = 150;
+    for (let attempt = 1; ; attempt++) {
+      const fetched: string[] = [];
+      try {
+        return await this.collectPages<T>(suffix, key, maximum, fetched);
+      } catch (error) {
+        for (const pageSuffix of fetched) this.cache.delete(pageSuffix);
+        if (!(error instanceof PaginationDriftError) || attempt >= maxAttempts)
+          throw error;
+        const waitMs = baseDelayMs * 2 ** (attempt - 1);
+        if (this.remaining() <= waitMs) throw error;
+        await delay(waitMs);
+      }
+    }
+  }
+  async runs(query: Record<string, string>): Promise<ApiRun[]> {
+    const runs = await this.pages<ApiRun>(
+      '/actions/workflows/ci.yml/runs?' +
+        new URLSearchParams({ event: 'push', branch: 'main', ...query }),
+      'workflow_runs',
+    );
+    for (const run of runs) this.records.add(run.id);
+    invariant(this.records.size <= 1000, 'Resolver Run budget exceeded');
+    return runs;
+  }
+  run(id: number): Promise<ApiRun> {
+    return this.get('/actions/runs/' + positiveInteger(id, 'Run ID'));
+  }
+  jobs(id: number, attempt: number): Promise<ApiJob[]> {
+    return this.pages(
+      `/actions/runs/${positiveInteger(id, 'Run ID')}/attempts/${positiveInteger(attempt, 'attempt')}/jobs`,
+      'jobs',
+    );
+  }
+  artifacts(id: number): Promise<ApiArtifact[]> {
+    return this.pages(
+      `/actions/runs/${positiveInteger(id, 'Run ID')}/artifacts`,
+      'artifacts',
+      4000,
+    );
+  }
+  async jsonArtifact<T>(
+    artifact: ApiArtifact,
+    filename: 'plan.json' | 'audit.json' | 'receipt.json',
+  ): Promise<T> {
+    invariant(!artifact.expired, 'Expired evidence artifact');
+    return this.withReadSlot(() => this.readArtifact<T>(artifact, filename));
   }
 }
 export function oneArtifact(
