@@ -143,6 +143,44 @@ it('checks every revision in one server, with fresh config and independent issue
   ]);
 });
 
+it('renders Flow for the requesting terminal even when a pipe shares the daemon', async () => {
+  const { root, file, status } = fixture();
+  const terminal = file('terminal.mjs');
+  writeFileSync(
+    terminal,
+    `import { pathToFileURL } from 'node:url';
+     Object.defineProperty(process.stdout, 'isTTY', { value: true });
+     process.argv.splice(1, 1);
+     await import(pathToFileURL(process.argv[1]).href);`,
+  );
+  const run = async (isTty: boolean, ...arguments_: string[]) => {
+    const result = await runLimina({
+      cwd: root,
+      fixtureName: 'flow',
+      args: arguments_,
+      entry: isTty
+        ? { executable: process.execPath, args: [terminal, liminaBinPath] }
+        : undefined,
+      env: { ...environment, CI: '0', CODEX_CI: '0', TERM: 'xterm-256color' },
+    });
+    expect(result.code, result.stderr).toBe(0);
+    return result.stdout;
+  };
+  const graph = await run(true, 'graph', 'check');
+  const first = await status();
+  expect(first).toMatchObject({ running: true, requests: 1 });
+  expect(graph).toContain('┌  limina graph check');
+  expect(graph).toContain('└  limina graph passed');
+  const plain = await run(false, 'graph', 'check');
+  expect(plain).toContain('[start] limina graph check');
+  expect(plain).not.toContain('┌');
+  const check = await run(true, 'check');
+  expect(check).toContain('┌  limina check');
+  expect(check).toContain('└  limina check passed');
+  expect(check).not.toContain('[start]');
+  expect(await status()).toMatchObject({ pid: first.pid, requests: 3 });
+});
+
 it('serializes competing clients and preserves a separate graph export destination', async () => {
   const { run, file, status } = fixture();
   await run('graph', 'prepare');
