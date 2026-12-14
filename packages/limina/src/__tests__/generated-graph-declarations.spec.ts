@@ -202,6 +202,7 @@ describe('declaration configuration governance', () => {
       module: 'ESNext',
       moduleResolution: 'bundler',
       types: [],
+      lib: ['es5'],
     });
     for (const [name, target] of [
       ['a', '../wrong.ts'],
@@ -356,6 +357,7 @@ describe('declaration configuration governance', () => {
         const config = JSON.parse(files[key]!);
         config.compilerOptions = {
           ...STANDARD_COMPILER_OPTIONS,
+          skipDefaultLibCheck: true,
           paths: { model: [`../../node_modules/model-${name}/index.d.ts`] },
         };
         config.liminaOptions = {
@@ -430,13 +432,14 @@ describe('declaration context candidate legality', () => {
         {
           'a/tsconfig.json': filesConfig(['index.ts'], {
             ...STANDARD_COMPILER_OPTIONS,
+            lib: ['es5'],
             types: channel === 'configured' ? ['../b'] : [],
           }),
           'a/index.ts': `${channel === 'directive' ? '/// <reference types="../b" />\n' : ''}export const value: SharedValue = { n: 1 };`,
-          'b/tsconfig.json': filesConfig(
-            ['index.d.ts', 'part.d.ts'],
-            STANDARD_COMPILER_OPTIONS,
-          ),
+          'b/tsconfig.json': filesConfig(['index.d.ts', 'part.d.ts'], {
+            ...STANDARD_COMPILER_OPTIONS,
+            lib: ['es5'],
+          }),
           'b/index.d.ts':
             'import type { Value } from "./part"; declare global { type SharedValue = Value; }',
           'b/part.d.ts': 'export interface Value { n: number }',
@@ -1410,6 +1413,12 @@ describe('compiler requests and final reference admission', () => {
 });
 
 describe('checker-neutral declaration governance', () => {
+  // Keep real Vue and local declaration diagnostics in both source and generated builds.
+  const declarationBuildOptions = {
+    ...compositeOptions,
+    skipDefaultLibCheck: true,
+  };
+
   it.each(
     ['tsc', 'vue-tsc'].flatMap((checker) =>
       [false, true].map((differs) => ({ checker, differs })),
@@ -1417,7 +1426,7 @@ describe('checker-neutral declaration governance', () => {
   )(
     'uses the selected provider for nested declaration requests ($checker, differs=$differs)',
     async ({ checker, differs }) => {
-      const compilerOptions = compositeOptions;
+      const compilerOptions = declarationBuildOptions;
       const aConfig = {
         compilerOptions,
         files: [checker === 'tsc' ? 'main.ts' : 'App.vue'],
@@ -1519,7 +1528,7 @@ describe('checker-neutral declaration governance', () => {
   ] as const)(
     'requires a shared root context and validates the actual Vue mapping (%s)',
     async (variant) => {
-      const compilerOptions = compositeOptions;
+      const compilerOptions = declarationBuildOptions;
       const isSelected = variant === 'selected' || variant === 'conflicting';
       await withFixture(
         {
@@ -1636,7 +1645,7 @@ describe('checker-neutral declaration governance', () => {
       const targetName = kind === 'path' ? 'model.ts' : 'model.d.ts';
       const specifier = `../c/${targetName}`;
       const channel = kind === 'path' ? 'path-directive' : 'type-directive';
-      const compilerOptions = compositeOptions;
+      const compilerOptions = declarationBuildOptions;
       const fixture = await createFixture({
         'packages/b/tsconfig.json': filesConfig(['api.d.ts'], {
           ...compilerOptions,
@@ -1760,11 +1769,7 @@ describe('checker-neutral declaration governance', () => {
       const isButton = kind === 'vue';
       const isAugmentation = kind === 'augmentation';
       const compilerOptions = {
-        composite: true,
-        target: 'ES2022',
-        module: 'ESNext',
-        moduleResolution: 'Bundler',
-        types: [],
+        ...declarationBuildOptions,
         skipLibCheck: false,
       };
       await withFixture(
@@ -2195,6 +2200,7 @@ it.each(['missing', 'listed', 'declaration', 'noResolve'])(
             module: 'NodeNext',
             moduleResolution: 'NodeNext',
             noEmit: true,
+            lib: ['es5'],
             types: [],
             rootDir: '..',
             noResolve: variant === 'noResolve',
@@ -2600,6 +2606,7 @@ describe('declaration compiler path identity', () => {
         forceConsistentCasingInFileNames: false,
         module: 'NodeNext',
         moduleResolution: 'NodeNext',
+        lib: ['es5'],
         target: 'ES2022',
         types: [],
       };

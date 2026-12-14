@@ -625,6 +625,7 @@ describe('reference graph repair compiler differentials', () => {
         strict: true,
         noEmit: true,
         skipLibCheck: isVue,
+        skipDefaultLibCheck: true,
         types: [],
         jsx: 'preserve',
       };
@@ -1089,6 +1090,7 @@ describe('ambient references and compiler membership', () => {
         module: 'NodeNext',
         moduleResolution: 'NodeNext',
         target: 'ES2022',
+        skipDefaultLibCheck: true,
         strict: true,
         noEmit: true,
         types: [],
@@ -1287,6 +1289,7 @@ describe('ambient references and compiler membership', () => {
             module: 'NodeNext',
             rootDir: 'src',
             outDir: 'source-out',
+            lib: ['es5'],
             types: [],
           },
           include: ['src/**/*'],
@@ -1354,6 +1357,7 @@ describe('ambient references and compiler membership', () => {
       const isNamed = variant.endsWith('roots');
       const compilerOptions = {
         ...STANDARD_COMPILER_OPTIONS,
+        lib: ['es5'],
         types: [isNamed ? 'fixture' : './env'],
         ...(variant === 'explicit-roots' && {
           typeRoots: ['./node_modules/@types'],
@@ -1426,6 +1430,7 @@ describe('ambient references and compiler membership', () => {
       const isMixed = variant === 'mixed-names';
       const compilerOptions = {
         ...STANDARD_COMPILER_OPTIONS,
+        lib: ['es5'],
         types: isMixed ? ['*', 'tools/client', './env'] : ['*'],
         ...(variant === 'explicit-roots' && {
           typeRoots: ['./node_modules/@types'],
@@ -1540,6 +1545,7 @@ describe('ambient references and compiler membership', () => {
             module,
             moduleResolution: module,
             target: 'ES2020',
+            lib: ['es5'],
             types: [],
           },
           files: [
@@ -1562,7 +1568,7 @@ describe('ambient references and compiler membership', () => {
         files['packages/b/src/inner/helper.ts'] = 'export const value = 1;';
         files['packages/b/src/inner/tsconfig.json'] = filesConfig(
           ['helper.ts'],
-          { module, target: 'ES2020', types: [] },
+          { module, target: 'ES2020', lib: ['es5'], types: [] },
         );
       }
       await withFixture(files, async (fixture) => {
@@ -1646,6 +1652,7 @@ describe('ambient references and compiler membership', () => {
           module: 'Node16',
           moduleResolution: 'Node16',
           target: 'ES2020',
+          skipDefaultLibCheck: true,
           rootDir: 'src',
           types: [],
         },
@@ -1726,6 +1733,7 @@ describe('ambient references and compiler membership', () => {
               module: 'ESNext',
               moduleResolution: 'Bundler',
               target: 'ES2020',
+              lib: ['es5'],
               types: [],
               noEmit: true,
               resolveJsonModule: variant !== 'disabled',
@@ -1873,6 +1881,7 @@ describe('ambient references and compiler membership', () => {
       const compilerOptions = {
         composite: true,
         target: 'ES2020',
+        lib: ['es5'],
         types: [],
         rootDir: './src',
         module: 'NodeNext',
@@ -2118,6 +2127,7 @@ describe('ambient references and compiler membership', () => {
         module: 'ESNext',
         moduleResolution: 'Bundler',
         target: 'ES2020',
+        lib: ['es5'],
         rootDir: '.',
         types: [],
       };
@@ -2204,6 +2214,7 @@ describe('ambient references and compiler membership', () => {
         module: 'ESNext',
         moduleResolution: 'Bundler',
         target: 'ES2020',
+        lib: ['es5'],
         types: [],
         ignoreDeprecations: '6.0',
       };
@@ -2579,6 +2590,7 @@ describe('ambient references and compiler membership', () => {
     async (variant) => {
       const compilerOptions = {
         ...STANDARD_COMPILER_OPTIONS,
+        lib: ['es5'],
         types: ['./env'],
         typeRoots: ['./types'],
       };
@@ -2614,7 +2626,10 @@ describe('ambient references and compiler membership', () => {
               [
                 `packages/${name}/tsconfig.json`,
                 json({
-                  compilerOptions: STANDARD_COMPILER_OPTIONS,
+                  compilerOptions: {
+                    ...STANDARD_COMPILER_OPTIONS,
+                    lib: ['es5'],
+                  },
                   files: ['src/index.ts'],
                   liminaOptions: { outputs: { rootDir: './src' } },
                 }),
