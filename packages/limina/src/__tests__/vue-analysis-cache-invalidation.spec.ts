@@ -101,7 +101,7 @@ describe('persistent Vue and mixed graph analysis invalidation', () => {
   it.each(['source', 'ambient', 'config'] as const)(
     'invalidates changed %s inputs and warms the replacement',
     (input) => {
-      const fixture = createFixture();
+      const fixture = createFixture({ noLib: true });
       expectCold(fixture.run());
       switch (input) {
         case 'source': {
@@ -136,7 +136,7 @@ describe('persistent Vue and mixed graph analysis invalidation', () => {
   );
 
   it('restores Vue after a lockfile edit and reobserves an upgraded type package', () => {
-    const fixture = createFixture();
+    const fixture = createFixture({ noLib: true });
     fixture.writeFiles({
       'node_modules/@types/fixture/package.json': JSON.stringify({
         name: '@types/fixture',
@@ -240,7 +240,7 @@ describe('persistent Vue and mixed graph analysis invalidation', () => {
   it.each(['context', 'query', 'module result'] as const)(
     'rebuilds the graph when the stored %s is incomplete or invalid',
     (input) => {
-      const fixture = createFixture();
+      const fixture = createFixture({ noLib: true });
       fixture.run();
       expectRestored(fixture.run());
       const snapshot = fixture.snapshot();
@@ -276,7 +276,7 @@ describe('persistent Vue and mixed graph analysis invalidation', () => {
   );
 
   it('keeps forced, disabled and read-only cache policies for Vue graphs', () => {
-    const fixture = createFixture();
+    const fixture = createFixture({ noLib: true });
     expect(fixture.run().restored).toEqual([]);
     const warm = fixture.run({ cache: 'read-only' });
     expectRestored(warm);

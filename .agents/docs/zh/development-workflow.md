@@ -104,6 +104,8 @@ JSDoc 每种损坏变体均使用四个新进程，依次冷启动发布、首�
 
 [Vue 缓存用例](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)为数值源码省略默认标准库。归属迁移保留精确引用和强制冷分析对照。移除最后一条导入使用四个新进程及变更前后两次暖恢复对照。[Astro 导出用例](../../../packages/limina/src/__tests__/full-analysis-cache-graph.spec.ts)检查图并比较两次独立导出，要求只读快照字节不变。
 
+[Vue 缓存失效测试](../../../packages/limina/src/__tests__/vue-analysis-cache-invalidation.spec.ts)在验证源码、环境声明、配置变更和快照损坏时，为只使用本地输入和基本类型的项目设置 `noLib`。保留显式类型包、真实 Vue 转换、独立进程及重建前后的恢复对照。
+
 [Astro 执行作用域用例](../../../packages/limina/src/__tests__/framework-analysis-cache.spec.ts)使用两个独立进程，为纯文本组件和数值 companion 省略默认标准库。保留跨进程 Native 事实复用、当前根文件和配置身份，以及执行作用域漂移拒绝断言。
 
 [Checker 执行测试](../../../packages/limina/src/__tests__/typecheck.spec.ts)中的 Svelte target 排除和物化后重规划用例，为仅含文本的组件使用 `noLib: true` 和空 `types`。这些用例负责 target 选择、局部受管配置移除、package root 变化及 receipt 新鲜度；注入的 runner 不检查标准库诊断。保留真实框架转换、两个 manager、全部 target/cwd 断言及 stale-receipt 负向控制。[缓存回归](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)的 Vue 引用擦除用例先保存合格事实，再从磁盘生成配置擦除引用，部分用例同时擦除根文件。下一次运行重新生成配置，核对实际字节与 provider。每例启动两个独立 runner。
