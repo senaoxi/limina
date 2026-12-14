@@ -249,11 +249,16 @@ describe('migration input topology', () => {
   );
 
   it.each(['native', 'tsx'] as const)(
-    'verifies CommonJS configuration in separate check and graph processes with %s',
+    'finishes check before loading CommonJS configuration in a fresh graph process with %s',
     async (configLoader) => {
       const fixture = await createFixture(
         {
           'limina.config.cjs': `module.exports=(environment)=>{
+const completed = require('node:path').join(__dirname, 'check-complete');
+if (environment.command === 'check') {
+  process.once('exit', () => require('node:fs').writeFileSync(completed, 'ready'));
+}
+if (environment.command === 'graph') require('node:fs').readFileSync(completed);
 require('node:fs').appendFileSync(require('node:path').join(__dirname,'evaluations.jsonl'),JSON.stringify({command:environment.command,pid:process.pid})+'\\n');
 return {};};`,
         },
@@ -272,14 +277,31 @@ return {};};`,
       const verification = evaluations.filter((value) =>
         ['check', 'graph'].includes(value.command),
       );
-      expect(
-        verification
-          .map((value) => value.command)
-          .sort((left, right) => Number(left > right) - Number(left < right)),
-      ).toEqual(['check', 'graph']);
+      expect(verification.map((value) => value.command)).toEqual([
+        'check',
+        'graph',
+      ]);
       expect(new Set(verification.map((value) => value.pid)).size).toBe(2);
     },
   );
+
+  it('does not execute graph configuration after a failed check process', async () => {
+    const fixture = await createFixture({
+      'limina.config.mjs': `import { writeFileSync } from 'node:fs';
+export default ({ command }) => {
+  if (command === 'check') throw new Error('check configuration failed');
+  if (command === 'graph') writeFileSync(new URL('./graph-ran', import.meta.url), '');
+  return {};
+};`,
+    });
+    const result = await fixture.run();
+    expect(result.inputConsumable).toBe(false);
+    expect((await fixture.report()).verification).toMatchObject({
+      diagnostics: [expect.stringContaining('check configuration failed')],
+      topologies: [],
+    });
+    expect(fs.existsSync(fixture.path('graph-ran'))).toBe(false);
+  });
 
   it('isolates empty default and named inputs while preserving healthy membership and fresh consumption', async () => {
     const fixture = await createFixture({
