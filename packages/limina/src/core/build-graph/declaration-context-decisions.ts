@@ -23,6 +23,7 @@ import type { DeclarationContextPolicy } from './declaration-context-policy';
 import { isManagedDeclarationRoot } from './source-config-discovery';
 
 export interface DeclarationRequestScope {
+  readonly allSourcesActive: boolean;
   readonly inactiveRequests: ReadonlySet<string>;
   isActiveSource(file: string): boolean;
 }
@@ -254,6 +255,7 @@ function declarationRequestScope(
   }
   return {
     inactiveRequests,
+    allSourcesActive: blocked.size === 0,
     isActiveSource: (file: string) =>
       blocked.size === 0 || !blocked.has(key(file)),
   };

@@ -81,7 +81,11 @@ export function residentProjection<T>(
         1,
       );
     },
-    retain(version: string, value: T, prepare?: (copy: T) => void): void {
+    retain(
+      version: string,
+      value: T,
+      prepare?: 'immutable' | ((copy: T) => void),
+    ): void {
       if (analysis.inputs.toolchainChanged) return;
       // Keep one representation per project. Only explicitly shareable
       // projections can replace a private decoded page with frozen data.
@@ -89,7 +93,7 @@ export function residentProjection<T>(
         const owned = detachResidentData(value, true);
         if (owned) {
           try {
-            prepare(owned.data);
+            if (prepare !== 'immutable') prepare(owned.data);
             resident.retain(
               key,
               { version, data: owned.data },
@@ -103,6 +107,7 @@ export function residentProjection<T>(
           }
         }
       }
+      if (prepare === 'immutable') return;
       try {
         const page = compressEvidenceBytes(serializeEvidence(value), undefined);
         resident.retain(

@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import {
   mkdir,
   readFile,
+  rm,
   stat,
   symlink,
   utimes,
@@ -123,9 +124,10 @@ async function createProducerWorkspace(checker: 'vue-tsc' | 'tsc' = 'vue-tsc') {
   return { fixture, config };
 }
 
-function createResidentProducer({
-  configPath,
-}: Awaited<ReturnType<typeof loadConfig>>) {
+function createResidentProducer(
+  { configPath }: Awaited<ReturnType<typeof loadConfig>>,
+  purpose: 'complete' | 'producer-build' = 'producer-build',
+) {
   // Observe the real config in the CLI loader environment. Vitest installs
   // a custom loader, which correctly disqualifies its own configuration.
   const loader = new URL('../config/loader.ts', import.meta.url).href;
@@ -153,15 +155,17 @@ function createResidentProducer({
       });
       const observer = new AnalysisObserver('check', performance.now());
       try {
-        const graph = await runWithProfile(observer, () =>
-          preflight.ensureProducerBuildPlan(),
+        const graph = await runWithProfile(observer, async () =>
+          purpose === 'complete'
+            ? preflight.ensureGeneratedGraph()
+            : preflight.ensureProducerBuildPlan(),
         );
         observer.stop(true);
         expect(graph.dependencyAnalysis?.declarationValidation?.state).toBe(
           'admitted',
         );
         const { metrics, work } = observer.snapshot();
-        if (shouldPublish) {
+        if (shouldPublish && graph.purpose === 'producer-build') {
           const built = await ensureBuilt({
             config,
             preflight,
@@ -171,6 +175,8 @@ function createResidentProducer({
           if (!built.hasValidReceipt)
             throw new Error('Producer build did not issue a receipt.');
           await preflight.prepareConsumerPhase(built.receipt);
+        }
+        if (shouldPublish) {
           await preflight.ensureGeneratedArtifactsMaterialized();
           await preflight.publishAnalysisCache();
         }
@@ -182,7 +188,20 @@ function createResidentProducer({
               .reduce((sum, entry) => sum + entry.value, 0),
           owners: graph.ownershipPlan?.typeConfigs,
           edges: graph.dependencyEdges,
-          outputs: graph.declarationOutputs,
+          outputs:
+            graph.purpose === 'producer-build'
+              ? graph.declarationOutputs
+              : undefined,
+          analysis: {
+            diagnostics: graph.dependencyAnalysis?.diagnostics,
+            declarationDiagnostics:
+              graph.dependencyAnalysis?.declarationValidation?.diagnostics,
+            packageRequests: graph.dependencyAnalysis?.packageRequests,
+            facts: graph.dependencyAnalysis?.facts,
+            manifest: graph.manifest,
+            framework: sourceCompletenessSeal(graph.dependencyAnalysis!)
+              ?.framework,
+          },
           files: graph.generatedFiles,
         };
       } finally {
@@ -295,6 +314,169 @@ describe.runIf(workflowMode() === 'active')(
         }
       },
     );
+
+    it('recolors only split and merged components and remaps moved imports', async () => {
+      const { fixture, config } = await createProducerWorkspace('tsc');
+      try {
+        const paths = ['lib', 'app', 'peer', 'other'];
+        await writeFile(
+          fixture.path('pnpm-workspace.yaml'),
+          `packages:\n${paths.map((p) => `  - ${p}\n`).join('')}`,
+        );
+        await writeFile(
+          config.configPath!,
+          JSON.stringify({
+            scope: {
+              checkers: {
+                tsc: { include: ['*/tsconfig.json'] },
+              },
+            },
+          }),
+        );
+        for (const name of ['peer', 'other']) {
+          await mkdir(fixture.path(name, 'src'), { recursive: true });
+          await writeFile(
+            fixture.path(name, 'package.json'),
+            JSON.stringify({
+              name: `@fixture/${name}`,
+              private: true,
+              type: 'module',
+            }),
+          );
+          await writeFile(
+            fixture.path(name, 'tsconfig.json'),
+            await readFile(fixture.path('lib/tsconfig.json')),
+          );
+        }
+        const link = 'export { Comp } from "../../other/src/index.js";\n';
+        await writeFile(
+          fixture.path('other/src/index.ts'),
+          'export const Comp = 2;\n',
+        );
+        await writeFile(fixture.path('peer/src/index.ts'), link);
+        const run = createResidentProducer(config);
+        const app = fixture.path('app/src/index.ts');
+        const seed = await run(false, true);
+        expect(seed.edges).toHaveLength(2);
+        expect(seed.hits('checker-component', 'rebuilt')).toBe(2);
+        expect(seed.hits('producer-references', 'mapped')).toBe(2);
+        const hot = await run();
+        expect(hot.hits('checker-component', 'reused')).toBe(2);
+        expect(hot.hits('checker-component', 'rebuilt')).toBe(0);
+        expect(hot.hits('producer-references', 'reused')).toBe(2);
+        expect(hot.hits('producer-references', 'mapped')).toBe(0);
+        expect(hot.edges).toEqual(seed.edges);
+        await writeFile(app, 'export const used = 1;\n');
+        const split = await run();
+        expect(split.hits('checker-component')).toBe(1);
+        expect(split.hits('checker-component', 'rebuilt')).toBe(2);
+        expect(split.hits('producer-references')).toBe(1);
+        expect(split.edges).toMatchObject([
+          {
+            fromConfigPath: fixture.path('peer/tsconfig.json'),
+            toConfigPath: fixture.path('other/tsconfig.json'),
+          },
+        ]);
+        await writeFile(app, link);
+        const merged = await run();
+        expect(merged.hits('checker-component')).toBe(1);
+        expect(merged.hits('checker-component', 'rebuilt')).toBe(1);
+        expect(merged.hits('producer-references')).toBe(1);
+        expect(merged.edges).toHaveLength(2);
+        expect(
+          merged.edges.every(
+            (edge) => edge.toConfigPath === fixture.path('other/tsconfig.json'),
+          ),
+        ).toBe(true);
+        await writeFile(app, `\n${link}`);
+        const moved = await run();
+        expect(moved.hits('checker-component')).toBe(2);
+        expect(moved.hits('producer-references')).toBe(1);
+        expect(moved.hits('producer-references', 'mapped')).toBe(1);
+        expect(moved.edges).not.toEqual(merged.edges);
+        const cold = await run(true);
+        expect(moved.owners).toEqual(cold.owners);
+        expect(moved.edges).toEqual(cold.edges);
+        expect(moved.files).toEqual(cold.files);
+        await rm(fixture.path('app'), { recursive: true });
+        const removed = await run();
+        expect(removed.hits('checker-component')).toBe(1);
+        expect(removed.hits('checker-component', 'rebuilt')).toBe(1);
+        expect(removed.owners?.has(fixture.path('app/tsconfig.json'))).toBe(
+          false,
+        );
+        expect(removed.edges).toEqual(split.edges);
+        const withoutApp = await run(true);
+        expect(removed.analysis).toEqual(withoutApp.analysis);
+        expect(removed.owners).toEqual(withoutApp.owners);
+        expect(removed.files).toEqual(withoutApp.files);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it.each(['tsc', 'vue-tsc'] as const)(
+      'adopts current %s edges on a complete graph without a consumer receipt',
+      async (checker) => {
+        const { fixture, config } = await createProducerWorkspace(checker);
+        try {
+          const run = createResidentProducer(config, 'complete');
+          const cold = await run(false, true);
+          const hot = await run();
+          expect(cold.edges).toHaveLength(1);
+          expect(hot.hits('producer-references')).toBe(1);
+          const force = await run(true);
+          expect(hot.edges).toEqual(force.edges);
+          expect(hot.owners).toEqual(force.owners);
+          expect(hot.files).toEqual(force.files);
+          expect(hot.analysis).toEqual(force.analysis);
+        } finally {
+          await fixture.cleanup();
+        }
+      },
+    );
+
+    it('reports a new implicit reference conflict across unchanged ownership inputs', async () => {
+      const { fixture, config } = await createProducerWorkspace('tsc');
+      try {
+        await writeFile(
+          fixture.path('app/src/index.ts'),
+          'export const answer = 1;\n',
+        );
+        await writeFile(
+          config.configPath!,
+          JSON.stringify({
+            scope: {
+              checkers: {
+                tsc: { include: ['app/tsconfig.json'] },
+                'vue-tsc': { include: ['lib/tsconfig.json'] },
+              },
+            },
+          }),
+        );
+        const run = createResidentProducer(config);
+        const seed = await run();
+        const hot = await run();
+        expect(hot.hits('checker-component')).toBe(2);
+        const filename = fixture.path('app/tsconfig.json');
+        const original = await readFile(filename, 'utf8');
+        const app = JSON.parse(original);
+        app.liminaOptions = {
+          implicitRefs: [
+            { path: '../lib/tsconfig.json', reason: 'uses lib declarations' },
+          ],
+        };
+        await writeFile(filename, JSON.stringify(app));
+        for (const shouldForce of [false, true])
+          await expect(run(shouldForce)).rejects.toThrow(
+            /Build checker ownership conflict:[\s\S]+liminaOptions.implicitRefs ..\/lib\/tsconfig.json/u,
+          );
+        await writeFile(filename, original);
+        expect((await run()).owners).toEqual(seed.owners);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
 
     it('reopens only complete Svelte groups and catches a peer edit with restored mtime', async () => {
       const { fixture, config } = await createSvelteProducerWorkspace();
