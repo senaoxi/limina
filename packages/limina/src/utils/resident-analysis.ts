@@ -43,6 +43,7 @@ interface Request {
   borrowed: Map<Entry, string>;
   closed: boolean;
   work?: WorkingSet;
+  schedules?: Map<string, () => void>;
 }
 const scopes = new AsyncLocalStorage<Request>();
 export function residentAnalysis(): ResidentAnalysis | undefined {
@@ -147,14 +148,29 @@ export class ResidentAnalysis {
       closed: false,
     };
     const release = (hasSucceeded: boolean) => {
-      if (work) this.#finish(work, hasSucceeded && this.#current(request));
-      request.closed = true;
-      for (const [entry, key] of borrowed) {
-        entry.borrowers--;
-        if (!entry.borrowers && this.#entries.get(key) !== entry)
-          this.#bytes -= entry.bytes;
+      if (request.closed) return;
+      let committed = false;
+      const { schedules } = request;
+      try {
+        if (hasSucceeded && this.#current(request)) {
+          if (schedules) {
+            scopes.run(request, () => {
+              for (const publish of schedules.values()) publish();
+            });
+          }
+          committed = this.#current(request);
+        }
+      } finally {
+        schedules?.clear();
+        if (work) this.#finish(work, committed);
+        request.closed = true;
+        for (const [entry, key] of borrowed) {
+          entry.borrowers--;
+          if (!entry.borrowers && this.#entries.get(key) !== entry)
+            this.#bytes -= entry.bytes;
+        }
+        borrowed.clear();
       }
-      borrowed.clear();
     };
     try {
       const result = scopes.run(request, operation);
@@ -241,15 +257,21 @@ export class ResidentAnalysis {
     estimate: number,
     projects: ReadonlyMap<string, ReadonlySet<string>>,
   ): void {
-    if (!this.#current(scopes.getStore())) return;
-    const previous = this.#entries.get(key);
-    const files =
-      previous?.schedule?.projects === projects
-        ? previous.paths
-        : projects.keys();
-    this.retain(key, value, estimate, files, 'index');
-    const entry = this.#entries.get(key);
-    if (entry) entry.schedule = { projects, pending: new Set() };
+    const request = scopes.getStore();
+    if (!this.#current(request)) return;
+    // Keep the previous index subscribed until the whole pass succeeds.
+    // A later validation can still fail after project collection completes.
+    (request.schedules ??= new Map()).set(key, () => {
+      const previous = this.#entries.get(key);
+      const files =
+        previous?.schedule?.projects === projects
+          ? previous.paths
+          : projects.keys();
+      this.retain(key, value, estimate, files, 'index');
+      const entry = this.#entries.get(key);
+      if (entry && entry !== previous)
+        entry.schedule = { projects, pending: new Set() };
+    });
   }
 
   retain(

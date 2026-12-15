@@ -1,14 +1,16 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createConnection, type Socket } from 'node:net';
+import { createConnection, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { serialize } from 'node:v8';
 import { expect, it, vi } from 'vitest';
+import { DaemonComputeClient } from '../daemon/compute-client';
 import {
   daemonEntry,
   endpoint,
+  newToken,
   protocol,
   readOwner,
   runtimeIdentity,
@@ -20,6 +22,7 @@ import {
   messages,
   send,
 } from '../daemon/protocol';
+import { DaemonComputeDisconnectedError } from '../preflight/daemon-bridge';
 
 function frame(message: Message): Buffer {
   const bytes = serialize(message);
@@ -175,5 +178,91 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
       rmSync(location.file, { force: true });
     }
     rmSync(location.root, { recursive: true, force: true });
+  }
+});
+
+it('batches only unread plan checks and rejects queued work on disconnect', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'limina-validation-'));
+  const address = endpoint(root).address(newToken());
+  const server = createServer();
+  const connected = Promise.withResolvers<Socket>();
+  server.once('connection', connected.resolve);
+  server.listen(address);
+  await once(server, 'listening');
+  const socket = createConnection(address);
+  const peer = await connected.promise;
+  const wire = messages(peer);
+  const client = new DaemonComputeClient(
+    socket,
+    messages(socket),
+    new AbortController().signal,
+  );
+  const snapshotId = 'snapshot';
+  const request = (domain: 'graph' | 'proof') =>
+    client.validateInputs({
+      mode: 'governance',
+      snapshotId,
+      plan: { domain, snapshotId, generation: 1, planId: domain },
+    });
+  try {
+    const barrier = client.acquire();
+    const start = await wire.next();
+    if (start.done || start.value.kind !== 'acquire')
+      throw new Error('Missing acquire.');
+    const active = client.validateInputs({ mode: 'graph', snapshotId });
+    const activeFrame = await wire.next();
+    if (activeFrame.done || activeFrame.value.kind !== 'validate-inputs')
+      throw new Error('Missing active validation.');
+    const graph = request('graph');
+    send(peer, { kind: 'admitted', id: start.value.id });
+    await barrier;
+    // A second plan can become ready between two outstanding responses.
+    const proof = request('proof');
+    send(peer, {
+      id: activeFrame.value.id,
+      kind: 'validate-inputs-result',
+      responses: [{ ok: true }],
+    });
+    await active;
+    const next = await wire.next();
+    if (next.done || next.value.kind !== 'validate-inputs')
+      throw new Error('Missing batch.');
+    expect(next.value).toMatchObject({
+      request: { plan: { domain: 'graph' } },
+      peers: [{ domain: 'proof' }],
+    });
+    send(peer, {
+      id: next.value.id,
+      kind: 'validate-inputs-result',
+      responses: [{ ok: true }, { ok: false, driftPath: 'changed' }],
+    });
+    await expect(Promise.all([graph, proof])).resolves.toEqual([
+      { ok: true },
+      { ok: false, driftPath: 'changed' },
+    ]);
+    const outstanding = client.validateInputs({ mode: 'graph', snapshotId });
+    const previous = request('graph');
+    client.releaseSnapshot('prior');
+    expect((await wire.next()).value).toMatchObject({
+      request: { mode: 'graph' },
+    });
+    expect((await wire.next()).value).toMatchObject({
+      request: { mode: 'governance', plan: { domain: 'graph' } },
+    });
+    expect((await wire.next()).value).toMatchObject({
+      kind: 'release-snapshot',
+      snapshotId: 'prior',
+    });
+    const queued = request('proof');
+    const disconnected = [outstanding, previous, queued].map(async (work) =>
+      expect(work).rejects.toThrow(DaemonComputeDisconnectedError),
+    );
+    client.close();
+    await Promise.all(disconnected);
+  } finally {
+    client.close();
+    peer.destroy();
+    server.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

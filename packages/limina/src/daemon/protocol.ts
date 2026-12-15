@@ -79,11 +79,12 @@ export type Message =
       kind: 'validate-inputs';
       id: string;
       request: ValidateInputsRequest;
+      peers?: readonly PlanBinding[];
     }
   | {
       kind: 'validate-inputs-result';
       id: string;
-      response: ValidateInputsResponse;
+      responses: readonly ValidateInputsResponse[];
     }
   | {
       kind: 'commit-publication';

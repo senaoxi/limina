@@ -258,8 +258,11 @@ async function dispatchComputeMessage(options: {
         break;
       }
       case 'validate-inputs': {
-        const response = await computeService.validateInputs(message.request);
-        reply({ id: message.id, kind: 'validate-inputs-result', response });
+        const responses = await computeService.validateInputs(
+          message.request,
+          message.peers,
+        );
+        reply({ id: message.id, kind: 'validate-inputs-result', responses });
         break;
       }
       case 'commit-publication': {

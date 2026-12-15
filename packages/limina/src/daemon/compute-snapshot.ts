@@ -192,17 +192,24 @@ export interface VerifyExecutionResponse {
   readonly verified: boolean;
 }
 
-export interface ValidateInputsRequest {
-  readonly configs?: readonly string[];
-  readonly except?: readonly string[];
-  readonly executedConfigs?: readonly string[];
-  readonly mode: 'graph' | 'scope' | 'discard' | 'governance';
-  readonly plan?: PlanBinding;
-  readonly paths?: readonly string[];
+export type ValidateInputsRequest = {
   readonly snapshotId: string;
-}
+  readonly except?: readonly string[];
+} & (
+  | { readonly mode: 'graph' }
+  | { readonly mode: 'discard' }
+  | { readonly mode: 'governance'; readonly plan: PlanBinding }
+  | { readonly mode: 'selected'; readonly scopeId: string }
+  | {
+      readonly mode: 'scope';
+      readonly configs: readonly string[];
+      readonly executedConfigs: readonly string[];
+      readonly paths: readonly string[];
+    }
+);
 
 export interface ValidateInputsResponse {
+  readonly scopeId?: string;
   readonly driftPath?: string;
   readonly errorMessage?: string;
   readonly ok: boolean;

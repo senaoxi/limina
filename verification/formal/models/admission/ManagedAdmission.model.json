@@ -1,6 +1,7 @@
 {
   "scope": "Selected managed build effects (I05–I10). Excludes raw, diagnostic materialization, watch progress and non-selected labels.",
   "sourceMapping": {
+    "packages/limina/src/daemon/selected-execution-inputs.ts": "SelectedExecutionInputs",
     "packages/limina/src/core/typescript-semantic/virtual-resolution-host.ts": "areVirtualResolutionInputsCurrent",
     "packages/limina/src/typecheck/admission/execution-admission.ts": "assertPermit",
     "packages/limina/src/core/build-graph/library-projection.ts": "assertExecutionLibraryProjections",
@@ -176,7 +177,7 @@
   "driftReview": {
     "baseline": "1f6867cdad02e6cf6654541bb668afbb7a524ab3",
     "committedSourceHash": "155bde44120e8aa88d07d8a3eaf5cdc32903ec7dbc2e633c27be5d17aaa8e4f8",
-    "sourceHash": "7f95fce19fda5fa3131a48e4a51a04e8d46bde50420ba18d1c3d1fd7cc5e411c",
+    "sourceHash": "45c62f69419f23de06c52d0ef71b1cb44782a6ded70411fa3b6480cd2756ec48",
     "modelHash": "d3e637245fced3bdacd346d534066684dce5f86a173381021b5f1396b228e11f"
   }
 }

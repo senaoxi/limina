@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { currentProfile } from '../application/analysis/observability';
@@ -39,7 +40,15 @@ interface PendingReply {
   resolve: (message: Message) => void;
 }
 
+interface WaitingPlans {
+  snapshotId: string;
+  plans: PlanBinding[];
+  responses: PromiseWithResolvers<readonly ValidateInputsResponse[]>;
+  send: () => void;
+}
+
 export class DaemonComputeClient {
+  #waiting?: WaitingPlans;
   readonly #socket: Socket;
   readonly #pending = new Map<string, PendingReply>();
   readonly #signal: AbortSignal;
@@ -74,6 +83,7 @@ export class DaemonComputeClient {
 
         const pending = this.#pending.get(message.id)!;
         this.#pending.delete(message.id);
+        if (this.#pending.size === 0) this.#flushPlans();
         if (message.kind === 'failed') {
           if (message.driftPath !== undefined) {
             pending.reject(new AnalysisInputDriftError(message.driftPath));
@@ -113,6 +123,8 @@ export class DaemonComputeClient {
     this.#signal.removeEventListener('abort', this.#onAbort);
     this.#closed = true;
     this.#closeError ??= error;
+    this.#waiting?.responses.reject(error);
+    this.#waiting = undefined;
     for (const pending of this.#pending.values()) {
       pending.reject(error);
     }
@@ -124,6 +136,7 @@ export class DaemonComputeClient {
     expectedKind: T,
   ): Promise<Extract<Message, { kind: T }>> {
     this.#signal.throwIfAborted();
+    this.#flushPlans();
     if (this.isClosed) {
       return Promise.reject(
         this.#closeError ??
@@ -184,6 +197,28 @@ export class DaemonComputeClient {
         );
       }
     });
+  }
+
+  #flushPlans(): void {
+    const waiting = this.#waiting;
+    this.#waiting = undefined;
+    waiting?.send();
+  }
+
+  async #sendValidation(
+    request: ValidateInputsRequest,
+    peers?: readonly PlanBinding[],
+  ): Promise<readonly ValidateInputsResponse[]> {
+    const reply = await this.#request(
+      { id: randomUUID(), kind: 'validate-inputs', request, peers },
+      'validate-inputs-result',
+    );
+    if (
+      !Array.isArray(reply.responses) ||
+      reply.responses.length !== 1 + (peers?.length ?? 0)
+    )
+      throw new DaemonComputeDisconnectedError('Incomplete input validation.');
+    return reply.responses;
   }
 
   get isClosed(): boolean {
@@ -264,11 +299,47 @@ export class DaemonComputeClient {
   async validateInputs(
     request: ValidateInputsRequest,
   ): Promise<ValidateInputsResponse> {
-    const reply = await this.#request(
-      { id: randomUUID(), kind: 'validate-inputs', request },
-      'validate-inputs-result',
-    );
-    return reply.response;
+    if (
+      request.mode !== 'governance' ||
+      request.except !== undefined ||
+      this.#pending.size === 0
+    )
+      return (await this.#sendValidation(request))[0]!;
+
+    // Coalesce only strict reads already waiting behind another request.
+    // Drain outstanding replies or flush before any intervening send.
+    if (this.#waiting?.snapshotId !== request.snapshotId) {
+      this.#flushPlans();
+      const plans: PlanBinding[] = [];
+      const responses =
+        Promise.withResolvers<readonly ValidateInputsResponse[]>();
+      const observer = currentProfile();
+      const queuedAt = performance.now();
+      this.#waiting = {
+        snapshotId: request.snapshotId,
+        plans,
+        responses,
+        send: AsyncLocalStorage.bind(() => {
+          observer?.metric(
+            'daemon.ipc.validate-inputs.queue',
+            ['invocation'],
+            'us',
+            Math.round((performance.now() - queuedAt) * 1000),
+          );
+          observer?.metric(
+            'daemon.ipc.validate-inputs.merged',
+            ['invocation'],
+            'calls',
+            plans.length - 1,
+          );
+          responses.resolve(this.#sendValidation(request, plans.slice(1)));
+        }),
+      };
+    }
+    const { plans, responses } = this.#waiting;
+    const index = plans.length;
+    plans.push(request.plan);
+    return (await responses.promise)[index]!;
   }
 
   async commitPublication(options: {
@@ -295,6 +366,7 @@ export class DaemonComputeClient {
   releaseSnapshot(snapshotId: string): void {
     if (this.isClosed || !this.#socket.writable) return;
     try {
+      this.#flushPlans();
       send(this.#socket, { kind: 'release-snapshot', snapshotId });
     } catch {
       // Socket teardown also releases owned snapshots on the server.

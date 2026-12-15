@@ -151,7 +151,7 @@ describe('execution input handoff', () => {
     try {
       registerRemoteGraphInputValidator(graph, {
         assertGraphStable: async () => {},
-        validateScope: async ({ except }) => {
+        selectScope: () => async (except) => {
           checks.push(except);
           if (failure) throw failure;
           return [output];
