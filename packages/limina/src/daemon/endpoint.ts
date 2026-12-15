@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
 
-export const protocol = 6;
+export const protocol = 7;
 const isWindows = process.platform === 'win32';
 
 function digest(data: unknown): string {
@@ -42,13 +42,18 @@ function fileStamp(file: string) {
   );
 }
 
+export function toolCallIdentity(): string | undefined {
+  const id = process.env.CODEX_TOOL_CALL_ID;
+  return id === undefined ? undefined : digest(id);
+}
+
 export function runtimeIdentity(root: string): string {
   const local = createRequire(import.meta.url);
   const manifest = local.resolve('limina/package.json');
   const project = createRequire(path.join(root, 'package.json'));
   const environment = Object.keys(process.env)
     .sort(compareCodeUnits)
-    .filter((key) => key !== 'LIMINA_DAEMON')
+    .filter((key) => key !== 'LIMINA_DAEMON' && key !== 'CODEX_TOOL_CALL_ID')
     .map((key) => [key, process.env[key]]);
   const entry = daemonEntry()?.args.at(-1);
   const names = [

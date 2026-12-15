@@ -1,3 +1,7 @@
+import {
+  CallerEnvironmentRequired,
+  missingCallerEnvironment,
+} from '#utils/request-signal';
 import { linkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer, type Socket } from 'node:net';
@@ -10,6 +14,7 @@ import {
   protocol,
   readOwner,
   runtimeIdentity,
+  toolCallIdentity,
 } from './endpoint';
 import { type ExitReason, lastExit, recordExit } from './exit';
 import { type Message, messages, type PrepareRequest, send } from './protocol';
@@ -82,9 +87,8 @@ function shutdown(reason: ExitReason): void {
     recordExit(location, token, state.draining);
   }
   computeService.close();
-  session.close();
   releaseOwner();
-  server.close();
+  server.close(() => session.close());
 }
 
 function status() {
@@ -169,7 +173,7 @@ async function handlePrepare(options: {
     }
     send(socket, { id, kind: 'prepared', response });
   } catch (error) {
-    if (!socket.writable) return;
+    if (signal.aborted || !socket.writable) return;
     send(socket, {
       id,
       kind: 'failed',
@@ -334,16 +338,29 @@ async function serve(socket: Socket) {
     // The handshake deadline must not bound queue time. Keep the permit
     // through all replans, foreground checker execution and publication.
     socket.setTimeout(0);
+    const hasCallerEnvironment = hello.toolCall === toolCallIdentity();
     await runSerializedCommand(socket, controller.signal, async () => {
       try {
         send(socket, { id: admission.id, kind: 'admitted' });
         for await (const message of input) {
-          await dispatchComputeMessage({
-            controller,
-            message,
-            ownedSnapshots,
-            socket,
-          });
+          if (!controller.signal.aborted)
+            await missingCallerEnvironment.run(
+              hasCallerEnvironment ? undefined : controller,
+              () =>
+                dispatchComputeMessage({
+                  controller,
+                  message,
+                  ownedSnapshots,
+                  socket,
+                }),
+            );
+          if (
+            controller.signal.reason instanceof CallerEnvironmentRequired &&
+            socket.writable &&
+            'id' in message &&
+            message.id
+          )
+            send(socket, { kind: 'foreground-required', id: message.id });
         }
       } finally {
         for (const snapshotId of ownedSnapshots) {

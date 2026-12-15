@@ -69,12 +69,13 @@ async function runCheckAction(
     await (await import('../issue-query')).showIssueInventory(flags);
     return;
   }
-  if (pipeline === undefined && isDaemonEnabled()) {
+  if (isDaemonEnabled()) {
     await (
       await import('../../daemon/commands')
     ).runDaemonCommand({
       name: 'check',
       flags,
+      pipeline,
     });
     return;
   }

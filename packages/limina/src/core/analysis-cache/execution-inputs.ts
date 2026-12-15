@@ -61,7 +61,10 @@ export interface RemoteGraphInputValidator {
     configs: readonly string[];
     executedConfigs: readonly string[];
     paths: readonly string[];
-  }): (except?: readonly string[]) => Promise<readonly string[]>;
+  }): (
+    except?: readonly string[],
+    replay?: EpochInputReplay,
+  ) => Promise<readonly string[]>;
 }
 
 const graphs = new WeakMap<PreparedTsconfigGraph, EpochInputs>();
@@ -242,7 +245,7 @@ export function graphExecutionInputScope(
         // read phase. Local observations can grow and keep their own revisions.
         if (replay === undefined || !verified.has(replay)) {
           const exceptions = except?.size ? [...except] : undefined;
-          const verifiedPaths = await validate(exceptions);
+          const verifiedPaths = await validate(exceptions, replay);
           for (const file of verifiedPaths) allPaths.add(file);
           if (replay !== undefined && exceptions === undefined)
             verified.add(replay);

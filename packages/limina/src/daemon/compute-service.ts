@@ -8,6 +8,7 @@ import { withRawSourceConfigCache } from '#utils/source-config-text';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import {
   AnalysisObserver,
   runWithProfile,
@@ -43,15 +44,19 @@ import type { ExecutionReferenceClosure } from '../typecheck/admission/reference
 import type { TypecheckTarget } from '../typecheck/target-types';
 import {
   captureDaemonProfileTelemetry,
+  captureExecutionInput,
   type DaemonProfileTelemetry,
   type GovernanceFactsResponse,
   type PrepareConsumerRequest,
   type PrepareConsumerResponse,
   type PrepareResponse,
+  type RegisteredExecutionInput,
   sanitizeGraphRoute,
   serializePreparedGraph,
   type ValidateInputsRequest,
   type ValidateInputsResponse,
+  validationBatchKind,
+  type VerifyExecutionInput,
   type VerifyExecutionRequest,
   type VerifyExecutionResponse,
 } from './compute-snapshot';
@@ -88,6 +93,7 @@ export interface ComputedSnapshot {
 }
 
 interface LiveSnapshotHandle {
+  readonly closures: Map<string, RegisteredExecutionInput>;
   readonly scopes: Map<string, SelectedExecutionInputs>;
   readonly plans: Map<string, LiveGovernancePlan>;
   aborted: boolean;
@@ -281,7 +287,12 @@ export class DaemonComputeService {
                 let entryRoutes: PrepareResponse['entryRoutes'];
                 let proofInputs: EpochInputs | undefined;
                 let expectedSourceFiles: readonly string[] | undefined;
-                if (graph.purpose === 'complete') {
+                if (
+                  graph.purpose === 'complete' &&
+                  subscriptionPlan.capabilities.some(
+                    (capability) => capability !== 'checker:build',
+                  )
+                ) {
                   graphRoute =
                     await preflight.ensureSourceGraphProjectExtensions();
                   if (command.name === 'check' || command.name === 'proof') {
@@ -385,6 +396,7 @@ export class DaemonComputeService {
       };
       this.#liveHandles.set(snapshotId, {
         aborted: false,
+        closures: new Map(),
         plans: new Map(),
         scopes: new Map(),
         generation: computed.generation,
@@ -476,7 +488,7 @@ export class DaemonComputeService {
           ? handle.scopes.get(scopeId)
           : new SelectedExecutionInputs(graph, request);
       if (!scope) throw new Error('Unknown execution input scope.');
-      const paths = await scope.validate(request.except);
+      const paths = await scope.validate(request.except, replay);
       handle.scopes.set(scopeId, scope);
       return { ok: true, scopeId, paths };
     } catch (error) {
@@ -718,15 +730,30 @@ export class DaemonComputeService {
     if (handle === undefined || handle.aborted) {
       return { verified: false };
     }
+    const { configPath } = request.invocation;
+    let input: VerifyExecutionInput;
+    if ('closureId' in request) {
+      const registered = handle.closures.get(configPath);
+      if (
+        !registered ||
+        'closure' in request ||
+        registered.closureId !== request.closureId ||
+        !isDeepStrictEqual(registered.request.invocation, request.invocation)
+      )
+        return { verified: false };
+      input = registered.request;
+    } else {
+      if (!request.closure) return { verified: false };
+      input = captureExecutionInput(request);
+    }
     const graph = handle.snapshot.graph;
     const closure: ExecutionReferenceClosure = {
-      configs: new Set(request.closure.configs),
-      executedConfigs: new Set(request.closure.executedConfigs),
+      configs: new Set(input.closure.configs),
+      executedConfigs: new Set(input.closure.executedConfigs),
       governed: [],
-      inputs: new Set(request.closure.inputs),
-      projects: request.closure
-        .projects as ExecutionReferenceClosure['projects'],
-      references: request.closure
+      inputs: new Set(input.closure.inputs),
+      projects: input.closure.projects as ExecutionReferenceClosure['projects'],
+      references: input.closure
         .references as ExecutionReferenceClosure['references'],
     };
     const target = request.invocation as unknown as TypecheckTarget;
@@ -754,28 +781,36 @@ export class DaemonComputeService {
         };
       }
     }
+    if (this.#liveHandles.get(request.snapshotId) !== handle)
+      return { verified: false };
+    if (isVerified && !refusal && !handle.closures.has(configPath)) {
+      const closureId = randomUUID();
+      handle.closures.set(configPath, { closureId, request: input });
+      return { closureId, verified: true };
+    }
     return { refusal, verified: isVerified };
   }
 
   async validateInputs(
     request: ValidateInputsRequest,
-    peers: readonly PlanBinding[] = [],
+    peers: readonly ValidateInputsRequest[] = [],
   ): Promise<readonly ValidateInputsResponse[]> {
-    if (
-      peers.length > 0 &&
-      (request.mode !== 'governance' || request.except !== undefined)
-    )
-      throw new Error('Only strict governance reads can share validation.');
+    if (!Array.isArray(peers)) throw new Error('Invalid validation batch.');
+    const kind = validationBatchKind(request);
+    for (const peer of peers) {
+      if (
+        kind === undefined ||
+        peer?.snapshotId !== request.snapshotId ||
+        validationBatchKind(peer) !== kind
+      )
+        throw new Error(
+          'Only strict reads of the same kind and snapshot can share validation.',
+        );
+    }
     const replay = new EpochInputReplay();
     const responses = [await this.#validateInputs(request, replay)];
-    for (const plan of peers) {
-      responses.push(
-        await this.#validateInputs(
-          { mode: 'governance', plan, snapshotId: request.snapshotId },
-          replay,
-        ),
-      );
-    }
+    for (const peer of peers)
+      responses.push(await this.#validateInputs(peer, replay));
     return responses;
   }
 

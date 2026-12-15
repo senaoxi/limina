@@ -14,6 +14,7 @@ import {
   hasActivePathBindingReplay,
   PathBindingReplay,
 } from '#utils/path-binding';
+import { requireCallerEnvironment } from '#utils/request-signal';
 import { isPlainRecord } from '#utils/values';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -436,6 +437,7 @@ function prepareVueCompilerContext(
     input.executionIdentity === undefined
       ? []
       : configuredPluginRequests(input.executionIdentity);
+  if (plugins.length > 0) requireCallerEnvironment();
   const referenceInputs = input.referenceInputs ?? [];
   const isMappingOnly =
     input.declarations.length === 0 &&

@@ -35,8 +35,9 @@ export function executeGovernance(
       switch (command.name) {
         case 'check': {
           await actions.runConfiguredCheck({
+            config,
             flags: command.flags,
-            pipeline: undefined,
+            pipeline: command.pipeline,
           });
           break;
         }

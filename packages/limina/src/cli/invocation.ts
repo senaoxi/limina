@@ -4,7 +4,7 @@ import type { FlowRenderer } from '../flow/reporter/types';
 import type { CheckFlags, GraphFlags, ProofFlags, SourceFlags } from './types';
 
 export type GovernanceCommand =
-  | { name: 'check'; flags: CheckFlags }
+  | { name: 'check'; flags: CheckFlags; pipeline?: string }
   | { name: 'graph'; action: 'prepare' | 'check' | 'export'; flags: GraphFlags }
   | { name: 'source'; action: 'check'; flags: SourceFlags }
   | { name: 'proof'; action: 'check'; flags: ProofFlags };

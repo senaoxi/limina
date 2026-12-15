@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Socket } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { currentProfile } from '../application/analysis/observability';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import type { GovernanceCommand } from '../cli/invocation';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import type { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import type {
   GovernanceExecutionPlan,
@@ -18,11 +20,13 @@ import type {
   PrepareConsumerRequest,
   PrepareConsumerResponse,
   PrepareResponse,
+  RegisteredExecutionInput,
   ValidateInputsRequest,
   ValidateInputsResponse,
-  VerifyExecutionRequest,
+  VerifyExecutionInput,
   VerifyExecutionResponse,
 } from './compute-snapshot';
+import { captureExecutionInput, validationBatchKind } from './compute-snapshot';
 import type { messages } from './protocol';
 import {
   frameMeasurement,
@@ -40,17 +44,19 @@ interface PendingReply {
   resolve: (message: Message) => void;
 }
 
-interface WaitingPlans {
+interface WaitingInputs {
   snapshotId: string;
-  plans: PlanBinding[];
+  replay: EpochInputReplay | undefined;
+  requests: ValidateInputsRequest[];
   responses: PromiseWithResolvers<readonly ValidateInputsResponse[]>;
   send: () => void;
 }
 
 export class DaemonComputeClient {
-  #waiting?: WaitingPlans;
+  #waiting?: WaitingInputs;
   readonly #socket: Socket;
   readonly #pending = new Map<string, PendingReply>();
+  readonly #closures = new Map<string, Map<string, RegisteredExecutionInput>>();
   readonly #signal: AbortSignal;
   #closed = false;
   #closeError: Error | undefined;
@@ -83,8 +89,14 @@ export class DaemonComputeClient {
 
         const pending = this.#pending.get(message.id)!;
         this.#pending.delete(message.id);
-        if (this.#pending.size === 0) this.#flushPlans();
-        if (message.kind === 'failed') {
+        if (this.#pending.size === 0) this.#flushInputs();
+        if (message.kind === 'foreground-required') {
+          pending.reject(
+            new DaemonComputeDisconnectedError(
+              'Framework configuration requires the caller environment.',
+            ),
+          );
+        } else if (message.kind === 'failed') {
           if (message.driftPath !== undefined) {
             pending.reject(new AnalysisInputDriftError(message.driftPath));
           } else if (
@@ -129,6 +141,7 @@ export class DaemonComputeClient {
       pending.reject(error);
     }
     this.#pending.clear();
+    this.#closures.clear();
   }
 
   #request<T extends Message['kind']>(
@@ -136,7 +149,7 @@ export class DaemonComputeClient {
     expectedKind: T,
   ): Promise<Extract<Message, { kind: T }>> {
     this.#signal.throwIfAborted();
-    this.#flushPlans();
+    this.#flushInputs();
     if (this.isClosed) {
       return Promise.reject(
         this.#closeError ??
@@ -199,7 +212,7 @@ export class DaemonComputeClient {
     });
   }
 
-  #flushPlans(): void {
+  #flushInputs(): void {
     const waiting = this.#waiting;
     this.#waiting = undefined;
     waiting?.send();
@@ -207,7 +220,7 @@ export class DaemonComputeClient {
 
   async #sendValidation(
     request: ValidateInputsRequest,
-    peers?: readonly PlanBinding[],
+    peers?: readonly ValidateInputsRequest[],
   ): Promise<readonly ValidateInputsResponse[]> {
     const reply = await this.#request(
       { id: randomUUID(), kind: 'validate-inputs', request, peers },
@@ -240,6 +253,7 @@ export class DaemonComputeClient {
   async prepareConsumer(
     request: PrepareConsumerRequest,
   ): Promise<PrepareConsumerResponse> {
+    this.#closures.delete(request.snapshotId);
     return (
       await this.#request(
         { id: randomUUID(), kind: 'prepare-consumer', request },
@@ -287,37 +301,55 @@ export class DaemonComputeClient {
   }
 
   async verifyExecution(
-    request: VerifyExecutionRequest,
+    input: VerifyExecutionInput,
   ): Promise<VerifyExecutionResponse> {
+    const { invocation, snapshotId } = input;
+    let closures = this.#closures.get(snapshotId);
+    if (!closures) {
+      closures = new Map();
+      this.#closures.set(snapshotId, closures);
+    }
+    const registered = closures.get(invocation.configPath);
+    const request =
+      registered && isDeepStrictEqual(registered.request, input)
+        ? { closureId: registered.closureId, invocation, snapshotId }
+        : captureExecutionInput(input);
     const reply = await this.#request(
       { id: randomUUID(), kind: 'verify-execution', request },
       'verify-execution-result',
     );
+    const { closureId } = reply.response;
+    if (closureId && 'closure' in request)
+      closures.set(request.invocation.configPath, { closureId, request });
     return reply.response;
   }
 
   async validateInputs(
     request: ValidateInputsRequest,
+    replay?: EpochInputReplay,
   ): Promise<ValidateInputsResponse> {
+    const kind = validationBatchKind(request);
     if (
-      request.mode !== 'governance' ||
-      request.except !== undefined ||
-      this.#pending.size === 0
+      kind === undefined ||
+      (kind === 'governance' ? this.#pending.size === 0 : replay === undefined)
     )
       return (await this.#sendValidation(request))[0]!;
 
-    // Coalesce only strict reads already waiting behind another request.
-    // Drain outstanding replies or flush before any intervening send.
-    if (this.#waiting?.snapshotId !== request.snapshotId) {
-      this.#flushPlans();
-      const plans: PlanBinding[] = [];
+    const phase = kind === 'execution' ? replay : undefined;
+    if (
+      this.#waiting?.snapshotId !== request.snapshotId ||
+      this.#waiting.replay !== phase
+    ) {
+      this.#flushInputs();
+      const requests: ValidateInputsRequest[] = [];
       const responses =
         Promise.withResolvers<readonly ValidateInputsResponse[]>();
       const observer = currentProfile();
       const queuedAt = performance.now();
       this.#waiting = {
         snapshotId: request.snapshotId,
-        plans,
+        replay: phase,
+        requests,
         responses,
         send: AsyncLocalStorage.bind(() => {
           observer?.metric(
@@ -330,15 +362,20 @@ export class DaemonComputeClient {
             'daemon.ipc.validate-inputs.merged',
             ['invocation'],
             'calls',
-            plans.length - 1,
+            requests.length - 1,
           );
-          responses.resolve(this.#sendValidation(request, plans.slice(1)));
+          responses.resolve(this.#sendValidation(request, requests.slice(1)));
         }),
       };
+      if (kind === 'execution') {
+        queueMicrotask(() => {
+          if (this.#waiting?.requests === requests) this.#flushInputs();
+        });
+      }
     }
-    const { plans, responses } = this.#waiting;
-    const index = plans.length;
-    plans.push(request.plan);
+    const { requests, responses } = this.#waiting;
+    const index = requests.length;
+    requests.push(request);
     return (await responses.promise)[index]!;
   }
 
@@ -364,9 +401,10 @@ export class DaemonComputeClient {
   }
 
   releaseSnapshot(snapshotId: string): void {
+    this.#closures.delete(snapshotId);
     if (this.isClosed || !this.#socket.writable) return;
     try {
-      this.#flushPlans();
+      this.#flushInputs();
       send(this.#socket, { kind: 'release-snapshot', snapshotId });
     } catch {
       // Socket teardown also releases owned snapshots on the server.

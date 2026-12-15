@@ -2,7 +2,10 @@ import type {
   GovernedSourceUnit,
   PreparedTsconfigGraph,
 } from '#core/build-graph/runner';
-import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import {
+  type EpochInputReplay,
+  EpochInputs,
+} from '../core/analysis-cache/epoch-inputs';
 import {
   type ExecutionInputScope,
   graphExecutionInputScope,
@@ -52,7 +55,10 @@ export class SelectedExecutionInputs {
     this.#additional = this.#scope.paths.difference(this.#reported);
   }
 
-  async validate(except?: readonly string[]): Promise<string[]> {
+  async validate(
+    except: readonly string[] | undefined,
+    replay: EpochInputReplay,
+  ): Promise<string[]> {
     // Framework observations may grow while other capabilities inspect the
     // same snapshot. append skips only a previously captured exact revision.
     for (const unit of this.#units) {
@@ -76,6 +82,7 @@ export class SelectedExecutionInputs {
     }
     await this.#scope.assertStable(
       except === undefined ? undefined : new Set(except),
+      replay,
     );
     for (const path of this.#observations.paths) {
       if (!this.#reported.has(path)) this.#additional.add(path);

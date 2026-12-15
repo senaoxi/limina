@@ -1,5 +1,9 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { receiveConfig } from '#config/transfer';
+import {
+  CallerEnvironmentRequired,
+  missingCallerEnvironment,
+} from '#utils/request-signal';
 import { setImmediate } from 'node:timers/promises';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import {
@@ -13,6 +17,7 @@ import type { PrepareRequest } from './protocol';
 import type { WorkspaceSession } from './session';
 
 export interface PrewarmBinding {
+  readonly needsCallerEnvironment: boolean;
   readonly capabilities: readonly GovernanceCapabilityId[];
   readonly command: PrepareRequest['command'];
   readonly configBuffer: Buffer;
@@ -162,7 +167,10 @@ export class IdlePrewarm {
         this.#discardBinding();
         return;
       }
-      await this.#run(binding, signal);
+      await missingCallerEnvironment.run(
+        binding.needsCallerEnvironment ? controller : undefined,
+        () => this.#run(binding, signal),
+      );
       if (!signal.aborted && generation === this.#session.cache.generation) {
         this.#stats.completed++;
         this.#stats.consumedThrough = version;
@@ -186,6 +194,8 @@ export class IdlePrewarm {
       this.#stats.lastRunMs = finished - started;
       if (active.preemptedAt !== undefined)
         this.#stats.lastPreemptionMs = finished - active.preemptedAt;
+      if (signal.reason instanceof CallerEnvironmentRequired)
+        this.#discardBinding();
       if (!signal.aborted) this.#attemptedThrough = version;
       this.#active = undefined;
       completion.resolve();
@@ -225,6 +235,7 @@ export class IdlePrewarm {
       return;
     }
     this.#binding = {
+      needsCallerEnvironment: missingCallerEnvironment.getStore() !== undefined,
       capabilities,
       command: request.command,
       configBuffer,

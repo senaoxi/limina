@@ -226,11 +226,15 @@ export class LiminaPreflightManager {
     }
     this.#daemonPending = undefined;
   }
-  #fallbackFromDaemon(): void {
+  #fallbackFromDaemon(isInitial: boolean): void {
     this.#releaseDaemonPrepared();
     this.#daemonSession = undefined;
     this.#daemonNeedsReplan = false;
-    if (this.#analysisCache !== undefined || this.#usesCustomProviders) {
+    if (
+      (isInitial && this.#retainedProviders.has(this.providers)) ||
+      this.#analysisCache !== undefined ||
+      this.#usesCustomProviders
+    ) {
       return;
     }
 
@@ -280,8 +284,9 @@ export class LiminaPreflightManager {
         return true;
       }
     }
+    const isReplan = this.#daemonNeedsReplan;
+    const isInitial = !isReplan && this.#daemonPrepared === undefined;
     const load = (async () => {
-      const isReplan = this.#daemonNeedsReplan;
       if (isReplan) {
         this.#releaseDaemonPrepared();
         this.#daemonNeedsReplan = false;
@@ -307,7 +312,7 @@ export class LiminaPreflightManager {
       return true;
     } catch (error) {
       if (error instanceof DaemonComputeDisconnectedError) {
-        this.#fallbackFromDaemon();
+        this.#fallbackFromDaemon(isInitial);
         return false;
       }
       throw error;
@@ -363,14 +368,17 @@ export class LiminaPreflightManager {
       },
       selectScope: (selection) => {
         let scopeId: string | undefined;
-        return async (except) => {
-          const check = await session.client.validateInputs({
-            ...(scopeId === undefined
-              ? { mode: 'scope' as const, ...selection }
-              : { mode: 'selected' as const, scopeId }),
-            snapshotId,
-            except,
-          });
+        return async (except, replay) => {
+          const check = await session.client.validateInputs(
+            {
+              ...(scopeId === undefined
+                ? { mode: 'scope' as const, ...selection }
+                : { mode: 'selected' as const, scopeId }),
+              snapshotId,
+              except,
+            },
+            replay,
+          );
           if (!check.ok) {
             if (check.driftPath !== undefined)
               throw new AnalysisInputDriftError(check.driftPath);
@@ -1460,8 +1468,12 @@ export class LiminaPreflightManager {
     });
   }
   ensureWorkspaceValidated(): Promise<ValidatedWorkspace.ValidatedWorkspaceContext> {
+    const command = this.#daemonSession?.command;
+    const shouldDeferGraphUntilBuild =
+      command?.name === 'check' && command.pipeline !== undefined;
     if (
-      this.#daemonSession !== undefined &&
+      command !== undefined &&
+      !shouldDeferGraphUntilBuild &&
       this.#producerReceipt === undefined
     ) {
       if (this.#cache.validatedWorkspaceContext !== undefined) {
