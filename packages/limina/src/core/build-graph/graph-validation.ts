@@ -145,7 +145,6 @@ function addInferredReferences(options: {
       : options.checkers;
   if (checkers.length === 0) return;
   const inferCheckerReferences = createReferenceInference({
-    producer: options.state.purpose === 'producer-build',
     activatedRegions: options.activatedRegions,
     config: options.config,
     importAnalysisContext: options.importAnalysisContext,

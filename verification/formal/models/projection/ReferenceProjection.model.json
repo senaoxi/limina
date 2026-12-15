@@ -1,6 +1,7 @@
 {
   "scope": "Validate a generated executable checker entry against independently required output/declaration leaves (I06–I08). Trusted facts only; no module resolution.",
   "sourceMapping": {
+    "packages/limina/src/core/build-graph/producer-reference-inputs.ts": "producerReferenceVersion",
     "packages/limina/src/core/build-graph/reference-imports.ts": "processDeclarationProviderImport",
     "packages/limina/src/core/build-graph/producer-references.ts": "projectProducerReferences",
     "packages/limina/src/__tests__/producer-handoff-reuse.spec.ts": "revalidates resident producer dependencies",
@@ -76,7 +77,7 @@
   "driftReview": {
     "baseline": "1f6867cdad02e6cf6654541bb668afbb7a524ab3",
     "committedSourceHash": "59aba4ce6f1f3e18b42442a22543fa72526ca2b9de0e334807a6557cac922fa5",
-    "sourceHash": "df78c029fd7b6fb5e80006729a68d155d4b281d452476a1360c2ba08503d2f82",
+    "sourceHash": "324fd72bc7c0bd3c95dbe5a0707d9741e8c2abb6560f55c36a76fa62277b3823",
     "modelHash": "fb529d0545c965a5ed9c82ae9df4ec8695e076430625fe99fab18e3f5e7c6283"
   }
 }

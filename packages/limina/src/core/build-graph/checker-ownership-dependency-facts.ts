@@ -7,6 +7,7 @@ import { currentProfile } from '../../application/analysis/observability';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { EpochInputReplay } from '../analysis-cache/epoch-inputs';
+import { canProject } from '../analysis-cache/resident-projection';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
@@ -28,6 +29,7 @@ import {
 import { createActualMembershipIndex } from './checker-ownership-membership';
 import {
   type OwnershipFacts,
+  publishColoringInputs,
   publishOwnershipFacts,
 } from './checker-ownership-pages';
 import type {
@@ -186,6 +188,7 @@ async function collectAllProjectFacts(
     handoff === undefined
       ? undefined
       : (caches.analysisCache?.configReads.replay() ?? new EpochInputReplay());
+  const shouldProject = canProject(caches.analysisCache);
   const schedule = projectSchedule(options, configs, !!handoff);
   const pending = new Map<string, () => ProjectFacts>();
   const ready = new Map<string, ProjectFacts>();
@@ -265,6 +268,13 @@ async function collectAllProjectFacts(
     const collected = ready.get(configPath)!;
     declarationContexts.push(...(collected.declarationContexts ?? []));
     failures.push(...(collected.failures ?? []));
+    if (shouldProject)
+      publishColoringInputs(
+        options.discovery.plan,
+        configPath,
+        collected.facts,
+        options.membership,
+      );
     facts.push(...collected.facts);
     pages.push({ facts: collected.facts, readFacts: collected.readFacts });
     if (collected.promotionInputs)

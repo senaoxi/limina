@@ -61,7 +61,6 @@ function processReferenceImports(options: {
 }
 
 export function createReferenceInference(options: {
-  producer?: boolean;
   svelteConsumerView?: SvelteConsumerView;
   activatedRegions: WorkspaceRegionPathIndex;
   config: ResolvedLiminaInputs;
@@ -138,7 +137,6 @@ export function createReferenceInference(options: {
         inRegion: (path) => options.activatedRegions.isSourceConfigPath(path),
       });
     const context: ReferenceImportContext = {
-      producer: options.producer,
       svelteConsumerView: options.svelteConsumerView,
       analysis,
       activatedRegions: options.activatedRegions,

@@ -24,6 +24,7 @@ import {
   retainNativeAnalysis,
   retainNativeEntry,
 } from './native-analysis-evidence';
+import { selectReferenceInputs } from './producer-reference-inputs';
 import { projectProducerReferences } from './producer-references';
 import { formatReferenceBoundaryProblem } from './reference-boundary';
 import type {
@@ -152,10 +153,9 @@ function addProjectDependencyFailures(options: {
     indexes?.audit.dependencies.map((row) => row.value) ??
     collection.dependencies
   ).filter(isActiveSource);
-  const dependencies = (
-    indexes?.declarationReference.map((row) => row.value) ??
-    collection.referenceInputs
-  ).filter(isActiveSource);
+  const dependencies = indexes
+    ? selectReferenceInputs(indexes.declarationReference, declaration)
+    : collection.referenceInputs.filter(isActiveSource);
   observeReferencePurposeParity(collection, (indexes) => {
     compareIndexedDependencies(
       'reference-governance',
@@ -175,7 +175,7 @@ function addProjectDependencyFailures(options: {
   const entry = collection.archivedEvidence;
   if (entry && analysis) retainNativeEntry(analysis, entry);
   else retainNativeAnalysis(analysis, collection.nativeEvidence);
-  projectProducerReferences(options, (record) =>
+  projectProducerReferences(options, dependencies, (record) =>
     processReferenceDependencies(options, dependencies, record),
   );
   processReferenceDependencies(

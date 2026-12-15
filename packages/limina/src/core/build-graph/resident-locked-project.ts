@@ -18,6 +18,7 @@ import {
   captureNativeReferences,
   resumeNativeReferences,
 } from '../project-dependencies/resident-native';
+import { projectCheckerTargets } from './checker-component-schedule';
 import type { LockedProjectOptions } from './checker-ownership-locked-facts';
 import type {
   CheckerDependencyFact,
@@ -30,6 +31,7 @@ import {
   type LockedProjectState,
 } from './locked-project-state';
 import { inheritFrameworkDigest } from './producer-handoff';
+import { primeReferenceInputs } from './producer-reference-inputs';
 
 export interface LockedProjection {
   facts: CheckerDependencyFact[];
@@ -110,6 +112,15 @@ export function residentLockedProject(
       if (!owned) return;
       bindReferences(owned.data);
       inheritFrameworkDigest(collection, owned.data.collection);
+      // Only the detached copy can own these indexes after this generation.
+      const membership = options.workspaceSourceBoundary.governance?.membership;
+      const facts = owned.data.projection?.facts;
+      if (facts && membership) projectCheckerTargets(facts, membership);
+      if (
+        facts &&
+        options.caches.subscriptionPlan?.products.includes('graph') !== false
+      )
+        primeReferenceInputs(owned.data.indexes.declarationReference);
       resident.retain(key, owned.data, owned.bytes, [], 'projection');
     };
     if (state.nativeKey !== undefined) {
