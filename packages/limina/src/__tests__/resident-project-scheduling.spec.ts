@@ -96,6 +96,10 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
           .filter((entry) => entry.op === 'locked-project-dependencies')
           .map((entry) => paths.get(entry.scope[1]!)!)
           .sort(compareCodeUnits);
+        const prepared = metrics
+          .filter((entry) => entry.key === 'graph.locked-projects.prepared')
+          .map((entry) => paths.get(entry.scope[1]!)!)
+          .sort(compareCodeUnits);
         const reused = Object.fromEntries(
           metrics
             .filter((entry) => entry.key === 'daemon.locked-projects.reused')
@@ -120,6 +124,7 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
         }
         return {
           scheduled,
+          prepared,
           reused,
           declaration,
           plan: {
@@ -166,9 +171,11 @@ describe.runIf(workflowMode() === 'active')(
           );
           expect(seed.declaration).toContain('answer: number');
           expect(seed.scheduled).toEqual([app, library]);
+          expect(seed.prepared).toEqual([app, library]);
           const warm = await run('warm');
           expect(warm.plan).toEqual(seed.plan);
           expect(warm.scheduled).toEqual([]);
+          expect(warm.prepared).toEqual([app, library]);
           expect(warm.reused).toEqual({ [app]: 1, [library]: 1 });
 
           await writeFile(file, withImport);
@@ -179,6 +186,7 @@ describe.runIf(workflowMode() === 'active')(
           });
           const changed = await run('publish');
           expect(changed.scheduled).toEqual([app]);
+          expect(changed.prepared).toEqual([app, library]);
           expect(changed.reused).toEqual({ [library]: 1 });
           expect(changed.declaration).toBe(seed.declaration);
           expect(changed.plan.edges).toMatchObject([
@@ -189,11 +197,13 @@ describe.runIf(workflowMode() === 'active')(
           ]);
           const repeated = await run('warm');
           expect(repeated.scheduled).toEqual([]);
+          expect(repeated.prepared).toEqual([app, library]);
           expect(repeated.reused).toEqual(warm.reused);
           expect(repeated.plan).toEqual(changed.plan);
           for (const mode of ['disabled', 'force'] as const) {
             const cold = await run(mode);
             expect(cold.scheduled, mode).toEqual([app, library]);
+            expect(cold.prepared, mode).toEqual([app, library]);
             expect(cold.reused, mode).toEqual({});
             expect(cold.plan, mode).toEqual(changed.plan);
           }
