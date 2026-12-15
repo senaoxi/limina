@@ -24,6 +24,7 @@ import type {
   PromotionInput,
 } from './checker-ownership-types';
 import {
+  bindLockedState,
   captureLockedState,
   lockedProjectSlot,
   type LockedProjectState,
@@ -72,7 +73,6 @@ export interface ResidentLockedProject {
     reads: EpochInputs,
     projection?: LockedProjection,
   ) => void;
-  resume: () => ResumedProject | undefined;
 }
 
 // Each project is a separate replacement unit. The current compiler and
@@ -116,7 +116,7 @@ export function residentLockedProject(
       const records = captureNativeReferences(
         request,
         collection,
-        state.nativeKey!,
+        state.nativeKey,
         reads,
       );
       if (records) publish({ kind: 'native', reads: records });
@@ -126,41 +126,51 @@ export function residentLockedProject(
       );
   }
 
-  function resume(): ResumedProject | undefined {
-    const row = resident.borrow<ProjectRows>(
-      key,
-      ({ state: prior }) =>
-        prior.definition === definition &&
-        prior.handoffKey === handoffKey &&
-        prior.semanticKey === state.semanticKey &&
-        prior.nativeKey === state.nativeKey,
-    );
-    if (!row) return undefined;
-    let restored;
-    if (row.proof.kind === 'native') {
-      const reads = new EpochInputs(cache.inputs);
-      if (
-        !reads.validateSynchronous(row.proof.reads, cache.configReads.replay())
-      )
-        return undefined;
-      const collection = resumeNativeReferences(
-        request,
-        row.collection,
-        state.nativeKey!,
-      );
-      if (!collection) return undefined;
-      restored = { reads, collection };
-    } else {
-      restored = resumeFrameworkReferences(
-        request,
-        row.collection,
-        row.proof.evidence,
-      );
-      if (!restored) return undefined;
+  return { capture };
+}
+
+export function currentLockedProject(options: LockedProjectOptions):
+  | {
+      request: ProjectDependencyRequest;
+      accepted: ResumedProject;
+      handoffKey: string;
     }
-    bindResidentReferenceIndexes(restored.collection, row.indexes);
-    inheritFrameworkDigest(row.collection, restored.collection);
-    return { ...restored, projection: row.projection };
+  | undefined {
+  const slot = lockedProjectSlot(options);
+  if (!slot) return undefined;
+  const row = residentAnalysis()!.borrow<ProjectRows>(
+    slot.key,
+    (candidate) => candidate.state.definition === slot.definition,
+  );
+  if (!row) return undefined;
+  const request = bindLockedState(options, row.state);
+  if (!request) return undefined;
+  const cache = options.caches.analysisCache!;
+  let restored;
+  if (row.proof.kind === 'native') {
+    const reads = new EpochInputs(cache.inputs);
+    if (!reads.validateSynchronous(row.proof.reads, cache.configReads.replay()))
+      return undefined;
+    const collection = resumeNativeReferences(
+      request,
+      row.collection,
+      row.state.nativeKey!,
+    );
+    if (!collection) return undefined;
+    restored = { reads, collection };
+  } else {
+    restored = resumeFrameworkReferences(
+      request,
+      row.collection,
+      row.proof.evidence,
+    );
+    if (!restored) return undefined;
   }
-  return { capture, resume };
+  bindResidentReferenceIndexes(restored.collection, row.indexes);
+  inheritFrameworkDigest(row.collection, restored.collection);
+  return {
+    request,
+    handoffKey: row.state.handoffKey,
+    accepted: { ...restored, projection: row.projection },
+  };
 }

@@ -175,7 +175,7 @@ describe.runIf(workflowMode() === 'active')(
           const warm = await run('warm');
           expect(warm.plan).toEqual(seed.plan);
           expect(warm.scheduled).toEqual([]);
-          expect(warm.prepared).toEqual([app, library]);
+          expect(warm.prepared).toEqual([]);
           expect(warm.reused).toEqual({ [app]: 1, [library]: 1 });
 
           await writeFile(file, withImport);
@@ -186,7 +186,7 @@ describe.runIf(workflowMode() === 'active')(
           });
           const changed = await run('publish');
           expect(changed.scheduled).toEqual([app]);
-          expect(changed.prepared).toEqual([app, library]);
+          expect(changed.prepared).toEqual([app]);
           expect(changed.reused).toEqual({ [library]: 1 });
           expect(changed.declaration).toBe(seed.declaration);
           expect(changed.plan.edges).toMatchObject([
@@ -197,7 +197,7 @@ describe.runIf(workflowMode() === 'active')(
           ]);
           const repeated = await run('warm');
           expect(repeated.scheduled).toEqual([]);
-          expect(repeated.prepared).toEqual([app, library]);
+          expect(repeated.prepared).toEqual([]);
           expect(repeated.reused).toEqual(warm.reused);
           expect(repeated.plan).toEqual(changed.plan);
           for (const mode of ['disabled', 'force'] as const) {
