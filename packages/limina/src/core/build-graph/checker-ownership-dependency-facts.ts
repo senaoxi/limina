@@ -49,6 +49,7 @@ import {
   type ProducerHandoffContext,
   type ProducerLockedProjectHandoff,
 } from './producer-handoff';
+import { projectSchedule } from './project-schedule';
 import { captureSourceWorkRequirements } from './source-completeness-seal';
 
 interface FactCollectionOptions {
@@ -185,9 +186,10 @@ async function collectAllProjectFacts(
     handoff === undefined
       ? undefined
       : (caches.analysisCache?.configReads.replay() ?? new EpochInputReplay());
+  const schedule = projectSchedule(options, configs, !!handoff);
   const pending = new Map<string, () => ProjectFacts>();
   const ready = new Map<string, ProjectFacts>();
-  for (const configPath of configs) {
+  for (const configPath of schedule.inspection) {
     const verifiedHandoff =
       handoff === undefined
         ? undefined
@@ -209,7 +211,8 @@ async function collectAllProjectFacts(
     try {
       const current =
         state.semanticAuthority.kind === 'locked' &&
-        state.semanticAuthorityUnavailable === undefined
+        state.semanticAuthorityUnavailable === undefined &&
+        (verifiedHandoff || !schedule.dirty.has(configPath))
           ? selectLockedProject(projectOptions(input), verifiedHandoff)
           : undefined;
       if (current) {
@@ -249,7 +252,9 @@ async function collectAllProjectFacts(
     'calls',
     pending.size,
   );
-  for (const [configPath, run] of pending) {
+  for (const configPath of schedule.order) {
+    const run = pending.get(configPath);
+    if (!run) continue;
     ready.set(configPath, run());
     if (workflowMode() === 'active') await setImmediate();
   }
@@ -268,6 +273,7 @@ async function collectAllProjectFacts(
   problems.push(
     ...collectCanonicalOwnerProblems(facts, options.config.rootDir),
   );
+  if (!problems.length && !failures.length) schedule.commit(ready, pending);
   const readFacts = pages.some((page) => page.readFacts !== undefined)
     ? () => pages.flatMap((page) => page.readFacts?.() ?? page.facts)
     : undefined;

@@ -23,7 +23,12 @@ interface WorkingSet {
   keys: Map<string, symbol>;
 }
 
+interface Schedule {
+  readonly projects: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly pending: Set<string>;
+}
 interface Entry {
+  schedule?: Schedule;
   readonly id: symbol;
   value: unknown;
   bytes: number;
@@ -223,6 +228,24 @@ export class ResidentAnalysis {
     return value;
   }
 
+  // A change can arrive during a pass. Only a successful current generation
+  // can replace this index. Never drain the shared set while reading it.
+  pendingProjects(key: string): ReadonlySet<string> {
+    return new Set(this.#entries.get(key)?.schedule?.pending);
+  }
+
+  retainSchedule(
+    key: string,
+    value: unknown,
+    estimate: number,
+    projects: ReadonlyMap<string, ReadonlySet<string>>,
+  ): void {
+    if (!this.#current(scopes.getStore())) return;
+    this.retain(key, value, estimate, projects.keys(), 'index');
+    const entry = this.#entries.get(key);
+    if (entry) entry.schedule = { projects, pending: new Set() };
+  }
+
   retain(
     key: string,
     value: unknown,
@@ -266,7 +289,10 @@ export class ResidentAnalysis {
     // verify the current physical digest and validate the observed inputs.
     for (const key of keys) {
       const entry = this.#entries.get(key);
-      if (entry?.retention === 'history') entry.invalidated = true;
+      if (entry?.schedule) {
+        for (const project of entry.schedule.projects.get(file) ?? [])
+          entry.schedule.pending.add(project);
+      } else if (entry?.retention === 'history') entry.invalidated = true;
       else this.#remove(key);
     }
   }

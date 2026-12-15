@@ -1,6 +1,7 @@
 {
   "scope": "Account for proved solutions and failed visits, freeze named or direct config authority, and preserve the source and delegated companion contexts through exact execution coloring and solution publication (I02/I07/I08).",
   "sourceMapping": {
+    "packages/limina/src/core/build-graph/project-schedule.ts": "projectSchedule",
     "packages/limina/src/core/build-graph/locked-project-state.ts": "lockedProjectSlot",
     "packages/limina/src/core/build-graph/resident-locked-project.ts": "residentLockedProject",
     "packages/limina/src/core/project-dependencies/resident-framework.ts": "resumeFrameworkReferences",
@@ -161,7 +162,7 @@
   "driftReview": {
     "baseline": "1f6867cdad02e6cf6654541bb668afbb7a524ab3",
     "committedSourceHash": "3f57a3f9837ed6ecfe1991eac7b94e92072a3082ffd65a0b075c005de5a5f5e0",
-    "sourceHash": "1a51b33bed54ca095216a364aa64d8afca3eef87a1e1e202f772eb7450075239",
+    "sourceHash": "74c4f7833dc453204ff74b79740dc97e56a4e769f90c67d30786aff22bc73a8f",
     "modelHash": "f29b2d7aaf7a171641c1467070b8d5f38fb4bcac936ccc9ddf8bc57a7a95a9a9"
   }
 }

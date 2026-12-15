@@ -575,6 +575,13 @@ export class AnalysisInputs {
     );
   }
 
+  readonly changedPaths: Set<string> = new Set();
+
+  observedContent(file: string): string | undefined {
+    const id = this.#observedIds.get('content')?.get(file);
+    return id === undefined ? undefined : this.records[id]?.version;
+  }
+
   validatePrevious(): ReadonlySet<string> {
     const changed = new Set<string>();
     const run = () => {
@@ -585,8 +592,10 @@ export class AnalysisInputs {
           input.kind === 'bytes' || workflowMode() === 'active'
             ? this.#observeInput(input.path, input.kind)
             : this.observe(input.path, input.kind).inputId;
-        if (current !== id || this.records[current].version !== input.version)
+        if (current !== id || this.records[current].version !== input.version) {
           changed.add(id);
+          this.changedPaths.add(input.path);
+        }
       }
     };
     const inBindings = () =>

@@ -298,3 +298,26 @@ it('allows a new version to replace a rejected view without reclaiming live borr
   expect(cache.get('project')).toBe('replacement');
   expect(cache.status().bytes).toBeLessThan(2000);
 });
+
+it('keeps changes that arrive while an older project queue is running', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const subscribers = new Map([
+    ['lib.ts', new Set(['lib', 'app'])],
+    ['other.ts', new Set(['other'])],
+  ]);
+  const publish = () => cache.retainSchedule('build', 'order', 10, subscribers);
+  cache.run(publish);
+  cache.invalidate('lib.ts');
+  cache.run(() => {
+    const active = cache.pendingProjects('build');
+    cache.invalidate('other.ts');
+    publish();
+    expect([...active]).toEqual(['lib', 'app']);
+  });
+  expect([...cache.pendingProjects('build')]).toEqual(['lib', 'app', 'other']);
+  cache.run(publish);
+  expect(cache.pendingProjects('build').size).toBe(0);
+  cache.clear();
+  cache.invalidate('lib.ts');
+  expect(cache.pendingProjects('build').size).toBe(0);
+});

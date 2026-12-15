@@ -165,6 +165,8 @@ CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立
 
 只有未通过常驻校验且未取得本轮生产者交接的项目进入待处理队列。分别记录队列长度（`graph.locked-projects.pending`）和实际准备次数（`graph.locked-projects.prepared`）。队列为空时仍需签发本轮编译器和声明证据。分别统计进入 `locked-project-dependencies` 的采集项目、复用常驻事实的项目（`daemon.locked-projects.reused`）和接受本轮生产者交接的项目（`graph.locked-projects.handoff`）。`graph.locked-projects.elapsed` 统计包含项目校验与组装的耗时。外层 `locked-dependency-analysis` 还包含归属分析的工作区准备。每次请求仍需绑定当前源码证据、检查声明义务、解析补充候选，并自行管理归档页。同一项目的一次同步评估中，解析选项相同的补充查询可以共用解析器。下一次采集需要新的解析器。
 
+[项目调度器](../../../packages/limina/src/core/build-graph/project-schedule.ts)在选中的工作区内索引输入路径和提供方关系。文件事件将订阅项目加入队列，本轮观测还可发现遗漏的编辑。计算读取队列副本，只有发起计算的代次仍有效时才能替换索引。先处理待更新的提供方，再处理消费者，返回结果保持配置顺序。循环依赖仍由项目图校验报告。
+
 [独立副本](../../../packages/limina/src/core/analysis-cache/resident-data.ts)保留共享引用，并在单份副本内共用相同的字符串。[缓存块存储](../../../packages/limina/src/core/analysis-cache/resident-block.ts)根据对象、槽位和文本估算较大页的占用，估算值至少为解压后的编码大小。发布大型 Vue 块时，沿用编解码器对查询数据的共享方式。摘要相同的块跳过重复暂存。估算值用于缓存诊断，进程 RSS 需另行测量。[分页测试](../../../packages/limina/src/__tests__/analysis-cache-paged-reader.spec.ts)对比常驻页和独立物理解码结果。[生产者测试](../../../packages/limina/src/__tests__/producer-handoff-reuse.spec.ts)在编辑后恢复 mtime，对比部分复用与强制分析的结果。
 
 - [Native 依赖集合](../../../packages/limina/src/core/project-dependencies/native-reference-facts.ts)保存可达的导入方及请求在文件中的位置。匹配当前根文件、加载别名、停止边界和请求签名后，绑定本次编译器证据。缺失目标仍要重新判断。[Vue 依赖集合](../../../packages/limina/src/core/project-dependencies/resident-collection.ts)要求当前编译器上下文通过准入，再校验额外读取。只有编译器订阅者同时采集到的同一条观测可以从第二份清单中去重。声明覆盖按文件比较，保留根文件和请求的原始顺序。
