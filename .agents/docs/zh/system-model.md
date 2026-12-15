@@ -137,6 +137,8 @@ flowchart TB
   Command --> Workspace
 ```
 
+在[工作区 Daemon 会话](./lifecycle.md#工作区-daemon)中，前台选择命令、求值配置并订阅所需能力。Core 提供编译器事实。Daemon 确定需要重新采集事实的项目，为当前快照安排 Graph、Source 和 Proof 的工作。前台执行剩余规则、运行外部工具并发布结果。每次完整检查都要实际运行选定的 Checker。独立执行沿用相同的规则输入和持久化裁决校验。具名流水线在本地运行，保留显式的命令顺序和执行边界。
+
 [steps](../../../packages/limina/src/pipeline/steps.ts) 按报告顺序定义五项默认任务。Checker Build 之后是 Graph、Source、Proof 和 Checker Typecheck。在[默认计划](../../../packages/limina/src/pipeline/plan.ts)中，`core:analyze`（Flow 展示为 `core analyze`）直接运行在 `workspace:validate` 之后，负责执行 Stage B1 Limina Core 语义、依赖与检查器归属解析（`discover checker ownership`、`analyze workspace dependencies`、`finalize checker ownership`）并发布 `WorkspaceSourceBoundary`；随后 `graph:materialize`（Flow 展示为 `prepare reference graph`）复用已产出的 Core 事实，在 `checker:build` 之前推导并物化引用图。当不存在 Svelte 生产者目标时，`graph:materialize` 一次性完成完整引用图的构建与物化，随后 `checker:build`、`graph:check` 与 `proof:check` 基于同一份已物化图并行启动（治理任务通过 `retainActiveProviders()` 持有活跃 provider 租约，避免并发的受管输出刷新提前销毁在用 provider），若无框架类型检查目标则 `checker:typecheck` 立即标为 disabled。当冻结的配置未启用 Knip 且与之冲突的 Checker 写入已经结束时，[Source](../../../packages/limina/src/pipeline/resources.ts) 可以与 Graph、Proof 并行。当存在 Svelte 目标时，`graph:materialize` 物化生产者引用图，下游检查按条件等待（`waitOnlyWhenMatched: true`）`checker:build` 签发生产者 receipt 并完成完整图最终化，若生产者构建失败则阻塞下游检查。准备阶段（`workspace:validate`、`core:analyze` 或 `graph:materialize`）失败会阻塞所有依赖任务。没有目标的 Checker Typecheck 标为 disabled。
 
 [B1 归属提供者](../../../packages/limina/src/core/facts/ownership.ts)启动本次采集，解析检查器归属并发布工作区源码边界。[完整图准备](../../../packages/limina/src/core/build-graph/prepare.ts)复用该归属结果，继续同一次采集。独立调用建图且没有预先解析的归属结果时，建图流程启动新的采集，在最终准入之前完成归属解析。

@@ -222,6 +222,8 @@ const invocation = z.object({
     'limina graph export',
     'limina source',
     'limina source check',
+    'limina proof',
+    'limina proof check',
   ]),
   result: z.enum(['passed', 'failed']),
   clock: z.literal('main'),

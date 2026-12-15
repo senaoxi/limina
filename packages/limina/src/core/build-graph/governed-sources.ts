@@ -170,6 +170,19 @@ export function governedSourceConfig(
   return inputs;
 }
 
+export function peekGovernedSourceConfig(
+  unit: GovernedSourceUnit,
+): GovernedConfigInputs | undefined {
+  return configInputs.get(unit);
+}
+
+export function registerGovernedSourceConfig(
+  unit: GovernedSourceUnit,
+  inputs: GovernedConfigInputs,
+): void {
+  configInputs.set(unit, inputs);
+}
+
 export function publishGovernedSourceConfig(
   source: GovernedSourceUnit,
   published: GovernedSourceUnit,

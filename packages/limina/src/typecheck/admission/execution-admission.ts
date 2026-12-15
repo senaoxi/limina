@@ -1,6 +1,9 @@
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { readFileSync } from 'node:fs';
-import { isExecutionComplete } from '../../core/build-graph/candidate-completeness-seal';
+import {
+  consumeRemoteExecutionRefusal,
+  isExecutionComplete,
+} from '../../core/build-graph/candidate-completeness-seal';
 import { assertExecutionLibraryProjections } from '../../core/build-graph/library-projection';
 import { withMaterializedPlanReadLease } from '../../core/build-graph/materialization-read-lease';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
@@ -164,6 +167,19 @@ export class ExecutionAdmission {
         closure,
         target,
         () => {
+          const remote = consumeRemoteExecutionRefusal(closure);
+          if (remote !== undefined) {
+            refusal =
+              remote.refusal === undefined
+                ? undefined
+                : {
+                    decision: remote.refusal.decision,
+                    diagnostics: [
+                      ...remote.refusal.diagnostics,
+                    ] as Refusal['diagnostics'],
+                  };
+            return;
+          }
           refusal = executionCompilationDiagnostics(graph, closure, target);
         },
       );
@@ -172,10 +188,22 @@ export class ExecutionAdmission {
           'Execution graph changed during compilation verification.',
         );
       if (isVerified) return { closure, refusal };
+      const remote = consumeRemoteExecutionRefusal(closure);
+      const localOrRemoteRefusal =
+        remote === undefined
+          ? executionCompilationDiagnostics(graph, closure, target)
+          : remote.refusal === undefined
+            ? undefined
+            : {
+                decision: remote.refusal.decision,
+                diagnostics: [
+                  ...remote.refusal.diagnostics,
+                ] as Refusal['diagnostics'],
+              };
       return {
         closure,
         refusal:
-          executionCompilationDiagnostics(graph, closure, target) ??
+          localOrRemoteRefusal ??
           inputRefusal(
             'Compilation evidence is incomplete for the selected scope.',
           ),

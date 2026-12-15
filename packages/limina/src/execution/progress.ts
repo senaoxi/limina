@@ -127,3 +127,37 @@ export function createTaskProgressReporter(
     },
   };
 }
+
+type GovernanceWork =
+  | { unit: 'project' | 'import file'; reused: number; checked: number }
+  | { unit: 'coverage'; reused: boolean }
+  | { unit: 'facts'; collected: number; adopted: number };
+
+function countSubjects(amount: number, unit: string): string {
+  return `${amount.toLocaleString('en-US')} ${unit}${amount === 1 ? '' : 's'}`;
+}
+
+function describeGovernanceWork(work: GovernanceWork): string {
+  if (work.unit === 'coverage')
+    return work.reused ? 'Coverage reused' : 'Coverage checked';
+  if (work.unit === 'facts') {
+    const collected = `Collected facts for ${countSubjects(work.collected, 'project')}`;
+    return work.adopted === 0
+      ? collected
+      : `${collected} · adopted background facts for ${countSubjects(work.adopted, 'project')}`;
+  }
+  return `${countSubjects(work.reused, work.unit)} reused · ${countSubjects(work.checked, work.unit)} checked`;
+}
+
+// These rows describe completed work. They are neither checks nor timed phases.
+export function reportGovernanceWork(
+  options: { progress?: TaskProgressReporter; report?: { verbose?: boolean } },
+  work: GovernanceWork,
+): void {
+  if (options.report?.verbose !== true || !options.progress) return;
+  try {
+    options.progress.planItem(describeGovernanceWork(work)).pass();
+  } catch {
+    // Rendering a detail must not change the outcome of the check.
+  }
+}

@@ -15,6 +15,7 @@ import {
   createCheckCounter,
   createCheckItemAccumulator,
 } from '../execution/stats';
+import type { ProofVerdictCacheData } from '../governance/verdict-cache';
 import { ProofLogger } from '../logger';
 import { resolvePreflight } from '../preflight';
 import type {
@@ -34,6 +35,10 @@ import {
 } from './runner-types';
 
 export interface ProofRunState {
+  coverageCounts?: Pick<
+    ProofVerdictCacheData,
+    'checkerCoverageCount' | 'expectedSourceFileCount' | 'graphCoverageCount'
+  >;
   checkerTargets: CheckerCoverageTarget[];
   checks: ReturnType<typeof createCheckCounter>;
   checkItems: ReturnType<typeof createCheckItemAccumulator>;

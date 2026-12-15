@@ -26,6 +26,12 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 手动工作流构建一个提交，每种场景采五组配对样本。两组关闭 profile 的进程运行同一份可执行文件，差值用于估计运行间的噪声。开启 profile 的一组用于观察凭据提交时间和采集开销。五组样本提供描述性统计，预算判定为 `inconclusive`。预算比较从十组起算。小型夹具的工作负载和计时边界有别于下文历史整仓测量。
 
+### 常驻增量治理
+
+准备已安装相同依赖的两份独立工作区 A 和 B，初始都不含生成产物。构建 Limina 后执行 `pnpm run bench:daemon --standalone A --resident B --pairs 30 check`。[计时脚本](../../../packages/limina/bench/daemon.ts)排除首次配对，交替执行两组命令，报告完整 CLI 进程耗时的 P50 和 P95。两组须保持相同的 Checker 增量状态。编辑后立即发起请求与等待空闲计算完成后再请求，要分别计时。
+
+另行开启性能报告解释各阶段耗时。[计划指标](../../../packages/limina/src/preflight/daemon-bridge.ts)区分 `validationUs` 和 `planningUs`。对 Graph 和 Source 分别比较访问、采集事实、采用后台事实和复用签名的项目数。[IPC 指标](../../../packages/limina/src/daemon/compute-client.ts)在 `daemon.ipc.<message>` 下记录字节数、帧数和客户端编解码与往返耗时。往返耗时包含服务端工作，不能与服务端耗时相加。后台 CPU、抢占、RSS 和 Checker 实际执行应分别记录。仅凭预计算完成次数无法判断下一条命令节省了多少工作。
+
 ### Vue 增量引用图
 
 执行 `pnpm run build` 后，用工作区固定的 Node 版本运行 `pnpm run bench:vue-incremental`。[TypeScript 基准脚本](../../../packages/limina/bench/vue-incremental/run.ts) 在每个子进程中启动构建后的 CLI。基准生成含 3 个项目、223 个 TypeScript 文件和 16 个 Vue 组件的 pnpm 工作区，离线链接仓库已安装的编译工具。每组先用一次冷启动检查生成缓存，再为四个独立的 CLI 进程分别在原路径恢复这份缓存和 Checker 输出。无改动热启动保留原始源码，分别执行默认的 `limina check` 和开启 profile 的同一命令。两次热启动相邻，各组交替先后顺序。同边编辑在 `packages/app/src/index.ts` 追加从 `@bench/shared` 的 re-export，保留已有的 app → shared 引用。新增跨项目引用则在同一个文件追加从 `@bench/core` 的 re-export，新增 app → core。连续六组覆盖三个开启 profile 的场景的全部六种相对顺序。Tinybench 的每个任务只执行一次 CLI，跳过预热，并将耗时记为 `elapsedMs`。准备缓存和校验产物都在计时区间外的任务钩子中完成。

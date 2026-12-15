@@ -76,7 +76,8 @@ export function createAnalysisCache(
     ? new AnalysisCacheController(options.config, namespace, {
         blockReadFilter: options.cacheBlockReadFilter,
         metrics: options.metrics,
-        canPublish: options.analysisCache !== 'read-only',
+        publication:
+          options.analysisCache === true ? 'direct' : options.analysisCache,
         force: options.forceAnalysisCache,
       })
     : undefined;

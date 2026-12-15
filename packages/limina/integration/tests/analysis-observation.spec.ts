@@ -76,13 +76,16 @@ const workRecord = z.object({
     .tuple([z.number().nonnegative(), z.number().nonnegative()])
     .optional(),
 });
+const metricRecord = z.object({ key: z.string(), value: z.number() });
 const profileSchema = z.object({
   schemaVersion: z.literal(2),
   invocation: z.object({
+    command: z.string(),
     id: z.string(),
     result: z.enum(['passed', 'failed']),
     commandInvocationUs: z.number().positive(),
   }),
+  metrics: z.array(metricRecord),
   projects: z.array(projectRecord),
   contexts: z.array(contextRecord),
   graphs: z.array(graphRecord),
@@ -627,6 +630,28 @@ it.each([
     }
   },
 );
+
+it('profiles proof checks and reports reuse of clean coverage', async () => {
+  const f = await fixture();
+  try {
+    const seed = await run(f, ['proof', 'check']);
+    expect(seed.code, seed.stdout + seed.stderr).toBe(0);
+    const output = f.output('proof-profile');
+    const result = await run(f, ['proof', 'check', '--profile-output', output]);
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    const profile = await onlyProfile(f, output);
+    expect(profile.invocation).toMatchObject({
+      command: 'limina proof check',
+      result: 'passed',
+    });
+    expect(profile.metrics).toContainEqual({
+      key: 'governance.proof.hit',
+      value: 1,
+    });
+  } finally {
+    await f.cleanup();
+  }
+});
 
 it('keeps the Preflight milestone when graph check later reads the prepared Core result', async () => {
   const f = await fixture();

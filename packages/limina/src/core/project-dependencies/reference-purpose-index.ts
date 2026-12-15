@@ -422,6 +422,13 @@ function readSupportRows(data: StoredSupport, owned: readonly DependencyRow[]) {
   };
 }
 
+export function bindResidentReferenceIndexes(
+  facts: ReferenceGraphFacts,
+  indexes: ReferencePurposeIndexes,
+): void {
+  purposeIndexes.set(facts, indexes);
+}
+
 export function activeReferencePurposeIndexes(
   facts: ReferenceGraphFacts,
 ): ReferencePurposeIndexes | undefined {

@@ -1,0 +1,176 @@
+import { stat, utimes, writeFile } from 'node:fs/promises';
+import { expect, it } from 'vitest';
+import { isRunSourceCheck } from '../commands/source';
+import { collectSourceProjectFacts } from '../core/facts/source-projects';
+import { planCapabilitySubscriptions } from '../core/facts/subscription';
+import { projectSourceImports } from '../governance/source-imports';
+import { LiminaPreflightManager } from '../preflight';
+import { prepareSourcePlan } from '../source-check/plan';
+import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+async function sourceFixture(isKnipEnabled: boolean) {
+  const project = JSON.stringify({
+    compilerOptions: {
+      module: 'ESNext',
+      moduleResolution: 'Bundler',
+      noLib: true,
+      types: [],
+    },
+    files: ['index.ts'],
+  });
+  const fixture = await createSemanticRepairFixture({
+    'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+    'package.json': '{"name":"workspace","private":true}',
+    'packages/one/tsconfig.json': project,
+    'packages/one/package.json': '{"name":"one","private":true}',
+    'packages/one/index.ts':
+      "import { value } from '../two/index'; void value;",
+    'packages/two/tsconfig.json': project,
+    'packages/two/package.json': '{"name":"two","private":true}',
+    'packages/two/index.ts': 'export const value = 1;',
+  });
+  const config = withFixtureGovernanceRoot({
+    rootDir: fixture.root,
+    configPath: fixture.path('limina.config.mjs'),
+    scope: { checkers: { tsc: { include: ['packages/*/tsconfig.json'] } } },
+    source: { knip: isKnipEnabled },
+  });
+  const preflight = new LiminaPreflightManager({
+    analysisCache: 'read-only',
+    config,
+    subscriptionPlan: planCapabilitySubscriptions(['source:check']),
+  });
+  return {
+    ...fixture,
+    preflight,
+    async cleanup() {
+      preflight.dispose();
+      await fixture.cleanup();
+    },
+  };
+}
+
+it('detects an in-flight Knip source edit even when the editor restores mtime', async () => {
+  const fixture = await sourceFixture(true);
+  try {
+    const file = fixture.path('packages/two/index.ts');
+    // Use a whole second so every platform can restore the same observed mtime.
+    await utimes(file, 1_700_000_000, 1_700_000_000);
+    const before = await stat(file);
+    const plan = await prepareSourcePlan(fixture.preflight);
+    await plan.assertStable();
+    await writeFile(file, 'export const value = 2;');
+    await utimes(file, before.atime, before.mtime);
+    expect(await stat(file)).toMatchObject({
+      mtimeMs: before.mtimeMs,
+      size: before.size,
+    });
+    await expect(plan.assertStable()).rejects.toMatchObject({
+      inputPath: file,
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+it.each([true, false])(
+  'observes previously missing ignore rules only with Knip enabled=%s',
+  async (knip) => {
+    const fixture = await sourceFixture(knip);
+    try {
+      const plan = await prepareSourcePlan(fixture.preflight);
+      await plan.assertStable();
+      const file = fixture.path('.gitignore');
+      await writeFile(file, 'packages/two\n');
+      if (knip)
+        await expect(plan.assertStable()).rejects.toMatchObject({
+          inputPath: file,
+        });
+      else await expect(plan.assertStable()).resolves.toBeUndefined();
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);
+
+it('collects one selected project while resolving imports into another owner', async () => {
+  const fixture = await sourceFixture(false);
+  try {
+    const { preflight } = fixture;
+    const { entries } = await prepareSourcePlan(preflight);
+    const one = entries.find((entry) =>
+      entry.fileNames.includes(fixture.path('packages/one/index.ts')),
+    )?.project.configPath;
+    expect(entries).toHaveLength(2);
+    if (one === undefined)
+      throw new Error('Expected the first project to own its source.');
+    const collected = new Map<string, (string | null)[]>();
+    await collectSourceProjectFacts(
+      {
+        providers: preflight.providers,
+        generatedGraph: await preflight.ensureGeneratedGraph(),
+        graphRoute: await preflight.ensureSourceGraphProjectExtensions(),
+        workspaceLookup: await preflight.ensureWorkspaceLookupIndex(),
+        pathIndex: await preflight.ensureWorkspacePathIndex(),
+        rootDir: fixture.root,
+        targetPaths: new Set([one]),
+      },
+      entries,
+      (entry, facts) => {
+        collected.set(
+          entry.project.configPath,
+          projectSourceImports(facts).map((fact) => fact.resolvedFilePath),
+        );
+      },
+    );
+    expect(collected.keys().toArray()).toEqual([one]);
+    expect(collected.get(one)).toContain(fixture.path('packages/two/index.ts'));
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+it('offers compact counts only when every active project has a clean, current policy verdict', async () => {
+  const fixture = await sourceFixture(false);
+  try {
+    const { preflight } = fixture;
+    await writeFile(
+      fixture.path('packages/one/index.ts'),
+      "import 'node:path';",
+    );
+    await expect(
+      isRunSourceCheck(preflight.config, {
+        deferSnapshot: true,
+        report: { defer: true },
+      }),
+    ).resolves.toBe(true);
+    const plan = await prepareSourcePlan(preflight);
+    expect(plan.compactEvidence).toMatchObject({
+      projects: 2,
+      importFiles: 1,
+      importChecks: 1,
+    });
+    const changed = new LiminaPreflightManager({
+      config: preflight.config,
+      subscriptionPlan: planCapabilitySubscriptions(['source:check']),
+    });
+    try {
+      await writeFile(
+        fixture.path('packages/one/tsconfig.json'),
+        '{"compilerOptions":{"noLib":true,"types":[]},"files":["index.ts","extra.ts"]}',
+      );
+      await writeFile(
+        fixture.path('packages/one/extra.ts'),
+        'export const extra = true;',
+      );
+      expect(
+        (await prepareSourcePlan(changed)).compactEvidence,
+      ).toBeUndefined();
+    } finally {
+      changed.dispose();
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});

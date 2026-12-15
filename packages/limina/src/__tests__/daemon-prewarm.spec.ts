@@ -1,0 +1,459 @@
+import { execFile } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { afterEach, expect, it, vi } from 'vitest';
+import { DaemonComputeService } from '../daemon/compute-service';
+import { endpoint } from '../daemon/endpoint';
+import { WorkspaceSession } from '../daemon/session';
+import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { publishDetachedAnalysisCache } from '../preflight/analysis-cache-store';
+import { createFixturePathResolver } from './helpers/path';
+
+const roots: string[] = [];
+const cleanups: (() => void)[] = [];
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  delete process.env.LIMINA_DAEMON_PREWARM;
+  delete process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS;
+  for (const cleanup of cleanups.splice(0)) cleanup();
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function createServiceFixture(
+  options: { dependencies?: boolean; disabled?: boolean } = {},
+) {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'limina-prewarm-unit-'));
+  const root = realpathSync.native(temporary);
+  const file = createFixturePathResolver(root);
+  roots.push(root);
+
+  mkdirSync(file('node_modules'));
+  const manifest = createRequire(import.meta.url).resolve(
+    'typescript/package.json',
+  );
+  symlinkSync(
+    path.dirname(manifest),
+    file('node_modules', 'typescript'),
+    'junction',
+  );
+  mkdirSync(file('src'));
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 1;\n');
+  writeFileSync(
+    file('package.json'),
+    JSON.stringify({
+      name: 'prewarm-unit',
+      private: true,
+      type: 'module',
+      packageManager: 'npm@11.6.1',
+    }),
+  );
+  writeFileSync(
+    file('package-lock.json'),
+    '{"lockfileVersion":3,"packages":{"":{}}}',
+  );
+  writeFileSync(
+    file('tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        types: [],
+        lib: ['es5'],
+        module: 'NodeNext',
+        strict: true,
+      },
+      include: ['src/**/*.ts'],
+    }),
+  );
+  if (options.dependencies) {
+    mkdirSync(file('helpers'));
+    writeFileSync(file('helpers', 'policy.cjs'), 'module.exports = false;\n');
+    writeFileSync(file('helpers', 'extra.txt'), 'A\n');
+    writeFileSync(
+      file('limina.config.mjs'),
+      "import {createRequire} from 'node:module'; const knip = createRequire(import.meta.url)('./helpers/policy.cjs'); export default { source: { knip }, cache: { dependencies: ['helpers/extra.txt'] } };\n",
+    );
+  } else {
+    writeFileSync(
+      file('limina.config.mjs'),
+      options.disabled
+        ? 'export default { cache: false };\n'
+        : 'export default () => ({});\n',
+    );
+  }
+
+  let service: DaemonComputeService | undefined;
+  const session = new WorkspaceSession((changed) => {
+    service?.onWorkspaceInvalidated(changed);
+  });
+  service = new DaemonComputeService({
+    root: endpoint(root).root,
+    session,
+  });
+  cleanups.push(() => {
+    service?.close();
+    session.close();
+  });
+
+  // Use a fresh Node loader like the CLI. Vitest's own hooks can hide the
+  // module format and source and correctly make a fixture ineligible.
+  const { stdout: configBuffer } = await promisify(execFile)(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      '--input-type=module',
+      '--eval',
+      `import { loadConfig } from './src/config/runner.ts';
+       import { transferConfig } from './src/config/transfer.ts';
+       const config = await loadConfig({ command: 'check', cwd: process.argv[1] });
+       process.stdout.write(transferConfig(config));`,
+      root,
+    ],
+    {
+      cwd: fileURLToPath(new URL('../../', import.meta.url)),
+      encoding: 'buffer',
+    },
+  );
+  return { configBuffer, file, root, service, session };
+}
+
+async function waitForIdle(service: DaemonComputeService): Promise<void> {
+  let state = service.status().prewarm;
+  while (state.active || state.scheduled) {
+    await delay(10);
+    state = service.status().prewarm;
+  }
+}
+
+it('prewarms read-only facts by default and releases every preflight', async () => {
+  delete process.env.LIMINA_DAEMON_PREWARM;
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '30';
+  const { configBuffer, file, service, session } = await createServiceFixture();
+
+  const initial = await service.prepare(
+    {
+      canPublish: false,
+      command: { action: 'check', flags: {}, name: 'graph' },
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      replan: false,
+      subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
+    },
+    new AbortController().signal,
+  );
+  expect(initial.telemetry?.metrics).toContainEqual(
+    expect.objectContaining({ key: 'snapshot.delta-bytes' }),
+  );
+  service.releaseSnapshot(initial.snapshotId);
+
+  expect(service.status()).toMatchObject({
+    activeHandles: 0,
+    prewarm: { enabled: true, bound: true, pending: false },
+  });
+  session.recordChange(file('.limina', 'manifest.json'));
+  session.recordChange(file('calls'));
+  expect(service.status().prewarm).toMatchObject({
+    active: false,
+    completed: 0,
+    scheduled: false,
+  });
+
+  // Rapid edits cancel previous pending timers and produce a single read-only refresh.
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 2;\n');
+  session.recordChange(file('src', 'index.ts'));
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 3;\n');
+  session.recordChange(file('src', 'index.ts'));
+
+  await waitForIdle(service);
+  expect(service.status()).toMatchObject({
+    activeHandles: 0,
+    prewarm: { active: false, completed: 1 },
+  });
+  const before = session.cache.status();
+  expect(before.entries).toBeGreaterThan(0);
+  expect(existsSync(file('.limina', 'manifest.json'))).toBe(false);
+  const warmReply = await service.prepare(
+    {
+      canPublish: false,
+      command: { action: 'check', flags: {}, name: 'graph' },
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      replan: false,
+      subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
+    },
+    new AbortController().signal,
+  );
+  service.releaseSnapshot(warmReply.snapshotId);
+  expect(warmReply.snapshotId).not.toBe(initial.snapshotId);
+  expect(session.cache.status().hits).toBeGreaterThan(before.hits!);
+  expect(service.status()).toMatchObject({ activeHandles: 0 });
+});
+
+async function prepareGraph(
+  { configBuffer, service }: Awaited<ReturnType<typeof createServiceFixture>>,
+  isForced = false,
+) {
+  const response = await service.prepare(
+    {
+      canPublish: false,
+      command: { action: 'check', flags: {}, name: 'graph' },
+      config: configBuffer,
+      force: isForced,
+      profile: false,
+      purpose: 'complete',
+      subscriptionCapabilities: ['graph:check'],
+    },
+    new AbortController().signal,
+  );
+  service.releaseSnapshot(response.snapshotId);
+}
+
+it.each(['disabled', 'force', 'cache:false'])(
+  'keeps changes passive for %s',
+  async (scenario) => {
+    process.env.LIMINA_DAEMON_PREWARM =
+      scenario === 'disabled' ? 'false' : 'true';
+    const fixture = await createServiceFixture({
+      disabled: scenario === 'cache:false',
+    });
+    const { file, service, session } = fixture;
+    await prepareGraph(fixture, scenario === 'force');
+    const before = session.changes.version;
+    session.recordChange(file('src', 'index.ts'));
+    expect(session.changes.since(before).files).toEqual([
+      file('src', 'index.ts'),
+    ]);
+    expect(service.status()).toMatchObject({
+      activeHandles: 0,
+      prewarm: {
+        active: false,
+        enabled: scenario !== 'disabled',
+        bound: false,
+        scheduled: false,
+        completed: 0,
+      },
+    });
+  },
+);
+
+it.each(['policy.cjs', 'extra.txt'])(
+  'drops the idle binding when %s changes',
+  async (name) => {
+    const fixture = await createServiceFixture({ dependencies: true });
+    const { file, service, session } = fixture;
+    await prepareGraph(fixture);
+    const input = file('helpers', name);
+    session.recordChange(file('src', 'index.ts'));
+    expect(service.status().prewarm.scheduled).toBe(true);
+    session.recordChange(input);
+    session.recordChange(file('src', 'index.ts'));
+    expect(service.status().prewarm).toMatchObject({
+      bound: false,
+      invalidated: 1,
+      scheduled: false,
+      attempts: 0,
+    });
+  },
+);
+
+it('discards a stale configuration even if the dependency watch missed the change', async () => {
+  const fixture = await createServiceFixture({ dependencies: true });
+  const { file, service, session } = fixture;
+  await prepareGraph(fixture);
+  const dependency = file('helpers', 'extra.txt');
+  const record = session.recordChange.bind(session);
+  vi.spyOn(session, 'recordChange').mockImplementation((changed, kind) => {
+    if (changed !== dependency) record(changed, kind);
+  });
+  writeFileSync(dependency, 'B\n');
+  session.recordChange(file('src', 'index.ts'));
+  await waitForIdle(service);
+  session.recordChange(file('src', 'index.ts'));
+  expect(service.status().prewarm).toMatchObject({
+    attempts: 1,
+    bound: false,
+    completed: 0,
+    invalidated: 1,
+    scheduled: false,
+  });
+});
+
+it('does not consume an edit arriving during an older speculative pass', async () => {
+  const fixture = await createServiceFixture();
+  const { file, service, session } = fixture;
+  await prepareGraph(fixture);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  session.recordChange(file('src', 'index.ts'));
+  vi.advanceTimersByTime(150);
+  expect(service.status().prewarm.active).toBe(true);
+  session.recordChange(file('src', 'new.ts'), 'created');
+  vi.useRealTimers();
+  await waitForIdle(service);
+  expect(service.status().prewarm).toMatchObject({
+    aborts: 1,
+    attempts: 2,
+    completed: 1,
+    consumedThrough: session.changes.version,
+    pending: false,
+  });
+});
+
+it('retains an edit across foreground cancellation until the next idle turn', async () => {
+  const fixture = await createServiceFixture();
+  const { file, service, session } = fixture;
+  await prepareGraph(fixture);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  service.setActiveClients(1);
+  session.recordChange(file('src', 'index.ts'));
+  expect(service.status().prewarm).toMatchObject({
+    pending: true,
+    scheduled: false,
+  });
+  service.setActiveClients(0);
+  vi.advanceTimersByTime(150);
+  expect(service.status().prewarm.active).toBe(true);
+  service.setActiveClients(1);
+  session.recordChange(file('src', 'index.ts'));
+  vi.useRealTimers();
+  await waitForIdle(service);
+  expect(service.status().prewarm).toMatchObject({
+    active: false,
+    pending: true,
+    aborts: 1,
+    preemptions: 1,
+    completed: 0,
+  });
+  service.setActiveClients(0);
+  await waitForIdle(service);
+  expect(service.status().prewarm).toMatchObject({
+    active: false,
+    pending: false,
+    completed: 1,
+    consumedThrough: session.changes.version,
+  });
+});
+
+it('keeps explicit prewarm available at high RSS', async () => {
+  process.env.LIMINA_DAEMON_PREWARM = 'true';
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';
+  const { configBuffer, file, service, session } = await createServiceFixture();
+
+  const initial = await service.prepare(
+    {
+      canPublish: false,
+      command: { action: 'check', flags: {}, name: 'graph' },
+      config: configBuffer,
+      force: false,
+      profile: false,
+      purpose: 'complete',
+      replan: false,
+      subscriptionCapabilities: ['graph:check'],
+    },
+    new AbortController().signal,
+  );
+  service.releaseSnapshot(initial.snapshotId);
+
+  vi.spyOn(process.memoryUsage, 'rss').mockReturnValue(12 * 1024 ** 3);
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 42;\n');
+  session.recordChange(file('src', 'index.ts'));
+  await waitForIdle(service);
+  expect(service.status().prewarm.completed).toBeGreaterThan(0);
+});
+
+it('refuses commitPublication retention after generation drift and commits cleanly when current', async () => {
+  process.env.LIMINA_DAEMON_PREWARM = 'false';
+  const { configBuffer, file, root, service, session } =
+    await createServiceFixture();
+  const namespace = createLiminaArtifactNamespace({
+    generation: 1,
+    rootDir: root,
+  });
+
+  // First prepare + foreground detached publication + matching commit succeeds.
+  const first = await service.prepare(
+    {
+      canPublish: true,
+      command: { flags: {}, name: 'check' },
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      replan: false,
+      subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
+    },
+    new AbortController().signal,
+  );
+  expect(first.cachePublication?.kind).toBe('write');
+  expect(first.telemetry?.metrics).toBeDefined();
+  expect(first.telemetry?.metrics).not.toContainEqual(
+    expect.objectContaining({ key: 'snapshot.delta-bytes' }),
+  );
+  const firstPublished = await publishDetachedAnalysisCache({
+    assertCurrent: () => {},
+    namespace,
+    publication: first.cachePublication!,
+  });
+  expect(firstPublished.published).toBe(true);
+  expect(firstPublished.publishedIndexBytes).toBeDefined();
+  expect(
+    service.commitPublication({
+      publishedIndexBytes: firstPublished.publishedIndexBytes!,
+      snapshotId: first.snapshotId,
+    }),
+  ).toBe(true);
+  service.releaseSnapshot(first.snapshotId);
+
+  // Second prepare followed by a watcher invalidation before commit must NOT retain staged rows.
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 99;\n');
+  const second = await service.prepare(
+    {
+      canPublish: true,
+      command: { flags: {}, name: 'check' },
+      config: configBuffer,
+      force: false,
+      profile: false,
+      purpose: 'complete',
+      replan: false,
+      subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
+    },
+    new AbortController().signal,
+  );
+  expect(second.cachePublication?.kind).toBe('write');
+  const secondPublished = await publishDetachedAnalysisCache({
+    assertCurrent: () => {},
+    namespace,
+    publication: second.cachePublication!,
+  });
+  expect(secondPublished.published).toBe(true);
+  expect(secondPublished.publishedIndexBytes).toBeDefined();
+
+  // Advance cache generation via invalidation before commitPublication arrives.
+  session.cache.clear();
+  expect(
+    service.commitPublication({
+      publishedIndexBytes: secondPublished.publishedIndexBytes!,
+      snapshotId: second.snapshotId,
+    }),
+  ).toBe(false);
+  service.releaseSnapshot(second.snapshotId);
+});

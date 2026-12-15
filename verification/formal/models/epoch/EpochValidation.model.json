@@ -1,6 +1,12 @@
 {
-  "scope": "Internal analysis return versus active epoch (I09); not CLI publication or consumption.",
+  "scope": "Internal analysis return versus active epoch (I09); not CLI publication or consumption. Input replay checks the evidence of a reused project independently of epoch replacement.",
   "sourceMapping": {
+    "packages/limina/src/core/build-graph/resident-locked-project.ts": "residentLockedProject",
+    "packages/limina/src/core/project-dependencies/resident-framework.ts": "resumeFrameworkReferences",
+    "packages/limina/src/core/project-dependencies/resident-native.ts": "resumeNativeReferences",
+    "packages/limina/src/core/build-graph/checker-ownership-dependency-facts.ts": "collectAllProjectFacts",
+    "packages/limina/src/__tests__/resident-project-scheduling.spec.ts": "resident producer scheduling",
+    "packages/limina/src/core/project-dependencies/resident-collection.ts": "coveredBy: peekVueExecutionInputs",
     "packages/limina/src/core/build-graph/workspace-input.ts": "workspaceTopology: true",
     "packages/limina/src/core/analysis-cache/resolution-execution-inputs.ts": "bindResolutionExecutionInputs",
     "packages/limina/src/preflight/analysis-cache.ts": "async #attempt",
@@ -13,12 +19,23 @@
     ".agents/docs/invariants.md": "I09",
     "packages/limina/src/preflight/cache.ts": "coreAnalysis",
     "packages/limina/src/core/analysis-cache/epoch-inputs.ts": "assertStable",
+    "packages/limina/src/core/analysis-cache/vue-execution-inputs.ts": "bindVueExecutionInputs(",
+    "packages/limina/src/utils/physical-file-identity.ts": "preparePhysicalPathBatch",
+    "packages/limina/src/core/typescript-semantic/workspace-source-boundary.ts": "withPhysicalRootBatch(",
+    "packages/limina/src/__tests__/execution-input-replay.spec.ts": "missing TypeScript read",
+    "packages/limina/src/__tests__/native-physical-input-sharing.spec.ts": "matches unbatched root aliases",
     "packages/limina/src/utils/analysis-input.ts": "observeAnalysisRead",
-    "packages/limina/src/pipeline/execution-tasks.ts": "ensureCoreAnalysisPrepared"
+    "packages/limina/src/pipeline/execution-tasks.ts": "ensureCoreAnalysisPrepared",
+    "packages/limina/src/daemon/compute-service.ts": "async validateInputs(",
+    "packages/limina/src/preflight/task-read-view.ts": "assertStable(",
+    "packages/limina/src/daemon/governance-planner.ts": "await this.validate(",
+    "verification/formal/evidence/governance/replay.mjs": "runImplementationReplay('governance')",
+    "packages/limina/integration/formal/governance.mjs": "new LiveGovernancePlan("
   },
   "stateVariables": {
     "phase": "Before/after asynchronous validation.",
-    "epoch,captured,accepted,replaced": "Active controller identity and returned analysis identity."
+    "epoch,captured,accepted,replaced": "Active controller identity and returned analysis identity.",
+    "dirty": "A recorded input changed before validation finished without advancing the watched generation."
   },
   "initialState": "Fresh controller, captured epoch 0.",
   "actions": {
@@ -26,12 +43,14 @@
     "IdentityCheck": "packages/limina/src/preflight/analysis-cache.ts::epoch !== this.cache",
     "ReplaceEpoch": "packages/limina/src/preflight/analysis-cache.ts::refresh():",
     "FinishValidation": "packages/limina/src/preflight/analysis-cache.ts::epoch.inputs.assertStable();\n    this.#assertEpoch(epoch);\n    this.#analyzed = true;",
-    "Stay": "packages/limina/src/preflight/analysis-cache.ts::return result"
+    "Stay": "packages/limina/src/preflight/analysis-cache.ts::return result",
+    "MissedEdit": "packages/limina/src/core/analysis-cache/epoch-inputs.ts::async assertStable("
   },
-  "assumptions": "One stable observation; replacement is possible only at the configured caller boundary. Graph and standalone Core analysis use the same controller attempt. Even if refresh reuses a decoded cache candidate, it constructs a new epoch. After asynchronous validation, the epoch comparison and return are synchronous within the attempt. The replay calls the controller directly, with stable input and publication disabled.",
+  "assumptions": "One observation that can change once without a watcher event; replacement is possible only at the configured caller boundary. Graph and standalone Core analysis use the same controller attempt. Even if refresh reuses a decoded cache candidate, it constructs a new epoch. After asynchronous validation, the epoch comparison and return are synchronous within the attempt. The replay calls the controller directly, with stable input and publication disabled.",
   "safety": {
     "TypeOK": "Phase and identity domains.",
-    "AcceptedResultUsesActiveEpoch": "Stronger diagnostic property of the return, not a universal product contract."
+    "AcceptedResultUsesActiveEpoch": "Stronger diagnostic property of the return, not a universal product contract.",
+    "ValidatedInputs": "No accepted result after undetected physical drift during validation."
   },
   "liveness": "None: no caller or external-process completion guarantee.",
   "fairness": "None; terminal stuttering represents quiescence only.",
@@ -51,19 +70,23 @@
     "mutation-skip-final-identity.cfg": {
       "breaks": ["AcceptedResultUsesActiveEpoch"],
       "stable": true
+    },
+    "mutation-trust-watcher.cfg": {
+      "breaks": ["ValidatedInputs"],
+      "stable": true
     }
   },
   "bounds": {
     "maxStates": 100000,
-    "dimensions": "One attempt and one replacement, before or inside asynchronous validation.",
+    "dimensions": "One attempt and one replacement, before or inside asynchronous validation. One unreported input change.",
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
-  "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule.",
-  "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property.",
+  "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule. After IdentityCheck, a missed notification can leave the active epoch unchanged while an observed file has different bytes.",
+  "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property. Use evidence/governance/replay.mjs for equal-size content replacement without a journal event. Run execution-input-replay.spec.ts to distinguish a shared compiler observation from a separate read of identical content.",
   "driftReview": {
-    "baseline": "407e7786c18b1ea6c149f6aa11559e0ba44121f2",
-    "committedSourceHash": "eeab7f54736d7a3a9150cb9251f6c0e325d5e8a6a3781cdb4e2cc3b4b7cc2202",
-    "sourceHash": "94083a91fb787a3dde4876a9c125af231adb27eba07720663ba0754a74ac89e7",
-    "modelHash": "c18826cd9513536248a83e18b1607ea4835c3673ea605e9e639daa36b8390e07"
+    "baseline": "1f6867cdad02e6cf6654541bb668afbb7a524ab3",
+    "committedSourceHash": "a09b14271d6e8cf0693458a855fbed3f7def367e460d543fa81bf7e7d4e470da",
+    "sourceHash": "42dffb10efffa3b361c0e160a425d4b7adc3682ab53ae438939ea0653611b798",
+    "modelHash": "6697127a5f09bca63118ef334178480e36273002b17e6e1eb76dce19c1f5e2cb"
   }
 }

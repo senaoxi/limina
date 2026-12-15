@@ -146,10 +146,20 @@ export class ExecutionInputCoordinator {
   async #refreshInputs(target: TypecheckTarget): Promise<void> {
     const baseline = this.#baseline(target);
     const replay = this.#validation.read();
-    await baseline.assertStable(this.#writes, replay);
-    if (this.#graph === this.#original && this.#writes.size === 0) return;
-    if (await isExecutionScopeStable(this.#scope(target).inputs, replay))
-      return;
+    if (this.#graph === this.#original) {
+      // Strict success proves both checks only while they refer to the same
+      // scope. A managed change must still pass the original baseline guard.
+      if (this.#writes.size === 0) {
+        await baseline.assertStable(undefined, replay);
+        return;
+      }
+      if (await isExecutionScopeStable(baseline, replay)) return;
+      await baseline.assertStable(this.#writes, replay);
+    } else {
+      await baseline.assertStable(this.#writes, replay);
+      if (await isExecutionScopeStable(this.#scope(target).inputs, replay))
+        return;
+    }
     await this.#handoff(target, baseline);
   }
   async #handoff(
@@ -269,12 +279,9 @@ export class ExecutionInputCoordinator {
     target: TypecheckTarget,
     replay: ReturnType<ExecutionInputValidation['read']>,
   ): Promise<ExecutionReferenceClosure> {
-    if (this.#graph === this.#original && this.#writes.size === 0) {
-      const { closure, inputs } = this.#scope(target, this.#graph);
-      await inputs.assertStable(undefined, replay);
-      return closure;
-    }
-    await this.#baseline(target).assertStable(this.#writes, replay);
+    // Before a graph refresh the strict current scope is also the baseline.
+    if (this.#graph !== this.#original)
+      await this.#baseline(target).assertStable(this.#writes, replay);
     const { closure, inputs } = this.#scope(target, this.#graph);
     await inputs.assertStable(undefined, replay);
     return closure;

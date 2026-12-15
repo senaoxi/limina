@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { EvidenceSpool } from '../core/analysis-cache/evidence-spool';
+import { detachResidentData } from '../core/analysis-cache/resident-data';
 import {
   availableEvidenceMemoryBytes,
   reserveEvidenceBytes,
@@ -28,19 +29,35 @@ it('prevents work started before invalidation from reinserting stale evidence', 
   expect(cache.get('project')).toBeUndefined();
 });
 
-it('keeps recent entries within the session budget and drops owned references on clear', () => {
+it('keeps a large active set and staging together without size-based rejection or eviction', () => {
   const cache = new ResidentAnalysis(() => {});
+  const unit = 1024 ** 2;
   cache.run(() => {
-    const cost = 50 * 1024 * 1024;
-    cache.retain('used', 1, cost, ['a']);
-    cache.retain('stale', 2, cost, ['b']);
-    expect(cache.get('used')).toBe(1);
-    cache.retain('new', 3, cost, ['c']);
-    expect(cache.get('stale')).toBeUndefined();
-    expect(cache.get('used')).toBe(1);
-    expect(cache.get('new')).toBe(3);
-    cache.clear();
-    expect(cache.status()).toMatchObject({ bytes: 0, entries: 0 });
+    cache.retain('project', 1, 140 * unit, ['input'], 'history');
+    cache.retain('index', 2, 8 * unit, [], 'index');
+    cache.retain('view', 3, 16 * unit, [], 'projection');
+    const release = cache.reserveStaging(150 * unit)!;
+    expect(cache.borrow('project')).toBe(1);
+    expect(cache.borrow('index')).toBe(2);
+    expect(cache.borrow('view')).toBe(3);
+    expect(cache.status()).toMatchObject({
+      entries: 3,
+      evictions: 0,
+      stagedBytes: 150 * unit,
+    });
+    expect(cache.status().indexBytes).toBeGreaterThan(8 * unit);
+    expect(cache.status().projectionBytes).toBeGreaterThan(16 * unit);
+    release();
+    release();
+  }, 'prepare');
+  expect(cache.status().bytes).toBeGreaterThan(164 * unit);
+  expect(cache.status().stagedBytes).toBe(0);
+  cache.clear();
+  expect(cache.status()).toMatchObject({
+    entries: 0,
+    bytes: 0,
+    indexBytes: 0,
+    projectionBytes: 0,
   });
 });
 
@@ -109,15 +126,15 @@ it('spills excess evidence to disk when a different spool uses the temporary all
   }
 });
 
-it('preserves resident entries and falls back to disk when either memory budget is full', () => {
+it('spills only when request evidence is full, regardless of retained analysis size', () => {
   const cache = new ResidentAnalysis(() => {});
   const spool = new EvidenceSpool();
   try {
     cache.run(() => {
-      cache.retain('existing', 1, 128 * 1024 * 1024 - 1024, []);
+      cache.retain('existing', 1, 160 * 1024 * 1024, []);
       const large = spool.write(Buffer.alloc(1024, 42));
       expect(cache.get('existing')).toBe(1);
-      expect(cache.status().temporaryBytes).toBe(0);
+      expect(cache.status().temporaryBytes).toBe(1024);
       cache.clear();
       const reservation = reserveEvidenceBytes(
         'buffer',
@@ -125,7 +142,7 @@ it('preserves resident entries and falls back to disk when either memory budget 
       );
       try {
         const small = spool.write(Buffer.from('small'));
-        expect(cache.status().temporaryBytes).toBe(0);
+        expect(cache.status().temporaryBytes).toBe(1024);
         expect(small.read().toString()).toBe('small');
       } finally {
         reservation.release();
@@ -151,9 +168,9 @@ it('keeps evicted rows charged through the last reader and drops abandoned stagi
   expect(cache.status()).toMatchObject({ entries: 0, bytes });
   cache.run(() => {
     expect(cache.borrow('facts')).toBeUndefined();
-    expect(cache.reserveStaging(128 * 1024 * 1024)).toBeUndefined();
     const release = cache.reserveStaging(1024)!;
     cache.clear();
+    expect(cache.reserveStaging(1)).toBeUndefined();
     expect(cache.status().stagedBytes).toBe(1024);
     release();
     release();
@@ -163,30 +180,121 @@ it('keeps evicted rows charged through the last reader and drops abandoned stagi
   expect(cache.status()).toMatchObject({ bytes: 0, stagedBytes: 0 });
 });
 
-it('reclaims only unborrowed history for staging and preserves entries on refusal', () => {
+it('retires old revisions only after the last consuming phase advances', async () => {
   const cache = new ResidentAnalysis(() => {});
-  const unit = 1024 * 1024;
   cache.run(() => {
-    cache.retain('pinned', 1, 60 * unit, []);
-    cache.retain('history', 2, 50 * unit, []);
-    expect(cache.borrow('pinned')).toBe(1);
-    expect(cache.reserveStaging(70 * unit)).toBeUndefined();
-    expect(cache.status()).toMatchObject({ entries: 2, evictions: 0 });
-    const release = cache.reserveStaging(40 * unit)!;
-    try {
-      expect(cache.get('history')).toBeUndefined();
-      expect(cache.get('pinned')).toBe(1);
-      expect(cache.status()).toMatchObject({
-        entries: 1,
-        evictions: 1,
-        stagedBytes: 40 * unit,
-      });
-    } finally {
-      release();
-    }
+    cache.retain('source:v1', 1, 500, ['a'], 'history');
+    cache.retain('shared', 2, 500, []);
+    cache.retain('config', 3, 500, []);
+  }, 'prepare');
+  cache.run(() => cache.borrow('shared'), 'consumer');
+  const barrier = Promise.withResolvers<void>();
+  const reader = cache.run(async () => {
+    expect(cache.borrow('source:v1')).toBe(1);
+    await barrier.promise;
   });
-  expect(cache.status()).toMatchObject({
-    stagedBytes: 0,
-    peakStagedBytes: 40 * unit,
+  const before = cache.status().bytes!;
+  cache.invalidate('a');
+  cache.run(() => {
+    expect(cache.get('config')).toBe(3);
+    cache.retain('source:v2', 4, 500, ['a'], 'history');
+  }, 'prepare');
+  expect(cache.get('source:v1')).toBeUndefined();
+  expect(cache.get('shared')).toBe(2);
+  expect(cache.status().bytes).toBeGreaterThan(before);
+  barrier.resolve();
+  await reader;
+  expect(cache.status().bytes).toBe(before);
+  cache.run(() => {}, 'consumer');
+  expect(cache.get('shared')).toBeUndefined();
+  expect(cache.get('source:v2')).toBe(4);
+  expect(cache.get('config')).toBe(3);
+});
+
+it('does not let failed, invalidated or late passes retire a newer working set', async () => {
+  const cache = new ResidentAnalysis(() => {});
+  cache.run(() => cache.retain('prior', 1, 100, []), 'prepare');
+  expect(() =>
+    cache.run(() => {
+      cache.retain('partial', 2, 100, []);
+      throw new Error('failed');
+    }, 'prepare'),
+  ).toThrow('failed');
+  expect(cache.get('partial')).toBeUndefined();
+  cache.run(() => {
+    cache.retain('changed', 3, 100, []);
+    cache.invalidate('observed', true);
+    expect(cache.reserveStaging(1)).toBeUndefined();
+  }, 'prepare');
+  expect(cache.get('changed')).toBeUndefined();
+  expect(cache.get('prior')).toBe(1);
+  // A name already in the previous set cannot admit a failed replacement.
+  expect(() =>
+    cache.run(() => {
+      cache.retain('prior', 'uncommitted', 100, []);
+      throw new Error('failed replacement');
+    }, 'prepare'),
+  ).toThrow('failed replacement');
+  expect(cache.get('prior')).not.toBe('uncommitted');
+  const barrier = Promise.withResolvers<void>();
+  const pending = cache.run(async () => {
+    cache.retain('same', 4, 100, []);
+    await barrier.promise;
+    cache.retain('late', 5, 100, []);
+  }, 'prepare');
+  cache.run(() => cache.retain('same', 6, 100, []), 'prepare');
+  barrier.resolve();
+  await pending;
+  expect(cache.get('late')).toBeUndefined();
+  expect(cache.get('same')).toBe(6);
+  expect(cache.status().entries).toBe(1);
+});
+
+it('owns immutable rows without multiplying shared evidence or merging distinct occurrences', () => {
+  const source = { target: '入口.ts', paths: ['lib.ts'] };
+  const first = { position: 1, source };
+  const second = { position: 1, source };
+  const rows = [first, second, first];
+  const retained = detachResidentData(rows, true)!;
+  const [a, b, alias] = retained.data;
+  expect(a).not.toBe(b);
+  expect(alias).toBe(a);
+  expect(a!.source).toBe(b!.source);
+  expect(Object.isFrozen(a!.source.paths)).toBe(true);
+  expect(retained.bytes).toBeGreaterThan(0);
+  source.paths.push('new.ts');
+  expect(a!.source.paths).toEqual(['lib.ts']);
+  expect(Object.isFrozen(first)).toBe(false);
+});
+
+it('rejects live state and getters without running them during resident admission', () => {
+  let calls = 0;
+  const live = {
+    get contents() {
+      calls++;
+      return 'current';
+    },
+  };
+  for (const item of [live, new Map(), () => live, Promise.resolve(live)]) {
+    expect(detachResidentData([item], true)).toBeUndefined();
+  }
+  expect(calls).toBe(0);
+});
+
+it('allows a new version to replace a rejected view without reclaiming live borrowers', () => {
+  const cache = new ResidentAnalysis(() => {});
+  cache.run(() => {
+    cache.retain('project', 'old', 1000, []);
+    const before = cache.status().bytes!;
+    expect(
+      cache.borrow('project', (version) => version === 'new'),
+    ).toBeUndefined();
+    cache.retain('project', 'current', 1000, []);
+    expect(cache.status().bytes).toBe(before);
+    expect(cache.borrow('project')).toBe('current');
+    cache.retain('project', 'replacement', 1000, []);
+    expect(cache.status().bytes).toBe(2 * before);
   });
+  expect(cache.get('project')).toBe('replacement');
+  expect(cache.status().bytes).toBeLessThan(2000);
 });

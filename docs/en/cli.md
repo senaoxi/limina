@@ -52,7 +52,7 @@ The config file can export an object, a `Promise`, or a function that receives `
 
 ## Reuse a workspace daemon
 
-The first eligible local command starts a daemon for the workspace and loads the analysis engine. Subsequent commands reuse the service, even without an interactive terminal. It exits after ten idle minutes.
+The first eligible local command starts a workspace daemon, even in a non-interactive terminal. The daemon tracks edits, determines which projects need work and prepares read-only inputs for the requested checks. The foreground command evaluates the configuration, runs the required rules and Checkers, renders progress and publishes files, caches and issue records.
 
 ```sh
 pnpm exec limina check
@@ -64,19 +64,33 @@ pnpm exec limina daemon stop
 
 With `LIMINA_DAEMON` unset or set to `auto`, commands run independently when `CI` or `CODEX_CI` is `true` or `1`. Set `LIMINA_DAEMON=true` to opt in even in CI. Set `LIMINA_DAEMON=false` to run independently even if a service is running.
 
+By default the daemon waits for 150 ms of quiet after an edit, then uses the last eligible command’s configuration and subscriptions to precompute affected projects and read-only facts. Another edit or a foreground request can interrupt this work. The next command validates the current inputs before using any result. A configuration change requires a fresh foreground evaluation. Background work never runs configuration code, Checkers or Knip, or publishes workspace files.
+
+Set `LIMINA_DAEMON_PREWARM=false` to defer analysis until the next command while keeping the daemon running. Use `LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` to change the delay.
+
 Each CLI invocation uses its own terminal settings. In an interactive terminal, `limina check` shows a live task tree. If you redirect stdout, run in CI or set `TERM=dumb`, progress appears as plain text even when the same daemon handles both requests.
 
-Use `limina daemon start` to start the service explicitly. Stopping it leaves the startup policy unchanged. The next eligible local command can start a new process. Status reports the physical root, process ID, version, memory, queue, watcher health and cache counters. An entry hit still requires input validation.
+Use `limina daemon start` to start the service explicitly. Stopping it leaves the startup policy unchanged. The next eligible local command can start a new process. Status reports the physical root, process ID, version, memory, queue, watcher health, prewarm counters, active handles and cache counters. An entry hit still requires input validation.
 
-The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check` and `proof check`. Each full check evaluates the configuration again, runs the selected Checker and publishes its own result. `check --issues` reads existing records directly. Named pipelines and other commands run independently.
+The daemon exits after ten idle minutes. Limina sets no fixed byte limit on process RSS or retained analysis data. The cache releases entries as newer analyses stop using them. Larger workspaces can use more memory. High RSS alone never interrupts prewarming, causes an exit or delays the next start. Use `limina daemon stop` to release the process sooner.
 
-- `check --force` skips memory and disk analysis restoration. `cache: false` disables cross-request analysis reuse. Neither clears Checker state such as `.tsbuildinfo`.
+Compare `pid` and `requests` in `daemon status --json` across commands. The service admits one command at a time per workspace. `active` includes foreground Checker execution and publication, and `queued` counts waiting commands. `rss` measures resident memory in bytes. `cache.bytes` estimates retained analysis data. `cache.evictions` counts entries retired after their last use. `watch.limited` indicates that optional resolution watches reached their budget. Governed source and config watches still take priority.
+
+After editing a source file, compare `journal.version` and `prewarm.completed` across status queries. The first counter advances when the service observes a change. The second advances when it finishes background work. Check `prewarm.preemptions` for interruptions by foreground requests and `governance.adopted` for Graph and Source projects that actually used precomputed facts.
+
+The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check` and `proof check`. Each full check evaluates the configuration again, runs the selected Checkers and publishes a new result. Both daemon and standalone commands can reuse clean governance checks under `.limina/cache/governance-v1/` after validating their inputs. Changing a function body can leave reference and import checks reusable. Changing an import reopens the affected project and the files whose import facts changed. Limina rechecks import targets and physical resources even when the importer is unchanged. For example, deleting an imported stylesheet can cause the next check to fail. Damaged cache files trigger recomputation. `check --issues` reads published records directly. Named pipelines and other commands run independently.
+
+- `check --force` skips memory, disk analysis, and governance verdict restoration. `cache: false` disables cross-request analysis and verdict reuse. Neither clears Checker state such as `.tsbuildinfo`.
 - The service accepts local connections only. Working directory, runtime, installation or environment changes can require a new process. Configurations with opaque values run in their original process.
-- If a service is unavailable before dispatch, the client can run independently. A disconnect after dispatch fails the request. Inspect the latest attempt and any generated files before deciding whether to retry.
+- If the daemon is unavailable during read-only preparation, the foreground can prepare locally. In a two-stage Svelte build, the foreground runs the producer build and writes declaration mirrors. The daemon checks the build receipt and mirrors before analyzing consumers. A lost connection at this handoff allows local consumer analysis without repeating the build. Conflicting inputs or receipts fail the handoff.
 
-Use `--profile` to separate client startup, configuration, connection and queue time (`daemon.startup`, `daemon.config`, `daemon.connect`, `daemon.queue`). Compare `daemon.memory-restore` with the physical read counters `snapshot.read-bytes.elapsed-sum` and `snapshot.read-block.elapsed-sum`. Input validation is recorded separately as `preflight.input-validation`. Phase timings can overlap. Measure the whole client process for end-to-end latency.
+Use `--profile` to inspect configuration evaluation (`daemon.config`), service connection (`daemon.connect`) and waiting for command admission (`daemon.queue`). Compare `daemon.memory-restore` with the disk read counters `snapshot.read-bytes.elapsed-sum` and `snapshot.read-block.elapsed-sum`. Input validation appears under `preflight.input-validation`. Phase timings can overlap. Measure the whole client process for end-to-end latency.
 
-Run `pnpm exec limina check --profile` twice without edits. In the second report, `daemon.restored-blocks` counts blocks borrowed from memory and `daemon.decoded-blocks` counts blocks decoded on a miss. A hit still reads and verifies the physical cache. See `snapshot.verify-digest` for digest verification time. `snapshot.reused-structure` counts local structural checks that Limina could reuse. After a read-only command such as `graph check`, `snapshot.session-candidate` indicates that a later request opened an in-memory change against its checked disk baseline. The next full check still runs the selected Checkers and publishes its own result.
+Run `pnpm exec limina check --profile` twice without edits. In the second report, `daemon.restored-blocks` counts blocks borrowed from memory and `daemon.decoded-blocks` counts blocks decoded on a miss. A hit still reads and verifies the physical cache. See `snapshot.verify-digest` for digest verification time. `snapshot.reused-structure` counts local structural checks that Limina could reuse. `snapshot.session-candidate` indicates that a request opened an in-memory change against a checked disk baseline.
+
+Then edit one import and run the command again. For Graph and Source, compare `governance.<domain>.plan.visited` with `collected` (projects whose facts were collected in this request), `adopted` (projects that used background facts) and `reused` (matching fact signatures). These counts can overlap. `dirty-projects` counts projects requiring rule evaluation and `governance.source.dirty-import-files` counts files whose imports were checked. `governance.proof.hit` reports structural coverage reuse.
+
+The `ipc-projects` counters count projects whose dependency facts crossed the process boundary. Check `daemon.ipc.<message>.bytes` for the actual payload size. The corresponding `roundtrip` includes service work. Look for `daemon.consumer.prepared` or `daemon.consumer.fallback` to distinguish the two Svelte consumer paths. The selected Checkers still run on every full check.
 
 ### Connect an MCP client
 
@@ -136,6 +150,8 @@ The default run schedules `graph:check`, `source:check`, `proof:check`, `checker
 **Find the failed row first.** `Preparation` lists shared work such as reading the workspace and generating configs. If that fails, checks that need it show `blocked`. `Checks` lists the results. A `disabled` state for `checker:typecheck` is normal without Astro or Svelte targets. With caching enabled, `Finalize` also shows the step that saves the analysis cache.
 
 Default checks can run concurrently once ready, so adding the rows can overstate the elapsed time. Use `--verbose` to expand timings for preparation, reuse, and checker commands. `<1ms` means less than one millisecond. `outside reported phases` accounts for time beyond the listed phases.
+
+Use `--verbose` with `check`, `graph check`, `source check` or `proof check` to see reuse in the task tree without enabling `--profile`. Graph counts projects and Source counts files whose imports it checked or reused. Proof shows `Coverage reused` or `Coverage checked`. With a daemon, Graph and Source also show how many projects needed fact collection and, when applicable, how many used background facts. These details leave the check totals unchanged.
 
 Word order matters. `limina graph check` checks the graph directly. `limina check graph` looks for your own `pipelines.graph`. A named pipeline runs only the steps you declared and the preparation they need, in order. It rejects extra positional arguments, unknown options, and `--` passthrough. Supply external command arguments through `args` in [Pipelines](./config/pipelines.md).
 
@@ -208,12 +224,13 @@ Task help can list supported task names even before the first check. A count of 
 
 #### Profile analysis
 
-Use `--profile` with `check [pipeline]`, `graph check`, `graph prepare`, `graph export`, or `source check`. Limina prints a summary to stderr and writes one JSON report per invocation. Issue queries do not run analysis and reject these options.
+Use `--profile` with `check [pipeline]`, `graph check`, `graph prepare`, `graph export`, `source check`, or `proof check`. Limina prints a summary to stderr and writes one JSON report per invocation. Issue queries do not run analysis and reject these options.
 
 ```sh
 pnpm exec limina check --profile
 pnpm exec limina check --profile --verbose
 pnpm exec limina graph prepare --profile-output ../profiles
+pnpm exec limina proof check --profile
 ```
 
 By default, the report goes to `.limina/profiles/<invocation-id>.json` under the governance root. A successful default write removes recognized reports older than seven days from that directory. `--profile-output <dir>` enables profiling and resolves the directory from the current working directory. Choose the dedicated `.limina/profiles` directory or a location outside the governance root. To keep reports longer, choose a separate directory.

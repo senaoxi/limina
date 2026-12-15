@@ -1,6 +1,12 @@
 import { resolveCheckerSourceModuleName } from '#checkers';
+import { analysisHash } from '#utils/analysis-hash';
 import { workflowMode } from '#utils/workflow-mode';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
+import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import {
+  canProject,
+  residentProjection,
+} from '../analysis-cache/resident-projection';
 import { hasQualifiedNativeContext } from '../analysis-cache/restored-context';
 import { nativeDeclarationEvidence } from '../declaration-governance/evidence';
 import type { ImportRecord } from '../import-analysis/records';
@@ -85,6 +91,92 @@ function graphEntries(
   return { sources, loads, environment };
 }
 
+interface ImporterPlan {
+  readonly file: string;
+  readonly signature: string;
+  readonly dependencies: number[];
+  readonly unresolved: number[];
+}
+
+interface ProjectedRequests {
+  direct: ReferenceDependency[];
+  support: ReferenceDependency[];
+  missing: NativeFileRequest[];
+}
+
+function isDependency(row: NativeFileRequest): boolean {
+  return (
+    Boolean(row.target) &&
+    isNativeProjectDependencyTarget(row.target!) &&
+    !(row.typeEvidence?.kind === 'ambient' && row.referenceRequirement === null)
+  );
+}
+
+// Keep reachability and occurrence positions. Rebind every selected
+// occurrence to current compiler evidence, including unresolved imports.
+function traversalSignature(rows: readonly NativeFileRequest[]): string {
+  return analysisHash(
+    rows.map((row) => [
+      row.evidence.requestId,
+      row.expansion,
+      row.target,
+      row.typeEvidence?.kind,
+      row.referenceRequirement === null,
+    ]),
+  );
+}
+
+function bindImporters(
+  context: TypeScriptSemanticDependencyContext,
+  roots: ReadonlySet<string>,
+  plans: ImporterPlan[],
+): ProjectedRequests | undefined {
+  const selected: ProjectedRequests = { direct: [], support: [], missing: [] };
+  for (const plan of plans) {
+    const rows = context.getNativeFileRequests!(plan.file, 'borrow-owned');
+    if (traversalSignature(rows) !== plan.signature) return undefined;
+    const target = roots.has(plan.file) ? selected.direct : selected.support;
+    for (const index of plan.dependencies)
+      target.push(graphDependency(rows[index]!));
+    for (const index of plan.unresolved) selected.missing.push(rows[index]!);
+  }
+  return selected;
+}
+
+function selectRequests(
+  importers: ReadonlyMap<string, readonly NativeFileRequest[]>,
+  roots: ReadonlySet<string>,
+  plans?: ImporterPlan[],
+): ProjectedRequests {
+  const result: ProjectedRequests = { direct: [], support: [], missing: [] };
+  const files = [
+    ...roots,
+    ...importers.keys().filter((file) => !roots.has(file)),
+  ];
+  for (const file of files) {
+    const rows = importers.get(file)!;
+    const selected = roots.has(file) ? result.direct : result.support;
+    const dependencies: number[] = [];
+    const unresolved: number[] = [];
+    for (const [index, row] of rows.entries()) {
+      if (row.target === undefined) {
+        result.missing.push(row);
+        if (plans) unresolved.push(index);
+      } else if (isDependency(row)) {
+        selected.push(graphDependency(row));
+        if (plans) dependencies.push(index);
+      }
+    }
+    plans?.push({
+      file,
+      signature: traversalSignature(rows),
+      dependencies,
+      unresolved,
+    });
+  }
+  return result;
+}
+
 /** Project only current request-bearing sources. A stopped or cyclic path
  * cannot add a new entry. Compiler load aliases identify the SourceFile
  * supplying occurrences, independently of the lexical target of an edge. */
@@ -92,6 +184,7 @@ function reachableRequests(
   context: TypeScriptSemanticDependencyContext,
   snapshot: NativeEvidenceSnapshot,
   fileNames: readonly string[],
+  analysis?: NativeAnalysisCache,
 ) {
   const { sources, loads, environment } = graphEntries(context, snapshot);
   const roots = graphRoots(context, fileNames, sources);
@@ -101,38 +194,55 @@ function reachableRequests(
       .filter((partition) => partition.state === 'proven-stop')
       .map((partition) => partition.entryId),
   );
-  const importers = new Map<string, readonly NativeFileRequest[]>();
-  for (const entry of [...roots, ...environment]) {
-    const pending = [entry];
-    while (pending.length > 0) {
-      const file = pending.pop()!;
-      if (importers.has(file)) continue;
-      const occurrences = context.getNativeFileRequests!(file, 'borrow-owned');
-      importers.set(file, occurrences);
-      for (const row of occurrences) {
-        const source = loads.get(row.evidence.requestId);
-        if (
-          source !== undefined &&
-          sources.has(source) &&
-          row.expansion &&
-          !stops.has(row.evidence.requestId)
-        )
-          pending.push(source);
+  const collect = () => {
+    const importers = new Map<string, readonly NativeFileRequest[]>();
+    for (const entry of [...roots, ...environment]) {
+      const pending = [entry];
+      while (pending.length > 0) {
+        const file = pending.pop()!;
+        if (importers.has(file)) continue;
+        const occurrences = context.getNativeFileRequests!(
+          file,
+          'borrow-owned',
+        );
+        importers.set(file, occurrences);
+        for (const row of occurrences) {
+          const source = loads.get(row.evidence.requestId);
+          if (
+            source !== undefined &&
+            sources.has(source) &&
+            row.expansion &&
+            !stops.has(row.evidence.requestId)
+          )
+            pending.push(source);
+        }
       }
     }
-  }
-  const direct = [...roots].flatMap((file) => {
-    const rows = importers.get(file)!;
-    importers.delete(file);
-    return rows;
-  });
-  return {
-    direct,
-    support: importers
-      .values()
-      .flatMap((rows) => rows.values())
-      .toArray(),
+    return importers;
   };
+  if (!canProject(analysis)) return selectRequests(collect(), roots);
+  const candidate = residentProjection<ImporterPlan[]>(
+    analysis,
+    'native-dependencies',
+    snapshot.contexts[0]!.inputs.config,
+  );
+  const fingerprint = analysisHash([
+    [...roots],
+    environment,
+    [...sources],
+    [...loads],
+    [...stops],
+  ]);
+  const previous = candidate.read(fingerprint);
+  const current = previous && bindImporters(context, roots, previous);
+  if (current) {
+    candidate.hit();
+    return current;
+  }
+  const plan: ImporterPlan[] = [];
+  const selected = selectRequests(collect(), roots, plan);
+  candidate.retain(fingerprint, plan);
+  return selected;
 }
 
 function isMissingRequest(
@@ -158,31 +268,20 @@ function isMissingRequest(
   );
 }
 
-function graphDependency(
-  row: NativeFileRequest,
-): ReferenceDependency | undefined {
-  if (!row.target || !isNativeProjectDependencyTarget(row.target))
-    return undefined;
-  if (row.typeEvidence?.kind === 'ambient' && row.referenceRequirement === null)
-    return undefined;
+function graphDependency(row: NativeFileRequest): ReferenceDependency {
   return {
     importRecord: row.record,
     nativeFact: { nativeEvidence: row.evidence },
     referenceRequirement: row.referenceRequirement,
     typeEvidence: row.typeEvidence,
-    resolvedFilePath: row.target,
-    targetKind: getResolvedTargetKind(row.target),
+    resolvedFilePath: row.target!,
+    targetKind: getResolvedTargetKind(row.target!),
   };
 }
 
-function resolvedDependencies(rows: readonly NativeFileRequest[]) {
-  return rows.flatMap((row) => {
-    const dependency = graphDependency(row);
-    return dependency ? [dependency] : [];
-  });
-}
-
-function completedNativeEvidence(context: TypeScriptSemanticDependencyContext) {
+export function completedNativeEvidence(
+  context: TypeScriptSemanticDependencyContext,
+): NativeEvidenceSnapshot | undefined {
   const snapshot = context.nativeEvidence;
   return snapshot?.run === 'completed' &&
     snapshot.failures.length === 0 &&
@@ -196,20 +295,24 @@ function completedNativeEvidence(context: TypeScriptSemanticDependencyContext) {
 export function projectNativeReferenceFacts(
   context: TypeScriptSemanticDependencyContext,
   project: NativeReferenceProject,
+  analysis?: NativeAnalysisCache,
 ): ReferenceGraphFacts | undefined {
   const snapshot = completedNativeEvidence(context);
   if (!snapshot || !context.getNativeFileRequests) return undefined;
-  const requests = reachableRequests(context, snapshot, project.fileNames);
+  const requests = reachableRequests(
+    context,
+    snapshot,
+    project.fileNames,
+    analysis,
+  );
   if (requests === null) return undefined;
-  const { direct, support } = requests;
-  const rootDependencies = resolvedDependencies(direct);
-  const supportDependencies = resolvedDependencies(support);
+  const { direct: rootDependencies, support: supportDependencies } = requests;
   const isRequired = (row: ReferenceDependency) =>
     row.referenceRequirement !== null;
   const requiredSupport = supportDependencies.filter(isRequired);
-  const unresolvedNativeRecords = [...direct, ...support]
-    .filter((row) => row.target === undefined)
-    .map(({ record, evidence }) => ({ record, evidence }));
+  const unresolvedNativeRecords = requests.missing.map(
+    ({ record, evidence }) => ({ record, evidence }),
+  );
   const facts: ReferenceGraphFacts = {
     dependencies: [...rootDependencies, ...supportDependencies],
     referenceInputs: [

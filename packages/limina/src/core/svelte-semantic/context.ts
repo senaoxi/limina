@@ -17,6 +17,12 @@ import type { ImportRecord } from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import {
+  componentHistory,
+  type ComponentHistory,
+  type ComponentScope,
+  type PreparedFile,
+} from './component-history';
+import {
   createBoundedProgram,
   createGeneratedSemanticScript,
   createSvelteSharedResolution,
@@ -48,12 +54,6 @@ import {
 import type { SvelteSemanticProject } from './types';
 
 type SvelteDependencyPreparation = FrameworkSemanticDependencyPreparation;
-
-interface PreparedFile {
-  preparation: SvelteDependencyPreparation;
-  reads: EpochInputs;
-  sourceText: string;
-}
 
 interface SharedComponentEntry {
   generated: GeneratedSemanticScript;
@@ -108,6 +108,7 @@ export class SvelteSemanticContext {
     Map<string, PreparedFile>
   >();
 
+  #history?: ComponentHistory;
   readonly #sharedComponents = new Map<string, SharedComponentEntry>();
 
   readonly #lastSingleBase: SvelteSingleBaseSlot = {};
@@ -189,7 +190,10 @@ export class SvelteSemanticContext {
     return created;
   }
 
-  prewarmComponents(fileNames: readonly string[]): void {
+  prewarmComponents(
+    fileNames: readonly string[],
+    scope?: ComponentScope,
+  ): void {
     this.assertActive();
     const requested = [
       ...new Set(
@@ -199,6 +203,31 @@ export class SvelteSemanticContext {
       ),
     ];
     if (requested.length === 0) return;
+    this.#history =
+      scope &&
+      !this.#sharedComponentProgram &&
+      this.#preparedByFileName.size === 0
+        ? componentHistory(
+            scope,
+            this.project,
+            this.toolchain,
+            projectIdentity(this.project),
+            requested.map((file) =>
+              preparationKey(file, scope.boundary, false),
+            ),
+          )
+        : undefined;
+    const restored =
+      this.#history &&
+      observeWork(currentProfile(), 'svelte-component-replay', () =>
+        this.#history?.restore(),
+      );
+    if (restored) {
+      for (const [key, entry] of restored)
+        this.#preparedByFileName.set(key, entry);
+      this.#history = undefined;
+      return;
+    }
     const candidateTexts = new Map<
       string,
       { reads: EpochInputs; text: string }
@@ -270,6 +299,7 @@ export class SvelteSemanticContext {
     const bounded = programReads.run(() =>
       createBoundedProgram({
         generatedScripts: scripts,
+        onUntrackedRead: this.#history?.invalidate,
         project: this.project,
         toolchain: this.toolchain,
       }),
@@ -297,7 +327,7 @@ export class SvelteSemanticContext {
     const cache = this.#getPreparationCache(managedOutputLookup);
     const key = preparationKey(
       normalized,
-      supportInputBoundary,
+      supportInputBoundary?.identity,
       shouldIncludeRuntimeOnly,
     );
     const cached = cache.get(key);
@@ -334,7 +364,12 @@ export class SvelteSemanticContext {
             this.profileScope(observer),
           ),
     );
-    cache.set(key, { preparation, reads, sourceText });
+    const entry = { preparation, reads, sourceText };
+    cache.set(key, entry);
+    if (!managedOutputLookup && !shouldIncludeRuntimeOnly && this.#history) {
+      if (preparedComponent) this.#history.capture(key, entry);
+      else this.#history.invalidate();
+    }
     return preparation;
   }
 
@@ -403,6 +438,7 @@ export class SvelteSemanticContext {
       'svelte-context-dispose',
       () => {
         this.#preparedByFileName.clear();
+        this.#history = undefined;
         this.#disposeSharedComponentProgram();
         this.#lastSingleBase.current?.bounded.compilerRequests.dispose();
         this.#lastSingleBase.current = undefined;
@@ -505,12 +541,12 @@ export class SvelteSemanticContextManager {
 
 function preparationKey(
   fileName: string,
-  boundary?: WorkspaceSourceBoundary,
+  boundary?: string,
   shouldIncludeRuntimeOnly?: boolean,
 ): string {
   return JSON.stringify([
     fileName,
-    boundary?.identity,
+    boundary,
     shouldIncludeRuntimeOnly ?? false,
   ]);
 }

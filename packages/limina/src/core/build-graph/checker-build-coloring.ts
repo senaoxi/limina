@@ -1,7 +1,13 @@
 import { isBuildCapablePreset } from '#checkers';
 import type { CheckerName, ResolvedLiminaInputs } from '#config/runner';
+import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
+import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import {
+  canProject,
+  residentProjection,
+} from '../analysis-cache/resident-projection';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import { addLocalCheckerRequirement } from './checker-ownership-evidence';
 import {
@@ -154,6 +160,7 @@ function addImplicitReferenceEdges(options: {
 }
 
 export function colorBuildCheckerComponents(options: {
+  analysis?: NativeAnalysisCache;
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }): string[] {
@@ -351,7 +358,42 @@ function colorComponent(options: {
   }
 }
 
+// Declaration connectivity is rebuilt from qualified targets, including
+// implicit references. A split, merge or changed seed invalidates that
+// component only. Conflicts still use the current graph and diagnostics.
+function resolveComponent(
+  options: Parameters<typeof colorComponent>[0] & {
+    analysis?: NativeAnalysisCache;
+  },
+): void {
+  const { analysis, component, discovery, problems } = options;
+  if (!canProject(analysis)) {
+    colorComponent(options);
+    return;
+  }
+  const states = component.map((path) => discovery.plan.typeConfigs.get(path)!);
+  const version = analysisHash([discovery.autoChecker, states]);
+  const candidate = residentProjection<
+    Pick<TypeConfigOwnershipState, 'localOwner' | 'evidence'>[]
+  >(analysis, 'checker-component', component[0]!);
+  const previous = candidate.read(version);
+  if (previous) {
+    for (const [index, state] of states.entries())
+      Object.assign(state, previous[index]);
+    candidate.hit();
+    return;
+  }
+  const count = problems.length;
+  colorComponent(options);
+  if (problems.length === count)
+    candidate.retain(
+      version,
+      states.map(({ localOwner, evidence }) => ({ localOwner, evidence })),
+    );
+}
+
 function colorAllBuildComponents(options: {
+  analysis?: NativeAnalysisCache;
   adjacency: ReadonlyMap<string, Set<string>>;
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
@@ -364,7 +406,7 @@ function colorAllBuildComponents(options: {
     .toArray()
     .sort(compareCodeUnits)) {
     if (visited.has(configPath)) continue;
-    colorComponent({
+    resolveComponent({
       ...options,
       component: collectComponent(options.adjacency, configPath, visited),
     });

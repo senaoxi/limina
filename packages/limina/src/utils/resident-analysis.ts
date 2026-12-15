@@ -6,41 +6,77 @@ import {
 
 // Only detached, immutable data belongs here. The caller must always supply
 // the version obtained by observing the current input, even after a quiet watch.
+type Retention = 'ordinary' | 'history' | 'index' | 'projection';
+// Each pass can share keys with others. A producer-only prewarm must not
+// retire the consumer's inputs or a different governance subscription.
+type Domain = 'graph' | 'source' | 'proof';
+type Owner =
+  | 'prepare'
+  | 'consumer'
+  | 'export'
+  | 'publication'
+  | 'prewarm'
+  | Domain
+  | `verdict:${Domain}`;
+interface WorkingSet {
+  owner: Owner;
+  keys: Map<string, symbol>;
+}
+
 interface Entry {
+  readonly id: symbol;
   value: unknown;
   bytes: number;
   paths: Set<string>;
   borrowers: number;
-  isContentAddressed: boolean;
+  retention: Retention;
+  invalidated: boolean;
 }
-const scopes = new AsyncLocalStorage<{
+interface Request {
   cache: ResidentAnalysis;
   revision: number;
   borrowed: Map<Entry, string>;
   closed: boolean;
-}>();
+  work?: WorkingSet;
+}
+const scopes = new AsyncLocalStorage<Request>();
 export function residentAnalysis(): ResidentAnalysis | undefined {
   return scopes.getStore()?.cache;
 }
 
 async function withBorrowedRows<T>(
   result: Promise<T>,
-  release: () => void,
+  release: (hasSucceeded: boolean) => void,
 ): Promise<T> {
+  let hasSucceeded = false;
   try {
-    return await result;
+    const value = await result;
+    hasSucceeded = true;
+    return value;
   } finally {
-    release();
+    release(hasSucceeded);
   }
+}
+
+// Diagnostics include the key and reverse input index as well as the rows.
+export function residentEntryBytes(
+  key: string,
+  estimate: number,
+  pathCount: number,
+): number {
+  return estimate + pathCount * 160 + key.length * 2 + 128;
 }
 
 export class ResidentAnalysis {
   readonly #entries = new Map<string, Entry>();
   readonly #byPath = new Map<string, Set<string>>();
-  readonly #budget = 128 * 1024 * 1024;
+  readonly #workingSets = new Map<Owner, Map<string, symbol>>();
+  readonly #active = new Map<Owner, WorkingSet>();
   readonly #observe: (file: string) => void;
   #generation = 0;
   #bytes = 0;
+  #indexBytes = 0;
+  #projectionBytes = 0;
   #temporaryBytes = 0;
   #stagedBytes = 0;
   #peakStagedBytes = 0;
@@ -55,6 +91,9 @@ export class ResidentAnalysis {
     const entry = this.#entries.get(key);
     if (!entry) return;
     this.#entries.delete(key);
+    if (entry.retention === 'index') this.#indexBytes -= entry.bytes;
+    else if (entry.retention === 'projection')
+      this.#projectionBytes -= entry.bytes;
     if (!entry.borrowers) this.#bytes -= entry.bytes;
     for (const file of entry.paths) {
       const records = this.#byPath.get(file)!;
@@ -62,34 +101,47 @@ export class ResidentAnalysis {
       if (records.size === 0) this.#byPath.delete(file);
     }
   }
-  // A new publication needs room before it can be retained. Plan the
-  // entire eviction first: unlinking borrowed rows cannot refund their bytes.
-  #makeRoom(bytes: number): boolean {
-    const capacity = this.#budget - this.#temporaryBytes - this.#stagedBytes;
-    if (bytes > capacity) return false;
-    let needed = this.#bytes + bytes - capacity;
-    if (needed <= 0) return true;
-    const victims: string[] = [];
-    for (const [key, entry] of this.#entries) {
-      if (entry.borrowers) continue;
-      victims.push(key);
-      needed -= entry.bytes;
-      if (needed <= 0) break;
-    }
-    if (needed > 0) return false;
-    for (const key of victims) this.#remove(key);
-    this.#evictions += victims.length;
-    return true;
+  #current(request: Request | undefined): request is Request {
+    return (
+      request?.cache === this &&
+      !request.closed &&
+      request.revision === this.#generation &&
+      (!request.work || this.#active.get(request.work.owner) === request.work)
+    );
   }
-  run<T>(operation: () => T): T {
+  #finish(work: WorkingSet, hasSucceeded: boolean): void {
+    const { owner, keys } = work;
+    if (this.#active.get(owner) === work) this.#active.delete(owner);
+    // Track identities, not the rows. An unsuccessful pass can release its
+    // own insertions without deleting a newer value under the same key.
+    const candidates = hasSucceeded ? this.#workingSets.get(owner) : keys;
+    if (hasSucceeded) this.#workingSets.set(owner, keys);
+    if (!candidates) return;
+    for (const [key, id] of candidates) {
+      if (
+        (hasSucceeded && keys.get(key) === id) ||
+        this.#entries.get(key)?.id !== id ||
+        this.#workingSets.values().some((set) => set.get(key) === id) ||
+        this.#active.values().some((active) => active.keys.get(key) === id)
+      )
+        continue;
+      this.#remove(key);
+      this.#evictions++;
+    }
+  }
+  run<T>(operation: () => T, owner?: Owner): T {
+    const work = owner && { owner, keys: new Map<string, symbol>() };
+    if (work) this.#active.set(work.owner, work);
     const borrowed = new Map<Entry, string>();
-    const request = {
+    const request: Request = {
       cache: this,
       revision: this.#generation,
       borrowed,
+      work,
       closed: false,
     };
-    const release = () => {
+    const release = (hasSucceeded: boolean) => {
+      if (work) this.#finish(work, hasSucceeded && this.#current(request));
       request.closed = true;
       for (const [entry, key] of borrowed) {
         entry.borrowers--;
@@ -102,19 +154,18 @@ export class ResidentAnalysis {
       const result = scopes.run(request, operation);
       if (result instanceof Promise)
         return withBorrowedRows(result, release) as T;
-      release();
+      release(true);
       return result;
     } catch (error) {
-      release();
+      release(false);
       throw error;
     }
   }
-  // Lend unused capacity to the active spool without retaining its contents.
+  // Request-local spools spill to disk independently of resident data.
   // An outstanding borrower still owns its bytes after a generation change.
   reserveTemporaryBytes(bytes: number): (() => void) | undefined {
     const available = Math.min(
       4 * 1024 * 1024 - this.#temporaryBytes,
-      this.#budget - this.#bytes - this.#temporaryBytes - this.#stagedBytes,
       availableEvidenceMemoryBytes(),
     );
     if (bytes > available) return undefined;
@@ -126,14 +177,7 @@ export class ResidentAnalysis {
     };
   }
   reserveStaging(bytes: number): (() => void) | undefined {
-    const request = scopes.getStore();
-    if (
-      request?.cache !== this ||
-      request.closed ||
-      request.revision !== this.#generation ||
-      !this.#makeRoom(bytes)
-    )
-      return undefined;
+    if (!this.#current(scopes.getStore())) return undefined;
     this.#stagedBytes += bytes;
     this.#peakStagedBytes = Math.max(this.#peakStagedBytes, this.#stagedBytes);
     let isReleased = false;
@@ -144,6 +188,13 @@ export class ResidentAnalysis {
     };
   }
 
+  reuse(key: string): boolean {
+    const entry = this.#entries.get(key);
+    if (!entry) return false;
+    const request = scopes.getStore();
+    if (this.#current(request)) request.work?.keys.set(key, entry.id);
+    return true;
+  }
   get<T>(key: string): T | undefined {
     const entry = this.#entries.get(key);
     if (!entry) {
@@ -151,16 +202,19 @@ export class ResidentAnalysis {
       return undefined;
     }
     this.#hits++;
-    this.#entries.delete(key);
-    this.#entries.set(key, entry);
+    entry.invalidated = false;
+    const request = scopes.getStore();
+    if (this.#current(request)) request.work?.keys.set(key, entry.id);
     return entry.value as T;
   }
   // Shared immutable rows stay charged even when a concurrent invalidation
   // unlinks the entry before the consuming request has disposed its pager.
-  borrow<T>(key: string): T | undefined {
+  borrow<T>(key: string, isEligible?: (value: T) => boolean): T | undefined {
     const request = scopes.getStore();
     if (request?.cache !== this || request.closed) return undefined;
     const value = this.get<T>(key);
+    if (value === undefined || (isEligible && !isEligible(value)))
+      return undefined;
     const entry = this.#entries.get(key);
     if (entry && !request.borrowed.has(entry)) {
       request.borrowed.set(entry, key);
@@ -174,27 +228,26 @@ export class ResidentAnalysis {
     value: unknown,
     estimate: number,
     files: Iterable<string>,
-    isContentAddressed = false,
+    retention: Retention = 'ordinary',
   ): void {
     const request = scopes.getStore();
-    if (
-      request?.cache !== this ||
-      request.closed ||
-      request.revision !== this.#generation ||
-      estimate > this.#budget
-    )
-      return;
+    if (!this.#current(request)) return;
     this.#remove(key);
     const paths = new Set(files);
-    const bytes = estimate + paths.size * 160 + key.length * 2 + 128;
-    if (!this.#makeRoom(bytes)) return;
-    this.#entries.set(key, {
+    const bytes = residentEntryBytes(key, estimate, paths.size);
+    if (retention === 'projection') this.#projectionBytes += bytes;
+    else if (retention === 'index') this.#indexBytes += bytes;
+    const entry: Entry = {
+      id: Symbol(),
       value,
       bytes,
       paths,
       borrowers: 0,
-      isContentAddressed,
-    });
+      retention,
+      invalidated: false,
+    };
+    this.#entries.set(key, entry);
+    request.work?.keys.set(key, entry.id);
     this.#bytes += bytes;
     for (const file of paths) {
       const records = this.#byPath.get(file) ?? new Set();
@@ -203,23 +256,45 @@ export class ResidentAnalysis {
       this.#observe(file);
     }
   }
-  invalidate(file: string): void {
+  invalidate(file: string, isObserved = false): void {
     const keys = this.#byPath.get(file);
+    // A governed input may outlive its resident row or have no row yet.
+    if (keys || isObserved) this.#generation++;
     if (!keys) return;
-    this.#generation++;
     this.#invalidations += keys.size;
     // Keep immutable historical data for comparison. Its reader must still
     // verify the current physical digest and validate the observed inputs.
-    for (const key of keys)
-      if (!this.#entries.get(key)?.isContentAddressed) this.#remove(key);
+    for (const key of keys) {
+      const entry = this.#entries.get(key);
+      if (entry?.retention === 'history') entry.invalidated = true;
+      else this.#remove(key);
+    }
+  }
+  get generation(): number {
+    return this.#generation;
+  }
+  drop(key: string): void {
+    this.#remove(key);
   }
   clear(): void {
+    this.#workingSets.clear();
+    this.#active.clear();
     for (const key of this.#entries.keys()) this.#remove(key);
     this.#generation++;
   }
   status(): Record<string, number> {
+    let historyBytes = 0;
+    let invalidatedBytes = 0;
+    for (const entry of this.#entries.values()) {
+      if (entry.retention === 'history') historyBytes += entry.bytes;
+      if (entry.invalidated) invalidatedBytes += entry.bytes;
+    }
     return {
       bytes: this.#bytes,
+      indexBytes: this.#indexBytes,
+      projectionBytes: this.#projectionBytes,
+      historyBytes,
+      invalidatedBytes,
       temporaryBytes: this.#temporaryBytes,
       stagedBytes: this.#stagedBytes,
       peakStagedBytes: this.#peakStagedBytes,

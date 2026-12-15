@@ -58,9 +58,71 @@ type PageInventory = Omit<
   'activity' | 'requestOwners'
 >;
 
+export interface RemoteExecutionRefusalDiagnostic {
+  readonly code: string;
+  readonly finding?: unknown;
+  readonly message: string;
+}
+
+export interface RemoteExecutionRefusal {
+  readonly decision: 'denied' | 'unavailable';
+  readonly diagnostics: readonly RemoteExecutionRefusalDiagnostic[];
+}
+
+export interface RemoteExecutionCompletenessVerifier {
+  readonly desiredRevision: string;
+  verifyExecution(
+    closure: {
+      readonly configs: readonly string[];
+      readonly executedConfigs: readonly string[];
+      readonly inputs: readonly string[];
+      readonly projects?: readonly object[];
+      readonly references: readonly object[];
+    },
+    invocation: {
+      readonly checkerFamily?: string;
+      readonly checkerName?: string;
+      readonly configPath: string;
+      readonly sourceConfigPath?: string;
+    },
+  ): Promise<{
+    readonly refusal?: RemoteExecutionRefusal;
+    readonly verified: boolean;
+  }>;
+}
+
 const candidates = new WeakMap<CandidateBuildPlan, CandidateCompletenessSeal>();
 const graphs = new WeakMap<PreparedTsconfigGraph, DependencyAnalysisResult>();
 const graphPlans = new WeakMap<ArtifactPlan, PreparedTsconfigGraph>();
+const remoteVerifiers = new WeakMap<
+  PreparedTsconfigGraph,
+  RemoteExecutionCompletenessVerifier
+>();
+const remotePlanRevisions = new WeakMap<ArtifactPlan, string>();
+const remoteRefusals = new WeakMap<
+  ExecutionClosure,
+  { readonly refusal?: RemoteExecutionRefusal }
+>();
+
+export function registerRemoteCompletenessVerifier(
+  graph: PreparedTsconfigGraph,
+  verifier: RemoteExecutionCompletenessVerifier,
+): void {
+  remoteVerifiers.set(graph, verifier);
+  remotePlanRevisions.set(graph.artifactPlan, verifier.desiredRevision);
+  const auxiliaryArtifacts = graph.auxiliaryArtifacts ?? [];
+  for (const auxiliary of auxiliaryArtifacts) {
+    remotePlanRevisions.set(auxiliary.plan, auxiliary.plan.desiredRevision);
+  }
+}
+
+export function consumeRemoteExecutionRefusal(
+  closure: ExecutionClosure,
+): { readonly refusal?: RemoteExecutionRefusal } | undefined {
+  const entry = remoteRefusals.get(closure);
+  remoteRefusals.delete(closure);
+  return entry;
+}
 const preparations = new WeakMap<
   GeneratedGraphPreparationState,
   CandidateBuildPlan
@@ -305,6 +367,11 @@ export function hasMaterializationCompleteness(
   initial: ArtifactPlan,
   selected: ArtifactPlan,
 ): boolean {
+  const remoteRevision =
+    remotePlanRevisions.get(selected) ?? remotePlanRevisions.get(initial);
+  if (remoteRevision !== undefined) {
+    return selected.desiredRevision === remoteRevision;
+  }
   const graph = graphPlans.get(selected) ?? graphPlans.get(initial);
   if (graph === undefined) return true;
   if (
@@ -391,6 +458,23 @@ export async function isExecutionComplete(
   onVerified?: () => undefined,
 ): Promise<boolean> {
   executionProofs.delete(closure);
+  remoteRefusals.delete(closure);
+  const remote = remoteVerifiers.get(graph);
+  if (remote !== undefined) {
+    const reply = await remote.verifyExecution(
+      {
+        configs: [...closure.configs],
+        executedConfigs: [...closure.executedConfigs],
+        inputs: [...closure.inputs],
+        projects: closure.projects,
+        references: closure.references,
+      },
+      invocation,
+    );
+    remoteRefusals.set(closure, { refusal: reply.refusal });
+    if (reply.verified) onVerified?.();
+    return reply.verified;
+  }
   const analysis = graphs.get(graph);
   if (
     analysis === undefined ||

@@ -1,4 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
+import { residentAnalysis } from '#utils/resident-analysis';
 import type { DeclarationClosure } from '../typescript-semantic/declaration-closure';
 import {
   cloneProjectDependencyPreparation,
@@ -295,6 +296,17 @@ export function prewarmSvelteProjectFiles(
     request.importAnalysis.prewarmSvelteComponents({
       fileNames: files,
       project,
+      scope:
+        request.purpose === undefined &&
+        request.managedOutputLookup === undefined &&
+        !project.virtualFiles?.size &&
+        request.caches?.analysisCache?.allowResidentReuse &&
+        residentAnalysis()
+          ? {
+              analysis: request.caches.analysisCache,
+              boundary: request.context.workspaceSourceBoundary.identity,
+            }
+          : undefined,
     });
   }
 }

@@ -1,7 +1,7 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { PackageOwner } from '#core/workspace/actions';
 import { normalizeSlashes, toRelativePath } from '#utils/path';
-import type { CheckCounter } from '../execution/stats';
+import { type CheckCounter, createCheckCounter } from '../execution/stats';
 import type { SourceFinding } from './findings';
 import { addImportAuthorityConfigFinding } from './import-authority-config-findings';
 import {
@@ -39,25 +39,23 @@ function parseAllowRecord(options: {
   return null;
 }
 
-export function collectImportAuthorityAllowRules(options: {
-  checks: CheckCounter;
-  config: ResolvedLiminaConfig;
+export function compileImportAuthorityAllowRules(
+  config: ResolvedLiminaConfig,
+): {
+  checks: number;
   findings: SourceFinding[];
-}): CompiledImportAuthorityAllowRule[] {
-  const rawAllow = parseAllowRecord(options);
-  if (!rawAllow) {
-    return [];
-  }
-
-  return Object.entries(rawAllow).flatMap(([ownerIdentity, grants]) => {
-    options.checks.add();
-    return compileOwnerGrants({
-      checks: options.checks,
-      findings: options.findings,
-      grants,
-      ownerIdentity,
-    });
-  });
+  rules: CompiledImportAuthorityAllowRule[];
+} {
+  const checks = createCheckCounter();
+  const findings: SourceFinding[] = [];
+  const rawAllow = parseAllowRecord({ checks, config, findings });
+  const rules = Object.entries(rawAllow ?? {}).flatMap(
+    ([ownerIdentity, grants]) => {
+      checks.add();
+      return compileOwnerGrants({ checks, findings, grants, ownerIdentity });
+    },
+  );
+  return { checks: checks.value, findings, rules };
 }
 
 export function getSourceOwnerIdentity(options: {

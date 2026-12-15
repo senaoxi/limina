@@ -1,9 +1,9 @@
-import { receiveConfig } from '#config/transfer';
 import { linkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer, type Socket } from 'node:net';
-import { executeGovernance } from '../cli/governance';
-import { runResidentProfile } from '../cli/profiling';
+import { LiminaStructuredError } from '../check-reporting/errors';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import { DaemonComputeService } from './compute-service';
 import {
   endpoint,
   newToken,
@@ -11,12 +11,8 @@ import {
   readOwner,
   runtimeIdentity,
 } from './endpoint';
-import {
-  createClientRenderer,
-  installOutputChannels,
-  withOutput,
-} from './output';
-import { messages, type Request, send } from './protocol';
+import { type ExitReason, lastExit, recordExit } from './exit';
+import { type Message, messages, type PrepareRequest, send } from './protocol';
 import { WorkspaceSession } from './session';
 
 const location = endpoint(process.argv[2]!);
@@ -25,130 +21,107 @@ const identity = runtimeIdentity(location.root);
 const address = location.address(token);
 const version = createRequire(import.meta.url)('limina/package.json').version;
 const idleMs = 600_000;
-const rssLimit = 512 * 1024 * 1024;
-const session = new WorkspaceSession();
+const previousExit = lastExit(location);
+
+let computeService: DaemonComputeService;
+const session = new WorkspaceSession((file) => {
+  computeService?.onWorkspaceInvalidated(file);
+});
+computeService = new DaemonComputeService({
+  identity,
+  root: location.root,
+  session,
+});
+
 const state = {
-  requests: 0,
-  queued: 0,
   active: false,
+  clients: 0,
+  draining: undefined as ExitReason | undefined,
   lastRunMs: 0,
-  draining: false,
-  stopping: false,
   owner: false,
+  queued: 0,
+  requests: 0,
+  stopping: false,
   tail: Promise.resolve(),
 };
-installOutputChannels();
+
 const server = createServer(async (socket) => {
   socket.on('error', () => socket.destroy());
   try {
     await serve(socket);
   } catch (error) {
-    if (socket.writable)
-      send(socket, { kind: 'failed', message: String(error) });
+    if (socket.writable) {
+      send(socket, {
+        kind: 'failed',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   } finally {
     socket.end();
   }
 });
-const idle = setTimeout(shutdown, idleMs).unref();
+
+const idle = setTimeout(() => {
+  if (state.clients) idle.refresh();
+  else shutdown('idle');
+}, idleMs).unref();
 
 function releaseOwner(): void {
-  if (state.owner && readOwner(location)?.token === token)
+  if (state.owner && readOwner(location)?.token === token) {
     unlinkSync(location.file);
+  }
   state.owner = false;
 }
 
-function shutdown(): void {
-  if (state.active || state.queued) {
-    idle.refresh();
-    return;
-  }
-  if (state.stopping) return;
+function shutdown(reason: ExitReason): void {
+  state.draining ??= reason;
+  if (state.clients || state.stopping) return;
   state.stopping = true;
   clearTimeout(idle);
+  if (state.owner && readOwner(location)?.token === token) {
+    recordExit(location, token, state.draining);
+  }
+  computeService.close();
   session.close();
   releaseOwner();
   server.close();
 }
 
 function status() {
+  const { rss, heapUsed, external } = process.memoryUsage();
   return {
     ...session.status(),
-    running: true,
-    protocol,
-    version,
-    root: location.root,
-    pid: process.pid,
-    uptime: process.uptime(),
-    rss: process.memoryUsage.rss(),
-    requests: state.requests,
-    queued: state.queued,
+    ...computeService.status(),
     active: state.active,
+    drainReason: state.draining,
+    draining: Boolean(state.draining),
+    lastExit: previousExit,
     lastRunMs: state.lastRunMs,
-    draining: state.draining,
+    memory: { heapUsed, external },
+    pid: process.pid,
+    protocol,
+    queued: state.queued,
+    requests: state.requests,
+    root: location.root,
+    running: true,
+    uptime: process.uptime(),
+    rss,
+    version,
   };
 }
 
-async function execute(
+async function runSerializedCommand(
   socket: Socket,
-  request: Request,
   signal: AbortSignal,
-  queuedAt: number,
-) {
-  const config = receiveConfig(Buffer.from(request.config, 'base64'));
-  const { command, profile } = request;
-  if (
-    endpoint(config.rootDir).root !== location.root ||
-    !['check', 'graph', 'source', 'proof'].includes(command.name)
-  )
-    throw new Error('Invalid workspace command.');
-  const renderer =
-    request.interactive === true && !request.structured
-      ? createClientRenderer(socket, signal)
-      : undefined;
-  const invoke = () =>
-    executeGovernance(command, config, signal, request.structured, renderer);
-  const run = () =>
-    config.cache === false || (command.name === 'check' && command.flags.force)
-      ? invoke()
-      : session.cache.run(invoke);
-  const result = profile
-    ? await runResidentProfile(
-        {
-          command:
-            command.name === 'check'
-              ? 'limina check'
-              : `limina ${command.name} ${command.action}`,
-          root: config.rootDir,
-          stderr: profile.stderr,
-          directory: profile.directory,
-          metrics: {
-            queue: Math.round((performance.now() - queuedAt) * 1000),
-            connect: profile.connectionUs,
-            config: profile.configUs,
-            startup: profile.startupUs,
-          },
-        },
-        run,
-      )
-    : await run();
-  signal.throwIfAborted();
-  send(socket, { kind: 'done', id: request.id, result });
-}
-
-async function enqueue(socket: Socket, request: Request) {
-  const controller = new AbortController();
+  operation: () => Promise<void>,
+): Promise<void> {
   let isWaiting = true;
   const leaveQueue = () => {
     if (isWaiting) state.queued--;
     isWaiting = false;
   };
-  const cancel = () => {
-    leaveQueue();
-    controller.abort(new Error('Daemon client disconnected.'));
-  };
-  socket.once('close', cancel);
-  socket.once('end', cancel);
-  const queuedAt = performance.now();
+  const onAbort = () => leaveQueue();
+  signal.addEventListener('abort', onAbort, { once: true });
   state.queued++;
   const previous = state.tail;
   const next = Promise.withResolvers<void>();
@@ -156,30 +129,162 @@ async function enqueue(socket: Socket, request: Request) {
   await previous;
   try {
     leaveQueue();
-    if (controller.signal.aborted || socket.destroyed) return;
+    if (signal.aborted || socket.destroyed) return;
     state.active = true;
     state.requests++;
     const began = performance.now();
     try {
-      if (runtimeIdentity(location.root) !== identity)
+      if (runtimeIdentity(location.root) !== identity) {
+        shutdown('incompatible');
         throw new Error('Daemon runtime changed while waiting.');
-      await withOutput(socket, () =>
-        execute(socket, request, controller.signal, queuedAt),
-      );
+      }
+      await operation();
     } finally {
       state.lastRunMs = performance.now() - began;
       state.active = false;
-      socket.off('close', cancel);
-      socket.off('end', cancel);
+      signal.removeEventListener('abort', onAbort);
       idle.refresh();
-      if (process.memoryUsage.rss() > rssLimit) {
-        session.close();
-        if (process.memoryUsage.rss() > rssLimit) state.draining = true;
-      }
     }
   } finally {
-    if (state.draining) shutdown();
     next.resolve();
+  }
+}
+
+async function handlePrepare(options: {
+  id: string;
+  ownedSnapshots: Set<string>;
+  request: PrepareRequest;
+  signal: AbortSignal;
+  socket: Socket;
+}): Promise<void> {
+  const { id, ownedSnapshots, request, signal, socket } = options;
+  try {
+    const response = await computeService.prepare(request, signal);
+    if (signal.aborted || !socket.writable) {
+      computeService.releaseSnapshot(response.snapshotId, true);
+      return;
+    }
+    if (response.dependencyGraph === undefined) {
+      ownedSnapshots.add(response.snapshotId);
+    }
+    send(socket, { id, kind: 'prepared', response });
+  } catch (error) {
+    if (!socket.writable) return;
+    send(socket, {
+      id,
+      kind: 'failed',
+      message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof AnalysisInputDriftError && {
+        driftPath: error.inputPath,
+      }),
+      ...(error instanceof LiminaStructuredError && {
+        structuredIssues: error.issues,
+      }),
+    });
+  }
+}
+
+async function dispatchComputeMessage(options: {
+  controller: AbortController;
+  message: Message;
+  ownedSnapshots: Set<string>;
+  socket: Socket;
+}): Promise<void> {
+  const { controller, message, ownedSnapshots, socket } = options;
+  if (message.kind === 'prepare') {
+    await handlePrepare({
+      id: message.id,
+      ownedSnapshots,
+      request: message.request,
+      signal: controller.signal,
+      socket,
+    });
+    return;
+  }
+  const reply = (response: Message) => {
+    if (socket.writable && !controller.signal.aborted) send(socket, response);
+  };
+  try {
+    const target = 'request' in message ? message.request : message;
+    if ('snapshotId' in target && !ownedSnapshots.has(target.snapshotId)) {
+      throw new Error('Daemon snapshot is not owned by this connection.');
+    }
+    switch (message.kind) {
+      case 'prepare-consumer': {
+        const response = await computeService.prepareConsumer(
+          message.request,
+          controller.signal,
+        );
+        if (!('unavailable' in response)) {
+          ownedSnapshots.delete(message.request.snapshotId);
+          ownedSnapshots.add(response.snapshotId);
+        }
+        reply({ id: message.id, kind: 'consumer-prepared', response });
+        break;
+      }
+      case 'plan-governance': {
+        const plan = await computeService.planGovernance(
+          message.request,
+          controller.signal,
+        );
+        reply({ id: message.id, kind: 'governance-plan', plan });
+        break;
+      }
+      case 'read-plan-inputs': {
+        const response = computeService.readPlanInputs(message.request);
+        reply({ id: message.id, kind: 'plan-inputs', response });
+        break;
+      }
+      case 'complete-governance': {
+        await computeService.completeGovernance(
+          message.request,
+          controller.signal,
+        );
+        reply({ id: message.id, kind: 'governance-completed' });
+        break;
+      }
+      case 'commit-governance': {
+        const isRetained = computeService.commitGovernance(message.request);
+        reply({
+          id: message.id,
+          kind: 'governance-committed',
+          retained: isRetained,
+        });
+        break;
+      }
+      case 'verify-execution': {
+        const response = await computeService.verifyExecution(message.request);
+        reply({ id: message.id, kind: 'verify-execution-result', response });
+        break;
+      }
+      case 'validate-inputs': {
+        const response = await computeService.validateInputs(message.request);
+        reply({ id: message.id, kind: 'validate-inputs-result', response });
+        break;
+      }
+      case 'commit-publication': {
+        const isRetained = computeService.commitPublication(message);
+        reply({ id: message.id, kind: 'committed', retained: isRetained });
+        break;
+      }
+      case 'release-snapshot': {
+        ownedSnapshots.delete(message.snapshotId);
+        computeService.releaseSnapshot(message.snapshotId, false);
+        break;
+      }
+    }
+  } catch (error) {
+    reply({
+      id: 'id' in message ? message.id : undefined,
+      kind: 'failed',
+      message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof AnalysisInputDriftError && {
+        driftPath: error.inputPath,
+      }),
+      ...(error instanceof LiminaStructuredError && {
+        structuredIssues: error.issues,
+      }),
+    });
   }
 }
 
@@ -193,42 +298,71 @@ async function serve(socket: Socket) {
     return;
   }
   if (hello.operation === 'stop') {
-    if (state.active || state.queued) throw new Error('Daemon is busy.');
-    shutdown();
+    if (state.clients) throw new Error('Daemon is busy.');
+    shutdown('stop');
     send(socket, { kind: 'stopped' });
     return;
   }
   if (
     state.stopping ||
     state.draining ||
-    hello.operation !== 'run' ||
+    hello.operation !== 'compute' ||
     hello.protocol !== protocol ||
     hello.identity !== identity ||
     runtimeIdentity(location.root) !== identity
   ) {
-    state.draining = true;
-    // The client may rediscover the workspace as soon as it sees this reply.
-    shutdown();
+    shutdown('incompatible');
     send(socket, { kind: 'incompatible' });
     return;
   }
-  send(socket, { kind: 'ready' });
-  const next = (await input.next()).value;
-  if (next?.kind !== 'execute') return;
-  if (state.stopping || state.draining)
-    throw new Error('Daemon is shutting down.');
-  socket.setTimeout(0);
-  // Resume EOF detection while the command runs, even with the iterator paused.
-  socket.resume();
-  await enqueue(socket, next.request);
+
+  state.clients++;
+  computeService.setActiveClients(state.clients);
+  const controller = new AbortController();
+  const ownedSnapshots = new Set<string>();
+  const cancel = () =>
+    controller.abort(new Error('Daemon client disconnected.'));
+  socket.once('close', cancel);
+  socket.once('end', cancel);
+  try {
+    send(socket, { kind: 'ready' });
+    const admission = (await input.next()).value;
+    if (admission?.kind !== 'acquire') return;
+    // The handshake deadline must not bound queue time. Keep the permit
+    // through all replans, foreground checker execution and publication.
+    socket.setTimeout(0);
+    await runSerializedCommand(socket, controller.signal, async () => {
+      try {
+        send(socket, { id: admission.id, kind: 'admitted' });
+        for await (const message of input) {
+          await dispatchComputeMessage({
+            controller,
+            message,
+            ownedSnapshots,
+            socket,
+          });
+        }
+      } finally {
+        for (const snapshotId of ownedSnapshots) {
+          computeService.releaseSnapshot(snapshotId, true);
+        }
+      }
+    });
+  } finally {
+    socket.off('close', cancel);
+    socket.off('end', cancel);
+    state.clients--;
+    computeService.setActiveClients(state.clients);
+    if (state.draining) shutdown(state.draining);
+  }
 }
 
 function publish() {
   const candidate = `${location.file}.${token}`;
   try {
     writeFileSync(candidate, JSON.stringify({ pid: process.pid, token }), {
-      mode: 0o600,
       flag: 'wx',
+      mode: 0o600,
     });
     linkSync(candidate, location.file);
     state.owner = true;
@@ -236,13 +370,14 @@ function publish() {
     unlinkSync(candidate);
   }
 }
-server.once('error', () => shutdown());
+
+server.once('error', () => shutdown('error'));
 server.listen(address, () => {
   try {
     publish();
     if (process.send) process.send('ready');
   } catch {
-    shutdown();
+    shutdown('error');
     if (process.send) process.send('unavailable');
   } finally {
     if (process.connected) process.disconnect();

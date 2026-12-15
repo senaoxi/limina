@@ -196,6 +196,36 @@ it('keeps a copied observation bound to its own reader', async () => {
   );
 });
 
+it('matches unbatched root aliases and rechecks the physical parent on each boundary', async () => {
+  const { path } = await setup();
+  const alias = path('roots');
+  const names = Array.from(
+    { length: 12 },
+    (_, index) => `member ${index}#源.ts`,
+  );
+  for (const parent of ['first', 'second']) {
+    await mkdir(path(parent));
+    for (const name of names)
+      await writeFile(path(`${parent}/${name}`), 'export {};');
+  }
+  const roots = names.map((name) => path(`roots/${name}`));
+  await symlink(path('first'), alias, 'junction');
+  const first = createWorkspaceSourceBoundary(roots);
+  expect(first.identity).toBe(
+    createWorkspaceSourceBoundary(roots.values()).identity,
+  );
+  expect(first.has(path(`first/${names[0]}`))).toBe(true);
+  await unlink(alias);
+  await symlink(path('second'), alias, 'junction');
+  const second = createWorkspaceSourceBoundary(roots);
+  expect(second.identity).not.toBe(first.identity);
+  expect(second.identity).toBe(
+    createWorkspaceSourceBoundary(roots.values()).identity,
+  );
+  expect(second.has(path(`first/${names[0]}`))).toBe(false);
+  expect(second.has(path(`second/${names[0]}`))).toBe(true);
+});
+
 it('keeps replayed leaf bindings frozen and specific to the path and round', async () => {
   const { path } = await setup();
   const folder = path('original');

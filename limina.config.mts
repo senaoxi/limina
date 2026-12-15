@@ -53,6 +53,7 @@ export default defineConfig({
             {
               files: [
                 'packages/limina/integration/formal/epoch.mjs',
+                'packages/limina/integration/formal/governance.mjs',
                 'packages/limina/integration/formal/managed-cache.mjs',
               ],
               reason:

@@ -137,8 +137,12 @@ describe('persistent Vue and mixed graph analysis', () => {
     });
     expect(separate.inputs.toolchainChanged).toBe(false);
     expect(separate.inputs.records[dependency.inputId]?.version).toBe(
+      optimized.inputs.records[dependency.inputId]!.version,
+    );
+    expect(separate.inputs.observe(tool, 'bytes').expectedVersion).not.toBe(
       dependency.expectedVersion,
     );
+    expect(separate.inputs.toolchainChanged).toBe(true);
   });
 
   it('observes a Vue tool dependency added to the same admitted snapshot before handoff', () => {

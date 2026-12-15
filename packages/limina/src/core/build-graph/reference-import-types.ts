@@ -30,6 +30,7 @@ export type ResolvedProvider =
     };
 
 export interface ReferenceImportContext {
+  producer?: boolean;
   svelteConsumerView?: SvelteConsumerView;
   analysis?: DependencyAnalysisResult;
   activatedRegions: WorkspaceRegionPathIndex;

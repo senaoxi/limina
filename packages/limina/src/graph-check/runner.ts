@@ -4,6 +4,7 @@ import { workflowMode } from '#utils/workflow-mode';
 import { writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'pathe';
+import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
@@ -13,7 +14,16 @@ import {
   stringifyDependencyGraph,
 } from '../dependency-graph/runner';
 import { measureGraphMaterialization } from '../execution/graph-materialization-progress';
-import { measureTaskProgress } from '../execution/progress';
+import {
+  measureTaskProgress,
+  reportGovernanceWork,
+} from '../execution/progress';
+import {
+  assertGovernanceInputsStable,
+  currentDaemonSession,
+  DaemonComputeDisconnectedError,
+  getHydratedGraphBinding,
+} from '../preflight/daemon-bridge';
 import { withPreflight } from '../preflight/resolve';
 import {
   type CaptureTaskReadView,
@@ -80,7 +90,20 @@ async function isRunGraphCheck(
     return state.checkItems.failActive(error);
   }
   await state.readView?.commitInputs();
+  if (getHydratedGraphBinding(state.generatedGraph)) {
+    await assertGovernanceInputsStable(state.generatedGraph, 'graph');
+  }
   state.readView?.compare();
+  state.readView?.assertCurrent();
+  if (state.findings.length === 0) await state.incremental?.publish();
+  const total = state.projectPaths.length;
+  const reused =
+    'reused' in state ? total : (state.incremental?.hits.size ?? 0);
+  reportGovernanceWork(options, {
+    unit: 'project',
+    reused,
+    checked: total - reused,
+  });
   return isFinishGraphCheck(state);
 }
 
@@ -118,6 +141,41 @@ export async function runGraphExportImpl(
   config: ResolvedLiminaConfig,
   options: RunGraphExportOptions = {},
 ): Promise<DependencyGraphDocument> {
+  const daemonSession =
+    options.providers === undefined ? currentDaemonSession() : undefined;
+  if (
+    daemonSession !== undefined &&
+    daemonSession.config.configPath === config.configPath
+  ) {
+    try {
+      const response = await daemonSession.client.prepare({
+        canPublish: false,
+        command: daemonSession.command,
+        config: daemonSession.configPayload,
+        force: false,
+        needGraphExport: { view: options.view ?? 'all' },
+        profile: daemonSession.profile || currentProfile() !== undefined,
+        purpose: 'complete',
+        subscriptionCapabilities: ['dependency-graph'],
+      });
+      daemonSession.replayProfileTelemetry(
+        currentProfile(),
+        response.telemetry,
+      );
+      if (response.dependencyGraph !== undefined) {
+        if (options.outputPath) {
+          await mkdir(path.dirname(options.outputPath), { recursive: true });
+          writeFileSync(
+            options.outputPath,
+            stringifyDependencyGraph(response.dependencyGraph),
+          );
+        }
+        return response.dependencyGraph;
+      }
+    } catch (error) {
+      if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+    }
+  }
   return withPreflight(
     config,
     options,

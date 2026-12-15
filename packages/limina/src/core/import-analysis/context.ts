@@ -68,9 +68,9 @@ export function createImportAnalysisContext(
     },
     observeSvelteNativeComponentRequests: (project) =>
       svelte.manager.acquire(project).observeNativeComponentRequests(),
-    prewarmSvelteComponents: ({ fileNames, project }) => {
+    prewarmSvelteComponents: ({ fileNames, project, scope }) => {
       try {
-        svelte.manager.acquire(project).prewarmComponents(fileNames);
+        svelte.manager.acquire(project).prewarmComponents(fileNames, scope);
       } catch {
         // Defer toolchain acquisition failures to prepareCheckerSemanticDependencies
         // so each file reports the classified semantic failure stage.

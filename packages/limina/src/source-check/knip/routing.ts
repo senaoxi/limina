@@ -67,13 +67,17 @@ function createPackageGroups(
       ) === identity,
   );
   if (generated === undefined) return [{ workspaceNames }];
-  return collectRealKnipConfigReferences(
+  return collectKnipConfigClosure(
     generated.references,
     options.generatedGraph.generatedFiles,
-  ).map((reference) => ({
-    tsConfigFile: toRelativePath(workspacePackage.directory, reference),
-    workspaceNames,
-  }));
+  )
+    .filter(
+      (reference) => !options.generatedGraph.generatedFiles.has(reference),
+    )
+    .map((reference) => ({
+      tsConfigFile: toRelativePath(workspacePackage.directory, reference),
+      workspaceNames,
+    }));
 }
 
 function parseVirtualConfig(content: string): VirtualKnipConfig {
@@ -117,7 +121,6 @@ function appendReferencedConfigs(
 function processConfigPath(options: {
   configPath: string;
   pending: string[];
-  realReferences: Set<string>;
   seen: Set<string>;
   virtualFiles: ReadonlyMap<string, string>;
 }): void {
@@ -128,21 +131,17 @@ function processConfigPath(options: {
   options.seen.add(options.configPath);
   const content = options.virtualFiles.get(options.configPath);
 
-  if (content === undefined) {
-    options.realReferences.add(options.configPath);
-    return;
-  }
+  if (content === undefined) return;
 
   const config = parseVirtualConfig(content);
   appendExtendedConfig(options.pending, options.configPath, config.extends);
   appendReferencedConfigs(options.pending, options.configPath, config);
 }
 
-function collectRealKnipConfigReferences(
+export function collectKnipConfigClosure(
   references: readonly string[],
   virtualFiles: ReadonlyMap<string, string>,
 ): string[] {
-  const realReferences = new Set<string>();
   const seen = new Set<string>();
   const pending = references.map(normalizeAbsolutePath);
 
@@ -150,13 +149,12 @@ function collectRealKnipConfigReferences(
     processConfigPath({
       configPath,
       pending,
-      realReferences,
       seen,
       virtualFiles,
     });
   }
 
-  return [...realReferences].sort(
+  return [...seen].sort(
     (left, right) => Number(left > right) - Number(left < right),
   );
 }

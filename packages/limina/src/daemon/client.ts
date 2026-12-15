@@ -1,17 +1,24 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { transferConfig } from '#config/transfer';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { unlinkSync } from 'node:fs';
-import { createConnection, type Socket } from 'node:net';
+import { createConnection } from 'node:net';
+import { currentProfile } from '../application/analysis/observability';
 import { executeGovernance } from '../cli/governance';
 import type { CommandResult, GovernanceCommand } from '../cli/invocation';
-import { clientProfile } from '../cli/profiling';
-import type { FlowTerminalRenderer } from '../flow/terminal-renderer';
 import {
-  CLI_RESERVED_TOP_ROWS,
-  isSupportsInteractiveTerminal,
-} from '../terminal-environment';
+  type DaemonSessionContext,
+  withDaemonSession,
+} from '../preflight/daemon-bridge';
+import {
+  commandCapabilitiesForPrepare,
+  DaemonComputeClient,
+} from './compute-client';
+import {
+  rehydratePreparedGraph,
+  rehydrateValidatedWorkspace,
+  replayDaemonProfileTelemetry,
+} from './compute-snapshot';
 import {
   daemonEntry,
   type Endpoint,
@@ -20,7 +27,8 @@ import {
   readOwner,
   runtimeIdentity,
 } from './endpoint';
-import { type Control, messages, type Request, send } from './protocol';
+import { lastExit } from './exit';
+import { type Control, messages, send } from './protocol';
 
 function start(location: Endpoint): Promise<void> {
   const entry = daemonEntry();
@@ -69,7 +77,7 @@ function liveOwner(location: Endpoint) {
 
 async function connect(location: Endpoint, operation: Control) {
   let owner = liveOwner(location);
-  if (!owner && operation === 'run') {
+  if (!owner && operation === 'compute') {
     await start(location);
     owner = liveOwner(location);
   }
@@ -81,17 +89,17 @@ async function connect(location: Endpoint, operation: Control) {
   try {
     const input = messages(socket);
     send(socket, {
+      identity: operation === 'compute' ? runtimeIdentity(location.root) : '',
       kind: 'hello',
       operation,
       protocol,
       root: location.root,
-      identity: operation === 'run' ? runtimeIdentity(location.root) : '',
     });
     const response = (await input.next()).value;
     if (!response) throw new Error('Daemon disconnected during handshake.');
     if (response.kind === 'failed') throw new Error(response.message);
     socket.setTimeout(0);
-    return { socket, input, response };
+    return { input, response, socket };
   } catch (error) {
     socket.destroy();
     throw error;
@@ -100,7 +108,7 @@ async function connect(location: Endpoint, operation: Control) {
 
 async function ready(location: Endpoint) {
   for (let index = 0; index < 2; index++) {
-    const connection = await connect(location, 'run');
+    const connection = await connect(location, 'compute');
     if (!connection) break;
     if (connection.response.kind === 'ready') return connection;
     connection.socket.destroy();
@@ -118,8 +126,9 @@ export async function manage(
   if (action === 'start') {
     const connection = await ready(location);
     connection.socket.destroy();
-  } else if (action !== 'status' && action !== 'stop')
+  } else if (action !== 'status' && action !== 'stop') {
     throw new Error('Expected daemon start, status or stop.');
+  }
   const connection = await connect(
     location,
     action === 'stop' ? 'stop' : 'status',
@@ -129,62 +138,16 @@ export async function manage(
   const status =
     response?.kind === 'status'
       ? response.status
-      : { running: false, root: location.root };
+      : { lastExit: lastExit(location), root: location.root, running: false };
   if (isJson) process.stdout.write(`${JSON.stringify(status)}\n`);
-  else
+  else {
     process.stdout.write(
       status.running
         ? `Limina daemon running\n${JSON.stringify(status, null, 2)}\n`
-        : 'Limina daemon stopped\n',
+        : action === 'status' && status.lastExit
+          ? `Limina daemon stopped\n${JSON.stringify(status.lastExit, null, 2)}\n`
+          : 'Limina daemon stopped\n',
     );
-}
-
-class ExecutionFailure extends Error {}
-
-async function receive(
-  socket: Socket,
-  input: ReturnType<typeof messages>,
-  request: Request,
-  signal: AbortSignal,
-): Promise<CommandResult> {
-  const cancel = () => socket.destroy();
-  let renderer: FlowTerminalRenderer | undefined;
-  signal.addEventListener('abort', cancel, { once: true });
-  try {
-    signal.throwIfAborted();
-    send(socket, { kind: 'execute', request });
-    for await (const message of input) {
-      if (message.kind === 'flow' && request.interactive) {
-        if (!renderer) {
-          const { FlowTerminalRenderer } = await import(
-            '../flow/terminal-renderer'
-          );
-          renderer = new FlowTerminalRenderer(CLI_RESERVED_TOP_ROWS);
-        }
-        renderer.update(message.message);
-        if (message.message.type === 'close') renderer = undefined;
-      } else if (message.kind === 'stream') {
-        const bytes = Buffer.from(message.data, 'base64');
-        if (renderer) renderer.write(bytes, message.target);
-        else process[message.target].write(bytes);
-      } else if (message.kind === 'failed')
-        throw new ExecutionFailure(message.message);
-      else if (message.kind === 'done' && message.id === request.id)
-        return message.result;
-    }
-    throw new Error('No response from server.');
-  } catch (error) {
-    signal.throwIfAborted();
-    if (!(error instanceof ExecutionFailure))
-      throw new Error(
-        'Daemon disconnected after dispatch. The command was not replayed.',
-        { cause: error },
-      );
-    throw error;
-  } finally {
-    signal.removeEventListener('abort', cancel);
-    socket.destroy();
-    renderer?.suspend();
   }
 }
 
@@ -204,27 +167,53 @@ export async function dispatch(options: {
   try {
     connection = await ready(endpoint(config.rootDir));
   } catch {
-    // Before execute, this request cannot have acquired mutation authority.
     return local();
   }
-  const profile = clientProfile();
-  const request: Request = {
-    id: randomUUID(),
-    config: data.toString('base64'),
+  const connectUs = Math.max(
+    1,
+    Math.round((performance.now() - startAt) * 1000),
+  );
+  const profile = currentProfile();
+  profile?.metric('daemon.connect', ['invocation'], 'us', connectUs);
+  profile?.metric('daemon.config', ['invocation'], 'us', options.configUs);
+  const client = new DaemonComputeClient(
+    connection.socket,
+    connection.input,
+    signal,
+  );
+  const session: DaemonSessionContext = {
+    capabilitiesForPrepare: commandCapabilitiesForPrepare,
+    client,
     command,
-    structured,
-    interactive:
-      (!structured &&
-        isSupportsInteractiveTerminal(process.env, process.stdout)) ||
-      undefined,
-    profile: profile && {
-      directory: profile.outputDirectory,
-      stderr: profile.stderr,
-      configUs: options.configUs,
-      connectionUs: Math.round((performance.now() - startAt) * 1000),
-      startupUs: Math.max(0, Math.round(startAt * 1000) - options.configUs),
-    },
+    config,
+    configPayload: data,
+    connectUs,
+    force: command.name === 'check' && command.flags.force === true,
+    profile: profile !== undefined,
+    rehydratePreparedGraph,
+    rehydrateValidatedWorkspace,
+    replayProfileTelemetry: replayDaemonProfileTelemetry,
   };
-  profile?.delegate();
-  return receive(connection.socket, connection.input, request, signal);
+  try {
+    const queuedAt = performance.now();
+    try {
+      await client.acquire();
+    } catch {
+      signal.throwIfAborted();
+      client.close();
+      return local();
+    }
+    profile?.metric(
+      'daemon.queue',
+      ['invocation'],
+      'us',
+      Math.round((performance.now() - queuedAt) * 1000),
+    );
+    signal.throwIfAborted();
+    return await withDaemonSession(session, () =>
+      executeGovernance(command, config, signal, structured),
+    );
+  } finally {
+    client.close();
+  }
 }

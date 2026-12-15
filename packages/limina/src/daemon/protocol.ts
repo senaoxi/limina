@@ -1,22 +1,39 @@
 import type { Socket } from 'node:net';
-import type { CommandResult, GovernanceCommand } from '../cli/invocation';
-import type { FlowRendererProcessMessage } from '../flow/render-model';
+import { deserialize, serialize } from 'node:v8';
+import type { GovernanceCommand } from '../cli/invocation';
+import type { GovernanceCapabilityId } from '../core/facts/subscription';
+import type {
+  GovernanceExecutionPlan,
+  PlanBinding,
+  PlanRequest,
+} from '../governance/plan';
+import type {
+  GovernanceFactsResponse,
+  PrepareConsumerRequest,
+  PrepareConsumerResponse,
+  PrepareResponse,
+  ValidateInputsRequest,
+  ValidateInputsResponse,
+  VerifyExecutionRequest,
+  VerifyExecutionResponse,
+} from './compute-snapshot';
 
-export interface Request {
-  id: string;
-  command: GovernanceCommand;
-  config: string;
-  structured: boolean;
-  interactive?: true;
-  profile?: {
-    configUs: number;
-    connectionUs: number;
-    startupUs: number;
-    directory?: string;
-    stderr: 'silent' | 'summary' | 'verbose';
-  };
+export const maxFrameBytes: number = 128 * 1024 * 1024;
+
+export interface PrepareRequest {
+  readonly canPublish: boolean;
+  readonly command: GovernanceCommand;
+  readonly config: Uint8Array;
+  readonly force: boolean;
+  readonly needGraphExport?: { readonly view: 'all' | 'source' | 'artifact' };
+  readonly profile: boolean;
+  readonly purpose: 'auto' | 'complete' | 'producer-build';
+  readonly replan?: boolean;
+  readonly subscriptionCapabilities: readonly GovernanceCapabilityId[];
 }
-export type Control = 'status' | 'stop' | 'run';
+
+export type Control = 'status' | 'stop' | 'compute';
+
 export type Message =
   | {
       kind: 'hello';
@@ -26,30 +43,153 @@ export type Message =
       root: string;
     }
   | { kind: 'ready' | 'incompatible' | 'stopped' }
-  | { kind: 'execute'; request: Request }
-  | { kind: 'flow'; message: FlowRendererProcessMessage }
-  | { kind: 'stream'; target: 'stdout' | 'stderr'; data: string }
-  | { kind: 'done'; id: string; result: CommandResult }
-  | { kind: 'failed'; message: string }
+  | { kind: 'acquire'; id: string }
+  | { kind: 'admitted'; id: string }
+  | { kind: 'prepare'; id: string; request: PrepareRequest }
+  | { kind: 'prepared'; id: string; response: PrepareResponse }
+  | { kind: 'prepare-consumer'; id: string; request: PrepareConsumerRequest }
+  | { kind: 'consumer-prepared'; id: string; response: PrepareConsumerResponse }
+  | { kind: 'plan-governance'; id: string; request: PlanRequest }
+  | { kind: 'governance-plan'; id: string; plan: GovernanceExecutionPlan }
+  | {
+      kind: 'read-plan-inputs';
+      id: string;
+      request: PlanBinding & { offset: number };
+    }
+  | { kind: 'plan-inputs'; id: string; response: GovernanceFactsResponse }
+  | { kind: 'complete-governance'; id: string; request: PlanBinding }
+  | { kind: 'governance-completed'; id: string }
+  | {
+      kind: 'commit-governance';
+      id: string;
+      request: PlanBinding & { revision: string };
+    }
+  | { kind: 'governance-committed'; id: string; retained: boolean }
+  | {
+      kind: 'verify-execution';
+      id: string;
+      request: VerifyExecutionRequest;
+    }
+  | {
+      kind: 'verify-execution-result';
+      id: string;
+      response: VerifyExecutionResponse;
+    }
+  | {
+      kind: 'validate-inputs';
+      id: string;
+      request: ValidateInputsRequest;
+    }
+  | {
+      kind: 'validate-inputs-result';
+      id: string;
+      response: ValidateInputsResponse;
+    }
+  | {
+      kind: 'commit-publication';
+      id: string;
+      snapshotId: string;
+      publishedIndexBytes: Uint8Array;
+    }
+  | { kind: 'committed'; id: string; retained: boolean }
+  | { kind: 'release-snapshot'; snapshotId: string }
+  | {
+      kind: 'failed';
+      id?: string;
+      message: string;
+      driftPath?: string;
+      structuredIssues?: readonly unknown[];
+    }
   | { kind: 'status'; status: Record<string, unknown> };
 
-export function send(socket: Socket, message: Message): void {
-  socket.write(`${JSON.stringify(message)}\n`);
+interface FrameMeasurement {
+  readonly bytes: number;
+  readonly durationUs: number;
 }
 
-export async function* messages(socket: Socket): AsyncGenerator<Message> {
-  socket.setEncoding('utf8');
-  let pending = '';
-  for await (const data of socket) {
-    pending += data;
-    let end = pending.indexOf('\n');
-    while (end >= 0) {
-      if (end > 64 * 1024 * 1024) throw new Error('Daemon message too large.');
-      yield JSON.parse(pending.slice(0, end)) as Message;
-      pending = pending.slice(end + 1);
-      end = pending.indexOf('\n');
-    }
-    if (pending.length > 64 * 1024 * 1024)
-      throw new Error('Daemon message too large.');
+const measurements = new WeakMap<Message, FrameMeasurement>();
+
+export function frameMeasurement(
+  message: Message,
+): FrameMeasurement | undefined {
+  return measurements.get(message);
+}
+
+function decodeFrame(frame: Buffer): Message {
+  const start = performance.now();
+  const message = deserialize(frame) as Message;
+  measurements.set(message, {
+    bytes: frame.length + 4,
+    durationUs: Math.round((performance.now() - start) * 1000),
+  });
+  return message;
+}
+
+export function send(socket: Socket, message: Message): void {
+  const start = performance.now();
+  const payload = serialize(message);
+  measurements.set(message, {
+    bytes: payload.length + 4,
+    durationUs: Math.round((performance.now() - start) * 1000),
+  });
+  if (payload.byteLength > maxFrameBytes) {
+    throw new Error('Daemon message too large.');
   }
+  const header = Buffer.allocUnsafe(4);
+  header.writeUInt32BE(payload.byteLength);
+  socket.cork();
+  try {
+    socket.write(header);
+    socket.write(payload);
+  } finally {
+    socket.uncork();
+  }
+}
+
+// A split payload is copied directly to its final position. Never concatenate
+// the growing prefix on every socket read, or re-copy a complete payload.
+export async function* messages(
+  socket: AsyncIterable<Uint8Array>,
+): AsyncGenerator<Message> {
+  const header = Buffer.allocUnsafe(4);
+  let headerBytes = 0;
+  let payload: Buffer | undefined;
+  let written = 0;
+  for await (const chunk of socket) {
+    const part = Buffer.isBuffer(chunk)
+      ? chunk
+      : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    let offset = 0;
+    while (offset < part.length) {
+      if (payload === undefined) {
+        const size = Math.min(4 - headerBytes, part.length - offset);
+        part.copy(header, headerBytes, offset, offset + size);
+        offset += size;
+        headerBytes += size;
+        if (headerBytes < 4) continue;
+        const length = header.readUInt32BE();
+        headerBytes = 0;
+        if (length === 0 || length > maxFrameBytes)
+          throw new Error('Invalid daemon frame length.');
+        if (part.length - offset >= length) {
+          const frame = part.subarray(offset, offset + length);
+          offset += length;
+          yield decodeFrame(frame);
+          continue;
+        }
+        payload = Buffer.allocUnsafe(length);
+      }
+      const size = Math.min(payload.length - written, part.length - offset);
+      part.copy(payload, written, offset, offset + size);
+      offset += size;
+      written += size;
+      if (written !== payload.length) continue;
+      const message = decodeFrame(payload);
+      payload = undefined;
+      written = 0;
+      yield message;
+    }
+  }
+  if (headerBytes || payload !== undefined)
+    throw new Error('Truncated daemon frame.');
 }

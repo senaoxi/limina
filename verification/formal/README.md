@@ -10,6 +10,7 @@ node verification/formal/run.mjs --check-map
 node verification/formal/evidence/runner/replay.mjs "$RUN/runner-controls"
 node --import tsx verification/formal/evidence/managed-cache/replay.mjs "$RUN/bridge"
 node --import tsx verification/formal/evidence/epoch/replay.mjs "$RUN/epoch"
+node --import tsx verification/formal/evidence/governance/replay.mjs "$RUN/governance"
 node verification/formal/run.mjs --suite all --out "$RUN/all"
 ```
 
@@ -30,6 +31,35 @@ ReceiptSlot, EpochValidation and AnalysisPublication are retained preflight expe
 
 The [managed cache replay](evidence/managed-cache/README.md) exercises a pre-analysis refresh after a physical index replacement and an input replay overtaken by invalidation. The corresponding TLC profiles are `cache/unanalyzed-refresh.cfg` and `admission/validation-current.cfg`. They use one publishing writer with one reader and one selected launch with one intervening invalidation, respectively. Astro Program read replay and on-demand support admission supply facts to these models. The Astro toolchain and framework analysis cache tests exercise those producers.
 
+The [governance replay](evidence/governance/replay.mjs) edits a file without recording a notification, preserves its size and modification time, and checks that the epoch still rejects it. A second process competes for the verdict lease and replaces a physical baseline. The replay also suspends a real plan during validation, submits a second completion and drops the optional publication reply. It supplies transport responses directly to the foreground adapter. The [daemon integration tests](../../packages/limina/integration/tests/daemon.spec.ts) cover actual sockets.
+
+To isolate a failed governance observation, compare each control with its mutation in the same suite.
+
+| Control                         | Guard removed by the mutation                                                                                | Expected violation       |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------ |
+| `daemon/governed.cfg`           | `mutation-clear-new.cfg` acknowledges the latest edit instead of the captured version                        | `PreserveLaterEdits`     |
+| `daemon/governed.cfg`           | `mutation-incomplete-plan.cfg` admits unfinished work                                                        | `CompletePlan`           |
+| `daemon/governed.cfg`           | `mutation-repeat-completion.cfg` accepts a second validation of the same plan                                | `SingleCompletion`       |
+| `epoch/epoch-serialized.cfg`    | `mutation-trust-watcher.cfg` accepts an unreported edit                                                      | `ValidatedInputs`        |
+| `cache/verdict-current.cfg`     | `mutation-shared-hit.cfg` uses a Graph match to skip Source                                                  | `ConsumerSignatures`     |
+| `cache/verdict-current.cfg`     | `mutation-subset-boundary.cfg` substitutes the selected projects for the full ownership boundary             | `CompleteBoundary`       |
+| `cache/verdict-current.cfg`     | `mutation-replaced-verdict.cfg` adopts a row from a replaced physical parent                                 | `VerdictRevision`        |
+| `publication/cache-current.cfg` | `mutation-skip-physical-cas.cfg` replaces a competing write                                                  | `NoStalePublication`     |
+| `publication/cache-current.cfg` | `mutation-stale-receipt.cfg` adopts a revision overtaken after rename                                        | `CurrentAcknowledgement` |
+| `publication/cache-current.cfg` | `mutation-retry-receipt.cfg` repeats effects after losing an optional reply                                  | `NoEffectReplay`         |
+| `receipt/handoff-current.cfg`   | `mutation-producer-only.cfg` accepts a failed build or copied receipt                                        | `IssuedProducer`         |
+| `receipt/handoff-current.cfg`   | `mutation-skip-mirrors.cfg` or `mutation-skip-output.cfg` skips mirror publication or declaration validation | `CurrentMirrors`         |
+
+To see the duplicate completion trace, run the following command in the same checkout as the replay.
+
+```sh
+node verification/formal/run.mjs --suite daemon --profile daemon/mutation-repeat-completion.cfg --out "$RUN/repeated"
+```
+
+The mutant delivers both batches, enters `BeginValidation` and accepts a second `BeginValidation` while the first is suspended. The second transition violates `SingleCompletion`. The governance replay holds the first validation open at the same internal API boundary and requires the second request to fail. The replay makes no claim about simultaneous arrival on a serialized socket.
+
+The handoff profiles model one producer and one consumer, with a possible local continuation after disconnect. The [Svelte handoff fixture](../../packages/limina/src/__tests__/daemon-consumer.spec.ts) checks the actual foreground mirrors and consumer response. The cache profiles take signature matches from an oracle. They do not prove that a compiler or a digest implementation computes the right signatures.
+
 ## Read a verdict
 
 Each profile gets its own copy of the source and CFG, an untouched `tlc.out` and a record in `run.json`. The report records tool and input hashes, current HEAD, reviewed baseline, OS/JVM/Node, constants, enabled and non-configured rules, effective arguments, exit codes, initial/generated/distinct/queued states and time. The report also identifies the runner, catalog and tool lock by hash; each selected model contract is saved alongside it. Direct TLC stops at the first violation. The runner removes **only the already witnessed invariant** in a scratch CFG and repeats until all remaining invariants and deadlock checking have an exhaustive, nonempty verdict. A queue left at the first violation is normal; it is not a completeness claim. See [the epoch trace and replay](evidence/epoch/README.md) and [the managed cache witness](evidence/managed-cache/README.md). For an independent first-violation check, use the raw command in the report with the configured JAR in a new copy of that profile directory.
@@ -48,7 +78,7 @@ Each `*.model.json` has the scope, source and consumer mapping, variables, initi
 
 ## CI observation and tool admission
 
-The [separate workflow](../../.github/workflows/formal-verification.yml) does not participate in product CI Status. Its implementation witness job replays the real cold/warm and epoch boundaries without a JAR. It checks mappings without TLC; after tool review it runs the small suite on PRs and all profiles on manual/weekly runs. The JAR is the only TLC cache entry. The runner rehashes it on a cache hit. Jobs use one TLC worker, one configuration at a time, 1 GiB heap, a two-minute total deadline per profile (including rechecks), a per-model distinct-state acceptance ceiling, and a ten-minute model job. State budgets are checked at verdict time; timeout and heap bound work during the search. No saved verdict or TLC search state is reused.
+The [separate workflow](../../.github/workflows/formal-verification.yml) does not participate in product CI Status. Its implementation witness job runs the managed cache, epoch and governance replays without a JAR. It checks mappings without TLC; after tool review it runs the small suite on PRs and all profiles on manual/weekly runs. The JAR is the only TLC cache entry. The runner rehashes it on a cache hit. Jobs use one TLC worker, one configuration at a time, 1 GiB heap, a two-minute total deadline per profile (including rechecks), a per-model distinct-state acceptance ceiling, and a ten-minute model job. State budgets are checked at verdict time; timeout and heap bound work during the search. No saved verdict or TLC search state is reused.
 
 Use the unmodified [TLC 1.7.4 distribution](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4) only for verification. A local reimplementation or generic state diagram does not implement its semantics. The upstream [tagged license](https://github.com/tlaplus/tlaplus/blob/v1.7.4/LICENSE) and the JAR's `License.txt` identify the MIT-covered tools; the [release build](https://github.com/tlaplus/tlaplus/blob/v1.7.4/tlatools/org.lamport.tlatools/customBuild.xml) also bundles third-party classes, including mailapi and SMTP 1.6.3 and the Java activation JAR named in that build. The released manifest identifies upstream revision `5a47802b5c391f59ecdd44117981f4ff8c0656ba`. The shipped `META-INF/LICENSE.txt` contains EPL-2.0 and secondary-license text. Preserve notices; distribution can entail source-availability obligations. Do not vendor the JAR, upload it as a report, or bundle it in a package. Host Java is a prerequisite, not a product dependency.
 

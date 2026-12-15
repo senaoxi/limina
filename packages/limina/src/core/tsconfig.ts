@@ -52,22 +52,26 @@ export class TsconfigCore {
   async getProject(
     configPath: string,
     contextOrExtensions?: CheckerProjectParseContext | string[],
+    preparedGraph?: GeneratedTsconfigGraphResult,
   ): Promise<ProjectInfo> {
+    const parse = (generatedGraph: GeneratedTsconfigGraphResult) =>
+      alignProjectWithFrozenSemanticAuthority({
+        generatedGraph,
+        project: parseProject(
+          this.#config,
+          normalizeAbsolutePath(configPath),
+          contextOrExtensions,
+          generatedGraph.generatedFiles,
+          this.#projectConfigCache,
+        ),
+      });
+    // A caller with a prepared view already owns its graph. Keep this read
+    // separate from the provider's own graph and its project memo.
+    if (preparedGraph) return cloneProjectInfo(parse(preparedGraph));
     const cacheKey = createProjectCacheKey(configPath, contextOrExtensions);
     const projectPromise =
       this.#projectCache.get(cacheKey) ??
-      mapPromise(this.#generatedGraphProvider(), (generatedGraph) =>
-        alignProjectWithFrozenSemanticAuthority({
-          generatedGraph,
-          project: parseProject(
-            this.#config,
-            normalizeAbsolutePath(configPath),
-            contextOrExtensions,
-            generatedGraph.generatedFiles,
-            this.#projectConfigCache,
-          ),
-        }),
-      );
+      mapPromise(this.#generatedGraphProvider(), parse);
 
     this.#projectCache.set(cacheKey, projectPromise);
 

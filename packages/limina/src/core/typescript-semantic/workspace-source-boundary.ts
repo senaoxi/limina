@@ -1,6 +1,9 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
-import { resolvePhysicalPath } from '#utils/physical-file-identity';
+import {
+  resolvePhysicalPath,
+  withPhysicalRootBatch,
+} from '#utils/physical-file-identity';
 import { createHash } from 'node:crypto';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
@@ -43,11 +46,13 @@ export function createWorkspaceSourceBoundary(
     return resolved;
   };
   const identities = new Set<string>();
-  for (const fileName of fileNames) {
-    for (const identity of getCachedPathIdentities(fileName)) {
-      identities.add(identity);
+  withPhysicalRootBatch(fileNames, () => {
+    for (const fileName of fileNames) {
+      for (const identity of getCachedPathIdentities(fileName)) {
+        identities.add(identity);
+      }
     }
-  }
+  });
   const sortedIdentities = [...identities].sort(compareCodeUnits);
   return {
     sourceConfigCoverage,

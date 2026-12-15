@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -49,6 +50,7 @@ afterEach(async () => {
     try {
       await execute(root, ['daemon', 'stop']);
     } finally {
+      rmSync(`${endpoint(root).file}.exit`, { force: true });
       rmSync(root, { recursive: true, force: true });
     }
   }
@@ -111,6 +113,7 @@ it('checks every revision in one server, with fresh config and independent issue
   await run('check');
   const first = await status();
   expect(first).toMatchObject({ running: true, requests: 1 });
+  expect(first.prewarm).toMatchObject({ enabled: true, completed: 0 });
   await run('check', '--profile');
   const profile = await readAnalysisProfile(file('.limina', 'profiles'));
   expect(profileMetric(profile, 'daemon.restored-blocks')).toBeGreaterThan(0);
@@ -120,6 +123,18 @@ it('checks every revision in one server, with fresh config and independent issue
     0,
   );
   expect(profileMetric(profile, 'daemon.connect')).toBeGreaterThan(0);
+  expect(profileMetric(profile, 'daemon.ipc.plan-governance.frames')).toBe(3);
+  expect(profileMetric(profile, 'governance.proof.hit')).toBe(1);
+  expect(profileMetric(profile, 'governance.proof.plan.reused')).toBe(1);
+  expect(profileMetric(profile, 'daemon.ipc.plan-inputs.bytes')).toBe(0);
+  for (const domain of ['graph', 'source']) {
+    expect(
+      profileMetric(profile, `governance.${domain}.plan.reused`),
+    ).toBeGreaterThan(0);
+    expect(profileMetric(profile, `governance.${domain}.plan.collected`)).toBe(
+      0,
+    );
+  }
   await run('graph', 'check');
   expect(profile.metrics.map((metric) => metric.key)).toEqual(
     expect.arrayContaining([
@@ -276,7 +291,36 @@ it('serializes competing clients and preserves a separate graph export destinati
     active: false,
   });
   await run('daemon', 'stop');
-  expect(await status()).toMatchObject({ running: false });
+  expect(await status()).toMatchObject({
+    running: false,
+    lastExit: { reason: 'stop', pid: first.pid },
+  });
+});
+
+it('starts automatically even after a legacy RSS exit and reports memory without enforcing a cap', async () => {
+  const { root, file, run, status } = fixture();
+  writeFileSync(
+    `${endpoint(root).file}.exit`,
+    JSON.stringify({
+      reason: 'memory',
+      pid: process.pid,
+      at: Date.now(),
+      rss: 12 * 1024 ** 3,
+    }),
+  );
+  await run('graph', 'prepare');
+  expect(existsSync(file('.limina', 'manifest.json'))).toBe(true);
+  const started = await status();
+  expect(started).toMatchObject({
+    running: true,
+    requests: 1,
+    rss: expect.any(Number),
+    memory: { heapUsed: expect.any(Number), external: expect.any(Number) },
+  });
+  expect(started.memory).not.toHaveProperty('hardLimit');
+  await run('graph', 'check');
+  expect(await status()).toMatchObject({ pid: started.pid, requests: 2 });
+  expect(readFileSync(file('calls'), 'utf8')).toBe('graph\ngraph\n');
 });
 
 it('serves seven constrained tools over stdio and reuses the CLI workspace service', async () => {
@@ -349,7 +393,7 @@ it('serves seven constrained tools over stdio and reuses the CLI workspace servi
 });
 
 it.each([false, true])(
-  'permits fallback only before dispatch (accepted=%s)',
+  'falls back safely in foreground when pure-compute daemon disconnects (accepted=%s)',
   async (accepted) => {
     const { root, file } = fixture();
     const location = endpoint(root);
@@ -360,6 +404,8 @@ it.each([false, true])(
         sent.push(message.kind);
         if (accepted && message.kind === 'hello') {
           send(socket, { kind: 'ready' });
+        } else if (message.kind === 'acquire') {
+          send(socket, { kind: 'admitted', id: message.id });
         } else {
           socket.end();
           return;
@@ -380,11 +426,11 @@ it.each([false, true])(
         env: environment,
         args: ['graph', 'prepare'],
       });
-      expect(sent).toEqual(accepted ? ['hello', 'execute'] : ['hello']);
-      expect(output.code).toBe(accepted ? 1 : 0);
-      if (accepted)
-        expect(output.stderr + output.stdout).toContain('not replayed');
-      expect(existsSync(file('.limina', 'manifest.json'))).toBe(!accepted);
+      expect(sent).toEqual(
+        accepted ? ['hello', 'acquire', 'prepare'] : ['hello'],
+      );
+      expect(output.code, output.stderr + output.stdout).toBe(0);
+      expect(existsSync(file('.limina', 'manifest.json'))).toBe(true);
       expect(readFileSync(file('calls'), 'utf8')).toBe('graph\n');
     } finally {
       rmSync(location.file, { force: true });
@@ -392,6 +438,299 @@ it.each([false, true])(
     }
   },
 );
+
+it('prewarms in the background after edits without writing workspace outputs, then requalifies the read-only delta', async () => {
+  const { root, file } = fixture();
+  const prewarmEnvironment = {
+    ...environment,
+    LIMINA_DAEMON_PREWARM_DEBOUNCE_MS: '50',
+  };
+  const runPrewarm = async (...arguments_: string[]) => {
+    const result = await runLimina({
+      cwd: root,
+      args: arguments_,
+      env: prewarmEnvironment,
+      fixtureName: 'daemon-prewarm',
+    });
+    expect(result.code, result.stderr + result.stdout).toBe(0);
+    return result.stdout;
+  };
+  const getStatus = async () =>
+    JSON.parse(await runPrewarm('daemon', 'status', '--json'));
+
+  await runPrewarm('check');
+  const manifestPath = file('.limina', 'manifest.json');
+  const manifestBefore = readFileSync(manifestPath, 'utf8');
+  const mtimeBefore = statSync(manifestPath).mtimeMs;
+
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 99;');
+
+  let current = await getStatus();
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (current.prewarm?.completed >= 1 && !current.prewarm.active) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    current = await getStatus();
+  }
+  expect(current.prewarm).toMatchObject({
+    enabled: true,
+  });
+  expect(current.prewarm.completed).toBeGreaterThanOrEqual(1);
+  expect(current.activeHandles).toBe(0);
+  // Background prewarm must never mutate workspace outputs or re-evaluate user config JS.
+  expect(readFileSync(manifestPath, 'utf8')).toBe(manifestBefore);
+  expect(statSync(manifestPath).mtimeMs).toBe(mtimeBefore);
+  expect(readFileSync(file('calls'), 'utf8').trim().split('\n')).toEqual([
+    'check',
+  ]);
+
+  const output = mkdtempSync(path.join(tmpdir(), 'limina-prewarm-profile-'));
+  const report = createFixturePathResolver(output);
+  try {
+    await runPrewarm(
+      'graph',
+      'check',
+      '--profile-output',
+      report('prewarm-hit'),
+    );
+    const profile = await readAnalysisProfile(report('prewarm-hit'));
+    expect(
+      profileMetric(profile, 'snapshot.session-candidate'),
+    ).toBeGreaterThan(0);
+    const after = await getStatus();
+    expect(after.activeHandles).toBe(0);
+    expect(after.cache.hits).toBeGreaterThan(current.cache.hits);
+    expect(readFileSync(file('calls'), 'utf8').trim().split('\n')).toEqual([
+      'check',
+      'graph',
+    ]);
+  } finally {
+    rmSync(output, { recursive: true, force: true });
+  }
+});
+
+function verdictWorkspace() {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'limina-verdict-'));
+  const root = realpathSync.native(temporary);
+  const file = createFixturePathResolver(root);
+  roots.push(root);
+
+  mkdirSync(file('node_modules'));
+  const manifest = createRequire(import.meta.url).resolve(
+    'typescript/package.json',
+  );
+  symlinkSync(
+    path.dirname(manifest),
+    file('node_modules', 'typescript'),
+    'junction',
+  );
+  writeFileSync(
+    file('package.json'),
+    JSON.stringify({
+      name: 'verdict-workspace',
+      private: true,
+      type: 'module',
+      workspaces: ['packages/*'],
+      packageManager: 'npm@11.6.1',
+    }),
+  );
+  writeFileSync(
+    file('package-lock.json'),
+    '{"lockfileVersion":3,"packages":{"":{}}}',
+  );
+  writeFileSync(file('limina.config.mjs'), 'export default () => ({});\n');
+
+  for (const name of ['pkg-a', 'pkg-b']) {
+    mkdirSync(file('packages', name, 'src'), { recursive: true });
+    writeFileSync(
+      file('packages', name, 'src', 'local.ts'),
+      'export const local = 1;\n',
+    );
+    writeFileSync(
+      file('packages', name, 'src', 'reader.ts'),
+      "export { local } from './local.js';\n",
+    );
+    writeFileSync(
+      file('packages', name, 'package.json'),
+      JSON.stringify({
+        name: `@verdict/${name}`,
+        private: true,
+        type: 'module',
+        exports: { '.': './src/index.ts' },
+      }),
+    );
+    writeFileSync(
+      file('packages', name, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          types: [],
+          lib: ['es5'],
+          module: 'NodeNext',
+          strict: true,
+          noEmit: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    );
+    writeFileSync(
+      file('packages', name, 'src', 'index.ts'),
+      `export const value_${name.replace('-', '_')}: number = 1;\n`,
+    );
+  }
+
+  return { root, file };
+}
+
+it('discards the old analysis after the Checker changes a managed declaration and still diagnoses its consumers', async () => {
+  const { root, file } = verdictWorkspace();
+  const manifestPath = file('packages', 'pkg-a', 'package.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      ...manifest,
+      dependencies: { '@verdict/pkg-b': '*' },
+    }),
+  );
+  mkdirSync(file('node_modules', '@verdict'));
+  symlinkSync(
+    file('packages', 'pkg-b'),
+    file('node_modules', '@verdict', 'pkg-b'),
+    'junction',
+  );
+  writeFileSync(
+    file('packages', 'pkg-a', 'src', 'index.ts'),
+    "import { value_pkg_b } from '@verdict/pkg-b'; export const a: number = value_pkg_b;\n",
+  );
+  const provider = file('packages', 'pkg-b', 'src', 'index.ts');
+  await execute(root, ['check']);
+  const output = mkdtempSync(path.join(tmpdir(), 'limina-refreshed-'));
+  try {
+    await execute(root, ['check', '--profile-output', output]);
+    const warm = await readAnalysisProfile(output);
+    for (const domain of ['graph', 'source']) {
+      expect(profileMetric(warm, `governance.${domain}.plan.reused`)).toBe(2);
+      expect(profileMetric(warm, `governance.${domain}.plan.collected`)).toBe(
+        0,
+      );
+    }
+    expect(profileMetric(warm, 'daemon.ipc.plan-inputs.bytes')).toBe(0);
+  } finally {
+    rmSync(output, { recursive: true, force: true });
+  }
+  writeFileSync(provider, "export const value_pkg_b: string = 'broken';\n");
+  const result = await runLimina({
+    cwd: root,
+    fixtureName: 'changed-declaration',
+    args: ['check'],
+    env: environment,
+  });
+  expect(result.code).toBe(1);
+  expect(result.stdout + result.stderr).toContain(
+    'LIMINA_CHECKER_BUILD_FAILED',
+  );
+  expect(result.stdout + result.stderr).not.toContain(
+    'Analysis input changed during analysis',
+  );
+  writeFileSync(provider, 'export const value_pkg_b: number = 1;\n');
+  await execute(root, ['check']);
+});
+
+it('qualifies policy inputs before rechecking affected projects and import files', async () => {
+  const { root, file } = verdictWorkspace();
+  const output = mkdtempSync(path.join(tmpdir(), 'limina-verdict-profiles-'));
+  const report = createFixturePathResolver(output);
+  try {
+    // 1. Cold run: both packages are dirty.
+    await execute(root, ['check', '--profile-output', report('cold')]);
+    const cold = await readAnalysisProfile(report('cold'));
+    expect(profileMetric(cold, 'governance.graph.hit-projects')).toBe(0);
+    expect(profileMetric(cold, 'governance.graph.dirty-projects')).toBe(2);
+    expect(profileMetric(cold, 'governance.source.hit-projects')).toBe(0);
+    expect(profileMetric(cold, 'governance.source.dirty-projects')).toBe(2);
+    expect(profileMetric(cold, 'governance.proof.hit')).toBe(0);
+
+    // 2. Clean rerun: both packages hit the foreground governance verdict cache.
+    await execute(root, ['check', '--profile-output', report('clean')]);
+    const clean = await readAnalysisProfile(report('clean'));
+    // Reading a project must not start a second build graph in the foreground.
+    expect(profileMetric(clean, 'daemon.connect')).toBeGreaterThan(0);
+    expect(clean.graphs.filter((g) => g.requestGate === 'core')).toEqual([]);
+    expect(profileMetric(clean, 'governance.graph.hit-projects')).toBe(2);
+    expect(profileMetric(clean, 'governance.graph.dirty-projects')).toBe(0);
+    expect(profileMetric(clean, 'governance.source.hit-projects')).toBe(2);
+    expect(profileMetric(clean, 'governance.source.dirty-projects')).toBe(0);
+    expect(profileMetric(clean, 'governance.source.tsconfig-hit')).toBe(1);
+    expect(profileMetric(clean, 'governance.proof.hit')).toBe(1);
+
+    expect(profileMetric(clean, 'governance.graph.ipc-projects')).toBe(0);
+    expect(profileMetric(clean, 'governance.source.ipc-projects')).toBe(0);
+    // A scalar edit changes the Checker input, but neither policy reads it.
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'index.ts'),
+      'export const value_pkg_a: number = 2;\n',
+    );
+    await execute(root, ['check', '--profile-output', report('single-edit')]);
+    const edited = await readAnalysisProfile(report('single-edit'));
+    expect(profileMetric(edited, 'governance.graph.hit-projects')).toBe(2);
+    expect(profileMetric(edited, 'governance.graph.dirty-projects')).toBe(0);
+    expect(profileMetric(edited, 'governance.source.hit-projects')).toBe(2);
+    expect(profileMetric(edited, 'governance.source.dirty-projects')).toBe(0);
+    expect(profileMetric(edited, 'governance.proof.hit')).toBe(1);
+
+    // Only the new importing file and its project need policy evaluation.
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'index.ts'),
+      "import { local } from './local.js'; export const value_pkg_a: number = local;\n",
+    );
+    await execute(root, ['check', '--profile-output', report('import')]);
+    const imported = await readAnalysisProfile(report('import'));
+    for (const domain of ['graph', 'source']) {
+      expect(
+        profileMetric(imported, `governance.${domain}.dirty-projects`),
+      ).toBe(1);
+      expect(profileMetric(imported, `governance.${domain}.hit-projects`)).toBe(
+        1,
+      );
+      expect(profileMetric(imported, `governance.${domain}.ipc-projects`)).toBe(
+        1,
+      );
+    }
+    expect(
+      profileMetric(imported, 'governance.source.dirty-import-files'),
+    ).toBe(1);
+    expect(profileMetric(imported, 'governance.source.hit-import-files')).toBe(
+      2,
+    );
+    // 4. Introduce a real type error in pkg-a: must fail immediately.
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'index.ts'),
+      "export const value_pkg_a: number = 'broken';\n",
+    );
+    await execute(root, ['check'], 1);
+
+    // 5. Fix pkg-a and run with --force: verdict cache must be bypassed.
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'index.ts'),
+      'export const value_pkg_a: number = 3;\n',
+    );
+    await execute(root, [
+      'check',
+      '--force',
+      '--profile-output',
+      report('forced'),
+    ]);
+    const forced = await readAnalysisProfile(report('forced'));
+    expect(profileMetric(forced, 'governance.graph.hit-projects')).toBe(0);
+    expect(profileMetric(forced, 'governance.graph.dirty-projects')).toBe(2);
+    expect(profileMetric(forced, 'governance.source.hit-projects')).toBe(0);
+    expect(profileMetric(forced, 'governance.source.dirty-projects')).toBe(2);
+    expect(profileMetric(forced, 'governance.proof.hit')).toBe(0);
+  } finally {
+    rmSync(output, { recursive: true, force: true });
+  }
+});
 
 it('starts a compatible runtime on the first request after the environment changes', async () => {
   const { root, run, status } = fixture();
@@ -407,6 +746,10 @@ it('starts a compatible runtime on the first request after the environment chang
   const second = await status();
   expect(second).toMatchObject({ running: true, requests: 1 });
   expect(second.pid).not.toBe(first.pid);
+  expect(second.lastExit).toMatchObject({
+    reason: 'incompatible',
+    pid: first.pid,
+  });
 });
 
 it('starts on the first local command and respects CI and explicit opt-out', async () => {
@@ -447,3 +790,37 @@ it('starts on the first local command and respects CI and explicit opt-out', asy
   });
   expect(await status()).toMatchObject({ pid: started.pid, requests: 2 });
 });
+
+it.each(['true', 'false'])(
+  'rechecks resource disappearance and recovery with daemon=%s even if the importer is unchanged',
+  async (mode) => {
+    const { root, file } = fixture();
+    writeFileSync(
+      file('limina.config.mjs'),
+      'export default {source:{knip:false}};',
+    );
+    writeFileSync(
+      file('src', 'index.ts'),
+      "import './theme.css';\nexport const value = 1;\n",
+    );
+    writeFileSync(file('src', 'assets.d.ts'), "declare module '*.css';\n");
+    const asset = file('src', 'theme.css');
+    const check = () =>
+      runLimina({
+        cwd: root,
+        fixtureName: 'asset-verdict',
+        args: ['source', 'check'],
+        env: { ...environment, LIMINA_DAEMON: mode },
+      });
+    writeFileSync(asset, '.app {}');
+    expect((await check()).code).toBe(0);
+    rmSync(asset);
+    const missing = await check();
+    expect(missing.code).toBe(1);
+    expect(missing.stdout + missing.stderr).toContain(
+      'Resource module was not found',
+    );
+    writeFileSync(asset, '.app {}');
+    expect((await check()).code).toBe(0);
+  },
+);

@@ -3,75 +3,102 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import {
   createFileOwnerLookup,
-  filterProjectInfoToActivatedRegion,
   type ProjectInfo,
 } from '#core/import-graph/context';
-import { createManagedOutputDeclarationLookup } from '../core/import-graph/managed-output-provider';
-import { joinTaskReads } from '../core/promise';
+import { currentProfile } from '../application/analysis/observability';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
+import { reportGovernanceWork } from '../execution/progress';
 import {
   type CheckCounter,
   createCheckCounter,
   createCheckItemAccumulator,
 } from '../execution/stats';
+import {
+  type GraphVerdictCacheData,
+  readVerdictCache,
+  verdictCacheRevision,
+} from '../governance/verdict-cache';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
+import {
+  getHydratedGraphBinding,
+  governancePublication,
+  readGovernanceFacts,
+} from '../preflight/daemon-bridge';
 import type {
   CaptureTaskReadView,
   TaskReadView,
 } from '../preflight/task-read-view';
-import {
-  alignProjectOwnedFilesWithGeneratedGraph,
-  createGeneratedGraphPathAliases,
-  createGraphCheckManagedOutputProjectContexts,
-} from './check-context';
 import { collectExpectedReferences } from './expected-reference-collection';
 import type { GraphFinding } from './findings';
-import { createGeneratedProjectCheckerNamesByPath } from './generated-project-paths';
-import type { PreparedReferenceExpectations } from './reference-types';
-import { type NormalizedGraphRules, normalizeGraphRules } from './rules';
+import type { GraphVerdicts } from './incremental';
+import {
+  graphProjectPaths,
+  graphVerdictScope,
+  prepareGraphContext,
+} from './plan';
+import type { NormalizedGraphRules } from './rules';
 import {
   GRAPH_CHECK_ITEM_NAMES,
   type RunGraphCheckImplOptions,
 } from './runner-types';
+import type { referencePackageTargets } from './workspace-reference-dependencies';
 
-export interface GraphCheckState {
+interface GraphRun {
+  generatedGraph: GeneratedTsconfigGraphResult;
   checks: CheckCounter;
   checkItems: ReturnType<typeof createCheckItemAccumulator>;
   config: ResolvedLiminaConfig;
   findings: GraphFinding[];
-  generatedGraph: GeneratedTsconfigGraphResult;
   graphRoute: Awaited<
     ReturnType<LiminaPreflightManager['ensureSourceGraphProjectExtensions']>
   >;
-  graphRules: NormalizedGraphRules;
   options: RunGraphCheckImplOptions;
+  projectPaths: string[];
   readView: TaskReadView | undefined;
-  referenceExpectations: PreparedReferenceExpectations;
+}
+
+export interface GraphRuleState extends GraphRun {
+  graphRules: NormalizedGraphRules;
+  incremental: GraphVerdicts | undefined;
+  packageTargets: ReturnType<typeof referencePackageTargets>;
+  referenceExpectations: Awaited<ReturnType<typeof collectExpectedReferences>>;
   projectCheckerNamesByPath: Map<string, string>;
   projectConfigCache: CheckerProjectConfigCache;
-  projectPaths: string[];
   projects: ProjectInfo[];
   projectsByPath: Map<string, ProjectInfo>;
   workspaceLookup: WorkspaceLookupIndex;
 }
 
-async function collectProjects(options: {
-  providers: LiminaPreflightManager['providers'];
-  projectPaths: string[];
-  graphRoute: GraphCheckState['graphRoute'];
-  workspaceLookup: WorkspaceLookupIndex;
-}): Promise<ProjectInfo[]> {
-  const projects = await joinTaskReads(
-    options.projectPaths.map(async (projectPath) =>
-      options.providers.tsconfig.getProject(
-        projectPath,
-        options.graphRoute.projectContextsByPath.get(projectPath),
-      ),
-    ),
-  );
+export type GraphCheckState =
+  | GraphRuleState
+  | (GraphRun & {
+      incremental: undefined;
+      reused: { references: number; completeness: number };
+    });
 
-  return projects.map((project) =>
-    filterProjectInfoToActivatedRegion(project, options.workspaceLookup),
+function recordProjects(
+  total: number,
+  hits: number,
+  transferred: number,
+): void {
+  const profile = currentProfile();
+  profile?.metric(
+    'governance.graph.hit-projects',
+    ['invocation'],
+    'calls',
+    hits,
+  );
+  profile?.metric(
+    'governance.graph.dirty-projects',
+    ['invocation'],
+    'calls',
+    total - hits,
+  );
+  profile?.metric(
+    'governance.graph.ipc-projects',
+    ['invocation'],
+    'calls',
+    transferred,
   );
 }
 
@@ -93,43 +120,107 @@ export async function createGraphCheckState(
   const generatedGraph = await reads.ensureGeneratedGraph();
   readView?.assertCurrent();
   const graphRoute = await reads.ensureSourceGraphProjectExtensions();
-  const projectPaths = graphRoute.projectExtensionsByPath
-    .keys()
-    .toArray()
-    .sort((left, right) => Number(left > right) - Number(left < right));
-  const workspaceLookup = await reads.ensureWorkspaceLookupIndex();
-  const projects = alignProjectOwnedFilesWithGeneratedGraph({
+  const projectPaths = graphProjectPaths(graphRoute);
+  const run = {
     generatedGraph,
-    projects: await collectProjects({
+    checks,
+    checkItems,
+    config,
+    findings,
+    graphRoute,
+    options,
+    projectPaths,
+    readView,
+  };
+  const publication = governancePublication(generatedGraph, 'graph');
+  const scope = {
+    ...graphVerdictScope(preflight),
+    ...publication,
+    assertCurrent: () => readView?.assertCurrent(),
+    beforePublish: async () => {
+      await publication.beforePublish?.();
+      await readView?.assertInputsStable();
+    },
+  };
+  const previous = readVerdictCache<GraphVerdictCacheData>(scope, 'graph');
+  const revision = verdictCacheRevision(scope, 'graph');
+  const reply = await readGovernanceFacts(generatedGraph, 'graph', revision);
+  readView?.assertCurrent();
+  readView?.observe('generatedGraph', generatedGraph);
+  readView?.observe('sourceGraphProjectExtensions', graphRoute);
+
+  if (reply) reportGovernanceWork(options, { unit: 'facts', ...reply.metrics });
+  if (reply?.graphAllMatched) {
+    if (
+      revision === undefined ||
+      !previous?.cycles ||
+      previous.cycles.digest !== reply.graphCycleDigest ||
+      reply.graphFacts.length > 0 ||
+      graphRoute.diagnostics.length > 0 ||
+      Object.keys(previous.projects).length !== projectPaths.length
+    ) {
+      throw new Error('Unqualified daemon graph plan.');
+    }
+    let references = previous.cycles.checks;
+    let completeness = 0;
+    for (const path of projectPaths) {
+      const row = previous.projects[path];
+      if (!row) throw new Error('Incomplete daemon graph plan.');
+      references += row.checks;
+      completeness += row.completenessChecks;
+    }
+    recordProjects(projectPaths.length, projectPaths.length, 0);
+    return {
+      ...run,
+      incremental: undefined,
+      reused: { references, completeness },
+    };
+  }
+
+  const workspaceLookup = await reads.ensureWorkspaceLookupIndex();
+  const packages = await reads.ensureWorkspacePackages();
+  const providers = reads.providers;
+  const projectConfigCache =
+    readView?.queries === undefined
+      ? providers.projectConfigs
+      : readView.projectConfigs;
+  const hydrate = getHydratedGraphBinding(generatedGraph);
+  const prepare = () =>
+    prepareGraphContext({
+      scope,
+      previous,
       graphRoute,
-      providers: reads.providers,
+      generatedGraph,
       projectPaths,
+      providers,
       workspaceLookup,
-    }),
-  });
+      packages,
+      projectConfigCache,
+      findings,
+      hydrated: hydrate !== undefined && !hydrate.client.isClosed,
+    });
+  const {
+    projects,
+    graphRules,
+    managedOutputLookup,
+    projectCheckerNamesByPath,
+    packageTargets,
+    incremental,
+  } = await (readView === undefined
+    ? prepare()
+    : readView.runWithInputs(prepare));
   const projectsByPath = new Map(
     projects.map((project) => [project.configPath, project]),
   );
-  const projectCheckerNamesByPath =
-    createGeneratedProjectCheckerNamesByPath(generatedGraph);
-  const packages = await reads.ensureWorkspacePackages();
-  const graphRules = normalizeGraphRules({
-    config,
-    include: { deps: true, refs: true },
-    packages,
-    findings,
-    projectPathAliases: createGeneratedGraphPathAliases(generatedGraph),
-    projectPaths,
-  });
-  const managedOutputLookup = createManagedOutputDeclarationLookup(
-    createGraphCheckManagedOutputProjectContexts({
-      config,
-      findings,
-      projectCheckerNamesByPath,
-      projects,
-    }),
-  );
-  const providers = reads.providers;
+  const prefetchedFacts =
+    reply && new Map(reply.graphFacts.map((fact) => [fact.projectPath, fact]));
+  if (
+    prefetchedFacts &&
+    (prefetchedFacts.size !== projects.length ||
+      prefetchedFacts.size !== reply?.graphFacts.length)
+  ) {
+    throw new Error('Invalid daemon graph project coverage.');
+  }
   const referenceExpectations = await collectExpectedReferences(
     {
       config,
@@ -138,6 +229,8 @@ export async function createGraphCheckState(
       graphRules,
       managedOutputLookup,
       packages,
+      prefetchedFacts,
+      incremental,
       projectCheckerNamesByPath,
       projectPaths,
       projects,
@@ -146,32 +239,25 @@ export async function createGraphCheckState(
     },
     providers,
   );
+  recordProjects(
+    projects.length,
+    incremental?.hits.size ?? 0,
+    reply?.graphFacts.filter((fact) => 'declaration' in fact).length ?? 0,
+  );
   readView?.assertCurrent();
-  const projectConfigCache =
-    readView?.queries === undefined
-      ? reads.providers.projectConfigs
-      : readView.projectConfigs;
-  readView?.observe('generatedGraph', generatedGraph);
-  readView?.observe('sourceGraphProjectExtensions', graphRoute);
   readView?.observe('workspaceLookup', workspaceLookup);
   readView?.observe('workspacePackages', packages);
   readView?.observeProviders(providers);
   readView?.observeProjectConfigs(projectConfigCache);
 
   return {
-    checks,
-    checkItems,
-    config,
-    findings,
-    generatedGraph,
-    graphRoute,
+    ...run,
     graphRules,
-    options,
-    readView,
+    incremental,
+    packageTargets,
     referenceExpectations,
     projectCheckerNamesByPath,
     projectConfigCache,
-    projectPaths,
     projects,
     projectsByPath,
     workspaceLookup,
