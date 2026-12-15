@@ -361,24 +361,26 @@ export class LiminaPreflightManager {
           check.errorMessage ?? 'Observed graph inputs are no longer valid.',
         );
       },
-      validateScope: async (scopeOptions) => {
-        const check = await session.client.validateInputs({
-          configs: scopeOptions.configs,
-          except: scopeOptions.except,
-          executedConfigs: scopeOptions.executedConfigs,
-          mode: 'scope',
-          paths: scopeOptions.paths,
-          snapshotId,
-        });
-        if (!check.ok) {
-          if (check.driftPath !== undefined) {
-            throw new AnalysisInputDriftError(check.driftPath);
+      selectScope: (selection) => {
+        let scopeId: string | undefined;
+        return async (except) => {
+          const check = await session.client.validateInputs({
+            ...(scopeId === undefined
+              ? { mode: 'scope' as const, ...selection }
+              : { mode: 'selected' as const, scopeId }),
+            snapshotId,
+            except,
+          });
+          if (!check.ok) {
+            if (check.driftPath !== undefined)
+              throw new AnalysisInputDriftError(check.driftPath);
+            throw new Error(
+              check.errorMessage ?? 'Observed execution inputs drifted.',
+            );
           }
-          throw new Error(
-            check.errorMessage ?? 'Observed execution inputs drifted.',
-          );
-        }
-        return check.paths ?? [];
+          scopeId = check.scopeId;
+          return check.paths ?? [];
+        };
       },
     });
     registerRemoteCompletenessVerifier(graph, {

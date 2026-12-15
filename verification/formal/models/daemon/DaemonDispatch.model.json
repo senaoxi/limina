@@ -1,6 +1,7 @@
 {
   "scope": "One pure-compute daemon prepare session, one foreground side-effect boundary, one competing command, one observed generation change and one competing writer. Pure-compute loss falls back safely before foreground effects; a later read can reopen a read-only delta or borrow retained rows until disposal. A plan has two ordered input batches in one domain. A late edit must remain visible to the next computation.",
   "sourceMapping": {
+    "packages/limina/src/daemon/selected-execution-inputs.ts": "SelectedExecutionInputs",
     "packages/limina/src/daemon/client.ts": "export async function dispatch",
     "packages/limina/src/daemon/compute-client.ts": "class DaemonComputeClient",
     "packages/limina/src/daemon/compute-service.ts": "class DaemonComputeService",
@@ -137,7 +138,7 @@
   "driftReview": {
     "baseline": "1f6867cdad02e6cf6654541bb668afbb7a524ab3",
     "committedSourceHash": "d67862817600632d1d6d6b8d263f5d0a55e7aec3b6450d5fc01946cd57814fe3",
-    "sourceHash": "985203a4dfd76d27966308539037f2efba98295fbb396f9ebb003c96fa4b000e",
+    "sourceHash": "97ec442f1c780735eac3f411e308f4001c7e76896fe8b77eaaeb9560d039a737",
     "modelHash": "f7b07ddc782582b381e8e725e4ef9d4a5d4a80e3f3b0020aa460bcc89325b1b3"
   }
 }

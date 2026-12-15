@@ -321,3 +321,49 @@ it('keeps changes that arrive while an older project queue is running', () => {
   cache.invalidate('lib.ts');
   expect(cache.pendingProjects('build').size).toBe(0);
 });
+
+it.each(['event', 'failure', 'overlap'] as const)(
+  'commits the project queue only after its owner succeeds (%s)',
+  async (interruption) => {
+    const cache = new ResidentAnalysis(() => {});
+    const index = new Map([
+      ['a.ts', new Set(['a'])],
+      ['b.ts', new Set(['b'])],
+    ]);
+    const publish = (version: string) =>
+      cache.retainSchedule('build', version, 10, index);
+    cache.run(() => publish('initial'), 'prepare');
+    cache.invalidate('a.ts');
+    const gate = Promise.withResolvers<void>();
+    const inFlight = cache.run(async () => {
+      cache.borrow('build');
+      publish('pending');
+      await gate.promise;
+    }, 'prepare');
+    if (interruption === 'event') cache.invalidate('b.ts');
+    if (interruption === 'overlap') {
+      cache.run(() => publish('newer'), 'prepare');
+      cache.invalidate('b.ts');
+    }
+    if (interruption === 'failure') {
+      gate.reject(new Error('incomplete'));
+      await expect(inFlight).rejects.toThrow('incomplete');
+    } else {
+      gate.resolve();
+      await inFlight;
+    }
+    expect(cache.get('build')).toBe(
+      interruption === 'overlap' ? 'newer' : 'initial',
+    );
+    expect([...cache.pendingProjects('build')]).toEqual(
+      interruption === 'overlap'
+        ? ['b']
+        : interruption === 'event'
+          ? ['a', 'b']
+          : ['a'],
+    );
+    cache.run(() => publish('recovered'), 'prepare');
+    expect(cache.get('build')).toBe('recovered');
+    expect(cache.pendingProjects('build').size).toBe(0);
+  },
+);

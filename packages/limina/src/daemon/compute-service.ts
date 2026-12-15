@@ -21,11 +21,7 @@ import {
 import {
   assertObservedGraphInputsStable,
   assertRemainingGraphInputsStable,
-  graphExecutionInputScope,
 } from '../core/analysis-cache/execution-inputs';
-import { frameworkExecutionInputs } from '../core/analysis-cache/framework-execution-inputs';
-import { generatedExecutionInputs } from '../core/analysis-cache/generated-execution-inputs';
-import { vueExecutionInputs } from '../core/analysis-cache/vue-execution-inputs';
 import { isExecutionComplete } from '../core/build-graph/candidate-completeness-seal';
 import {
   captureProducerBuildInputs,
@@ -33,7 +29,6 @@ import {
   type ProducerBuildInputs,
   type ProducerBuildReceipt,
 } from '../core/build-graph/producer-receipt';
-import { peekGeneratedVueExecutionInputs } from '../core/build-graph/vue-execution-receipt';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import { collectDependencyGraph } from '../dependency-graph/runner';
 import type {
@@ -67,6 +62,7 @@ import {
 } from './governance-planner';
 import { IdlePrewarm, type PrewarmBinding } from './prewarm';
 import type { PrepareRequest } from './protocol';
+import { SelectedExecutionInputs } from './selected-execution-inputs';
 import type { WorkspaceSession } from './session';
 
 export interface ComputedSnapshot {
@@ -92,6 +88,7 @@ export interface ComputedSnapshot {
 }
 
 interface LiveSnapshotHandle {
+  readonly scopes: Map<string, SelectedExecutionInputs>;
   readonly plans: Map<string, LiveGovernancePlan>;
   aborted: boolean;
   readonly generation: number;
@@ -389,6 +386,7 @@ export class DaemonComputeService {
       this.#liveHandles.set(snapshotId, {
         aborted: false,
         plans: new Map(),
+        scopes: new Map(),
         generation: computed.generation,
         producer:
           computed.graph.purpose === 'producer-build'
@@ -424,6 +422,73 @@ export class DaemonComputeService {
     )
       throw new Error('Governance plan is no longer active.');
     return live;
+  }
+
+  async #validateInputs(
+    request: ValidateInputsRequest,
+    replay: EpochInputReplay,
+  ): Promise<ValidateInputsResponse> {
+    const handle = this.#liveHandles.get(request.snapshotId);
+    if (handle === undefined || handle.aborted) {
+      return {
+        errorMessage: 'Daemon snapshot is no longer active.',
+        ok: false,
+      };
+    }
+    const graph = handle.snapshot.graph;
+    try {
+      if (request.mode === 'governance') {
+        if (!request.plan || request.plan.snapshotId !== request.snapshotId)
+          throw new Error('Missing governance input binding.');
+        const live = this.#livePlan(request.plan);
+        const except = request.except && new Set(request.except);
+        await live.validate(except, replay);
+        if (except?.size)
+          await assertRemainingGraphInputsStable(graph, except, replay);
+        else await assertObservedGraphInputsStable(graph, replay);
+        return { ok: true };
+      }
+      if (request.mode === 'graph' || request.mode === 'discard') {
+        const except =
+          request.mode === 'discard' ? new Set(request.except) : undefined;
+        for (const live of handle.plans.values())
+          await live.validate(except, replay);
+      }
+      if (request.mode === 'discard') {
+        const outputs = new Set(request.except);
+        const controller = handle.snapshot.preflight.getAnalysisCache();
+        if (controller === undefined || outputs.size === 0)
+          throw new Error(
+            'Missing analysis inputs for managed output validation.',
+          );
+        await assertRemainingGraphInputsStable(graph, outputs, replay);
+        await controller.validateRemainingInputs(outputs);
+        return { ok: true };
+      }
+      if (request.mode === 'graph') {
+        await assertObservedGraphInputsStable(graph, replay);
+        return { ok: true };
+      }
+      const scopeId =
+        request.mode === 'selected' ? request.scopeId : randomUUID();
+      const scope =
+        request.mode === 'selected'
+          ? handle.scopes.get(scopeId)
+          : new SelectedExecutionInputs(graph, request);
+      if (!scope) throw new Error('Unknown execution input scope.');
+      const paths = await scope.validate(request.except);
+      handle.scopes.set(scopeId, scope);
+      return { ok: true, scopeId, paths };
+    } catch (error) {
+      return {
+        driftPath:
+          error instanceof AnalysisInputDriftError
+            ? error.inputPath
+            : undefined,
+        errorMessage: error instanceof Error ? error.message : String(error),
+        ok: false,
+      };
+    }
   }
 
   setActiveClients(count: number): void {
@@ -694,103 +759,24 @@ export class DaemonComputeService {
 
   async validateInputs(
     request: ValidateInputsRequest,
-  ): Promise<ValidateInputsResponse> {
-    const handle = this.#liveHandles.get(request.snapshotId);
-    if (handle === undefined || handle.aborted) {
-      return {
-        errorMessage: 'Daemon snapshot is no longer active.',
-        ok: false,
-      };
-    }
-    const graph = handle.snapshot.graph;
-    try {
-      // Each validation request gets an independent view of physical inputs.
-      // Overlapping observations inside that one boundary share reads only.
-      const replay = new EpochInputReplay();
-      if (request.mode === 'governance') {
-        if (!request.plan || request.plan.snapshotId !== request.snapshotId)
-          throw new Error('Missing governance input binding.');
-        const live = this.#livePlan(request.plan);
-        const except = request.except && new Set(request.except);
-        await live.validate(except, replay);
-        if (except?.size)
-          await assertRemainingGraphInputsStable(graph, except, replay);
-        else await assertObservedGraphInputsStable(graph, replay);
-        return { ok: true };
-      }
-      if (request.mode === 'graph' || request.mode === 'discard') {
-        const except =
-          request.mode === 'discard' ? new Set(request.except) : undefined;
-        for (const live of handle.plans.values())
-          await live.validate(except, replay);
-      }
-      if (request.mode === 'discard') {
-        const outputs = new Set(request.except);
-        const controller = handle.snapshot.preflight.getAnalysisCache();
-        if (controller === undefined || outputs.size === 0)
-          throw new Error(
-            'Missing analysis inputs for managed output validation.',
-          );
-        await assertRemainingGraphInputsStable(graph, outputs, replay);
-        await controller.validateRemainingInputs(outputs);
-        return { ok: true };
-      }
-      if (request.mode === 'graph') {
-        await assertObservedGraphInputsStable(graph, replay);
-        return { ok: true };
-      }
-      const configs = new Set(request.configs);
-      const executedConfigs =
-        request.executedConfigs === undefined
-          ? new Set<string>()
-          : new Set(request.executedConfigs);
-      const observations = new EpochInputs();
-      for (const units of graph.governedSources.values()) {
-        for (const unit of units.values()) {
-          if (!configs.has(unit.configPath)) continue;
-          if (unit.frameworkCapabilities.length > 0) {
-            observations.append(frameworkExecutionInputs(unit));
-          }
-          if (unit.semanticAuthority.family === 'vue') {
-            observations.append(
-              vueExecutionInputs(unit.context.vueSemanticIdentity),
-            );
-          }
-        }
-      }
-      for (const executedConfig of executedConfigs) {
-        const generated = generatedExecutionInputs(
-          graph.dependencyAnalysis,
-          executedConfig,
-        );
-        if (generated !== undefined) {
-          observations.append(generated.inputs);
-        }
-        const vueLeaf = peekGeneratedVueExecutionInputs(graph, executedConfig);
-        if (vueLeaf !== undefined) {
-          observations.append(vueLeaf);
-        }
-      }
-      const paths = new Set(request.paths);
-      const scope = graphExecutionInputScope(graph, configs, {
-        executedConfigs,
-        observations,
-        paths,
-      });
-      await scope.assertStable(
-        request.except === undefined ? undefined : new Set(request.except),
+    peers: readonly PlanBinding[] = [],
+  ): Promise<readonly ValidateInputsResponse[]> {
+    if (
+      peers.length > 0 &&
+      (request.mode !== 'governance' || request.except !== undefined)
+    )
+      throw new Error('Only strict governance reads can share validation.');
+    const replay = new EpochInputReplay();
+    const responses = [await this.#validateInputs(request, replay)];
+    for (const plan of peers) {
+      responses.push(
+        await this.#validateInputs(
+          { mode: 'governance', plan, snapshotId: request.snapshotId },
+          replay,
+        ),
       );
-      return { ok: true, paths: [...scope.paths.difference(paths)] };
-    } catch (error) {
-      return {
-        driftPath:
-          error instanceof AnalysisInputDriftError
-            ? error.inputPath
-            : undefined,
-        errorMessage: error instanceof Error ? error.message : String(error),
-        ok: false,
-      };
     }
+    return responses;
   }
 
   commitPublication(options: {

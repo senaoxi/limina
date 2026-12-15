@@ -290,15 +290,13 @@ function remoteScope() {
   const f = fixture();
   const graph = {} as PreparedTsconfigGraph;
   const observations = new EpochInputs();
-  const validateScope = vi.fn(
-    async ({ except }: { except?: readonly string[] }) => {
-      await f.scopes[0]!.assertStable(new Set(except));
-      return [f.target];
-    },
-  );
+  const validateScope = vi.fn(async (except?: readonly string[]) => {
+    await f.scopes[0]!.assertStable(new Set(except));
+    return [f.target];
+  });
   registerRemoteGraphInputValidator(graph, {
     assertGraphStable: async () => {},
-    validateScope,
+    selectScope: () => validateScope,
   });
   const select = () =>
     graphExecutionInputScope(graph, new Set(), {

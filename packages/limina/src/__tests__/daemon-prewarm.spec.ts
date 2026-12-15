@@ -6,6 +6,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -608,3 +609,87 @@ it.each([
     expect(await collect(false)).toEqual(await collect(true));
   },
 );
+
+it('revalidates a selected scope and keeps plan failures local to their bindings', async () => {
+  const { configBuffer, file, service } = await createServiceFixture();
+  const source = file('src', 'index.ts');
+  const time = 1_700_000_000;
+  utimesSync(source, time, time);
+  const signal = new AbortController().signal;
+  const prepare = () =>
+    service.prepare(
+      {
+        canPublish: false,
+        command: { name: 'check', flags: {} },
+        config: configBuffer,
+        force: false,
+        profile: false,
+        purpose: 'complete',
+        subscriptionCapabilities: ['graph:check', 'proof:check'],
+      },
+      signal,
+    );
+  const { snapshotId, generation } = await prepare();
+  const [initial] = await service.validateInputs({
+    mode: 'scope',
+    snapshotId,
+    configs: [file('tsconfig.json')],
+    executedConfigs: [],
+    paths: [source],
+  });
+  if (!initial?.ok || !initial.scopeId)
+    throw new Error('Missing execution selection.');
+  const selected = {
+    mode: 'selected' as const,
+    snapshotId,
+    scopeId: initial.scopeId,
+  };
+  expect(initial.paths).not.toContain(source);
+  await expect(service.validateInputs(selected)).resolves.toMatchObject([
+    { ok: true, paths: [] },
+  ]);
+  const context = {
+    snapshotId,
+    generation,
+    configVersion: effectiveConfigVersion(receiveConfig(configBuffer)),
+  };
+  const graph = await service.planGovernance(
+    { ...context, domain: 'graph' },
+    signal,
+  );
+  const proof = await service.planGovernance(
+    { ...context, domain: 'proof' },
+    signal,
+  );
+  const request = { mode: 'governance' as const, snapshotId, plan: graph };
+  await expect(
+    service.validateInputs(request, [{ ...proof, planId: 'expired' }, proof]),
+  ).resolves.toMatchObject([{ ok: true }, { ok: false }, { ok: true }]);
+  await expect(
+    service.validateInputs({ ...request, except: [source] }, [proof]),
+  ).rejects.toThrow('Only strict governance');
+  const other = await prepare();
+  await expect(
+    service.validateInputs({ ...selected, snapshotId: other.snapshotId }),
+  ).resolves.toMatchObject([{ ok: false }]);
+  service.releaseSnapshot(other.snapshotId);
+
+  writeFileSync(source, 'export const value: number = 2;\n');
+  utimesSync(source, time, time);
+  await expect(
+    service.validateInputs({ ...selected, except: [source] }),
+  ).resolves.toMatchObject([{ ok: true }]);
+  await expect(service.validateInputs(selected)).resolves.toMatchObject([
+    { ok: false, driftPath: source },
+  ]);
+  await expect(service.validateInputs(request, [proof])).resolves.toMatchObject(
+    [
+      { ok: false, driftPath: source },
+      { ok: false, driftPath: source },
+    ],
+  );
+  service.releaseSnapshot(snapshotId);
+  await expect(service.validateInputs(selected)).resolves.toMatchObject([
+    { ok: false },
+  ]);
+});
