@@ -20,7 +20,7 @@ import { createInterface } from 'node:readline';
 import { afterEach, expect, it } from 'vitest';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
 import { endpoint, newToken } from '../../src/daemon/endpoint';
-import { messages, send } from '../../src/daemon/protocol';
+import { messages, type PrepareRequest, send } from '../../src/daemon/protocol';
 import {
   profileMetric,
   readAnalysisProfile,
@@ -106,6 +106,99 @@ function fixture() {
     JSON.parse(await run('daemon', 'status', '--json'));
   return { root, file, run, status };
 }
+
+it('prepares only the named build pipeline and publishes its own checker failures', async () => {
+  const { root, file, run, status } = fixture();
+  writeFileSync(
+    file('limina.config.mjs'),
+    `import { appendFileSync } from 'node:fs';
+     export default ({command, mode}) => {
+       appendFileSync('calls', command + '/' + mode + '\\n');
+       return { pipelines: { compile: ['checker:build'] } };
+     };`,
+  );
+  await run('check', 'compile', '--mode', 'warm', '--profile');
+  const profile = await readAnalysisProfile(file('.limina', 'profiles'));
+  expect(profileMetric(profile, 'daemon.ipc.prepared.frames')).toBeGreaterThan(
+    0,
+  );
+  expect(profileMetric(profile, 'daemon.ipc.plan-governance.frames')).toBe(0);
+  expect(profile.tasks.map((task) => task.name)).toEqual([
+    'workspace:validate',
+    'checker:build',
+  ]);
+  const first = await status();
+  expect(first).toMatchObject({ running: true, requests: 1 });
+  writeFileSync(file('src', 'index.ts'), "export const value: number = '';");
+  await execute(root, ['check', 'compile', '--mode', 'cold', '--force'], 1);
+  expect(
+    JSON.parse(await run('check', '--issues', '--format', 'json')),
+  ).toMatchObject({
+    command: 'limina check compile',
+    run: { pipeline: 'compile', result: 'failed' },
+    issues: [
+      {
+        task: 'checker:build',
+        code: 'LIMINA_CHECKER_BUILD_FAILED',
+        checkerName: 'tsc',
+      },
+    ],
+  });
+  expect(await status()).toMatchObject({ pid: first.pid, requests: 2 });
+  expect(readFileSync(file('calls'), 'utf8')).toBe('check/warm\ncheck/cold\n');
+});
+
+it('reports a malformed project in the named build after workspace validation', async () => {
+  const { root, file, run } = fixture();
+  writeFileSync(
+    file('limina.config.mjs'),
+    "export default { pipelines: { compile: ['checker:build'] } };",
+  );
+  writeFileSync(file('tsconfig.json'), '{ invalid');
+  await execute(root, ['check', 'compile'], 1);
+  expect(
+    JSON.parse(await run('check', '--issues', '--format', 'json')),
+  ).toMatchObject({
+    run: {
+      pipeline: 'compile',
+      tasks: [
+        { issueTask: 'workspace:validate', state: 'passed' },
+        { issueTask: 'checker:build', state: 'failed' },
+      ],
+    },
+    issues: [{ task: 'checker:build', code: 'LIMINA_CHECKER_BUILD_FAILED' }],
+  });
+});
+
+it('keeps other step shapes and opaque configs local even when named typecheck', async () => {
+  const { file, run, status } = fixture();
+  writeFileSync(
+    file('limina.config.mjs'),
+    `import { appendFileSync } from 'node:fs';
+     export default ({mode}) => {
+       appendFileSync('calls', mode + '\\n');
+       const command = {
+         type: 'command', command: process.execPath,
+         args: ['-e', "require('node:fs').appendFileSync('calls', 'external\\\\n')"],
+       };
+       if (mode === 'mixed')
+         return { pipelines: { typecheck: ['checker:build', command] } };
+       if (mode === 'object')
+         return { pipelines: { typecheck: [{ type: 'task', name: 'checker:build' }] } };
+       return {
+         pipelines: { typecheck: ['checker:build'] },
+         release: { contentHash: { baselineTag: () => 'v1' } },
+       };
+     };`,
+  );
+  await run('check', 'typecheck', '--mode', 'mixed');
+  await run('check', 'typecheck', '--mode', 'object');
+  await run('check', 'typecheck', '--mode', 'opaque');
+  expect(await status()).toMatchObject({ running: false });
+  expect(readFileSync(file('calls'), 'utf8')).toBe(
+    'mixed\nexternal\nobject\nopaque\n',
+  );
+});
 
 it('checks every revision in one server, with fresh config and independent issue publication', async () => {
   const { root, run, file, status } = fixture();
@@ -392,13 +485,28 @@ it('serves seven constrained tools over stdio and reuses the CLI workspace servi
   }
 });
 
-it.each([false, true])(
-  'falls back safely in foreground when pure-compute daemon disconnects (accepted=%s)',
-  async (accepted) => {
+it.each([
+  { accepted: false, args: ['graph', 'prepare'] },
+  { accepted: true, args: ['graph', 'prepare'] },
+  { accepted: true, args: ['check', 'compile', '--force'] },
+])(
+  'falls back safely in foreground when pure-compute daemon disconnects ($args, accepted=$accepted)',
+  async ({ accepted, args }) => {
     const { root, file } = fixture();
+    if (args[0] === 'check') {
+      writeFileSync(
+        file('limina.config.mjs'),
+        `import { appendFileSync } from 'node:fs';
+         export default ({command}) => {
+           appendFileSync('calls', command + '\\n');
+           return { pipelines: { compile: ['checker:build'] } };
+         };`,
+      );
+    }
     const location = endpoint(root);
     const token = newToken();
     const sent: string[] = [];
+    let preparation: PrepareRequest | undefined;
     const server = createServer(async (socket) => {
       for await (const message of messages(socket)) {
         sent.push(message.kind);
@@ -407,6 +515,7 @@ it.each([false, true])(
         } else if (message.kind === 'acquire') {
           send(socket, { kind: 'admitted', id: message.id });
         } else {
+          if (message.kind === 'prepare') preparation = message.request;
           socket.end();
           return;
         }
@@ -424,14 +533,21 @@ it.each([false, true])(
         cwd: root,
         fixtureName: 'dispatch',
         env: environment,
-        args: ['graph', 'prepare'],
+        args,
       });
       expect(sent).toEqual(
         accepted ? ['hello', 'acquire', 'prepare'] : ['hello'],
       );
       expect(output.code, output.stderr + output.stdout).toBe(0);
       expect(existsSync(file('.limina', 'manifest.json'))).toBe(true);
-      expect(readFileSync(file('calls'), 'utf8')).toBe('graph\n');
+      expect(readFileSync(file('calls'), 'utf8')).toBe(`${args[0]}\n`);
+      if (args[0] === 'check') {
+        expect(preparation).toMatchObject({
+          force: true,
+          subscriptionCapabilities: ['checker:build'],
+        });
+        expect(output.stdout).toContain('limina check compile passed');
+      }
     } finally {
       rmSync(location.file, { force: true });
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -731,6 +847,103 @@ it('qualifies policy inputs before rechecking affected projects and import files
     rmSync(output, { recursive: true, force: true });
   }
 });
+
+it.each(['tsc', 'svelte-check', 'vue-tsc'])(
+  'reuses the service across tool calls without reusing the caller environment for %s',
+  async (checker) => {
+    const { root, file, status } = fixture();
+    const link = (name: string, installed = name) => {
+      const manifest = createRequire(import.meta.url).resolve(
+        `${installed}/package.json`,
+      );
+      symlinkSync(
+        path.dirname(manifest),
+        file('node_modules', name),
+        'junction',
+      );
+    };
+    const log =
+      "require('node:fs').appendFileSync('framework', process.env.CODEX_TOOL_CALL_ID + '\\n');";
+    const compilerOptions = {
+      types: [],
+      module: 'ESNext',
+      moduleResolution: 'Bundler',
+      lib: ['ES2022', 'DOM'],
+    };
+    if (checker === 'svelte-check') {
+      link('svelte', 'svelte-v4-min');
+      link('svelte-check', 'svelte-check-v4-min');
+      link('svelte2tsx');
+      writeFileSync(file('svelte.config.cjs'), `${log} module.exports = {};`);
+      writeFileSync(file('src', 'App.svelte'), '<p>Hello</p>');
+    } else if (checker === 'vue-tsc') {
+      link('vue');
+      link('vue-tsc');
+      writeFileSync(file('src', 'App.vue'), '<template>Hello</template>');
+      writeFileSync(
+        file('plugin.cjs'),
+        `${log} module.exports = () => ({ version: 2.1 });`,
+      );
+      writeFileSync(
+        file('base.json'),
+        JSON.stringify({
+          vueCompilerOptions: { plugins: [file('plugin.cjs')] },
+        }),
+      );
+    }
+    writeFileSync(
+      file('tsconfig.json'),
+      JSON.stringify({
+        compilerOptions,
+        extends: checker === 'vue-tsc' ? './base.json' : undefined,
+        include: ['src/**/*'],
+      }),
+    );
+    writeFileSync(
+      file('limina.config.mjs'),
+      `import { appendFileSync } from 'node:fs';
+       export default () => {
+         appendFileSync('calls', process.env.CODEX_TOOL_CALL_ID + '\\n');
+         return { scope: { checkers: { '${checker}': { include: ['tsconfig.json'] } } } };
+       };`,
+    );
+    const check = async (id: string) => {
+      const result = await runLimina({
+        cwd: root,
+        fixtureName: 'tool-call',
+        args: [
+          'graph',
+          'check',
+          ...(id === 'second' && checker === 'tsc' ? ['--profile'] : []),
+        ],
+        env: { ...environment, CODEX_TOOL_CALL_ID: id },
+      });
+      expect(result.code, result.stderr + result.stdout).toBe(0);
+      return status();
+    };
+    const first = await check('first');
+    expect(first).toMatchObject({ running: true, requests: 1 });
+    if (checker !== 'tsc') {
+      expect(readFileSync(file('framework'), 'utf8')).toContain('first\n');
+      writeFileSync(file('framework'), '');
+    }
+    expect(await check('second')).toMatchObject({
+      pid: first.pid,
+      requests: 2,
+    });
+    expect(readFileSync(file('calls'), 'utf8')).toBe('first\nsecond\n');
+    if (checker === 'tsc') {
+      const profile = await readAnalysisProfile(file('.limina', 'profiles'));
+      expect(
+        profileMetric(profile, 'daemon.ipc.prepared.frames'),
+      ).toBeGreaterThan(0);
+    } else {
+      expect(readFileSync(file('framework'), 'utf8')).toMatch(
+        /^(?:second\n)+$/u,
+      );
+    }
+  },
+);
 
 it('starts a compatible runtime on the first request after the environment changes', async () => {
   const { root, run, status } = fixture();

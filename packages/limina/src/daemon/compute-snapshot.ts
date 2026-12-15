@@ -170,7 +170,7 @@ export interface PrepareResponse {
   readonly workspacePackages?: readonly WorkspacePackage[];
 }
 
-export interface VerifyExecutionRequest {
+export interface VerifyExecutionInput {
   readonly closure: {
     readonly configs: readonly string[];
     readonly executedConfigs: readonly string[];
@@ -187,7 +187,30 @@ export interface VerifyExecutionRequest {
   readonly snapshotId: string;
 }
 
+export type VerifyExecutionRequest =
+  | VerifyExecutionInput
+  | (Omit<VerifyExecutionInput, 'closure'> & { readonly closureId: string });
+
+export interface RegisteredExecutionInput {
+  readonly closureId: string;
+  readonly request: VerifyExecutionInput;
+}
+
+export function captureExecutionInput({
+  closure,
+  invocation,
+  snapshotId,
+}: VerifyExecutionInput): VerifyExecutionInput {
+  const { inputs, ...selection } = closure;
+  return {
+    closure: { ...structuredClone(selection), inputs: inputs.slice() },
+    invocation: structuredClone(invocation),
+    snapshotId,
+  };
+}
+
 export interface VerifyExecutionResponse {
+  readonly closureId?: string;
   readonly refusal?: RemoteExecutionRefusal;
   readonly verified: boolean;
 }
@@ -207,6 +230,16 @@ export type ValidateInputsRequest = {
       readonly paths: readonly string[];
     }
 );
+
+export function validationBatchKind(
+  request: ValidateInputsRequest,
+): 'governance' | 'execution' | undefined {
+  if (request.except !== undefined) return undefined;
+  if (request.mode === 'governance') return 'governance';
+  return request.mode === 'scope' || request.mode === 'selected'
+    ? 'execution'
+    : undefined;
+}
 
 export interface ValidateInputsResponse {
   readonly scopeId?: string;

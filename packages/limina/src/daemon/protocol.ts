@@ -40,10 +40,12 @@ export type Message =
       operation: Control;
       protocol: number;
       identity: string;
+      toolCall?: string;
       root: string;
     }
   | { kind: 'ready' | 'incompatible' | 'stopped' }
   | { kind: 'acquire'; id: string }
+  | { kind: 'foreground-required'; id: string }
   | { kind: 'admitted'; id: string }
   | { kind: 'prepare'; id: string; request: PrepareRequest }
   | { kind: 'prepared'; id: string; response: PrepareResponse }
@@ -79,7 +81,7 @@ export type Message =
       kind: 'validate-inputs';
       id: string;
       request: ValidateInputsRequest;
-      peers?: readonly PlanBinding[];
+      peers?: readonly ValidateInputsRequest[];
     }
   | {
       kind: 'validate-inputs-result';

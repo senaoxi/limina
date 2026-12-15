@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { serialize } from 'node:v8';
 import { expect, it, vi } from 'vitest';
+import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { DaemonComputeClient } from '../daemon/compute-client';
 import {
   daemonEntry,
@@ -39,6 +40,22 @@ async function* split(bytes: Buffer, sizes: number[]) {
   }
   yield bytes.subarray(offset);
 }
+
+it.each(['NODE_OPTIONS', 'PATH', 'CODEX_TOOL_INPUT'])(
+  'keeps %s in the runtime identity across tool calls',
+  (key) => {
+    try {
+      vi.stubEnv('CODEX_TOOL_CALL_ID', 'first');
+      const identity = runtimeIdentity(process.cwd());
+      vi.stubEnv('CODEX_TOOL_CALL_ID', 'second');
+      expect(runtimeIdentity(process.cwd())).toBe(identity);
+      vi.stubEnv(key, `${process.env[key] ?? ''}-changed`);
+      expect(runtimeIdentity(process.cwd())).not.toBe(identity);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 it('decodes split headers, partial bodies and coalesced frames in order', async () => {
   const rows: Message[] = [
@@ -181,7 +198,7 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
   }
 });
 
-it('batches only unread plan checks and rejects queued work on disconnect', async () => {
+async function openComputeClient() {
   const root = mkdtempSync(path.join(tmpdir(), 'limina-validation-'));
   const address = endpoint(root).address(newToken());
   const server = createServer();
@@ -197,6 +214,134 @@ it('batches only unread plan checks and rejects queued work on disconnect', asyn
     messages(socket),
     new AbortController().signal,
   );
+  return {
+    client,
+    peer,
+    wire,
+    close() {
+      client.close();
+      peer.destroy();
+      server.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+it('transfers an unchanged execution closure once and resends any changed selection', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
+  const invocation = {
+    checkerName: 'tsc',
+    configPath: 'build.json',
+    args: ['-b'],
+  };
+  const project = { checkerName: 'tsc', sourceConfigPath: 'source.json' };
+  const closure = {
+    configs: ['source.json'],
+    executedConfigs: ['build.json'],
+    inputs: ['index.ts'],
+    projects: [project],
+    references: [{ from: project, to: { ...project } }],
+  };
+  const request = { snapshotId: 'one', invocation, closure };
+  async function exchange(input: typeof request, closureId?: string) {
+    const pending = client.verifyExecution(input);
+    const frame = await wire.next();
+    if (frame.done || frame.value.kind !== 'verify-execution')
+      throw new Error('Missing execution verification.');
+    send(peer, {
+      id: frame.value.id,
+      kind: 'verify-execution-result',
+      response: { verified: true, closureId },
+    });
+    await pending;
+    return frame.value.request;
+  }
+  try {
+    const original = structuredClone(request);
+    const first = exchange(request, 'issued');
+    closure.inputs[0] = 'changed.ts';
+    expect(await first).toEqual(original);
+    expect(await exchange(request)).toEqual(request);
+    closure.inputs[0] = 'index.ts';
+    expect(await exchange(structuredClone(request))).toEqual({
+      snapshotId: 'one',
+      invocation,
+      closureId: 'issued',
+    });
+    const other = { ...request, snapshotId: 'two' };
+    expect(await exchange(other)).toEqual(other);
+    closure.references[0]!.to.checkerName = 'tsgo';
+    expect(await exchange(request)).toEqual(request);
+    closure.references[0]!.to.checkerName = 'tsc';
+    invocation.args.push('--watch');
+    expect(await exchange(request)).toEqual(request);
+    invocation.args.pop();
+    client.releaseSnapshot(request.snapshotId);
+    expect((await wire.next()).value).toMatchObject({
+      kind: 'release-snapshot',
+    });
+    expect(await exchange(request)).toEqual(request);
+  } finally {
+    close();
+  }
+});
+
+it('batches only strict execution checks queued together in the same read phase', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
+  const snapshotId = 'snapshot';
+  try {
+    const replay = new EpochInputReplay();
+    const scope = {
+      mode: 'scope' as const,
+      snapshotId,
+      configs: ['config'],
+      executedConfigs: [],
+      paths: ['source'],
+    };
+    const selected = { mode: 'selected' as const, snapshotId, scopeId: 'a' };
+    const initial = client.validateInputs(scope, replay);
+    const known = client.validateInputs(selected, replay);
+    const batch = await wire.next();
+    if (batch.done || batch.value.kind !== 'validate-inputs')
+      throw new Error('Missing execution input batch.');
+    expect(batch.value.request).toEqual(scope);
+    expect(batch.value.peers).toEqual([selected]);
+    const late = client.validateInputs(selected, replay);
+    const fresh = client.validateInputs(selected, new EpochInputReplay());
+    const excepted = { ...selected, except: ['output'] };
+    const managed = client.validateInputs(excepted, replay);
+    send(peer, {
+      id: batch.value.id,
+      kind: 'validate-inputs-result',
+      responses: [
+        { ok: true, scopeId: 'b' },
+        { ok: false, driftPath: 'source' },
+      ],
+    });
+    await expect(Promise.all([initial, known])).resolves.toEqual([
+      { ok: true, scopeId: 'b' },
+      { ok: false, driftPath: 'source' },
+    ]);
+    for (const expected of [selected, selected, excepted]) {
+      const single = await wire.next();
+      if (single.done || single.value.kind !== 'validate-inputs')
+        throw new Error('Missing isolated execution input check.');
+      expect(single.value.request).toEqual(expected);
+      expect(single.value.peers ?? []).toEqual([]);
+      send(peer, {
+        id: single.value.id,
+        kind: 'validate-inputs-result',
+        responses: [{ ok: true }],
+      });
+    }
+    await Promise.all([late, fresh, managed]);
+  } finally {
+    close();
+  }
+});
+
+it('batches only unread plan checks and rejects queued work on disconnect', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
   const snapshotId = 'snapshot';
   const request = (domain: 'graph' | 'proof') =>
     client.validateInputs({
@@ -229,7 +374,7 @@ it('batches only unread plan checks and rejects queued work on disconnect', asyn
       throw new Error('Missing batch.');
     expect(next.value).toMatchObject({
       request: { plan: { domain: 'graph' } },
-      peers: [{ domain: 'proof' }],
+      peers: [{ mode: 'governance', plan: { domain: 'proof' } }],
     });
     send(peer, {
       id: next.value.id,
@@ -260,9 +405,6 @@ it('batches only unread plan checks and rejects queued work on disconnect', asyn
     client.close();
     await Promise.all(disconnected);
   } finally {
-    client.close();
-    peer.destroy();
-    server.close();
-    rmSync(root, { recursive: true, force: true });
+    close();
   }
 });

@@ -26,6 +26,7 @@ import {
   protocol,
   readOwner,
   runtimeIdentity,
+  toolCallIdentity,
 } from './endpoint';
 import { lastExit } from './exit';
 import { type Control, messages, send } from './protocol';
@@ -90,6 +91,7 @@ async function connect(location: Endpoint, operation: Control) {
     const input = messages(socket);
     send(socket, {
       identity: operation === 'compute' ? runtimeIdentity(location.root) : '',
+      toolCall: operation === 'compute' ? toolCallIdentity() : undefined,
       kind: 'hello',
       operation,
       protocol,

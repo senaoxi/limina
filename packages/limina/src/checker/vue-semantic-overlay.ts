@@ -1,5 +1,9 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  missingCallerEnvironment,
+  requireCallerEnvironment,
+} from '#utils/request-signal';
 import { readSourceConfigText } from '#utils/source-config-text';
 import { createHash } from 'node:crypto';
 import type ts from 'typescript';
@@ -235,6 +239,24 @@ export function createVueOverlaySystem(options: {
               normalized,
               virtualFiles: options.virtualFiles,
             });
+      if (
+        content !== undefined &&
+        options.observeConfigReads &&
+        missingCallerEnvironment.getStore()
+      ) {
+        // language-core requires plugins while parsing the config and its extends.
+        const parsed = options.tsModule.parseConfigFileTextToJson(
+          normalized,
+          content,
+        );
+        const plugins = parsed.config?.vueCompilerOptions?.plugins;
+        if (
+          parsed.error ||
+          (plugins !== undefined &&
+            (!Array.isArray(plugins) || plugins.length > 0))
+        )
+          requireCallerEnvironment();
+      }
       recordRead({ content, fileName: normalized, recorder: options.recorder });
       return content;
     },

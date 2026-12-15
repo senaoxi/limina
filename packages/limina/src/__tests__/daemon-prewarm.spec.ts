@@ -610,6 +610,86 @@ it.each([
   },
 );
 
+it('rechecks execution evidence under a closure handle only for its live snapshot and target', async () => {
+  const { configBuffer, file, service } = await createServiceFixture();
+  const prepare = () =>
+    service.prepare(
+      {
+        canPublish: false,
+        command: { name: 'check', flags: {} },
+        config: configBuffer,
+        force: false,
+        profile: false,
+        purpose: 'complete',
+        subscriptionCapabilities: ['graph:check'],
+      },
+      new AbortController().signal,
+    );
+  const { snapshotId, graph } = await prepare();
+  const sourceConfigPath = file('tsconfig.json');
+  const configPath = graph?.sourceToDts.get('tsc')?.get(sourceConfigPath);
+  if (!configPath || !graph) throw new Error('Missing declaration target.');
+  const invocation = { configPath, checkerName: 'tsc' };
+  const closure = {
+    configs: [sourceConfigPath],
+    executedConfigs: [configPath],
+    inputs: [file('src', 'index.ts')],
+    projects: [{ sourceConfigPath, checkerName: 'tsc' }],
+    references: [],
+  };
+  const first = await service.verifyExecution({
+    snapshotId,
+    invocation,
+    closure,
+  });
+  expect(first.verified).toBe(true);
+  if (!first.closureId) throw new Error('Missing execution closure handle.');
+  const reuse = { snapshotId, invocation, closureId: first.closureId };
+  const changed = await service.verifyExecution({
+    snapshotId,
+    invocation,
+    closure: { ...closure, inputs: [...closure.inputs, sourceConfigPath] },
+  });
+  expect(changed.verified).toBe(true);
+  expect(changed.closureId).toBeUndefined();
+  closure.configs.length = 0;
+  await expect(
+    service.verifyExecution({ snapshotId, invocation, closure }),
+  ).resolves.toMatchObject({ verified: false });
+  await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
+    verified: true,
+  });
+  const other = await prepare();
+  for (const request of [
+    { ...reuse, closure },
+    { ...reuse, closureId: 'unknown' },
+    { ...reuse, invocation: { ...invocation, args: ['--watch'] } },
+    { ...reuse, snapshotId: other.snapshotId },
+  ]) {
+    await expect(service.verifyExecution(request)).resolves.toMatchObject({
+      verified: false,
+    });
+  }
+  service.releaseSnapshot(other.snapshotId);
+
+  const files = graph.generatedFiles as Map<string, string>;
+  const original = files.get(configPath)!;
+  files.set(configPath, `${original} `);
+  await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
+    verified: false,
+  });
+  files.set(configPath, original);
+  await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
+    verified: true,
+  });
+  const pending = service.verifyExecution(reuse);
+  service.releaseSnapshot(snapshotId);
+  await expect(pending).resolves.toMatchObject({ verified: false });
+  await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
+    verified: false,
+  });
+});
+
 it('revalidates a selected scope and keeps plan failures local to their bindings', async () => {
   const { configBuffer, file, service } = await createServiceFixture();
   const source = file('src', 'index.ts');
@@ -630,23 +710,38 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
       signal,
     );
   const { snapshotId, generation } = await prepare();
-  const [initial] = await service.validateInputs({
-    mode: 'scope',
+  const selection = {
+    mode: 'scope' as const,
     snapshotId,
     configs: [file('tsconfig.json')],
     executedConfigs: [],
     paths: [source],
-  });
-  if (!initial?.ok || !initial.scopeId)
+  };
+  const [initial, invalid, second] = await service.validateInputs(selection, [
+    { ...selection, configs: [file('missing.json')] },
+    { ...selection, paths: [] },
+  ]);
+  if (!initial?.ok || !initial.scopeId || !second?.ok || !second.scopeId)
     throw new Error('Missing execution selection.');
+  expect(invalid).toMatchObject({ ok: false });
+  expect(second.scopeId).not.toBe(initial.scopeId);
+  expect(second.paths).toContain(source);
   const selected = {
     mode: 'selected' as const,
     snapshotId,
     scopeId: initial.scopeId,
   };
   expect(initial.paths).not.toContain(source);
-  await expect(service.validateInputs(selected)).resolves.toMatchObject([
-    { ok: true, paths: [] },
+  const otherScope = { ...selected, scopeId: second.scopeId };
+  await expect(
+    service.validateInputs(selected, [
+      { ...selected, scopeId: 'expired' },
+      otherScope,
+    ]),
+  ).resolves.toMatchObject([
+    { ok: true, scopeId: initial.scopeId, paths: [] },
+    { ok: false },
+    { ok: true, scopeId: second.scopeId, paths: [] },
   ]);
   const context = {
     snapshotId,
@@ -662,13 +757,27 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
     signal,
   );
   const request = { mode: 'governance' as const, snapshotId, plan: graph };
+  const proofRequest = { ...request, plan: proof };
   await expect(
-    service.validateInputs(request, [{ ...proof, planId: 'expired' }, proof]),
+    service.validateInputs(request, [
+      { ...request, plan: { ...proof, planId: 'expired' } },
+      proofRequest,
+    ]),
   ).resolves.toMatchObject([{ ok: true }, { ok: false }, { ok: true }]);
   await expect(
-    service.validateInputs({ ...request, except: [source] }, [proof]),
-  ).rejects.toThrow('Only strict governance');
+    service.validateInputs({ ...request, except: [source] }, [proofRequest]),
+  ).rejects.toThrow('Only strict');
   const other = await prepare();
+  for (const peer of [
+    { ...selection, snapshotId: other.snapshotId },
+    { ...selected, except: [source] },
+    { mode: 'graph' as const, snapshotId },
+    request,
+  ]) {
+    await expect(service.validateInputs(selected, [peer])).rejects.toThrow(
+      'Only strict',
+    );
+  }
   await expect(
     service.validateInputs({ ...selected, snapshotId: other.snapshotId }),
   ).resolves.toMatchObject([{ ok: false }]);
@@ -679,15 +788,18 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
   await expect(
     service.validateInputs({ ...selected, except: [source] }),
   ).resolves.toMatchObject([{ ok: true }]);
-  await expect(service.validateInputs(selected)).resolves.toMatchObject([
+  await expect(
+    service.validateInputs(selected, [otherScope]),
+  ).resolves.toMatchObject([
+    { ok: false, driftPath: source },
     { ok: false, driftPath: source },
   ]);
-  await expect(service.validateInputs(request, [proof])).resolves.toMatchObject(
-    [
-      { ok: false, driftPath: source },
-      { ok: false, driftPath: source },
-    ],
-  );
+  await expect(
+    service.validateInputs(request, [proofRequest]),
+  ).resolves.toMatchObject([
+    { ok: false, driftPath: source },
+    { ok: false, driftPath: source },
+  ]);
   service.releaseSnapshot(snapshotId);
   await expect(service.validateInputs(selected)).resolves.toMatchObject([
     { ok: false },
