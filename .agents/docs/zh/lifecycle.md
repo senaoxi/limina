@@ -161,7 +161,7 @@ CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立
 
 [治理证据](../../../packages/limina/src/daemon/governance-evidence.ts)直接保留独立的签名和观测。命中后仍须复核当前观测。已解析的本地普通文件可以按原始路径重新判断是否存在。包解析、缺失资源与非普通文件仍需原解析器复核。[资源测试](../../../packages/limina/src/__tests__/resource-resolution-conditions.spec.ts)覆盖文件移除和目录替换。
 
-[归属分析](../../../packages/limina/src/core/build-graph/checker-ownership-dependency-facts.ts)逐一校验选中的类型配置，仅为需要更新的项目调度依赖采集。[常驻项目](../../../packages/limina/src/core/build-graph/resident-locked-project.ts)保存冻结的依赖事实、用途索引和可重放的读取记录。前台请求和空闲预计算都可以提供这些数据。复用前先比对配置、代次、订阅、根文件、工作区边界和编译器证据，再校验额外读取。即使生成的声明、文件长度和时间戳都不变，导入关系也可能改变。[调度测试](../../../packages/limina/src/__tests__/resident-project-scheduling.spec.ts)将这种编辑下的 Native 和 Vue 结果与强制分析对照。
+独立的[项目状态](../../../packages/limina/src/core/build-graph/locked-project-state.ts)按项目定义指纹保留规范化根文件和查询键。本轮编译器观测、工作区查询和执行权限由每次调用提供。[归属分析](../../../packages/limina/src/core/build-graph/checker-ownership-dependency-facts.ts)逐一校验选中的类型配置，仅为需要更新的项目调度依赖采集。[常驻项目](../../../packages/limina/src/core/build-graph/resident-locked-project.ts)保存冻结的依赖事实、用途索引和可重放的读取记录。前台请求和空闲预计算都可以提供这些数据。复用前先比对配置、代次、订阅、根文件、工作区边界和编译器证据，再校验额外读取。即使生成的声明、文件长度和时间戳都不变，导入关系也可能改变。[调度测试](../../../packages/limina/src/__tests__/resident-project-scheduling.spec.ts)将这种编辑下的 Native 和 Vue 结果与强制分析对照。
 
 分别统计进入 `locked-project-dependencies` 的采集项目、复用常驻事实的项目（`daemon.locked-projects.reused`）和接受本轮生产者交接的项目（`graph.locked-projects.handoff`）。`graph.locked-projects.elapsed` 统计包含项目校验与组装的耗时。外层 `locked-dependency-analysis` 还包含归属分析的工作区准备。每次请求仍需绑定当前源码证据、检查声明义务、解析补充候选，并自行管理归档页。同一项目的一次同步评估中，解析选项相同的补充查询可以共用解析器。下一次采集需要新的解析器。
 

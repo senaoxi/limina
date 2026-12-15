@@ -1,6 +1,7 @@
 {
   "scope": "Qualified adoption of semantic facts, runtime queries and parsed source configs, scoped reads, cooperative publication, failed-write rollback and post-commit reclamation (I09–I11). Governance profiles reopen one physical envelope for a work target with two independently qualified consumer signatures.",
   "sourceMapping": {
+    "packages/limina/src/core/build-graph/locked-project-state.ts": "lockedProjectSlot",
     "packages/limina/src/core/build-graph/resident-locked-project.ts": "residentLockedProject",
     "packages/limina/src/core/project-dependencies/resident-framework.ts": "resumeFrameworkReferences",
     "packages/limina/src/core/project-dependencies/resident-native.ts": "resumeNativeReferences",
@@ -297,7 +298,7 @@
   "driftReview": {
     "baseline": "1f6867cdad02e6cf6654541bb668afbb7a524ab3",
     "committedSourceHash": "d64f9d6a6edf8fc5a4cdb59028f6ccebebd88eab847298c8073a71042c888db9",
-    "sourceHash": "0e7f13ee7ab35771df2f58c8225b0694e184e926c18376ca12ab5064894ab426",
+    "sourceHash": "dd9c8b8192a7834cfe4e911560c8e32e0ec3f234486a9531b56b03f8d86dc2ad",
     "modelHash": "15af6ed42bf0ec973d120835199c207d1260c206f2acc3704b72503ee69712f9"
   }
 }
