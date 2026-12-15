@@ -12,8 +12,13 @@ import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
 import { serializeEvidence } from '../analysis-cache/evidence-encoding';
 import { analysisHash } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
+import {
+  areVirtualResolutionInputsCurrent,
+  VirtualResolutionInputs,
+} from '../typescript-semantic/virtual-resolution-host';
 import type { SvelteSemanticToolchain } from './toolchain';
 import type { SvelteSemanticProject } from './types';
 
@@ -28,13 +33,30 @@ export interface PreparedFile {
   sourceText: string;
 }
 
+// Only the compiler's actual import record and resolution are needed to
+// recompute source associations. ASTs and the Program stay in the request.
+export type SvelteNativeImport = Pick<
+  FrameworkCompilerRequest,
+  'record' | 'raw'
+>;
+
 interface ComponentEvidence {
+  native?: SvelteNativeImport[];
+  overlayReads?: VirtualResolutionInputs;
   files: Map<string, Omit<PreparedFile, 'reads'>>;
   records: DiscoveryRecord[];
 }
 
+interface RestoredComponents {
+  files: Map<string, PreparedFile>;
+  native?: SvelteNativeImport[];
+  reads: EpochInputs;
+}
+
 export interface ComponentHistory {
-  restore(): Map<string, PreparedFile> | undefined;
+  restore(): RestoredComponents | undefined;
+  captureNative(native: FrameworkCompilerRequest[], reads: EpochInputs): void;
+  overlayReads?: VirtualResolutionInputs;
   capture(key: string, file: PreparedFile): void;
   invalidate(): void;
 }
@@ -47,7 +69,9 @@ export function componentHistory(
   toolchain: SvelteSemanticToolchain,
   projectIdentity: string,
   keys: readonly string[],
+  purpose: 'source' | 'consumer' = 'source',
 ): ComponentHistory | undefined {
+  const isConsumer = purpose === 'consumer';
   const cache = residentAnalysis();
   if (
     !cache ||
@@ -55,7 +79,10 @@ export function componentHistory(
     !scope.analysis.configVersion ||
     scope.analysis.inputs.toolchainChanged ||
     !canReuseConfigProjection(toolchain.tsModule) ||
-    project.virtualFiles?.size ||
+    (!isConsumer && project.virtualFiles?.size) ||
+    (isConsumer &&
+      (!project.virtualFiles?.size ||
+        project.fileNames.some((file) => project.virtualFiles!.has(file)))) ||
     project.options.traceResolution
   )
     return undefined;
@@ -63,6 +90,9 @@ export function componentHistory(
     scope.analysis.identity,
     project.configPath,
     project.packageRootDir,
+    project.resolverConfigPath,
+    // Provisional and final check configurations can differ in one invocation.
+    isConsumer && project.virtualFiles?.get(project.resolverConfigPath),
   ])}`;
   let identity: string;
   try {
@@ -93,20 +123,69 @@ export function componentHistory(
   const required = new Set(keys);
   const inputs = new EpochInputs();
   let isComplete = true;
+  let native: SvelteNativeImport[] | undefined;
+  const overlayReads = isConsumer ? new VirtualResolutionInputs() : undefined;
+  function retain(): void {
+    if (!isComplete || group.size !== required.size || (isConsumer && !native))
+      return;
+    const records = inputs.snapshot();
+    if (!records?.length) return;
+    const page = compressEvidenceBytes(
+      serializeEvidence({
+        files: group,
+        records,
+        native,
+        overlayReads,
+      } satisfies ComponentEvidence),
+      undefined,
+    );
+    cache!.retain(
+      slot,
+      { identity, page },
+      page.bytes.byteLength + 256,
+      [],
+      'index',
+    );
+    isComplete = false;
+    group.clear();
+  }
   return {
+    overlayReads,
+    captureNative(requests, reads) {
+      try {
+        inputs.append(reads);
+        native = requests.map(({ record, raw }) => ({
+          record,
+          raw: raw && { resolvedModule: raw.resolvedModule },
+        }));
+        retain();
+      } catch {
+        isComplete = false;
+      }
+    },
     invalidate() {
       isComplete = false;
     },
-    restore(): Map<string, PreparedFile> | undefined {
+    restore(): RestoredComponents | undefined {
       const prior = cache.get<{
         identity: string;
         page: CompressedEvidencePage;
       }>(slot);
       if (prior?.identity !== identity) return undefined;
       try {
-        const { files, records } = decodeEvidencePage<ComponentEvidence>(
-          prior.page,
-        );
+        const { files, records, native, overlayReads } =
+          decodeEvidencePage<ComponentEvidence>(prior.page);
+        if (
+          isConsumer &&
+          (!native ||
+            !overlayReads ||
+            !project.virtualFiles ||
+            !areVirtualResolutionInputsCurrent(
+              overlayReads,
+              project.virtualFiles,
+            ))
+        )
+          return undefined;
         const reads = new EpochInputs();
         if (
           !reads.validateSynchronous(
@@ -121,7 +200,7 @@ export function componentHistory(
           if (!file) return undefined;
           result.set(key, { ...file, reads });
         }
-        return result;
+        return { files: result, reads, native };
       } catch {
         return undefined;
       }
@@ -139,24 +218,7 @@ export function componentHistory(
           sourceText: file.sourceText,
           preparation: file.preparation,
         });
-        if (group.size !== required.size) return;
-        const records = inputs.snapshot();
-        if (!records?.length) return;
-        const page = compressEvidenceBytes(
-          serializeEvidence({
-            files: group,
-            records,
-          } satisfies ComponentEvidence),
-          undefined,
-        );
-        cache.retain(
-          slot,
-          { identity, page },
-          page.bytes.byteLength + 256,
-          [],
-          'index',
-        );
-        group.clear();
+        retain();
       } catch {
         isComplete = false;
       }

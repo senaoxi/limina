@@ -84,6 +84,19 @@ it.runIf(workflowMode() === 'active')(
         unavailable: true,
       });
       service.releaseSnapshot(consumer.snapshotId);
+      const mismatch = await prepare();
+      await expect(
+        service.prepareConsumer(
+          {
+            generation: mismatch.generation,
+            snapshotId: mismatch.snapshotId,
+            receiptIdentity: 'forged',
+          },
+          signal,
+        ),
+      ).rejects.toThrow(/receipt does not match/);
+      expect(service.status()).toMatchObject({ activeHandles: 0 });
+
       const second = await prepare();
       const mirror = createSvelteDeclarationBindings(receipt, config.rootDir)
         .keys()

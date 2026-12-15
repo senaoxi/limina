@@ -3,6 +3,7 @@ import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
 import {
+  copyFile,
   mkdir,
   readFile,
   rm,
@@ -124,15 +125,12 @@ async function createProducerWorkspace(checker: 'vue-tsc' | 'tsc' = 'vue-tsc') {
   return { fixture, config };
 }
 
-function createResidentProducer(
-  { configPath }: Awaited<ReturnType<typeof loadConfig>>,
-  purpose: 'complete' | 'producer-build' = 'producer-build',
-) {
+function observeConfig(configPath: string) {
   // Observe the real config in the CLI loader environment. Vitest installs
   // a custom loader, which correctly disqualifies its own configuration.
   const loader = new URL('../config/loader.ts', import.meta.url).href;
   const transfer = new URL('../config/transfer.ts', import.meta.url).href;
-  const payload = execFileSync(process.execPath, [
+  return execFileSync(process.execPath, [
     '--import',
     pathToFileURL(require.resolve('tsx')).href,
     '--input-type=module',
@@ -143,6 +141,13 @@ function createResidentProducer(
       `process.stdout.write(transferConfig(await loadConfig({ configPath: ${JSON.stringify(configPath)} })));`,
     ].join('\n'),
   ]);
+}
+
+function createResidentProducer(
+  { configPath }: Awaited<ReturnType<typeof loadConfig>>,
+  purpose: 'complete' | 'producer-build' = 'producer-build',
+) {
+  const payload = observeConfig(configPath);
   // Deliberately deliver no watcher events. Every invocation has a new manager.
   const cache = new ResidentAnalysis(() => {});
   return (shouldForce = false, shouldPublish = false) =>
@@ -505,6 +510,148 @@ describe.runIf(workflowMode() === 'active')(
         expect(forced.work).toContain('svelte-program-create');
         expect(changed.edges).toEqual(forced.edges);
         expect(changed.outputs).toEqual(forced.outputs);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it('rebuilds only the Svelte consumer whose current declaration mirror changed', async () => {
+      const { fixture } = await createSvelteProducerWorkspace();
+      try {
+        const { path } = fixture;
+        await writeFile(
+          path('pnpm-workspace.yaml'),
+          'packages:\n  - shared\n  - app\n  - peer\n',
+        );
+        await writeFile(
+          path('limina.config.json'),
+          JSON.stringify({
+            scope: {
+              checkers: {
+                tsc: { include: ['shared/tsconfig.json'] },
+                'svelte-check': {
+                  include: ['app/tsconfig.json', 'peer/tsconfig.json'],
+                },
+              },
+            },
+          }),
+        );
+        await mkdir(path('peer/src'), { recursive: true });
+        await writeFile(
+          path('peer/package.json'),
+          JSON.stringify({
+            name: '@fixture/peer',
+            type: 'module',
+            private: true,
+            devDependencies: { svelte: '4.0.0', 'svelte-check': '4.0.0' },
+          }),
+        );
+        await writeFile(
+          path('peer/src/Peer.svelte'),
+          '<script lang="ts">export let value = 1;</script><p>{value}</p>\n',
+        );
+        await copyFile(path('app/tsconfig.json'), path('peer/tsconfig.json'));
+        await linkPackages(path('peer'), [
+          ['typescript', 'typescript'],
+          ['svelte', 'svelte-v4-min'],
+          ['svelte-check', 'svelte-check-v4-min'],
+          ['svelte2tsx', 'svelte2tsx'],
+        ]);
+
+        // The app reads the mirror itself. Both projects see the same virtual
+        // namespace, but the independent peer never requests that declaration.
+        const mirror = '.limina/declarations/svelte/shared/src/index.d.ts';
+        const app = JSON.parse(
+          await readFile(path('app/tsconfig.json'), 'utf8'),
+        );
+        app.compilerOptions.paths = {
+          '@fixture/shared': [`../${mirror}`, '../shared/src/index.ts'],
+        };
+        await writeFile(path('app/tsconfig.json'), JSON.stringify(app));
+        const payload = observeConfig(path('limina.config.json'));
+        const cache = new ResidentAnalysis(() => {});
+        async function run(shouldForce = false) {
+          const config = receiveConfig(payload);
+          const preflight = new LiminaPreflightManager({
+            config,
+            analysisCache: true,
+            forceAnalysisCache: shouldForce,
+          });
+          try {
+            const built = await cache.run(
+              () =>
+                ensureBuilt({
+                  config,
+                  preflight,
+                  cwd: fixture.root,
+                  runner: createDefaultRunner({ stdio: 'ignore' }),
+                }),
+              'prepare',
+            );
+            if (!built.hasValidReceipt)
+              throw new Error('Missing producer receipt.');
+            const observer = new AnalysisObserver('check', performance.now());
+            const graph = await cache.run(async () => {
+              const materialized = await runWithProfile(observer, async () => {
+                await preflight.prepareConsumerPhase(built.receipt);
+                return preflight.ensureGeneratedArtifactsMaterialized();
+              });
+              await preflight.publishAnalysisCache();
+              return materialized.graph;
+            }, 'consumer');
+            expect(graph.producerBuildReceipt).toBe(built.receipt);
+            observer.stop(true);
+            const { work, contexts } = observer.snapshot();
+            const projects = new Map(
+              contexts.map((entry) => [entry.id, entry.project]),
+            );
+            const created = new Set(
+              work
+                .filter((entry) => entry.op === 'svelte-program-create')
+                .map((entry) =>
+                  entry.scope[0] === 'context'
+                    ? projects.get(entry.scope[1])
+                    : entry.scope[1],
+                ),
+            );
+            return {
+              receipt: built.receipt.identity,
+              app: created.has(observer.project(path('app/tsconfig.json'))),
+              peer: created.has(observer.project(path('peer/tsconfig.json'))),
+              edges: graph.dependencyEdges,
+              files: graph.generatedFiles,
+              inputs: work.some(
+                (entry) =>
+                  entry.op === 'framework-execution-input-program-create',
+              ),
+            };
+          } finally {
+            preflight.dispose();
+          }
+        }
+        const first = await run();
+        expect(first).toMatchObject({ app: true, peer: true, inputs: true });
+        expect(first.edges).toContainEqual(
+          expect.objectContaining({
+            kind: 'framework-declaration',
+            resolvedFilePath: path(mirror),
+          }),
+        );
+        const hot = await run();
+        expect(hot).toMatchObject({ app: false, peer: false, inputs: false });
+        expect(hot.edges).toEqual(first.edges);
+        await writeFile(
+          path('shared/src/index.ts'),
+          'export const greet = (name: string) => 1;\n',
+        );
+        const changed = await run();
+        expect(changed.receipt).not.toBe(hot.receipt);
+        expect(changed).toMatchObject({ app: true, peer: false, inputs: true });
+        expect(await readFile(path(mirror), 'utf8')).toContain('=> number');
+        const forced = await run(true);
+        expect(forced).toMatchObject({ app: true, peer: true, inputs: true });
+        expect(changed.edges).toEqual(forced.edges);
+        expect(changed.files).toEqual(forced.files);
       } finally {
         await fixture.cleanup();
       }
