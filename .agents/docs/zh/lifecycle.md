@@ -525,11 +525,11 @@ Resolution、preparation、显式 TypeEvidence、依赖观察及支持输入枚�
 
 在一次框架执行输入收集中，直接导入和传递导入共享当前视图的解析 host。每次查找仍将文件系统观测记录到该目标的输入作用域。下次收集按自己的虚拟文件和编译器选项构造 host。
 
-[框架执行输入采集器](../../../packages/limina/src/core/analysis-cache/framework-program-reads.ts)可以重放 Svelte 消费者或 Astro 后备采集路径的物理读取。编译器宿主、配置、选项、有序根文件和全部虚拟路径都要匹配。仅新增路径就可能改变目录成员或让此前未命中的解析成功。采集器比较宿主实际读取的虚拟文件内容，并严格复核物理观察，再将证据交给本次请求。遇到无法观测的宿主操作或证据不足时重新采集。强制分析或配置证据不完整时跳过复用。语义 Program 和 Checker 仍按各自的约定执行。
+[框架执行输入采集器](../../../packages/limina/src/core/analysis-cache/framework-program-reads.ts)可以重放 Svelte 消费者或 Astro 后备采集路径的物理读取。编译器宿主、配置、选项、有序根文件和已探测的虚拟文件与目录成员都要匹配。新增路径可能让此前未命中的解析成功，因此命中和未命中的探测都要复核。采集器比较宿主实际读取的虚拟文件内容，并严格复核物理观察，再将证据交给本次请求。遇到无法观测的宿主操作或证据不足时重新采集。强制分析或配置证据不完整时跳过复用。语义 Program 和 Checker 仍按各自的约定执行。
 
 Daemon 准备生产者分析时可以复用两类[框架观测](../../../packages/limina/src/__tests__/producer-handoff-reuse.spec.ts)。两者都要求配置仍然有效、工具链受支持。没有收到文件事件也要复核输入。禁用缓存、强制分析或证据不完整时重新计算。
 
-- [Svelte 依赖准备](../../../packages/limina/src/core/svelte-semantic/component-history.ts)按共享同一个有界 Program 的组件分组。兄弟组件生成的脚本可能影响解析。项目、治理边界和组件组匹配后，还要复核整组物理读取，才能采用其中的事实。任一组件变更或宿主执行了未观测的操作，整组都失去复用资格。托管输出和虚拟文件仍走各自的准备路径。
+- [Svelte 依赖准备](../../../packages/limina/src/core/svelte-semantic/component-history.ts)按共享同一个有界 Program 的组件分组。兄弟组件生成的脚本可能影响解析。项目、治理边界和组件组匹配后，还要复核整组物理读取，才能采用其中的事实。任一组件变更或宿主执行了未观测的操作，整组都失去复用资格。校验本轮构建回执和实物镜像后，[消费者](../../../packages/limina/src/core/svelte-semantic/context.ts)可以复用完整组件组及其原生导入请求。重新匹配投影配置、有序根文件、工具链与治理边界，重放物理输入，复核[虚拟宿主](../../../packages/limina/src/core/typescript-semantic/virtual-resolution-host.ts)探测过的文件、目录、缺失候选及读取过的内容。未读取的镜像变化无需使无关组件组失效。归属与输出映射始终按本轮结果计算。
 - [Vue 声明候选](../../../packages/limina/src/core/analysis-cache/vue-candidate.ts)的引用闭包没有自定义插件时，可以复用独立进程的观测。比对暂存文件和有序编译器输入后，重新检查物理读取与查找结果，准入前再核对当前成员绑定。严格回放已经读取并哈希的文件，只有当前目标的设备、inode、大小和高精度修改及变更时间都匹配时才能沿用摘要。每个订阅者仍绑定本次读取。所有工作进程返回后，同一同步批次的候选可以共享不可变成员清单的[绑定校验](../../../packages/limina/src/__tests__/vue-candidate-inputs.spec.ts)。每次构建仍执行所选 Checker。无自定义插件的生产者在构建前可以复用输出映射的工作进程响应。必须比对有序编译器输入、虚拟路径清单和工作进程读取过内容或大小的文件，再复核物理观测与当前成员。未读取的清单仅改变收据时，映射仍然有效。构建后始终重新运行独立编译器观测映射。签发[生产者收据](../../../packages/limina/src/__tests__/producer-receipt.spec.ts)前再次核对执行代次、计划和源码配置闭包。
 
 生成的 Svelte 检查配置显式列出源文件。启动检查器时，Limina 还会复核原始源码 tsconfig 选中的根文件。新增匹配组件会使该目标已物化的图失效，新增被源码配置排除的文件则保留原有根集合。即使所有源文件都没有改变，上一代 provider 签发的消费收据也会在启动前被拒绝。[Svelte 启动测试](../../../packages/limina/src/__tests__/typecheck.spec.ts)

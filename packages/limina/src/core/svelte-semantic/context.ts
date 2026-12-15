@@ -11,7 +11,6 @@ import {
   priorProfileContextScope,
   profileContextScope,
 } from '../analysis-profile';
-import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
 import type { ImportRecord } from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
@@ -21,6 +20,7 @@ import {
   type ComponentHistory,
   type ComponentScope,
   type PreparedFile,
+  type SvelteNativeImport,
 } from './component-history';
 import {
   createBoundedProgram,
@@ -68,7 +68,10 @@ interface SharedComponentProgram {
   supportSnapshot: SvelteSupportSnapshot;
 }
 
-function projectIdentity(project: SvelteSemanticProject): string {
+function projectIdentity(
+  project: SvelteSemanticProject,
+  purpose: 'source' | 'consumer' = 'source',
+): string {
   return JSON.stringify({
     adapterVersion: project.adapterVersion,
     configPath: project.configPath,
@@ -79,7 +82,11 @@ function projectIdentity(project: SvelteSemanticProject): string {
     generation: project.generation,
     packageRootDir: project.packageRootDir,
     resolverConfigPath: project.resolverConfigPath,
-    virtualFiles: svelteVirtualFilesIdentity(project.virtualFiles),
+    // Consumer history checks its exact overlay probes against the new view.
+    virtualFiles:
+      purpose === 'consumer'
+        ? undefined
+        : svelteVirtualFilesIdentity(project.virtualFiles),
     references: project.references,
     svelteOptions: project.svelteOptions,
   });
@@ -109,6 +116,7 @@ export class SvelteSemanticContext {
   >();
 
   #history?: ComponentHistory;
+  #restoredConsumer = false;
   readonly #sharedComponents = new Map<string, SharedComponentEntry>();
 
   readonly #lastSingleBase: SvelteSingleBaseSlot = {};
@@ -143,6 +151,7 @@ export class SvelteSemanticContext {
     this.#sharedResolution ??= createSvelteSharedResolution(
       this.project,
       this.toolchain,
+      this.#history?.overlayReads,
     );
     return this.#sharedResolution;
   }
@@ -202,28 +211,37 @@ export class SvelteSemanticContext {
           .map(normalizeAbsolutePath),
       ),
     ];
-    if (requested.length === 0) return;
-    this.#history =
-      scope &&
-      !this.#sharedComponentProgram &&
-      this.#preparedByFileName.size === 0
-        ? componentHistory(
-            scope,
-            this.project,
-            this.toolchain,
-            projectIdentity(this.project),
-            requested.map((file) =>
-              preparationKey(file, scope.boundary, false),
-            ),
-          )
-        : undefined;
+    if (
+      requested.length === 0 ||
+      (this.#restoredConsumer &&
+        requested.every((file) =>
+          this.#preparedByFileName.has(preparationKey(file)),
+        ))
+    )
+      return;
+    if (!this.#history?.overlayReads)
+      this.#history =
+        scope &&
+        !this.#sharedComponentProgram &&
+        this.#preparedByFileName.size === 0
+          ? componentHistory(
+              scope,
+              this.project,
+              this.toolchain,
+              projectIdentity(this.project),
+              requested.map((file) =>
+                preparationKey(file, scope.boundary, false),
+              ),
+            )
+          : undefined;
     const restored =
+      scope &&
       this.#history &&
       observeWork(currentProfile(), 'svelte-component-replay', () =>
         this.#history?.restore(),
       );
     if (restored) {
-      for (const [key, entry] of restored)
+      for (const [key, entry] of restored.files)
         this.#preparedByFileName.set(key, entry);
       this.#history = undefined;
       return;
@@ -300,6 +318,7 @@ export class SvelteSemanticContext {
       createBoundedProgram({
         generatedScripts: scripts,
         onUntrackedRead: this.#history?.invalidate,
+        overlayReads: this.#history?.overlayReads,
         project: this.project,
         toolchain: this.toolchain,
       }),
@@ -394,6 +413,8 @@ export class SvelteSemanticContext {
     const reads = new EpochInputs();
     this.#boundedProgram = reads.collect(() =>
       createBoundedProgram({
+        onUntrackedRead: this.#history?.invalidate,
+        overlayReads: this.#history?.overlayReads,
         project: this.project,
         toolchain: this.toolchain,
       }),
@@ -402,13 +423,56 @@ export class SvelteSemanticContext {
     return this.#boundedProgram;
   }
 
-  observeNativeComponentRequests(): FrameworkCompilerRequest[] {
+  observeNativeComponentRequests(scope?: ComponentScope): SvelteNativeImport[] {
     this.assertActive();
-    return observeSvelteNativeComponentRequests(
+    const collect = () =>
+      observeSvelteNativeComponentRequests(
+        this.project,
+        this.toolchain,
+        () => this.boundedProgram,
+      );
+    if (
+      !scope ||
+      this.#boundedProgram ||
+      this.#sharedResolution ||
+      this.#preparedByFileName.size > 0
+    )
+      return collect();
+
+    const keys = this.project.fileNames.flatMap((file) =>
+      file.toLowerCase().endsWith('.svelte')
+        ? [preparationKey(file, scope.boundary), preparationKey(file)]
+        : [],
+    );
+    const history = componentHistory(
+      scope,
       this.project,
       this.toolchain,
-      () => this.boundedProgram,
+      projectIdentity(this.project, 'consumer'),
+      keys,
+      'consumer',
     );
+    if (!history) return collect();
+    const restored = history.restore();
+    if (restored?.native) {
+      restored.reads.publish();
+      this.#restoredConsumer = true;
+      for (const [key, entry] of restored.files)
+        this.#preparedByFileName.set(key, entry);
+      const observer = currentProfile();
+      observer?.metric(
+        'daemon.svelte-consumer.reused',
+        ['project', observer.project(this.project.configPath)],
+        'calls',
+        1,
+      );
+      return restored.native;
+    }
+    this.#history = history;
+    const reads = new EpochInputs();
+    const native = reads.collect(collect);
+    history.captureNative(native, reads);
+    return native;
   }
 
   profileScope(

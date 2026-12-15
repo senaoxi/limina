@@ -1,10 +1,13 @@
-import { normalizeAbsolutePath } from '#utils/path';
 import { residentAnalysis } from '#utils/resident-analysis';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeWork } from '../analysis-profile';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
+import {
+  areVirtualResolutionInputsCurrent,
+  type VirtualResolutionInputs,
+} from '../typescript-semantic/virtual-resolution-host';
 import {
   type CompressedEvidencePage,
   compressEvidenceBytes,
@@ -23,12 +26,11 @@ interface ProgramInput {
   options: ts.CompilerOptions;
   host: ts.CompilerHost;
   virtualFiles?: ReadonlyMap<string, string>;
+  overlayReads?: VirtualResolutionInputs;
 }
 
 const { fileExists, directoryExists, realpath, getDirectories } = ts.sys;
 
-// Every virtual path contributes file and ancestor membership, including
-// unused paths. Only the bytes returned by readFile can affect consumption.
 function programIdentity(input: ProgramInput): string {
   const { options, host, rootNames, virtualFiles } = input;
   const config = options.configFile as ts.TsConfigSourceFile | undefined;
@@ -41,7 +43,7 @@ function programIdentity(input: ProgramInput): string {
     config?.fileName,
     config?.text,
     rootNames,
-    virtualFiles?.keys().toArray(),
+    Boolean(virtualFiles?.size),
   ]);
 }
 
@@ -52,7 +54,7 @@ interface ProgramReads {
 
 interface ProgramEvidence {
   records: DiscoveryRecord[];
-  overlayReads: Map<string, string>;
+  overlayReads?: VirtualResolutionInputs;
 }
 
 function didReplayReads(
@@ -62,8 +64,12 @@ function didReplayReads(
   const inputs = new EpochInputs();
   try {
     const { records, overlayReads } = decodeEvidencePage<ProgramEvidence>(page);
-    for (const [path, hash] of overlayReads)
-      if (analysisHash(virtualFiles?.get(path)) !== hash) return false;
+    if (
+      virtualFiles?.size &&
+      (!overlayReads ||
+        !areVirtualResolutionInputsCurrent(overlayReads, virtualFiles))
+    )
+      return false;
     if (
       !inputs.validateSynchronous(
         records,
@@ -99,7 +105,7 @@ export function collectFrameworkProgramReads(
     createProgram();
     return;
   }
-  const key = `framework-program:${analysisHash([cache.identity, input.configPath])}`;
+  const key = `framework-program:${analysisHash([cache.identity, input.configPath, input.virtualFiles?.get(input.configPath)])}`;
   const identity = programIdentity(input);
   const prior = resident.get<ProgramReads>(key);
   if (
@@ -114,20 +120,7 @@ export function collectFrameworkProgramReads(
   trackCompilerHostReads(host, () => {
     isComplete = false;
   });
-  // Overlay content is observed separately from physical lookups.
-  const overlayReads = new Map<string, string>();
-  const { virtualFiles } = input;
-  if (virtualFiles?.size) {
-    // getSourceFile also delegates to this host's readFile. Never retain the
-    // overlay itself, which contains unrelated generated files and mirrors.
-    const readFile = host.readFile.bind(host);
-    host.readFile = (file) => {
-      const value = readFile(file);
-      const path = normalizeAbsolutePath(file);
-      if (virtualFiles.has(path)) overlayReads.set(path, analysisHash(value));
-      return value;
-    };
-  }
+  const { overlayReads } = input;
   const inputs = new EpochInputs();
   inputs.collect(createProgram);
   if (!isComplete || !inputs.hasReads) return;

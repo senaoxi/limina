@@ -26,7 +26,10 @@ import {
   createSupportDirectiveReader,
   prepareTypeScriptSupportInputs,
 } from '../typescript-semantic/support-inputs';
-import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
+import {
+  type VirtualResolutionInputs,
+  withVirtualResolutionFiles,
+} from '../typescript-semantic/virtual-resolution-host';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic/workspace-source-boundary';
 import { createSvelteResolutionHost } from './module-resolution';
 import type { SvelteSemanticToolchain } from './toolchain';
@@ -56,11 +59,14 @@ export interface SvelteSharedResolution {
 export function createSvelteSharedResolution(
   project: SvelteSemanticProject,
   toolchain: SvelteSemanticToolchain,
+  overlayReads?: VirtualResolutionInputs,
 ): SvelteSharedResolution {
   return {
     host: withVirtualResolutionFiles(
       createSvelteResolutionHost(toolchain.tsModule),
       project.virtualFiles,
+      [],
+      { overlay: overlayReads },
     ),
     cache: toolchain.tsModule.createModuleResolutionCache(
       path.dirname(project.configPath),
@@ -112,6 +118,7 @@ export function createGeneratedSemanticScript(options: {
 }
 
 function createOverlayHost(options: {
+  overlayReads?: VirtualResolutionInputs;
   generatedScripts?: ReadonlyMap<string, GeneratedSemanticScript>;
   project: SvelteSemanticProject;
   toolchain: SvelteSemanticToolchain;
@@ -125,6 +132,8 @@ function createOverlayHost(options: {
   const host = withVirtualResolutionFiles(
     physical,
     options.project.virtualFiles,
+    [],
+    { overlay: options.overlayReads },
   );
   if (options.project.references !== undefined)
     (
@@ -230,6 +239,7 @@ export function observeSvelteNativeComponentRequests(
 
 export function createBoundedProgram(options: {
   onUntrackedRead?: () => void;
+  overlayReads?: VirtualResolutionInputs;
   generated?: GeneratedSemanticScript;
   generatedScripts?: readonly GeneratedSemanticScript[];
   project: SvelteSemanticProject;
@@ -303,10 +313,10 @@ export function createBoundedProgram(options: {
     ...raw,
     getSourceFile: (...arguments_) => {
       const file = arguments_[0];
-      const isAllowed =
-        (file.endsWith('.json') &&
-          options.project.virtualFiles?.has(normalizeAbsolutePath(file))) ||
-        isAdmittedSource(admission, file);
+      const json = file.endsWith('.json') && normalizeAbsolutePath(file);
+      const staged = json && options.project.virtualFiles?.has(json);
+      if (json) options.overlayReads?.files.set(json, staged === true);
+      const isAllowed = staged || isAdmittedSource(admission, file);
       const source = isAllowed ? raw.getSourceFile(...arguments_) : undefined;
       if (source !== undefined) {
         admission.beginProgramInput(file);

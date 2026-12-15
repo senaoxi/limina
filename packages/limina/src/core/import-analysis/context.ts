@@ -66,8 +66,8 @@ export function createImportAnalysisContext(
       });
       return discoverSupplementalTarget(request);
     },
-    observeSvelteNativeComponentRequests: (project) =>
-      svelte.manager.acquire(project).observeNativeComponentRequests(),
+    observeSvelteNativeComponentRequests: (project, scope) =>
+      svelte.manager.acquire(project).observeNativeComponentRequests(scope),
     prewarmSvelteComponents: ({ fileNames, project, scope }) => {
       try {
         svelte.manager.acquire(project).prewarmComponents(fileNames, scope);
