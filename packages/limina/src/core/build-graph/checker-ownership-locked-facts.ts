@@ -2,6 +2,7 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { isInsideNodeModules, toRelativePath } from '#utils/path';
 import { shadowComparison } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
+import { currentProfile } from '../../application/analysis/observability';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { recordCacheHit } from '../analysis-cache/profile-decisions';
@@ -131,6 +132,13 @@ interface PreparedProject {
 export function prepareLockedProject(
   options: LockedProjectOptions,
 ): PreparedProject {
+  const observer = currentProfile();
+  observer?.metric(
+    'graph.locked-projects.prepared',
+    ['project', observer.project(options.project.configPath)],
+    'calls',
+    1,
+  );
   const context = createAutoProjectSemanticContext({
     authority: options.state.semanticAuthority,
     project: options.project,
