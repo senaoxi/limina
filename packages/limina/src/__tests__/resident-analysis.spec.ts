@@ -341,7 +341,7 @@ it.each(['event', 'failure', 'overlap'] as const)(
       await gate.promise;
     }, 'prepare');
     if (interruption === 'event') cache.invalidate('b.ts');
-    if (interruption === 'overlap') {
+    else if (interruption === 'overlap') {
       cache.run(() => publish('newer'), 'prepare');
       cache.invalidate('b.ts');
     }

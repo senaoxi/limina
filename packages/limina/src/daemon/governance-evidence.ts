@@ -18,10 +18,10 @@ import {
   affectedConsumers,
   affectedProjects,
   type FactSignature,
+  hasSameTargets,
   type ImpactIndex,
   indexConsumers,
   type ProjectBoundary,
-  sameTargets,
 } from '../governance/impact';
 import { canUseVerdictCache } from '../governance/verdict-cache';
 import type { ComputedSnapshot } from './compute-service';
@@ -68,7 +68,8 @@ function signature(facts: ProjectFacts): FactSignature {
   if ('imports' in facts) {
     for (const input of facts.imports) {
       if (input.resolvedFilePath) targets.add(input.resolvedFilePath);
-      for (const { physical } of input.resources ?? [])
+      const resources = input.resources ?? [];
+      for (const { physical } of resources)
         if (physical.kind === 'file') targets.add(physical.filePath);
     }
   } else {
@@ -169,9 +170,9 @@ export class GovernanceEvidence {
     candidate: Candidate,
   ): Promise<Set<string> | undefined> {
     const changes = this.#session.changes.since(candidate.version);
-    if (changes.overflow) return;
+    if (changes.overflow) return undefined;
     const changed = changedInputs(cache, candidate);
-    if (!changed) return;
+    if (!changed) return undefined;
     // A hint only changes the order of qualification. Equal content after
     // duplicate events or a save-and-revert needs no dependency collection.
     const ordered = changes.files.filter((path) => changed.has(path));
@@ -179,7 +180,7 @@ export class GovernanceEvidence {
       ...ordered,
       ...changed,
     ]);
-    if (!affected) return;
+    if (!affected) return undefined;
     const prior = new EpochInputs(cache.inputs);
     const reads =
       changed.size > 0
@@ -191,7 +192,7 @@ export class GovernanceEvidence {
         new EpochInputReplay({ physicalInputs: cache.inputs }),
       ))
     )
-      return;
+      return undefined;
     this.reads.append(prior);
     this.#alreadyRetained =
       candidate.version === this.#version &&
@@ -228,7 +229,8 @@ export class GovernanceEvidence {
     const candidate = this.#candidate;
     let batch = this.targets;
     while (batch.size > 0) {
-      await this.reads.collect(() => visit(batch));
+      const current = batch;
+      await this.reads.collect(() => visit(current));
       if (!candidate) break;
       batch = affectedConsumers(
         candidate.index,
@@ -313,7 +315,7 @@ export class GovernanceEvidence {
       this.targets
         .values()
         .every((path) =>
-          sameTargets(
+          hasSameTargets(
             previous.signatures.get(path),
             this.#signatures.get(path)!,
           ),

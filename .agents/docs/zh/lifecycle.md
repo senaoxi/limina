@@ -125,7 +125,7 @@ Vue compiler request 回执属于单个语义 context/generation。面向 Progra
 
 ## 工作区 Daemon
 
-[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和协议（`protocol = 5`）定位本机私有端点。[路由策略](../../../packages/limina/src/cli/daemon-policy.ts) 允许第一条符合条件的本地命令自动启动缺失的服务。CI 和 CODEX_CI 默认独立运行。加载器兼容时，显式设置 true 或 false 优先于环境默认值。[CLI 入口](../../../packages/limina/src/cli.ts) 应避免提前加载终端渲染器。CLI 前台进程直接拥有终端渲染：交互式 TTY 在本地加载[终端渲染器](../../../packages/limina/src/flow/terminal-renderer.ts)，管道和结构化调用输出纯文本或结构化结果，不再通过 IPC 传输 Flow 帧。用同一构建和等价磁盘缓存进行[命令配对计时](../../../packages/limina/bench/daemon.ts)，覆盖进程启动、IPC 和客户端退出。复用分析引擎仍需承担所选 Checker 的成本。
+[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和协议（`protocol = 6`）定位本机私有端点。[路由策略](../../../packages/limina/src/cli/daemon-policy.ts) 允许第一条符合条件的本地命令自动启动缺失的服务。CI 和 CODEX_CI 默认独立运行。加载器兼容时，显式设置 true 或 false 优先于环境默认值。[CLI 入口](../../../packages/limina/src/cli.ts) 应避免提前加载终端渲染器。CLI 前台进程直接拥有终端渲染：交互式 TTY 在本地加载[终端渲染器](../../../packages/limina/src/flow/terminal-renderer.ts)，管道和结构化调用输出纯文本或结构化结果，不再通过 IPC 传输 Flow 帧。用同一构建和等价磁盘缓存进行[命令配对计时](../../../packages/limina/bench/daemon.ts)，覆盖进程启动、IPC 和客户端退出。复用分析引擎仍需承担所选 Checker 的成本。
 
 [服务端](../../../packages/limina/src/daemon/server.ts) 先确认握手兼容，再让命令进入工作区队列。前台收到 `admitted` 才开始执行，许可持续到断开连接，覆盖重新规划、Checker 执行和发布。排队客户端断开时不占用执行次数。运行时不兼容时排空已有请求，空闲十分钟后退出。[协议](../../../packages/limina/src/daemon/protocol.ts) 先发四字节长度，再发 V8 负载。分配内存前拒绝空帧和超过 128 MiB 的帧。完整负载直接解码，分片负载的每段只复制一次到目标位置。[协议测试](../../../packages/limina/src/__tests__/daemon-protocol.spec.ts)覆盖分片、截断和取消队列中间的请求。
 

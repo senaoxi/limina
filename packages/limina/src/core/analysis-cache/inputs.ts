@@ -76,6 +76,7 @@ export class AnalysisInputs {
   readonly records: Record<string, AnalysisInput> = {};
   toolchainChanged = false;
   needsCheckpoint = false;
+  readonly changedPaths: Set<string> = new Set();
   readonly configInputs: Set<string> = new Set<string>();
   readonly previous: Record<string, AnalysisInput>;
   readonly metrics: AnalysisCacheMetrics;
@@ -575,8 +576,6 @@ export class AnalysisInputs {
     );
   }
 
-  readonly changedPaths: Set<string> = new Set();
-
   observedContent(file: string): string | undefined {
     const id = this.#observedIds.get('content')?.get(file);
     return id === undefined ? undefined : this.records[id]?.version;
@@ -592,10 +591,12 @@ export class AnalysisInputs {
           input.kind === 'bytes' || workflowMode() === 'active'
             ? this.#observeInput(input.path, input.kind)
             : this.observe(input.path, input.kind).inputId;
-        if (current !== id || this.records[current].version !== input.version) {
-          changed.add(id);
-          this.changedPaths.add(input.path);
+        if (current === id && this.records[current].version === input.version) {
+          continue;
         }
+
+        changed.add(id);
+        this.changedPaths.add(input.path);
       }
     };
     const inBindings = () =>

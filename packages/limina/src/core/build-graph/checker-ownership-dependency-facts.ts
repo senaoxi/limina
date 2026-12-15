@@ -189,7 +189,7 @@ async function collectAllProjectFacts(
       ? undefined
       : (caches.analysisCache?.configReads.replay() ?? new EpochInputReplay());
   const shouldProject = canProject(caches.analysisCache);
-  const schedule = projectSchedule(options, configs, !!handoff);
+  const schedule = projectSchedule(options, configs, Boolean(handoff));
   const pending = new Map<string, () => ProjectFacts>();
   const ready = new Map<string, ProjectFacts>();
   for (const configPath of schedule.inspection) {
@@ -284,7 +284,8 @@ async function collectAllProjectFacts(
   problems.push(
     ...collectCanonicalOwnerProblems(facts, options.config.rootDir),
   );
-  if (!problems.length && !failures.length) schedule.commit(ready, pending);
+  if (problems.length === 0 && failures.length === 0)
+    schedule.commit?.(ready, pending);
   const readFacts = pages.some((page) => page.readFacts !== undefined)
     ? () => pages.flatMap((page) => page.readFacts?.() ?? page.facts)
     : undefined;

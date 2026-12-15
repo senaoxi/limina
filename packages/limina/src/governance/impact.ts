@@ -64,13 +64,13 @@ export function affectedProjects(
   return affected;
 }
 
-export function sameTargets(
+export function hasSameTargets(
   prior: FactSignature | undefined,
   current: FactSignature,
 ): boolean {
   return (
     prior?.targets.length === current.targets.length &&
-    prior.targets.every((target, i) => target === current.targets[i])
+    prior.targets.every((target, index) => target === current.targets[index])
   );
 }
 
@@ -87,7 +87,7 @@ export function affectedConsumers(
     const prior = previous.get(project);
     const current = collected.get(project);
     if (!current) throw new Error('Incomplete governance fact collection.');
-    if (prior?.digest === current.digest && sameTargets(prior, current))
+    if (prior?.digest === current.digest && hasSameTargets(prior, current))
       continue;
     const consumers = index.dependents.get(project);
     if (!consumers) continue;
