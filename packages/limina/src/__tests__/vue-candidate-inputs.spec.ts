@@ -1,16 +1,55 @@
 import childProcess from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, symlink } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
 import { expect, it, vi } from 'vitest';
+import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { DeclarationObservationUnavailable } from '../core/declaration-governance/candidate';
-import { observeVueDeclarationCandidate } from '../core/vue-semantic/declaration-candidate';
+import {
+  observeVueDeclarationCandidate,
+  VueMemberBindingReplay,
+} from '../core/vue-semantic/declaration-candidate';
+import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const require = createRequire(import.meta.url);
+
+it('binds shared Vue members to every candidate and rejects later inode replacement', async () => {
+  const f = await createSemanticRepairFixture({
+    'tsconfig.json': JSON.stringify({ files: ['entry.ts'] }),
+    'entry.ts': 'export {};',
+  });
+  try {
+    const file = f.path('entry.ts');
+    const coverage = freezeNativeData(
+      readFixtureSourceCoverage([f.path('tsconfig.json')]),
+    );
+    const batch = new VueMemberBindingReplay();
+    const scopes = [new EpochInputs(), new EpochInputs()];
+    const replay = vi.spyOn(EpochInputs.prototype, 'publish');
+    try {
+      for (const scope of scopes) {
+        scope.run(() => batch.verify(coverage));
+        expect(scope.paths.has(file)).toBe(true);
+      }
+      expect(replay).toHaveBeenCalledTimes(1);
+    } finally {
+      replay.mockRestore();
+    }
+    renameSync(file, f.path('old.ts'));
+    writeFileSync(file, 'export {};');
+    for (const scope of scopes)
+      await expect(scope.assertStable()).rejects.toThrow(file);
+    expect(() => new VueMemberBindingReplay().verify(coverage)).toThrow(
+      DeclarationObservationUnavailable,
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
 
 async function linkCandidateToolchain(
   f: Awaited<ReturnType<typeof createSemanticRepairFixture>>,

@@ -18,10 +18,35 @@ import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-sh
 import { refreshStoredStartup } from '../core/analysis-cache/snapshot-startup';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { analysisCacheIdentity } from './analysis-cache-identity';
-import { AnalysisCacheStore } from './analysis-cache-store';
+import {
+  AnalysisCacheStore,
+  type StagedDetachedPublication,
+} from './analysis-cache-store';
 import { AnalysisToolObservation } from './analysis-cache-tools';
 import { ConfigObservation } from './config-observation';
 import { injectedAnalysisMetrics } from './profile-metrics';
+
+// A managed write can justify discarding a stale publication only after
+// checking every other input and the exact post-write receipts. It never
+// makes the old analysis eligible for publication.
+export async function validateManagedOutputDrift(
+  error: unknown,
+  receipts: ReadonlyMap<string, EpochInputs>,
+  validateRemaining: (outputs: ReadonlySet<string>) => Promise<void>,
+): Promise<void> {
+  if (
+    !(error instanceof AnalysisInputDriftError) ||
+    (!receipts.has(error.inputPath) &&
+      receipts
+        .keys()
+        .every((output) => !output.startsWith(`${error.inputPath}/`)))
+  )
+    throw error;
+  await validateRemaining(new Set(receipts.keys()));
+  for (const receipt of receipts.values()) await receipt.assertStable();
+}
+
+type CachePublication = 'direct' | 'read-only' | 'detached';
 
 export class AnalysisCacheController {
   readonly #store: AnalysisCacheStore;
@@ -31,7 +56,7 @@ export class AnalysisCacheController {
   readonly #metrics: AnalysisMetricsRecorder | undefined;
   #analyzed = false;
   readonly #managedOutputs = new Map<string, EpochInputs>();
-  readonly #canPublish: boolean;
+  readonly #publication: CachePublication;
   readonly #force: boolean;
   readonly #configVersion: string | undefined;
   readonly #completedMetrics: Record<string, number> = {};
@@ -47,7 +72,7 @@ export class AnalysisCacheController {
     options: {
       blockReadFilter?: AnalysisBlockReadFilter;
       metrics?: AnalysisMetricsRecorder;
-      canPublish?: boolean;
+      publication?: CachePublication;
       force?: boolean;
     } = {},
   ) {
@@ -64,8 +89,10 @@ export class AnalysisCacheController {
         kind: 'tool-identity',
         durationMs: performance.now() - toolStart,
       });
-    this.#canPublish =
-      options.canPublish !== false && options.blockReadFilter === undefined;
+    this.#publication =
+      options.blockReadFilter === undefined
+        ? (options.publication ?? 'direct')
+        : 'read-only';
     this.#force = options.force === true;
     this.#configuration = new ConfigObservation(config);
     this.#configPath = config.configPath;
@@ -122,6 +149,7 @@ export class AnalysisCacheController {
       startup = refreshStoredStartup(candidate, stored.importerVersions);
     const admission = this.#store.admissionDecision;
     const cache = new NativeAnalysisCache(this.#store.identity, candidate, {
+      allowResidentReuse: !this.#force,
       configVersion: this.#configVersion,
       configModules: this.#configuration.snapshot(),
       previousOrigin: this.#store.candidateOrigin,
@@ -189,7 +217,9 @@ export class AnalysisCacheController {
         'us',
         Math.round((performance.now() - validationStarted) * 1000),
       );
-    if (!this.#canPublish) this.#store.remember(epoch);
+    // Detached writers stage the complete graph once, after the producer
+    // handoff. Only read-only requests need a separate in-memory delta.
+    if (this.#publication === 'read-only') this.#store.remember(epoch);
     return result;
   }
 
@@ -236,27 +266,6 @@ export class AnalysisCacheController {
   #reportConfigMetrics(metrics: AnalysisMetricsRecorder): void {
     for (const [kind, value] of Object.entries(this.#configuration.metrics))
       recordCacheMetric(metrics, `config-modules-${kind}`, value);
-  }
-
-  async #validateManagedDrift(error: unknown): Promise<void> {
-    if (
-      !(error instanceof AnalysisInputDriftError) ||
-      (!this.#managedOutputs.has(error.inputPath) &&
-        this.#managedOutputs
-          .keys()
-          .every((output) => !output.startsWith(`${error.inputPath}/`)))
-    )
-      throw error;
-    // Discard this publication only. All other original reads must still
-    // agree, and every authorized output must match its post-run receipt.
-    const outputs = new Set(this.#managedOutputs.keys());
-    const epoch = this.cache;
-    await epoch.epoch.assertStable(outputs);
-    this.#assertEpoch(epoch);
-    epoch.inputs.assertStable(outputs);
-    this.assertConfigurationStable();
-    for (const receipt of this.#managedOutputs.values())
-      await receipt.assertStable();
   }
 
   #recordSkippedPublication(code: string): void {
@@ -323,8 +332,39 @@ export class AnalysisCacheController {
     }
   }
 
+  async validateRemainingInputs(outputs: ReadonlySet<string>): Promise<void> {
+    const epoch = this.cache;
+    await epoch.epoch.assertStable(outputs);
+    this.#assertEpoch(epoch);
+    epoch.inputs.assertStable(outputs);
+    this.assertConfigurationStable();
+  }
+
   recordManagedOutput(path: string, observation: EpochInputs): void {
     this.#managedOutputs.set(path, observation);
+  }
+
+  stageDetachedPublication(): StagedDetachedPublication | undefined {
+    this.assertConfigurationStable();
+    return this.#analyzed
+      ? this.#store.stageDetachedPublication(this.cache)
+      : undefined;
+  }
+
+  get configPath(): string {
+    return this.#configPath;
+  }
+
+  get configVersion(): string | undefined {
+    return this.#configVersion;
+  }
+
+  get storeIdentity(): string {
+    return this.#store.identity;
+  }
+
+  get storePath(): string {
+    return this.#store.path;
   }
 
   get lastPublishStorageFailed(): boolean {
@@ -348,7 +388,7 @@ export class AnalysisCacheController {
       return;
     }
     try {
-      if (this.#canPublish) {
+      if (this.#publication === 'direct') {
         await this.#store.publish(
           epoch,
           async () => {
@@ -368,7 +408,11 @@ export class AnalysisCacheController {
     } catch (error) {
       assertEpoch();
       try {
-        await this.#validateManagedDrift(error);
+        await validateManagedOutputDrift(
+          error,
+          this.#managedOutputs,
+          (outputs) => this.validateRemainingInputs(outputs),
+        );
       } catch (error_) {
         if (error_ instanceof AnalysisInputDriftError)
           this.#recordSkippedPublication('analysis-input-drift');

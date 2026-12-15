@@ -70,7 +70,7 @@ function isReportGraphFailure(state: GraphCheckState): false {
 function isReportGraphSuccess(state: GraphCheckState): true {
   if (state.options.logSuccess !== false) {
     GraphLogger.success(
-      `Checked ${state.projects.length} graph projects; references are valid.`,
+      `Checked ${state.projectPaths.length} graph projects; references are valid.`,
     );
   }
 

@@ -15,7 +15,10 @@ const resolverVersion = (
   }
 ).version;
 
+export type SupplementalResolvers = Map<string, ResolverFactory>;
+
 export interface SupplementalResolutionRequest {
+  readonly resolvers?: SupplementalResolvers;
   requestId: string;
   contextId: string;
   importer: string;
@@ -40,9 +43,10 @@ export type SupplementalResolution = {
 
 /** Fresh factories deliberately do not retain positive or negative lookups across
  * collections. A physical result is not a compiler resolution or load grant. */
-export function discoverSupplementalTarget(
-  input: SupplementalResolutionRequest,
-): SupplementalResolution {
+export function discoverSupplementalTarget({
+  resolvers,
+  ...input
+}: SupplementalResolutionRequest): SupplementalResolution {
   const api = ts as typeof ts & {
     getConditions?: (
       options: ts.CompilerOptions,
@@ -69,14 +73,22 @@ export function discoverSupplementalTarget(
       reason: 'request-resolution-profile-unavailable',
     };
   try {
-    const resolver = new ResolverFactory({
+    const options = {
       ...createResolverOptions({
         compilerOptions: input.options,
         configPath: input.configPath,
         extensions: input.extensions,
       }),
       conditionNames: conditions,
-    });
+    };
+    // A single synchronous collection can share an OXC filesystem view.
+    // Never carry positive or negative results into another project or pass.
+    const key = JSON.stringify(options);
+    let resolver = resolvers?.get(key);
+    if (!resolver) {
+      resolver = new ResolverFactory(options);
+      resolvers?.set(key, resolver);
+    }
     const result = resolver.resolveFileSync(input.importer, input.specifier);
     if (result.path !== undefined)
       return {

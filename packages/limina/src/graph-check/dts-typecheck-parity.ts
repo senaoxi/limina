@@ -5,6 +5,7 @@ import {
   parseProject,
   type ProjectInfo,
 } from '#core/import-graph/context';
+import { readAnalysisInput } from '#utils/analysis-input';
 import { toRelativePath } from '#utils/path';
 import { existsSync } from 'node:fs';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
@@ -27,6 +28,7 @@ type AddTypecheckParityProblemsArguments = [
   checks: CheckCounter,
   checkerName?: string,
   projectConfigCache?: CheckerProjectConfigCache,
+  companion?: ProjectInfo | null,
 ];
 
 interface ParityContext {
@@ -83,21 +85,25 @@ function createMissingCompanionFinding(
   };
 }
 
-function resolveTypecheckProject(context: ParityContext): ProjectInfo | null {
-  context.checks.add();
-
-  if (existsSync(context.typecheckConfigPath)) {
-    return parseProject(
-      context.config,
-      context.typecheckConfigPath,
-      context.dtsProject,
-      undefined,
-      context.projectConfigCache,
-    );
-  }
-
-  context.findings.push(createMissingCompanionFinding(context));
-  return null;
+export function readTypecheckCompanion(
+  config: ResolvedLiminaConfig,
+  project: ProjectInfo,
+  cache?: CheckerProjectConfigCache,
+): ProjectInfo | null {
+  return isDtsProjectConfig(project.configPath, config.rootDir) &&
+    readAnalysisInput(
+      project.resolverConfigPath,
+      () => existsSync(project.resolverConfigPath),
+      'file',
+    )
+    ? parseProject(
+        config,
+        project.resolverConfigPath,
+        project,
+        undefined,
+        cache,
+      )
+    : null;
 }
 
 function createOptionParityFinding(options: {
@@ -290,6 +296,7 @@ export function addTypecheckParityProblems(
     checks,
     checkerName,
     projectConfigCache,
+    companion,
   ] = arguments_;
 
   if (!isDtsProjectConfig(dtsProject.configPath, config.rootDir)) return;
@@ -303,9 +310,15 @@ export function addTypecheckParityProblems(
     projectConfigCache,
     typecheckConfigPath: dtsProject.resolverConfigPath,
   };
-  const typecheckProject = resolveTypecheckProject(context);
-
-  if (typecheckProject === null) return;
+  checks.add();
+  const typecheckProject =
+    companion === undefined
+      ? readTypecheckCompanion(config, dtsProject, projectConfigCache)
+      : companion;
+  if (typecheckProject === null) {
+    findings.push(createMissingCompanionFinding(context));
+    return;
+  }
 
   addOptionParityProblems(context, typecheckProject);
   addFileParityProblem(context, typecheckProject);

@@ -17,6 +17,7 @@ import type * as CheckerRoutes from '#core/tsconfig/actions';
 import type * as Workspace from '#core/workspace/actions';
 import { workflowMode } from '#utils/workflow-mode';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type {
   AnalysisMetricsRecorder,
   AnalysisRun,
@@ -25,11 +26,14 @@ import {
   type AnalysisObserver,
   currentProfile,
 } from '../application/analysis/observability';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
   type EpochInputs,
   releasePhysicalObservationMemos,
 } from '../core/analysis-cache/epoch-inputs';
 import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
+import { registerRemoteGraphInputValidator } from '../core/analysis-cache/execution-inputs';
+import { registerRemoteCompletenessVerifier } from '../core/build-graph/candidate-completeness-seal';
 import {
   bindCollectionGeneration,
   retireCollectionGeneration,
@@ -49,6 +53,7 @@ import {
   assertProducerBuildReceipt,
   type ProducerBuildReceipt,
 } from '../core/build-graph/producer-receipt';
+import { createSvelteDeclarationBindings } from '../core/build-graph/svelte-consumer-view';
 import {
   prepareSourceProjectFacts,
   type SourceGovernanceFacts,
@@ -56,12 +61,29 @@ import {
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type * as ValidatedWorkspace from '../core/workspace/validated-context';
+import type {
+  PrepareConsumerResponse,
+  PrepareResponse,
+} from '../daemon/compute-snapshot';
 import {
   createLiminaArtifactNamespace,
   type LiminaArtifactNamespace,
 } from '../domain/artifacts/namespace';
-import type { AnalysisCacheController } from './analysis-cache';
+import {
+  type AnalysisCacheController,
+  validateManagedOutputDrift,
+} from './analysis-cache';
+import {
+  publishDetachedAnalysisCache,
+  type StagedDetachedPublication,
+} from './analysis-cache-store';
 import { PreflightGenerationCache } from './cache';
+import {
+  bindHydratedGraph,
+  currentDaemonSession,
+  DaemonComputeDisconnectedError,
+  type DaemonSessionContext,
+} from './daemon-bridge';
 import { registerPreflightGenerationAdvancer } from './generation';
 import {
   capturePendingMaterializationWait,
@@ -124,11 +146,28 @@ export class LiminaPreflightManager {
   #consumerPreparation:
     | { receipt: ProducerBuildReceipt; promise: Promise<void> }
     | undefined;
+  readonly #initialOptions: LiminaPreflightManagerOptions;
+  #daemonSession: DaemonSessionContext | undefined;
+  #daemonCanPublish = false;
+  // A checker still validating its original graph can outlive a managed refresh.
+  readonly #retiredSnapshots: (() => void)[] = [];
+  #daemonNeedsReplan = false;
+  #daemonLastWriteFailed = false;
+  #daemonPending: Promise<void> | undefined;
+  #daemonPrepared:
+    | {
+        graph: PreparedTsconfigGraph;
+        response: PrepareResponse;
+        managedOutputs: Map<string, EpochInputs>;
+        snapshotId: string;
+      }
+    | undefined;
   artifactNamespace: LiminaArtifactNamespace;
   readonly config: ResolvedLiminaConfig;
   run: AnalysisRun;
   constructor(rawOptions: LiminaPreflightManagerOptions) {
     const options = withAnalysisProfileMetrics(rawOptions);
+    this.#initialOptions = options;
     this.config = options.config;
     this.#generatedGraphProvider = options.generatedGraphProvider;
     this.#metrics = setup.resolveMetrics(options);
@@ -137,10 +176,26 @@ export class LiminaPreflightManager {
     this.#subscriptionPlan = options.subscriptionPlan;
     this.#usesCustomProviders = options.providers !== undefined;
     this.artifactNamespace = setup.resolveArtifactNamespace(options);
+    const activeDaemon =
+      options.providers === undefined &&
+      options.generatedGraphProvider === undefined &&
+      options.cacheBlockReadFilter === undefined
+        ? currentDaemonSession()
+        : undefined;
+    this.#daemonSession =
+      activeDaemon !== undefined &&
+      activeDaemon.config.configPath === options.config.configPath
+        ? activeDaemon
+        : undefined;
+    this.#daemonCanPublish =
+      options.analysisCache === true && options.config.cache !== false;
     try {
-      this.#analysisCache = this.#evidence.run(() =>
-        setup.createAnalysisCache(options, this.artifactNamespace),
-      );
+      this.#analysisCache =
+        this.#daemonSession === undefined
+          ? this.#evidence.run(() =>
+              setup.createAnalysisCache(options, this.artifactNamespace),
+            )
+          : undefined;
       this.#configuration = setup.observeExecutionConfig(
         options,
         this.#analysisCache,
@@ -161,6 +216,225 @@ export class LiminaPreflightManager {
     registerPreflightGenerationAdvancer(this, () =>
       this.#replaceProviderGeneration({ advance: true }),
     );
+  }
+  #releaseDaemonPrepared(): void {
+    if (this.#daemonPrepared !== undefined) {
+      this.#daemonSession?.client.releaseSnapshot(
+        this.#daemonPrepared.snapshotId,
+      );
+      this.#daemonPrepared = undefined;
+    }
+    this.#daemonPending = undefined;
+  }
+  #fallbackFromDaemon(): void {
+    this.#releaseDaemonPrepared();
+    this.#daemonSession = undefined;
+    this.#daemonNeedsReplan = false;
+    if (this.#analysisCache !== undefined || this.#usesCustomProviders) {
+      return;
+    }
+
+    this.#analysisCache = this.#evidence.run(() =>
+      setup.createAnalysisCache(this.#initialOptions, this.artifactNamespace),
+    );
+    if (!('cache' in this.#tasks)) {
+      return;
+    }
+    this.#disposeProviders();
+    const providers = this.#evidence.run(() =>
+      setup.resolveProviders({
+        analysisCache: this.#analysisCache?.cache,
+        artifactNamespace: this.artifactNamespace,
+        managerOptions: this.#initialOptions,
+      }),
+    );
+    this.#tasks = {
+      cache: new PreflightGenerationCache(this.#generation),
+      providers,
+    };
+    this.run = this.#createRun();
+  }
+  async #ensureDaemonPrepared(
+    requestedPurpose: 'auto' | 'complete' | 'producer-build' = 'auto',
+  ): Promise<boolean> {
+    const session = this.#daemonSession;
+    if (session === undefined || this.#producerReceipt !== undefined) {
+      return false;
+    }
+    if (
+      this.#daemonPrepared !== undefined &&
+      !this.#daemonNeedsReplan &&
+      (requestedPurpose === 'auto' ||
+        this.#daemonPrepared.graph.purpose === requestedPurpose)
+    ) {
+      return true;
+    }
+    if (this.#daemonPending !== undefined) {
+      await this.#daemonPending;
+      if (
+        this.#daemonPrepared !== undefined &&
+        !this.#daemonNeedsReplan &&
+        (requestedPurpose === 'auto' ||
+          this.#daemonPrepared.graph.purpose === requestedPurpose)
+      ) {
+        return true;
+      }
+    }
+    const load = (async () => {
+      const isReplan = this.#daemonNeedsReplan;
+      if (isReplan) {
+        this.#releaseDaemonPrepared();
+        this.#daemonNeedsReplan = false;
+      }
+      const response = await session.client.prepare({
+        canPublish: this.#daemonCanPublish,
+        command: session.command,
+        config: session.configPayload,
+        force:
+          this.#initialOptions.forceAnalysisCache === true || session.force,
+        profile: session.profile || currentProfile() !== undefined,
+        purpose: requestedPurpose,
+        replan: isReplan || undefined,
+        subscriptionCapabilities:
+          this.#subscriptionPlan?.capabilities ??
+          session.capabilitiesForPrepare(session.command),
+      });
+      this.#hydrateDaemonSnapshot(session, response);
+    })();
+    this.#daemonPending = load;
+    try {
+      await load;
+      return true;
+    } catch (error) {
+      if (error instanceof DaemonComputeDisconnectedError) {
+        this.#fallbackFromDaemon();
+        return false;
+      }
+      throw error;
+    } finally {
+      if (this.#daemonPending === load) this.#daemonPending = undefined;
+    }
+  }
+  #hydrateDaemonSnapshot(
+    session: DaemonSessionContext,
+    response: PrepareResponse,
+  ): PreparedTsconfigGraph {
+    session.replayProfileTelemetry(currentProfile(), response.telemetry);
+    if (
+      response.workspaceContext === undefined ||
+      response.graph === undefined
+    ) {
+      throw new Error('Daemon prepare response is missing core snapshot.');
+    }
+    const workspaceContext = session.rehydrateValidatedWorkspace(
+      response.workspaceContext,
+    );
+    this.providers.workspace.hydrateValidatedContext(workspaceContext);
+    const graph = session.rehydratePreparedGraph({
+      namespace: this.artifactNamespace,
+      serialized: response.graph,
+    });
+    const snapshotId = response.snapshotId;
+    const managedOutputs = new Map<string, EpochInputs>();
+    bindHydratedGraph(graph, {
+      managedOutputs,
+      client: session.client,
+      config: this.config,
+      generation: response.generation,
+      snapshotId,
+    });
+    registerRemoteGraphInputValidator(graph, {
+      executionInputData: response.graph.executionInputData,
+      assertGraphStable: async () => {
+        const check = await session.client.validateInputs({
+          mode: 'graph',
+          snapshotId,
+        });
+        if (check.ok) {
+          return;
+        }
+
+        if (check.driftPath !== undefined) {
+          throw new AnalysisInputDriftError(check.driftPath);
+        }
+        throw new Error(
+          check.errorMessage ?? 'Observed graph inputs are no longer valid.',
+        );
+      },
+      validateScope: async (scopeOptions) => {
+        const check = await session.client.validateInputs({
+          configs: scopeOptions.configs,
+          except: scopeOptions.except,
+          executedConfigs: scopeOptions.executedConfigs,
+          mode: 'scope',
+          paths: scopeOptions.paths,
+          snapshotId,
+        });
+        if (!check.ok) {
+          if (check.driftPath !== undefined) {
+            throw new AnalysisInputDriftError(check.driftPath);
+          }
+          throw new Error(
+            check.errorMessage ?? 'Observed execution inputs drifted.',
+          );
+        }
+        return check.paths ?? [];
+      },
+    });
+    registerRemoteCompletenessVerifier(graph, {
+      desiredRevision: graph.artifactPlan.desiredRevision,
+      verifyExecution: (closure, invocation) =>
+        session.client.verifyExecution({
+          closure,
+          invocation,
+          snapshotId,
+        }),
+    });
+    this.#daemonPrepared = {
+      graph,
+      response,
+      snapshotId,
+      managedOutputs,
+    };
+    if (response.frameworkInferenceAmbiguities !== undefined) {
+      this.#frameworkInferenceAmbiguities =
+        response.frameworkInferenceAmbiguities;
+    }
+    const cache = this.#cache;
+    cache.validatedWorkspaceContext = Promise.resolve(workspaceContext);
+    if (response.workspacePackages !== undefined) {
+      cache.workspacePackages = Promise.resolve([
+        ...response.workspacePackages,
+      ]);
+    }
+    if (response.packageOwners !== undefined) {
+      cache.packageOwners = Promise.resolve([...response.packageOwners]);
+    }
+    if (response.workspaceDependencyDeclarations !== undefined) {
+      cache.workspaceDependencies = Promise.resolve([
+        ...response.workspaceDependencyDeclarations,
+      ]);
+    }
+    if (response.expectedSourceFiles !== undefined) {
+      cache.expectedSourceFiles = Promise.resolve(
+        new Set(response.expectedSourceFiles),
+      );
+    }
+    if (response.graphRoute !== undefined) {
+      cache.sourceGraphProjectExtensions = Promise.resolve(response.graphRoute);
+    }
+    if (response.graphRoutes !== undefined) {
+      cache.graphProjectRoutes = Promise.resolve(response.graphRoutes);
+    }
+    if (response.entryRoutes !== undefined) {
+      cache.checkerEntryProjectRoutes = Promise.resolve(response.entryRoutes);
+    }
+    if (graph.purpose === 'complete') {
+      cache.generatedGraph = Promise.resolve(graph);
+    } else {
+      cache.producerBuildPlan = Promise.resolve(graph);
+    }
+    return graph;
   }
   get #activeTasks() {
     if (!('cache' in this.#tasks))
@@ -200,8 +474,20 @@ export class LiminaPreflightManager {
       });
   }
   #refreshProviderGenerationForMaterialization(): void {
+    const slot = this.#cache.materializationSlot;
+    if (this.#daemonSession !== undefined) {
+      if (this.#producerReceipt === undefined) {
+        this.#daemonNeedsReplan = true;
+      } else {
+        // Replanning must keep this invocation's actual producer receipt.
+        // The daemon has already consumed the producer snapshot.
+        this.#releaseDaemonPrepared();
+        this.#daemonSession = undefined;
+        this.#openConsumerCache();
+      }
+    }
     this.#replaceProviderGeneration({
-      slot: this.#cache.materializationSlot,
+      slot,
       reason: 'materialization-replan',
     });
   }
@@ -319,7 +605,10 @@ export class LiminaPreflightManager {
         previous.producerMaterializationSlot;
     }
   }
-  async #captureProducerHandoff(receipt: ProducerBuildReceipt): Promise<
+  async #captureProducerHandoff(
+    receipt: ProducerBuildReceipt,
+    producer: ProducerBuildPlan | undefined,
+  ): Promise<
     | {
         shouldContinueAnalysisCache: boolean;
         providerHandoff?: ProducerHandoffContext;
@@ -330,7 +619,7 @@ export class LiminaPreflightManager {
     if (
       this.#usesCustomProviders ||
       !('cache' in this.#tasks) ||
-      this.getMaterializedProducerGraph() !== receipt.plan ||
+      producer !== receipt.plan ||
       receipt.plan.dependencyAnalysis?.outcome?.buildAdmission.state !==
         'admitted'
     )
@@ -368,22 +657,99 @@ export class LiminaPreflightManager {
         : undefined,
     };
   }
+  #openConsumerCache(): boolean {
+    if (this.#analysisCache !== undefined || this.#usesCustomProviders)
+      return false;
+    this.#analysisCache = this.#evidence.run(() =>
+      setup.createAnalysisCache(this.#initialOptions, this.artifactNamespace),
+    );
+    this.#analysisCache?.assertConfigurationStable();
+    return this.#analysisCache !== undefined;
+  }
+
   async #prepareConsumerPhase(receipt: ProducerBuildReceipt): Promise<void> {
-    const generation = this.run.generation;
+    const token = this.run.snapshotToken;
     await materializeProducerDeclarationMirrors(
       receipt,
       this.artifactNamespace,
       this.config.rootDir,
     );
+    this.#assertProducerCurrent(receipt, token);
+    const session = this.#daemonSession;
+    const prepared = this.#daemonPrepared;
+    const producer = this.getMaterializedProducerGraph();
+    if (
+      session !== undefined &&
+      prepared?.graph === receipt.plan &&
+      producer === receipt.plan
+    ) {
+      let response: PrepareConsumerResponse;
+      try {
+        response = await session.client.prepareConsumer({
+          generation: prepared.response.generation,
+          receiptIdentity: receipt.identity,
+          snapshotId: prepared.snapshotId,
+        });
+      } catch (error) {
+        if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+        response = { unavailable: true };
+      }
+      this.#assertProducerCurrent(receipt, token);
+      if (!('unavailable' in response)) {
+        if (response.graph?.purpose !== 'complete')
+          throw new Error('Daemon did not return a complete consumer graph.');
+        this.#producerReceipt = receipt;
+        this.#replaceProviderGeneration({ refreshReason: 'producer-handoff' });
+        const graph = this.#hydrateDaemonSnapshot(session, response);
+        assertProducerBuildReceipt(receipt, graph);
+        // The server has its own issued receipt. Admission here must retain
+        // the original foreground object, including its declaration closure.
+        graph.producerBuildReceipt = receipt;
+        currentProfile()?.metric(
+          'daemon.consumer.prepared',
+          ['invocation'],
+          'calls',
+          1,
+        );
+        return;
+      }
+      currentProfile()?.metric(
+        'daemon.consumer.fallback',
+        ['invocation'],
+        'calls',
+        1,
+      );
+    }
+    await this.#adoptProducer(receipt, producer, token);
+  }
+
+  #assertProducerCurrent(
+    receipt: ProducerBuildReceipt,
+    token: AnalysisRun['snapshotToken'],
+  ): void {
     this.assertExecutionConfigurationStable();
-    if (generation !== this.run.generation)
+    if (token !== this.run.snapshotToken)
       throw new Error('Consumer preparation generation changed.');
     assertProducerBuildReceipt(receipt);
-    const producerHandoff = await this.#captureProducerHandoff(receipt);
-    this.assertExecutionConfigurationStable();
-    if (generation !== this.run.generation)
-      throw new Error('Consumer preparation generation changed.');
-    assertProducerBuildReceipt(receipt);
+  }
+
+  async #adoptProducer(
+    receipt: ProducerBuildReceipt,
+    producer: ProducerBuildPlan | undefined,
+    token: AnalysisRun['snapshotToken'],
+  ): Promise<void> {
+    let producerHandoff = await this.#captureProducerHandoff(receipt, producer);
+    this.#assertProducerCurrent(receipt, token);
+    this.#releaseDaemonPrepared();
+    this.#daemonSession = undefined;
+    // A local fallback from a remote producer has no local epoch. Keep the
+    // fresh consumer baseline under this command's force and publication policy.
+    if (this.#openConsumerCache()) {
+      producerHandoff = {
+        ...producerHandoff,
+        shouldContinueAnalysisCache: true,
+      };
+    }
     this.#producerReceipt = receipt;
     this.#replaceProviderGeneration({
       refreshReason: 'producer-handoff',
@@ -467,6 +833,17 @@ export class LiminaPreflightManager {
         this.#providerGeneration + 1,
       ),
     );
+    // A fresh, read-only snapshot observes the actual outputs. A consumer
+    // bound to a producer receipt still needs the local handoff path.
+    const session = this.#daemonSession;
+    const previous = this.#daemonPrepared;
+    const shouldUseDaemon =
+      purpose === 'complete' &&
+      !this.#producerReceipt &&
+      previous !== undefined &&
+      session !== undefined &&
+      !session.client.isClosed;
+    if (shouldUseDaemon) pending.#daemonSession = session;
     pending.#generation = this.#generation;
     pending.#providerGeneration = this.#providerGeneration + 1;
     pending.#providerReason = 'managed-output-refresh';
@@ -492,6 +869,15 @@ export class LiminaPreflightManager {
         this.#frameworkInferenceAmbiguities =
           pending.#frameworkInferenceAmbiguities;
       this.#disposeProviders();
+      if (shouldUseDaemon) {
+        this.#retiredSnapshots.push(() =>
+          session.client.releaseSnapshot(previous.snapshotId),
+        );
+        this.#daemonSession = pending.#daemonSession;
+        this.#daemonPrepared = pending.#daemonPrepared;
+        this.#daemonCanPublish = false;
+        this.#daemonNeedsReplan = false;
+      }
       this.#activeTasks.cache = pending.#cache;
       this.providers = pending.providers;
       this.#evidence.dispose();
@@ -562,18 +948,116 @@ export class LiminaPreflightManager {
     path: string,
     observation: EpochInputs,
   ): void {
-    if (token === this.run.snapshotToken)
-      this.#analysisCache?.recordManagedOutput(path, observation);
+    if (token !== this.run.snapshotToken) return;
+    if (this.#daemonCanPublish)
+      this.#daemonPrepared?.managedOutputs.set(path, observation);
+    this.#analysisCache?.recordManagedOutput(path, observation);
+  }
+  get isUsingCustomProviders(): boolean {
+    return (
+      this.#usesCustomProviders || this.#generatedGraphProvider !== undefined
+    );
+  }
+  get isForcedAnalysis(): boolean {
+    return (
+      this.#initialOptions.forceAnalysisCache === true ||
+      this.#daemonSession?.force === true
+    );
   }
   get isAnalysisCacheEnabled(): boolean {
-    return this.#analysisCache !== undefined;
+    return (
+      this.#analysisCache !== undefined ||
+      (this.#daemonSession !== undefined && this.config.cache !== false)
+    );
   }
   get lastAnalysisCacheStorageFailed(): boolean {
-    return this.#analysisCache?.lastPublishStorageFailed === true;
+    return (
+      this.#analysisCache?.lastPublishStorageFailed === true ||
+      this.#daemonLastWriteFailed
+    );
+  }
+
+  stageDetachedAnalysisCache(): StagedDetachedPublication | undefined {
+    this.assertExecutionConfigurationStable();
+    return this.#evidence.run(() =>
+      this.#analysisCache?.stageDetachedPublication(),
+    );
+  }
+
+  getAnalysisCache(): AnalysisCacheController | undefined {
+    return this.#analysisCache;
   }
 
   async publishAnalysisCache(): Promise<void> {
     this.assertExecutionConfigurationStable();
+    if (
+      this.#daemonSession !== undefined &&
+      this.#daemonPrepared !== undefined
+    ) {
+      this.#daemonLastWriteFailed = false;
+      const publication = this.#daemonPrepared.response.cachePublication;
+      if (publication === undefined || !this.#daemonCanPublish) return;
+      const session = this.#daemonSession;
+      const snapshotId = this.#daemonPrepared.snapshotId;
+      const token = this.run.snapshotToken;
+      const { managedOutputs } = this.#daemonPrepared;
+      const assertOwner = () => {
+        this.#assertActive();
+        this.#signal.throwIfAborted();
+        this.assertExecutionConfigurationStable();
+        if (
+          this.run.snapshotToken !== token ||
+          this.#daemonPrepared?.snapshotId !== snapshotId
+        )
+          throw new Error('Analysis owner changed before publication.');
+      };
+      const validate = async (outputs?: ReadonlySet<string>) => {
+        assertOwner();
+        const check = await session.client.validateInputs({
+          mode: outputs ? 'discard' : 'graph',
+          except: outputs && [...outputs],
+          snapshotId,
+        });
+        assertOwner();
+        if (check.ok) return;
+        if (check.driftPath !== undefined)
+          throw new AnalysisInputDriftError(check.driftPath);
+        throw new Error(
+          check.errorMessage ?? 'Observed inputs drifted before publication.',
+        );
+      };
+      let result: Awaited<ReturnType<typeof publishDetachedAnalysisCache>>;
+      try {
+        result = await publishDetachedAnalysisCache({
+          assertCurrent: validate,
+          namespace: this.artifactNamespace,
+          publication,
+        });
+      } catch (error) {
+        assertOwner();
+        await validateManagedOutputDrift(error, managedOutputs, validate);
+        assertOwner();
+        const profile = currentProfile();
+        profile?.decision(
+          'analysis-snapshot',
+          {
+            stage: 'publication',
+            outcome: 'not-published',
+            causes: [{ code: 'managed-output-drift-discard' }],
+          },
+          profile.path(this.config.configPath),
+        );
+        return;
+      }
+      this.#daemonLastWriteFailed = result.lastWriteFailed;
+      if (result.published && result.publishedIndexBytes !== undefined) {
+        await session.client.commitPublication({
+          publishedIndexBytes: result.publishedIndexBytes,
+          snapshotId,
+        });
+      }
+      return;
+    }
     const controller = this.#analysisCache;
     if (controller === undefined) return;
     const token = this.run.snapshotToken;
@@ -676,6 +1160,8 @@ export class LiminaPreflightManager {
       return;
     }
     this.#disposed = true;
+    this.#releaseDaemonPrepared();
+    for (const release of this.#retiredSnapshots.splice(0)) release();
     this.#evidence.dispose();
     if (!('cache' in this.#tasks)) return;
     if (workflowMode() !== 'legacy') {
@@ -692,6 +1178,25 @@ export class LiminaPreflightManager {
   ensureGeneratedGraph(
     willObserveJoin?: true,
   ): Promise<GeneratedTsconfigGraphResult> {
+    if (
+      this.#daemonSession !== undefined &&
+      this.#producerReceipt === undefined
+    ) {
+      if (
+        this.#daemonPrepared !== undefined &&
+        !this.#daemonNeedsReplan &&
+        this.#daemonPrepared.graph.purpose === 'complete'
+      ) {
+        return Promise.resolve(this.#daemonPrepared.graph);
+      }
+      return (async () => {
+        if (await this.#ensureDaemonPrepared('complete')) {
+          const graph = this.#daemonPrepared?.graph;
+          if (graph?.purpose === 'complete') return graph;
+        }
+        return this.ensureGeneratedGraph(willObserveJoin);
+      })();
+    }
     const captureAttempt = () => ({
       cache: this.#cache,
       providerGeneration: this.#providerGeneration,
@@ -797,6 +1302,16 @@ export class LiminaPreflightManager {
       return this.#recordSvelteRoute(
         (materialized.governedSources.get('svelte-check')?.size ?? 0) > 0,
       );
+    if (
+      this.#daemonSession !== undefined &&
+      this.#producerReceipt === undefined
+    ) {
+      if (await this.#ensureDaemonPrepared('auto')) {
+        return this.#recordSvelteRoute(
+          this.#daemonPrepared?.response.hasSvelteCheckProjects === true,
+        );
+      }
+    }
     this.#refreshProducerDiscovery();
     await this.ensureWorkspaceValidated();
     const generation = this.#generation;
@@ -810,6 +1325,25 @@ export class LiminaPreflightManager {
     }
   }
   ensureProducerBuildPlan(willObserveJoin?: true): Promise<ProducerBuildPlan> {
+    if (
+      this.#daemonSession !== undefined &&
+      this.#producerReceipt === undefined
+    ) {
+      if (
+        this.#daemonPrepared !== undefined &&
+        !this.#daemonNeedsReplan &&
+        this.#daemonPrepared.graph.purpose === 'producer-build'
+      ) {
+        return Promise.resolve(this.#daemonPrepared.graph);
+      }
+      return (async () => {
+        if (await this.#ensureDaemonPrepared('producer-build')) {
+          const graph = this.#daemonPrepared?.graph;
+          if (graph?.purpose === 'producer-build') return graph;
+        }
+        return this.ensureProducerBuildPlan(willObserveJoin);
+      })();
+    }
     this.#refreshProducerDiscovery();
     const request: Promise<ProducerBuildPlan> = observeGraphRequest(
       'producer-build',
@@ -834,6 +1368,30 @@ export class LiminaPreflightManager {
     this.#cache.producerBuildPlan ??= request;
     return request;
   }
+  // The foreground already materialized the mirrors. Never re-run that write
+  // or install a materialization receipt on the read-only daemon.
+  async prepareConsumerFromMirrors(
+    receipt: ProducerBuildReceipt,
+  ): Promise<void> {
+    const token = this.run.snapshotToken;
+    const plan = await this.#cache.producerBuildPlan;
+    if (plan !== receipt.plan || this.#producerReceipt !== undefined)
+      throw new Error(
+        'Producer plan is not active in this analysis generation.',
+      );
+    this.#assertProducerCurrent(receipt, token);
+    for (const [file, binding] of createSvelteDeclarationBindings(
+      receipt,
+      this.config.rootDir,
+    )) {
+      if (readFileSync(file, 'utf8') !== binding.content)
+        throw new Error(
+          `Producer declaration mirror changed after build: ${file}`,
+        );
+    }
+    await this.#adoptProducer(receipt, plan, token);
+  }
+
   async prepareConsumerPhase(receipt: ProducerBuildReceipt): Promise<void> {
     assertProducerBuildReceipt(receipt);
     if (this.#producerReceipt === receipt) return;
@@ -900,6 +1458,20 @@ export class LiminaPreflightManager {
     });
   }
   ensureWorkspaceValidated(): Promise<ValidatedWorkspace.ValidatedWorkspaceContext> {
+    if (
+      this.#daemonSession !== undefined &&
+      this.#producerReceipt === undefined
+    ) {
+      if (this.#cache.validatedWorkspaceContext !== undefined) {
+        return this.#cache.validatedWorkspaceContext;
+      }
+      return (async () => {
+        return (await this.#ensureDaemonPrepared('auto')) &&
+          this.#cache.validatedWorkspaceContext !== undefined
+          ? this.#cache.validatedWorkspaceContext
+          : this.ensureWorkspaceValidated();
+      })();
+    }
     this.#cache.validatedWorkspaceContext ??=
       this.providers.workspace.getValidatedContext();
     return this.#cache.validatedWorkspaceContext;
@@ -964,6 +1536,27 @@ export class LiminaPreflightManager {
   }): Promise<CheckerSelectionResolution> {
     if (this.#cache.coreAnalysis !== undefined) {
       return this.#cache.coreAnalysis;
+    }
+    if (
+      this.#daemonSession !== undefined &&
+      this.#producerReceipt === undefined
+    ) {
+      const prepared = (async (): Promise<CheckerSelectionResolution> => {
+        if (
+          (await this.#ensureDaemonPrepared('auto')) &&
+          this.#daemonPrepared !== undefined
+        ) {
+          return {
+            frozenProjectsByConfigPath: new Map(),
+            ownershipPlan: this.#daemonPrepared.graph.ownershipPlan,
+            selections: [],
+          };
+        }
+        this.#cache.coreAnalysis = undefined;
+        return this.ensureCoreAnalysisPrepared(options);
+      })();
+      this.#cache.coreAnalysis = prepared;
+      return prepared;
     }
     const generation = this.#generation;
     const analyze = async () => {

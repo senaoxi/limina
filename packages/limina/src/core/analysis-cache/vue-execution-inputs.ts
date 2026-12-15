@@ -2,6 +2,7 @@ import type { VueProjectSemanticIdentity } from '#checkers';
 import type { AnalysisRead } from '#utils/analysis-input';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
 import { pathBindingHash } from '#utils/path-binding';
+import { preparePhysicalPathBatch } from '#utils/physical-file-identity';
 import type ts from 'typescript';
 import { observedCompilerSystem } from '../typescript-semantic/observed-resolution-host';
 import {
@@ -168,6 +169,17 @@ export function bindVueExecutionInputs(
 ): void {
   const scope = currentScope(identity);
   replay.runBindings(() => {
+    if (Array.isArray(dependencies)) {
+      preparePhysicalPathBatch(
+        dependencies
+          .values()
+          .map(
+            (dependency: InputDependency) => inputs.records[dependency.inputId],
+          )
+          .filter((input) => input?.kind === 'content')
+          .map((input) => input!.path),
+      );
+    }
     for (const dependency of dependencies) {
       const input = inputs.records[dependency.inputId];
       if (input?.version !== dependency.expectedVersion)

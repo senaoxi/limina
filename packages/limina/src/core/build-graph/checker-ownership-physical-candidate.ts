@@ -5,6 +5,7 @@ import type { ImportAnalysisContext } from '../import-analysis/runner';
 import {
   discoverSupplementalTarget,
   type SupplementalResolution,
+  type SupplementalResolvers,
 } from '../import-analysis/supplemental-resolution';
 import { deriveCompilerCoverage } from '../typescript-semantic/compiler-coverage';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
@@ -93,6 +94,7 @@ function hasKnownVueProfile(
 }
 
 export function resolveSupplementalCandidate(options: {
+  resolvers: SupplementalResolvers;
   context: PhysicalCandidateContext;
   importRecord: CheckerDependencyFact['importRecord'];
   problems: string[];
@@ -118,6 +120,7 @@ export function resolveSupplementalCandidate(options: {
     context.importAnalysis.resolveSupplementalImport ??
     discoverSupplementalTarget
   )({
+    resolvers: options.resolvers,
     requestId: premises.requestId,
     contextId: baseline.id,
     importer: options.importRecord.filePath,

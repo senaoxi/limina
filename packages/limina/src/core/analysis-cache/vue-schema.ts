@@ -531,8 +531,9 @@ export function parseVueQuery<K extends VueQueryKind>(
 export function decodeVueQuery<K extends VueQueryKind>(
   kind: K,
   data: unknown,
+  decodeValues?: WeakMap<object, unknown>,
 ): VueQueryResults[K] | undefined {
-  const value = qualifiedVueQuery(kind, data);
+  const value = qualifiedVueQuery(kind, data, decodeValues);
   freezeQueryResult(value);
   return value;
 }

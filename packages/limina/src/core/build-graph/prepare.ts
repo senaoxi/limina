@@ -438,7 +438,11 @@ export function prepareProducerBuildPlan(
         'Producer preparation did not establish a producer build plan.',
       );
     graph.declarationOutputs = await inputs.collect(() =>
-      observeProducerOutputMappings(graph, config.rootDir),
+      observeProducerOutputMappings(
+        graph,
+        config.rootDir,
+        options.projectDependencyCaches?.analysisCache,
+      ),
     );
     if (workflowMode() === 'active') inputs.compact();
     retainGraphExecutionInputs(graph, inputs);

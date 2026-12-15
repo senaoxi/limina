@@ -16,7 +16,10 @@ import { analysisHash } from '../core/analysis-cache/identity';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import type { CacheOrigin } from '../core/analysis-cache/profile-decisions';
 import { analysisRecordEntries } from '../core/analysis-cache/record-iteration';
-import { stageResidentPublication } from '../core/analysis-cache/resident-block';
+import {
+  type ResidentPublication,
+  stageResidentPublication,
+} from '../core/analysis-cache/resident-block';
 import {
   invocationSnapshot,
   snapshotPublication,
@@ -27,6 +30,7 @@ import {
   analysisBlockKey,
   type AnalysisBlockReadFilter,
   type AnalysisBlockReference,
+  type AnalysisSnapshotIndex,
   captureProjectBlocks,
   checkBlockDigest,
 } from '../core/analysis-cache/snapshot-shards';
@@ -79,6 +83,36 @@ interface CacheStoreOptions {
   configVersion?: string;
   metrics?: AnalysisMetricsRecorder;
   configuration?: ConfigObservation;
+}
+
+export type DetachedCacheBaseline =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'present'; readonly revision: string };
+
+export type DetachedCachePublicationPayload =
+  | {
+      readonly kind: 'not-publishable';
+      readonly reason: string;
+    }
+  | {
+      readonly kind: 'unchanged';
+      readonly baseline: DetachedCacheBaseline;
+      readonly configPath: string;
+    }
+  | {
+      readonly kind: 'write';
+      readonly baseline: DetachedCacheBaseline;
+      readonly blocks: ReadonlyMap<string, Uint8Array>;
+      readonly configPath: string;
+      readonly configVersion: string | undefined;
+      readonly identity: string;
+      readonly index: AnalysisSnapshotIndex;
+    };
+
+export interface StagedDetachedPublication {
+  readonly candidateKey: string;
+  readonly payload: DetachedCachePublicationPayload;
+  readonly staged?: ResidentPublication;
 }
 
 export class AnalysisCacheStore {
@@ -527,22 +561,17 @@ export class AnalysisCacheStore {
     )
       return;
     if (cache.previous && cache.isUnchanged()) return;
-    const limit = 32 * 1024 * 1024;
     const baseBlocks = this.#baseBlocks ?? [];
-    if (baseBlocks.reduce((sum, block) => sum + block.bytes, 0) > limit) return;
     const reservations: (() => void)[] = [];
     const staged = stageResidentPublication();
     try {
       const snapshot = snapshotPublication(cache);
       const inherited = new Set(baseBlocks.map((block) => block.digest));
       const bytes = new Map<string, Buffer>();
-      let size = 0;
       const blocks = captureProjectBlocks(snapshot, (block, rows) => {
-        size += block.bytes.length;
-        if (size > limit) throw new Error('Resident candidate too large.');
         if (!inherited.has(block.reference.digest)) {
           const release = resident.reserveStaging(block.bytes.length);
-          if (!release) throw new Error('Resident delta budget exhausted.');
+          if (!release) throw new Error('Resident delta generation changed.');
           reservations.push(release);
           bytes.set(block.reference.digest, Buffer.from(block.bytes));
           if (rows) staged?.capture(block, rows);
@@ -700,6 +729,55 @@ export class AnalysisCacheStore {
     return snapshot;
   }
 
+  stageDetachedPublication(
+    cache: NativeAnalysisCache,
+  ): StagedDetachedPublication {
+    const candidateKey = this.#candidateKey();
+    const blocker = this.#publicationBlocker(cache);
+    if (blocker !== undefined) {
+      return {
+        candidateKey,
+        payload: { kind: 'not-publishable', reason: blocker },
+      };
+    }
+    const baseline: DetachedCacheBaseline =
+      this.#baseline.kind === 'present'
+        ? { kind: 'present', revision: this.#baseline.revision }
+        : { kind: 'absent' };
+    if (this.#isStoredModelUnchanged(cache)) {
+      return {
+        candidateKey,
+        payload: {
+          kind: 'unchanged',
+          baseline,
+          configPath: this.#options.configPath,
+        },
+      };
+    }
+    const staged = stageResidentPublication();
+    try {
+      const snapshot = snapshotPublication(cache);
+      snapshot.header.baselineTime = Date.now();
+      const { index, blocks } = this.#blocks.stage(snapshot, staged);
+      return {
+        candidateKey,
+        payload: {
+          kind: 'write',
+          baseline,
+          blocks,
+          configPath: this.#options.configPath,
+          configVersion: this.#options.configVersion,
+          identity: this.identity,
+          index,
+        },
+        staged,
+      };
+    } catch (error) {
+      staged?.close();
+      throw error;
+    }
+  }
+
   async publish(
     cache: NativeAnalysisCache,
     assertCurrent: () => void | Promise<void> = () => {
@@ -745,4 +823,153 @@ function isAbsent(error: unknown): boolean {
   return ['ENOENT', 'ENOTDIR'].includes(
     String((error as NodeJS.ErrnoException).code),
   );
+}
+
+export async function publishDetachedAnalysisCache(options: {
+  assertCurrent: () => void | Promise<void>;
+  namespace: LiminaArtifactNamespace;
+  publication: DetachedCachePublicationPayload;
+}): Promise<{
+  lastWriteFailed: boolean;
+  published: boolean;
+  publishedIndexBytes?: Buffer;
+}> {
+  const { assertCurrent, namespace, publication } = options;
+  const profile = currentProfile();
+  if (publication.kind === 'not-publishable') {
+    await assertCurrent();
+    profile?.decision(
+      'analysis-snapshot',
+      {
+        stage: 'publication',
+        outcome: 'not-published',
+        causes: [{ code: publication.reason }],
+      },
+      undefined,
+    );
+    return { lastWriteFailed: false, published: false };
+  }
+  const indexPath = resolveArtifactNamespacePath(
+    namespace,
+    'cache',
+    'analysis-v2',
+    analysisHash(publication.configPath),
+    'index.liminainfo',
+  );
+  if (publication.kind === 'unchanged') {
+    await assertCurrent();
+    profile?.decision(
+      'analysis-snapshot',
+      {
+        stage: 'publication',
+        outcome: 'not-published',
+        causes: [{ code: 'snapshot-unchanged' }],
+      },
+      profile.path(publication.configPath),
+    );
+    return { lastWriteFailed: false, published: false };
+  }
+  const readDiskRevision = ():
+    | { kind: 'absent' }
+    | { kind: 'present'; revision: string }
+    | { kind: 'unavailable' } => {
+    try {
+      const bytes = readAnalysisCacheFile(
+        namespace,
+        indexPath,
+        'check-baseline',
+      );
+      return bytes === undefined
+        ? { kind: 'absent' }
+        : { kind: 'present', revision: physicalRevision(bytes)! };
+    } catch (error) {
+      return { kind: isAbsent(error) ? 'absent' : 'unavailable' };
+    }
+  };
+  const isBaselineMatching = (): boolean => {
+    const current = readDiskRevision();
+    return publication.baseline.kind === 'present'
+      ? current.kind === 'present' &&
+          current.revision === publication.baseline.revision
+      : current.kind === 'absent';
+  };
+  await assertArtifactPathOperationSafe(namespace, indexPath);
+  const lease = await acquireCrossProcessWriteLease(
+    namespace.canonicalRootDir,
+    { leaseName: `analysis-${analysisHash(publication.configPath)}` },
+  );
+  const blocks = new AnalysisCacheBlocks(namespace, path.dirname(indexPath));
+  const start = profile === undefined ? undefined : performance.now();
+  let encoded = '';
+  let isCommitted = false;
+  let writtenPaths: readonly string[] = [];
+  try {
+    await assertCurrent();
+    if (!isBaselineMatching()) {
+      profile?.decision(
+        'analysis-snapshot',
+        {
+          stage: 'publication',
+          outcome: 'not-published',
+          causes: [{ code: 'writer-superseded' }],
+        },
+        profile.path(publication.configPath),
+      );
+      return { lastWriteFailed: false, published: false };
+    }
+    const written = blocks.writePreparedBlocks(
+      publication.index,
+      publication.blocks,
+    );
+    writtenPaths = written.writtenPaths;
+    try {
+      await writeJsonAtomically(namespace, indexPath, publication.index, {
+        observePayloadWrite: snapshotWriteObserver('write-index'),
+        serialize: () => {
+          encoded = JSON.stringify(publication.index);
+          return encoded;
+        },
+        rename: async (from, to) => {
+          await assertPublicationCurrent(assertCurrent);
+          if (!isBaselineMatching()) {
+            throw new Error(
+              'Analysis snapshot revision changed before publication.',
+            );
+          }
+          renameSync(from, to);
+          isCommitted = true;
+          if (profile !== undefined && start !== undefined)
+            recordSnapshotPublication(
+              profile,
+              performance.now() - start,
+              Buffer.byteLength(encoded) + 1 + written.writtenBytes,
+            );
+          profile?.decision(
+            'analysis-snapshot',
+            { stage: 'publication', outcome: 'published' },
+            profile.path(publication.configPath),
+          );
+        },
+      });
+    } catch (error) {
+      if (
+        !isCommitted &&
+        error instanceof Error &&
+        'code' in error &&
+        typeof error.code === 'string'
+      ) {
+        throw new CacheStorageWriteError(error as Error & { code: string });
+      }
+      throw error;
+    }
+    const publishedIndexBytes = Buffer.from(`${encoded}\n`);
+    await blocks.sweepUnreachable(publication.index.storage.blocks);
+    return { lastWriteFailed: false, published: true, publishedIndexBytes };
+  } catch (error) {
+    if (!isCommitted) blocks.rollbackWrittenBlocks(writtenPaths);
+    if (!isStorageError(error)) throw error;
+    return { lastWriteFailed: !isCommitted, published: false };
+  } finally {
+    await lease.release();
+  }
 }

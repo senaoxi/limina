@@ -60,6 +60,7 @@ import {
 } from './profile-decisions';
 import type { InvocationAnchors, ProjectRows } from './project-row-page';
 import { effectiveAnalysisRecords } from './record-iteration';
+import { canProject } from './resident-projection';
 import { ResolutionQueries, type ResolutionQuery } from './resolution-queries';
 import { ScopedAnalysisRecords } from './scoped-records';
 import {
@@ -70,10 +71,13 @@ import {
   isUnchangedCache,
   newSnapshot,
 } from './snapshot-records';
+import { hasStoredNativeBindings } from './snapshot-schema';
 import { SourceConfigProjectionCache } from './source-config-projection';
 import type { StoredSourceScopeSummary } from './stored-scope-summary';
 import { VueAnalysisRecords } from './vue-records';
 import { observePreviousVueBytes } from './vue-toolchain-inputs';
+
+const storedSyntaxFingerprints = new WeakMap<FileDependencyFacts, string>();
 
 function measuredSnapshot(cache: NativeAnalysisCache): AnalysisSnapshot {
   const start = performance.now();
@@ -118,6 +122,7 @@ export class NativeAnalysisCache {
   readonly configClosures: Map<string, readonly string[]> = new Map();
   readonly identity: string;
   readonly configVersion: string | undefined;
+  readonly allowResidentReuse: boolean;
   readonly configModules: ConfigModuleSnapshot;
   readonly previous: AnalysisSnapshot | undefined;
   readonly previousOrigin: CacheOrigin;
@@ -130,6 +135,8 @@ export class NativeAnalysisCache {
     this.identity = identity;
     const config = configCacheState(identity, previous, options);
     this.configVersion = config.configVersion;
+    this.allowResidentReuse =
+      config.allowResidentReuse === true && config.configModules.complete;
     this.configModules = config.configModules;
     this.previous = config.previous;
     const startup =
@@ -232,6 +239,23 @@ export class NativeAnalysisCache {
       this.#rebuiltSyntax.set(owner, fresh);
     }
     return fresh;
+  }
+
+  #syntaxFingerprint(facts: FileDependencyFacts): string {
+    const known = storedSyntaxFingerprints.get(facts);
+    if (known !== undefined) return known;
+    const digest = nativeFingerprint(facts);
+    // Only the exact, recursively frozen row of a validated snapshot can
+    // survive another request. Mutable compiler data is always rehashed.
+    if (
+      canProject(this) &&
+      this.previous &&
+      hasStoredNativeBindings(this.previous) &&
+      isAnalysisRecord(this.previous.files, facts.filePath, facts) &&
+      Object.isFrozen(facts)
+    )
+      storedSyntaxFingerprints.set(facts, digest);
+    return digest;
   }
 
   get queries(): AnalysisSnapshot['queries'] {
@@ -423,7 +447,9 @@ export class NativeAnalysisCache {
       );
       this.#syntaxWitnesses.set(id, witnesses);
     }
-    return witnesses.get(file) === nativeFingerprint(facts) ? facts : undefined;
+    return witnesses.get(file) === this.#syntaxFingerprint(facts)
+      ? facts
+      : undefined;
   }
 
   readFileSyntax(
@@ -506,7 +532,7 @@ export class NativeAnalysisCache {
   }
 
   retainSyntax(facts: FileDependencyFacts, fingerprint: string): void {
-    if (nativeFingerprint(facts) !== fingerprint) return;
+    if (this.#syntaxFingerprint(facts) !== fingerprint) return;
     this.files[facts.filePath] = facts;
     this.#syntaxProofs.set(facts.filePath, fingerprint);
   }
@@ -515,7 +541,7 @@ export class NativeAnalysisCache {
     if (facts === undefined || facts.compilerVersion !== ts.version) {
       return undefined;
     }
-    if (this.#syntaxProofs.get(file) !== nativeFingerprint(facts)) {
+    if (this.#syntaxProofs.get(file) !== this.#syntaxFingerprint(facts)) {
       return undefined;
     }
     return this.inputs.observe(file, 'content').expectedVersion ===
@@ -535,7 +561,7 @@ export class NativeAnalysisCache {
       );
       return undefined;
     }
-    if (this.#syntaxProofs.get(file) !== nativeFingerprint(facts)) {
+    if (this.#syntaxProofs.get(file) !== this.#syntaxFingerprint(facts)) {
       recordCacheMiss('native-source-syntax', 'syntax-witness-invalid', {
         file,
       });
@@ -624,11 +650,11 @@ export class NativeAnalysisCache {
     replay?: EpochInputReplay,
     onMiss?: (decision: string) => void,
   ): TypeScriptSemanticDependencyContext | undefined {
-    return this.#contexts.restore(
-      project,
-      replay ?? this.configReads.replay(),
-      onMiss,
-    );
+    const round = replay ?? this.configReads.replay();
+    const restore = () => this.#contexts.restore(project, round, onMiss);
+    // Discovery and resolution receipts bind paths in one synchronous
+    // validation round. Both still check their own observations.
+    return canProject(this) ? round.runBindings(restore) : restore();
   }
   borrowCurrentContext(
     project: TypeScriptSemanticProject,

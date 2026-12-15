@@ -35,6 +35,7 @@ import {
   collectFrameworkConfigInputs,
   type FrameworkConfigLoads,
 } from './framework-config-inputs';
+import { collectFrameworkProgramReads } from './framework-program-reads';
 import {
   type FrameworkTools,
   observeFrameworkTools,
@@ -273,11 +274,23 @@ function collectConsumption(
     options,
     host,
   };
-  observeWork(
-    observer,
-    'framework-execution-input-program-create',
-    () => ts.createProgram(request),
-    scope,
+  collectFrameworkProgramReads(
+    {
+      ...request,
+      cache:
+        execution || input.source.semanticAuthority.family === 'astro'
+          ? input.cache
+          : undefined,
+      configPath: resolverConfigPath,
+      virtualFiles,
+    },
+    () =>
+      observeWork(
+        observer,
+        'framework-execution-input-program-create',
+        () => ts.createProgram(request),
+        scope,
+      ),
   );
 }
 function frameworkCapability(
@@ -397,6 +410,13 @@ export function frameworkExecutionInputs(
   if (inputs === undefined)
     throw new Error('Framework consumption observations are unavailable.');
   return inputs;
+}
+
+export function peekFrameworkExecutionInputs(
+  source: GovernedSourceUnit,
+): EpochInputs | undefined {
+  const inputs = scopes.get(source);
+  return inputs instanceof Error ? undefined : inputs;
 }
 /**
 Keep input provenance when Core publishes a defensive source copy.

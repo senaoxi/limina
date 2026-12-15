@@ -3,10 +3,12 @@ import { requestSignal } from '#utils/request-signal';
 import {
   type ResidentAnalysis,
   residentAnalysis,
+  residentEntryBytes,
 } from '#utils/resident-analysis';
 import { currentProfile } from '../../application/analysis/observability';
 import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { profileSnapshot } from './profile-decisions';
+import { detachResidentData } from './resident-data';
 import { inspectShardContainerHeader } from './shard-container';
 import {
   parseStoredSnapshotRecords,
@@ -27,11 +29,15 @@ const selfContained = new WeakSet<SnapshotRecordGroups>();
 
 export function hasValidLocalRecords(
   rows: SnapshotRecordGroups,
-  isValid: () => boolean,
+  block: AnalysisBlockReference,
 ): boolean {
   const template = templates.get(rows);
-  if (!template) return isValid();
-  if (selfContained.has(template)) {
+  // If a detached copy was unavailable, the pager has
+  // verified its bytes and parsed its schema again. Only the deterministic
+  // joins within those exact bytes can survive without the decoded rows.
+  const cache = template ? undefined : residentAnalysis();
+  const key = cache && `local:${blockKey(block)}`;
+  if (template ? selfContained.has(template) : key && cache?.get(key)) {
     currentProfile()?.metric(
       'snapshot.reused-structure',
       ['invocation'],
@@ -40,8 +46,9 @@ export function hasValidLocalRecords(
     );
     return true;
   }
-  if (!isValid()) return false;
-  selfContained.add(template);
+  if (!hasValidSnapshotRecords(rows, rows)) return false;
+  if (template) selfContained.add(template);
+  else if (key) cache?.retain(key, true, 8, [], 'index');
   return true;
 }
 
@@ -95,8 +102,29 @@ function omitUndefinedFields(row: object): void {
     if (value === undefined) Reflect.deleteProperty(row, key);
 }
 
-function blockSize(bytes: Buffer): number {
-  return inspectShardContainerHeader(bytes).rawByteLength * 8;
+// Leave small pages on the cheap copy path. For larger pages account for
+// shared nodes and interned text instead of estimating from wire size alone.
+function planBlock<T extends object>(bytes: Buffer, rows: T) {
+  const raw = inspectShardContainerHeader(bytes).rawByteLength;
+  if (raw < 32 * 1024) return { size: raw * 8 };
+  const owned = detachResidentData(rows, false);
+  return owned
+    ? { size: Math.max(raw, owned.bytes), copy: owned.data }
+    : undefined;
+}
+
+function planPublication(block: EncodedBlock, rows: SnapshotRecordGroups) {
+  const raw = inspectShardContainerHeader(block.bytes).rawByteLength;
+  // The encoder interns equal Vue queries that were distinct objects in the
+  // producer. For large tables use precisely the sharing a disk reader sees.
+  const compact =
+    raw >= 512 * 1024 && Object.keys(rows.vueContexts).length > 0
+      ? (decodeCheckedBlock(
+          block.reference,
+          block.bytes,
+        ) as SnapshotRecordGroups)
+      : rows;
+  return planBlock(block.bytes, compact);
 }
 
 export function stageResidentPublication(): ResidentPublication | undefined {
@@ -108,6 +136,7 @@ export function stageResidentPublication(): ResidentPublication | undefined {
 // the detached data before the producer can release the current scope.
 export class ResidentPublication {
   readonly #resident: ResidentAnalysis;
+  readonly #reused = new Set<string>();
   readonly #staged: {
     key: string;
     rows: SnapshotRecordGroups;
@@ -120,13 +149,31 @@ export class ResidentPublication {
   }
 
   capture(block: EncodedBlock, rows: SnapshotRecordGroups): void {
-    const size = blockSize(block.bytes);
-    const release = this.#resident.reserveStaging(size);
+    const key = blockKey(block.reference);
+    // The encoder has already established the content digest. An identical
+    // template needs neither a second staging reservation nor a fresh copy.
+    if (this.#resident.reuse(key)) {
+      this.#reused.add(key);
+      return;
+    }
+    let plan: ReturnType<typeof planPublication>;
+    try {
+      plan = profileSnapshot('snapshot.stage-data', () =>
+        planPublication(block, rows),
+      );
+    } catch {
+      return;
+    }
+    if (!plan) return;
+    const { size, copy: detached } = plan;
+    const release = this.#resident.reserveStaging(
+      residentEntryBytes(key, size, Object.keys(rows.inputs).length),
+    );
     if (!release) return;
     try {
-      const copy = profileSnapshot('snapshot.stage', () =>
-        structuredClone(rows),
-      );
+      const copy =
+        detached ??
+        profileSnapshot('snapshot.stage', () => structuredClone(rows));
       for (const group of Object.keys(copy) as (keyof SnapshotRecordGroups)[]) {
         const table = copy[group];
         copy[group] = Object.fromEntries(
@@ -148,7 +195,7 @@ export class ResidentPublication {
           omitUndefinedFields(occurrence);
       }
       this.#staged.push({
-        key: blockKey(block.reference),
+        key,
         rows: prepareTemplate(copy),
         size,
         release,
@@ -160,6 +207,10 @@ export class ResidentPublication {
 
   commit(): void {
     if (requestSignal()?.aborted) return;
+    // Staging and commit run in different request scopes. Keep identical
+    // pages in the newly committed set without staging another copy.
+    for (const key of this.#reused) this.#resident.reuse(key);
+    this.#reused.clear();
     for (const { key, rows, size, release } of this.#staged) {
       release();
       this.#resident.retain(
@@ -167,25 +218,32 @@ export class ResidentPublication {
         rows,
         size,
         Object.values(rows.inputs).map((input) => input.path),
-        true,
+        'history',
       );
     }
     this.#staged.length = 0;
   }
 
   close(): void {
+    this.#reused.clear();
     for (const item of this.#staged) item.release();
     this.#staged.length = 0;
   }
 }
 
-function decodeRecords(block: AnalysisBlockReference, bytes: Buffer) {
+function decodeRecords(
+  block: AnalysisBlockReference,
+  bytes: Buffer,
+  shouldRetain = false,
+) {
   const value = profileSnapshot('snapshot.decode', () =>
     decodeCheckedBlock(block, bytes),
   );
-  return profileSnapshot('snapshot.schema', () =>
-    parseStoredSnapshotRecords(value),
+  const plan = shouldRetain ? planBlock(bytes, value) : undefined;
+  const rows = profileSnapshot('snapshot.schema', () =>
+    parseStoredSnapshotRecords(plan?.copy ?? value),
   );
+  return { rows, size: plan?.size };
 }
 
 // Called only after verifying the requested physical block and its digest.
@@ -194,7 +252,7 @@ export function readVerifiedRecords(
   bytes: Buffer,
 ): SnapshotRecordGroups {
   const resident = residentAnalysis();
-  if (!resident) return decodeRecords(block, bytes);
+  if (!resident) return decodeRecords(block, bytes).rows;
   const key = blockKey(block);
   const previous = resident.borrow<SnapshotRecordGroups>(key);
   if (previous) {
@@ -208,19 +266,16 @@ export function readVerifiedRecords(
       requestRecords(previous),
     );
   }
-  const rows = decodeRecords(block, bytes);
+  const { rows, size } = decodeRecords(block, bytes, true);
   currentProfile()?.metric('daemon.decoded-blocks', ['invocation'], 'calls', 1);
-  const size = blockSize(bytes);
-  const release = resident.reserveStaging(size);
-  if (!release) return rows;
-  release();
+  if (size === undefined) return rows;
   const sealed = sealResidentRecords(rows);
   resident.retain(
     key,
     sealed,
     size,
     Object.values(rows.inputs).map((input) => input.path),
-    true,
+    'history',
   );
   const template = resident.borrow<SnapshotRecordGroups>(key);
   return template ? requestRecords(template) : rows;

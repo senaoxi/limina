@@ -36,6 +36,7 @@ import {
   prewarmSvelteProjectFiles,
 } from './preparation';
 import { PrivateNativeContext } from './private-native-context';
+import { projectVueDependencies } from './resident-collection';
 import {
   collectionProject,
   createCollectionContext,
@@ -586,7 +587,6 @@ function collectVueDependencies(
   // The compiler collection is synchronous and read-only. Each collection gets
   // fresh bindings. Content reads and independent later fences stay live.
   return new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
-    const collection = createEmptyCollection();
     const identity = request.context.vueSemanticIdentity;
     const graphRequest = {
       ...request,
@@ -597,13 +597,18 @@ function collectVueDependencies(
           ? request.importAnalysis.restoreVueGraphFacts?.(identity)
           : undefined,
     };
-    for (const fileName of request.context.fileNames)
-      collectProjectDependencyFile({
-        collection,
-        fileName,
-        request: graphRequest,
-      });
-    collectSupportContributions(collection, graphRequest);
+    const collection = projectVueDependencies(graphRequest, () => {
+      const result = createEmptyCollection();
+      for (const fileName of request.context.fileNames)
+        collectProjectDependencyFile({
+          collection: result,
+          fileName,
+          request: graphRequest,
+        });
+      collectSupportContributions(result, graphRequest);
+      deduplicateFailures(result);
+      return result;
+    });
     if (
       identity !== undefined &&
       request.runtimeFileNames !== undefined &&
@@ -614,7 +619,6 @@ function collectVueDependencies(
         fileNames: request.runtimeFileNames,
       });
     }
-    deduplicateFailures(collection);
     return collection;
   });
 }

@@ -31,6 +31,7 @@ function createCandidateProgram(create, args) {
 const normalize = file => path.resolve(file).replaceAll('\\', '/');
 const buildInfoFile = input.buildInfoFile && normalize(input.buildInfoFile);
 const files = new Map(input.files.map(([file, text]) => [normalize(file), text]));
+const overlayReads = new Set();
 const directories = new Set();
 for (const file of files.keys()) {
   let dir = path.dirname(file);
@@ -73,7 +74,7 @@ fs.readFileSync = (file, options) => {
     throw error;
   }
   const text = typeof file === 'string' ? files.get(normalize(file)) : undefined;
-  if (text !== undefined) return options ? text : Buffer.from(text);
+  if (text !== undefined) { overlayReads.add(normalize(file)); return options ? text : Buffer.from(text); }
   if (typeof file !== 'string') return read(file, options);
   if (typeof options === 'string' && Buffer.isEncoding(options)) {
     const bytes = read(file);
@@ -95,6 +96,7 @@ fs.existsSync = file => typeof file === 'string' && (files.has(normalize(file)) 
 fs.statSync = (file, options) => {
   const name = typeof file === 'string' ? normalize(file) : '';
   if (!files.has(name) && !directories.has(name)) return stat(file, options);
+  if (files.has(name)) overlayReads.add(name);
   return Object.assign(Object.create(sample), {
     size: files.has(name) ? Buffer.byteLength(files.get(name)) : 0,
     isFile: () => files.has(name), isDirectory: () => directories.has(name),
@@ -389,6 +391,7 @@ proxy.proxyCreateProgram = (ts, createProgram, plugins) => original(ts, (...args
         qualified: !isDeclaration(file) || !/^5\.9\.[012](?:$|-)/.test(ts.version) };
     }),
     requests,
+    overlayReads: input.trackOverlay ? [...overlayReads] : undefined,
     contextId: hash(['typescript.toPath-v1', host.getCurrentDirectory(), host.getCanonicalFileName('Aa/BB.ts'), host.getCanonicalFileName('aa/bb.ts'), input.generatedConfig, optionsData(program.getCompilerOptions()), input.files, input.declarations]),
   };
   throw stop;

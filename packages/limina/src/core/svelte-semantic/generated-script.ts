@@ -4,6 +4,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { copyVirtualFiles } from '../../domain/artifacts/virtual-files';
+import { trackCompilerHostReads } from '../analysis-cache/framework-program-reads';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import {
   type FrameworkCompilerRequest,
@@ -228,6 +229,7 @@ export function observeSvelteNativeComponentRequests(
 }
 
 export function createBoundedProgram(options: {
+  onUntrackedRead?: () => void;
   generated?: GeneratedSemanticScript;
   generatedScripts?: readonly GeneratedSemanticScript[];
   project: SvelteSemanticProject;
@@ -265,6 +267,8 @@ export function createBoundedProgram(options: {
     generatedScripts,
   });
   const raw = overlay.host;
+  if (options.onUntrackedRead)
+    trackCompilerHostReads(raw, options.onUntrackedRead);
   const resolutionCache = tsModule.createModuleResolutionCache(
     raw.getCurrentDirectory(),
     (fileName) => raw.getCanonicalFileName(fileName),

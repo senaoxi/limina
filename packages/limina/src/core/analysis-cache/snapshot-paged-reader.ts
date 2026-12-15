@@ -157,9 +157,7 @@ function hasValidPages(
     }
     startup?.collect(rows, mergedInputs);
 
-    let isValidated = hasValidLocalRecords(rows, () =>
-      hasValidSnapshotRecords(rows, rows),
-    );
+    let isValidated = hasValidLocalRecords(rows, block);
     if (!isValidated) {
       let hasOutsideLookup = false;
       const available = lookup((group, id) => {

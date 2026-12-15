@@ -39,6 +39,7 @@ import {
   prepareVueGeneratedExecutionInputsJob,
   runVueCandidateJobsConcurrently,
   type VueCandidateProcessJob,
+  VueMemberBindingReplay,
 } from '../vue-semantic/declaration-candidate';
 import { validateConsumerDeclarationRequests } from './declaration-consumer-requests';
 import {
@@ -484,6 +485,7 @@ export async function validateDeclarationContexts(
         }
         if (vueJobs.length === 0) return;
         const workerResults = await runVueCandidateJobsConcurrently(vueJobs);
+        const members = new VueMemberBindingReplay();
         for (const slot of slots) {
           if (slot.kind === 'error') throw slot.error;
           if (slot.kind === 'ready') {
@@ -501,7 +503,7 @@ export async function validateDeclarationContexts(
           const workerOutcome = workerResults[slot.jobIndex]!;
           if (slot.kind === 'vue-plugin') {
             if (workerOutcome.kind === 'error') throw workerOutcome.error;
-            slot.job.finalize(workerOutcome.value);
+            slot.job.finalize(workerOutcome.value, members);
             if (slot.signature !== undefined) {
               input.captureProofs?.set(slot.project.generatedConfig, {
                 signature: slot.signature,
@@ -522,7 +524,7 @@ export async function validateDeclarationContexts(
           try {
             if (workerOutcome.kind === 'error') throw workerOutcome.error;
             const receipt = slot.reads.collect(() =>
-              slot.finish(slot.job.finalize(workerOutcome.value)),
+              slot.finish(slot.job.finalize(workerOutcome.value, members)),
             );
             if (slot.signature !== undefined) {
               input.captureProofs?.set(slot.project.generatedConfig, {
@@ -908,6 +910,14 @@ function prepareProjectValidation(
       job: prepareVueDeclarationCandidateJob(
         candidate,
         project.executionInputs,
+        input.moduleProjectionCache?.files === input.files &&
+          closure.every(
+            (member) =>
+              member.executionIdentity &&
+              !hasVueCandidatePlugins(member.executionIdentity),
+          )
+          ? input.moduleProjectionCache
+          : undefined,
       ),
       finish,
     };

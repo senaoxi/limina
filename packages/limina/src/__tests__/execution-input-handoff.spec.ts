@@ -1,6 +1,8 @@
 import { writeFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
+import { registerRemoteGraphInputValidator } from '../core/analysis-cache/execution-inputs';
 import { LiminaPreflightManager } from '../preflight/manager';
+import { ExecutionInputCoordinator } from '../typecheck/admission/input-coordinator';
 import { executeCheckerBuildTargets } from '../typecheck/checker/build-execution';
 import { createCheckerTarget } from '../typecheck/targets';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
@@ -141,6 +143,44 @@ it('blocks a missing-input consumer when its selected producer is denied', async
 });
 
 describe('execution input handoff', () => {
+  it('requests one strict proof when a managed declaration remains unchanged', async () => {
+    const { f, graph, preflight, targets } = await createHandoffFixture();
+    const output = f.path('b/dist/index.d.ts');
+    const checks: (readonly string[] | undefined)[] = [];
+    let failure: Error | undefined;
+    try {
+      registerRemoteGraphInputValidator(graph, {
+        assertGraphStable: async () => {},
+        validateScope: async ({ except }) => {
+          checks.push(except);
+          if (failure) throw failure;
+          return [output];
+        },
+      });
+      const coordinator = new ExecutionInputCoordinator(preflight, graph);
+      await coordinator.withManagedWrites(
+        targets[0]!,
+        new Set([output]),
+        async (recordWrites) => recordWrites(),
+      );
+      checks.length = 0;
+      await coordinator.withManagedWrites(
+        targets[1]!,
+        new Set(),
+        async () => {},
+      );
+      expect(checks).toEqual([undefined]);
+      failure = new Error('Lost the daemon snapshot.');
+      await expect(
+        coordinator.withManagedWrites(targets[1]!, new Set(), async () => {}),
+      ).rejects.toBe(failure);
+      expect(checks).toEqual([undefined, undefined]);
+    } finally {
+      preflight.dispose();
+      await f.cleanup();
+    }
+  });
+
   it.each([false, true])(
     'refreshes produced declaration evidence without accepting source drift (drift=%s)',
     async (hasSourceDrift) => {

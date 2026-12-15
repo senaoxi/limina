@@ -932,7 +932,9 @@ it('replays a native source without opening untouched text and checks edits befo
     expect(
       await untouched.epoch.validate([{ ...record, binding: 'unrelated' }]),
     ).toBe(false);
-    expect(untouched.metrics.contentHashes).toBe(0);
+    expect(untouched.metrics.contentHashes).toBe(
+      configFileStamp(source) === undefined ? 1 : 0,
+    );
     write('a.ts', 'export const a = 1;');
     const beforeTouch = reads();
     const touched = await restore();
@@ -963,7 +965,10 @@ it('uses one published cutoff for the same file in source and resolution roles',
   const warm = openInputs();
   expect(warm.valid(content)).toBe(true);
   expect(warm.valid(affecting)).toBe(true);
-  expect(warm.metrics.contentHashes).toBe(cold.metrics.contentHashes);
+  expect(warm.metrics.contentHashes).toBe(
+    cold.metrics.contentHashes +
+      (configFileStamp(manifestPath) === undefined ? 1 : 0),
+  );
   utimesSync(manifestPath, (cutoff + 2000) / 1000, (cutoff + 2000) / 1000);
   const touched = openInputs();
   expect(touched.valid(content)).toBe(true);
@@ -991,13 +996,20 @@ it.each(['content', 'bytes'] as const)(
       (mtime - 60_000) / 1000,
       (mtime - 60_000) / 1000,
     );
-    const current = new AnalysisInputs(first.inputs.records, {
-      ...first.metrics,
-    });
-    expect(current.observe(file('input.ts'), kind).expectedVersion).not.toBe(
-      before.expectedVersion,
-    );
-    expect(current.metrics.reads).toBeGreaterThan(first.metrics.reads);
+    for (const baseline of [
+      undefined,
+      { baselineTime: mtime + 1, generation: 'published' },
+    ]) {
+      const current = new AnalysisInputs(
+        first.inputs.records,
+        { ...first.metrics },
+        baseline,
+      );
+      expect(current.observe(file('input.ts'), kind).expectedVersion).not.toBe(
+        before.expectedVersion,
+      );
+      expect(current.metrics.reads).toBeGreaterThan(first.metrics.reads);
+    }
   },
 );
 

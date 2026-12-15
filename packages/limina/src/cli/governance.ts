@@ -6,8 +6,14 @@ import {
   type GovernanceCommand,
   withInvocation,
 } from './invocation';
-import { loadCliActions } from './load-actions';
+import { enableCliCompileCache } from './load-actions';
 import { observeCliPhase } from './profiling';
+
+// Standalone-only commands do not need to stay loaded for the session.
+function loadGovernanceActions() {
+  enableCliCompileCache();
+  return import('./governance-actions');
+}
 
 export function executeGovernance(
   command: GovernanceCommand,
@@ -23,8 +29,8 @@ export function executeGovernance(
       signal.throwIfAborted();
       const actions =
         command.name === 'check'
-          ? await observeCliPhase('cli.check-load', loadCliActions)
-          : await loadCliActions();
+          ? await observeCliPhase('cli.check-load', loadGovernanceActions)
+          : await loadGovernanceActions();
       signal.throwIfAborted();
       switch (command.name) {
         case 'check': {

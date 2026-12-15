@@ -1,13 +1,22 @@
+import { receiveConfig } from '#config/transfer';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
-import { mkdir, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readFile,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   AnalysisObserver,
+  type AnalysisProfile,
   runWithProfile,
 } from '../application/analysis/observability';
 import { loadConfig } from '../config/loader';
@@ -20,105 +29,15 @@ import {
   createDefaultRunner,
   createFrameworkCheckerTargets,
 } from '../typecheck/targets';
+import {
+  createSvelteProducerWorkspace,
+  linkPackages,
+} from './helpers/producer-workspace';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const require = createRequire(import.meta.url);
 
-async function linkPackages(
-  root: string,
-  entries: readonly (readonly [string, string])[],
-) {
-  const targetDirectory = path.join(root, 'node_modules');
-  await mkdir(targetDirectory, { recursive: true });
-  for (const [name, installed] of entries) {
-    await symlink(
-      path.dirname(require.resolve(`${installed}/package.json`)),
-      path.join(targetDirectory, name),
-      'junction',
-    );
-  }
-}
-
-async function createSvelteProducerWorkspace() {
-  const fixture = await createSemanticRepairFixture({
-    'package.json': JSON.stringify({
-      name: 'handoff-workspace',
-      private: true,
-      type: 'module',
-    }),
-    'pnpm-workspace.yaml': 'packages:\n  - shared\n  - app\n',
-    'limina.config.json': JSON.stringify({
-      scope: {
-        checkers: {
-          tsc: { include: ['shared/tsconfig.json'] },
-          'svelte-check': { include: ['app/tsconfig.json'] },
-        },
-      },
-    }),
-    'shared/package.json': JSON.stringify({
-      name: '@fixture/shared',
-      private: true,
-      type: 'module',
-      exports: './src/index.ts',
-    }),
-    'shared/src/index.ts': 'export const greet = (name: string) => name;\n',
-    'shared/tsconfig.json': JSON.stringify({
-      compilerOptions: {
-        composite: true,
-        declaration: true,
-        module: 'ESNext',
-        moduleResolution: 'Bundler',
-        lib: ['ES2022'],
-        strict: true,
-        types: [],
-        rootDir: 'src',
-        outDir: 'dist',
-      },
-      include: ['src/**/*.ts'],
-    }),
-    'app/package.json': JSON.stringify({
-      name: '@fixture/app',
-      private: true,
-      type: 'module',
-      dependencies: { '@fixture/shared': 'workspace:*' },
-      devDependencies: { svelte: '4.0.0', 'svelte-check': '4.0.0' },
-    }),
-    'app/src/App.svelte':
-      '<script lang="ts">import { greet } from "@fixture/shared"; export const msg = greet("hi");</script><p>{msg}</p>\n',
-    'app/src/helper.ts': 'export { greet } from "@fixture/shared";\n',
-    'app/tsconfig.json': JSON.stringify({
-      compilerOptions: {
-        module: 'ESNext',
-        moduleResolution: 'Bundler',
-        lib: ['ES2022', 'DOM'],
-        strict: true,
-        types: [],
-        rootDir: '.',
-      },
-      include: ['src/**/*.ts', 'src/**/*.svelte'],
-    }),
-  });
-  await linkPackages(fixture.path('app'), [
-    ['typescript', 'typescript'],
-    ['svelte', 'svelte-v4-min'],
-    ['svelte-check', 'svelte-check-v4-min'],
-    ['svelte2tsx', 'svelte2tsx'],
-  ]);
-  await mkdir(fixture.path('app', 'node_modules', '@fixture'), {
-    recursive: true,
-  });
-  await symlink(
-    fixture.path('shared'),
-    fixture.path('app', 'node_modules', '@fixture', 'shared'),
-    'junction',
-  );
-  const config = await loadConfig({
-    configPath: fixture.path('limina.config.json'),
-  });
-  return { fixture, config };
-}
-
-async function createVueProducerWorkspace() {
+async function createProducerWorkspace(checker: 'vue-tsc' | 'tsc' = 'vue-tsc') {
   const fixture = await createSemanticRepairFixture({
     'package.json': JSON.stringify({
       name: 'vue-handoff-workspace',
@@ -129,7 +48,7 @@ async function createVueProducerWorkspace() {
     'limina.config.json': JSON.stringify({
       scope: {
         checkers: {
-          'vue-tsc': { include: ['lib/tsconfig.json', 'app/tsconfig.json'] },
+          [checker]: { include: ['lib/tsconfig.json', 'app/tsconfig.json'] },
         },
       },
     }),
@@ -139,9 +58,13 @@ async function createVueProducerWorkspace() {
       type: 'module',
       exports: './src/index.ts',
     }),
-    'lib/src/Comp.vue':
-      '<script setup lang="ts">export interface Props { label: string }</script><template><span /></template>\n',
-    'lib/src/index.ts': 'export { default as Comp } from "./Comp.vue";\n',
+    ...(checker === 'vue-tsc'
+      ? {
+          'lib/src/Comp.vue':
+            '<script setup lang="ts">export interface Props { label: string }</script><template><span /></template>\n',
+          'lib/src/index.ts': 'export { default as Comp } from "./Comp.vue";\n',
+        }
+      : { 'lib/src/index.ts': 'export const Comp = 1;\n' }),
     'lib/tsconfig.json': JSON.stringify({
       compilerOptions: {
         composite: true,
@@ -200,9 +123,252 @@ async function createVueProducerWorkspace() {
   return { fixture, config };
 }
 
+function createResidentProducer({
+  configPath,
+}: Awaited<ReturnType<typeof loadConfig>>) {
+  // Observe the real config in the CLI loader environment. Vitest installs
+  // a custom loader, which correctly disqualifies its own configuration.
+  const loader = new URL('../config/loader.ts', import.meta.url).href;
+  const transfer = new URL('../config/transfer.ts', import.meta.url).href;
+  const payload = execFileSync(process.execPath, [
+    '--import',
+    pathToFileURL(require.resolve('tsx')).href,
+    '--input-type=module',
+    '--eval',
+    [
+      `import { loadConfig } from ${JSON.stringify(loader)};`,
+      `import { transferConfig } from ${JSON.stringify(transfer)};`,
+      `process.stdout.write(transferConfig(await loadConfig({ configPath: ${JSON.stringify(configPath)} })));`,
+    ].join('\n'),
+  ]);
+  // Deliberately deliver no watcher events. Every invocation has a new manager.
+  const cache = new ResidentAnalysis(() => {});
+  return (shouldForce = false, shouldPublish = false) =>
+    cache.run(async () => {
+      const config = receiveConfig(payload);
+      const preflight = new LiminaPreflightManager({
+        config,
+        analysisCache: true,
+        forceAnalysisCache: shouldForce,
+      });
+      const observer = new AnalysisObserver('check', performance.now());
+      try {
+        const graph = await runWithProfile(observer, () =>
+          preflight.ensureProducerBuildPlan(),
+        );
+        observer.stop(true);
+        expect(graph.dependencyAnalysis?.declarationValidation?.state).toBe(
+          'admitted',
+        );
+        const { metrics, work } = observer.snapshot();
+        if (shouldPublish) {
+          const built = await ensureBuilt({
+            config,
+            preflight,
+            cwd: config.rootDir,
+            runner: createDefaultRunner({ stdio: 'ignore' }),
+          });
+          if (!built.hasValidReceipt)
+            throw new Error('Producer build did not issue a receipt.');
+          await preflight.prepareConsumerPhase(built.receipt);
+          await preflight.ensureGeneratedArtifactsMaterialized();
+          await preflight.publishAnalysisCache();
+        }
+        return {
+          work: work.map((entry) => entry.op),
+          hits: (name: string, event = 'reused') =>
+            metrics
+              .filter((entry) => entry.key === `daemon.${name}.${event}`)
+              .reduce((sum, entry) => sum + entry.value, 0),
+          owners: graph.ownershipPlan?.typeConfigs,
+          edges: graph.dependencyEdges,
+          outputs: graph.declarationOutputs,
+          files: graph.generatedFiles,
+        };
+      } finally {
+        preflight.dispose();
+      }
+    });
+}
+
+function expectFrameworkHandoff(
+  profile: AnalysisProfile,
+  projects: string[],
+  start: number,
+  end: number,
+) {
+  const handoffs = profile.metrics.filter(
+    (entry) => entry.key === 'graph.locked-projects.handoff',
+  );
+  expect(
+    new Map(handoffs.map((entry) => [entry.scope[1], entry.value])),
+  ).toEqual(new Map(projects.map((project) => [project, 1])));
+  expect(
+    profile.work.filter(
+      (entry) =>
+        entry.op === 'locked-project-dependencies' &&
+        entry.scope[0] === 'project' &&
+        projects.includes(entry.scope[1]) &&
+        entry.time !== undefined &&
+        entry.time[0] >= start &&
+        entry.time[1] <= end,
+    ),
+  ).toHaveLength(0);
+}
+
 describe.runIf(workflowMode() === 'active')(
   'producer-to-complete incremental handoff reuse',
   () => {
+    it.each(['vue-tsc', 'tsc'] as const)(
+      'revalidates resident producer dependencies, ownership and outgoing references for %s without watcher hints',
+      async (checker) => {
+        const { fixture, config } = await createProducerWorkspace(checker);
+        const dependencies =
+          checker === 'vue-tsc'
+            ? 'project-dependencies'
+            : 'native-dependencies';
+        try {
+          const run = createResidentProducer(config);
+          const source = fixture.path('app/src/index.ts');
+          const original = await readFile(source, 'utf8');
+          await utimes(source, 1_700_000_000, 1_700_000_000);
+          const seed = await run(false, true);
+          const hot = await run();
+          // Resuming a whole project must bypass its lower-level collection.
+          expect(hot.hits('locked-projects')).toBe(2);
+          expect(hot.work).not.toContain('locked-project-dependencies');
+          expect(hot.hits(dependencies)).toBe(0);
+          if (checker === 'vue-tsc')
+            expect(hot.hits(dependencies, 'borrowed')).toBe(0);
+          expect(hot.hits('checker-component')).toBeGreaterThan(0);
+          expect(hot.hits('producer-references')).toBeGreaterThan(0);
+          expect(hot.edges).toEqual(seed.edges);
+          expect(hot.owners).toEqual(seed.owners);
+          expect(hot.outputs).toEqual(seed.outputs);
+          if (checker === 'vue-tsc') {
+            // The first materialization creates a managed manifest, changing the
+            // virtual namespace seen by the mapping worker exactly once.
+            const stable = await run();
+            expect(stable.work).not.toContain(
+              'vue-producer-output-mapping-process',
+            );
+          }
+          await writeFile(
+            source,
+            'export const used = 1;'.padEnd(original.length),
+          );
+          await utimes(source, 1_700_000_000, 1_700_000_000);
+          const edited = await run();
+          const forced = await run(true);
+          expect(edited.edges).not.toEqual(seed.edges);
+          expect(edited.hits('locked-projects')).toBe(1);
+          expect(
+            edited.work.filter((op) => op === 'locked-project-dependencies'),
+          ).toHaveLength(1);
+          expect(edited.hits(dependencies)).toBe(0);
+          if (checker === 'vue-tsc') {
+            expect(edited.hits(dependencies, 'borrowed')).toBe(0);
+            expect(forced.hits(dependencies, 'borrowed')).toBe(0);
+          }
+          expect(edited.hits('producer-references')).toBe(0);
+          if (checker === 'vue-tsc')
+            expect(edited.work).toContain(
+              'vue-producer-output-mapping-process',
+            );
+          expect(edited.edges).toEqual(forced.edges);
+          expect(edited.owners).toEqual(forced.owners);
+          expect(edited.outputs).toEqual(forced.outputs);
+          expect(edited.files).toEqual(forced.files);
+          if (checker === 'vue-tsc')
+            expect(forced.work).toContain(
+              'vue-producer-output-mapping-process',
+            );
+          for (const name of [
+            'locked-projects',
+            dependencies,
+            'checker-component',
+            'producer-references',
+          ])
+            expect(forced.hits(name)).toBe(0);
+        } finally {
+          await fixture.cleanup();
+        }
+      },
+    );
+
+    it('reopens only complete Svelte groups and catches a peer edit with restored mtime', async () => {
+      const { fixture, config } = await createSvelteProducerWorkspace();
+      try {
+        const peer = fixture.path('app/src/Peer.svelte');
+        await writeFile(
+          peer,
+          '<script lang="ts">export let note = "aa";</script><p>{note}</p>',
+        );
+        // Date round trips can otherwise truncate sub-millisecond stamps.
+        await utimes(peer, 1_700_000_000, 1_700_000_000);
+        const run = createResidentProducer(config);
+        const first = await run();
+        expect(first.work).toContain('svelte-program-create');
+        const hot = await run();
+        expect(hot.work).not.toContain('svelte-program-create');
+        expect(hot.files).toEqual(first.files);
+        const original = await readFile(peer, 'utf8');
+        const stamp = await stat(peer);
+        await writeFile(peer, original.replace('"aa"', '"bb"'));
+        await utimes(peer, stamp.atime, stamp.mtime);
+        expect((await stat(peer)).mtimeMs).toBe(stamp.mtimeMs);
+        const changed = await run();
+        expect(changed.work).toContain('svelte-program-create');
+        const forced = await run(true);
+        expect(forced.work).toContain('svelte-program-create');
+        expect(changed.edges).toEqual(forced.edges);
+        expect(changed.outputs).toEqual(forced.outputs);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it('reopens Vue compiler observations only for the current staged reference closure', async () => {
+      const { fixture, config } = await createProducerWorkspace();
+      try {
+        const declaration = fixture.path('app/src/ambient.d.ts');
+        const original = 'export interface Exposed { value: string }';
+        await writeFile(declaration, original);
+        await utimes(declaration, 1_700_000_000, 1_700_000_000);
+        const run = createResidentProducer(config);
+        const first = await run();
+        expect(first.work).toContain('vue-declaration-candidate-process');
+        const hot = await run();
+        expect(hot.work).not.toContain('vue-declaration-candidate-process');
+        expect(hot.edges).toEqual(first.edges);
+        expect(hot.outputs).toEqual(first.outputs);
+
+        // The staged configs still match. The old worker read different bytes.
+        const stamp = await stat(declaration);
+        await writeFile(declaration, original.replace('string', 'number'));
+        await utimes(declaration, stamp.atime, stamp.mtime);
+        const edited = await run();
+        expect(edited.work).toContain('vue-declaration-candidate-process');
+        expect((await run()).work).not.toContain(
+          'vue-declaration-candidate-process',
+        );
+
+        const extra = fixture.path('lib/src/extra.ts');
+        await writeFile(extra, 'export const extra = 1;');
+        const changed = await run();
+        expect(changed.work).toContain('vue-declaration-candidate-process');
+        expect(changed.outputs?.some((item) => item.sourceFile === extra)).toBe(
+          true,
+        );
+        const forced = await run(true);
+        expect(forced.work).toContain('vue-declaration-candidate-process');
+        expect(changed.edges).toEqual(forced.edges);
+        expect(changed.outputs).toEqual(forced.outputs);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
     it('reuses workspace discovery, locked framework facts, and single-pass Svelte projection while preserving I09 seal isolation', async () => {
       const { fixture, config } = await createSvelteProducerWorkspace();
       const preflight = new LiminaPreflightManager({
@@ -300,6 +466,12 @@ describe.runIf(workflowMode() === 'active')(
         const completeCore = coreAnalyses[1]!;
         const completeCoreStart = completeCore.time?.[0] ?? 0;
         const completeCoreEnd = completeCore.time?.[1] ?? 0;
+        expectFrameworkHandoff(
+          profile,
+          [observer.project(fixture.path('app/tsconfig.json'))],
+          completeCoreStart,
+          completeCoreEnd,
+        );
         expect(
           work.filter(
             (entry) =>
@@ -435,7 +607,7 @@ describe.runIf(workflowMode() === 'active')(
     });
 
     it('reuses Vue declaration candidate proofs across unchanged warm handoff without spawning duplicate candidate workers', async () => {
-      const { fixture, config } = await createVueProducerWorkspace();
+      const { fixture, config } = await createProducerWorkspace();
       const seed = new LiminaPreflightManager({
         config,
         analysisCache: true,
@@ -503,6 +675,15 @@ describe.runIf(workflowMode() === 'active')(
         const completeCore = coreAnalyses[1]!;
         const coreStart = completeCore.time?.[0] ?? 0;
         const coreEnd = completeCore.time?.[1] ?? 0;
+        expectFrameworkHandoff(
+          profile,
+          [
+            observer.project(fixture.path('app/tsconfig.json')),
+            observer.project(fixture.path('lib/tsconfig.json')),
+          ],
+          coreStart,
+          coreEnd,
+        );
         expect(
           profile.work.filter(
             (entry) =>

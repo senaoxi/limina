@@ -501,6 +501,7 @@ export async function ensureBuilt(
         receiptPhase = phase;
       },
     );
+    assertBuildGeneration();
     return {
       hasValidReceipt: true,
       result: {

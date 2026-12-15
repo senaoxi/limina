@@ -6,11 +6,13 @@ import {
   PathBindingReplay,
 } from '#utils/path-binding';
 import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
+import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { evaluateDeclarationLoading } from '../declaration-governance/loading';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { deriveCompilerCoverage } from '../typescript-semantic/compiler-coverage';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
 import { observeNativeFileIdentity } from '../typescript-semantic/native-file-identity';
+import type { DiscoveryRecord } from './contracts';
 import { encodeData } from './data-codec';
 import { analysisHash } from './identity';
 import type { NativeAnalysisCache } from './native-cache';
@@ -31,7 +33,7 @@ import {
 } from './vue-identity';
 import { VueInputTrace } from './vue-inputs';
 import { VueModuleReplay } from './vue-module-replay';
-import { decodeVueModuleResult } from './vue-module-result';
+import { vueModuleTarget } from './vue-module-result';
 import { observeVueTools } from './vue-toolchain-inputs';
 
 function vueEnvironmentProject(
@@ -131,6 +133,7 @@ export function vueRecordRejection(
   cache: NativeAnalysisCache,
   identity: VueProjectSemanticIdentity,
   record: VueContextRecord,
+  moduleOwners?: string,
 ): string | undefined {
   const checks = [
     ['vue-context-incomplete', record.complete],
@@ -152,7 +155,8 @@ export function vueRecordRejection(
   ] as const;
   const rejection = checks.find(([, valid]) => !valid)?.[0];
   if (rejection !== undefined) return rejection;
-  if (!hasCurrentVueCoverage(identity, record)) return 'vue-coverage-changed';
+  if (!hasCurrentVueCoverage(identity, record, moduleOwners))
+    return 'vue-coverage-changed';
   return isCurrentVueEnvironment(cache, identity, record)
     ? undefined
     : 'vue-environment-unqualified';
@@ -188,9 +192,66 @@ function hasSameDeclarationDecision(
   );
 }
 
+// The compiler observed each target's physical binding while deciding its
+// owners. Only a complete transcript can replace repeating those decisions.
+// Root declaration loading and live region policy are checked independently.
+export function vueModuleOwnerVersion(
+  identity: VueProjectSemanticIdentity,
+  record: VueContextRecord,
+  reads?: readonly DiscoveryRecord[],
+): string | undefined {
+  const plan = identity.declarationLoading;
+  const index = plan?.coverage;
+  if (
+    !index ||
+    plan?.purpose !== 'graph' ||
+    index.universe.discovery !== 'closed' ||
+    index.universe.inputVersion !== index.inputVersion ||
+    !isPublishedNativeData(index)
+  )
+    return undefined;
+  const owners = new Map<string, readonly string[]>();
+  for (const resolution of Object.values(record.moduleResolutions)) {
+    const target = vueModuleTarget(resolution.result);
+    if (target === undefined) return undefined;
+    if (target === null) continue;
+    if (resolution.targetOwners === null) {
+      if (
+        !Object.hasOwn(
+          record.declarationCoverage,
+          normalizeAbsolutePath(target),
+        )
+      )
+        return undefined;
+      continue;
+    }
+    if (!hasSameOwnerList(owners.get(target), resolution.targetOwners))
+      return undefined;
+    owners.set(target, resolution.targetOwners);
+  }
+  if (reads) {
+    const bindings = new Set<string>();
+    for (const { descriptor, path, key } of reads)
+      if (
+        descriptor.kind === 'file-binding' &&
+        descriptor.path === path &&
+        key === JSON.stringify(['file-binding', path])
+      )
+        bindings.add(path);
+    for (const target of owners.keys())
+      if (!bindings.has(normalizeAbsolutePath(target))) return undefined;
+  }
+  return analysisHash([
+    index.universe,
+    vueCompilerPathPolicy(identity).identity,
+    [...owners].sort(([a], [b]) => compareCodeUnits(a, b)),
+  ]);
+}
+
 function hasCurrentVueCoverage(
   identity: VueProjectSemanticIdentity,
   record: VueContextRecord,
+  moduleOwners?: string,
 ): boolean {
   const plan = identity.declarationLoading;
   if (plan === undefined) return true;
@@ -209,14 +270,15 @@ function hasCurrentVueCoverage(
         return false;
     }
   }
+  if (moduleOwners && moduleOwners === vueModuleOwnerVersion(identity, record))
+    return true;
   const index = plan.coverage;
   const checkResolutions = () => {
     const ownersByTarget = new Map<string, readonly string[] | null>();
     for (const resolution of Object.values(record.moduleResolutions)) {
-      const decoded = decodeVueModuleResult(resolution.result);
-      if (decoded === undefined) return false;
-      const target = decoded.resolvedModule?.resolvedFileName;
-      if (target === undefined) continue;
+      const target = vueModuleTarget(resolution.result);
+      if (target === undefined) return false;
+      if (target === null) continue;
       if (resolution.targetOwners === null) {
         if (
           !Object.hasOwn(

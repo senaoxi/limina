@@ -71,7 +71,9 @@ export function createProjectSemanticCacheIdentity(
     resolverConfigPath: context.resolverConfigPath,
     svelte: getSvelteCacheIdentity(context),
     vue: getVueCacheIdentity(context),
-    workspaceSourceBoundary: context.workspaceSourceBoundary.identity,
+    workspaceSourceBoundary: getWorkspaceSourceBoundarySnapshotIdentity(
+      context.workspaceSourceBoundary,
+    ),
   });
   return `project-dependencies:${createHash('sha256')
     .update(canonicalIdentity)

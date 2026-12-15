@@ -50,6 +50,7 @@ export async function visitGraphProjectDependencies(
     generatedGraph: GeneratedTsconfigGraphResult;
     managedOutputLookup: ManagedOutputDeclarationLookup;
     projects: readonly ProjectInfo[];
+    targetPaths?: ReadonlySet<string>;
     providers: AnalysisProviderSet;
     rootDir: string;
     workspaceLookup: WorkspaceLookupIndex;
@@ -57,6 +58,7 @@ export async function visitGraphProjectDependencies(
   visit: (dependencies: PreparedGraphProjectDependencies) => undefined,
 ): Promise<void> {
   const { generatedGraph, projects, providers, workspaceLookup } = options;
+  if (options.targetPaths?.size === 0) return;
   const view = providers.facts.createSubscribedView(
     planRuleSubscriptions(['graph:reference-completeness']),
   );
@@ -162,7 +164,10 @@ export async function visitGraphProjectDependencies(
     }
   }
   const runProjects = async () => {
+    // Ownership and declaration projection above always see the whole boundary.
     for (const project of projects) {
+      if (options.targetPaths && !options.targetPaths.has(project.configPath))
+        continue;
       try {
         await withScopedBorrowedNativeContexts(
           providers.projectDependencies,

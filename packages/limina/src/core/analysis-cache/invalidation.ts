@@ -23,8 +23,7 @@ export function bindInvalidationManifest(
 
 type QueryIndex = Map<string, string[]>;
 
-// Build the inverse edges during the first dirty scan. If the index outgrows
-// its allowance, finish the scan without publishing an incomplete index.
+// Build inverse edges only during a dirty scan of this exact manifest.
 function markChangedQueries(
   snapshot: AnalysisSnapshot,
   group: 'queries' | 'runtimeQueries',
@@ -48,7 +47,7 @@ function markChangedQueries(
     );
     return;
   }
-  let index = key ? new Map<string, string[]>() : undefined;
+  const index = key ? new Map<string, string[]>() : undefined;
   let size = 0;
   const queries = analysisRecordEntries(snapshot[group]);
   for (const [id, query] of queries) {
@@ -59,13 +58,8 @@ function markChangedQueries(
     }
     for (const { inputId } of query.dependencies) {
       if (changed.has(inputId)) dirty.add(id);
-      if (!index) continue;
       const ids = index.get(inputId);
       size += 24 + id.length * 2 + (ids ? 0 : 160 + inputId.length * 2);
-      if (size > 4 * 1024 * 1024) {
-        index = undefined;
-        continue;
-      }
       if (ids) ids.push(id);
       else index.set(inputId, [id]);
     }

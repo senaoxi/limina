@@ -3,6 +3,7 @@ import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
+import { currentProfile } from '../../application/analysis/observability';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { EpochInputReplay } from '../analysis-cache/epoch-inputs';
@@ -18,7 +19,11 @@ import {
   type WorkspaceSourceBoundary,
 } from '../typescript-semantic';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
-import { collectLockedProjectFacts } from './checker-ownership-locked-facts';
+import {
+  collectLockedProjectFacts,
+  prepareLockedProject,
+  resumeLockedProjectFacts,
+} from './checker-ownership-locked-facts';
 import { createActualMembershipIndex } from './checker-ownership-membership';
 import {
   type OwnershipFacts,
@@ -33,7 +38,10 @@ import { coreCollectionRun } from './core-collection-run';
 import { createDeclarationContextPolicy } from './declaration-context-policy';
 import type { FileOwnerLookup } from './file-owner-lookup';
 import { sourceProjectToolchain } from './framework-source-authority';
-import { collectIndependentCoreWork } from './independent-core-work';
+import {
+  adoptIndependentCoreWork,
+  collectIndependentCoreWork,
+} from './independent-core-work';
 import {
   activeProducerHandoff,
   computeLockedHandoffKey,
@@ -58,16 +66,16 @@ interface ProjectFacts extends OwnershipFacts {
   promotionInputs?: PromotionInput[];
 }
 
-function collectProjectFacts(options: {
+function prepareProject(options: {
   base: FactCollectionOptions;
   caches: ReturnType<typeof createProjectDependencyCaches>;
   configPath: string;
   verifiedHandoff?: ProducerLockedProjectHandoff;
-}): ProjectFacts {
+}) {
   const state = options.base.discovery.plan.typeConfigs.get(
     options.configPath,
   )!;
-  return collectLockedProjectFacts({
+  return prepareLockedProject({
     caches: options.caches,
     discovery: options.base.discovery,
     config: options.base.config,
@@ -137,7 +145,7 @@ async function verifyLockedProjectHandoff(options: {
 }
 
 function frozenProjectForCollection(
-  input: Parameters<typeof collectProjectFacts>[0],
+  input: Parameters<typeof prepareProject>[0],
 ) {
   const configPath = input.configPath;
   if (input.base.discovery.preparationFailures?.has(configPath))
@@ -167,7 +175,9 @@ async function collectAllProjectFacts(
   const caches = options.projectDependencyCaches;
   const handoff = activeProducerHandoff(caches);
   const handoffReplay =
-    handoff === undefined ? undefined : new EpochInputReplay();
+    handoff === undefined
+      ? undefined
+      : (caches.analysisCache?.configReads.replay() ?? new EpochInputReplay());
   for (const configPath of configs) {
     const verifiedHandoff =
       handoff === undefined
@@ -238,13 +248,46 @@ function collectCanonicalOwnerProblems(
 }
 
 function collectIndependentProjectFacts(
-  input: Parameters<typeof collectProjectFacts>[0],
+  input: Parameters<typeof prepareProject>[0],
 ): ProjectFacts {
+  const { base, caches, configPath } = input;
+  const state = base.discovery.plan.typeConfigs.get(configPath)!;
+  const work = { caches, state, membership: base.membership };
+  if (
+    state.semanticAuthority.kind !== 'locked' ||
+    state.semanticAuthorityUnavailable !== undefined
+  ) {
+    return collectIndependentCoreWork({
+      ...work,
+      collect: () => collectLockedProjectFacts(prepareProject(input)),
+    });
+  }
+  let prepared: ReturnType<typeof prepareProject>;
+  let accepted;
+  try {
+    prepared = prepareProject(input);
+    accepted = input.verifiedHandoff ?? prepared.resident?.resume();
+  } catch (error) {
+    return collectIndependentCoreWork({
+      ...work,
+      collect: () => {
+        throw error;
+      },
+    });
+  }
+  if (accepted) {
+    const current = accepted;
+    return adoptIndependentCoreWork(
+      {
+        ...work,
+        collect: () => resumeLockedProjectFacts(prepared, current),
+      },
+      input.verifiedHandoff ? 'handoff' : 'reused',
+    );
+  }
   return collectIndependentCoreWork({
-    caches: input.caches,
-    state: input.base.discovery.plan.typeConfigs.get(input.configPath)!,
-    membership: input.base.membership,
-    collect: () => collectProjectFacts(input),
+    ...work,
+    collect: () => collectLockedProjectFacts(prepared),
   });
 }
 
@@ -282,12 +325,21 @@ export async function collectCheckerDependencyFacts(options: {
     });
   caches.supplementalAssessments = [];
   captureSourceWorkRequirements(caches, options.discovery.plan);
+  const profile = currentProfile();
+  const start = profile?.now();
   const collected = await collectAllProjectFacts({
     ...options,
     membership: workspaceSourceBoundary.governance!.membership,
     projectDependencyCaches: caches,
     workspaceSourceBoundary,
   });
+  if (profile && start !== undefined)
+    profile.metric(
+      'graph.locked-projects.elapsed',
+      profile.currentScope,
+      'us',
+      profile.now() - start,
+    );
   publishOwnershipFacts(options.discovery.plan, collected);
   if (collected.promotionInputs)
     options.discovery.plan.promotionInputs = collected.promotionInputs;

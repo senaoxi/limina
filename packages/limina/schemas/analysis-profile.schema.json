@@ -28,7 +28,9 @@
             "limina graph prepare",
             "limina graph export",
             "limina source",
-            "limina source check"
+            "limina source check",
+            "limina proof",
+            "limina proof check"
           ]
         },
         "result": {

@@ -3,58 +3,16 @@ import {
   type VueSemanticToolchain,
 } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
-import { compareCodeUnits } from '#utils/collections';
 import { workflowMode } from '#utils/workflow-mode';
-import { createRequire } from 'node:module';
-import { canReuseConfigProjection } from '../../checker/project-base';
-import { isVueCacheTuple } from '../../checker/vue-semantic-compatibility';
-import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { analysisHash } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
-import { QueryTrace } from '../analysis-cache/query-trace';
-import {
-  observeVueToolFile,
-  observeVueTools,
-} from '../analysis-cache/vue-toolchain-inputs';
+import { vueConfigProviderBinding } from '../analysis-cache/vue-toolchain-inputs';
 import { resolveSvelteSemanticToolchain } from '../svelte-semantic/toolchain';
 import { SVELTE_SEMANTIC_ADAPTER_VERSION } from '../svelte-semantic/types';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
 import type { LockedSemanticAuthority } from './checker-ownership-types';
 import type { FrozenSemanticProject } from './locked-semantic-project';
 import { partitionSourceFiles } from './source-capabilities';
-
-function vueConfigProviderBinding(
-  cache: NativeAnalysisCache,
-  toolchain: VueSemanticToolchain,
-  key: string,
-): string | undefined {
-  if (
-    !isVueCacheTuple(toolchain.versions) ||
-    !canReuseConfigProjection(toolchain.tsModule)
-  )
-    return undefined;
-  return cache.inputs.memoizeObservation(`vue-config-provider:${key}`, () => {
-    let binding: string | undefined;
-    try {
-      const resolver = createRequire(toolchain.paths.vueTsc);
-      const entry = resolver.resolve('vue-tsc');
-      const trace = new QueryTrace(cache.inputs);
-      observeVueToolFile(entry, trace);
-      observeVueTools({ toolchain }, trace);
-      const dependencies = trace.dependencies
-        .values()
-        .toArray()
-        .sort((left, right) => compareCodeUnits(left.inputId, right.inputId));
-      cache.inputs.consume(dependencies);
-      binding = analysisHash([key, dependencies]);
-    } catch (error) {
-      if (error instanceof AnalysisInputDriftError) throw error;
-      // A runnable checker may expose only its binary. Missing implementation
-      // evidence leaves its current configuration parse authoritative.
-    }
-    return binding;
-  });
-}
 
 export function bindVueSourceConfig(
   cache: NativeAnalysisCache,

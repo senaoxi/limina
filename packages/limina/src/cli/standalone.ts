@@ -20,6 +20,10 @@ import {
   createStandaloneInvocationCommand,
   renderGeneratedCommandVariants,
 } from '../check-reporting/standalone-invocation-command';
+import {
+  createTaskProgressReporter,
+  type TaskProgressReporter,
+} from '../execution/progress';
 import { runObservedTask } from '../execution/task-observers';
 import { formatErrorMessage } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
@@ -34,6 +38,7 @@ interface StandaloneOptions {
   flow: ReturnType<typeof createCliFlow>;
   issues: LiminaCheckIssue[];
   preflight: LiminaPreflightManager;
+  progress?: TaskProgressReporter;
   report: { command: string; verbose?: boolean };
 }
 
@@ -165,14 +170,28 @@ async function isExecuteStandaloneCommand(
       title,
     };
     if (observer !== undefined) state.profileTaskStartedAt = performance.now();
-    return options.run(config, {
-      clearScreen: false,
-      deferSnapshot: true,
-      flow,
-      issues,
-      preflight,
-      report: { command, verbose: flags.verbose },
-    });
+    const detail =
+      flags.verbose === true &&
+      ['graph:check', 'source:check', 'proof:check'].includes(task)
+        ? flow.tree(task.replace(':', ' '))
+        : undefined;
+    detail?.start();
+    let isPassed = false;
+    try {
+      isPassed = await options.run(config, {
+        clearScreen: false,
+        deferSnapshot: true,
+        flow,
+        issues,
+        preflight,
+        progress: createTaskProgressReporter(detail),
+        report: { command, verbose: flags.verbose },
+      });
+      return isPassed;
+    } finally {
+      if (isPassed) detail?.pass();
+      else detail?.fail();
+    }
   };
   let runnerCompletedAt: number | undefined;
   try {

@@ -3,7 +3,10 @@ import type { DeclarationLoadingPlan } from '../../domain/analysis/declaration-g
 import { shareVueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 
-const loadingIdsByCoverage = new WeakMap<object, Map<string, string>>();
+const loadingIdsByCoverage = new WeakMap<
+  object,
+  { fingerprint: string; ids: Map<string, string> }
+>();
 
 function declarationLoadingIdentity(
   declarationBaseId: string,
@@ -11,14 +14,21 @@ function declarationLoadingIdentity(
 ): string {
   let byPlan = loadingIdsByCoverage.get(declarationLoading.coverage);
   if (byPlan === undefined) {
-    byPlan = new Map();
+    // All projects in this invocation share the same coverage index.
+    byPlan = {
+      fingerprint: nativeFingerprint(declarationLoading.coverage),
+      ids: new Map(),
+    };
     loadingIdsByCoverage.set(declarationLoading.coverage, byPlan);
   }
   const cacheKey = `${declarationBaseId}\0${declarationLoading.version}\0${declarationLoading.sourceConfig}\0${declarationLoading.purpose}`;
-  const cached = byPlan.get(cacheKey);
+  const cached = byPlan.ids.get(cacheKey);
   if (cached !== undefined) return cached;
-  const id = nativeFingerprint([declarationBaseId, declarationLoading]);
-  byPlan.set(cacheKey, id);
+  const id = nativeFingerprint([
+    declarationBaseId,
+    { ...declarationLoading, coverage: byPlan.fingerprint },
+  ]);
+  byPlan.ids.set(cacheKey, id);
   return id;
 }
 

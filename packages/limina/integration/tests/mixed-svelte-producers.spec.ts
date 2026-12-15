@@ -15,6 +15,7 @@ import { expect, it } from 'vitest';
 import { createSemanticRepairFixture } from '../../src/__tests__/helpers/semantic-repair';
 import type { AnalysisProfile } from '../../src/application/analysis/observability';
 import type { GeneratedTsconfigGraphManifest } from '../../src/core/build-graph/manifest-types';
+import { profileMetric } from '../helpers/analysis-profile';
 import { readJson, resolveGeneratedPath } from '../helpers/assertions';
 import { runLimina } from '../helpers/run-limina';
 
@@ -139,11 +140,15 @@ it('builds independent producers before resolving all Svelte consumers and repai
       path.join(binDirectory, 'svelte-check.cmd'),
       `@ECHO OFF\r\n"${process.execPath}" "${binary}" %*\r\n`,
     );
-    const check = async (commandArguments: string[]) => {
+    const check = async (
+      commandArguments: string[],
+      isDaemonEnabled = false,
+    ) => {
       const result = await runLimina({
         fixtureName: 'mixed-svelte-producers',
         cwd: fixture.root,
         args: commandArguments,
+        env: { LIMINA_DAEMON: String(isDaemonEnabled) },
       });
       expect(result.code, result.stdout + result.stderr).toBe(0);
       return result.stdout + result.stderr;
@@ -243,7 +248,17 @@ it('builds independent producers before resolving all Svelte consumers and repai
       fixture.path('e/e.ts'),
       'import { f } from "../f/f.ts"; export const e: number = f;',
     );
-    const warm = await check(['check']);
+    const warm = await check(['check', '--profile'], true);
+    const warmReports = (await readdir(profiles)).filter(
+      (file) => !reports.includes(file),
+    );
+    expect(warmReports, warm).toHaveLength(1);
+    const warmProfile = await readJson<AnalysisProfile>(
+      path.join(profiles, warmReports[0]!),
+    );
+    expect(profileMetric(warmProfile, 'daemon.consumer.prepared'), warm).toBe(
+      1,
+    );
     expect(warm).toContain('[pass] graph check');
     expect(warm).toContain('[pass] source check');
     expect(warm).toContain('[pass] checker typecheck');
@@ -265,6 +280,11 @@ it('builds independent producers before resolving all Svelte consumers and repai
       rebuiltDeclaration,
     );
   } finally {
+    await runLimina({
+      fixtureName: 'mixed-svelte-producers',
+      cwd: fixture.root,
+      args: ['daemon', 'stop'],
+    });
     await fixture.cleanup();
   }
 });

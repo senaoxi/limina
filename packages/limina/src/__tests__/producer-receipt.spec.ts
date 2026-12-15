@@ -88,7 +88,7 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
       Buffer.from(`\u{FEFF}${text}`, 'utf16le').swap16();
     const encoded = toBigEndian(outputText);
     await replace(outputFile, encoded);
-    const reissued = issueProducerBuildReceipt(
+    const reissued = await issueProducerBuildReceipt(
       receipt.plan,
       receipt,
       fixture.root,
@@ -135,7 +135,13 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
     const original = files.get(generated)!;
     const changed = JSON.parse(original);
     changed.compilerOptions.strict = false;
+    const pending = issueProducerBuildReceipt(
+      receipt.plan,
+      receipt,
+      fixture.root,
+    );
     files.set(generated, JSON.stringify(changed));
+    await expect(pending).rejects.toThrow(/compilation semantics/u);
     expect(() => assertProducerBuildReceipt(receipt)).toThrow(
       /compilation semantics/u,
     );

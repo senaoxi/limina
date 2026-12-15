@@ -1,16 +1,17 @@
 import { hasModuleSpecifierQueryOrFragment } from '#utils/module-specifier';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { hasQualifiedNativeContext } from '../analysis-cache/restored-context';
+import type { SupplementalResolvers } from '../import-analysis/supplemental-resolution';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../import-graph/declaration-reference-evidence';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic';
-import type { collectLockedProjectFacts } from './checker-ownership-locked-facts';
+import type { LockedProjectOptions } from './checker-ownership-locked-facts';
 import { resolveSupplementalCandidate } from './checker-ownership-physical-candidate';
 import type { CheckerDependencyFact } from './checker-ownership-types';
 import { assessUnselectedFrameworkRequest } from './pending-supplemental-assessment';
 import { recordSupplementalWork } from './source-completeness-seal';
 
-type AssessmentInput = Parameters<typeof collectLockedProjectFacts>[0] & {
+type AssessmentInput = LockedProjectOptions & {
   facts: CheckerDependencyFact[];
   records: ReferenceGraphFacts['unresolvedNativeRecords'];
   snapshot: NativeEvidenceSnapshot;
@@ -65,6 +66,7 @@ export function assessMissingNativeImports(input: AssessmentInput): string[] {
     context.nativeInventory?.modules.map((item) => [item.requestId, item]),
   );
   const roots = context.nativeInventory?.roots.map((entry) => entry.root) ?? [];
+  const resolvers: SupplementalResolvers = new Map();
   for (const { record: importRecord, evidence } of unresolved) {
     const nativeEvidence =
       evidence ?? missingNativeEvidence(context, importRecord);
@@ -87,6 +89,7 @@ export function assessMissingNativeImports(input: AssessmentInput): string[] {
       input.facts.push(fact);
     }
     const coverage = resolveSupplementalCandidate({
+      resolvers,
       context: {
         ...input,
         typeScriptSemanticContext: context,

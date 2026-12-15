@@ -5,12 +5,14 @@ import { isDeepStrictEqual } from 'node:util';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { recordCacheHit } from '../analysis-cache/profile-decisions';
+import { canProject } from '../analysis-cache/resident-projection';
 import {
   appendVueExecutionInputs,
   peekVueExecutionInputs,
 } from '../analysis-cache/vue-execution-inputs';
 import type { ImportAnalysisContext } from '../import-analysis/runner';
 import { shouldInferDeclarationReferenceFromImportRecord } from '../import-graph/declaration-reference-evidence';
+import type { ProjectDependencyRequest } from '../project-dependencies/contracts';
 import { getProjectSemanticCacheIdentity } from '../project-dependencies/identity';
 import { retainNativeObservation } from '../project-dependencies/native-evidence-retention';
 import { withDeclarationLoading } from '../project-dependencies/provider';
@@ -49,6 +51,12 @@ import {
   type ProducerLockedProjectHandoff,
   recordProducerLockedHandoff,
 } from './producer-handoff';
+import {
+  type LockedProjection,
+  type ResidentLockedProject,
+  residentLockedProject,
+  type ResumedProject,
+} from './resident-locked-project';
 import { recordSourceWork } from './source-completeness-seal';
 
 function formatProjectDependencyFailure(options: {
@@ -97,7 +105,7 @@ function createLockedDependencyFact(
   };
 }
 
-export function collectLockedProjectFacts(options: {
+export interface LockedProjectOptions {
   discovery: CheckerOwnershipDiscovery;
   caches: ReturnType<typeof createProjectDependencyCaches>;
   config: ResolvedLiminaInputs;
@@ -111,21 +119,24 @@ export function collectLockedProjectFacts(options: {
   };
   verifiedHandoff?: ProducerLockedProjectHandoff;
   workspaceSourceBoundary: WorkspaceSourceBoundary;
-}): {
-  facts: CheckerDependencyFact[];
-  readFacts?: () => CheckerDependencyFact[];
-  problems: string[];
-  failures: string[];
-  declarationContexts: DeclarationContextDecision[];
-  promotionInputs?: PromotionInput[];
-} {
-  const facts: CheckerDependencyFact[] = [];
+}
+
+interface PreparedProject {
+  options: LockedProjectOptions;
+  request: ProjectDependencyRequest;
+  frameworkToolchain?: string;
+  resident?: ResidentLockedProject;
+  handoffKey: () => string;
+}
+export function prepareLockedProject(
+  options: LockedProjectOptions,
+): PreparedProject {
   const context = createAutoProjectSemanticContext({
     authority: options.state.semanticAuthority,
     project: options.project,
     workspaceSourceBoundary: options.workspaceSourceBoundary,
   });
-  const request = {
+  const scoped = withDeclarationLoading({
     compilationObligationScope: 'generated-declaration-project-v1' as const,
     caches: options.caches,
     context,
@@ -135,74 +146,148 @@ export function collectLockedProjectFacts(options: {
       context.semanticAuthority.family === 'astro'
         ? context.fileNames.filter((file) => !isInsideNodeModules(file))
         : undefined,
-  };
+  });
+  const request = canProject(options.caches.analysisCache)
+    ? {
+        ...scoped,
+        projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(scoped),
+      }
+    : scoped;
   const frameworkToolchain = sourceProjectToolchain(options.project);
-  let collection: ReferenceGraphFacts;
-  if (options.verifiedHandoff !== undefined) {
-    options.verifiedHandoff.reads.publish();
-    options.verifiedHandoff.vueExecutionInputs?.publish();
-    if (
-      context.vueSemanticIdentity !== undefined &&
-      options.verifiedHandoff.vueIdentity !== undefined
-    ) {
+  let identity: string | undefined;
+  const handoffKey = () =>
+    (identity ??= computeLockedHandoffKey({
+      context,
+      project: options.project,
+      coverageVersion: options.caches.sourceConfigCoverage?.inputVersion,
+      frameworkToolchain,
+    }));
+  const resident =
+    !options.verifiedHandoff && canProject(options.caches.analysisCache)
+      ? residentLockedProject(request, handoffKey())
+      : undefined;
+  return {
+    options,
+    request: resident
+      ? { ...request, residentOwner: 'locked-project' }
+      : request,
+    frameworkToolchain,
+    resident,
+    handoffKey,
+  };
+}
+
+interface LockedFacts {
+  facts: CheckerDependencyFact[];
+  readFacts?: () => CheckerDependencyFact[];
+  problems: string[];
+  failures: string[];
+  declarationContexts: DeclarationContextDecision[];
+  promotionInputs?: PromotionInput[];
+}
+
+function rememberHandoff(
+  prepared: PreparedProject,
+  collection: ReferenceGraphFacts,
+  reads: EpochInputs,
+): void {
+  const { request, options } = prepared;
+  const { context } = request;
+  if (
+    context.semanticAuthority.family === 'typescript' ||
+    context.virtualFiles?.size ||
+    collection.failures.length > 0
+  )
+    return;
+  const isVue = context.semanticAuthority.family === 'vue';
+  const vueInputs = isVue
+    ? peekVueExecutionInputs(context.vueSemanticIdentity)
+    : undefined;
+  if (isVue && !vueInputs) return;
+  reads.compact();
+  recordProducerLockedHandoff(options.caches, context.configPath, {
+    key: prepared.handoffKey(),
+    collection: freezeHandoffCollection(collection),
+    reads,
+    vueIdentity: context.vueSemanticIdentity,
+    vueExecutionInputs: vueInputs,
+    adoptionDecision: options.caches.analysisCache?.vue.adoptionDecision(
+      context.configPath,
+    ),
+  });
+}
+
+export function collectLockedProjectFacts(
+  prepared: PreparedProject,
+): LockedFacts {
+  const { request, options, resident } = prepared;
+  const { context } = request;
+  const isAdapter =
+    context.semanticAuthority.family !== 'typescript' &&
+    !context.virtualFiles?.size;
+  const reads = isAdapter
+    ? new EpochInputs()
+    : resident && new EpochInputs(options.caches.analysisCache?.inputs);
+  const collection = reads
+    ? reads.collect(() => readReferenceGraphFacts(request))
+    : readReferenceGraphFacts(request);
+  if (isAdapter && reads) rememberHandoff(prepared, collection, reads);
+  return completeLockedProject(prepared, collection, reads);
+}
+
+export function resumeLockedProjectFacts(
+  prepared: PreparedProject,
+  accepted: ResumedProject | ProducerLockedProjectHandoff,
+): LockedFacts {
+  const { request, options } = prepared;
+  const { context } = request;
+  const { collection, reads } = accepted;
+  reads.publish();
+  const handoff = options.verifiedHandoff;
+  if (handoff) {
+    handoff.vueExecutionInputs?.publish();
+    if (context.vueSemanticIdentity && handoff.vueIdentity) {
       appendVueExecutionInputs(
-        options.verifiedHandoff.vueIdentity,
+        handoff.vueIdentity,
         context.vueSemanticIdentity,
       );
       recordCacheHit(
         'vue-context',
         'invocation-memory',
         context.configPath,
-        options.verifiedHandoff.adoptionDecision,
+        handoff.adoptionDecision,
       );
     }
-    collection = options.verifiedHandoff.collection;
+  } else rememberHandoff(prepared, collection, reads);
+  if (context.semanticAuthority.family !== 'typescript') {
     retainNativeObservation(options.caches, collection.nativeEvidence);
-    const memoRequest = withDeclarationLoading(request);
     const memoKey = JSON.stringify([
-      getProjectSemanticCacheIdentity(memoRequest),
-      memoRequest.compilationObligationScope,
+      getProjectSemanticCacheIdentity(request),
+      request.compilationObligationScope,
     ]);
     options.caches.referenceFacts?.set(memoKey, {
       facts: collection,
-      vueIdentity: memoRequest.context.vueSemanticIdentity,
+      vueIdentity: context.vueSemanticIdentity,
     });
-  } else if (
-    context.semanticAuthority.family !== 'typescript' &&
-    !context.virtualFiles?.size
-  ) {
-    const reads = new EpochInputs();
-    collection = reads.collect(() => readReferenceGraphFacts(request));
-    if (collection.failures.length === 0) {
-      const vueInputs =
-        context.semanticAuthority.family === 'vue'
-          ? peekVueExecutionInputs(context.vueSemanticIdentity)
-          : undefined;
-      if (
-        vueInputs !== undefined ||
-        context.semanticAuthority.family !== 'vue'
-      ) {
-        reads.compact();
-        recordProducerLockedHandoff(options.caches, context.configPath, {
-          key: computeLockedHandoffKey({
-            context,
-            project: options.project,
-            coverageVersion: options.caches.sourceConfigCoverage?.inputVersion,
-            frameworkToolchain,
-          }),
-          collection: freezeHandoffCollection(collection),
-          reads,
-          vueIdentity: context.vueSemanticIdentity,
-          vueExecutionInputs: vueInputs,
-          adoptionDecision: options.caches.analysisCache?.vue.adoptionDecision(
-            context.configPath,
-          ),
-        });
-      }
-    }
-  } else {
-    collection = readReferenceGraphFacts(request);
   }
+  return completeLockedProject(
+    prepared,
+    collection,
+    undefined,
+    'projection' in accepted ? accepted.projection : undefined,
+  );
+}
+
+// Both paths issue current source and declaration decisions. A prior work
+// record, live supplemental assessment or archive cannot qualify this run.
+function completeLockedProject(
+  prepared: PreparedProject,
+  collection: ReferenceGraphFacts,
+  capture?: EpochInputs,
+  projection?: LockedProjection,
+): LockedFacts {
+  const { options, request, frameworkToolchain, resident } = prepared;
+  const { context } = request;
   recordSourceWork(options.caches, context, collection, frameworkToolchain);
   const nativeFailures = collection.nativeEvidence?.failures ?? [];
   const run = coreCollectionRun(options.caches);
@@ -234,6 +319,23 @@ export function collectLockedProjectFacts(options: {
       retainDependencyFailure(options.caches, failure, detail);
       return detail;
     });
+  const projected =
+    declaration.decisions.length === 0 && declaration.problems.length === 0
+      ? projection
+      : undefined;
+  if (projected) {
+    options.caches.analysisCache?.finishProjectRecords(context.configPath);
+    return {
+      ...(archiveLockedSource(request, collection, projected.facts, []) ?? {
+        facts: projected.facts,
+      }),
+      promotionInputs: projected.promotionInputs,
+      declarationContexts: [],
+      failures: [],
+      problems: [],
+    };
+  }
+  const facts: CheckerDependencyFact[] = [];
   const isEligible = (dependency: ReferenceDependency) =>
     declaration.isActiveSource(dependency.importRecord.filePath) &&
     shouldInferDeclarationReferenceFromImportRecord(dependency.importRecord);
@@ -300,6 +402,22 @@ export function collectLockedProjectFacts(options: {
         })
       : [];
   options.caches.analysisCache?.finishProjectRecords(context.configPath);
+  const promotion =
+    indexes && accepted && promotionInputs(indexes, accepted, facts);
+  if (
+    resident &&
+    capture &&
+    declaration.problems.length === 0 &&
+    supplementalProblems.length === 0
+  ) {
+    const projection: LockedProjection | undefined =
+      promotion &&
+      declaration.decisions.length === 0 &&
+      !unresolvedNativeRecords?.length
+        ? { facts, promotionInputs: promotion }
+        : undefined;
+    resident.capture(collection, capture, projection);
+  }
   const ownership = archiveLockedSource(
     request,
     collection,
@@ -308,8 +426,7 @@ export function collectLockedProjectFacts(options: {
   );
   return {
     ...(ownership ?? { facts }),
-    promotionInputs:
-      indexes && accepted && promotionInputs(indexes, accepted, facts),
+    promotionInputs: promotion,
     problems: [...declaration.problems, ...supplementalProblems],
     failures: [...nativeFailures.map((failure) => failure.detail), ...failures],
     declarationContexts: declaration.decisions,

@@ -60,7 +60,15 @@ const capturedDeclarationProofs = new WeakMap<
   ReadonlyMap<string, ProducerDeclarationTargetProof>
 >();
 
-const frameworkDigestCache = new WeakMap<ReferenceGraphFacts, string>();
+type FrameworkDigest = Pick<
+  ReferenceGraphFacts,
+  'dependencies' | 'observations' | 'failures'
+> & { readonly digest: string };
+
+const frameworkDigestCache = new WeakMap<
+  ReferenceGraphFacts,
+  FrameworkDigest
+>();
 
 export function recordProducerLockedHandoff(
   caches: ProjectDependencyCaches,
@@ -123,20 +131,75 @@ export function freezeHandoffCollection(
   return collection;
 }
 
+function frameworkCollectionDigest(collection: ReferenceGraphFacts): string {
+  return analysisHash([
+    collection.dependencies.map((row) => [
+      row.importRecord,
+      row.resolvedFilePath,
+      row.evidence?.resolutionMode,
+      row.evidence?.context.identity,
+      row.evidence?.checker,
+      row.referenceRequirement,
+    ]),
+    collection.observations.map((row) =>
+      'evidence' in row
+        ? [
+            row.kind,
+            row.evidence.context.identity,
+            row.evidence.occurrence,
+            row.evidence.checker,
+          ]
+        : [row.kind, row.importRecord],
+    ),
+    collection.failures.map(({ identity, stage, reason, importRecord }) => [
+      identity,
+      stage,
+      reason,
+      importRecord,
+    ]),
+  ]);
+}
+
+// The resident copy has detached and deeply frozen data. Compute its own
+// digest at capture: a shallow handoff freeze alone cannot vouch for its rows.
+// A request can then borrow only that digest for the identical three arrays.
+export function inheritFrameworkDigest(
+  source: ReferenceGraphFacts,
+  target: ReferenceGraphFacts,
+): void {
+  const previous = frameworkDigestCache.get(source);
+  if (previous === undefined) return;
+  if (Object.isFrozen(target)) {
+    cachedFrameworkCollectionDigest(target);
+  } else if (Object.isFrozen(source)) {
+    frameworkDigestCache.set(target, previous);
+  }
+}
+
 export function cachedFrameworkCollectionDigest(
   collection: ReferenceGraphFacts,
-  compute: () => string,
 ): string {
-  const isImmutable =
-    Object.isFrozen(collection.dependencies) &&
-    Object.isFrozen(collection.observations) &&
-    Object.isFrozen(collection.failures);
-  if (!isImmutable) return compute();
-  let digest = frameworkDigestCache.get(collection);
-  if (digest === undefined) {
-    digest = compute();
-    frameworkDigestCache.set(collection, digest);
-  }
+  const { dependencies, observations, failures } = collection;
+  const previous = frameworkDigestCache.get(collection);
+  if (
+    previous &&
+    previous.dependencies === dependencies &&
+    previous.observations === observations &&
+    previous.failures === failures
+  )
+    return previous.digest;
+  const digest = frameworkCollectionDigest(collection);
+  if (
+    Object.isFrozen(dependencies) &&
+    Object.isFrozen(observations) &&
+    Object.isFrozen(failures)
+  )
+    frameworkDigestCache.set(collection, {
+      dependencies,
+      observations,
+      failures,
+      digest,
+    });
   return digest;
 }
 

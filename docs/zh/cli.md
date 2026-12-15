@@ -52,7 +52,7 @@ limina [--config <path>] [--config-loader <loader>] [--mode <mode>] <command>
 
 ## 复用工作区 Daemon
 
-第一条符合条件的本地命令会自动启动工作区 Daemon 并加载分析引擎。后续命令复用同一服务，非交互终端也适用。服务空闲十分钟后自动退出。
+第一条符合条件的本地命令会自动启动工作区 Daemon，非交互终端也适用。Daemon 跟踪文件变更，确定受影响的项目，为本次订阅的检查准备只读输入。前台命令求值配置，执行必要的治理规则和 Checker，显示进度并发布文件、缓存和问题记录。
 
 ```sh
 pnpm exec limina check
@@ -64,19 +64,33 @@ pnpm exec limina daemon stop
 
 当 `LIMINA_DAEMON` 未设置或设为 `auto` 时，如果 `CI` 或 `CODEX_CI` 为 `true` 或 `1`，命令会独立执行。设置 `LIMINA_DAEMON=true` 可在 CI 中启用服务。设置 `LIMINA_DAEMON=false` 后，即使服务已运行，命令也会独立执行。
 
+默认情况下，文件变更后若连续 150 毫秒没有新编辑，Daemon 就会沿用上一条符合条件的命令所用的配置和订阅，在空闲时预计算影响范围和只读事实。新的编辑或前台请求可以中断预计算。下次命令会先校验当前输入，再决定是否采用预计算结果。配置变化后，需要由前台重新求值。后台不会执行配置代码、Checker 或 Knip，也不会发布工作区文件。
+
+设置 `LIMINA_DAEMON_PREWARM=false` 可保留常驻服务，将分析推迟到下一条命令。可用 `LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` 调整等待时间。
+
 每次调用都按当前终端选择显示方式。在交互式终端中，`limina check` 会实时显示任务树。重定向标准输出、在 CI 中运行或设置 `TERM=dumb` 时，进度会以纯文本显示。两种输出方式可以共用同一个 Daemon。
 
-可以用 `limina daemon start` 手动启动服务。停止服务不会更改启动策略，下一条符合条件的本地命令仍可自动启动新进程。状态信息包括工作区真实路径、进程号、版本、内存、队列、监听健康度和缓存统计。命中缓存条目后仍要校验输入。
+可以用 `limina daemon start` 手动启动服务。停止服务不会更改启动策略，下一条符合条件的本地命令仍可自动启动新进程。状态信息包括工作区真实路径、进程号、版本、内存、队列、监听健康度、预热统计、活跃句柄数和缓存统计。命中缓存条目后仍要校验输入。
 
-服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check` 和 `proof check`。每次完整检查都会重新求值配置，运行选定的 Checker，并发布本次结果。`check --issues` 直接读取已有记录。命名流水线和其他命令独立执行。
+服务空闲十分钟后退出。Limina 不为进程 RSS 和常驻分析缓存设置固定的字节上限。后续分析不再使用的条目会逐步释放。工作区越大，可能占用的内存越多。RSS 偏高不会中断预热、触发退出或推迟下次启动。需要提前释放进程时，可执行 `limina daemon stop`。
 
-- `check --force` 跳过内存和磁盘分析恢复。`cache: false` 关闭跨请求分析复用。两者都保留 Checker 自己的 `.tsbuildinfo` 等记录。
+对比连续命令前后的 `daemon status --json` 输出，查看 `pid` 和 `requests` 即可判断是否复用了同一进程。同一工作区的服务每次只放行一条命令。`active` 覆盖前台 Checker 执行和发布阶段，`queued` 统计等待中的命令。`rss` 表示进程常驻内存字节数，`cache.bytes` 估算保留的分析数据量，`cache.evictions` 统计因后续分析不再使用而移除的条目数。`watch.limited` 表示可选的解析监听已达到预算，受管源码和配置仍优先获得监听。
+
+编辑源文件后，可以对比前后两次状态查询的 `journal.version` 和 `prewarm.completed`。前者增长表示服务观察到变更，后者增长表示已完成后台计算。`prewarm.preemptions` 统计前台请求中断预计算的次数，`governance.adopted` 统计 Graph 和 Source 实际采用预计算事实的项目数。
+
+服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check` 和 `proof check`。每次完整检查都会重新求值配置、运行选定的 Checker 并发布本次结果。Daemon 和独立执行都可在校验输入后复用 `.limina/cache/governance-v1/` 中没有问题的治理检查。仅修改函数体时，项目引用和导入检查可能全部复用。修改导入时，会重新检查受影响项目的引用和导入事实变化的文件。即使导入文件没变，也会重新检查解析目标和物理资源。例如，删除被导入的样式表可能使下次检查失败。缓存损坏时会重新计算。`check --issues` 直接读取已发布的记录。具名流水线和其他命令独立执行。
+
+- `check --force` 跳过内存、磁盘分析和治理裁决恢复。`cache: false` 关闭跨请求分析与裁决复用。两者都保留 Checker 自己的 `.tsbuildinfo` 等记录。
 - 服务只接受本机连接。工作目录、运行时、安装状态或环境变化时，可能需要重新启动进程。含有无法无损传递的值的配置会在原求值进程中执行。
-- 发送执行指令前连接失败，客户端可以独立执行。发送指令后断线，本次命令会报错。请先检查最近一次执行记录和已生成的文件，再决定是否重试。
+- 只读准备期间服务不可用时，前台可以在本地完成准备。Svelte 两阶段构建由前台执行生产者构建并写入声明镜像。Daemon 核对构建回执和镜像后再分析消费者。交接时断线可在本地继续分析消费者，无需重复构建。输入或回执冲突时，交接失败。
 
-用 `--profile` 分别查看客户端启动、配置求值、连接和排队时间（`daemon.startup`、`daemon.config`、`daemon.connect`、`daemon.queue`）。`daemon.memory-restore` 记录内存恢复耗时，`snapshot.read-bytes.elapsed-sum` 和 `snapshot.read-block.elapsed-sum` 记录物理读取耗时，`preflight.input-validation` 记录输入校验耗时。阶段可能重叠，端到端延迟应测量整个客户端进程。
+用 `--profile` 查看配置求值（`daemon.config`）、服务连接（`daemon.connect`）和等待命令放行（`daemon.queue`）的耗时。可将 `daemon.memory-restore` 与磁盘读取计数 `snapshot.read-bytes.elapsed-sum` 和 `snapshot.read-block.elapsed-sum` 对比。输入校验单独记在 `preflight.input-validation`。阶段可能重叠，端到端延迟以整个客户端进程的耗时为准。
 
-连续执行两次 `pnpm exec limina check --profile`，中间不修改文件。第二份报告中的 `daemon.restored-blocks` 统计从内存借用的块数，`daemon.decoded-blocks` 统计未命中后重新解码的块数。内存命中仍要读取并核对物理缓存，`snapshot.verify-digest` 记录摘要校验耗时。`snapshot.reused-structure` 统计复用块内结构校验的次数。执行 `graph check` 等只读命令后，后续报告中的 `snapshot.session-candidate` 表示本次请求已对照磁盘基线打开内存差量。下一次完整检查仍会执行选定的 Checker 并发布自己的结果。
+连续执行两次 `pnpm exec limina check --profile`，中间不修改文件。第二份报告中的 `daemon.restored-blocks` 统计从内存借用的块数，`daemon.decoded-blocks` 统计未命中后重新解码的块数。内存命中仍要读取并核对物理缓存，`snapshot.verify-digest` 记录摘要校验耗时。`snapshot.reused-structure` 统计复用块内结构校验的次数。`snapshot.session-candidate` 表明本次请求在已校验的磁盘基线上打开了内存差量。
+
+接着修改一处导入，再运行一次命令。对于 Graph 和 Source，可对比 `governance.<domain>.plan.visited` 与同组的 `collected`（本次采集事实的项目数）、`adopted`（采用后台事实的项目数）和 `reused`（事实签名匹配的项目数）。这些计数可能重叠。`dirty-projects` 统计重新执行规则的项目数，`governance.source.dirty-import-files` 统计实际检查导入的文件数，`governance.proof.hit` 记录结构覆盖检查的复用情况。
+
+`ipc-projects` 统计跨进程传输依赖事实的项目数。可查看 `daemon.ipc.<message>.bytes` 了解实际载荷大小，对应的 `roundtrip` 包含服务端工作耗时。可通过 `daemon.consumer.prepared` 和 `daemon.consumer.fallback` 区分 Svelte 消费者分析走了哪条路径。每次完整检查仍会运行选定的 Checker。
 
 ### 连接 MCP 客户端
 
@@ -136,6 +150,8 @@ pnpm exec limina check --package @scope/pkg
 **读报告时先找失败的那一行。** `Preparation` 列出各任务共用的工作，例如读取工作区和生成配置。这里失败时，依赖它的检查会显示 `blocked`。`Checks` 列出各项检查的结果。如果项目没有 Astro 或 Svelte，`checker:typecheck` 显示 `disabled` 是正常的。启用缓存时还可以在 `Finalize` 看到保存分析缓存的步骤。
 
 默认检查准备好后可以并行执行，所以不能把每行耗时相加当成总时间。`--verbose` 可以展开准备、复用已有结果和运行检查器的耗时。`<1ms` 表示不到一毫秒，`outside reported phases` 是没有归入已列阶段的时间。
+
+执行 `check`、`graph check`、`source check` 或 `proof check` 时，添加 `--verbose` 即可在任务树中查看复用情况，无须开启 `--profile`。Graph 按项目、Source 按检查导入的文件统计复用和重查数量。Proof 显示 `Coverage reused` 或 `Coverage checked`。使用 Daemon 时，Graph 和 Source 还会显示本次采集事实的项目数，采用了后台事实时也会显示对应项目数。这些明细不会改变检查总数。
 
 注意命令中两个词的顺序。`limina graph check` 直接检查项目图，`limina check graph` 查找你定义的 `pipelines.graph`。命名流水线只执行声明的步骤和必要准备，按配置顺序运行。它拒绝额外的位置参数、未知选项和 `--` 透传。要给外部命令传参，在[流水线配置](./config/pipelines.md)中写 `args`。
 
@@ -208,12 +224,13 @@ pnpm exec limina check --issues --rule --help
 
 #### 分析性能报告
 
-在执行 `check [pipeline]`、`graph check`、`graph prepare`、`graph export` 或 `source check` 时，可以添加 `--profile`。Limina 会将摘要打印到 stderr，并为每次调用写入一个 JSON 报告。问题查询不会执行分析，也不接受这些选项。
+在执行 `check [pipeline]`、`graph check`、`graph prepare`、`graph export`、`source check` 或 `proof check` 时，可以添加 `--profile`。Limina 会将摘要打印到 stderr，并为每次调用写入一个 JSON 报告。问题查询不会执行分析，也不接受这些选项。
 
 ```sh
 pnpm exec limina check --profile
 pnpm exec limina check --profile --verbose
 pnpm exec limina graph prepare --profile-output ../profiles
+pnpm exec limina proof check --profile
 ```
 
 默认将报告写到治理根目录下的 `.limina/profiles/<invocation-id>.json`。默认写入成功后，Limina 会从该目录清理可识别的七天前报告。`--profile-output <dir>` 会开启性能报告，并从当前工作目录解析指定目录。请选择专用的 `.limina/profiles` 目录，或治理根目录以外的位置。如需延长保留时间，请选择单独的目录。

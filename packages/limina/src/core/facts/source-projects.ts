@@ -59,11 +59,12 @@ export type SourceFactConsumer = (
 ) => void;
 
 export async function collectSourceProjectFacts(
-  options: SourceFactInputs,
+  options: SourceFactInputs & { targetPaths?: ReadonlySet<string> },
   entries: readonly SourceProjectEntry[],
   consume: SourceFactConsumer,
 ): Promise<void> {
   const { providers, workspaceLookup } = options;
+  // A reduced collection target cannot change ownership or the semantic boundary.
   const workspaceSourceBoundary = providers.facts.hasWorkspaceSourceBoundary()
     ? providers.facts.getWorkspaceSourceBoundary()
     : createWorkspaceSourceBoundaryFromProjects(entries, {
@@ -78,6 +79,11 @@ export async function collectSourceProjectFacts(
   const resourceCollector = new ResourceFactCollector(workspaceLookup);
   try {
     for (const entry of entries) {
+      if (
+        options.targetPaths &&
+        !options.targetPaths.has(entry.project.configPath)
+      )
+        continue;
       const project = {
         ...entry.project,
         fileNames: entry.fileNames,

@@ -17,6 +17,7 @@ import type {
   FrameworkSemanticFailure,
 } from '../framework-semantic/contracts';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
+import type { ComponentScope } from '../svelte-semantic/component-history';
 import type { SvelteSemanticContextManager } from '../svelte-semantic/context';
 import type { SvelteSemanticProject } from '../svelte-semantic/types';
 import type {
@@ -95,6 +96,7 @@ export interface ImportAnalysisContext {
     project: SvelteSemanticProject,
   ) => FrameworkCompilerRequest[];
   prewarmSvelteComponents?: (options: {
+    scope?: ComponentScope;
     fileNames: readonly string[];
     project: SvelteSemanticProject;
   }) => void;

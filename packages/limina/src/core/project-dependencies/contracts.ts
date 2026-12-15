@@ -172,6 +172,8 @@ export interface SourceEvidence {
 }
 
 export interface ProjectDependencyRequest {
+  // The enclosing locked collection owns any detached dependency rows.
+  readonly residentOwner?: 'locked-project';
   vueGraphFacts?: VueGraphFactReader;
   purpose?: 'runtime-source';
   runtimeFileNames?: readonly string[];

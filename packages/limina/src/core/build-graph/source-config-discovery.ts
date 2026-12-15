@@ -2,6 +2,7 @@ import {
   hasActivePathBindingReplay,
   PathBindingReplay,
 } from '#utils/path-binding';
+import { preparePhysicalPathBatch } from '#utils/physical-file-identity';
 import type ts from 'typescript';
 import type {
   NativeFileIdentity,
@@ -99,6 +100,9 @@ export class SourceConfigDiscovery {
       withNativeFingerprintRecords(() => {
         const sources = [...this.#visits].filter(
           ([, visit]) => visit.role !== 'solution',
+        );
+        preparePhysicalPathBatch(
+          sources.values().flatMap(([, visit]) => visit.files),
         );
         const scope = nativeFingerprint(this.#entries);
         const positions = new Map<string, number[]>();
