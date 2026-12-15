@@ -8,16 +8,20 @@ import {
   EpochInputs,
 } from '../core/analysis-cache/epoch-inputs';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { getDependencyCheckerTarget } from '../core/project-dependencies/evidence';
 import {
   computeGraphTopologyDigest,
   computeWorkspaceDigest,
   hashGovernanceInput,
 } from '../governance/digests';
 import {
+  affectedConsumers,
   affectedProjects,
   type FactSignature,
+  type ImpactIndex,
   indexConsumers,
   type ProjectBoundary,
+  sameTargets,
 } from '../governance/impact';
 import { canUseVerdictCache } from '../governance/verdict-cache';
 import type { ComputedSnapshot } from './compute-service';
@@ -37,6 +41,7 @@ interface Candidate {
   readonly records: ReadonlyMap<string, AnalysisInput>;
   readonly reads: readonly DiscoveryRecord[];
   readonly signatures: ReadonlyMap<string, FactSignature>;
+  readonly index: ImpactIndex;
   readonly prewarmed?: ReadonlyMap<string, Uint8Array>;
 }
 
@@ -63,11 +68,22 @@ function signature(facts: ProjectFacts): FactSignature {
   if ('imports' in facts) {
     for (const input of facts.imports) {
       if (input.resolvedFilePath) targets.add(input.resolvedFilePath);
+      for (const { physical } of input.resources ?? [])
+        if (physical.kind === 'file') targets.add(physical.filePath);
     }
   } else {
-    for (const collection of [facts.declaration, facts.runtime])
-      for (const dependency of collection.dependencies)
+    for (const collection of [facts.declaration, facts.runtime]) {
+      for (const dependency of collection.dependencies) {
         targets.add(dependency.resolvedFilePath);
+        const checker = getDependencyCheckerTarget(dependency.evidence);
+        if (checker) targets.add(checker.resolvedFileName);
+      }
+    }
+    for (const observation of facts.runtime.observations) {
+      if (!('importRecord' in observation)) continue;
+      const checker = getDependencyCheckerTarget(observation.evidence);
+      if (checker) targets.add(checker.resolvedFileName);
+    }
   }
   return { digest: facts.digest!, targets: [...targets] };
 }
@@ -78,14 +94,18 @@ function signature(facts: ProjectFacts): FactSignature {
 function changedInputs(
   cache: NativeAnalysisCache,
   candidate: Candidate,
-): Set<string> {
+): Set<string> | undefined {
   const changed = new Set<string>();
   const { inputs } = cache;
   for (const [id, record] of candidate.records) {
     const version =
       inputs.records[id]?.version ??
       inputs.observe(record.path, record.kind).expectedVersion;
-    if (record.version !== version) changed.add(record.path);
+    if (record.version === version) continue;
+    // A changed binding, membership or failed lookup may redirect a request
+    // that has no positive edge to this path in the previous generation.
+    if (record.kind !== 'content' && record.kind !== 'bytes') return undefined;
+    changed.add(record.path);
   }
   return changed;
 }
@@ -100,6 +120,7 @@ export class GovernanceEvidence {
   readonly #isBackground: boolean;
   readonly #signatures = new Map<string, FactSignature>();
   readonly #prewarmed = new Map<string, Uint8Array>();
+  #candidate?: Candidate;
   #alreadyRetained = false;
   readonly reads: EpochInputs;
   readonly targets: Set<string> = new Set<string>();
@@ -143,58 +164,99 @@ export class GovernanceEvidence {
       : '';
   }
 
+  async #qualify(
+    cache: NativeAnalysisCache,
+    candidate: Candidate,
+  ): Promise<Set<string> | undefined> {
+    const changes = this.#session.changes.since(candidate.version);
+    if (changes.overflow) return;
+    const changed = changedInputs(cache, candidate);
+    if (!changed) return;
+    // A hint only changes the order of qualification. Equal content after
+    // duplicate events or a save-and-revert needs no dependency collection.
+    const ordered = changes.files.filter((path) => changed.has(path));
+    const affected = affectedProjects(candidate.index, [
+      ...ordered,
+      ...changed,
+    ]);
+    if (!affected) return;
+    const prior = new EpochInputs(cache.inputs);
+    const reads =
+      changed.size > 0
+        ? candidate.reads.filter((read) => !changed.has(read.path))
+        : candidate.reads;
+    if (
+      !(await prior.validate(
+        reads,
+        new EpochInputReplay({ physicalInputs: cache.inputs }),
+      ))
+    )
+      return;
+    this.reads.append(prior);
+    this.#alreadyRetained =
+      candidate.version === this.#version &&
+      !this.#isBackground &&
+      !candidate.prewarmed &&
+      changed.size === 0;
+    return affected;
+  }
+
   async select(known: ReadonlyMap<string, string>): Promise<void> {
-    const candidate =
-      this.#cache && this.#session.cache.borrow<Candidate>(this.#key);
-    if (this.#cache && candidate?.context === this.#context) {
-      const changes = this.#session.changes.since(candidate.version);
-      const changed = changedInputs(this.#cache, candidate);
-      // A hint only changes the order of qualification. Equal content after
-      // duplicate events or a save-and-revert needs no dependency collection.
-      const ordered = changes.files.filter((path) => changed.has(path));
-      const affected =
-        changed.size > 0
-          ? affectedProjects(
-              indexConsumers(this.#projects, candidate.signatures),
-              [...ordered, ...changed],
-            )
-          : new Set<string>();
-      if (affected && !changes.overflow) {
-        const prior = new EpochInputs(this.#cache.inputs);
-        const reads =
-          changed.size > 0
-            ? candidate.reads.filter((read) => !changed.has(read.path))
-            : candidate.reads;
-        if (
-          await prior.validate(
-            reads,
-            new EpochInputReplay({ physicalInputs: this.#cache.inputs }),
-          )
-        ) {
-          this.reads.append(prior);
-          this.#alreadyRetained =
-            candidate.version === this.#version &&
-            !this.#isBackground &&
-            !candidate.prewarmed &&
-            changed.size === 0;
-          for (const project of this.#projects) {
-            const path = project.path;
-            const row = candidate.signatures.get(path);
-            if (!row || affected.has(path)) continue;
-            const bytes = candidate.prewarmed?.get(path);
-            if (known.get(path) === row.digest) {
-              this.matches.set(path, row.digest);
-            } else if (bytes && !this.#isBackground) {
-              this.work.set(path, deserialize(bytes) as ProjectFacts);
-            } else continue;
-            this.#signatures.set(path, row);
-            if (candidate.prewarmed && !this.#isBackground) this.adopted++;
-          }
-        }
-      }
+    const cache = this.#cache;
+    const candidate = cache && this.#session.cache.borrow<Candidate>(this.#key);
+    const affected =
+      cache && candidate?.context === this.#context
+        ? await this.#qualify(cache, candidate)
+        : undefined;
+    if (!candidate || !affected) {
+      for (const project of this.#projects) this.targets.add(project.path);
+      return;
     }
-    for (const project of this.#projects)
-      if (!this.#signatures.has(project.path)) this.targets.add(project.path);
+    this.#candidate = candidate;
+    for (const [path, row] of candidate.signatures) {
+      if (
+        affected.has(path) ||
+        (known.get(path) !== row.digest && !candidate.prewarmed?.has(path))
+      )
+        this.targets.add(path);
+    }
+  }
+
+  async collect(
+    visit: (batch: ReadonlySet<string>) => Promise<void>,
+  ): Promise<void> {
+    const candidate = this.#candidate;
+    let batch = this.targets;
+    while (batch.size > 0) {
+      await this.reads.collect(() => visit(batch));
+      if (!candidate) break;
+      batch = affectedConsumers(
+        candidate.index,
+        batch,
+        candidate.signatures,
+        this.#signatures,
+      );
+      for (const path of batch) this.targets.add(path);
+    }
+  }
+
+  // Do not deserialize or count a prewarmed row until all incoming changes
+  // have stopped propagating. Only freshly collected facts break cycles.
+  adopt(known: ReadonlyMap<string, string>): void {
+    const candidate = this.#candidate;
+    if (!candidate) return;
+    for (const [path, row] of candidate.signatures) {
+      if (this.targets.has(path)) continue;
+      if (known.get(path) === row.digest) this.matches.set(path, row.digest);
+      else {
+        const bytes = candidate.prewarmed?.get(path);
+        if (!bytes) throw new Error('Missing prewarmed governance facts.');
+        if (this.#isBackground) this.#prewarmed.set(path, bytes);
+        this.work.set(path, deserialize(bytes) as ProjectFacts);
+      }
+      this.#signatures.set(path, row);
+      if (candidate.prewarmed && !this.#isBackground) this.adopted++;
+    }
   }
 
   record(facts: ProjectFacts, known: ReadonlyMap<string, string>): void {
@@ -245,7 +307,23 @@ export class GovernanceEvidence {
             read.path.length +
             read.version.length +
             read.binding.length);
+    const previous = this.#candidate;
+    const index =
+      previous &&
+      this.targets
+        .values()
+        .every((path) =>
+          sameTargets(
+            previous.signatures.get(path),
+            this.#signatures.get(path)!,
+          ),
+        )
+        ? previous.index
+        : indexConsumers(this.#projects, this.#signatures);
+    for (const reverse of [index.consumers, index.dependents])
+      for (const group of reverse.values()) bytes += 192 + group.size * 32;
     const candidate: Candidate = {
+      index,
       context: this.#context,
       records,
       reads,

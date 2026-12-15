@@ -92,7 +92,7 @@ export class ResidentAnalysis {
   constructor(observe: (file: string) => void) {
     this.#observe = observe;
   }
-  #remove(key: string): void {
+  #remove(key: string, keepPaths = false): void {
     const entry = this.#entries.get(key);
     if (!entry) return;
     this.#entries.delete(key);
@@ -100,6 +100,7 @@ export class ResidentAnalysis {
     else if (entry.retention === 'projection')
       this.#projectionBytes -= entry.bytes;
     if (!entry.borrowers) this.#bytes -= entry.bytes;
+    if (keepPaths) return;
     for (const file of entry.paths) {
       const records = this.#byPath.get(file)!;
       records.delete(key);
@@ -241,7 +242,12 @@ export class ResidentAnalysis {
     projects: ReadonlyMap<string, ReadonlySet<string>>,
   ): void {
     if (!this.#current(scopes.getStore())) return;
-    this.retain(key, value, estimate, projects.keys(), 'index');
+    const previous = this.#entries.get(key);
+    const files =
+      previous?.schedule?.projects === projects
+        ? previous.paths
+        : projects.keys();
+    this.retain(key, value, estimate, files, 'index');
     const entry = this.#entries.get(key);
     if (entry) entry.schedule = { projects, pending: new Set() };
   }
@@ -255,8 +261,10 @@ export class ResidentAnalysis {
   ): void {
     const request = scopes.getStore();
     if (!this.#current(request)) return;
-    this.#remove(key);
-    const paths = new Set(files);
+    const existing = this.#entries.get(key)?.paths;
+    const unchanged = existing === files;
+    this.#remove(key, unchanged);
+    const paths = unchanged ? existing : new Set(files);
     const bytes = residentEntryBytes(key, estimate, paths.size);
     if (retention === 'projection') this.#projectionBytes += bytes;
     else if (retention === 'index') this.#indexBytes += bytes;
@@ -272,6 +280,7 @@ export class ResidentAnalysis {
     this.#entries.set(key, entry);
     request.work?.keys.set(key, entry.id);
     this.#bytes += bytes;
+    if (unchanged) return;
     for (const file of paths) {
       const records = this.#byPath.get(file) ?? new Set();
       records.add(key);

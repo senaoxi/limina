@@ -235,6 +235,7 @@ async function collectAllProjectFacts(
         );
       }
     } catch (error) {
+      if (error instanceof AnalysisInputDriftError) throw error;
       pending.set(configPath, () =>
         collectIndependentCoreWork({
           ...work,

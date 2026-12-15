@@ -233,7 +233,6 @@ export class GovernancePlanner {
         generatedGraph: graph,
         providers,
         rootDir: config.rootDir,
-        targetPaths: evidence.targets,
         workspaceLookup,
       };
       if (context.domain === 'graph') {
@@ -244,9 +243,9 @@ export class GovernancePlanner {
           managedOutputLookup,
           projectCheckerNamesByPath,
         };
-        await evidence.reads.collect(() =>
+        await evidence.collect((targetPaths) =>
           visitGraphProjectDependencies(
-            { ...common, managedOutputLookup, projects },
+            { ...common, managedOutputLookup, projects, targetPaths },
             ({ declaration, project, runtime }) => {
               signal.throwIfAborted();
               const projectPath = project.configPath;
@@ -268,9 +267,9 @@ export class GovernancePlanner {
         const graphRoute =
           snapshot.graphRoute ??
           (await preflight.ensureSourceGraphProjectExtensions());
-        await evidence.reads.collect(() =>
+        await evidence.collect((targetPaths) =>
           collectSourceProjectFacts(
-            { ...common, graphRoute, pathIndex },
+            { ...common, graphRoute, pathIndex, targetPaths },
             context.entries,
             (entry, facts) => {
               signal.throwIfAborted();
@@ -289,6 +288,7 @@ export class GovernancePlanner {
       }
     }
     signal.throwIfAborted();
+    evidence.adopt(known);
     const validate: Validate = async (
       except,
       replay = new EpochInputReplay(),

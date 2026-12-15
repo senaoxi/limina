@@ -106,7 +106,7 @@
     "packages/limina/src/daemon/governance-planner.ts": "class GovernancePlanner",
     "verification/formal/evidence/governance/replay.mjs": "runImplementationReplay('governance')",
     "packages/limina/integration/formal/governance.mjs": "new LiveGovernancePlan(",
-    "packages/limina/src/__tests__/governance-impact.spec.ts": "propagates only along consumed edges"
+    "packages/limina/src/__tests__/governance-impact.spec.ts": "stops at the first unchanged subscription"
   },
   "stateVariables": {
     "writer,lease": "Per-controller read baseline, observed input, phase, retry and cooperative writer lease.",
@@ -299,7 +299,7 @@
   "driftReview": {
     "baseline": "1f6867cdad02e6cf6654541bb668afbb7a524ab3",
     "committedSourceHash": "d64f9d6a6edf8fc5a4cdb59028f6ccebebd88eab847298c8073a71042c888db9",
-    "sourceHash": "e3938d5bcc4df01721af19b549c3c54bef29c7eb324e19758084d8345c0b44ae",
+    "sourceHash": "22eb2f8f4b0aa43dfce8c08f9053fba246e45a06282a367232e34b390392920f",
     "modelHash": "15af6ed42bf0ec973d120835199c207d1260c206f2acc3704b72503ee69712f9"
   }
 }
