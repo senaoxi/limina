@@ -172,7 +172,7 @@ export function prepareLockedProject(
     }));
   const resident =
     !options.verifiedHandoff && canProject(options.caches.analysisCache)
-      ? residentLockedProject(request, handoffKey())
+      ? residentLockedProject(options, request, handoffKey())
       : undefined;
   return {
     options,
