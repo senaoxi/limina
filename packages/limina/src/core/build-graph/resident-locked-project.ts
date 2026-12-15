@@ -123,7 +123,11 @@ export function residentLockedProject(
         primeReferenceInputs(owned.data.indexes.declarationReference);
       resident.retain(key, owned.data, owned.bytes, [], 'projection');
     };
-    if (state.nativeKey !== undefined) {
+    if (state.nativeKey === undefined) {
+      captureFrameworkReferences(request, collection, reads, (evidence) =>
+        publish({ kind: 'framework', evidence }),
+      );
+    } else {
       const records = captureNativeReferences(
         request,
         collection,
@@ -131,10 +135,7 @@ export function residentLockedProject(
         reads,
       );
       if (records) publish({ kind: 'native', reads: records });
-    } else
-      captureFrameworkReferences(request, collection, reads, (evidence) =>
-        publish({ kind: 'framework', evidence }),
-      );
+    }
   }
 
   return { capture };

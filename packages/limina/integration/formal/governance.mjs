@@ -71,6 +71,44 @@ function compete(digest) {
   );
 }
 
+// An edge can disappear while the provider is edited again. Hold collection
+// after staging the new subscription and let a later edit overtake it.
+async function replayProjectQueue() {
+  const journal = new ChangeJournal();
+  const observed = new Set();
+  const resident = new ResidentAnalysis((file) => observed.add(file));
+  const consumers = new Map([[source, new Set(['provider', 'app'])]]);
+  const provider = new Map([[source, new Set(['provider'])]]);
+  const stage = (index) =>
+    resident.retainSchedule('projects', 'order', 32, index);
+  const edit = () => {
+    journal.record(source, 'updated');
+    resident.invalidate(source);
+  };
+  resident.run(() => stage(consumers), 'prepare');
+  assert.deepEqual([...observed], [source]);
+  edit();
+  const captured = journal.version;
+  const gate = Promise.withResolvers();
+  const delayed = resident.run(async () => {
+    resident.borrow('projects');
+    stage(provider);
+    await gate.promise;
+  }, 'prepare');
+  edit();
+  gate.resolve();
+  await delayed;
+  assert.deepEqual(journal.since(captured).files, [source]);
+  const afterRace = [...resident.pendingProjects('projects')];
+  assert.deepEqual(afterRace, ['provider', 'app']);
+  resident.run(() => stage(provider), 'prepare');
+  assert.equal(resident.pendingProjects('projects').size, 0);
+  edit();
+  const afterCommit = [...resident.pendingProjects('projects')];
+  assert.deepEqual(afterCommit, ['provider']);
+  return { afterRace, afterCommit };
+}
+
 async function replay() {
   const journal = new ChangeJournal();
   journal.record(source, 'created');
@@ -98,6 +136,7 @@ async function replay() {
   journal.record(undefined, 'unknown');
   assert.ok(journal.since(secondReader).overflow);
 
+  const projectQueue = await replayProjectQueue();
   const original = await write(scope(), 'first');
   assert.ok(original);
   const stale = scope();
@@ -272,6 +311,7 @@ async function replay() {
         acknowledgements,
         retained,
         changes: journal.status(),
+        projectQueue,
       },
       null,
       2,

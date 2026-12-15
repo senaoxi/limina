@@ -78,6 +78,8 @@ pnpm exec limina daemon stop
 
 编辑源文件后，可以对比前后两次状态查询的 `journal.version` 和 `prewarm.completed`。前者增长表示服务观察到变更，后者增长表示已完成后台计算。`prewarm.preemptions` 统计前台请求中断预计算的次数，`governance.adopted` 统计 Graph 和 Source 实际采用预计算事实的项目数。
 
+文件变动后，Daemon 先检查所属项目和直接消费者。对于 Graph 和 Source，只有订阅的依赖事实或解析目标发生变化，才会继续向后续消费者传播。事实保持稳定时，传播停止。无法可靠判断变更归属时，Limina 会检查本次订阅的完整范围。
+
 服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check` 和 `proof check`。每次完整检查都会重新求值配置、运行选定的 Checker 并发布本次结果。Daemon 和独立执行都可在校验输入后复用 `.limina/cache/governance-v1/` 中没有问题的治理检查。仅修改函数体时，项目引用和导入检查可能全部复用。修改导入时，会重新检查受影响项目的引用和导入事实变化的文件。即使导入文件没变，也会重新检查解析目标和物理资源。例如，删除被导入的样式表可能使下次检查失败。缓存损坏时会重新计算。`check --issues` 直接读取已发布的记录。具名流水线和其他命令独立执行。
 
 - `check --force` 跳过内存、磁盘分析和治理裁决恢复。`cache: false` 关闭跨请求分析与裁决复用。两者都保留 Checker 自己的 `.tsbuildinfo` 等记录。
@@ -88,9 +90,13 @@ pnpm exec limina daemon stop
 
 连续执行两次 `pnpm exec limina check --profile`，中间不修改文件。第二份报告中的 `daemon.restored-blocks` 统计从内存借用的块数，`daemon.decoded-blocks` 统计未命中后重新解码的块数。内存命中仍要读取并核对物理缓存，`snapshot.verify-digest` 记录摘要校验耗时。`snapshot.reused-structure` 统计复用块内结构校验的次数。`snapshot.session-candidate` 表明本次请求在已校验的磁盘基线上打开了内存差量。
 
+用 `graph.locked-projects.pending` 查看输入校验后需要处理的项目数，用 `graph.locked-projects.prepared` 查看实际准备次数，用 `daemon.locked-projects.reused` 查看通过校验的常驻项目复用次数。报告合并生产者和构建后消费者的计数。即使待处理项目为零，`graph.locked-projects.elapsed` 仍包含输入校验和项目图组装的耗时。
+
 接着修改一处导入，再运行一次命令。对于 Graph 和 Source，可对比 `governance.<domain>.plan.visited` 与同组的 `collected`（本次采集事实的项目数）、`adopted`（采用后台事实的项目数）和 `reused`（事实签名匹配的项目数）。这些计数可能重叠。`dirty-projects` 统计重新执行规则的项目数，`governance.source.dirty-import-files` 统计实际检查导入的文件数，`governance.proof.hit` 记录结构覆盖检查的复用情况。
 
 `ipc-projects` 统计跨进程传输依赖事实的项目数。可查看 `daemon.ipc.<message>.bytes` 了解实际载荷大小，对应的 `roundtrip` 包含服务端工作耗时。可通过 `daemon.consumer.prepared` 和 `daemon.consumer.fallback` 区分 Svelte 消费者分析走了哪条路径。每次完整检查仍会运行选定的 Checker。
+
+Daemon 核对本轮构建回执和声明镜像后，可以复用物理输入与虚拟文件查询结果都匹配的 Svelte 消费者组件组。用 `daemon.svelte-consumer.reused` 查看复用次数。
 
 ### 连接 MCP 客户端
 

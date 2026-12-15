@@ -62,11 +62,11 @@ function writeProjectChain(
     writeFileSync(
       file('packages', name, 'package.json'),
       JSON.stringify({
-        name: '@impact/' + name,
+        name: `@impact/${name}`,
         private: true,
         type: 'module',
         exports: { '.': './src/index.ts' },
-        dependencies: next ? { ['@impact/' + next]: '*' } : {},
+        dependencies: next ? { [`@impact/${next}`]: '*' } : {},
       }),
     );
     symlinkSync(
@@ -90,7 +90,7 @@ function writeProjectChain(
     writeFileSync(
       file('packages', name, 'src', 'index.ts'),
       next
-        ? "export { value } from '@impact/" + next + "';\n"
+        ? `export { value } from '@impact/${next}';\n`
         : "export { value } from './local.js';\n",
     );
     if (!next) {
@@ -557,13 +557,13 @@ it.each([
       { chain: true },
     );
     const signal = new AbortController().signal;
-    const prepare = (force = false) =>
+    const prepare = (shouldForce = false) =>
       service.prepare(
         {
           canPublish: false,
           command: { flags: {}, name: 'check' },
           config: configBuffer,
-          force,
+          force: shouldForce,
           profile: false,
           purpose: 'complete',
           replan: false,
@@ -582,8 +582,8 @@ it.each([
     if (missed) vi.spyOn(session, 'recordChange').mockImplementation(() => {});
     writeFileSync(leaf, content);
     const configVersion = effectiveConfigVersion(receiveConfig(configBuffer));
-    const collect = async (force: boolean) => {
-      const { snapshotId, generation } = await prepare(force);
+    const collect = async (shouldForce: boolean) => {
+      const { snapshotId, generation } = await prepare(shouldForce);
       const signatures = new Map<string, string>();
       for (const domain of ['graph', 'source'] as const) {
         const plan = await service.planGovernance(
@@ -592,8 +592,8 @@ it.each([
         );
         expect(plan.metrics, domain).toMatchObject({
           visited: 3,
-          collected: force ? 3 : collected,
-          adopted: force ? 0 : 3 - collected,
+          collected: shouldForce ? 3 : collected,
+          adopted: shouldForce ? 0 : 3 - collected,
         });
         const page = service.readPlanInputs({ ...plan, offset: 0 });
         for (const facts of [...page.graphFacts, ...page.sourceFacts]) {

@@ -78,6 +78,8 @@ Compare `pid` and `requests` in `daemon status --json` across commands. The serv
 
 After editing a source file, compare `journal.version` and `prewarm.completed` across status queries. The first counter advances when the service observes a change. The second advances when it finishes background work. Check `prewarm.preemptions` for interruptions by foreground requests and `governance.adopted` for Graph and Source projects that actually used precomputed facts.
 
+When a file changes, the daemon starts with its owners and direct consumers. For Graph and Source, changes to the subscribed dependency facts or resolved targets can bring in more consumers. Stable facts stop further propagation. If a change cannot be attributed safely, Limina checks the full subscribed scope.
+
 The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check` and `proof check`. Each full check evaluates the configuration again, runs the selected Checkers and publishes a new result. Both daemon and standalone commands can reuse clean governance checks under `.limina/cache/governance-v1/` after validating their inputs. Changing a function body can leave reference and import checks reusable. Changing an import reopens the affected project and the files whose import facts changed. Limina rechecks import targets and physical resources even when the importer is unchanged. For example, deleting an imported stylesheet can cause the next check to fail. Damaged cache files trigger recomputation. `check --issues` reads published records directly. Named pipelines and other commands run independently.
 
 - `check --force` skips memory, disk analysis, and governance verdict restoration. `cache: false` disables cross-request analysis and verdict reuse. Neither clears Checker state such as `.tsbuildinfo`.
@@ -88,9 +90,13 @@ Use `--profile` to inspect configuration evaluation (`daemon.config`), service c
 
 Run `pnpm exec limina check --profile` twice without edits. In the second report, `daemon.restored-blocks` counts blocks borrowed from memory and `daemon.decoded-blocks` counts blocks decoded on a miss. A hit still reads and verifies the physical cache. See `snapshot.verify-digest` for digest verification time. `snapshot.reused-structure` counts local structural checks that Limina could reuse. `snapshot.session-candidate` indicates that a request opened an in-memory change against a checked disk baseline.
 
+The `graph.locked-projects.pending` count shows how many projects needed work after input validation. Check `graph.locked-projects.prepared` for actual preparation and `daemon.locked-projects.reused` for qualified projects served from memory. The report combines producer and post-build passes. A zero pending count still includes time spent validating inputs and assembling the graph in `graph.locked-projects.elapsed`.
+
 Then edit one import and run the command again. For Graph and Source, compare `governance.<domain>.plan.visited` with `collected` (projects whose facts were collected in this request), `adopted` (projects that used background facts) and `reused` (matching fact signatures). These counts can overlap. `dirty-projects` counts projects requiring rule evaluation and `governance.source.dirty-import-files` counts files whose imports were checked. `governance.proof.hit` reports structural coverage reuse.
 
 The `ipc-projects` counters count projects whose dependency facts crossed the process boundary. Check `daemon.ipc.<message>.bytes` for the actual payload size. The corresponding `roundtrip` includes service work. Look for `daemon.consumer.prepared` or `daemon.consumer.fallback` to distinguish the two Svelte consumer paths. The selected Checkers still run on every full check.
+
+After it validates the new build receipt and declaration mirrors, the daemon can reuse a Svelte consumer group whose physical inputs and virtual lookups still match. Track these hits with `daemon.svelte-consumer.reused`.
 
 ### Connect an MCP client
 

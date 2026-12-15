@@ -93,7 +93,7 @@ export class ResidentAnalysis {
   constructor(observe: (file: string) => void) {
     this.#observe = observe;
   }
-  #remove(key: string, keepPaths = false): void {
+  #remove(key: string, shouldKeepPaths = false): void {
     const entry = this.#entries.get(key);
     if (!entry) return;
     this.#entries.delete(key);
@@ -101,7 +101,7 @@ export class ResidentAnalysis {
     else if (entry.retention === 'projection')
       this.#projectionBytes -= entry.bytes;
     if (!entry.borrowers) this.#bytes -= entry.bytes;
-    if (keepPaths) return;
+    if (shouldKeepPaths) return;
     for (const file of entry.paths) {
       const records = this.#byPath.get(file)!;
       records.delete(key);
@@ -149,7 +149,7 @@ export class ResidentAnalysis {
     };
     const release = (hasSucceeded: boolean) => {
       if (request.closed) return;
-      let committed = false;
+      let isCommitted = false;
       const { schedules } = request;
       try {
         if (hasSucceeded && this.#current(request)) {
@@ -158,11 +158,11 @@ export class ResidentAnalysis {
               for (const publish of schedules.values()) publish();
             });
           }
-          committed = this.#current(request);
+          isCommitted = this.#current(request);
         }
       } finally {
         schedules?.clear();
-        if (work) this.#finish(work, committed);
+        if (work) this.#finish(work, isCommitted);
         request.closed = true;
         for (const [entry, key] of borrowed) {
           entry.borrowers--;
@@ -284,9 +284,9 @@ export class ResidentAnalysis {
     const request = scopes.getStore();
     if (!this.#current(request)) return;
     const existing = this.#entries.get(key)?.paths;
-    const unchanged = existing === files;
-    this.#remove(key, unchanged);
-    const paths = unchanged ? existing : new Set(files);
+    const isUnchanged = existing === files;
+    this.#remove(key, isUnchanged);
+    const paths = isUnchanged ? existing : new Set(files);
     const bytes = residentEntryBytes(key, estimate, paths.size);
     if (retention === 'projection') this.#projectionBytes += bytes;
     else if (retention === 'index') this.#indexBytes += bytes;
@@ -302,7 +302,7 @@ export class ResidentAnalysis {
     this.#entries.set(key, entry);
     request.work?.keys.set(key, entry.id);
     this.#bytes += bytes;
-    if (unchanged) return;
+    if (isUnchanged) return;
     for (const file of paths) {
       const records = this.#byPath.get(file) ?? new Set();
       records.add(key);
@@ -321,8 +321,8 @@ export class ResidentAnalysis {
     for (const key of keys) {
       const entry = this.#entries.get(key);
       if (entry?.schedule) {
-        for (const project of entry.schedule.projects.get(file) ?? [])
-          entry.schedule.pending.add(project);
+        const projects = entry.schedule.projects.get(file) ?? [];
+        for (const project of projects) entry.schedule.pending.add(project);
       } else if (entry?.retention === 'history') entry.invalidated = true;
       else this.#remove(key);
     }

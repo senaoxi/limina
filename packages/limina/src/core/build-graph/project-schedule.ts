@@ -24,7 +24,7 @@ interface Schedule {
   readonly inspection: Iterable<string>;
   readonly order: readonly string[];
   readonly dirty: ReadonlySet<string>;
-  commit: (
+  commit?: (
     results: ReadonlyMap<string, { facts: readonly CheckerDependencyFact[] }>,
     pending: ReadonlyMap<string, unknown>,
   ) => void;
@@ -40,11 +40,14 @@ function providerOrder(nodes: ReadonlyMap<string, ProjectNode>): string[] {
       users.push(path);
       dependents.set(provider, users);
     }
-    if (node.providers.size) remaining.set(path, node.providers.size);
+    if (node.providers.size > 0) remaining.set(path, node.providers.size);
     else order.push(path);
   }
-  for (let i = 0; i < order.length; i++) {
-    for (const user of dependents.get(order[i]) ?? []) {
+  let cursor = 0;
+  while (cursor < order.length) {
+    const users = dependents.get(order[cursor++]);
+    if (!users) continue;
+    for (const user of users) {
       const count = remaining.get(user)! - 1;
       if (count) remaining.set(user, count);
       else {
@@ -69,11 +72,12 @@ function updateSubscribers(
   const old = previous?.nodes.get(path)?.inputs;
   if (old && old.size === next.size && old.isSubsetOf(next)) return changed;
   const result = changed ?? new Map(previous?.consumers);
-  for (const file of old ?? []) {
+  const originals = old ?? [];
+  for (const file of originals) {
     if (next.has(file)) continue;
     const users = new Set(result.get(file));
     users.delete(path);
-    if (users.size) result.set(file, users);
+    if (users.size > 0) result.set(file, users);
     else result.delete(file);
   }
   for (const file of next) {
@@ -94,19 +98,23 @@ interface Workspace {
 export function projectSchedule(
   workspace: Workspace,
   configs: readonly string[],
-  consumer: boolean,
+  isConsumer: boolean,
 ): Schedule {
   const { projectDependencyCaches: caches, discovery, membership } = workspace;
   const cache = caches.analysisCache;
   const dirty = new Set<string>();
   if (!canProject(cache))
-    return { inspection: configs, order: configs, dirty, commit: () => {} };
+    return {
+      inspection: configs,
+      order: configs,
+      dirty,
+    };
   const resident = residentAnalysis()!;
   const key = analysisHash([
     'project-order',
     cache.identity,
     cache.configVersion,
-    consumer,
+    isConsumer,
     configs,
     caches.subscriptionPlan?.capabilities,
     caches.subscriptionPlan?.products,
@@ -119,7 +127,9 @@ export function projectSchedule(
   const candidates = new Set(notified);
   if (prior) {
     for (const file of cache.inputs.changedPaths) {
-      for (const path of prior.consumers.get(file) ?? []) {
+      const projects = prior.consumers.get(file);
+      if (!projects) continue;
+      for (const path of projects) {
         candidates.add(path);
         const before = prior.nodes.get(path)?.sources.get(file);
         const now = cache.inputs.observedContent(file);
@@ -137,15 +147,17 @@ export function projectSchedule(
   );
   const order = prior?.order ?? configs;
   return {
-    inspection: candidates.size ? new Set([...candidates, ...order]) : order,
+    inspection:
+      candidates.size > 0 ? new Set([...candidates, ...order]) : order,
     order,
     dirty,
     commit(results, pending) {
-      if (!pending.size && prior && !notified.size) return;
+      if (prior && pending.size === 0 && notified.size === 0) return;
       const nodes = new Map(prior?.nodes);
       let changed: Map<string, ReadonlySet<string>> | undefined;
-      let reorder = !prior;
-      for (const path of prior ? pending.keys() : configs) {
+      let shouldReorder = !prior;
+      const updated = prior ? pending.keys() : configs;
+      for (const path of updated) {
         const previous = prior?.nodes.get(path);
         const project = discovery.frozenProjectsByConfigPath.get(path)?.project;
         if (!project) return;
@@ -167,16 +179,16 @@ export function projectSchedule(
           providers.size !== previous.providers.size ||
           !providers.isSubsetOf(previous.providers)
         )
-          reorder = true;
+          shouldReorder = true;
         changed = updateSubscribers(prior, path, inputs, changed);
         nodes.set(path, { sources, providers, inputs });
       }
       const topology: Topology = {
         nodes,
         consumers: changed ?? prior?.consumers ?? new Map(),
-        order: reorder ? providerOrder(nodes) : order,
+        order: shouldReorder ? providerOrder(nodes) : order,
       };
-      if (reorder)
+      if (shouldReorder)
         profile?.metric(
           'graph.locked-projects.reordered',
           profile.currentScope,
