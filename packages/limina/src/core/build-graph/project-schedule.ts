@@ -6,6 +6,7 @@ import type { ProjectDependencyCaches } from '../project-dependencies/contracts'
 import { getWorkspaceSourceBoundarySnapshotIdentity } from '../project-dependencies/identity';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
+import { declarationDependencyTarget } from './checker-ownership-fact-qualification';
 import type { CheckerDependencyFact } from './checker-ownership-types';
 import type { FileOwnerLookup } from './file-owner-lookup';
 
@@ -29,17 +30,11 @@ interface Schedule {
   ) => void;
 }
 
-function indexProjects(nodes: ReadonlyMap<string, ProjectNode>): Topology {
-  const consumers = new Map<string, Set<string>>();
+function providerOrder(nodes: ReadonlyMap<string, ProjectNode>): string[] {
   const dependents = new Map<string, string[]>();
   const remaining = new Map<string, number>();
   const order: string[] = [];
   for (const [path, node] of nodes) {
-    for (const file of node.inputs) {
-      const set = consumers.get(file) ?? new Set<string>();
-      set.add(path);
-      consumers.set(file, set);
-    }
     for (const provider of node.providers) {
       const users = dependents.get(provider) ?? [];
       users.push(path);
@@ -60,7 +55,31 @@ function indexProjects(nodes: ReadonlyMap<string, ProjectNode>): Topology {
   }
   // Cycles must still reach the normal graph diagnostics.
   for (const path of remaining.keys()) order.push(path);
-  return { nodes, order, consumers };
+  return order;
+}
+
+// A file edit can leave the dependency relation and the set of watched
+// paths intact. Only replace the reverse buckets that actually changed.
+function updateSubscribers(
+  previous: Topology | undefined,
+  path: string,
+  next: ReadonlySet<string>,
+  changed: Map<string, ReadonlySet<string>> | undefined,
+) {
+  const old = previous?.nodes.get(path)?.inputs;
+  if (old && old.size === next.size && old.isSubsetOf(next)) return changed;
+  const result = changed ?? new Map(previous?.consumers);
+  for (const file of old ?? []) {
+    if (next.has(file)) continue;
+    const users = new Set(result.get(file));
+    users.delete(path);
+    if (users.size) result.set(file, users);
+    else result.delete(file);
+  }
+  for (const file of next) {
+    if (!old?.has(file)) result.set(file, new Set(result.get(file)).add(path));
+  }
+  return result;
 }
 
 interface Workspace {
@@ -123,13 +142,11 @@ export function projectSchedule(
     dirty,
     commit(results, pending) {
       if (!pending.size && prior && !notified.size) return;
-      const nodes = new Map<string, ProjectNode>();
-      for (const path of configs) {
+      const nodes = new Map(prior?.nodes);
+      let changed: Map<string, ReadonlySet<string>> | undefined;
+      let reorder = !prior;
+      for (const path of prior ? pending.keys() : configs) {
         const previous = prior?.nodes.get(path);
-        if (previous && !pending.has(path)) {
-          nodes.set(path, previous);
-          continue;
-        }
         const project = discovery.frozenProjectsByConfigPath.get(path)?.project;
         if (!project) return;
         const sources = new Map<string, string | undefined>();
@@ -140,15 +157,39 @@ export function projectSchedule(
           sources.set(file, cache.inputs.observedContent(file));
         }
         for (const fact of results.get(path)!.facts) {
-          const target = fact.physicalTargetPath;
-          if (!target) continue;
-          inputs.add(target);
-          for (const owner of membership.get(target) ?? [])
-            if (owner !== path && results.has(owner)) providers.add(owner);
+          if (fact.physicalTargetPath) inputs.add(fact.physicalTargetPath);
+          const target = declarationDependencyTarget(fact, membership);
+          if (target && target !== path && results.has(target))
+            providers.add(target);
         }
+        if (
+          !previous ||
+          providers.size !== previous.providers.size ||
+          !providers.isSubsetOf(previous.providers)
+        )
+          reorder = true;
+        changed = updateSubscribers(prior, path, inputs, changed);
         nodes.set(path, { sources, providers, inputs });
       }
-      const topology = indexProjects(nodes);
+      const topology: Topology = {
+        nodes,
+        consumers: changed ?? prior?.consumers ?? new Map(),
+        order: reorder ? providerOrder(nodes) : order,
+      };
+      if (reorder)
+        profile?.metric(
+          'graph.locked-projects.reordered',
+          profile.currentScope,
+          'calls',
+          1,
+        );
+      if (changed)
+        profile?.metric(
+          'graph.locked-projects.reindexed',
+          profile.currentScope,
+          'calls',
+          1,
+        );
       const bytes = nodes.size * 256 + topology.consumers.size * 96;
       resident.retainSchedule(key, topology, bytes, topology.consumers);
     },

@@ -61,15 +61,38 @@ export function affectedProjects(
     if (!consumers) return undefined;
     for (const project of consumers) affected.add(project);
   }
-  const pending = [...affected];
-  while (pending.length > 0) {
-    const dependents = index.dependents.get(pending.pop()!);
-    if (!dependents) continue;
-    for (const consumer of dependents) {
-      if (affected.has(consumer)) continue;
-      affected.add(consumer);
-      pending.push(consumer);
-    }
-  }
   return affected;
+}
+
+export function sameTargets(
+  prior: FactSignature | undefined,
+  current: FactSignature,
+): boolean {
+  return (
+    prior?.targets.length === current.targets.length &&
+    prior.targets.every((target, i) => target === current.targets[i])
+  );
+}
+
+// All rows in a batch come from the same qualified snapshot. A cycle or a
+// second incoming edge cannot make a row already collected here more current.
+export function affectedConsumers(
+  index: ImpactIndex,
+  batch: ReadonlySet<string>,
+  previous: ReadonlyMap<string, FactSignature>,
+  collected: ReadonlyMap<string, FactSignature>,
+): Set<string> {
+  const next = new Set<string>();
+  for (const project of batch) {
+    const prior = previous.get(project);
+    const current = collected.get(project);
+    if (!current) throw new Error('Incomplete governance fact collection.');
+    if (prior?.digest === current.digest && sameTargets(prior, current))
+      continue;
+    const consumers = index.dependents.get(project);
+    if (!consumers) continue;
+    for (const consumer of consumers)
+      if (!collected.has(consumer)) next.add(consumer);
+  }
+  return next;
 }

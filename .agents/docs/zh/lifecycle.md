@@ -155,7 +155,7 @@ CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立
 
 [计划生成器](../../../packages/limina/src/daemon/governance-planner.ts)要求当前快照包含完整图，且本次命令已订阅所请求的检查。`plan-governance` 将每份[计划](../../../packages/limina/src/governance/plan.ts)绑定到治理域、快照、代次、有效配置、变更版本和裁决文件的物理版本。Graph 和 Source 客户端发送自己读到的版本。若版本不一致，不能复用这些条目。计划区分全部复用、增量和完整执行。前台用 `read-plan-inputs` 按顺序分批读取待处理项目的输入。签名匹配的项目无需重传依赖事实。准备项目图有单独的传输载荷。
 
-[常驻证据](../../../packages/limina/src/daemon/governance-evidence.ts)记录项目签名、解析目标和物理输入观测。空闲预计算还可保留待处理项目已脱离请求的输入。先比较当前上下文与已观测输入的版本，包括本次尚未读取的路径，再重放未受影响的发现证据。[影响索引](../../../packages/limina/src/governance/impact.ts)从变更文件追踪到所属项目和实际消费者。域外声明可以使导入方的事实失效，语义追踪仍在 `scope.regions` 确定的[治理边界](./system-model.md#validated-region-的内部查询索引)停止。输入未知、历史有缺口或证据不足时，扩大到本次订阅的完整范围。即使只为一个项目采集事实，判断归属和查询声明仍须保留所有相关项目。
+[常驻证据](../../../packages/limina/src/daemon/governance-evidence.ts)记录项目签名、解析目标和物理输入观测。空闲预计算还可保留待处理项目已脱离请求的输入。先比较当前上下文与已观测输入的版本，包括本次尚未读取的路径，再重放未受影响的发现证据。[影响索引](../../../packages/limina/src/governance/impact.ts)从变更文件追踪到所属项目和实际消费者。图与源码治理只在本轮采集的依赖摘要或消费目标变化时向下一层传播。同一份合格快照内每个项目最多采集一次，处理完环路再采用其余空闲事实。域外声明可以使导入方的事实失效，语义追踪仍在 `scope.regions` 确定的[治理边界](./system-model.md#validated-region-的内部查询索引)停止。输入未知、历史有缺口或证据不足时，扩大到本次订阅的完整范围。即使只为一个项目采集事实，判断归属和查询声明仍须保留所有相关项目。
 
 [计算服务](../../../packages/limina/src/daemon/compute-service.ts)记录每次成功计算所用的键。分析准备、构建后消费者分析、图导出、发布、空闲治理，以及各治理域的规划和回执读取分别维护记录。同一用途的新计算完成后，替换上次的键集合。仅当其他正在进行或已完成的计算都不再需要某个条目时，才移除它。失败、被取代或已失效的计算不能清理较新计算所用的条目。条目移除后，最后一个借用者归还时才扣减用量。[生命周期测试](../../../packages/limina/src/__tests__/resident-analysis.spec.ts)覆盖共享键、并发计算和超过原有容量的暂存。这样既能在连续编辑时回收旧版本，也能避免因当前图过大而反复解码。
 
@@ -165,7 +165,7 @@ CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立
 
 只有未通过常驻校验且未取得本轮生产者交接的项目进入待处理队列。分别记录队列长度（`graph.locked-projects.pending`）和实际准备次数（`graph.locked-projects.prepared`）。队列为空时仍需签发本轮编译器和声明证据。分别统计进入 `locked-project-dependencies` 的采集项目、复用常驻事实的项目（`daemon.locked-projects.reused`）和接受本轮生产者交接的项目（`graph.locked-projects.handoff`）。`graph.locked-projects.elapsed` 统计包含项目校验与组装的耗时。外层 `locked-dependency-analysis` 还包含归属分析的工作区准备。每次请求仍需绑定当前源码证据、检查声明义务、解析补充候选，并自行管理归档页。同一项目的一次同步评估中，解析选项相同的补充查询可以共用解析器。下一次采集需要新的解析器。
 
-[项目调度器](../../../packages/limina/src/core/build-graph/project-schedule.ts)在选中的工作区内索引输入路径和提供方关系。文件事件将订阅项目加入队列，本轮观测还可发现遗漏的编辑。计算读取队列副本，只有发起计算的代次仍有效时才能替换索引。先处理待更新的提供方，再处理消费者，返回结果保持配置顺序。循环依赖仍由项目图校验报告。
+[项目调度器](../../../packages/limina/src/core/build-graph/project-schedule.ts)在选中的工作区内索引输入路径和提供方关系。文件事件将订阅项目加入队列，本轮观测还可发现遗漏的编辑。计算读取队列副本，只有发起计算的代次仍有效时才能替换索引。先处理待更新的提供方，再处理消费者，返回结果保持配置顺序。循环依赖仍由项目图校验报告。将提供方与监听路径分开比较。提供方改变时才重排，只更新有变化的文件订阅。若修改局限于实现，两者均可沿用。
 
 [独立副本](../../../packages/limina/src/core/analysis-cache/resident-data.ts)保留共享引用，并在单份副本内共用相同的字符串。[缓存块存储](../../../packages/limina/src/core/analysis-cache/resident-block.ts)根据对象、槽位和文本估算较大页的占用，估算值至少为解压后的编码大小。发布大型 Vue 块时，沿用编解码器对查询数据的共享方式。摘要相同的块跳过重复暂存。估算值用于缓存诊断，进程 RSS 需另行测量。[分页测试](../../../packages/limina/src/__tests__/analysis-cache-paged-reader.spec.ts)对比常驻页和独立物理解码结果。[生产者测试](../../../packages/limina/src/__tests__/producer-handoff-reuse.spec.ts)在编辑后恢复 mtime，对比部分复用与强制分析的结果。
 

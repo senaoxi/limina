@@ -1,25 +1,58 @@
 import { expect, it } from 'vitest';
-import { affectedProjects, indexConsumers } from '../governance/impact';
+import {
+  affectedConsumers,
+  affectedProjects,
+  type FactSignature,
+  indexConsumers,
+} from '../governance/impact';
 
-it('propagates only along consumed edges and widens an unknown input', () => {
-  const projects = ['a', 'b', 'c', 'd'].map((path) => ({
-    path,
-    files: [path],
-  }));
-  const rows = new Map([
-    ['a', { digest: '1', targets: ['b'] }],
-    ['b', { digest: '2', targets: ['c'] }],
-    ['c', { digest: '3', targets: ['a', 'external'] }],
-    ['d', { digest: '4', targets: [] }],
-  ]);
-  const index = indexConsumers(projects, rows);
-  expect(affectedProjects(index, ['external'])).toEqual(
-    new Set(['a', 'b', 'c']),
-  );
+const projects = ['a', 'b', 'c', 'd'].map((path) => ({
+  path,
+  files: [path],
+}));
+const rows = new Map([
+  ['a', { digest: '1', targets: ['b'] }],
+  ['b', { digest: '2', targets: ['c'] }],
+  ['c', { digest: '3', targets: ['a', 'external'] }],
+  ['d', { digest: '4', targets: [] }],
+]);
+const index = indexConsumers(projects, rows);
+
+it('qualifies owners and direct importers before traversing consumers', () => {
+  expect(affectedProjects(index, ['external'])).toEqual(new Set(['c']));
+  expect(affectedProjects(index, ['c'])).toEqual(new Set(['b', 'c']));
   expect(affectedProjects(index, ['d'])).toEqual(new Set(['d']));
-  expect(affectedProjects(index, ['missing'])).toBeUndefined();
-  rows.delete('a');
-  expect(affectedProjects(indexConsumers(projects, rows), ['b'])).toEqual(
+  expect(affectedProjects(index, ['c', 'missing'])).toBeUndefined();
+  const deleted = new Map(rows);
+  deleted.delete('a');
+  expect(affectedProjects(indexConsumers(projects, deleted), ['b'])).toEqual(
     new Set(['b']),
   );
+});
+
+it('stops at the first unchanged subscription, including a changed external declaration', () => {
+  const first = affectedProjects(index, ['external'])!;
+  const collected = new Map<string, FactSignature>([['c', rows.get('c')!]]);
+  expect(affectedConsumers(index, first, rows, collected)).toEqual(new Set());
+
+  collected.set('c', { digest: 'new', targets: ['a', 'external'] });
+  const second = affectedConsumers(index, first, rows, collected);
+  expect(second).toEqual(new Set(['b']));
+  collected.set('b', rows.get('b')!);
+  expect(affectedConsumers(index, second, rows, collected)).toEqual(new Set());
+});
+
+it('propagates resolution changes without re-entering cycles or using uncollected rows', () => {
+  const first = affectedProjects(index, ['c'])!;
+  const collected = new Map<string, FactSignature>([
+    ['b', { digest: '2', targets: ['d'] }],
+  ]);
+  expect(() => affectedConsumers(index, first, rows, collected)).toThrow(
+    'Incomplete governance fact collection',
+  );
+  collected.set('c', { digest: 'changed', targets: ['a', 'external'] });
+  const last = affectedConsumers(index, first, rows, collected);
+  expect(last).toEqual(new Set(['a']));
+  collected.set('a', { digest: 'changed', targets: ['b'] });
+  expect(affectedConsumers(index, last, rows, collected)).toEqual(new Set());
 });

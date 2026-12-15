@@ -123,6 +123,12 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
           await preflight.publishAnalysisCache();
         }
         return {
+          reordered: metrics.some(
+            (entry) => entry.key === 'graph.locked-projects.reordered',
+          ),
+          reindexed: metrics.some(
+            (entry) => entry.key === 'graph.locked-projects.reindexed',
+          ),
           scheduled,
           sequence,
           prepared,
@@ -186,6 +192,7 @@ describe.runIf(workflowMode() === 'active')(
             mtimeMs: initial.mtimeMs,
           });
           const changed = await run('publish');
+          expect(changed).toMatchObject({ reordered: true, reindexed: true });
           expect(changed.scheduled).toEqual([app]);
           expect(changed.prepared).toEqual([app]);
           expect(changed.reused).toEqual({ [library]: 1 });
@@ -205,6 +212,7 @@ describe.runIf(workflowMode() === 'active')(
           await writeFile(provider, 'export const value = 2;\n');
           await writeFile(file, withImport.replace('= value;', '= value + 1;'));
           const pair = await run('warm');
+          expect(pair).toMatchObject({ reordered: false, reindexed: false });
           expect(pair.sequence).toEqual([library, app]);
           expect(pair.plan.edges).toEqual(changed.plan.edges);
           for (const mode of ['disabled', 'force'] as const) {

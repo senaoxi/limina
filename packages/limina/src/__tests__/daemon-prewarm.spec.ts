@@ -15,6 +15,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
+import { effectiveConfigVersion } from '../config/analysis-version';
+import { receiveConfig } from '../config/transfer';
 import { DaemonComputeService } from '../daemon/compute-service';
 import { endpoint } from '../daemon/endpoint';
 import { WorkspaceSession } from '../daemon/session';
@@ -36,8 +38,100 @@ afterEach(() => {
   }
 });
 
+function writeProjectChain(
+  file: ReturnType<typeof createFixturePathResolver>,
+): void {
+  writeFileSync(
+    file('package.json'),
+    JSON.stringify({
+      name: 'impact-workspace',
+      private: true,
+      type: 'module',
+      workspaces: ['packages/*'],
+      packageManager: 'npm@11.6.1',
+    }),
+  );
+  mkdirSync(file('node_modules', '@impact'));
+  for (const [name, next] of [
+    ['a', 'b'],
+    ['b', 'c'],
+    ['c', undefined],
+  ] as const) {
+    mkdirSync(file('packages', name, 'src'), { recursive: true });
+    writeFileSync(
+      file('packages', name, 'package.json'),
+      JSON.stringify({
+        name: '@impact/' + name,
+        private: true,
+        type: 'module',
+        exports: { '.': './src/index.ts' },
+        dependencies: next ? { ['@impact/' + next]: '*' } : {},
+      }),
+    );
+    symlinkSync(
+      file('packages', name),
+      file('node_modules', '@impact', name),
+      'junction',
+    );
+    writeFileSync(
+      file('packages', name, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          types: [],
+          lib: ['es5'],
+          module: 'NodeNext',
+          strict: true,
+          noEmit: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    );
+    writeFileSync(
+      file('packages', name, 'src', 'index.ts'),
+      next
+        ? "export { value } from '@impact/" + next + "';\n"
+        : "export { value } from './local.js';\n",
+    );
+    if (!next) {
+      for (const fileName of ['local.ts', 'provider.ts'])
+        writeFileSync(
+          file('packages', name, 'src', fileName),
+          'export const value: number = 1;\n',
+        );
+    }
+  }
+}
+
+function writeSingleProject(
+  file: ReturnType<typeof createFixturePathResolver>,
+): void {
+  mkdirSync(file('src'));
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 1;\n');
+  writeFileSync(
+    file('package.json'),
+    JSON.stringify({
+      name: 'prewarm-unit',
+      private: true,
+      type: 'module',
+      packageManager: 'npm@11.6.1',
+    }),
+  );
+  writeFileSync(
+    file('tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        types: [],
+        lib: ['es5'],
+        module: 'NodeNext',
+        strict: true,
+      },
+      include: ['src/**/*.ts'],
+    }),
+  );
+}
+
 async function createServiceFixture(
-  options: { dependencies?: boolean; disabled?: boolean } = {},
+  options: { dependencies?: boolean; disabled?: boolean; chain?: boolean } = {},
 ) {
   const temporary = mkdtempSync(path.join(tmpdir(), 'limina-prewarm-unit-'));
   const root = realpathSync.native(temporary);
@@ -53,33 +147,12 @@ async function createServiceFixture(
     file('node_modules', 'typescript'),
     'junction',
   );
-  mkdirSync(file('src'));
-  writeFileSync(file('src', 'index.ts'), 'export const value: number = 1;\n');
-  writeFileSync(
-    file('package.json'),
-    JSON.stringify({
-      name: 'prewarm-unit',
-      private: true,
-      type: 'module',
-      packageManager: 'npm@11.6.1',
-    }),
-  );
   writeFileSync(
     file('package-lock.json'),
     '{"lockfileVersion":3,"packages":{"":{}}}',
   );
-  writeFileSync(
-    file('tsconfig.json'),
-    JSON.stringify({
-      compilerOptions: {
-        types: [],
-        lib: ['es5'],
-        module: 'NodeNext',
-        strict: true,
-      },
-      include: ['src/**/*.ts'],
-    }),
-  );
+  if (options.chain) writeProjectChain(file);
+  else writeSingleProject(file);
   if (options.dependencies) {
     mkdirSync(file('helpers'));
     writeFileSync(file('helpers', 'policy.cjs'), 'module.exports = false;\n');
@@ -457,3 +530,81 @@ it('refuses commitPublication retention after generation drift and commits clean
   ).toBe(false);
   service.releaseSnapshot(second.snapshotId);
 });
+
+it.each([
+  {
+    fileName: 'index.ts',
+    content: "export { value } from './local.js'; // new body\n",
+    collected: 2,
+  },
+  {
+    fileName: 'local.ts',
+    content: 'export const value: number = 2;\n',
+    collected: 1,
+  },
+  {
+    fileName: 'local.ts',
+    content: "export { value } from './provider.js';\n",
+    collected: 2,
+    missed: true,
+  },
+])(
+  'stops a prewarmed chain after collecting $collected projects for $fileName',
+  async ({ fileName, content, collected, missed }) => {
+    process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';
+    const { configBuffer, file, service, session } = await createServiceFixture(
+      { chain: true },
+    );
+    const signal = new AbortController().signal;
+    const prepare = (force = false) =>
+      service.prepare(
+        {
+          canPublish: false,
+          command: { flags: {}, name: 'check' },
+          config: configBuffer,
+          force,
+          profile: false,
+          purpose: 'complete',
+          replan: false,
+          subscriptionCapabilities: ['graph:check', 'source:check'],
+        },
+        signal,
+      );
+    const first = await prepare();
+    service.releaseSnapshot(first.snapshotId);
+    const leaf = file('packages', 'c', 'src', fileName);
+    session.recordChange(leaf);
+    await waitForIdle(service);
+    expect(service.status().prewarm.completed).toBeGreaterThan(0);
+    service.setActiveClients(1);
+    // A missed watch event must not hide a new resolution inside the provider.
+    if (missed) vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+    writeFileSync(leaf, content);
+    const configVersion = effectiveConfigVersion(receiveConfig(configBuffer));
+    const collect = async (force: boolean) => {
+      const { snapshotId, generation } = await prepare(force);
+      const signatures = new Map<string, string>();
+      for (const domain of ['graph', 'source'] as const) {
+        const plan = await service.planGovernance(
+          { domain, configVersion, snapshotId, generation },
+          signal,
+        );
+        expect(plan.metrics, domain).toMatchObject({
+          visited: 3,
+          collected: force ? 3 : collected,
+          adopted: force ? 0 : 3 - collected,
+        });
+        const page = service.readPlanInputs({ ...plan, offset: 0 });
+        for (const facts of [...page.graphFacts, ...page.sourceFacts]) {
+          if (!('digest' in facts) || !facts.digest)
+            throw new Error('Missing project facts');
+          signatures.set(domain + facts.projectPath, facts.digest);
+        }
+      }
+      service.releaseSnapshot(snapshotId);
+      expect(signatures.size).toBe(6);
+      return signatures;
+    };
+    expect(await collect(false)).toEqual(await collect(true));
+  },
+);
