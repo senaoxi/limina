@@ -92,10 +92,10 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
         observer.stop(true);
         const { work, metrics, projects } = observer.snapshot();
         const paths = new Map(projects.map(({ id, path }) => [id, path]));
-        const scheduled = work
+        const sequence = work
           .filter((entry) => entry.op === 'locked-project-dependencies')
-          .map((entry) => paths.get(entry.scope[1]!)!)
-          .sort(compareCodeUnits);
+          .map((entry) => paths.get(entry.scope[1]!)!);
+        const scheduled = sequence.toSorted(compareCodeUnits);
         const prepared = metrics
           .filter((entry) => entry.key === 'graph.locked-projects.prepared')
           .map((entry) => paths.get(entry.scope[1]!)!)
@@ -124,6 +124,7 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
         }
         return {
           scheduled,
+          sequence,
           prepared,
           reused,
           declaration,
@@ -200,12 +201,18 @@ describe.runIf(workflowMode() === 'active')(
           expect(repeated.prepared).toEqual([]);
           expect(repeated.reused).toEqual(warm.reused);
           expect(repeated.plan).toEqual(changed.plan);
+          const provider = fixture.path('packages/lib/src/index.ts');
+          await writeFile(provider, 'export const value = 2;\n');
+          await writeFile(file, withImport.replace('= value;', '= value + 1;'));
+          const pair = await run('warm');
+          expect(pair.sequence).toEqual([library, app]);
+          expect(pair.plan.edges).toEqual(changed.plan.edges);
           for (const mode of ['disabled', 'force'] as const) {
             const cold = await run(mode);
             expect(cold.scheduled, mode).toEqual([app, library]);
             expect(cold.prepared, mode).toEqual([app, library]);
             expect(cold.reused, mode).toEqual({});
-            expect(cold.plan, mode).toEqual(changed.plan);
+            expect(cold.plan, mode).toEqual(pair.plan);
           }
         } finally {
           await fixture.cleanup();
