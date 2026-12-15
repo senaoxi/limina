@@ -21,8 +21,9 @@ import {
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import {
   collectLockedProjectFacts,
+  type LockedProjectOptions,
   prepareLockedProject,
-  resumeLockedProjectFacts,
+  selectLockedProject,
 } from './checker-ownership-locked-facts';
 import { createActualMembershipIndex } from './checker-ownership-membership';
 import {
@@ -66,7 +67,7 @@ interface ProjectFacts extends OwnershipFacts {
   promotionInputs?: PromotionInput[];
 }
 
-function prepareProject(options: {
+function projectOptions(options: {
   base: FactCollectionOptions;
   caches: ReturnType<typeof createProjectDependencyCaches>;
   configPath: string;
@@ -75,7 +76,7 @@ function prepareProject(options: {
   const state = options.base.discovery.plan.typeConfigs.get(
     options.configPath,
   )!;
-  return prepareLockedProject({
+  return {
     caches: options.caches,
     discovery: options.base.discovery,
     config: options.base.config,
@@ -89,7 +90,7 @@ function prepareProject(options: {
     },
     verifiedHandoff: options.verifiedHandoff,
     workspaceSourceBoundary: options.base.workspaceSourceBoundary,
-  });
+  } satisfies LockedProjectOptions;
 }
 
 async function verifyLockedProjectHandoff(options: {
@@ -98,7 +99,13 @@ async function verifyLockedProjectHandoff(options: {
   configPath: string;
   handoff: ProducerHandoffContext;
   replay: EpochInputReplay;
-}): Promise<ProducerLockedProjectHandoff | undefined> {
+}): Promise<
+  | {
+      entry: ProducerLockedProjectHandoff;
+      context: ReturnType<typeof createAutoProjectSemanticContext>;
+    }
+  | undefined
+> {
   const entry = options.handoff.lockedProjects.get(options.configPath);
   if (entry === undefined) return undefined;
   const state = options.base.discovery.plan.typeConfigs.get(options.configPath);
@@ -141,11 +148,11 @@ async function verifyLockedProjectHandoff(options: {
     if (error instanceof AnalysisInputDriftError) return undefined;
     throw error;
   }
-  return entry;
+  return { entry, context };
 }
 
 function frozenProjectForCollection(
-  input: Parameters<typeof prepareProject>[0],
+  input: Parameters<typeof projectOptions>[0],
 ) {
   const configPath = input.configPath;
   if (input.base.discovery.preparationFailures?.has(configPath))
@@ -178,6 +185,8 @@ async function collectAllProjectFacts(
     handoff === undefined
       ? undefined
       : (caches.analysisCache?.configReads.replay() ?? new EpochInputReplay());
+  const pending = new Map<string, () => ProjectFacts>();
+  const ready = new Map<string, ProjectFacts>();
   for (const configPath of configs) {
     const verifiedHandoff =
       handoff === undefined
@@ -189,13 +198,65 @@ async function collectAllProjectFacts(
             handoff,
             replay: handoffReplay!,
           });
-    const collected = collectIndependentProjectFacts({
+    const state = options.discovery.plan.typeConfigs.get(configPath)!;
+    const work = { caches, state, membership: options.membership };
+    const input = {
       base: options,
       caches,
       configPath,
-      verifiedHandoff,
-    });
+      verifiedHandoff: verifiedHandoff?.entry,
+    };
+    try {
+      const current =
+        state.semanticAuthority.kind === 'locked' &&
+        state.semanticAuthorityUnavailable === undefined
+          ? selectLockedProject(projectOptions(input), verifiedHandoff)
+          : undefined;
+      if (current) {
+        ready.set(
+          configPath,
+          adoptIndependentCoreWork(
+            { ...work, collect: current },
+            verifiedHandoff ? 'handoff' : 'reused',
+          ),
+        );
+      } else {
+        pending.set(configPath, () =>
+          collectIndependentCoreWork({
+            ...work,
+            collect: () =>
+              collectLockedProjectFacts(
+                prepareLockedProject(projectOptions(input)),
+              ),
+          }),
+        );
+      }
+    } catch (error) {
+      pending.set(configPath, () =>
+        collectIndependentCoreWork({
+          ...work,
+          collect: () => {
+            throw error;
+          },
+        }),
+      );
+    }
+  }
+  const observer = currentProfile();
+  observer?.metric(
+    'graph.locked-projects.pending',
+    observer.currentScope,
+    'calls',
+    pending.size,
+  );
+  for (const [configPath, run] of pending) {
+    ready.set(configPath, run());
     if (workflowMode() === 'active') await setImmediate();
+  }
+  // A queue can change execution order. Keep diagnostics and generated edges
+  // in canonical configuration order regardless of the admission path.
+  for (const configPath of configs) {
+    const collected = ready.get(configPath)!;
     declarationContexts.push(...(collected.declarationContexts ?? []));
     failures.push(...(collected.failures ?? []));
     facts.push(...collected.facts);
@@ -245,50 +306,6 @@ function collectCanonicalOwnerProblems(
     );
   }
   return [...problems];
-}
-
-function collectIndependentProjectFacts(
-  input: Parameters<typeof prepareProject>[0],
-): ProjectFacts {
-  const { base, caches, configPath } = input;
-  const state = base.discovery.plan.typeConfigs.get(configPath)!;
-  const work = { caches, state, membership: base.membership };
-  if (
-    state.semanticAuthority.kind !== 'locked' ||
-    state.semanticAuthorityUnavailable !== undefined
-  ) {
-    return collectIndependentCoreWork({
-      ...work,
-      collect: () => collectLockedProjectFacts(prepareProject(input)),
-    });
-  }
-  let prepared: ReturnType<typeof prepareProject>;
-  let accepted;
-  try {
-    prepared = prepareProject(input);
-    accepted = input.verifiedHandoff ?? prepared.resident?.resume();
-  } catch (error) {
-    return collectIndependentCoreWork({
-      ...work,
-      collect: () => {
-        throw error;
-      },
-    });
-  }
-  if (accepted) {
-    const current = accepted;
-    return adoptIndependentCoreWork(
-      {
-        ...work,
-        collect: () => resumeLockedProjectFacts(prepared, current),
-      },
-      input.verifiedHandoff ? 'handoff' : 'reused',
-    );
-  }
-  return collectIndependentCoreWork({
-    ...work,
-    collect: () => collectLockedProjectFacts(prepared),
-  });
 }
 
 export async function collectCheckerDependencyFacts(options: {

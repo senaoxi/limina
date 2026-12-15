@@ -1,11 +1,14 @@
 import { analysisHash } from '#utils/analysis-hash';
 import { canProject } from '../analysis-cache/resident-projection';
+import { getAstroSourceProject } from '../astro-semantic/project';
 import type { ProjectDependencyRequest } from '../project-dependencies/contracts';
 import {
   getProjectSemanticCacheIdentity,
   getWorkspaceSourceBoundarySnapshotIdentity,
 } from '../project-dependencies/identity';
+import { withDeclarationLoading } from '../project-dependencies/provider';
 import { projectDependencyFactsKey } from '../project-dependencies/semantic-facts';
+import { createSvelteSourceProject } from '../svelte-semantic/project';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import type { LockedProjectOptions } from './checker-ownership-locked-facts';
 import { sourceProjectToolchain } from './framework-source-authority';
@@ -84,4 +87,55 @@ export function captureLockedState(
     sveltePackage: context.svelteSemanticProject?.packageIdentity,
     astroSeed: context.astroSemanticProject?.seed.id,
   };
+}
+
+// Rebind live authorities to the immutable root lists. Never retain adapters,
+// compiler options with a SourceFile, path lookups or a previous read receipt.
+export function bindLockedState(
+  options: LockedProjectOptions,
+  state: LockedProjectState,
+): ProjectDependencyRequest | undefined {
+  const { project, caches, importAnalysis, workspaceSourceBoundary } = options;
+  const { semanticAuthority } = options.state;
+  const request = withDeclarationLoading({
+    caches,
+    importAnalysis,
+    compilationObligationScope: 'generated-declaration-project-v1',
+    projectSemanticCacheIdentity: state.semanticKey,
+    residentOwner: 'locked-project',
+    runtimeFileNames: state.runtimeRoots,
+    context: {
+      generation: project.analysisGeneration,
+      compilerOptions: project.options,
+      analysisChecker: project.context.checkerPresets.join(':'),
+      fileNames: state.roots,
+      configPath: project.configPath,
+      sourceConfigPath: project.configPath,
+      resolverConfigPath: project.configPath,
+      packageRootByFileName: project.packageRootByFileName,
+      packageRootDir: project.packageRootDir,
+      extensions: project.context.extensions,
+      references: project.references,
+      semanticAuthority,
+      workspaceSourceBoundary,
+      vueSemanticIdentity: project.context.vueSemanticIdentity,
+      astroSemanticProject:
+        semanticAuthority.family === 'astro'
+          ? getAstroSourceProject(project, project.packageRootDir)
+          : undefined,
+      svelteSemanticProject:
+        semanticAuthority.family === 'svelte'
+          ? createSvelteSourceProject({
+              source: project,
+              packageRootDir: project.packageRootDir,
+            })
+          : undefined,
+    },
+  });
+  const { context } = request;
+  return context.vueSemanticIdentity?.id === state.vueId &&
+    context.astroSemanticProject?.seed.id === state.astroSeed &&
+    context.svelteSemanticProject?.packageIdentity === state.sveltePackage
+    ? request
+    : undefined;
 }

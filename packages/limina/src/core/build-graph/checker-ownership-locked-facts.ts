@@ -53,6 +53,7 @@ import {
   recordProducerLockedHandoff,
 } from './producer-handoff';
 import {
+  currentLockedProject,
   type LockedProjection,
   type ResidentLockedProject,
   residentLockedProject,
@@ -129,21 +130,10 @@ interface PreparedProject {
   resident?: ResidentLockedProject;
   handoffKey: () => string;
 }
-export function prepareLockedProject(
+function scopeRequest(
   options: LockedProjectOptions,
-): PreparedProject {
-  const observer = currentProfile();
-  observer?.metric(
-    'graph.locked-projects.prepared',
-    ['project', observer.project(options.project.configPath)],
-    'calls',
-    1,
-  );
-  const context = createAutoProjectSemanticContext({
-    authority: options.state.semanticAuthority,
-    project: options.project,
-    workspaceSourceBoundary: options.workspaceSourceBoundary,
-  });
+  context: ProjectDependencyRequest['context'],
+): ProjectDependencyRequest {
   const scoped = withDeclarationLoading({
     compilationObligationScope: 'generated-declaration-project-v1' as const,
     caches: options.caches,
@@ -161,6 +151,53 @@ export function prepareLockedProject(
         projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(scoped),
       }
     : scoped;
+  return request;
+}
+
+export function selectLockedProject(
+  options: LockedProjectOptions,
+  handoff?: {
+    entry: ProducerLockedProjectHandoff;
+    context: ProjectDependencyRequest['context'];
+  },
+): (() => LockedFacts) | undefined {
+  const bound = handoff
+    ? {
+        request: scopeRequest(options, handoff.context),
+        accepted: handoff.entry,
+        handoffKey: handoff.entry.key,
+      }
+    : currentLockedProject(options);
+  if (!bound) return undefined;
+  const { request, accepted, handoffKey } = bound;
+  return () =>
+    resumeLockedProjectFacts(
+      {
+        options,
+        request,
+        frameworkToolchain: sourceProjectToolchain(options.project),
+        handoffKey: () => handoffKey,
+      },
+      accepted,
+    );
+}
+
+export function prepareLockedProject(
+  options: LockedProjectOptions,
+): PreparedProject {
+  const observer = currentProfile();
+  observer?.metric(
+    'graph.locked-projects.prepared',
+    ['project', observer.project(options.project.configPath)],
+    'calls',
+    1,
+  );
+  const context = createAutoProjectSemanticContext({
+    authority: options.state.semanticAuthority,
+    project: options.project,
+    workspaceSourceBoundary: options.workspaceSourceBoundary,
+  });
+  const request = scopeRequest(options, context);
   const frameworkToolchain = sourceProjectToolchain(options.project);
   let identity: string | undefined;
   const handoffKey = () =>
@@ -170,10 +207,9 @@ export function prepareLockedProject(
       coverageVersion: options.caches.sourceConfigCoverage?.inputVersion,
       frameworkToolchain,
     }));
-  const resident =
-    !options.verifiedHandoff && canProject(options.caches.analysisCache)
-      ? residentLockedProject(options, request, handoffKey())
-      : undefined;
+  const resident = canProject(options.caches.analysisCache)
+    ? residentLockedProject(options, request, handoffKey())
+    : undefined;
   return {
     options,
     request: resident
@@ -243,7 +279,7 @@ export function collectLockedProjectFacts(
   return completeLockedProject(prepared, collection, reads);
 }
 
-export function resumeLockedProjectFacts(
+function resumeLockedProjectFacts(
   prepared: PreparedProject,
   accepted: ResumedProject | ProducerLockedProjectHandoff,
 ): LockedFacts {
