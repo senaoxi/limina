@@ -26,18 +26,18 @@ export interface LoadedRootKnipConfig {
   readonly raw: Readonly<Record<string, unknown>>;
 }
 
+// Top-level keys that must be folded into workspaces["."] in single-package configs.
+// Keep ignoreIssues, ignoreExportsUsedInFile, ignoreGlobalBinaries, and
+// includeEntryExports at top level because Knip's ConfigurationChief reads
+// root ignoreIssues only from top level and inherits the others automatically.
 const topLevelWorkspaceKeys = new Set([
   'entry',
   'ignore',
   'ignoreBinaries',
   'ignoreDependencies',
-  'ignoreExportsUsedInFile',
   'ignoreFiles',
-  'ignoreGlobalBinaries',
-  'ignoreIssues',
   'ignoreMembers',
   'ignoreUnresolved',
-  'includeEntryExports',
   'paths',
   'project',
 ]);
