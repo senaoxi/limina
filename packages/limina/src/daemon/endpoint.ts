@@ -27,6 +27,7 @@ import { type ExitReason, recordExit } from './exit';
 export const protocol = 9;
 export const handshakeTimeoutMs = 10_000;
 const isWindows = process.platform === 'win32';
+const ownerFileMode = 0o600;
 
 function digest(data: unknown): string {
   return createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -293,6 +294,8 @@ function readOwnerRecord(file: string) {
       constants.O_RDONLY |
         (constants.O_NOFOLLOW ?? 0) |
         (constants.O_NONBLOCK ?? 0),
+      // Keep the private mode explicit. Only publication sets O_CREAT.
+      ownerFileMode,
     );
   } catch (error) {
     // A link (including a dangling one) must not be mistaken for a missing owner.
@@ -410,7 +413,7 @@ export async function claimEndpoint(
     const candidate = `${location.file}.${token}`;
     writeFileSync(candidate, JSON.stringify({ pid: process.pid, token }), {
       flag: 'wx',
-      mode: 0o600,
+      mode: ownerFileMode,
     });
     try {
       if (current) {
