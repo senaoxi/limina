@@ -62,23 +62,11 @@ export async function executeAuthorizedBuild(
           return new Set(initial.projectedOutputPaths(target));
         },
         async (recordWrites, releaseAtLaunch) => {
-          const mutation = await admission.withAuthorizedTarget(
+          const launched = await admission.withManagedBuild(
             target,
-            'mutation',
-            async (permit) => {
-              await initial.beforeLayerRun([target], async () => {
-                await admission.assertPermit(permit, target, 'mutation');
-                recordWrites();
-              });
-              await initial.beforeTargetRun(target);
-            },
-          );
-          if (mutation.state === 'refused') return mutation.rejection;
-          const launched = await admission.withAuthorizedTarget(
-            target,
-            'launch',
-            async (permit) => {
-              await admission.assertPermit(permit, target, 'launch');
+            initial,
+            recordWrites,
+            async () => {
               isLaunchedProcess = true;
               recordWrites();
               if (options.watch === true) releaseAtLaunch();

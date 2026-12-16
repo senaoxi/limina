@@ -128,7 +128,7 @@ interface PreparedProject {
   request: ProjectDependencyRequest;
   frameworkToolchain?: string;
   resident?: ResidentLockedProject;
-  handoffKey: () => string;
+  handoffKey?: string;
 }
 function scopeRequest(
   options: LockedProjectOptions,
@@ -175,8 +175,9 @@ export function selectLockedProject(
       {
         options,
         request,
+        resident: 'resident' in accepted ? accepted.resident : undefined,
         frameworkToolchain: sourceProjectToolchain(options.project),
-        handoffKey: () => handoffKey,
+        handoffKey,
       },
       accepted,
     );
@@ -199,16 +200,18 @@ export function prepareLockedProject(
   });
   const request = scopeRequest(options, context);
   const frameworkToolchain = sourceProjectToolchain(options.project);
-  let identity: string | undefined;
-  const handoffKey = () =>
-    (identity ??= computeLockedHandoffKey({
-      context,
-      project: options.project,
-      coverageVersion: options.caches.sourceConfigCoverage?.inputVersion,
-      frameworkToolchain,
-    }));
+  const handoffKey =
+    context.semanticAuthority.family === 'typescript' ||
+    context.virtualFiles?.size
+      ? undefined
+      : computeLockedHandoffKey({
+          context,
+          project: options.project,
+          coverageVersion: options.caches.sourceConfigCoverage?.inputVersion,
+          frameworkToolchain,
+        });
   const resident = canProject(options.caches.analysisCache)
-    ? residentLockedProject(options, request, handoffKey())
+    ? residentLockedProject(options, request, handoffKey)
     : undefined;
   return {
     options,
@@ -237,11 +240,7 @@ function rememberHandoff(
 ): void {
   const { request, options } = prepared;
   const { context } = request;
-  if (
-    context.semanticAuthority.family === 'typescript' ||
-    context.virtualFiles?.size ||
-    collection.failures.length > 0
-  )
+  if (prepared.handoffKey === undefined || collection.failures.length > 0)
     return;
   const isVue = context.semanticAuthority.family === 'vue';
   const vueInputs = isVue
@@ -250,7 +249,7 @@ function rememberHandoff(
   if (isVue && !vueInputs) return;
   reads.compact();
   recordProducerLockedHandoff(options.caches, context.configPath, {
-    key: prepared.handoffKey(),
+    key: prepared.handoffKey,
     collection: freezeHandoffCollection(collection),
     reads,
     vueIdentity: context.vueSemanticIdentity,
@@ -317,7 +316,7 @@ function resumeLockedProjectFacts(
   return completeLockedProject(
     prepared,
     collection,
-    undefined,
+    prepared.resident ? reads : undefined,
     'projection' in accepted ? accepted.projection : undefined,
   );
 }

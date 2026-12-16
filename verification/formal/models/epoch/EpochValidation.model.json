@@ -85,9 +85,9 @@
   "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule. After IdentityCheck, a missed notification can leave the active epoch unchanged while an observed file has different bytes.",
   "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property. Use evidence/governance/replay.mjs for equal-size content replacement without a journal event. Run execution-input-replay.spec.ts to distinguish a shared compiler observation from a separate read of identical content.",
   "driftReview": {
-    "baseline": "a22e138d1f3954739cb3ec4c79429a5c227a4348",
-    "committedSourceHash": "d256390d9ce2810cc0ce56f5ebcf3857d4bde26ac39fb7e780f968d2effa8d93",
-    "sourceHash": "87080cfbb4a5d52999a1f10e0bda0ce0c9c17b4d6bed3a8dfdc3cfd3d1c1d9e1",
+    "baseline": "39ff72c884d48d06fdb200a766f5c0b385c62118",
+    "committedSourceHash": "d25c0fb88242ed4cf45f24c5132bdaa462d23bdd1f9716bd5c84dfe8da9460ee",
+    "sourceHash": "b2af5eeebf5ce2d388ba86a6731f009a1ac0a0ff8a5789d7581c462b22267894",
     "modelHash": "6697127a5f09bca63118ef334178480e36273002b17e6e1eb76dce19c1f5e2cb"
   }
 }

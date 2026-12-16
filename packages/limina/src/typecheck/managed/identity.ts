@@ -11,6 +11,7 @@ import path from 'pathe';
 import ts from 'typescript';
 import { isLeafSelfPackage } from '../../core/packages/leaf-package-resolution';
 import type { TypecheckTarget } from '../targets';
+import { checkerArguments } from './tsc-watch';
 import type { ConfigDependencyIdentity } from './types';
 import { ManagedCheckerEmitBoundaryError } from './types';
 
@@ -266,13 +267,15 @@ export function getCheckerImplementationFingerprint(options: {
   target: TypecheckTarget;
 }): string {
   const packageNames = implementationPackages(options);
+  const [entry] = checkerArguments(options.target);
   const root = options.target.dependencyRootDir ?? options.projectRootDir;
   return hashValue({
     commandIdentity: getCommandIdentity({ ...options, projectRootDir: root }),
     interpreterEntryIdentity:
+      entry !== undefined &&
       options.target.command === process.execPath &&
-      path.isAbsolute(options.target.args[0] ?? '')
-        ? captureConfigDependencyIdentity(options.target.args[0]!)
+      path.isAbsolute(entry)
+        ? captureConfigDependencyIdentity(entry)
         : undefined,
     packageIdentities: packageNames.map((packageName) =>
       getPackageIdentity({

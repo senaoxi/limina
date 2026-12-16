@@ -269,6 +269,11 @@ async function dispatchComputeMessage(options: {
         reply({ id: message.id, kind: 'validate-inputs-result', responses });
         break;
       }
+      case 'read-publication': {
+        const bytes = computeService.readPublication(message.request);
+        reply({ id: message.id, kind: 'publication-chunk', bytes });
+        break;
+      }
       case 'commit-publication': {
         const isRetained = computeService.commitPublication(message);
         reply({ id: message.id, kind: 'committed', retained: isRetained });

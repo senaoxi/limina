@@ -626,7 +626,7 @@ it('prewarms in the background after edits without writing workspace outputs, th
   }
 });
 
-function verdictWorkspace() {
+function verdictWorkspace(names = ['pkg-a', 'pkg-b']) {
   const temporary = mkdtempSync(path.join(tmpdir(), 'limina-verdict-'));
   const root = realpathSync.native(temporary);
   const file = createFixturePathResolver(root);
@@ -657,7 +657,7 @@ function verdictWorkspace() {
   );
   writeFileSync(file('limina.config.mjs'), 'export default () => ({});\n');
 
-  for (const name of ['pkg-a', 'pkg-b']) {
+  for (const name of names) {
     mkdirSync(file('packages', name, 'src'), { recursive: true });
     writeFileSync(
       file('packages', name, 'src', 'local.ts'),
@@ -697,6 +697,64 @@ function verdictWorkspace() {
 
   return { root, file };
 }
+
+it('keeps generated config reads local across a body edit and a new project reference', async () => {
+  const { root, file } = verdictWorkspace(['pkg-b', 'pkg-a', 'pkg-c']);
+  mkdirSync(file('node_modules', '@verdict'));
+  for (const [consumer, provider] of [
+    ['pkg-a', 'pkg-b'],
+    ['pkg-b', 'pkg-c'],
+  ] as const) {
+    const manifest = file('packages', consumer, 'package.json');
+    const current = JSON.parse(readFileSync(manifest, 'utf8'));
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        ...current,
+        dependencies: { [`@verdict/${provider}`]: '*' },
+      }),
+    );
+    symlinkSync(
+      file('packages', provider),
+      file('node_modules', '@verdict', provider),
+      'junction',
+    );
+  }
+  writeFileSync(
+    file('packages', 'pkg-a', 'src', 'index.ts'),
+    "export { value_pkg_b } from '@verdict/pkg-b';\n",
+  );
+  const provider = file('packages', 'pkg-b', 'src', 'index.ts');
+  const check = async (step: string, expected: number) => {
+    const output = file('.limina', 'profiles', step);
+    const result = await runLimina({
+      cwd: root,
+      args: ['check', '--profile-output', output],
+      env: { ...environment, LIMINA_DAEMON_PREWARM: 'false' },
+      fixtureName: 'daemon-governance',
+    });
+    expect(result.code, result.stderr + result.stdout).toBe(0);
+    const profile = await readAnalysisProfile(output);
+    for (const domain of ['graph', 'source']) {
+      expect(
+        profileMetric(profile, `governance.${domain}.plan.visited`),
+        step,
+      ).toBe(3);
+      expect(
+        profileMetric(profile, `governance.${domain}.plan.collected`),
+        step,
+      ).toBe(expected);
+    }
+  };
+  await check('initial', 3);
+  writeFileSync(provider, 'export const value_pkg_b: number = 2;\n');
+  await check('body', 1);
+  writeFileSync(
+    provider,
+    "export { value_pkg_c as value_pkg_b } from '@verdict/pkg-c';\n",
+  );
+  await check('reference', 2);
+});
 
 it('discards the old analysis after the Checker changes a managed declaration and still diagnoses its consumers', async () => {
   const { root, file } = verdictWorkspace();

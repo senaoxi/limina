@@ -18,6 +18,8 @@ import type {
   VerifyExecutionResponse,
 } from './compute-snapshot';
 
+import type { PublicationRead } from './publication-blocks';
+
 export const maxFrameBytes: number = 128 * 1024 * 1024;
 
 export interface PrepareRequest {
@@ -88,6 +90,8 @@ export type Message =
       id: string;
       responses: readonly ValidateInputsResponse[];
     }
+  | { kind: 'read-publication'; id: string; request: PublicationRead }
+  | { kind: 'publication-chunk'; id: string; bytes: readonly Uint8Array[] }
   | {
       kind: 'commit-publication';
       id: string;

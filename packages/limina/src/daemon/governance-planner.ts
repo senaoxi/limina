@@ -212,17 +212,28 @@ export class GovernancePlanner {
         ? context.projects.map((project) => ({
             path: project.configPath,
             files: project.fileNames,
+            project,
           }))
         : context.entries.map((entry) => ({
             path: entry.project.configPath,
             files: entry.fileNames,
+            project: entry.project,
           }));
+    const factContext =
+      context.domain === 'graph'
+        ? {
+            fileOwnerLookup: createFileOwnerLookup(context.projects),
+            managedOutputLookup: context.managedOutputLookup,
+            projectCheckerNamesByPath: context.projectCheckerNamesByPath,
+          }
+        : undefined;
     const evidence = new GovernanceEvidence(
       this.#session,
       snapshot,
       domain,
       boundary,
       isBackground,
+      factContext,
     );
     await evidence.select(known);
     signal.throwIfAborted();
@@ -234,15 +245,10 @@ export class GovernancePlanner {
         providers,
         rootDir: config.rootDir,
         workspaceLookup,
+        projectInputs: (path: string) => evidence.projectInputs(path),
       };
       if (context.domain === 'graph') {
-        const { managedOutputLookup, projectCheckerNamesByPath, projects } =
-          context;
-        const factContext = {
-          fileOwnerLookup: createFileOwnerLookup(projects),
-          managedOutputLookup,
-          projectCheckerNamesByPath,
-        };
+        const { managedOutputLookup, projects } = context;
         await evidence.collect((targetPaths) =>
           visitGraphProjectDependencies(
             { ...common, managedOutputLookup, projects, targetPaths },
@@ -250,7 +256,7 @@ export class GovernancePlanner {
               signal.throwIfAborted();
               const projectPath = project.configPath;
               const digest = graphFactDigest(
-                factContext,
+                factContext!,
                 projectPath,
                 declaration,
                 runtime,

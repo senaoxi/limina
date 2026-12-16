@@ -153,6 +153,7 @@ export async function runCheckerSpawnMeasured(
   spec: CheckerHostSpawnSpec,
   options: {
     onDegraded?: CheckerHostDegradationListener;
+    onWatchReady?: () => void;
     prepared?: PreparedCheckerHost;
     signal?: AbortSignal;
   } = {},
@@ -177,6 +178,11 @@ export async function runCheckerSpawnMeasured(
       signal: budget?.signal ?? signal,
       onChild: budget?.onChild,
     };
+    if (options.onWatchReady)
+      return await spawnAndMeasure(spec, {
+        ...launch,
+        onWatchReady: options.onWatchReady,
+      });
     if (entry !== undefined)
       return await runSupervisor({
         ...options,

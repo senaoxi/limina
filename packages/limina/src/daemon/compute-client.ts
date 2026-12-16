@@ -34,6 +34,7 @@ import {
   type PrepareRequest,
   send,
 } from './protocol';
+import { publicationReader } from './publication-blocks';
 
 export class DaemonComputeExecutionError extends Error {
   override readonly name = 'DaemonComputeExecutionError';
@@ -377,6 +378,19 @@ export class DaemonComputeClient {
     const index = requests.length;
     requests.push(request);
     return (await responses.promise)[index]!;
+  }
+
+  publicationReader(
+    snapshotId: string,
+    batches: readonly (readonly string[])[],
+  ): ReturnType<typeof publicationReader> {
+    return publicationReader(snapshotId, batches, async (request) => {
+      const reply = await this.#request(
+        { id: randomUUID(), kind: 'read-publication', request },
+        'publication-chunk',
+      );
+      return reply.bytes;
+    });
   }
 
   async commitPublication(options: {

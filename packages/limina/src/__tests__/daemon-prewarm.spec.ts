@@ -3,6 +3,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -20,6 +22,11 @@ import { effectiveConfigVersion } from '../config/analysis-version';
 import { receiveConfig } from '../config/transfer';
 import { DaemonComputeService } from '../daemon/compute-service';
 import { endpoint } from '../daemon/endpoint';
+import {
+  publicationChunk,
+  publicationForTransfer,
+  publicationReader,
+} from '../daemon/publication-blocks';
 import { WorkspaceSession } from '../daemon/session';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { publishDetachedAnalysisCache } from '../preflight/analysis-cache-store';
@@ -534,24 +541,51 @@ it('refuses commitPublication retention after generation drift and commits clean
 
 it.each([
   {
-    fileName: 'index.ts',
+    input: 'c/src/index.ts',
     content: "export { value } from './local.js'; // new body\n",
-    collected: 2,
+    collected: 1,
   },
   {
-    fileName: 'local.ts',
+    input: 'c/src/local.ts',
     content: 'export const value: number = 2;\n',
     collected: 1,
   },
   {
-    fileName: 'local.ts',
+    input: 'c/src/local.ts',
     content: "export { value } from './provider.js';\n",
+    collected: 1,
+    missed: true,
+  },
+  {
+    input: 'c/src/added.ts',
+    content: 'export const added = 1;\n',
+    collected: 1,
+    missed: true,
+  },
+  {
+    input: 'b/src/index.ts',
+    content: 'export const value: number = 1;\n',
     collected: 2,
     missed: true,
   },
+  {
+    input: 'c/tsconfig.json',
+    content: JSON.stringify({
+      compilerOptions: {
+        types: [],
+        lib: ['es5'],
+        module: 'NodeNext',
+        strict: true,
+        noEmit: true,
+        noUnusedLocals: true,
+      },
+      include: ['src/**/*.ts'],
+    }),
+    collected: 1,
+  },
 ])(
-  'stops a prewarmed chain after collecting $collected projects for $fileName',
-  async ({ fileName, content, collected, missed }) => {
+  'stops a prewarmed chain at $collected of 3 projects after editing $input',
+  async ({ input, content, collected, missed }) => {
     process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';
     const { configBuffer, file, service, session } = await createServiceFixture(
       { chain: true },
@@ -573,7 +607,7 @@ it.each([
       );
     const first = await prepare();
     service.releaseSnapshot(first.snapshotId);
-    const leaf = file('packages', 'c', 'src', fileName);
+    const leaf = file('packages', input);
     session.recordChange(leaf);
     await waitForIdle(service);
     expect(service.status().prewarm.completed).toBeGreaterThan(0);
@@ -804,4 +838,91 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
   await expect(service.validateInputs(selected)).resolves.toMatchObject([
     { ok: false },
   ]);
+});
+
+it('pages large publications under the current lease and rejects truncated or corrupt bytes', async () => {
+  process.env.LIMINA_DAEMON_PREWARM = 'false';
+  const { configBuffer, file, root, service } = await createServiceFixture();
+  const namespace = createLiminaArtifactNamespace({
+    generation: 1,
+    rootDir: root,
+  });
+  const prepare = () =>
+    service.prepare(
+      {
+        canPublish: true,
+        command: { flags: {}, name: 'check' },
+        config: configBuffer,
+        force: false,
+        profile: false,
+        purpose: 'complete',
+        subscriptionCapabilities: ['graph:check'],
+      },
+      new AbortController().signal,
+    );
+  const initial = await prepare();
+  const previous = await publishDetachedAnalysisCache({
+    assertCurrent: () => {},
+    namespace,
+    publication: initial.cachePublication!,
+  });
+  expect(previous.published).toBe(true);
+  service.releaseSnapshot(initial.snapshotId);
+  const cache = file('.limina', 'cache', 'analysis-v2');
+  const index = path.join(cache, readdirSync(cache)[0]!, 'index.liminainfo');
+  const original = readFileSync(index);
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 11;\n');
+  const { cachePublication, snapshotId } = await prepare();
+  if (cachePublication?.kind !== 'write')
+    throw new Error('Expected new blocks');
+  const extra = Buffer.alloc(5 * 1024 * 1024, 12);
+  const staged = {
+    ...cachePublication,
+    blocks: new Map(cachePublication.blocks).set('large', extra),
+  };
+  const publication = publicationForTransfer(staged)!;
+  if (publication.kind !== 'write' || !publication.deferred)
+    throw new Error('Expected deferred blocks');
+  expect(publication.blocks.size).toBe(0);
+  const loadLarge = publicationReader(
+    snapshotId,
+    [['large']],
+    async (request) => publicationChunk(staged, request),
+  );
+  const data = await loadLarge('large', extra.length);
+  expect(extra.equals(data)).toBe(true);
+  const truncated = publicationReader(
+    snapshotId,
+    [['large']],
+    async (request) =>
+      publicationChunk(staged, request).map((chunk) => chunk.subarray(1)),
+  );
+  await expect(truncated('large', extra.length)).rejects.toThrow('length');
+  const load = publicationReader(
+    snapshotId,
+    publication.deferred,
+    async (request) => service.readPublication(request),
+  );
+  const publish = (readBlock: typeof load) =>
+    publishDetachedAnalysisCache({
+      assertCurrent: () => {},
+      namespace,
+      publication,
+      readBlock,
+    });
+  await expect(
+    publish(async (digest, size) => {
+      const block = Buffer.from(await load(digest, size));
+      block[0] = block[0]! ^ 1;
+      return block;
+    }),
+  ).rejects.toThrow('Invalid prepared analysis block');
+  expect(readFileSync(index).equals(original)).toBe(true);
+  expect((await publish(load)).published).toBe(true);
+  expect(readFileSync(index).equals(original)).toBe(false);
+  service.releaseSnapshot(snapshotId);
+  const digest = cachePublication.blocks.keys().next().value!;
+  expect(() =>
+    service.readPublication({ snapshotId, digests: [digest], offset: 0 }),
+  ).toThrow('Unavailable');
 });

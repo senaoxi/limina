@@ -9,11 +9,8 @@ import {
 } from '../core/analysis-cache/epoch-inputs';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { getDependencyCheckerTarget } from '../core/project-dependencies/evidence';
-import {
-  computeGraphTopologyDigest,
-  computeWorkspaceDigest,
-  hashGovernanceInput,
-} from '../governance/digests';
+import { hashGovernanceInput } from '../governance/digests';
+import type { GraphFactContext } from '../governance/graph-inputs';
 import {
   affectedConsumers,
   affectedProjects,
@@ -29,6 +26,10 @@ import type {
   SerializedGraphProjectFacts,
   SerializedSourceProjectFacts,
 } from './compute-snapshot';
+import {
+  GovernanceContext,
+  type GovernanceProject,
+} from './governance-context';
 import type { WorkspaceSession } from './session';
 
 export type ProjectFacts =
@@ -38,6 +39,9 @@ export type ProjectFacts =
 interface Candidate {
   readonly version: number;
   readonly context: string;
+  readonly projects: ReadonlyMap<string, string>;
+  readonly projectReads: ReadonlyMap<string, readonly DiscoveryRecord[]>;
+  readonly bindings: ReadonlyMap<string, string>;
   readonly records: ReadonlyMap<string, AnalysisInput>;
   readonly reads: readonly DiscoveryRecord[];
   readonly signatures: ReadonlyMap<string, FactSignature>;
@@ -45,32 +49,32 @@ interface Candidate {
   readonly prewarmed?: ReadonlyMap<string, Uint8Array>;
 }
 
-const contexts = new WeakMap<ComputedSnapshot, string>();
-
-function contextFor(snapshot: ComputedSnapshot): string {
-  let context = contexts.get(snapshot);
-  if (context === undefined) {
-    const { graph } = snapshot;
-    context = hashGovernanceInput([
-      computeWorkspaceDigest(snapshot),
-      computeGraphTopologyDigest(graph),
-      graph.dependencyEdges,
-      graph.sourceConfigCoverage,
-      snapshot.capabilities,
-    ]);
-    contexts.set(snapshot, context);
-  }
-  return context;
-}
-
-function signature(facts: ProjectFacts): FactSignature {
+function signature(
+  facts: ProjectFacts,
+  context: GovernanceContext | undefined,
+): FactSignature {
   const targets = new Set<string>();
+  const outgoing: unknown[] = [];
+  const resources = new Set<string>();
+  const local = (file: string) =>
+    context?.implementations.has(file) &&
+    context.members.get(file)?.size === 1 &&
+    context.members.get(file)?.has(facts.projectPath);
   if ('imports' in facts) {
     for (const input of facts.imports) {
       if (input.resolvedFilePath) targets.add(input.resolvedFilePath);
-      const resources = input.resources ?? [];
-      for (const { physical } of resources)
-        if (physical.kind === 'file') targets.add(physical.filePath);
+      const physicalInputs = input.resources ?? [];
+      if (
+        !input.resolvedFilePath ||
+        !local(input.resolvedFilePath) ||
+        physicalInputs.length > 0
+      )
+        outgoing.push(input);
+      for (const { physical } of physicalInputs) {
+        if (physical.kind !== 'file') continue;
+        targets.add(physical.filePath);
+        resources.add(physical.filePath);
+      }
     }
   } else {
     for (const collection of [facts.declaration, facts.runtime]) {
@@ -78,15 +82,39 @@ function signature(facts: ProjectFacts): FactSignature {
         targets.add(dependency.resolvedFilePath);
         const checker = getDependencyCheckerTarget(dependency.evidence);
         if (checker) targets.add(checker.resolvedFileName);
+        if (
+          !local(dependency.resolvedFilePath) ||
+          (checker && !local(checker.resolvedFileName))
+        )
+          outgoing.push([
+            dependency.importRecord,
+            dependency.evidence.checker.kind,
+            dependency.resolvedFilePath,
+            checker?.resolvedFileName,
+            dependency.referenceRequirement !== null,
+          ]);
       }
     }
     for (const observation of facts.runtime.observations) {
       if (!('importRecord' in observation)) continue;
       const checker = getDependencyCheckerTarget(observation.evidence);
+      outgoing.push([
+        observation.importRecord,
+        observation.kind,
+        observation.evidence.checker.kind,
+        checker?.resolvedFileName,
+      ]);
       if (checker) targets.add(checker.resolvedFileName);
     }
   }
-  return { digest: facts.digest!, targets: [...targets] };
+  return {
+    digest: facts.digest!,
+    targets: [...targets],
+    resources: resources.size > 0 ? [...resources] : undefined,
+    outgoing: context?.implementations.size
+      ? hashGovernanceInput(outgoing)
+      : undefined,
+  };
 }
 
 // A fact signature is neither a successful verdict nor an execution receipt.
@@ -95,6 +123,8 @@ function signature(facts: ProjectFacts): FactSignature {
 function changedInputs(
   cache: NativeAnalysisCache,
   candidate: Candidate,
+  context: GovernanceContext,
+  affected: Set<string>,
 ): Set<string> | undefined {
   const changed = new Set<string>();
   const { inputs } = cache;
@@ -103,6 +133,12 @@ function changedInputs(
       inputs.records[id]?.version ??
       inputs.observe(record.path, record.kind).expectedVersion;
     if (record.version === version) continue;
+    if (record.kind === 'config-mtime') {
+      const subscribers = context.configs.get(record.path);
+      if (!subscribers) return undefined;
+      for (const project of subscribers) affected.add(project);
+      continue;
+    }
     // A changed binding, membership or failed lookup may redirect a request
     // that has no positive edge to this path in the previous generation.
     if (record.kind !== 'content' && record.kind !== 'bytes') return undefined;
@@ -117,7 +153,9 @@ export class GovernanceEvidence {
   readonly #key: string;
   readonly #projects: readonly ProjectBoundary[];
   readonly #version: number;
-  readonly #context: string;
+  readonly #context?: GovernanceContext;
+  readonly #shared: EpochInputs;
+  readonly #projectReads = new Map<string, EpochInputs>();
   readonly #isBackground: boolean;
   readonly #signatures = new Map<string, FactSignature>();
   readonly #prewarmed = new Map<string, Uint8Array>();
@@ -133,8 +171,9 @@ export class GovernanceEvidence {
     session: WorkspaceSession,
     snapshot: ComputedSnapshot,
     domain: 'graph' | 'source',
-    projects: readonly ProjectBoundary[],
+    projects: readonly GovernanceProject[],
     isBackground: boolean,
+    factContext?: GraphFactContext,
   ) {
     this.#session = session;
     this.#projects = projects;
@@ -142,6 +181,7 @@ export class GovernanceEvidence {
     this.#isBackground = isBackground;
     const { config, preflight } = snapshot;
     const cache = preflight.getAnalysisCache()?.cache;
+    this.#shared = new EpochInputs(cache?.inputs);
     this.reads = new EpochInputs(cache?.inputs);
     if (
       cache &&
@@ -160,9 +200,8 @@ export class GovernanceEvidence {
       cache?.identity,
       cache?.configVersion,
     ]);
-    this.#context = this.#cache
-      ? hashGovernanceInput([contextFor(snapshot), projects])
-      : '';
+    if (this.#cache)
+      this.#context = new GovernanceContext(snapshot, projects, factContext);
   }
 
   async #qualify(
@@ -171,42 +210,56 @@ export class GovernanceEvidence {
   ): Promise<Set<string> | undefined> {
     const changes = this.#session.changes.since(candidate.version);
     if (changes.overflow) return undefined;
-    const changed = changedInputs(cache, candidate);
+    const context = this.#context!;
+    const affected = new Set<string>();
+    const changed = changedInputs(cache, candidate, context, affected);
     if (!changed) return undefined;
-    // A hint only changes the order of qualification. Equal content after
-    // duplicate events or a save-and-revert needs no dependency collection.
     const ordered = changes.files.filter((path) => changed.has(path));
-    const affected = affectedProjects(candidate.index, [
-      ...ordered,
-      ...changed,
-    ]);
-    if (!affected) return undefined;
-    const prior = new EpochInputs(cache.inputs);
-    const reads =
-      changed.size > 0
-        ? candidate.reads.filter((read) => !changed.has(read.path))
-        : candidate.reads;
-    if (
-      !(await prior.validate(
-        reads,
-        new EpochInputReplay({ physicalInputs: cache.inputs }),
-      ))
-    )
-      return undefined;
-    this.reads.append(prior);
+    const touched = affectedProjects(candidate.index, [...ordered, ...changed]);
+    if (!touched) return undefined;
+    for (const path of touched) affected.add(path);
+    const replay = new EpochInputReplay({ physicalInputs: cache.inputs });
+    const shared = new EpochInputs(cache.inputs);
+    if (!(await shared.validate(candidate.reads, replay))) return undefined;
+    this.#shared.append(shared);
+    for (const [path, digest] of context.projects)
+      if (candidate.projects.get(path) !== digest) affected.add(path);
+    const hasChangedBoundary = affected.size > 0;
+    for (const [path, row] of candidate.signatures) {
+      if (affected.has(path)) continue;
+      if (
+        hasChangedBoundary &&
+        context.bindings(path, row.targets) !== candidate.bindings.get(path)
+      ) {
+        affected.add(path);
+        continue;
+      }
+      const prior = new EpochInputs(cache.inputs);
+      if (!(await prior.validate(candidate.projectReads.get(path)!, replay))) {
+        affected.add(path);
+        continue;
+      }
+      this.#projectReads.set(path, prior);
+    }
     this.#alreadyRetained =
       candidate.version === this.#version &&
       !this.#isBackground &&
       !candidate.prewarmed &&
-      changed.size === 0;
+      affected.size === 0;
     return affected;
+  }
+
+  projectInputs(path: string): EpochInputs {
+    const reads = new EpochInputs(this.#cache?.inputs);
+    this.#projectReads.set(path, reads);
+    return reads;
   }
 
   async select(known: ReadonlyMap<string, string>): Promise<void> {
     const cache = this.#cache;
     const candidate = cache && this.#session.cache.borrow<Candidate>(this.#key);
     const affected =
-      cache && candidate?.context === this.#context
+      cache && candidate && candidate.context === this.#context?.shared
         ? await this.#qualify(cache, candidate)
         : undefined;
     if (!candidate || !affected) {
@@ -230,7 +283,7 @@ export class GovernanceEvidence {
     let batch = this.targets;
     while (batch.size > 0) {
       const current = batch;
-      await this.reads.collect(() => visit(current));
+      await this.#shared.collect(() => visit(current));
       if (!candidate) break;
       batch = affectedConsumers(
         candidate.index,
@@ -245,6 +298,8 @@ export class GovernanceEvidence {
   // Do not deserialize or count a prewarmed row until all incoming changes
   // have stopped propagating. Only freshly collected facts break cycles.
   adopt(known: ReadonlyMap<string, string>): void {
+    this.reads.append(this.#shared);
+    for (const inputs of this.#projectReads.values()) this.reads.append(inputs);
     const candidate = this.#candidate;
     if (!candidate) return;
     for (const [path, row] of candidate.signatures) {
@@ -263,7 +318,7 @@ export class GovernanceEvidence {
 
   record(facts: ProjectFacts, known: ReadonlyMap<string, string>): void {
     const path = facts.projectPath;
-    const row = signature(facts);
+    const row = signature(facts, this.#context);
     this.#signatures.set(path, row);
     if (known.get(path) === row.digest) this.matches.set(path, row.digest);
     else {
@@ -282,10 +337,26 @@ export class GovernanceEvidence {
       this.#cache.hasIncompleteNativeCollection
     )
       return;
-    const reads = this.reads.snapshot({ physicalOnly: true });
+    const context = this.#context!;
+    const projectReads = new Map<string, readonly DiscoveryRecord[]>();
+    const bindings = new Map<string, string>();
+    const distinct = new Set<DiscoveryRecord>();
+    let bytes = 0;
+    for (const [path, row] of this.#signatures) {
+      const inputs = this.#projectReads.get(path)!;
+      const reads = inputs.snapshot({
+        physicalOnly: true,
+        sharePhysicalRecords: true,
+      });
+      if (!reads) return;
+      projectReads.set(path, reads);
+      bindings.set(path, context.bindings(path, row.targets));
+      for (const read of reads) distinct.add(read);
+      bytes += 384 + reads.length * 8;
+    }
+    const reads = this.#shared.snapshot({ physicalOnly: true });
     if (!reads) return;
     const records = new Map<string, AnalysisInput>();
-    let bytes = 0;
     for (const [id, { kind, path, version }] of Object.entries(
       this.#cache.inputs.records,
     )) {
@@ -301,7 +372,8 @@ export class GovernanceEvidence {
       bytes += payload.byteLength + 128;
     // Keep the detached descriptors directly. Serializing the entire set
     // solely to measure it would put a second copy on the request path.
-    for (const read of reads)
+    for (const read of reads) distinct.add(read);
+    for (const read of distinct)
       bytes +=
         256 +
         2 *
@@ -312,6 +384,9 @@ export class GovernanceEvidence {
     const previous = this.#candidate;
     const index =
       previous &&
+      context.projects
+        .entries()
+        .every(([path, digest]) => previous.projects.get(path) === digest) &&
       this.targets
         .values()
         .every((path) =>
@@ -321,12 +396,19 @@ export class GovernanceEvidence {
           ),
         )
         ? previous.index
-        : indexConsumers(this.#projects, this.#signatures);
+        : indexConsumers(
+            this.#projects,
+            this.#signatures,
+            context.implementations,
+          );
     for (const reverse of [index.consumers, index.dependents])
       for (const group of reverse.values()) bytes += 192 + group.size * 32;
     const candidate: Candidate = {
       index,
-      context: this.#context,
+      context: context.shared,
+      projects: context.projects,
+      bindings,
+      projectReads,
       records,
       reads,
       signatures: this.#signatures,

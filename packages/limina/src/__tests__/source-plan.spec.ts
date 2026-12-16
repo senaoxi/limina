@@ -1,6 +1,7 @@
-import { stat, utimes, writeFile } from 'node:fs/promises';
+import { rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { expect, it } from 'vitest';
 import { isRunSourceCheck } from '../commands/source';
+import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { collectSourceProjectFacts } from '../core/facts/source-projects';
 import { planCapabilitySubscriptions } from '../core/facts/subscription';
 import { projectSourceImports } from '../governance/source-imports';
@@ -126,6 +127,97 @@ it('collects one selected project while resolving imports into another owner', a
     );
     expect(collected.keys().toArray()).toEqual([one]);
     expect(collected.get(one)).toContain(fixture.path('packages/two/index.ts'));
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+it('records a shared importer’s CSS lookup in both project read sets', async () => {
+  const fixture = await sourceFixture(false);
+  try {
+    const { preflight } = fixture;
+    const css = fixture.path('packages/one/theme.css');
+    await writeFile(css, '');
+    const shared = fixture.path('packages/one/shared.d.ts');
+    await writeFile(shared, "import './theme.css';");
+    await writeFile(
+      fixture.path('packages/one/tsconfig.json'),
+      JSON.stringify({
+        files: [],
+        references: [
+          { path: './tsconfig.a.json' },
+          { path: './tsconfig.b.json' },
+        ],
+      }),
+    );
+    for (const name of ['a', 'b']) {
+      await writeFile(fixture.path(`packages/one/${name}.ts`), 'export {};');
+      await writeFile(
+        fixture.path(`packages/one/tsconfig.${name}.json`),
+        JSON.stringify({
+          compilerOptions: {
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            noLib: true,
+            types: [],
+          },
+          files: [`${name}.ts`, 'shared.d.ts'],
+          liminaOptions:
+            name === 'a'
+              ? {
+                  declarationContexts: [
+                    { file: './shared.d.ts', config: './tsconfig.a.json' },
+                  ],
+                }
+              : undefined,
+        }),
+      );
+    }
+    const { entries } = await prepareSourcePlan(preflight);
+    const reads = new Map<string, EpochInputs>();
+    await collectSourceProjectFacts(
+      {
+        providers: preflight.providers,
+        generatedGraph: await preflight.ensureGeneratedGraph(),
+        graphRoute: await preflight.ensureSourceGraphProjectExtensions(),
+        workspaceLookup: await preflight.ensureWorkspaceLookupIndex(),
+        pathIndex: await preflight.ensureWorkspacePathIndex(),
+        rootDir: fixture.root,
+        targetPaths: new Set(
+          entries
+            .filter((entry) => entry.fileNames.includes(shared))
+            .map((entry) => entry.project.configPath),
+        ),
+        projectInputs: (path) => {
+          const inputs = new EpochInputs();
+          reads.set(path, inputs);
+          return inputs;
+        },
+      },
+      entries,
+      (_, facts) => {
+        expect(facts.resources.size).toBe(1);
+      },
+    );
+    expect(reads.size).toBe(2);
+    const resources = reads
+      .values()
+      .map((inputs) =>
+        inputs
+          .snapshot({ physicalOnly: true })
+          ?.filter(
+            (item) =>
+              item.path === css && item.key.includes('runtime-resource'),
+          ),
+      )
+      .toArray();
+    expect(resources.map((rows) => rows?.length)).toEqual([1, 1]);
+    for (const inputs of reads.values()) await inputs.assertStable();
+    await rm(css);
+    for (const inputs of reads.values())
+      await expect(inputs.assertStable()).rejects.toMatchObject({
+        inputPath: css,
+      });
   } finally {
     await fixture.cleanup();
   }

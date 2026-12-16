@@ -103,6 +103,7 @@ export type DetachedCachePublicationPayload =
       readonly kind: 'write';
       readonly baseline: DetachedCacheBaseline;
       readonly blocks: ReadonlyMap<string, Uint8Array>;
+      readonly deferred?: readonly (readonly string[])[];
       readonly configPath: string;
       readonly configVersion: string | undefined;
       readonly identity: string;
@@ -829,6 +830,7 @@ export async function publishDetachedAnalysisCache(options: {
   assertCurrent: () => void | Promise<void>;
   namespace: LiminaArtifactNamespace;
   publication: DetachedCachePublicationPayload;
+  readBlock?: (digest: string, size: number) => Promise<Buffer>;
 }): Promise<{
   lastWriteFailed: boolean;
   published: boolean;
@@ -917,9 +919,10 @@ export async function publishDetachedAnalysisCache(options: {
       );
       return { lastWriteFailed: false, published: false };
     }
-    const written = blocks.writePreparedBlocks(
+    const written = await blocks.writePreparedBlocks(
       publication.index,
       publication.blocks,
+      publication.deferred ? options.readBlock : undefined,
     );
     writtenPaths = written.writtenPaths;
     try {

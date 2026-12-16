@@ -79,9 +79,25 @@ export function hashGovernanceInput(value: unknown): string {
   return stableDigest(value);
 }
 
-export function computeGraphTopologyDigest(
+interface GraphTopologyInputs
+  extends Pick<
+    PreparedTsconfigGraph,
+    | 'checkers'
+    | 'checkerEntries'
+    | 'dtsToSource'
+    | 'purpose'
+    | 'sourceToBuild'
+    | 'sourceToDts'
+    | 'typeInputProjections'
+  > {
+  governedSummary: [string, string, unknown][];
+  virtualInputs: Map<string, string | null>;
+  ownership: PreparedTsconfigGraph['manifest']['ownership']['configs'];
+}
+
+export function graphTopologyInputs(
   graph: PreparedTsconfigGraph,
-): string {
+): GraphTopologyInputs {
   const governedSummary: [string, string, unknown][] = [];
   for (const [checkerName, units] of graph.governedSources) {
     for (const [configPath, unit] of units) {
@@ -127,7 +143,7 @@ export function computeGraphTopologyDigest(
       isDeclarationFile(file) ? null : (graph.generatedFiles.get(file) ?? null),
     );
   }
-  return stableDigest({
+  return {
     checkers: graph.checkers,
     checkerEntries: graph.checkerEntries,
     dtsToSource: graph.dtsToSource,
@@ -140,7 +156,13 @@ export function computeGraphTopologyDigest(
     sourceToBuild: graph.sourceToBuild,
     sourceToDts: graph.sourceToDts,
     typeInputProjections: graph.typeInputProjections,
-  });
+  };
+}
+
+export function computeGraphTopologyDigest(
+  graph: PreparedTsconfigGraph,
+): string {
+  return stableDigest(graphTopologyInputs(graph));
 }
 
 export function computeWorkspaceDigest(options: {

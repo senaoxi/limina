@@ -194,6 +194,7 @@ export function toCheckerBuildOptions(
     flow: options.flow,
     flowDepth: options.flowDepth,
     generatedGraphProvider: options.generatedGraphProvider,
+    isWatchRecovery: options.isWatchRecovery,
     preflight: options.preflight,
     providers: options.providers,
     report: options.report,

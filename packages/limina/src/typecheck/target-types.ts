@@ -84,7 +84,7 @@ export type CheckerTargetOutcome =
 
 export type TypecheckRunner = (
   target: TypecheckTarget,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; onWatchReady?: () => void },
 ) => Promise<TypecheckRunnerResult> | TypecheckRunnerResult;
 
 function assertMatchingTargetIdentity(

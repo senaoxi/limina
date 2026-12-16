@@ -20,6 +20,7 @@ import {
   nativeFingerprint,
   nativeSourceTextVersion,
 } from '../typescript-semantic/native-file-identity';
+import { canReuseNativeContext } from '../typescript-semantic/native-program-api';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { isAnalysisRecord, readAnalysisRecord } from './analysis-record-origin';
 import { AstroContextCache } from './astro-context-cache';
@@ -593,7 +594,7 @@ export class NativeAnalysisCache {
   supports(project: TypeScriptSemanticProject, tsModule: typeof ts): boolean {
     const isSupported = [
       tsModule === ts,
-      tsModule.version === '6.0.3',
+      canReuseNativeContext(tsModule),
       this.#physicalProject(project) ||
         project.stagedOutputIdentity !== undefined,
       project.declarationContextValidation === undefined,

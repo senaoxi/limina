@@ -9,9 +9,14 @@ import {
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { expectLiminaSuccess, runFixtureLimina } from '../helpers/assertions';
+import {
+  expectLiminaSuccess,
+  readJson,
+  runFixtureLimina,
+} from '../helpers/assertions';
 import { type PreparedFixture, prepareFixture } from '../helpers/fixture';
 import { runLimina } from '../helpers/run-limina';
+import { withTscWatch } from '../helpers/tsc-watch';
 
 async function fixture() {
   const prepared = await prepareFixture('source-package-incremental');
@@ -58,6 +63,49 @@ async function directCompilerFailure(prepared: PreparedFixture) {
 }
 
 describe('source package incremental checking', () => {
+  it('adds and drops a watched declaration reference when the app changes its imports', async () => {
+    const prepared = await fixture();
+    try {
+      const entry = prepared.path('repo/packages/app/src/index.ts');
+      const importing = await readFile(entry, 'utf8');
+      const standalone = "export const observed: string = 'local';\n";
+      const config = prepared.path(
+        'repo/.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.dts.json',
+      );
+      const references = async () =>
+        (await readJson<{ references?: { path: string }[] }>(config))
+          .references ?? [];
+      await writeFile(entry, standalone);
+      await writeFile(
+        prepared.path('repo/packages/lib/src/private.ts'),
+        "export const internal: number = 'bad';\n",
+      );
+      await withTscWatch(
+        prepared,
+        ['checker', 'build', 'packages/app/tsconfig.json'],
+        async (waitForCycle) => {
+          await waitForCycle(/Found 0 errors/u);
+          expect(await references()).toEqual([]);
+
+          await writeFile(entry, importing);
+          const failure = await waitForCycle(
+            /private\.ts\(\d+,\d+\): error TS2322/u,
+          );
+          expect(failure).toContain('Found 1 error.');
+          expect(await references()).toEqual([
+            { path: '../lib/tsconfig.dts.json' },
+          ]);
+
+          await writeFile(entry, standalone);
+          await waitForCycle(/Found 0 errors/u);
+          expect(await references()).toEqual([]);
+        },
+      );
+    } finally {
+      await prepared.cleanup();
+    }
+  });
+
   it('generates a reference edge for a governed workspace source package and catches type changes incrementally', async () => {
     const prepared = await fixture();
     try {

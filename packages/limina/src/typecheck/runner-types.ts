@@ -17,6 +17,7 @@ import type {
 } from './targets';
 
 export interface RunCheckerBuildOptions {
+  isWatchRecovery?: boolean;
   clearScreen?: boolean;
   checker?: BuildCheckerPreset;
   configPath?: string;
@@ -76,6 +77,7 @@ export interface CheckerBuildExecutionResult {
 }
 
 export interface RunBuildOptions {
+  isWatchRecovery?: boolean;
   clearScreen?: boolean;
   checker?: BuildCheckerPreset;
   configPath?: string;
