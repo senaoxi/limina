@@ -103,9 +103,11 @@ async function runWithTemporaryConfig(options: {
   runner: KnipCliRunner;
 }): Promise<JSONReport> {
   const config = createKnipConfigForSourceAnalysis({
+    configuredFieldsByOwner: options.collectOptions.configuredFieldsByOwner,
     ignoredKeys: options.collectOptions.ignoredKeys,
     ownerProjects: options.ownerProjects,
     rootDir: options.collectOptions.config.rootDir,
+    rootKnipConfig: options.collectOptions.rootKnipConfig,
     workspacePackages: options.collectOptions.workspacePackages,
     workspaceContext: options.collectOptions.workspaceContext,
   });

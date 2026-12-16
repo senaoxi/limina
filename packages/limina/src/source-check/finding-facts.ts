@@ -44,7 +44,12 @@ export interface SourceKnipConfigInvalidFacts {
   readonly field: string;
   readonly file?: string;
   readonly importerName?: string;
-  readonly kind: 'dependency-ignore' | 'entry' | 'file-ignore' | 'workspace';
+  readonly kind:
+    | 'dependency-ignore'
+    | 'entry'
+    | 'file-ignore'
+    | 'root-config'
+    | 'workspace';
   readonly packageName?: string;
   readonly value?: unknown;
 }

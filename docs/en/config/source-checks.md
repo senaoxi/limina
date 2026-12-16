@@ -276,6 +276,20 @@ type SourceKnipCheckConfig =
 
 :::
 
+### Inheriting `knip.json` from `config.rootDir`
+
+When `source.knip` is enabled, Limina also checks for a static `knip.json` directly inside `config.rootDir` (the governance root containing the nearest `package.json`). `knip.json` files in child packages or ancestor directories are ignored. If `config.rootDir/knip.json` is absent, Limina uses its generated defaults; if it exists but is unreadable, not a regular file, not valid JSON, or has an invalid `workspaces` object, `source check` fails with `LIMINA_SOURCE_KNIP_CONFIG_INVALID` before starting Knip.
+
+Limina merges configuration per activated workspace in strict priority order:
+
+1. **Fields explicitly configured in `source.knip.root` or `source.knip.workspaces[pkg]`** (`entry`, `ignoreDependencies`, `ignoreFiles`) have the highest priority and cannot be overridden by `knip.json`, including explicit empty arrays such as `ignoreDependencies: []` or `ignoreFiles: []`.
+2. **`config.rootDir/knip.json`** fills any remaining fields for that workspace (including Knip plugin configurations such as `eslint`, `prettier`, `vitest`, `paths`, `ignore`, and any of `entry`, `ignoreDependencies`, or `ignoreFiles` not set in `source.knip`). In a monorepo `knip.json`, workspace entries match exact relative paths or glob keys (such as `packages/*`) using Knip's workspace matching rules; in a single-package `knip.json` without `workspaces`, top-level workspace fields apply to the governance root.
+3. **Limina defaults** fill any remaining unset fields: derived manifest/build entries (plus virtual entries for application packages without `exports`), Limina's governed `project` source set, and empty `ignoreDependencies`.
+
+Because `source.knip` has no `project` field, Limina always supplies its governed source files as `project` by default; when `config.rootDir/knip.json` explicitly configures `project` for a workspace, that `project` overrides Limina's default `project`. Workspace activation and reported file boundaries still stay inside Limina's active `scope.regions`: `knip.json` cannot activate excluded workspaces or report files outside active regions.
+
+Limina tracks `config.rootDir/knip.json` in its Knip cache digest and input stability checks, so creating, editing, or deleting `knip.json` invalidates cached Knip verdicts. Third-party tool config files referenced inside Knip plugins outside governed `tsconfig` projects are not individually tracked by Limina's cache digest; run `limina check --force` after editing only those external plugin configs.
+
 ### How does Knip find the source behind a dist entry?
 
 `source.knip.root` and `source.knip.workspaces[pkg]` only configure extra reachability and ignore rules. Package-specific `Knip tsconfig` selection comes from static direct `limina build <config>` scripts. If a package does not declare one, Limina runs Knip for that package without `--tsConfig`, so `Knip` uses its own default `tsconfig` behavior.
