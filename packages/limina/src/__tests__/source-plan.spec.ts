@@ -1,14 +1,65 @@
+import fs from 'node:fs';
 import { rm, stat, utimes, writeFile } from 'node:fs/promises';
-import { expect, it } from 'vitest';
+import { syncBuiltinESMExports } from 'node:module';
+import { expect, it, vi } from 'vitest';
 import { isRunSourceCheck } from '../commands/source';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
-import { collectSourceProjectFacts } from '../core/facts/source-projects';
+import { captureProducerBuildInputs } from '../core/build-graph/producer-receipt';
+import {
+  collectSourceProjectFacts,
+  prepareSourceProjectEntries,
+} from '../core/facts/source-projects';
 import { planCapabilitySubscriptions } from '../core/facts/subscription';
 import { projectSourceImports } from '../governance/source-imports';
+import {
+  readVerdictCache,
+  type SourceVerdictCacheData,
+} from '../governance/verdict-cache';
 import { LiminaPreflightManager } from '../preflight';
-import { prepareSourcePlan } from '../source-check/plan';
+import { prepareSourcePlan as qualifySourceInputs } from '../source-check/plan';
+import { configFileStamp } from '../utils/config-file-stamp';
+import { withCheckFileDigests } from '../utils/file-digest';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
+
+async function prepareSourcePlan(preflight: LiminaPreflightManager) {
+  const { config } = preflight;
+  const verified = preflight.getAnalysisCache()?.cache.inputs;
+  const inputs = new EpochInputs(verified);
+  const previous = readVerdictCache<SourceVerdictCacheData>(
+    { config, namespace: preflight.artifactNamespace, enabled: true },
+    'source',
+  );
+  const generatedGraph = await preflight.ensureGeneratedGraph();
+  const entries = await inputs.run(async () =>
+    prepareSourceProjectEntries({
+      generatedGraph,
+      graphRoute: await preflight.ensureSourceGraphProjectExtensions(),
+      pathIndex: await preflight.ensureWorkspacePathIndex(),
+      providers: preflight.providers,
+      rootDir: config.rootDir,
+      workspaceLookup: await preflight.ensureWorkspaceLookupIndex(),
+    }),
+  );
+  const context = {
+    config,
+    generatedGraph,
+    entries,
+    verified,
+    workspaceContext: await preflight.ensureWorkspaceValidated(),
+    workspacePackages: await preflight.ensureWorkspacePackages(),
+    packageOwners: await preflight.ensurePackageOwners(),
+    workspaceDependencyDeclarations:
+      await preflight.ensureWorkspaceDependencyDeclarations(),
+  };
+  const plan = inputs.run(() => qualifySourceInputs(context, previous));
+  return {
+    ...plan,
+    context,
+    entries,
+    assertStable: () => inputs.assertStable(),
+  };
+}
 
 async function sourceFixture(isKnipEnabled: boolean) {
   const project = JSON.stringify({
@@ -51,6 +102,51 @@ async function sourceFixture(isKnipEnabled: boolean) {
     },
   };
 }
+
+it('reuses a producer read for Knip only while the same check and physical input remain current', async () => {
+  const fixture = await sourceFixture(true);
+  try {
+    const file = fixture.path('packages/two/index.ts');
+    await utimes(file, 1, 1);
+    const producer = await fixture.preflight.ensureProducerBuildPlan();
+    const { context, evidence } = await prepareSourcePlan(fixture.preflight);
+    const qualify = () =>
+      qualifySourceInputs({ ...context, verified: undefined }, undefined)
+        .evidence;
+    const opens = vi.spyOn(fs, 'openSync');
+    syncBuiltinESMExports();
+    const reads = () =>
+      opens.mock.calls.filter(([path]) => path === file).length;
+    try {
+      await withCheckFileDigests(async () => {
+        captureProducerBuildInputs(producer, undefined, {
+          retainInputDigests: true,
+        });
+        expect(reads()).toBe(1);
+        const inputs = new EpochInputs();
+        expect(inputs.run(qualify)).toEqual(evidence);
+        expect(reads()).toBe(configFileStamp(file) === undefined ? 2 : 1);
+        await inputs.assertStable();
+        const before = reads();
+        await withCheckFileDigests(async () => {
+          expect(qualify()).toEqual(evidence);
+          expect(reads()).toBe(before + 1);
+        });
+        await writeFile(file, 'export const value = 2;');
+        await utimes(file, 1, 1);
+        expect(qualify().knip).not.toBe(evidence.knip);
+        await expect(inputs.assertStable()).rejects.toMatchObject({
+          inputPath: file,
+        });
+      });
+    } finally {
+      opens.mockRestore();
+      syncBuiltinESMExports();
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
 
 it('detects an in-flight Knip source edit even when the editor restores mtime', async () => {
   const fixture = await sourceFixture(true);

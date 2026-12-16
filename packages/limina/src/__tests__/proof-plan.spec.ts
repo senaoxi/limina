@@ -8,9 +8,14 @@ import {
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
+import {
+  type ProofVerdictCacheData,
+  readVerdictCache,
+} from '../governance/verdict-cache';
 import { LiminaPreflightManager } from '../preflight';
 import type { ProofFinding } from '../proof/findings';
-import { prepareProofPlan } from '../proof/plan';
+import { proofCacheScope, qualifyProof } from '../proof/plan';
+import { createProofRunState } from '../proof/run-state';
 import {
   isRunProofCheckImpl,
   type RunProofCheckOptions,
@@ -113,7 +118,7 @@ it('keeps a current non-blocking proof warning on repeated checks', async () => 
   });
 });
 
-it('invalidates a daemon proof plan if an inherited config changes after qualification', async () => {
+it('invalidates coverage evidence if an inherited config changes after qualification', async () => {
   await withTemporaryDirectory('limina-proof-extends-', async (root) => {
     await createProject(root);
     const file = createFixturePathResolver(root);
@@ -133,7 +138,12 @@ it('invalidates a daemon proof plan if an inherited config changes after qualifi
     });
     try {
       const inputs = new EpochInputs();
-      const plan = await prepareProofPlan(preflight, inputs);
+      const scope = proofCacheScope(preflight);
+      const previous = readVerdictCache<ProofVerdictCacheData>(scope, 'proof');
+      const state = await createProofRunState(config, { preflight });
+      const plan = await inputs.collect(() =>
+        qualifyProof(state, scope, previous),
+      );
       expect(plan.mode).toBe('reuse');
       const inherited = file('base.json');
       const before = await stat(inherited);

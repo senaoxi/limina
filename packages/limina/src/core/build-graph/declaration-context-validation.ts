@@ -1246,7 +1246,17 @@ function declarationTargetSignature(options: {
       member.sourceConfig,
       selectedRoots.get(member.sourceConfig) ?? [],
     ]),
-    evidence: evidence.filter((item) => closureSources.has(item.sourceConfig)),
+    // Restored and live file identities can enumerate physical fields in
+    // different orders. Keep declaration and request order in the proof.
+    evidence: evidence
+      .filter((item) => closureSources.has(item.sourceConfig))
+      .map((item) => ({
+        ...item,
+        declarations: item.declarations.map((declaration) => ({
+          ...declaration,
+          file: nativeFingerprint(declaration.file),
+        })),
+      })),
     moduleSources:
       moduleSources.length === 0
         ? null

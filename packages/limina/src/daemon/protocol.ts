@@ -1,13 +1,8 @@
 import type { Socket } from 'node:net';
 import { deserialize, serialize } from 'node:v8';
-import type { GovernanceCommand } from '../cli/invocation';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import type {
-  GovernanceExecutionPlan,
-  PlanBinding,
-  PlanRequest,
-} from '../governance/plan';
-import type {
+  DaemonProfileMetricEntry,
   GovernanceFactsResponse,
   PrepareConsumerRequest,
   PrepareConsumerResponse,
@@ -17,35 +12,44 @@ import type {
   VerifyExecutionRequest,
   VerifyExecutionResponse,
 } from './compute-snapshot';
-
+import type { callerIdentity } from './endpoint';
+import type { FactBinding, FactManifest, FactRequest } from './fact-manifest';
 import type { PublicationRead } from './publication-blocks';
+import { projectSnapshot, restoreSnapshot } from './snapshot-wire';
 
 export const maxFrameBytes: number = 128 * 1024 * 1024;
 
 export interface PrepareRequest {
   readonly canPublish: boolean;
-  readonly command: GovernanceCommand;
   readonly config: Uint8Array;
   readonly force: boolean;
   readonly needGraphExport?: { readonly view: 'all' | 'source' | 'artifact' };
   readonly profile: boolean;
   readonly purpose: 'auto' | 'complete' | 'producer-build';
-  readonly replan?: boolean;
   readonly subscriptionCapabilities: readonly GovernanceCapabilityId[];
 }
 
 export type Control = 'status' | 'stop' | 'compute';
 
 export type Message =
+  | ResponseTiming
   | {
       kind: 'hello';
       operation: Control;
       protocol: number;
       identity: string;
-      toolCall?: string;
+      caller?: ReturnType<typeof callerIdentity>;
+      canShareCwd?: boolean;
       root: string;
     }
-  | { kind: 'ready' | 'incompatible' | 'stopped' }
+  | {
+      kind:
+        | 'ready'
+        | 'incompatible'
+        | 'stopped'
+        | 'busy'
+        | 'caller-environment';
+    }
   | { kind: 'acquire'; id: string }
   | { kind: 'foreground-required'; id: string }
   | { kind: 'admitted'; id: string }
@@ -53,22 +57,16 @@ export type Message =
   | { kind: 'prepared'; id: string; response: PrepareResponse }
   | { kind: 'prepare-consumer'; id: string; request: PrepareConsumerRequest }
   | { kind: 'consumer-prepared'; id: string; response: PrepareConsumerResponse }
-  | { kind: 'plan-governance'; id: string; request: PlanRequest }
-  | { kind: 'governance-plan'; id: string; plan: GovernanceExecutionPlan }
+  | { kind: 'open-facts'; id: string; request: FactRequest }
+  | { kind: 'fact-manifest'; id: string; manifest: FactManifest }
   | {
-      kind: 'read-plan-inputs';
+      kind: 'read-fact-page';
       id: string;
-      request: PlanBinding & { offset: number };
+      request: FactBinding & { offset: number };
     }
-  | { kind: 'plan-inputs'; id: string; response: GovernanceFactsResponse }
-  | { kind: 'complete-governance'; id: string; request: PlanBinding }
-  | { kind: 'governance-completed'; id: string }
-  | {
-      kind: 'commit-governance';
-      id: string;
-      request: PlanBinding & { revision: string };
-    }
-  | { kind: 'governance-committed'; id: string; retained: boolean }
+  | { kind: 'fact-page'; id: string; response: GovernanceFactsResponse }
+  | { kind: 'validate-facts'; id: string; request: FactBinding }
+  | { kind: 'facts-validated'; id: string }
   | {
       kind: 'verify-execution';
       id: string;
@@ -109,6 +107,15 @@ export type Message =
     }
   | { kind: 'status'; status: Record<string, unknown> };
 
+export interface ResponseTiming {
+  readonly kind: 'response-timing';
+  readonly id: string;
+  readonly decodeUs: number;
+  readonly workUs: number;
+  readonly encodeUs: number;
+  readonly metrics: readonly DaemonProfileMetricEntry[];
+}
+
 interface FrameMeasurement {
   readonly bytes: number;
   readonly durationUs: number;
@@ -124,7 +131,7 @@ export function frameMeasurement(
 
 function decodeFrame(frame: Buffer): Message {
   const start = performance.now();
-  const message = deserialize(frame) as Message;
+  const message = restoreSnapshot(deserialize(frame));
   measurements.set(message, {
     bytes: frame.length + 4,
     durationUs: Math.round((performance.now() - start) * 1000),
@@ -132,12 +139,17 @@ function decodeFrame(frame: Buffer): Message {
   return message;
 }
 
-export function send(socket: Socket, message: Message): void {
+export function send(
+  socket: Socket,
+  message: Message,
+  timing?: Omit<ResponseTiming, 'encodeUs'>,
+): void {
   const start = performance.now();
-  const payload = serialize(message);
+  const payload = serialize(projectSnapshot(message));
+  const durationUs = Math.round((performance.now() - start) * 1000);
   measurements.set(message, {
     bytes: payload.length + 4,
-    durationUs: Math.round((performance.now() - start) * 1000),
+    durationUs,
   });
   if (payload.byteLength > maxFrameBytes) {
     throw new Error('Daemon message too large.');
@@ -146,6 +158,9 @@ export function send(socket: Socket, message: Message): void {
   header.writeUInt32BE(payload.byteLength);
   socket.cork();
   try {
+    // The response must be encoded exactly once. Send its measurement first
+    // so a client can finish profiling as soon as the response arrives.
+    if (timing) send(socket, { ...timing, encodeUs: durationUs });
     socket.write(header);
     socket.write(payload);
   } finally {

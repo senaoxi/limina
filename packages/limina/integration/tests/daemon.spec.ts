@@ -122,7 +122,7 @@ it('prepares only the named build pipeline and publishes its own checker failure
   expect(profileMetric(profile, 'daemon.ipc.prepared.frames')).toBeGreaterThan(
     0,
   );
-  expect(profileMetric(profile, 'daemon.ipc.plan-governance.frames')).toBe(0);
+  expect(profileMetric(profile, 'daemon.ipc.open-facts.frames')).toBe(0);
   expect(profile.tasks.map((task) => task.name)).toEqual([
     'workspace:validate',
     'checker:build',
@@ -216,15 +216,15 @@ it('checks every revision in one server, with fresh config and independent issue
     0,
   );
   expect(profileMetric(profile, 'daemon.connect')).toBeGreaterThan(0);
-  expect(profileMetric(profile, 'daemon.ipc.plan-governance.frames')).toBe(3);
+  expect(profileMetric(profile, 'daemon.ipc.open-facts.frames')).toBe(3);
   expect(profileMetric(profile, 'governance.proof.hit')).toBe(1);
-  expect(profileMetric(profile, 'governance.proof.plan.reused')).toBe(1);
-  expect(profileMetric(profile, 'daemon.ipc.plan-inputs.bytes')).toBe(0);
+  expect(profileMetric(profile, 'governance.proof.facts.collected')).toBe(0);
+  expect(profileMetric(profile, 'daemon.ipc.fact-page.bytes')).toBe(0);
   for (const domain of ['graph', 'source']) {
     expect(
-      profileMetric(profile, `governance.${domain}.plan.reused`),
+      profileMetric(profile, `governance.${domain}.facts.reused`),
     ).toBeGreaterThan(0);
-    expect(profileMetric(profile, `governance.${domain}.plan.collected`)).toBe(
+    expect(profileMetric(profile, `governance.${domain}.facts.collected`)).toBe(
       0,
     );
   }
@@ -259,6 +259,28 @@ it('checks every revision in one server, with fresh config and independent issue
     'check',
     'check',
   ]);
+});
+
+it('checks proof coverage again after a new unowned source appears in the same session', async () => {
+  const { root, file, run, status } = fixture();
+  await run('check');
+  await run('check');
+  const before = await status();
+  mkdirSync(file('scripts'));
+  writeFileSync(file('scripts', 'extra.ts'), 'export const extra = true;\n');
+  const failed = await runLimina({
+    cwd: root,
+    args: ['proof', 'check'],
+    env: environment,
+    fixtureName: 'daemon-proof-coverage',
+  });
+  expect(failed.code).toBe(1);
+  expect(failed.stderr + failed.stdout).toMatch(/scripts[\\/]extra\.ts/);
+  rmSync(file('scripts', 'extra.ts'));
+  await run('proof', 'check');
+  const after = await status();
+  expect(after.pid).toBe(before.pid);
+  expect(after.requests).toBe(before.requests + 2);
 });
 
 it('reuses a read-only edit while keeping the physical baseline for the next writer', async () => {
@@ -542,6 +564,7 @@ it.each([
       expect(existsSync(file('.limina', 'manifest.json'))).toBe(true);
       expect(readFileSync(file('calls'), 'utf8')).toBe(`${args[0]}\n`);
       if (args[0] === 'check') {
+        expect(preparation).not.toHaveProperty('command');
         expect(preparation).toMatchObject({
           force: true,
           subscriptionCapabilities: ['checker:build'],
@@ -737,11 +760,11 @@ it('keeps generated config reads local across a body edit and a new project refe
     const profile = await readAnalysisProfile(output);
     for (const domain of ['graph', 'source']) {
       expect(
-        profileMetric(profile, `governance.${domain}.plan.visited`),
+        profileMetric(profile, `governance.${domain}.facts.visited`),
         step,
       ).toBe(3);
       expect(
-        profileMetric(profile, `governance.${domain}.plan.collected`),
+        profileMetric(profile, `governance.${domain}.facts.collected`),
         step,
       ).toBe(expected);
     }
@@ -784,12 +807,12 @@ it('discards the old analysis after the Checker changes a managed declaration an
     await execute(root, ['check', '--profile-output', output]);
     const warm = await readAnalysisProfile(output);
     for (const domain of ['graph', 'source']) {
-      expect(profileMetric(warm, `governance.${domain}.plan.reused`)).toBe(2);
-      expect(profileMetric(warm, `governance.${domain}.plan.collected`)).toBe(
+      expect(profileMetric(warm, `governance.${domain}.facts.reused`)).toBe(2);
+      expect(profileMetric(warm, `governance.${domain}.facts.collected`)).toBe(
         0,
       );
     }
-    expect(profileMetric(warm, 'daemon.ipc.plan-inputs.bytes')).toBe(0);
+    expect(profileMetric(warm, 'daemon.ipc.fact-page.bytes')).toBe(0);
   } finally {
     rmSync(output, { recursive: true, force: true });
   }

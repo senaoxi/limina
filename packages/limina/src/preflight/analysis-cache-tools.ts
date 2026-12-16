@@ -1,5 +1,5 @@
 import { formatConfigFileStamp } from '#utils/config-file-stamp';
-import { digestAnalysisTool, nodeExecutableIdentity } from '#utils/file-digest';
+import { digestCheckInput, nodeExecutableIdentity } from '#utils/file-digest';
 import { isNormalizedPosixAbsolutePath } from '#utils/path';
 import {
   canonicalFileBinding,
@@ -69,7 +69,7 @@ function observation(file: string) {
 }
 function capture(file: string): ToolFile {
   const before = observation(file);
-  const version = before.version ?? digestAnalysisTool(file).hash;
+  const version = before.version ?? digestCheckInput(file).hash;
   if (observation(file).binding !== before.binding)
     throw new Error('Analysis tool changed during observation.');
   return { path: file, version, observation: before.binding };

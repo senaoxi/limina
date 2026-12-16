@@ -150,7 +150,6 @@ export async function runGraphExportImpl(
     try {
       const response = await daemonSession.client.prepare({
         canPublish: false,
-        command: daemonSession.command,
         config: daemonSession.configPayload,
         force: false,
         needGraphExport: { view: options.view ?? 'all' },
@@ -174,6 +173,7 @@ export async function runGraphExportImpl(
       }
     } catch (error) {
       if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+      error.reportFallback();
     }
   }
   return withPreflight(

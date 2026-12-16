@@ -7,31 +7,21 @@ import {
 } from '../core/analysis-cache/epoch-inputs';
 import { assertObservedGraphInputsStable } from '../core/analysis-cache/execution-inputs';
 import { visitGraphProjectDependencies } from '../core/facts/graph-projects';
-import { collectSourceProjectFacts } from '../core/facts/source-projects';
+import {
+  collectSourceProjectFacts,
+  prepareSourceProjectEntries,
+} from '../core/facts/source-projects';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import { createFileOwnerLookup } from '../core/import-graph/project-lookup';
 import { graphFactDigest } from '../governance/graph-inputs';
-import type {
-  GovernanceExecutionPlan,
-  PlanMetrics,
-  PlanRequest,
-} from '../governance/plan';
 import {
   projectSourceImports,
   sourceImportDigest,
 } from '../governance/source-imports';
-import {
-  readVerdictCache,
-  verdictCacheRevision,
-} from '../governance/verdict-cache';
-import { prepareGraphPlan } from '../graph-check/plan';
-import { prepareProofPlan } from '../proof/plan';
-import { prepareSourcePlan } from '../source-check/plan';
+import { collectGraphProjects } from '../graph-check/project-inputs';
 import type { ComputedSnapshot } from './compute-service';
-import {
-  type GovernanceFactsResponse,
-  sanitizeSourceProjectEntry,
-} from './compute-snapshot';
+import type { GovernanceFactsResponse } from './compute-snapshot';
+import type { FactManifest, FactMetrics, FactRequest } from './fact-manifest';
 import { GovernanceEvidence, type ProjectFacts } from './governance-evidence';
 import type { WorkspaceSession } from './session';
 
@@ -40,24 +30,24 @@ type Validate = (
   replay?: EpochInputReplay,
 ) => Promise<void>;
 
-// The live plan is scoped to one socket-owned snapshot. Only detached
+// The live set is scoped to one socket-owned snapshot. Only detached
 // signatures and read descriptors can outlive it.
-export class LiveGovernancePlan {
+export class LiveFactSet {
   readonly #snapshot: ComputedSnapshot;
   readonly #rows: ProjectFacts[];
   #offset = 0;
-  #state: 'reading' | 'validating' | 'completed' | 'committed' = 'reading';
+  #state: 'reading' | 'validating' | 'completed' = 'reading';
 
-  readonly plan: GovernanceExecutionPlan;
+  readonly manifest: FactManifest;
   readonly validate: Validate;
   constructor(
     snapshot: ComputedSnapshot,
-    plan: GovernanceExecutionPlan,
+    manifest: FactManifest,
     validate: Validate,
     rows: ProjectFacts[] = [],
   ) {
     this.#snapshot = snapshot;
-    this.plan = plan;
+    this.manifest = manifest;
     this.#rows = rows;
     this.validate = validate;
   }
@@ -68,7 +58,7 @@ export class LiveGovernancePlan {
       offset !== this.#offset ||
       offset >= this.#rows.length
     )
-      throw new Error('Invalid governance input reference.');
+      throw new Error('Invalid fact page.');
     const batch = this.#rows.slice(offset, offset + 8);
     this.#offset += batch.length;
     return {
@@ -79,7 +69,7 @@ export class LiveGovernancePlan {
 
   async complete(): Promise<void> {
     if (this.#state !== 'reading' || this.#offset !== this.#rows.length)
-      throw new Error('Incomplete or repeated governance publication.');
+      throw new Error('Incomplete or repeated fact validation.');
     this.#state = 'validating';
     const replay = new EpochInputReplay();
     this.#snapshot.preflight.assertExecutionConfigurationStable();
@@ -87,31 +77,16 @@ export class LiveGovernancePlan {
     await assertObservedGraphInputsStable(this.#snapshot.graph, replay);
     this.#state = 'completed';
   }
-
-  commit(revision: string): boolean {
-    if (this.#state !== 'completed') return false;
-    this.#state = 'committed';
-    const { config, preflight } = this.#snapshot;
-    const scope = {
-      config,
-      enabled: true,
-      namespace: preflight.artifactNamespace,
-    };
-    return (
-      readVerdictCache(scope, this.plan.domain) !== undefined &&
-      verdictCacheRevision(scope, this.plan.domain) === revision
-    );
-  }
 }
 
 function elapsedUs(start: number): number {
   return Math.round(1000 * (performance.now() - start));
 }
 
-export class GovernancePlanner {
+export class SnapshotFacts {
   readonly #session: WorkspaceSession;
   readonly #stats = {
-    plans: 0,
+    requests: 0,
     collected: 0,
     precomputed: 0,
     adopted: 0,
@@ -147,16 +122,16 @@ export class GovernancePlanner {
       );
       if (domain === 'proof') await live.validate();
       signal.throwIfAborted();
-      this.#stats.precomputed += live.plan.metrics.collected;
+      this.#stats.precomputed += live.manifest.metrics.collected;
     }
   }
 
   async prepare(
     snapshot: ComputedSnapshot,
-    request: PlanRequest,
+    request: FactRequest,
     signal: AbortSignal,
     isBackground = false,
-  ): Promise<LiveGovernancePlan> {
+  ): Promise<LiveFactSet> {
     signal.throwIfAborted();
     const start = performance.now();
     const { config, graph, preflight } = snapshot;
@@ -171,42 +146,68 @@ export class GovernancePlanner {
       generation,
       snapshotId,
       changeVersion: this.#session.changes.version,
-      planId: randomUUID(),
+      factId: randomUUID(),
     };
     if (domain === 'proof') {
-      const inputs = new EpochInputs(
-        preflight.getAnalysisCache()?.cache.inputs,
-      );
-      const proof = await prepareProofPlan(preflight, inputs);
-      const validationUs = elapsedUs(start);
-      const planningStart = performance.now();
-      const metrics = {
-        visited: 1,
-        collected: 0,
-        reused: Number(proof.mode === 'reuse'),
-        adopted: 0,
-        validationUs,
-        planningUs: elapsedUs(planningStart),
-      };
-      return new LiveGovernancePlan(
+      // Routes and expected members already travelled with the prepared graph.
+      // Only the client qualifies its coverage verdict against those inputs.
+      const inputs = snapshot.proofInputs;
+      if (!inputs) throw new Error('Missing coverage observations.');
+      return new LiveFactSet(
         snapshot,
-        { ...binding, domain, proof, revision: proof.revision, metrics },
-        async (except, replay) => {
-          await snapshot.proofInputs?.assertStable(except, replay);
-          await inputs.assertStable(except, replay);
+        {
+          ...binding,
+          domain,
+          projects: [],
+          matches: [],
+          metrics: {
+            visited: 0,
+            collected: 0,
+            reused: 0,
+            adopted: 0,
+            validationUs: elapsedUs(start),
+            collectionUs: 0,
+          },
         },
+        (except, replay) => inputs.assertStable(except, replay),
       );
     }
 
     const providers = preflight.providers;
     const workspaceLookup = await preflight.ensureWorkspaceLookupIndex();
+    const graphRoute =
+      snapshot.graphRoute ??
+      (await preflight.ensureSourceGraphProjectExtensions());
+    const inputs = new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
     const context =
       domain === 'graph'
-        ? { domain, ...(await prepareGraphPlan(preflight)) }
-        : { domain, ...(await prepareSourcePlan(preflight)) };
-    const isSameRevision =
-      isBackground || context.revision === request.revision;
-    const known = isSameRevision ? context.known : new Map<string, string>();
+        ? {
+            domain,
+            ...(await inputs.run(() =>
+              collectGraphProjects({
+                config,
+                graphRoute,
+                generatedGraph: graph,
+                providers,
+                workspaceLookup,
+                hydrated: false,
+              }),
+            )),
+          }
+        : {
+            domain,
+            entries: await inputs.run(async () =>
+              prepareSourceProjectEntries({
+                generatedGraph: graph,
+                graphRoute,
+                pathIndex: await preflight.ensureWorkspacePathIndex(),
+                providers,
+                rootDir: config.rootDir,
+                workspaceLookup,
+              }),
+            ),
+          };
+    const known = request.known ?? new Map<string, string>();
     const boundary =
       context.domain === 'graph'
         ? context.projects.map((project) => ({
@@ -238,7 +239,7 @@ export class GovernancePlanner {
     await evidence.select(known);
     signal.throwIfAborted();
     const validationUs = elapsedUs(start);
-    const planningStart = performance.now();
+    const collectionStart = performance.now();
     if (evidence.targets.size > 0) {
       const common = {
         generatedGraph: graph,
@@ -270,9 +271,6 @@ export class GovernancePlanner {
         );
       } else {
         const pathIndex = await preflight.ensureWorkspacePathIndex();
-        const graphRoute =
-          snapshot.graphRoute ??
-          (await preflight.ensureSourceGraphProjectExtensions());
         await evidence.collect((targetPaths) =>
           collectSourceProjectFacts(
             { ...common, graphRoute, pathIndex, targetPaths },
@@ -300,78 +298,36 @@ export class GovernancePlanner {
       replay = new EpochInputReplay(),
     ) => {
       await evidence.reads.assertStable(except, replay);
-      if (context.domain === 'graph')
-        await context.inputs.assertStable(except, replay);
-      else await context.assertStable(replay, except);
+      await inputs.assertStable(except, replay);
     };
-    const revision = context.revision;
     const rows = evidence.work.values().toArray();
-    const work = rows.map(({ projectPath }) => ({
-      projectPath,
-      reason: known.has(projectPath)
-        ? ('changed' as const)
-        : ('unproven' as const),
-    }));
-    const isReusable =
-      isSameRevision &&
-      revision !== undefined &&
-      work.length === 0 &&
-      (context.domain === 'graph'
-        ? context.graphCycleDigest !== undefined
-        : Boolean(context.compactEvidence));
-    const matches = isReusable
-      ? []
-      : [...evidence.matches].map(([projectPath, matchedDigest]) => ({
-          projectPath,
-          matchedDigest,
-        }));
-    const mode = isReusable
-      ? 'reuse'
-      : matches.length > 0
-        ? 'incremental'
-        : 'full';
-    const metrics: PlanMetrics = {
+    const metrics: FactMetrics = {
       visited: boundary.length,
       collected: evidence.targets.size,
       reused: evidence.matches.size,
       adopted: evidence.adopted,
       validationUs,
-      planningUs: elapsedUs(planningStart),
+      collectionUs: elapsedUs(collectionStart),
     };
-    const common = {
+    const manifest: FactManifest = {
       ...binding,
-      matches,
+      domain,
       metrics,
-      mode,
-      revision,
-      work,
-    } as const;
-    const plan: GovernanceExecutionPlan =
-      context.domain === 'graph'
-        ? {
-            ...common,
-            domain: 'graph',
-            graphCycleDigest: context.graphCycleDigest,
-          }
-        : {
-            ...common,
-            domain: 'source',
-            sourceEvidence: isReusable
-              ? context.compactEvidence!
-              : context.evidence,
-            sourceEntries: isReusable
-              ? undefined
-              : context.entries.map(sanitizeSourceProjectEntry),
-          };
+      matches: [...evidence.matches].map(([projectPath, matchedDigest]) => ({
+        projectPath,
+        matchedDigest,
+      })),
+      projects: rows.map((row) => row.projectPath),
+    };
     if (isBackground) await validate();
     signal.throwIfAborted();
     evidence.retain();
     if (!isBackground) {
-      this.#stats.plans++;
+      this.#stats.requests++;
       this.#stats.collected += metrics.collected;
       this.#stats.reused += metrics.reused;
       this.#stats.adopted += metrics.adopted;
     }
-    return new LiveGovernancePlan(snapshot, plan, validate, rows);
+    return new LiveFactSet(snapshot, manifest, validate, rows);
   }
 }

@@ -64,8 +64,20 @@ export function digestFile(file: string): FileDigest {
 }
 
 // A content digest starts with a fresh read. Only later reads in this check can reuse it.
-export function digestAnalysisTool(file: string): FileDigest {
+export function digestCheckInput(file: string): FileDigest {
   return readDigest(file, checkDigests.getStore());
+}
+
+// Source may share bytes read in this check, never a standalone tool entry.
+// A replay round can hold an earlier path stat. Confirm the live binding too.
+export function verifiedCheckFileDigest(
+  file: string,
+  stamp: string,
+): string | undefined {
+  const cached = checkDigests.getStore()?.get(file);
+  return cached?.stamp === stamp && liveConfigFileStamp(file) === stamp
+    ? cached.content.hash
+    : undefined;
 }
 
 export function stampedDigestFile(file: string): FileDigest {
@@ -108,7 +120,10 @@ function readDigest(file: string, digests?: DigestTable): FileDigest {
     }
     const content = { hash: hash.digest('hex'), length };
     if (before !== undefined && before === liveConfigFileStamp(descriptor))
-      digests?.set(normalizeAbsolutePath(file), { stamp: before, content });
+      digests?.set(normalizeAbsolutePath(file), {
+        stamp: before,
+        content: Object.freeze(content),
+      });
     return content;
   } finally {
     closeSync(descriptor);

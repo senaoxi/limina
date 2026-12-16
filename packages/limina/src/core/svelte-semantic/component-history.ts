@@ -1,4 +1,4 @@
-import { digestAnalysisTool } from '#utils/file-digest';
+import { digestCheckInput } from '#utils/file-digest';
 import { pathBindingHash } from '#utils/path-binding';
 import { residentAnalysis } from '#utils/resident-analysis';
 import { canReuseConfigProjection } from '../../checker/project-base';
@@ -113,7 +113,7 @@ export function componentHistory(
       ].map((file) => [
         file,
         pathBindingHash(file, analysisHash),
-        digestAnalysisTool(file).hash,
+        digestCheckInput(file).hash,
       ]),
     ]);
   } catch {

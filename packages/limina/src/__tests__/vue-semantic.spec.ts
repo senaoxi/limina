@@ -719,6 +719,32 @@ describe('Vue semantic architecture', () => {
     );
   });
 
+  it('keeps the Vue identity sensitive to edits anywhere in a shared overlay', async () => {
+    const fixture = await createFixture({
+      'src/App.vue': '<script setup lang="ts">export {}</script>',
+      'tsconfig.json': config(),
+    });
+    const first = fixture.path('first.d.ts');
+    const second = fixture.path('second.d.ts');
+    const virtualFiles = new Map([
+      [first, 'export const a: 1;'],
+      [second, 'export const b: 1;'],
+    ]);
+    const parse = () =>
+      parseIdentity({ rootDir: fixture.rootDir, virtualFiles });
+    const initial = parse();
+    virtualFiles.delete(first);
+    virtualFiles.set(first, 'export const a: 1;');
+    expect(parse().id).toBe(initial.id);
+    virtualFiles.set(first, 'export const a: 2;');
+    const changed = parse();
+    expect(changed.id).not.toBe(initial.id);
+    expect(initial.virtualFiles.get(first)).toBe('export const a: 1;');
+    virtualFiles.delete(second);
+    virtualFiles.set(fixture.path('third.d.ts'), 'export const b: 1;');
+    expect(parse().id).not.toBe(changed.id);
+  });
+
   it('reuses the finalized identity for generated overlays and keeps upstream profile precedence', async () => {
     const fixture = await createFixture({
       'src/App.custom': '<script setup lang="ts">export {}</script>\n',

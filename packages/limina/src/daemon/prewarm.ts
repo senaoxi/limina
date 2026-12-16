@@ -12,14 +12,14 @@ import {
 } from '../config/input-observation';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import { ConfigObservation } from '../preflight/config-observation';
-import { runtimeIdentity } from './endpoint';
+import { callerIdentity, runtimeIdentity } from './endpoint';
 import type { PrepareRequest } from './protocol';
 import type { WorkspaceSession } from './session';
 
 export interface PrewarmBinding {
   readonly needsCallerEnvironment: boolean;
+  readonly caller: ReturnType<typeof callerIdentity>;
   readonly capabilities: readonly GovernanceCapabilityId[];
-  readonly command: PrepareRequest['command'];
   readonly configBuffer: Buffer;
   readonly inputs: ReadonlySet<string>;
 }
@@ -163,7 +163,12 @@ export class IdlePrewarm {
     const usage = process.cpuUsage();
     try {
       await setImmediate(undefined, { signal });
-      if (runtimeIdentity(this.#root) !== this.#identity) {
+      const caller = callerIdentity(this.#root);
+      if (
+        runtimeIdentity(this.#root) !== this.#identity ||
+        caller.resolution !== binding.caller.resolution ||
+        caller.environment !== binding.caller.environment
+      ) {
         this.#discardBinding();
         return;
       }
@@ -235,9 +240,9 @@ export class IdlePrewarm {
       return;
     }
     this.#binding = {
+      caller: callerIdentity(this.#root),
       needsCallerEnvironment: missingCallerEnvironment.getStore() !== undefined,
       capabilities,
-      command: request.command,
       configBuffer,
       inputs,
     };

@@ -9,11 +9,6 @@ import type { GovernanceCommand } from '../cli/invocation';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import type { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
-import type {
-  GovernanceExecutionPlan,
-  PlanBinding,
-  PlanRequest,
-} from '../governance/plan';
 import { DaemonComputeDisconnectedError } from '../preflight/daemon-bridge';
 import type {
   GovernanceFactsResponse,
@@ -27,13 +22,10 @@ import type {
   VerifyExecutionResponse,
 } from './compute-snapshot';
 import { captureExecutionInput, validationBatchKind } from './compute-snapshot';
+import type { FactBinding, FactManifest, FactRequest } from './fact-manifest';
+import { profileRequest, type RequestProfile } from './ipc-profile';
 import type { messages } from './protocol';
-import {
-  frameMeasurement,
-  type Message,
-  type PrepareRequest,
-  send,
-} from './protocol';
+import { type Message, type PrepareRequest, send } from './protocol';
 import { publicationReader } from './publication-blocks';
 
 export class DaemonComputeExecutionError extends Error {
@@ -41,6 +33,7 @@ export class DaemonComputeExecutionError extends Error {
 }
 
 interface PendingReply {
+  profile: RequestProfile | undefined;
   reject: (error: Error) => void;
   resolve: (message: Message) => void;
 }
@@ -89,15 +82,21 @@ export class DaemonComputeClient {
         }
 
         const pending = this.#pending.get(message.id)!;
+        if (message.kind === 'response-timing') {
+          pending.profile?.receive(message);
+          continue;
+        }
         this.#pending.delete(message.id);
-        if (this.#pending.size === 0) this.#flushInputs();
         if (message.kind === 'foreground-required') {
+          pending.profile?.finish('fallback', message);
           pending.reject(
             new DaemonComputeDisconnectedError(
               'Framework configuration requires the caller environment.',
+              { reason: 'caller-environment' },
             ),
           );
         } else if (message.kind === 'failed') {
+          pending.profile?.finish('failed', message);
           if (message.driftPath !== undefined) {
             pending.reject(new AnalysisInputDriftError(message.driftPath));
           } else if (
@@ -116,6 +115,7 @@ export class DaemonComputeClient {
         } else {
           pending.resolve(message);
         }
+        if (this.#pending.size === 0) this.#flushInputs();
       }
       this.#failAll(
         new DaemonComputeDisconnectedError(
@@ -139,6 +139,9 @@ export class DaemonComputeClient {
     this.#waiting?.responses.reject(error);
     this.#waiting = undefined;
     for (const pending of this.#pending.values()) {
+      pending.profile?.finish(
+        this.#signal.aborted ? 'cancelled' : 'disconnected',
+      );
       pending.reject(error);
     }
     this.#pending.clear();
@@ -148,6 +151,7 @@ export class DaemonComputeClient {
   #request<T extends Message['kind']>(
     message: Message & { id: string },
     expectedKind: T,
+    queuedAt?: number,
   ): Promise<Extract<Message, { kind: T }>> {
     this.#signal.throwIfAborted();
     this.#flushInputs();
@@ -158,38 +162,15 @@ export class DaemonComputeClient {
       );
     }
     const observer = currentProfile();
-    const started = performance.now();
+    const outgoing = observer ? { ...message, trace: true } : message;
+    const profile = observer && profileRequest(observer, outgoing, queuedAt);
     return new Promise((resolve, reject) => {
       this.#pending.set(message.id, {
+        profile,
         reject,
         resolve: (reply) => {
-          if (observer) {
-            observer.metric(
-              `daemon.ipc.${message.kind}.roundtrip`,
-              ['invocation'],
-              'us',
-              Math.round((performance.now() - started) * 1000),
-            );
-            for (const frame of [message, reply]) {
-              const measurement = frameMeasurement(frame);
-              if (!measurement) continue;
-              const key = `daemon.ipc.${frame.kind}`;
-              observer.metric(
-                `${key}.bytes`,
-                ['invocation'],
-                'bytes',
-                measurement.bytes,
-              );
-              observer.metric(`${key}.frames`, ['invocation'], 'calls', 1);
-              observer.metric(
-                `${key}.${frame === reply ? 'decode' : 'encode'}`,
-                ['invocation'],
-                'us',
-                measurement.durationUs,
-              );
-            }
-          }
           if (reply.kind !== expectedKind) {
+            profile?.finish('failed');
             reject(
               new DaemonComputeDisconnectedError(
                 `Unexpected daemon reply "${reply.kind}" (expected "${expectedKind}").`,
@@ -197,13 +178,15 @@ export class DaemonComputeClient {
             );
             return;
           }
+          profile?.finish('success', reply);
           resolve(reply as Extract<Message, { kind: T }>);
         },
       });
       try {
-        send(this.#socket, message);
+        send(this.#socket, outgoing);
       } catch (error) {
         this.#pending.delete(message.id);
+        profile?.finish('failed');
         reject(
           new DaemonComputeDisconnectedError('Failed to send daemon request.', {
             cause: error,
@@ -222,10 +205,12 @@ export class DaemonComputeClient {
   async #sendValidation(
     request: ValidateInputsRequest,
     peers?: readonly ValidateInputsRequest[],
+    queuedAt?: number,
   ): Promise<readonly ValidateInputsResponse[]> {
     const reply = await this.#request(
       { id: randomUUID(), kind: 'validate-inputs', request, peers },
       'validate-inputs-result',
+      queuedAt,
     );
     if (
       !Array.isArray(reply.responses) ||
@@ -263,42 +248,31 @@ export class DaemonComputeClient {
     ).response;
   }
 
-  async planGovernance(request: PlanRequest): Promise<GovernanceExecutionPlan> {
+  async openFacts(request: FactRequest): Promise<FactManifest> {
     return (
       await this.#request(
-        { id: randomUUID(), kind: 'plan-governance', request },
-        'governance-plan',
+        { id: randomUUID(), kind: 'open-facts', request },
+        'fact-manifest',
       )
-    ).plan;
+    ).manifest;
   }
 
-  async readPlanInputs(
-    request: PlanBinding & { offset: number },
+  async readFactPage(
+    request: FactBinding & { offset: number },
   ): Promise<GovernanceFactsResponse> {
     return (
       await this.#request(
-        { id: randomUUID(), kind: 'read-plan-inputs', request },
-        'plan-inputs',
+        { id: randomUUID(), kind: 'read-fact-page', request },
+        'fact-page',
       )
     ).response;
   }
 
-  async completeGovernance(request: PlanBinding): Promise<void> {
+  async validateFacts(request: FactBinding): Promise<void> {
     await this.#request(
-      { id: randomUUID(), kind: 'complete-governance', request },
-      'governance-completed',
+      { id: randomUUID(), kind: 'validate-facts', request },
+      'facts-validated',
     );
-  }
-
-  async commitGovernance(
-    request: PlanBinding & { revision: string },
-  ): Promise<boolean> {
-    return (
-      await this.#request(
-        { id: randomUUID(), kind: 'commit-governance', request },
-        'governance-committed',
-      )
-    ).retained;
   }
 
   async verifyExecution(
@@ -345,27 +319,16 @@ export class DaemonComputeClient {
       const requests: ValidateInputsRequest[] = [];
       const responses =
         Promise.withResolvers<readonly ValidateInputsResponse[]>();
-      const observer = currentProfile();
-      const queuedAt = performance.now();
+      const queuedAt = currentProfile()?.now();
       this.#waiting = {
         snapshotId: request.snapshotId,
         replay: phase,
         requests,
         responses,
         send: AsyncLocalStorage.bind(() => {
-          observer?.metric(
-            'daemon.ipc.validate-inputs.queue',
-            ['invocation'],
-            'us',
-            Math.round((performance.now() - queuedAt) * 1000),
+          responses.resolve(
+            this.#sendValidation(request, requests.slice(1), queuedAt),
           );
-          observer?.metric(
-            'daemon.ipc.validate-inputs.merged',
-            ['invocation'],
-            'calls',
-            requests.length - 1,
-          );
-          responses.resolve(this.#sendValidation(request, requests.slice(1)));
         }),
       };
       if (kind === 'execution') {

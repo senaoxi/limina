@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import { expect, it, vi } from 'vitest';
 import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { DaemonComputeClient } from '../daemon/compute-client';
 import {
+  callerIdentity,
   daemonEntry,
   endpoint,
   newToken,
@@ -41,7 +42,7 @@ async function* split(bytes: Buffer, sizes: number[]) {
   yield bytes.subarray(offset);
 }
 
-it.each(['NODE_OPTIONS', 'PATH', 'CODEX_TOOL_INPUT'])(
+it.each(['NODE_OPTIONS', 'CODEX_TOOL_INPUT'])(
   'keeps %s in the runtime identity across tool calls',
   (key) => {
     try {
@@ -120,7 +121,11 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
   });
   const closed = once(server, 'close');
   const sockets = new Set<Socket>();
-  const open = async (operation: 'compute' | 'status') => {
+  const open = async (
+    operation: 'compute' | 'status' | 'stop',
+    version = protocol,
+    workspace = location.root,
+  ) => {
     const socket = createConnection(
       location.address(readOwner(location)!.token),
     );
@@ -129,9 +134,10 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
     send(socket, {
       kind: 'hello',
       operation,
+      caller: callerIdentity(location.root),
       identity,
-      root: location.root,
-      protocol,
+      root: workspace,
+      protocol: version,
     });
     const response = await input.next();
     return { socket, input, message: response.value as Message };
@@ -152,6 +158,12 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
   try {
     const started = await Promise.race([once(server, 'message'), closed]);
     expect(started[0]).toBe('ready');
+    expect((await open('stop', protocol - 1)).message.kind).toBe(
+      'incompatible',
+    );
+    expect(
+      (await open('stop', protocol, path.dirname(location.root))).message.kind,
+    ).toBe('incompatible');
     const first = await request('first');
     expect((await first.input.next()).value).toEqual({
       kind: 'admitted',
@@ -184,6 +196,15 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
       queued: 0,
       requests: 2,
     });
+    const stale = await request('stale');
+    await vi.waitFor(async () => {
+      expect(await status()).toMatchObject({ queued: 1 });
+    });
+    writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'changed');
+    last.socket.end();
+    expect((await stale.input.next()).value).toMatchObject({ kind: 'failed' });
+    stale.socket.destroy();
+    await closed;
   } finally {
     for (const socket of sockets) socket.destroy();
     server.kill();
@@ -194,6 +215,7 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
         rmSync(location.address(owner.token), { force: true });
       rmSync(location.file, { force: true });
     }
+    rmSync(`${location.file}.exit`, { force: true });
     rmSync(location.root, { recursive: true, force: true });
   }
 });
@@ -251,7 +273,11 @@ it('transfers an unchanged execution closure once and resends any changed select
     send(peer, {
       id: frame.value.id,
       kind: 'verify-execution-result',
-      response: { verified: true, closureId },
+      response: {
+        verified: true,
+        closureId,
+        observations: { conflicts: [], missing: [] },
+      },
     });
     await pending;
     return frame.value.request;
@@ -347,7 +373,7 @@ it('batches only unread plan checks and rejects queued work on disconnect', asyn
     client.validateInputs({
       mode: 'governance',
       snapshotId,
-      plan: { domain, snapshotId, generation: 1, planId: domain },
+      facts: { domain, snapshotId, generation: 1, factId: domain },
     });
   try {
     const barrier = client.acquire();
@@ -373,8 +399,8 @@ it('batches only unread plan checks and rejects queued work on disconnect', asyn
     if (next.done || next.value.kind !== 'validate-inputs')
       throw new Error('Missing batch.');
     expect(next.value).toMatchObject({
-      request: { plan: { domain: 'graph' } },
-      peers: [{ mode: 'governance', plan: { domain: 'proof' } }],
+      request: { facts: { domain: 'graph' } },
+      peers: [{ mode: 'governance', facts: { domain: 'proof' } }],
     });
     send(peer, {
       id: next.value.id,
@@ -392,7 +418,7 @@ it('batches only unread plan checks and rejects queued work on disconnect', asyn
       request: { mode: 'graph' },
     });
     expect((await wire.next()).value).toMatchObject({
-      request: { mode: 'governance', plan: { domain: 'graph' } },
+      request: { mode: 'governance', facts: { domain: 'graph' } },
     });
     expect((await wire.next()).value).toMatchObject({
       kind: 'release-snapshot',

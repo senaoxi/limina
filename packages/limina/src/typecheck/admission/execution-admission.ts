@@ -1,7 +1,7 @@
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { readFileSync } from 'node:fs';
 import {
-  consumeRemoteExecutionRefusal,
+  type ExecutionCompilationObservations,
   isExecutionComplete,
 } from '../../core/build-graph/candidate-completeness-seal';
 import { assertExecutionLibraryProjections } from '../../core/build-graph/library-projection';
@@ -12,7 +12,10 @@ import { adjudicateReferences } from '../../graph-check/reference-governance';
 import type { LiminaPreflightManager } from '../../preflight';
 import type { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import type { TypecheckTarget } from '../targets';
-import { executionCompilationDiagnostics } from './compilation';
+import {
+  executionCompilationEvidence,
+  executionCompilationObservations,
+} from './compilation';
 import {
   assertExecutionPermit,
   InvalidExecutionPermit,
@@ -73,6 +76,19 @@ function diagnostic(finding: GraphFinding): ExecutionAdmissionDiagnostic {
     code: finding.code,
     message: finding.presentation.detailLines.join('\n'),
     finding: details as Omit<GraphFinding, 'task'>,
+  };
+}
+function compilationRefusal({
+  conflicts,
+  missing,
+}: ExecutionCompilationObservations): Refusal | undefined {
+  if (conflicts.length === 0 && missing.length === 0) return undefined;
+  return {
+    decision: conflicts.length > 0 ? 'denied' : 'unavailable',
+    diagnostics: [...conflicts, ...missing].map((message) => ({
+      code: 'LIMINA_EXECUTION_COMPILATION_UNAVAILABLE',
+      message,
+    })),
   };
 }
 function inputRefusal(error: unknown): Refusal {
@@ -169,54 +185,28 @@ export class ExecutionAdmission {
     const graph = this.graph;
     if (governance === undefined && workflowMode() === 'active') {
       const snapshot = this.preflight.run.snapshotToken;
-      let refusal: Refusal | undefined;
-      const isVerified = await isExecutionComplete(
+      const { verified, observations } = await executionCompilationEvidence(
         graph,
         closure,
         target,
-        () => {
-          const remote = consumeRemoteExecutionRefusal(closure);
-          if (remote !== undefined) {
-            refusal =
-              remote.refusal === undefined
-                ? undefined
-                : {
-                    decision: remote.refusal.decision,
-                    diagnostics: [
-                      ...remote.refusal.diagnostics,
-                    ] as Refusal['diagnostics'],
-                  };
-            return;
-          }
-          refusal = executionCompilationDiagnostics(graph, closure, target);
-        },
       );
       if (graph !== this.graph || snapshot !== this.preflight.run.snapshotToken)
         throw new Error(
           'Execution graph changed during compilation verification.',
         );
-      if (isVerified) return refusal;
-      const remote = consumeRemoteExecutionRefusal(closure);
-      const localOrRemoteRefusal =
-        remote === undefined
-          ? executionCompilationDiagnostics(graph, closure, target)
-          : remote.refusal === undefined
-            ? undefined
-            : {
-                decision: remote.refusal.decision,
-                diagnostics: [
-                  ...remote.refusal.diagnostics,
-                ] as Refusal['diagnostics'],
-              };
-      return (
-        localOrRemoteRefusal ??
-        inputRefusal(
-          'Compilation evidence is incomplete for the selected scope.',
-        )
+      if (observations !== undefined) {
+        const refusal = compilationRefusal(observations);
+        if (refusal || verified) return refusal;
+      }
+      return inputRefusal(
+        'Compilation evidence is incomplete for the selected scope.',
       );
     }
     const refusal =
-      governance ?? executionCompilationDiagnostics(graph, closure, target);
+      governance ??
+      compilationRefusal(
+        executionCompilationObservations(graph, closure, target),
+      );
     if (workflowMode() === 'shadow') {
       const isMatch =
         refusal !== undefined ||

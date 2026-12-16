@@ -19,18 +19,36 @@ import type {
   GovernanceFactsResponse,
   SerializedPreparedGraph,
 } from '../daemon/compute-snapshot';
+import type { FactBinding, FactManifest } from '../daemon/fact-manifest';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { ArtifactPlan } from '../domain/artifacts/plan';
-import type { GovernanceExecutionPlan, PlanBinding } from '../governance/plan';
 import type {
   VerdictCacheScope,
   VerdictDomain,
 } from '../governance/verdict-cache';
-import type { ProofPlan } from '../proof/plan';
 import { validateManagedOutputDrift } from './analysis-cache';
 
 export class DaemonComputeDisconnectedError extends Error {
   override readonly name = 'DaemonComputeDisconnectedError';
+
+  readonly reason: 'caller-environment' | 'disconnected';
+
+  constructor(
+    message: string,
+    options?: ErrorOptions & { reason?: 'caller-environment' },
+  ) {
+    super(message, options);
+    this.reason = options?.reason ?? 'disconnected';
+  }
+
+  reportFallback(): void {
+    currentProfile()?.metric(
+      `daemon.fallback.prepare.${this.reason}`,
+      ['invocation'],
+      'calls',
+      1,
+    );
+  }
 }
 
 export interface DaemonSessionContext {
@@ -115,128 +133,117 @@ export function restoreSerializedDependencyCollection<
   return collection;
 }
 
-const plans = new WeakMap<
+const subscriptions = new WeakMap<
   HydratedGraphBinding,
-  Map<VerdictDomain, PlanBinding>
+  Map<VerdictDomain, FactBinding>
 >();
 
-async function requestPlan(
-  binding: HydratedGraphBinding,
+export async function readGovernanceFacts(
+  graph: PreparedTsconfigGraph,
   domain: VerdictDomain,
-  revision?: string,
-): Promise<GovernanceExecutionPlan> {
+  projectPaths: readonly string[],
+  known?: ReadonlyMap<string, string>,
+): Promise<
+  (GovernanceFactsResponse & { metrics: FactManifest['metrics'] }) | undefined
+> {
+  const binding = getHydratedGraphBinding(graph);
+  if (!binding) return undefined;
   const { client, config, generation, snapshotId } = binding;
   const configVersion = effectiveConfigVersion(config);
-  const plan = await client.planGovernance({
+  const manifest = await client.openFacts({
     configVersion,
     domain,
     generation,
-    revision,
+    known,
     snapshotId,
   });
   if (
-    plan.domain !== domain ||
-    plan.generation !== generation ||
-    plan.snapshotId !== snapshotId ||
-    plan.configVersion !== configVersion ||
-    !plan.planId ||
-    (domain !== 'proof' && plan.revision !== revision && plan.metrics.reused)
+    manifest.domain !== domain ||
+    manifest.generation !== generation ||
+    manifest.snapshotId !== snapshotId ||
+    manifest.configVersion !== configVersion ||
+    !manifest.factId ||
+    !Number.isSafeInteger(manifest.changeVersion) ||
+    !Array.isArray(manifest.matches) ||
+    !Array.isArray(manifest.projects)
   ) {
-    throw new Error('Daemon returned a governance plan for another snapshot.');
+    throw new Error('Daemon returned facts for another snapshot.');
   }
+  const expected = new Set(projectPaths);
+  for (const { projectPath, matchedDigest } of manifest.matches) {
+    if (
+      !matchedDigest ||
+      !expected.delete(projectPath) ||
+      known?.get(projectPath) !== matchedDigest
+    )
+      throw new Error('Daemon returned an unknown fact signature.');
+  }
+  for (const path of manifest.projects) {
+    if (!expected.delete(path))
+      throw new Error('Unexpected daemon fact project.');
+  }
+  if (expected.size > 0) throw new Error('Incomplete daemon fact coverage.');
   const profile = currentProfile();
   if (profile) {
-    for (const [key, value] of Object.entries(plan.metrics)) {
+    for (const [key, value] of Object.entries(manifest.metrics)) {
       profile.metric(
-        `governance.${domain}.plan.${key}`,
+        `governance.${domain}.facts.${key}`,
         ['invocation'],
         key.endsWith('Us') ? 'us' : 'items',
         value,
       );
     }
   }
-  const requests = plans.get(binding) ?? new Map<VerdictDomain, PlanBinding>();
-  requests.set(domain, { domain, generation, planId: plan.planId, snapshotId });
-  plans.set(binding, requests);
-  return plan;
-}
-
-export async function readProofPlan(
-  graph: PreparedTsconfigGraph,
-): Promise<ProofPlan | undefined> {
-  const binding = getHydratedGraphBinding(graph);
-  if (!binding) return undefined;
-  const plan = await requestPlan(binding, 'proof');
-  if (plan.domain !== 'proof') throw new Error('Missing proof plan.');
-  return plan.proof;
-}
-
-export async function readGovernanceFacts(
-  graph: PreparedTsconfigGraph,
-  domain: 'graph' | 'source',
-  revision: string | undefined,
-): Promise<
-  | (GovernanceFactsResponse & { metrics: GovernanceExecutionPlan['metrics'] })
-  | undefined
-> {
-  const binding = getHydratedGraphBinding(graph);
-  if (!binding) return undefined;
-  const plan = await requestPlan(binding, domain, revision);
-  if (plan.domain !== domain)
-    throw new Error('Missing governance project plan.');
-  const reference = plans.get(binding)!.get(domain)!;
+  const reference: FactBinding = {
+    domain,
+    generation,
+    factId: manifest.factId,
+    snapshotId,
+  };
   const graphFacts: GovernanceFactsResponse['graphFacts'][number][] = [];
   const sourceFacts: GovernanceFactsResponse['sourceFacts'][number][] = [];
-  if (domain === 'graph') graphFacts.push(...plan.matches);
-  else sourceFacts.push(...plan.matches);
+  if (domain === 'graph') graphFacts.push(...manifest.matches);
+  else if (domain === 'source') sourceFacts.push(...manifest.matches);
   let offset = 0;
-  while (offset < plan.work.length) {
+  while (offset < manifest.projects.length) {
     const start = offset;
-    const batch = await binding.client.readPlanInputs({ ...reference, offset });
+    const batch = await client.readFactPage({ ...reference, offset });
     const rows = domain === 'graph' ? batch.graphFacts : batch.sourceFacts;
     if (
       rows.length === 0 ||
+      rows.length !== batch.graphFacts.length + batch.sourceFacts.length ||
       rows.some(
         (row, index) =>
-          row.projectPath !== plan.work[start + index]?.projectPath ||
-          'matchedDigest' in row,
+          row.projectPath !== manifest.projects[start + index] ||
+          (domain === 'graph'
+            ? !('declaration' in row && 'runtime' in row)
+            : !('imports' in row)),
       )
     ) {
-      throw new Error('Daemon returned incomplete governance plan inputs.');
+      throw new Error('Daemon returned incomplete project facts.');
     }
     offset += rows.length;
     graphFacts.push(...batch.graphFacts);
     sourceFacts.push(...batch.sourceFacts);
   }
-  return {
-    graphFacts,
-    sourceFacts,
-    metrics: plan.metrics,
-    ...(plan.domain === 'graph'
-      ? {
-          graphAllMatched: plan.mode === 'reuse',
-          graphCycleDigest: plan.graphCycleDigest,
-        }
-      : {
-          sourceAllMatched: plan.mode === 'reuse',
-          sourceEntries: plan.sourceEntries,
-          sourceEvidence: plan.sourceEvidence,
-        }),
-  };
+  const active =
+    subscriptions.get(binding) ?? new Map<VerdictDomain, FactBinding>();
+  active.set(domain, reference);
+  subscriptions.set(binding, active);
+  return { graphFacts, sourceFacts, metrics: manifest.metrics };
 }
 
-const superseded = new WeakSet<PlanBinding>();
-
-async function validatePlan(
+const superseded = new WeakSet<FactBinding>();
+async function validateFacts(
   binding: HydratedGraphBinding,
-  plan: PlanBinding,
+  facts: FactBinding,
   shouldComplete: boolean,
 ): Promise<void> {
   const validate = async (outputs?: ReadonlySet<string>) => {
     const result = await binding.client.validateInputs({
       mode: 'governance',
       snapshotId: binding.snapshotId,
-      plan,
+      facts,
       except: outputs && [...outputs],
     });
     if (result.ok) return;
@@ -245,11 +252,11 @@ async function validatePlan(
     throw new Error(result.errorMessage ?? 'Governance inputs changed.');
   };
   try {
-    if (shouldComplete) await binding.client.completeGovernance(plan);
+    if (shouldComplete) await binding.client.validateFacts(facts);
     else await validate();
   } catch (error) {
     await validateManagedOutputDrift(error, binding.managedOutputs, validate);
-    superseded.add(plan);
+    superseded.add(facts);
   }
 }
 
@@ -258,31 +265,27 @@ export async function assertGovernanceInputsStable(
   domain: VerdictDomain,
 ): Promise<void> {
   const binding = getHydratedGraphBinding(graph);
-  const plan = binding && plans.get(binding)?.get(domain);
-  if (binding && plan) await validatePlan(binding, plan, false);
+  const facts = binding && subscriptions.get(binding)?.get(domain);
+  if (binding && facts) await validateFacts(binding, facts, false);
 }
 
 export function governancePublication(
   graph: PreparedTsconfigGraph,
   domain: VerdictDomain,
-): Pick<VerdictCacheScope, 'beforePublish' | 'onPublished' | 'canPublish'> {
+): Pick<VerdictCacheScope, 'beforePublish' | 'canPublish'> {
   const binding = getHydratedGraphBinding(graph);
   if (!binding) return {};
   return {
     canPublish: () => {
-      const plan = plans.get(binding)?.get(domain);
-      return plan !== undefined && !superseded.has(plan);
+      const facts = subscriptions.get(binding)?.get(domain);
+      return facts !== undefined && !superseded.has(facts);
     },
     beforePublish: async () => {
-      const reference = plans.get(binding)?.get(domain);
-      if (!reference) throw new Error('Missing governance publication plan.');
+      const reference = subscriptions.get(binding)?.get(domain);
+      if (!reference)
+        throw new Error('Missing facts for governance publication.');
       if (!superseded.has(reference))
-        await validatePlan(binding, reference, true);
-    },
-    onPublished: async (revision) => {
-      const reference = plans.get(binding)?.get(domain);
-      if (reference)
-        await binding.client.commitGovernance({ ...reference, revision });
+        await validateFacts(binding, reference, true);
     },
   };
 }

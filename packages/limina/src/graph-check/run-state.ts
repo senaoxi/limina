@@ -16,7 +16,6 @@ import {
 import {
   type GraphVerdictCacheData,
   readVerdictCache,
-  verdictCacheRevision,
 } from '../governance/verdict-cache';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
 import {
@@ -31,11 +30,8 @@ import type {
 import { collectExpectedReferences } from './expected-reference-collection';
 import type { GraphFinding } from './findings';
 import type { GraphVerdicts } from './incremental';
-import {
-  graphProjectPaths,
-  graphVerdictScope,
-  prepareGraphContext,
-} from './plan';
+import { graphVerdictScope, prepareGraphContext } from './plan';
+import { graphProjectPaths } from './project-inputs';
 import type { NormalizedGraphRules } from './rules';
 import {
   GRAPH_CHECK_ITEM_NAMES,
@@ -143,40 +139,6 @@ export async function createGraphCheckState(
     },
   };
   const previous = readVerdictCache<GraphVerdictCacheData>(scope, 'graph');
-  const revision = verdictCacheRevision(scope, 'graph');
-  const reply = await readGovernanceFacts(generatedGraph, 'graph', revision);
-  readView?.assertCurrent();
-  readView?.observe('generatedGraph', generatedGraph);
-  readView?.observe('sourceGraphProjectExtensions', graphRoute);
-
-  if (reply) reportGovernanceWork(options, { unit: 'facts', ...reply.metrics });
-  if (reply?.graphAllMatched) {
-    if (
-      revision === undefined ||
-      !previous?.cycles ||
-      previous.cycles.digest !== reply.graphCycleDigest ||
-      reply.graphFacts.length > 0 ||
-      graphRoute.diagnostics.length > 0 ||
-      Object.keys(previous.projects).length !== projectPaths.length
-    ) {
-      throw new Error('Unqualified daemon graph plan.');
-    }
-    let references = previous.cycles.checks;
-    let completeness = 0;
-    for (const path of projectPaths) {
-      const row = previous.projects[path];
-      if (!row) throw new Error('Incomplete daemon graph plan.');
-      references += row.checks;
-      completeness += row.completenessChecks;
-    }
-    recordProjects(projectPaths.length, projectPaths.length, 0);
-    return {
-      ...run,
-      incremental: undefined,
-      reused: { references, completeness },
-    };
-  }
-
   const workspaceLookup = await reads.ensureWorkspaceLookupIndex();
   const packages = await reads.ensureWorkspacePackages();
   const providers = reads.providers;
@@ -209,6 +171,46 @@ export async function createGraphCheckState(
   } = await (readView === undefined
     ? prepare()
     : readView.runWithInputs(prepare));
+  const known =
+    findings.length === 0 && graphRoute.diagnostics.length === 0
+      ? incremental?.known
+      : undefined;
+  const reply = await readGovernanceFacts(
+    generatedGraph,
+    'graph',
+    projectPaths,
+    known,
+  );
+  readView?.assertCurrent();
+  readView?.observe('generatedGraph', generatedGraph);
+  readView?.observe('sourceGraphProjectExtensions', graphRoute);
+  readView?.observe('workspaceLookup', workspaceLookup);
+  readView?.observe('workspacePackages', packages);
+  readView?.observeProviders(providers);
+  readView?.observeProjectConfigs(projectConfigCache);
+  if (reply) reportGovernanceWork(options, { unit: 'facts', ...reply.metrics });
+  if (
+    reply &&
+    previous &&
+    incremental?.cycles &&
+    known?.size === projectPaths.length &&
+    Object.keys(previous.projects).length === projectPaths.length &&
+    reply.graphFacts.every((row) => 'matchedDigest' in row)
+  ) {
+    let references = incremental.cycles.checks;
+    let completeness = 0;
+    for (const path of projectPaths) {
+      const row = previous.projects[path]!;
+      references += row.checks;
+      completeness += row.completenessChecks;
+    }
+    recordProjects(projectPaths.length, projectPaths.length, 0);
+    return {
+      ...run,
+      incremental: undefined,
+      reused: { references, completeness },
+    };
+  }
   const projectsByPath = new Map(
     projects.map((project) => [project.configPath, project]),
   );
@@ -245,11 +247,6 @@ export async function createGraphCheckState(
     reply?.graphFacts.filter((fact) => 'declaration' in fact).length ?? 0,
   );
   readView?.assertCurrent();
-  readView?.observe('workspaceLookup', workspaceLookup);
-  readView?.observe('workspacePackages', packages);
-  readView?.observeProviders(providers);
-  readView?.observeProjectConfigs(projectConfigCache);
-
   return {
     ...run,
     graphRules,

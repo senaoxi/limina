@@ -125,19 +125,25 @@ Vue compiler request 回执属于单个语义 context/generation。面向 Progra
 
 ## 工作区 Daemon
 
-[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和[协议版本](../../../packages/limina/src/daemon/endpoint.ts)（`protocol = 8`）定位本机私有端点。[路由策略](../../../packages/limina/src/cli/daemon-policy.ts) 允许第一条符合条件的本地命令自动启动缺失的服务。CI 和 CODEX_CI 默认独立运行。加载器兼容时，显式设置 true 或 false 优先于环境默认值。[CLI 入口](../../../packages/limina/src/cli.ts) 应避免提前加载终端渲染器。CLI 前台进程直接拥有终端渲染：交互式 TTY 在本地加载[终端渲染器](../../../packages/limina/src/flow/terminal-renderer.ts)，管道和结构化调用输出纯文本或结构化结果，不再通过 IPC 传输 Flow 帧。用同一构建和等价磁盘缓存进行[命令配对计时](../../../packages/limina/bench/daemon.ts)，覆盖进程启动、IPC 和客户端退出。复用分析引擎仍需承担所选 Checker 的成本。
+[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和[协议版本](../../../packages/limina/src/daemon/endpoint.ts)（`protocol = 9`）定位本机私有端点。[路由策略](../../../packages/limina/src/cli/daemon-policy.ts) 允许第一条符合条件的本地命令自动启动缺失的服务。CI 和 CODEX_CI 默认独立运行。加载器兼容时，显式设置 true 或 false 优先于环境默认值。[CLI 入口](../../../packages/limina/src/cli.ts) 应避免提前加载终端渲染器。CLI 前台进程直接拥有终端渲染：交互式 TTY 在本地加载[终端渲染器](../../../packages/limina/src/flow/terminal-renderer.ts)，管道和结构化调用输出纯文本或结构化结果，不再通过 IPC 传输 Flow 帧。用同一构建和等价磁盘缓存进行[命令配对计时](../../../packages/limina/bench/daemon.ts)，覆盖进程启动、IPC 和客户端退出。复用分析引擎仍需承担所选 Checker 的成本。
 
-[运行时身份](../../../packages/limina/src/daemon/endpoint.ts)将 `CODEX_TOOL_CALL_ID` 的摘要放在握手中单独比较。仅调用标识变化时服务继续运行。配置仍在前台求值。若服务需要在不同的调用环境中加载可执行的框架配置或 Vue 插件，必须先中断本次准备，交由前台计算。空闲预热遇到相同情况会丢弃绑定。其他影响运行时的环境变化仍要求更换服务。
+[运行时身份](../../../packages/limina/src/daemon/endpoint.ts)包含物理根、运行时、入口、工具链、安装状态、锁文件及其余进程环境。握手、出队和空闲计算前均要核对兼容性。调用上下文单独计算摘要，终端类型或调用标识变化无需重启。工具搜索路径按顺序比较，忽略完全重复的条目。只有显式传入绝对配置路径的图导出，才允许在同一工作区内切换目录且解析一致时共用服务。调用方负责配置求值、相对输出路径和渲染。Daemon 不改写自己的进程环境。可执行框架配置或 Vue 插件需要不同的调用环境时，在加载前交回前台，并丢弃相应的空闲绑定。
+
+[监听服务](../../../packages/limina/src/daemon/server.ts)从发布归属记录到释放记录一直持有跨进程租约。记录缺失时可创建。替换已有记录必须证明进程已退出，并在租约内复核物理版本。竞争启动者在同一握手期限内重新查找已启动的服务。记录损坏、无权读取或进程可能仍存活时保留原记录，活跃 PID 的连接地址不可达也一样。状态查询不启动、修复或删除服务。[管理命令的诊断](../../../packages/limina/src/daemon/client.ts)说明失败阶段和原因，避免泄露端点或调用方数据。
 
 [服务端](../../../packages/limina/src/daemon/server.ts) 先确认握手兼容，再让命令进入工作区队列。前台收到 `admitted` 才开始执行，许可持续到断开连接，覆盖重新规划、Checker 执行和发布。排队客户端断开时不占用执行次数。运行时不兼容时等已有请求结束。最后一个客户端离开后，停止计算并释放端点所有权。等服务端套接字全部关闭后再清理目录监听器，避免清理耗时阻塞停止或更换服务的响应。空闲十分钟后退出。[协议](../../../packages/limina/src/daemon/protocol.ts) 先发四字节长度，再发 V8 负载。分配内存前拒绝空帧和超过 128 MiB 的帧。完整负载直接解码，分片负载的每段只复制一次到目标位置。[协议测试](../../../packages/limina/src/__tests__/daemon-protocol.spec.ts)覆盖分片、截断和取消队列中间的请求。
 
 CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立的工作线程。[配置传输](../../../packages/limina/src/config/transfer.ts)要求纯数据、输入绑定及相同的有效版本。无法无损传输的配置在本地执行。[Preflight 接口](../../../packages/limina/src/preflight/daemon-bridge.ts)接收计算适配器，无须在运行时导入 Daemon。[服务](../../../packages/limina/src/daemon/compute-service.ts)准备虚拟计划、提供当前事实、校验输入并暂存已脱离请求的缓存记录。前台负责工作区写入、外部工具、问题记录和发布。纯计算准备阶段断线可在本地重算。前台产生副作用后禁止重放整次调用。
 
+大型[准备响应](../../../packages/limina/src/daemon/snapshot-wire.ts)只在本帧内为重复的输入路径编制索引。[源码路径采集器](../../../packages/limina/src/core/analysis-cache/execution-inputs.ts)在每次响应内只提取一次工作区拓扑，仍要求每个配置已有观测，再分别加入其锁定上下文和等价输出的输入路径。发送方核对路径和内容均相同后，生成文件才可引用同帧产物。索引表绑定请求、快照、代次、用途和版本。在还原命名空间路径前拒绝无效引用。生产者和消费者的响应均可独立解码，丢失前一条响应不影响后一条解码。
+
 [治理命令入口](../../../packages/limina/src/cli/governance-actions.ts) 与仅供独立执行的命令注册分开加载。请求内创建的文件监听器可能在整个服务生命周期内保留请求的异步上下文。用工作区上下文创建监听器，便可在保留监听的同时释放请求资源。
+
+框架工具可能长期保留首次调用的异步上下文。[读取观察器](../../../packages/limina/src/utils/analysis-input.ts)在操作及其等待的异步工作期间收集嵌套读取和批量发布。同步返回、抛出异常或异步完成、失败时解除观察器链。工具之后触发的回调不能通过观察器保留已结束的分析代次或追加输入。
 
 [服务端](../../../packages/limina/src/daemon/server.ts)按需报告 RSS、堆内存和外部内存。请求结束后，临时分配和分配器保留的内存仍可能占用 RSS，单看 RSS 无法判断哪些分析数据已经失效。RSS 不触发淘汰、限流、退出或延迟重启。状态查询不会延长空闲期限。[进程退出记录](../../../packages/limina/src/daemon/exit.ts)只用于诊断，无法解释进程被强制终止的原因。
 
-可选的解析监听达到目录预算后，[会话](../../../packages/limina/src/daemon/session.ts)仍会监听受管源码、项目配置和工作区清单。即使缓存条目已被淘汰，已知源码的变更也会推进代次。监听失败或漏报时仍需校验输入。[分析缓存](../../../packages/limina/src/utils/resident-analysis.ts)不设固定的字节预算，大型工作区也可以保留当前全部合格的事实。读取者仍须核对当前输入，比较已失效的内容寻址历史时也不例外。旧请求不能回填失效代次。
+可选的解析监听达到目录预算后，[会话](../../../packages/limina/src/daemon/session.ts)仍会监听受管源码、项目配置和工作区清单。已监听的源码目录下出现新建空目录或移入的目录树时，在可选额度内监听其真实子目录，跳过受管目录和依赖目录，回收已消失目录的监听。发现目录时不跟随链接。即使缓存条目已被淘汰，已知源码的变更也会推进代次。监听失败或漏报时仍需校验输入。[分析缓存](../../../packages/limina/src/utils/resident-analysis.ts)不设固定的字节预算，大型工作区也可以保留当前全部合格的事实。读取者仍须核对当前输入，比较已失效的内容寻址历史时也不例外。旧请求不能回填失效代次。
 
 [变更日志](../../../packages/limina/src/daemon/change-journal.ts)为每条路径保留最近一次观测，最多保留 4,096 条路径。每个候选从自己的版本开始读取变更。未知事件或历史淘汰可能造成缺口，此时不能靠这段历史缩小工作范围。请求完成时保留其间发生的新变更。
 
@@ -155,11 +161,11 @@ CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立
 
 当前台负责写入时，Daemon 只在完整图就绪后准备一次待发布记录。额外编码只读差量会重复处理同一批数据，还可能留下生产者阶段的中间视图。发布权限仍归前台。待写入块总量超过 4 MiB 时，[Daemon](../../../packages/limina/src/daemon/publication-blocks.ts)返回索引，将数据块留在活跃快照中。前台取得写入租约后，遇到磁盘上缺少的块时按页拉取。页内可能包含相邻的块，每次传输最多 4 MiB。写入前校验长度和摘要。读取失败时回滚新增块，原索引保持不变。原子替换前仍须验证当前输入和磁盘版本。空闲预计算沿用只读路径。
 
-[计划生成器](../../../packages/limina/src/daemon/governance-planner.ts)要求当前快照包含完整图，且本次命令已订阅所请求的检查。`plan-governance` 将每份[计划](../../../packages/limina/src/governance/plan.ts)绑定到治理域、快照、代次、有效配置、变更版本和裁决文件的物理版本。Graph 和 Source 客户端发送自己读到的版本。若版本不一致，不能复用这些条目。计划区分全部复用、增量和完整执行。前台用 `read-plan-inputs` 按顺序分批读取待处理项目的输入。签名匹配的项目无需重传依赖事实。准备项目图有单独的传输载荷。
+[快照事实](../../../packages/limina/src/daemon/snapshot-facts.ts)要求当前图完整且已订阅相应能力。`open-facts` 将[事实清单](../../../packages/limina/src/daemon/fact-manifest.ts)绑定到当前连接的快照、代次、有效配置、域及观测到的变更版本。只有客户端读取裁决和核对规则上下文。Graph 和 Source 客户端可发送符合条件的依赖签名，减少重复传输。客户端要求每个预期项目恰好出现一次，并用 `read-fact-page` 顺序读取其余明细。缺页、绑定过期和越域都不能通过校验。Proof 使用准备快照中的当前路由和应覆盖文件。三个域均由客户端决定是否复用或执行规则。服务端计数只表示事实的使用情况，命中事实后仍可能需要重新执行规则。
 
 [常驻证据](../../../packages/limina/src/daemon/governance-evidence.ts)记录项目签名、解析目标和物理输入观测。空闲预计算还可保留待处理项目已脱离请求的输入。先比较当前上下文与已观测输入的版本，包括本次尚未读取的路径，再重放未受影响的发现证据。[项目上下文](../../../packages/limina/src/daemon/governance-context.ts)仅在纯 TypeScript 工作区中拆分项目证据，前提是配置发现闭合、成员的物理身份齐全、依赖分析完整且声明校验通过。分别比较各项目的成员、配置、引用和解析目标的归属，重放每个项目的读取记录。全局授权仍由整个工作区共享。[影响索引](../../../packages/limina/src/governance/impact.ts)先将受管实现文件的改动交给所属项目。项目内部导入变化仍需重新判断本项目的规则，只有对外依赖变化才继续沿消费关系传播。声明、资源和边界外的目标仍会直接影响读取方。无法拆分时保留完整上下文，并按依赖摘要和消费目标传播。同一份合格快照内每个项目最多采集一次，处理完环路再采用其余空闲事实。域外声明可以使导入方的事实失效，语义追踪仍在 `scope.regions` 确定的[治理边界](./system-model.md#validated-region-的内部查询索引)停止。输入未知、历史有缺口或证据不足时，扩大到本次订阅的完整范围。即使只为一个项目采集事实，判断归属和查询声明仍须保留所有相关项目。
 
-[计算服务](../../../packages/limina/src/daemon/compute-service.ts)记录每次成功计算所用的键。分析准备、构建后消费者分析、图导出、发布、空闲治理，以及各治理域的规划和回执读取分别维护记录。同一用途的新计算完成后，替换上次的键集合。仅当其他正在进行或已完成的计算都不再需要某个条目时，才移除它。失败、被取代或已失效的计算不能清理较新计算所用的条目。条目移除后，最后一个借用者归还时才扣减用量。[生命周期测试](../../../packages/limina/src/__tests__/resident-analysis.spec.ts)覆盖共享键、并发计算和超过原有容量的暂存。这样既能在连续编辑时回收旧版本，也能避免因当前图过大而反复解码。
+[计算服务](../../../packages/limina/src/daemon/compute-service.ts)记录每次成功计算所用的键。分析准备、构建后消费者分析、图导出、分析缓存发布、空闲预热以及各订阅域的事实读取分别维护记录。同一用途的新计算完成后，替换上次的键集合。仅当其他正在进行或已完成的计算都不再需要某个条目时，才移除它。失败、被取代或已失效的计算不能清理较新计算所用的条目。条目移除后，最后一个借用者归还时才扣减用量。[生命周期测试](../../../packages/limina/src/__tests__/resident-analysis.spec.ts)覆盖共享键、并发计算和超过原有容量的暂存。这样既能在连续编辑时回收旧版本，也能避免因当前图过大而反复解码。
 
 [治理证据](../../../packages/limina/src/daemon/governance-evidence.ts)直接保留独立的签名和观测。命中后仍须复核当前观测。已解析的本地普通文件可以按原始路径重新判断是否存在。包解析、缺失资源与非普通文件仍需原解析器复核。[资源测试](../../../packages/limina/src/__tests__/resource-resolution-conditions.spec.ts)覆盖文件移除和目录替换。
 
@@ -179,7 +185,7 @@ CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立
 
 [治理裁决缓存](../../../packages/limina/src/governance/verdict-cache.ts)按域保存到 `.limina/cache/governance-v1/<config-hash>/{graph,source,proof}.v8`。解码前核验 SHA-256，再检查结构版本 4、发布标识、所属域、Limina 版本、配置路径、有效配置版本、计数和空问题列表。损坏或缺字段的记录不可用，诊断按本次输入重新生成。`--force`、`cache: false` 和自定义 Provider 会禁用复用。[测试](../../../packages/limina/src/__tests__/governance-verdict-cache.spec.ts)覆盖字节损坏和可正常解码的错误结构。
 
-只有前台[写入方](../../../packages/limina/src/governance/verdict-store.ts)可以替换裁决。数据相同则跳过写入。持有该域的写租约时，在暂存前和原子改名前分别与本次请求首次观测到的物理版本比较。每次发布使用独立标识，即使其他进程先改写再还原相同数据，也能识别中间的更新。使用 Daemon 时，`complete-governance` 要求已交付所有计划输入，并重新核对配置、规则输入和图观测。[受管输出发生变化](../../../packages/limina/src/preflight/analysis-cache.ts)时，要复核其余输入和写后回执，放弃旧计划的发布。改名后由 `commit-governance` 对照磁盘核对已发布版本。即使丢失这次确认，也不会重复写入。
+只有前台[写入方](../../../packages/limina/src/governance/verdict-store.ts)可以替换裁决。数据相同则跳过写入。持有该域的写租约时，在暂存前和原子改名前分别与本次请求首次观测到的物理版本比较。每次发布使用独立标识，即使其他进程先改写再还原相同数据，也能识别中间的更新。发布前，`validate-facts` 要求所有明细页均已交付，并重新核对配置和观测输入。客户端还要核对自己的规则输入。[受管输出发生变化](../../../packages/limina/src/preflight/analysis-cache.ts)时，要复核其余输入和写后回执，放弃旧快照的发布。Daemon 不读取已发布的治理裁决。物理分析索引的发布确认有独立流程。
 
 Daemon 提供完整项目图时，前台将这份图传给[项目解析器](../../../packages/limina/src/core/tsconfig.ts)，使用图中的生成文件和已确定的归属解析当前配置。若此处调用默认 Provider 重新取图，治理裁决命中之前就会重复执行依赖分析。这次解析的结果不写入本地 Provider 的项目缓存。
 
@@ -361,6 +367,8 @@ Native 生产入口不以独立 AST cache 或 Programless 扫描器作为编译�
 
 [Source phases](../../../packages/limina/src/source-check/phases.ts) 分离只读准备、Knip 执行/清理和只读 ownership/authority/reporting。Runner 按同一份[资源声明](../../../packages/limina/src/pipeline/resources.ts)顺序执行各阶段。启用 Knip 或配置仍可变时，整个任务保留 manifest 与临时文件的写锁。冻结的配置未启用 Knip 时，Source 跳过按归属包构建模块集合的工作，对 manifest、生成文件和 Checker 缓存申请读锁，允许其他读取方并行，同时排除有冲突的写入。公开 task 仍是 `source:check`，最终 source 结果只发布一次。Knip 失败或清理错误仍阻止后续阶段发布成功。Phase wall 观测不授权其他读取方在 Knip 临时入口可见时并发扫描，也不削弱 manifest、repository、generated-file 或跨进程 lease 约束。
 
+Source 订阅 Knip 时，前台可复用本次检查为生产者回执读取的[摘要](../../../packages/limina/src/utils/file-digest.ts)。读取前后的文件描述符必须具有相同的高精度标识，复用时再次核对当前路径。标识精度不足、文件被替换或重新调用时都要重新读取。保留回执校验与最终输入复核。
+
 [源码归属解析](../../../packages/limina/src/source-check/tsconfig-ownership-resolution.ts)在一次同步治理检查中，最多遍历一次各候选根的引用关系。候选根直接包含文件时无需遍历。解析器只共享按遍历顺序排列的可达配置列表，每个文件仍分别选择最近的匹配根，并检查所有匹配的叶配置。[下一次检查](../../../packages/limina/src/__tests__/source.spec.ts)会重新创建解析器，使修改后的引用列表生效。
 
 [Vue 依赖收集](../../../packages/limina/src/core/project-dependencies/provider.ts)与[已取得资格的 Vue 回执绑定](../../../packages/limina/src/core/analysis-cache/vue-execution-inputs.ts)各自为一次同步只读批次创建新的 `PathBindingReplay`。依赖收集还在该批次内复用首次叶节点绑定和物理身份。回执绑定仍重新观察叶节点；两条路径的内容读取和回执比较继续实时执行。作用域在任何 await、物化、受管写入或进程启动前结束。准入与发布保留独立的新鲜校验。[准入回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)在启用和禁用缓存时均拒绝后续内容变化，以及指向同一 canonical declaration 的祖先链接改指。此复用不是文件系统原子快照。
@@ -388,6 +396,8 @@ Generated config 身份相对 active workspace root 判定；更高目录里的 
 远程生产者交接时，[前台](../../../packages/limina/src/preflight/manager.ts)在释放生产者快照后首次打开消费者分析缓存，沿用本次强制分析和发布策略。确认配置稳定后，替换 Provider 时可直接使用新控制器。已有本地控制器仍须用交接回执证明旧分析代次可以延续。
 
 当 `prepareConsumerPhase` 收到同一个默认 preflight manager 当前 generation 签发的已准入 receipt 时，[生产者交接复用](../../../packages/limina/src/core/build-graph/producer-handoff.ts)可将本次调用内的已验证工作区上下文、Stage B1 锁定框架／Vue 依赖集合以及声明上下文验证证明传递至替换后的消费者 provider generation，同时不延续已退役的 `CollectionGeneration`。替换 provider 仍会立即撤销生产者 seal，并建立全新的 provider generation、`SourceCompletenessSeal`、`EvidenceReader` 与实时的 checker ownership discovery。每次复用前均会重新校验输入稳定性（`EpochInputs.assertStable`）、精确语义与 staged 签名以及已观察 staged 文件字节，任何漂移都会回退到完整重新收集或缓存刷新；`AnalysisCacheController.tryContinueProducerHandoff` 仅在所有已观察输入零漂移时延续当前分析 epoch（以保留完整项目记录供缓存发布），[Svelte 消费者投影](../../../packages/limina/src/core/build-graph/svelte-consumer-view.ts)则在首轮按锁定源引用预判 `sourceCheckRoot`，并保留推断后的逐字节比对作为最终校验器。[交接复用回归](../../../packages/limina/src/__tests__/producer-handoff-reuse.spec.ts)覆盖工作区／锁定事实／声明证明／Svelte 单轮投影复用、I09 seal 隔离、glob 漂移拒绝以及缓存发布恢复。
+
+从磁盘恢复后，物理身份字段的枚举顺序可能改变。[声明证明](../../../packages/limina/src/core/build-graph/declaration-context-validation.ts)对每个文件身份单独做规范化，保留声明和请求的顺序，避免交替执行 Proof 和 Check 时反复淘汰未变化的模块投影。[Vue](../../../packages/limina/src/checker/vue-semantic-overlay.ts)逐项比较规范化后的有序路径和内容再复用文本摘要，各项目仍分别解析配置。
 
 交接 provider 时若保留原分析周期，即将释放的 Astro 管理器可为新管理器留下[序列化记录](../../../packages/limina/src/core/analysis-cache/astro-context-cache.ts)。当前记录优先于上一次快照。[恢复流程](../../../packages/limina/src/core/astro-semantic/persistence.ts)先校验记录完整性、项目与工具链身份以及原始读取观测，新管理器才能使用记录。活动 Program 仍归原管理器所有。记录失效或输入变更时必须重新收集。[交接测试](../../../packages/limina/src/__tests__/astro-semantic-toolchain.spec.ts)还要求记录未覆盖的执行根文件单独取得证据。
 
@@ -463,9 +473,9 @@ Native 事实变更可能使治理失效，同时 Checker 仍判定项目为最�
 
 [远程执行范围](../../../packages/limina/src/core/analysis-cache/execution-inputs.ts)固定所选配置、实际执行的配置和输入路径。客户端已保留请求路径，服务端只回传校验范围额外包含的路径，客户端将两者合并用于写入冲突判断。只有成功且未申请写入豁免的校验可以在同一范围、同一只读重放中复用。本地新增观察按自身版本检查。图未刷新时，先严格校验当前范围。成功就同时证明了原始基线。若输入发生漂移，仍须校验受管写入以外的输入及输出回执，才能交接。读取或通信失败时直接报告错误。图刷新后，原始基线按受管写入范围校验，当前范围仍须严格校验。
 
-[Daemon](../../../packages/limina/src/daemon/selected-execution-inputs.ts) 将选择范围绑定到当前活动快照。首次登记后，客户端只发送范围标识和本次豁免。每次校验仍纳入新增的框架观察，重新核对物理输入并返回新增路径。快照释放后，范围标识随即失效。同一快照中的并发严格治理校验可共享一次输入重放。生产者证明也可按 Checker 并发度分组，只有属于同一次输入重放的严格读取才能合并。两类请求分别组批，首次读取前封闭批次。[客户端](../../../packages/limina/src/daemon/compute-client.ts) 在发送其他请求或释放快照之前发出待校验批次。每项计划独立核对绑定并返回各自的结果。受管写入豁免、Checker 启动和发布分别保留独立校验边界。
+[Daemon](../../../packages/limina/src/daemon/selected-execution-inputs.ts) 将选择范围绑定到当前活动快照。首次登记后，客户端只发送范围标识和本次豁免。每次校验仍纳入新增的框架观察，重新核对物理输入并返回新增路径。快照释放后，范围标识随即失效。同一快照中的并发严格治理校验可共享一次输入重放。生产者证明也可按 Checker 并发度分组，只有属于同一次输入重放的严格读取才能合并。两类请求分别组批，首次读取前封闭批次。[客户端](../../../packages/limina/src/daemon/compute-client.ts) 在发送其他请求或释放快照之前发出待校验批次。各选择范围独立核对绑定，分别返回结果。异步读取结束前已释放的绑定不能返回成功。受管写入豁免、Checker 启动和发布分别保留独立校验边界。
 
-[计算服务](../../../packages/limina/src/daemon/compute-service.ts)按活动快照和目标配置路径登记首份校验成功的执行输入。客户端保留独立副本，只有闭包和调用参数与副本完全相同时才发送句柄。服务端每次都重新核对调用和当前输入，重新构造执行闭包。释放快照时一并丢弃句柄。
+[计算服务](../../../packages/limina/src/daemon/compute-service.ts)按活动快照和目标配置路径登记首份校验成功的执行输入。客户端保留独立副本，只有闭包和调用参数与副本完全相同时才发送句柄。服务端每次都重新核对调用和当前输入，重新构造执行闭包。释放快照时一并丢弃句柄。服务端返回闭包完整性、冲突和缺失观测。只有[客户端](../../../packages/limina/src/typecheck/admission/execution-admission.ts)能决定启动工具、拒绝执行或报告证据不可用。
 
 [输入重放轮次](../../../packages/limina/src/core/analysis-cache/epoch-inputs.ts)在一个明确的只读前置检查阶段内，复用相同 key、path 和 descriptor 的当前观察。包清单枚举和 manifest 身份可在本轮内共享物理元数据。两次[本地类型根目录扫描](../../../packages/limina/src/core/analysis-cache/directory-fingerprint.ts)各自开始新的重放，以便发现两次扫描之间替换的链接目标。一次同步配置检查内部可以共享祖先路径绑定，文件内容仍会重读。TypeScript host 通过最初提供文本的 system 重读，因此同一路径即使有物理内容回执，Vue overlay 仍按自己的视图校验。已安装的 TypeScript 实现文件，以及使用标准编译器且没有虚拟文件的[有界 Native Program](../../../packages/limina/src/core/typescript-semantic/native-program-host.ts) 的根源文件，均由物理 reader 读取。开启和关闭缓存时，根源文件的读取方式一致。新发现回执显式标记这个 reader。恢复时，文件元数据标记和路径绑定匹配即可复用当前物理文本版本。严格重放会重新打开文件。未标记来源的 TypeScript 回执通过当前编译器 system 重读。[校验所有者](../../../packages/limina/src/typecheck/admission/input-validation.ts)将复用限制在活动异步阶段与协调器 revision 内。baseline、current 及上下文作用域仍分别核对自己的期望值和路径绑定；受管输出例外不传递给严格作用域。受管写入完成和图刷新会使共享观察失效。清理、复制和启动检查在私有重放中重新读取输入，包括授权回调内发生的修改。重放期间，并发的只读检查仍可使用当前基线。重放失败时使共享观察失效。重放成功后，仅在开始时捕获的 revision 仍为当前值时才替换活动基线。已经结束的异步阶段不能保留复用权限。显式只读 replay 共享祖先 symlink 观察、相同 leaf 绑定和物理身份读取。POSIX 下，目录条目名称精确匹配后，允许同级文件共享 canonical parent；leaf symlink、非规范路径（包括点路径段和尾部分隔符）、大小写或 Unicode 拼写未知、列目录失败及 Windows 保留 native realpath。未进入作用域的读取保持新鲜；显式有界分析可按本页单次分析内的读取约定复用首次绑定。后续每轮都重建 parent、leaf 和物理观察，原子替换或祖先重定向不能借用上一轮。实现复用 Node AsyncLocalStorage、文件系统 API 和局部 Map，不增加依赖或 mtime 信任。[重放回归](../../../packages/limina/src/__tests__/execution-input-replay.spec.ts)与[准入回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)检查重复 reader 成本、同 mtime 内容变化、等内容 symlink 重定向及受管写入例外隔离；这不承诺原子文件系统快照。
 

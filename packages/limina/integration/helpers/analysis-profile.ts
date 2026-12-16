@@ -17,7 +17,12 @@ export async function readAnalysisProfile(
 }
 
 export function profileMetric(profile: AnalysisProfile, key: string): number {
-  return profile.metrics
-    .filter((metric) => metric.key === key)
-    .reduce((value, metric) => value + metric.value, 0);
+  return (
+    profile.metrics
+      // Per-request IPC metrics expand the invocation aggregate.
+      .filter(
+        (metric) => metric.key === key && metric.scope[0] !== 'daemon-request',
+      )
+      .reduce((value, metric) => value + metric.value, 0)
+  );
 }

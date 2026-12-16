@@ -20,7 +20,8 @@
     "packages/limina/src/__tests__/daemon-consumer.spec.ts": "continues only the matching Svelte producer",
     "packages/limina/src/__tests__/helpers/producer-workspace.ts": "createSvelteProducerWorkspace(",
     "packages/limina/integration/tests/mixed-svelte-producers.spec.ts": "daemon.consumer.prepared",
-    "packages/limina/src/core/build-graph/svelte-consumer-view.ts": "createSvelteDeclarationBindings("
+    "packages/limina/src/core/build-graph/svelte-consumer-view.ts": "createSvelteDeclarationBindings(",
+    "packages/limina/src/daemon/compute-snapshot.ts": "interface PrepareConsumerRequest"
   },
   "stateVariables": {
     "g,slot,provider,refreshes": "Command generation, distinct complete-slot identity, provider generation, and slot-preserving refresh count.",
@@ -39,7 +40,7 @@
     "Stay": "packages/limina/src/preflight/materialization.ts::ensureMaterialization",
     "ReplaceSlot": "packages/limina/src/preflight/manager.ts::#prepareConsumerPhase",
     "FinishProducer": "packages/limina/src/core/build-graph/producer-receipt.ts::issueProducerBuildReceipt(",
-    "MaterializeMirrors": "packages/limina/src/preflight/manager.ts::await materializeProducerDeclarationMirrors(",
+    "MaterializeMirrors": "packages/limina/src/preflight/manager.ts::materializeProducerDeclarationMirrors(",
     "ChangeDeclaration": "packages/limina/src/core/build-graph/producer-receipt.ts::assertProducerBuildReceipt(",
     "RequestConsumer": "packages/limina/src/daemon/compute-client.ts::async prepareConsumer(",
     "Disconnect": "packages/limina/src/preflight/manager.ts::error instanceof DaemonComputeDisconnectedError",
@@ -108,9 +109,9 @@
   "counterexamples": "Late-receipt removes three guards together; never infer that each is necessary. A producer graph with a failed or copied receipt must be rejected. Skipping mirror publication or accepting changed declarations also breaks the consumer contract.",
   "empiricalVerification": "Run preflight.spec.ts (in-flight materialization and replacement cases). Run producer-handoff-reuse.spec.ts for the real same-command handoff with an unchanged analysis epoch. Use daemon-consumer.spec.ts to challenge the generation, mirror contents and one-time handoff. Run mixed-svelte-producers.spec.ts to check the built CLI prepares consumers in the daemon and repairs missing output on a later command. The producer reuse witness checks pre-build mapping eligibility. Receipt issue still observes the post-build mapping independently.",
   "driftReview": {
-    "baseline": "39ff72c884d48d06fdb200a766f5c0b385c62118",
-    "committedSourceHash": "0f5ad3b6b4d8dbbf4c4052e9be62c98b6a563fa4e4cd2564ad2bd8da89aef5ed",
-    "sourceHash": "0d3989678c134cc0310022e5d8c8a754769c084ae3e88959438f0c5b0b579a34",
+    "baseline": "b286ca8ca05f0a8a24adabda06274172bbf9cda7",
+    "committedSourceHash": "0d3989678c134cc0310022e5d8c8a754769c084ae3e88959438f0c5b0b579a34",
+    "sourceHash": "6ddac3356e2f709cd2aa58586081e03d380fcf7da8225e858527dccbf4a2112d",
     "modelHash": "a96a8966688c2d5019be0ef9291b9af2066710dbccc4b35d0d90f87882f75971"
   }
 }

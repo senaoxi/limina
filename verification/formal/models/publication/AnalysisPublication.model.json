@@ -1,5 +1,5 @@
 {
-  "scope": "Analysis retry versus command replay and final publication (I09–I11); retained from preflight experiment. The optional post-rename receipt also models foreground governance publication to a daemon.",
+  "scope": "Analysis retry, command replay and final publication (I09–I11). The foreground writes the physical index and may ask the daemon to retain the matching analysis. Client verdict writes share the physical revision guard and end at rename.",
   "sourceMapping": {
     "packages/limina/src/daemon/publication-blocks.ts": "publicationReader",
     "packages/limina/src/__tests__/daemon-prewarm.spec.ts": "pages large publications",
@@ -18,16 +18,17 @@
     "packages/limina/src/preflight/analysis-cache-blocks.ts": "sweepUnreachable",
     "packages/limina/src/pipeline/execution-tasks.ts": "ensureCoreAnalysisPrepared",
     "packages/limina/src/check-reporting/atomic-writer.ts": "writeJsonAtomically",
-    "packages/limina/src/daemon/compute-client.ts": "async commitGovernance(",
-    "packages/limina/src/governance/verdict-store.ts": "scope.onPublished?.(published)",
+    "packages/limina/src/daemon/compute-client.ts": "async commitPublication(",
+    "packages/limina/src/governance/verdict-store.ts": "observeVerdict(file).revision !== baseline",
     "packages/limina/src/governance/verdict-cache.ts": "writeVerdictCache",
     "packages/limina/src/daemon/compute-service.ts": "commitPublication(",
-    "packages/limina/src/daemon/governance-planner.ts": "verdictCacheRevision(scope, this.plan.domain)",
     "packages/limina/src/preflight/daemon-bridge.ts": "governancePublication(",
     "packages/limina/src/__tests__/governance-verdict-cache.spec.ts": "newer writer",
     "verification/formal/evidence/governance/replay.mjs": "runImplementationReplay('governance')",
-    "packages/limina/integration/formal/governance.mjs": "new LiveGovernancePlan(",
-    "verification/formal/run-implementation.mjs": "spawnSync"
+    "packages/limina/integration/formal/governance.mjs": "loseAnalysisReply(",
+    "verification/formal/run-implementation.mjs": "spawnSync",
+    "packages/limina/src/daemon/snapshot-facts.ts": "async complete(",
+    "packages/limina/src/daemon/protocol.ts": "kind: 'commit-publication'"
   },
   "stateVariables": {
     "phase,commands,retries": "Command settled once; only analysis retries.",
@@ -35,7 +36,7 @@
     "externalIndex,baseline,index,restored": "One competing physical revision, coarse restore predicate.",
     "published,badPublish,rejected,storageFailure": "Events at validation, skip and index replacement.",
     "writerCurrent": "Whether the controller and manager still own the pending publication.",
-    "acknowledgement": "A publication can be retained or discarded after physical revalidation. Reply loss cannot repeat any effects."
+    "acknowledgement": "After the client publishes an analysis index, the daemon may retain or discard its staged rows. Losing that reply cannot repeat an effect."
   },
   "initialState": "Before command; saved qualification is supplied, not derived.",
   "actions": {
@@ -54,10 +55,10 @@
     "Stay": "packages/limina/src/preflight/analysis-cache-store.ts::async publish",
     "ValidateFinal": "packages/limina/src/preflight/analysis-cache-store.ts::await assertPublicationCurrent(assertCurrent)",
     "RetireWriter": "packages/limina/src/preflight/analysis-cache.ts::assertOwner?.()",
-    "ConfirmRevision": "packages/limina/src/daemon/compute-client.ts::async commitGovernance(",
-    "LoseAcknowledgement": "packages/limina/src/governance/verdict-store.ts::scope.onPublished?.(published)"
+    "ConfirmRevision": "packages/limina/src/daemon/compute-service.ts::readPhysicalRevision(handle.snapshot.storePath) === publishedRevision",
+    "LoseAcknowledgement": "packages/limina/src/daemon/compute-client.ts::async commitPublication("
   },
-  "assumptions": "WriteBlocks includes pulling missing content-addressed blocks from the live snapshot under the foreground lease. Transfer failure aborts before index replacement. Page order, byte counts, digests and truncation are covered by implementation tests. OtherIndexWrite models a competing physical revision. SavedQualified is an input to the model; CacheReopen checks the pre-analysis choice between reusing a decoded disk candidate and reading a replacement index. A block filter makes the invocation read-only. External inputs remain stable after the final observation; writer ownership and physical baseline can change before the synchronous check and rename. Only destination storage failure is modeled as a best-effort skip. CacheReopen checks cooperative lease order, block rollback and reclamation. One completed command precedes the dependent analysis. Concurrent independent pipeline tasks and deferred disposal are outside this ordering. Governance uses a single staged file under a lease. WriteBlocks represents staging that file. Its optional acknowledgement can be lost or overtaken after replacement. The revision stops changing after the acknowledgement in this one-observation model.",
+  "assumptions": "WriteBlocks includes pulling missing content-addressed blocks from the live snapshot under the foreground lease. Transfer failure aborts before index replacement. Page order, byte counts, digests and truncation are covered by implementation tests. OtherIndexWrite models a competing physical revision. SavedQualified is an input to the model; CacheReopen checks the pre-analysis choice between reusing a decoded disk candidate and reading a replacement index. A block filter makes the invocation read-only. External inputs remain stable after the final observation; writer ownership and physical baseline can change before the synchronous check and rename. Only destination storage failure is modeled as a best-effort skip. CacheReopen checks cooperative lease order, block rollback and reclamation. One completed command precedes the dependent analysis. Concurrent independent pipeline tasks and deferred disposal are outside this ordering. For client verdicts, WriteBlocks represents staging one file under a lease and CommitIndex represents its final revision comparison and rename. ConfirmRevision and LoseAcknowledgement apply only to a detached analysis publication. The model assumes a current generation at receipt time. DaemonDispatch covers invalidation. The revision stops changing after the acknowledgement in this one-observation model.",
   "safety": {
     "TypeOK": "Finite phase/counter domains.",
     "NoEffectReplay": "One command despite analysis retry.",
@@ -117,11 +118,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Physical index bytes can change without changing their semantic content. A writer retired during the final await must not publish even when the input and index both match. A competitor between CommitIndex and ConfirmRevision defeats an unchecked receipt. Losing a receipt cannot trigger another command. Ignoring the final CAS permits a replacement during awaited validation to be overwritten.",
-  "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection. Use evidence/governance/replay.mjs for stale, cancelled and overtaken verdict writes and a lost optional receipt.",
+  "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection. Use evidence/governance/replay.mjs for stale, cancelled and overtaken verdict writes and a dropped analysis-cache reply after the service accepts the published index. Check the one-shot receipt, exact disk bytes and absence of a second request. Re-encode the index at the same generation and require refusal to retain it.",
   "driftReview": {
-    "baseline": "39ff72c884d48d06fdb200a766f5c0b385c62118",
-    "committedSourceHash": "880460b8091ba0c24cabec98326f43f99887a5bc6d1d8e26fa7fea8f45198977",
-    "sourceHash": "e7c05832c3e8a84a49b3063a2f86042111822393d77b5891abe018c5ca3d26b1",
+    "baseline": "b286ca8ca05f0a8a24adabda06274172bbf9cda7",
+    "committedSourceHash": "c2399851da024113fc51c55220694a973eb2f2b32556f21317b98f8a95a12c43",
+    "sourceHash": "6d67e7e501e9e5cb486d04ae31d41b15a5733f3a1430b5946334dda6131c1f89",
     "modelHash": "a00f2faefb4fa6b27e9e7436f9780a092b977cb673cbe2ca24e525ed6f760c7d"
   }
 }

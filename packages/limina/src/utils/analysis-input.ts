@@ -71,7 +71,33 @@ interface AnalysisReadStore {
   readonly parent: AnalysisReadStore | undefined;
 }
 
-const observations = new AsyncLocalStorage<AnalysisReadStore>();
+// A tool can keep the async context of its first call for its whole lifetime.
+// Detach the observers (including the parent chain) when their operation ends.
+interface ReadScope {
+  current: AnalysisReadStore | undefined;
+}
+const observations = new AsyncLocalStorage<ReadScope>();
+
+async function settleReadScope<T>(scope: ReadScope, result: Promise<T>) {
+  try {
+    return await result;
+  } finally {
+    scope.current = undefined;
+  }
+}
+
+function runReadScope<T>(current: AnalysisReadStore, operation: () => T): T {
+  const scope: ReadScope = { current };
+  try {
+    const result = observations.run(scope, operation);
+    if (result instanceof Promise) return settleReadScope(scope, result) as T;
+    scope.current = undefined;
+    return result;
+  } catch (error) {
+    scope.current = undefined;
+    throw error;
+  }
+}
 
 interface ReadDispatch {
   input: AnalysisRead;
@@ -91,7 +117,7 @@ export function withAnalysisReads<T>(
   operation: () => T,
   onPublishBatch?: AnalysisReadBatchObserver,
 ): T {
-  return observations.run(
+  return runReadScope(
     {
       invoke: observer,
       observer,
@@ -110,7 +136,7 @@ export function withAdditionalAnalysisReads<T>(
   operation: () => T,
   onPublishBatch?: AnalysisReadBatchObserver,
 ): T {
-  const parent = observations.getStore();
+  const parent = observations.getStore()?.current;
   const invoke: AnalysisReadObserver =
     parent === undefined
       ? observer
@@ -118,7 +144,7 @@ export function withAdditionalAnalysisReads<T>(
           parent.invoke(input);
           observer(input);
         };
-  return observations.run(
+  return runReadScope(
     {
       invoke,
       observer,
@@ -148,7 +174,7 @@ export function observeAnalysisRead<T>(
   input: AnalysisRead,
   validated?: { derive: (input: AnalysisRead) => T; value: T },
 ): void {
-  const store = observations.getStore();
+  const store = observations.getStore()?.current;
   if (store === undefined) return;
   dispatchAnalysisReadTo(store.invoke, input, validated);
 }
@@ -157,7 +183,7 @@ export function publishAnalysisReadBatch(
   source: object,
   emitToObserver: (observer: AnalysisReadObserver) => void,
 ): void {
-  const leaf = observations.getStore();
+  const leaf = observations.getStore()?.current;
   if (leaf === undefined) return;
   const chain: AnalysisReadStore[] = [];
   for (
@@ -227,7 +253,7 @@ export function readAnalysisFileDigest(
   stamped?: string,
 ): string {
   const read = () => digestFile(path).hash;
-  const shouldObserve = observations.getStore() !== undefined;
+  const shouldObserve = observations.getStore()?.current !== undefined;
   const before =
     shouldObserve && bytes === undefined ? configFileStamp(path) : undefined;
   const value =
@@ -256,7 +282,7 @@ export function readTypeScriptConfigInput(
   path: string,
   read: () => string | undefined,
 ): string | undefined {
-  if (observations.getStore() === undefined) return read();
+  if (observations.getStore()?.current === undefined) return read();
   const { value, configStamp } = readStampedConfig(
     path,
     read,
@@ -279,7 +305,8 @@ export function readTypeScriptContentInput(
   isPhysical = false,
   canStamp: boolean = isPhysical,
 ): string | undefined {
-  if (observations.getStore() === undefined) return system.readFile(path);
+  if (observations.getStore()?.current === undefined)
+    return system.readFile(path);
   const read = () => system.readFile(path);
   const { value, configStamp } = canStamp
     ? readStampedConfig(path, read, configFileStamp(path))

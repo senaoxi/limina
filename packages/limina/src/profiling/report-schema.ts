@@ -16,6 +16,7 @@ const uuid = z.uuidv4();
 const interval = z.tuple([nonnegativeInteger, nonnegativeInteger]);
 const scope = z.union([
   z.tuple([z.literal('invocation')]),
+  z.tuple([z.literal('daemon-request'), z.uuidv4()]),
   z.tuple([z.enum(['project', 'context', 'graph', 'task']), label]),
 ]);
 const producer = z.union([

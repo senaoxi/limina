@@ -1,5 +1,6 @@
 export type ProfileScope =
   | readonly ['invocation']
+  | readonly ['daemon-request', string]
   | readonly ['project' | 'context' | 'graph' | 'task', string];
 
 export type Interval = readonly [startUs: number, endUs: number];

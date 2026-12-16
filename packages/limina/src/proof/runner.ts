@@ -13,7 +13,6 @@ import {
 import {
   type ProofVerdictCacheData,
   readVerdictCache,
-  verdictCacheRevision,
   type VerdictCacheScope,
   writeVerdictCache,
 } from '../governance/verdict-cache';
@@ -22,7 +21,7 @@ import {
   assertGovernanceInputsStable,
   getHydratedGraphBinding,
   governancePublication,
-  readProofPlan,
+  readGovernanceFacts,
 } from '../preflight/daemon-bridge';
 import { withPreflight } from '../preflight/resolve';
 import {
@@ -443,20 +442,10 @@ async function resolveProofPlan(
   state: ProofRunState,
   scope: VerdictCacheScope,
 ): Promise<ProofPlan> {
+  await readGovernanceFacts(state.generatedGraph, 'proof', []);
   if (!scope.enabled || state.findings.length > 0)
     return { mode: 'full', revision: undefined };
-  const remote = await readProofPlan(state.generatedGraph);
   const previous = readVerdictCache<ProofVerdictCacheData>(scope, 'proof');
-  if (remote !== undefined) {
-    const revision = verdictCacheRevision(scope, 'proof');
-    return revision !== remote.revision ||
-      (remote.mode === 'reuse' &&
-        (previous?.digest !== remote.verdict.digest ||
-          previous.entryProjectCount !== state.entryProjectPaths.length ||
-          previous.dtsConfigCount !== state.dtsConfigPaths.length))
-      ? { mode: 'full', revision }
-      : remote;
-  }
   const qualify = () => qualifyProof(state, scope, previous);
   return state.readView === undefined
     ? qualify()

@@ -8,28 +8,17 @@ import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import { observeAnalysisRead, readAnalysisInput } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
-import { digestFile } from '#utils/file-digest';
+import { digestFile, verifiedCheckFileDigest } from '#utils/file-digest';
 import { preparePhysicalPathBatch } from '#utils/physical-file-identity';
 import { existsSync } from 'node:fs';
 import path from 'pathe';
-import {
-  type EpochInputReplay,
-  EpochInputs,
-} from '../core/analysis-cache/epoch-inputs';
-import { prepareSourceProjectEntries } from '../core/facts/source-projects';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
 import {
   computeWorkspaceDigest,
   hashGovernanceInput,
 } from '../governance/digests';
-import {
-  canUseVerdictCache,
-  readVerdictCache,
-  type SourceVerdictCacheData,
-  verdictCacheRevision,
-} from '../governance/verdict-cache';
-import type { LiminaPreflightManager } from '../preflight';
+import type { SourceVerdictCacheData } from '../governance/verdict-cache';
 import { getSourceOwnerIdentity } from './import-authority-grants';
 import { collectKnipConfigClosure } from './knip/routing';
 import type { SourceProjectEntry } from './source-types';
@@ -90,7 +79,8 @@ function observeFile(
   const known =
     before === undefined
       ? undefined
-      : verified?.verifiedContentDigest(file, before);
+      : (verified?.verifiedContentDigest(file, before) ??
+        verifiedCheckFileDigest(file, before));
   const { value, configStamp } =
     known === undefined
       ? readStampedConfig(file, read, before)
@@ -166,9 +156,7 @@ export function sourceConfigPaths(
   ];
 }
 
-export function sourcePlanEvidence(
-  inputs: SourceInputs,
-): SourceProjectEvidence {
+function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
   const { config, entries, generatedGraph } = inputs;
   const workspaceDigest = computeWorkspaceDigest(inputs);
   const membership = hashGovernanceInput({
@@ -283,76 +271,26 @@ function compactSourceEvidence(
   };
 }
 
-interface SourcePlan {
-  readonly entries: readonly SourceProjectEntry[];
-  readonly known: ReadonlyMap<string, string>;
-  readonly evidence: SourceProjectEvidence;
-  readonly compactEvidence?: SourceReuseEvidence;
-  readonly revision: string | undefined;
-  assertStable(
-    replay?: EpochInputReplay,
-    outputs?: ReadonlySet<string>,
-  ): Promise<void>;
-}
-
-export async function prepareSourcePlan(
-  preflight: LiminaPreflightManager,
-): Promise<SourcePlan> {
-  const { config } = preflight;
-  const scope = {
-    config,
-    enabled: canUseVerdictCache({
-      config,
-      force: preflight.isForcedAnalysis,
-      hasCustomMocks: preflight.isUsingCustomProviders,
-    }),
-    namespace: preflight.artifactNamespace,
-  };
-  const previous = readVerdictCache<SourceVerdictCacheData>(scope, 'source');
-  const generatedGraph = await preflight.ensureGeneratedGraph();
-  const verified = preflight.getAnalysisCache()?.cache.inputs;
-  const inputs = new EpochInputs(verified);
-  const entries = await inputs.run(async () =>
-    prepareSourceProjectEntries({
-      generatedGraph,
-      graphRoute: await preflight.ensureSourceGraphProjectExtensions(),
-      pathIndex: await preflight.ensureWorkspacePathIndex(),
-      providers: preflight.providers,
-      rootDir: config.rootDir,
-      workspaceLookup: await preflight.ensureWorkspaceLookupIndex(),
-    }),
-  );
-  const workspaceContext = await preflight.ensureWorkspaceValidated();
-  const workspacePackages = await preflight.ensureWorkspacePackages();
-  const packageOwners = await preflight.ensurePackageOwners();
-  const workspaceDependencyDeclarations =
-    await preflight.ensureWorkspaceDependencyDeclarations();
-  const evidence = inputs.run(() =>
-    sourcePlanEvidence({
-      config,
-      generatedGraph,
-      entries,
-      workspaceContext,
-      workspacePackages,
-      packageOwners,
-      workspaceDependencyDeclarations,
-      verified,
-    }),
-  );
+export function prepareSourcePlan(
+  inputs: SourceInputs,
+  previous: SourceVerdictCacheData | undefined,
+): {
+  evidence: SourceProjectEvidence;
+  known: ReadonlyMap<string, string>;
+  compactEvidence: SourceReuseEvidence | undefined;
+} {
+  const evidence = sourcePlanEvidence(inputs);
   const known = new Map<string, string>();
   for (const [configPath, digest] of evidence.imports) {
     const cached = previous?.importAuthority[configPath];
     if (cached?.digest === digest) known.set(configPath, cached.factsDigest);
   }
   return {
-    entries,
     evidence,
     known,
     compactEvidence:
-      known.size === entries.length
+      known.size === inputs.entries.length
         ? compactSourceEvidence(evidence, previous)
         : undefined,
-    revision: verdictCacheRevision(scope, 'source'),
-    assertStable: (replay, outputs) => inputs.assertStable(outputs, replay),
   };
 }

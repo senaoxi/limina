@@ -1,4 +1,5 @@
 import { deserialize, serialize } from 'node:v8';
+import { effectiveConfigVersion } from '../config/analysis-version';
 import type {
   AnalysisInput,
   DiscoveryRecord,
@@ -20,7 +21,6 @@ import {
   indexConsumers,
   type ProjectBoundary,
 } from '../governance/impact';
-import { canUseVerdictCache } from '../governance/verdict-cache';
 import type { ComputedSnapshot } from './compute-service';
 import type {
   SerializedGraphProjectFacts,
@@ -185,11 +185,10 @@ export class GovernanceEvidence {
     this.reads = new EpochInputs(cache?.inputs);
     if (
       cache &&
-      canUseVerdictCache({
-        config,
-        force: preflight.isForcedAnalysis,
-        hasCustomMocks: preflight.isUsingCustomProviders,
-      })
+      config.cache !== false &&
+      !preflight.isForcedAnalysis &&
+      !preflight.isUsingCustomProviders &&
+      effectiveConfigVersion(config) !== undefined
     ) {
       this.#cache = cache;
     }
@@ -270,7 +269,9 @@ export class GovernanceEvidence {
     for (const [path, row] of candidate.signatures) {
       if (
         affected.has(path) ||
-        (known.get(path) !== row.digest && !candidate.prewarmed?.has(path))
+        (!this.#isBackground &&
+          known.get(path) !== row.digest &&
+          !candidate.prewarmed?.has(path))
       )
         this.targets.add(path);
     }
@@ -304,15 +305,19 @@ export class GovernanceEvidence {
     if (!candidate) return;
     for (const [path, row] of candidate.signatures) {
       if (this.targets.has(path)) continue;
-      if (known.get(path) === row.digest) this.matches.set(path, row.digest);
+      const bytes = candidate.prewarmed?.get(path);
+      if (this.#isBackground) {
+        // Carry qualified signatures through idle passes without consulting
+        // verdicts. A foreground reader can request any missing payload.
+        if (bytes) this.#prewarmed.set(path, bytes);
+      } else if (known.get(path) === row.digest)
+        this.matches.set(path, row.digest);
       else {
-        const bytes = candidate.prewarmed?.get(path);
-        if (!bytes) throw new Error('Missing prewarmed governance facts.');
-        if (this.#isBackground) this.#prewarmed.set(path, bytes);
+        if (!bytes) throw new Error('Missing prewarmed project facts.');
         this.work.set(path, deserialize(bytes) as ProjectFacts);
       }
       this.#signatures.set(path, row);
-      if (candidate.prewarmed && !this.#isBackground) this.adopted++;
+      if (bytes && !this.#isBackground) this.adopted++;
     }
   }
 

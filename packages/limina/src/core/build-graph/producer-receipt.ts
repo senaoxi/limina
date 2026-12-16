@@ -4,7 +4,7 @@ import {
   readAnalysisFileDigest,
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
-import { digestFile } from '#utils/file-digest';
+import { digestCheckInput, digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
 import { typeScriptBomText } from '#utils/typescript-bom';
 import { createHash } from 'node:crypto';
@@ -215,7 +215,11 @@ function sourceConfigClosureIdentity(graph: PreparedTsconfigGraph): string {
 export function captureProducerBuildInputs(
   plan: ProducerBuildPlan,
   analysisInputs?: AnalysisInputs,
+  options?: { readonly retainInputDigests: boolean },
 ): ProducerBuildInputs {
+  const readDigest = options?.retainInputDigests
+    ? digestCheckInput
+    : digestFile;
   const inputs = new Map<string, string>();
   const stamps = new Map<string, string>();
   const recordObservedDigest = (
@@ -245,7 +249,7 @@ export function captureProducerBuildInputs(
       stamps.set(file, before!);
       return;
     }
-    const digest = digestFile(file).hash;
+    const digest = readDigest(file).hash;
     const stamp =
       before !== undefined && before === configFileStamp(file)
         ? before

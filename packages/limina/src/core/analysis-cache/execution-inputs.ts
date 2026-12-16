@@ -257,8 +257,42 @@ export function graphExecutionInputScope(
     };
   }
   const inputs = requireGraphInputs(graph, configs);
-  const selected = [
+  return localExecutionScope(
+    graph,
+    configs,
+    executedConfigs,
     inputs.select(paths),
+    observations,
+  );
+}
+
+// All source selections in a single response start with the same empty
+// requested path set. Only workspace topology is common to those selections.
+export function graphSourceExecutionPaths(
+  graph: PreparedTsconfigGraph,
+  sourceConfigs: ReadonlySet<string>,
+): Map<string, readonly string[]> {
+  const result = new Map<string, readonly string[]>();
+  if (sourceConfigs.size === 0) return result;
+  const inputs = requireGraphInputs(graph, sourceConfigs);
+  const topology = inputs.select(new Set());
+  for (const config of sourceConfigs) {
+    const configs = new Set([config]);
+    const scope = localExecutionScope(graph, configs, configs, topology);
+    result.set(config, [...scope.paths]);
+  }
+  return result;
+}
+
+function localExecutionScope(
+  graph: PreparedTsconfigGraph,
+  configs: ReadonlySet<string>,
+  executedConfigs: ReadonlySet<string>,
+  selectedGraphInputs: EpochInputs,
+  observations?: EpochInputs,
+): ExecutionInputScope {
+  const selected = [
+    selectedGraphInputs,
     ...selectedContextInputs(graph, configs),
     ...selectedEquivalentOutputInputs(graph, executedConfigs),
     ...(observations === undefined ? [] : [observations]),

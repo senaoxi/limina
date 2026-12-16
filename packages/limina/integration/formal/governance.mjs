@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -10,16 +11,28 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../../src/config/loader.ts';
+import { transferConfig } from '../../src/config/transfer.ts';
 import { EpochInputs } from '../../src/core/analysis-cache/epoch-inputs.ts';
 import { ChangeJournal } from '../../src/daemon/change-journal.ts';
+import { DaemonComputeClient } from '../../src/daemon/compute-client.ts';
+import { DaemonComputeService } from '../../src/daemon/compute-service.ts';
+import { messages } from '../../src/daemon/protocol.ts';
+import { WorkspaceSession } from '../../src/daemon/session.ts';
+import { LiveFactSet } from '../../src/daemon/snapshot-facts.ts';
 import { createLiminaArtifactNamespace } from '../../src/domain/artifacts/namespace.ts';
 import {
+  canUseVerdictCache,
   readVerdictCache,
   verdictCacheRevision,
   writeVerdictCache,
 } from '../../src/governance/verdict-cache.ts';
+import {
+  AnalysisCacheStore,
+  publishDetachedAnalysisCache,
+} from '../../src/preflight/analysis-cache-store.ts';
 import {
   bindHydratedGraph,
   governancePublication,
@@ -38,7 +51,15 @@ const configPath = path.join(root, 'limina.config.mjs');
 if (!isChild) {
   writeFileSync(
     path.join(root, 'package.json'),
-    '{"name":"verdict-replay","private":true}',
+    '{"name":"verdict-replay","private":true,"type":"module","packageManager":"npm@11.6.1"}',
+  );
+  writeFileSync(
+    path.join(root, 'package-lock.json'),
+    '{"lockfileVersion":3,"packages":{"":{}}}',
+  );
+  writeFileSync(
+    path.join(root, 'tsconfig.json'),
+    '{"compilerOptions":{"module":"NodeNext","types":[],"noLib":true},"files":["index.ts"]}',
   );
   writeFileSync(configPath, 'export default {};');
   writeFileSync(source, 'export const value = 1;');
@@ -107,6 +128,215 @@ async function replayProjectQueue() {
   const afterCommit = [...resident.pendingProjects('projects')];
   assert.deepEqual(afterCommit, ['provider']);
   return { afterRace, afterCommit };
+}
+
+// Consume the validation right before the first await. A second request must
+// fail both while the first is suspended and after the first has returned.
+async function challengeValidation(graph, manifest, rows) {
+  const suspended = Promise.withResolvers();
+  const snapshot = {
+    graph,
+    preflight: {
+      assertExecutionConfigurationStable() {
+        assert.equal(readFileSync(configPath, 'utf8'), 'export default {};');
+      },
+    },
+  };
+  const live = new LiveFactSet(
+    snapshot,
+    manifest,
+    () => suspended.promise,
+    rows,
+  );
+  await assert.rejects(live.complete(), /incomplete/i);
+  live.read(0);
+  const first = live.complete();
+  const second = live.complete();
+  suspended.resolve();
+  const results = await Promise.allSettled([first, second]);
+  assert.deepEqual(
+    results.map((result) => result.status),
+    ['fulfilled', 'rejected'],
+  );
+  assert.match(results[1].reason.message, /repeated/i);
+  await assert.rejects(live.complete(), /repeated/i);
+}
+
+async function publishAnalysis(service, prepared) {
+  const { cachePublication: publication, snapshotId } = prepared;
+  assert.equal(publication.kind, 'write');
+  const { published, publishedIndexBytes } = await publishDetachedAnalysisCache(
+    {
+      namespace,
+      publication,
+      async assertCurrent() {
+        const [result] = await service.validateInputs({
+          mode: 'graph',
+          snapshotId,
+        });
+        assert.ok(result.ok, result.errorMessage);
+      },
+    },
+  );
+  assert.ok(published && publishedIndexBytes);
+  const index = new AnalysisCacheStore({
+    namespace,
+    configPath: config.configPath,
+    identity: publication.identity,
+  }).path;
+  assert.deepEqual(readFileSync(index), publishedIndexBytes);
+  return { index, publishedIndexBytes };
+}
+
+// Only the detached analysis index has an optional receipt. Deliver the real
+// frame to the service and drop its response after it retains the snapshot.
+async function loseAnalysisReply(service, prepared, signal) {
+  const { snapshotId } = prepared;
+  const { index, publishedIndexBytes } = await publishAnalysis(
+    service,
+    prepared,
+  );
+  const outgoing = new PassThrough();
+  const incoming = new PassThrough();
+  const client = new DaemonComputeClient(outgoing, messages(incoming), signal);
+  const requests = messages(outgoing);
+  const acknowledgement = client.commitPublication({
+    snapshotId,
+    publishedIndexBytes,
+  });
+  const { value: request } = await requests.next();
+  assert.equal(request.kind, 'commit-publication');
+  const retained = service.commitPublication(request);
+  incoming.end();
+  const received = await acknowledgement;
+  outgoing.end();
+  assert.equal((await requests.next()).done, true);
+  assert.equal(received, false);
+  assert.equal(retained, true);
+  assert.equal(service.commitPublication(request), false);
+  assert.deepEqual(readFileSync(index), publishedIndexBytes);
+  return { retained, received };
+}
+
+async function replayFacts(service, session, signal) {
+  const prepareRequest = {
+    canPublish: true,
+    config: transferConfig(config),
+    force: false,
+    profile: false,
+    purpose: 'complete',
+    subscriptionCapabilities: ['graph:check'],
+  };
+  const prepared = await service.prepare(prepareRequest, signal);
+  const { graph, generation, snapshotId } = prepared;
+  const projects = prepared.graphRoute.projectExtensionsByPath.keys().toArray();
+  assert.equal(projects.length, 1);
+  let fault = 'detached';
+  let manifest;
+  let validations = 0;
+  bindHydratedGraph(graph, {
+    config,
+    generation,
+    snapshotId,
+    managedOutputs: new Map(),
+    client: {
+      async openFacts(request) {
+        manifest = await service.openFacts(request, signal);
+        for (const key of ['mode', 'verdict', 'revision']) {
+          assert.equal(Object.hasOwn(manifest, key), false);
+          assert.equal(Object.hasOwn(request, key), false);
+        }
+        if (fault === 'detached')
+          return { ...manifest, generation: generation + 1 };
+        if (fault === 'forged')
+          return {
+            ...manifest,
+            projects: [],
+            matches: [{ projectPath: projects[0], matchedDigest: 'unknown' }],
+          };
+        return manifest;
+      },
+      async readFactPage(request) {
+        return fault === 'missing'
+          ? { graphFacts: [], sourceFacts: [] }
+          : service.readFactPage(request);
+      },
+      async validateFacts(request) {
+        validations++;
+        await service.validateFacts(request, signal);
+      },
+    },
+  });
+  const getFacts = (known) =>
+    readGovernanceFacts(graph, 'graph', projects, known);
+  await assert.rejects(getFacts(), /another snapshot/);
+  await assert.rejects(
+    readGovernanceFacts(graph, 'proof', []),
+    /unsubscribed/i,
+  );
+  fault = 'forged';
+  await assert.rejects(getFacts(), /unknown fact signature/i);
+  fault = 'missing';
+  await assert.rejects(getFacts(), /incomplete/i);
+  await assert.rejects(service.validateFacts(manifest, signal), /incomplete/i);
+  fault = undefined;
+  const { graphFacts } = await getFacts();
+  assert.deepEqual(
+    graphFacts.map((row) => row.projectPath),
+    projects,
+  );
+  await challengeValidation(graph, manifest, graphFacts);
+  const original = manifest;
+  const { digest, projectPath } = graphFacts[0];
+  assert.ok(digest);
+  const known = new Map([[projectPath, digest]]);
+  const stale = { ...scope(), ...governancePublication(graph, 'graph') };
+  assert.deepEqual(read(stale), row('competing'));
+  const match = await getFacts(known);
+  assert.deepEqual(match.graphFacts, [{ projectPath, matchedDigest: digest }]);
+  await assert.rejects(
+    service.validateFacts(original, signal),
+    /no longer active/,
+  );
+  // Replacing a verdict cannot rebase the earlier client or retire current facts.
+  assert.equal(compete('replacement'), 'published');
+  assert.equal(await write(stale, 'stale-after-match'), undefined);
+  const publication = { ...scope(), ...governancePublication(graph, 'graph') };
+  assert.deepEqual(read(publication), row('replacement'));
+  assert.equal(
+    read({ ...scope(), enabled: canUseVerdictCache({ config, force: true }) }),
+    undefined,
+  );
+  const published = await write(publication, 'last');
+  assert.ok(published);
+  assert.equal(validations, 1);
+  await assert.rejects(service.validateFacts(manifest, signal), /repeated/i);
+  const reopened = scope();
+  assert.deepEqual(read(reopened), row('last'));
+  assert.equal(verdictCacheRevision(reopened, 'graph'), published);
+  const analysis = await loseAnalysisReply(service, prepared, signal);
+  service.releaseSnapshot(snapshotId);
+  assert.equal(service.status().activeHandles, 0);
+  await assert.rejects(
+    service.validateFacts(manifest, signal),
+    /no longer active/,
+  );
+  // A different physical revision with the same JSON must not be acknowledged.
+  const next = await service.prepare(
+    { ...prepareRequest, force: true },
+    signal,
+  );
+  const { index, publishedIndexBytes } = await publishAnalysis(service, next);
+  appendFileSync(index, ' ');
+  assert.equal(session.cache.generation, next.generation);
+  const staleRetention = service.commitPublication({
+    snapshotId: next.snapshotId,
+    publishedIndexBytes,
+  });
+  assert.equal(staleRetention, false);
+  service.releaseSnapshot(next.snapshotId);
+  assert.equal(service.status().activeHandles, 0);
+  return { published, validations, analysis: { ...analysis, staleRetention } };
 }
 
 async function replay() {
@@ -179,137 +409,26 @@ async function replay() {
   assert.equal(isCurrent, false);
   assert.deepEqual(read(scope()), row('competing'));
 
-  // Exercise the real foreground adapter. The transport can lose an input
-  // batch, return a detached reply, or disconnect after a successful rename.
-  const { LiveGovernancePlan } = await import(
-    '../../src/daemon/governance-planner.ts'
-  );
-  const graph = { purpose: 'complete' };
-  const revision = verdictCacheRevision(current, 'graph');
-  const checkedInputs = new EpochInputs();
-  checkedInputs.run(() =>
-    readAnalysisInput(source, () => readFileSync(source, 'utf8')),
-  );
-  const snapshot = {
-    config,
-    graph,
-    generation: 1,
-    preflight: {
-      artifactNamespace: namespace,
-      assertExecutionConfigurationStable() {
-        assert.equal(readFileSync(configPath, 'utf8'), 'export default {};');
-      },
-    },
-  };
-  const project = { projectPath: configPath, declaration: {}, runtime: {} };
-  const plan = {
-    domain: 'graph',
-    generation: 1,
-    revision,
-    snapshotId: 'active',
-    planId: 'graph-plan',
-    mode: 'full',
-    changeVersion: journal.version,
-    matches: [],
-    work: [{ projectPath: configPath, reason: 'changed' }],
-    metrics: {
-      visited: 1,
-      collected: 1,
-      reused: 0,
-      adopted: 0,
-      validationUs: 0,
-      planningUs: 0,
-    },
-  };
-  const suspended = Promise.withResolvers();
-  const race = new LiveGovernancePlan(snapshot, plan, () => suspended.promise, [
-    project,
-  ]);
-  race.read(0);
-  const first = race.complete();
-  const second = race.complete();
-  suspended.resolve();
-  const results = await Promise.allSettled([first, second]);
-  assert.deepEqual(
-    results.map((result) => result.status),
-    ['fulfilled', 'rejected'],
-  );
-  const validate = (except, replay) =>
-    checkedInputs.assertStable(except, replay);
-  const partial = new LiveGovernancePlan(snapshot, plan, validate, [project]);
-  await assert.rejects(partial.complete());
-  assert.equal(partial.commit(revision), false);
-  const live = new LiveGovernancePlan(snapshot, plan, validate, [project]);
-  let deliveries = 'detached';
-  let completions = 0;
-  let acknowledgements = 0;
-  let retained;
-  bindHydratedGraph(graph, {
-    config,
-    generation: 1,
-    snapshotId: 'active',
-    managedOutputs: new Map(),
-    client: {
-      async planGovernance(request) {
-        return {
-          ...plan,
-          configVersion: request.configVersion,
-          generation: deliveries === 'detached' ? 0 : 1,
-        };
-      },
-      async readPlanInputs({ offset }) {
-        return deliveries === 'missing'
-          ? { graphFacts: [], sourceFacts: [] }
-          : live.read(offset);
-      },
-      async completeGovernance() {
-        completions++;
-        await live.complete();
-      },
-      async commitGovernance(request) {
-        acknowledgements++;
-        retained = live.commit(request.revision);
-        throw new Error('lost optional receipt');
-      },
-    },
-  });
-  await assert.rejects(
-    readGovernanceFacts(graph, 'graph', revision),
-    /another snapshot/,
-  );
-  deliveries = 'missing';
-  await assert.rejects(
-    readGovernanceFacts(graph, 'graph', revision),
-    /incomplete/,
-  );
-  deliveries = 'complete';
-  const facts = await readGovernanceFacts(graph, 'graph', revision);
-  assert.equal(facts.graphFacts[0].projectPath, configPath);
-  const lost = {
-    ...scope(),
-    ...governancePublication(graph, 'graph'),
-  };
-  read(lost);
-  const published = await write(lost, 'last');
-  assert.equal(completions, 1);
-  assert.equal(acknowledgements, 1);
-  assert.equal(retained, true);
-  assert.equal(live.commit(published), false);
-  await assert.rejects(live.complete());
-  assert.equal(race.commit(revision), false);
-  const reopened = scope();
-  assert.deepEqual(read(reopened), row('last'));
-  assert.equal(verdictCacheRevision(reopened, 'graph'), published);
+  const session = new WorkspaceSession();
+  const service = new DaemonComputeService({ root, session });
+  let result;
+  try {
+    result = await replayFacts(
+      service,
+      session,
+      new globalThis.AbortController().signal,
+    );
+  } finally {
+    service.close();
+    session.close();
+  }
   writeFileSync(
     path.join(root, 'observations.json'),
     `${JSON.stringify(
       {
         original,
-        competing: revision,
-        published,
-        completions,
-        acknowledgements,
-        retained,
+        competing: verdictCacheRevision(current, 'graph'),
+        ...result,
         changes: journal.status(),
         projectQueue,
       },

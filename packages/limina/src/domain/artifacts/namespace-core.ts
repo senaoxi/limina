@@ -241,6 +241,7 @@ function isCleanNormalizedPosixRelativePath(value: string): boolean {
 export function resolveArtifactNamespaceRelativePath(
   namespace: LiminaArtifactNamespace,
   relativePath: string,
+  mode?: 'strict',
 ): string {
   assertLiminaArtifactNamespace(namespace);
   if (
@@ -255,6 +256,10 @@ export function resolveArtifactNamespaceRelativePath(
     if (isArtifactPathInsideOrEqual(namespace.rootDir, targetPath)) {
       return targetPath;
     }
+  }
+  // Wire paths must pass the segment checks before any normalization.
+  if (mode === 'strict') {
+    return resolveArtifactNamespacePath(namespace, ...relativePath.split('/'));
   }
   const normalized = path.normalize(relativePath);
   assertSafeRelativePath(relativePath, normalized);
