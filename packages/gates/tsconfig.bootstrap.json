@@ -6,5 +6,8 @@
     "rootDir": "src",
     "outDir": "dist"
   },
+  "liminaOptions": {
+    "outputs": {}
+  },
   "include": ["src/**/*.ts", "src/**/*.mjs"]
 }

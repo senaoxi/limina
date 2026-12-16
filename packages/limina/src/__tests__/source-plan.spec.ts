@@ -172,19 +172,15 @@ it('detects an in-flight Knip source edit even when the editor restores mtime', 
 });
 
 it.each([true, false])(
-  'observes previously missing ignore rules only with Knip enabled=%s',
+  'does not observe .gitignore creation or edits with Knip enabled=%s',
   async (knip) => {
     const fixture = await sourceFixture(knip);
     try {
       const plan = await prepareSourcePlan(fixture.preflight);
       await plan.assertStable();
-      const file = fixture.path('.gitignore');
-      await writeFile(file, 'packages/two\n');
-      if (knip)
-        await expect(plan.assertStable()).rejects.toMatchObject({
-          inputPath: file,
-        });
-      else await expect(plan.assertStable()).resolves.toBeUndefined();
+      await writeFile(fixture.path('.gitignore'), 'packages/two\n');
+      await writeFile(fixture.path('packages/one/.gitignore'), 'src/a.ts\n');
+      await expect(plan.assertStable()).resolves.toBeUndefined();
     } finally {
       await fixture.cleanup();
     }

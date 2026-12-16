@@ -182,7 +182,7 @@ export default defineConfig({
 
 `source.knip.workspaces` 的键名是已激活的具名非根工作区包名称，例如 `@acme/app`。未知或已排除的名称会让 `source check` 失败。根包请配置在 `root` 下，不能在 `workspaces` 中使用 `"."` 或根包名称。相对目录也不是这里支持的键名。没有名称的非根包仍有源码归属，但不能通过包名配置这个选项。
 
-Limina 会把参与检查的源码交给 Knip，不用另外填写 `project`。例如，下面的 `@acme/app` 需要补充测试入口，并说明为什么有一项依赖和一个文件仍然需要保留。请根据项目实际情况选用这些字段。
+Limina 会把参与检查的源码自动交给 Knip，并固定传入 `--no-gitignore`，使 `.gitignore` 规则既不会隐藏受管文件，也不会触发 Knip 缓存失效；通常无需另外填写 `project`。例如，下面的 `@acme/app` 需要补充测试入口，并说明为什么有一项依赖和一个文件仍然需要保留。请根据项目实际情况选用这些字段。
 
 ```js
 import { defineConfig } from 'limina';

@@ -22,27 +22,6 @@ export default defineConfig({
         ],
       },
     },
-    source: {
-      include: [
-        '...',
-        '**/*.js',
-        '**/*.mjs',
-        '**/*.cjs',
-        '**/*.json',
-        '**/*.vue',
-        '**/*.astro',
-        '**/*.svelte',
-        '**/.vitepress/**/*.ts',
-        '**/.vitepress/**/*.vue',
-      ],
-      exclude: [
-        '...',
-        'vercel.json',
-        '.prettierrc.json',
-        'tsconfig.json',
-        '**/tsconfig.*.json',
-      ],
-    },
     regions: { extendNestedPackageScopes: true },
   },
   source: {

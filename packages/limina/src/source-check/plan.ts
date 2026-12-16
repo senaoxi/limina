@@ -120,12 +120,10 @@ function knipDigest(
   preparePhysicalPathBatch(paths);
   for (const file of [
     ...inputs.workspaceContext.descriptorCandidates.map((entry) => entry.path),
-    ...inputs.workspacePackages.flatMap((owner) => [
+    ...inputs.workspacePackages.map((owner) =>
       path.join(owner.directory, 'package.json'),
-      path.join(owner.directory, '.gitignore'),
-    ]),
+    ),
     ...[
-      '.gitignore',
       'pnpm-lock.yaml',
       'package-lock.json',
       'yarn.lock',

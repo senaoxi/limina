@@ -2,11 +2,12 @@
 
 如果你平时运行 `tsc -p tsconfig.json`，可以先省略 `scope.checkers`，直接运行 `pnpm exec limina check`。Limina 会在已启用的[区域](./regions.md)中寻找 `tsconfig.json`。普通 TypeScript 项目默认交给 `tsc`。
 
-加入 Vue、Astro 或 Svelte 组件后，先拿一个文件（比如 `apps/web/src/Button.vue`）依次看三件事。
+加入 Vue、Astro 或 Svelte 组件后，先拿一个文件（比如 `apps/web/src/Button.vue`）依次看两件事：
 
-1. 希望 Limina 在漏检时提醒你吗？把组件加入 [`scope.source`](./source-boundary.md)。
-2. 哪份 `tsconfig` 负责它？检查那份配置的 `files` 或 `include`。
-3. 用什么工具读懂它？在那份配置里直接写 `src/**/*.vue` 可以让 Limina 选择 `vue-tsc`，也可以用下文的 `scope.checkers` 指定工具。
+1. 哪份 `tsconfig` 负责它？检查那份配置的 `files` 或 `include`。
+2. 用什么工具读懂它？在那份配置里直接写 `src/**/*.vue` 可以让 Limina 选择 `vue-tsc`，也可以用下文的 `scope.checkers` 指定工具。
+
+一旦有受管源码配置持有 Vue、Astro 或 Svelte 语义权威，Limina 会自动把该框架的主组件后缀（`.vue`、`.astro` 或 `.svelte`）纳入默认的 [`scope.source`](./source-boundary.md) 边界；只有需要收窄或替换默认范围时才需要手写 `scope.source`。
 
 这样就能分清漏选文件和选错工具两种问题。只想给某个应用指定检查器、切换到 `tsgo` 或排除自动发现的入口时，再改 `scope.checkers`。
 
@@ -24,7 +25,7 @@ Limina 支持以下固定名称：
 
 ## 把框架组件加入检查 {#components}
 
-自动选择框架检查器和选择需要覆盖的源码文件是两件事。默认源码范围**不包含** `.vue`、`.astro` 或 `.svelte` 文件，需要时应显式添加。如果受管 `tsconfig` 已经包含 Vue 组件，但 Limina 的源码范围没有包含它们，覆盖检查可能报告范围不一致。此时需要让两边描述的文件范围相符。
+当工作区中至少有一份受管源码配置持有 `vue-tsc`、`astro` 或 `svelte-check` 语义权威时，默认的 `scope.source` 边界会自动追加 `**/*.vue`、`**/*.astro` 或 `**/*.svelte`。如果显式配置了不含 `...` 的 `scope.source.include`，则仍需手动补齐框架通配模式，让 `scope.source` 与 `tsconfig` 描述的范围一致。
 
 例如，已有 Vue 和 TypeScript 的单包项目想让 `src/App.vue` 参与检查，可以按以下步骤操作：
 
@@ -42,23 +43,7 @@ Limina 支持以下固定名称：
    }
    ```
 
-3. 在 Limina 配置中把 Vue 文件加入期望覆盖的源码范围：
-
-   `limina.config.mjs`：
-
-   ```js
-   import { defineConfig } from 'limina';
-
-   export default defineConfig({
-     scope: {
-       source: {
-         include: ['...', '**/*.vue'],
-       },
-     },
-   });
-   ```
-
-然后运行 `pnpm exec limina check`，检查报告中的覆盖结果和 `vue-tsc` 构建结果。`...` 保留默认 TypeScript 文件匹配模式。Vue 使用 `checker:build`。没有 Astro 或 Svelte 目标时，`checker:typecheck` 显示 `disabled` 并不表示 Vue 检查被跳过。
+然后运行 `pnpm exec limina check`，检查报告中的覆盖结果和 `vue-tsc` 构建结果。由于 `src/**/*.vue` 会选定 `vue-tsc`，Limina 会自动将 `**/*.vue` 纳入默认源码边界，无需额外手写 `scope.source`。Vue 使用 `checker:build`。没有 Astro 或 Svelte 目标时，`checker:typecheck` 显示 `disabled` 并不表示 Vue 检查被跳过。
 
 ::: details Vue 检查失败时
 
@@ -68,7 +53,7 @@ Limina 支持以下固定名称：
 
 :::
 
-Astro 或 Svelte 项目可按需要加入 `**/*.astro` 或 `**/*.svelte`，并让各自的框架配置覆盖相应文件。它们需要不同的检查器依赖；依赖框架生成类型的项目应在检查前运行对应的同步步骤。依赖位置、受支持版本和前置步骤见[检查器配置](#框架前置条件)。`scope.source` 不会单独改变框架检查器自己的文件选择。
+Astro 或 Svelte 项目只需让各自的框架配置覆盖相应文件以获得检查器归属，激活后 `**/*.astro` 或 `**/*.svelte` 同样会自动进入默认源码边界。它们需要不同的检查器依赖；依赖框架生成类型的项目应在检查前运行对应的同步步骤。依赖位置、受支持版本和前置步骤见[检查器配置](#框架前置条件)。`scope.source` 不会单独改变框架检查器自己的文件选择。
 
 ## 框架前置条件
 
@@ -108,7 +93,7 @@ Astro 和 Svelte 检查器负责类型检查，不生成声明项目。如果某
 | `vue-tsc`      | `vueCompilerOptions` 对象，包括 `{}`；或 `files`、`include` 项以 `.vue` 结尾。                                                                                                                                                                                                        |
 | `svelte-check` | `extends` 项末尾路径段为 `.svelte-kit/tsconfig` 或 `.svelte-kit/tsconfig.json`；或 `files`、`include` 项以 `.svelte` 结尾。                                                                                                                                                           |
 
-如果项目过去依靠组件文件或导入选择框架，可以指定具名检查器，也可以在源配置中添加对应选择器。例如，保留 `src/**/*`，再加上 `src/**/*.vue`，即可表达 Vue 归属并保留项目的其他输入。请安装[框架所需工具](#框架前置条件)；如需检查组件覆盖率，还应配置[期望覆盖的源码范围](#components)。
+如果项目过去依靠组件文件或导入选择框架，可以指定具名检查器，也可以在源配置中添加对应选择器。例如，保留 `src/**/*`，再加上 `src/**/*.vue`，即可表达 Vue 归属并保留项目的其他输入。请安装[框架所需工具](#框架前置条件)；对应框架检查器激活后，其主组件后缀会自动进入默认源码边界，除非你配置了不含 `...` 的 `scope.source.include`。
 
 直接声明 Astro preset 可以让纯 TypeScript 项目使用 `astro`。即使尚无匹配文件，`**/*.vue` 也能选定 `vue-tsc`。选择器必须以完整框架后缀结尾。在 `**/*` 或 `**/*.{ts,vue}` 范围内新增组件、导入组件或安装框架包，均不会改变检查器选择。
 
@@ -169,9 +154,6 @@ import { defineConfig } from 'limina';
 
 export default defineConfig({
   scope: {
-    source: {
-      include: ['...', 'apps/web/**/*.vue'],
-    },
     checkers: {
       'vue-tsc': {
         include: ['apps/web/tsconfig.json'],
@@ -183,7 +165,7 @@ export default defineConfig({
 
 `apps/web/tsconfig.json` 会按指定的 `vue-tsc` 处理。其他没有被具名规则选中的入口仍由自动发现处理。如果 Web 入口是聚合配置，这项指定也适用于它引用到的所有终端源码配置。
 
-示例还把 `apps/web` 的 Vue 组件加入 `scope.source`，同时保留默认的 TypeScript 范围。它不会改变 `tsconfig` 的文件列表：负责 Vue 的源码配置仍需包含这些组件。如果检查器包含了组件，但源码范围没有包含，覆盖检查可能报告范围不一致。已有配置时，请合并这两个字段，并按项目实际范围调整匹配模式。
+由于 `vue-tsc` 已激活，省略 `scope.source.include` 或其中包含 `...` 时，Limina 会自动将 `**/*.vue` 纳入默认源码边界。它不会改变 `tsconfig` 的文件列表：负责 Vue 的源码配置仍需包含这些组件。如果你只需要收窄到特定目录的 `.vue` 文件，再额外配置 [`scope.source`](./source-boundary.md)。
 
 每个具名检查器都使用相同的字段：
 

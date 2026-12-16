@@ -52,6 +52,7 @@ import {
   addDuplicateGraphCoverageFindings,
   collectConfigFileOwners,
 } from './graph-coverage-ownership';
+import { createProofOnDemandCoverageMatcher } from './on-demand-coverage';
 import { proofCacheScope, type ProofPlan, qualifyProof } from './plan';
 import {
   createProofRunState,
@@ -256,6 +257,7 @@ function addCoverageFindings(options: {
   allowlistEntries: AllowlistEntry[];
   baseCoverageByFile: Map<string, CoverageSource[]>;
   coverageByFile: Map<string, CoverageSource[]>;
+  isAllowedOnDemandCoverage: (filePath: string) => boolean;
   outsideCoverage: Map<string, CoverageSource[]>;
   sourceFiles: Set<string>;
   state: ProofRunState;
@@ -278,6 +280,7 @@ function addCoverageFindings(options: {
       config: options.state.config,
       generatedGraph: options.state.generatedGraph,
       graphRoutes: options.state.graphRoutes,
+      isAllowedOnDemandCoverage: options.isAllowedOnDemandCoverage,
       projectConfigCache: proofProjectConfigs(options.state),
       sourceFiles: options.sourceFiles,
       virtualFiles: options.state.generatedGraph.generatedFiles,
@@ -312,12 +315,23 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
   state.checks.add(allowlist.entries.length);
   state.checkItems.record('proof allowlist', { unit: 'rules' });
   state.checkItems.start('source coverage');
+  const workspaceContext = await (
+    state.readView?.queries ?? state.preflight
+  ).ensureWorkspaceValidated();
+  state.readView?.observe('validatedWorkspaceContext', workspaceContext);
+  const onDemandCoverage = createProofOnDemandCoverageMatcher({
+    config: state.config,
+    generatedGraph: state.generatedGraph,
+    workspaceContext,
+    workspaceLookup: state.workspaceLookup,
+  });
   const outsideCoverage = new Map<string, CoverageSource[]>();
   const baseCoverageByFile = collectCoverage({
     checkerTargets: state.checkerTargets,
     config: state.config,
     generatedGraph: state.generatedGraph,
     graphRoutes: state.graphRoutes,
+    isAllowedOnDemandCoverage: onDemandCoverage.isAllowed,
     outsideSourceCoverageByFile: outsideCoverage,
     projectConfigCache: proofProjectConfigs(state),
     sourceFiles,
@@ -333,6 +347,7 @@ async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
   addCoverageFindings({
     baseCoverageByFile,
     coverageByFile,
+    isAllowedOnDemandCoverage: onDemandCoverage.isAllowed,
     outsideCoverage,
     allowlistEntries: allowlist.entries,
     sourceFiles,
