@@ -514,7 +514,10 @@ function actionOutputs(
   return result;
 }
 it('routes benchmark-only changes to repository gates and core validation', () => {
-  const paths = ['packages/limina/bench/analysis-cache-codec.bench.ts'];
+  const paths = [
+    'packages/limina/bench/analysis-cache-codec.bench.ts',
+    'packages/ecosystem-ci/src/run.ts',
+  ];
   const filters = parse(
     readFileSync(
       new URL('../../../../.github/ci/filters.yml', import.meta.url),
@@ -524,6 +527,7 @@ it('routes benchmark-only changes to repository gates and core validation', () =
   const matched = paths.filter((file) =>
     filters.limina_bench?.some((glob) => path.posix.matchesGlob(file, glob)),
   );
+  assert.deepEqual(matched, paths);
   const output = actionOutputs(paths, { limina_bench: matched });
   assert.deepEqual(classification(paths, output).affected, [
     'repository_gates',

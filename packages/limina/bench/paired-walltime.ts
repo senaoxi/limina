@@ -22,7 +22,6 @@ export function measurePairs(
   count: number,
   measure: (round: number, arm: Arm) => WalltimeRun,
 ) {
-  // Keep the final HEAD build for the independent pnpm output compliance check.
   assert.ok(count === 1 || count === 3, 'expected one or three pairs');
   const rounds = [];
   let reference: WalltimeRun | undefined;

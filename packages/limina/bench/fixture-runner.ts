@@ -1,3 +1,16 @@
+import {
+  argumentsFor,
+  installedCommand,
+  type Project,
+  projects,
+  type Scenario,
+  type Task,
+} from '@limina/ecosystem-ci';
+import {
+  assertCompliantBuildOutputs,
+  cleanBuildOutputs,
+  verifyBuildOutputs,
+} from '@limina/ecosystem-ci/pnpm';
 import assert from 'node:assert/strict';
 import {
   existsSync,
@@ -14,10 +27,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import v8 from 'node:v8';
-import { parse as parseYaml } from 'yaml';
 import {
   cliRepo,
   codeIdentity,
+  hashFiles,
   physicalPath,
   writeJson,
 } from './cli-benchmark';
@@ -33,114 +46,20 @@ import {
 } from './walltime-harness';
 
 const repo = path.resolve(import.meta.dirname, '../../..');
-const distribution = path.join(cliRepo, 'packages/limina/dist');
-const cli = path.join(distribution, 'bin/limina.js');
-
-interface Edit {
-  readonly kind: 'leaf' | 'producer';
-  readonly description: string;
-  readonly file: string;
-  readonly marker: string;
-}
-
-export function leafEdit(file: string): Edit {
-  return {
-    kind: 'leaf',
-    description: 'incremental leaf edit',
-    file,
-    marker: '\n// limina-benchmark-leaf-edit\n',
-  };
-}
-
-type Task =
-  | { readonly kind: 'graph' }
-  | {
-      readonly kind: 'check';
-      readonly mode?: 'tsc' | 'tsgo';
-      readonly pipeline?: string;
-      readonly edits: readonly Edit[];
-      readonly snapshot?: {
-        readonly allowWarnings?: boolean;
-        readonly requireAnalysisCache?: boolean;
-      };
-    }
-  | {
-      readonly kind: 'build';
-      readonly target: string;
-      readonly clean: (fixtureRoot: string) => void;
-      readonly verify: (
-        fixtureRoot: string,
-        folder: string,
-      ) => Record<string, unknown>;
-    };
-
-interface BenchmarkCase {
-  readonly caseId: string;
-  readonly label: string;
-  readonly phase: 'cold' | 'warm' | Edit;
-  readonly task: Task;
-}
-
-export function casesFor(task: Task): readonly BenchmarkCase[] {
-  const mode = task.kind === 'check' ? task.mode : undefined;
-  const command = task.kind === 'graph' ? 'graph prepare' : task.kind;
-  const prefix = mode ?? command.replace(' ', '-');
-  const phases = [
-    'cold',
-    'warm',
-    ...(task.kind === 'check' ? task.edits : []),
-  ] as const;
-  return phases.map((phase) => {
-    const suffix = typeof phase === 'string' ? phase : `edit-${phase.kind}`;
-    const description = typeof phase === 'string' ? phase : phase.description;
-    return {
-      caseId: `${prefix}-${suffix}`,
-      label: `${command} (${mode ? `${mode}, ` : ''}${description})`,
-      phase,
-      task,
-    };
-  });
-}
-
-export const graphCases = casesFor({ kind: 'graph' });
 
 interface Fixture {
-  readonly checkout: string;
+  readonly project: Project;
   readonly usage: string;
-  readonly suites: {
-    readonly all: readonly BenchmarkCase[];
-    readonly [key: string]: readonly BenchmarkCase[];
-  };
   readonly config?: string;
   readonly validate?: (fixtureRoot: string) => void;
   readonly prepare?: (fixtureRoot: string, isDryRun: boolean) => void;
   readonly invocation?: () => Pick<
     Parameters<typeof invokeBenchmarkLimina>[0],
-    'basePath' | 'env'
+    'env'
   >;
   readonly metadata: (
     version: (packageDirectory: string) => string | null,
   ) => Record<string, number | string | null | undefined>;
-}
-
-// Keep the checkout SHA in one place for Actions and local benchmarks.
-function pinnedCommit(fixtureRepo: string): string {
-  const { jobs } = parseYaml(
-    readFileSync(path.join(repo, '.github/workflows/codspeed.yml'), 'utf8'),
-  ) as {
-    jobs: Record<
-      string,
-      { steps?: { with?: { repository?: string; ref?: string } }[] }
-    >;
-  };
-  const sha = Object.values(jobs)
-    .flatMap((job) => job.steps ?? [])
-    .find((step) => step.with?.repository === fixtureRepo)?.with?.ref;
-  assert.ok(
-    sha && /^[0-9a-f]{40}$/u.test(sha),
-    `Missing pinned commit for ${fixtureRepo}`,
-  );
-  return sha;
 }
 
 export function memoryStats() {
@@ -150,13 +69,6 @@ export function memoryStats() {
     heapSizeLimitBytes: v8.getHeapStatistics().heap_size_limit,
     totalMemoryBytes: os.totalmem(),
   };
-}
-
-function argumentsFor(task: Task): readonly string[] {
-  if (task.kind === 'graph') return ['graph', 'prepare'];
-  if (task.kind === 'build') return ['build', task.target];
-  if (task.mode === 'tsgo') return ['check', '--mode', 'tsgo'];
-  return task.pipeline ? ['check', task.pipeline] : ['check'];
 }
 
 interface Seeds {
@@ -171,7 +83,7 @@ function hasSeed(seeds: Seeds, task: Task): boolean {
 }
 
 function verify(
-  { task, phase }: BenchmarkCase,
+  { task, phase }: Scenario,
   seeds: Seeds,
   fixtureRoot: string,
   folder: string,
@@ -191,13 +103,15 @@ function verify(
     return graph;
   }
   if (task.kind === 'build') {
-    const counts = task.verify(fixtureRoot, folder);
+    const report = verifyBuildOutputs({ fixtureRoot, scope: 'pnpm' });
+    writeJson(path.join(folder, 'verify-build-outputs.json'), report);
+    assertCompliantBuildOutputs(report);
     seeds.build = true;
     if (isCold) {
       seeds.check = undefined;
       seeds.graph = undefined;
     }
-    return counts;
+    return report.counts;
   }
 
   const previous = isCold || isSeeding ? undefined : seeds.check?.snapshot;
@@ -221,15 +135,16 @@ interface RunContext {
   readonly fixtureRoot: string;
   readonly runDirectory: string;
   readonly isDryRun: boolean;
-  readonly isWalltime: boolean;
+  readonly installed: boolean;
+  readonly cli: string;
   readonly seeds: Seeds;
 }
 
-async function runCase(benchmark: BenchmarkCase, context: RunContext) {
-  const { fixture, fixtureRoot, runDirectory, isDryRun, isWalltime, seeds } =
+async function runCase(benchmark: Scenario, context: RunContext) {
+  const { fixture, fixtureRoot, runDirectory, isDryRun, installed, seeds } =
     context;
   const { caseId, label, task, phase } = benchmark;
-  const name = `${fixture.checkout} ${label}`;
+  const name = `${projects[fixture.project].checkout} ${label}`;
   const commandArguments = argumentsFor(task);
   async function invoke(isSeeding: boolean) {
     const id = isSeeding ? `seed-${caseId}` : caseId;
@@ -239,21 +154,23 @@ async function runCase(benchmark: BenchmarkCase, context: RunContext) {
       ...fixture.invocation?.(),
       args: commandArguments,
       caseId: id,
-      cli,
+      cli: context.cli,
+      command: installed ? installedCommand(fixtureRoot, task) : undefined,
       dryRun: isDryRun,
       fixtureRoot,
       folder,
-      isWalltime: !isSeeding && isWalltime,
       name: isSeeding ? `seed: ${seedName}` : name,
     });
     const verification = isDryRun
       ? { dryRun: true }
       : verify(benchmark, seeds, fixtureRoot, folder, isSeeding);
-    return { caseId, name, ...timing, verification };
+    const observation = installed ? { command: timing.command } : timing;
+    return { caseId, name, ...observation, verification };
   }
 
   if (!isDryRun && (phase === 'cold' || !hasSeed(seeds, task))) {
-    if (task.kind === 'build') task.clean(fixtureRoot);
+    if (task.kind === 'build')
+      cleanBuildOutputs({ cleanBuildInfo: true, fixtureRoot, scope: 'pnpm' });
     rmSync(path.join(fixtureRoot, '.limina'), { force: true, recursive: true });
     if (phase !== 'cold') await invoke(true);
   }
@@ -275,7 +192,13 @@ async function runCase(benchmark: BenchmarkCase, context: RunContext) {
   }
 }
 
-function selectCases(suites: Fixture['suites'], suite: string, cases?: string) {
+function selectCases(
+  suites: Readonly<Record<string, readonly Scenario[]>> & {
+    readonly all: readonly Scenario[];
+  },
+  suite: string,
+  cases?: string,
+) {
   if (cases) {
     const requested = cases
       .split(',')
@@ -312,14 +235,14 @@ export async function runFixtureBenchmark(
       help: { default: false, short: 'h', type: 'boolean' },
       output: { default: os.tmpdir(), type: 'string' },
       suite: { default: 'all', type: 'string' },
-      walltime: { default: false, type: 'boolean' },
+      installed: { default: false, type: 'boolean' },
     },
   });
-  const { checkout } = fixture;
+  const { checkout, ref, suites } = projects[fixture.project];
   const fixtureRepo = `senaoxi/${checkout}`;
   if (values.help) {
     process.stdout.write(
-      `Usage: pnpm run bench:${fixture.usage} [--cases c1,c2] [--fixture DIRECTORY] [--walltime] [--output DIRECTORY] [--dry-run]\nFixture: ${fixtureRepo}@${pinnedCommit(fixtureRepo)}\n`,
+      `Usage: pnpm run bench:${fixture.usage} [--cases c1,c2] [--fixture DIRECTORY] [--output DIRECTORY] [--dry-run]\nFixture: ${fixtureRepo}@${ref}\n`,
     );
     return;
   }
@@ -332,7 +255,7 @@ export async function runFixtureBenchmark(
   );
   const fixtureCommit = readGitHead(fixtureRoot);
   if (fixtureInput === undefined) {
-    const expected = pinnedCommit(fixtureRepo);
+    const expected = ref;
     assert.equal(
       fixtureCommit,
       expected,
@@ -344,20 +267,13 @@ export async function runFixtureBenchmark(
     `Expected Limina-configured ${checkout} checkout at ${fixtureRoot}`,
   );
   fixture.validate?.(fixtureRoot);
-  assert.ok(
-    existsSync(cli),
-    'Build Limina distribution with "pnpm run build" first.',
-  );
-
-  const { walltime: isWalltime, 'dry-run': isDryRun } = values;
-  if (isWalltime && !isDryRun) {
-    assert.ok(
-      parentEnvironment.CODSPEED_RUNNER_MODE === 'walltime' &&
-        Boolean(parentEnvironment.CODSPEED_PROFILE_FOLDER),
-      '--walltime requires running under the CodSpeed Walltime runner',
-    );
-  }
-  const selected = selectCases(fixture.suites, values.suite, values.cases);
+  const { installed, 'dry-run': isDryRun } = values;
+  const distribution = installed
+    ? path.join(fixtureRoot, 'node_modules/limina')
+    : path.join(cliRepo, 'packages/limina/dist');
+  const cli = path.join(distribution, 'bin/limina.js');
+  assert.ok(existsSync(cli), `Missing Limina distribution: ${cli}`);
+  const selected = selectCases(suites, values.suite, values.cases);
   const outputRoot = physicalPath(path.resolve(values.output));
   assert.ok(
     !isInside(repo, outputRoot) && !isInside(fixtureRoot, outputRoot),
@@ -365,7 +281,16 @@ export async function runFixtureBenchmark(
   );
 
   fixture.prepare?.(fixtureRoot, isDryRun);
-  const identity = codeIdentity(cliRepo, 'dist');
+  const identify = () =>
+    installed
+      ? hashFiles(distribution, [
+          'bin/limina.js',
+          'cli.js',
+          'index.js',
+          'package.json',
+        ])
+      : codeIdentity(cliRepo, 'dist');
+  const identity = identify();
   mkdirSync(outputRoot, { recursive: true });
   const runDirectory = mkdtempSync(
     path.join(outputRoot, `${checkout.toLowerCase()}-bench-`),
@@ -377,7 +302,7 @@ export async function runFixtureBenchmark(
     fixtureCommit,
     fixtureRef: fixtureCommit ? `${fixtureRepo}@${fixtureCommit}` : null,
     fixtureRoot,
-    instrument: isWalltime ? 'codspeed-walltime' : 'local-walltime',
+    instrument: installed ? 'ecosystem' : 'local-walltime',
     liminaVersion: readJsonVersion(path.join(distribution, 'package.json')),
     node: process.versions.node,
     platform: `${os.type()}-${os.release()}-${os.arch()}`,
@@ -395,7 +320,8 @@ export async function runFixtureBenchmark(
     fixtureRoot,
     runDirectory,
     isDryRun,
-    isWalltime,
+    installed,
+    cli,
     seeds: { build: false },
   };
   const results = [];
@@ -403,7 +329,7 @@ export async function runFixtureBenchmark(
     results.push(await runCase(benchmark, context));
   }
   assert.equal(
-    codeIdentity(cliRepo, 'dist'),
+    identify(),
     identity,
     'built Limina CLI changed during measurement',
   );

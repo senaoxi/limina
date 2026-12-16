@@ -2,12 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import {
-  casesFor,
-  graphCases,
-  leafEdit,
-  runFixtureBenchmark,
-} from '../fixture-runner';
+import { runFixtureBenchmark } from '../fixture-runner';
 
 const generatedDiagnosticsRelativePath =
   'src/compiler/diagnosticInformationMap.generated.ts';
@@ -38,19 +33,9 @@ function ensureGeneratedDiagnostics(
   );
 }
 
-const edits = [leafEdit('src/tsc/tsc.ts')];
-const tsc = casesFor({ kind: 'check', mode: 'tsc', edits });
-const tsgo = casesFor({ kind: 'check', mode: 'tsgo', edits });
-
 await runFixtureBenchmark(process.env, {
-  checkout: 'TypeScript',
+  project: 'typescript',
   usage: 'typescript [--suite graph|tsc|tsgo|all]',
-  suites: {
-    all: [...graphCases, ...tsc, ...tsgo],
-    graph: graphCases,
-    tsc,
-    tsgo,
-  },
   prepare: ensureGeneratedDiagnostics,
   metadata: (version) => ({
     tscVersion: version('node_modules/typescript'),

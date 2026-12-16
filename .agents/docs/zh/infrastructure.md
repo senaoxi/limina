@@ -94,25 +94,36 @@ Limina Unit 与 Validation Job 用各自的 90 分钟期限限制整个作业。
 
 ### CodSpeed 基准
 
-[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)在推送到 main、同仓 PR 以 main 为目标以及手动触发时运行 CPU 仿真。仿真和五个 CLI 作业均复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。在 CodSpeed 仓库的 General 设置中启用 [Informational Checks on Failure](https://codspeed.io/docs/features/customization#informational-status-check-on-failure)。CodSpeed 保留 CPU 仿真和 Walltime 的历史趋势。其 GitHub App 仍可能标记跨机器的性能变化。该检查在分支保护中仅作参考，判断 CLI 是否退化只使用同机配对结果。
-
-共享 Ubuntu 24.04 runner 的 CPU 型号和负载可能随作业改变，跨机器的绝对耗时变化无法单独证明代码退化。五套 CLI 工作负载由[同机配对作业](../../../.github/actions/paired-walltime/action.yml)执行。同仓非草稿 PR、推送到 main 和手动触发均以 Limina 0.6.0 的发布提交为默认 BASE，用完整 SHA 固定。HEAD 使用 PR 头提交或触发工作流的提交。手动触发可用完整的 `baseline` 提交 SHA 覆盖 BASE。两个版本分别冻结安装并构建，HEAD 的驱动在同一作业内按顺序执行两份 dist CLI。归档配对结果后，每个 CLI 作业使用原有的 CodSpeed 场景名[单独采集一次 HEAD](../../../.github/actions/walltime-trend/action.yml)，使配对两侧的耗时都不包含 `exec-harness` 开销。趋势数据写入 `trend/`，这一步失败不影响配对结果。
-
-[工作流](../../../.github/workflows/codspeed.yml)用完整 SHA 固定 pnpm、Astro、xyflow 和 TypeScript 的 `benchmark/limina` 分支快照，避免分支更新改变比较条件。四份锁文件均使用已发布的 `limina@0.6.0`。更新快照时，先核对分支提交、根清单和锁文件，再修改 checkout 的 `ref`。本地[驱动](../../../packages/limina/bench/fixture-runner.ts)的 `--help` 显示同一份固定值。默认同级目录的 HEAD 必须匹配该提交。显式指定 `--fixture` 或对应的环境变量可测量其他版本，结果记录实际检出的提交。
-
-[配对驱动](../../../packages/limina/bench/run-paired.ts)为每次外部项目测试复制已准备的同一份 fixture，分别隔离缓存与构建目录。Vue 每次用 HEAD 的编译工具生成新项目。pnpm 产物合规集成测试使用最后一轮 HEAD 的构建结果。作业摘要列出每轮耗时变化和配对中位数，`comparison.json`、环境、样本和失败诊断保留 14 天。计时结果供审查，配对驱动错误、不可比较的样本或正确性检查失败会使作业失败。手动触发还会运行 `cli-baseline` 并保留原始 profile。详见[测量边界](./startup-performance.md#基准工作负载)。
-
-pnpm fixture 启用了全局虚拟存储。将相对链接原样复制到层级更深的 `pnpm-walltime/work/fixture` 目录后，`limina.config.mts` 无法导入依赖。[安装步骤](../../../.github/workflows/codspeed.yml)通过 `--config.enable-global-virtual-store=false` 将虚拟存储留在 fixture 内，同时保留共享的内容寻址存储。[工作流测试](../../../packages/limina/bench/pnpm/baseline.spec.ts)覆盖 Corepack 和 `npm exec` 两条安装路径。
-
-全部五个 Walltime 驱动（Vue、Astro、xyflow、pnpm 与 TypeScript）共用 [walltime-harness.ts](../../../packages/limina/bench/walltime-harness.ts)。在 CodSpeed 下使用 `--walltime` 时，[cli-benchmark.ts](../../../packages/limina/bench/cli-benchmark.ts) 会将当前 Node 可执行文件的目录放在被计时 CLI 进程的 `PATH` 首位。这样可防止 CodSpeed 的外层 runner 与内层 `exec-harness` 递归查找 Node，也可避免编译器启动脚本在分析期间向 fixture 写入 V8 profiling 文件。两种计时方式均校验任务通过状态，并在编辑回滚后重置热缓存标记。Vue、xyflow、pnpm 与 TypeScript 的语义检查要求已发布分析缓存。为避免在独立 runner 上重复检出、安装依赖和构建 Limina，`pnpm-walltime` 将 `limina graph prepare`（冷/热）、`limina check`（冷/热/叶子编辑）、`limina build`（冷/热）以及构建产物合规性测试整合到同一份已准备好的 `senaoxi/pnpm` 工作区中。`pnpm-walltime`、`xyflow-walltime` 与 `typescript-walltime` 均在完整检查之外独立上报 `limina graph prepare`（冷/热）Walltime，将 Limina 自身的图准备和缓存恢复耗时与外部编译器耗时解耦，并在热 `graph prepare` 中校验生成图摘要逐字节一致且缓存修订号不变。`xyflow-walltime` 作业在检出目录外准备 `senaoxi/xyflow` 前先构建 Limina，使用 fixture 锁定的 pnpm 版本执行 `--frozen-lockfile --ignore-scripts` 安装，构建 `@xyflow/system` 并为 `@xyflow/svelte` 执行 `svelte-kit sync`，随后测量 `limina graph prepare`（冷/热）以及冷启动、热启动、Svelte 叶子文件编辑（`packages/svelte/src/lib/components/Attribution/Attribution.svelte`）和核心生产者扇出编辑（`packages/system/src/utils/attribution.ts`）四个 `limina check` 场景，覆盖 Native 到 Svelte 的两阶段声明交接、Svelte `svelte-check`、React `tsc` 与 Vue `vue-tsc`。Astro Walltime 作业使用 Node 24.15.0，以同时满足 fixture 的 `>=22.23.4` 要求与 Limina 支持范围；在检出目录外准备 `senaoxi/astro` 前先构建 Limina，使用 fixture 锁定的 pnpm 版本执行 `--frozen-lockfile --ignore-scripts` 安装，再运行 `build:ci` 并按拓扑顺序对 `astro`、`create-astro` 与 `@astrojs/*` 执行 `tsc -b tsconfig.build.json`（避免对交由 Limina 管理引用的测试与源码配置直接执行 `tsc -b`），随后在 `NODE_OPTIONS=--max-old-space-size=8192` 且清理父进程 `PATH`、`npm_*` 与 `pnpm_config_*` 环境变量（避免 `astro-pilot` 误调 Limina 自身的包管理器）的条件下，对冷启动、热启动和叶子文件编辑（`examples/blog/src/consts.ts`）三个场景测量 `limina check astro-pilot`，并拒绝 error 级问题、缺少通过任务及陈旧检查快照。受管声明交付可能刷新执行视图，使成功的 Astro 检查没有可发布的分析缓存。Astro 驱动记录观测到的缓存修订号，未找到缓存时记录 `null`。[受管产物刷新](../../../packages/limina/src/preflight/manager.ts)
-
-TypeScript 基准使用 `--legacy-peer-deps` 安装锁定的 npm fixture，因为 fixture 锁定 Knip 5，而 Limina 0.6.0 声明可选的 Knip 6 支持，并归档失败检查诊断文件（`last-run.json`、`checker-build-diagnostic.log`）。编译器基准不调用 Knip。仓库自身的 frozen 安装仍执行严格的 peer 校验。
+[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)仅运行 CPU 仿真，在推送到 main、同仓以 main 为目标的 PR 涉及相关路径及手动触发时执行。仿真作业复用[仓库 Node 设置](../../../.github/actions/setup-env/action.yml)，通过 OIDC 获取上传凭证。它按 [Vitest 基准配置](../../../packages/limina/vitest.bench.config.ts)运行 `pnpm run bench`。在分支保护中将 GitHub App 检查设为仅供参考，并在 CodSpeed 仓库设置中启用 [Informational Checks on Failure](https://codspeed.io/docs/features/customization#informational-status-check-on-failure)。CLI 耗时与下游兼容性结果均不上传到 CodSpeed。
 
 **依赖准入（2026-11-29）。** 本地 Tinybench 测量耗时。Limina 使用 `@codspeed/vitest-plugin@6.1.1` 标记 Vitest 回调的 CPU 仿真区间，省去自建适配器的维护。Limina 包通过 test catalog 将插件及其 Tinybench peer 声明为开发依赖。Tinybench 2.9.0 复用 Vitest 4.1.12 已安装的版本。插件及其传递依赖 `@codspeed/core@6.1.1` 的 npm 发布版本声明 Apache-2.0，均列有 [CodSpeed Node 项目](https://github.com/CodSpeedHQ/codspeed-node)的 SLSA v1 来源证明。[Tinybench 2.9.0](https://registry.npmjs.org/tinybench/2.9.0) 声明 MIT，未列出来源证明。核查时三个选定版本均未弃用。两个 CodSpeed 包均为上游当时的最新版，发布于 11 月 6 日。Tinybench 上游维护更新的主版本，因此应随 Vitest 一起复查已锁定的 peer。
 
 工作区锁文件新增 23 个包版本条目，其中 21 个声明 MIT。Core 引入 axios 1.21.1、form-data 4.0.6 和 stack-trace 1.0.0-pre2。VitePress 1.6.4 通过 @vueuse/integrations 12.8.2 新绑定了可选的 axios peer。`pnpm run docs:build` 通过。基线与候选的 `pnpm audit` 报告列出相同的安全公告编号。[Dependency Review](https://github.com/senaoxi/limina/actions/runs/46231067952/job/141246747617) 通过漏洞和许可证策略。Limina 未压缩构建产物从 4,428,115 增至 4,428,181 字节（+66 字节，0.0015%），增量全部来自清单中的开发依赖。发布的 JavaScript、声明和许可证文件逐字节一致。
 
 Core 随包提供 linux-x64、linux-arm64、darwin-arm64 的原生预编译产物。缺少兼容绑定时返回 `isBound: false`。现有 pnpm 策略无需授予安装脚本执行许可。Linux、macOS 和 Windows 冻结安装均通过。Linux ARM64 仿真及 [GitHub 托管 x64 上的 OIDC 上传](https://github.com/senaoxi/limina/actions/runs/46226602516/job/141232959539)均已成功。Windows 只验证了安装。维护者升级 Vitest、其 Tinybench peer 或任一 CodSpeed 包时，应复查 peer 锁定版本、原生二进制、许可、冻结安装、发布清单、文档构建和 Vue 矩阵锁文件。停用时删除工作流、基准及配置、脚本和开发依赖，然后重新生成锁文件。
+
+### Ecosystem CI
+
+[Ecosystem CI](../../../.github/workflows/ecosystem-ci.yml)在 pnpm、Astro、xyflow 和 TypeScript 中测试安装后的 Limina 候选包。推送到 main 或同仓非草稿 PR 以 main 为目标时，使用[项目清单](../../../packages/ecosystem-ci/src/projects.ts)中固定的夹具提交和场景。定时任务解析各仓库 `benchmark/limina` 分支的最新提交。手动触发时可选一个或全部四个项目，也可开启分支跟踪。更新固定版本前，先核对下游提交、包清单和锁文件。
+
+执行 `pnpm run build` 后运行 `pnpm run ecosystem-ci --project xyflow`。用 `--fixture LOCAL_GIT_REPO` 从本地仓库获取固定提交，用 `--output OUTPUT` 指定检出目录外尚不存在的结果目录。[执行脚本](../../../packages/ecosystem-ci/src/run.ts)在临时检出的副本中运行。指定 `--track` 时，脚本获取分支最新提交，并记录实际解析到的提交。
+
+脚本打包 `packages/limina/dist`。[安装程序](../../../packages/ecosystem-ci/src/install.ts)仅替换夹具中 Limina 的依赖声明和锁文件条目，再用夹具锁定的包管理器安装，禁用生命周期脚本。它核对压缩包完整性、安装文件、包入口和可执行文件。图准备直接调用安装后的命令。检查和构建先核对下游包脚本的命令，再执行这些脚本。
+
+仅当候选包安装或套件运行失败时，脚本才重新检出同一下游提交，用夹具锁定的已发布 Limina 版本复查。已发布版通过，只能说明候选包这次运行失败，无法据此判定原因。两者都失败时，兼容性结论未定。两种情况都会使作业失败。`result.json` 记录两个提交 ID、候选包的 SHA-256、Node 版本和结果。Actions 将结果及可用的诊断保留 14 天。
+
+项目清单定义 24 个外部场景，实际完成的场景以每次运行的制品为准。[共用检查](../../../packages/limina/bench/walltime-harness.ts)比较冷、热 `graph prepare` 生成的图是否逐字节相同、缓存修订号是否保持不变。`check` 成功时须至少有一个任务通过。[夹具驱动](../../../packages/limina/bench/fixture-runner.ts)在下一个场景使用文件前恢复编辑。
+
+- pnpm 运行冷、热图准备、检查与构建，另测叶子文件编辑。[产物合规测试](../../../packages/limina/integration/tests/pnpm-output-compliance.spec.ts)复用已安装候选包的构建结果。使用 `--config.enable-global-virtual-store=false` 将虚拟存储留在夹具内。配对驱动把夹具复制到更深的目录时，指向全局存储的相对链接可能失效。
+- xyflow 构建 `@xyflow/system`，并为 `@xyflow/svelte` 运行 `svelte-kit sync`。场景覆盖冷、热图准备和检查，以及 Svelte 叶子文件和共享生产者编辑。Ecosystem CI 还运行 `@xyflow/system` 的测试，在生产者中[引入类型错误](../../../packages/ecosystem-ci/src/xyflow.ts)，要求新报告显示 tsc 失败，恢复文件后检查必须通过且没有问题。
+- TypeScript 运行冷、热图准备，分别用 `tsc` 和 `tsgo` 运行冷、热检查与叶子编辑后的检查。其 npm 夹具锁定了 Knip 5，而 Limina 0.6.0 声明可选的 Knip 6 支持，因此用 `--legacy-peer-deps` 安装。编译器检查不调用 Knip。仓库自身的冻结安装仍执行严格的 peer 校验。
+- Astro 使用 Node 24.15.0，运行 `build:ci`，再按拓扑顺序执行 `tsc -b tsconfig.build.json`。[Astro 驱动](../../../packages/limina/bench/astro/run.ts)隔离夹具的包管理器，设置 `--max-old-space-size=8192`。冷启动、热启动与叶子编辑后均运行 `check astro-pilot`，允许警告。[受管声明交付](../../../packages/limina/src/preflight/manager.ts)可能刷新执行视图，使检查结束时没有可发布的缓存。此时驱动将修订号记为 `null`。
+
+### 手动比较 CLI 耗时
+
+[CLI 性能工作流](../../../.github/workflows/performance.yml)仅手动触发，可选择 Vue、任一外部项目或全部五个套件。[配对作业](../../../.github/actions/paired-walltime/action.yml)默认以 Limina 0.6.0 发布提交为 BASE，可通过 `baseline` 传入完整提交 SHA。HEAD 为选定的工作流提交。两个版本分别冻结安装并构建。
+
+对外部项目，`--prepare` 安装夹具锁定的已发布版本，保留夹具原有的依赖声明。HEAD 的驱动在同一台机器上直接调用两个版本构建出的 CLI。不同机器的 CPU 型号与负载可能不同。评估 CLI 耗时应使用[配对测量](./startup-performance.md#cli-配对测量)。耗时变化只供参考。驱动错误、不可比较的样本和正确性检查失败都会使作业失败。启用 `profile` 会另行运行 `cli-baseline` 作业。Actions 将 `comparison.json`、环境、样本、可用的失败诊断及按需采集的 profile 保留 14 天。
 
 ### 包预览发布
 

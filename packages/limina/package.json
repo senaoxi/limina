@@ -106,6 +106,7 @@
     "@codspeed/vitest-plugin": "catalog:test",
     "tinybench": "catalog:test",
     "@limina/build-tools": "workspace:*",
+    "@limina/ecosystem-ci": "workspace:*",
     "vue": "catalog:prod",
     "vue-tsc": "catalog:dev",
     "@typescript/native-preview": "catalog:dev",
