@@ -637,6 +637,15 @@ importers:
         specifier: ~6.0.3
         version: 6.0.3
 
+  packages/ecosystem-ci:
+    devDependencies:
+      '@types/node':
+        specifier: 22.18.0
+        version: 22.18.0
+      yaml:
+        specifier: catalog:dev
+        version: 2.9.1
+
   packages/evals:
     devDependencies:
       '@langfuse/tracing':
@@ -790,6 +799,9 @@ importers:
       '@limina/build-tools':
         specifier: workspace:*
         version: link:../build-tools
+      '@limina/ecosystem-ci':
+        specifier: workspace:*
+        version: link:../ecosystem-ci
       '@limina/gates':
         specifier: workspace:*
         version: link:../gates

@@ -1,3 +1,4 @@
+import { projects } from '@limina/ecosystem-ci';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
@@ -33,7 +34,7 @@ const { values } = parseArgs({
 });
 const { suite } = values;
 assert.ok(
-  suite && ['vue', 'typescript', 'xyflow', 'pnpm', 'astro'].includes(suite),
+  suite && (suite === 'vue' || Object.hasOwn(projects, suite)),
   'unknown suite',
 );
 assert.ok(
@@ -132,8 +133,7 @@ const results = measurePairs(count, (round, arm) => {
     fixtureCommit,
     'wrong fixture revision',
   );
-  const shouldKeepBuild = suite === 'pnpm' && arm === 'head' && round === count;
-  if (fixture && !shouldKeepBuild) {
+  if (fixture) {
     rmSync(work, { recursive: true });
   }
   return run;
@@ -146,7 +146,7 @@ function change(ratio: number): string {
 const markdown = [
   `### ${suite} CLI walltime · same runner · ${base.slice(0, 8)} → ${head.slice(0, 8)}`,
   '',
-  'Use only the paired results below to assess CLI regressions. CodSpeed records HEAD separately for historical trends.',
+  'Compare the paired samples from this runner. Absolute times on other runners are not comparable.',
   '',
   ...(results.sameBuild
     ? [

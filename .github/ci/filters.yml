@@ -51,8 +51,13 @@ limina_runtime:
 limina_unit:
   - "packages/limina/src/**/__tests__/**"
 limina_bench:
+  - "packages/ecosystem-ci/**"
   - "packages/limina/bench/**"
 limina_integration:
+  - "packages/limina/bench/vue-incremental/**"
+  - "packages/limina/bench/cli-benchmark.ts"
+  - "packages/limina/bench/walltime-harness.ts"
+  - "packages/ecosystem-ci/src/pnpm.ts"
   - "packages/limina/integration/**"
 limina_fixtures:
   - "packages/limina/fixtures/**"

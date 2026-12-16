@@ -18,6 +18,7 @@ export default defineConfig({
           'docs/tsconfig.json',
           'packages/build-tools/tsconfig.json',
           'packages/gates/tsconfig.json',
+          'packages/ecosystem-ci/tsconfig.json',
         ],
       },
     },
