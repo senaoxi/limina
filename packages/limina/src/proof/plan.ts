@@ -18,6 +18,7 @@ import {
 } from '../governance/verdict-cache';
 import type { LiminaPreflightManager } from '../preflight';
 import { collectConfiguredAllowlistEntries } from './allowlist';
+import { collectProofOnDemandExtensions } from './on-demand-coverage';
 import type { ProofRunState } from './run-state';
 
 export type ProofPlan =
@@ -103,8 +104,14 @@ export async function qualifyProof(
     expected: [...sourceFiles].sort(compareCodeUnits),
     graphRoutes: state.graphRoutes,
     graphTopologyDigest: computeGraphTopologyDigest(state.generatedGraph),
+    onDemandExtensions: collectProofOnDemandExtensions(
+      state.config,
+      state.generatedGraph,
+    ),
+    outputRoots: [...workspace.outputRoots].sort(compareCodeUnits),
     packageIdentities: workspace.packageIdentities,
     proofConfig: state.config.proof,
+    sourceConfig: state.config.scope?.source,
     allowlistFiles: collectConfiguredAllowlistEntries(state.config).entries.map(
       ({ filePath }) => [filePath, isObservedFilePresent(filePath)],
     ),

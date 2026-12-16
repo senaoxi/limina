@@ -178,7 +178,7 @@ Start by checking the entry points. For instance, a test runner can discover tes
 
 `source.knip.workspaces` keys name active, non-root workspace packages, such as `@acme/app`. Unknown or excluded names fail `source check`. Configure the root package under `root`, not with `"."` or its package name in `workspaces`. Relative directories are not supported keys. Unnamed non-root packages remain source owners but cannot be configured here by package name.
 
-Limina supplies the source files to Knip automatically. You can leave out `project`. In this example, `@acme/app` needs test entries and has a reason to keep one dependency and one file. Pick the fields that fit your project.
+Limina supplies the source files to Knip automatically and invokes Knip with `--no-gitignore` so `.gitignore` rules do not hide governed files or affect Knip cache invalidation. You can leave out `project`. In this example, `@acme/app` needs test entries and has a reason to keep one dependency and one file. Pick the fields that fit your project.
 
 ```js
 import { defineConfig } from 'limina';

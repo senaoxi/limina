@@ -84,6 +84,7 @@ function createKnipArguments(options: KnipCliInvocation): string[] {
     '--reporter',
     'json',
     '--no-exit-code',
+    '--no-gitignore',
     '--no-progress',
     '--no-config-hints',
   );

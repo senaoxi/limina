@@ -78,6 +78,11 @@ export function createPreflightReadQueries(options: {
       (cache.expectedSourceFiles ??= queries.loadExpectedSourceFiles(
         config,
         ensureWorkspaceValidated(),
+        {
+          coreAnalysis: cache.coreAnalysis,
+          generatedGraph: cache.generatedGraph,
+          workspacePathIndex: () => providers.workspace.getPathIndex(),
+        },
       )),
   });
 }

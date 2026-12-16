@@ -1701,6 +1701,11 @@ export class LiminaPreflightManager {
     this.#cache.expectedSourceFiles ??= queries.loadExpectedSourceFiles(
       this.config,
       this.ensureWorkspaceValidated(),
+      {
+        coreAnalysis: this.#cache.coreAnalysis,
+        generatedGraph: this.#cache.generatedGraph,
+        workspacePathIndex: () => this.ensureWorkspacePathIndex(),
+      },
     );
     return this.#cache.expectedSourceFiles;
   }

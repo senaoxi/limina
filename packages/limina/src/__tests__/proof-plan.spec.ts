@@ -175,3 +175,54 @@ it('keeps a caller-provided graph out of proof verdict reuse', async () => {
     expect(await runProof(root)).toMatchObject({ passed: true, hit: 1 });
   });
 });
+
+it('invalidates proof verdict reuse when scope.source.exclude begins excluding a covered on-demand file', async () => {
+  await withTemporaryDirectory('limina-proof-on-demand-', async (root) => {
+    await writeFiles(root, {
+      'package.json': stringifyConfig({
+        name: 'proof-on-demand',
+        private: true,
+      }),
+      'limina.config.mjs': 'export default {};\n',
+      'limina.excluded.config.mjs':
+        "export default { scope: { source: { exclude: ['...', 'tools/config.mjs'] } } };\n",
+      'tsconfig.json': stringifyConfig({
+        compilerOptions: {
+          allowJs: true,
+          module: 'NodeNext',
+          target: 'ES2022',
+          types: [],
+        },
+        include: ['src/**/*.ts', 'tools/config.mjs'],
+      }),
+      'src/main.ts': 'export const main = 1;\n',
+      'tools/config.mjs': 'export default {};\n',
+    });
+    expect(await runProof(root)).toMatchObject({ hit: 0, passed: true });
+    expect(await runProof(root)).toMatchObject({ hit: 1, passed: true });
+    const excludedConfig = await loadConfig({
+      command: 'check',
+      configPath: createFixturePathResolver(root)('limina.excluded.config.mjs'),
+      cwd: root,
+    });
+    const profile = new AnalysisObserver('proof check', performance.now());
+    const findings: ProofFinding[] = [];
+    const isPassed = await runWithProfile(profile, () =>
+      isRunProofCheckImpl(excludedConfig, {
+        deferSnapshot: true,
+        findingSink: findings,
+        logSuccess: false,
+        report: { defer: true },
+      }),
+    );
+    const hit = profile
+      .snapshot()
+      .metrics.find((metric) => metric.key === 'governance.proof.hit')?.value;
+    expect({ hit, passed: isPassed }).toEqual({ hit: 0, passed: false });
+    expect(findings).toContainEqual(
+      expect.objectContaining({
+        code: 'LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH',
+      }),
+    );
+  });
+});

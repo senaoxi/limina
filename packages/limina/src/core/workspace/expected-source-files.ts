@@ -1,13 +1,11 @@
-import ignore from 'ignore';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import path from 'pathe';
 import rawPicomatch from 'picomatch';
 import { escapePath } from 'tinyglobby';
 
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
-import { readAnalysisInput } from '#utils/analysis-input';
+import { compareCodeUnits } from '#utils/collections';
 import {
   isPathInsideDirectory,
   normalizeAbsolutePath,
@@ -20,22 +18,43 @@ import {
 } from './file-candidates';
 import type { ValidatedWorkspaceContext } from './validated-context';
 
+export type ActiveFrameworkSourceFamily = 'astro' | 'svelte' | 'vue';
+
 const DEFAULT_SOURCE_TOKEN = '...' as const;
 
-const defaultSourceInclude = [
-  '**/*.ts',
-  '**/*.tsx',
-  '**/*.d.ts',
-  '**/*.cts',
-  '**/*.d.cts',
-  '**/*.mts',
-  '**/*.d.mts',
+const defaultTypeScriptSourceExtensions = [
+  '.ts',
+  '.tsx',
+  '.d.ts',
+  '.cts',
+  '.d.cts',
+  '.mts',
+  '.d.mts',
 ] as const;
+
+const defaultSourceInclude = defaultTypeScriptSourceExtensions.map(
+  (extension) => `**/*${extension}`,
+);
+
+const frameworkDefaultExtensionByFamily: Record<
+  ActiveFrameworkSourceFamily,
+  string
+> = {
+  astro: '.astro',
+  svelte: '.svelte',
+  vue: '.vue',
+};
 
 const defaultSourceExclude = [
   'node_modules',
   'bower_components',
   'jspm_packages',
+  '.astro',
+  '.svelte-kit',
+  '.vitepress/cache/**',
+  '**/.vitepress/cache/**',
+  '.vitepress/dist/**',
+  '**/.vitepress/dist/**',
 ] as const;
 
 interface ExpandedSourcePatterns {
@@ -156,46 +175,74 @@ function expandSourceExcludePatterns(options: {
   };
 }
 
-function readOptionalGitignoreText(gitignorePath: string): string | undefined {
-  try {
-    return readFileSync(gitignorePath, 'utf8');
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return undefined;
+const activeFrameworkSourceFamilies = new Set<string>([
+  'astro',
+  'svelte',
+  'vue',
+]);
+
+function isActiveFrameworkSourceFamily(
+  family: string | undefined,
+): family is ActiveFrameworkSourceFamily {
+  return family !== undefined && activeFrameworkSourceFamilies.has(family);
+}
+
+function collectFrameworkFamiliesFromGraph(
+  generatedGraph: GeneratedTsconfigGraphResult | undefined,
+): ReadonlySet<ActiveFrameworkSourceFamily> {
+  const families = new Set<ActiveFrameworkSourceFamily>();
+  if (generatedGraph === undefined) return families;
+  if (generatedGraph.ownershipPlan?.typeConfigs instanceof Map) {
+    for (const state of generatedGraph.ownershipPlan.typeConfigs.values()) {
+      if (state.semanticAuthorityUnavailable !== undefined) continue;
+      const family =
+        state.frozenSemanticAuthority?.family ??
+        (state.semanticAuthority.kind === 'locked'
+          ? state.semanticAuthority.family
+          : undefined);
+      if (isActiveFrameworkSourceFamily(family)) {
+        families.add(family);
+      }
     }
-    throw error;
   }
+  if (generatedGraph.governedSources instanceof Map) {
+    for (const units of generatedGraph.governedSources.values()) {
+      for (const unit of units.values()) {
+        if (isActiveFrameworkSourceFamily(unit.semanticAuthority.family)) {
+          families.add(unit.semanticAuthority.family);
+        }
+      }
+    }
+  }
+  return families;
 }
 
-interface OptionalGitignoreObservation {
-  readonly content: string | undefined;
-  readonly filter: ((filePath: string) => boolean) | null;
-}
-
-function createGitignoreFilter(
+export function isUsingDefaultSourceInclude(
   config: ResolvedLiminaConfig,
-): OptionalGitignoreObservation {
-  const gitignorePath = normalizeAbsolutePath(
-    path.join(config.rootDir, '.gitignore'),
-  );
-  const content = readAnalysisInput(
-    gitignorePath,
-    () => readOptionalGitignoreText(gitignorePath),
-    'content',
-  );
+): boolean {
+  const configured = getConfiguredSourcePatterns(config).include;
+  return configured === undefined || configured.includes(DEFAULT_SOURCE_TOKEN);
+}
 
-  if (content === undefined) {
-    return { content: undefined, filter: null };
-  }
+export function collectDefaultRequiredSourceExtensions(
+  activeFrameworkFamilies?: ReadonlySet<ActiveFrameworkSourceFamily>,
+): string[] {
+  const frameworkExtensions = [...(activeFrameworkFamilies ?? [])]
+    .sort(compareCodeUnits)
+    .map((family) => frameworkDefaultExtensionByFamily[family]);
+  return uniquePatterns([
+    ...defaultTypeScriptSourceExtensions,
+    ...frameworkExtensions,
+  ]);
+}
 
-  const matcher = ignore().add(content);
-
-  return {
-    content,
-    filter: (filePath) =>
-      matcher.ignores(toPosixPath(toRelativePath(config.rootDir, filePath))),
-  };
+function collectDefaultSourceIncludePatterns(
+  activeFrameworkFamilies?: ReadonlySet<ActiveFrameworkSourceFamily>,
+): string[] {
+  const frameworkPatterns = [...(activeFrameworkFamilies ?? [])]
+    .sort(compareCodeUnits)
+    .map((family) => `**/*${frameworkDefaultExtensionByFamily[family]}`);
+  return uniquePatterns([...defaultSourceInclude, ...frameworkPatterns]);
 }
 
 function getConfiguredSourcePatterns(config: ResolvedLiminaConfig): {
@@ -256,8 +303,12 @@ function collectSafePackageDirectoryIgnores(options: {
     const body = pattern.slice(0, -3);
     if (body.startsWith('**/')) {
       const segment = body.slice(3);
-      if (!segment.includes('/') && isPlainPathSegment(segment)) {
-        ignores.add(`**/${escapePath(segment)}/**`);
+      if (isPlainRelativeDirectoryPrefix(segment)) {
+        const escaped = segment
+          .split('/')
+          .map((part) => escapePath(part))
+          .join('/');
+        ignores.add(`**/${escaped}/**`);
       }
       continue;
     }
@@ -295,36 +346,51 @@ function isSelectedSourceCandidate(options: {
   return options.includeMatcher(relativePath) && !isExcluded;
 }
 
-function isVisibleThroughGitignore(options: {
-  configRootDir: string;
-  filePath: string;
-  gitignoreFilter: ((filePath: string) => boolean) | null;
-}): boolean {
-  return (
-    !isPathInsideDirectory(options.filePath, options.configRootDir) ||
-    options.gitignoreFilter === null ||
-    !options.gitignoreFilter(options.filePath)
-  );
-}
-
-function createOptionalGitignoreFilter(
+export function createSourceBoundaryExclusionMatcher(
   config: ResolvedLiminaConfig,
-  isUsesDefaultBundleValue: boolean,
-): OptionalGitignoreObservation {
-  return isUsesDefaultBundleValue
-    ? createGitignoreFilter(config)
-    : { content: undefined, filter: null };
+  workspaceContext: Pick<ValidatedWorkspaceContext, 'outputRoots'>,
+): (filePath: string) => boolean {
+  const configured = getConfiguredSourcePatterns(config);
+  const exclude = expandSourceExcludePatterns({
+    configured: configured.exclude,
+    defaults: collectDefaultSourceExcludePatterns({
+      config,
+      outputRoots: workspaceContext.outputRoots,
+    }),
+  });
+  const negativeIncludes = (configured.include ?? [])
+    .filter((pattern) => pattern.startsWith('!'))
+    .map((pattern) => pattern.slice(1))
+    .filter((pattern) => pattern.length > 0);
+  const excludeMatchers = createExcludeMatchers([
+    ...exclude.patterns,
+    ...negativeIncludes,
+  ]);
+  const configRootDirectory = normalizeAbsolutePath(config.rootDir);
+
+  return (filePath: string) => {
+    const relativePath = toPosixPath(
+      toRelativePath(configRootDirectory, filePath),
+    );
+    return excludeMatchers.some((matches) => matches(relativePath));
+  };
 }
 
 export async function collectExpectedSourceFiles(
   config: ResolvedLiminaConfig,
-  _generatedGraph: GeneratedTsconfigGraphResult | undefined,
+  generatedGraph: GeneratedTsconfigGraphResult | undefined,
   workspaceContext: ValidatedWorkspaceContext,
+  options?: {
+    activeFrameworkFamilies?: ReadonlySet<ActiveFrameworkSourceFamily>;
+  },
 ): Promise<Set<string>> {
   const configured = getConfiguredSourcePatterns(config);
+  const activeFrameworkFamilies =
+    options?.activeFrameworkFamilies ??
+    collectFrameworkFamiliesFromGraph(generatedGraph);
   const include = expandDefaultToken({
     configured: configured.include,
-    defaults: defaultSourceInclude,
+    defaults: collectDefaultSourceIncludePatterns(activeFrameworkFamilies),
   });
   const exclude = expandSourceExcludePatterns({
     configured: configured.exclude,
@@ -333,10 +399,6 @@ export async function collectExpectedSourceFiles(
       outputRoots: workspaceContext.outputRoots,
     }),
   });
-  const gitignore = createOptionalGitignoreFilter(
-    config,
-    exclude.usesDefaultBundle,
-  );
   const includeMatcher = createCandidateGlobMatcher(include.patterns);
   const excludeMatchers = createExcludeMatchers(exclude.patterns);
   const configRootDirectory = normalizeAbsolutePath(config.rootDir);
@@ -347,7 +409,7 @@ export async function collectExpectedSourceFiles(
         include.patterns,
         exclude.patterns,
         exclude.usesDefaultBundle,
-        gitignore.content ?? null,
+        [...activeFrameworkFamilies].sort(compareCodeUnits),
       ]),
     )
     .digest('hex');
@@ -368,11 +430,6 @@ export async function collectExpectedSourceFiles(
           excludeMatchers,
           filePath,
           includeMatcher,
-        }) &&
-        isVisibleThroughGitignore({
-          configRootDir: configRootDirectory,
-          filePath,
-          gitignoreFilter: gitignore.filter,
         }),
     },
   );

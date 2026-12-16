@@ -1479,7 +1479,7 @@ describe('runProofCheck dts config semantics', () => {
       }),
     },
     {
-      expected: true,
+      expected: false,
       files: () =>
         createPassingFiles({
           'tools/covered.ts': 'export const value = 1;\n',
@@ -1487,7 +1487,7 @@ describe('runProofCheck dts config semantics', () => {
           'tools/uncovered.vue':
             '<script setup lang="ts">const value = 2;</script>\n',
         }),
-      name: 'does not include unchecked Vue files in the default source boundary',
+      name: 'automatically includes Vue files in the default source boundary when a Vue semantic checker is active',
       scope: () => ({
         checkers: {
           tsc: packageTscChecker,
@@ -2268,6 +2268,10 @@ describe('runProofCheck dts config semantics', () => {
     const includedPaths = [
       'packages/pkg/src/**/*.ts',
       'bower_components/**/*.ts',
+      'docs/.vitepress/cache/**/*.ts',
+      'docs/.vitepress/dist/**/*.ts',
+      'examples/app/.astro/**/*.d.ts',
+      'examples/app/.svelte-kit/**/*.d.ts',
       'ignored-default/*.ts',
       'jspm_packages/**/*.ts',
       'node_modules/**/*.ts',
@@ -2278,6 +2282,10 @@ describe('runProofCheck dts config semantics', () => {
       createPassingFiles({
         '.gitignore': 'ignored-default/*.ts\n!ignored-default/keep.ts\n',
         'bower_components/uncovered.ts': 'export const value = 1;\n',
+        'docs/.vitepress/cache/deps.ts': 'export const cached = 1;\n',
+        'docs/.vitepress/dist/client.ts': 'export const built = 1;\n',
+        'examples/app/.astro/types.d.ts': 'export {};\n',
+        'examples/app/.svelte-kit/ambient.d.ts': 'export {};\n',
         'ignored-default/hidden.ts': 'export const hidden = 1;\n',
         'ignored-default/keep.ts': 'export const keep = 1;\n',
         'jspm_packages/uncovered.ts': 'export const value = 1;\n',
@@ -2304,13 +2312,17 @@ describe('runProofCheck dts config semantics', () => {
         );
         expect(ellipsisFiles).toEqual(
           expect.arrayContaining([
+            'ignored-default/hidden.ts',
             'ignored-default/keep.ts',
             'packages/other/dist/uncovered.ts',
           ]),
         );
         for (const excluded of [
           'bower_components/uncovered.ts',
-          'ignored-default/hidden.ts',
+          'docs/.vitepress/cache/deps.ts',
+          'docs/.vitepress/dist/client.ts',
+          'examples/app/.astro/types.d.ts',
+          'examples/app/.svelte-kit/ambient.d.ts',
           'jspm_packages/uncovered.ts',
           'node_modules/uncovered.ts',
           'packages/pkg/dist/uncovered.ts',
@@ -2434,30 +2446,32 @@ describe('runProofCheck dts config semantics', () => {
     scope?: Partial<NonNullable<ResolvedLiminaConfig['scope']>>;
   }>([
     {
-      contains: ['ignored-default/keep.ts'],
+      contains: ['ignored-default/hidden.ts', 'ignored-default/keep.ts'],
       files: () =>
         createPassingFiles({
           '.gitignore': 'ignored-default/*.ts\n!ignored-default/keep.ts\n',
           'ignored-default/hidden.ts': 'export const hidden = 1;\n',
           'ignored-default/keep.ts': 'export const keep = 1;\n',
         }),
-      name: 'uses root gitignore patterns in the default source exclude',
-      notContains: ['ignored-default/hidden.ts'],
+      name: 'does not apply root .gitignore patterns in the default source exclude',
       scope: { source: { include: ['ignored-default/*.ts'] } },
     },
     {
       contains: [
         'bower_components/uncovered.ts',
-        'ignored-default/hidden.ts',
+        'docs/.vitepress/cache/deps.ts',
+        'examples/app/.astro/types.d.ts',
+        'examples/app/.svelte-kit/ambient.d.ts',
         'jspm_packages/uncovered.ts',
         'packages/pkg/dist/uncovered.ts',
       ],
       files: () =>
         createPassingFiles({
-          '.gitignore': 'ignored-default/*.ts\n',
           'bower_components/uncovered.ts': 'export const value = 1;\n',
           'custom-ignore/hidden.ts': 'export const hidden = 1;\n',
-          'ignored-default/hidden.ts': 'export const hidden = 1;\n',
+          'docs/.vitepress/cache/deps.ts': 'export const cached = 1;\n',
+          'examples/app/.astro/types.d.ts': 'export {};\n',
+          'examples/app/.svelte-kit/ambient.d.ts': 'export {};\n',
           'jspm_packages/uncovered.ts': 'export const value = 1;\n',
           'packages/pkg/dist/uncovered.ts': 'export const value = 1;\n',
           'packages/pkg/tsconfig.json': packageDistributionTsconfig(),
@@ -2471,7 +2485,9 @@ describe('runProofCheck dts config semantics', () => {
             'packages/pkg/src/**/*.ts',
             'bower_components/**/*.ts',
             'custom-ignore/**/*.ts',
-            'ignored-default/*.ts',
+            'docs/.vitepress/cache/**/*.ts',
+            'examples/app/.astro/**/*.d.ts',
+            'examples/app/.svelte-kit/**/*.d.ts',
             'jspm_packages/**/*.ts',
             'packages/pkg/dist/**/*.ts',
           ],
@@ -2479,11 +2495,15 @@ describe('runProofCheck dts config semantics', () => {
       },
     },
     {
-      contains: ['ignored-default/keep.ts'],
+      contains: ['ignored-default/hidden.ts', 'ignored-default/keep.ts'],
       files: () =>
         createPassingFiles({
           '.gitignore': 'ignored-default/*.ts\n!ignored-default/keep.ts\n',
           'custom-ignore/hidden.ts': 'export const hidden = 1;\n',
+          'docs/.vitepress/cache/deps.ts': 'export const cached = 1;\n',
+          'docs/.vitepress/dist/client.ts': 'export const built = 1;\n',
+          'examples/app/.astro/types.d.ts': 'export {};\n',
+          'examples/app/.svelte-kit/ambient.d.ts': 'export {};\n',
           'ignored-default/hidden.ts': 'export const hidden = 1;\n',
           'ignored-default/keep.ts': 'export const keep = 1;\n',
           'node_modules/uncovered.ts': 'export const value = 1;\n',
@@ -2491,7 +2511,10 @@ describe('runProofCheck dts config semantics', () => {
       name: 'expands default source exclude bundle when source exclude includes default token',
       notContains: [
         'custom-ignore/hidden.ts',
-        'ignored-default/hidden.ts',
+        'docs/.vitepress/cache/deps.ts',
+        'docs/.vitepress/dist/client.ts',
+        'examples/app/.astro/types.d.ts',
+        'examples/app/.svelte-kit/ambient.d.ts',
         'node_modules/uncovered.ts',
       ],
       scope: {
@@ -2500,6 +2523,10 @@ describe('runProofCheck dts config semantics', () => {
           include: [
             'packages/pkg/src/**/*.ts',
             'custom-ignore/**/*.ts',
+            'docs/.vitepress/cache/**/*.ts',
+            'docs/.vitepress/dist/**/*.ts',
+            'examples/app/.astro/**/*.d.ts',
+            'examples/app/.svelte-kit/**/*.d.ts',
             'ignored-default/*.ts',
             'node_modules/**/*.ts',
           ],
@@ -2519,7 +2546,46 @@ describe('runProofCheck dts config semantics', () => {
             withLib: false,
           }),
         }),
-      name: 'reports checker-covered MJS files outside the default source boundary',
+      name: 'reports checker-covered MJS files when explicit source include omits the default token',
+      scope: {
+        source: { include: ['packages/pkg/src/**/*.ts'] },
+      },
+    },
+    {
+      contains: [
+        'Typecheck proof source boundary does not match tsconfig coverage',
+        'tools/eslint.config.mjs',
+      ],
+      files: () =>
+        createPassingFiles({
+          'tools/eslint.config.mjs': 'export default [];\n',
+          'tools/tsconfig.json': tsConfig(['eslint.config.mjs'], {
+            compilerOptions: { allowJs: true },
+            withLib: false,
+          }),
+        }),
+      name: 'reports checker-covered on-demand MJS files when matched by scope.source.exclude',
+      scope: {
+        source: { exclude: ['...', 'tools/eslint.config.mjs'] },
+      },
+    },
+    {
+      contains: [
+        'Typecheck proof source boundary does not match tsconfig coverage',
+        'tools/eslint.config.mjs',
+      ],
+      files: () =>
+        createPassingFiles({
+          'tools/eslint.config.mjs': 'export default [];\n',
+          'tools/tsconfig.json': tsConfig(['eslint.config.mjs'], {
+            compilerOptions: { allowJs: true },
+            withLib: false,
+          }),
+        }),
+      name: 'reports checker-covered on-demand MJS files when excluded by a negative scope.source.include pattern',
+      scope: {
+        source: { include: ['...', '!tools/**'] },
+      },
     },
     {
       contains: [
@@ -2567,38 +2633,20 @@ describe('runProofCheck dts config semantics', () => {
     },
     {
       contains: [
-        'Typecheck proof source boundary does not match tsconfig coverage',
-        'tools/covered.vue',
-      ],
-      files: () =>
-        createPassingFiles({
-          'tools/covered.vue':
-            '<script setup lang="ts">const value = 1;</script>\n',
-          'tools/tsconfig.json': tsConfig(['covered.vue'], { withLib: false }),
-        }),
-      name: 'reports checker-covered Vue source files outside the default source boundary',
-      scope: {
-        checkers: {
-          tsc: packageTscChecker,
-          'vue-tsc': { include: ['tools/tsconfig.json'] },
-        },
-      },
-    },
-    {
-      contains: [
-        'Typecheck proof source boundary does not match tsconfig coverage',
-        'tools/covered.svelte',
+        'Source file is not covered by typecheck proof',
+        'tools/uncovered.svelte',
       ],
       files: () =>
         createPassingFiles({
           ...svelteCheckerPeerFiles,
           'tools/anchor.ts': 'export {};\n',
           'tools/covered.svelte': '<script>const value = 1;</script>\n',
+          'tools/uncovered.svelte': '<script>const value = 2;</script>\n',
           'tools/tsconfig.json': tsConfig(['anchor.ts', 'covered.svelte'], {
             withLib: false,
           }),
         }),
-      name: 'reports checker-covered Svelte source files outside the default source boundary',
+      name: 'automatically includes Svelte files in the default source boundary when a Svelte semantic checker is active',
       scope: {
         checkers: {
           tsc: packageTscChecker,
@@ -2705,7 +2753,7 @@ describe('runProofCheck dts config semantics', () => {
     );
   });
 
-  it('filters external island candidates with ../ selectors without applying root .gitignore or root-scoped directory excludes', async () => {
+  it('filters external island candidates with ../ selectors without applying root-scoped directory excludes', async () => {
     await withFixture(
       createPassingFiles({ '.gitignore': '**/*.ts\n' }),
       async (fixture) => {
@@ -2902,6 +2950,139 @@ describe('runProofCheck dts config semantics', () => {
     );
   });
 
+  it('accepts on-demand JS/JSON and Vue extra extensions while keeping duplicate ownership and finalOwner boundaries intact', async () => {
+    await withFixture(
+      createPassingFiles({
+        'docs/Covered.vue': '<script setup lang="ts">const ok = 1;</script>\n',
+        'docs/README.md': '# Uncovered docs stay optional\n',
+        'docs/guide.md':
+          '# Covered guide\n\n<script setup lang="ts">\nconst count = 1;\n</script>\n',
+        'docs/tsconfig.json': stringifyConfig({
+          compilerOptions: {
+            lib: ['ES2023', 'DOM'],
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            noEmit: true,
+            resolveJsonModule: true,
+            strict: true,
+            target: 'ES2022',
+            types: [],
+          },
+          vueCompilerOptions: {
+            vitePressExtensions: ['.md'],
+          },
+          include: ['Covered.vue', 'guide.md'],
+        }),
+        'tools/eslint.config.mjs': 'export default [];\n',
+        'tools/tsconfig.json': tsConfig(['eslint.config.mjs'], {
+          compilerOptions: { allowJs: true },
+          withLib: false,
+        }),
+        'packages/pkg/data.json': JSON.stringify({ ok: true }),
+        'packages/pkg/src/test.ts': 'export const testValue = 1;\n',
+        'packages/pkg/tsconfig.lib.json': tsConfig(
+          ['src/index.ts', 'data.json'],
+          { compilerOptions: { resolveJsonModule: true } },
+        ),
+        'packages/pkg/tsconfig.test.json': tsConfig(['src/test.ts']),
+        'packages/pkg/tsconfig.json': solutionConfig([
+          './tsconfig.lib.json',
+          './tsconfig.test.json',
+        ]),
+      }),
+      async (fixture) => {
+        const autoConfig: ResolvedLiminaConfig = {
+          ...fixture.config,
+          scope: undefined,
+        };
+        const result = await collectTypedProofFindings(autoConfig);
+        expect(result.passed).toBe(true);
+        expect(result.findings).toEqual([]);
+      },
+    );
+  });
+
+  it('reports duplicate checker graph coverage when two configs cover the same on-demand JS file', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/src/shared.mjs': 'export const shared = 1;\n',
+        'packages/pkg/tsconfig.lib.json': tsConfig(
+          ['src/index.ts', 'src/shared.mjs'],
+          { compilerOptions: { allowJs: true } },
+        ),
+        'packages/pkg/tsconfig.test.json': tsConfig(['src/shared.mjs'], {
+          compilerOptions: { allowJs: true },
+        }),
+        'packages/pkg/tsconfig.json': solutionConfig([
+          './tsconfig.lib.json',
+          './tsconfig.test.json',
+        ]),
+      }),
+      async (fixture) => {
+        const result = await collectTypedProofFindings(fixture.config);
+        expect(result.passed).toBe(false);
+        expect(result.findings).toContainEqual(
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.proofDuplicateGraphCoverage,
+            filePath: fixture.path('packages/pkg/src/shared.mjs'),
+          }),
+        );
+      },
+    );
+  });
+
+  it('does not derive framework main extensions from execution finalOwner when frozen semanticAuthority is typescript', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/src/ignored.vue':
+          '<script setup lang="ts">const value = 1;</script>\n',
+      }),
+      async (fixture) => {
+        const graph = createCheckerGraphCoverageProofGeneratedGraph(
+          fixture.rootDir,
+        );
+        const configPath = fixture.path('packages/pkg/tsconfig.json');
+        graph.ownershipPlan.typeConfigs.set(configPath, {
+          configPath,
+          evidence: [],
+          finalOwner: 'vue-tsc',
+          frozenSemanticAuthority: {
+            family: 'typescript',
+            kind: 'locked',
+            source: 'baseline',
+          },
+          kind: 'type',
+          localOwner: { kind: 'pending' },
+          semanticAuthority: {
+            family: 'typescript',
+            kind: 'locked',
+            source: 'baseline',
+          },
+        });
+        const context = await collectValidatedWorkspaceContext({
+          config: fixture.config,
+          rawPackages: [
+            {
+              directory: path.join(fixture.rootDir, 'packages/pkg'),
+              manifest: { name: '@fixture/pkg', private: true },
+              name: '@fixture/pkg',
+            },
+          ],
+        });
+        const sourceFiles = await collectExpectedSourceFiles(
+          fixture.config,
+          graph,
+          context,
+        );
+        expect(
+          [...sourceFiles].map((filePath) =>
+            toPortableRelativePath(fixture.rootDir, filePath),
+          ),
+        ).not.toContain('packages/pkg/src/ignored.vue');
+      },
+    );
+  });
+
   it.each([0, 1])(
     'accepts governed Vue coverage with the provider generation %s',
     async (generation) => {
@@ -2917,7 +3098,6 @@ describe('runProofCheck dts config semantics', () => {
               tsc: packageTscChecker,
               'vue-tsc': { include: ['tools/tsconfig.json'] },
             },
-            source: { include: ['...', '**/*.vue'] },
           });
           await withPreflight(config, async (preflight) => {
             if (generation > 0) {

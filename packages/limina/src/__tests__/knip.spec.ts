@@ -189,6 +189,42 @@ describe('collectKnipSourceIssues', () => {
     }
   });
 
+  it('ignores .gitignore patterns when running real Knip analysis', async () => {
+    const fixture = await createKnipFixture({
+      '.gitignore': 'src/generated-unused.ts\n',
+      'src/generated-unused.ts': 'export const unused = true;\n',
+      'src/index.ts': 'export const value = 1;\n',
+    });
+    try {
+      const issues = await collectKnipSourceIssues({
+        ...fixture,
+        analysisGroups: [{ workspaceNames: ['.'] }],
+        ignoredKeys: new Set(),
+        includeFiles: true,
+        ownerProjects: [
+          {
+            directory: fixture.path(),
+            entryFiles: ['src/index.ts'],
+            ignoreFiles: [],
+            projectFiles: ['src/**/*.ts'],
+            virtualEntrySourceFiles: [],
+          },
+        ],
+      });
+      expect(issues).toEqual({
+        unusedSourceFiles: [
+          {
+            externalCode: 'files',
+            filePath: fixture.path('src/generated-unused.ts'),
+          },
+        ],
+        unusedWorkspaceDependencies: [],
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('keeps Knip project membership exact across siblings and special names', async () => {
     const unused = [
       'src/a.ts',

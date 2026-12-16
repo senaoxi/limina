@@ -54,6 +54,7 @@ function isProjectConfigExists(
 function createProjectOwnerEntries(options: {
   config: ResolvedLiminaConfig;
   configPath: string;
+  isAllowedOnDemandCoverage?: (filePath: string) => boolean;
   route: CheckerGraphProjectRoute;
   projectConfigCache?: CheckerProjectConfigCache;
   sourceFiles: Set<string>;
@@ -88,7 +89,11 @@ function createProjectOwnerEntries(options: {
     .filter((filePath) =>
       isPathInsideDirectory(filePath, projectCoverage.ownerRootDir),
     )
-    .filter((filePath) => options.sourceFiles.has(filePath))
+    .filter(
+      (filePath) =>
+        options.sourceFiles.has(filePath) ||
+        options.isAllowedOnDemandCoverage?.(filePath) === true,
+    )
     .filter((filePath) =>
       isCheckerGraphDeclarationOwnerCandidate(
         filePath,
@@ -101,6 +106,7 @@ function createProjectOwnerEntries(options: {
 function collectOwnerEntries(options: {
   config: ResolvedLiminaConfig;
   graphRoutes: CheckerGraphProjectRoute[];
+  isAllowedOnDemandCoverage?: (filePath: string) => boolean;
   projectConfigCache?: CheckerProjectConfigCache;
   sourceFiles: Set<string>;
   virtualFiles: ReadonlyMap<string, string>;
@@ -114,6 +120,7 @@ function collectOwnerEntries(options: {
         createProjectOwnerEntries({
           config: options.config,
           configPath,
+          isAllowedOnDemandCoverage: options.isAllowedOnDemandCoverage,
           route,
           sourceFiles: options.sourceFiles,
           virtualFiles: options.virtualFiles,
@@ -124,6 +131,7 @@ function collectOwnerEntries(options: {
 
 function collectGovernedOwnerEntries(options: {
   generatedGraph: GeneratedTsconfigGraphResult;
+  isAllowedOnDemandCoverage?: (filePath: string) => boolean;
   sourceFiles: Set<string>;
 }): OwnerEntry[] {
   return [...options.generatedGraph.governedSources].flatMap(
@@ -143,7 +151,11 @@ function collectGovernedOwnerEntries(options: {
                 : unit.configPath,
           };
           return unit.ownedFileNames
-            .filter((filePath) => options.sourceFiles.has(filePath))
+            .filter(
+              (filePath) =>
+                options.sourceFiles.has(filePath) ||
+                options.isAllowedOnDemandCoverage?.(filePath) === true,
+            )
             .filter((filePath) => !isDeclarationInputFile(filePath))
             .map((filePath) => ({ filePath, owner }));
         })
@@ -155,6 +167,7 @@ export function collectConfigFileOwners(options: {
   config: ResolvedLiminaConfig;
   graphRoutes: CheckerGraphProjectRoute[];
   generatedGraph?: GeneratedTsconfigGraphResult;
+  isAllowedOnDemandCoverage?: (filePath: string) => boolean;
   projectConfigCache?: CheckerProjectConfigCache;
   sourceFiles: Set<string>;
   virtualFiles: ReadonlyMap<string, string>;
@@ -174,6 +187,7 @@ function resolveOwnerEntries(
   return hasGovernedSources(options.generatedGraph)
     ? collectGovernedOwnerEntries({
         generatedGraph: options.generatedGraph,
+        isAllowedOnDemandCoverage: options.isAllowedOnDemandCoverage,
         sourceFiles: options.sourceFiles,
       })
     : collectOwnerEntries(options);
