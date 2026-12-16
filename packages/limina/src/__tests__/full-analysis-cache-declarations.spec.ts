@@ -64,7 +64,7 @@ describe('persistent analysis facts policy and declarations', () => {
     );
     workspace.write(
       'limina.config.mjs',
-      'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}},experimental:true};',
+      'export default {regions:{checkers:{tsc:{include:["tsconfig.json"]}}},experimental:true};',
     );
     const rejected = workspace.execute<{ error?: string }>(
       'try { console.log(JSON.stringify(await runCache())); } catch (error) { console.log(JSON.stringify({error: String(error)})); }',
@@ -103,7 +103,7 @@ describe('persistent analysis facts policy and declarations', () => {
       const expectStoreUnchanged = workspace.captureStore();
       workspace.write(
         'limina.config.mjs',
-        `export default Object.defineProperty({scope: {checkers:{tsc:{include:["tsconfig.json"]}}}}, 'cache', {value:false,enumerable:${enumerable}});`,
+        `export default Object.defineProperty({regions: {checkers:{tsc:{include:["tsconfig.json"]}}}}, 'cache', {value:false,enumerable:${enumerable}});`,
       );
       for (const isForced of [false, true]) {
         const result = workspace.runCache({ cache: mode, force: isForced });
@@ -583,7 +583,7 @@ it('recomputes logical declaration membership after alias retargeting across fre
   const workspace = fixture();
   workspace.writeFiles({
     'limina.config.mjs':
-      'export default {scope:{checkers:{tsc:{include:["tsconfig.json","b/tsconfig.json"]}}}};',
+      'export default {regions:{checkers:{tsc:{include:["tsconfig.json","b/tsconfig.json"]}}}};',
     'b/tsconfig.json': JSON.stringify({
       compilerOptions: {
         composite: true,
@@ -645,7 +645,7 @@ it('reassesses a missing Native import without creating a Program after warm ado
   const workspace = fixture();
   workspace.write(
     'limina.config.mjs',
-    'export default {scope:{checkers:{auto:{}}}};',
+    'export default {regions:{checkers:{auto:{}}}};',
   );
   rmSync(workspace.file('src/value.d.ts'));
   workspace.write(
@@ -686,7 +686,7 @@ it('restores unaffected sibling projects and runs incremental observation when a
   });
   workspace.writeFiles({
     'limina.config.mjs':
-      "export default {scope:{source:{include:['packages/*/src/**/*.ts']},checkers:{tsc:{include:['packages/*/tsconfig.json']}}}};",
+      "export default {regions:{source:{include:['packages/*/src/**/*.ts']},checkers:{tsc:{include:['packages/*/tsconfig.json']}}}};",
     'package.json': JSON.stringify({
       name: 'workspace',
       private: true,

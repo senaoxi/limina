@@ -219,7 +219,7 @@ function executionConfigVersion(
     rootDir: config.rootDir,
     configPath: config.configPath,
     graph: config.graph,
-    scope: config.scope,
+    regions: config.regions,
   });
 }
 function assertExecutionConfigVersion(

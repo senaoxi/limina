@@ -127,7 +127,7 @@
 - **Concrete example**：显式 Astro scope 中出现未被 checker roots 覆盖的邻接 framework 文件，不仅凭“文件存在”拒绝 graph，而由适用的 proof source boundary 检查 coverage 缺口；冻结 `semanticAuthority` 仍为 `typescript`、仅因构建染色使 `finalOwner` 为 `vue-tsc` 的纯 TS 项目不会激活默认 `.vue` 纳入。
 - **Protected property**：治理覆盖声明不超出实际 checker 能力，且工作区治理边界独立于 `.gitignore` 保持确定性。
 - **Evidence / Strength / Confidence**：[proof tests](../../../packages/limina/src/__tests__/proof.spec.ts)、[proof plan tests](../../../packages/limina/src/__tests__/proof-plan.spec.ts)、[Knip tests](../../../packages/limina/src/__tests__/knip.spec.ts)、[source plan tests](../../../packages/limina/src/__tests__/source-plan.spec.ts)、[generated graph tests](../../../packages/limina/src/__tests__/generated-graph.spec.ts)；**Strongly executable / Confirmed**。
-- **Boundaries**：配置 include/exclude/allowlist 决定证明范围；显式 `scope.source.include` 不含 `...` 时同时关闭自动框架主后缀与按需覆盖放行。source、graph、proof 通过不证明每个外部工具、package output 或 release 检查均通过。
+- **Boundaries**：配置 include/exclude/allowlist 决定证明范围；显式 `regions.source.include` 不含 `...` 时同时关闭自动框架主后缀与按需覆盖放行。source、graph、proof 通过不证明每个外部工具、package output 或 release 检查均通过。
 
 **Source Config Coverage**：全集在解析成功之前由激活规则确定。已证明的 solution 从源码全集移出。角色或成员枚举不可用的访问继续保留，并限制完整性证明。只有当前 Compiler Path Key 相等才能关联目标与配置的实际输入；物理证据只验证该关联，不能扩大它。同键绑定冲突阻断 local/root 快捷路径；异键物理别名不能制造共享输入 ambiguity。完整 uncovered 声明保留 consumer 分析，不完整证据不能产生成功委托。[Coverage 测试](../../../packages/limina/src/__tests__/native-evidence-contract.spec.ts)、[Checker 观测](../../../packages/limina/src/__tests__/native-program-observation.spec.ts)及[图回归](../../../packages/limina/src/__tests__/generated-graph.spec.ts)分别保护这些责任，包括不同 key、同 inode 的两个请求。
 

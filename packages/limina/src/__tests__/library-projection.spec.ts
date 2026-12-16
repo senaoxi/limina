@@ -79,7 +79,7 @@ function fixture(options: Record<string, unknown> = {}) {
   );
   write(
     'limina.config.mjs',
-    'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
+    'export default {regions:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
   );
   write('tsconfig.json', { files: [], references: [{ path: './packages/a' }] });
   write('packages/a/package.json', { name: '@example/a', private: true });
@@ -101,7 +101,7 @@ function fixture(options: Record<string, unknown> = {}) {
   const config = withFixtureGovernanceRoot({
     rootDir: root,
     configPath: file('limina.config.mjs'),
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   });
   return { root, file, write, config };
 }

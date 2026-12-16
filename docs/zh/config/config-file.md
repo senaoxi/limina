@@ -54,7 +54,7 @@ pnpm exec limina --config ./limina.config.mjs check
 
 ## 默认检查 {#default-governance}
 
-保存后运行 `pnpm exec limina check`。即使配置只返回 `{}`，也会安排[五项默认任务](../built-in-tasks.md#先理解默认检查)。`scope` 决定检查哪些输入和使用哪些检查器。顶层 `graph`、`source` 和 `proof` 用来补充规则，省略它们仍会检查项目引用、源码依赖和覆盖。`source.knip: false` 只关闭可选的 Knip 分析。包检查和发布检查需要单独运行。
+保存后运行 `pnpm exec limina check`。即使配置只返回 `{}`，也会安排[五项默认任务](../built-in-tasks.md#先理解默认检查)。`regions` 决定检查哪些输入和使用哪些检查器。顶层 `graph`、`source` 和 `proof` 用来补充规则，省略它们仍会检查项目引用、源码依赖和覆盖。`source.knip: false` 只关闭可选的 Knip 分析。包检查和发布检查需要单独运行。
 
 配置最外层可以留空。开始写某一组规则后，要提供该组要求的字段。例如，想暂时清空图规则，可以省略 `graph` 或写 `graph: { rules: {} }`，写成 `graph: {}` 会在加载时出错。
 
@@ -220,6 +220,31 @@ export default defineConfig({
 
 ## 配置结构 {#configuration-structure}
 
-`scope` 选择治理区域、源码和检查器入口。`graph`、`source`、`proof`、`package`、`release`、`pipelines`、`concurrency` 和 `cache` 都是顶层字段；可以按需要逐项配置，未填写的字段使用相应默认行为。
+用 `regions` 选择治理输入。下面三个字段都可以省略，设置后对本次参与治理的包共同生效。
+
+| 字段                                     | 用途                                                   |
+| ---------------------------------------- | ------------------------------------------------------ |
+| [`regions.scope`](./regions.md)          | 决定哪些包参与、从哪里停止查找，以及排除哪些项目配置。 |
+| [`regions.source`](./source-boundary.md) | 选择区域内需要检查器覆盖的源码文件。                   |
+| [`regions.checkers`](./checkers.md)      | 选择项目入口并指定负责的检查器。                       |
+
+假设 `scripts/tsconfig.json` 已经覆盖 `scripts/.tools/` 中的工具。下面的配置允许 Limina 继续查找符合条件的嵌套包作用域，在默认覆盖范围上加上隐藏目录中的工具，并指定 `tsc` 负责脚本项目。
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  regions: {
+    scope: { extendNestedPackageScopes: true },
+    source: { include: ['...', 'scripts/.tools/**/*.ts'] },
+    checkers: { tsc: { include: ['scripts/tsconfig.json'] } },
+  },
+  source: { forbidCrossPackageRelativeImports: true },
+});
+```
+
+顶层 [`source`](./source-checks.md) 配置源码检查策略。上例要求禁止跨包相对导入。在 `regions.source.include` 中添加文件不会改变项目的 `tsconfig` 所选的文件。
+
+其他顶层字段包括 `graph`、`proof`、`package`、`release`、`pipelines`、`concurrency` 和 `cache`。省略的字段使用各自的默认行为。
 
 配置路径的基准并不完全相同：源码和区域选择器相对于治理根 `config.rootDir`，而 `cache.dependencies` 相对于配置文件所在目录。`package.entries[].outDir` 即使在没有运行包检查时，也会参与输出目录发现和源码过滤。各字段的用途见[配置概览](./index.md)。

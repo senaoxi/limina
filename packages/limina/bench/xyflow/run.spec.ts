@@ -56,7 +56,7 @@ test('xyflow runs its cases, restores edits and captures failure diagnostics', (
   writeFileSync(
     path.join(passFixture, 'limina.config.mjs'),
     `export default {
-  scope: {
+  regions: {
     source: {
       include: ['packages/system/src/**/*.ts'],
     },

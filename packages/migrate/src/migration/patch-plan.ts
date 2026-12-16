@@ -1,6 +1,6 @@
 import {
   configContextPath,
-  type RegionsConfig,
+  type RegionScopeConfig,
 } from 'limina/internal/config/runner';
 import type { InputTopologyResult } from 'limina/internal/core/build-graph/input-topology';
 import path from 'pathe';
@@ -12,13 +12,13 @@ import type { MigrationPlanningState } from './planning-state';
 import type { MigrationWritePlanItem } from './transaction';
 import { createMigrationWritePlanItem } from './transform';
 
-function regionExclusions(regions: RegionsConfig | undefined) {
-  return regions?.exclude ?? [];
+function regionExclusions(scope: RegionScopeConfig | undefined) {
+  return scope?.exclude ?? [];
 }
 
 function plannedExclusions(state: MigrationPlanningState) {
-  const existing = regionExclusions(state.config.scope?.regions);
-  const planned = regionExclusions(state.candidateConfig.scope?.regions);
+  const existing = regionExclusions(state.config.regions?.scope);
+  const planned = regionExclusions(state.candidateConfig.regions?.scope);
   return planned.slice(existing.length);
 }
 
@@ -85,7 +85,7 @@ function createIsolationConfig(
     configPath,
     originalBytes: null,
     originalContent: null,
-    nextContent: `export default ${JSON.stringify({ scope: { regions: { exclude: exclusions } } }, null, 2)};\n`,
+    nextContent: `export default ${JSON.stringify({ regions: { scope: { exclude: exclusions } } }, null, 2)};\n`,
     status: 'modified',
   };
 }

@@ -3,11 +3,6 @@ import { isPlainConfigRecord } from './shared';
 const removedImportAnalysisReason =
   'config.imports.vue was removed in the Vue semantic architecture release. Delete config.imports.vue; there is no replacement field.';
 
-const movedFields: Readonly<Record<string, string>> = {
-  config: 'scope',
-  regions: 'scope.regions',
-};
-
 function executionFieldTarget(key: string): string {
   return key === 'pipelines' || key === 'concurrency'
     ? key
@@ -34,23 +29,29 @@ const removedGroups: Readonly<Record<string, (value: unknown) => string[]>> = {
   execution: executionProblems,
 };
 
-function movedFieldMessage(from: string, to: string, field: string): string {
-  return from === 'config' && field === 'imports'
-    ? removedImportAnalysisReason
-    : `${from}.${field} has moved to ${to}.${field}.`;
+function movedFieldMessage(from: string, field: string): string {
+  if (from === 'config' && field === 'imports')
+    return removedImportAnalysisReason;
+  const target = field === 'regions' ? 'scope' : field;
+  return `${from}.${field} has moved to regions.${target}.`;
 }
 
-function movedFieldProblems(
-  from: string,
-  to: string,
-  value: unknown,
-): string[] {
+function movedFieldProblems(from: string, value: unknown): string[] {
   const fields = isPlainConfigRecord(value)
     ? Object.getOwnPropertyNames(value)
     : [];
   return fields.length === 0
-    ? [`${from} has moved to ${to}.`]
-    : fields.map((field) => movedFieldMessage(from, to, field));
+    ? [`${from} has moved to regions.`]
+    : fields.map((field) => movedFieldMessage(from, field));
+}
+
+// Older configs declared structural options directly under the same root key.
+function legacyRegionProblems(regions: unknown): string[] {
+  return isPlainConfigRecord(regions)
+    ? ['exclude', 'extendNestedPackageScopes']
+        .filter((field) => Object.hasOwn(regions, field))
+        .map((field) => `regions.${field} has moved to regions.scope.${field}.`)
+    : [];
 }
 
 function rootFieldProblems(
@@ -58,8 +59,10 @@ function rootFieldProblems(
   key: string,
 ): string[] {
   if (Object.hasOwn(removedGroups, key)) return removedGroups[key]!(value[key]);
-  return Object.hasOwn(movedFields, key)
-    ? movedFieldProblems(key, movedFields[key]!, value[key])
+  if (key === 'scope' || key === 'config')
+    return movedFieldProblems(key, value[key]);
+  return key === 'regions'
+    ? legacyRegionProblems(Object.getOwnPropertyDescriptor(value, key)?.value)
     : [];
 }
 

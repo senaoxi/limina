@@ -54,7 +54,7 @@ it.each([
       rootDir: fixture.root,
       configPath: fixture.path('limina.config.mjs'),
       cache: false,
-      scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     });
     const graph = await prepareAndMaterializeGeneratedTsconfigGraph(config);
     const checker = graph.checkers.find((item) => item.name === 'tsc')!;
@@ -141,7 +141,7 @@ it('seals a discovered empty workspace without inventing source work', async () 
       rootDir: fixture.root,
       configPath: fixture.path('limina.config.mjs'),
       cache: false,
-      scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     });
     const graph = await prepareAndMaterializeGeneratedTsconfigGraph(config);
     expect(graph.dependencyAnalysis?.candidate?.configPaths).toEqual([]);

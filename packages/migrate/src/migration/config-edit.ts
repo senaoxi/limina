@@ -4,7 +4,7 @@ import { MigrationInputError } from './declarations';
 
 function unsupportedConfigEdit(): never {
   throw new MigrationInputError(
-    'Cannot persist exact tsconfig exclusions: the exported config or scope.regions.exclude is not a uniquely editable static object/array. The original module is preserved; input adoption remains incomplete.',
+    'Cannot persist exact tsconfig exclusions: the exported config or regions.scope.exclude is not a uniquely editable static object/array. The original module is preserved; input adoption remains incomplete.',
   );
 }
 
@@ -241,30 +241,30 @@ class StaticConfigSyntax {
   }
 }
 
-function editRegions(
-  syntax: StaticConfigSyntax,
-  regions: ts.ObjectLiteralExpression,
-  entries: string,
-): string {
-  const property = syntax.property(regions, 'exclude');
-  return property
-    ? editExclusions(syntax, syntax.resolve(property.initializer), entries)
-    : syntax.insert(regions, `exclude: [${entries}]`);
-}
-
 function editScope(
   syntax: StaticConfigSyntax,
   scope: ts.ObjectLiteralExpression,
   entries: string,
 ): string {
-  const property = syntax.property(scope, 'regions');
+  const property = syntax.property(scope, 'exclude');
   return property
-    ? editRegions(
+    ? editExclusions(syntax, syntax.resolve(property.initializer), entries)
+    : syntax.insert(scope, `exclude: [${entries}]`);
+}
+
+function editRegions(
+  syntax: StaticConfigSyntax,
+  regions: ts.ObjectLiteralExpression,
+  entries: string,
+): string {
+  const property = syntax.property(regions, 'scope');
+  return property
+    ? editScope(
         syntax,
         syntax.object(syntax.resolve(property.initializer)),
         entries,
       )
-    : syntax.insert(scope, `regions: { exclude: [${entries}] }`);
+    : syntax.insert(regions, `scope: { exclude: [${entries}] }`);
 }
 
 function editExclusions(
@@ -292,12 +292,12 @@ export function addStaticConfigExclusions(
   const entries = additions
     .map((entry) => JSON.stringify(entry, null, 2))
     .join(',\n');
-  const property = syntax.property(root, 'scope');
+  const property = syntax.property(root, 'regions');
   return property
-    ? editScope(
+    ? editRegions(
         syntax,
         syntax.object(syntax.resolve(property.initializer)),
         entries,
       )
-    : syntax.insert(root, `scope: { regions: { exclude: [${entries}] } }`);
+    : syntax.insert(root, `regions: { scope: { exclude: [${entries}] } }`);
 }

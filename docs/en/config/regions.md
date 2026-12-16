@@ -2,11 +2,11 @@
 
 A repository may contain a library you ship, an experimental package, and test fixtures with their own `package.json`. Which directories belong in the same check? Limina finds workspace members, then decides where to stop looking for files inside each package. The resulting area is the **governed region**, and packages participating in this run are **active packages**.
 
-If all workspace members should participate, you can usually omit `scope.regions`. When excluding something, decide what you want to keep.
+If all workspace members should participate, you can usually omit `regions.scope`. When excluding something, decide what you want to keep.
 
 | Goal                                                                   | Setting                                                                                 |
 | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Another workflow checks an entire workspace package                    | Use a `workspace-package` rule in `scope.regions.exclude`.                              |
+| Another workflow checks an entire workspace package                    | Use a `workspace-package` rule in `regions.scope.exclude`.                              |
 | A parent package should stop at a nested manifest                      | This is the default. Use `package-scope` for an explicit exclusion.                     |
 | Isolate one broken TypeScript config but keep the package and source   | Use an exact `tsconfig` rule and address any references to it.                          |
 | Change only the files to check or the automatically discovered entries | See [Source Boundary](./source-boundary.md) and [Checker Configuration](./checkers.md). |
@@ -17,8 +17,8 @@ For example, if the workspace contains `packages/playground` but another checkin
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
-    regions: {
+  regions: {
+    scope: {
       exclude: [
         {
           kind: 'workspace-package',
@@ -36,7 +36,7 @@ Run `pnpm exec limina check`. This leaves out the source of `playground` itself.
 ::: details Configuration field types
 
 ```ts
-interface RegionsConfig {
+interface RegionScopeConfig {
   extendNestedPackageScopes?: boolean;
   exclude?: RegionExcludeConfig[];
 }
@@ -84,8 +84,8 @@ Every package-kind rule must match at least one candidate of its declared kind. 
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
-    regions: {
+  regions: {
+    scope: {
       exclude: [
         {
           kind: 'tsconfig',
@@ -104,7 +104,7 @@ The example does not exclude `packages/app`, sibling configs, or files under `to
 
 Suppose you exclude `playground` but `app` still imports its implementation. Limina flags the boundary crossing and includes the exclusion reason when available. Project references follow the same boundary. A checker's `exclude` changes where discovery starts. Already selected entries can still reach other configs through references.
 
-To keep a package active and reduce only the files expected to have coverage, use [`scope.source.exclude`](./source-boundary.md). An outer package stops automatically at a nested workspace, so you need no extra exclusion rule for that workspace root. Child packages selected separately by the outer workspace still start checks from their own directories.
+To keep a package active and reduce only the files expected to have coverage, use [`regions.source.exclude`](./source-boundary.md). An outer package stops automatically at a nested workspace, so you need no extra exclusion rule for that workspace root. Child packages selected separately by the outer workspace still start checks from their own directories.
 
 ## Why was a package or directory missed?
 
@@ -160,7 +160,7 @@ Migration uses the same package authority checks and inventories configs for nor
 - **Type:** `boolean`
 - **Default:** `false`
 
-Set `scope.regions.extendNestedPackageScopes` to `true` when a nested `package.json` is a package scope used for resolution, but its source should remain governed by the surrounding workspace package.
+Set `regions.scope.extendNestedPackageScopes` to `true` when a nested `package.json` is a package scope used for resolution, but its source should remain governed by the surrounding workspace package.
 
 A nested `package.json` can be extended only when all of these conditions hold:
 
@@ -178,7 +178,7 @@ An extended package scope does not become a new source owner. Its source continu
 
 For example, `liminaOptions.outputs.outDir: "dist"` in `packages/app/tsconfig.json` and `package.entries[].outDir: "packages/app/dist"` in the workspace config can refer to the same directory. Check where each path starts before entering it.
 
-- source selectors and all `scope.regions` selectors are relative to `config.rootDir` and may contain `../`;
+- source selectors and all `regions.scope` selectors are relative to `config.rootDir` and may contain `../`;
 - `package.entries[].outDir` is relative to `config.rootDir` and may point into an external activated package;
 - `liminaOptions.outputs.outDir` is relative to the source `tsconfig` that declares it;
 - issue paths are relative to `config.rootDir`, including `../` when needed;

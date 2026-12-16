@@ -1,6 +1,6 @@
 import type {
   GraphConfig,
-  RegionsConfig,
+  RegionScopeConfig,
   ResolvedLiminaConfig,
   SourceBoundaryConfig,
   SourceCheckConfig,
@@ -56,7 +56,7 @@ type SourceFixtureOptions =
   | GraphConfig
   | {
       graph?: GraphConfig;
-      regions?: RegionsConfig;
+      regionScope?: RegionScopeConfig;
       source?: SourceCheckConfig;
       sourceBoundary?: SourceBoundaryConfig;
     };
@@ -86,7 +86,7 @@ async function createFixture(
 
   const hasOptionsShape =
     Object.hasOwn(options, 'graph') ||
-    Object.hasOwn(options, 'regions') ||
+    Object.hasOwn(options, 'regionScope') ||
     Object.hasOwn(options, 'source') ||
     Object.hasOwn(options, 'sourceBoundary');
   const graph = hasOptionsShape
@@ -97,8 +97,8 @@ async function createFixture(
   const source = hasOptionsShape
     ? (options as { source?: SourceCheckConfig }).source
     : undefined;
-  const regions = hasOptionsShape
-    ? (options as { regions?: RegionsConfig }).regions
+  const regionScope = hasOptionsShape
+    ? (options as { regionScope?: RegionScopeConfig }).regionScope
     : undefined;
   const sourceBoundary = hasOptionsShape
     ? (options as { sourceBoundary?: SourceBoundaryConfig }).sourceBoundary
@@ -109,14 +109,14 @@ async function createFixture(
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: ['tsconfig.json', '**/tsconfig.json'],
           },
         },
         source: sourceBoundary,
-        regions,
+        scope: regionScope,
       },
       ...(graph !== undefined && { graph }),
       ...(source !== undefined && { source }),
@@ -1312,7 +1312,7 @@ describe('runSourceCheck package authority', () => {
             path.join(fixture.rootDir, 'pnpm-workspace.yaml'),
             `packages:\n  - ${externalSelector}\n`,
           );
-          fixture.config.scope = {
+          fixture.config.regions = {
             checkers: {
               tsc: { include: [`${externalSelector}/tsconfig.json`] },
             },
@@ -1610,7 +1610,7 @@ describe('runSourceCheck package authority', () => {
       },
       name: 'rejects relative # package import targets outside the declaring package scope',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -1644,8 +1644,8 @@ describe('runSourceCheck package authority', () => {
       notContains: ['    - app/tsconfig.lib.json'],
       scopeOverride: (config) => ({
         ...config,
-        scope: {
-          ...config.scope,
+        regions: {
+          ...config.regions,
           checkers: { auto: { exclude: ['app/tsconfig.json'] } },
         },
       }),
@@ -2240,7 +2240,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'extends eligible nameless nested package scopes when configured',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -2295,7 +2295,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'uses the workspace source owner for dependency authorization across nested package scopes',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -2310,7 +2310,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'rejects source leaves whose file set crosses nested non-workspace package scopes',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -2328,7 +2328,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'rejects relative imports that cross nested package scopes',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { forbidCrossPackageRelativeImports: true, knip: false },
       },
     },
@@ -2440,7 +2440,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'allows # package imports declared by the nearest package scope',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -3252,7 +3252,7 @@ describe('runSourceCheck package authority', () => {
               'junction',
             );
           }
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             [checker]: { include: ['app/tsconfig.json'] },
           };
           const sourceIssues: SourceCheckIssue[] = [];
@@ -4115,7 +4115,7 @@ describe('runSourceCheck package authority', () => {
             path.join(fixture.rootDir, 'pnpm-workspace.yaml'),
             `packages:\n  - ${externalSelector}\n`,
           );
-          fixture.config.scope = {
+          fixture.config.regions = {
             checkers: {
               tsc: { include: [`${externalSelector}/tsconfig.json`] },
             },
@@ -4313,7 +4313,7 @@ describe('runSourceCheck workspace regions', () => {
   ])('$name', async ({ exclude, files }) => {
     await withSourceInfoSpy(files(), async (fixture) => {
       const issues: LiminaCheckIssue[] = [];
-      (fixture.config.scope ??= {}).regions = { exclude: [exclude] };
+      (fixture.config.regions ??= {}).scope = { exclude: [exclude] };
       await expect(
         isRunSourceCheck(fixture.config, {
           clearScreen: false,

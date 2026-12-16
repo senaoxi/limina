@@ -477,7 +477,7 @@ describe('runInit', () => {
           'deps: Limina dependencies were added to devDependencies.',
         );
         expect(messages).toContain(
-          "config: limina.config.mts enters default scope.source; cover it in an appropriate tsconfig or exclude it via scope.source.exclude (['...', 'limina.config.mts']).",
+          "config: limina.config.mts enters default regions.source; cover it in an appropriate tsconfig or exclude it via regions.source.exclude (['...', 'limina.config.mts']).",
         );
         expect(messages).toContain(
           'next: pnpm install && pnpm exec limina check (or pnpm limina:build for internal declarations)',

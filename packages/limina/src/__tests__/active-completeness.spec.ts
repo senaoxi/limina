@@ -54,7 +54,7 @@ async function createWorkspace(isEmpty = false) {
     rootDir: fixture.root,
     configPath: fixture.path('limina.config.mjs'),
     cache: false,
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   });
   return { fixture, preflight: new LiminaPreflightManager({ config }) };
 }

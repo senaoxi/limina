@@ -218,7 +218,7 @@ async function withPassingCheckFixture<T>(
     });
     await chmod(path.join(rootDirectory, 'node_modules/.bin/tsc'), 0o755);
 
-    config.scope = {
+    config.regions = {
       checkers: {
         tsc: { include: ['tsconfig.json', '**/tsconfig.json'] },
       },
@@ -744,7 +744,7 @@ describe('runPipeline', () => {
     await withConfigFixture(async (config) => {
       const { chunks, flow } = createFlow();
 
-      config.scope = {
+      config.regions = {
         checkers: {
           'svelte-check': { include: ['tsconfig.svelte.json'] },
           tsc: { include: ['tsconfig.json'] },
@@ -1216,7 +1216,7 @@ describe('fixed default tasks', () => {
         if (enabledDomains.includes('source')) config.source = { knip: false };
         if (enabledDomains.includes('proof')) config.proof = { allowlist: [] };
         if (hasScope) {
-          config.scope = { source: { include: ['src/**/*.ts'] } };
+          config.regions = { source: { include: ['src/**/*.ts'] } };
         }
         const plan = createDefaultExecutionPlan(config);
         const tasks = plan.tasks.filter((task) => task.kind === 'task');

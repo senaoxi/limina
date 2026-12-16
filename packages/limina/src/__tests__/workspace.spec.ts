@@ -1,4 +1,4 @@
-import type { ResolvedLiminaConfig } from '#config/runner';
+import type { RegionScopeConfig, ResolvedLiminaConfig } from '#config/runner';
 import { createAnalysisProviders } from '#core';
 import type {
   PackageManifest,
@@ -33,10 +33,7 @@ import {
   toPortableRelativePath,
 } from './helpers/path';
 
-type RegionConfig = NonNullable<
-  NonNullable<ResolvedLiminaConfig['scope']>['regions']
->;
-type RegionExclusionRule = NonNullable<RegionConfig['exclude']>[number];
+type RegionExclusionRule = NonNullable<RegionScopeConfig['exclude']>[number];
 type RawPackageSpec = readonly [relativeDirectory: string, name: string];
 
 interface WorkspaceFixture {
@@ -118,13 +115,13 @@ function createWorkspacePackageFixture(
   };
 }
 
-function withRegions(
+function withRegionScope(
   config: ResolvedLiminaConfig,
-  regions?: RegionConfig,
+  regionScope?: RegionScopeConfig,
 ): ResolvedLiminaConfig {
-  return regions === undefined
+  return regionScope === undefined
     ? config
-    : { ...config, scope: { ...config.scope, regions } };
+    : { ...config, regions: { ...config.regions, scope: regionScope } };
 }
 
 async function createFixture(
@@ -163,12 +160,12 @@ function collectTopology(
   options: {
     packages?: readonly RawPackageSpec[];
     provider?: () => Promise<WorkspacePackage[]>;
-    regions?: RegionConfig;
+    regionScope?: RegionScopeConfig;
   } = {},
 ) {
   const packages = options.packages ?? [['packages/a', '@example/a']];
   return collectWorkspaceRegionTopology(
-    withRegions(fixture.config, options.regions),
+    withRegionScope(fixture.config, options.regionScope),
     {
       provider: options.provider ?? (async () => []),
       rawPackages: packages.map(([relativeDirectory, name]) =>
@@ -318,7 +315,7 @@ describe('collectWorkspacePackages', () => {
       }),
       'pnpm-workspace.yaml': workspaceYaml('app'),
     });
-    const config = withRegions(fixture.config, {
+    const config = withRegionScope(fixture.config, {
       exclude: [
         excludeRule(
           'workspace-package',
@@ -455,7 +452,7 @@ describe('collectWorkspaceRegionTopology', () => {
       'packages/a/src/null-name/package.json': stringifyConfig({ name: null }),
     });
     const topology = await collectTopology(fixture, {
-      regions: { extendNestedPackageScopes: true },
+      regionScope: { extendNestedPackageScopes: true },
     });
 
     expect(
@@ -489,7 +486,7 @@ describe('collectWorkspaceRegionTopology', () => {
     const provider = vi.fn(async () => [claimedPackage]);
     const topology = await collectTopology(fixture, {
       provider,
-      regions: { extendNestedPackageScopes: true },
+      regionScope: { extendNestedPackageScopes: true },
     });
     const claimedPath = fixture.path('packages/a/src/claimed/package.json');
 
@@ -510,7 +507,7 @@ describe('collectWorkspaceRegionTopology', () => {
       'packages/a/fixture/pnpm-workspace.yaml': emptyWorkspaceYaml,
     });
     const topology = await collectTopology(fixture, {
-      regions: { extendNestedPackageScopes: true },
+      regionScope: { extendNestedPackageScopes: true },
     });
 
     expect(topology.extendedPackageScopes).toEqual([]);
@@ -527,7 +524,7 @@ describe('collectWorkspaceRegionTopology', () => {
         expectedError: RegExp | string;
         files: Record<string, string>;
         packages?: readonly RawPackageSpec[];
-        regions: RegionConfig;
+        regionScope: RegionScopeConfig;
       },
     ]
   >([
@@ -539,7 +536,7 @@ describe('collectWorkspaceRegionTopology', () => {
           ...packageAFiles,
           'packages/a/src/index.ts': 'export const value = 1;\n',
         },
-        regions: {
+        regionScope: {
           exclude: [
             excludeRule(
               'workspace-package',
@@ -554,12 +551,12 @@ describe('collectWorkspaceRegionTopology', () => {
       'rejects multiple rules that match the same candidate',
       {
         expectedError:
-          /Multiple scope\.regions\.exclude rules match package-scope packages\/a\/src\/nested/u,
+          /Multiple regions\.scope\.exclude rules match package-scope packages\/a\/src\/nested/u,
         files: {
           ...packageAFiles,
           'packages/a/src/nested/package.json': privateManifest(),
         },
-        regions: {
+        regionScope: {
           exclude: [
             excludeRule(
               'package-scope',
@@ -579,10 +576,10 @@ describe('collectWorkspaceRegionTopology', () => {
       'validates unmatched workspace-package rules before overlap',
       {
         expectedError:
-          'scope.regions.exclude[0] does not match an exact governance candidate.',
+          'regions.scope.exclude[0] does not match an exact governance candidate.',
         files: overlapAppFiles,
         packages: [['packages/app', '@example/app']],
-        regions: {
+        regionScope: {
           exclude: [
             excludeRule(
               'workspace-package',
@@ -597,10 +594,10 @@ describe('collectWorkspaceRegionTopology', () => {
       'validates duplicate workspace-package rules before overlap',
       {
         expectedError:
-          'Multiple scope.regions.exclude rules match workspace-package packages/app.',
+          'Multiple regions.scope.exclude rules match workspace-package packages/app.',
         files: overlapAppFiles,
         packages: [['packages/app', '@example/app']],
-        regions: {
+        regionScope: {
           exclude: [
             excludeRule(
               'workspace-package',
@@ -616,10 +613,10 @@ describe('collectWorkspaceRegionTopology', () => {
         },
       },
     ],
-  ])('%s', async (_title, { expectedError, files, packages, regions }) => {
+  ])('%s', async (_title, { expectedError, files, packages, regionScope }) => {
     const fixture = await createFixture(files);
     await expect(
-      collectTopology(fixture, { packages, regions }),
+      collectTopology(fixture, { packages, regionScope }),
     ).rejects.toThrow(expectedError);
   });
 
@@ -638,7 +635,7 @@ describe('collectWorkspaceRegionTopology', () => {
       ),
     ]) {
       await expect(
-        collectTopology(fixture, { regions: { exclude: [rule] } }),
+        collectTopology(fixture, { regionScope: { exclude: [rule] } }),
       ).rejects.toThrow(/does not match an exact governance candidate/u);
     }
   });
@@ -653,7 +650,7 @@ describe('collectWorkspaceRegionTopology', () => {
         ['.', 'root'],
         ['packages/app', '@example/app'],
       ],
-      regions: {
+      regionScope: {
         exclude: [
           excludeRule(
             'workspace-package',
@@ -674,7 +671,7 @@ describe('collectWorkspaceRegionTopology', () => {
         expectedIssue: Record<string, unknown>;
         files: Record<string, string>;
         packages: readonly RawPackageSpec[];
-        regions?: RegionConfig;
+        regionScope?: RegionScopeConfig;
       },
     ]
   >([
@@ -697,7 +694,7 @@ describe('collectWorkspaceRegionTopology', () => {
         expectedIssue: { code: 'LIMINA_WORKSPACE_REGION_OVERLAP' },
         files: overlapAppFiles,
         packages: [['packages/app', '@example/app']],
-        regions: {
+        regionScope: {
           exclude: [
             excludeRule(
               'package-scope',
@@ -726,7 +723,7 @@ describe('collectWorkspaceRegionTopology', () => {
           ['packages/excluded', '@example/excluded'],
           ['packages/overlap', '@example/overlap'],
         ],
-        regions: {
+        regionScope: {
           exclude: [
             excludeRule(
               'workspace-package',
@@ -737,10 +734,10 @@ describe('collectWorkspaceRegionTopology', () => {
         },
       },
     ],
-  ])('%s', async (_title, { expectedIssue, files, packages, regions }) => {
+  ])('%s', async (_title, { expectedIssue, files, packages, regionScope }) => {
     const fixture = await createFixture(files);
     await expect(
-      collectTopology(fixture, { packages, regions }),
+      collectTopology(fixture, { packages, regionScope }),
     ).rejects.toMatchObject({
       issues: [expect.objectContaining(expectedIssue)],
     });
@@ -769,7 +766,7 @@ describe('collectWorkspaceRegionTopology', () => {
         ['packages/parent/fixture', '@example/fixture'],
         ['packages/parent/fixture/nested', '@example/nested'],
       ],
-      regions: {
+      regionScope: {
         exclude: [
           excludeRule(
             'workspace-package',
@@ -818,7 +815,7 @@ describe('collectWorkspaceRegionTopology', () => {
         checkExtendedEmpty?: boolean;
         exclusionReason: string;
         files: Record<string, string>;
-        regions: RegionConfig;
+        regionScope: RegionScopeConfig;
       },
     ]
   >([
@@ -831,7 +828,7 @@ describe('collectWorkspaceRegionTopology', () => {
           ...packageAFiles,
           'packages/a/src/nested/package.json': privateManifest(),
         },
-        regions: {
+        regionScope: {
           exclude: [
             excludeRule(
               'package-scope',
@@ -853,7 +850,7 @@ describe('collectWorkspaceRegionTopology', () => {
             emptyWorkspaceYaml,
           'packages/a/src/nested/package.json': privateManifest(),
         },
-        regions: {
+        regionScope: {
           exclude: [
             excludeRule(
               'package-scope',
@@ -866,9 +863,12 @@ describe('collectWorkspaceRegionTopology', () => {
     ],
   ])(
     '%s',
-    async (_title, { checkExtendedEmpty, exclusionReason, files, regions }) => {
+    async (
+      _title,
+      { checkExtendedEmpty, exclusionReason, files, regionScope },
+    ) => {
       const fixture = await createFixture(files);
-      const topology = await collectTopology(fixture, { regions });
+      const topology = await collectTopology(fixture, { regionScope });
 
       if (checkExtendedEmpty) {
         expect(topology.extendedPackageScopes).toEqual([]);
@@ -898,7 +898,7 @@ describe('collectWorkspaceRegionTopology', () => {
         ['packages/a', '@example/a'],
         ['packages/a/fixtures/child', '@example/child'],
       ],
-      regions: {
+      regionScope: {
         exclude: [
           excludeRule(
             'package-scope',
@@ -940,7 +940,7 @@ describe('collectWorkspaceRegionTopology', () => {
         ['.', 'root'],
         ['packages/child', '@example/child'],
       ],
-      regions: {
+      regionScope: {
         exclude: [
           excludeRule(
             'workspace-package',

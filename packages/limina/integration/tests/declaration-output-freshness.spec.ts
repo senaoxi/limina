@@ -28,7 +28,7 @@ it.each(['warm', 'outputs', 'analysis'] as const)(
         '{"name":"fixture","private":true,"type":"module","packageManager":"npm@11.6.1"}',
       'package-lock.json': '{"lockfileVersion":3,"packages":{"":{}}}',
       'limina.config.mjs':
-        'export default {scope:{checkers:{"vue-tsc":{include:["tsconfig.json"]}}},source:{knip:false}};',
+        'export default {regions:{checkers:{"vue-tsc":{include:["tsconfig.json"]}}},source:{knip:false}};',
       'tsconfig.json': JSON.stringify({
         files: [],
         references: [

@@ -50,7 +50,7 @@ async function createProducerWorkspace(checker: 'vue-tsc' | 'tsc' = 'vue-tsc') {
     }),
     'pnpm-workspace.yaml': 'packages:\n  - lib\n  - app\n',
     'limina.config.json': JSON.stringify({
-      scope: {
+      regions: {
         checkers: {
           [checker]: { include: ['lib/tsconfig.json', 'app/tsconfig.json'] },
         },
@@ -315,7 +315,7 @@ describe.runIf(workflowMode() === 'active')(
         await writeFile(
           config.configPath!,
           JSON.stringify({
-            scope: {
+            regions: {
               checkers: {
                 tsc: { include: ['*/tsconfig.json'] },
               },
@@ -435,7 +435,7 @@ describe.runIf(workflowMode() === 'active')(
         await writeFile(
           config.configPath!,
           JSON.stringify({
-            scope: {
+            regions: {
               checkers: {
                 tsc: { include: ['app/tsconfig.json'] },
                 'vue-tsc': { include: ['lib/tsconfig.json'] },
@@ -588,7 +588,7 @@ describe.runIf(workflowMode() === 'active')(
         await writeFile(
           path('limina.config.json'),
           JSON.stringify({
-            scope: {
+            regions: {
               checkers: {
                 tsc: { include: ['shared/tsconfig.json'] },
                 'svelte-check': {

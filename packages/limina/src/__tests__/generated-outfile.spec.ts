@@ -29,7 +29,9 @@ describe('generated graph outFile admission', () => {
         const config = withFixtureGovernanceRoot({
           rootDir: f.root,
           configPath: f.path('limina.config.mjs'),
-          scope: { checkers: { [checker]: { include: ['a/tsconfig.json'] } } },
+          regions: {
+            checkers: { [checker]: { include: ['a/tsconfig.json'] } },
+          },
         });
         const graph = await prepareAndMaterializeGeneratedTsconfigGraph(config);
         expect(
@@ -80,7 +82,7 @@ describe('generated graph outFile admission', () => {
         const config = withFixtureGovernanceRoot({
           rootDir: f.root,
           configPath: f.path('limina.config.mjs'),
-          scope: { checkers: { tsc: { include: ['a/tsconfig.json'] } } },
+          regions: { checkers: { tsc: { include: ['a/tsconfig.json'] } } },
         });
         await expect(
           prepareAndMaterializeGeneratedTsconfigGraph(config),

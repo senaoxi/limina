@@ -74,7 +74,7 @@ export async function isAddWorkspaceDescriptor(options: {
 }
 
 function isNestedScopeExtensionEnabled(config: ResolvedLiminaInputs): boolean {
-  return config.scope?.regions?.extendNestedPackageScopes === true;
+  return config.regions?.scope?.extendNestedPackageScopes === true;
 }
 
 function shouldExtendPackageScope(options: {

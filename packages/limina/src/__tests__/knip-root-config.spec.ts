@@ -33,8 +33,8 @@ describe('rootDir knip.json layered inheritance', () => {
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
       'package.json': json({ name: '@fixture/root', private: true }),
       'limina.config.mjs': `export default ${json({
-        scope: {
-          regions: {
+        regions: {
+          scope: {
             exclude: [
               {
                 include: ['packages/excluded'],
@@ -142,7 +142,7 @@ describe('rootDir knip.json layered inheritance', () => {
     expect(unusedDependencies).toEqual([]);
     // packages/app: Tier 1 entry + ignoreFiles win over knip.json, while knip.json project override adds scripts/orphan.mjs.
     // packages/lib: Limina default project & entry still report src/dead.ts.
-    // packages/excluded: excluded by scope.regions, never reported.
+    // packages/excluded: excluded by regions.scope, never reported.
     expect(unusedModules).toEqual(
       [
         fixture.path('packages/app/scripts/orphan.mjs'),
@@ -441,8 +441,8 @@ describe('rootDir knip.json layered inheritance', () => {
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
       'package.json': json({ name: '@fixture/root', private: true }),
       'limina.config.mjs': `export default ${json({
-        scope: {
-          regions: {
+        regions: {
+          scope: {
             exclude: [
               {
                 include: ['packages/excluded'],
@@ -573,13 +573,13 @@ describe('rootDir knip.json layered inheritance', () => {
     ]);
   });
 
-  it('defaults ignoreWorkspaces to scope.regions exclusions and lets rootDir/knip.json override it', async () => {
+  it('defaults ignoreWorkspaces to regions.scope exclusions and lets rootDir/knip.json override it', async () => {
     const fixture = await createFixture({
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\n  - examples/*\n',
       'package.json': json({ name: '@fixture/root', private: true }),
       'limina.config.mjs': `export default ${json({
-        scope: {
-          regions: {
+        regions: {
+          scope: {
             exclude: [
               {
                 include: ['examples/*'],

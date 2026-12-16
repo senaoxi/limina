@@ -112,7 +112,7 @@ function createWorkspaceFixture(
   const config = withFixtureGovernanceRoot({
     configPath: resolvePath('limina.config.mts'),
     rootDir: resolvePath(),
-    scope: {
+    regions: {
       checkers: {
         tsc: { include: ['tsconfig.json', '**/tsconfig.json'] },
       },
@@ -472,8 +472,8 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     });
     const autoConfig = {
       ...fixture.config,
-      scope: {
-        regions: fixture.config.scope?.regions,
+      regions: {
+        scope: fixture.config.regions?.scope,
         checkers: { auto: {} },
       },
     };

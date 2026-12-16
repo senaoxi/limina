@@ -27,24 +27,28 @@ contract. Config modules execute code, so inspect unfamiliar modules before runs
 
 Every top-level field is optional:
 
-| Field             | Responsibility                                                   |
-| ----------------- | ---------------------------------------------------------------- |
-| `scope.regions`   | Activated governance regions and explicit owner cuts             |
-| `scope.source`    | Source coverage include/exclude selectors                        |
-| `scope.checkers`  | Named checker scopes plus automatic discovery policy             |
-| `graph.rules`     | Labeled deny/allow rules for project relations and imports       |
-| `source`          | Import authority grants, relative import policy, and Knip policy |
-| `proof.allowlist` | Reasoned exceptions for otherwise uncovered files                |
-| `package.entries` | Named publishable output roots and per-tool settings             |
-| `release`         | Release content comparison and package-manifest lint policy      |
-| `pipelines`       | Named ordered task/command sequences                             |
-| `concurrency`     | Task, checker, package, and release execution budgets            |
-| `cache`           | Persistent analysis cache policy and extra file inputs           |
+| Field              | Responsibility                                                   |
+| ------------------ | ---------------------------------------------------------------- |
+| `regions.scope`    | Activated governance regions and explicit owner cuts             |
+| `regions.source`   | Source coverage include/exclude selectors                        |
+| `regions.checkers` | Named checker scopes plus automatic discovery policy             |
+| `graph.rules`      | Labeled deny/allow rules for project relations and imports       |
+| `source`           | Import authority grants, relative import policy, and Knip policy |
+| `proof.allowlist`  | Reasoned exceptions for otherwise uncovered files                |
+| `package.entries`  | Named publishable output roots and per-tool settings             |
+| `release`          | Release content comparison and package-manifest lint policy      |
+| `pipelines`        | Named ordered task/command sequences                             |
+| `concurrency`      | Task, checker, package, and release execution budgets            |
+| `cache`            | Persistent analysis cache policy and extra file inputs           |
 
-Do not generate the removed `config`, `regions`, `execution`, `checks`, or
-`configDependencies` top-level shapes. Move old `regions` to `scope.regions`,
-`config.source` to `scope.source`, `config.checkers` to `scope.checkers`,
-`execution` to `concurrency`, and `configDependencies` to `cache.dependencies`.
+Check the installed version before adapting a config. For the current schema,
+move `scope.regions` to `regions.scope`, `scope.source` to `regions.source` and
+`scope.checkers` to `regions.checkers`. Keep top-level `source` policies separate.
+Older configs may have `exclude` or `extendNestedPackageScopes` directly under
+`regions`. Put those fields under `regions.scope`. Move `config.source` and
+`config.checkers` to `regions.source` and `regions.checkers`, `execution` to
+`concurrency` and `configDependencies` to `cache.dependencies`. Omit the
+`checks` wrapper.
 Do not mechanically move old parser settings such as `config.imports`: current
 checker toolchains own semantic discovery.
 
@@ -58,7 +62,7 @@ declaring tsconfig. Preserve these different anchors.
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     checkers: {
       auto: { exclude: ['examples/scratch/tsconfig.json'] },
       'vue-tsc': { include: ['apps/web/tsconfig.json'] },
@@ -90,16 +94,16 @@ when its framework inputs require it.
 Named selectors may select only default `tsconfig.json` entries. A named leaf
 such as `tsconfig.lib.json` must be reachable from one. A nested solution must
 also use the default name. `exclude` removes direct entries, not valid references
-reached from another selected entry. `scope.source.exclude` is a different boundary.
+reached from another selected entry. `regions.source.exclude` is a different boundary.
 Do not explicitly assign every shared TypeScript leaf: connected build projects
 may need one compatible declaration checker; contradictory fixed owners fail.
 
 ## Boundaries and exceptions
 
-- `scope.regions.exclude` entries require `kind`, `include`, and `reason`.
+- `regions.scope.exclude` entries require `kind`, `include`, and `reason`.
   Kinds are `package-scope`, `workspace-package`, and `tsconfig`. Check the actual
   owner cut before adding one; a glob cannot activate an otherwise foreign region.
-- Omit `scope.source.exclude` for defaults. An explicit array replaces defaults;
+- Omit `regions.source.exclude` for defaults. An explicit array replaces defaults;
   include `'...'` to extend them. An empty array is invalid.
 - Activate a `graph.rules` label in the relevant tsconfig's
   `liminaOptions.graphRules`. A rule definition alone does not select projects.
@@ -125,8 +129,8 @@ may need one compatible declaration checker; contradictory fixed owners fail.
   explicit fields in `source.knip.root` / `source.knip.workspaces[pkg]` >
   `config.rootDir/knip.json` (including plugins, `project`, and
   `ignoreWorkspaces` overrides) > Limina defaults (governed `project` and
-  `scope.regions`-excluded `ignoreWorkspaces`), while keeping activated
-  workspace scope and reported files within `scope.regions`. Do not disable
+  `regions.scope`-excluded `ignoreWorkspaces`), while keeping activated
+  workspace scope and reported files within `regions.scope`. Do not disable
   Knip just to hide missing reachability or dependency evidence.
 
 ## Ordered pipelines

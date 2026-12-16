@@ -529,7 +529,7 @@ it('retains physical input observations for an equivalent output leaf', async ()
     config: withFixtureGovernanceRoot({
       rootDir: fixture.path(),
       configPath: fixture.path('limina.config.mjs'),
-      scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     }),
   });
   try {
@@ -782,7 +782,7 @@ it('restores physical inputs for the generated output before a real build', asyn
       "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  packages/a: {}\n",
     'node_modules/.modules.yaml': 'packageManager: pnpm@12.10.1\n',
     'limina.config.mjs':
-      'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
+      'export default {regions:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
     'tsconfig.json': { files: [], references: [{ path: './packages/a' }] },
     'packages/a/package.json': {
       name: '@fixture/a',

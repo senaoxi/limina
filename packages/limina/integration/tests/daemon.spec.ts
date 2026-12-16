@@ -986,7 +986,7 @@ it.each(['tsc', 'svelte-check', 'vue-tsc'])(
       `import { appendFileSync } from 'node:fs';
        export default () => {
          appendFileSync('calls', process.env.CODEX_TOOL_CALL_ID + '\\n');
-         return { scope: { checkers: { '${checker}': { include: ['tsconfig.json'] } } } };
+         return { regions: { checkers: { '${checker}': { include: ['tsconfig.json'] } } } };
        };`,
     );
     const check = async (id: string) => {

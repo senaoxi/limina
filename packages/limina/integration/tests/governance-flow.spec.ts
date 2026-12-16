@@ -10,7 +10,7 @@ it('keeps governance reuse details in verbose Flow and out of check totals', asy
     await writeFile(
       fixture.configPath,
       `export default {
-        scope: {
+        regions: {
           checkers: { tsc: { include: ['packages/library/tsconfig.json'] } },
           source: { include: ['packages/library/src/**/*.ts'] },
         },

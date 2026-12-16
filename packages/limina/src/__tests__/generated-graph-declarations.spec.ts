@@ -74,7 +74,7 @@ describe('declaration configuration governance', () => {
           'declare module "*.css" { const value: string; export default value; }',
       },
       async (fixture) => {
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           'vue-tsc': { include: ['packages/a/tsconfig.json'] },
         };
 
@@ -284,7 +284,7 @@ describe('declaration configuration governance', () => {
           'd/index.ts': 'export type Value = "d";',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             tsc: { include: ['tsconfig.json'] },
           };
 
@@ -445,7 +445,7 @@ describe('declaration context candidate legality', () => {
           'b/part.d.ts': 'export interface Value { n: number }',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             tsc: { include: ['a/tsconfig.json', 'b/tsconfig.json'] },
           };
 
@@ -1047,7 +1047,7 @@ describe('compiler requests and final reference admission', () => {
           'packages/b/runtime.ts': 'export const n = 1;',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             [framework === 'astro' ? 'astro' : 'svelte-check']: {
               include: ['packages/a/tsconfig.json'],
             },
@@ -1111,7 +1111,7 @@ describe('compiler requests and final reference admission', () => {
             : 'export const helper = 1;',
       },
       async (fixture) => {
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           'vue-tsc': { include: ['packages/*/tsconfig.json'] },
         };
 
@@ -1156,7 +1156,7 @@ describe('compiler requests and final reference admission', () => {
           'packages/b/B.vue': `<script lang="${scenario.language}">export const b = 1;</script>`,
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             'vue-tsc': { include: ['packages/*/tsconfig.json'] },
           };
 
@@ -1344,7 +1344,7 @@ describe('compiler requests and final reference admission', () => {
       files['packages/b/jsx-runtime.ts'] =
         'export namespace JSX { export interface IntrinsicElements { div: {} } } export const jsx = () => null; export const jsxs = jsx;';
     await withFixture(files, async (fixture) => {
-      fixture.config.scope!.checkers = {
+      fixture.config.regions!.checkers = {
         'vue-tsc': { include: ['packages/*/tsconfig.json'] },
       };
 
@@ -1467,7 +1467,7 @@ describe('checker-neutral declaration governance', () => {
             'export interface Model { value: number }',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             [checker]: { include: ['packages/*/tsconfig.json'] },
           };
 
@@ -1572,7 +1572,7 @@ describe('checker-neutral declaration governance', () => {
           'packages/shared/api.d.ts': 'export interface Api { value: number }',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             'vue-tsc': { include: ['packages/*/tsconfig.json'] },
           };
 
@@ -1655,7 +1655,7 @@ describe('checker-neutral declaration governance', () => {
         'packages/c/tsconfig.json': filesConfig([targetName], compilerOptions),
         [`packages/c/${targetName}`]: 'export interface Model {}',
       });
-      fixture.config.scope!.checkers = {
+      fixture.config.regions!.checkers = {
         'vue-tsc': { include: ['packages/*/tsconfig.json'] },
       };
       const manager = new VueSemanticContextManager();
@@ -1733,7 +1733,7 @@ describe('checker-neutral declaration governance', () => {
         'packages/b/api.d.ts': 'export interface Model { value: number }',
       },
       async (fixture) => {
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           'vue-tsc': { include: ['packages/*/tsconfig.json'] },
         };
 
@@ -1820,7 +1820,7 @@ describe('checker-neutral declaration governance', () => {
           'packages/c/model.ts': 'export interface Model { value: number }',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             'vue-tsc': { include: ['packages/*/tsconfig.json'] },
           };
 
@@ -1921,7 +1921,7 @@ describe('checker-neutral declaration governance', () => {
         'packages/d/model.ts': 'export interface Model { fromD: number }',
       },
       async (fixture) => {
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           'vue-tsc': { include: ['packages/*/tsconfig.json'] },
         };
 
@@ -2210,7 +2210,7 @@ it.each(['missing', 'listed', 'declaration', 'noResolve'])(
         [`env/env.${extension}`]: 'export interface Env {}',
       },
       async (fixture) => {
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           tsc: { include: ['src/tsconfig.json'] },
         };
 
@@ -2321,7 +2321,7 @@ it.each([
               'export declare const value: number;',
             );
         }
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           tsgo: { include: ['packages/**/tsconfig.json'] },
         };
 
@@ -2375,7 +2375,7 @@ describe('declaration compiler path identity', () => {
           'packages/b/declarations/leaf.d.ts': 'export type Value = number;',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             [checker]: { include: ['packages/*/tsconfig.json'] },
           };
 
@@ -2453,7 +2453,7 @@ describe('declaration compiler path identity', () => {
           'packages/real/api.d.ts': 'export type Value = number;',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             [checker]: { include: ['packages/*/tsconfig.json'] },
           };
 

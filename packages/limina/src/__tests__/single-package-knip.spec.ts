@@ -119,7 +119,7 @@ describe('Knip governance root contract', () => {
 
   it('does not reactivate an excluded root', async () => {
     const f = await fixture({
-      'limina.config.mjs': `export default {scope: {regions: { exclude: [{kind: "workspace-package", include: ["."], reason: "Root excluded"}] }},
+      'limina.config.mjs': `export default {regions: {scope: { exclude: [{kind: "workspace-package", include: ["."], reason: "Root excluded"}] }},
 source: { knip: { root: {} } }};`,
     });
     const { config, context } = await validated(f);

@@ -555,7 +555,7 @@ describe('Astro semantic toolchain', () => {
     const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
       configPath: fixture.path('limina.config.mjs'),
       rootDir: fixture.rootDir,
-      scope: { checkers: { astro: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { astro: { include: ['tsconfig.json'] } } },
       source: { knip: false },
     });
     const createProjectConfig = (file: string) =>

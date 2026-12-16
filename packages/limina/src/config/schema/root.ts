@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { scopeConfigShapeSchema } from './checkers';
+import { regionsConfigShapeSchema } from './checkers';
 import { validateGraphConfig, validateProofConfig } from './graph-proof';
 import {
   executionConfigShapeSchema,
@@ -16,7 +16,7 @@ import { validateSourceKnipConfig } from './source-knip';
 import { validateSourceRuntimeModulesConfig } from './source-runtime-modules';
 
 const liminaConfigKeys = new Set([
-  'scope',
+  'regions',
   'graph',
   'source',
   'proof',
@@ -124,7 +124,7 @@ export const liminaConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
   .looseObject({
     // A rejecting field catches non-enumerable legacy declarations too.
     configDependencies: z.never().optional(),
-    scope: scopeConfigShapeSchema.optional(),
+    regions: regionsConfigShapeSchema.optional(),
     graph: z.unknown().optional(),
     source: z.unknown().optional(),
     proof: z.unknown().optional(),

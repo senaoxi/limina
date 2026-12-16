@@ -403,7 +403,7 @@ try {
         }),
         'provider/index.ts': 'export const provider = 1;',
         'limina.config.mjs':
-          'export default {scope:{checkers:{tsc:{include:["tsconfig.json", "provider/tsconfig.json"]}}}};',
+          'export default {regions:{checkers:{tsc:{include:["tsconfig.json", "provider/tsconfig.json"]}}}};',
       });
 
       const cold = workspace.runCache({ materialize: true });
@@ -433,7 +433,7 @@ try {
     const workspace = fixture();
     workspace.writeFiles({
       'limina.config.mjs':
-        'export default {scope:{checkers:{tsc:{include:["tsconfig.json","b/tsconfig.json"]}}}};',
+        'export default {regions:{checkers:{tsc:{include:["tsconfig.json","b/tsconfig.json"]}}}};',
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
           composite: true,

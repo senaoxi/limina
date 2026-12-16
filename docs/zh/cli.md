@@ -301,7 +301,7 @@ pnpm exec limina proof check
 pnpm exec limina proof check --verbose
 ```
 
-拿 `scripts/tool.ts` 举例。若它在 [`scope.source`](./config/source-boundary.md) 范围内，却没有检查器覆盖，先看负责脚本的 `tsconfig` 是否包含它。反过来，检查器直接包含了它，源码范围却把它排除在外，也可能报告范围不一致。
+拿 `scripts/tool.ts` 举例。若它在 [`regions.source`](./config/source-boundary.md) 范围内，却没有检查器覆盖，先看负责脚本的 `tsconfig` 是否包含它。反过来，检查器直接包含了它，源码范围却把它排除在外，也可能报告范围不一致。
 
 这一步还会检查项目归属、聚合配置、检查器目标、声明关系和 [`proof.allowlist`](./config/proof-allowlist.md)。它不会编译脚本。即使这里通过，`const n: number = 'wrong'` 仍会在 `limina checker build` 中触发类型错误。
 
@@ -461,9 +461,9 @@ pnpm exec limina-migrate --dry-run --yes
 
 ::: details 还没有 Limina 配置，或者有配置无法读取时
 
-没有配置文件时，迁移工具在内存中使用默认值。它不会运行 `init`、添加依赖或脚本，也不会为了迁移而创建空配置。只有需要保存 `scope.regions.exclude` 来隔离有问题的配置时，才会计划在根目录创建 `limina.config.mjs`。新文件只包含必要的静态字段，不会导入 `limina`。无法读取的 `tsconfig` 留在原处。
+没有配置文件时，迁移工具在内存中使用默认值。它不会运行 `init`、添加依赖或脚本，也不会为了迁移而创建空配置。只有需要保存 `regions.scope.exclude` 来隔离有问题的配置时，才会计划在根目录创建 `limina.config.mjs`。新文件只包含必要的静态字段，不会导入 `limina`。无法读取的 `tsconfig` 留在原处。
 
-如果目标已存在、其他进程抢先创建了文件，或者相关改动没能一起完成，工具不会报告接入成功。回滚时发现目标已被其他人修改，会保留现场。`scope.checkers.auto.exclude` 只影响日常查找检查器入口，包里已启用的源码仍可能参加迁移。
+如果目标已存在、其他进程抢先创建了文件，或者相关改动没能一起完成，工具不会报告接入成功。回滚时发现目标已被其他人修改，会保留现场。`regions.checkers.auto.exclude` 只影响日常查找检查器入口，包里已启用的源码仍可能参加迁移。
 
 :::
 
@@ -477,7 +477,7 @@ pnpm exec limina-migrate --dry-run --yes
 
 Limina 对比原生配置声明的域内源码关系与独立推导的源码关系。可推导关系不重复写入 `implicitRefs`；源码配置指向聚合配置的原生 `references` 会直接移除并记录审计项，不会据此补写 `implicitRefs`，目标聚合配置本身仍通过入口发现纳入治理；检查器映射和声明项目的合法性留给核心分析。其余指向源码配置的原生声明转为 `implicitRefs` 中的显式引用，已有用户的 `reason` 保留。语义分析不完整或失败时报告无法完成比较，不将其视为空推导图。源码缺失或尚未生成，不会使可读配置成为隔离目标。
 
-无法解析的配置（包括空文件或格式损坏的 JSONC）保留在磁盘上。能安全隔离时，迁移写入 `kind: 'tsconfig'` 的精确 `scope.regions.exclude`，并移除指向它的成员关系或隐式引用，包仍保持激活。不会删除 `extends` 路径。单个隐式引用对象可以包装成数组；缺失或空白的 `reason` 会补入事实性的迁移说明。无法规范化的非法结构会被隔离，或报告未完成。
+无法解析的配置（包括空文件或格式损坏的 JSONC）保留在磁盘上。能安全隔离时，迁移写入 `kind: 'tsconfig'` 的精确 `regions.scope.exclude`，并移除指向它的成员关系或隐式引用，包仍保持激活。不会删除 `extends` 路径。单个隐式引用对象可以包装成数组；缺失或空白的 `reason` 会补入事实性的迁移说明。无法规范化的非法结构会被隔离，或报告未完成。
 
 排除项自动编辑支持直接导出的对象、调用已导入 `defineConfig` 的对象，以及可唯一追踪的不可变 `const` 对象，并要求治理区域与排除项数组可以静态编辑。函数、`Promise`、展开语法和动态组合保持原样。必要排除无法落盘时，接入仍未完成。没有安全输入基线的既有输出可见性环也需要修正；迁移不会排除正常源码来制造成功结果。
 

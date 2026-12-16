@@ -95,11 +95,11 @@ export async function createFixture(
   const config = withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
-    scope: { checkers: { tsc: { include: ['packages/**/tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['packages/**/tsconfig.json'] } } },
     ...(options.source !== undefined && { source: options.source }),
   });
   function withCheckers(checkers: CheckerConfigMode): ResolvedLiminaConfig {
-    return { ...config, scope: { regions: config.scope?.regions, checkers } };
+    return { ...config, regions: { scope: config.regions?.scope, checkers } };
   }
   return {
     config,

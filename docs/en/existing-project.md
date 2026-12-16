@@ -101,9 +101,9 @@ Initialization searches upward for the nearest `package.json` and creates a conf
 
 If you already have `limina.config.mts`, review its coverage directly. You can skip initialization.
 
-The default source scope includes `.ts`, `.tsx`, `.mts`, `.cts`, and corresponding declaration files. A `limina.config.mts` therefore also needs coverage by a suitable `tsconfig`, or an exclusion from `scope.source` when appropriate. Otherwise it may be reported as uncovered. A manually created `.mjs` config does not match those default TypeScript patterns by extension.
+The default source scope includes `.ts`, `.tsx`, `.mts`, `.cts`, and corresponding declaration files. A `limina.config.mts` therefore also needs coverage by a suitable `tsconfig`, or an exclusion from `regions.source` when appropriate. Otherwise it may be reported as uncovered. A manually created `.mjs` config does not match those default TypeScript patterns by extension.
 
-For example, if the `.mts` file should not be checked and is not included by a `tsconfig`, add an exclusion under `scope.source`:
+For example, if the `.mts` file should not be checked and is not included by a `tsconfig`, add an exclusion under `regions.source`:
 
 `limina.config.mts`:
 
@@ -111,10 +111,10 @@ For example, if the `.mts` file should not be checked and is not included by a `
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     source: { exclude: ['...', 'limina.config.mts'] },
   },
 });
 ```
 
-The `...` keeps the default exclusions and adds this config file. Merge the exclusion into any existing source-scope config. If `scope.source.exclude` already has an array, add `limina.config.mts` to that array. Alternatively, include the file in an appropriate `tsconfig` and run the check again.
+The `...` keeps the default exclusions and adds this config file. Merge the exclusion into any existing source-scope config. If `regions.source.exclude` already has an array, add `limina.config.mts` to that array. Alternatively, include the file in an appropriate `tsconfig` and run the check again.

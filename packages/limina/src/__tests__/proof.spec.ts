@@ -309,7 +309,7 @@ async function createFixture(
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: ['tsconfig.json', '**/tsconfig.json'],
@@ -361,16 +361,16 @@ async function withPreflight<T>(
   }
 }
 
-function withScope(
+function withRegions(
   config: ResolvedLiminaConfig,
-  scope: Partial<NonNullable<ResolvedLiminaConfig['scope']>>,
+  regions: Partial<NonNullable<ResolvedLiminaConfig['regions']>>,
 ): ResolvedLiminaConfig {
   return {
     ...config,
-    scope: {
-      regions: config.scope?.regions,
-      ...config.scope,
-      ...scope,
+    regions: {
+      scope: config.regions?.scope,
+      ...config.regions,
+      ...regions,
     },
   };
 }
@@ -686,7 +686,7 @@ describe('runProofCheck dts config semantics', () => {
         }),
       },
       async (fixture) => {
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           checkers: { auto: {} },
           source: {
             include: [
@@ -771,7 +771,7 @@ describe('runProofCheck dts config semantics', () => {
         'tsconfig.json': solutionConfig(['./packages/app/tsconfig.json']),
       },
       async (fixture) => {
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           checkers: { auto: {} },
           source: { include: ['...', '**/*.svelte'] },
         });
@@ -1249,9 +1249,9 @@ describe('runProofCheck dts config semantics', () => {
     expected: boolean;
     files: () => Record<string, string>;
     name: string;
-    scope?: (
+    regions?: (
       config: ResolvedLiminaConfig,
-    ) => Partial<NonNullable<ResolvedLiminaConfig['scope']>>;
+    ) => Partial<NonNullable<ResolvedLiminaConfig['regions']>>;
   }>([
     {
       expected: false,
@@ -1404,7 +1404,7 @@ describe('runProofCheck dts config semantics', () => {
           ]),
         }),
       name: 'ignores inert duplicate same-family checker build owners',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: { include: ['tsconfig.json'] },
           tsgo: { include: ['tsconfig.alt.json'] },
@@ -1415,10 +1415,10 @@ describe('runProofCheck dts config semantics', () => {
       expected: true,
       files: () => createPassingFiles(),
       name: 'reports missing configured checker entry configs',
-      scope: (config) => ({
+      regions: (config) => ({
         checkers: {
-          ...(typeof config.scope?.checkers === 'object' &&
-            config.scope.checkers),
+          ...(typeof config.regions?.checkers === 'object' &&
+            config.regions.checkers),
           'vue-tsc': {
             include: ['packages/pkg/tsconfig.missing.json'],
           },
@@ -1432,7 +1432,7 @@ describe('runProofCheck dts config semantics', () => {
           'packages/pkg/fixtures/uncovered.ts': 'export const value = 1;\n',
         }),
       name: 'normalizes source exclude directory shorthands after default token expansion',
-      scope: () => ({
+      regions: () => ({
         source: {
           exclude: ['...', 'fixtures'],
           include: [
@@ -1453,7 +1453,7 @@ describe('runProofCheck dts config semantics', () => {
           }),
         }),
       name: 'accepts JavaScript files included by the checker parsed project',
-      scope: () => ({
+      regions: () => ({
         source: {
           include: ['packages/pkg/src/**/*.ts', 'tools/eslint.config.mjs'],
         },
@@ -1474,7 +1474,7 @@ describe('runProofCheck dts config semantics', () => {
           'docs/page.md': '# page\n',
         }),
       name: 'uses explicit source include as the complete source boundary',
-      scope: () => ({
+      regions: () => ({
         source: { include: ['docs/*.md'] },
       }),
     },
@@ -1488,7 +1488,7 @@ describe('runProofCheck dts config semantics', () => {
             '<script setup lang="ts">const value = 2;</script>\n',
         }),
       name: 'automatically includes Vue files in the default source boundary when a Vue semantic checker is active',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: packageTscChecker,
           'vue-tsc': { include: ['tools/tsconfig.json'] },
@@ -1507,7 +1507,7 @@ describe('runProofCheck dts config semantics', () => {
           }),
         }),
       name: 'accepts Svelte source files when source include expands defaults and Svelte glob',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: packageTscChecker,
           'svelte-check': { include: ['tools/tsconfig.json'] },
@@ -1522,7 +1522,7 @@ describe('runProofCheck dts config semantics', () => {
           'package.json': JSON.stringify({ name: 'fixture' }),
         }),
       name: 'does not require coverage for excluded config json files',
-      scope: () => ({
+      regions: () => ({
         source: {
           exclude: ['package.json'],
           include: ['packages/pkg/src/**/*.ts', 'package.json'],
@@ -1579,7 +1579,7 @@ describe('runProofCheck dts config semantics', () => {
           'tsconfig.build.json': solutionConfig([]),
         }),
       name: 'ignores inert shared graph root build configs',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: { include: ['packages/pkg/tsconfig.json'] },
         },
@@ -1589,16 +1589,16 @@ describe('runProofCheck dts config semantics', () => {
       expected: true,
       files: () => createPassingFiles(),
       name: 'accepts a direct graph-capable checker entry',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: { include: ['packages/pkg/tsconfig.json'] },
         },
       }),
     },
-  ])('$name', async ({ expected, files, scope }) => {
+  ])('$name', async ({ expected, files, regions }) => {
     await withFixture(files(), async (fixture) => {
-      const config = scope
-        ? withScope(fixture.config, scope(fixture.config))
+      const config = regions
+        ? withRegions(fixture.config, regions(fixture.config))
         : fixture.config;
       await expect(isRunProofCheck(config)).resolves.toBe(expected);
     });
@@ -1989,7 +1989,7 @@ describe('runProofCheck dts config semantics', () => {
         ]),
       },
       async (fixture) => {
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           checkers: {
             tsc: { include: ['tsconfig.json'] },
             'vue-tsc': { include: ['packages/pkg/tsconfig.json'] },
@@ -2150,7 +2150,7 @@ describe('runProofCheck dts config semantics', () => {
             'junction',
           );
         }
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           checkers: {
             astro: { include: ['packages/app/tsconfig.json'] },
           },
@@ -2232,7 +2232,7 @@ describe('runProofCheck dts config semantics', () => {
           collectUncoveredSourceIssueFiles(
             (
               await collectProofIssues(
-                withScope(fixture.config, { source: { include } }),
+                withRegions(fixture.config, { source: { include } }),
               )
             ).issues,
           );
@@ -2277,7 +2277,7 @@ describe('runProofCheck dts config semantics', () => {
           { exclude: ['...', '**/main.ts'] },
         ]) {
           const strict = await collectProofIssues(
-            withScope(fixture.config, { source }),
+            withRegions(fixture.config, { source }),
           );
           expect(strict.issues.map((issue) => issue.code)).toContain(
             'LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH',
@@ -2364,7 +2364,7 @@ describe('runProofCheck dts config semantics', () => {
         ]);
         const selected = async (include: string[]) => [
           ...(await collectExpectedSourceFiles(
-            withScope(fixture.config, { source: { include } }),
+            withRegions(fixture.config, { source: { include } }),
             undefined,
             context,
           )),
@@ -2399,7 +2399,7 @@ describe('runProofCheck dts config semantics', () => {
       async (fixture) => {
         const omitted = await collectProofIssues(fixture.config);
         const ellipsis = await collectProofIssues(
-          withScope(fixture.config, { source: { include: ['...'] } }),
+          withRegions(fixture.config, { source: { include: ['...'] } }),
         );
         const ellipsisFiles = collectUncoveredSourceIssueFiles(ellipsis.issues);
 
@@ -2459,10 +2459,10 @@ describe('runProofCheck dts config semantics', () => {
       }),
       async (fixture) => {
         const omitted = await collectProofIssues(
-          withScope(fixture.config, { source: { include: includedPaths } }),
+          withRegions(fixture.config, { source: { include: includedPaths } }),
         );
         const ellipsis = await collectProofIssues(
-          withScope(fixture.config, {
+          withRegions(fixture.config, {
             source: { exclude: ['...'], include: includedPaths },
           }),
         );
@@ -2509,7 +2509,7 @@ describe('runProofCheck dts config semantics', () => {
       }),
       async (fixture) => {
         const result = await collectProofIssues(
-          withScope(fixture.config, {
+          withRegions(fixture.config, {
             source: {
               include: [
                 'packages/pkg/src/**/*.ts',
@@ -2554,7 +2554,7 @@ describe('runProofCheck dts config semantics', () => {
         ]),
       }),
       async (fixture, getErrorOutput) => {
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           source: { include: ['packages/pkg/src/**/*.ts'] },
         });
         const result = await collectTypedProofFindings(config);
@@ -2595,7 +2595,7 @@ describe('runProofCheck dts config semantics', () => {
         );
         expect(output).toContain('packages/pkg/fixtures/covered.ts');
         expect(output).toContain(
-          'scope.source and tsconfig*.json coverage describe different module sets',
+          'regions.source and tsconfig*.json coverage describe different module sets',
         );
       },
     );
@@ -2606,7 +2606,7 @@ describe('runProofCheck dts config semantics', () => {
     files: () => Record<string, string>;
     name: string;
     notContains?: string[];
-    scope?: Partial<NonNullable<ResolvedLiminaConfig['scope']>>;
+    regions?: Partial<NonNullable<ResolvedLiminaConfig['regions']>>;
   }>([
     {
       contains: ['ignored-default/hidden.ts', 'ignored-default/keep.ts'],
@@ -2617,7 +2617,7 @@ describe('runProofCheck dts config semantics', () => {
           'ignored-default/keep.ts': 'export const keep = 1;\n',
         }),
       name: 'does not apply root .gitignore patterns in the default source exclude',
-      scope: { source: { include: ['ignored-default/*.ts'] } },
+      regions: { source: { include: ['ignored-default/*.ts'] } },
     },
     {
       contains: [
@@ -2641,7 +2641,7 @@ describe('runProofCheck dts config semantics', () => {
         }),
       name: 'does not use default source excludes when source exclude is configured without default token',
       notContains: ['custom-ignore/hidden.ts'],
-      scope: {
+      regions: {
         source: {
           exclude: ['custom-ignore/**'],
           include: [
@@ -2683,7 +2683,7 @@ describe('runProofCheck dts config semantics', () => {
         'docs/.vitepress/dist/client.ts',
         'node_modules/uncovered.ts',
       ],
-      scope: {
+      regions: {
         source: {
           exclude: ['...', 'custom-ignore/**'],
           include: [
@@ -2713,7 +2713,7 @@ describe('runProofCheck dts config semantics', () => {
           }),
         }),
       name: 'reports checker-covered MJS files when explicit source include omits the default token',
-      scope: {
+      regions: {
         source: { include: ['packages/pkg/src/**/*.ts'] },
       },
     },
@@ -2730,8 +2730,8 @@ describe('runProofCheck dts config semantics', () => {
             withLib: false,
           }),
         }),
-      name: 'reports checker-covered on-demand MJS files when matched by scope.source.exclude',
-      scope: {
+      name: 'reports checker-covered on-demand MJS files when matched by regions.source.exclude',
+      regions: {
         source: { exclude: ['...', 'tools/eslint.config.mjs'] },
       },
     },
@@ -2748,8 +2748,8 @@ describe('runProofCheck dts config semantics', () => {
             withLib: false,
           }),
         }),
-      name: 'reports checker-covered on-demand MJS files when excluded by a negative scope.source.include pattern',
-      scope: {
+      name: 'reports checker-covered on-demand MJS files when excluded by a negative regions.source.include pattern',
+      regions: {
         source: { include: ['...', '!tools/**'] },
       },
     },
@@ -2763,7 +2763,7 @@ describe('runProofCheck dts config semantics', () => {
           'eslint.config.mjs': 'export default [];\n',
         }),
       name: 'reports JavaScript config files outside checker and allowlist coverage',
-      scope: {
+      regions: {
         source: {
           include: ['packages/pkg/src/**/*.ts', 'eslint.config.mjs'],
         },
@@ -2780,7 +2780,7 @@ describe('runProofCheck dts config semantics', () => {
           'packages/pkg/fixtures/data.json': JSON.stringify({ ok: true }),
         }),
       name: 'uses explicit JSON source include as a replacement boundary',
-      scope: { source: { include: ['**/*.json'] } },
+      regions: { source: { include: ['**/*.json'] } },
     },
     {
       contains: [
@@ -2795,7 +2795,7 @@ describe('runProofCheck dts config semantics', () => {
           'packages/pkg/fixtures/uncovered.ts': 'export const value = 1;\n',
         }),
       name: 'expands default source include when source include contains default token',
-      scope: { source: { include: ['...', '**/*.json', '**/*.mjs'] } },
+      regions: { source: { include: ['...', '**/*.json', '**/*.mjs'] } },
     },
     {
       contains: [
@@ -2813,16 +2813,18 @@ describe('runProofCheck dts config semantics', () => {
           }),
         }),
       name: 'automatically includes Svelte files in the default source boundary when a Svelte semantic checker is active',
-      scope: {
+      regions: {
         checkers: {
           tsc: packageTscChecker,
           'svelte-check': { include: ['tools/tsconfig.json'] },
         },
       },
     },
-  ])('$name', async ({ contains, files, notContains = [], scope }) => {
+  ])('$name', async ({ contains, files, notContains = [], regions }) => {
     await withFixtureErrorSpy(files(), async (fixture, getErrorOutput) => {
-      const config = scope ? withScope(fixture.config, scope) : fixture.config;
+      const config = regions
+        ? withRegions(fixture.config, regions)
+        : fixture.config;
       await expect(isRunProofCheck(config)).resolves.toBe(false);
       const output = getErrorOutput();
 
@@ -2843,7 +2845,7 @@ describe('runProofCheck dts config semantics', () => {
       }),
       async (fixture) => {
         const result = await collectProofIssues(
-          withScope(fixture.config, {
+          withRegions(fixture.config, {
             source: {
               include: [
                 'packages/pkg/src/**/*.ts',
@@ -2864,20 +2866,20 @@ describe('runProofCheck dts config semantics', () => {
   it.each([
     {
       name: 'governs root source files when the root package is activated',
-      scope: undefined,
+      regions: undefined,
     },
     {
       name: 'keeps explicit root source include inside the activated root package',
-      scope: { source: { include: ['random/**/*.ts'] } },
+      regions: { source: { include: ['random/**/*.ts'] } },
     },
-  ])('$name', async ({ scope }) => {
+  ])('$name', async ({ regions }) => {
     await withFixture(
       createPassingFiles({
         'random/unowned.ts': 'export const value = 1;\n',
       }),
       async (fixture) => {
-        const config = scope
-          ? withScope(fixture.config, scope)
+        const config = regions
+          ? withRegions(fixture.config, regions)
           : fixture.config;
         const result = await collectProofIssues(config);
 
@@ -2945,7 +2947,7 @@ describe('runProofCheck dts config semantics', () => {
             fixture.rootDir,
             externalRoot,
           );
-          const config = withScope(fixture.config, {
+          const config = withRegions(fixture.config, {
             source: {
               exclude: ['...', '**/.svelte-kit/**'],
               include: [
@@ -3162,7 +3164,7 @@ describe('runProofCheck dts config semantics', () => {
       async (fixture) => {
         const autoConfig: ResolvedLiminaConfig = {
           ...fixture.config,
-          scope: undefined,
+          regions: undefined,
         };
         const result = await collectTypedProofFindings(autoConfig);
         expect(result.passed).toBe(true);
@@ -3262,7 +3264,7 @@ describe('runProofCheck dts config semantics', () => {
           'tools/tsconfig.json': tsConfig(['covered.vue'], { withLib: false }),
         }),
         async (fixture) => {
-          const config = withScope(fixture.config, {
+          const config = withRegions(fixture.config, {
             checkers: {
               tsc: packageTscChecker,
               'vue-tsc': { include: ['tools/tsconfig.json'] },

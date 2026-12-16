@@ -1,6 +1,6 @@
 # Choose which files should be checked
 
-When `scope.source` is omitted, Limina automatically governs standard TypeScript files plus the main component extension of any framework semantic checker active in your workspace (`.vue`, `.svelte`, or `.astro`). You only need to edit `scope.source` when you want to add extra required patterns, replace the default boundary completely, or exclude generated or fixture directories.
+When `regions.source` is omitted, Limina automatically governs standard TypeScript files plus the main component extension of any framework semantic checker active in your workspace (`.vue`, `.svelte`, or `.astro`). You only need to edit `regions.source` when you want to add extra required patterns, replace the default boundary completely, or exclude generated or fixture directories.
 
 For example, to keep the defaults and also require coverage for JavaScript config scripts under `scripts/`:
 
@@ -8,7 +8,7 @@ For example, to keep the defaults and also require coverage for JavaScript confi
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     source: {
       include: ['...', 'scripts/**/*.mjs'],
     },
@@ -16,11 +16,11 @@ export default defineConfig({
 });
 ```
 
-Save the config and run `pnpm exec limina proof check`. If the report lists a file as uncovered, Limina found it inside `scope.source` without checker coverage. Check the owning `tsconfig` and checker next. For restrictions on the packages a file may import, see [Source Checks](./source-checks.md).
+Save the config and run `pnpm exec limina proof check`. If the report lists a file as uncovered, Limina found it inside `regions.source` without checker coverage. Check the owning `tsconfig` and checker next. For restrictions on the packages a file may import, see [Source Checks](./source-checks.md).
 
 | Setting                                        | What you decide                                                        |
 | ---------------------------------------------- | ---------------------------------------------------------------------- |
-| `scope.source.include` and `exclude`           | Which files you expect to have coverage                                |
+| `regions.source.include` and `exclude`         | Which files you expect to have coverage                                |
 | TypeScript's `files`, `include`, and `exclude` | Which files a specific project starts checking from                    |
 | `source`                                       | How to check imports, package dependencies, and optionally unused code |
 
@@ -37,14 +37,14 @@ User-written patterns start at the selected project root (`config.rootDir`). For
 ::: details Default `include` globs (`...`)
 
 - Always included: `**/*.ts`, `**/*.tsx`, `**/*.d.ts`, `**/*.cts`, `**/*.d.cts`, `**/*.mts`, and `**/*.d.mts`.
-- Automatically added when at least one governed `source config` has that frozen semantic authority (through explicit `scope.checkers` or [direct `tsconfig` inference](./checkers.md#framework-inference)): `**/*.vue` (for `vue-tsc`), `**/*.svelte` (for `svelte-check`), and `**/*.astro` (for `astro`).
+- Automatically added when at least one governed `source config` has that frozen semantic authority (through explicit `regions.checkers` or [direct `tsconfig` inference](./checkers.md#framework-inference)): `**/*.vue` (for `vue-tsc`), `**/*.svelte` (for `svelte-check`), and `**/*.astro` (for `astro`).
   :::
 
 Framework derivation inspects only the frozen semantic authority of active `source config` files. Installing a framework package in `package.json` without a matching `source config`, or sharing `vue-tsc` solely as a declaration-build executor for a plain TypeScript project, does not add `.vue`, `.svelte`, or `.astro` to the default source boundary.
 
 ### Dot segments {#dot-segments}
 
-The default bundle starts at each [active package root](./regions.md). Like TypeScript input discovery, a wildcard cannot consume the leading period of a file or directory name. Each dot segment needs its own match. Use `./**/*.ts` to select TypeScript files recursively from the current directory. `scope.source.include` does not expand a bare `.` into a file pattern.
+The default bundle starts at each [active package root](./regions.md). Like TypeScript input discovery, a wildcard cannot consume the leading period of a file or directory name. Each dot segment needs its own match. Use `./**/*.ts` to select TypeScript files recursively from the current directory. `regions.source.include` does not expand a bare `.` into a file pattern.
 
 | Pattern                 | Matches                               | Skips                              |
 | ----------------------- | ------------------------------------- | ---------------------------------- |
@@ -59,15 +59,15 @@ With the defaults, Proof accepts hidden TypeScript and active framework inputs a
 
 ### On-demand coverage for auxiliary and Vue extra files
 
-When `scope.source.include` is omitted or contains `...`, Limina treats auxiliary JavaScript/JSON inputs (`.js`, `.jsx`, `.mjs`, `.cjs`, `.json`) and extra extensions enabled by Vue `source config` files (such as `vitePressExtensions: ['.md']` or `petiteVueExtensions: ['.html']`, excluding required main extensions) as **on-demand coverage**:
+When `regions.source.include` is omitted or contains `...`, Limina treats auxiliary JavaScript/JSON inputs (`.js`, `.jsx`, `.mjs`, `.cjs`, `.json`) and extra extensions enabled by Vue `source config` files (such as `vitePressExtensions: ['.md']` or `petiteVueExtensions: ['.html']`, excluding required main extensions) as **on-demand coverage**:
 
-- Uncovered files with those extensions do **not** report `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` unless you explicitly add them to `scope.source.include`.
-- Covered files with those extensions do **not** report `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` as long as they stay inside active [`scope.regions`](./regions.md) and do not match `scope.source.exclude` (or a negative `!` pattern in `scope.source.include`).
+- Uncovered files with those extensions do **not** report `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` unless you explicitly add them to `regions.source.include`.
+- Covered files with those extensions do **not** report `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` as long as they stay inside active [`regions.scope`](./regions.md) and do not match `regions.source.exclude` (or a negative `!` pattern in `regions.source.include`).
 - Non-declaration on-demand files (such as `.js`, `.mjs`, `.json`, or `.md`) still participate in duplicate graph-ownership checks (`LIMINA_PROOF_DUPLICATE_GRAPH_COVERAGE`), while declaration inputs (`.d.ts`, `.d.mts`, `.d.cts`) remain allowed across configs.
 
-If you configure an explicit `scope.source.include` **without** `...`, both automatic framework defaults and on-demand coverage tolerance are disabled: `proof check` treats your explicit `include` list as the exact source boundary.
+If you configure an explicit `regions.source.include` **without** `...`, both automatic framework defaults and on-demand coverage tolerance are disabled: `proof check` treats your explicit `include` list as the exact source boundary.
 
-`scope.source` only changes the files Limina expects to be covered. A suitable `tsconfig` and a compatible checker must still include them. See [Include framework components](./checkers.md#components) for framework setup.
+`regions.source` only changes the files Limina expects to be covered. A suitable `tsconfig` and a compatible checker must still include them. See [Include framework components](./checkers.md#components) for framework setup.
 
 ## `exclude`
 
@@ -81,7 +81,7 @@ If you configure an explicit `scope.source.include` **without** `...`, both auto
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     source: {
       exclude: ['...', 'packages/**/src/generated/**'],
     },
@@ -98,7 +98,7 @@ An explicit `exclude` replaces the default set. Use the exact string `...` to re
 - Validated output roots declared by `package.entries` and currently visible `liminaOptions.outputs` declarations.
   :::
 
-Limina's built-in checks ignore `.gitignore`. A matching file in `generated/` still needs coverage even if Git ignores it. Use `scope.source.exclude` or declare an output root to keep it outside the source boundary.
+Limina's built-in checks ignore `.gitignore`. A matching file in `generated/` still needs coverage even if Git ignores it. Use `regions.source.exclude` or declare an output root to keep it outside the source boundary.
 
 Declaring `liminaOptions.outputs: {}` makes `./dist`, relative to that source config, an output root; an explicit `outDir` uses the specified path instead. Without an `outputs` declaration or a package output entry, Limina does not infer an output merely from the name `dist`. Output paths apply only to the declaring config or package entry, not to every directory with the same name.
 
@@ -106,11 +106,11 @@ Declaring `liminaOptions.outputs: {}` makes `./dist`, relative to that source co
 
 ## Review the tsconfig When Excluding Files
 
-`scope.source.exclude` changes only Limina's governed source set. It does not rewrite a checker's `files`, `include`, or files admitted through imports. If a checker or generated graph still covers those files (including on-demand `.js`/`.mjs`/`.json` files matched by `exclude`), `proof check` reports `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`: the two sides describe different file sets.
+`regions.source.exclude` changes only Limina's governed source set. It does not rewrite a checker's `files`, `include`, or files admitted through imports. If a checker or generated graph still covers those files (including on-demand `.js`/`.mjs`/`.json` files matched by `exclude`), `proof check` reports `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`: the two sides describe different file sets.
 
 For example, if `packages/core/src/generated/runtime.ts` is excluded from the source boundary but remains in the effective file set of `tsconfig.lib.json`, adding the exclusion alone does not resolve coverage. Choose according to the file's actual purpose:
 
-- It is project source: keep it in `scope.source` and assign it to one source leaf config.
+- It is project source: keep it in `regions.source` and assign it to one source leaf config.
 - It is outside this run's governance: also adjust the relevant tsconfig coverage, and watch for imports that can bring it back into the checker.
 - It remains governed but intentionally has no ordinary coverage: use a [proof allowlist](./proof-allowlist.md) entry with a reason.
 

@@ -1,5 +1,5 @@
 export default {
-  scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+  regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   graph: {
     rules: {
       consumer: {

@@ -148,7 +148,7 @@ describe('active governance task reads', () => {
   it('ignores excluded and unselected files created after Proof before cache publication', async () => {
     await fixture.write(
       'limina-exclude.config.mjs',
-      "export default { scope: { source: { exclude: ['...', '**/.svelte-kit/**'] } } };\n",
+      "export default { regions: { source: { exclude: ['...', '**/.svelte-kit/**'] } } };\n",
     );
     preflight.dispose();
     preflight = new LiminaPreflightManager({
