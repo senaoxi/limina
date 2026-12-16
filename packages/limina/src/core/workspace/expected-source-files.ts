@@ -210,7 +210,7 @@ function getConfiguredSourcePatterns(config: ResolvedLiminaConfig): {
   exclude?: readonly string[];
   include?: readonly string[];
 } {
-  return config.scope?.source ?? {};
+  return config.regions?.source ?? {};
 }
 
 function isPlainPathSegment(segment: string): boolean {

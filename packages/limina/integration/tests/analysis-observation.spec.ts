@@ -111,7 +111,7 @@ async function fixture(overrides: Record<string, string> = {}) {
       '{"name":"observation-fixture","lockfileVersion":3,"packages":{"":{}}}',
     'limina.config.mjs': [
       '// LIMINA_PROFILE_PRIVATE_CONFIG_TEXT',
-      'export default { scope: { checkers: { tsc: { include: ["tsconfig.json"] } } }, pipelines: { probe: ["graph:check"] } };',
+      'export default { regions: { checkers: { tsc: { include: ["tsconfig.json"] } } }, pipelines: { probe: ["graph:check"] } };',
     ].join('\n'),
     'tsconfig.json': JSON.stringify({
       compilerOptions: {
@@ -403,7 +403,7 @@ it('records separate prepared and receipt milestones for cold and warm graph pre
 it('reports a cold cache and the cause of a failed graph preparation in the default check', async () => {
   const f = await fixture({
     'limina.config.mjs':
-      'export default { scope: { checkers: { "vue-tsc": { include: ["tsconfig.json"] } } } };',
+      'export default { regions: { checkers: { "vue-tsc": { include: ["tsconfig.json"] } } } };',
     'src/Example.vue':
       '<script setup lang="ts">import "./main.js";</script><template><div /></template>',
   });
@@ -449,7 +449,7 @@ it('reports a cold cache and the cause of a failed graph preparation in the defa
 it('attributes Vue output projection work and cache adoption to the source project', async () => {
   const f = await fixture({
     'limina.config.mjs':
-      'export default {scope:{checkers:{"vue-tsc":{include:["tsconfig.json"]}}}};',
+      'export default {regions:{checkers:{"vue-tsc":{include:["tsconfig.json"]}}}};',
     'tsconfig.json': JSON.stringify({
       compilerOptions: {
         module: 'NodeNext',
@@ -552,7 +552,7 @@ it.each([
     const source = 'tsconfig.json';
     const f = await fixture({
       'limina.config.mjs':
-        'export default {scope:{source:{include:["src/**/*"]},checkers:{"vue-tsc":{include:["tsconfig.json"]}}},pipelines:{probe:["graph:prepare"]}};',
+        'export default {regions:{source:{include:["src/**/*"]},checkers:{"vue-tsc":{include:["tsconfig.json"]}}},pipelines:{probe:["graph:prepare"]}};',
       [source]: JSON.stringify({
         extends: './base.json',
         compilerOptions: { noLib: true, types: [], module: 'NodeNext' },

@@ -88,7 +88,7 @@ async function createAstroPromotionFixture(
       include: ['src/**/*.ts'],
     }),
   });
-  fixture.config.scope!.checkers = { auto: {} };
+  fixture.config.regions!.checkers = { auto: {} };
   return fixture;
 }
 
@@ -106,7 +106,7 @@ describe('framework promotion in graph preparation', () => {
         fixture.path('packages/outside/secret.d.ts'),
         'export type Secret = string;',
       );
-      fixture.config.scope!.regions = {
+      fixture.config.regions!.scope = {
         exclude: [
           {
             kind: 'workspace-package',
@@ -149,7 +149,7 @@ describe('framework promotion in graph preparation', () => {
         }),
       },
       async (fixture) => {
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           astro: { include: ['packages/astro/tsconfig.json'] },
         };
 
@@ -372,7 +372,7 @@ describe('framework promotion in graph preparation', () => {
         }),
       },
       async (fixture) => {
-        fixture.config.scope!.checkers = { auto: {} };
+        fixture.config.regions!.checkers = { auto: {} };
 
         await expect(fixture.prepare()).rejects.toThrow(
           /Framework checker promotion conflict:[\s\S]+checker: astro[\s\S]+packages\/app\/src\/index\.ts:2 imports \.\.\/\.\.\/astro\/src\/theme[\s\S]+checker: svelte-check[\s\S]+packages\/app\/src\/index\.ts:1 imports \.\.\/\.\.\/svelte\/src\/token/u,
@@ -437,7 +437,7 @@ describe('framework promotion in graph preparation', () => {
           }),
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             auto: {},
             tsc: { include: ['packages/build/tsconfig.json'] },
           };
@@ -495,7 +495,7 @@ describe('framework promotion in graph preparation', () => {
         'packages/app/src/secondary.ts': 'export const value = 0;',
       },
       async (fixture) => {
-        fixture.config.scope!.checkers = { auto: {} };
+        fixture.config.regions!.checkers = { auto: {} };
 
         const graph = await fixture.prepare();
         const app = fixture.path('packages/app/tsconfig.primary.json');
@@ -539,7 +539,7 @@ describe('framework promotion in graph preparation', () => {
           }),
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = { auto: {} };
+          fixture.config.regions!.checkers = { auto: {} };
 
           await expect(fixture.prepare()).rejects.toThrow(
             `Promoted framework checker cannot retain liminaOptions.${field}`,
@@ -687,7 +687,7 @@ describe('reference graph repair compiler differentials', () => {
       await withFixture(files, async (fixture) => {
         const fixturePath = createFixturePathResolver(fixture.rootDir);
         const checker = isVue ? 'vue-tsc' : 'tsc';
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           [checker]: { include: ['packages/**/tsconfig.json'] },
         };
 
@@ -768,7 +768,7 @@ describe('reference graph repair compiler differentials', () => {
           'packages/b/value.ts': 'export type Value = number;',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             'vue-tsc': { include: ['packages/**/tsconfig.json'] },
           };
 
@@ -822,7 +822,7 @@ describe('reference graph repair compiler differentials', () => {
           bundlerOptions,
         );
       await withFixture(files, async (fixture) => {
-        fixture.config.scope!.checkers = {
+        fixture.config.regions!.checkers = {
           [checker]: { include: ['packages/**/tsconfig.json'] },
         };
 
@@ -937,7 +937,7 @@ describe('reference graph repair compiler differentials', () => {
       }
     }
     const fixture = await createFixture(files);
-    fixture.config.scope!.checkers = {
+    fixture.config.regions!.checkers = {
       [framework === 'svelte' ? 'svelte-check' : 'astro']: {
         include: ['packages/a/tsconfig.json'],
       },
@@ -954,7 +954,7 @@ describe('reference graph repair compiler differentials', () => {
           'junction',
         );
         if (kind === 'support-public-governed')
-          fixture.config.scope!.checkers!.tsc = {
+          fixture.config.regions!.checkers!.tsc = {
             include: [
               'packages/b/tsconfig.json',
               'packages/bridge/tsconfig.json',
@@ -1674,7 +1674,7 @@ describe('ambient references and compiler membership', () => {
         packageName: '@vue/runtime-core',
         rootDir: fixture.rootDir,
       });
-      fixture.config.scope!.checkers = {
+      fixture.config.regions!.checkers = {
         'vue-tsc': { include: ['packages/**/tsconfig.json'] },
       };
       const graph = await fixture.prepare();
@@ -1923,7 +1923,7 @@ describe('ambient references and compiler membership', () => {
           'src/v7.ts': 'export const value: number = 7;',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             tsgo: { include: ['tsconfig.json'] },
           };
 
@@ -2073,7 +2073,7 @@ describe('ambient references and compiler membership', () => {
           'src/b.ts': 'export const value = 1;',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             tsc: { include: ['tsconfig.json'] },
           };
 
@@ -2147,7 +2147,7 @@ describe('ambient references and compiler membership', () => {
           'b/index.ts': 'export interface Value { value: number }',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             tsc: { include: ['tsconfig.json'] },
           };
 
@@ -2267,7 +2267,7 @@ describe('ambient references and compiler membership', () => {
           'c/index.ts': 'export const value: string = "wrong provider";',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             tsc: { include: ['tsconfig.json'] },
           };
 
@@ -2322,7 +2322,7 @@ describe('ambient references and compiler membership', () => {
           packages: { '': packageIdentity },
         }),
         'limina.config.mjs':
-          'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
+          'export default {regions:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
         'tsconfig.json': json({
           files: [],
           references: ['a', 'b', 'c'].map((leaf) => ({
@@ -2455,7 +2455,7 @@ describe('ambient references and compiler membership', () => {
           'library/es2022.d.ts': `/// <reference lib="es2020" />\nimport value from '../src/value.${extension}'; export type Value = typeof value;`,
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             tsc: { include: ['tsconfig.json'] },
           };
 
@@ -2800,7 +2800,7 @@ describe('ambient references and compiler membership', () => {
               : 'export {value} from "../../b/src/value.js";',
         },
         async (fixture) => {
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             'vue-tsc': { include: ['packages/**/tsconfig.json'] },
           };
 

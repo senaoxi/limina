@@ -485,7 +485,7 @@ describe('framework checker targets', () => {
     });
     const config: ResolvedLiminaConfig = {
       ...fixture.config,
-      scope: {
+      regions: {
         checkers: {
           astro: { include: ['packages/a/tsconfig.json'] },
           'svelte-check': {
@@ -494,7 +494,7 @@ describe('framework checker targets', () => {
           },
           tsc: { include: ['packages/**/tsconfig.json'] },
         },
-        regions: fixture.config.scope?.regions,
+        scope: fixture.config.regions?.scope,
       },
     };
 

@@ -503,7 +503,7 @@ async function writeConsumerFiles(
     `import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     checkers: {
       ${options.astroSemanticFixture ? 'astro' : 'tsc'}: {
         include: ['app/tsconfig.json'],

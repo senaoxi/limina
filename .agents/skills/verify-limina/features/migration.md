@@ -26,7 +26,7 @@ download a tool via `npx` when no matching local `limina-migrate` is installed
 Preconditions: fresh configured seed, trusted neutral config, built migration
 CLI and TypeScript bridge. The preview needs no Git repository. `limina-migrate`
 also supports config-free defaults mode (creating `limina.config.mjs` only when
-isolation needs `scope.regions.exclude`), though a config file is still required
+isolation needs `regions.scope.exclude`), though a config file is still required
 for a follow-up `limina check`.
 
 - **Preview:** `python3 "$CONTROL" drive "$RUN" preview migrate --dry-run --yes`.

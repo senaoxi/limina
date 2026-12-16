@@ -288,7 +288,7 @@ it.each([
       const config = withFixtureGovernanceRoot({
         rootDir: fixture.root,
         configPath: fixture.path('limina.config.mjs'),
-        scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+        regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
       });
       const evidence = await analyzeProjectDependencies(config, {
         artifactNamespace: createLiminaArtifactNamespace({

@@ -196,7 +196,7 @@ function nestedPackageFixture() {
   rmSync(workspace.file('package-lock.json'));
   workspace.writeFiles({
     'limina.config.mjs':
-      'export default {scope:{regions:{extendNestedPackageScopes:true},checkers:{tsc:{include:["**/tsconfig.json"]}}}};',
+      'export default {regions:{scope:{extendNestedPackageScopes:true},checkers:{tsc:{include:["**/tsconfig.json"]}}}};',
     'src/inner/index.ts': 'export const inner = 1;',
   });
   const seed = workspace.runCache();
@@ -465,7 +465,7 @@ function frameworkBindingFixture(checker: 'astro' | 'svelte-check') {
     'import { value } from "../../provider/src/value.js"; import { local } from "./local.js";';
   workspace.writeSolution(['./provider', './consumer']);
   workspace.writeFiles({
-    'limina.config.mjs': `export default {scope:{source:{include:["provider/src/**/*","consumer/src/**/*"]},checkers:{tsc:{include:["provider/tsconfig.json"]},"${checker}":{include:["consumer/tsconfig.json"]}}}};`,
+    'limina.config.mjs': `export default {regions:{source:{include:["provider/src/**/*","consumer/src/**/*"]},checkers:{tsc:{include:["provider/tsconfig.json"]},"${checker}":{include:["consumer/tsconfig.json"]}}}};`,
     'provider/tsconfig.json': JSON.stringify({
       compilerOptions,
       files: ['src/value.ts'],
@@ -492,7 +492,7 @@ describe('framework graph binding', () => {
     const workspace = frameworkBindingFixture('svelte-check');
     workspace.write(
       'limina.config.mjs',
-      'export default {scope:{source:{include:["provider/src/**/*","consumer/src/**/*"]}}};',
+      'export default {regions:{source:{include:["provider/src/**/*","consumer/src/**/*"]}}};',
     );
     const setInclude = (include: string[]) =>
       workspace.updateJson('consumer/tsconfig.json', (current) => {

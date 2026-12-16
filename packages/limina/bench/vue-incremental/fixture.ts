@@ -85,7 +85,7 @@ export function createFixture(
   });
   writeFileSync(
     path.join(work, 'limina.config.mjs'),
-    'export default { scope: { checkers: { "vue-tsc": { include: ["packages/app/tsconfig.json"] } }, source: { include: ["...", "packages/app/src/**/*.vue"] } } };\n',
+    'export default { regions: { checkers: { "vue-tsc": { include: ["packages/app/tsconfig.json"] } }, source: { include: ["...", "packages/app/src/**/*.vue"] } } };\n',
   );
 
   for (const { name, count, dependencies } of projects) {

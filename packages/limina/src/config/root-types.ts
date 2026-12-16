@@ -17,7 +17,7 @@ export interface RegionExcludeConfig {
   reason: string;
 }
 
-export interface RegionsConfig {
+export interface RegionScopeConfig {
   exclude?: RegionExcludeConfig[];
   extendNestedPackageScopes?: boolean;
 }
@@ -29,14 +29,23 @@ export interface CacheOptions {
   dependencies: string[];
 }
 
-export interface ScopeConfig {
-  regions?: RegionsConfig;
+export interface RegionsConfig {
+  /**
+  Select workspace packages, nested package boundaries and project configs.
+  */
+  scope?: RegionScopeConfig;
+  /**
+  Select source files that require coverage inside active regions.
+  */
   source?: SourceBoundaryConfig;
+  /**
+  Select checker entries and assign ownership.
+  */
   checkers?: CheckerConfigMode;
 }
 
 export interface LiminaConfig {
-  scope?: ScopeConfig;
+  regions?: RegionsConfig;
   /**
   Additional graph rules; graph:check also runs when this domain is omitted.
   */

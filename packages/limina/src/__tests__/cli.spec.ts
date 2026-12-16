@@ -268,7 +268,9 @@ function createTwoPackageWorkspaceFiles(
     'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
     'package.json': stringifyConfig({ name: 'root', private: true }),
     'limina.config.mjs': moduleConfig({
-      scope: { checkers: { tsc: { include: ['packages/**/tsconfig.json'] } } },
+      regions: {
+        checkers: { tsc: { include: ['packages/**/tsconfig.json'] } },
+      },
     }),
     'packages/a/package.json': stringifyConfig({
       dependencies: { '@example/b': 'workspace:*' },
@@ -327,7 +329,7 @@ async function withCliBuildFixture(
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
       'package.json': stringifyConfig({ name: 'root', private: true }),
       'limina.config.mjs': moduleConfig({
-        scope: {
+        regions: {
           checkers: { tsc: { include: ['packages/pkg/tsconfig.json'] } },
         },
       }),
@@ -554,7 +556,7 @@ describe('limina CLI', () => {
       await writeText(
         tsConfigPath,
         moduleConfig({
-          scope: {
+          regions: {
             checkers: { tsc: { include: ['packages/pkg/tsconfig.json'] } },
           },
         }),
@@ -604,7 +606,7 @@ describe('limina CLI', () => {
           }),
           'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
           'limina.config.mjs':
-            'export default { scope: { checkers: { tsc: { include: ["tsconfig.json"] } } } };\n',
+            'export default { regions: { checkers: { tsc: { include: ["tsconfig.json"] } } } };\n',
           'tsconfig.json': stringifyConfig({
             compilerOptions: {
               composite: true,
@@ -757,7 +759,7 @@ describe('limina CLI', () => {
 
           await writeFiles(rootDir, {
             'limina config.mjs': moduleConfig({
-              scope: {
+              regions: {
                 checkers: { tsc: { include: ['packages/**/tsconfig.json'] } },
               },
               package: {
@@ -1095,7 +1097,9 @@ describe('limina CLI', () => {
       const configPath = path.join(rootDir, 'limina.config.mjs');
       const lastRunPath = path.join(rootDir, '.limina/check/last-run.json');
       const checkerConfig = {
-        scope: { checkers: { tsc: { include: ['packages/*/tsconfig.json'] } } },
+        regions: {
+          checkers: { tsc: { include: ['packages/*/tsconfig.json'] } },
+        },
       };
 
       await writeFiles(rootDir, {
@@ -1888,7 +1892,7 @@ describe('limina CLI', () => {
         'pnpm-workspace.yaml': 'packages:\n  - app\n',
         'package.json': stringifyConfig({ name: 'root', private: true }),
         'limina.config.mjs': moduleConfig({
-          scope: { checkers: { tsc: { include: ['app/tsconfig.json'] } } },
+          regions: { checkers: { tsc: { include: ['app/tsconfig.json'] } } },
         }),
         'tsconfig.build.json': solutionConfig(['./app/tsconfig.lib.dts.json']),
         'app/package.json': stringifyConfig({
@@ -2007,7 +2011,7 @@ describe('limina CLI', () => {
           'pnpm-workspace.yaml': 'packages:\n  - app\n',
           'package.json': stringifyConfig({ name: 'root', private: true }),
           'limina.config.mjs': moduleConfig({
-            scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+            regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
             graph: { rules: {} },
             source: { knip: true },
             proof: { allowlist: [] },
@@ -2874,7 +2878,7 @@ registerHooks({
           'package.json': stringifyConfig({ name: 'root', private: true }),
           'app/package.json': stringifyConfig({ name: 'app', private: true }),
           'limina.config.mjs': moduleConfig({
-            scope: { checkers: { tsc: { include: ['app/tsconfig.json'] } } },
+            regions: { checkers: { tsc: { include: ['app/tsconfig.json'] } } },
           }),
           'app/node.ts': 'export const nodeValue = 1;\n',
           'app/runtime.ts':
@@ -3035,7 +3039,9 @@ registerHooks({
       expect(stdout).toContain(
         'pnpm dlx skills add senaoxi/limina --skill limina',
       );
-      expect(stdout).toContain('limina.config.mts enters default scope.source');
+      expect(stdout).toContain(
+        'limina.config.mts enters default regions.source',
+      );
       expect(stdout).toContain('pnpm exec limina check');
       expect(stdout).toContain(
         'after pnpm install, if existing source tsconfigs declare project references, preview first with pnpm dlx limina-migrate@',

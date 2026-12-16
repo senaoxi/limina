@@ -225,7 +225,7 @@ describe('migration input topology', () => {
       const references = [{ path: './tsconfig.lib.json' }];
       const fixture = await createFixture({
         'limina.config.mjs': `export default ${JSON.stringify({
-          scope: {
+          regions: {
             checkers: {
               [checker]: checker === 'auto' ? {} : { include: [entry] },
             },
@@ -871,7 +871,7 @@ export default ({ command }) => {
   it('reports independent relations when conflicting checker authority blocks comparison', async () => {
     const fixture = await createFixture({
       'limina.config.mjs': configModule({
-        scope: {
+        regions: {
           checkers: {
             tsc: {
               include: [appConfig('a'), appConfig('b'), appConfig('good')],
@@ -910,7 +910,7 @@ export default ({ command }) => {
   it('reports incomplete comparison for illegal named checker entries without fabricating an empty graph', async () => {
     const fixture = await createFixture({
       'limina.config.mjs':
-        'export default {scope: {checkers:{tsc:{include:["packages/app/named/tsconfig.lib.json"]}}}};',
+        'export default {regions: {checkers:{tsc:{include:["packages/app/named/tsconfig.lib.json"]}}}};',
       ...rootLeaf('a', { references: [{ path: '../good' }] }),
       [appFile('named/index.ts')]: 'export {};',
       [appFile('named/tsconfig.lib.json')]: json({ files: ['index.ts'] }),
@@ -1009,7 +1009,7 @@ export default ({ command }) => {
   it('does not read or adopt an outside native reference', async () => {
     const fixture = await createFixture({
       'limina.config.mjs':
-        "export default {scope: {regions: { exclude: [{ kind: 'package-scope', include: ['outside'], reason: 'Independent external fixture' }] }}};",
+        "export default {regions: {scope: { exclude: [{ kind: 'package-scope', include: ['outside'], reason: 'Independent external fixture' }] }}};",
       'outside/package.json': json({ name: 'outside', private: true }),
       'outside/tsconfig.json': '{ invalid external target',
       ...rootLeaf('a', {

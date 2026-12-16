@@ -2,7 +2,7 @@ import { invocationDataVersion } from './invocation-data';
 import type { ResolvedLiminaConfig } from './root-types';
 
 const impacts = {
-  scope: 'semantic',
+  regions: 'semantic',
   graph: 'semantic',
   source: 'semantic',
   proof: 'semantic',

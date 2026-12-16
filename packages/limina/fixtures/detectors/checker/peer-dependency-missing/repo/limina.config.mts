@@ -1,5 +1,5 @@
 export default {
-  scope: {
+  regions: {
     checkers: {
       tsgo: {
         include: ['packages/app/tsconfig.json'],

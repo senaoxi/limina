@@ -67,7 +67,7 @@ async function createHandoffFixture(hasMissingInput = false) {
     configPath: f.path('limina.config.mjs'),
     cache: false,
     concurrency: { checkerBuild: 3 },
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     ...(hasMissingInput && {
       graph: {
         rules: {

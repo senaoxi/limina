@@ -258,13 +258,13 @@ async function withFixture<T>(
 
 function createCheckerConfig(
   rootDirectory: string,
-  checkers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'],
-  source?: NonNullable<ResolvedLiminaConfig['scope']>['source'],
+  checkers: NonNullable<ResolvedLiminaConfig['regions']>['checkers'],
+  source?: NonNullable<ResolvedLiminaConfig['regions']>['source'],
 ): ResolvedLiminaConfig {
   return withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
-    scope: { checkers, ...(source !== undefined && { source }) },
+    regions: { checkers, ...(source !== undefined && { source }) },
   });
 }
 

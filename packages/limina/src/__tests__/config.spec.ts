@@ -95,7 +95,8 @@ async function expectInvalidLoadedConfig(
 describe('defineConfig', () => {
   it('returns the explicit user config unchanged', () => {
     const config = defineConfig({
-      scope: {
+      regions: {
+        scope: { extendNestedPackageScopes: true },
         checkers: {
           tsc: {
             include: ['tsconfig.custom.json'],
@@ -198,11 +199,12 @@ describe('defineConfig', () => {
       },
     });
 
-    expect(config.scope?.checkers?.tsc?.include).toEqual([
+    expect(config.regions?.scope?.extendNestedPackageScopes).toBe(true);
+    expect(config.regions?.checkers?.tsc?.include).toEqual([
       'tsconfig.custom.json',
     ]);
-    expect(config.scope?.source?.include).toEqual(['src/**/*.ts']);
-    expect(config.scope?.source?.exclude).toEqual(['dist']);
+    expect(config.regions?.source?.include).toEqual(['src/**/*.ts']);
+    expect(config.regions?.source?.exclude).toEqual(['dist']);
     expect(config.pipelines?.package).toEqual(['package:check']);
     expect(config.package?.entries?.[0]?.checks).toEqual([
       'publint',
@@ -262,7 +264,7 @@ describe('defineConfig', () => {
 
   it('resolves built-in checker defaults', () => {
     const activeCheckers = getActiveCheckers({
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: ['tsconfig.json'],
@@ -312,7 +314,7 @@ describe('defineConfig', () => {
         const config = withFixtureGovernanceRoot({
           configPath: path.join(rootDirectory, 'limina.config.mjs'),
           rootDir: rootDirectory,
-          scope: {
+          regions: {
             checkers: { tsgo: { include: ['packages/app/tsconfig.json'] } },
           },
         });
@@ -370,7 +372,7 @@ describe('defineConfig', () => {
         const config = withFixtureGovernanceRoot({
           configPath: path.join(rootDirectory, 'limina.config.mjs'),
           rootDir: rootDirectory,
-          scope: {
+          regions: {
             checkers: { 'vue-tsc': { include: ['tsconfig.vue.json'] } },
           },
         });
@@ -392,7 +394,7 @@ describe('defineConfig', () => {
 
   it('returns config factories unchanged', async () => {
     const config = defineConfig(async ({ mode }) => ({
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: [`tsconfig.${mode}.json`],
@@ -402,7 +404,7 @@ describe('defineConfig', () => {
     }));
 
     await expect(config({ command: 'graph', mode: 'ci' })).resolves.toEqual({
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: ['tsconfig.ci.json'],
@@ -527,41 +529,41 @@ describe('source.knip configuration contract', () => {
 });
 
 describe('loadConfig', () => {
-  it('rejects unknown source boundary config fields under scope.source', async () => {
+  it('rejects unknown source boundary config fields under regions.source', async () => {
     await expectInvalidLoadedConfig(
-      'export default { scope: { source: { tsconfigOwnership: { ignore: [] } } } };\n',
+      'export default { regions: { source: { tsconfigOwnership: { ignore: [] } } } };\n',
       'unknown source boundary config field',
     );
   });
 
   it.each([
     {
-      error: /scope\.source\.include must be a non-empty string array/u,
+      error: /regions\.source\.include must be a non-empty string array/u,
       name: 'empty include',
       source: { include: [] },
     },
     {
-      error: /scope\.source\.exclude must be a non-empty string array/u,
+      error: /regions\.source\.exclude must be a non-empty string array/u,
       name: 'empty exclude',
       source: { exclude: [] },
     },
     {
-      error: /scope\.source\.include entries must be non-empty strings/u,
+      error: /regions\.source\.include entries must be non-empty strings/u,
       name: 'empty include entry',
       source: { include: [''] },
     },
     {
-      error: /scope\.source\.exclude entries must be non-empty strings/u,
+      error: /regions\.source\.exclude entries must be non-empty strings/u,
       name: 'empty exclude entry',
       source: { exclude: [''] },
     },
     {
-      error: /scope\.source\.include may contain "\.\.\." at most once/u,
+      error: /regions\.source\.include may contain "\.\.\." at most once/u,
       name: 'duplicate include default token',
       source: { include: ['...', '...'] },
     },
     {
-      error: /scope\.source\.exclude may contain "\.\.\." at most once/u,
+      error: /regions\.source\.exclude may contain "\.\.\." at most once/u,
       name: 'duplicate exclude default token',
       source: { exclude: ['...', '...'] },
     },
@@ -569,7 +571,7 @@ describe('loadConfig', () => {
     'rejects invalid source boundary config: $name',
     async ({ error, source }) => {
       await expectInvalidLoadedConfig(
-        `export default ${stringifyConfig({ scope: { source } })}`,
+        `export default ${stringifyConfig({ regions: { source } })}`,
         error,
       );
     },
@@ -579,7 +581,7 @@ describe('loadConfig', () => {
     await withConfigWorkspace(
       {
         'limina.config.mjs': `export default ${stringifyConfig({
-          scope: {
+          regions: {
             source: {
               exclude: ['...', 'generated/.../**'],
               include: ['...', 'src/.../*.ts'],
@@ -589,8 +591,11 @@ describe('loadConfig', () => {
       },
       async (rootDirectory) => {
         const config = await loadConfig({ cwd: rootDirectory });
-        expect(config.scope?.source?.include).toEqual(['...', 'src/.../*.ts']);
-        expect(config.scope?.source?.exclude).toEqual([
+        expect(config.regions?.source?.include).toEqual([
+          '...',
+          'src/.../*.ts',
+        ]);
+        expect(config.regions?.source?.exclude).toEqual([
           '...',
           'generated/.../**',
         ]);
@@ -731,7 +736,7 @@ describe('loadConfig', () => {
   it('loads region extension and explicit region exclusions', async () => {
     await withConfigWorkspace(
       {
-        'limina.config.mjs': `export default {scope: {regions: {
+        'limina.config.mjs': `export default {regions: {scope: {
           extendNestedPackageScopes: true,
           exclude: [
             { include: ['packages/legacy'], kind: 'workspace-package', reason: 'Legacy package.' },
@@ -741,17 +746,17 @@ describe('loadConfig', () => {
       },
       async (rootDirectory) => {
         const config = await loadConfig({ cwd: rootDirectory });
-        expect(config.scope?.regions?.extendNestedPackageScopes).toBe(true);
-        expect(config.scope?.regions?.exclude?.[0]?.include).toEqual([
+        expect(config.regions?.scope?.extendNestedPackageScopes).toBe(true);
+        expect(config.regions?.scope?.exclude?.[0]?.include).toEqual([
           'packages/legacy',
         ]);
-        expect(config.scope?.regions?.exclude?.[0]?.kind).toBe(
+        expect(config.regions?.scope?.exclude?.[0]?.kind).toBe(
           'workspace-package',
         );
         expect(
-          config.scope?.regions?.exclude?.map((entry) => entry.kind),
+          config.regions?.scope?.exclude?.map((entry) => entry.kind),
         ).toEqual(['workspace-package', 'package-scope']);
-        expect(config.scope?.regions?.exclude?.[0]?.reason).toBe(
+        expect(config.regions?.scope?.exclude?.[0]?.reason).toBe(
           'Legacy package.',
         );
       },
@@ -761,13 +766,13 @@ describe('loadConfig', () => {
 
   it('treats nested package scope extension as disabled when omitted', async () => {
     await withConfigWorkspace(
-      { 'limina.config.mjs': 'export default {scope: {regions: {}}};\n' },
+      { 'limina.config.mjs': 'export default {regions: {scope: {}}};\n' },
       async (rootDirectory) => {
         const config = await loadConfig({ cwd: rootDirectory });
-        expect(config.scope?.regions?.extendNestedPackageScopes ?? false).toBe(
+        expect(config.regions?.scope?.extendNestedPackageScopes ?? false).toBe(
           false,
         );
-        expect(config.scope?.regions?.exclude ?? []).toEqual([]);
+        expect(config.regions?.scope?.exclude ?? []).toEqual([]);
       },
       { workspace: 'metadata' },
     );
@@ -777,11 +782,11 @@ describe('loadConfig', () => {
     await withConfigWorkspace(
       {
         'limina.config.mjs':
-          'export default {scope: {regions: { exclude: [] }}};\n',
+          'export default {regions: {scope: { exclude: [] }}};\n',
       },
       async (rootDirectory) => {
         const config = await loadConfig({ cwd: rootDirectory });
-        expect(config.scope?.regions?.exclude).toEqual([]);
+        expect(config.regions?.scope?.exclude).toEqual([]);
       },
       { workspace: 'metadata' },
     );
@@ -790,18 +795,18 @@ describe('loadConfig', () => {
   it.each([
     {
       config:
-        "export default {scope: {regions: { extendNestedPackageScopes: 'yes' }}};\n",
-      expected: 'scope.regions.extendNestedPackageScopes must be a boolean',
+        "export default {regions: {scope: { extendNestedPackageScopes: 'yes' }}};\n",
+      expected: 'regions.scope.extendNestedPackageScopes must be a boolean',
       name: 'rejects non-boolean nested package scope extension config',
     },
     {
-      config: 'export default {scope: {regions: { nestedPackages: true }}};\n',
-      expected: 'unknown regions config field',
+      config: 'export default {regions: {scope: { nestedPackages: true }}};\n',
+      expected: 'unknown regions.scope config field',
       name: 'rejects unknown region config fields',
     },
     {
       config:
-        "export default {scope: {regions: { exclude: [{ kind: 'package-scope', include: ['packages/app/test/fixtures/**'] }] }}};\n",
+        "export default {regions: {scope: { exclude: [{ kind: 'package-scope', include: ['packages/app/test/fixtures/**'] }] }}};\n",
       expected: 'reason must be a non-empty string',
       name: 'rejects region boundary exclusions without a reason',
     },
@@ -815,7 +820,7 @@ describe('loadConfig', () => {
     {
       entry: `{ kind: 'workspace-package', include: [], reason: 'Checked separately.' }`,
       expected:
-        'scope.regions.exclude.include must be a non-empty string array',
+        'regions.scope.exclude.include must be a non-empty string array',
       name: 'empty include',
     },
     {
@@ -825,34 +830,34 @@ describe('loadConfig', () => {
     },
     {
       entry: `{ kind: 'workspace-package', include: ['packages/app/vendor'], reason: 'Checked separately.', unexpected: true }`,
-      expected: 'unknown scope.regions.exclude entry field',
+      expected: 'unknown regions.scope.exclude entry field',
       name: 'unknown exclude field',
     },
     {
       entry: `{ include: ['packages/app/vendor'], reason: 'Checked separately.' }`,
-      expected: 'scope.regions.exclude[0].kind is required',
+      expected: 'regions.scope.exclude[0].kind is required',
       name: 'missing kind',
     },
     {
       entry: `{ kind: 'unknown', include: ['packages/app/vendor'], reason: 'Checked separately.' }`,
-      expected: 'scope.regions.exclude[0].kind must be one of',
+      expected: 'regions.scope.exclude[0].kind must be one of',
       name: 'unknown kind',
     },
     {
       entry: `{ kind: 'pnpm-workspace', include: ['packages/app/vendor'], reason: 'Checked separately.' }`,
-      expected: 'scope.regions.exclude[0].kind must be one of',
+      expected: 'regions.scope.exclude[0].kind must be one of',
       name: 'removed pnpm workspace kind',
     },
     {
       entry: `{ kind: 1, include: ['packages/app/vendor'], reason: 'Checked separately.' }`,
-      expected: 'scope.regions.exclude[0].kind must be one of',
+      expected: 'regions.scope.exclude[0].kind must be one of',
       name: 'non-string kind',
     },
   ])(
     'rejects invalid region exclusions: $name',
     async ({ entry, expected }) => {
       await expectInvalidLoadedConfig(
-        `export default {scope: {regions: { exclude: [${entry}] }}};\n`,
+        `export default {regions: {scope: { exclude: [${entry}] }}};\n`,
         expected,
         { workspace: 'metadata' },
       );
@@ -870,7 +875,7 @@ describe('loadConfig', () => {
             type: 'module',
           }),
           [`limina.config.${extension}`]:
-            "export default {scope: {regions: { exclude: [{ kind: 'pnpm-workspace', include: ['packages/app'], reason: 'removed' }] }}};\n",
+            "export default {regions: {scope: { exclude: [{ kind: 'pnpm-workspace', include: ['packages/app'], reason: 'removed' }] }}};\n",
         },
         async (rootDirectory) => {
           const configPath = path.join(
@@ -1038,7 +1043,7 @@ describe('loadConfig', () => {
     await withConfigWorkspace(
       {
         'limina.config.mjs': `import { defineConfig } from '${new URL('../config/runner.ts', import.meta.url).href}';
-export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { include: [\`tsconfig.\${mode}.json\`] } }}}));\n`,
+export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { include: [\`tsconfig.\${mode}.json\`] } }}}));\n`,
       },
       async (rootDirectory) => {
         const config = await loadConfig({
@@ -1052,7 +1057,7 @@ export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { inc
         expect(toPortablePath(config.rootDir)).toBe(
           toPortablePath(rootDirectory),
         );
-        expect(config.scope?.checkers?.tsc?.include).toEqual([
+        expect(config.regions?.checkers?.tsc?.include).toEqual([
           'tsconfig.ci.json',
         ]);
       },
@@ -1245,14 +1250,16 @@ export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { inc
     await withConfigWorkspace(
       {
         'limina.config.ts':
-          "export default {scope: {checkers: { tsc: { include: ['tsconfig.json'] } }}};\n",
+          "export default {regions: {checkers: { tsc: { include: ['tsconfig.json'] } }}};\n",
       },
       async (rootDirectory) => {
         const config = await loadConfig({
           configLoader: 'tsx',
           cwd: rootDirectory,
         });
-        expect(config.scope?.checkers?.tsc?.include).toEqual(['tsconfig.json']);
+        expect(config.regions?.checkers?.tsc?.include).toEqual([
+          'tsconfig.json',
+        ]);
       },
     );
   });
@@ -1505,7 +1512,7 @@ export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { inc
   it('accepts flat auto checker config', () => {
     expect(
       defineConfig({
-        scope: {
+        regions: {
           checkers: {
             auto: {
               exclude: ['packages/playground/tsconfig.json'],
@@ -1515,7 +1522,7 @@ export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { inc
         },
       }),
     ).toEqual({
-      scope: {
+      regions: {
         checkers: {
           auto: {
             exclude: ['packages/playground/tsconfig.json'],
@@ -1579,73 +1586,73 @@ export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { inc
       name: 'rejects the removed Vue import analysis config with migration guidance',
     },
     {
-      config: "export default {scope: {checkers: 'auto'}};\n",
+      config: "export default {regions: {checkers: 'auto'}};\n",
       expected:
-        /scope\.checkers must be an object keyed by auto or checker name/u,
+        /regions\.checkers must be an object keyed by auto or checker name/u,
       name: 'rejects string auto checker mode',
     },
     {
       config:
-        "export default {scope: {checkers: { auto: { exclude: ['packages/playground/tsconfig.json', ''] } }}};\n",
+        "export default {regions: {checkers: { auto: { exclude: ['packages/playground/tsconfig.json', ''] } }}};\n",
       expected: /auto checker exclude entries must be non-empty string paths/u,
       name: 'rejects invalid auto checker exclude config',
     },
     {
       config:
-        "export default {scope: {checkers: { auto: { useTsgo: 'yes' } }}};\n",
+        "export default {regions: {checkers: { auto: { useTsgo: 'yes' } }}};\n",
       expected: /auto checker useTsgo must be a boolean/u,
       name: 'rejects a non-boolean auto useTsgo option',
     },
     {
-      config: "export default {scope: {checkers: { mode: 'manual' }}};\n",
-      expected: /scope\.checkers\.mode was removed/u,
+      config: "export default {regions: {checkers: { mode: 'manual' }}};\n",
+      expected: /regions\.checkers\.mode was removed/u,
       name: 'rejects the removed checker mode field',
     },
     {
       config:
-        "export default {scope: {checkers: { mode: 'auto', tsc: { include: ['tsconfig.json'] } }}};\n",
-      expected: /scope\.checkers\.mode was removed/u,
+        "export default {regions: {checkers: { mode: 'auto', tsc: { include: ['tsconfig.json'] } }}};\n",
+      expected: /regions\.checkers\.mode was removed/u,
       name: 'rejects legacy auto mode even when named checkers are present',
     },
     {
-      config: "export default {scope: {checkers: ['typescript']}};\n",
+      config: "export default {regions: {checkers: ['typescript']}};\n",
       expected:
-        /scope\.checkers must be an object keyed by auto or checker name/u,
+        /regions\.checkers must be an object keyed by auto or checker name/u,
       name: 'rejects invalid checker maps',
     },
     {
       config:
-        "export default {scope: {checkers: { tsc: 'tsconfig.build.json' }}};\n",
+        "export default {regions: {checkers: { tsc: 'tsconfig.build.json' }}};\n",
       expected: /checker entries must be objects/u,
       name: 'rejects non-object checker entries',
     },
     {
       config:
-        "export default {scope: {checkers: { tsc: { preset: 1, include: ['tsconfig.json'] } }}};\n",
+        "export default {regions: {checkers: { tsc: { preset: 1, include: ['tsconfig.json'] } }}};\n",
       expected: /unknown checker config field/u,
       name: 'rejects the removed preset field',
     },
     {
-      config: 'export default {scope: {checkers: { tsc: { entry: 1 } }}};\n',
+      config: 'export default {regions: {checkers: { tsc: { entry: 1 } }}};\n',
       expected: /unknown checker config field/u,
       name: 'rejects non-string checker entries',
     },
     {
       config:
-        "export default {scope: {checkers: { tsc: { include: ['tsconfig.json'], extensions: ['ts'] } }}};\n",
+        "export default {regions: {checkers: { tsc: { include: ['tsconfig.json'], extensions: ['ts'] } }}};\n",
       expected: /unknown checker config field/u,
       name: 'rejects checker extension config',
     },
     {
       config:
-        "export default {scope: {checkers: { tsc: { include: ['tsconfig.json'], experimental: true } }}};\n",
+        "export default {regions: {checkers: { tsc: { include: ['tsconfig.json'], experimental: true } }}};\n",
       expected:
-        /scope\.checkers\.tsc\.experimental[\s\S]*unknown checker config field/u,
+        /regions\.checkers\.tsc\.experimental[\s\S]*unknown checker config field/u,
       name: 'rejects neutral unknown named checker fields',
     },
     {
       config:
-        "export default {scope: {checkers: { 'vue-tsc': { include: ['tsconfig.json'], routes: { typecheck: 'tsconfig.sfc.json', build: 'tsconfig.vue.build.json' } } }}};\n",
+        "export default {regions: {checkers: { 'vue-tsc': { include: ['tsconfig.json'], routes: { typecheck: 'tsconfig.sfc.json', build: 'tsconfig.vue.build.json' } } }}};\n",
       expected: /unknown checker config field/u,
       name: 'rejects removed checker routes config',
     },
@@ -1661,24 +1668,24 @@ export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { inc
     },
     {
       config:
-        "export default {scope: {checkers: { custom: { include: ['tsconfig.custom.json'] } }}};\n",
-      expected: /scope\.checkers keys must be one of/u,
+        "export default {regions: {checkers: { custom: { include: ['tsconfig.custom.json'] } }}};\n",
+      expected: /regions\.checkers keys must be one of/u,
       name: 'rejects custom checker aliases',
     },
     {
       config:
-        "export default {scope: {checkers: { custom: { extensions: ['.custom'], include: ['tsconfig.custom.json'] } }}};\n",
-      expected: /scope\.checkers keys must be one of/u,
+        "export default {regions: {checkers: { custom: { extensions: ['.custom'], include: ['tsconfig.custom.json'] } }}};\n",
+      expected: /regions\.checkers keys must be one of/u,
       name: 'rejects custom checker aliases even when extensions are configured',
     },
     {
-      config: "export default {scope: {checkers: { 'vue-tsc': {} }}};\n",
+      config: "export default {regions: {checkers: { 'vue-tsc': {} }}};\n",
       expected: /checker include must be a non-empty string array/u,
       name: 'rejects checker configs without entries',
     },
     {
       config:
-        "export default {scope: {checkers: { 'vue-tsc': { include: [] } }}};\n",
+        "export default {regions: {checkers: { 'vue-tsc': { include: [] } }}};\n",
       expected: /checker include must be a non-empty string array/u,
       name: 'rejects empty checker entries',
     },
@@ -1690,12 +1697,12 @@ export default defineConfig(async ({ mode }) => ({scope: {checkers: { tsc: { inc
     await withConfigWorkspace(
       {
         'limina.config.mjs':
-          "export default {scope: {checkers: { tsc: { include: ['tsconfig.json'] } }}};\n",
+          "export default {regions: {checkers: { tsc: { include: ['tsconfig.json'] } }}};\n",
       },
       async (rootDirectory) => {
         await expect(loadConfig({ cwd: rootDirectory })).resolves.toMatchObject(
           {
-            scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+            regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
           },
         );
       },
@@ -1741,8 +1748,8 @@ describe('exact tsconfig region exclusions', () => {
   it('accepts exact default and named config files without interpreting package selectors', () => {
     expect(() =>
       validateLiminaConfig({
-        scope: {
-          regions: {
+        regions: {
+          scope: {
             exclude: [
               {
                 kind: 'tsconfig',
@@ -1763,8 +1770,8 @@ describe('exact tsconfig region exclusions', () => {
     (include) => {
       expect(() =>
         validateLiminaConfig({
-          scope: {
-            regions: {
+          regions: {
+            scope: {
               exclude: [
                 {
                   kind: 'tsconfig',
@@ -1873,11 +1880,11 @@ describe('persistent analysis cache configuration', () => {
 
 describe('configuration structure', () => {
   it.each(Array.from({ length: 32 }, (_, index) => index))(
-    'keeps optional scope, check settings, orchestration and cache independent (%i)',
+    'keeps optional regions, check settings, orchestration and cache independent (%i)',
     (mask) => {
       const config = {
         ...(Boolean(mask & 1) && {
-          scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+          regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
         }),
         ...(Boolean(mask & 2) && {
           graph: { rules: {} },
@@ -1904,10 +1911,24 @@ describe('configuration structure', () => {
   it.each([
     [
       { config: { checkers: {} } },
-      'config.checkers has moved to scope.checkers.',
+      'config.checkers has moved to regions.checkers.',
     ],
-    [{ config: { source: {} } }, 'config.source has moved to scope.source.'],
-    [{ regions: {} }, 'regions has moved to scope.regions.'],
+    [{ config: { source: {} } }, 'config.source has moved to regions.source.'],
+    [{ scope: {} }, 'scope has moved to regions.'],
+    [{ scope: { regions: {} } }, 'scope.regions has moved to regions.scope.'],
+    [{ scope: { source: {} } }, 'scope.source has moved to regions.source.'],
+    [
+      { scope: { checkers: {} } },
+      'scope.checkers has moved to regions.checkers.',
+    ],
+    [
+      { regions: { exclude: [] } },
+      'regions.exclude has moved to regions.scope.exclude.',
+    ],
+    [
+      { regions: { extendNestedPackageScopes: true } },
+      'regions.extendNestedPackageScopes has moved to regions.scope.extendNestedPackageScopes.',
+    ],
     [
       { execution: { pipelines: {} } },
       'execution.pipelines has moved to pipelines.',
@@ -1934,7 +1955,7 @@ describe('configuration structure', () => {
     (legacy, message) => {
       for (const value of [
         legacy,
-        { scope: {}, source: { knip: true }, ...legacy },
+        { regions: {}, source: { knip: true }, ...legacy },
       ]) {
         expect(() => validateLiminaConfig(value as LiminaConfig)).toThrow(
           message,
@@ -1945,8 +1966,8 @@ describe('configuration structure', () => {
 
   it('rejects hidden and undefined legacy fields instead of silently ignoring them', () => {
     for (const value of [
-      { scope: {}, config: undefined },
-      Object.defineProperty({ scope: {} }, 'regions', { value: undefined }),
+      { regions: {}, config: undefined },
+      Object.defineProperty({ regions: {} }, 'scope', { value: undefined }),
       Object.defineProperty({ concurrency: {} }, 'execution', {
         value: undefined,
       }),
@@ -1975,12 +1996,18 @@ describe('configuration structure', () => {
   );
 
   it.each([
-    [{ scope: { unknown: true } }, 'field: scope.unknown'],
-    [{ scope: { imports: undefined } }, 'field: scope.imports'],
-    [{ scope: { imports: { vue: 'compiler-sfc' } } }, 'field: scope.imports'],
+    [{ regions: false }, 'regions must be an object.'],
+    [{ regions: { scope: false } }, 'field: regions.scope'],
+    [{ regions: { scope: { unknown: true } } }, 'field: regions.scope.unknown'],
+    [{ regions: { unknown: true } }, 'field: regions.unknown'],
+    [{ regions: { imports: undefined } }, 'field: regions.imports'],
+    [
+      { regions: { imports: { vue: 'compiler-sfc' } } },
+      'field: regions.imports',
+    ],
     [{ concurrency: { unknown: true } }, 'field: concurrency.unknown'],
     [{ concurrency: { tasks: 0 } }, 'field: concurrency.tasks'],
-    [{ scope: { source: { exclude: [] } } }, 'field: scope.source.exclude'],
+    [{ regions: { source: { exclude: [] } } }, 'field: regions.source.exclude'],
   ])('reports invalid settings at their public path: %j', (value, message) => {
     expect(() => validateLiminaConfig(value as LiminaConfig)).toThrow(message);
   });

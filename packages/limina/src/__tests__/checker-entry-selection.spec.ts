@@ -43,7 +43,7 @@ async function createFixture(): Promise<{
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: {},
+      regions: {},
     }),
     rootDir: rootDirectory,
   };
@@ -58,7 +58,7 @@ async function resolveSelection(options: {
   const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
     configPath: path.join(options.rootDir, 'limina.config.mjs'),
     rootDir: options.rootDir,
-    scope: {},
+    regions: {},
   });
   const sourceConfigPaths =
     options.sourceConfigPaths ??

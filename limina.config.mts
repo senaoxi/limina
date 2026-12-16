@@ -5,7 +5,8 @@ function checkCommand(command: string, arguments_: string[]): PipelineStep {
 }
 
 export default defineConfig({
-  scope: {
+  regions: {
+    scope: { extendNestedPackageScopes: true },
     source: {
       include: ['...', 'docs/.vitepress/**/*.{ts,tsx,mts,cts,vue}'],
     },
@@ -25,7 +26,6 @@ export default defineConfig({
         ],
       },
     },
-    regions: { extendNestedPackageScopes: true },
   },
   source: {
     forbidCrossPackageRelativeImports: true,

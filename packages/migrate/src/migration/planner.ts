@@ -1,6 +1,6 @@
 import type {
   RegionExcludeConfig,
-  RegionsConfig,
+  RegionScopeConfig,
   ResolvedLiminaInputs,
 } from 'limina/internal/config/runner';
 import { configContextPath } from 'limina/internal/config/runner';
@@ -69,8 +69,8 @@ export interface FrozenMigrationPlan {
   targetCount: number;
 }
 
-function existingExclusions(regions: RegionsConfig | undefined) {
-  return regions?.exclude ?? [];
+function existingExclusions(scope: RegionScopeConfig | undefined) {
+  return scope?.exclude ?? [];
 }
 
 function planExclusions(state: MigrationPlanningState): void {
@@ -91,12 +91,12 @@ function applyPlannedExclusions(
 ): void {
   state.candidateConfig = {
     ...state.config,
-    scope: {
-      ...state.config.scope,
-      regions: {
-        ...state.config.scope?.regions,
+    regions: {
+      ...state.config.regions,
+      scope: {
+        ...state.config.regions?.scope,
         exclude: [
-          ...existingExclusions(state.config.scope?.regions),
+          ...existingExclusions(state.config.regions?.scope),
           ...exclusions,
         ],
       },

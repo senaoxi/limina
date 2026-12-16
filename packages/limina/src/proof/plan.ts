@@ -98,7 +98,7 @@ export async function qualifyProof(
   const configs = configEvidence(state);
   if (configs === null) return { mode: 'full', revision };
   const digest = hashGovernanceInput({
-    checkers: state.config.scope?.checkers,
+    checkers: state.config.regions?.checkers,
     configs,
     entryRoutes: state.entryRoutes,
     expected: [...sourceFiles].sort(compareCodeUnits),
@@ -112,7 +112,7 @@ export async function qualifyProof(
     outputRoots: [...workspace.outputRoots].sort(compareCodeUnits),
     packageIdentities: workspace.packageIdentities,
     proofConfig: state.config.proof,
-    sourceConfig: state.config.scope?.source,
+    sourceConfig: state.config.regions?.source,
     allowlistFiles: collectConfiguredAllowlistEntries(state.config).entries.map(
       ({ filePath }) => [filePath, isObservedFilePresent(filePath)],
     ),

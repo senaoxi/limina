@@ -301,7 +301,7 @@ pnpm exec limina proof check
 pnpm exec limina proof check --verbose
 ```
 
-Consider `scripts/tool.ts`. If [`scope.source`](./config/source-boundary.md) includes it but no checker covers it, look at the `tsconfig` responsible for scripts. The reverse can also produce a mismatch when a checker directly includes it but your source scope excludes it.
+Consider `scripts/tool.ts`. If [`regions.source`](./config/source-boundary.md) includes it but no checker covers it, look at the `tsconfig` responsible for scripts. The reverse can also produce a mismatch when a checker directly includes it but your source scope excludes it.
 
 This step also checks project ownership, aggregators, checker targets, declaration relationships, and [`proof.allowlist`](./config/proof-allowlist.md). It does not compile the script. Even when this passes, `const n: number = 'wrong'` can still fail in `limina checker build`.
 
@@ -453,9 +453,9 @@ A complete, readable plan with source to process returns `0`. Planning failures,
 
 ::: details When a Limina config is absent or a project config is unreadable
 
-With no config, migration uses in-memory defaults. It does not run `init`, add dependencies or scripts, or create an empty config. Only when isolation requires saving `scope.regions.exclude` does it plan to create `limina.config.mjs` at the root. The new file contains only essential static fields without importing `limina`. The unreadable `tsconfig` stays in place.
+With no config, migration uses in-memory defaults. It does not run `init`, add dependencies or scripts, or create an empty config. Only when isolation requires saving `regions.scope.exclude` does it plan to create `limina.config.mjs` at the root. The new file contains only essential static fields without importing `limina`. The unreadable `tsconfig` stays in place.
 
-If the target exists, another process creates it first, or related changes cannot be applied together, the tool cannot report successful adoption. Rollback preserves files that another writer has changed. `scope.checkers.auto.exclude` only controls automatic checker discovery. Source in active packages can still participate in migration.
+If the target exists, another process creates it first, or related changes cannot be applied together, the tool cannot report successful adoption. Rollback preserves files that another writer has changed. `regions.checkers.auto.exclude` only controls automatic checker discovery. Source in active packages can still participate in migration.
 
 :::
 
@@ -469,7 +469,7 @@ A pure named solution wrapper can be expanded into every parent when its rewritt
 
 Limina compares native in-region source relations with independently inferred source relations. Inferred relations do not need duplicate `implicitRefs`. Native source references targeting solution configs are removed directly and recorded without synthesizing `implicitRefs`, while the referenced solution itself remains governed through entry discovery. Checker mapping and declaration-project legality are left to core analysis. Remaining native declarations to source configs become explicit implicit references; existing user reasons are preserved. An incomplete or failed semantic analysis is reported as unavailable comparison, never as an empty inferred graph. Missing or not-yet-generated source files do not make their readable configuration an isolation target.
 
-Unreadable configs, including empty or malformed JSONC inputs, are preserved on disk. Where safe, migration writes exact `scope.regions.exclude` entries of kind `tsconfig` and removes incoming memberships or implicit references. This keeps the package activated. `extends` paths are not removed. A single implicit-reference object can be wrapped in an array; a missing or blank reason receives a factual migration explanation. Illegal shapes that cannot be normalized are isolated or reported as incomplete.
+Unreadable configs, including empty or malformed JSONC inputs, are preserved on disk. Where safe, migration writes exact `regions.scope.exclude` entries of kind `tsconfig` and removes incoming memberships or implicit references. This keeps the package activated. `extends` paths are not removed. A single implicit-reference object can be wrapped in an array; a missing or blank reason receives a factual migration explanation. Illegal shapes that cannot be normalized are isolated or reported as incomplete.
 
 Automatic exclusion editing supports direct exported objects, imported `defineConfig` object calls, and uniquely used immutable `const` objects with statically editable regions/exclusion arrays. Functions, promises, spreads and dynamic composition are preserved. If required exclusions cannot be written, adoption remains incomplete. Existing output visibility cycles without a safe input baseline also require correction; migration does not exclude healthy sources to manufacture success.
 

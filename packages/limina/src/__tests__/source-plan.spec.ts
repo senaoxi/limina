@@ -85,7 +85,7 @@ async function sourceFixture(isKnipEnabled: boolean) {
   const config = withFixtureGovernanceRoot({
     rootDir: fixture.root,
     configPath: fixture.path('limina.config.mjs'),
-    scope: { checkers: { tsc: { include: ['packages/*/tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['packages/*/tsconfig.json'] } } },
     source: { knip: isKnipEnabled },
   });
   const preflight = new LiminaPreflightManager({

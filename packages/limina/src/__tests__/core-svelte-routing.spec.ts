@@ -96,7 +96,7 @@ describe('Svelte route exclusion', () => {
         checker === 'auto'
           ? {}
           : {
-              scope: {
+              regions: {
                 checkers: { [checker]: { include: ['tsconfig.json'] } },
               },
             },
@@ -142,7 +142,9 @@ describe('Svelte route exclusion', () => {
       name: 'explicit TS-only owner',
       files: nativeFiles,
       config: {
-        scope: { checkers: { 'svelte-check': { include: ['tsconfig.json'] } } },
+        regions: {
+          checkers: { 'svelte-check': { include: ['tsconfig.json'] } },
+        },
       },
     },
     {
@@ -255,7 +257,7 @@ describe('Svelte route exclusion', () => {
         'shared/src/index.ts': 'export const value = 1;',
       },
       config: {
-        scope: {
+        regions: {
           checkers: {
             tsc: { include: ['left/tsconfig.json'] },
             'vue-tsc': { include: ['right/tsconfig.json'] },

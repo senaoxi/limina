@@ -42,13 +42,14 @@ import { stripAnsi } from './helpers/terminal';
 
 const requireFromTest = createRequire(import.meta.url);
 const { linkVueToolchain } = createFixtureToolchain(requireFromTest);
-const defaultCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] =
-  {
-    tsc: {
-      include: ['tsconfig.json', '**/tsconfig.json'],
-    },
-  };
-const vueCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] = {
+const defaultCheckers: NonNullable<
+  ResolvedLiminaConfig['regions']
+>['checkers'] = {
+  tsc: {
+    include: ['tsconfig.json', '**/tsconfig.json'],
+  },
+};
+const vueCheckers: NonNullable<ResolvedLiminaConfig['regions']>['checkers'] = {
   'vue-tsc': {
     include: ['packages/app/tsconfig.json', 'packages/internal/tsconfig.json'],
   },
@@ -66,7 +67,7 @@ async function createFixture(
   files: Record<string, string>,
   graph?: GraphConfig,
   checkers: NonNullable<
-    ResolvedLiminaConfig['scope']
+    ResolvedLiminaConfig['regions']
   >['checkers'] = defaultCheckers,
 ): Promise<GraphFixture> {
   const rootDirectory = await createTemporaryDirectory('limina-graph-');
@@ -87,7 +88,7 @@ async function createFixture(
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: { checkers },
+      regions: { checkers },
       ...(graph !== undefined && { graph }),
     }),
     rootDir: rootDirectory,
@@ -99,7 +100,7 @@ async function withFixture<T>(
   files: Record<string, string>,
   run: (fixture: GraphFixture) => Promise<T>,
   options?: {
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     graph?: GraphConfig;
   },
 ): Promise<T> {
@@ -115,7 +116,7 @@ async function withGraphErrorSpy<T>(
   files: Record<string, string>,
   run: (fixture: GraphFixture, getErrors: () => string) => Promise<T>,
   options?: {
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     graph?: GraphConfig;
   },
 ): Promise<T> {
@@ -1194,7 +1195,7 @@ describe('runGraphCheck checker entry', () => {
   });
 
   it.each<{
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     checkEmptyIssues?: boolean;
     files: () => Record<string, string>;
     link?: (rootDirectory: string) => Promise<void>;
@@ -2302,7 +2303,7 @@ describe('runGraphCheck graph rules', () => {
                 '  extension: .svelte',
                 '  example: packages/create-vite/template-svelte-ts/src/App.svelte',
                 '  reason: auto checker mode can only route TypeScript, JavaScript, JSON, and Vue source scopes.',
-                '  fix: move this file to an explicit checker scope or configure scope.checkers manually.',
+                '  fix: move this file to an explicit checker scope or configure regions.checkers manually.',
               ].join('\n'),
             );
           },
@@ -2482,7 +2483,7 @@ describe('runGraphCheck graph rules', () => {
   );
 
   it.each<{
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     expected: boolean;
     files: () => Record<string, string>;
     graph?: GraphConfig;
@@ -2857,7 +2858,7 @@ describe('runGraphCheck graph rules', () => {
   });
 
   it.each<{
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     error: string | RegExp;
     files: () => Record<string, string>;
     graph?: GraphConfig;

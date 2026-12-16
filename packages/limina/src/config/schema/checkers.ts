@@ -6,7 +6,7 @@ import {
   unsupportedCheckerNameReason,
 } from './checker-schema-constants';
 import { checkerConfigShapeSchema } from './checker-scope-schema';
-import { validateRegionsConfig } from './regions';
+import { validateRegionScopeConfig } from './regions';
 import {
   addConfigIssue,
   addUnknownFieldIssues,
@@ -24,7 +24,7 @@ export {
 export { checkerConfigShapeSchema } from './checker-scope-schema';
 
 const checkerConfigReason =
-  'scope.checkers must be an object keyed by auto or checker name.';
+  'regions.checkers must be an object keyed by auto or checker name.';
 
 function addCheckerIssue(
   context: ConfigValidationContext,
@@ -152,7 +152,7 @@ function validateAutoCheckerValue(
   addCheckerIssue(
     context,
     ['checkers', 'auto'],
-    'scope.checkers.auto must be an object when configured.',
+    'regions.checkers.auto must be an object when configured.',
   );
 }
 
@@ -204,21 +204,21 @@ function validateCheckers(
   validateCheckerRecord(value, context);
 }
 
-export const scopeConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
+export const regionsConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
   .looseObject({
     checkers: z.unknown().optional(),
     source: z.unknown().optional(),
-    regions: z.unknown().optional(),
+    scope: z.unknown().optional(),
   })
   .superRefine((config, context) => {
     addUnknownFieldIssues({
-      allowed: new Set(['regions', 'source', 'checkers']),
+      allowed: new Set(['scope', 'source', 'checkers']),
       ctx: context,
-      message: 'unknown scope config field.',
+      message: 'unknown regions config field.',
       path: [],
       value: config,
     });
-    validateRegionsConfig(config.regions, context);
+    validateRegionScopeConfig(config.scope, context);
     validateCheckers(config.checkers, context);
     validateSourceBoundary(config.source, context);
   });

@@ -140,7 +140,7 @@ async function createCoreFixture(): Promise<{
   const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
-    scope: {
+    regions: {
       checkers: {
         tsc: {
           include: ['packages/a/tsconfig.json'],
@@ -428,8 +428,8 @@ describe('AnalysisProviderSet', () => {
       const fixturePath = createFixturePathResolver(fixture.rootDir);
       const sourceConfigPath = fixturePath('packages/a/tsconfig.lib.json');
       const sourceFilePath = fixturePath(`packages/a/src/App.${family}`);
-      fixture.config.scope = {
-        ...fixture.config.scope,
+      fixture.config.regions = {
+        ...fixture.config.regions,
         checkers: {
           [family === 'astro' ? 'astro' : 'svelte-check']: {
             include: ['packages/a/tsconfig.json'],

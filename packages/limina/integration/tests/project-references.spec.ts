@@ -78,7 +78,7 @@ describe('project references public CLI integration', () => {
     await writeFile(
       fixture.configPath,
       `export default ${JSON.stringify({
-        scope: {
+        regions: {
           source: { include: ['packages/**/*.ts'] },
           checkers: { tsc: { include: ['tsconfig.json'] } },
         },

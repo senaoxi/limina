@@ -174,7 +174,7 @@ async function createFixture(
       rootDir: fixture.root,
       configPath: fixture.path('limina.config.mjs'),
       cache: false,
-      scope: {
+      regions: {
         checkers: {
           [checker]: {
             include: ['a/tsconfig.json', 'b/tsconfig.json', 'c/tsconfig.json'],
@@ -267,7 +267,7 @@ async function createCacheCheckerFixture(isCompatible: boolean) {
         "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  a: {}\n  b: {}\n  c: {}\n",
       'node_modules/.modules.yaml': `packageManager: ${packageManager}\n`,
       'limina.config.mjs':
-        'export default {scope:{checkers:{tsgo:{include:["a/tsconfig.json","b/tsconfig.json","c/tsconfig.json"]}}}};',
+        'export default {regions:{checkers:{tsgo:{include:["a/tsconfig.json","b/tsconfig.json","c/tsconfig.json"]}}}};',
       'cache-runner.mjs': `
 import {loadConfig} from ${JSON.stringify(url('config/loader'))};
 import {LiminaPreflightManager} from ${JSON.stringify(url('preflight/manager'))};

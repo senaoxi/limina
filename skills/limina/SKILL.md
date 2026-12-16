@@ -58,7 +58,7 @@ export default defineConfig({});
 
 Automatic checker discovery is enabled without an explicit checker declaration.
 Add only the policy the project needs. Current governance selectors live under
-`scope`; check settings such as `graph`, `source`, and `package` remain top-level.
+`regions`; check settings such as `graph`, `source`, and `package` remain top-level.
 See the configuration reference before adapting older examples.
 
 The project still needs source tsconfig coverage. A TypeScript Limina config can

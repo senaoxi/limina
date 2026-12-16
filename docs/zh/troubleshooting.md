@@ -15,7 +15,7 @@
 | 组件没有参与检查，或者只看到编译器退出码               | [框架依赖](#framework)和[编译器原始诊断](#checker-build-diagnostics)                                        |
 | 导入 JSON 出现 `TS6307`                                | [如何明确包含 JSON](#json)                                                                                  |
 | pnpm 拒绝把依赖装到根目录                              | [是否应在工作区根安装](#pnpm-root)                                                                          |
-| `scope.regions.exclude` 报错                           | [规则有没有匹配到目标目录或配置](#regions)                                                                  |
+| `regions.scope.exclude` 报错                           | [规则有没有匹配到目标目录或配置](#regions)                                                                  |
 
 ## 改了文件，为什么还看到旧报告？
 
@@ -27,16 +27,16 @@
 
 - 应由现有配置检查：检查该 `tsconfig` 的 `files`、`include` 和 `exclude`，把文件纳入合适的源码配置。
 - 需要单独的类型环境：准备独立源码配置，并让已选 `tsconfig.json` 入口能够通过聚合引用找到它。
-- 不应属于本次治理：调整 [`scope.source`](./config/source-boundary.md)，同时检查类型检查器是否仍会包含它。
+- 不应属于本次治理：调整 [`regions.source`](./config/source-boundary.md)，同时检查类型检查器是否仍会包含它。
 - 留在治理范围但有意不覆盖：仅对具体文件使用有原因的[允许清单](./config/proof-allowlist.md)。
 
 例如，`limina.config.mts` 本身也会匹配默认 TypeScript 源码范围。如果项目只让 `tsconfig` 包含 `src`，它可能成为未覆盖文件。可以让合适的配置检查它，或[明确排除这个配置文件](./existing-project.md#config-coverage)。
 
 ## 排除文件后出现 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` {#mismatch}
 
-假设 `tsconfig.json` 已经包含 `scripts/tool.ts`，你又把 `scope.source.include` 限制为 `['src/**/*.ts']`。检查器仍在检查脚本，Limina 期望的文件里却没有它。这个方向和“文件遗漏”正好相反。
+假设 `tsconfig.json` 已经包含 `scripts/tool.ts`，你又把 `regions.source.include` 限制为 `['src/**/*.ts']`。检查器仍在检查脚本，Limina 期望的文件里却没有它。这个方向和“文件遗漏”正好相反。
 
-如果脚本应该接受检查，恢复默认范围或把脚本加入 `scope.source.include`。如果它确实不属于项目，检查 `tsconfig` 和导入路径，找出它是怎样被包含进来的。允许清单解决不了这种不一致。修改后重新运行 `pnpm exec limina check`。
+如果脚本应该接受检查，恢复默认范围或把脚本加入 `regions.source.include`。如果它确实不属于项目，检查 `tsconfig` 和导入路径，找出它是怎样被包含进来的。允许清单解决不了这种不一致。修改后重新运行 `pnpm exec limina check`。
 
 ## 相对导入跨过包边界 {#relative}
 
@@ -50,7 +50,7 @@
 
 先根据报错检查 Vue、Astro 或 Svelte 检查器及其依赖是否位于对应执行范围。Astro 项目还需要提前生成框架类型。
 
-检查器自动发现不会自动把 `.vue`、`.astro`、`.svelte` 加入 Limina 默认源码范围。例如，`tsconfig` 已包含 Vue 组件而 `scope.source` 未包含时，`proof:check` 可能报告 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`。应按实际需要调整源码范围和框架 `tsconfig`，使两者一致。示例和依赖要求见[组件接入示例](./config/checkers.md#components)和[框架前置条件](./config/checkers.md#框架前置条件)。
+检查器自动发现不会自动把 `.vue`、`.astro`、`.svelte` 加入 Limina 默认源码范围。例如，`tsconfig` 已包含 Vue 组件而 `regions.source` 未包含时，`proof:check` 可能报告 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`。应按实际需要调整源码范围和框架 `tsconfig`，使两者一致。示例和依赖要求见[组件接入示例](./config/checkers.md#components)和[框架前置条件](./config/checkers.md#框架前置条件)。
 
 ## 检查器构建失败，但摘要没有具体诊断 {#checker-build-diagnostics}
 
@@ -114,7 +114,7 @@ export const name = settings.name;
 }
 ```
 
-默认 `scope.source` 不包含 JSON。将文件加入 `tsconfig` 后，如果 `proof:check` 报告 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`，还需要让 Limina 的源码范围包含这个文件。在项目根目录的 Limina 配置中添加：
+默认 `regions.source` 不包含 JSON。将文件加入 `tsconfig` 后，如果 `proof:check` 报告 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`，还需要让 Limina 的源码范围包含这个文件。在项目根目录的 Limina 配置中添加：
 
 `limina.config.mjs`：
 
@@ -122,7 +122,7 @@ export const name = settings.name;
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     source: {
       include: ['...', 'src/settings.json'],
     },
@@ -140,7 +140,7 @@ export default defineConfig({
 
 ### 排除规则未匹配精确治理候选 {#regions-exclude-no-match}
 
-诊断格式为 `scope.regions.exclude[索引] does not match an exact governance candidate.`，其中“索引”是未匹配规则的位置。根据诊断检查三点：
+诊断格式为 `regions.scope.exclude[索引] does not match an exact governance candidate.`，其中“索引”是未匹配规则的位置。根据诊断检查三点：
 
 1. `kind` 与候选类型一致。
 2. 对于 `workspace-package` 或 `package-scope`，`include` 选择相对于 `config.rootDir` 的候选词法目录，必要时包含 `../`，而不是包名或配置描述文件路径。
@@ -150,6 +150,6 @@ export default defineConfig({
 
 ### 多条排除规则匹配同一治理候选 {#regions-exclude-overlap}
 
-诊断以 `Multiple scope.regions.exclude rules match` 开头，并列出候选的 `kind` 和路径。让同一 `kind` 的模式互不重叠；规则顺序不会决定哪条 `reason` 生效。
+诊断以 `Multiple regions.scope.exclude rules match` 开头，并列出候选的 `kind` 和路径。让同一 `kind` 的模式互不重叠；规则顺序不会决定哪条 `reason` 生效。
 
 嵌套工作区根（`pnpm-workspace.yaml` 或具有自有 `workspaces` 字段的 `package.json`）不需要排除规则。它会自动停止当前包的遍历；边界下方被激活的包则各自启动独立的包治理任务。

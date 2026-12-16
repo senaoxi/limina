@@ -181,7 +181,7 @@ export function createAutoEntrySelectionOptions(
 ): CheckerEntrySelectionOptions {
   return {
     checkerName: '__auto__',
-    exclude: getAutoCheckerConfig(config.scope?.checkers).exclude ?? [],
+    exclude: getAutoCheckerConfig(config.regions?.checkers).exclude ?? [],
     include: ['**/tsconfig.json'],
     matchRelativeToPackageRoot: true,
   };

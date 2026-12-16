@@ -51,7 +51,7 @@ function fixture(extension: string, relativeRoot = '.') {
   );
   write('src/a.ts', 'export const value=1;');
   const value = JSON.stringify({
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     pipelines: { probe: ['graph:check'] },
   });
   const entry = `limina.config.${extension}`;
@@ -396,7 +396,7 @@ it.each([false, true])(
     f.write(
       f.entry,
       `export default ${JSON.stringify({
-        scope: {
+        regions: {
           checkers: {
             tsc: {
               include: ['tsconfig.json', 'packages/child/tsconfig.json'],
@@ -531,7 +531,7 @@ function expectCache(
 }
 
 it.each(['native', 'tsx'])(
-  'invalidates %s analysis when a factory changes governance without changing scope',
+  'invalidates %s analysis when a factory changes governance without changing regions',
   async (loader) => {
     const f = fixture('mjs');
     f.write(

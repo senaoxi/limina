@@ -176,7 +176,7 @@ it('keeps a caller-provided graph out of proof verdict reuse', async () => {
   });
 });
 
-it('invalidates proof verdict reuse when scope.source.exclude begins excluding a covered on-demand file', async () => {
+it('invalidates proof verdict reuse when regions.source.exclude begins excluding a covered on-demand file', async () => {
   await withTemporaryDirectory('limina-proof-on-demand-', async (root) => {
     await writeFiles(root, {
       'package.json': stringifyConfig({
@@ -185,7 +185,7 @@ it('invalidates proof verdict reuse when scope.source.exclude begins excluding a
       }),
       'limina.config.mjs': 'export default {};\n',
       'limina.excluded.config.mjs':
-        "export default { scope: { source: { exclude: ['...', 'tools/config.mjs'] } } };\n",
+        "export default { regions: { source: { exclude: ['...', 'tools/config.mjs'] } } };\n",
       'tsconfig.json': stringifyConfig({
         compilerOptions: {
           allowJs: true,

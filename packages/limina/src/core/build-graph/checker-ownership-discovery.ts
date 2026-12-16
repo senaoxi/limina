@@ -277,7 +277,7 @@ export async function discoverCheckerOwnership(options: {
     sourceConfigCoverage: sourceCoverage,
     activatedRegions: options.activatedRegions,
     activeEntryPaths: managedEntryPaths,
-    autoChecker: getAutoCheckerConfig(options.config.scope?.checkers).useTsgo
+    autoChecker: getAutoCheckerConfig(options.config.regions?.checkers).useTsgo
       ? 'tsgo'
       : 'tsc',
     explicitOwnerByEntryPath,

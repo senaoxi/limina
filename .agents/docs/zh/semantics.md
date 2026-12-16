@@ -34,7 +34,7 @@
 
 **物理边界：**Bounded Host 接纳真实实现 roots，以及具有当前源配置成员资格的声明 roots。共享声明仍分别作为各项目的独立输入。外部受管声明在创建 SourceFile 前物理截断，保留进入声明的请求与解析结果。生成上下文显式携带源配置身份。候选验证为已选择声明授予独立的 bounded 加载资格，其观察不回写源码分析事实，也不生成消费者的编译边。非 root 实现保持有界。受治理声明只有通过候选验证后才能完成委派。完整 Program 仍仅作测试 Oracle。
 
-Native 和 Vue 在普通建图时，按当前[治理区域索引](../../../packages/limina/src/core/declaration-governance/regions.ts)判断完整 Coverage 为零的非根声明。消费方继续追踪活动包内的声明。对包下已安装依赖和 `scope.regions` 之外的目标，只保留首跳请求、解析、物理绑定与失效证据。软链接按规范目标归属判断，包括重新进入活动工作区包的情况。[Native 加载边界](../../../packages/limina/src/core/typescript-semantic/native-program-frontier.ts)对编译器选中的标准库应用同一规则，包括 `libReplacement`。在这里停止的加载尝试会记录 `outside-declaration-region`。域外文件内部的请求不会带来指回工作区的项目引用。独立的域内请求或 `liminaOptions.implicitRefs` 仍可提供这条引用。类型证据和声明候选验证分别使用各自的加载许可。最终 Checker 保留完整输入。
+Native 和 Vue 在普通建图时，按当前[治理区域索引](../../../packages/limina/src/core/declaration-governance/regions.ts)判断完整 Coverage 为零的非根声明。消费方继续追踪活动包内的声明。对包下已安装依赖和 `regions.scope` 之外的目标，只保留首跳请求、解析、物理绑定与失效证据。软链接按规范目标归属判断，包括重新进入活动工作区包的情况。[Native 加载边界](../../../packages/limina/src/core/typescript-semantic/native-program-frontier.ts)对编译器选中的标准库应用同一规则，包括 `libReplacement`。在这里停止的加载尝试会记录 `outside-declaration-region`。域外文件内部的请求不会带来指回工作区的项目引用。独立的域内请求或 `liminaOptions.implicitRefs` 仍可提供这条引用。类型证据和声明候选验证分别使用各自的加载许可。最终 Checker 保留完整输入。
 
 Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版本变化的默认值。省略选项不能把已选择的 JSON 输入变成已证明不存在；未证明的 JSON emit 保留 unknown，并按候选影响执行准入。Native adapter 身份使旧选择回执失效。
 

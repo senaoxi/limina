@@ -121,7 +121,7 @@ export const defaultFixtureFiles = {
     packages: { '': {} },
   }),
   'limina.config.mjs':
-    'export default {scope: {checkers:{tsc:{include:["tsconfig.json"]}}}};',
+    'export default {regions: {checkers:{tsc:{include:["tsconfig.json"]}}}};',
   'tsconfig.json': JSON.stringify({
     compilerOptions: {
       composite: true,
@@ -192,7 +192,7 @@ export function fixture(
   const config = withFixtureGovernanceRoot({
     rootDir: root,
     configPath: file('limina.config.mjs'),
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   });
   const store = (options?: {
     configPath?: string;

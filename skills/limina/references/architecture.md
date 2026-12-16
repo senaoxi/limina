@@ -14,7 +14,7 @@ same-root lockfiles resolve workspace capabilities. npm, Yarn, Bun, and pnpm
 support does not imply that every manager-specific capability is interchangeable.
 
 Nested manifests and nested workspace declarations affect owner boundaries.
-`scope.regions` controls explicit exclusions and nested package-scope extension.
+`regions.scope` controls explicit exclusions and nested package-scope extension.
 Neither checker selectors nor `../` paths grant authority over unactivated owners.
 Inspect the region and resolved target when diagnosing a boundary failure.
 

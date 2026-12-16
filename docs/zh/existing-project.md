@@ -101,9 +101,9 @@ pnpm exec limina init
 
 已有 `limina.config.mts` 时，直接检查这份文件的归属即可，无需重新初始化。
 
-默认源码范围包含 `.ts`、`.tsx`、`.mts`、`.cts` 及对应声明文件。因此，如果使用 `limina.config.mts`，它也需要被合适的 `tsconfig` 覆盖，或者根据项目实际情况从 `scope.source` 排除，否则可能报告这个文件未被覆盖。手动配置使用 `.mjs` 时不会因扩展名落入这组默认 TypeScript 匹配模式。
+默认源码范围包含 `.ts`、`.tsx`、`.mts`、`.cts` 及对应声明文件。因此，如果使用 `limina.config.mts`，它也需要被合适的 `tsconfig` 覆盖，或者根据项目实际情况从 `regions.source` 排除，否则可能报告这个文件未被覆盖。手动配置使用 `.mjs` 时不会因扩展名落入这组默认 TypeScript 匹配模式。
 
-例如，若这份 `.mts` 文件不应由项目检查，也没有被 `tsconfig` 包含，可以在 `scope.source` 中添加排除项：
+例如，若这份 `.mts` 文件不应由项目检查，也没有被 `tsconfig` 包含，可以在 `regions.source` 中添加排除项：
 
 `limina.config.mts`：
 
@@ -111,10 +111,10 @@ pnpm exec limina init
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     source: { exclude: ['...', 'limina.config.mts'] },
   },
 });
 ```
 
-其中 `...` 保留默认排除项，再额外排除这个配置文件。如果已有源码范围配置，请将这条排除项合并进去。已有 `scope.source.exclude` 数组时，只需向其中添加 `limina.config.mts`。也可以选择让合适的 `tsconfig` 包含该文件，再运行检查。
+其中 `...` 保留默认排除项，再额外排除这个配置文件。如果已有源码范围配置，请将这条排除项合并进去。已有 `regions.source.exclude` 数组时，只需向其中添加 `limina.config.mts`。也可以选择让合适的 `tsconfig` 包含该文件，再运行检查。

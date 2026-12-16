@@ -13,13 +13,13 @@
 | `source.forbidCrossPackageRelativeImports` | 限制普通相对导入跨包                     | 支持这个开关时为 `false`                 |
 | `source.knip`                              | 检查未使用工作区依赖和未使用源码模块     | 关闭；启用后须安装 `knip`                |
 
-这些字段不选择全局源码集合。文件范围由 [`scope.source`](./source-boundary.md) 决定。
+这些字段不选择全局源码集合。文件范围由 [`regions.source`](./source-boundary.md) 决定。
 
 ## 包归属与发现范围
 
 Limina 从每个已验证、已激活包的独立治理范围发现源码，包括外部包和无名称包。包根的清单决定源码归属和依赖授权。相对 `config.rootDir` 的源码选择器可以包含 `../`，但只能过滤已发现的候选，不能把未激活目录加入治理。
 
-默认情况下，嵌套 `package.json` 会停止外层包的遍历。启用 [`scope.regions.extendNestedPackageScopes`](./regions.md#extendnestedpackagescopes) 后，符合条件的无名嵌套作用域可以继续留在外层区域。其中源码使用外层包的依赖声明，嵌套清单仍负责严格相对导入和 `#imports` 的包作用域。嵌套工作区边界与区域排除的完整规则见[治理区域](./regions.md)。
+默认情况下，嵌套 `package.json` 会停止外层包的遍历。启用 [`regions.scope.extendNestedPackageScopes`](./regions.md#extendnestedpackagescopes) 后，符合条件的无名嵌套作用域可以继续留在外层区域。其中源码使用外层包的依赖声明，嵌套清单仍负责严格相对导入和 `#imports` 的包作用域。嵌套工作区边界与区域排除的完整规则见[治理区域](./regions.md)。
 
 同一个包里可以有多份 `tsconfig`。区分文件是怎样进入项目的，就能看懂“归属”报错。
 
@@ -293,9 +293,9 @@ Limina 对每个已激活的工作区按严格的分层优先级融合配置：
 由于 `source.knip` 本身不包含 `project` 和 `ignoreWorkspaces` 字段，这两项都默认采用 Limina 语义，并在 `config.rootDir/knip.json` 显式配置时直接由用户配置覆盖：
 
 - **`project`**：默认由 Limina 提供受治理的源码集合；当 `config.rootDir/knip.json` 为该工作区显式配置 `project` 时，直接覆盖 Limina 默认 `project`。
-- **`ignoreWorkspaces`**：默认由 Limina 填入被 `scope.regions` 排除的工作区包，避免 Knip 顺着依赖图拉起已排除区域的插件；当 `config.rootDir/knip.json` 显式配置了 `ignoreWorkspaces`（含空数组 `[]`）时，直接覆盖 Limina 默认值，且被其命中的已激活工作区不会传给 Knip 的 `--workspace` 分析。
+- **`ignoreWorkspaces`**：默认由 Limina 填入被 `regions.scope` 排除的工作区包，避免 Knip 顺着依赖图拉起已排除区域的插件；当 `config.rootDir/knip.json` 显式配置了 `ignoreWorkspaces`（含空数组 `[]`）时，直接覆盖 Limina 默认值，且被其命中的已激活工作区不会传给 Knip 的 `--workspace` 分析。
 
-工作区激活范围与结果文件边界仍受 Limina 的 `scope.regions` 约束，`knip.json` 无法激活已排除的工作区，也不会报告激活区域之外的文件。
+工作区激活范围与结果文件边界仍受 Limina 的 `regions.scope` 约束，`knip.json` 无法激活已排除的工作区，也不会报告激活区域之外的文件。
 
 Limina 已将 `config.rootDir/knip.json` 纳入 Knip 裁决缓存摘要与输入稳定性校验，新建、修改或删除 `knip.json` 都会使缓存自动失效。由 Knip 插件引用且不在受管 `tsconfig` 内的第三方工具配置文件不会被单独追踪，仅修改这类外部配置文件时可使用 `limina check --force`。
 

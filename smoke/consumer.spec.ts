@@ -49,12 +49,12 @@ async function assertDefaultCheckWorkflow(
       `export default ${JSON.stringify(
         isFull
           ? {
-              scope: { source: { include: ['src/**/*.ts'] } },
+              regions: { source: { include: ['src/**/*.ts'] } },
               graph: { rules: {} },
               source: { knip: false },
               proof: { allowlist: [] },
             }
-          : { scope: { source: { include: ['src/**/*.ts'] } } },
+          : { regions: { source: { include: ['src/**/*.ts'] } } },
       )};`,
     );
     await runCommand(process.execPath, [binary, 'check'], ci);

@@ -178,7 +178,7 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
           'packages/app/tsconfig.json': tsConfig(['src/**/*']),
         },
         async (fixture) => {
-          fixture.config.scope = {
+          fixture.config.regions = {
             checkers: {
               [checkerName]: {
                 include: ['packages/**/tsconfig.json'],
@@ -2462,8 +2462,8 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
       async (fixture) => {
         const selectedConfig: ResolvedLiminaConfig = {
           ...fixture.config,
-          scope: {
-            regions: fixture.config.scope?.regions,
+          regions: {
+            scope: fixture.config.regions?.scope,
             checkers: {
               tsc: { include: ['packages/app/tsconfig.json'] },
               tsgo: {
@@ -3128,8 +3128,8 @@ export default Button;
 
         const result = await prepareGeneratedTsconfigGraph({
           ...fixture.config,
-          scope: {
-            regions: fixture.config.scope?.regions,
+          regions: {
+            scope: fixture.config.regions?.scope,
             checkers: providerCheckers(),
           },
           graph: {

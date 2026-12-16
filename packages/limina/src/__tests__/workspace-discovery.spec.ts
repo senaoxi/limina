@@ -477,9 +477,9 @@ describe('workspace roots across consumers', () => {
       });
       const config = {
         ...f.config,
-        scope: {
-          ...f.config.scope,
-          regions: { extendNestedPackageScopes: true },
+        regions: {
+          ...f.config.regions,
+          scope: { extendNestedPackageScopes: true },
         },
       };
       const context = await collectValidatedWorkspaceContext({
@@ -525,9 +525,9 @@ describe('workspace roots across consumers', () => {
     await expect(
       collectWorkspacePackages({
         ...f.config,
-        scope: {
-          ...f.config.scope,
-          regions: {
+        regions: {
+          ...f.config.regions,
+          scope: {
             exclude: [
               {
                 kind: 'package-scope',

@@ -210,11 +210,11 @@ async function collectMigrationTransactionDirectories(
 
 async function createResolvedConfig(
   rootDirectory: string,
-  scope: NonNullable<ResolvedLiminaConfig['scope']>,
+  regions: NonNullable<ResolvedLiminaConfig['regions']>,
 ): Promise<ResolvedLiminaConfig> {
   return {
     ...(await loadConfig({ command: 'migration', cwd: rootDirectory })),
-    scope,
+    regions,
   };
 }
 
@@ -229,10 +229,10 @@ function createTscConfig(
 
 async function createCommittedFixture(
   files: Record<string, string>,
-  scope: NonNullable<ResolvedLiminaConfig['scope']>,
+  regions: NonNullable<ResolvedLiminaConfig['regions']>,
 ) {
   const fixture = await createFixture(files);
-  const config = await createResolvedConfig(fixture.rootDir, scope);
+  const config = await createResolvedConfig(fixture.rootDir, regions);
   await commitFixture(fixture.rootDir);
   return { config, fixture };
 }
@@ -932,7 +932,7 @@ describe('runMigration', () => {
 
   it('splits .vue inputs selected by a named Vue checker when the default config also has downward references', async () => {
     const fixture = await createFixture({
-      'limina.config.mjs': `export default { scope: { checkers: { 'vue-tsc': { include: ['packages/app/tsconfig.json'] } } } };`,
+      'limina.config.mjs': `export default { regions: { checkers: { 'vue-tsc': { include: ['packages/app/tsconfig.json'] } } } };`,
       ...appSolutionFiles(
         {
           compilerOptions: { declarationDir: './types' },

@@ -54,7 +54,7 @@ The `native` loader imports the config directly through the current runtime and 
 
 ## Default checks {#default-governance}
 
-Save the file and run `pnpm exec limina check`. Even `{}` schedules the [five default tasks](../built-in-tasks.md#understand-the-default-check-first). Use `scope` to choose inputs and checkers. Omit `graph`, `source`, and `proof` to keep the base reference, dependency, and coverage checks without additional rules. Setting `source.knip: false` disables only optional Knip analysis. Run package and release checks separately.
+Save the file and run `pnpm exec limina check`. Even `{}` schedules the [five default tasks](../built-in-tasks.md#understand-the-default-check-first). Use `regions` to choose inputs and checkers. Omit `graph`, `source`, and `proof` to keep the base reference, dependency, and coverage checks without additional rules. Setting `source.knip: false` disables only optional Knip analysis. Run package and release checks separately.
 
 The outer config can be empty. Once you add a group of rules, supply its required fields. For example, to clear your graph rules, omit `graph` or write `graph: { rules: {} }`. Writing `graph: {}` fails during loading.
 
@@ -216,6 +216,31 @@ The `limina` root entry exports `defineConfig` at runtime. Use `import type` to 
 
 ## Configuration structure {#configuration-structure}
 
-`scope` selects governance regions, source, and checker entries. `graph`, `source`, `proof`, `package`, `release`, `pipelines`, `concurrency`, and `cache` are top-level fields. Configure them as needed; omitted fields use their respective defaults.
+Use `regions` to choose the inputs to govern. Its three fields are optional and apply across the active packages.
+
+| Field                                    | What it controls                                                                          |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [`regions.scope`](./regions.md)          | Which packages participate, where discovery stops and which project configs are excluded. |
+| [`regions.source`](./source-boundary.md) | Which files need checker coverage inside those boundaries.                                |
+| [`regions.checkers`](./checkers.md)      | Which project entries to use and which checkers own them.                                 |
+
+For example, suppose `scripts/tsconfig.json` covers tools in `scripts/.tools/`. This config lets discovery continue through eligible nested package scopes, adds the hidden tools to the default coverage requirements and assigns the scripts project to `tsc`.
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  regions: {
+    scope: { extendNestedPackageScopes: true },
+    source: { include: ['...', 'scripts/.tools/**/*.ts'] },
+    checkers: { tsc: { include: ['scripts/tsconfig.json'] } },
+  },
+  source: { forbidCrossPackageRelativeImports: true },
+});
+```
+
+The top-level [`source`](./source-checks.md) sets source-check policy. Here it prohibits cross-package relative imports. Adding files to `regions.source.include` does not change the files selected by the project's `tsconfig`.
+
+The other top-level fields are `graph`, `proof`, `package`, `release`, `pipelines`, `concurrency` and `cache`. Omitted fields use their defaults.
 
 Paths do not all share the same base. Source and region selectors are relative to the governance root, `config.rootDir`, while `cache.dependencies` is relative to the config file. `package.entries[].outDir` participates in output discovery and source filtering even when package checks are not running. See the [configuration overview](./index.md) for what each field does.

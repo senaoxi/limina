@@ -50,7 +50,7 @@ export async function createSvelteProducerWorkspace() {
     }),
     'pnpm-workspace.yaml': 'packages:\n  - shared\n  - app\n',
     'limina.config.json': JSON.stringify({
-      scope: {
+      regions: {
         checkers: {
           tsc: { include: ['shared/tsconfig.json'] },
           'svelte-check': { include: ['app/tsconfig.json'] },

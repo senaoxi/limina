@@ -48,7 +48,7 @@ function createWorkspace(checker: 'tsc' | 'vue-tsc') {
     'package.json': '{"name":"scheduling","private":true}',
     'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
     'limina.config.json': JSON.stringify({
-      scope: { checkers: { [checker]: { include: [app, library] } } },
+      regions: { checkers: { [checker]: { include: [app, library] } } },
     }),
     [library]: config,
     'packages/lib/package.json': JSON.stringify({

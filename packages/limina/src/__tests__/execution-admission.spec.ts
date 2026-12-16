@@ -212,7 +212,7 @@ async function frameworkInputFixture(hasConfig: boolean) {
   );
   const preflight = createGovernancePreflight(fixture, {
     cache: false,
-    scope: {
+    regions: {
       checkers: {
         'svelte-check': { include: ['a/tsconfig.json'] },
         tsc: {
@@ -325,7 +325,7 @@ import { ExecutionAdmission } from ${moduleURL('typecheck/admission/execution-ad
 import { executeAuthorizedTypecheck } from ${moduleURL('typecheck/checker/typecheck-execution')};
 import { withFixtureGovernanceRoot } from ${moduleURL('__tests__/helpers/governance-root')};
 const root = ${JSON.stringify(fixture.root)};
-const config = withFixtureGovernanceRoot({rootDir: root, configPath: root + '/limina.config.mjs', cache: false, scope: {checkers: {'svelte-check': {include: ['a/tsconfig.json']}}}});
+const config = withFixtureGovernanceRoot({rootDir: root, configPath: root + '/limina.config.mjs', cache: false, regions: {checkers: {'svelte-check': {include: ['a/tsconfig.json']}}}});
 const manager = new LiminaPreflightManager({config: config});
 let starts = 0;
 async function execute(graph) {
@@ -362,7 +362,9 @@ it.runIf(workflowMode() === 'active')(
     const { fixture, preflight: seed } = await frameworkInputFixture(false);
     const config = withFixtureGovernanceRoot({
       ...seed.config,
-      scope: { checkers: { 'svelte-check': { include: ['a/tsconfig.json'] } } },
+      regions: {
+        checkers: { 'svelte-check': { include: ['a/tsconfig.json'] } },
+      },
     });
     const initial = createPreflight(config);
     const preflight = createPreflight(config);
@@ -406,7 +408,7 @@ it.each([
       'pnpm-workspace.yaml': 'packages:\n - a\n - b\n - d\n',
       'limina.config.mjs': `export default ${JSON.stringify({
         cache: cacheMode !== 'disabled',
-        scope: { checkers: { 'vue-tsc': { include: ['a/tsconfig.json'] } } },
+        regions: { checkers: { 'vue-tsc': { include: ['a/tsconfig.json'] } } },
       })};`,
       'a/package.json': '{"name":"a","private":true,"type":"module"}',
       'a/tsconfig.json':
@@ -533,7 +535,7 @@ it.each([
     await linkInstalledPackages(fixture, ['vue-tsc', 'typescript']);
     const preflight = createGovernancePreflight(fixture, {
       cache: false,
-      scope: { checkers: { auto: {} } },
+      regions: { checkers: { auto: {} } },
     });
     const { graph, counter } = await prepareBuildTarget(fixture, preflight, {
       checkerName: 'vue-tsc',
@@ -588,7 +590,7 @@ it.each(['b', 'c'])(
     const fixture = await createManagedFixture(files);
     await linkInstalledPackages(fixture, ['vue-tsc']);
     const preflight = createGovernancePreflight(fixture, {
-      scope: {
+      regions: {
         checkers: {
           tsc: { include: ['a/tsconfig.json', 'b/tsconfig.json'] },
           'vue-tsc': { include: ['c/tsconfig.json'] },
@@ -681,7 +683,7 @@ async function createAdmissionScopeFixture(
   const config = withFixtureGovernanceRoot({
     rootDir: fixture.root,
     configPath: fixture.path('limina.config.mjs'),
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     graph: {
       rules: {
         provider: {
@@ -1130,7 +1132,7 @@ it.each(['tsc', 'vue-tsc'])(
       await linkInstalledPackages(fixture, ['vue-tsc', 'typescript']);
     const preflight = createGovernancePreflight(fixture, {
       cache: false,
-      scope: { checkers: { [checker]: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { [checker]: { include: ['tsconfig.json'] } } },
     });
     const { graph, target, admission } = await prepareBuildTarget(
       fixture,
@@ -1183,7 +1185,7 @@ it('rechecks Vue inputs added after a daemon selection was registered', async ()
   await linkInstalledPackages(fixture, ['vue-tsc', 'typescript']);
   const preflight = createGovernancePreflight(fixture, {
     cache: false,
-    scope: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
+    regions: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
   });
   const { graph } = await preflight.ensureGeneratedArtifactsMaterialized();
   const config = fixture.path('tsconfig.a.json');
@@ -1225,7 +1227,7 @@ it('revokes Vue declaration receipts when the actual CLI entry changes', async (
   );
   const preflight = createGovernancePreflight(fixture, {
     cache: false,
-    scope: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
+    regions: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
   });
   const { graph, target, counter } = await prepareBuildTarget(
     fixture,

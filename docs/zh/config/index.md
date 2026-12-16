@@ -4,14 +4,14 @@
 
 ## 从报错找到要改的文件
 
-| 你看到的现象                                | 先打开                                                            | 为什么                                                                                                                                |
-| ------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| 脚本报 `TS2322`                             | `scripts/tool.ts`                                                 | 检查器已经读到了这行代码，先看赋值两边的类型。                                                                                        |
-| 脚本报 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` | 应该负责这个脚本的 `tsconfig`                                     | 检查 `files`、`include` 和 `exclude`。有多份配置时，确认[入口能找到它](../concepts.md)。                                              |
-| 想检查的整个包都没有出现                    | 工作区声明和 [`scope.regions`](./regions.md)                      | 先让包参与检查，之后才会选择里面的文件。                                                                                              |
-| 希望漏掉 `.vue` 文件时也能收到提醒          | 框架的 `tsconfig` 和 [`scope.checkers`](./checkers.md#components) | 只要有源码配置激活了 `vue-tsc`，`.vue` 文件会自动进入默认 [`scope.source`](./source-boundary.md) 边界；同时需要安装能理解组件的工具。 |
-| 代码导入 `@acme/ui`，却提示没有权限         | 导入方最近的 `package.json`                                       | 通常先给使用它的包声明依赖。需要共享根依赖时再看[导入授权](./source-checks.md#importauthority)。                                      |
-| 检查通过了，安装后却找不到类型              | 打包目录里的 `package.json`                                       | 看类型入口能否指向[实际交付的声明文件](../build-and-package.md)。                                                                     |
+| 你看到的现象                                | 先打开                                                              | 为什么                                                                                                                                  |
+| ------------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| 脚本报 `TS2322`                             | `scripts/tool.ts`                                                   | 检查器已经读到了这行代码，先看赋值两边的类型。                                                                                          |
+| 脚本报 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` | 应该负责这个脚本的 `tsconfig`                                       | 检查 `files`、`include` 和 `exclude`。有多份配置时，确认[入口能找到它](../concepts.md)。                                                |
+| 想检查的整个包都没有出现                    | 工作区声明和 [`regions.scope`](./regions.md)                        | 先让包参与检查，之后才会选择里面的文件。                                                                                                |
+| 希望漏掉 `.vue` 文件时也能收到提醒          | 框架的 `tsconfig` 和 [`regions.checkers`](./checkers.md#components) | 只要有源码配置激活了 `vue-tsc`，`.vue` 文件会自动进入默认 [`regions.source`](./source-boundary.md) 边界；同时需要安装能理解组件的工具。 |
+| 代码导入 `@acme/ui`，却提示没有权限         | 导入方最近的 `package.json`                                         | 通常先给使用它的包声明依赖。需要共享根依赖时再看[导入授权](./source-checks.md#importauthority)。                                        |
+| 检查通过了，安装后却找不到类型              | 打包目录里的 `package.json`                                         | 看类型入口能否指向[实际交付的声明文件](../build-and-package.md)。                                                                       |
 
 如果还不清楚报告指的是哪一种情况，先[展开这次检查的记录](../built-in-tasks.md#issues)。
 
@@ -22,8 +22,8 @@
 ### 改变检查的范围
 
 - 从其他目录运行、选用不同环境的规则或控制缓存，先看[配置文件、查找顺序和默认值](./config-file.md)。
-- 决定哪些包参与、哪些子目录单独处理，使用 [`scope.regions`](./regions.md)。
-- 决定哪些文件需要检查覆盖，使用 [`scope.source`](./source-boundary.md)。还需要决定由谁检查时，查看 [`scope.checkers`](./checkers.md)。
+- 决定哪些包参与、哪些子目录单独处理，使用 [`regions.scope`](./regions.md)。
+- 决定哪些文件需要检查覆盖，使用 [`regions.source`](./source-boundary.md)。还需要决定由谁检查时，查看 [`regions.checkers`](./checkers.md)。
 - 一个具体文件有理由留在范围内但暂时不检查，使用 [`proof.allowlist`](./proof-allowlist.md)。
 
 ### 让团队约定在每次检查中生效

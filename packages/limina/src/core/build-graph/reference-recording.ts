@@ -61,7 +61,7 @@ function formatAmbiguousCrossCheckerProviderProblem(options: {
     '  candidates:',
     ...formatProviderCandidateLines(options.candidates),
     '  reason: multiple build-capable provider checkers can own the resolved file, and Limina cannot choose a stable generated declaration provider.',
-    '  fix: make checker ownership unambiguous with scope.checkers.<checker>.include/exclude.',
+    '  fix: make checker ownership unambiguous with regions.checkers.<checker>.include/exclude.',
   ].join('\n');
 }
 

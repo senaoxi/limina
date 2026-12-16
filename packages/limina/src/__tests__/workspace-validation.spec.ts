@@ -173,7 +173,7 @@ function excludeWorkspacePackages(
   include: string[],
   reason: string,
 ): void {
-  (config.scope ??= {}).regions = {
+  (config.regions ??= {}).scope = {
     exclude: [{ include, kind: 'workspace-package', reason }],
   };
 }
@@ -398,7 +398,7 @@ describe('validated workspace context', () => {
     expect(automatic.outputRoots).toEqual([]);
     expect(automatic.outputMutationAuthorities?.size).toBe(0);
 
-    fixture.config.scope = {
+    fixture.config.regions = {
       checkers: { tsc: { include: ['packages/app/*.tools/**/tsconfig.json'] } },
     };
     const selected = await validateFixture(fixture);
@@ -440,8 +440,8 @@ describe('validated workspace context', () => {
     expect(context.outputRoots).toEqual([
       fixture.path('packages/app/.tools/.inner/dist'),
     ]);
-    fixture.config.scope = {
-      regions: {
+    fixture.config.regions = {
+      scope: {
         exclude: [
           {
             kind: 'tsconfig',

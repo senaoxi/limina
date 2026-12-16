@@ -387,7 +387,7 @@ describe('Vue semantic architecture', () => {
     const liminaConfig: ResolvedLiminaConfig = withFixtureGovernanceRoot({
       configPath: fixture.path('limina.config.mjs'),
       rootDir: fixture.rootDir,
-      scope: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
+      regions: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
     });
     return { ...fixture, config: liminaConfig };
   }
@@ -400,7 +400,7 @@ describe('Vue semantic architecture', () => {
     async ({ entry, cache }) => {
       const request = 'void require.resolve("#condition");';
       const fixture = await createFixture({
-        'limina.config.mjs': `export default {scope:{checkers:{'vue-tsc':{include:['tsconfig.json']}}}};`,
+        'limina.config.mjs': `export default {regions:{checkers:{'vue-tsc':{include:['tsconfig.json']}}}};`,
         'pnpm-workspace.yaml': 'packages: []\n',
         'package.json': JSON.stringify({
           name: 'fixture',

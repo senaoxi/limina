@@ -261,7 +261,7 @@ describe('persistent Vue and mixed graph analysis', () => {
     const fixture = createFixture();
     fixture.writeFiles({
       'limina.config.mjs':
-        "export default {scope:{source:{include:['vue/**/*.vue','providers/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','providers/*/tsconfig.json']}}}};",
+        "export default {regions:{source:{include:['vue/**/*.vue','providers/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','providers/*/tsconfig.json']}}}};",
       'vue/tsconfig.json': tsconfigJson(
         {
           ...es2022BundlerOptions,
@@ -306,7 +306,7 @@ describe('persistent Vue and mixed graph analysis', () => {
     const options = { ...es2022BundlerOptions, noImplicitAny: false };
     fixture.writeFiles({
       'limina.config.mjs':
-        "export default {scope:{source:{include:['vue/**/*.vue','vue/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']}}}};",
+        "export default {regions:{source:{include:['vue/**/*.vue','vue/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']}}}};",
       'vue/a.ts':
         'import B from "./provider/B.vue"; export const component = B;',
       'vue/provider/B.vue':
@@ -338,7 +338,7 @@ describe('persistent Vue and mixed graph analysis', () => {
       const fixture = createFixture();
       fixture.writeFiles({
         'limina.config.mjs':
-          "export default {scope:{source:{include:['vue/**/*.vue','vue/**/*.ts']},checkers:{auto:{}}}};",
+          "export default {regions:{source:{include:['vue/**/*.vue','vue/**/*.ts']},checkers:{auto:{}}}};",
         'vue/tsconfig.json': tsconfigJson(compositeDistributionOptions, {
           files: ['a.ts'],
           vueCompilerOptions: {},
@@ -438,7 +438,7 @@ describe('persistent Vue and mixed graph analysis', () => {
       const fixture = createFixture();
       fixture.writeFiles({
         'limina.config.mjs':
-          "export default {scope:{source:{include:['native/src/**/*.ts','vue/src/**/*.{ts,vue}']},checkers:{auto:{}}}};",
+          "export default {regions:{source:{include:['native/src/**/*.ts','vue/src/**/*.{ts,vue}']},checkers:{auto:{}}}};",
         'native/src/index.ts':
           'export { value } from "../../vue/src/value.js";',
         'native/src/Widget.vue': '<template>Independent</template>',

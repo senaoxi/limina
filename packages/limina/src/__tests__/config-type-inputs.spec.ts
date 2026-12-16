@@ -168,7 +168,7 @@ it('publishes a sibling config type input on the first run and rejects its move 
   f.write('pnpm-workspace.yaml', 'packages:\n  - packages/*\n');
   f.write(
     'limina.config.mjs',
-    'export default {scope:{checkers:{tsc:{include:["packages/*/tsconfig.json"]}}}};',
+    'export default {regions:{checkers:{tsc:{include:["packages/*/tsconfig.json"]}}}};',
   );
   for (const name of ['a', 'b'])
     f.write(`packages/${name}/package.json`, JSON.stringify({ name }));

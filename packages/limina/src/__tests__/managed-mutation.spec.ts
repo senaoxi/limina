@@ -78,7 +78,7 @@ async function createFixture(): Promise<{
         path.join(rootDirectory, 'limina.config.mjs'),
       ),
       rootDir: rootDirectory,
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: ['packages/app/tsconfig.json'],

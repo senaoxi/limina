@@ -49,7 +49,7 @@ it('revokes a real producer receipt after declaration, plan, or config closure d
   const config = withFixtureGovernanceRoot({
     rootDir: fixture.root,
     configPath: fixture.path('limina.config.mjs'),
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   });
   const preflight = new LiminaPreflightManager({ config });
   const input = fixture.path('node_modules/external-value/index.d.ts');

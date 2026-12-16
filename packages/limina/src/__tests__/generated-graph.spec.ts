@@ -66,7 +66,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         await expect(
           prepareGeneratedTsconfigGraph({
             ...fixture.config,
-            scope: {
+            regions: {
               checkers: { tsc: { include: ['packages/a/tsconfig.json'] } },
             },
           }),
@@ -113,7 +113,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
           );
           const graph = prepareGeneratedTsconfigGraph({
             ...fixture.config,
-            scope: {
+            regions: {
               checkers: { tsc: { include: ['packages/b/tsconfig.json'] } },
             },
           });
@@ -145,8 +145,8 @@ describe('prepareGeneratedTsconfigGraph', () => {
         await rm(path.join(fixture.rootDir, 'node_modules/vue-tsc'));
         const graph = await prepareGeneratedTsconfigGraph({
           ...fixture.config,
-          scope: {
-            ...fixture.config.scope,
+          regions: {
+            ...fixture.config.regions,
             checkers: { tsc: { include: ['packages/solution/tsconfig.json'] } },
           },
         });
@@ -194,7 +194,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         await linkAstroToolchain(fixture.rootDir);
         const graph = await prepareGeneratedTsconfigGraph({
           ...fixture.config,
-          scope: { ...fixture.config.scope, checkers: {} },
+          regions: { ...fixture.config.regions, checkers: {} },
         });
         expect(
           graph.ownershipPlan.typeConfigs.get(
@@ -236,8 +236,8 @@ describe('prepareGeneratedTsconfigGraph', () => {
         async (fixture) => {
           const graph = await prepareGeneratedTsconfigGraph({
             ...fixture.config,
-            scope: {
-              ...fixture.config.scope,
+            regions: {
+              ...fixture.config.regions,
               checkers:
                 selection === 'explicit checker'
                   ? { 'vue-tsc': { include: ['packages/app/tsconfig.json'] } }
@@ -288,8 +288,8 @@ describe('prepareGeneratedTsconfigGraph', () => {
           const result = prepareGeneratedTsconfigGraph(
             {
               ...fixture.config,
-              scope: {
-                ...fixture.config.scope,
+              regions: {
+                ...fixture.config.regions,
                 checkers: {},
               },
             },
@@ -355,7 +355,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
           prepareGeneratedTsconfigGraph(
             {
               ...fixture.config,
-              scope: { ...fixture.config.scope, checkers: {} },
+              regions: { ...fixture.config.regions, checkers: {} },
             },
             { projectDependencyCaches: caches },
           ),
@@ -390,8 +390,8 @@ describe('prepareGeneratedTsconfigGraph', () => {
           const graph = await prepareGeneratedTsconfigGraph(
             {
               ...fixture.config,
-              scope: {
-                ...fixture.config.scope,
+              regions: {
+                ...fixture.config.regions,
                 checkers: { auto: { useTsgo } },
               },
             },
@@ -438,7 +438,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         async (fixture) => {
           const graph = await prepareGeneratedTsconfigGraph({
             ...fixture.config,
-            scope: { ...fixture.config.scope, checkers: {} },
+            regions: { ...fixture.config.regions, checkers: {} },
           });
           expect(
             graph.ownershipPlan.typeConfigs.get(
@@ -487,7 +487,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         const graph = await prepareGeneratedTsconfigGraph(
           {
             ...fixture.config,
-            scope: { ...fixture.config.scope, checkers: {} },
+            regions: { ...fixture.config.regions, checkers: {} },
           },
           { projectDependencyCaches: caches },
         );
@@ -525,7 +525,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
       async (fixture) => {
         const checkers = await resolveGeneratedGraphCheckers({
           ...fixture.config,
-          scope: { ...fixture.config.scope, checkers: {} },
+          regions: { ...fixture.config.regions, checkers: {} },
         });
         expect(checkers).toContainEqual(
           expect.objectContaining({
@@ -563,8 +563,8 @@ describe('prepareGeneratedTsconfigGraph', () => {
           const result = prepareGeneratedTsconfigGraph(
             {
               ...fixture.config,
-              scope: {
-                ...fixture.config.scope,
+              regions: {
+                ...fixture.config.regions,
                 checkers:
                   mode === 'explicit-framework'
                     ? { 'vue-tsc': { include: ['packages/app/tsconfig.json'] } }
@@ -631,7 +631,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         const graph = await prepareGeneratedTsconfigGraph(
           {
             ...fixture.config,
-            scope: { ...fixture.config.scope, checkers: {} },
+            regions: { ...fixture.config.regions, checkers: {} },
           },
           { projectDependencyCaches: caches },
         );
@@ -671,7 +671,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         const graph = await prepareGeneratedTsconfigGraph(
           {
             ...fixture.config,
-            scope: { ...fixture.config.scope, checkers: {} },
+            regions: { ...fixture.config.regions, checkers: {} },
           },
           { projectDependencyCaches: caches },
         );
@@ -729,8 +729,8 @@ describe('prepareGeneratedTsconfigGraph', () => {
         async (fixture) => {
           const graph = await prepareGeneratedTsconfigGraph({
             ...fixture.config,
-            scope: {
-              ...fixture.config.scope,
+            regions: {
+              ...fixture.config.regions,
               checkers: {
                 [checker]: { include: ['packages/**/tsconfig.json'] },
               },
@@ -1327,7 +1327,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         }),
       },
       async (fixture) => {
-        (fixture.config.scope ??= {}).regions = {
+        (fixture.config.regions ??= {}).scope = {
           exclude: [
             {
               include: ['packages/app/**'],
@@ -1345,7 +1345,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
     );
   });
 
-  it('uses auto checkers when scope.checkers is omitted', async () => {
+  it('uses auto checkers when regions.checkers is omitted', async () => {
     await withFixture(
       {
         'packages/pkg/src/index.ts': 'export const value = 1;\n',
@@ -1354,7 +1354,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
       async (fixture) => {
         const result = await prepareGeneratedTsconfigGraph({
           ...fixture.config,
-          scope: {},
+          regions: {},
         });
 
         expect(result.checkers).toMatchObject([
@@ -1511,7 +1511,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
     await withFixture(nestedWorkspaceFiles, async (fixture) => {
       const result = await prepareGeneratedTsconfigGraph({
         ...fixture.config,
-        scope: {},
+        regions: {},
       });
 
       expect(result.checkers).toMatchObject([
@@ -1542,7 +1542,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
       async (fixture) => {
         const checkers = await resolveGeneratedGraphCheckers({
           ...fixture.config,
-          scope: {},
+          regions: {},
         });
         expect(checkers).toMatchObject([
           {
@@ -1622,7 +1622,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
         await expect(
           prepareGeneratedTsconfigGraph({
             ...fixture.config,
-            scope: {},
+            regions: {},
           }),
         ).rejects.toThrow('Generated graph import crosses governance boundary');
       },
@@ -1978,7 +1978,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
             '.limina/tsconfig/checkers/vue-tsc/projects/packages/app/tsconfig.dts.json';
           const result = await prepareGeneratedTsconfigGraph({
             ...fixture.config,
-            scope: { ...fixture.config.scope, checkers },
+            regions: { ...fixture.config.regions, checkers },
           });
 
           expect(
@@ -2039,7 +2039,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
       async (fixture) => {
         const graph = await prepareGeneratedTsconfigGraph({
           ...fixture.config,
-          scope: { ...fixture.config.scope, checkers: { auto: {} } },
+          regions: { ...fixture.config.regions, checkers: { auto: {} } },
         });
         const leaf = graph.sourceToDts
           .get('vue-tsc')
@@ -2303,7 +2303,7 @@ describe('prepareGeneratedTsconfigGraph', () => {
       async (fixture) => {
         const result = await prepareGeneratedTsconfigGraph({
           ...fixture.config,
-          scope: { checkers: { auto: {} } },
+          regions: { checkers: { auto: {} } },
         });
         expect(
           result.ownershipPlan.solutions.get(
@@ -3229,7 +3229,7 @@ export default component;
       async (fixture) => {
         const result = await prepareGeneratedTsconfigGraph({
           ...fixture.config,
-          scope: {},
+          regions: {},
         });
 
         expect(result.manifest.checkers.tsc?.roots).toEqual([

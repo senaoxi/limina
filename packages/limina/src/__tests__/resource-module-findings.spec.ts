@@ -33,7 +33,7 @@ async function createResourceFixture(
     config: withFixtureGovernanceRoot({
       rootDir: fixture.root,
       configPath: fixture.path('limina.config.mjs'),
-      scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
       source: { knip: false },
     }),
   };

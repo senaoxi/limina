@@ -152,7 +152,7 @@ it('discovers without evaluating configuration and rejects selection or root dri
 it('previews final patches, normalizes checker-excluded sources and performs no writes', async () => {
   const f = await fixture({
     'limina.config.mjs':
-      "export default {scope:{checkers:{auto:{exclude:['excluded/**']}}}};",
+      "export default {regions:{checkers:{auto:{exclude:['excluded/**']}}}};",
     'excluded/tsconfig.json': json({ files: ['index.ts'] }),
     'excluded/index.ts': 'export {};',
     'bad/tsconfig.json': '{broken',
