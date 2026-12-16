@@ -194,9 +194,9 @@
   "counterexamples": "Mutants model stale admission or wrong effects. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence. Reusing the issue-time read skips a source edit. Promoting a failed replay accepts unqualified observations. Promoting a replay overtaken by invalidation can displace the newer read-only baseline.",
   "empiricalVerification": "Exercise both mutation and launch in the immediate build path. Removing the launch input recheck must allow compilation after the generated output library changes. Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for read-only baseline preservation during a pending replay, failed and successful promotion, and same-mtime edits during mutation and launch. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target. Run managed-outputs.spec.ts and source-package-incremental.spec.ts for membership and reference changes while watching. Exercise a source edit during the first tsc build before its watchers are active. Each replacement launch, including a forced recovery, needs current admission. Event delivery and restart progress are outside this model.",
   "driftReview": {
-    "baseline": "b286ca8ca05f0a8a24adabda06274172bbf9cda7",
-    "committedSourceHash": "a68d870b0006857129c20522692d55112972d72560f504221d82776690b998b9",
-    "sourceHash": "c52741bc7a02188ac7837fd45d111becf15ad4530c0c2a24a752aab3b5887136",
+    "baseline": "e30b5560eee626c5357c2c17fa244b91e3fbfa8a",
+    "committedSourceHash": "7f4683d24a45f61f78ae4bc6a8dbbc50fd244f5c69467662932408ef1bcdef81",
+    "sourceHash": "7f4683d24a45f61f78ae4bc6a8dbbc50fd244f5c69467662932408ef1bcdef81",
     "modelHash": "d3e637245fced3bdacd346d534066684dce5f86a173381021b5f1396b228e11f"
   }
 }
