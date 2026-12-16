@@ -7,6 +7,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -91,6 +92,53 @@ it.each([
     }),
   );
   expect(readFileSync(location.file, 'utf8')).toBe(text);
+});
+
+it.skipIf(process.platform === 'win32')(
+  'rejects a replacement between the owner metadata check and the read',
+  () => {
+    const location = fixture();
+    const uid = process.getuid!();
+    const owner = { pid: process.pid, token: newToken() };
+    const replacement = { ...owner, token: newToken() };
+    writeFileSync(location.file, JSON.stringify(owner));
+    const next = `${location.file}.next`;
+    writeFileSync(next, JSON.stringify(replacement));
+    // Replace the real file while validating the uid of the original inode.
+    vi.spyOn(process, 'getuid').mockImplementationOnce(() => {
+      renameSync(next, location.file);
+      return uid;
+    });
+    expect(() => readOwner(location)).toThrow(
+      expect.objectContaining({ stage: 'read-owner', code: 'corrupt-record' }),
+    );
+    expect(readOwner(location)).toMatchObject(replacement);
+  },
+);
+
+it('rejects an owner symlink even when it names a valid record', () => {
+  const location = fixture();
+  const target = `${location.file}.target`;
+  writeFileSync(
+    target,
+    JSON.stringify({ pid: process.pid, token: newToken() }),
+  );
+  symlinkSync(target, location.file, 'file');
+  expect(() => readOwner(location)).toThrow(
+    expect.objectContaining({ stage: 'read-owner', code: 'corrupt-record' }),
+  );
+});
+
+it('bounds the owner record by bytes before parsing it', () => {
+  const location = fixture();
+  const owner = { pid: process.pid, token: newToken() };
+  const text = JSON.stringify(owner).padEnd(4096);
+  writeFileSync(location.file, text);
+  expect(readOwner(location)).toMatchObject(owner);
+  writeFileSync(location.file, `${text} `);
+  expect(() => readOwner(location)).toThrow(
+    expect.objectContaining({ stage: 'read-owner', code: 'corrupt-record' }),
+  );
 });
 
 it('requires positive process exit evidence before claiming an owner', async () => {

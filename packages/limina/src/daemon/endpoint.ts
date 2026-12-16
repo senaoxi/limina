@@ -5,10 +5,14 @@ import {
 } from '#utils/mutation/cross-process-lease';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
+  constants,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readSync,
   realpathSync,
   statSync,
   unlinkSync,
@@ -280,6 +284,50 @@ export function endpointFailure(stage: Stage, error: unknown): EndpointFailure {
   }
 }
 
+function readOwnerRecord(file: string) {
+  // Bind the size limit, ownership check and revision to the bytes we read.
+  let descriptor: number;
+  try {
+    descriptor = openSync(
+      file,
+      constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    // A link (including a dangling one) must not be mistaken for a missing owner.
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (entry && !entry.isFile())
+      throw new EndpointFailure('read-owner', 'corrupt-record');
+    throw error;
+  }
+  try {
+    const stat = fstatSync(descriptor, { bigint: true });
+    if (
+      !stat.isFile() ||
+      stat.size > 4096n ||
+      (!isWindows && stat.uid !== BigInt(process.getuid!())) ||
+      (!constants.O_NOFOLLOW && !lstatSync(file).isFile())
+    )
+      throw new EndpointFailure('read-owner', 'corrupt-record');
+    const bytes = Buffer.alloc(Number(stat.size));
+    const count = readSync(descriptor, bytes);
+    const current = lstatSync(file, { bigint: true });
+    if (
+      count !== bytes.length ||
+      !current.isFile() ||
+      current.dev !== stat.dev ||
+      current.ino !== stat.ino ||
+      current.size !== stat.size ||
+      current.ctimeNs !== stat.ctimeNs
+    )
+      throw new EndpointFailure('read-owner', 'corrupt-record');
+    return { stat, text: bytes.toString('utf8') };
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
 export function readOwner(location: Endpoint):
   | {
       pid: number;
@@ -288,18 +336,7 @@ export function readOwner(location: Endpoint):
     }
   | undefined {
   try {
-    const stat = lstatSync(location.file, {
-      bigint: true,
-      throwIfNoEntry: false,
-    });
-    if (!stat) return undefined;
-    if (
-      !stat.isFile() ||
-      stat.size > 4096n ||
-      (!isWindows && stat.uid !== BigInt(process.getuid!()))
-    )
-      throw new EndpointFailure('read-owner', 'corrupt-record');
-    const text = readFileSync(location.file, 'utf8');
+    const { stat, text } = readOwnerRecord(location.file);
     let owner: { pid: number; token: string };
     try {
       owner = JSON.parse(text);
