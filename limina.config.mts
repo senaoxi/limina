@@ -6,6 +6,9 @@ function checkCommand(command: string, arguments_: string[]): PipelineStep {
 
 export default defineConfig({
   scope: {
+    source: {
+      include: ['...', 'docs/.vitepress/**/*.{ts,tsx,mts,cts,vue}'],
+    },
     checkers: {
       tsgo: {
         include: ['smoke/tsconfig.json'],
