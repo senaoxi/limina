@@ -203,6 +203,4 @@ Git 自动触发预览和生产部署时，[Vercel](../../../vercel.json) 独立
 
 发布回归还用成功、错误 SHA／branch／event、provenance 事件 SHA 不符、pending、失败／取消／skipped、缺失及查询失败响应执行实际精确 SHA Bash 门禁；获准 CLI 在包操作前拒绝不支持可信 dist-tag 的 npm 版本。本地 HTTP registry 覆盖部分上传／渠道推进后的恢复、tarball 证据保留、上传已被接受但客户端收到失败响应、收到成功响应但渠道缺失、不可变内容不一致，以及 beta 推进时保持 `latest`。这个夹具证明编排行为，不证明 npm 账户授权或真实 registry 发布。
 
-[历史 Windows CI 运行](https://github.com/senaoxi/limina/actions/runs/37103605023/job/111147752777)完成了两个产品的单测，随后组合发布恢复用例在 60 秒后超时。现在每种 registry 故障分别使用新的夹具和独立用例，保持相同的每例 60 秒预算及既有单条命令 45 秒时限。全部失败／恢复断言保留；不跳过 Windows 路径，也不增加 timeout。
-
-Windows Node 22 验证任务在第一次上传期间达到 45 秒时限，清理响应丢失用例随之中断。本地 HTTP registry 用例改用最小同版本 workspace，仍由真实 npm 打包和上传两个包，并在现有时限内检查 tarball 完整性、渠道状态与重试行为。打包消费者测试使用实际构建的产品 tarball。[CI 日志](https://github.com/senaoxi/limina/actions/runs/48781131340/job/149973015260) · [打包消费者测试辅助代码](../../../smoke/helpers.ts)
+每个 [registry 恢复用例](../../../scripts/release/publication.spec.ts)都使用独立的最小 workspace，两个包保持同一版本。用例通过真实 npm 打包并上传到本地 HTTP registry，检查 tarball 完整性、渠道状态和重试行为。Windows 上的[恢复用例](https://github.com/senaoxi/limina/actions/runs/37103605023/job/111147752777)和[上传命令](https://github.com/senaoxi/limina/actions/runs/48781131340/job/149973015260)都曾因运行时限而中断。遵循[测试运行时限规则](./development-workflow.md#验证与交付)，由发布器执行自身的 registry 请求和可见性时限。[打包消费者测试](../../../smoke/helpers.ts)使用实际构建的产品 tarball。
