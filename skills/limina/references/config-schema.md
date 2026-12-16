@@ -120,8 +120,12 @@ may need one compatible declaration checker; contradictory fixed owners fail.
 - `source.knip` can be `false`, `true`, or a Limina policy object containing
   `root` and `workspaces`. Read the current source validator before adding
   `entry`, `ignoreDependencies`, or `ignoreFiles`; these entries require reasons.
-  Limina policy is not arbitrary Knip config passthrough. Do not disable Knip
-  just to hide missing reachability or dependency evidence.
+  When enabled, Limina also inherits a static `knip.json` directly under
+  `config.rootDir` (never child or ancestor directories) using layered priority:
+  explicit fields in `source.knip.root` / `source.knip.workspaces[pkg]` >
+  `config.rootDir/knip.json` (including plugins and `project` override) > Limina
+  defaults, while keeping activated workspace scope within `scope.regions`. Do
+  not disable Knip just to hide missing reachability or dependency evidence.
 
 ## Ordered pipelines
 

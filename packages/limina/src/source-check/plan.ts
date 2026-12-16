@@ -20,6 +20,10 @@ import {
 } from '../governance/digests';
 import type { SourceVerdictCacheData } from '../governance/verdict-cache';
 import { getSourceOwnerIdentity } from './import-authority-grants';
+import {
+  getRootKnipConfigPath,
+  observeRootKnipConfigFile,
+} from './knip/root-config';
 import { collectKnipConfigClosure } from './knip/routing';
 import type { SourceProjectEntry } from './source-types';
 
@@ -134,6 +138,10 @@ function knipDigest(
     generatedKnipConfigs: inputs.generatedGraph.generatedKnipConfigs,
     generatedKnipDiagnostics: inputs.generatedGraph.generatedKnipDiagnostics,
     knipConfig: inputs.config.source?.knip,
+    rootKnipConfigDigest: observeRootKnipConfigFile(
+      getRootKnipConfigPath(inputs.config),
+      inputs.verified,
+    ),
     membership,
     workspaceDigest,
     observedDigests: [...paths]

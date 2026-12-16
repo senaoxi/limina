@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { expect, it, vi } from 'vitest';
 import { isRunSourceCheck } from '../commands/source';
@@ -185,6 +185,39 @@ it.each([true, false])(
           inputPath: file,
         });
       else await expect(plan.assertStable()).resolves.toBeUndefined();
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);
+
+it.each([true, false])(
+  'observes rootDir knip.json creation, edits, and non-file transitions only with Knip enabled=%s',
+  async (knip) => {
+    const fixture = await sourceFixture(knip);
+    try {
+      const plan = await prepareSourcePlan(fixture.preflight);
+      await plan.assertStable();
+      const file = fixture.path('knip.json');
+      await writeFile(file, '{"ignoreDependencies":["two"]}\n');
+      if (knip) {
+        await expect(plan.assertStable()).rejects.toMatchObject({
+          inputPath: file,
+        });
+        const createdPlan = await prepareSourcePlan(fixture.preflight);
+        expect(createdPlan.evidence.knip).not.toBe(plan.evidence.knip);
+        await writeFile(file, '{"ignoreDependencies":[]}\n');
+        await expect(createdPlan.assertStable()).rejects.toMatchObject({
+          inputPath: file,
+        });
+        await rm(file, { force: true });
+        await mkdir(file);
+        const directoryPlan = await prepareSourcePlan(fixture.preflight);
+        expect(directoryPlan.evidence.knip).not.toBe(createdPlan.evidence.knip);
+        expect(directoryPlan.evidence.knip).not.toBe(plan.evidence.knip);
+      } else {
+        await expect(plan.assertStable()).resolves.toBeUndefined();
+      }
     } finally {
       await fixture.cleanup();
     }

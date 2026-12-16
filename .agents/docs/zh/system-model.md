@@ -76,6 +76,8 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 对已验证的包，[Knip 适配器](../../../packages/limina/src/source-check/knip/config.ts)可将同目录下相邻的简单 ASCII 文件名合并为 `project` 中有长度限制的花括号表达式。每个选项都对应一个已选文件。含 glob 语法的路径保留原写法。入口、忽略项、包归属和 tsconfig 分组保持不变。
 
+启用 `source.knip` 时，[根 `knip.json` 加载器](../../../packages/limina/src/source-check/knip/root-config.ts)仅读取直接位于 `config.governanceRoot.rootDir` 下的静态 `knip.json`（不读取子包或祖先目录）。文件缺失时保留默认生成配置；遇到非普通文件、悬空软链、非法 JSON 或非对象 `workspaces` 时，在启动 Knip 前直接以 `LIMINA_SOURCE_KNIP_CONFIG_INVALID` 快速失败。按工作区的分层融合严格遵循：`SourceKnipWorkspaceConfig` 已显式填写的字段（`entry`、`ignoreDependencies`、`ignoreFiles`，含显式空数组） > `rootDir/knip.json` 对应工作区配置（按 Knip 优先级规则匹配精确路径或 glob 键，并继承顶层插件/单包根字段） > Limina 默认行为（受治理 `project`、推导清单/构建/虚拟入口、空 `ignoreDependencies`）。因 `SourceKnipWorkspaceConfig` 不含 `project`，默认始终由 Limina 提供受治理文件；只有当 `rootDir/knip.json` 为该工作区显式配置了 `project` 时，才直接覆盖 Limina 默认 `project`。工作区激活范围与报告文件边界仍受 `scope.regions` 约束，命中已激活工作区的 `ignoreWorkspaces` 模式会被过滤以防 `--workspace` 失败，`rootDir/knip.json` 的状态与内容摘要同时纳入 `knipDigest` 与输入稳定性重放。
+
 [PackageOwnerIdentity](../../../packages/limina/src/core/workspace/owner-identity.ts) 来源于已经验证的 canonical package identity。dependency declaration key、源码 owner/module 集合、ignore 匹配、分析分组、generated config 匹配及 finding 去重都使用该身份。lexical manifest/file path 保留为 provenance 与显示路径，名称只是可选元信息。manifest symlink 不会移动 owner：报告查询将目录与已验证的 package identity 匹配。不建立独立 lexical-path identity system，也不伪造包名。[Dependency authority](../../../packages/limina/src/core/packages/dependency-authority.ts) 包含无名称 importer，但 target 仍限定为命名 workspace dependency，不扩展到所有外部依赖。构建脚本包含无名称 owner；持久化的 generated config metadata 保留原目录字段，不导出 canonical owner ID。source snapshot 的 owner name 可缺省，manifest/file path 保留无名称 issue 的来源。
 
 | 现存 pnpm-specific 位置                                                                    | 影响                         | 当前策略                                                                                                             |
@@ -88,7 +90,7 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 打包后端属于 package/release 能力：移动配置不能改变同一输出 manifest 的打包语义。它要求实际后端工具和有效产物，不要求声明项目 manager，也不证明所有 manager 发布结果等价。根发现不要求输出名称、版本或文件。本功能不附带 workspace-to-package 全局重命名或版本级兼容承诺。
 
-可执行 guards：[根契约](../../../packages/limina/src/__tests__/governance-root.spec.ts)、[无名称 Knip](../../../packages/limina/src/__tests__/single-package-knip.spec.ts)、[实际查询回放](../../../packages/limina/src/__tests__/single-package-cli.spec.ts)。测试包含 resolved generation 内 manifest 变化、配置选择与 cwd、祖先变化、canonical alias 冲突和无名称分析。已有 package scope、boundary 与 output authority suites 仍是必需回归。
+可执行 guards：[根契约](../../../packages/limina/src/__tests__/governance-root.spec.ts)、[无名称 Knip](../../../packages/limina/src/__tests__/single-package-knip.spec.ts)、[根 `knip.json` 继承](../../../packages/limina/src/__tests__/knip-root-config.spec.ts)、[source plan 稳定性](../../../packages/limina/src/__tests__/source-plan.spec.ts) 和 [实际查询回放](../../../packages/limina/src/__tests__/single-package-cli.spec.ts)。测试包含 resolved generation 内 manifest 变化、配置选择与 cwd、祖先变化、canonical alias 冲突、无名称分析、分层 `rootDir/knip.json` 优先级、插件继承、非法根 `knip.json` 拒绝和 `knipDigest` 失效。已有 package scope、boundary 与 output authority suites 仍是必需回归。
 
 ## Validated region 的内部查询索引
 

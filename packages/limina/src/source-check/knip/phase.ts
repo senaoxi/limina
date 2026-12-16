@@ -105,6 +105,7 @@ export async function runKnipSourcePhase(
       ownerModuleSets,
       sourceIssues: state.sourceIssues,
       workspaceDependencyDeclarations: state.workspaceDependencyDeclarations,
+      workspaceLookup: state.workspaceLookup,
       workspacePackages: state.packages,
       workspaceContext: state.workspaceContext,
       pathIndex: state.workspacePathIndex,
