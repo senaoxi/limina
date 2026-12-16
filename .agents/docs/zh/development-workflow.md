@@ -58,7 +58,7 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 ## 验证与交付
 
-工作区所有 Vitest 配置都将 `testTimeout` 和 `hookTimeout` 设为 `0`。用例和钩子不单独设置时限，也不传入表示超时的数字参数。这些测试及其 CLI、编译器进程的总运行时间只受 [Actions 作业](../../../.github/workflows/ci.yml)限制。本地运行可能需要手动取消。Windows 上同一条继承 `outFile` 的检查曾在 [11.561 秒内通过](https://github.com/senaoxi/limina/actions/runs/49095442238/job/151023042977)，也曾[触及原先的 30 秒时限](https://github.com/senaoxi/limina/actions/runs/49106741318/job/151058499657)。单凭耗时无法判断安全检查是否失败。
+工作区所有 Vitest 配置都将 `testTimeout` 和 `hookTimeout` 设为 `0`。Vitest 和 `node:test` 都不为用例、钩子或测试启动的命令设置运行时限，也不传入表示超时的数字参数。这些测试及其 CLI、编译器进程的总运行时间只受 [Actions 作业](../../../.github/workflows/ci.yml)限制。本地运行可能需要手动取消。Windows 上同一条继承 `outFile` 的检查曾在 [11.561 秒内通过](https://github.com/senaoxi/limina/actions/runs/49095442238/job/151023042977)，也曾[触及原先的 30 秒时限](https://github.com/senaoxi/limina/actions/runs/49106741318/job/151058499657)。单凭耗时无法判断安全检查是否失败。
 
 [CLI 运行器](../../../packages/limina/integration/helpers/run-limina.ts)等待进程关闭、启动失败或显式取消。等待 [Checker 监督进程](../../../packages/limina/src/typecheck/process-host-core.ts)发出就绪信号，等待 [Vue 工作进程](../../../packages/limina/src/core/vue-semantic/declaration-candidate.ts)完成。保留退出码、信号和诊断。取消或收到最终结果后的清理、获取锁和刻意触发的协议超时仍保留各自的时限。并发操作通过就绪信号同步。
 

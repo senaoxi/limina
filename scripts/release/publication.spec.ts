@@ -588,10 +588,8 @@ async function createPublicationFixture(
         import.meta.resolve('tsx'),
         '--input-type=module',
         '--eval',
-        // Keep real npm/HTTP behavior, but advance the publication clock without
-        // sleeping. Four five-second polls otherwise exhaust Windows' process
-        // budget after packing and starting npm. The timeout control still
-        // advances beyond the production deadline and must refuse promotion.
+        // Advance only the publication clock. Real npm requests still hit the
+        // local registry, including the case that must refuse late promotion.
         `
             import { mock } from 'node:test';
             import { performance } from 'node:perf_hooks';
@@ -606,7 +604,6 @@ async function createPublicationFixture(
       ],
       {
         cwd: directory,
-        timeout: 45_000,
         env: {
           ...process.env,
           LIMINA_RELEASE_METADATA_TIMEOUT_MS: undefined,
@@ -675,24 +672,81 @@ it('rejects invalid channels before uploading either member', async () => {
   }
 });
 
-it(
-  'removes only the shared candidate tag after both channels are verified',
-  { timeout: 60_000 },
-  async () => {
+it('removes only the shared candidate tag after both channels are verified', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    await fixture.run();
+    const candidateTag = `candidate-${fixture.version}`;
+    assert.deepEqual(fixture.removals, [
+      { name: 'limina', tag: candidateTag, promotions: 2 },
+      { name: 'limina-migrate', tag: candidateTag, promotions: 2 },
+    ]);
+    const [evidence] = await fixture.readEvidence();
+    assert.equal(evidence.candidateTag, candidateTag);
+    assert.equal(evidence.status, 'complete');
+    for (const member of evidence.packages) {
+      assert.deepEqual(member.candidateCleanup, { status: 'removed' });
+      assert.deepEqual(member.tagsAfter, { beta: fixture.version });
+      assert.deepEqual(fixture.documents.get(member.name)!['dist-tags'], {
+        beta: fixture.version,
+      });
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+for (const [fault, packageName, wasRemoved] of [
+  ['failCleanupFor', 'limina', false],
+  ['loseCleanupResponseFor', 'limina-migrate', true],
+  ['dropCleanupFor', 'limina-migrate', false],
+] as const)
+  it(`preserves publication and recovers candidate cleanup after ${fault}`, async () => {
     const fixture = await createPublicationFixture();
     try {
+      fixture.controls[fault] = packageName;
+      const result = await fixture.run();
+      assert.match(result.stdout + result.stderr, /Candidate cleanup failed/u);
+      assert.equal(fixture.removals.length, 2);
+      const [first] = await fixture.readEvidence();
+      assert.equal(first.status, 'complete');
+      for (const member of first.packages) {
+        assert.equal(
+          member.candidateCleanup.status,
+          member.name === packageName ? 'failed' : 'removed',
+        );
+        assert.equal(
+          fixture.documents.get(member.name)!['dist-tags'].beta,
+          fixture.version,
+        );
+      }
+      assert.ok(
+        first.packages.find(
+          (member: { name: string }) => member.name === packageName,
+        ).candidateCleanup.error,
+      );
+      assert.equal(
+        fixture.documents.get(packageName)!['dist-tags'][
+          `candidate-${fixture.version}`
+        ],
+        wasRemoved ? undefined : fixture.version,
+      );
+      fixture.controls[fault] = '';
       await fixture.run();
-      const candidateTag = `candidate-${fixture.version}`;
-      assert.deepEqual(fixture.removals, [
-        { name: 'limina', tag: candidateTag, promotions: 2 },
-        { name: 'limina-migrate', tag: candidateTag, promotions: 2 },
-      ]);
-      const [evidence] = await fixture.readEvidence();
-      assert.equal(evidence.candidateTag, candidateTag);
-      assert.equal(evidence.status, 'complete');
-      for (const member of evidence.packages) {
-        assert.deepEqual(member.candidateCleanup, { status: 'removed' });
-        assert.deepEqual(member.tagsAfter, { beta: fixture.version });
+      assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
+      assert.equal(fixture.removals.length, wasRemoved ? 2 : 3);
+      const recovered = (await fixture.readEvidence()).find((state) =>
+        state.packages.every(
+          (member: { candidateCleanup: { status: string } }) =>
+            member.candidateCleanup.status !== 'failed',
+        ),
+      );
+      assert.equal(recovered.status, 'complete');
+      for (const member of recovered.packages) {
+        assert.equal(
+          member.candidateCleanup.status,
+          !wasRemoved && member.name === packageName ? 'removed' : 'absent',
+        );
         assert.deepEqual(fixture.documents.get(member.name)!['dist-tags'], {
           beta: fixture.version,
         });
@@ -700,318 +754,214 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-for (const [fault, packageName, wasRemoved] of [
-  ['failCleanupFor', 'limina', false],
-  ['loseCleanupResponseFor', 'limina-migrate', true],
-  ['dropCleanupFor', 'limina-migrate', false],
-] as const)
-  it(
-    `preserves publication and recovers candidate cleanup after ${fault}`,
-    { timeout: 60_000 },
-    async () => {
-      const fixture = await createPublicationFixture();
-      try {
-        fixture.controls[fault] = packageName;
-        const result = await fixture.run();
-        assert.match(
-          result.stdout + result.stderr,
-          /Candidate cleanup failed/u,
-        );
-        assert.equal(fixture.removals.length, 2);
-        const [first] = await fixture.readEvidence();
-        assert.equal(first.status, 'complete');
-        for (const member of first.packages) {
-          assert.equal(
-            member.candidateCleanup.status,
-            member.name === packageName ? 'failed' : 'removed',
-          );
-          assert.equal(
-            fixture.documents.get(member.name)!['dist-tags'].beta,
-            fixture.version,
-          );
-        }
-        assert.ok(
-          first.packages.find(
-            (member: { name: string }) => member.name === packageName,
-          ).candidateCleanup.error,
-        );
-        assert.equal(
-          fixture.documents.get(packageName)!['dist-tags'][
-            `candidate-${fixture.version}`
-          ],
-          wasRemoved ? undefined : fixture.version,
-        );
-        fixture.controls[fault] = '';
-        await fixture.run();
-        assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
-        assert.equal(fixture.removals.length, wasRemoved ? 2 : 3);
-        const recovered = (await fixture.readEvidence()).find((state) =>
-          state.packages.every(
-            (member: { candidateCleanup: { status: string } }) =>
-              member.candidateCleanup.status !== 'failed',
-          ),
-        );
-        assert.equal(recovered.status, 'complete');
-        for (const member of recovered.packages) {
-          assert.equal(
-            member.candidateCleanup.status,
-            !wasRemoved && member.name === packageName ? 'removed' : 'absent',
-          );
-          assert.deepEqual(fixture.documents.get(member.name)!['dist-tags'], {
-            beta: fixture.version,
-          });
-        }
-      } finally {
-        await fixture.close();
-      }
-    },
-  );
-
-it(
-  'preserves a candidate pointing to another version and all unrelated tags',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture('latest');
-    try {
-      await fixture.run();
-      const protectedTags = {
-        latest: fixture.version,
-        [`candidate-${fixture.version}`]: '0.3.0',
-        'candidate-0.3.0': '0.3.0',
-        [`limina-candidate-${fixture.version}`]: fixture.version,
-        beta: '0.3.0',
-      };
-      for (const document of fixture.documents.values())
-        document['dist-tags'] = { ...protectedTags };
-      await fixture.run();
-      assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
-      assert.equal(fixture.removals.length, 2);
-      const evidence = (await fixture.readEvidence()).find((state) =>
-        state.packages.some(
-          (member: { candidateCleanup: { status: string } }) =>
-            member.candidateCleanup.status === 'failed',
-        ),
-      );
-      assert.equal(evidence.status, 'complete');
-      for (const member of evidence.packages) {
-        assert.equal(member.candidateCleanup.status, 'failed');
-        assert.match(member.candidateCleanup.error, /points to 0\.3\.0/u);
-        assert.deepEqual(
-          fixture.documents.get(member.name)!['dist-tags'],
-          protectedTags,
-        );
-      }
-    } finally {
-      await fixture.close();
-    }
-  },
-);
-
-// Each fault owns a fresh registry and the existing 60-second case budget.
-// One serial case exceeded that budget on Windows after recovery coverage grew.
-it(
-  'holds the channel after a partial upload and retries only matching immutable artifacts',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture();
-    try {
-      fixture.controls.isFailMigration = true;
-      await assert.rejects(fixture.run(), /controlled second upload failure/);
-      assert.deepEqual(fixture.documents.keys().toArray(), ['limina']);
-      assert.equal(fixture.promotions, 0);
-      assert.deepEqual(fixture.removals, []);
-      assert.equal(
-        fixture.documents.get('limina')!['dist-tags'].beta,
-        undefined,
-      );
-      assert.equal(
-        fixture.documents.get('limina')!['dist-tags'].latest,
-        undefined,
-      );
-      fixture.controls.isFailMigration = false;
-      await fixture.run();
-      assert.deepEqual(fixture.uploads, [
-        'limina',
-        'limina-migrate',
-        'limina-migrate',
-      ]);
-      assert.equal(fixture.promotions, 2);
-      for (const document of fixture.documents.values())
-        assert.equal(document['dist-tags'].beta, fixture.version);
-      const evidence = await fixture.readEvidence();
+it('preserves a candidate pointing to another version and all unrelated tags', async () => {
+  const fixture = await createPublicationFixture('latest');
+  try {
+    await fixture.run();
+    const protectedTags = {
+      latest: fixture.version,
+      [`candidate-${fixture.version}`]: '0.3.0',
+      'candidate-0.3.0': '0.3.0',
+      [`limina-candidate-${fixture.version}`]: fixture.version,
+      beta: '0.3.0',
+    };
+    for (const document of fixture.documents.values())
+      document['dist-tags'] = { ...protectedTags };
+    await fixture.run();
+    assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
+    assert.equal(fixture.removals.length, 2);
+    const evidence = (await fixture.readEvidence()).find((state) =>
+      state.packages.some(
+        (member: { candidateCleanup: { status: string } }) =>
+          member.candidateCleanup.status === 'failed',
+      ),
+    );
+    assert.equal(evidence.status, 'complete');
+    for (const member of evidence.packages) {
+      assert.equal(member.candidateCleanup.status, 'failed');
+      assert.match(member.candidateCleanup.error, /points to 0\.3\.0/u);
       assert.deepEqual(
-        evidence
-          .map((state) => state.status)
-          .sort((left, right) => left.localeCompare(right)),
-        ['complete', 'failed'],
+        fixture.documents.get(member.name)!['dist-tags'],
+        protectedTags,
       );
-      const failed = evidence.find((state) => state.status === 'failed');
-      assert.equal(
-        failed.packages[0].registryIntegrity.startsWith('sha512-'),
-        true,
-      );
-      assert.equal(failed.packages[1].registryIntegrity, null);
-      fixture.controls.isCorruptIntegrity = true;
-      await assert.rejects(fixture.run(), /Published artifact differs/);
-      assert.equal(fixture.uploads.length, 3);
-      assert.equal(fixture.promotions, 2);
-    } finally {
-      await fixture.close();
     }
-  },
-);
+  } finally {
+    await fixture.close();
+  }
+});
 
-it(
-  'repairs a split beta channel without reuploading versions or changing latest',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture();
-    try {
-      await fixture.run();
-      for (const document of fixture.documents.values()) {
-        document['dist-tags'].latest = '0.3.0';
-        delete document['dist-tags'].beta;
-      }
-      fixture.controls.isFailPromotion = true;
-      await assert.rejects(
-        fixture.run(),
-        /controlled second promotion failure/,
-      );
-      assert.equal(
-        fixture.documents.get('limina')!['dist-tags'].beta,
-        fixture.version,
-      );
-      assert.equal(
-        fixture.documents.get('limina-migrate')!['dist-tags'].beta,
-        undefined,
-      );
-      const evidence = await fixture.readEvidence();
-      const failed = evidence.find((state) => state.status === 'failed');
-      assert.equal(failed.phase, 'promote');
-      assert.equal(failed.packages[0].tagsAfter.beta, fixture.version);
-      assert.equal(failed.packages[1].tagsAfter.beta, undefined);
-      fixture.controls.isFailPromotion = false;
-      await fixture.run();
-      assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
-      for (const document of fixture.documents.values()) {
-        assert.equal(document['dist-tags'].beta, fixture.version);
-        assert.equal(document['dist-tags'].latest, '0.3.0');
-      }
-    } finally {
-      await fixture.close();
-    }
-  },
-);
+it('holds the channel after a partial upload and retries only matching immutable artifacts', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    fixture.controls.isFailMigration = true;
+    await assert.rejects(fixture.run(), /controlled second upload failure/);
+    assert.deepEqual(fixture.documents.keys().toArray(), ['limina']);
+    assert.equal(fixture.promotions, 0);
+    assert.deepEqual(fixture.removals, []);
+    assert.equal(fixture.documents.get('limina')!['dist-tags'].beta, undefined);
+    assert.equal(
+      fixture.documents.get('limina')!['dist-tags'].latest,
+      undefined,
+    );
+    fixture.controls.isFailMigration = false;
+    await fixture.run();
+    assert.deepEqual(fixture.uploads, [
+      'limina',
+      'limina-migrate',
+      'limina-migrate',
+    ]);
+    assert.equal(fixture.promotions, 2);
+    for (const document of fixture.documents.values())
+      assert.equal(document['dist-tags'].beta, fixture.version);
+    const evidence = await fixture.readEvidence();
+    assert.deepEqual(
+      evidence
+        .map((state) => state.status)
+        .sort((left, right) => left.localeCompare(right)),
+      ['complete', 'failed'],
+    );
+    const failed = evidence.find((state) => state.status === 'failed');
+    assert.equal(
+      failed.packages[0].registryIntegrity.startsWith('sha512-'),
+      true,
+    );
+    assert.equal(failed.packages[1].registryIntegrity, null);
+    fixture.controls.isCorruptIntegrity = true;
+    await assert.rejects(fixture.run(), /Published artifact differs/);
+    assert.equal(fixture.uploads.length, 3);
+    assert.equal(fixture.promotions, 2);
+  } finally {
+    await fixture.close();
+  }
+});
 
-it(
-  'rejects an acknowledged promotion until the actual channel is verified',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture();
-    try {
-      fixture.controls.isDropPromotion = true;
-      await assert.rejects(fixture.run(), /Channel verification failed/u);
-      assert.deepEqual(fixture.removals, []);
-      assert.equal(fixture.documents.size, 2);
-      assert.equal(
-        fixture.documents.get('limina-migrate')!['dist-tags'].beta,
-        undefined,
-      );
-      fixture.controls.isDropPromotion = false;
-      await fixture.run();
-      assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
-      for (const document of fixture.documents.values())
-        assert.equal(document['dist-tags'].beta, fixture.version);
-    } finally {
-      await fixture.close();
+it('repairs a split beta channel without reuploading versions or changing latest', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    await fixture.run();
+    for (const document of fixture.documents.values()) {
+      document['dist-tags'].latest = '0.3.0';
+      delete document['dist-tags'].beta;
     }
-  },
-);
+    fixture.controls.isFailPromotion = true;
+    await assert.rejects(fixture.run(), /controlled second promotion failure/);
+    assert.equal(
+      fixture.documents.get('limina')!['dist-tags'].beta,
+      fixture.version,
+    );
+    assert.equal(
+      fixture.documents.get('limina-migrate')!['dist-tags'].beta,
+      undefined,
+    );
+    const evidence = await fixture.readEvidence();
+    const failed = evidence.find((state) => state.status === 'failed');
+    assert.equal(failed.phase, 'promote');
+    assert.equal(failed.packages[0].tagsAfter.beta, fixture.version);
+    assert.equal(failed.packages[1].tagsAfter.beta, undefined);
+    fixture.controls.isFailPromotion = false;
+    await fixture.run();
+    assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
+    for (const document of fixture.documents.values()) {
+      assert.equal(document['dist-tags'].beta, fixture.version);
+      assert.equal(document['dist-tags'].latest, '0.3.0');
+    }
+  } finally {
+    await fixture.close();
+  }
+});
 
-it(
-  'records accepted uploads after a failed response and retries without overwriting them',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture();
-    try {
-      fixture.controls.isLoseUploadResponse = true;
-      await assert.rejects(
-        fixture.run(),
-        /controlled response failure after accepted upload/u,
-      );
-      assert.equal(fixture.documents.size, 2);
-      assert.equal(fixture.promotions, 0);
-      const evidence = await fixture.readEvidence();
-      const failed = evidence.find((state) => state.status === 'failed');
-      assert.equal(failed.phase, 'upload');
-      for (const member of failed.packages)
-        assert.equal(member.registryIntegrity, member.integrity);
-      fixture.controls.isLoseUploadResponse = false;
-      await fixture.run();
-      assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
-      for (const document of fixture.documents.values())
-        assert.equal(document['dist-tags'].beta, fixture.version);
-    } finally {
-      await fixture.close();
-    }
-  },
-);
+it('rejects an acknowledged promotion until the actual channel is verified', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    fixture.controls.isDropPromotion = true;
+    await assert.rejects(fixture.run(), /Channel verification failed/u);
+    assert.deepEqual(fixture.removals, []);
+    assert.equal(fixture.documents.size, 2);
+    assert.equal(
+      fixture.documents.get('limina-migrate')!['dist-tags'].beta,
+      undefined,
+    );
+    fixture.controls.isDropPromotion = false;
+    await fixture.run();
+    assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
+    for (const document of fixture.documents.values())
+      assert.equal(document['dist-tags'].beta, fixture.version);
+  } finally {
+    await fixture.close();
+  }
+});
 
-it(
-  'allows metadata delays beyond five minutes for both packages before promoting the channel',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture();
-    try {
-      fixture.controls.metadataMisses.set('limina', 2);
-      fixture.controls.metadataMisses.set('limina-migrate', 2);
-      await fixture.run(600_000);
-      assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
-      assert.deepEqual(fixture.metadataMissingPromotions, [0, 0, 0, 0]);
-      assert.equal(fixture.promotions, 2);
-      for (const document of fixture.documents.values()) {
-        assert.equal(document['dist-tags'].beta, fixture.version);
-        assert.equal(document['dist-tags'].latest, undefined);
-      }
-      const [evidence] = await fixture.readEvidence();
-      assert.equal(evidence.status, 'complete');
-      assert.equal(evidence.metadataTimeoutMs, 1_800_000);
-      assert.equal(evidence.registryQueryTimeoutMs, 30_000);
-      for (const member of evidence.packages)
-        assert.equal(member.registryIntegrity, member.integrity);
-    } finally {
-      await fixture.close();
-    }
-  },
-);
+it('records accepted uploads after a failed response and retries without overwriting them', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    fixture.controls.isLoseUploadResponse = true;
+    await assert.rejects(
+      fixture.run(),
+      /controlled response failure after accepted upload/u,
+    );
+    assert.equal(fixture.documents.size, 2);
+    assert.equal(fixture.promotions, 0);
+    const evidence = await fixture.readEvidence();
+    const failed = evidence.find((state) => state.status === 'failed');
+    assert.equal(failed.phase, 'upload');
+    for (const member of failed.packages)
+      assert.equal(member.registryIntegrity, member.integrity);
+    fixture.controls.isLoseUploadResponse = false;
+    await fixture.run();
+    assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
+    for (const document of fixture.documents.values())
+      assert.equal(document['dist-tags'].beta, fixture.version);
+  } finally {
+    await fixture.close();
+  }
+});
 
-it(
-  'fails without promoting when an accepted version stays invisible past the deadline',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture('beta', {
-      metadataTimeoutMs: 15_000,
-    });
-    try {
-      fixture.controls.metadataMisses.set('limina', Infinity);
-      await assert.rejects(
-        fixture.run(),
-        /Published version did not become visible within 15000ms/u,
-      );
-      assert.deepEqual(fixture.uploads, ['limina']);
-      assert.equal(fixture.promotions, 0);
-      const [evidence] = await fixture.readEvidence();
-      assert.equal(evidence.status, 'failed');
-      assert.equal(evidence.phase, 'upload');
-      assert.equal(evidence.packages[0].registryIntegrity, null);
-    } finally {
-      await fixture.close();
+it('allows metadata delays beyond five minutes for both packages before promoting the channel', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    fixture.controls.metadataMisses.set('limina', 2);
+    fixture.controls.metadataMisses.set('limina-migrate', 2);
+    await fixture.run(600_000);
+    assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
+    assert.deepEqual(fixture.metadataMissingPromotions, [0, 0, 0, 0]);
+    assert.equal(fixture.promotions, 2);
+    for (const document of fixture.documents.values()) {
+      assert.equal(document['dist-tags'].beta, fixture.version);
+      assert.equal(document['dist-tags'].latest, undefined);
     }
-  },
-);
+    const [evidence] = await fixture.readEvidence();
+    assert.equal(evidence.status, 'complete');
+    assert.equal(evidence.metadataTimeoutMs, 1_800_000);
+    assert.equal(evidence.registryQueryTimeoutMs, 30_000);
+    for (const member of evidence.packages)
+      assert.equal(member.registryIntegrity, member.integrity);
+  } finally {
+    await fixture.close();
+  }
+});
+
+it('fails without promoting when an accepted version stays invisible past the deadline', async () => {
+  const fixture = await createPublicationFixture('beta', {
+    metadataTimeoutMs: 15_000,
+  });
+  try {
+    fixture.controls.metadataMisses.set('limina', Infinity);
+    await assert.rejects(
+      fixture.run(),
+      /Published version did not become visible within 15000ms/u,
+    );
+    assert.deepEqual(fixture.uploads, ['limina']);
+    assert.equal(fixture.promotions, 0);
+    const [evidence] = await fixture.readEvidence();
+    assert.equal(evidence.status, 'failed');
+    assert.equal(evidence.phase, 'upload');
+    assert.equal(evidence.packages[0].registryIntegrity, null);
+  } finally {
+    await fixture.close();
+  }
+});
 
 for (const [name, isTagQuery, timeouts, queryTimeout, phase, uploadCount] of [
   [
@@ -1032,102 +982,83 @@ for (const [name, isTagQuery, timeouts, queryTimeout, phase, uploadCount] of [
     1,
   ],
 ] as const)
-  it(
-    `bounds a stalled npm ${name} without completing publication`,
-    { timeout: 60_000 },
-    async () => {
-      const fixture = await createPublicationFixture('beta', timeouts);
-      try {
-        if (isTagQuery) fixture.controls.stallTagsFor = 'limina';
-        else fixture.controls.stallMetadataFor = 'limina';
-        await assert.rejects(
-          fixture.run(),
-          new RegExp(
-            `npm registry query timed out after ${queryTimeout}ms`,
-            'u',
-          ),
-        );
-        assert.equal(fixture.uploads.length, uploadCount);
-        assert.equal(fixture.promotions, isTagQuery ? 1 : 0);
-        const [evidence] = await fixture.readEvidence();
-        assert.equal(evidence.status, 'failed');
-        assert.equal(evidence.phase, phase);
-      } finally {
-        await fixture.close();
-      }
-    },
-  );
-
-it(
-  'accepts registry bootstrap latest for previously missing packages',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture();
+  it(`bounds a stalled npm ${name} without completing publication`, async () => {
+    const fixture = await createPublicationFixture('beta', timeouts);
     try {
-      for (const name of ['limina', 'limina-migrate'])
-        fixture.controls.bootstrapLatest.set(name, fixture.version);
-      await fixture.run();
-      assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
-      const [evidence] = await fixture.readEvidence();
-      assert.equal(evidence.status, 'complete');
-      for (const member of evidence.packages) {
-        assert.deepEqual(member.tagsBefore, {});
-        assert.equal(member.tagsAfter.beta, fixture.version);
-        assert.equal(member.tagsAfter.latest, fixture.version);
-      }
-    } finally {
-      await fixture.close();
-    }
-  },
-);
-
-it(
-  'rejects an unrelated latest during registry bootstrap',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture();
-    try {
-      fixture.controls.bootstrapLatest.set('limina-migrate', '9.9.0');
+      if (isTagQuery) fixture.controls.stallTagsFor = 'limina';
+      else fixture.controls.stallMetadataFor = 'limina';
       await assert.rejects(
         fixture.run(),
-        /Latest channel changed for limina-migrate/u,
+        new RegExp(`npm registry query timed out after ${queryTimeout}ms`, 'u'),
       );
-      assert.deepEqual(fixture.removals, []);
+      assert.equal(fixture.uploads.length, uploadCount);
+      assert.equal(fixture.promotions, isTagQuery ? 1 : 0);
       const [evidence] = await fixture.readEvidence();
       assert.equal(evidence.status, 'failed');
-      assert.equal(evidence.phase, 'verify-channels');
-      assert.equal(evidence.packages[1].tagsAfter.beta, fixture.version);
-      assert.equal(evidence.packages[1].tagsAfter.latest, '9.9.0');
+      assert.equal(evidence.phase, phase);
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-it(
-  'preserves an existing latest even when registry changes it to the candidate',
-  { timeout: 60_000 },
-  async () => {
-    const fixture = await createPublicationFixture();
-    try {
-      await fixture.run();
-      for (const document of fixture.documents.values()) {
-        document['dist-tags'].latest = '0.3.0';
-        document['dist-tags'].beta = '0.3.0';
-      }
-      fixture.controls.isChangeLatest = true;
-      await assert.rejects(
-        fixture.run(),
-        /Latest channel changed for limina-migrate/u,
-      );
-      assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
-      const evidence = await fixture.readEvidence();
-      const failed = evidence.find((state) => state.status === 'failed');
-      assert.equal(failed.phase, 'verify-channels');
-      assert.equal(failed.packages[1].tagsBefore.latest, '0.3.0');
-      assert.equal(failed.packages[1].tagsAfter.latest, fixture.version);
-    } finally {
-      await fixture.close();
+it('accepts registry bootstrap latest for previously missing packages', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    for (const name of ['limina', 'limina-migrate'])
+      fixture.controls.bootstrapLatest.set(name, fixture.version);
+    await fixture.run();
+    assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
+    const [evidence] = await fixture.readEvidence();
+    assert.equal(evidence.status, 'complete');
+    for (const member of evidence.packages) {
+      assert.deepEqual(member.tagsBefore, {});
+      assert.equal(member.tagsAfter.beta, fixture.version);
+      assert.equal(member.tagsAfter.latest, fixture.version);
     }
-  },
-);
+  } finally {
+    await fixture.close();
+  }
+});
+
+it('rejects an unrelated latest during registry bootstrap', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    fixture.controls.bootstrapLatest.set('limina-migrate', '9.9.0');
+    await assert.rejects(
+      fixture.run(),
+      /Latest channel changed for limina-migrate/u,
+    );
+    assert.deepEqual(fixture.removals, []);
+    const [evidence] = await fixture.readEvidence();
+    assert.equal(evidence.status, 'failed');
+    assert.equal(evidence.phase, 'verify-channels');
+    assert.equal(evidence.packages[1].tagsAfter.beta, fixture.version);
+    assert.equal(evidence.packages[1].tagsAfter.latest, '9.9.0');
+  } finally {
+    await fixture.close();
+  }
+});
+
+it('preserves an existing latest even when registry changes it to the candidate', async () => {
+  const fixture = await createPublicationFixture();
+  try {
+    await fixture.run();
+    for (const document of fixture.documents.values()) {
+      document['dist-tags'].latest = '0.3.0';
+      document['dist-tags'].beta = '0.3.0';
+    }
+    fixture.controls.isChangeLatest = true;
+    await assert.rejects(
+      fixture.run(),
+      /Latest channel changed for limina-migrate/u,
+    );
+    assert.deepEqual(fixture.uploads, ['limina', 'limina-migrate']);
+    const evidence = await fixture.readEvidence();
+    const failed = evidence.find((state) => state.status === 'failed');
+    assert.equal(failed.phase, 'verify-channels');
+    assert.equal(failed.packages[1].tagsBefore.latest, '0.3.0');
+    assert.equal(failed.packages[1].tagsAfter.latest, fixture.version);
+  } finally {
+    await fixture.close();
+  }
+});
