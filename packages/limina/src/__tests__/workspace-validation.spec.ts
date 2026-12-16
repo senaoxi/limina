@@ -381,6 +381,100 @@ describe('validated workspace context', () => {
     },
   );
 
+  it('keeps hidden configs out of region inputs and output authority until selected', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': '{}',
+      'packages/app/.tools/tsconfig.json': outputsTsconfig('../generated'),
+      'packages/app/.tools/.cache/tsconfig.json': outputsTsconfig('../..'),
+      'packages/app/.cache/tsconfig.build.json': outputsTsconfig('..'),
+      'packages/app/generated/tsconfig.json': '{}',
+    });
+    const automatic = await validateFixture(fixture);
+    expect(automatic.sourceConfigPaths).toEqual([
+      fixture.path('packages/app/generated/tsconfig.json'),
+      fixture.path('packages/app/tsconfig.json'),
+    ]);
+    expect(automatic.outputRoots).toEqual([]);
+    expect(automatic.outputMutationAuthorities?.size).toBe(0);
+
+    fixture.config.scope = {
+      checkers: { tsc: { include: ['packages/app/*.tools/**/tsconfig.json'] } },
+    };
+    const selected = await validateFixture(fixture);
+    expect(selected.sourceConfigPaths).toEqual([
+      fixture.path('packages/app/.tools/tsconfig.json'),
+      fixture.path('packages/app/tsconfig.json'),
+    ]);
+    expect(selected.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
+    expect(
+      selected.outputMutationAuthorities?.has(
+        fixture.path('packages/app/.tools/tsconfig.json'),
+      ),
+    ).toBe(true);
+  });
+
+  it('allows transitive solution references into dot directories without admitting siblings', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': json({
+        files: [],
+        references: [{ path: './.tools' }],
+      }),
+      'packages/app/.tools/tsconfig.json': json({
+        files: [],
+        references: [{ path: './.inner/tsconfig.lib.json' }],
+      }),
+      'packages/app/.tools/.inner/tsconfig.lib.json': outputsTsconfig('dist'),
+      'packages/app/.tools/.inner/tsconfig.other.json':
+        outputsTsconfig('../../..'),
+    });
+    const context = await validateFixture(fixture);
+    expect(context.sourceConfigPaths).toEqual([
+      fixture.path('packages/app/.tools/.inner/tsconfig.lib.json'),
+      fixture.path('packages/app/.tools/tsconfig.json'),
+      fixture.path('packages/app/tsconfig.json'),
+    ]);
+    expect(context.outputRoots).toEqual([
+      fixture.path('packages/app/.tools/.inner/dist'),
+    ]);
+    fixture.config.scope = {
+      regions: {
+        exclude: [
+          {
+            kind: 'tsconfig',
+            include: ['packages/app/.tools/tsconfig.json'],
+            reason: 'Isolate the intermediate solution.',
+          },
+        ],
+      },
+    };
+    expect((await validateFixture(fixture)).outputRoots).toEqual([]);
+  });
+
+  it('withdraws hidden output authority when another output removes the referring solution', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': outputsTsconfig('generated'),
+      'packages/app/generated/tsconfig.json': json({
+        files: [],
+        references: [{ path: '../.tools' }],
+      }),
+      'packages/app/.tools/tsconfig.json': outputsTsconfig('../real'),
+      'packages/app/real/tsconfig.json': '{}',
+    });
+    const context = await validateFixture(fixture);
+    expect(context.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
+    expect(context.sourceConfigPaths).toEqual([
+      fixture.path('packages/app/real/tsconfig.json'),
+      fixture.path('packages/app/tsconfig.json'),
+    ]);
+  });
+
   it('allows an output at an excluded overlap boundary without an active descendant', async () => {
     const fixture = await createExcludedOverlapOutputFixture();
     const context = await validateFixture(fixture, [

@@ -6,9 +6,7 @@ import { isPlainRecord } from '#utils/values';
 import { existsSync } from 'node:fs';
 import path from 'pathe';
 
-export function isDefaultTsconfigPath(configPath: string): boolean {
-  return path.basename(configPath) === 'tsconfig.json';
-}
+export { isDefaultTsconfigPath } from '../../tsconfig/config-paths';
 
 function getGraphRulesValue(configObject: Record<string, unknown>): unknown {
   const options = configObject.liminaOptions;

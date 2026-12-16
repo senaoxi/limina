@@ -50,6 +50,14 @@ interface RegionExcludeConfig {
 
 :::
 
+## How Limina discovers tsconfig files in dot directories
+
+Limina starts at each active package root. If the workspace selects `.tools` as a package, Limina discovers `.tools/tsconfig.json` and looks for source inside that package. In an ordinary package, automatic discovery skips dot directories such as `.tools` and `.cache`. The path `.` still means the current directory.
+
+To include a hidden project, select its `tsconfig.json` with a [named checker](./checkers.md) or reference it from a selected solution. This admits the referenced config and its own reachable references. Other configs in the directory stay out of scope. Nested workspace and package boundaries, exact config exclusions and output roots still apply.
+
+For example, an unselected `.cache/tsconfig.json` cannot hide `generated/` by declaring `liminaOptions.outputs.outDir` as `../generated`. If the solution that introduced a hidden config disappears under an output root, Limina reevaluates the config's visibility before retaining its outputs.
+
 ## exclude
 
 - **Type:** `RegionExcludeConfig[]`

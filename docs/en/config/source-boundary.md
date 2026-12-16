@@ -32,7 +32,7 @@ Save the config and run `pnpm exec limina proof check`. If the report lists a fi
 
 Explicit `include` and `exclude` values must be non-empty arrays of non-empty strings, with at most one `...` in each array.
 
-Paths start at the selected project root (`config.rootDir`). For example, `packages/**/src/**/*.ts` matches `packages/ui/src/index.ts`. Use `../` for participating packages outside the root. Patterns only filter files discovered within each active package. They cannot add an inactive package or reach through an excluded directory.
+User-written patterns start at the selected project root (`config.rootDir`). For example, `packages/**/src/**/*.ts` matches `packages/ui/src/index.ts`. Use `../` for participating packages outside the root. Patterns only filter files discovered within each active package. They cannot add an inactive package or reach through an excluded directory.
 
 ::: details Default `include` globs (`...`)
 
@@ -41,6 +41,21 @@ Paths start at the selected project root (`config.rootDir`). For example, `packa
   :::
 
 Framework derivation inspects only the frozen semantic authority of active `source config` files. Installing a framework package in `package.json` without a matching `source config`, or sharing `vue-tsc` solely as a declaration-build executor for a plain TypeScript project, does not add `.vue`, `.svelte`, or `.astro` to the default source boundary.
+
+### Dot segments {#dot-segments}
+
+The default bundle starts at each [active package root](./regions.md). Like TypeScript input discovery, a wildcard cannot consume the leading period of a file or directory name. Each dot segment needs its own match. Use `./**/*.ts` to select TypeScript files recursively from the current directory. `scope.source.include` does not expand a bare `.` into a file pattern.
+
+| Pattern                 | Matches                               | Skips                              |
+| ----------------------- | ------------------------------------- | ---------------------------------- |
+| `**/*.ts`               | `src/main.ts`                         | `src/.helper.ts`, `.tools/task.ts` |
+| `.tools/**/*.ts`        | `.tools/task.ts`                      | `.tools/.cache/inner.ts`           |
+| `**/.tools/.cache/*.ts` | `app/.tools/.cache/inner.ts`          | `app/.tools/.cache/.local.ts`      |
+| `*.tools/**/*.ts`       | `.tools/task.ts`, `web.tools/task.ts` | `.web.tools/task.ts`               |
+
+In the last row, the first `*` can match an empty string, leaving the literal period to match the first character. Use `src/.*.ts` for dotfiles or `.*/**/*.ts` for one level of dot directories. Exclusions and negative patterns such as `!**/inner.ts` still apply inside those directories.
+
+With the defaults, Proof accepts hidden TypeScript and active framework inputs already covered by a checker, such as `.vitepress/theme/main.ts` or `.astro/types.d.ts`. They must belong to an active region and pass the exclusion rules. Duplicate ownership checks still apply to implementation files. To require coverage even when the checker misses a file, use `include: ['...', '.vitepress/theme/**/*.ts']`. You can also explicitly select `.astro` and `.svelte-kit` without replacing the default exclusions.
 
 ### On-demand coverage for auxiliary and Vue extra files
 
@@ -79,11 +94,11 @@ An explicit `exclude` replaces the default set. Use the exact string `...` to re
 ::: details Default exclusions (`...`)
 
 - Package dependency directories: `node_modules`, `bower_components`, `jspm_packages`.
-- Managed framework toolchain cache directories: `.astro`, `.svelte-kit`, `.vitepress/cache`, `.vitepress/dist`.
+- VitePress cache and build directories (`.vitepress/cache` and `.vitepress/dist`), including when you select `.vitepress` explicitly.
 - Validated output roots declared by `package.entries` and currently visible `liminaOptions.outputs` declarations.
   :::
 
-Limina's built-in governance workflows do **not** read `.gitignore`. Keeping version-control ignore rules separate from governance boundaries ensures local runs and clean CI checkouts evaluate the exact same source set, including gitignored generated source files unless they are explicitly excluded via `scope.source.exclude` or declared as output roots.
+Limina's built-in checks ignore `.gitignore`. A matching file in `generated/` still needs coverage even if Git ignores it. Use `scope.source.exclude` or declare an output root to keep it outside the source boundary.
 
 Declaring `liminaOptions.outputs: {}` makes `./dist`, relative to that source config, an output root; an explicit `outDir` uses the specified path instead. Without an `outputs` declaration or a package output entry, Limina does not infer an output merely from the name `dist`. Output paths apply only to the declaring config or package entry, not to every directory with the same name.
 

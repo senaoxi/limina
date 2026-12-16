@@ -104,6 +104,7 @@ export async function qualifyProof(
     expected: [...sourceFiles].sort(compareCodeUnits),
     graphRoutes: state.graphRoutes,
     graphTopologyDigest: computeGraphTopologyDigest(state.generatedGraph),
+    sourceDiscovery: 'explicit-dot-segments',
     onDemandExtensions: collectProofOnDemandExtensions(
       state.config,
       state.generatedGraph,

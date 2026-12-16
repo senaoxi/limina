@@ -178,6 +178,8 @@ Each named checker uses the same fields:
 
 For example, `include: ['apps/*/tsconfig.json']` can select several app entries, and `exclude: ['apps/playground/tsconfig.json']` removes one from that checker's selection. It may still be selected by automatic discovery or another named rule. This differs from `auto.exclude`. Neither exclusion cuts valid references from an already selected entry.
 
+For a hidden project, use `scope.checkers.tsc.include: ['.tools/**/tsconfig.json']`. This selects `.tools/tsconfig.json` and `.tools/scripts/tsconfig.json`. To also select `.tools/.cache/tsconfig.json`, add that path explicitly. Automatic discovery starts at each active package root. Named checker patterns use the same [dot segment rules as source selection](./source-boundary.md#dot-segments). A negative pattern in `include`, such as `!**/scripts/**`, removes matches from the positive selection. Both negative patterns and `exclude` can match hidden paths.
+
 Selector paths are relative to `config.rootDir`. They directly select only default-named `tsconfig.json` entries, not `tsconfig.lib.json` or `tsconfig.test.json`. Include those named configs through project references from a selected entry. Paths for external activated packages may use `../`. Selectors cannot activate a region or cross a workspace boundary.
 
 The same direct entry cannot be selected by two different named checkers. Even when entries differ, they cannot assign different checkers to the same reachable source config. Conflicts fail graph preparation. A config that names only framework checkers is valid; there is no need to add `tsc` just to fill out the configuration.

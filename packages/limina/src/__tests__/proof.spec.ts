@@ -2218,6 +2218,169 @@ describe('runProofCheck dts config semantics', () => {
     );
   });
 
+  it('matches each explicit dot segment independently and keeps negative filters effective', async () => {
+    await withFixture(
+      createPassingFiles({
+        '.tools/task.ts': 'export {};',
+        '.tools/.cache/inner.ts': 'export {};',
+        '.other.tools/skip.ts': 'export {};',
+        'src/.helper.ts': 'export {};',
+        'src/.tools/skip.ts': 'export {};',
+      }),
+      async (fixture) => {
+        const check = async (include: string[]) =>
+          collectUncoveredSourceIssueFiles(
+            (
+              await collectProofIssues(
+                withScope(fixture.config, { source: { include } }),
+              )
+            ).issues,
+          );
+        expect((await collectProofIssues(fixture.config)).passed).toBe(true);
+        expect(await check(['**/*.ts'])).toEqual([]);
+        expect(await check(['...', '*.tools/**/*.ts', 'src/.*.ts'])).toEqual([
+          '.tools/task.ts',
+          'src/.helper.ts',
+        ]);
+        expect(
+          await check([
+            '...',
+            '**/.tools/**/*.ts',
+            '.tools/.cache/*.ts',
+            '!**/skip.ts',
+          ]),
+        ).toEqual(['.tools/.cache/inner.ts', '.tools/task.ts']);
+      },
+    );
+  });
+
+  it('accepts covered hidden roots by default and keeps strict and negative boundaries', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/tsconfig.json': tsConfig([
+          'src/**/*.ts',
+          '.vitepress/theme/**/*.ts',
+          '.astro/types.d.ts',
+        ]),
+        'packages/pkg/.vitepress/theme/main.ts': 'export {};',
+        'packages/pkg/.astro/types.d.ts': 'export {};',
+        'packages/pkg/src/widget.svelte/index.ts': 'export {};',
+        'packages/pkg/src/component.astro/helper.ts': 'export {};',
+      }),
+      async (fixture) => {
+        const result = await collectProofIssues(fixture.config);
+        expect(result.issues).toEqual([]);
+        expect(result.passed).toBe(true);
+        for (const source of [
+          { include: ['**/*.ts'] },
+          { include: ['...', '!**/main.ts'] },
+          { exclude: ['...', '**/main.ts'] },
+        ]) {
+          const strict = await collectProofIssues(
+            withScope(fixture.config, { source }),
+          );
+          expect(strict.issues.map((issue) => issue.code)).toContain(
+            'LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH',
+          );
+        }
+      },
+    );
+  });
+
+  it('keeps fixed discovery ignores outside on-demand hidden coverage', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/tsconfig.json': tsConfig([
+          'src/**/*.ts',
+          '.git/private.ts',
+          '.limina/internal.ts',
+        ]),
+        'packages/pkg/.git/private.ts': 'export {};',
+        'packages/pkg/.limina/internal.ts': 'export {};',
+      }),
+      async (fixture) => {
+        const result = await collectTypedProofFindings(fixture.config);
+        const finding = requireProofFinding(
+          result.findings,
+          LIMINA_CHECK_ISSUE_CODES.proofSourceBoundaryMismatch,
+        );
+        expect(
+          finding.facts.sources.map((source) => source.sourcePath),
+        ).toEqual([
+          fixture.path('packages/pkg/.git/private.ts'),
+          fixture.path('packages/pkg/.limina/internal.ts'),
+        ]);
+      },
+    );
+  });
+
+  it('checks duplicate ownership of covered hidden implementations', async () => {
+    await withFixture(
+      createSharedDeclarationGraphFiles({
+        extraFiles: { 'packages/pkg/.tools/shared.ts': 'export {};' },
+        libInclude: ['src/lib.ts', '.tools/shared.ts'],
+        testInclude: ['test/index.ts', '.tools/shared.ts'],
+      }),
+      async (fixture) => {
+        const result = await collectTypedProofFindings(fixture.config, {
+          deferSnapshot: true,
+          generatedGraphProvider: async () =>
+            createCheckerGraphCoverageProofGeneratedGraph(fixture.rootDir),
+        });
+        expect(result.issues).toContainEqual(
+          expect.objectContaining({
+            code: 'LIMINA_PROOF_DUPLICATE_GRAPH_COVERAGE',
+            filePath: 'packages/pkg/.tools/shared.ts',
+          }),
+        );
+      },
+    );
+  });
+
+  it('starts defaults at activated dot package roots and keeps explicit globs relative to config', async () => {
+    await withFixture(
+      {
+        '.tools/package.json': stringifyConfig({
+          name: 'tools',
+          private: true,
+        }),
+        '.tools/tsconfig.json': tsConfig(['src/**/*.ts']),
+        '.tools/src/index.ts': 'export {};',
+        '.tools/.cache/other.ts': 'export {};',
+      },
+      async (fixture) => {
+        const context = await collectValidatedWorkspaceContext({
+          config: fixture.config,
+          rawPackages: [
+            {
+              directory: fixture.path('.tools'),
+              name: 'tools',
+              manifest: { name: 'tools' },
+            },
+          ],
+        });
+        expect(context.sourceConfigPaths).toEqual([
+          fixture.path('.tools/tsconfig.json'),
+        ]);
+        const selected = async (include: string[]) => [
+          ...(await collectExpectedSourceFiles(
+            withScope(fixture.config, { source: { include } }),
+            undefined,
+            context,
+          )),
+        ];
+        expect(await selected(['...'])).toEqual([
+          fixture.path('.tools/src/index.ts'),
+        ]);
+        expect(await selected(['**/*.ts'])).toEqual([]);
+        expect(await selected(['.tools/**/*.ts'])).toEqual([
+          fixture.path('.tools/src/index.ts'),
+        ]);
+        expect(await selected(['...', '!**/index.ts'])).toEqual([]);
+      },
+    );
+  });
+
   it('expands source include default token exactly like omitted source include at runtime', async () => {
     await withFixture(
       createPassingFiles({
@@ -2312,6 +2475,8 @@ describe('runProofCheck dts config semantics', () => {
         );
         expect(ellipsisFiles).toEqual(
           expect.arrayContaining([
+            'examples/app/.astro/types.d.ts',
+            'examples/app/.svelte-kit/ambient.d.ts',
             'ignored-default/hidden.ts',
             'ignored-default/keep.ts',
             'packages/other/dist/uncovered.ts',
@@ -2321,8 +2486,6 @@ describe('runProofCheck dts config semantics', () => {
           'bower_components/uncovered.ts',
           'docs/.vitepress/cache/deps.ts',
           'docs/.vitepress/dist/client.ts',
-          'examples/app/.astro/types.d.ts',
-          'examples/app/.svelte-kit/ambient.d.ts',
           'jspm_packages/uncovered.ts',
           'node_modules/uncovered.ts',
           'packages/pkg/dist/uncovered.ts',
@@ -2495,7 +2658,12 @@ describe('runProofCheck dts config semantics', () => {
       },
     },
     {
-      contains: ['ignored-default/hidden.ts', 'ignored-default/keep.ts'],
+      contains: [
+        'ignored-default/hidden.ts',
+        'ignored-default/keep.ts',
+        'examples/app/.astro/types.d.ts',
+        'examples/app/.svelte-kit/ambient.d.ts',
+      ],
       files: () =>
         createPassingFiles({
           '.gitignore': 'ignored-default/*.ts\n!ignored-default/keep.ts\n',
@@ -2513,8 +2681,6 @@ describe('runProofCheck dts config semantics', () => {
         'custom-ignore/hidden.ts',
         'docs/.vitepress/cache/deps.ts',
         'docs/.vitepress/dist/client.ts',
-        'examples/app/.astro/types.d.ts',
-        'examples/app/.svelte-kit/ambient.d.ts',
         'node_modules/uncovered.ts',
       ],
       scope: {
@@ -2954,6 +3120,9 @@ describe('runProofCheck dts config semantics', () => {
     await withFixture(
       createPassingFiles({
         'docs/Covered.vue': '<script setup lang="ts">const ok = 1;</script>\n',
+        'docs/.vitepress/theme/Panel.vue':
+          '<script setup lang="ts">const ok = 1;</script>\n',
+        'docs/.sandbox/Unused.vue': '<template>Unused</template>\n',
         'docs/README.md': '# Uncovered docs stay optional\n',
         'docs/guide.md':
           '# Covered guide\n\n<script setup lang="ts">\nconst count = 1;\n</script>\n',
@@ -2971,7 +3140,7 @@ describe('runProofCheck dts config semantics', () => {
           vueCompilerOptions: {
             vitePressExtensions: ['.md'],
           },
-          include: ['Covered.vue', 'guide.md'],
+          include: ['Covered.vue', '.vitepress/theme/Panel.vue', 'guide.md'],
         }),
         'tools/eslint.config.mjs': 'export default [];\n',
         'tools/tsconfig.json': tsConfig(['eslint.config.mjs'], {
