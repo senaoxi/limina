@@ -56,6 +56,7 @@ export interface KnipWorkspaceConfig {
 
 export interface KnipConfig extends KnipWorkspaceConfig {
   $schema: string;
+  ignoreWorkspaces?: string[];
   workspaces?: Record<string, KnipWorkspaceConfig>;
 }
 
@@ -69,6 +70,7 @@ export interface CollectKnipSourceIssuesOptions {
   ignoredKeys: Set<string>;
   includeFiles: boolean;
   knipRunner?: KnipCliRunner;
+  knipWorkspacePackages?: WorkspacePackage[];
   ownerProjects: KnipOwnerProject[];
   rootKnipConfig?: LoadedRootKnipConfig | null;
   workspacePackages: WorkspacePackage[];

@@ -108,7 +108,9 @@ async function runWithTemporaryConfig(options: {
     ownerProjects: options.ownerProjects,
     rootDir: options.collectOptions.config.rootDir,
     rootKnipConfig: options.collectOptions.rootKnipConfig,
-    workspacePackages: options.collectOptions.workspacePackages,
+    workspacePackages:
+      options.collectOptions.knipWorkspacePackages ??
+      options.collectOptions.workspacePackages,
     workspaceContext: options.collectOptions.workspaceContext,
   });
   return withTemporaryKnipConfig(config, (configPath) =>

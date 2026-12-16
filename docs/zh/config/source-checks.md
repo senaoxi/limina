@@ -282,7 +282,7 @@ type SourceKnipCheckConfig =
 
 ### 继承 `config.rootDir` 下的 `knip.json`
 
-启用 `source.knip` 后，Limina 会检查 `config.rootDir`（即最近 `package.json` 所在的治理根目录）下是否存在静态的 `knip.json`。子包目录或祖先目录里的 `knip.json` 会被忽略。如果 `config.rootDir/knip.json` 不存在，Limina 继续使用默认生成配置；如果它存在但不可读、不是普通文件（如目录或悬空软链）、JSON 语法非法，或者 `workspaces` 结构不是普通对象，`source check` 会在启动 Knip 前直接报告 `LIMINA_SOURCE_KNIP_CONFIG_INVALID`。
+启用 `source.knip` 后，Limina 会检查 `config.rootDir`（即最近 `package.json` 所在的治理根目录）下是否存在静态的 `knip.json`。子包目录或祖先目录里的 `knip.json` 会被忽略。如果 `config.rootDir/knip.json` 不存在，Limina 继续使用默认生成配置；如果它存在但不可读、不是普通文件（如目录或悬空软链）、JSON 语法非法、`workspaces` 结构不是普通对象，或者 `ignoreWorkspaces` 不是字符串数组，`source check` 会在启动 Knip 前直接报告 `LIMINA_SOURCE_KNIP_CONFIG_INVALID`。
 
 Limina 对每个已激活的工作区按严格的分层优先级融合配置：
 
@@ -290,7 +290,12 @@ Limina 对每个已激活的工作区按严格的分层优先级融合配置：
 2. **`config.rootDir/knip.json`** 补充该工作区其余字段（包括 `eslint`、`prettier`、`vitest` 等 Knip 插件配置、`paths`、`ignore`，以及 `source.knip` 中未填写的 `entry`、`ignoreDependencies`、`ignoreFiles`）。在包含 `workspaces` 的 monorepo `knip.json` 中，会按 Knip 的匹配规则命中精确相对路径或通配键（如 `packages/*`）；在不含 `workspaces` 的单包 `knip.json` 中，顶层工作区字段直接作用于治理根包。
 3. **Limina 默认行为**补齐上述两层均未填写的字段：自动推导的清单/构建产物入口（以及无 `exports` 应用包的虚拟入口）、Limina 管辖的默认 `project` 源码集合与空 `ignoreDependencies`。
 
-由于 `source.knip` 本身不包含 `project` 字段，默认情况下无论是配置了 `source.knip` 还是走默认行为，Limina 都会提供受治理的源码集合作为 `project`；只有当 `config.rootDir/knip.json` 为该工作区显式配置了 `project` 时，才会直接覆盖 Limina 的默认 `project`。工作区激活范围与结果文件边界仍受 Limina 的 `scope.regions` 约束，`knip.json` 无法激活已排除的工作区，也不会报告激活区域之外的文件。
+由于 `source.knip` 本身不包含 `project` 和 `ignoreWorkspaces` 字段，这两项都默认采用 Limina 语义，并在 `config.rootDir/knip.json` 显式配置时直接由用户配置覆盖：
+
+- **`project`**：默认由 Limina 提供受治理的源码集合；当 `config.rootDir/knip.json` 为该工作区显式配置 `project` 时，直接覆盖 Limina 默认 `project`。
+- **`ignoreWorkspaces`**：默认由 Limina 填入被 `scope.regions` 排除的工作区包，避免 Knip 顺着依赖图拉起已排除区域的插件；当 `config.rootDir/knip.json` 显式配置了 `ignoreWorkspaces`（含空数组 `[]`）时，直接覆盖 Limina 默认值，且被其命中的已激活工作区不会传给 Knip 的 `--workspace` 分析。
+
+工作区激活范围与结果文件边界仍受 Limina 的 `scope.regions` 约束，`knip.json` 无法激活已排除的工作区，也不会报告激活区域之外的文件。
 
 Limina 已将 `config.rootDir/knip.json` 纳入 Knip 裁决缓存摘要与输入稳定性校验，新建、修改或删除 `knip.json` 都会使缓存自动失效。由 Knip 插件引用且不在受管 `tsconfig` 内的第三方工具配置文件不会被单独追踪，仅修改这类外部配置文件时可使用 `limina check --force`。
 

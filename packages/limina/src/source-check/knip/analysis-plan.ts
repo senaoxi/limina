@@ -14,6 +14,7 @@ import type { KnipOwnerProject, KnipSourceAnalysisGroup } from '../knip';
 import { collectUnusedDependencyIgnore } from './dependency-ignore';
 import { collectGeneratedArtifactSourceEntryPatterns } from './generated-entries';
 import {
+  createRootKnipIgnoredWorkspaceMatcher,
   hasDefinedProperty,
   type KnipConfiguredFields,
   type LoadedRootKnipConfig,
@@ -36,7 +37,10 @@ export interface KnipAnalysisPlan {
   ignoredDependencies: Set<string>;
   ignoredModuleKeys: Set<string>;
   includeFiles: boolean;
+  knipDeclarations: WorkspaceDependencyDeclaration[];
   knipFileReportingOwners: Set<PackageOwnerIdentity>;
+  knipOwnerModuleSets: OwnerSourceModuleSet[];
+  knipWorkspacePackages: WorkspacePackage[];
   needsDependencyAnalysis: boolean;
   ownerProjects: KnipOwnerProject[];
 }
@@ -229,6 +233,34 @@ function createKnipOwnerProjects(options: {
   }));
 }
 
+function collectIgnoredKnipOwnerIdentities(options: {
+  rootDir: string;
+  rootKnipConfig: LoadedRootKnipConfig | null | undefined;
+  workspaceContext: ValidatedWorkspaceContext;
+  workspacePackages: readonly WorkspacePackage[];
+}): Set<PackageOwnerIdentity> {
+  const isIgnoredWorkspace = createRootKnipIgnoredWorkspaceMatcher(
+    options.rootKnipConfig,
+  );
+  const ignoredOwners = new Set<PackageOwnerIdentity>();
+  for (const workspacePackage of options.workspacePackages) {
+    const workspaceKey = toRelativePath(
+      options.rootDir,
+      workspacePackage.directory,
+    );
+    if (!isIgnoredWorkspace(workspaceKey)) {
+      continue;
+    }
+    ignoredOwners.add(
+      getPackageOwnerIdentity(
+        options.workspaceContext,
+        workspacePackage.directory,
+      ),
+    );
+  }
+  return ignoredOwners;
+}
+
 export function createKnipAnalysisPlan(options: {
   config: ResolvedLiminaConfig;
   declarations: WorkspaceDependencyDeclaration[];
@@ -246,13 +278,6 @@ export function createKnipAnalysisPlan(options: {
   const configuredFieldsByOwner = collectConfiguredFieldsByOwner(
     options.knipWorkspaceConfigs,
   );
-  const rootKnipOverrides = collectRootKnipOwnerOverrides({
-    configuredFieldsByOwner,
-    rootDir: options.config.rootDir,
-    rootKnipConfig: options.rootKnipConfig,
-    workspaceContext: options.workspaceContext,
-    workspacePackages: options.workspacePackages,
-  });
   const ignoredDependencies = collectUnusedDependencyIgnore({
     declarations: options.declarations,
     findings: options.findings,
@@ -265,22 +290,55 @@ export function createKnipAnalysisPlan(options: {
     knipWorkspaceConfigs: options.knipWorkspaceConfigs,
     ownerModuleSets: options.ownerModuleSets,
   });
+  const ignoredOwners = collectIgnoredKnipOwnerIdentities({
+    rootDir: options.config.rootDir,
+    rootKnipConfig: options.rootKnipConfig,
+    workspaceContext: options.workspaceContext,
+    workspacePackages: options.workspacePackages,
+  });
+  const knipWorkspacePackages = options.workspacePackages.filter(
+    (workspacePackage) =>
+      !ignoredOwners.has(
+        getPackageOwnerIdentity(
+          options.workspaceContext,
+          workspacePackage.directory,
+        ),
+      ),
+  );
+  const knipOwnerModuleSets = options.ownerModuleSets.filter(
+    (moduleSet) => !ignoredOwners.has(moduleSet.ownerIdentity),
+  );
+  const knipDeclarations = options.declarations.filter(
+    (declaration) => !ignoredOwners.has(declaration.importerIdentity),
+  );
+  const activeKnipWorkspaceConfigs = new Map(
+    [...options.knipWorkspaceConfigs].filter(
+      ([ownerIdentity]) => !ignoredOwners.has(ownerIdentity),
+    ),
+  );
+  const rootKnipOverrides = collectRootKnipOwnerOverrides({
+    configuredFieldsByOwner,
+    rootDir: options.config.rootDir,
+    rootKnipConfig: options.rootKnipConfig,
+    workspaceContext: options.workspaceContext,
+    workspacePackages: knipWorkspacePackages,
+  });
   const isIncludeFiles =
-    options.ownerModuleSets.length > 0 ||
+    knipOwnerModuleSets.length > 0 ||
     rootKnipOverrides.customProjectOwners.size > 0;
   const isNeedsDependencyAnalysis =
-    options.workspacePackages.length > 0 && options.declarations.length > 0;
+    knipWorkspacePackages.length > 0 && knipDeclarations.length > 0;
   const ownerProjects = createKnipOwnerProjects({
     customEntryOwners: rootKnipOverrides.customEntryOwners,
     entryPatternsByOwnerIdentity: createEntryPatternsByOwnerIdentity({
       configuredPatterns: unusedModuleConfig.entryPatternsByOwnerIdentity,
       workspaceContext: options.workspaceContext,
       generatedGraph: options.generatedGraph,
-      ownerModuleSets: options.ownerModuleSets,
+      ownerModuleSets: knipOwnerModuleSets,
     }),
     ignoredModuleKeys: unusedModuleConfig.ignoredKeys,
     includeFiles: isIncludeFiles,
-    ownerModuleSets: options.ownerModuleSets,
+    ownerModuleSets: knipOwnerModuleSets,
   });
 
   return {
@@ -289,18 +347,21 @@ export function createKnipAnalysisPlan(options: {
       generatedGraph: options.generatedGraph,
       requiredOwnerIdentities: collectRequiredOwnerIdentities({
         customProjectOwners: rootKnipOverrides.customProjectOwners,
-        declarations: options.declarations,
-        knipWorkspaceConfigs: options.knipWorkspaceConfigs,
-        ownerModuleSets: options.ownerModuleSets,
+        declarations: knipDeclarations,
+        knipWorkspaceConfigs: activeKnipWorkspaceConfigs,
+        ownerModuleSets: knipOwnerModuleSets,
       }),
-      workspacePackages: options.workspacePackages,
+      workspacePackages: knipWorkspacePackages,
       workspaceContext: options.workspaceContext,
     }),
     configuredFieldsByOwner,
     ignoredDependencies,
     ignoredModuleKeys: unusedModuleConfig.ignoredKeys,
     includeFiles: isIncludeFiles,
+    knipDeclarations,
     knipFileReportingOwners: rootKnipOverrides.fileReportingOwners,
+    knipOwnerModuleSets,
+    knipWorkspacePackages,
     needsDependencyAnalysis: isNeedsDependencyAnalysis,
     ownerProjects,
   };

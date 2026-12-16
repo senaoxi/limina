@@ -123,9 +123,11 @@ may need one compatible declaration checker; contradictory fixed owners fail.
   When enabled, Limina also inherits a static `knip.json` directly under
   `config.rootDir` (never child or ancestor directories) using layered priority:
   explicit fields in `source.knip.root` / `source.knip.workspaces[pkg]` >
-  `config.rootDir/knip.json` (including plugins and `project` override) > Limina
-  defaults, while keeping activated workspace scope within `scope.regions`. Do
-  not disable Knip just to hide missing reachability or dependency evidence.
+  `config.rootDir/knip.json` (including plugins, `project`, and
+  `ignoreWorkspaces` overrides) > Limina defaults (governed `project` and
+  `scope.regions`-excluded `ignoreWorkspaces`), while keeping activated
+  workspace scope and reported files within `scope.regions`. Do not disable
+  Knip just to hide missing reachability or dependency evidence.
 
 ## Ordered pipelines
 
