@@ -1,8 +1,9 @@
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
+import { removeTemporaryDirectory } from './fixture-files';
 import { createFixturePathResolver } from './path';
 
 export async function linkSemanticWorkspacePackages(
@@ -33,7 +34,7 @@ export async function createSemanticRepairFixture(
   return {
     root,
     path: fixturePath,
-    cleanup: () => rm(root, { recursive: true, force: true }),
+    cleanup: () => removeTemporaryDirectory(root),
     parse: (name = 'tsconfig.json') => {
       const configPath = fixturePath(name);
       return ts.getParsedCommandLineOfConfigFile(

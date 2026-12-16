@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { afterEach, expect, it } from 'vitest';
+import { removeTemporaryDirectory } from '../../src/__tests__/helpers/fixture-files';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
 import { endpoint, newToken } from '../../src/daemon/endpoint';
 import { messages, type PrepareRequest, send } from '../../src/daemon/protocol';
@@ -51,7 +52,7 @@ afterEach(async () => {
       await execute(root, ['daemon', 'stop']);
     } finally {
       rmSync(`${endpoint(root).file}.exit`, { force: true });
-      rmSync(root, { recursive: true, force: true });
+      await removeTemporaryDirectory(root);
     }
   }
 });
