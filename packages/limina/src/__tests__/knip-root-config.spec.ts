@@ -67,7 +67,6 @@ describe('rootDir knip.json layered inheritance', () => {
       })};`,
       'knip.json': json({
         include: ['exports'],
-        ignoreWorkspaces: ['packages/app'],
         workspaces: {
           'packages/*': {
             ignoreDependencies: ['@fixture/unused-dep'],
@@ -574,6 +573,169 @@ describe('rootDir knip.json layered inheritance', () => {
     ]);
   });
 
+  it('defaults ignoreWorkspaces to scope.regions exclusions and lets rootDir/knip.json override it', async () => {
+    const fixture = await createFixture({
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\n  - examples/*\n',
+      'package.json': json({ name: '@fixture/root', private: true }),
+      'limina.config.mjs': `export default ${json({
+        scope: {
+          regions: {
+            exclude: [
+              {
+                include: ['examples/*'],
+                kind: 'workspace-package',
+                reason: 'Excluded example app fixture',
+              },
+            ],
+          },
+        },
+        source: { knip: true },
+      })};`,
+      'packages/app/package.json': json({
+        name: '@fixture/app',
+        private: true,
+        exports: { '.': './src/index.ts' },
+      }),
+      'packages/app/tsconfig.json': baseTsconfig,
+      'packages/app/src/index.ts': 'export const app = 1;',
+      'examples/demo/package.json': json({
+        name: '@fixture/demo',
+        private: true,
+        dependencies: {
+          '@fixture/app': 'workspace:*',
+        },
+        devDependencies: {
+          vite: '^6.0.0',
+        },
+      }),
+      'examples/demo/vite.config.mjs':
+        "throw new Error('excluded example vite config must not run by default');",
+    });
+
+    // Default behavior (no ignoreWorkspaces in rootDir/knip.json): Limina ignores excluded regions so Knip never loads examples/demo/vite.config.mjs.
+    const defaultIssues: SourceCheckIssue[] = [];
+    expect(
+      await isRunSourceCheck(await fixture.load(), {
+        sourceIssues: defaultIssues,
+      }),
+    ).toBe(true);
+    expect(defaultIssues).toEqual([]);
+
+    // Explicit empty ignoreWorkspaces in rootDir/knip.json overrides Limina's default ignoreWorkspaces.
+    await fixture.write('knip.json', json({ ignoreWorkspaces: [] }));
+    await expect(
+      isRunSourceCheck(await fixture.load(), {
+        sourceIssues: [],
+      }),
+    ).rejects.toThrow('excluded example vite config must not run by default');
+  });
+
+  it('respects rootDir/knip.json ignoreWorkspaces over active workspaces while keeping workspace package names and prod-only patterns', async () => {
+    const fixture = await createFixture({
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+      'package.json': json({ name: '@fixture/root', private: true }),
+      'limina.config.mjs': 'export default { source: { knip: true } };',
+      'knip.json': json({
+        ignoreWorkspaces: ['packages/ignored', 'packages/prod-only!'],
+      }),
+      'packages/ignored/package.json': json({
+        name: '@fixture/ignored',
+        private: true,
+        exports: { '.': './src/index.ts' },
+        dependencies: {
+          '@fixture/app': 'workspace:*',
+        },
+      }),
+      'packages/ignored/tsconfig.json': baseTsconfig,
+      'packages/ignored/src/index.ts': 'export const ignored = 1;',
+      'packages/ignored/src/dead.ts': 'export const deadIgnored = 1;',
+      'packages/app/package.json': json({
+        name: '@fixture/app',
+        private: true,
+        exports: { '.': './src/index.ts' },
+        dependencies: {
+          '@fixture/ignored': 'workspace:*',
+        },
+      }),
+      'packages/app/tsconfig.json': baseTsconfig,
+      'packages/app/src/index.ts': 'export const app = 1;',
+      'packages/app/src/dead.ts': 'export const deadApp = 1;',
+      'packages/prod-only/package.json': json({
+        name: '@fixture/prod-only',
+        private: true,
+        exports: { '.': './src/index.ts' },
+      }),
+      'packages/prod-only/tsconfig.json': baseTsconfig,
+      'packages/prod-only/src/index.ts': 'export const prodOnly = 1;',
+      'packages/prod-only/src/dead.ts': 'export const deadProdOnly = 1;',
+    });
+
+    const issues: SourceCheckIssue[] = [];
+    expect(
+      await isRunSourceCheck(await fixture.load(), { sourceIssues: issues }),
+    ).toBe(false);
+
+    // packages/ignored is skipped by knip.json#ignoreWorkspaces (0 issues on itself),
+    // yet packages/app still sees @fixture/ignored as an unused workspace dependency,
+    // and packages/prod-only! is not ignored in non-production mode.
+    expect(
+      issues
+        .filter((issue) => issue.code === 'LIMINA_SOURCE_UNUSED_MODULE')
+        .map((issue) => issue.filePath)
+        .sort((left, right) => left.localeCompare(right)),
+    ).toEqual(
+      [
+        fixture.path('packages/app/src/dead.ts'),
+        fixture.path('packages/prod-only/src/dead.ts'),
+      ].sort((left, right) => left.localeCompare(right)),
+    );
+    expect(
+      issues
+        .filter(
+          (issue) => issue.code === 'LIMINA_SOURCE_UNUSED_WORKSPACE_DEPENDENCY',
+        )
+        .map((issue) => ({
+          dependencyName: issue.dependencyName,
+          ownerName: issue.ownerName,
+        })),
+    ).toEqual([
+      {
+        dependencyName: '@fixture/ignored',
+        ownerName: '@fixture/app',
+      },
+    ]);
+  });
+
+  it('skips running Knip when rootDir/knip.json ignoreWorkspaces excludes all active workspaces with work', async () => {
+    const fixture = await createFixture({
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+      'package.json': json({ name: '@fixture/root', private: true }),
+      'limina.config.mjs': 'export default { source: { knip: true } };',
+      'knip.json': json({
+        ignoreWorkspaces: ['packages/*'],
+      }),
+      'packages/app/package.json': json({
+        name: '@fixture/app',
+        private: true,
+        exports: { '.': './src/index.ts' },
+      }),
+      'packages/app/tsconfig.json': baseTsconfig,
+      'packages/app/src/index.ts': 'export const app = 1;',
+      'packages/app/src/dead.ts': 'export const dead = 1;',
+    });
+
+    const knipRunner = vi.fn(async () => '{"issues":[]}');
+    const issues: SourceCheckIssue[] = [];
+    expect(
+      await isRunSourceCheck(await fixture.load(), {
+        knipRunner,
+        sourceIssues: issues,
+      }),
+    ).toBe(true);
+    expect(knipRunner).not.toHaveBeenCalled();
+    expect(issues).toEqual([]);
+  });
+
   it.each([
     {
       label: 'malformed JSON',
@@ -605,6 +767,22 @@ describe('rootDir knip.json layered inheritance', () => {
         );
       },
       expectedReason: 'each workspace entry in root knip.json',
+    },
+    {
+      label: 'non-array ignoreWorkspaces field',
+      setup: async (filePath: string) => {
+        await writeFile(filePath, json({ ignoreWorkspaces: 'packages/app' }));
+      },
+      expectedReason:
+        'ignoreWorkspaces in root knip.json must be an array of strings',
+    },
+    {
+      label: 'non-string ignoreWorkspaces entry',
+      setup: async (filePath: string) => {
+        await writeFile(filePath, json({ ignoreWorkspaces: [123] }));
+      },
+      expectedReason:
+        'ignoreWorkspaces entries in root knip.json must be strings',
     },
     {
       label: 'directory at knip.json',

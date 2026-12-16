@@ -12,6 +12,7 @@ import { formatUnknownValue, isPlainRecord } from '#utils/values';
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'pathe';
 import picomatch from 'picomatch';
+import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import { createSourceKnipConfigFinding, type SourceFinding } from '../findings';
 import type { KnipConfig, KnipWorkspaceConfig } from './types';
 
@@ -221,6 +222,47 @@ function isValidRootKnipWorkspaces(options: {
   return isValid;
 }
 
+function isValidRootKnipIgnoreWorkspaces(options: {
+  config: ResolvedLiminaConfig;
+  filePath: string;
+  findings: SourceFinding[];
+  ignoreWorkspaces: unknown;
+}): boolean {
+  if (options.ignoreWorkspaces === undefined) {
+    return true;
+  }
+  if (!Array.isArray(options.ignoreWorkspaces)) {
+    options.findings.push(
+      createRootKnipConfigFinding({
+        config: options.config,
+        field: 'knip.json.ignoreWorkspaces',
+        filePath: options.filePath,
+        reason:
+          'ignoreWorkspaces in root knip.json must be an array of strings.',
+        value: options.ignoreWorkspaces,
+      }),
+    );
+    return false;
+  }
+  let isValid = true;
+  for (const [index, entry] of options.ignoreWorkspaces.entries()) {
+    if (typeof entry === 'string') {
+      continue;
+    }
+    isValid = false;
+    options.findings.push(
+      createRootKnipConfigFinding({
+        config: options.config,
+        field: `knip.json.ignoreWorkspaces[${index}]`,
+        filePath: options.filePath,
+        reason: 'ignoreWorkspaces entries in root knip.json must be strings.',
+        value: entry,
+      }),
+    );
+  }
+  return isValid;
+}
+
 export function loadRootKnipConfig(options: {
   config: ResolvedLiminaConfig;
   findings: SourceFinding[];
@@ -307,18 +349,21 @@ export function loadRootKnipConfig(options: {
     return null;
   }
 
-  if (
-    !isValidRootKnipWorkspaces({
-      config: options.config,
-      filePath,
-      findings: options.findings,
-      workspaces: parsed.workspaces,
-    })
-  ) {
-    return null;
-  }
-
-  return { filePath, raw: parsed };
+  const isWorkspacesValid = isValidRootKnipWorkspaces({
+    config: options.config,
+    filePath,
+    findings: options.findings,
+    workspaces: parsed.workspaces,
+  });
+  const isIgnoreWorkspacesValid = isValidRootKnipIgnoreWorkspaces({
+    config: options.config,
+    filePath,
+    findings: options.findings,
+    ignoreWorkspaces: parsed.ignoreWorkspaces,
+  });
+  return isWorkspacesValid && isIgnoreWorkspacesValid
+    ? { filePath, raw: parsed }
+    : null;
 }
 
 function normalizeWorkspacePattern(pattern: string): string {
@@ -478,39 +523,81 @@ export function hasDefinedProperty(
   );
 }
 
-function filterIgnoreWorkspaces(
-  value: unknown,
-  activeWorkspaceKeys: ReadonlySet<string>,
-): unknown {
-  if (!Array.isArray(value)) {
-    return value;
+export function createRootKnipIgnoredWorkspaceMatcher(
+  rootConfig: LoadedRootKnipConfig | null | undefined,
+): (workspaceKey: string) => boolean {
+  const rawPatterns = rootConfig?.raw.ignoreWorkspaces;
+  if (!Array.isArray(rawPatterns)) {
+    return () => false;
   }
-  const active = [...activeWorkspaceKeys].map(normalizeWorkspacePattern);
-  const filtered = value.filter((entry) => {
-    if (typeof entry !== 'string') {
-      return true;
+  const positivePatterns: string[] = [];
+  const negatedPatterns: string[] = [];
+  for (const entry of rawPatterns) {
+    if (typeof entry !== 'string' || entry.endsWith('!')) {
+      continue;
     }
-    const normalizedPattern = normalizeWorkspacePattern(
-      entry.endsWith('!') ? entry.slice(0, -1) : entry,
-    );
-    return active.every(
-      (workspaceKey) =>
-        workspaceKey !== normalizedPattern &&
-        !picomatch.isMatch(workspaceKey, normalizedPattern),
-    );
-  });
-  return filtered.length > 0 ? filtered : undefined;
+    if (entry.startsWith('!')) {
+      const stripped = entry.slice(1);
+      if (stripped.length > 0) {
+        negatedPatterns.push(stripped);
+      }
+      continue;
+    }
+    if (entry.length > 0) {
+      positivePatterns.push(entry);
+    }
+  }
+  if (positivePatterns.length === 0) {
+    return () => false;
+  }
+  const matcher = picomatch(
+    positivePatterns,
+    negatedPatterns.length > 0 ? { ignore: negatedPatterns } : undefined,
+  );
+  return (workspaceKey: string) =>
+    matcher(normalizeWorkspacePattern(workspaceKey));
+}
+
+export function collectDefaultIgnoreWorkspaces(options: {
+  rootDir: string;
+  workspaceContext: ValidatedWorkspaceContext;
+}): string[] {
+  const rawPackages = options.workspaceContext.rawPackages ?? [];
+  const activeDirectories = new Set(
+    (options.workspaceContext.packages ?? []).map((entry) => entry.directory),
+  );
+  const ignored = new Set<string>();
+  for (const rawPackage of rawPackages) {
+    if (activeDirectories.has(rawPackage.directory)) {
+      continue;
+    }
+    const relative = toRelativePath(options.rootDir, rawPackage.directory);
+    if (relative === '..' || relative.startsWith('../')) {
+      continue;
+    }
+    ignored.add(normalizeWorkspacePattern(relative));
+  }
+  return [...ignored].sort(
+    (left, right) => Number(left > right) - Number(left < right),
+  );
 }
 
 export function createBaseKnipConfigFromRoot(options: {
   activeWorkspaceKeys: ReadonlySet<string>;
+  defaultIgnoreWorkspaces?: readonly string[];
   hasRootWorkspace: boolean;
   rootConfig: LoadedRootKnipConfig | null | undefined;
 }): KnipConfig {
   const defaultSchema = 'https://unpkg.com/knip@6/schema.json';
+  const defaultIgnoreWorkspaces = options.defaultIgnoreWorkspaces ?? [];
   const rootConfig = options.rootConfig;
   if (rootConfig === null || rootConfig === undefined) {
-    return { $schema: defaultSchema };
+    return defaultIgnoreWorkspaces.length > 0
+      ? {
+          $schema: defaultSchema,
+          ignoreWorkspaces: [...defaultIgnoreWorkspaces],
+        }
+      : { $schema: defaultSchema };
   }
 
   const base: Record<string, unknown> = {
@@ -522,6 +609,10 @@ export function createBaseKnipConfigFromRoot(options: {
   const isSinglePackageTopLevel =
     options.activeWorkspaceKeys.size <= 1 &&
     !isPlainRecord(rootConfig.raw.workspaces);
+  const hasExplicitIgnoreWorkspaces = hasDefinedProperty(
+    rootConfig.raw,
+    'ignoreWorkspaces',
+  );
 
   for (const [key, value] of Object.entries(rootConfig.raw)) {
     if (value === undefined || key === '$schema' || key === 'workspaces') {
@@ -542,16 +633,16 @@ export function createBaseKnipConfigFromRoot(options: {
       continue;
     }
     if (key === 'ignoreWorkspaces') {
-      const filtered = filterIgnoreWorkspaces(
-        value,
-        options.activeWorkspaceKeys,
-      );
-      if (filtered !== undefined) {
-        base.ignoreWorkspaces = filtered;
+      if (Array.isArray(value) && value.length > 0) {
+        base.ignoreWorkspaces = value;
       }
       continue;
     }
     base[key] = value;
+  }
+
+  if (!hasExplicitIgnoreWorkspaces && defaultIgnoreWorkspaces.length > 0) {
+    base.ignoreWorkspaces = [...defaultIgnoreWorkspaces];
   }
 
   return base as KnipConfig;

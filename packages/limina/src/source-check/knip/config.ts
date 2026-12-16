@@ -6,6 +6,7 @@ import {
 } from '../../core/workspace/owner-identity';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import {
+  collectDefaultIgnoreWorkspaces,
   createBaseKnipConfigFromRoot,
   hasDefinedProperty,
   type KnipConfiguredFields,
@@ -237,6 +238,10 @@ export function createKnipConfigForSourceAnalysis(options: {
 
   const knipConfig = createBaseKnipConfigFromRoot({
     activeWorkspaceKeys: seenKeys,
+    defaultIgnoreWorkspaces: collectDefaultIgnoreWorkspaces({
+      rootDir: options.rootDir,
+      workspaceContext: options.workspaceContext,
+    }),
     hasRootWorkspace: seenKeys.has('.'),
     rootConfig: options.rootKnipConfig,
   });
