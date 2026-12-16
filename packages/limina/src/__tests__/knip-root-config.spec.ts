@@ -286,6 +286,44 @@ describe('rootDir knip.json layered inheritance', () => {
     });
   });
 
+  it('keeps top-level rootDir/knip.json ignoreIssues effective for single-package repos', async () => {
+    const fixture = await createFixture({
+      'package.json': json({
+        name: '@fixture/single-ignore-issues',
+        private: true,
+        exports: { '.': './src/index.ts' },
+      }),
+      'limina.config.mjs': 'export default { source: { knip: true } };',
+      'knip.json': json({
+        ignoreExportsUsedInFile: {
+          enum: true,
+          interface: true,
+          type: true,
+        },
+        ignoreGlobalBinaries: true,
+        ignoreIssues: {
+          'src/suppressed.ts': ['files'],
+        },
+        includeEntryExports: true,
+      }),
+      'tsconfig.json': baseTsconfig,
+      'src/index.ts': 'export const index = 1;',
+      'src/suppressed.ts': 'export const suppressed = 1;',
+      'src/dead.ts': 'export const dead = 1;',
+    });
+
+    const issues: SourceCheckIssue[] = [];
+    expect(
+      await isRunSourceCheck(await fixture.load(), { sourceIssues: issues }),
+    ).toBe(false);
+
+    expect(
+      issues
+        .filter((issue) => issue.code === 'LIMINA_SOURCE_UNUSED_MODULE')
+        .map((issue) => issue.filePath),
+    ).toEqual([fixture.path('src/dead.ts')]);
+  });
+
   it('respects rootDir/knip.json entry on an app package without exports instead of injecting a virtual entry', async () => {
     const fixture = await createFixture({
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
