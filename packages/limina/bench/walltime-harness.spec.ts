@@ -274,9 +274,24 @@ test('CodSpeed measures CPU only, with compatibility and manual timings in separ
     'all',
     ...downstream,
   ]);
-  assert.ok(
-    ecosystem.on.pull_request && ecosystem.on.push && ecosystem.on.schedule,
+  assert.deepEqual(
+    new Set(Object.keys(ecosystem.on)),
+    new Set(['push', 'schedule', 'workflow_dispatch', 'workflow_call']),
   );
+  const trigger = workflow('ecosystem-ci-trigger');
+  assert.deepEqual(trigger.on, { issue_comment: { types: ['created'] } });
+  assert.deepEqual(trigger.permissions, {});
+  assert.equal(trigger.jobs.run.uses, './.github/workflows/ecosystem-ci.yml');
+  assert.deepEqual(trigger.jobs.run.permissions, { contents: 'read' });
+  assert.equal(trigger.jobs.run.secrets, undefined);
+  for (const job of [trigger.jobs.request, trigger.jobs.report]) {
+    assert.ok(job.steps.every((step: { uses?: string }) => !step.uses));
+  }
+  const checkout = ecosystem.jobs.test.steps.find((step: { uses?: string }) =>
+    step.uses?.startsWith('actions/checkout@'),
+  );
+  assert.equal(checkout.with['persist-credentials'], false);
+  assert.equal(checkout.with.ref, '${{ inputs.candidate || github.sha }}');
   assert.equal(ecosystem.jobs.test.strategy['fail-fast'], false);
   for (const flow of [ecosystem, manual]) {
     assert.deepEqual(flow.permissions, { contents: 'read' });

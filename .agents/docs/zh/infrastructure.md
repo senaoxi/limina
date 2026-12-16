@@ -104,7 +104,11 @@ Core 随包提供 linux-x64、linux-arm64、darwin-arm64 的原生预编译产�
 
 ### Ecosystem CI
 
-[Ecosystem CI](../../../.github/workflows/ecosystem-ci.yml)在 pnpm、Astro、xyflow 和 TypeScript 中测试安装后的 Limina 候选包。推送到 main 或同仓非草稿 PR 以 main 为目标时，使用[项目清单](../../../packages/ecosystem-ci/src/projects.ts)中固定的夹具提交和场景。定时任务解析各仓库 `benchmark/limina` 分支的最新提交。手动触发时可选一个或全部四个项目，也可开启分支跟踪。更新固定版本前，先核对下游提交、包清单和锁文件。
+[Ecosystem CI](../../../.github/workflows/ecosystem-ci.yml)在 pnpm、Astro、xyflow 和 TypeScript 中测试安装后的 Limina 候选包。推送到 main 或通过 PR 评论触发时，使用[项目清单](../../../packages/ecosystem-ci/src/projects.ts)中固定的夹具提交和场景。定时任务解析各仓库 `benchmark/limina` 分支的最新提交。手动触发时可选一个或全部四个项目，也可开启分支跟踪。更新固定版本前，先核对下游提交、包清单和锁文件。
+
+PR 按需运行。拥有 Triage 或更高权限的成员可以在开放 PR 的讨论区新发一条评论，首行写 `/ecosystem-ci run` 或 `/ecosystem-ci`。草稿和来自 fork 的 PR 也适用。在 `/ecosystem-ci run` 后加一个项目名可只运行该项目，例如 `/ecosystem-ci run astro`。[评论工作流](../../../.github/workflows/ecosystem-ci-trigger.yml)检查当前权限。若 PR 的更新时间或最新提交的提交时间晚于评论，则拒绝运行。其他评论也可能使 PR 的更新时间发生变化，此时请审阅最新提交后重新发出命令。
+
+GitHub 从默认分支运行 [issue_comment](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#issue_comment) 工作流。工作流读取 PR 的 head SHA，传给现有测试矩阵。只有测试矩阵检出候选代码，权限限于只读仓库内容，不继承 secrets。独立作业负责响应命令，并在同一条回复中更新所测 SHA 和各作业链接。[工作流测试](../../../packages/ecosystem-ci/src/workflow.spec.ts)使用受控 API 响应覆盖命令处理。
 
 执行 `pnpm run build` 后运行 `pnpm run ecosystem-ci --project xyflow`。用 `--fixture LOCAL_GIT_REPO` 从本地仓库获取固定提交，用 `--output OUTPUT` 指定检出目录外尚不存在的结果目录。[执行脚本](../../../packages/ecosystem-ci/src/run.ts)在临时检出的副本中运行。指定 `--track` 时，脚本获取分支最新提交，并记录实际解析到的提交。
 
