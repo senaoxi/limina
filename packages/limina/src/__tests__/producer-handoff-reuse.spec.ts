@@ -1,4 +1,5 @@
 import { receiveConfig } from '#config/transfer';
+import { planCapabilitySubscriptions } from '#core';
 import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
@@ -34,6 +35,7 @@ import {
 import {
   createSvelteProducerWorkspace,
   linkPackages,
+  observeConfig,
 } from './helpers/producer-workspace';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -123,24 +125,6 @@ async function createProducerWorkspace(checker: 'vue-tsc' | 'tsc' = 'vue-tsc') {
     configPath: fixture.path('limina.config.json'),
   });
   return { fixture, config };
-}
-
-function observeConfig(configPath: string) {
-  // Observe the real config in the CLI loader environment. Vitest installs
-  // a custom loader, which correctly disqualifies its own configuration.
-  const loader = new URL('../config/loader.ts', import.meta.url).href;
-  const transfer = new URL('../config/transfer.ts', import.meta.url).href;
-  return execFileSync(process.execPath, [
-    '--import',
-    pathToFileURL(require.resolve('tsx')).href,
-    '--input-type=module',
-    '--eval',
-    [
-      `import { loadConfig } from ${JSON.stringify(loader)};`,
-      `import { transferConfig } from ${JSON.stringify(transfer)};`,
-      `process.stdout.write(transferConfig(await loadConfig({ configPath: ${JSON.stringify(configPath)} })));`,
-    ].join('\n'),
-  ]);
 }
 
 function createResidentProducer(
@@ -515,6 +499,84 @@ describe.runIf(workflowMode() === 'active')(
       }
     });
 
+    it('reuses module projections after a Proof-only graph and Svelte handoff', async () => {
+      const { fixture } = await createSvelteProducerWorkspace();
+      try {
+        const { path } = fixture;
+        await copyFile(
+          path('shared/src/index.ts'),
+          path('shared/src/greet.ts'),
+        );
+        await writeFile(
+          path('shared/src/index.ts'),
+          'export { greet } from "./greet";',
+        );
+        const payload = observeConfig(path('limina.config.json'));
+        const resident = new ResidentAnalysis(() => {});
+        const run = async (command: 'proof' | 'check') => {
+          const config = receiveConfig(payload);
+          const observer = new AnalysisObserver(command, performance.now());
+          const preflight = new LiminaPreflightManager({
+            config,
+            analysisCache: command === 'check' || 'read-only',
+            subscriptionPlan: planCapabilitySubscriptions(
+              command === 'proof'
+                ? ['proof:check']
+                : ['graph:check', 'proof:check', 'source:check'],
+            ),
+          });
+          try {
+            await runWithProfile(observer, async () => {
+              if (command === 'proof') {
+                await resident.run(
+                  () => preflight.ensureGeneratedGraph(),
+                  'prepare',
+                );
+                return;
+              }
+              const built = await resident.run(
+                () =>
+                  ensureBuilt({
+                    config,
+                    preflight,
+                    cwd: fixture.root,
+                    runner: createDefaultRunner({ stdio: 'ignore' }),
+                  }),
+                'prepare',
+              );
+              if (!built.hasValidReceipt)
+                throw new Error('Missing producer receipt.');
+              await resident.run(async () => {
+                await preflight.prepareConsumerPhase(built.receipt);
+                await preflight.ensureGeneratedArtifactsMaterialized();
+                await preflight.publishAnalysisCache();
+              }, 'consumer');
+            });
+            observer.stop(true);
+            return observer.snapshot();
+          } finally {
+            preflight.dispose();
+          }
+        };
+        const resolutions = expect.objectContaining({
+          key: 'cache.generated-module-projection.resolve.calls',
+        });
+        expect((await run('check')).metrics).toContainEqual(resolutions);
+        await run('proof');
+        const warm = await run('check');
+        expect(warm.metrics).not.toContainEqual(resolutions);
+        expect(warm.decisions).toContainEqual(
+          expect.objectContaining({
+            layer: 'generated-module-projection',
+            stage: 'adoption',
+            outcome: 'adopted',
+          }),
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
     it('rebuilds only the Svelte consumer whose current declaration mirror changed', async () => {
       const { fixture } = await createSvelteProducerWorkspace();
       try {
@@ -770,6 +832,23 @@ describe.runIf(workflowMode() === 'active')(
 
         const profile = observer.snapshot();
         const work = profile.work;
+        const local = work.filter((entry) =>
+          entry.op.startsWith('svelte.consumer.'),
+        );
+        expect(local.map((entry) => entry.op)).toEqual(
+          expect.arrayContaining([
+            'svelte.consumer.mirrors',
+            'svelte.consumer.validate',
+            'svelte.consumer.local-handoff',
+          ]),
+        );
+        expect(local.every((entry) => entry.end === 'performed')).toBe(true);
+        expect(
+          local.some((entry) => entry.op === 'svelte.consumer.hydrate'),
+        ).toBe(false);
+        expect(
+          profile.metrics.some((row) => row.key.startsWith('daemon.consumer.')),
+        ).toBe(false);
         const materializations = work.filter(
           (entry) => entry.op === 'graph.materialize',
         );

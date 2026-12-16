@@ -230,12 +230,10 @@ it('prewarms read-only facts by default and releases every preflight', async () 
   const initial = await service.prepare(
     {
       canPublish: false,
-      command: { action: 'check', flags: {}, name: 'graph' },
       config: configBuffer,
       force: false,
       profile: true,
       purpose: 'complete',
-      replan: false,
       subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
     },
     new AbortController().signal,
@@ -274,12 +272,10 @@ it('prewarms read-only facts by default and releases every preflight', async () 
   const warmReply = await service.prepare(
     {
       canPublish: false,
-      command: { action: 'check', flags: {}, name: 'graph' },
       config: configBuffer,
       force: false,
       profile: true,
       purpose: 'complete',
-      replan: false,
       subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
     },
     new AbortController().signal,
@@ -297,7 +293,6 @@ async function prepareGraph(
   const response = await service.prepare(
     {
       canPublish: false,
-      command: { action: 'check', flags: {}, name: 'graph' },
       config: configBuffer,
       force: isForced,
       profile: false,
@@ -308,6 +303,26 @@ async function prepareGraph(
   );
   service.releaseSnapshot(response.snapshotId);
 }
+
+it('drops idle work when the active loader environment differs from the bound request', async () => {
+  const fixture = await createServiceFixture();
+  const { file, service, session } = fixture;
+  await prepareGraph(fixture);
+  expect(service.status().prewarm.bound).toBe(true);
+  try {
+    vi.stubEnv('TERM', `${process.env.TERM ?? ''}-changed`);
+    session.recordChange(file('src', 'index.ts'));
+    await waitForIdle(service);
+    expect(service.status().prewarm).toMatchObject({
+      attempts: 1,
+      bound: false,
+      completed: 0,
+      invalidated: 1,
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 it.each(['disabled', 'force', 'cache:false'])(
   'keeps changes passive for %s',
@@ -442,12 +457,10 @@ it('keeps explicit prewarm available at high RSS', async () => {
   const initial = await service.prepare(
     {
       canPublish: false,
-      command: { action: 'check', flags: {}, name: 'graph' },
       config: configBuffer,
       force: false,
       profile: false,
       purpose: 'complete',
-      replan: false,
       subscriptionCapabilities: ['graph:check'],
     },
     new AbortController().signal,
@@ -474,12 +487,10 @@ it('refuses commitPublication retention after generation drift and commits clean
   const first = await service.prepare(
     {
       canPublish: true,
-      command: { flags: {}, name: 'check' },
       config: configBuffer,
       force: false,
       profile: true,
       purpose: 'complete',
-      replan: false,
       subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
     },
     new AbortController().signal,
@@ -509,12 +520,10 @@ it('refuses commitPublication retention after generation drift and commits clean
   const second = await service.prepare(
     {
       canPublish: true,
-      command: { flags: {}, name: 'check' },
       config: configBuffer,
       force: false,
       profile: false,
       purpose: 'complete',
-      replan: false,
       subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
     },
     new AbortController().signal,
@@ -595,12 +604,10 @@ it.each([
       service.prepare(
         {
           canPublish: false,
-          command: { flags: {}, name: 'check' },
           config: configBuffer,
           force: shouldForce,
           profile: false,
           purpose: 'complete',
-          replan: false,
           subscriptionCapabilities: ['graph:check', 'source:check'],
         },
         signal,
@@ -620,7 +627,7 @@ it.each([
       const { snapshotId, generation } = await prepare(shouldForce);
       const signatures = new Map<string, string>();
       for (const domain of ['graph', 'source'] as const) {
-        const plan = await service.planGovernance(
+        const plan = await service.openFacts(
           { domain, configVersion, snapshotId, generation },
           signal,
         );
@@ -629,7 +636,7 @@ it.each([
           collected: shouldForce ? 3 : collected,
           adopted: shouldForce ? 0 : 3 - collected,
         });
-        const page = service.readPlanInputs({ ...plan, offset: 0 });
+        const page = service.readFactPage({ ...plan, offset: 0 });
         for (const facts of [...page.graphFacts, ...page.sourceFacts]) {
           if (!('digest' in facts) || !facts.digest)
             throw new Error('Missing project facts');
@@ -644,13 +651,98 @@ it.each([
   },
 );
 
+it('requires the exact subscription, live binding and a complete, ordered set of project facts', async () => {
+  const { configBuffer, service } = await createServiceFixture();
+  const signal = new AbortController().signal;
+  const base = {
+    canPublish: false,
+    config: configBuffer,
+    force: false,
+    profile: false,
+    purpose: 'complete' as const,
+  };
+  await expect(
+    service.prepare({ ...base, subscriptionCapabilities: [] }, signal),
+  ).rejects.toThrow('subscription');
+  await expect(
+    service.prepare(
+      {
+        ...base,
+        subscriptionCapabilities: ['graph:check'],
+        needGraphExport: { view: 'source' },
+      },
+      signal,
+    ),
+  ).rejects.toThrow('subscription');
+  const { snapshotId, generation } = await service.prepare(
+    { ...base, subscriptionCapabilities: ['graph:check'] },
+    signal,
+  );
+  const context = {
+    snapshotId,
+    generation,
+    configVersion: effectiveConfigVersion(receiveConfig(configBuffer)),
+    domain: 'graph' as const,
+  };
+  await expect(
+    service.openFacts({ ...context, domain: 'proof' }, signal),
+  ).rejects.toThrow('Unsubscribed');
+  await expect(
+    service.openFacts({ ...context, generation: generation + 1 }, signal),
+  ).rejects.toThrow('snapshot');
+  await expect(
+    service.openFacts({ ...context, configVersion: 'changed' }, signal),
+  ).rejects.toThrow('snapshot');
+
+  const first = await service.openFacts(context, signal);
+  expect(first.projects).toHaveLength(1);
+  expect(() => service.readFactPage({ ...first, offset: 1 })).toThrow('page');
+  await expect(service.validateFacts(first, signal)).rejects.toThrow(
+    'Incomplete',
+  );
+  const { graphFacts, sourceFacts } = service.readFactPage({
+    ...first,
+    offset: 0,
+  });
+  const [row] = graphFacts;
+  expect(sourceFacts).toHaveLength(0);
+  if (!row || !('digest' in row) || !row.digest)
+    throw new Error('Missing project digest');
+  expect(() => service.readFactPage({ ...first, offset: 0 })).toThrow('page');
+  await service.validateFacts(first, signal);
+  await expect(service.validateFacts(first, signal)).rejects.toThrow(
+    'repeated',
+  );
+  const known = new Map([[row.projectPath, row.digest]]);
+  const warm = await service.openFacts({ ...context, known }, signal);
+  expect(warm.matches).toEqual([
+    { projectPath: row.projectPath, matchedDigest: row.digest },
+  ]);
+  expect(warm.metrics).toMatchObject({ collected: 0, reused: 1 });
+  expect(warm.projects).toEqual([]);
+  await expect(service.validateFacts(first, signal)).rejects.toThrow('active');
+  await service.validateFacts(warm, signal);
+
+  known.set(row.projectPath, 'different');
+  const changed = await service.openFacts({ ...context, known }, signal);
+  expect(changed.projects).toEqual(first.projects);
+  expect(changed.matches).toEqual([]);
+  service.readFactPage({ ...changed, offset: 0 });
+  const validating = service.validateFacts(changed, signal);
+  service.releaseSnapshot(snapshotId);
+  await expect(validating).rejects.toThrow('active');
+  expect(() => service.readFactPage({ ...changed, offset: 0 })).toThrow(
+    'active',
+  );
+  expect(service.status().activeHandles).toBe(0);
+});
+
 it('rechecks execution evidence under a closure handle only for its live snapshot and target', async () => {
   const { configBuffer, file, service } = await createServiceFixture();
   const prepare = () =>
     service.prepare(
       {
         canPublish: false,
-        command: { name: 'check', flags: {} },
         config: configBuffer,
         force: false,
         profile: false,
@@ -679,6 +771,8 @@ it('rechecks execution evidence under a closure handle only for its live snapsho
   expect(first.verified).toBe(true);
   if (!first.closureId) throw new Error('Missing execution closure handle.');
   const reuse = { snapshotId, invocation, closureId: first.closureId };
+  expect(first).not.toHaveProperty('refusal');
+  expect(first).toMatchObject({ observations: { conflicts: [], missing: [] } });
   const changed = await service.verifyExecution({
     snapshotId,
     invocation,
@@ -734,7 +828,6 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
     service.prepare(
       {
         canPublish: false,
-        command: { name: 'check', flags: {} },
         config: configBuffer,
         force: false,
         profile: false,
@@ -767,6 +860,12 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
   };
   expect(initial.paths).not.toContain(source);
   const otherScope = { ...selected, scopeId: second.scopeId };
+  const peers: (typeof selected)[] = [];
+  const dispatched = service.validateInputs(selected, peers);
+  peers.push(otherScope);
+  await expect(dispatched).resolves.toMatchObject([
+    { ok: true, scopeId: initial.scopeId },
+  ]);
   await expect(
     service.validateInputs(selected, [
       { ...selected, scopeId: 'expired' },
@@ -782,19 +881,25 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
     generation,
     configVersion: effectiveConfigVersion(receiveConfig(configBuffer)),
   };
-  const graph = await service.planGovernance(
+  const graph = await service.openFacts(
     { ...context, domain: 'graph' },
     signal,
   );
-  const proof = await service.planGovernance(
+  const proof = await service.openFacts(
     { ...context, domain: 'proof' },
     signal,
   );
-  const request = { mode: 'governance' as const, snapshotId, plan: graph };
-  const proofRequest = { ...request, plan: proof };
+  for (const facts of [graph, proof]) {
+    expect(facts).not.toHaveProperty('mode');
+    expect(facts).not.toHaveProperty('verdict');
+    expect(facts).not.toHaveProperty('proof');
+    expect(facts).not.toHaveProperty('revision');
+  }
+  const request = { mode: 'governance' as const, snapshotId, facts: graph };
+  const proofRequest = { ...request, facts: proof };
   await expect(
     service.validateInputs(request, [
-      { ...request, plan: { ...proof, planId: 'expired' } },
+      { ...request, facts: { ...proof, factId: 'expired' } },
       proofRequest,
     ]),
   ).resolves.toMatchObject([{ ok: true }, { ok: false }, { ok: true }]);
@@ -815,7 +920,12 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
   await expect(
     service.validateInputs({ ...selected, snapshotId: other.snapshotId }),
   ).resolves.toMatchObject([{ ok: false }]);
+  const pending = service.validateInputs({
+    ...selection,
+    snapshotId: other.snapshotId,
+  });
   service.releaseSnapshot(other.snapshotId);
+  await expect(pending).resolves.toMatchObject([{ ok: false }]);
 
   writeFileSync(source, 'export const value: number = 2;\n');
   utimesSync(source, time, time);
@@ -851,7 +961,6 @@ it('pages large publications under the current lease and rejects truncated or co
     service.prepare(
       {
         canPublish: true,
-        command: { flags: {}, name: 'check' },
         config: configBuffer,
         force: false,
         profile: false,

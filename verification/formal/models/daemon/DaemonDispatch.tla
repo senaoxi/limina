@@ -1,19 +1,19 @@
 ---- MODULE DaemonDispatch ----
 EXTENDS Naturals
 CONSTANTS ReplayOnLoss, IgnoreInvalidation, IgnoreWriter,
-          KeepCancelled, IgnoreParent, ReleaseOnEvict, ReleaseAfterPrepare, PlanFault
+          KeepCancelled, IgnoreParent, ReleaseOnEvict, ReleaseAfterPrepare, FactFault
 VARIABLES phase, attempts, generation, captured, disk, baseline, retained,
-          overwritten, cancelled, staleDelta, charged, waiter, pending, cursor, approval
+          overwritten, cancelled, staleDelta, charged, waiter, pending, cursor, validation
 versions == <<generation,captured,disk,baseline>>
 verdicts == <<retained,overwritten,cancelled,staleDelta,charged>>
 command == <<phase, attempts, versions, verdicts>>
-vars == <<command,waiter,pending,cursor,approval>>
+vars == <<command,waiter,pending,cursor,validation>>
 Obligations == 2
 
 Init == /\ waiter="absent"
         /\ phase="connecting" /\ attempts=0
         /\ generation=1 /\ captured=0 /\ disk=0 /\ baseline=0
-        /\ pending=Obligations /\ cursor=0 /\ approval="reading"
+        /\ pending=Obligations /\ cursor=0 /\ validation="reading"
         /\ retained=FALSE /\ overwritten=FALSE /\ cancelled=FALSE
         /\ staleDelta=FALSE /\ charged=FALSE
 Fallback == /\ phase="connecting" /\ phase'="done" /\ attempts'=1
@@ -33,25 +33,25 @@ Cancel == /\ phase="staged" /\ ~cancelled /\ cancelled'=TRUE
           /\ UNCHANGED <<phase,attempts,versions,retained,overwritten,staleDelta,charged>>
 \* The adapter checks ordered batches. Its remaining count decreases only
 \* after the next input is delivered. A missing batch leaves work pending.
-Resolve == /\ phase="staged" /\ ~cancelled /\ approval="reading" /\ pending>0
-           /\ pending'=pending-1 /\ UNCHANGED <<command,waiter,cursor,approval>>
-\* Consume the right to complete before awaiting validation. The same plan
-\* cannot start another completion while suspended or after a receipt.
+Resolve == /\ phase="staged" /\ ~cancelled /\ validation="reading" /\ pending>0
+           /\ pending'=pending-1 /\ UNCHANGED <<command,waiter,cursor,validation>>
+\* Consume the right to complete before awaiting validation. The same fact set
+\* cannot start another completion while suspended or after validation.
 BeginValidation == /\ phase \in {"staged","responding"} /\ ~cancelled
-                   /\ pending=0 \/ PlanFault="partial"
-                   /\ (phase="staged" /\ approval="reading")
-                      \/ (PlanFault="repeat" /\ approval \in {"validating","consumed"})
-                   /\ approval'=IF approval="reading" THEN "validating" ELSE "repeated"
+                   /\ pending=0 \/ FactFault="partial"
+                   /\ (phase="staged" /\ validation="reading")
+                      \/ (FactFault="repeat" /\ validation \in {"validating","consumed"})
+                   /\ validation'=IF validation="reading" THEN "validating" ELSE "repeated"
                    /\ UNCHANGED <<command,waiter,pending,cursor>>
-EndValidation == /\ phase="staged" /\ approval="validating" /\ approval'="consumed"
+EndValidation == /\ phase="staged" /\ validation="validating" /\ validation'="consumed"
                  /\ UNCHANGED <<command,waiter,pending,cursor>>
 Eligible == /\ IgnoreInvalidation \/ generation=captured
             /\ ~cancelled \/ KeepCancelled
-Commit == /\ phase="staged" /\ approval="consumed" /\ phase'="responding" /\ attempts'=attempts+1
+Commit == /\ phase="staged" /\ validation="consumed" /\ phase'="responding" /\ attempts'=attempts+1
           /\ retained'=(Eligible /\ disk=baseline)
           /\ overwritten'=(IgnoreWriter /\ ~cancelled /\ disk#baseline)
           /\ UNCHANGED <<versions,cancelled,staleDelta,charged>>
-Remember == /\ phase="staged" /\ approval="consumed" /\ phase'="delta"
+Remember == /\ phase="staged" /\ validation="consumed" /\ phase'="delta"
             /\ retained'=(Eligible /\ disk=baseline)
             /\ UNCHANGED <<attempts,versions,overwritten,cancelled,staleDelta,charged>>
 Reopen == /\ phase="delta" /\ phase'="responding" /\ attempts'=attempts+1
@@ -90,8 +90,8 @@ Admit == /\ waiter="queued" /\ waiter'="active"
 AdvanceCursor == /\ phase="staged" /\ phase' \in {"responding","delta"}
                  /\ ~cancelled /\ pending=0
 Step == (CommandStep /\ UNCHANGED waiter) \/ Enqueue \/ Withdraw \/ Admit
-Next == \/ /\ Step /\ UNCHANGED <<pending,approval>>
-           /\ cursor'=IF AdvanceCursor THEN IF PlanFault="clear-new" THEN generation ELSE captured
+Next == \/ /\ Step /\ UNCHANGED <<pending,validation>>
+           /\ cursor'=IF AdvanceCursor THEN IF FactFault="clear-new" THEN generation ELSE captured
                        ELSE cursor
         \/ Resolve
         \/ BeginValidation \/ EndValidation
@@ -100,14 +100,14 @@ TypeOK == /\ phase \in {"connecting","sent","running","staged","delta",
                         "responding","reading","evicted","done"}
           /\ attempts \in 0..2 /\ generation \in 1..2 /\ captured \in 0..1
           /\ pending \in 0..Obligations /\ cursor \in 0..2
-          /\ approval \in {"reading","validating","consumed","repeated"}
+          /\ validation \in {"reading","validating","consumed","repeated"}
           /\ disk \in 0..1 /\ baseline \in 0..1 /\ retained \in BOOLEAN
           /\ overwritten \in BOOLEAN /\ staleDelta \in BOOLEAN
           /\ cancelled \in BOOLEAN /\ charged \in BOOLEAN
           /\ waiter \in {"absent","queued","cancelled","active"}
 ExclusiveCommand == waiter="active" => phase="done"
-CompletePlan == approval \in {"validating","consumed"} => pending=0
-SingleCompletion == approval#"repeated"
+CompleteFacts == validation \in {"validating","consumed"} => pending=0
+SingleCompletion == validation#"repeated"
 PreserveLaterEdits == cursor<=captured
 NoReplay == attempts<=1
 CurrentGeneration == retained => captured=generation

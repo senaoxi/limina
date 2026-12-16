@@ -1,27 +1,49 @@
 import { workflowMode } from '#utils/workflow-mode';
 import { assessCompilationPrerequisites } from '../../core/build-graph/analysis-admission';
-import { inheritExecutionCompleteness } from '../../core/build-graph/candidate-completeness-seal';
+import {
+  type ExecutionCompilationObservations,
+  type ExecutionEvidence,
+  inheritExecutionCompleteness,
+  isExecutionComplete,
+} from '../../core/build-graph/candidate-completeness-seal';
 import { bindExecutionCompilationProjection } from '../../core/build-graph/compilation-prerequisite';
 import { assessDeclarationContexts } from '../../core/build-graph/declaration-context-admission';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
 import type { TypecheckTarget } from '../target-types';
 import { declarationExecutionGaps } from './declaration-contexts';
 import type { ExecutionReferenceClosure } from './reference-closure';
-import type { ExecutionAdmissionDiagnostic } from './types';
 
-/**
-Reassess the selected invocation against live-qualified facts and actual reference identities.
-*/
-export function executionCompilationDiagnostics(
+export async function executionCompilationEvidence(
   graph: PreparedTsconfigGraph,
   closure: ExecutionReferenceClosure,
-  target?: TypecheckTarget,
-):
-  | {
-      decision: 'denied' | 'unavailable';
-      diagnostics: ExecutionAdmissionDiagnostic[];
-    }
-  | undefined {
+  target: TypecheckTarget,
+): Promise<ExecutionEvidence> {
+  let evidence: ExecutionEvidence | undefined;
+  const isVerified = await isExecutionComplete(
+    graph,
+    closure,
+    target,
+    (remote) => {
+      // The local proof is bound to this closure and consumed before we yield.
+      evidence = remote ?? {
+        verified: true,
+        observations: executionCompilationObservations(graph, closure, target),
+      };
+    },
+  );
+  if (evidence?.verified === isVerified) return evidence;
+  // A failed page check can still expose conflicts, but cannot prove completeness.
+  return {
+    verified: false,
+    observations: executionCompilationObservations(graph, closure, target),
+  };
+}
+
+export function executionCompilationObservations(
+  graph: PreparedTsconfigGraph,
+  closure: ExecutionReferenceClosure,
+  target: TypecheckTarget,
+): ExecutionCompilationObservations {
   const analysis = requireAnalysis(graph);
   const candidate = {
     configPaths: analysis.candidate!.configPaths,
@@ -57,12 +79,14 @@ export function executionCompilationDiagnostics(
     candidate,
     closure.configs,
   );
-  result.denied.push(...declarations.denied);
-  result.unknown.push(
-    ...declarations.unknown,
-    ...declarationExecutionGaps(graph, closure, target),
-  );
-  return compilationRefusal(result);
+  return {
+    conflicts: [...result.denied, ...declarations.denied],
+    missing: [
+      ...result.unknown,
+      ...declarations.unknown,
+      ...declarationExecutionGaps(graph, closure, target),
+    ],
+  };
 }
 
 function requireAnalysis(graph: PreparedTsconfigGraph) {
@@ -70,20 +94,6 @@ function requireAnalysis(graph: PreparedTsconfigGraph) {
   if (analysis?.candidate === undefined)
     throw new Error('Execution compilation evidence is unavailable.');
   return analysis;
-}
-function compilationRefusal(
-  result: ReturnType<typeof assessCompilationPrerequisites>,
-): ReturnType<typeof executionCompilationDiagnostics> {
-  const reasons = [...result.denied, ...result.unknown];
-  return reasons.length === 0
-    ? undefined
-    : {
-        decision: result.denied.length > 0 ? 'denied' : 'unavailable',
-        diagnostics: reasons.map((message) => ({
-          code: 'LIMINA_EXECUTION_COMPILATION_UNAVAILABLE',
-          message,
-        })),
-      };
 }
 
 function isCurrentReference(

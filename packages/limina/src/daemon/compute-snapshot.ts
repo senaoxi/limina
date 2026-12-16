@@ -22,21 +22,19 @@ import type {
   VueSemanticToolchainPaths,
 } from '../checker/vue-semantic-types';
 import {
-  graphExecutionInputScope,
+  graphSourceExecutionPaths,
   type RemoteGraphExecutionInputData,
 } from '../core/analysis-cache/execution-inputs';
 import { peekFrameworkExecutionInputs } from '../core/analysis-cache/framework-execution-inputs';
 import { generatedExecutionInputs } from '../core/analysis-cache/generated-execution-inputs';
 import { peekVueExecutionInputs } from '../core/analysis-cache/vue-execution-inputs';
-import type { RemoteExecutionRefusal } from '../core/build-graph/candidate-completeness-seal';
+import type { ExecutionEvidence } from '../core/build-graph/candidate-completeness-seal';
 import type { FrameworkInferenceAmbiguity } from '../core/build-graph/core-collection-run';
 import {
   peekGovernedSourceConfig,
   registerGovernedSourceConfig,
 } from '../core/build-graph/governed-sources';
 import { peekGeneratedVueExecutionInputs } from '../core/build-graph/vue-execution-receipt';
-import type { SourceProjectEntry } from '../core/facts/source-entries';
-import type { ProjectInfo } from '../core/import-graph/project-types';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { ProjectDependencyCollection } from '../core/project-dependencies/contracts';
 import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
@@ -44,7 +42,7 @@ import type { DependencyGraphDocument } from '../dependency-graph/runner';
 import {
   createLiminaArtifactNamespace,
   type LiminaArtifactNamespace,
-  resolveArtifactNamespacePath,
+  resolveArtifactNamespaceRelativePath,
 } from '../domain/artifacts/namespace';
 import {
   type ArtifactChange,
@@ -52,10 +50,9 @@ import {
   createRevisionedArtifactPlan,
 } from '../domain/artifacts/plan';
 import type { MaterializationRevision } from '../domain/shared/identifiers';
-import type { PlanBinding } from '../governance/plan';
 import type { SourceImportInput } from '../governance/source-imports';
 import type { DetachedCachePublicationPayload } from '../preflight/analysis-cache-store';
-import type { SourcePlanEvidence } from '../source-check/plan';
+import type { FactBinding } from './fact-manifest';
 
 export interface SerializedArtifactPlan {
   readonly baseOwnedPaths: readonly string[];
@@ -135,11 +132,6 @@ export interface SerializedSourceProjectFacts {
 }
 
 export interface GovernanceFactsResponse {
-  readonly graphAllMatched?: boolean;
-  readonly graphCycleDigest?: string;
-  readonly sourceAllMatched?: boolean;
-  readonly sourceEntries?: readonly SourceProjectEntry[];
-  readonly sourceEvidence?: SourcePlanEvidence;
   readonly graphFacts: readonly (
     | SerializedGraphProjectFacts
     | MatchingProjectFacts
@@ -209,11 +201,9 @@ export function captureExecutionInput({
   };
 }
 
-export interface VerifyExecutionResponse {
+export type VerifyExecutionResponse = ExecutionEvidence & {
   readonly closureId?: string;
-  readonly refusal?: RemoteExecutionRefusal;
-  readonly verified: boolean;
-}
+};
 
 export type ValidateInputsRequest = {
   readonly snapshotId: string;
@@ -221,7 +211,7 @@ export type ValidateInputsRequest = {
 } & (
   | { readonly mode: 'graph' }
   | { readonly mode: 'discard' }
-  | { readonly mode: 'governance'; readonly plan: PlanBinding }
+  | { readonly mode: 'governance'; readonly facts: FactBinding }
   | { readonly mode: 'selected'; readonly scopeId: string }
   | {
       readonly mode: 'scope';
@@ -290,7 +280,7 @@ export function rehydrateArtifactPlan(
   serialized: SerializedArtifactPlan,
 ): ArtifactPlan {
   const resolveRelative = (relativePath: string) =>
-    resolveArtifactNamespacePath(namespace, ...relativePath.split('/'));
+    resolveArtifactNamespaceRelativePath(namespace, relativePath, 'strict');
   const plan = createRevisionedArtifactPlan(namespace, serialized.changes, {
     baseOwnedPaths: serialized.baseOwnedPaths.map(resolveRelative),
     baseRevision: serialized.baseRevision,
@@ -375,31 +365,10 @@ function sanitizeGovernedSourceUnit(
   };
 }
 
-function sanitizeProjectInfo(project: ProjectInfo): ProjectInfo {
-  const base = omitFields(project, [
-    'astroSemanticProject',
-    'svelteSemanticProject',
-    'vueSemanticIdentity',
-  ]) as ProjectInfo;
-  return {
-    ...base,
-    options: sanitizeCompilerOptions(project.options),
-  };
-}
-
-export function sanitizeSourceProjectEntry(
-  entry: SourceProjectEntry,
-): SourceProjectEntry {
-  return {
-    ...entry,
-    project: sanitizeProjectInfo(entry.project),
-  };
-}
-
 function collectExecutionInputData(
   graph: PreparedTsconfigGraph,
 ): RemoteGraphExecutionInputData {
-  const bySourceConfig = new Map<string, readonly string[]>();
+  const sourceConfigs = new Set<string>();
   const byGeneratedConfig = new Map<
     string,
     {
@@ -431,14 +400,7 @@ function collectExecutionInputData(
 
   for (const [checkerName, units] of graph.governedSources) {
     for (const [configPath, unit] of units) {
-      if (!bySourceConfig.has(configPath)) {
-        const scope = graphExecutionInputScope(
-          graph,
-          new Set([configPath]),
-          new Set(),
-        );
-        bySourceConfig.set(configPath, [...scope.paths]);
-      }
+      sourceConfigs.add(configPath);
       const sourceConfig = peekGovernedSourceConfig(unit);
       if (sourceConfig !== undefined) {
         governedSourceConfigs.set(`${checkerName}\0${configPath}`, {
@@ -485,7 +447,7 @@ function collectExecutionInputData(
 
   return {
     byGeneratedConfig,
-    bySourceConfig,
+    bySourceConfig: graphSourceExecutionPaths(graph, sourceConfigs),
     frameworkBySourceConfig,
     governedSourceConfigs,
     svelteConfigClosures,

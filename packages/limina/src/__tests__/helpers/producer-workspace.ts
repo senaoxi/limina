@@ -1,10 +1,30 @@
+import { execFileSync } from 'node:child_process';
 import { mkdir, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../../config/loader';
 import { createSemanticRepairFixture } from './semantic-repair';
 
 const require = createRequire(import.meta.url);
+
+export function observeConfig(configPath: string) {
+  // Observe the real config in the CLI loader environment. Vitest installs
+  // a custom loader, which correctly disqualifies its own configuration.
+  const loader = new URL('../../config/loader.ts', import.meta.url).href;
+  const transfer = new URL('../../config/transfer.ts', import.meta.url).href;
+  return execFileSync(process.execPath, [
+    '--import',
+    pathToFileURL(require.resolve('tsx')).href,
+    '--input-type=module',
+    '--eval',
+    [
+      `import { loadConfig } from ${JSON.stringify(loader)};`,
+      `import { transferConfig } from ${JSON.stringify(transfer)};`,
+      `process.stdout.write(transferConfig(await loadConfig({ configPath: ${JSON.stringify(configPath)} })));`,
+    ].join('\n'),
+  ]);
+}
 
 export async function linkPackages(
   root: string,

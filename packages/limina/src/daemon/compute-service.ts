@@ -11,6 +11,7 @@ import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
   AnalysisObserver,
+  currentProfile,
   runWithProfile,
 } from '../application/analysis/observability';
 import { effectiveConfigVersion } from '../config/analysis-version';
@@ -23,7 +24,6 @@ import {
   assertObservedGraphInputsStable,
   assertRemainingGraphInputsStable,
 } from '../core/analysis-cache/execution-inputs';
-import { isExecutionComplete } from '../core/build-graph/candidate-completeness-seal';
 import {
   captureProducerBuildInputs,
   issueProducerBuildReceipt,
@@ -32,14 +32,9 @@ import {
 } from '../core/build-graph/producer-receipt';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import { collectDependencyGraph } from '../dependency-graph/runner';
-import type {
-  GovernanceExecutionPlan,
-  PlanBinding,
-  PlanRequest,
-} from '../governance/plan';
 import { LiminaPreflightManager } from '../preflight';
 import type { StagedDetachedPublication } from '../preflight/analysis-cache-store';
-import { executionCompilationDiagnostics } from '../typecheck/admission/compilation';
+import { executionCompilationEvidence } from '../typecheck/admission/compilation';
 import type { ExecutionReferenceClosure } from '../typecheck/admission/reference-closure';
 import type { TypecheckTarget } from '../typecheck/target-types';
 import {
@@ -61,10 +56,7 @@ import {
   type VerifyExecutionResponse,
 } from './compute-snapshot';
 import { endpoint } from './endpoint';
-import {
-  GovernancePlanner,
-  type LiveGovernancePlan,
-} from './governance-planner';
+import type { FactBinding, FactManifest, FactRequest } from './fact-manifest';
 import { IdlePrewarm, type PrewarmBinding } from './prewarm';
 import type { PrepareRequest } from './protocol';
 import {
@@ -74,6 +66,7 @@ import {
 } from './publication-blocks';
 import { SelectedExecutionInputs } from './selected-execution-inputs';
 import type { WorkspaceSession } from './session';
+import { type LiveFactSet, SnapshotFacts } from './snapshot-facts';
 
 export interface ComputedSnapshot {
   readonly proofInputs?: EpochInputs;
@@ -100,7 +93,7 @@ export interface ComputedSnapshot {
 interface LiveSnapshotHandle {
   readonly closures: Map<string, RegisteredExecutionInput>;
   readonly scopes: Map<string, SelectedExecutionInputs>;
-  readonly plans: Map<string, LiveGovernancePlan>;
+  readonly factSets: Map<string, LiveFactSet>;
   aborted: boolean;
   readonly generation: number;
   readonly snapshot: ComputedSnapshot;
@@ -123,8 +116,24 @@ function readPhysicalRevision(
   }
 }
 
+// The nested graph observer has a different clock. Keep consecutive phase
+// boundaries on the outer request's clock, including staging after graph work.
+function consumerPhaseTimer(profile: AnalysisObserver) {
+  let start = profile.now();
+  return (phase: string) => {
+    const end = profile.now();
+    profile.metric(
+      `daemon.consumer.${phase}`,
+      ['invocation'],
+      'us',
+      end - start,
+    );
+    start = end;
+  };
+}
+
 export class DaemonComputeService {
-  readonly #planner: GovernancePlanner;
+  readonly #facts: SnapshotFacts;
   readonly #root: string;
   readonly #session: WorkspaceSession;
   readonly #liveHandles = new Map<string, LiveSnapshotHandle>();
@@ -137,7 +146,7 @@ export class DaemonComputeService {
   }) {
     this.#root = options.root;
     this.#session = options.session;
-    this.#planner = new GovernancePlanner(options.session);
+    this.#facts = new SnapshotFacts(options.session);
     this.#prewarm = new IdlePrewarm({
       ...options,
       run: (binding, signal) => this.#runBackgroundPrewarm(binding, signal),
@@ -150,7 +159,6 @@ export class DaemonComputeService {
   ): Promise<void> {
     const snapshot = await this.#computePreparedSnapshot({
       capabilities: binding.capabilities,
-      command: binding.command,
       config: receiveConfig(binding.configBuffer),
       force: false,
       prewarm: true,
@@ -167,8 +175,7 @@ export class DaemonComputeService {
         withCheckFileDigests(() =>
           withRawSourceConfigCache(() =>
             this.#session.cache.run(
-              () =>
-                this.#planner.prewarm(snapshot, binding.capabilities, signal),
+              () => this.#facts.prewarm(snapshot, binding.capabilities, signal),
               'prewarm',
             ),
           ),
@@ -185,21 +192,18 @@ export class DaemonComputeService {
     capabilities: readonly GovernanceCapabilityId[];
     config: ResolvedLiminaConfig;
     force: boolean;
-    command: PrepareRequest['command'];
     consumer?: {
       readonly preflight: LiminaPreflightManager;
       readonly receipt: ProducerBuildReceipt;
+      readonly finishPhase?: (phase: string) => void;
     };
     profile: boolean;
     purpose: 'auto' | 'complete' | 'producer-build';
     signal: AbortSignal;
   }): Promise<ComputedSnapshot> {
-    const { command, config, force, signal } = options;
-    const subscriptionPlan = planCapabilitySubscriptions(
-      options.capabilities.length > 0
-        ? [...options.capabilities]
-        : ['graph:check', 'source:check', 'proof:check'],
-    );
+    const { config, force, signal } = options;
+    const finishPhase = options.consumer?.finishPhase;
+    const subscriptionPlan = planCapabilitySubscriptions(options.capabilities);
     const observer = options.profile
       ? new AnalysisObserver('daemon.prepare', performance.now())
       : undefined;
@@ -233,6 +237,7 @@ export class DaemonComputeService {
                 if (options.consumer !== undefined) {
                   await preflight.prepareConsumerFromMirrors(
                     options.consumer.receipt,
+                    finishPhase,
                   );
                 }
                 if (options.prewarm)
@@ -248,8 +253,10 @@ export class DaemonComputeService {
                   ),
                   ...workspaceContext.sourceConfigPaths,
                 ]);
+                finishPhase?.('workspace');
                 const hasSvelteCheckProjects =
                   await preflight.hasSvelteCheckProjects();
+                finishPhase?.('ownership');
                 const resolvedPurpose: PreparedTsconfigGraph['purpose'] =
                   options.purpose === 'auto'
                     ? hasSvelteCheckProjects
@@ -257,12 +264,14 @@ export class DaemonComputeService {
                       : 'complete'
                     : options.purpose;
                 await preflight.ensureCoreAnalysisPrepared();
+                finishPhase?.('core-analysis');
                 if (options.prewarm) await setImmediate(undefined, { signal });
                 signal.throwIfAborted();
                 const graph: PreparedTsconfigGraph =
                   resolvedPurpose === 'producer-build'
                     ? await preflight.ensureProducerBuildPlan()
                     : await preflight.ensureGeneratedGraph();
+                finishPhase?.('graph');
                 signal.throwIfAborted();
 
                 // Observe owned source files so edits immediately invalidate and trigger prewarm.
@@ -275,7 +284,7 @@ export class DaemonComputeService {
                     }
                   }
                 }
-                this.#session.observePaths(observedSourceFiles);
+                this.#session.observeSources(this.#root, observedSourceFiles);
 
                 const [
                   workspacePackages,
@@ -286,6 +295,7 @@ export class DaemonComputeService {
                   preflight.ensurePackageOwners(),
                   preflight.ensureWorkspaceDependencyDeclarations(),
                 ]);
+                finishPhase?.('workspace-facts');
 
                 let graphRoute: PrepareResponse['graphRoute'];
                 let graphRoutes: PrepareResponse['graphRoutes'];
@@ -300,7 +310,7 @@ export class DaemonComputeService {
                 ) {
                   graphRoute =
                     await preflight.ensureSourceGraphProjectExtensions();
-                  if (command.name === 'check' || command.name === 'proof') {
+                  if (subscriptionPlan.capabilities.includes('proof:check')) {
                     proofInputs = new EpochInputs(
                       preflight.getAnalysisCache()?.cache.inputs,
                     );
@@ -318,6 +328,7 @@ export class DaemonComputeService {
                         Number(left > right) - Number(left < right),
                     );
                   }
+                  finishPhase?.('routes');
                 }
 
                 const storePath = preflight.getAnalysisCache()?.storePath;
@@ -325,6 +336,7 @@ export class DaemonComputeService {
                   observer === undefined
                     ? undefined
                     : captureDaemonProfileTelemetry(observer);
+                finishPhase?.('telemetry');
 
                 const snapshot = {
                   capabilities: subscriptionPlan.capabilities,
@@ -363,6 +375,7 @@ export class DaemonComputeService {
   #registerSnapshot(
     computed: ComputedSnapshot,
     request: PrepareRequest,
+    finishPhase?: (phase: string) => void,
   ): PrepareResponse {
     const { config } = computed;
     const snapshotId = randomUUID();
@@ -376,6 +389,14 @@ export class DaemonComputeService {
         stagedPublication = this.#session.cache.run(() =>
           computed.preflight.stageDetachedAnalysisCache(),
         );
+        finishPhase?.('stage-publication');
+        if (finishPhase && stagedPublication)
+          currentProfile()?.metric(
+            `daemon.consumer.publication.${stagedPublication.payload.kind}`,
+            ['invocation'],
+            'calls',
+            1,
+          );
       }
       const response: PrepareResponse = {
         cachePublication: publicationForTransfer(stagedPublication?.payload),
@@ -402,7 +423,7 @@ export class DaemonComputeService {
       this.#liveHandles.set(snapshotId, {
         aborted: false,
         closures: new Map(),
-        plans: new Map(),
+        factSets: new Map(),
         scopes: new Map(),
         generation: computed.generation,
         producer:
@@ -419,6 +440,7 @@ export class DaemonComputeService {
         snapshot: computed,
         stagedPublication,
       });
+      finishPhase?.('snapshot');
       return response;
     } catch (error) {
       stagedPublication?.staged?.close();
@@ -427,17 +449,17 @@ export class DaemonComputeService {
     }
   }
 
-  #livePlan(request: PlanBinding): LiveGovernancePlan {
+  #liveFacts(request: FactBinding): LiveFactSet {
     const handle = this.#liveHandles.get(request.snapshotId);
-    const live = handle?.plans.get(request.domain);
+    const live = handle?.factSets.get(request.domain);
     if (
       !handle ||
       !live ||
       handle.aborted ||
       handle.generation !== request.generation ||
-      live.plan.planId !== request.planId
+      live.manifest.factId !== request.factId
     )
-      throw new Error('Governance plan is no longer active.');
+      throw new Error('Fact set is no longer active.');
     return live;
   }
 
@@ -455,9 +477,9 @@ export class DaemonComputeService {
     const graph = handle.snapshot.graph;
     try {
       if (request.mode === 'governance') {
-        if (!request.plan || request.plan.snapshotId !== request.snapshotId)
+        if (!request.facts || request.facts.snapshotId !== request.snapshotId)
           throw new Error('Missing governance input binding.');
-        const live = this.#livePlan(request.plan);
+        const live = this.#liveFacts(request.facts);
         const except = request.except && new Set(request.except);
         await live.validate(except, replay);
         if (except?.size)
@@ -468,7 +490,7 @@ export class DaemonComputeService {
       if (request.mode === 'graph' || request.mode === 'discard') {
         const except =
           request.mode === 'discard' ? new Set(request.except) : undefined;
-        for (const live of handle.plans.values())
+        for (const live of handle.factSets.values())
           await live.validate(except, replay);
       }
       if (request.mode === 'discard') {
@@ -530,7 +552,7 @@ export class DaemonComputeService {
   } {
     return {
       activeHandles: this.#liveHandles.size,
-      governance: this.#planner.status(),
+      governance: this.#facts.status(),
       prewarm: this.#prewarm.status(),
     };
   }
@@ -539,6 +561,13 @@ export class DaemonComputeService {
     request: PrepareRequest,
     signal: AbortSignal,
   ): Promise<PrepareResponse> {
+    const capabilities = request.subscriptionCapabilities;
+    if (
+      capabilities.length === 0 ||
+      (request.needGraphExport !== undefined &&
+        !capabilities.includes('dependency-graph'))
+    )
+      throw new Error('Missing analysis subscription.');
     const version = await this.#prewarm.begin();
     signal.throwIfAborted();
     const configBuffer = Buffer.from(request.config);
@@ -605,17 +634,11 @@ export class DaemonComputeService {
       };
     }
 
-    const capabilities =
-      request.subscriptionCapabilities.length > 0
-        ? request.subscriptionCapabilities
-        : (['graph:check', 'source:check', 'proof:check'] as const);
-
     const computed = await this.#computePreparedSnapshot({
       capabilities,
       config,
       detached: request.canPublish,
       force: request.force,
-      command: request.command,
       profile: request.profile,
       purpose: request.purpose,
       signal,
@@ -643,39 +666,45 @@ export class DaemonComputeService {
     // preflight, but its providers and execution seals belong to the consumer.
     this.#liveHandles.delete(request.snapshotId);
     const { baseline, request: original } = handle.producer;
+    const profile = original.profile ? currentProfile() : undefined;
+    const finishPhase =
+      profile === undefined ? undefined : consumerPhaseTimer(profile);
     try {
       preflight.assertExecutionConfigurationStable();
+      finishPhase?.('verify-config');
       const receipt = await issueProducerBuildReceipt(
         graph,
         baseline,
         config.rootDir,
       );
+      finishPhase?.('rebuild-receipt');
       signal.throwIfAborted();
       preflight.assertExecutionConfigurationStable();
-      if (receipt.identity !== request.receiptIdentity)
+      const isMatches = receipt.identity === request.receiptIdentity;
+      finishPhase?.('compare-receipt');
+      if (!isMatches)
         throw new Error('Producer receipt does not match daemon observations.');
       const computed = await this.#computePreparedSnapshot({
-        command: original.command,
         capabilities: original.subscriptionCapabilities,
         config,
-        consumer: { preflight, receipt },
+        consumer: { preflight, receipt, finishPhase },
         force: original.force,
         profile: original.profile,
         purpose: 'complete',
         signal,
       });
       signal.throwIfAborted();
-      return this.#registerSnapshot(computed, original);
+      return this.#registerSnapshot(computed, original, finishPhase);
     } catch (error) {
       preflight.dispose();
       throw error;
     }
   }
 
-  async planGovernance(
-    request: PlanRequest,
+  async openFacts(
+    request: FactRequest,
     signal: AbortSignal,
-  ): Promise<GovernanceExecutionPlan> {
+  ): Promise<FactManifest> {
     const handle = this.#liveHandles.get(request.snapshotId);
     if (
       !handle ||
@@ -684,57 +713,58 @@ export class DaemonComputeService {
       handle.snapshot.graph.purpose !== 'complete' ||
       effectiveConfigVersion(handle.snapshot.config) !== request.configVersion
     ) {
-      throw new Error('Invalid governance snapshot.');
+      throw new Error('Invalid fact snapshot.');
     }
     const live = await withRequestSignal(signal, () =>
       withCheckFileDigests(() =>
         withRawSourceConfigCache(() =>
           this.#session.cache.run(
-            () => this.#planner.prepare(handle.snapshot, request, signal),
+            () => this.#facts.prepare(handle.snapshot, request, signal),
             request.domain,
           ),
         ),
       ),
     );
     signal.throwIfAborted();
-    handle.plans.set(request.domain, live);
-    return live.plan;
+    if (this.#liveHandles.get(request.snapshotId) !== handle || handle.aborted)
+      throw new Error('Fact snapshot expired during collection.');
+    handle.factSets.set(request.domain, live);
+    return live.manifest;
   }
 
-  readPlanInputs(
-    request: PlanBinding & { offset: number },
+  readFactPage(
+    request: FactBinding & { offset: number },
   ): GovernanceFactsResponse {
-    return this.#livePlan(request).read(request.offset);
+    return this.#liveFacts(request).read(request.offset);
   }
 
-  async completeGovernance(
-    request: PlanBinding,
+  async validateFacts(
+    request: FactBinding,
     signal: AbortSignal,
   ): Promise<void> {
-    const live = this.#livePlan(request);
+    const live = this.#liveFacts(request);
     signal.throwIfAborted();
     await live.complete();
     signal.throwIfAborted();
-  }
-
-  commitGovernance(request: PlanBinding & { revision: string }): boolean {
-    const live = this.#livePlan(request);
-    return (
-      request.generation === this.#session.cache.generation &&
-      this.#session.cache.run(
-        () => live.commit(request.revision),
-        `verdict:${request.domain}`,
-      )
-    );
+    if (this.#liveFacts(request) !== live)
+      throw new Error('Fact snapshot expired during validation.');
   }
 
   async verifyExecution(
     request: VerifyExecutionRequest,
   ): Promise<VerifyExecutionResponse> {
-    const handle = this.#liveHandles.get(request.snapshotId);
-    if (handle === undefined || handle.aborted) {
+    const profile = currentProfile();
+    const invalid = (): VerifyExecutionResponse => {
+      profile?.metric(
+        'daemon.execution.verify.invalid',
+        ['invocation'],
+        'calls',
+        1,
+      );
       return { verified: false };
-    }
+    };
+    const handle = this.#liveHandles.get(request.snapshotId);
+    if (handle === undefined || handle.aborted) return invalid();
     const { configPath } = request.invocation;
     let input: VerifyExecutionInput;
     if ('closureId' in request) {
@@ -745,10 +775,10 @@ export class DaemonComputeService {
         registered.closureId !== request.closureId ||
         !isDeepStrictEqual(registered.request.invocation, request.invocation)
       )
-        return { verified: false };
+        return invalid();
       input = registered.request;
     } else {
-      if (!request.closure) return { verified: false };
+      if (!request.closure) return invalid();
       input = captureExecutionInput(request);
     }
     const graph = handle.snapshot.graph;
@@ -761,39 +791,32 @@ export class DaemonComputeService {
       references: input.closure
         .references as ExecutionReferenceClosure['references'],
     };
-    const target = request.invocation as unknown as TypecheckTarget;
-    let refusal: VerifyExecutionResponse['refusal'];
-    const isVerified = await isExecutionComplete(
-      graph,
-      closure,
-      request.invocation,
-      () => {
-        const result = executionCompilationDiagnostics(graph, closure, target);
-        if (result !== undefined) {
-          refusal = {
-            decision: result.decision,
-            diagnostics: result.diagnostics,
-          };
-        }
-      },
-    );
-    if (!isVerified && refusal === undefined) {
-      const result = executionCompilationDiagnostics(graph, closure, target);
-      if (result !== undefined) {
-        refusal = {
-          decision: result.decision,
-          diagnostics: result.diagnostics,
-        };
-      }
+    const target = input.invocation as unknown as TypecheckTarget;
+    const evidence = await executionCompilationEvidence(graph, closure, target);
+    if (handle.aborted || this.#liveHandles.get(request.snapshotId) !== handle)
+      return invalid();
+    if (profile && evidence.observations) {
+      if (!evidence.verified)
+        profile.metric(
+          'daemon.execution.verify.incomplete',
+          ['invocation'],
+          'calls',
+          1,
+        );
+      for (const kind of ['conflicts', 'missing'] as const)
+        profile.metric(
+          `daemon.execution.verify.${kind}`,
+          ['invocation'],
+          'items',
+          evidence.observations[kind].length,
+        );
     }
-    if (this.#liveHandles.get(request.snapshotId) !== handle)
-      return { verified: false };
-    if (isVerified && !refusal && !handle.closures.has(configPath)) {
+    if (evidence.verified && !handle.closures.has(configPath)) {
       const closureId = randomUUID();
       handle.closures.set(configPath, { closureId, request: input });
-      return { closureId, verified: true };
+      return { ...evidence, closureId };
     }
-    return { refusal, verified: isVerified };
+    return evidence;
   }
 
   async validateInputs(
@@ -812,10 +835,33 @@ export class DaemonComputeService {
           'Only strict reads of the same kind and snapshot can share validation.',
         );
     }
-    const replay = new EpochInputReplay();
-    const responses = [await this.#validateInputs(request, replay)];
-    for (const peer of peers)
-      responses.push(await this.#validateInputs(peer, replay));
+    // Close the batch before the first read. A later arrival needs a new replay.
+    const batch = [request, ...peers];
+    const handle = this.#liveHandles.get(request.snapshotId);
+    const profile =
+      request.mode === 'scope' || request.mode === 'selected'
+        ? currentProfile()
+        : undefined;
+    const replay = new EpochInputReplay({
+      profileReads: profile !== undefined,
+    });
+    const responses: ValidateInputsResponse[] = [];
+    for (const entry of batch)
+      responses.push(await this.#validateInputs(entry, replay));
+    if (profile && replay.readProfile) {
+      for (const kind of ['unique', 'duplicate', 'reused'] as const)
+        profile.metric(
+          `daemon.execution.replay.${kind}`,
+          ['invocation'],
+          'items',
+          replay.readProfile[kind],
+        );
+    }
+    if (handle?.aborted || this.#liveHandles.get(request.snapshotId) !== handle)
+      return batch.map(() => ({
+        ok: false,
+        errorMessage: 'Daemon snapshot is no longer active.',
+      }));
     return responses;
   }
 

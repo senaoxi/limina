@@ -38,11 +38,12 @@ interface SourceFactInputs {
 }
 
 export function prepareSourceProjectEntries(
-  options: SourceFactInputs,
+  options: SourceFactInputs & { hydrated?: boolean },
 ): Promise<SourceProjectEntry[]> {
   const { providers, graphRoute, workspaceLookup } = options;
   providers.facts.requireProduct('resource');
   return createSourceProjectEntries({
+    hydrated: options.hydrated,
     generatedGraph: options.generatedGraph,
     providers,
     workspaceLookup,

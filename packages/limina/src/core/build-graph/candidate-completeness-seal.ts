@@ -58,16 +58,18 @@ type PageInventory = Omit<
   'activity' | 'requestOwners'
 >;
 
-export interface RemoteExecutionRefusalDiagnostic {
-  readonly code: string;
-  readonly finding?: unknown;
-  readonly message: string;
+export interface ExecutionCompilationObservations {
+  readonly conflicts: readonly string[];
+  readonly missing: readonly string[];
 }
 
-export interface RemoteExecutionRefusal {
-  readonly decision: 'denied' | 'unavailable';
-  readonly diagnostics: readonly RemoteExecutionRefusalDiagnostic[];
-}
+// A verified closure can still contain conflicts or lack prerequisites.
+export type ExecutionEvidence =
+  | {
+      readonly verified: boolean;
+      readonly observations: ExecutionCompilationObservations;
+    }
+  | { readonly verified: false; readonly observations?: undefined };
 
 export interface RemoteExecutionCompletenessVerifier {
   readonly desiredRevision: string;
@@ -85,10 +87,7 @@ export interface RemoteExecutionCompletenessVerifier {
       readonly configPath: string;
       readonly sourceConfigPath?: string;
     },
-  ): Promise<{
-    readonly refusal?: RemoteExecutionRefusal;
-    readonly verified: boolean;
-  }>;
+  ): Promise<ExecutionEvidence>;
 }
 
 const candidates = new WeakMap<CandidateBuildPlan, CandidateCompletenessSeal>();
@@ -99,10 +98,6 @@ const remoteVerifiers = new WeakMap<
   RemoteExecutionCompletenessVerifier
 >();
 const remotePlanRevisions = new WeakMap<ArtifactPlan, string>();
-const remoteRefusals = new WeakMap<
-  ExecutionClosure,
-  { readonly refusal?: RemoteExecutionRefusal }
->();
 
 export function registerRemoteCompletenessVerifier(
   graph: PreparedTsconfigGraph,
@@ -116,13 +111,6 @@ export function registerRemoteCompletenessVerifier(
   }
 }
 
-export function consumeRemoteExecutionRefusal(
-  closure: ExecutionClosure,
-): { readonly refusal?: RemoteExecutionRefusal } | undefined {
-  const entry = remoteRefusals.get(closure);
-  remoteRefusals.delete(closure);
-  return entry;
-}
 const preparations = new WeakMap<
   GeneratedGraphPreparationState,
   CandidateBuildPlan
@@ -455,10 +443,9 @@ export async function isExecutionComplete(
   graph: PreparedTsconfigGraph,
   closure: ExecutionClosure,
   invocation: Invocation,
-  onVerified?: () => undefined,
+  onEvidence?: (remote?: ExecutionEvidence) => undefined,
 ): Promise<boolean> {
   executionProofs.delete(closure);
-  remoteRefusals.delete(closure);
   const remote = remoteVerifiers.get(graph);
   if (remote !== undefined) {
     const reply = await remote.verifyExecution(
@@ -471,8 +458,19 @@ export async function isExecutionComplete(
       },
       invocation,
     );
-    remoteRefusals.set(closure, { refusal: reply.refusal });
-    if (reply.verified) onVerified?.();
+    const observations = reply.observations;
+    if (
+      typeof reply.verified !== 'boolean' ||
+      (observations === undefined
+        ? reply.verified
+        : [observations.conflicts, observations.missing].some(
+            (rows) =>
+              !Array.isArray(rows) ||
+              rows.some((row) => typeof row !== 'string'),
+          ))
+    )
+      throw new Error('Invalid execution evidence.');
+    onEvidence?.(reply);
     return reply.verified;
   }
   const analysis = graphs.get(graph);
@@ -531,7 +529,7 @@ export async function isExecutionComplete(
           }),
         );
       }
-      onVerified?.();
+      onEvidence?.();
       return true;
     });
   } catch {

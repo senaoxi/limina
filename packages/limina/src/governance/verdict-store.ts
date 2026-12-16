@@ -17,7 +17,6 @@ export interface VerdictPublication {
   readonly assertCurrent?: () => void;
   readonly canPublish?: () => boolean;
   readonly beforePublish?: () => Promise<void>;
-  readonly onPublished?: (revision: string) => Promise<void>;
 }
 
 function revision(bytes: Buffer): string {
@@ -88,8 +87,7 @@ export async function publishVerdict(
     } catch {
       return undefined;
     }
-    // Execution drift must reach the caller. Only storage and late receipt
-    // failures are optional once an invocation has begun producing effects.
+    // Evidence drift must reach the caller even for an optional cache write.
     await scope.beforePublish?.();
     try {
       await assertArtifactPathOperationSafe(scope.namespace, file, {
@@ -121,11 +119,5 @@ export async function publishVerdict(
       // A failed release cannot invalidate an atomically published file.
     }
   }
-  const published = revision(bytes);
-  try {
-    await scope.onPublished?.(published);
-  } catch {
-    // Loss of the optional acknowledgement cannot replay a committed write.
-  }
-  return published;
+  return revision(bytes);
 }

@@ -1,6 +1,14 @@
-import type { ResolvedCheckerConfig } from '#config/runner';
+import {
+  isSourceKnipEnabled,
+  type ResolvedCheckerConfig,
+} from '#config/runner';
 import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import path from 'pathe';
+import {
+  currentProfile,
+  observeAsyncWork,
+  observeWork,
+} from '../../application/analysis/observability';
 import type { ExecutionPhaseItemSnapshot } from '../../check-reporting/snapshot';
 import {
   assertProducerBuildReceipt,
@@ -353,7 +361,10 @@ export async function runCheckerBuildImpl(
     await measureTaskProgress(
       options.progress,
       'prepare Svelte consumer inputs',
-      () => preflight.prepareConsumerPhase(built.receipt),
+      () =>
+        observeAsyncWork(currentProfile(), 'svelte.consumer.prepare', () =>
+          preflight.prepareConsumerPhase(built.receipt),
+        ),
       undefined,
       recordPostPhase,
     );
@@ -470,9 +481,18 @@ export async function ensureBuilt(
       options.progress,
       'capture Svelte producer inputs',
       () =>
-        captureProducerBuildInputs(
-          plan,
-          preflight.providers.projectDependencies.analysisCache?.inputs,
+        observeWork(currentProfile(), 'svelte.producer.capture', () =>
+          captureProducerBuildInputs(
+            plan,
+            preflight.providers.projectDependencies.analysisCache?.inputs,
+            {
+              retainInputDigests:
+                isSourceKnipEnabled(options.config) &&
+                preflight.providers.projectDependencies.subscriptionPlan?.capabilities.includes(
+                  'source:check',
+                ) === true,
+            },
+          ),
         ),
       undefined,
       (phase) => {
@@ -490,10 +510,11 @@ export async function ensureBuilt(
       'publish Svelte producer receipt',
       () => {
         assertBuildGeneration();
-        return issueProducerBuildReceipt(
-          plan,
-          baseline,
-          context.projectRootDir,
+        return observeAsyncWork(
+          currentProfile(),
+          'svelte.producer.receipt',
+          () =>
+            issueProducerBuildReceipt(plan, baseline, context.projectRootDir),
         );
       },
       undefined,

@@ -732,6 +732,33 @@ describe('production architecture boundaries', () => {
     }
   });
 
+  it('keeps verdict stores, policy, publication and execution out of daemon analysis', async () => {
+    const { neighbors } = await collectRuntimeImportGraph();
+    const clientOnly = new Set([
+      'cli/governance.ts',
+      'governance/verdict-cache.ts',
+      'governance/verdict-store.ts',
+      'graph-check/plan.ts',
+      'graph-check/rules.ts',
+      'source-check/plan.ts',
+      'proof/plan.ts',
+      'typecheck/admission/execution-admission.ts',
+      'typecheck/checker/build-runner.ts',
+    ]);
+    const violations: string[] = [];
+    for (const [from, targets] of neighbors) {
+      const relative = toPortablePath(path.relative(sourceRoot, from));
+      if (relative === 'daemon/client.ts' || !relative.startsWith('daemon/'))
+        continue;
+      for (const target of targets) {
+        const imported = toPortablePath(path.relative(sourceRoot, target));
+        if (clientOnly.has(imported))
+          violations.push(`${relative} -> ${imported}`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it('prevents governance modules from directly importing Core low-level producers or cache stores', async () => {
     const { neighbors } = await collectRuntimeImportGraph();
     const governanceRoots = [

@@ -388,20 +388,14 @@ it('skips unchanged writes and publishes the new physical revision only after va
     assertCurrent: () => {
       events.push('current');
     },
-    onPublished: async (revision: string) => {
-      const current = { ...scope };
-      readVerdictCache(current, 'graph');
-      events.push(
-        verdictCacheRevision(current, 'graph') === revision
-          ? 'committed'
-          : 'stale',
-      );
-      throw new Error('closed after publication');
-    },
   };
   const data = graphVerdict('initial');
-  await writeVerdictCache(writer, 'graph', data);
-  expect(events).toEqual(['validated', 'current', 'committed']);
+  const published = await writeVerdictCache(writer, 'graph', data);
+  expect(events).toEqual(['validated', 'current']);
+  expect(published).toBeDefined();
+  const current = { ...scope };
+  expect(readVerdictCache(current, 'graph')).toEqual(data);
+  expect(verdictCacheRevision(current, 'graph')).toBe(published);
   const initial = readFileSync(cachePath);
   events.length = 0;
   expect(readVerdictCache(writer, 'graph')).toEqual(data);

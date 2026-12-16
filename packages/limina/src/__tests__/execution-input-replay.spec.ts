@@ -13,6 +13,7 @@ import {
   readPhysicalFileBinding,
   readPhysicalFileIdentity,
 } from '#utils/physical-file-identity';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Hash } from 'node:crypto';
 import fs, {
   mkdirSync,
@@ -267,7 +268,7 @@ it.each(['opaque', 'canonical'])(
     const duplicate = capture(fixturePaths.target);
 
     writeFileSync(fixturePaths.file('b', 'value.ts'), VALUE_TWO);
-    const replay = new EpochInputReplay();
+    const replay = new EpochInputReplay({ profileReads: true });
     await original.scope.assertStable(undefined, replay);
     await expectDrift(
       otherPath.scope,
@@ -283,6 +284,11 @@ it.each(['opaque', 'canonical'])(
     expect(otherDescriptor.read).toHaveBeenCalledTimes(1);
     expect(alias.read).toHaveBeenCalledTimes(1);
     expect(duplicate.read).not.toHaveBeenCalled();
+    expect(replay.readProfile).toMatchObject({
+      unique: 2,
+      duplicate: 1,
+      reused: 1,
+    });
   },
 );
 
@@ -1441,6 +1447,52 @@ it('reuses physical configStamp on unmodified observedResolutionHost reads while
   symlinkSync(alt, link);
   await expectDrift(linkInputs, AnalysisInputDriftError);
 });
+
+it.each(['return', 'throw'] as const)(
+  'detaches callbacks inherited by a long-lived tool after synchronous %s',
+  (outcome) => {
+    const { target } = fixture();
+    const scope = new EpochInputs();
+    let late!: () => void;
+    const run = () =>
+      scope.run(() => {
+        late = AsyncLocalStorage.bind(() => {
+          observeFileText(target);
+        });
+        if (outcome === 'throw') throw new Error('tool failed');
+      });
+    if (outcome === 'throw') expect(run).toThrow('tool failed');
+    else run();
+    late();
+    expect(scope.hasReads).toBe(false);
+  },
+);
+
+it.each(['resolve', 'reject'] as const)(
+  'keeps nested reads through await and detaches inherited batches after %s',
+  async (outcome) => {
+    const { target, file } = fixture();
+    const source = new EpochInputs();
+    source.run(() => observeFileText(file('b/value.ts')));
+    const outer = new EpochInputs();
+    const inner = new EpochInputs();
+    let late!: () => void;
+    const result = outer.run(() =>
+      inner.collect(async () => {
+        late = AsyncLocalStorage.bind(() => source.publish());
+        await Promise.resolve();
+        observeFileText(target);
+        if (outcome === 'reject') throw new Error('tool failed');
+      }),
+    );
+    if (outcome === 'reject')
+      await expect(result).rejects.toThrow('tool failed');
+    else await result;
+    late();
+    expect([...inner.paths]).toEqual([target]);
+    expect([...outer.paths]).toEqual([target]);
+  },
+);
 
 it('deduplicates repeated batch publishes across nested EpochInputs while preserving drift and mutations', () => {
   const f = fixture();

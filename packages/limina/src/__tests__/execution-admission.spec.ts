@@ -1,3 +1,4 @@
+import { readAnalysisFileDigest } from '#utils/analysis-input';
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -19,9 +20,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createCheckerFailureIssues } from '../commands/checker-failure-issues';
 import { loadConfig } from '../config/loader';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { assessCompilationPrerequisites } from '../core/build-graph/analysis-admission';
 import { registerRemoteCompletenessVerifier } from '../core/build-graph/candidate-completeness-seal';
 import { sourceCompletenessSeal } from '../core/build-graph/source-completeness-seal';
+import { generatedVueExecutionInputs } from '../core/build-graph/vue-execution-receipt';
+import { SelectedExecutionInputs } from '../daemon/selected-execution-inputs';
 import { identifier } from '../domain/shared/identifiers';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
@@ -777,7 +781,16 @@ function expectRejectedTarget(
 describe('managed execution admission', () => {
   it
     .runIf(workflowMode() === 'active')
-    .each(['stable', 'mutation', 'launch', 'denied'])(
+    .each([
+      'stable',
+      'mutation',
+      'launch',
+      'conflict',
+      'missing',
+      'incomplete',
+      'stale',
+      'truncated',
+    ])(
     'checks one remote closure per effect and catches in-flight changes (%s)',
     async (change) => {
       const input = await createAdmissionScopeFixture(false, false);
@@ -807,24 +820,30 @@ describe('managed execution admission', () => {
             await writeFile(source, 'export const d = 2;');
             await utimes(source, before.atime, before.mtime);
           }
-          // Input drift takes priority over a simultaneous compilation refusal.
-          if (
-            stage === 'launch' &&
-            (change === 'denied' || change === 'launch')
-          )
-            return {
-              verified: true,
-              refusal: {
-                decision: 'denied',
-                diagnostics: [
-                  {
-                    code: 'LIMINA_EXECUTION_COMPILATION_UNAVAILABLE',
-                    message: 'Missing declaration provider.',
-                  },
-                ],
-              },
-            };
-          return { verified: true };
+          if (stage === 'launch') {
+            // Input drift takes priority over a simultaneous conflict.
+            if (change === 'stale') return { verified: false as const };
+            if (change === 'missing')
+              return {
+                verified: true,
+                observations: { conflicts: [], missing: ['Missing receipt.'] },
+              };
+            if (change === 'conflict' || change === 'launch')
+              return {
+                verified: true,
+                observations: {
+                  conflicts: ['Missing declaration provider.'],
+                  missing: ['Missing receipt.'],
+                },
+              };
+          }
+          const response = {
+            verified: stage !== 'launch' || change !== 'incomplete',
+            observations: { conflicts: [], missing: [] },
+          };
+          if (stage === 'launch' && change === 'truncated')
+            Reflect.deleteProperty(response, 'observations');
+          return response;
         },
       });
       const selected = { ...input, targets: [target] };
@@ -837,9 +856,48 @@ describe('managed execution admission', () => {
         change === 'stable' ? [target.sourceConfigPath] : [],
       );
       if (change === 'stable') expect(result.passed).toBe(true);
-      else if (change === 'denied')
-        expectRejectedTarget(selected, result, 'denied', 'launch');
-      else expectRejectedTarget(selected, result, 'unavailable', change);
+      else {
+        expectRejectedTarget(
+          selected,
+          result,
+          change === 'conflict' ? 'denied' : 'unavailable',
+          change === 'mutation' ? 'mutation' : 'launch',
+        );
+        if (change === 'conflict' || change === 'missing')
+          expect(result.failedTargets[0]?.admission?.diagnostics).toEqual(
+            (change === 'conflict'
+              ? ['Missing declaration provider.', 'Missing receipt.']
+              : ['Missing receipt.']
+            ).map((message) => ({
+              code: 'LIMINA_EXECUTION_COMPILATION_UNAVAILABLE',
+              message,
+            })),
+          );
+      }
+    },
+  );
+
+  it.runIf(workflowMode() === 'active')(
+    'stops only the target whose evidence request is cancelled',
+    async () => {
+      const input = await createAdmissionScopeFixture(false, false);
+      registerRemoteCompletenessVerifier(input.graph, {
+        desiredRevision: input.graph.artifactPlan.desiredRevision,
+        async verifyExecution(_closure, invocation) {
+          if (invocation.configPath === input.targets[0]!.configPath)
+            throw new DOMException('Evidence request cancelled.', 'AbortError');
+          return {
+            verified: true,
+            observations: { conflicts: [], missing: [] },
+          };
+        },
+      });
+      const result = await executeAdmissionScope(input);
+      expect(input.started).toEqual([input.fixture.path('tsconfig.d.json')]);
+      expectRejectedTarget(input, result, 'unavailable', 'mutation');
+      expect(result.failedTargets[0]?.message).toContain(
+        'Evidence request cancelled.',
+      );
     },
   );
 
@@ -1116,6 +1174,40 @@ it.each(['tsc', 'vue-tsc'])(
     expect(launches).toBe(1);
   },
 );
+
+it('rechecks Vue inputs added after a daemon selection was registered', async () => {
+  const fixture = await createManagedFixture({
+    ...declarationAdmissionFiles('vue-late-input'),
+    'options.cjs': 'module.exports = 1;',
+  });
+  await linkInstalledPackages(fixture, ['vue-tsc', 'typescript']);
+  const preflight = createGovernancePreflight(fixture, {
+    cache: false,
+    scope: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
+  });
+  const { graph } = await preflight.ensureGeneratedArtifactsMaterialized();
+  const config = fixture.path('tsconfig.a.json');
+  const leaf = graph.sourceToDts.get('vue-tsc')!.get(config)!;
+  const selection = new SelectedExecutionInputs(graph, {
+    mode: 'scope',
+    snapshotId: 'active',
+    configs: [config],
+    executedConfigs: [leaf],
+    paths: [config],
+  });
+  const validate = () => selection.validate(undefined, new EpochInputReplay());
+  const file = fixture.path('options.cjs');
+  expect(await validate()).not.toContain(file);
+  generatedVueExecutionInputs(graph, leaf).run(() =>
+    readAnalysisFileDigest(file),
+  );
+  expect(await validate()).toContain(file);
+  expect(await validate()).not.toContain(file);
+  const before = await stat(file);
+  await writeFile(file, 'module.exports = 2;');
+  await utimes(file, before.atime, before.mtime);
+  await expect(validate()).rejects.toThrow(AnalysisInputDriftError);
+});
 
 it('revokes Vue declaration receipts when the actual CLI entry changes', async () => {
   const fixture = await createManagedFixture(

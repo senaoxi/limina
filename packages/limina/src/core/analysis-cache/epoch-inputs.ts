@@ -542,6 +542,48 @@ function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
   );
 }
 
+// Count physical observations by reader and lexical path, not system calls.
+// Distinct receipt keys can request the same reading without being interchangeable.
+class ReplayReadProfile {
+  readonly #paths = new Map<string, Set<string>>();
+  readonly #observations = new WeakSet<Observation>();
+  unique = 0;
+  duplicate = 0;
+  reused = 0;
+
+  record(prior: Observation, current?: Observation): void {
+    const { descriptor, path, virtual, replayReader } = prior.input;
+    if (
+      virtual ||
+      replayReader !== undefined ||
+      !descriptor ||
+      !('path' in descriptor) ||
+      descriptor.path !== path
+    )
+      return;
+    if (current === undefined || this.#observations.has(current)) {
+      this.reused++;
+      return;
+    }
+    this.#observations.add(current);
+    const reader =
+      descriptor.kind === 'typescript-content' &&
+      descriptor.reader === 'physical'
+        ? 'physical-typescript-content'
+        : descriptor.kind;
+    let paths = this.#paths.get(reader);
+    if (!paths) {
+      paths = new Set();
+      this.#paths.set(reader, paths);
+    }
+    if (paths.has(path)) this.duplicate++;
+    else {
+      paths.add(path);
+      this.unique++;
+    }
+  }
+}
+
 /**
 One read-only validation round; never retain across mutation or launch.
 */
@@ -567,11 +609,14 @@ export class EpochInputReplay {
   readonly #strictConfigContents: boolean;
   readonly #physicalInputs?: AnalysisInputs;
   #nextRecordId = 0;
+  readonly readProfile?: ReplayReadProfile;
 
   constructor(options?: {
     strictConfigContents?: boolean;
     physicalInputs?: AnalysisInputs;
+    profileReads?: boolean;
   }) {
+    if (options?.profileReads) this.readProfile = new ReplayReadProfile();
     this.#strictConfigContents = options?.strictConfigContents ?? false;
     this.#physicalInputs = options?.physicalInputs;
   }
@@ -1385,7 +1430,10 @@ export class EpochInputs {
           )[]
         | undefined;
       for (const prior of this.#reads.values()) {
-        if (replay.isVerifiedStable(prior)) continue;
+        if (replay.isVerifiedStable(prior)) {
+          replay.readProfile?.record(prior);
+          continue;
+        }
         const qualified = prior.sourceReceipt
           ? replay.source(prior.input, this.#physicalInputs, true)
           : undefined;
@@ -1401,6 +1449,7 @@ export class EpochInputs {
           continue;
         }
         if (pending === undefined) {
+          replay.readProfile?.record(prior, next);
           if (isSameObservation(prior, next)) {
             replay.markVerifiedStable(prior);
           } else {
@@ -1415,6 +1464,7 @@ export class EpochInputs {
             'isAsync' in entry
               ? unwrapObservation(await entry.next)
               : entry.next;
+          replay.readProfile?.record(entry.prior, current);
           if (isSameObservation(entry.prior, current)) {
             replay.markVerifiedStable(entry.prior);
           } else {

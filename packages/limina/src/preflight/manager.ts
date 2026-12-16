@@ -25,6 +25,8 @@ import type {
 import {
   type AnalysisObserver,
   currentProfile,
+  observeAsyncWork,
+  observeWork,
 } from '../application/analysis/observability';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
@@ -293,13 +295,11 @@ export class LiminaPreflightManager {
       }
       const response = await session.client.prepare({
         canPublish: this.#daemonCanPublish,
-        command: session.command,
         config: session.configPayload,
         force:
           this.#initialOptions.forceAnalysisCache === true || session.force,
         profile: session.profile || currentProfile() !== undefined,
         purpose: requestedPurpose,
-        replan: isReplan || undefined,
         subscriptionCapabilities:
           this.#subscriptionPlan?.capabilities ??
           session.capabilitiesForPrepare(session.command),
@@ -312,6 +312,7 @@ export class LiminaPreflightManager {
       return true;
     } catch (error) {
       if (error instanceof DaemonComputeDisconnectedError) {
+        error.reportFallback();
         this.#fallbackFromDaemon(isInitial);
         return false;
       }
@@ -642,6 +643,15 @@ export class LiminaPreflightManager {
     const shouldContinueAnalysisCache =
       this.#analysisCache !== undefined &&
       (await this.#analysisCache.tryContinueProducerHandoff());
+    if (this.#analysisCache !== undefined)
+      currentProfile()?.metric(
+        shouldContinueAnalysisCache
+          ? 'svelte.consumer.epoch-continued'
+          : 'svelte.consumer.epoch-ineligible',
+        ['invocation'],
+        'calls',
+        1,
+      );
     const canReuseVueLocked =
       this.#analysisCache === undefined || shouldContinueAnalysisCache;
     const hasProviderHandoff =
@@ -678,13 +688,18 @@ export class LiminaPreflightManager {
   }
 
   async #prepareConsumerPhase(receipt: ProducerBuildReceipt): Promise<void> {
+    const profile = currentProfile();
     const token = this.run.snapshotToken;
-    await materializeProducerDeclarationMirrors(
-      receipt,
-      this.artifactNamespace,
-      this.config.rootDir,
+    await observeAsyncWork(profile, 'svelte.consumer.mirrors', () =>
+      materializeProducerDeclarationMirrors(
+        receipt,
+        this.artifactNamespace,
+        this.config.rootDir,
+      ),
     );
-    this.#assertProducerCurrent(receipt, token);
+    observeWork(profile, 'svelte.consumer.validate', () =>
+      this.#assertProducerCurrent(receipt, token),
+    );
     const session = this.#daemonSession;
     const prepared = this.#daemonPrepared;
     const producer = this.getMaterializedProducerGraph();
@@ -702,35 +717,36 @@ export class LiminaPreflightManager {
         });
       } catch (error) {
         if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+        error.reportFallback();
         response = { unavailable: true };
       }
-      this.#assertProducerCurrent(receipt, token);
+      observeWork(profile, 'svelte.consumer.validate', () =>
+        this.#assertProducerCurrent(receipt, token),
+      );
       if (!('unavailable' in response)) {
         if (response.graph?.purpose !== 'complete')
           throw new Error('Daemon did not return a complete consumer graph.');
-        this.#producerReceipt = receipt;
-        this.#replaceProviderGeneration({ refreshReason: 'producer-handoff' });
-        const graph = this.#hydrateDaemonSnapshot(session, response);
-        assertProducerBuildReceipt(receipt, graph);
+        const graph = observeWork(profile, 'svelte.consumer.hydrate', () => {
+          this.#producerReceipt = receipt;
+          this.#replaceProviderGeneration({
+            refreshReason: 'producer-handoff',
+          });
+          return this.#hydrateDaemonSnapshot(session, response);
+        });
+        observeWork(profile, 'svelte.consumer.validate', () =>
+          assertProducerBuildReceipt(receipt, graph),
+        );
         // The server has its own issued receipt. Admission here must retain
         // the original foreground object, including its declaration closure.
         graph.producerBuildReceipt = receipt;
-        currentProfile()?.metric(
-          'daemon.consumer.prepared',
-          ['invocation'],
-          'calls',
-          1,
-        );
+        profile?.metric('daemon.consumer.prepared', ['invocation'], 'calls', 1);
         return;
       }
-      currentProfile()?.metric(
-        'daemon.consumer.fallback',
-        ['invocation'],
-        'calls',
-        1,
-      );
+      profile?.metric('daemon.consumer.fallback', ['invocation'], 'calls', 1);
     }
-    await this.#adoptProducer(receipt, producer, token);
+    await observeAsyncWork(profile, 'svelte.consumer.local-handoff', () =>
+      this.#adoptProducer(receipt, producer, token),
+    );
   }
 
   #assertProducerCurrent(
@@ -747,9 +763,12 @@ export class LiminaPreflightManager {
     receipt: ProducerBuildReceipt,
     producer: ProducerBuildPlan | undefined,
     token: AnalysisRun['snapshotToken'],
+    finishPhase?: (phase: string) => void,
   ): Promise<void> {
     let producerHandoff = await this.#captureProducerHandoff(receipt, producer);
+    finishPhase?.('capture-handoff');
     this.#assertProducerCurrent(receipt, token);
+    finishPhase?.('recheck-inputs');
     this.#releaseDaemonPrepared();
     this.#daemonSession = undefined;
     // A local fallback from a remote producer has no local epoch. Keep the
@@ -765,6 +784,7 @@ export class LiminaPreflightManager {
       refreshReason: 'producer-handoff',
       producerHandoff,
     });
+    finishPhase?.('replace-providers');
   }
   #recordSvelteRoute(hasSvelte: boolean): boolean {
     if (!hasSvelte) this.#svelteRouteExcluded = true;
@@ -1389,6 +1409,7 @@ export class LiminaPreflightManager {
   // or install a materialization receipt on the read-only daemon.
   async prepareConsumerFromMirrors(
     receipt: ProducerBuildReceipt,
+    finishPhase?: (phase: string) => void,
   ): Promise<void> {
     const token = this.run.snapshotToken;
     const plan = await this.#cache.producerBuildPlan;
@@ -1397,6 +1418,7 @@ export class LiminaPreflightManager {
         'Producer plan is not active in this analysis generation.',
       );
     this.#assertProducerCurrent(receipt, token);
+    finishPhase?.('verify-inputs');
     for (const [file, binding] of createSvelteDeclarationBindings(
       receipt,
       this.config.rootDir,
@@ -1406,11 +1428,14 @@ export class LiminaPreflightManager {
           `Producer declaration mirror changed after build: ${file}`,
         );
     }
-    await this.#adoptProducer(receipt, plan, token);
+    finishPhase?.('verify-mirrors');
+    await this.#adoptProducer(receipt, plan, token, finishPhase);
   }
 
   async prepareConsumerPhase(receipt: ProducerBuildReceipt): Promise<void> {
-    assertProducerBuildReceipt(receipt);
+    observeWork(currentProfile(), 'svelte.consumer.validate', () =>
+      assertProducerBuildReceipt(receipt),
+    );
     if (this.#producerReceipt === receipt) return;
     if (this.#consumerPreparation !== undefined) {
       if (this.#consumerPreparation.receipt !== receipt)

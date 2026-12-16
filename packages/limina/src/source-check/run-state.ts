@@ -29,12 +29,12 @@ import {
   type SourceImportVerdictEntry,
   type SourceKnipVerdictEntry,
   type SourceVerdictCacheData,
-  verdictCacheRevision,
   type VerdictCacheScope,
   writeVerdictCache,
 } from '../governance/verdict-cache';
 import { type LiminaPreflightManager, resolvePreflight } from '../preflight';
 import {
+  getHydratedGraphBinding,
   governancePublication,
   readGovernanceFacts,
 } from '../preflight/daemon-bridge';
@@ -44,7 +44,7 @@ import type {
 } from '../preflight/task-read-view';
 import type { SourceFinding } from './findings';
 import { findWorkspaceRootPackage } from './import-authorization-resolution';
-import { sourcePlanEvidence, type SourcePlanEvidence } from './plan';
+import { prepareSourcePlan, type SourcePlanEvidence } from './plan';
 import type { SourceCheckIssue } from './report';
 import {
   type RunSourceCheckImplOptions,
@@ -143,7 +143,7 @@ export async function createSourceCheckState(
   };
   const withInputs = <T>(operation: () => T): T =>
     readView === undefined ? operation() : readView.runWithInputs(operation);
-  const canRequestPlan =
+  const canRequestFacts =
     legacyGovernance === undefined && options.knipRunner === undefined;
   const verdictScope: VerdictCacheScope = {
     config,
@@ -155,57 +155,23 @@ export async function createSourceCheckState(
     }),
     namespace: preflight.artifactNamespace,
     assertCurrent: () => readView?.assertCurrent(),
-    ...(canRequestPlan && governancePublication(generatedGraph, 'source')),
+    ...(canRequestFacts && governancePublication(generatedGraph, 'source')),
   };
   const previousCache = readVerdictCache<SourceVerdictCacheData>(
     verdictScope,
     'source',
   );
-  const reply = canRequestPlan
-    ? await readGovernanceFacts(
-        generatedGraph,
-        'source',
-        verdictCacheRevision(verdictScope, 'source'),
-      )
-    : undefined;
-  const summary =
-    reply?.sourceEvidence?.mode === 'reuse' ? reply.sourceEvidence : undefined;
-  if (
-    summary &&
-    (!previousCache ||
-      summary.projects !== projectPaths.length ||
-      previousCache.tsconfigGovernance?.digest !== summary.tsconfig ||
-      previousCache.knip?.digest !== summary.knip)
-  )
-    throw new Error('Unqualified daemon source summary.');
-  if (
-    reply &&
-    (!reply.sourceEvidence || reply.sourceAllMatched !== Boolean(summary))
-  )
-    throw new Error('Missing daemon source evidence.');
-  const daemonEntries = reply?.sourceEntries;
-  if (
-    reply &&
-    !summary &&
-    (!daemonEntries ||
-      daemonEntries.length !== projectPaths.length ||
-      daemonEntries.some(
-        ({ project }, index) => project.configPath !== projectPaths[index],
-      ))
-  )
-    throw new Error('Incomplete daemon source projects.');
-  if (reply) reportGovernanceWork(options, { unit: 'facts', ...reply.metrics });
-  const sourceProjectEntries: SourceProjectEntry[] =
+  const sourceProjectEntries =
     legacyGovernance?.entries ??
-    (summary
-      ? []
-      : daemonEntries === undefined
-        ? await withInputs(() => prepareSourceProjectEntries(factInputs))
-        : [...daemonEntries]);
-  const evidence =
-    reply?.sourceEvidence ??
-    withInputs(() =>
-      sourcePlanEvidence({
+    (await withInputs(() =>
+      prepareSourceProjectEntries({
+        ...factInputs,
+        hydrated: getHydratedGraphBinding(generatedGraph) !== undefined,
+      }),
+    ));
+  const plan = withInputs(() =>
+    prepareSourcePlan(
+      {
         config,
         generatedGraph,
         entries: sourceProjectEntries,
@@ -214,8 +180,25 @@ export async function createSourceCheckState(
         packageOwners,
         workspaceDependencyDeclarations,
         verified: readView,
-      }),
-    );
+      },
+      previousCache,
+    ),
+  );
+  const reply = canRequestFacts
+    ? await readGovernanceFacts(
+        generatedGraph,
+        'source',
+        projectPaths,
+        plan.known,
+      )
+    : undefined;
+  if (reply) reportGovernanceWork(options, { unit: 'facts', ...reply.metrics });
+  const evidence =
+    reply &&
+    plan.compactEvidence &&
+    reply.sourceFacts.every((row) => 'matchedDigest' in row)
+      ? plan.compactEvidence
+      : plan.evidence;
   const collectProjectFacts = async (consume: SourceFactConsumer) => {
     const entries = sourceProjectEntries;
     if (entries.length === 0) return;

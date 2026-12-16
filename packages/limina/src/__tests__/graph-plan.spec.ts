@@ -1,9 +1,15 @@
 import { loadConfig } from '#config/runner';
 import { createFileOwnerLookup } from '#core/import-graph/context';
 import { expect, it, vi } from 'vitest';
+import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { visitGraphProjectDependencies } from '../core/facts/graph-projects';
 import { graphFactDigest } from '../governance/graph-inputs';
-import { prepareGraphPlan } from '../graph-check/plan';
+import {
+  type GraphVerdictCacheData,
+  readVerdictCache,
+} from '../governance/verdict-cache';
+import { graphVerdictScope, prepareGraphContext } from '../graph-check/plan';
+import { graphProjectPaths } from '../graph-check/project-inputs';
 import { isRunGraphCheckImpl } from '../graph-check/runner';
 import { LiminaPreflightManager } from '../preflight';
 import { addFixtureEntryConfigs } from './helpers/fixture-config';
@@ -13,6 +19,33 @@ import {
   writeFiles,
 } from './helpers/fixture-files';
 import { createFixturePathResolver } from './helpers/path';
+
+async function prepareGraphPlan(preflight: LiminaPreflightManager) {
+  const scope = graphVerdictScope(preflight);
+  const graphRoute = await preflight.ensureSourceGraphProjectExtensions();
+  const inputs = new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
+  const context = await inputs.run(async () =>
+    prepareGraphContext({
+      scope,
+      graphRoute,
+      previous: readVerdictCache<GraphVerdictCacheData>(scope, 'graph'),
+      projectPaths: graphProjectPaths(graphRoute),
+      generatedGraph: await preflight.ensureGeneratedGraph(),
+      providers: preflight.providers,
+      projectConfigCache: preflight.providers.projectConfigs,
+      workspaceLookup: await preflight.ensureWorkspaceLookupIndex(),
+      packages: await preflight.ensureWorkspacePackages(),
+      findings: [],
+      hydrated: false,
+    }),
+  );
+  return {
+    ...context,
+    inputs,
+    known: context.incremental?.known ?? new Map<string, string>(),
+    graphCycleDigest: context.incremental?.cycles?.digest,
+  };
+}
 
 async function fixture(root: string) {
   const leaf = (directory: string) =>

@@ -5,7 +5,6 @@ import {
 import { compareCodeUnits } from '#utils/collections';
 import { existsSync } from 'node:fs';
 import path from 'pathe';
-import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { peekGovernedSourceConfig } from '../core/build-graph/governed-sources';
 import {
   computeGraphTopologyDigest,
@@ -14,13 +13,12 @@ import {
 import {
   canUseVerdictCache,
   type ProofVerdictCacheData,
-  readVerdictCache,
   verdictCacheRevision,
   type VerdictCacheScope,
 } from '../governance/verdict-cache';
 import type { LiminaPreflightManager } from '../preflight';
 import { collectConfiguredAllowlistEntries } from './allowlist';
-import { createProofRunState, type ProofRunState } from './run-state';
+import type { ProofRunState } from './run-state';
 
 export type ProofPlan =
   | {
@@ -120,19 +118,4 @@ export async function qualifyProof(
     cached.expectedSourceFileCount === sourceFiles.size
     ? { mode: 'reuse', revision, verdict: cached }
     : { mode: 'full', revision, digest };
-}
-
-export async function prepareProofPlan(
-  preflight: LiminaPreflightManager,
-  inputs: EpochInputs = new EpochInputs(
-    preflight.getAnalysisCache()?.cache.inputs,
-  ),
-): Promise<ProofPlan> {
-  const scope = proofCacheScope(preflight);
-  if (!scope.enabled) return { mode: 'full', revision: undefined };
-  const cached = readVerdictCache<ProofVerdictCacheData>(scope, 'proof');
-  const state = await createProofRunState(preflight.config, { preflight });
-  const plan = await inputs.collect(() => qualifyProof(state, scope, cached));
-  await inputs.assertStable();
-  return plan;
 }
