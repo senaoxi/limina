@@ -176,6 +176,8 @@ export default defineConfig({
 
 例如，`include: ['apps/*/tsconfig.json']` 可以选择多个应用入口，再用 `exclude: ['apps/playground/tsconfig.json']` 将其中一个从该检查器的范围移除。移除后，这个入口仍可能被自动发现或其他具名规则选中。这与 `auto.exclude` 的作用不同。两种排除方式都不会截断已选入口的有效引用。
 
+要检查点目录中的项目，可以设置 `scope.checkers.tsc.include: ['.tools/**/tsconfig.json']`。这会选中 `.tools/tsconfig.json` 和 `.tools/scripts/tsconfig.json`。要同时选中 `.tools/.cache/tsconfig.json`，需要再写出这条路径。自动发现从各激活包根开始。具名检查器和[源码选择](./source-boundary.md#dot-segments)使用相同的点路径段匹配规则。`include` 中的 `!**/scripts/**` 等反向模式会从正向选择结果中移除匹配项。反向模式和 `exclude` 都能匹配隐藏路径。
+
 选择器的路径相对于 `config.rootDir`。它们只直接选择默认名称的 `tsconfig.json`，不能直接选择 `tsconfig.lib.json` 或 `tsconfig.test.json` 等其他名称。后者需要由已选入口通过项目引用纳入。对于已激活的外部包，路径可以使用 `../`。选择器不能激活区域或跨越工作区边界。
 
 同一个直接入口不能同时由两个不同的具名检查器选中。即使入口不同，如果它们最终引用了同一份源码配置，也不能对那份配置指定不同的检查器。出现冲突时，图准备会失败。只配置框架检查器是允许的，无需为了补齐配置而为其他项目指定 `tsc`。

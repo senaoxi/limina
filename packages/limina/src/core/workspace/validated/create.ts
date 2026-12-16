@@ -233,6 +233,7 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
     'workspace-region-projection',
     () =>
       resolveStableDescriptors({
+        selectDescriptors: declarations.selectDescriptors,
         config: options.config,
         explicitOutputs: declarations.explicitOutputs,
         packageBoundaries,

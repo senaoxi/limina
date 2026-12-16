@@ -3,6 +3,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import type { Dirent } from 'node:fs';
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import path from 'pathe';
+import { skippedDiscoveryDirectories } from '../../../discovery-patterns';
 import { descriptorStamp } from '../descriptor-stamp';
 import { createDescriptorCandidate, isMissingFsError } from '../shared';
 import { isAddPackageDescriptor, isAddWorkspaceDescriptor } from './boundaries';
@@ -46,8 +47,6 @@ async function readDirectoryOrNull(
     throw error;
   }
 }
-
-const skippedWalkDirectories = new Set(['.git', '.limina', 'node_modules']);
 
 function isBoundaryDescriptorName(name: string): boolean {
   return name === 'package.json' || name === 'pnpm-workspace.yaml';
@@ -136,7 +135,7 @@ function isWalkableDirectory(
   name: string,
   stats: DirectoryEntryStats,
 ): boolean {
-  return stats.isDirectory() && !skippedWalkDirectories.has(name);
+  return stats.isDirectory() && !skippedDiscoveryDirectories.has(name);
 }
 
 async function walkChildren(options: {

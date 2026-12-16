@@ -50,6 +50,14 @@ interface RegionExcludeConfig {
 
 :::
 
+## 怎样发现点目录中的 tsconfig？
+
+Limina 从每个激活包的根目录开始查找。工作区将 `.tools` 选为独立包时，Limina 会发现 `.tools/tsconfig.json`，也会从这个包根查找源码。普通包内部的 `.tools`、`.cache` 等点目录默认跳过。单独的 `.` 仍表示当前目录。
+
+如果要检查点目录里的项目，可以用[具名检查器](./checkers.md)选中它的 `tsconfig.json`，也可以从已选中的解决方案配置通过 `references` 引用它。Limina 会沿引用继续查找，同目录下无关的配置仍不参与。嵌套工作区和包边界、精确配置排除及输出根依然有效。
+
+例如，未被选中的 `.cache/tsconfig.json` 即使把 `liminaOptions.outputs.outDir` 声明为 `../generated`，也无法让 `generated/` 中的源码消失。如果引入隐藏配置的解决方案本身落入输出目录，Limina 会重新判断隐藏配置是否仍然可达，再决定是否保留它声明的输出。
+
 ## `exclude`
 
 - **类型：** `RegionExcludeConfig[]`

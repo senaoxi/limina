@@ -14,6 +14,10 @@ import {
   isInsideOrEqual,
 } from '../shared';
 import type { WorkspaceDescriptorCandidate } from '../types';
+import {
+  createRegionDescriptorSelector,
+  type RegionDescriptorSelector,
+} from './tsconfig-discovery';
 
 interface StabilityState {
   candidates: WorkspaceDescriptorCandidate[];
@@ -135,7 +139,11 @@ export function resolveStableDescriptors(options: {
   packageBoundaries: readonly PackageScopeRegionBoundary[];
   packageOutputs: ReadonlySet<string>;
   universe: readonly WorkspaceDescriptorCandidate[];
+  selectDescriptors?: RegionDescriptorSelector;
 }): StabilityState {
+  const selectDescriptors =
+    options.selectDescriptors ??
+    createRegionDescriptorSelector(options.config, options.universe);
   let currentOutputs = new Set(options.packageOutputs);
   const seenOutputSets = new Set<string>();
 
@@ -145,10 +153,12 @@ export function resolveStableDescriptors(options: {
       throw createCycleError(options.config, currentOutputs);
     seenOutputSets.add(key);
     const candidates = outsideOutputs(options.universe, currentOutputs);
-    const visible = classifyVisibleDescriptors({
-      candidates,
-      packageBoundaries: options.packageBoundaries,
-    });
+    const visible = selectDescriptors(
+      classifyVisibleDescriptors({
+        candidates,
+        packageBoundaries: options.packageBoundaries,
+      }),
+    );
     const outputs = collectVisibleOutputs({ ...options, visible });
     // The output roots determine the candidates for this generation.
     if (

@@ -3,8 +3,8 @@ import { uniqueCodeUnitSortedStrings } from '#utils/collections';
 import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
 import { canonicalProjectedPathSync } from '#utils/physical-file-identity';
 import path from 'pathe';
-import rawPicomatch from 'picomatch';
 import { escapePath, glob } from 'tinyglobby';
+import { skippedDiscoveryDirectories } from '../discovery-patterns';
 import {
   type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
@@ -15,31 +15,10 @@ export interface WorkspaceRegionFilePathIndex {
 }
 
 export interface ActivatedPackageCandidateSelection {
+  readonly dot?: boolean;
   readonly ignoreForPackage?: (packageDirectory: string) => readonly string[];
   readonly key: string;
-  readonly matches: (filePath: string) => boolean;
-}
-
-const picomatch = rawPicomatch as unknown as (
-  pattern: string,
-  options?: { dot?: boolean; posixSlashes?: boolean },
-) => (value: string) => boolean;
-
-export function createCandidateGlobMatcher(
-  patterns: readonly string[],
-): (relativePath: string) => boolean {
-  const positives = patterns
-    .filter((pattern) => !pattern.startsWith('!'))
-    .map((pattern) => picomatch(pattern, { dot: true, posixSlashes: true }));
-  const negatives = patterns
-    .filter((pattern) => pattern.startsWith('!'))
-    .map((pattern) =>
-      picomatch(pattern.slice(1), { dot: true, posixSlashes: true }),
-    );
-
-  return (relativePath) =>
-    positives.some((matches) => matches(relativePath)) &&
-    negatives.every((matches) => !matches(relativePath));
+  readonly matches: (filePath: string, packageDirectory: string) => boolean;
 }
 
 function normalizeStructuralRoots(
@@ -103,16 +82,14 @@ async function collectPackageCandidates(
   const normalizedPackage = normalizeAbsolutePath(packageDirectory);
   const extraIgnores = selection?.ignoreForPackage?.(normalizedPackage) ?? [];
   const ignore = [
-    '**/.git/**',
-    '**/.limina/**',
-    '**/node_modules/**',
+    ...Array.from(skippedDiscoveryDirectories, (name) => `**/${name}/**`),
     ...collectStructuralIgnores(normalizedRoots, normalizedPackage),
     ...extraIgnores,
   ];
   const globOptions = {
     absolute: true as const,
     cwd: normalizedPackage,
-    dot: true,
+    dot: selection?.dot ?? true,
     followSymbolicLinks: false,
     ignore,
     onlyFiles: true,
@@ -134,7 +111,8 @@ async function collectPackageCandidates(
     return value;
   }
   const isSelectedCandidate = (filePath: string): boolean =>
-    pathIndex.isInsideActivatedRegion(filePath) && selection.matches(filePath);
+    pathIndex.isInsideActivatedRegion(filePath) &&
+    selection.matches(filePath, normalizedPackage);
   const read = async (): Promise<string[]> =>
     uniqueCodeUnitSortedStrings(
       (await glob('**/*', globOptions))

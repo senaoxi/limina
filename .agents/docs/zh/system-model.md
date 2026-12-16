@@ -29,6 +29,10 @@ Source config 是唯一执行归属单位。嵌套 solution 的 DFS 收集所有
 | Namespace / plan / receipt | [namespace](../../../packages/limina/src/domain/artifacts/namespace-core.ts)、[plan](../../../packages/limina/src/domain/artifacts/plan.ts)、[preflight materialization](../../../packages/limina/src/preflight/materialization.ts) | namespace token、plan authenticity、revision 与 receipt slot 各防不同 stale/forged 状态；generation 数字相等不足以授权                                                                                                                                                                                                                                                                        |
 | Finding / issue / attempt  | 各域 finding → issue projector；[attempt IO](../../../packages/limina/src/check-reporting/snapshot/check-attempt-io.ts)                                                                                                             | issue identity 做稳定去重；attempt ID + sequence + completion digest 证明查询 freshness。domain GovernanceIssue 不能无条件当成 persisted LiminaCheckIssue                                                                                                                                                                                                                                     |
 
+<a id="dot-segments"></a>
+
+[区域发现](../../../packages/limina/src/core/workspace/validated/descriptors/tsconfig-discovery.ts)保留点目录内的包和工作区结构边界。[正向发现模式](../../../packages/limina/src/core/discovery-patterns.ts)要求每个隐藏路径段的首字符都由字面量点匹配，允许前置 `*` 匹配空串。隐藏配置只有被具名规则有效选中，或从仍可见的入口经声明的引用路径到达，才可以声明输出。每轮扣除输出根后都要重新计算可达性，避免失效引用继续遮蔽源码。解决方案角色和引用合法性仍由图解析器校验。[工作区测试](../../../packages/limina/src/__tests__/workspace-validation.spec.ts)覆盖输出和引用规则。
+
 检查器入口选择与 leaf 可达性是两件事。`checker.include` 选择默认 `tsconfig.json` 入口；命名终端配置通过其有效 references 闭包进入。嵌套 solution 同样要求默认文件名。直接选择命名 leaf 不能修复缺失的提供者引用。[CLI 选择测试](../../../packages/limina/integration/tests/named-leaf-selection.spec.ts)覆盖直接选择器拒绝、默认嵌套/直接引用成功，以及命名中间 solution 拒绝。
 
 ## Authority 的六个维度

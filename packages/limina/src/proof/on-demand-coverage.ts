@@ -1,7 +1,12 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { compareCodeUnits } from '#utils/collections';
+import { toPosixPath, toRelativePath } from '#utils/path';
 import { collectActiveFrameworkFamiliesFromGraph } from '../core/build-graph/active-framework-families';
+import {
+  hasDotSegment,
+  skippedDiscoveryDirectories,
+} from '../core/discovery-patterns';
 import {
   collectDefaultRequiredSourceExtensions,
   createSourceBoundaryExclusionMatcher,
@@ -80,6 +85,9 @@ export function createProofOnDemandCoverageMatcher(options: {
     return { extensions, isAllowed: () => false };
   }
 
+  const hiddenExtensions = collectDefaultRequiredSourceExtensions(
+    collectActiveFrameworkFamiliesFromGraph(options.generatedGraph),
+  );
   const isExcluded = createSourceBoundaryExclusionMatcher(
     options.config,
     options.workspaceContext,
@@ -89,10 +97,24 @@ export function createProofOnDemandCoverageMatcher(options: {
     extensions,
     isAllowed: (filePath) => {
       const normalized = filePath.toLowerCase();
+      if (
+        !options.workspaceLookup.isInsideActivatedRegion(filePath) ||
+        isExcluded(filePath)
+      )
+        return false;
+      const owner = options.workspaceLookup.findPackageForFile(filePath);
+      if (owner === null) return false;
+      const local = toPosixPath(toRelativePath(owner.directory, filePath));
+      const isIgnored = local
+        .split('/')
+        .some((part) => skippedDiscoveryDirectories.has(part));
       return (
-        extensions.some((extension) => normalized.endsWith(extension)) &&
-        options.workspaceLookup.isInsideActivatedRegion(filePath) &&
-        !isExcluded(filePath)
+        !isIgnored &&
+        (extensions.some((extension) => normalized.endsWith(extension)) ||
+          (hasDotSegment(local) &&
+            hiddenExtensions.some((extension) =>
+              normalized.endsWith(extension),
+            )))
       );
     },
   };

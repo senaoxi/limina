@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import path from 'pathe';
-import rawPicomatch from 'picomatch';
 import { escapePath } from 'tinyglobby';
 
 import type { ResolvedLiminaConfig } from '#config/runner';
@@ -12,10 +11,8 @@ import {
   toPosixPath,
   toRelativePath,
 } from '#utils/path';
-import {
-  collectActivatedPackageFileCandidates,
-  createCandidateGlobMatcher,
-} from './file-candidates';
+import { createDiscoveryMatcher, hasDotSegment } from '../discovery-patterns';
+import { collectActivatedPackageFileCandidates } from './file-candidates';
 import type { ValidatedWorkspaceContext } from './validated-context';
 
 export type ActiveFrameworkSourceFamily = 'astro' | 'svelte' | 'vue';
@@ -49,18 +46,11 @@ const defaultSourceExclude = [
   'node_modules',
   'bower_components',
   'jspm_packages',
-  '.astro',
-  '.svelte-kit',
   '.vitepress/cache/**',
   '**/.vitepress/cache/**',
   '.vitepress/dist/**',
   '**/.vitepress/dist/**',
 ] as const;
-
-interface ExpandedSourcePatterns {
-  patterns: string[];
-  usesDefaultBundle: boolean;
-}
 
 function uniquePatterns(patterns: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -73,28 +63,6 @@ function uniquePatterns(patterns: readonly string[]): string[] {
     seen.add(pattern);
     return true;
   });
-}
-
-function expandDefaultToken(options: {
-  configured: readonly string[] | undefined;
-  defaults: readonly string[];
-}): ExpandedSourcePatterns {
-  if (options.configured === undefined) {
-    return {
-      patterns: [...options.defaults],
-      usesDefaultBundle: true,
-    };
-  }
-
-  const isUsesDefaultBundle = options.configured.includes(DEFAULT_SOURCE_TOKEN);
-  const expanded = options.configured.flatMap((pattern) =>
-    pattern === DEFAULT_SOURCE_TOKEN ? options.defaults : [pattern],
-  );
-
-  return {
-    patterns: uniquePatterns(expanded),
-    usesDefaultBundle: isUsesDefaultBundle,
-  };
 }
 
 function hasGlobSyntax(pattern: string): boolean {
@@ -154,25 +122,18 @@ function collectDefaultSourceExcludePatterns(options: {
 function expandSourceExcludePatterns(options: {
   configured: readonly string[] | undefined;
   defaults: readonly string[];
-}): ExpandedSourcePatterns {
+}): string[] {
   if (options.configured === undefined) {
-    return {
-      patterns: [...options.defaults],
-      usesDefaultBundle: true,
-    };
+    return [...options.defaults];
   }
 
-  const isUsesDefaultBundle = options.configured.includes(DEFAULT_SOURCE_TOKEN);
   const expanded = options.configured.flatMap((pattern) =>
     pattern === DEFAULT_SOURCE_TOKEN
       ? options.defaults
       : normalizeSourceExcludePattern(pattern),
   );
 
-  return {
-    patterns: uniquePatterns(expanded),
-    usesDefaultBundle: isUsesDefaultBundle,
-  };
+  return uniquePatterns(expanded);
 }
 
 const activeFrameworkSourceFamilies = new Set<string>([
@@ -252,18 +213,6 @@ function getConfiguredSourcePatterns(config: ResolvedLiminaConfig): {
   return config.scope?.source ?? {};
 }
 
-function createExcludeMatchers(
-  patterns: readonly string[],
-): ((value: string) => boolean)[] {
-  const matcherOptions = { dot: true } as const;
-  const createMatcher = rawPicomatch as unknown as (
-    pattern: string,
-    options: { dot: boolean },
-  ) => (value: string) => boolean;
-
-  return patterns.map((pattern) => createMatcher(pattern, matcherOptions));
-}
-
 function isPlainPathSegment(segment: string): boolean {
   return (
     segment.length > 0 &&
@@ -330,26 +279,10 @@ function collectSafePackageDirectoryIgnores(options: {
   return [...ignores];
 }
 
-function isSelectedSourceCandidate(options: {
-  configRootDir: string;
-  excludeMatchers: readonly ((value: string) => boolean)[];
-  filePath: string;
-  includeMatcher: (value: string) => boolean;
-}): boolean {
-  const relativePath = toPosixPath(
-    toRelativePath(options.configRootDir, options.filePath),
-  );
-  const isExcluded = options.excludeMatchers.some((matches) =>
-    matches(relativePath),
-  );
-
-  return options.includeMatcher(relativePath) && !isExcluded;
-}
-
-export function createSourceBoundaryExclusionMatcher(
+function sourceExclusions(
   config: ResolvedLiminaConfig,
   workspaceContext: Pick<ValidatedWorkspaceContext, 'outputRoots'>,
-): (filePath: string) => boolean {
+): string[] {
   const configured = getConfiguredSourcePatterns(config);
   const exclude = expandSourceExcludePatterns({
     configured: configured.exclude,
@@ -362,17 +295,65 @@ export function createSourceBoundaryExclusionMatcher(
     .filter((pattern) => pattern.startsWith('!'))
     .map((pattern) => pattern.slice(1))
     .filter((pattern) => pattern.length > 0);
-  const excludeMatchers = createExcludeMatchers([
-    ...exclude.patterns,
-    ...negativeIncludes,
-  ]);
-  const configRootDirectory = normalizeAbsolutePath(config.rootDir);
+  return [...exclude, ...negativeIncludes];
+}
 
-  return (filePath: string) => {
-    const relativePath = toPosixPath(
-      toRelativePath(configRootDirectory, filePath),
-    );
-    return excludeMatchers.some((matches) => matches(relativePath));
+export function createSourceBoundaryExclusionMatcher(
+  config: ResolvedLiminaConfig,
+  workspaceContext: Pick<ValidatedWorkspaceContext, 'outputRoots'>,
+): (filePath: string) => boolean {
+  const matches = createDiscoveryMatcher(
+    sourceExclusions(config, workspaceContext),
+    'exclude',
+  );
+  return (filePath) =>
+    matches(toPosixPath(toRelativePath(config.rootDir, filePath)));
+}
+
+function createSourceSelection(
+  config: ResolvedLiminaConfig,
+  workspaceContext: ValidatedWorkspaceContext,
+  families: ReadonlySet<ActiveFrameworkSourceFamily>,
+) {
+  const configRootDirectory = normalizeAbsolutePath(config.rootDir);
+  const includes = (getConfiguredSourcePatterns(config).include ?? []).filter(
+    (pattern) => pattern !== DEFAULT_SOURCE_TOKEN && !pattern.startsWith('!'),
+  );
+  const defaults = isUsingDefaultSourceInclude(config)
+    ? collectDefaultSourceIncludePatterns(families)
+    : [];
+  const excludePatterns = sourceExclusions(config, workspaceContext);
+  const isExcluded = createDiscoveryMatcher(excludePatterns, 'exclude');
+  const isIncluded = createDiscoveryMatcher(includes, 'include');
+  const matchesDefault = createDiscoveryMatcher(defaults, 'include');
+  const key = createHash('sha256')
+    .update(
+      JSON.stringify([
+        configRootDirectory,
+        includes,
+        defaults,
+        excludePatterns,
+      ]),
+    )
+    .digest('hex');
+  return {
+    dot: includes.length > 0,
+    ignoreForPackage: (packageDirectory: string) =>
+      collectSafePackageDirectoryIgnores({
+        configRootDir: configRootDirectory,
+        excludePatterns,
+        packageDirectory,
+      }),
+    key,
+    matches(filePath: string, packageDirectory: string) {
+      const relative = toPosixPath(
+        toRelativePath(configRootDirectory, filePath),
+      );
+      if (isExcluded(relative)) return false;
+      if (isIncluded(relative)) return true;
+      const local = toPosixPath(toRelativePath(packageDirectory, filePath));
+      return !hasDotSegment(local) && matchesDefault(local);
+    },
   };
 }
 
@@ -384,54 +365,13 @@ export async function collectExpectedSourceFiles(
     activeFrameworkFamilies?: ReadonlySet<ActiveFrameworkSourceFamily>;
   },
 ): Promise<Set<string>> {
-  const configured = getConfiguredSourcePatterns(config);
   const activeFrameworkFamilies =
     options?.activeFrameworkFamilies ??
     collectFrameworkFamiliesFromGraph(generatedGraph);
-  const include = expandDefaultToken({
-    configured: configured.include,
-    defaults: collectDefaultSourceIncludePatterns(activeFrameworkFamilies),
-  });
-  const exclude = expandSourceExcludePatterns({
-    configured: configured.exclude,
-    defaults: collectDefaultSourceExcludePatterns({
-      config,
-      outputRoots: workspaceContext.outputRoots,
-    }),
-  });
-  const includeMatcher = createCandidateGlobMatcher(include.patterns);
-  const excludeMatchers = createExcludeMatchers(exclude.patterns);
-  const configRootDirectory = normalizeAbsolutePath(config.rootDir);
-  const selectionKey = createHash('sha256')
-    .update(
-      JSON.stringify([
-        configRootDirectory,
-        include.patterns,
-        exclude.patterns,
-        exclude.usesDefaultBundle,
-        [...activeFrameworkFamilies].sort(compareCodeUnits),
-      ]),
-    )
-    .digest('hex');
   const candidates = await collectActivatedPackageFileCandidates(
     workspaceContext,
     undefined,
-    {
-      ignoreForPackage: (packageDirectory) =>
-        collectSafePackageDirectoryIgnores({
-          configRootDir: configRootDirectory,
-          excludePatterns: exclude.patterns,
-          packageDirectory,
-        }),
-      key: selectionKey,
-      matches: (filePath) =>
-        isSelectedSourceCandidate({
-          configRootDir: configRootDirectory,
-          excludeMatchers,
-          filePath,
-          includeMatcher,
-        }),
-    },
+    createSourceSelection(config, workspaceContext, activeFrameworkFamilies),
   );
 
   return new Set(

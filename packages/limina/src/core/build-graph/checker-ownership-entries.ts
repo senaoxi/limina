@@ -1,10 +1,7 @@
-import {
-  getActiveCheckers,
-  getAutoCheckerConfig,
-  type ResolvedLiminaInputs,
-} from '#config/runner';
+import { getActiveCheckers, type ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import {
+  createAutoEntrySelectionOptions,
   createCheckerEntrySelectionOptions,
   resolveCheckerEntrySelection,
 } from '../checkers/entry-selection';
@@ -33,19 +30,13 @@ async function collectAutoEntryPaths(options: {
   sourceConfigPaths: readonly string[];
   packageRootForPath?: (configPath: string) => string | undefined;
 }): Promise<string[]> {
-  const auto = getAutoCheckerConfig(options.config.scope?.checkers);
   const selection = await resolveCheckerEntrySelection(
     {
       config: options.config,
       sourceConfigPaths: options.sourceConfigPaths,
       packageRootForPath: options.packageRootForPath,
     },
-    {
-      checkerName: '__auto__',
-      exclude: auto.exclude ?? [],
-      include: ['**/tsconfig.json'],
-      matchRelativeToPackageRoot: true,
-    },
+    createAutoEntrySelectionOptions(options.config),
   );
   return selection.effectiveEntryPaths;
 }

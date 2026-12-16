@@ -2,7 +2,6 @@ import {
   type CheckerName,
   configContextPath,
   getActiveCheckers,
-  getAutoCheckerConfig,
   type ResolvedLiminaInputs,
 } from '#config/runner';
 import { collectRawWorkspacePackages } from '#core/workspace/actions';
@@ -11,6 +10,7 @@ import { LiminaStructuredError } from '../../check-reporting/errors';
 import {
   CheckerEntryInputError,
   type CheckerEntrySelectionOptions,
+  createAutoEntrySelectionOptions,
   createCheckerEntrySelectionOptions,
   resolveCheckerEntrySelection,
 } from '../checkers/entry-selection';
@@ -290,12 +290,7 @@ async function readTopology(
   const auto = await readSelection(
     config,
     result.configPaths,
-    {
-      checkerName: '__auto__',
-      include: ['**/tsconfig.json'],
-      exclude: getAutoCheckerConfig(config.scope?.checkers).exclude ?? [],
-      matchRelativeToPackageRoot: true,
-    },
+    createAutoEntrySelectionOptions(config),
     result.diagnostics,
     (configPath) => activatedRegions.findPackageForPath(configPath)?.directory,
   );

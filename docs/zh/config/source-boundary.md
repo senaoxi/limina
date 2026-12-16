@@ -32,7 +32,7 @@ export default defineConfig({
 
 `include` 和 `exclude` 都必须是非空字符串数组，且各自最多使用一次 `...`。
 
-路径从 Limina 选定的项目根目录（`config.rootDir`）算起。例如，`packages/**/src/**/*.ts` 会选中 `packages/ui/src/index.ts`。可以用 `../` 指向根目录外已纳入工作区的包。模式只筛选各已激活包中发现的文件，无法把未参与的包或已隔开的目录重新加进来。
+手写模式从 Limina 选定的项目根目录（`config.rootDir`）算起。例如，`packages/**/src/**/*.ts` 会选中 `packages/ui/src/index.ts`。可以用 `../` 指向根目录外已纳入工作区的包。模式只筛选各已激活包中发现的文件，无法把未参与的包或已隔开的目录重新加进来。
 
 ::: details 默认 `include` 通配模式集合（`...`）
 
@@ -41,6 +41,21 @@ export default defineConfig({
   :::
 
 框架主后缀推导只读取已激活源码配置的冻结语义权威。仅在 `package.json` 中安装框架依赖、或纯 TypeScript 项目仅因声明构建共享而由 `vue-tsc` 执行构建，都不会将 `.vue`、`.svelte` 或 `.astro` 加入默认源码边界。
+
+### 点路径段 {#dot-segments}
+
+默认集合从每个[激活包根](./regions.md)开始匹配。与 TypeScript 查找输入文件的规则一致，通配符不能匹配文件名或目录名开头的点。每一层点路径段都要单独匹配。要从当前目录递归选择 TypeScript 文件，请写 `./**/*.ts`。`scope.source.include` 不会把单独的 `.` 展开为文件模式。
+
+| 模式                    | 命中                                  | 跳过                               |
+| ----------------------- | ------------------------------------- | ---------------------------------- |
+| `**/*.ts`               | `src/main.ts`                         | `src/.helper.ts`、`.tools/task.ts` |
+| `.tools/**/*.ts`        | `.tools/task.ts`                      | `.tools/.cache/inner.ts`           |
+| `**/.tools/.cache/*.ts` | `app/.tools/.cache/inner.ts`          | `app/.tools/.cache/.local.ts`      |
+| `*.tools/**/*.ts`       | `.tools/task.ts`、`web.tools/task.ts` | `.web.tools/task.ts`               |
+
+最后一行的首个 `*` 可以匹配空串，紧接着的字面量 `.` 就能匹配首字符。`src/.*.ts` 可选中点文件，`.*/**/*.ts` 可选中首层点目录里的源码。排除模式和 `!**/inner.ts` 这样的反向模式在点目录内依然生效。
+
+保留默认集合时，Proof 接受检查器已经覆盖的隐藏 TypeScript 文件和活跃框架组件，例如 `.vitepress/theme/main.ts` 或 `.astro/types.d.ts`。文件必须在激活区域内且未被排除，实现文件仍要检查重复归属。若希望检查器漏掉文件时也能得到报告，可写 `include: ['...', '.vitepress/theme/**/*.ts']`。也可以直接选中 `.astro` 和 `.svelte-kit` 下的文件，无需替换默认排除集合。
 
 ### 辅助文件与 Vue 额外扩展后缀的按需覆盖
 
@@ -79,11 +94,11 @@ export default defineConfig({
 ::: details 默认排除集合（`...`）
 
 - 包管理器依赖目录：`node_modules`、`bower_components`、`jspm_packages`。
-- 受管框架工具链缓存目录：`.astro`、`.svelte-kit`、`.vitepress/cache`、`.vitepress/dist`。
+- VitePress 缓存和构建目录（`.vitepress/cache`、`.vitepress/dist`），显式选择 `.vitepress` 时也生效。
 - 来自 `package.entries` 和当前可见 `liminaOptions.outputs` 声明的已验证输出根。
   :::
 
-Limina 的内置治理工作流**不会**读取 `.gitignore`。将版本控制忽略规则与治理边界解耦，可以确保本地开发与干净 CI 检出面对完全一致的源码集合——被 `.gitignore` 忽略的生成源码同样受治理，除非通过 `scope.source.exclude` 或输出声明显式排除。
+Limina 的内置检查不读取 `.gitignore`。即使 Git 忽略了 `generated/`，其中匹配的文件也需要覆盖。要把它们移出源码边界，可以使用 `scope.source.exclude` 或声明输出根。
 
 声明 `liminaOptions.outputs: {}` 就会把相对该源码配置的 `./dist` 作为输出根。显式填写 `outDir` 时则使用指定路径。没有 `outputs` 声明或包条目输出时，Limina 不会仅因目录名为 `dist` 就推断输出。输出路径只作用于声明它的配置或包条目，不会扩展成全局同名目录排除。
 
