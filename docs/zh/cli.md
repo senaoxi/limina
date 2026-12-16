@@ -328,6 +328,8 @@ pnpm exec limina build packages/app/tsconfig.raw.json --raw --preset vue-tsc
 
 托管模式会生成并运行 `.limina/tsconfig/checkers/<checker>/outputs/` 下的输出构建配置。所选目标还可沿生成的依赖边，加入具有输出构建映射的可构建产物提供方，包括由其他检查器负责的产物提供方；这不表示构建全部工作区依赖。多个构建型检查器同时匹配所选目标时，必须传 `--preset`。`--watch` 使用所选检查器适配器的监听能力；不支持时明确失败。
 
+托管的 `build --watch` 和 `checker build --watch` 将普通编辑交给检查器增量处理。Limina 还会监听工作区内的项目成员、源码配置和导入关系变化。生成配置中的文件列表或项目引用发生变化时，Limina 会用更新后的配置重启检查器。例如，新增文件只要匹配 `include`，即使还没有文件导入它，也能报出类型错误。看到 `Managed watch paused` 时，请修复提示中的输入并保存，Limina 会再次尝试。修改 `limina.config.*` 或已安装的依赖后，请重新运行命令。
+
 托管构建在非 `watch` 模式成功后，还会补充 TypeScript 输出：把输出 `rootDir` 内的本地声明输入（`.d.ts`、`.d.cts`、`.d.mts`）按相对路径复制到 `outDir`。位于 `rootDir` 外或依赖包中的声明不会被复制；需要时把声明移入 `rootDir`、扩大 `liminaOptions.outputs.rootDir`，或添加显式复制步骤。
 
 `--raw` 用于直接运行 `tsc`、`tsgo` 或 `vue-tsc` 构建用户维护的 `tsconfig`。原始模式必须传 `--preset`，不会准备生成图，不读取 `liminaOptions.outputs`，不使用 Limina 推断引用，并拒绝 `.limina` 下的生成配置。
@@ -345,7 +347,7 @@ pnpm exec limina checker build packages/app/tsconfig.json --preset vue-tsc --wat
 
 不带路径时构建所有适用的内部声明入口。指定路径可以缩小目标，但它必须指向 Limina 已管理的源码配置或聚合配置。这里无需声明 `liminaOptions.outputs`。即使已有输出配置，这条命令也只写内部声明，不会更新给使用者的 `dist`。
 
-`--watch` 只允许和配置路径一起使用。`--preset` 也需要配置路径。
+`--watch` 和 `--preset` 都需要指定配置路径。监听期间，项目成员或推断出的项目引用发生变化时，Limina 会刷新内部声明图。
 
 这个命令仍然依赖对应检查器包。缺少对等依赖时，报告会提示需要安装的包，例如 `typescript`、`vue-tsc` 或 `@typescript/native-preview`。
 

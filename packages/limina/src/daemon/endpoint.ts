@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
 
-export const protocol = 7;
+export const protocol = 8;
 const isWindows = process.platform === 'win32';
 
 function digest(data: unknown): string {

@@ -14,7 +14,10 @@ import { classifyImportRuntimeEvidence } from '../import-analysis/runtime-eviden
 import { isTypeScriptJsonSourcePath } from '../import-analysis/typescript-imports';
 import { getResolvedTargetKind } from '../import-graph/declaration-classifier';
 import type { TypeScriptSemanticDependencyContext } from '../typescript-semantic/contracts';
-import type { NativeFileRequest } from '../typescript-semantic/native-file-requests';
+import {
+  nativeFileRequest,
+  type NativeFileRequest,
+} from '../typescript-semantic/native-file-requests';
 import type { ProjectSemanticContext } from './contracts';
 import type {
   ReferenceDependency,
@@ -305,7 +308,50 @@ export function projectNativeReferenceFacts(
     project.fileNames,
     analysis,
   );
-  if (requests === null) return undefined;
+  return requests === null
+    ? undefined
+    : referenceFacts(project, snapshot, requests);
+}
+
+export function rebindNativeReferenceFacts(
+  context: TypeScriptSemanticDependencyContext,
+  project: NativeReferenceProject,
+  snapshot: NativeEvidenceSnapshot,
+  prior: ReferenceGraphFacts,
+): ReferenceGraphFacts | undefined {
+  if (
+    !context.nativeInventory ||
+    !context.readDependencyFact ||
+    prior.unresolvedNativeRecords.length > 0 ||
+    prior.observations.length > 0
+  )
+    return undefined;
+  const roots = new Set(
+    context.nativeInventory.roots.map(({ source }) => source),
+  );
+  const selected: ProjectedRequests = { direct: [], support: [], missing: [] };
+  for (const { importRecord, resolvedFilePath } of prior.dependencies) {
+    const fact = context.readDependencyFact(importRecord);
+    if (
+      !fact.nativeEvidence ||
+      fact.resolution.target?.resolvedFileName !== resolvedFilePath
+    )
+      return undefined;
+    const target = roots.has(importRecord.filePath)
+      ? selected.direct
+      : selected.support;
+    target.push(
+      graphDependency(nativeFileRequest(importRecord, fact, 'borrow-owned')),
+    );
+  }
+  return referenceFacts(project, snapshot, selected);
+}
+
+function referenceFacts(
+  project: NativeReferenceProject,
+  snapshot: NativeEvidenceSnapshot,
+  requests: ProjectedRequests,
+): ReferenceGraphFacts {
   const { direct: rootDependencies, support: supportDependencies } = requests;
   const isRequired = (row: ReferenceDependency) =>
     row.referenceRequirement !== null;

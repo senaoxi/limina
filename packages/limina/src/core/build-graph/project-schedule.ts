@@ -3,7 +3,6 @@ import { residentAnalysis } from '#utils/resident-analysis';
 import { currentProfile } from '../../application/analysis/observability';
 import { canProject } from '../analysis-cache/resident-projection';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
-import { getWorkspaceSourceBoundarySnapshotIdentity } from '../project-dependencies/identity';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import { declarationDependencyTarget } from './checker-ownership-fact-qualification';
@@ -110,6 +109,9 @@ export function projectSchedule(
       dirty,
     };
   const resident = residentAnalysis()!;
+  const consumerBoundary = isConsumer
+    ? workspace.workspaceSourceBoundary.identity
+    : undefined;
   const key = analysisHash([
     'project-order',
     cache.identity,
@@ -118,9 +120,7 @@ export function projectSchedule(
     configs,
     caches.subscriptionPlan?.capabilities,
     caches.subscriptionPlan?.products,
-    getWorkspaceSourceBoundarySnapshotIdentity(
-      workspace.workspaceSourceBoundary,
-    ),
+    consumerBoundary,
   ]);
   const prior = resident.borrow<Topology>(key);
   const notified = resident.pendingProjects(key);

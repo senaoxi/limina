@@ -67,6 +67,11 @@ import {
 } from './governance-planner';
 import { IdlePrewarm, type PrewarmBinding } from './prewarm';
 import type { PrepareRequest } from './protocol';
+import {
+  publicationChunk,
+  publicationForTransfer,
+  type PublicationRead,
+} from './publication-blocks';
 import { SelectedExecutionInputs } from './selected-execution-inputs';
 import type { WorkspaceSession } from './session';
 
@@ -373,7 +378,7 @@ export class DaemonComputeService {
         );
       }
       const response: PrepareResponse = {
-        cachePublication: stagedPublication?.payload,
+        cachePublication: publicationForTransfer(stagedPublication?.payload),
         entryRoutes: computed.entryRoutes,
         expectedSourceFiles: computed.expectedSourceFiles,
         frameworkInferenceAmbiguities:
@@ -812,6 +817,14 @@ export class DaemonComputeService {
     for (const peer of peers)
       responses.push(await this.#validateInputs(peer, replay));
     return responses;
+  }
+
+  readPublication(request: PublicationRead): readonly Uint8Array[] {
+    const handle = this.#liveHandles.get(request.snapshotId);
+    return publicationChunk(
+      handle?.aborted ? undefined : handle?.stagedPublication?.payload,
+      request,
+    );
   }
 
   commitPublication(options: {

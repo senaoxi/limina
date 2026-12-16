@@ -291,25 +291,36 @@ export class AnalysisCacheBlocks {
       blocks: pendingBlocks,
     };
   }
-  writePreparedBlocks(
+  async writePreparedBlocks(
     index: AnalysisSnapshotIndex,
     pendingBlocks: ReadonlyMap<string, Uint8Array>,
-  ): {
+    readBlock?: (digest: string, size: number) => Promise<Buffer>,
+  ): Promise<{
     writtenBytes: number;
     writtenPaths: readonly string[];
-  } {
+  }> {
     let writtenBytes = 0;
     const writtenPaths: string[] = [];
     try {
       for (const reference of index.storage.blocks) {
         if (this.#hasContent(reference)) continue;
-        const raw = pendingBlocks.get(reference.digest);
+        const raw =
+          pendingBlocks.get(reference.digest) ??
+          (await readBlock?.(reference.digest, reference.bytes));
         if (raw === undefined) {
           throw new Error(
             `Missing prepared analysis block ${reference.digest}.`,
           );
         }
         const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        if (
+          readBlock &&
+          (bytes.length !== reference.bytes ||
+            analysisBlockDigest(bytes) !== reference.digest)
+        )
+          throw new Error(
+            `Invalid prepared analysis block ${reference.digest}.`,
+          );
         const targetPath = this.#path(reference);
         const reservation =
           workflowMode() === 'active'

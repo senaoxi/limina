@@ -1042,6 +1042,13 @@ export class LiminaPreflightManager {
           assertCurrent: validate,
           namespace: this.artifactNamespace,
           publication,
+          readBlock:
+            publication.kind === 'write' && publication.deferred
+              ? session.client.publicationReader(
+                  snapshotId,
+                  publication.deferred,
+                )
+              : undefined,
         });
       } catch (error) {
         assertOwner();

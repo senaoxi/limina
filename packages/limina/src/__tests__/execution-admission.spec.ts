@@ -1,5 +1,6 @@
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import {
   appendFile,
   cp,
@@ -19,6 +20,7 @@ import { createCheckerFailureIssues } from '../commands/checker-failure-issues';
 import { loadConfig } from '../config/loader';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { assessCompilationPrerequisites } from '../core/build-graph/analysis-admission';
+import { registerRemoteCompletenessVerifier } from '../core/build-graph/candidate-completeness-seal';
 import { sourceCompletenessSeal } from '../core/build-graph/source-completeness-seal';
 import { identifier } from '../domain/shared/identifiers';
 import { LiminaPreflightManager } from '../preflight/manager';
@@ -773,6 +775,74 @@ function expectRejectedTarget(
 }
 
 describe('managed execution admission', () => {
+  it
+    .runIf(workflowMode() === 'active')
+    .each(['stable', 'mutation', 'launch', 'denied'])(
+    'checks one remote closure per effect and catches in-flight changes (%s)',
+    async (change) => {
+      const input = await createAdmissionScopeFixture(false, false);
+      const target = input.targets[1]!;
+      const config = input.graph.sourceToDts
+        .get('tsc')!
+        .get(target.sourceConfigPath!)!;
+      const { compilerOptions } = JSON.parse(
+        input.graph.generatedFiles.get(config)!,
+      );
+      const info = path.resolve(
+        path.dirname(config),
+        compilerOptions.tsBuildInfoFile,
+      );
+      await mkdir(path.dirname(info), { recursive: true });
+      await writeFile(info, 'stale');
+      const source = input.fixture.path('d.ts');
+      const before = await stat(source);
+      const requests: string[] = [];
+      registerRemoteCompletenessVerifier(input.graph, {
+        desiredRevision: input.graph.artifactPlan.desiredRevision,
+        async verifyExecution() {
+          // The stale build info disappears only after mutation authorization.
+          const stage = existsSync(info) ? 'mutation' : 'launch';
+          requests.push(stage);
+          if (change === stage) {
+            await writeFile(source, 'export const d = 2;');
+            await utimes(source, before.atime, before.mtime);
+          }
+          // Input drift takes priority over a simultaneous compilation refusal.
+          if (
+            stage === 'launch' &&
+            (change === 'denied' || change === 'launch')
+          )
+            return {
+              verified: true,
+              refusal: {
+                decision: 'denied',
+                diagnostics: [
+                  {
+                    code: 'LIMINA_EXECUTION_COMPILATION_UNAVAILABLE',
+                    message: 'Missing declaration provider.',
+                  },
+                ],
+              },
+            };
+          return { verified: true };
+        },
+      });
+      const selected = { ...input, targets: [target] };
+      const result = await executeAdmissionScope(selected);
+      expect(requests).toEqual(
+        change === 'mutation' ? ['mutation'] : ['mutation', 'launch'],
+      );
+      expect(existsSync(info)).toBe(change === 'mutation');
+      expect(input.started).toEqual(
+        change === 'stable' ? [target.sourceConfigPath] : [],
+      );
+      if (change === 'stable') expect(result.passed).toBe(true);
+      else if (change === 'denied')
+        expectRejectedTarget(selected, result, 'denied', 'launch');
+      else expectRejectedTarget(selected, result, 'unavailable', change);
+    },
+  );
+
   it('governs transitive implicit references absent from dependency edges', async () => {
     const input = await createAdmissionScopeFixture(true, false, true);
     expect(input.graph.dependencyEdges).toEqual([]);

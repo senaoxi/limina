@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import ts from 'typescript';
 import { nativeCollectionStatus } from '../../domain/analysis/native-collection';
 import type { NativeEvidenceContext } from '../../domain/analysis/native-context';
 import type {
@@ -182,7 +183,7 @@ function hasMatchingProjectInputs(
     compilationScope: project.compilationObligationScope ?? 'source-options',
     coverage: nativeFingerprint(record.native!.snapshot.coverageIndexes[0]),
     hostContract: nativeHostContract(),
-    typescriptVersion: '6.0.3',
+    typescriptVersion: ts.version,
   };
   return Object.entries(expected).every(
     ([key, value]) => context.inputs[key as keyof typeof expected] === value,

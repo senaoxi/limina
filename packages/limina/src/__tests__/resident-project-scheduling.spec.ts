@@ -3,7 +3,7 @@ import { compareCodeUnits } from '#utils/collections';
 import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
-import { stat, utimes, writeFile } from 'node:fs/promises';
+import { stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
@@ -28,14 +28,22 @@ const source = 'packages/app/src/index.ts';
 const withImport =
   'import { value } from "@example/lib"; export const answer: number = value;\n';
 
-function createWorkspace(checker: 'tsc' | 'vue-tsc') {
-  const config = tsConfig(['src/**/*.ts', 'src/**/*.vue'], {
+function projectConfig(
+  options?: Record<string, unknown>,
+  include = ['src/**/*.ts', 'src/**/*.vue'],
+) {
+  return tsConfig(include, {
     composite: true,
     declaration: true,
     emitDeclarationOnly: true,
     rootDir: 'src',
     outDir: 'dist',
+    ...options,
   });
+}
+
+function createWorkspace(checker: 'tsc' | 'vue-tsc') {
+  const config = projectConfig();
   return createSemanticRepairFixture({
     'package.json': '{"name":"scheduling","private":true}',
     'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
@@ -134,6 +142,10 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
           prepared,
           reused,
           declaration,
+          coverage: graph.sourceConfigCoverage?.inputVersion,
+          reference: graph.ownershipPlan.promotionInputs?.find(
+            ({ fact }) => fact.consumerConfigPath === fixture.path(app),
+          ),
           plan: {
             edges: graph.dependencyEdges,
             owners: graph.ownershipPlan.typeConfigs,
@@ -155,6 +167,78 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
 describe.runIf(workflowMode() === 'active')(
   'resident producer scheduling',
   () => {
+    it('rebinds Native references only while both the resolved file and its owner stay current', async () => {
+      const fixture = await createWorkspace('tsc');
+      try {
+        await linkSemanticWorkspacePackages(fixture.root, ['lib']);
+        await linkPackages(fixture.root, [['typescript', 'typescript']]);
+        await writeFile(fixture.path(source), withImport);
+        await writeFile(
+          fixture.path(app),
+          projectConfig({
+            paths: {
+              '@example/lib': ['../lib/src/first.ts', '../lib/src/index.ts'],
+            },
+          }),
+        );
+        const run = createSession(fixture);
+        const seed = await run('publish');
+        const target = fixture.path('packages/lib/src/index.ts');
+        expect(seed.plan.edges).toMatchObject([{ resolvedFilePath: target }]);
+        const original = seed.reference!.fact.nativeEvidence!.origin.context;
+        let previousCoverage = seed.coverage;
+        const added = fixture.path('packages/lib/src/added.ts');
+        for (const edit of ['add', 'options', 'remove']) {
+          if (edit === 'add') await writeFile(added, 'export const n = 1;');
+          else if (edit === 'options')
+            await writeFile(
+              fixture.path(library),
+              projectConfig({ noUnusedLocals: true }),
+            );
+          else await unlink(added);
+          const result = await run('publish');
+          expect(result.prepared, edit).toEqual([library]);
+          expect(result.scheduled, edit).toEqual([library]);
+          expect(result.reused, edit).toEqual({ [app]: 1 });
+          expect(result.reordered, edit).toBe(false);
+          expect(result.reindexed, edit).toBe(edit !== 'options');
+          expect(result.plan.edges, edit).toEqual(seed.plan.edges);
+          const evidence = result.reference?.fact.nativeEvidence;
+          expect(result.coverage, edit).toBeDefined();
+          expect(result.coverage, edit).not.toBe(previousCoverage);
+          previousCoverage = result.coverage;
+          expect(evidence?.origin.context.collectionId, edit).toBe(
+            original.collectionId,
+          );
+          expect(evidence?.origin.context.epoch, edit).toBe(result.coverage);
+          expect(result.reference?.key, edit).toMatchObject({
+            contextId: evidence?.origin.context.id,
+            requestId: evidence?.requestId,
+          });
+          expect((await run('warm')).prepared, edit).toEqual([]);
+        }
+        const preferred = fixture.path('packages/lib/src/first.ts');
+        await writeFile(preferred, 'export const value = 2;');
+        const changed = await run('publish');
+        expect(changed.prepared).toEqual([app, library]);
+        expect(changed.plan.edges).toMatchObject([
+          { resolvedFilePath: preferred },
+        ]);
+        expect(changed.plan).toEqual((await run('disabled')).plan);
+        expect((await run('warm')).prepared).toEqual([]);
+        await writeFile(
+          fixture.path(library),
+          projectConfig({ noUnusedLocals: true }, ['src/index.ts']),
+        );
+        for (const mode of ['warm', 'force'] as const)
+          await expect(run(mode)).rejects.toThrow(
+            /Unproved necessary compilation relation/u,
+          );
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
     it.each(['tsc', 'vue-tsc'] as const)(
       '%s schedules only the importer when a missed edit preserves the declaration and timestamp',
       async (checker) => {

@@ -1,6 +1,7 @@
 import type { AnalysisProviderSet } from '#core';
 import { compareCodeUnits } from '#utils/collections';
 import { setImmediate } from 'node:timers/promises';
+import type { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import type { GeneratedTsconfigGraphResult } from '../build-graph/types';
 import type { ProjectDependencyCollection } from '../project-dependencies/contracts';
@@ -59,7 +60,10 @@ export type SourceFactConsumer = (
 ) => void;
 
 export async function collectSourceProjectFacts(
-  options: SourceFactInputs & { targetPaths?: ReadonlySet<string> },
+  options: SourceFactInputs & {
+    targetPaths?: ReadonlySet<string>;
+    projectInputs?: (projectPath: string) => EpochInputs;
+  },
   entries: readonly SourceProjectEntry[],
   consume: SourceFactConsumer,
 ): Promise<void> {
@@ -76,7 +80,54 @@ export async function collectSourceProjectFacts(
     planRuleSubscriptions(['source:import-authority']),
   );
   const unitByPath = createUnitByProjectPath(options.generatedGraph);
-  const resourceCollector = new ResourceFactCollector(workspaceLookup);
+  const sharedResources = options.projectInputs
+    ? undefined
+    : new ResourceFactCollector(workspaceLookup);
+  async function collectProject(entry: SourceProjectEntry): Promise<void> {
+    const project = {
+      ...entry.project,
+      fileNames: entry.fileNames,
+      ownedFileNames: entry.fileNames,
+    };
+    const unit = unitByPath.get(project.configPath);
+    const owner =
+      workspaceLookup.findOwnerForFile(project.configPath) ??
+      (entry.fileNames[0] === undefined
+        ? null
+        : workspaceLookup.findOwnerForFile(entry.fileNames[0]));
+    const runtime = await prepareRuntimeProjectFacts({
+      view,
+      providers,
+      project,
+      unit,
+      workspaceSourceBoundary,
+      packageRootDir:
+        unit?.packageRootDir ?? owner?.directory ?? options.rootDir,
+    });
+    const failure = runtime.failures[0];
+    if (failure !== undefined)
+      throw new Error(
+        `Source-check semantic dependency collection failed at ${failure.stage}: ${failure.reason}`,
+      );
+    const governingProject =
+      unit === undefined || unit.configPath === project.configPath
+        ? project
+        : await providers.tsconfig.getProject(unit.configPath, unit.context);
+    const collector =
+      sharedResources ?? new ResourceFactCollector(workspaceLookup);
+    try {
+      const resources = collector.collect({
+        collection: runtime,
+        project: governingProject,
+        checkerNames: entry.checkerNames,
+        typeEvidence: providers.typeEvidence,
+      });
+      consume(entry, { runtime, resources });
+    } finally {
+      if (!sharedResources) collector.dispose();
+    }
+    providers.typeEvidence.completeProject(governingProject.configPath);
+  }
   try {
     for (const entry of entries) {
       if (
@@ -84,47 +135,13 @@ export async function collectSourceProjectFacts(
         !options.targetPaths.has(entry.project.configPath)
       )
         continue;
-      const project = {
-        ...entry.project,
-        fileNames: entry.fileNames,
-        ownedFileNames: entry.fileNames,
-      };
-      const unit = unitByPath.get(project.configPath);
-      const owner =
-        workspaceLookup.findOwnerForFile(project.configPath) ??
-        (entry.fileNames[0] === undefined
-          ? null
-          : workspaceLookup.findOwnerForFile(entry.fileNames[0]));
-      const runtime = await prepareRuntimeProjectFacts({
-        view,
-        providers,
-        project,
-        unit,
-        workspaceSourceBoundary,
-        packageRootDir:
-          unit?.packageRootDir ?? owner?.directory ?? options.rootDir,
-      });
-      const failure = runtime.failures[0];
-      if (failure !== undefined)
-        throw new Error(
-          `Source-check semantic dependency collection failed at ${failure.stage}: ${failure.reason}`,
-        );
-      const governingProject =
-        unit === undefined || unit.configPath === project.configPath
-          ? project
-          : await providers.tsconfig.getProject(unit.configPath, unit.context);
-      const resources = resourceCollector.collect({
-        collection: runtime,
-        project: governingProject,
-        checkerNames: entry.checkerNames,
-        typeEvidence: providers.typeEvidence,
-      });
-      consume(entry, { runtime, resources });
-      providers.typeEvidence.completeProject(governingProject.configPath);
+      const inputs = options.projectInputs?.(entry.project.configPath);
+      if (inputs) await inputs.run(() => collectProject(entry));
+      else await collectProject(entry);
       await setImmediate();
     }
   } finally {
-    resourceCollector.dispose();
+    sharedResources?.dispose();
   }
 }
 

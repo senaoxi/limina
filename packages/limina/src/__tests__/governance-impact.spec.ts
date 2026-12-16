@@ -16,18 +16,25 @@ const rows = new Map([
   ['c', { digest: '3', targets: ['a', 'external'] }],
   ['d', { digest: '4', targets: [] }],
 ]);
-const index = indexConsumers(projects, rows);
+const implementations = new Set(['a', 'b', 'c', 'd']);
+const index = indexConsumers(projects, rows, implementations);
 
-it('qualifies owners and direct importers before traversing consumers', () => {
+it('defers bounded imports while retaining direct reads of external and declaration inputs', () => {
   expect(affectedProjects(index, ['external'])).toEqual(new Set(['c']));
-  expect(affectedProjects(index, ['c'])).toEqual(new Set(['b', 'c']));
+  expect(affectedProjects(index, ['c'])).toEqual(new Set(['c']));
+  const declarations = indexConsumers(projects, rows, new Set());
+  expect(affectedProjects(declarations, ['c'])).toEqual(new Set(['b', 'c']));
+  const withResource = new Map<string, FactSignature>(rows);
+  withResource.set('b', { digest: '2', targets: ['c'], resources: ['c'] });
+  const resources = indexConsumers(projects, withResource, implementations);
+  expect(affectedProjects(resources, ['c'])).toEqual(new Set(['b', 'c']));
   expect(affectedProjects(index, ['d'])).toEqual(new Set(['d']));
   expect(affectedProjects(index, ['c', 'missing'])).toBeUndefined();
   const deleted = new Map(rows);
   deleted.delete('a');
-  expect(affectedProjects(indexConsumers(projects, deleted), ['b'])).toEqual(
-    new Set(['b']),
-  );
+  expect(
+    affectedProjects(indexConsumers(projects, deleted, implementations), ['b']),
+  ).toEqual(new Set(['b']));
 });
 
 it('stops at the first unchanged subscription, including a changed external declaration', () => {
@@ -43,7 +50,7 @@ it('stops at the first unchanged subscription, including a changed external decl
 });
 
 it('propagates resolution changes without re-entering cycles or using uncollected rows', () => {
-  const first = affectedProjects(index, ['c'])!;
+  const first = affectedProjects(index, ['c', 'b'])!;
   const collected = new Map<string, FactSignature>([
     ['b', { digest: '2', targets: ['d'] }],
   ]);

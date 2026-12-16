@@ -7,6 +7,8 @@ export interface ProjectBoundary {
 export interface FactSignature {
   readonly digest: string;
   readonly targets: readonly string[];
+  readonly outgoing?: string;
+  readonly resources?: readonly string[];
 }
 
 export interface ImpactIndex {
@@ -27,14 +29,13 @@ function add(
 export function indexConsumers(
   projects: readonly ProjectBoundary[],
   signatures: ReadonlyMap<string, FactSignature>,
+  implementations: ReadonlySet<string>,
 ): ImpactIndex {
   const consumers = new Map<string, Set<string>>();
   const dependents = new Map<string, Set<string>>();
   for (const project of projects) {
     for (const file of project.files) add(consumers, file, project.path);
   }
-  // Only follow edges that were actually consumed. An external declaration
-  // can invalidate its importer, but never becomes a governed project.
   for (const [project, row] of signatures) {
     for (const file of row.targets) {
       const providers = consumers.get(file);
@@ -44,8 +45,12 @@ export function indexConsumers(
       }
     }
   }
-  for (const [project, row] of signatures)
-    for (const file of row.targets) add(consumers, file, project);
+  for (const [project, row] of signatures) {
+    for (const file of row.targets)
+      if (!implementations.has(file)) add(consumers, file, project);
+    if (row.resources)
+      for (const file of row.resources) add(consumers, file, project);
+  }
   return { consumers, dependents };
 }
 
@@ -56,8 +61,6 @@ export function affectedProjects(
   const affected = new Set<string>();
   for (const file of changes) {
     const consumers = index.consumers.get(file);
-    // Configuration, lookup misses or unknown ambient inputs can affect
-    // consumers outside the known positive resolution edges.
     if (!consumers) return undefined;
     for (const project of consumers) affected.add(project);
   }
@@ -69,6 +72,11 @@ export function hasSameTargets(
   current: FactSignature,
 ): boolean {
   return (
+    prior?.resources?.length === current.resources?.length &&
+    (prior?.resources?.every(
+      (file, index) => file === current.resources?.[index],
+    ) ??
+      true) &&
     prior?.targets.length === current.targets.length &&
     prior.targets.every((target, index) => target === current.targets[index])
   );
@@ -87,7 +95,11 @@ export function affectedConsumers(
     const prior = previous.get(project);
     const current = collected.get(project);
     if (!current) throw new Error('Incomplete governance fact collection.');
-    if (prior?.digest === current.digest && hasSameTargets(prior, current))
+    if (
+      current.outgoing === undefined
+        ? prior?.digest === current.digest && hasSameTargets(prior, current)
+        : current.outgoing === prior?.outgoing
+    )
       continue;
     const consumers = index.dependents.get(project);
     if (!consumers) continue;

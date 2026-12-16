@@ -137,6 +137,7 @@ export function spawnAndMeasure(
   },
   options: {
     onChild?: (child: ChildProcess) => void;
+    onWatchReady?: () => void;
     signal?: AbortSignal;
   } = {},
 ): Promise<CheckerHostSpawnMeasurement> {
@@ -161,15 +162,40 @@ export function spawnAndMeasure(
       resolve({ ...measurement, durationMs: performance.now() - startedAt });
     };
 
+    const { onWatchReady } = options;
     const child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,
       detached: process.platform !== 'win32',
       shell: spec.shell,
-      stdio: spec.stdio,
+      stdio: onWatchReady
+        ? [spec.stdio, spec.stdio, spec.stdio, 'ipc']
+        : spec.stdio,
     });
 
     const releaseOwnership = ownChildProcessTree(child);
+    if (onWatchReady) {
+      let isReady = false;
+      const failStartup = (): void => {
+        cancelledMeasurement ??= {
+          status: 1,
+          durationMs: 0,
+          error: new Error('TypeScript watch startup handshake failed.'),
+        };
+        terminateChildProcessTree(child);
+      };
+      child.once('message', (message) => {
+        if (message !== 'tsc-watch-ready') {
+          failStartup();
+          return;
+        }
+        isReady = true;
+        onWatchReady();
+      });
+      child.once('disconnect', () => {
+        if (!isReady && !signal?.aborted) failStartup();
+      });
+    }
     if (spec.stdio === 'pipe')
       child.once('exit', () => terminateChildProcessTree(child));
     notifyChild(options.onChild, child);

@@ -67,6 +67,7 @@ export interface ResumedProject {
   reads: EpochInputs;
   collection: ReferenceGraphFacts;
   projection?: LockedProjection;
+  resident?: ResidentLockedProject;
 }
 
 export interface ResidentLockedProject {
@@ -82,14 +83,22 @@ export interface ResidentLockedProject {
 export function residentLockedProject(
   options: LockedProjectOptions,
   request: ProjectDependencyRequest,
-  handoffKey: string,
+  handoffKey?: string,
 ): ResidentLockedProject | undefined {
   const slot = lockedProjectSlot(options);
   if (!slot) return undefined;
-  const { key, definition } = slot;
+  const state = captureLockedState(slot.definition, request, handoffKey);
+  return captureProject(options, request, slot.key, state);
+}
+
+function captureProject(
+  options: LockedProjectOptions,
+  request: ProjectDependencyRequest,
+  key: string,
+  state: LockedProjectState,
+): ResidentLockedProject {
   const cache = options.caches.analysisCache!;
   const resident = residentAnalysis()!;
-  const state = captureLockedState(definition, request, handoffKey);
   function capture(
     collection: ReferenceGraphFacts,
     reads: EpochInputs,
@@ -145,7 +154,7 @@ export function currentLockedProject(options: LockedProjectOptions):
   | {
       request: ProjectDependencyRequest;
       accepted: ResumedProject;
-      handoffKey: string;
+      handoffKey?: string;
     }
   | undefined {
   const slot = lockedProjectSlot(options);
@@ -163,12 +172,27 @@ export function currentLockedProject(options: LockedProjectOptions):
     const reads = new EpochInputs(cache.inputs);
     if (!reads.validateSynchronous(row.proof.reads, cache.configReads.replay()))
       return undefined;
+    const state =
+      row.state.boundary === options.workspaceSourceBoundary.identity
+        ? row.state
+        : captureLockedState(slot.definition, request);
     const collection = resumeNativeReferences(
       request,
       row.collection,
-      row.state.nativeKey!,
+      state.nativeKey!,
+      state !== row.state,
     );
     if (!collection) return undefined;
+    if (state !== row.state) {
+      return {
+        request,
+        accepted: {
+          reads,
+          collection,
+          resident: captureProject(options, request, slot.key, state),
+        },
+      };
+    }
     restored = { reads, collection };
   } else {
     restored = resumeFrameworkReferences(

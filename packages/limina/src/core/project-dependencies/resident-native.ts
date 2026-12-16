@@ -1,11 +1,15 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
+import { previousCoverageEvidence } from '../analysis-cache/context-records';
 import type { DiscoveryRecord } from '../analysis-cache/contracts';
 import type { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { nativeContextInputReceipt } from '../analysis-cache/native-context-input-receipt';
 import type { ProjectDependencyRequest } from './contracts';
 import { retainNativeObservation } from './native-evidence-retention';
-import { completedNativeEvidence } from './native-reference-facts';
+import {
+  completedNativeEvidence,
+  rebindNativeReferenceFacts,
+} from './native-reference-facts';
 import { registerNativeConfigContext } from './provider';
 import type { ReferenceGraphFacts } from './reference-facts';
 import { restoreCollectionContext } from './semantic-facts';
@@ -67,6 +71,7 @@ export function resumeNativeReferences(
   request: ProjectDependencyRequest,
   prior: ReferenceGraphFacts,
   key: string,
+  hasBoundaryChanged: boolean,
 ): ReferenceGraphFacts | undefined {
   const { caches } = request;
   if (!caches?.referenceFacts || caches.referenceFacts.has(key))
@@ -79,14 +84,21 @@ export function resumeNativeReferences(
     !context ||
     !snapshot ||
     nativeContextInputReceipt(snapshot)?.configPath !==
-      request.context.configPath ||
-    !hasMatchingNativeEvidence(snapshot, prior.nativeEvidence)
+      request.context.configPath
   )
     return undefined;
 
   // The current snapshot owns this invocation's execution inputs and any
   // archive binding. Only the immutable projection crosses the boundary.
-  const facts = { ...prior, nativeEvidence: snapshot };
+  const original = hasBoundaryChanged
+    ? previousCoverageEvidence(context)
+    : snapshot;
+  if (!original || !hasMatchingNativeEvidence(original, prior.nativeEvidence))
+    return undefined;
+  const facts = hasBoundaryChanged
+    ? rebindNativeReferenceFacts(context, request.context, snapshot, prior)
+    : { ...prior, nativeEvidence: snapshot };
+  if (!facts) return undefined;
   caches.typeScriptSemanticFactsCache.set(key, context);
   registerNativeConfigContext(request, context);
   retainNativeObservation(caches, snapshot);

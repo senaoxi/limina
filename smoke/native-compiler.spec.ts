@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -7,6 +7,7 @@ import {
   type ConsumerFixture,
   createConsumerFixture,
   packLiminaDistribution,
+  runCommand,
   runPnpm,
 } from './helpers';
 
@@ -56,6 +57,8 @@ describe('packed Native compiler compatibility', () => {
           });
           expect(result.exitCode).toBe(0);
         }
+        if (version === '5.9.3' || version === '6.0.3')
+          await assertResidentPreparation(fixture.fixtureDir);
         await writeFile(
           path.join(fixture.fixtureDir, 'app/src/peer.ts'),
           'export const value: string = 1;\n',
@@ -89,6 +92,61 @@ describe('packed Native compiler compatibility', () => {
     },
   );
 });
+
+async function assertResidentPreparation(cwd: string): Promise<void> {
+  const binary = path.join(cwd, 'node_modules/limina/bin/limina.js');
+  const options = {
+    cwd,
+    env: {
+      LIMINA_DAEMON: 'true',
+      LIMINA_DAEMON_PREWARM: 'false',
+      NODE_OPTIONS: '',
+    },
+  };
+  const prepare = async (name: string) => {
+    const output = path.join(cwd, '..', name);
+    await runCommand(
+      process.execPath,
+      [binary, 'graph', 'prepare', '--profile-output', output],
+      options,
+    );
+    const entries = await readdir(output);
+    const files = entries.filter((file) => file.endsWith('.json'));
+    expect(files).toHaveLength(1);
+    const { metrics } = JSON.parse(
+      await readFile(path.join(output, files[0]!), 'utf8'),
+    ) as { metrics: { key: string; value: number }[] };
+    return (key: string) =>
+      metrics
+        .filter((row) => row.key === key)
+        .reduce((total, row) => total + row.value, 0);
+  };
+  try {
+    const first = await prepare('cold');
+    const prepared = first('graph.locked-projects.prepared');
+    expect(prepared).toBeGreaterThan(0);
+    const second = await prepare('repeat');
+    expect(second('daemon.locked-projects.reused')).toBe(prepared);
+    expect(second('graph.locked-projects.pending')).toBe(0);
+    expect(second('graph.locked-projects.prepared')).toBe(0);
+    const readEdges = async () => {
+      const manifest = JSON.parse(
+        await readFile(path.join(cwd, '.limina/manifest.json'), 'utf8'),
+      ) as { dependencyEdges: { importedSpecifier: string }[] };
+      return manifest.dependencyEdges.map((edge) => edge.importedSpecifier);
+    };
+    expect(await readEdges()).toContain('./peer.js');
+    const source = path.join(cwd, 'app/src/index.ts');
+    const previous = await readFile(source);
+    await writeFile(source, 'export const value = 2;\n');
+    const changed = await prepare('changed');
+    expect(changed('graph.locked-projects.prepared')).toBeGreaterThan(0);
+    expect(await readEdges()).not.toContain('./peer.js');
+    await writeFile(source, previous);
+  } finally {
+    await runCommand(process.execPath, [binary, 'daemon', 'stop'], options);
+  }
+}
 
 async function writeDeclarationContextFixture(root: string): Promise<void> {
   await writeFile(

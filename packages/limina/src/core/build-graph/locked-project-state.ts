@@ -2,10 +2,7 @@ import { analysisHash } from '#utils/analysis-hash';
 import { canProject } from '../analysis-cache/resident-projection';
 import { getAstroSourceProject } from '../astro-semantic/project';
 import type { ProjectDependencyRequest } from '../project-dependencies/contracts';
-import {
-  getProjectSemanticCacheIdentity,
-  getWorkspaceSourceBoundarySnapshotIdentity,
-} from '../project-dependencies/identity';
+import { getProjectSemanticCacheIdentity } from '../project-dependencies/identity';
 import { withDeclarationLoading } from '../project-dependencies/provider';
 import { projectDependencyFactsKey } from '../project-dependencies/semantic-facts';
 import { createSvelteSourceProject } from '../svelte-semantic/project';
@@ -17,9 +14,10 @@ import { sourceProjectToolchain } from './framework-source-authority';
 // workspace lookup, Vue subscription and package map always come from this run.
 export interface LockedProjectState {
   readonly definition: string;
+  readonly boundary: string;
   readonly roots: readonly string[];
   readonly runtimeRoots?: readonly string[];
-  readonly handoffKey: string;
+  readonly handoffKey?: string;
   readonly semanticKey: string;
   readonly nativeKey?: string;
   readonly vueId?: string;
@@ -61,8 +59,14 @@ export function lockedProjectSlot(
     project.packageRootDir,
     [...project.packageRootByFileName],
     sourceProjectToolchain(project),
-    caches.sourceConfigCoverage?.inputVersion,
-    getWorkspaceSourceBoundarySnapshotIdentity(workspaceSourceBoundary),
+    state.semanticAuthority.family === 'typescript' &&
+    workspaceSourceBoundary.sourceConfigCoverage &&
+    workspaceSourceBoundary.sourceConfigCoverage === caches.sourceConfigCoverage
+      ? null
+      : [
+          caches.sourceConfigCoverage?.inputVersion,
+          workspaceSourceBoundary.identity,
+        ],
   ]);
   return { key, definition };
 }
@@ -70,11 +74,12 @@ export function lockedProjectSlot(
 export function captureLockedState(
   definition: string,
   request: ProjectDependencyRequest,
-  handoffKey: string,
+  handoffKey?: string,
 ): LockedProjectState {
   const { context } = request;
   return {
     definition,
+    boundary: context.workspaceSourceBoundary.identity,
     roots: context.fileNames,
     runtimeRoots: request.runtimeFileNames,
     handoffKey,
@@ -101,7 +106,10 @@ export function bindLockedState(
     caches,
     importAnalysis,
     compilationObligationScope: 'generated-declaration-project-v1',
-    projectSemanticCacheIdentity: state.semanticKey,
+    projectSemanticCacheIdentity:
+      state.boundary === workspaceSourceBoundary.identity
+        ? state.semanticKey
+        : undefined,
     residentOwner: 'locked-project',
     runtimeFileNames: state.runtimeRoots,
     context: {
@@ -133,9 +141,15 @@ export function bindLockedState(
     },
   });
   const { context } = request;
-  return context.vueSemanticIdentity?.id === state.vueId &&
-    context.astroSemanticProject?.seed.id === state.astroSeed &&
-    context.svelteSemanticProject?.packageIdentity === state.sveltePackage
-    ? request
-    : undefined;
+  if (
+    context.vueSemanticIdentity?.id !== state.vueId ||
+    context.astroSemanticProject?.seed.id !== state.astroSeed ||
+    context.svelteSemanticProject?.packageIdentity !== state.sveltePackage
+  )
+    return undefined;
+  if (request.projectSemanticCacheIdentity !== undefined) return request;
+  return {
+    ...request,
+    projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(request),
+  };
 }

@@ -1,5 +1,6 @@
 import type { AnalysisProviderSet } from '#core';
 import { setImmediate } from 'node:timers/promises';
+import type { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { withProjectEvidence } from '../analysis-cache/evidence-scope';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import type { GeneratedTsconfigGraphResult } from '../build-graph/types';
@@ -51,6 +52,7 @@ export async function visitGraphProjectDependencies(
     managedOutputLookup: ManagedOutputDeclarationLookup;
     projects: readonly ProjectInfo[];
     targetPaths?: ReadonlySet<string>;
+    projectInputs?: (projectPath: string) => EpochInputs;
     providers: AnalysisProviderSet;
     rootDir: string;
     workspaceLookup: WorkspaceLookupIndex;
@@ -169,9 +171,13 @@ export async function visitGraphProjectDependencies(
       if (options.targetPaths && !options.targetPaths.has(project.configPath))
         continue;
       try {
+        const inputs = options.projectInputs?.(project.configPath);
         await withScopedBorrowedNativeContexts(
           providers.projectDependencies,
-          () => visitProject(project),
+          () =>
+            inputs
+              ? inputs.run(() => visitProject(project))
+              : visitProject(project),
         );
       } finally {
         // Yield between projects so WeakRefs release and parallel tasks stay responsive.
