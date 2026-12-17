@@ -10,7 +10,7 @@
 
 [Astro 测试基线与兼容性下限策略](./technology-stack.md#astro-测试基线与兼容性下限)负责基线升级与冻结的最低版本 fixture。Checker 分组匹配依赖名，使 npm 别名继续遵循预期的自动化策略。
 
-[Renovate](../../../.github/renovate.json)提出需审查的 catalog／lockfile 更新，不 automerge。排除 peer／engine 契约和独立 fixtures。Checker 家族、package-manager 变化及 major 更新需 dashboard approval；Vite 5 保持既有版本线。不引入第二套更新 bot 或旧 postinstall 自举。
+[Renovate](../../../.github/renovate.json)提出需审查的 catalog／lockfile 更新，不 automerge。排除 peer／engine 契约和独立 fixtures。Checker 家族、package-manager 变化及 major 更新需 dashboard approval；VitePress 的覆盖版本限定在 Vite 6，以满足 Vue 插件的 peer 范围。不引入第二套更新 bot 或旧 postinstall 自举。
 
 提交校验使用 `@commitlint/cli` 与 `@commitlint/config-conventional` 21.2.3 提供共享解析器、规则引擎、配置和诊断，使用 Husky 9.1.7 安装与执行钩子。仓库特有的排版规则保留在 [commitlint 配置](../../../commitlint.config.mjs)中。这些私有门禁包与根钩子安装开发依赖归属 [catalogs](../../../pnpm-workspace.yaml)，不进入两个产品产物。2026-10-04 的[准入审查](./dependency-admission.md)发现 registry metadata、带标签源码与分发包中的 MIT 许可证一致，所选版本均未废弃，维护者与受维护的发布来源可识别，Node 下限兼容仓库要求（commitlint 为 `>=22.12.0`，Husky 为 `>=18`）。npm 在 9 月 27 日至 10 月 3 日的下载量为两个 commitlint 包各约 1290 万、Husky 约 4410 万，近期七天窗口总量呈上升趋势。来源为 [CLI registry](https://registry.npmjs.org/@commitlint/cli)、[conventional-config registry](https://registry.npmjs.org/@commitlint/config-conventional)、[Husky registry](https://registry.npmjs.org/husky)及其 npm 下载 API。未新增依赖准入、release-age、trust 或 audit 例外。
 
@@ -41,6 +41,10 @@ docs 隐私审查从远程 main `8f8892f6a491adc2933bee1e438d19d166ad064b` 开�
 四个 `minimatch` major 10 消费者（`eslint`、`@eslint/config-array`、`@typescript-eslint/typescript-estree`、`@vercel/python-analysis`）仅调用保留的公开 `Minimatch`、`minimatch` 与 `match` 接口，已通过直接 CJS／ESM 调用与仓库 ESLint 套件验证。`tar` 8.1.5 覆盖属于部署依赖图边界，而非 `tar` 7 的等价 API 替代：`tar` 8 移除了 v7 的 `sync: true` 选项、回调参数以及 `extract()` 返回 Node Writable 流的行为，因此 `@vercel/container`、`@vercel/fun` 与 `@mapbox/node-pre-gyp` 安装／打包命令中未使用的 v7 调用点在此覆盖下不具备行为等价性。`@vercel/nft` 仅加载 `@mapbox/node-pre-gyp` 的二进制定位辅助模块而不加载 `tar`，静态 VitePress 文档部署（`vercel.json`）也不执行容器构建或本地 Lambda 运行时。上游消费者无需覆盖即可选择修复版本后，移除对应覆盖项。冻结安装与 `pnpm audit --json` 在 25 个排除项下返回零项公告（移除了 `GHSA-g3hv-75wg-m249`，仅保留 VitePress／Vite 5 及 Astro／Svelte 兼容性下限排除项），未新增任何 audit、release-age、trust、peer 或脚本审批例外。本地 macOS 验证不证明原生 Linux／Windows 或远程 Vercel 部署验收。
 
 [CodeQL](../../../.github/workflows/codeql.yml)显式加载[范围](../../../.github/codeql-config.yml)，无需产品构建即可分析 JavaScript／TypeScript，覆盖两个产品／私有工具／脚本，排除生成产物／fixtures／测试。静态扫描不代表穷尽运行时／文件系统证明。
+
+[工作区](../../../pnpm-workspace.yaml)分别升级两条开发工具链以修复 [GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)。Vite 5 没有修复版本。仅将 VitePress 1.6.4 请求的 Vite 5 覆盖为 6.4.6，符合 `@vitejs/plugin-vue` 5.2.4 对 Vite 6 的 peer 范围。两个语言版本的配置均以 JSON 导入属性加载外部 Limina 清单。由此可以移除 Vite 5 补丁、信任例外和九条 Vite／esbuild 审计豁免。升级 VitePress 时应重新评估该覆盖。开发 catalog 要求 Vite ^8.3.7，测试和示例锁定 8.4.4。
+
+两个 Vite 版本均为提供来源证明的 npm 构建，采用 MIT 许可，支持工作区的 Node 版本。文档使用 esbuild 0.25.12，Vite 8 使用 Rolldown 1.5.0 及其平台绑定，并可选安装 Windows 进程时间辅助包。锁文件跨平台净增五个包版本。安装脚本授权、发布的 CLI 依赖和公共类型保持不变。本地冻结安装、`pnpm run docs:build` 和 `pnpm audit --audit-level high` 均通过。css-what 和 semver 仍有六条中等严重性公告记录。
 
 ## CI 与制品
 

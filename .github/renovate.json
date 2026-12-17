@@ -59,8 +59,8 @@
     },
     {
       "matchPackageNames": ["vite"],
-      "matchCurrentVersion": ">=5.0.0 <6.0.0",
-      "allowedVersions": ">=5.0.0 <6.0.0"
+      "matchCurrentVersion": ">=6.0.0 <7.0.0",
+      "allowedVersions": ">=6.0.0 <7.0.0"
     },
     {
       "matchDepTypes": ["packageManager"],

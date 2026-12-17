@@ -1,4 +1,4 @@
-import pkg from 'limina/package.json';
+import pkg from 'limina/package.json' with { type: 'json' };
 import type { DefaultTheme, LocaleSpecificConfig } from 'vitepress';
 import { resolveCommitId } from '../.vitepress/build-metadata';
 
