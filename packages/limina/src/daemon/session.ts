@@ -433,6 +433,10 @@ export class WorkspaceSession {
     }
   }
 
+  get isDegraded(): boolean {
+    return this.#degraded;
+  }
+
   close(): void {
     this.#closed = true;
     for (const { watcher } of this.#directories.values()) watcher.close();

@@ -217,18 +217,21 @@ it('checks every revision in one server, with fresh config and independent issue
     0,
   );
   expect(profileMetric(profile, 'daemon.connect')).toBeGreaterThan(0);
-  expect(profileMetric(profile, 'daemon.ipc.open-facts.frames')).toBe(3);
+  expect(profileMetric(profile, 'daemon.ipc.open-facts.frames')).toBe(2);
+  expect(profileMetric(profile, 'daemon.ipc.governance-task-skip.frames')).toBe(
+    2,
+  );
+  expect(profileMetric(profile, 'governance.graph.hit-projects')).toBe(1);
+  expect(profileMetric(profile, 'governance.graph.dirty-projects')).toBe(0);
+  expect(profileMetric(profile, 'governance.graph.ipc-projects')).toBe(0);
+  expect(profileMetric(profile, 'governance.graph.facts.collected')).toBe(0);
   expect(profileMetric(profile, 'governance.proof.hit')).toBe(1);
   expect(profileMetric(profile, 'governance.proof.facts.collected')).toBe(0);
   expect(profileMetric(profile, 'daemon.ipc.fact-page.bytes')).toBe(0);
-  for (const domain of ['graph', 'source']) {
-    expect(
-      profileMetric(profile, `governance.${domain}.facts.reused`),
-    ).toBeGreaterThan(0);
-    expect(profileMetric(profile, `governance.${domain}.facts.collected`)).toBe(
-      0,
-    );
-  }
+  expect(
+    profileMetric(profile, 'governance.source.facts.reused'),
+  ).toBeGreaterThan(0);
+  expect(profileMetric(profile, 'governance.source.facts.collected')).toBe(0);
   await run('graph', 'check');
   expect(profile.metrics.map((metric) => metric.key)).toEqual(
     expect.arrayContaining([
@@ -296,7 +299,14 @@ it('reuses a read-only edit while keeping the physical baseline for the next wri
     const before = readFileSync(index);
     writeFileSync(file('src', 'index.ts'), 'export const value: number = 234;');
     await run('graph', 'check');
-    await run('graph', 'check', '--profile-output', report('read-profile'));
+    await run('graph', 'check', '--profile-output', report('skip-profile'));
+    const skipped = await readAnalysisProfile(report('skip-profile'));
+    expect(
+      profileMetric(skipped, 'daemon.ipc.governance-task-skip.frames'),
+    ).toBe(1);
+    expect(profileMetric(skipped, 'daemon.ipc.prepared.frames')).toBe(0);
+    expect(readFileSync(index)).toEqual(before);
+    await run('proof', 'check', '--profile-output', report('read-profile'));
     const profile = await readAnalysisProfile(report('read-profile'));
     expect(
       profileMetric(profile, 'snapshot.session-candidate'),
@@ -336,7 +346,7 @@ it('rejects a read-only delta after an independent process replaces its parent',
   expect(independent.code, independent.stderr + independent.stdout).toBe(0);
   const replacement = readFileSync(index);
   expect(replacement.equals(parent)).toBe(false);
-  await run('graph', 'check', '--profile');
+  await run('proof', 'check', '--profile');
   const profile = await readAnalysisProfile(file('.limina', 'profiles'));
   expect(profileMetric(profile, 'snapshot.session-candidate')).toBe(0);
   expect(profile.decisions).toContainEqual(
@@ -851,12 +861,15 @@ it('discards the old analysis after the Checker changes a managed declaration an
   try {
     await execute(root, ['check', '--profile-output', output]);
     const warm = await readAnalysisProfile(output);
-    for (const domain of ['graph', 'source']) {
-      expect(profileMetric(warm, `governance.${domain}.facts.reused`)).toBe(2);
-      expect(profileMetric(warm, `governance.${domain}.facts.collected`)).toBe(
-        0,
-      );
-    }
+    expect(profileMetric(warm, 'governance.graph.hit-projects')).toBe(2);
+    expect(profileMetric(warm, 'governance.graph.dirty-projects')).toBe(0);
+    expect(profileMetric(warm, 'governance.graph.ipc-projects')).toBe(0);
+    expect(profileMetric(warm, 'governance.graph.facts.collected')).toBe(0);
+    expect(profileMetric(warm, 'daemon.ipc.governance-task-skip.frames')).toBe(
+      2,
+    );
+    expect(profileMetric(warm, 'governance.source.facts.reused')).toBe(2);
+    expect(profileMetric(warm, 'governance.source.facts.collected')).toBe(0);
     expect(profileMetric(warm, 'daemon.ipc.fact-page.bytes')).toBe(0);
   } finally {
     rmSync(output, { recursive: true, force: true });
@@ -1061,8 +1074,9 @@ it.each(['tsc', 'svelte-check', 'vue-tsc'])(
     if (checker === 'tsc') {
       const profile = await readAnalysisProfile(file('.limina', 'profiles'));
       expect(
-        profileMetric(profile, 'daemon.ipc.prepared.frames'),
-      ).toBeGreaterThan(0);
+        profileMetric(profile, 'daemon.ipc.governance-task-skip.frames'),
+      ).toBe(1);
+      expect(profileMetric(profile, 'daemon.ipc.prepared.frames')).toBe(0);
     } else {
       expect(readFileSync(file('framework'), 'utf8')).toMatch(
         /^(?:second\n)+$/u,

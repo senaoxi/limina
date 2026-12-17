@@ -34,11 +34,13 @@ export interface PrepareRequest {
 export type GovernanceDataKind =
   | 'user-tsconfig-graph'
   | 'derived-reference-graph'
-  | 'region-file-owners';
+  | 'region-file-owners'
+  | 'graph-check';
 
 export interface GovernanceTaskSummary {
   readonly checks?: number;
   readonly detail?: string;
+  readonly phaseChecks?: Readonly<Record<string, number>>;
   readonly projects?: number;
 }
 
@@ -78,6 +80,7 @@ export interface RequestGovernanceTask {
   readonly cache: boolean;
   readonly clientHasVersion?: string;
   readonly dataKind: GovernanceDataKind;
+  readonly snapshotId?: string;
   readonly taskId: string;
 }
 
@@ -97,6 +100,7 @@ export type RequestGovernanceTaskResponse =
 export interface ReportGovernanceTask {
   readonly dataKind: GovernanceDataKind;
   readonly dataVersion: string;
+  readonly snapshotId?: string;
   readonly status: 'error' | 'ok';
   readonly summary?: GovernanceTaskSummary;
   readonly taskId: string;

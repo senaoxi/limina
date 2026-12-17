@@ -6,13 +6,22 @@ import { collectUserTsconfigGraph } from '#core/tsconfig/actions';
 import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import { withCheckFileDigests } from '#utils/file-digest';
-import { normalizeAbsolutePath } from '#utils/path';
-import { withRequestSignal } from '#utils/request-signal';
+import {
+  isInsideNodeModules,
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+} from '#utils/path';
+import {
+  missingCallerEnvironment,
+  withCallerEnvironmentTracker,
+  withRequestSignal,
+} from '#utils/request-signal';
 import { withRawSourceConfigCache } from '#utils/source-config-text';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import path from 'pathe';
 import {
   AnalysisObserver,
   currentProfile,
@@ -27,6 +36,7 @@ import {
 import {
   assertObservedGraphInputsStable,
   assertRemainingGraphInputsStable,
+  getObservedGraphInputPaths,
 } from '../core/analysis-cache/execution-inputs';
 import { resolveOwnershipEntries } from '../core/build-graph/checker-ownership-entries';
 import { FileOwnerLookup } from '../core/build-graph/file-owner-lookup';
@@ -91,6 +101,7 @@ import { type LiveFactSet, SnapshotFacts } from './snapshot-facts';
 export interface ComputedSnapshot {
   readonly proofInputs?: EpochInputs;
   readonly capabilities: readonly GovernanceCapabilityId[];
+  readonly changeVersion: number;
   readonly config: ResolvedLiminaConfig;
   readonly entryRoutes?: PrepareResponse['entryRoutes'];
   readonly expectedSourceFiles?: readonly string[];
@@ -103,6 +114,7 @@ export interface ComputedSnapshot {
   readonly preflight: LiminaPreflightManager;
   readonly storePath: string | undefined;
   readonly telemetry?: DaemonProfileTelemetry;
+  readonly usedCallerEnvironment: boolean;
   readonly workspaceContext: NonNullable<PrepareResponse['workspaceContext']>;
   readonly workspaceDependencyDeclarations: NonNullable<
     PrepareResponse['workspaceDependencyDeclarations']
@@ -117,6 +129,7 @@ interface LiveSnapshotHandle {
   aborted: boolean;
   readonly generation: number;
   readonly snapshot: ComputedSnapshot;
+  usedCallerEnvironment: boolean;
   readonly producer?: {
     readonly baseline: ProducerBuildInputs;
     readonly request: PrepareRequest;
@@ -163,6 +176,98 @@ interface CachedGovernanceData {
   readonly dataVersion: string;
   readonly payload: unknown;
   readonly stamps: ReadonlyMap<string, string>;
+}
+
+interface CachedGraphCheckMeta {
+  readonly desiredRevision: string;
+  readonly producerReceiptIdentity: string | undefined;
+  readonly usedCallerEnvironment: boolean;
+}
+
+const graphCheckMissVersion = 'graph-check:miss';
+const transientLiminaSegments = new Set([
+  '.state',
+  'cache',
+  'check',
+  'profiles',
+  'source-check',
+  'tsbuildinfo',
+]);
+const ignoredStampDirectories = new Set([
+  '.git',
+  '.limina',
+  '.tsbuild',
+  'node_modules',
+]);
+
+function isQualifiedConfigHash(hash: string | undefined): hash is string {
+  return hash !== undefined && !hash.startsWith('unqualified:');
+}
+
+function isTransientLiminaPath(normalized: string): boolean {
+  const segments = normalized.split('/');
+  const index = segments.indexOf('.limina');
+  if (index === -1) return false;
+  const child = segments[index + 1];
+  return child === undefined || transientLiminaSegments.has(child);
+}
+
+function collectGraphCheckObservedPaths(
+  handle: LiveSnapshotHandle,
+  live: LiveFactSet,
+  root: string,
+): Set<string> {
+  const { graph, workspaceContext } = handle.snapshot;
+  const files = new Set<string>();
+  const addFile = (rawPath: string) => {
+    const normalized = normalizeAbsolutePath(rawPath);
+    if (!isTransientLiminaPath(normalized) && !isInsideNodeModules(normalized))
+      files.add(normalized);
+  };
+  if (handle.snapshot.config.configPath.length > 0) {
+    addFile(handle.snapshot.config.configPath);
+  }
+  for (const entry of workspaceContext.descriptorCandidates) {
+    addFile(entry.path);
+  }
+  for (const entry of workspaceContext.sourceConfigPaths) {
+    addFile(entry);
+  }
+  for (const units of graph.governedSources.values()) {
+    for (const unit of units.values()) {
+      addFile(unit.configPath);
+      for (const file of unit.ownedFileNames) addFile(file);
+      for (const file of unit.declarationFileNames) addFile(file);
+      const parsedSource = peekGovernedSourceConfig(unit);
+      if (parsedSource !== undefined) {
+        for (const entry of parsedSource.configClosure) addFile(entry.filePath);
+      }
+    }
+  }
+  const graphInputPaths = getObservedGraphInputPaths(graph);
+  if (graphInputPaths !== undefined) {
+    for (const file of graphInputPaths) addFile(file);
+  }
+  for (const file of live.observedPaths()) addFile(file);
+
+  const normalizedRoot = normalizeAbsolutePath(root);
+  const observed = new Set(files);
+  for (const file of files) {
+    if (file === normalizedRoot || !isPathInsideDirectory(file, normalizedRoot))
+      continue;
+    const directory = path.dirname(file);
+    if (!isPathInsideDirectory(directory, normalizedRoot)) continue;
+    const relative = path.relative(normalizedRoot, directory);
+    if (
+      relative === '' ||
+      relative
+        .split('/')
+        .every((segment) => !ignoredStampDirectories.has(segment))
+    ) {
+      observed.add(directory);
+    }
+  }
+  return observed;
 }
 
 function statStamp(filePath: string): string {
@@ -386,162 +491,170 @@ export class DaemonComputeService {
         : options.consumer
           ? 'consumer'
           : 'prepare';
+    const callerTracker = { accessed: false };
     const runCore = () =>
-      withRequestSignal(signal, () =>
-        withCheckFileDigests(() =>
-          withRawSourceConfigCache(() =>
-            this.#session.cache.run(async () => {
-              signal.throwIfAborted();
-              const generation = this.#session.cache.generation;
-              const preflight =
-                options.consumer?.preflight ??
-                new LiminaPreflightManager({
-                  analysisCache:
-                    config.cache !== false &&
-                    (options.detached ? 'detached' : 'read-only'),
-                  config,
-                  forceAnalysisCache: force,
-                  signal,
-                  subscriptionPlan,
-                });
-              try {
-                if (options.consumer !== undefined) {
-                  await preflight.prepareConsumerFromMirrors(
-                    options.consumer.receipt,
-                    finishPhase,
-                  );
-                }
-                if (options.prewarm)
-                  preflight.assertExecutionConfigurationStable();
-                const workspaceContext =
-                  await preflight.ensureWorkspaceValidated();
-                if (options.prewarm) await setImmediate(undefined, { signal });
+      withCallerEnvironmentTracker(callerTracker, () =>
+        withRequestSignal(signal, () =>
+          withCheckFileDigests(() =>
+            withRawSourceConfigCache(() =>
+              this.#session.cache.run(async () => {
                 signal.throwIfAborted();
-                this.#session.observePaths([
-                  ...workspaceContext.descriptorCandidates.map(
-                    (entry) => entry.path,
-                  ),
-                  ...workspaceContext.sourceConfigPaths,
-                ]);
-                finishPhase?.('workspace');
-                const hasSvelteCheckProjects =
-                  await preflight.hasSvelteCheckProjects();
-                finishPhase?.('ownership');
-                const resolvedPurpose: PreparedTsconfigGraph['purpose'] =
-                  options.purpose === 'auto'
-                    ? hasSvelteCheckProjects
-                      ? 'producer-build'
-                      : 'complete'
-                    : options.purpose;
-                await preflight.ensureCoreAnalysisPrepared();
-                finishPhase?.('core-analysis');
-                if (options.prewarm) await setImmediate(undefined, { signal });
-                signal.throwIfAborted();
-                const graph: PreparedTsconfigGraph =
-                  resolvedPurpose === 'producer-build'
-                    ? await preflight.ensureProducerBuildPlan()
-                    : await preflight.ensureGeneratedGraph();
-                finishPhase?.('graph');
-                signal.throwIfAborted();
+                const generation = this.#session.cache.generation;
+                const changeVersion = this.#session.changes.version;
+                const preflight =
+                  options.consumer?.preflight ??
+                  new LiminaPreflightManager({
+                    analysisCache:
+                      config.cache !== false &&
+                      (options.detached ? 'detached' : 'read-only'),
+                    config,
+                    forceAnalysisCache: force,
+                    signal,
+                    subscriptionPlan,
+                  });
+                try {
+                  if (options.consumer !== undefined) {
+                    await preflight.prepareConsumerFromMirrors(
+                      options.consumer.receipt,
+                      finishPhase,
+                    );
+                  }
+                  if (options.prewarm)
+                    preflight.assertExecutionConfigurationStable();
+                  const workspaceContext =
+                    await preflight.ensureWorkspaceValidated();
+                  if (options.prewarm)
+                    await setImmediate(undefined, { signal });
+                  signal.throwIfAborted();
+                  this.#session.observePaths([
+                    ...workspaceContext.descriptorCandidates.map(
+                      (entry) => entry.path,
+                    ),
+                    ...workspaceContext.sourceConfigPaths,
+                  ]);
+                  finishPhase?.('workspace');
+                  const hasSvelteCheckProjects =
+                    await preflight.hasSvelteCheckProjects();
+                  finishPhase?.('ownership');
+                  const resolvedPurpose: PreparedTsconfigGraph['purpose'] =
+                    options.purpose === 'auto'
+                      ? hasSvelteCheckProjects
+                        ? 'producer-build'
+                        : 'complete'
+                      : options.purpose;
+                  await preflight.ensureCoreAnalysisPrepared();
+                  finishPhase?.('core-analysis');
+                  if (options.prewarm)
+                    await setImmediate(undefined, { signal });
+                  signal.throwIfAborted();
+                  const graph: PreparedTsconfigGraph =
+                    resolvedPurpose === 'producer-build'
+                      ? await preflight.ensureProducerBuildPlan()
+                      : await preflight.ensureGeneratedGraph();
+                  finishPhase?.('graph');
+                  signal.throwIfAborted();
 
-                // Observe owned source files and local tsconfig extends closures so edits invalidate immediately.
-                const observedSourceFiles: string[] = [];
-                for (const units of graph.governedSources.values()) {
-                  for (const unit of units.values()) {
-                    observedSourceFiles.push(unit.configPath);
-                    for (const file of unit.ownedFileNames) {
-                      observedSourceFiles.push(file);
+                  // Observe owned source files and local tsconfig extends closures so edits invalidate immediately.
+                  const observedSourceFiles: string[] = [];
+                  for (const units of graph.governedSources.values()) {
+                    for (const unit of units.values()) {
+                      observedSourceFiles.push(unit.configPath);
+                      for (const file of unit.ownedFileNames) {
+                        observedSourceFiles.push(file);
+                      }
+                      const parsedSource = peekGovernedSourceConfig(unit);
+                      if (parsedSource !== undefined) {
+                        this.#session.observeExtendedConfigs(
+                          unit.configPath,
+                          parsedSource.configClosure.map(
+                            (entry) => entry.filePath,
+                          ),
+                        );
+                      }
                     }
-                    const parsedSource = peekGovernedSourceConfig(unit);
-                    if (parsedSource !== undefined) {
-                      this.#session.observeExtendedConfigs(
-                        unit.configPath,
-                        parsedSource.configClosure.map(
-                          (entry) => entry.filePath,
-                        ),
+                  }
+                  this.#session.observeSources(this.#root, observedSourceFiles);
+
+                  const [
+                    workspacePackages,
+                    packageOwners,
+                    workspaceDependencyDeclarations,
+                  ] = await Promise.all([
+                    preflight.ensureWorkspacePackages(),
+                    preflight.ensurePackageOwners(),
+                    preflight.ensureWorkspaceDependencyDeclarations(),
+                  ]);
+                  finishPhase?.('workspace-facts');
+
+                  let graphRoute: PrepareResponse['graphRoute'];
+                  let graphRoutes: PrepareResponse['graphRoutes'];
+                  let entryRoutes: PrepareResponse['entryRoutes'];
+                  let proofInputs: EpochInputs | undefined;
+                  let expectedSourceFiles: readonly string[] | undefined;
+                  if (
+                    graph.purpose === 'complete' &&
+                    subscriptionPlan.capabilities.some(
+                      (capability) => capability !== 'checker:build',
+                    )
+                  ) {
+                    graphRoute =
+                      await preflight.ensureSourceGraphProjectExtensions();
+                    if (subscriptionPlan.capabilities.includes('proof:check')) {
+                      proofInputs = new EpochInputs(
+                        preflight.getAnalysisCache()?.cache.inputs,
+                      );
+                      const [gr, er, esf] = await proofInputs.collect(() =>
+                        Promise.all([
+                          preflight.ensureGraphProjectRoutes(),
+                          preflight.ensureCheckerEntryProjectRoutes(),
+                          preflight.ensureExpectedSourceFiles(),
+                        ]),
+                      );
+                      graphRoutes = gr;
+                      entryRoutes = er;
+                      expectedSourceFiles = [...esf].sort(
+                        (left, right) =>
+                          Number(left > right) - Number(left < right),
                       );
                     }
+                    finishPhase?.('routes');
                   }
+
+                  const storePath = preflight.getAnalysisCache()?.storePath;
+                  const telemetry =
+                    observer === undefined
+                      ? undefined
+                      : captureDaemonProfileTelemetry(observer);
+                  finishPhase?.('telemetry');
+
+                  const snapshot = {
+                    capabilities: subscriptionPlan.capabilities,
+                    changeVersion,
+                    proofInputs,
+                    config,
+                    entryRoutes,
+                    expectedSourceFiles,
+                    generation,
+                    graph,
+                    graphRoute,
+                    graphRoutes,
+                    hasSvelteCheckProjects,
+                    packageOwners,
+                    preflight,
+                    storePath,
+                    telemetry,
+                    usedCallerEnvironment: callerTracker.accessed,
+                    workspaceContext,
+                    workspaceDependencyDeclarations,
+                    workspacePackages,
+                  } satisfies ComputedSnapshot;
+                  return snapshot;
+                } catch (error) {
+                  preflight.dispose();
+                  throw error;
                 }
-                this.#session.observeSources(this.#root, observedSourceFiles);
-
-                const [
-                  workspacePackages,
-                  packageOwners,
-                  workspaceDependencyDeclarations,
-                ] = await Promise.all([
-                  preflight.ensureWorkspacePackages(),
-                  preflight.ensurePackageOwners(),
-                  preflight.ensureWorkspaceDependencyDeclarations(),
-                ]);
-                finishPhase?.('workspace-facts');
-
-                let graphRoute: PrepareResponse['graphRoute'];
-                let graphRoutes: PrepareResponse['graphRoutes'];
-                let entryRoutes: PrepareResponse['entryRoutes'];
-                let proofInputs: EpochInputs | undefined;
-                let expectedSourceFiles: readonly string[] | undefined;
-                if (
-                  graph.purpose === 'complete' &&
-                  subscriptionPlan.capabilities.some(
-                    (capability) => capability !== 'checker:build',
-                  )
-                ) {
-                  graphRoute =
-                    await preflight.ensureSourceGraphProjectExtensions();
-                  if (subscriptionPlan.capabilities.includes('proof:check')) {
-                    proofInputs = new EpochInputs(
-                      preflight.getAnalysisCache()?.cache.inputs,
-                    );
-                    const [gr, er, esf] = await proofInputs.collect(() =>
-                      Promise.all([
-                        preflight.ensureGraphProjectRoutes(),
-                        preflight.ensureCheckerEntryProjectRoutes(),
-                        preflight.ensureExpectedSourceFiles(),
-                      ]),
-                    );
-                    graphRoutes = gr;
-                    entryRoutes = er;
-                    expectedSourceFiles = [...esf].sort(
-                      (left, right) =>
-                        Number(left > right) - Number(left < right),
-                    );
-                  }
-                  finishPhase?.('routes');
-                }
-
-                const storePath = preflight.getAnalysisCache()?.storePath;
-                const telemetry =
-                  observer === undefined
-                    ? undefined
-                    : captureDaemonProfileTelemetry(observer);
-                finishPhase?.('telemetry');
-
-                const snapshot = {
-                  capabilities: subscriptionPlan.capabilities,
-                  proofInputs,
-                  config,
-                  entryRoutes,
-                  expectedSourceFiles,
-                  generation,
-                  graph,
-                  graphRoute,
-                  graphRoutes,
-                  hasSvelteCheckProjects,
-                  packageOwners,
-                  preflight,
-                  storePath,
-                  telemetry,
-                  workspaceContext,
-                  workspaceDependencyDeclarations,
-                  workspacePackages,
-                } satisfies ComputedSnapshot;
-                return snapshot;
-              } catch (error) {
-                preflight.dispose();
-                throw error;
-              }
-            }, owner),
+              }, owner),
+            ),
           ),
         ),
       );
@@ -618,6 +731,7 @@ export class DaemonComputeService {
             : undefined,
         snapshot: computed,
         stagedPublication,
+        usedCallerEnvironment: computed.usedCallerEnvironment,
       });
       finishPhase?.('snapshot');
       return response;
@@ -660,10 +774,16 @@ export class DaemonComputeService {
           throw new Error('Missing governance input binding.');
         const live = this.#liveFacts(request.facts);
         const except = request.except && new Set(request.except);
+        const validatedVersion = this.#session.changes.version;
         await live.validate(except, replay);
-        if (except?.size)
+        if (except?.size) {
           await assertRemainingGraphInputsStable(graph, except, replay);
-        else await assertObservedGraphInputsStable(graph, replay);
+        } else {
+          await assertObservedGraphInputsStable(graph, replay);
+          if (validatedVersion > live.validatedChangeVersion) {
+            live.validatedChangeVersion = validatedVersion;
+          }
+        }
         return { ok: true };
       }
       if (request.mode === 'graph' || request.mode === 'discard') {
@@ -709,8 +829,193 @@ export class DaemonComputeService {
     }
   }
 
+  #areChangesCoveredByStamps(
+    sinceVersion: number,
+    stamps: ReadonlyMap<string, string>,
+  ): boolean {
+    if (sinceVersion === this.#session.changes.version) return true;
+    const changes = this.#session.changes.since(sinceVersion);
+    return (
+      !changes.overflow &&
+      changes.files.every((file) => stamps.has(normalizeAbsolutePath(file)))
+    );
+  }
+
+  #graphCheckHandleMismatch(
+    meta: CachedGraphCheckMeta,
+    snapshotId: string | undefined,
+  ): string | undefined {
+    const mismatchFor = (handle: LiveSnapshotHandle): string | undefined => {
+      if (handle.snapshot.graph.purpose !== 'complete') return 'handle-purpose';
+      if (
+        handle.snapshot.graph.artifactPlan.desiredRevision !==
+        meta.desiredRevision
+      ) {
+        return 'handle-revision';
+      }
+      return handle.snapshot.graph.producerBuildReceipt?.identity ===
+        meta.producerReceiptIdentity
+        ? undefined
+        : 'handle-receipt';
+    };
+    if (snapshotId !== undefined) {
+      const handle = this.#liveHandles.get(snapshotId);
+      return handle === undefined || handle.aborted
+        ? 'handle-missing'
+        : mismatchFor(handle);
+    }
+    for (const handle of this.#liveHandles.values()) {
+      if (handle.aborted) continue;
+      const mismatch = mismatchFor(handle);
+      if (mismatch !== undefined) return mismatch;
+    }
+    return undefined;
+  }
+
+  #trySkipGraphCheck(
+    request: RequestGovernanceTask,
+  ): RequestGovernanceTaskResponse {
+    const recordMiss = (reason: string): RequestGovernanceTaskResponse => {
+      currentProfile()?.metric(
+        `daemon.execution.graph-check.miss.${reason}`,
+        ['invocation'],
+        'calls',
+        1,
+      );
+      return {
+        dataVersion: graphCheckMissVersion,
+        kind: 'execute',
+      };
+    };
+    if (
+      !request.cache ||
+      this.#boundConfig?.cache === false ||
+      this.#session.isDegraded ||
+      !isQualifiedConfigHash(this.#boundConfigHash)
+    ) {
+      return recordMiss('ineligible');
+    }
+    const memo = this.#taskMemo.get(request.taskId);
+    const cached = this.#latestData.get('graph-check');
+    if (
+      memo === undefined ||
+      cached === undefined ||
+      memo.dataKind !== 'graph-check' ||
+      memo.passedVersion !== cached.dataVersion
+    ) {
+      return recordMiss('empty');
+    }
+    if (!this.#areChangesCoveredByStamps(cached.changeVersion, cached.stamps)) {
+      return recordMiss('change-version');
+    }
+    const meta = cached.payload as CachedGraphCheckMeta;
+    if (
+      meta.usedCallerEnvironment &&
+      missingCallerEnvironment.getStore() !== undefined
+    ) {
+      return recordMiss('caller-environment');
+    }
+    const handleMismatch = this.#graphCheckHandleMismatch(
+      meta,
+      request.snapshotId,
+    );
+    if (handleMismatch !== undefined) {
+      return recordMiss(handleMismatch);
+    }
+    if (!areStampsCurrent(cached.stamps)) {
+      this.#latestData.delete('graph-check');
+      this.#taskMemo.delete(request.taskId);
+      return recordMiss('stamps');
+    }
+    return {
+      dataVersion: cached.dataVersion,
+      kind: 'skip',
+      ...(memo.summary !== undefined && { summary: memo.summary }),
+    };
+  }
+
+  #recordGraphCheckPass(request: ReportGovernanceTask): boolean {
+    if (
+      request.snapshotId === undefined ||
+      this.#boundConfig?.cache === false ||
+      this.#session.isDegraded ||
+      !isQualifiedConfigHash(this.#boundConfigHash)
+    ) {
+      return false;
+    }
+    const configHash = this.#boundConfigHash;
+    const handle = this.#liveHandles.get(request.snapshotId);
+    if (
+      handle === undefined ||
+      handle.aborted ||
+      handle.snapshot.graph.purpose !== 'complete' ||
+      handle.snapshot.config.cache === false
+    ) {
+      return false;
+    }
+    const live = handle.factSets.get('graph');
+    const verifiedVersion =
+      live === undefined
+        ? -1
+        : Math.max(live.manifest.changeVersion, live.validatedChangeVersion);
+    const hasGenerationAdvanced =
+      handle.generation !== this.#session.cache.generation;
+    if (
+      live === undefined ||
+      verifiedVersion !== this.#session.changes.version ||
+      (hasGenerationAdvanced &&
+        live.validatedChangeVersion !== verifiedVersion) ||
+      live.manifest.configVersion !==
+        effectiveConfigVersion(handle.snapshot.config)
+    ) {
+      return false;
+    }
+    const stamps = captureStamps(
+      collectGraphCheckObservedPaths(handle, live, this.#root),
+    );
+    if (
+      hasGenerationAdvanced &&
+      !this.#areChangesCoveredByStamps(handle.snapshot.changeVersion, stamps)
+    ) {
+      return false;
+    }
+    currentProfile()?.metric(
+      'daemon.execution.graph-check.stamps',
+      ['invocation'],
+      'items',
+      stamps.size,
+    );
+    const desiredRevision = handle.snapshot.graph.artifactPlan.desiredRevision;
+    const producerReceiptIdentity =
+      handle.snapshot.graph.producerBuildReceipt?.identity;
+    const dataVersion = analysisHash([
+      'graph-check-v1',
+      configHash,
+      desiredRevision,
+      producerReceiptIdentity ?? '',
+      live.digest,
+    ]);
+    const meta: CachedGraphCheckMeta = {
+      desiredRevision,
+      producerReceiptIdentity,
+      usedCallerEnvironment: handle.usedCallerEnvironment,
+    };
+    this.#latestData.set('graph-check', {
+      changeVersion: verifiedVersion,
+      dataVersion,
+      payload: meta,
+      stamps,
+    });
+    this.#taskMemo.set(request.taskId, {
+      dataKind: 'graph-check',
+      passedVersion: dataVersion,
+      summary: request.summary,
+    });
+    return true;
+  }
+
   async #ensureGovernanceData(
-    dataKind: GovernanceDataKind,
+    dataKind: Exclude<GovernanceDataKind, 'graph-check'>,
     signal: AbortSignal,
   ): Promise<CachedGovernanceData> {
     const config = this.#boundConfig;
@@ -912,9 +1217,12 @@ export class DaemonComputeService {
     request: RequestGovernanceTask,
     signal: AbortSignal,
   ): Promise<RequestGovernanceTaskResponse> {
-    await this.#prewarm.begin();
+    await this.#prewarm.preempt();
     await setImmediate(undefined, { signal });
     signal.throwIfAborted();
+    if (request.dataKind === 'graph-check') {
+      return this.#trySkipGraphCheck(request);
+    }
     const snapshot = await this.#ensureGovernanceData(request.dataKind, signal);
     const memo = this.#taskMemo.get(request.taskId);
     if (
@@ -941,6 +1249,11 @@ export class DaemonComputeService {
 
   reportGovernanceTask(request: ReportGovernanceTask): boolean {
     if (request.status === 'error') {
+      if (request.dataKind === 'graph-check') {
+        this.#taskMemo.delete(request.taskId);
+        this.#latestData.delete('graph-check');
+        return true;
+      }
       if (
         this.#taskMemo.get(request.taskId)?.passedVersion ===
         request.dataVersion
@@ -948,6 +1261,9 @@ export class DaemonComputeService {
         this.#taskMemo.delete(request.taskId);
       }
       return true;
+    }
+    if (request.dataKind === 'graph-check') {
+      return this.#recordGraphCheckPass(request);
     }
     const latest = this.#latestData.get(request.dataKind);
     if (
@@ -1123,7 +1439,12 @@ export class DaemonComputeService {
         signal,
       });
       signal.throwIfAborted();
-      return this.#registerSnapshot(computed, original, finishPhase);
+      const response = this.#registerSnapshot(computed, original, finishPhase);
+      if (handle.usedCallerEnvironment) {
+        const nextHandle = this.#liveHandles.get(response.snapshotId);
+        if (nextHandle !== undefined) nextHandle.usedCallerEnvironment = true;
+      }
+      return response;
     } catch (error) {
       preflight.dispose();
       throw error;
@@ -1144,16 +1465,20 @@ export class DaemonComputeService {
     ) {
       throw new Error('Invalid fact snapshot.');
     }
-    const live = await withRequestSignal(signal, () =>
-      withCheckFileDigests(() =>
-        withRawSourceConfigCache(() =>
-          this.#session.cache.run(
-            () => this.#facts.prepare(handle.snapshot, request, signal),
-            request.domain,
+    const callerTracker = { accessed: false };
+    const live = await withCallerEnvironmentTracker(callerTracker, () =>
+      withRequestSignal(signal, () =>
+        withCheckFileDigests(() =>
+          withRawSourceConfigCache(() =>
+            this.#session.cache.run(
+              () => this.#facts.prepare(handle.snapshot, request, signal),
+              request.domain,
+            ),
           ),
         ),
       ),
     );
+    if (callerTracker.accessed) handle.usedCallerEnvironment = true;
     signal.throwIfAborted();
     if (this.#liveHandles.get(request.snapshotId) !== handle || handle.aborted)
       throw new Error('Fact snapshot expired during collection.');
@@ -1173,10 +1498,14 @@ export class DaemonComputeService {
   ): Promise<void> {
     const live = this.#liveFacts(request);
     signal.throwIfAborted();
+    const validatedVersion = this.#session.changes.version;
     await live.complete();
     signal.throwIfAborted();
     if (this.#liveFacts(request) !== live)
       throw new Error('Fact snapshot expired during validation.');
+    if (validatedVersion > live.validatedChangeVersion) {
+      live.validatedChangeVersion = validatedVersion;
+    }
   }
 
   async verifyExecution(

@@ -32,6 +32,8 @@ import type {
 } from '../governance/verdict-cache';
 import { validateManagedOutputDrift } from './analysis-cache';
 
+export type { GovernanceTaskSummary } from '../daemon/protocol';
+
 export class DaemonComputeDisconnectedError extends Error {
   override readonly name = 'DaemonComputeDisconnectedError';
 
@@ -117,6 +119,8 @@ export function withDaemonSession<T>(
 }
 
 export interface GovernanceTaskRunResult<TResult> {
+  readonly shouldReport?: boolean;
+  readonly snapshotId?: string;
   readonly status: 'error' | 'ok';
   readonly summary?: GovernanceTaskSummary;
   readonly value: TResult;
@@ -149,6 +153,7 @@ export async function runGovernanceTaskThroughDaemon<
   ) =>
     | GovernanceTaskRunResult<TResult>
     | Promise<GovernanceTaskRunResult<TResult>>;
+  readonly snapshotId?: string;
   readonly taskId: string;
 }): Promise<DaemonGovernanceTaskOutcome<TResult> | undefined> {
   const session = currentDaemonSession();
@@ -169,6 +174,9 @@ export async function runGovernanceTaskThroughDaemon<
       cache: isUseCache,
       ...(cached !== undefined && { clientHasVersion: cached.dataVersion }),
       dataKind: options.dataKind,
+      ...(options.snapshotId !== undefined && {
+        snapshotId: options.snapshotId,
+      }),
       taskId: options.taskId,
     });
   } catch (error) {
@@ -192,24 +200,31 @@ export async function runGovernanceTaskThroughDaemon<
     payload = cached.payload as TPayload;
   } else {
     payload = reply.payload as TPayload;
-    cacheMap?.set(options.dataKind, {
-      dataVersion: reply.dataVersion,
-      payload: reply.payload,
-    });
+    if (reply.payload !== undefined) {
+      cacheMap?.set(options.dataKind, {
+        dataVersion: reply.dataVersion,
+        payload: reply.payload,
+      });
+    }
   }
   const result = await options.run(payload, reply.dataVersion);
   let isReported = false;
-  try {
-    isReported = await session.client.reportGovernanceTask({
-      dataKind: options.dataKind,
-      dataVersion: reply.dataVersion,
-      status: result.status,
-      ...(result.summary !== undefined && { summary: result.summary }),
-      taskId: options.taskId,
-    });
-  } catch (error) {
-    if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
-    error.reportFallback();
+  if (result.shouldReport !== false) {
+    try {
+      isReported = await session.client.reportGovernanceTask({
+        dataKind: options.dataKind,
+        dataVersion: reply.dataVersion,
+        ...(result.snapshotId !== undefined && {
+          snapshotId: result.snapshotId,
+        }),
+        status: result.status,
+        ...(result.summary !== undefined && { summary: result.summary }),
+        taskId: options.taskId,
+      });
+    } catch (error) {
+      if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+      error.reportFallback();
+    }
   }
   return {
     dataVersion: reply.dataVersion,

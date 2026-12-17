@@ -174,10 +174,14 @@ export class IdlePrewarm {
     }
   }
 
-  async begin(): Promise<number> {
-    this.#binding = undefined;
+  async preempt(): Promise<void> {
     this.#cancel(true);
     await this.#active?.done;
+  }
+
+  async begin(): Promise<number> {
+    this.#binding = undefined;
+    await this.preempt();
     return this.#session.changes.version;
   }
 

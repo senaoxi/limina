@@ -219,7 +219,11 @@ async function dispatchComputeMessage(options: {
   };
   try {
     const target = 'request' in message ? message.request : message;
-    if ('snapshotId' in target && !ownedSnapshots.has(target.snapshotId)) {
+    if (
+      'snapshotId' in target &&
+      target.snapshotId !== undefined &&
+      !ownedSnapshots.has(target.snapshotId)
+    ) {
       throw new Error('Daemon snapshot is not owned by this connection.');
     }
     switch (message.kind) {
