@@ -332,6 +332,16 @@ export class GovernanceEvidence {
     }
   }
 
+  signatureDigest(): string {
+    return hashGovernanceInput(
+      this.#signatures
+        .entries()
+        .toArray()
+        .sort(([left], [right]) => Number(left > right) - Number(left < right))
+        .map(([projectPath, row]) => [projectPath, row.digest]),
+    );
+  }
+
   retain(): void {
     if (this.#signatures.size !== this.#projects.length)
       throw new Error('Incomplete governance fact collection.');

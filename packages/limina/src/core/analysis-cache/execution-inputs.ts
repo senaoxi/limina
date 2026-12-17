@@ -136,6 +136,12 @@ export function retainGraphExecutionInputs(
   if (!graphs.has(graph)) graphs.set(graph, inputs);
 }
 
+export function getObservedGraphInputPaths(
+  graph: PreparedTsconfigGraph,
+): ReadonlySet<string> | undefined {
+  return graphs.get(graph)?.paths;
+}
+
 export async function assertObservedGraphInputsStable(
   graph: PreparedTsconfigGraph,
   replay?: EpochInputReplay,

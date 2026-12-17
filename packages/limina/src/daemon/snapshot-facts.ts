@@ -40,16 +40,25 @@ export class LiveFactSet {
 
   readonly manifest: FactManifest;
   readonly validate: Validate;
+  readonly digest: string;
+  readonly observedPaths: () => Iterable<string>;
+  validatedChangeVersion = -1;
   constructor(
     snapshot: ComputedSnapshot,
     manifest: FactManifest,
     validate: Validate,
     rows: ProjectFacts[] = [],
+    options?: {
+      readonly digest?: string;
+      readonly observedPaths?: () => Iterable<string>;
+    },
   ) {
     this.#snapshot = snapshot;
     this.manifest = manifest;
     this.#rows = rows;
     this.validate = validate;
+    this.digest = options?.digest ?? '';
+    this.observedPaths = options?.observedPaths ?? (() => []);
   }
 
   read(offset: number): GovernanceFactsResponse {
@@ -328,6 +337,16 @@ export class SnapshotFacts {
       this.#stats.reused += metrics.reused;
       this.#stats.adopted += metrics.adopted;
     }
-    return new LiveFactSet(snapshot, manifest, validate, rows);
+    return new LiveFactSet(snapshot, manifest, validate, rows, {
+      digest: evidence.signatureDigest(),
+      *observedPaths() {
+        yield* evidence.reads.paths;
+        yield* inputs.paths;
+        for (const entry of boundary) {
+          yield entry.path;
+          yield entry.project.resolverConfigPath;
+        }
+      },
+    });
   }
 }

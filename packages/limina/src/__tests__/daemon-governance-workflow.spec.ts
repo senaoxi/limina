@@ -3,6 +3,11 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { receiveConfig, transferConfig } from '#config/transfer';
 import { collectUserTsconfigGraph } from '#core/tsconfig/actions';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  missingCallerEnvironment,
+  requireCallerEnvironment,
+} from '#utils/request-signal';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import {
   existsSync,
@@ -21,14 +26,27 @@ import path from 'pathe';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
+import type { DaemonComputeClient } from '../daemon/compute-client';
 import { DaemonComputeService } from '../daemon/compute-service';
-import type { RegionFileOwnersData } from '../daemon/protocol';
+import {
+  rehydratePreparedGraph,
+  rehydrateValidatedWorkspace,
+} from '../daemon/compute-snapshot';
+import type {
+  RegionFileOwnersData,
+  ReportGovernanceTask,
+  RequestGovernanceTask,
+} from '../daemon/protocol';
 import { WorkspaceSession } from '../daemon/session';
+import { SnapshotFacts } from '../daemon/snapshot-facts';
+import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
 import { isRunGraphCheckImpl } from '../graph-check/runner';
 import { validateUserTsconfigGraph } from '../graph-check/user-tsconfig-graph';
 import { GraphLogger } from '../logger';
 import { runDefaultCheckWithResult } from '../pipeline/runner';
+import { LiminaPreflightManager } from '../preflight';
 import { computeDaemonConfigHash } from '../preflight/config-observation';
+import { withDaemonSession } from '../preflight/daemon-bridge';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -909,6 +927,409 @@ export default {
         }),
       ).toBe(false);
       expect(service.status().taskMemoSize).toBe(0);
+    });
+
+    it('skips graph:check before prepare/openFacts on unchanged workspaces, preserves prewarm binding, and invalidates on edits, new files, caller environment, degraded watch, force, and errors', async () => {
+      const workspace = createWorkspace({
+        'limina.config.mjs': 'export default {};\n',
+        'package.json': JSON.stringify({
+          name: 'root',
+          private: true,
+          type: 'module',
+        }),
+        'pnpm-workspace.yaml': 'packages:\n  - .\n',
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: tsOptions(),
+          include: ['src/**/*.ts'],
+        }),
+        'src/index.ts': 'export const value: number = 1;\n',
+      });
+      const loadCurrentConfig = () =>
+        makeConfig(workspace.root, {
+          cache: undefined,
+          regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+        });
+      const config = loadCurrentConfig();
+      const configPayload = transferConfig(config)!;
+      const { service, session } = startService(workspace.root);
+      const signal = new AbortController().signal;
+      await service.bindWorkspace(
+        {
+          config: configPayload,
+          configHash: 'graph-h1',
+          rootDir: workspace.root,
+        },
+        signal,
+      );
+
+      const prepareSpy = vi.spyOn(service, 'prepare');
+      const openFactsSpy = vi.spyOn(service, 'openFacts');
+      const requestSpy = vi.spyOn(service, 'requestGovernanceTask');
+      const reportSpy = vi.spyOn(service, 'reportGovernanceTask');
+
+      const outsideSession = AsyncLocalStorage.snapshot();
+      const client = {
+        isClosed: false,
+        openFacts: (request: Parameters<DaemonComputeClient['openFacts']>[0]) =>
+          outsideSession(() => service.openFacts(request, signal)),
+        prepare: (request: Parameters<DaemonComputeClient['prepare']>[0]) =>
+          outsideSession(() => service.prepare(request, signal)),
+        readFactPage: (
+          request: Parameters<DaemonComputeClient['readFactPage']>[0],
+        ) =>
+          Promise.resolve(outsideSession(() => service.readFactPage(request))),
+        releaseSnapshot: (snapshotId: string) => {
+          outsideSession(() => service.releaseSnapshot(snapshotId, false));
+        },
+        reportGovernanceTask: (request: ReportGovernanceTask) =>
+          Promise.resolve(
+            outsideSession(() => service.reportGovernanceTask(request)),
+          ),
+        requestGovernanceTask: (request: RequestGovernanceTask) =>
+          outsideSession(() => service.requestGovernanceTask(request, signal)),
+        validateFacts: (
+          request: Parameters<DaemonComputeClient['validateFacts']>[0],
+        ) => outsideSession(() => service.validateFacts(request, signal)),
+        validateInputs: async (
+          request: Parameters<DaemonComputeClient['validateInputs']>[0],
+        ) => (await outsideSession(() => service.validateInputs(request)))[0]!,
+      } as unknown as DaemonComputeClient;
+
+      const runWithSession = async (options?: {
+        force?: boolean;
+        pinProviders?: boolean;
+      }) => {
+        const currentConfig = loadCurrentConfig();
+        let stats: LiminaCheckRunTaskStats | undefined;
+        return withDaemonSession(
+          {
+            cachedGovernanceData: new Map(),
+            capabilitiesForPrepare: () => ['graph:check'],
+            client,
+            command: { action: 'check', flags: {}, name: 'graph' },
+            config: currentConfig,
+            configHash: 'graph-h1',
+            configPayload,
+            connectUs: 1,
+            force: options?.force === true,
+            profile: false,
+            rehydratePreparedGraph,
+            rehydrateValidatedWorkspace,
+            replayProfileTelemetry: () => {},
+          },
+          async () => {
+            const preflight = new LiminaPreflightManager({
+              analysisCache: 'read-only',
+              config: currentConfig,
+              forceAnalysisCache: options?.force === true,
+              signal,
+            });
+            try {
+              const isPassed = await isRunGraphCheckImpl(currentConfig, {
+                logSuccess: false,
+                onStats: (value) => {
+                  stats = value;
+                },
+                preflight,
+                ...(options?.pinProviders === true && {
+                  providers: preflight.providers,
+                }),
+              });
+              return { isPassed, stats };
+            } finally {
+              preflight.dispose();
+            }
+          },
+        );
+      };
+
+      // 1. Cold run misses skip gate without triggering a duplicate prepare, then records pass.
+      const cold = await runWithSession({ pinProviders: true });
+      expect(cold.isPassed).toBe(true);
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+      expect(openFactsSpy).toHaveBeenCalledTimes(1);
+      expect(
+        requestSpy.mock.calls.some(
+          ([request]) => request.taskId === 'builtin:graph-check',
+        ),
+      ).toBe(true);
+      expect(
+        reportSpy.mock.calls.some(
+          ([request]) =>
+            request.taskId === 'builtin:graph-check' && request.status === 'ok',
+        ),
+      ).toBe(true);
+      expect(service.status().prewarm.bound).toBe(true);
+
+      // 2. Unchanged warm run (including pinned providers like limina check and
+      //    sibling entries outside workspace.root) skips prepare/openFacts and
+      //    preserves exact phase counts and prewarm binding.
+      const sibling = `${workspace.root}-sibling`;
+      writeFileSync(sibling, 'outside\n');
+      let warm;
+      try {
+        warm = await runWithSession({ pinProviders: true });
+      } finally {
+        rmSync(sibling, { force: true });
+      }
+      expect(warm.isPassed).toBe(true);
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+      expect(openFactsSpy).toHaveBeenCalledTimes(1);
+      expect(service.status().prewarm.bound).toBe(true);
+      expect(warm.stats?.passed).toBe(cold.stats?.passed);
+      expect(warm.stats?.total).toBe(cold.stats?.total);
+      expect(
+        warm.stats?.items
+          ?.filter((item) => item.itemKind !== 'phase')
+          .map(({ name, status, checksTotal, unit }) => ({
+            checksTotal,
+            name,
+            status,
+            unit,
+          })),
+      ).toEqual(
+        cold.stats?.items
+          ?.filter((item) => item.itemKind !== 'phase')
+          .map(({ name, status, checksTotal, unit }) => ({
+            checksTotal,
+            name,
+            status,
+            unit,
+          })),
+      );
+
+      // 3. --force bypasses the skip gate and reruns prepare/openFacts.
+      const forced = await runWithSession({ force: true, pinProviders: true });
+      expect(forced.isPassed).toBe(true);
+      expect(prepareSpy).toHaveBeenCalledTimes(2);
+      expect(openFactsSpy).toHaveBeenCalledTimes(2);
+
+      // 4. Degraded watcher blocks skipping.
+      const degradedSpy = vi
+        .spyOn(session, 'isDegraded', 'get')
+        .mockReturnValue(true);
+      const whileDegraded = await service.requestGovernanceTask(
+        {
+          cache: true,
+          dataKind: 'graph-check',
+          taskId: 'builtin:graph-check',
+        },
+        signal,
+      );
+      expect(whileDegraded.kind).toBe('execute');
+      degradedSpy.mockRestore();
+
+      // 4b. Delayed watcher events for already-stamped unchanged files still skip,
+      //     whereas an unknown event (journal overflow) forces execute.
+      session.recordChange(workspace.file('src/index.ts'), 'updated');
+      session.recordChange(workspace.file('limina.config.mjs'), 'updated');
+      expect(
+        (
+          await service.requestGovernanceTask(
+            {
+              cache: true,
+              dataKind: 'graph-check',
+              taskId: 'builtin:graph-check',
+            },
+            signal,
+          )
+        ).kind,
+      ).toBe('skip');
+      session.recordChange(undefined, 'unknown');
+      expect(
+        (
+          await service.requestGovernanceTask(
+            {
+              cache: true,
+              dataKind: 'graph-check',
+              taskId: 'builtin:graph-check',
+            },
+            signal,
+          )
+        ).kind,
+      ).toBe('execute');
+      await runWithSession({ pinProviders: true });
+
+      // 5. Creating a new file in an observed source directory invalidates via directory stamp
+      //    even before a watcher callback fires.
+      workspace.write('src/extra.ts', 'export const extra = 2;\n');
+      const afterNewFile = await service.requestGovernanceTask(
+        {
+          cache: true,
+          dataKind: 'graph-check',
+          taskId: 'builtin:graph-check',
+        },
+        signal,
+      );
+      expect(afterNewFile.kind).toBe('execute');
+
+      // Re-record pass after the new file, then verify tsconfig and package.json edits invalidate.
+      await runWithSession({ pinProviders: true });
+      const future = new Date(Date.now() + 5000);
+      workspace.write(
+        'tsconfig.json',
+        JSON.stringify({
+          compilerOptions: tsOptions({ noUnusedLocals: true }),
+          include: ['src/**/*.ts'],
+        }),
+      );
+      utimesSync(workspace.file('tsconfig.json'), future, future);
+      expect(
+        (
+          await service.requestGovernanceTask(
+            {
+              cache: true,
+              dataKind: 'graph-check',
+              taskId: 'builtin:graph-check',
+            },
+            signal,
+          )
+        ).kind,
+      ).toBe('execute');
+
+      await runWithSession({ pinProviders: true });
+      workspace.write(
+        'package.json',
+        JSON.stringify({
+          description: 'changed',
+          name: 'root',
+          private: true,
+          type: 'module',
+        }),
+      );
+      utimesSync(workspace.file('package.json'), future, future);
+      expect(
+        (
+          await service.requestGovernanceTask(
+            {
+              cache: true,
+              dataKind: 'graph-check',
+              taskId: 'builtin:graph-check',
+            },
+            signal,
+          )
+        ).kind,
+      ).toBe('execute');
+
+      // 6. Error report clears any previously memoized graph-check pass.
+      await runWithSession({ pinProviders: true });
+      expect(
+        service.reportGovernanceTask({
+          dataKind: 'graph-check',
+          dataVersion: 'graph-check:error',
+          status: 'error',
+          taskId: 'builtin:graph-check',
+        }),
+      ).toBe(true);
+      expect(
+        (
+          await service.requestGovernanceTask(
+            {
+              cache: true,
+              dataKind: 'graph-check',
+              taskId: 'builtin:graph-check',
+            },
+            signal,
+          )
+        ).kind,
+      ).toBe('execute');
+
+      // 7. A snapshot that did not access the caller environment still skips under
+      //    missingCallerEnvironment, whereas one that called requireCallerEnvironment() does not.
+      const environmentController = new AbortController();
+      await runWithSession({ pinProviders: true });
+      expect(
+        (
+          await missingCallerEnvironment.run(environmentController, () =>
+            service.requestGovernanceTask(
+              {
+                cache: true,
+                dataKind: 'graph-check',
+                taskId: 'builtin:graph-check',
+              },
+              signal,
+            ),
+          )
+        ).kind,
+      ).toBe('skip');
+      const environmentSession = startService(workspace.root);
+      await environmentSession.service.bindWorkspace(
+        {
+          config: configPayload,
+          configHash: 'graph-h2',
+          rootDir: workspace.root,
+        },
+        signal,
+      );
+      const prepared = await environmentSession.service.prepare(
+        {
+          canPublish: false,
+          config: configPayload,
+          force: false,
+          profile: false,
+          purpose: 'complete',
+          subscriptionCapabilities: ['graph:check'],
+        },
+        signal,
+      );
+      const originalFactsPrepare = SnapshotFacts.prototype.prepare;
+      const factsSpy = vi
+        .spyOn(SnapshotFacts.prototype, 'prepare')
+        .mockImplementationOnce(function (this: SnapshotFacts, ...arguments_) {
+          requireCallerEnvironment();
+          return originalFactsPrepare.apply(this, arguments_);
+        });
+      await environmentSession.service.openFacts(
+        {
+          configVersion: effectiveConfigVersion(loadCurrentConfig())!,
+          domain: 'graph',
+          generation: prepared.generation,
+          snapshotId: prepared.snapshotId,
+        },
+        signal,
+      );
+      factsSpy.mockRestore();
+      expect(
+        environmentSession.service.reportGovernanceTask({
+          dataKind: 'graph-check',
+          dataVersion: 'graph-check:miss',
+          snapshotId: prepared.snapshotId,
+          status: 'ok',
+          summary: {
+            checks: 1,
+            phaseChecks: { completeness: 0, references: 0, routes: 1 },
+            projects: 1,
+          },
+          taskId: 'builtin:graph-check',
+        }),
+      ).toBe(true);
+      expect(
+        (
+          await missingCallerEnvironment.run(environmentController, () =>
+            environmentSession.service.requestGovernanceTask(
+              {
+                cache: true,
+                dataKind: 'graph-check',
+                taskId: 'builtin:graph-check',
+              },
+              signal,
+            ),
+          )
+        ).kind,
+      ).toBe('execute');
+      expect(
+        (
+          await environmentSession.service.requestGovernanceTask(
+            {
+              cache: true,
+              dataKind: 'graph-check',
+              taskId: 'builtin:graph-check',
+            },
+            signal,
+          )
+        ).kind,
+      ).toBe('skip');
+      environmentSession.service.releaseSnapshot(prepared.snapshotId);
     });
   });
 });

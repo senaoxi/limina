@@ -1019,6 +1019,11 @@ export class LiminaPreflightManager {
       this.#daemonSession?.force === true
     );
   }
+  get daemonSnapshotId(): string | undefined {
+    return this.#daemonNeedsReplan
+      ? undefined
+      : this.#daemonPrepared?.snapshotId;
+  }
   get isAnalysisCacheEnabled(): boolean {
     return (
       this.#analysisCache !== undefined ||

@@ -72,7 +72,7 @@ export type GraphCheckState =
       reused: { references: number; completeness: number };
     });
 
-function recordProjects(
+export function recordGraphCheckProjects(
   total: number,
   hits: number,
   transferred: number,
@@ -204,7 +204,7 @@ export async function createGraphCheckState(
       references += row.checks;
       completeness += row.completenessChecks;
     }
-    recordProjects(projectPaths.length, projectPaths.length, 0);
+    recordGraphCheckProjects(projectPaths.length, projectPaths.length, 0);
     return {
       ...run,
       incremental: undefined,
@@ -241,7 +241,7 @@ export async function createGraphCheckState(
     },
     providers,
   );
-  recordProjects(
+  recordGraphCheckProjects(
     projects.length,
     incremental?.hits.size ?? 0,
     reply?.graphFacts.filter((fact) => 'declaration' in fact).length ?? 0,
