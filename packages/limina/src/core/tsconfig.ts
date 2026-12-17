@@ -199,7 +199,6 @@ export function cloneProjectInfo(project: ProjectInfo): ProjectInfo {
     configClosure: [...project.configClosure],
     extensions: [...project.extensions],
     fileNames: [...project.fileNames],
-    labels: [...project.labels],
     ownedFileNames: [...project.ownedFileNames],
     references: new Set(project.references),
     resolverProjectReferences: project.resolverProjectReferences.map(

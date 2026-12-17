@@ -1212,7 +1212,7 @@ describe('fixed default tasks', () => {
     'keeps all default tasks for $domains (scope=$hasScope)',
     async ({ domains: enabledDomains, hasScope }) => {
       await withConfigFixture(async (config) => {
-        if (enabledDomains.includes('graph')) config.graph = { rules: {} };
+        if (enabledDomains.includes('graph')) config.graph = { rules: [] };
         if (enabledDomains.includes('source')) config.source = { knip: false };
         if (enabledDomains.includes('proof')) config.proof = { allowlist: [] };
         if (hasScope) {

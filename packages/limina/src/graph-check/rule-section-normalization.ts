@@ -7,40 +7,21 @@ import {
   isRuleKindEnabled,
   type NormalizationState,
 } from './rule-normalization-shared';
-import type { GraphRuleReference } from './rule-types';
+import type { GraphRuleDependencyDeny, GraphRuleReference } from './rule-types';
 
 const graphRuleAllowKeys = new Set(['refs']);
 const graphRuleDenyKeys = new Set(['deps', 'refs']);
 
 type RuleSection = 'allow' | 'deny';
 
-function getReferenceMap(
-  state: NormalizationState,
-  ruleKind: RuleSection,
-): Map<string, Map<string, GraphRuleReference>> {
-  return ruleKind === 'allow' ? state.allowRefsByLabel : state.refsByLabel;
+export interface NormalizedDenySection {
+  readonly deps: GraphRuleDependencyDeny[];
+  readonly refs: Map<string, GraphRuleReference>;
 }
 
-function addReferenceEntries(options: {
-  entries: readonly unknown[];
-  label: string;
-  ruleKind: RuleSection;
-  state: NormalizationState;
-}): void {
-  const referencesByLabel = getReferenceMap(options.state, options.ruleKind);
-  for (const [index, entry] of options.entries.entries()) {
-    addNormalizedRuleReference({
-      config: options.state.config,
-      entry,
-      findings: options.state.findings,
-      index,
-      label: options.label,
-      projectPathAliases: options.state.projectPathAliases,
-      projectPathSet: options.state.projectPathSet,
-      refsByLabel: referencesByLabel,
-      ruleKind: options.ruleKind,
-    });
-  }
+export interface NormalizedAllowSection {
+  readonly patterns: string[] | undefined;
+  readonly refs: Map<string, GraphRuleReference> | undefined;
 }
 
 function addInvalidArrayFinding(options: {
@@ -60,151 +41,135 @@ function addInvalidArrayFinding(options: {
   });
 }
 
-function normalizeReferenceValue(options: {
-  label: string;
-  ruleKind: RuleSection;
-  state: NormalizationState;
-  value: unknown;
-}): void {
-  if (options.value === undefined) {
-    return;
-  }
-  if (!Array.isArray(options.value)) {
-    const reason = `${options.ruleKind}.refs must be an array.`;
-    addInvalidArrayFinding({
-      field: `graph.rules.${options.label}.${options.ruleKind}.refs`,
-      reason,
-      state: options.state,
-      value: options.value,
-    });
-    return;
-  }
-  addReferenceEntries({
-    entries: options.value,
-    label: options.label,
-    ruleKind: options.ruleKind,
-    state: options.state,
-  });
-}
-
-function addDependencyEntries(options: {
+function normalizeReferenceEntries(options: {
   entries: readonly unknown[];
-  label: string;
+  patterns?: string[];
+  refs: Map<string, GraphRuleReference>;
+  ruleField: string;
+  ruleId: string;
+  ruleKind: RuleSection;
   state: NormalizationState;
 }): void {
   for (const [index, entry] of options.entries.entries()) {
-    addNormalizedDependency({
+    addNormalizedRuleReference({
+      allowRawProjectPaths: options.state.allowRawProjectPaths,
       config: options.state.config,
-      depsByLabel: options.state.depsByLabel,
       entry,
       findings: options.state.findings,
       index,
-      label: options.label,
+      patterns: options.patterns,
+      refs: options.refs,
+      ruleField: options.ruleField,
+      ruleId: options.ruleId,
+      ruleKind: options.ruleKind,
+      universe: options.state.universe,
+      warnOnUnmatched: options.state.warnOnUnmatched,
     });
   }
 }
 
-function normalizeDependencyValue(options: {
-  label: string;
+export function normalizeDenySection(options: {
+  deny: Record<string, unknown> | undefined;
+  ruleField: string;
+  ruleId: string;
   state: NormalizationState;
-  value: unknown;
-}): void {
-  if (options.value === undefined) {
-    return;
-  }
-  if (!Array.isArray(options.value)) {
-    const reason = 'deny.deps must be an array.';
-    addInvalidArrayFinding({
-      field: `graph.rules.${options.label}.deny.deps`,
-      reason,
-      state: options.state,
-      value: options.value,
-    });
-    return;
-  }
-  addDependencyEntries({
-    entries: options.value,
-    label: options.label,
-    state: options.state,
-  });
-}
-
-function normalizeDenyReferences(
-  label: string,
-  deny: Record<string, unknown>,
-  state: NormalizationState,
-): void {
-  if (!isRuleKindEnabled(state.include, 'refs')) {
-    return;
-  }
-  normalizeReferenceValue({
-    label,
-    ruleKind: 'deny',
-    state,
-    value: deny.refs,
-  });
-}
-
-function normalizeDenyDependencies(
-  label: string,
-  deny: Record<string, unknown>,
-  state: NormalizationState,
-): void {
-  if (!isRuleKindEnabled(state.include, 'deps')) {
-    return;
-  }
-  normalizeDependencyValue({ label, state, value: deny.deps });
-}
-
-export function normalizeDenySection(
-  label: string,
-  deny: Record<string, unknown> | undefined,
-  state: NormalizationState,
-): void {
+}): NormalizedDenySection {
+  const dependencies: GraphRuleDependencyDeny[] = [];
+  const references = new Map<string, GraphRuleReference>();
+  const { deny, ruleField, ruleId, state } = options;
   if (deny === undefined) {
-    return;
+    return { deps: dependencies, refs: references };
   }
   addUnknownFields({
     allowedKeys: graphRuleDenyKeys,
-    fieldPrefix: `graph.rules.${label}.deny`,
+    fieldPrefix: `${ruleField}.deny`,
     record: deny,
     reason: 'unknown graph rule deny field.',
     state,
   });
-  normalizeDenyReferences(label, deny, state);
-  normalizeDenyDependencies(label, deny, state);
-}
-
-function normalizeAllowReferences(
-  label: string,
-  allow: Record<string, unknown>,
-  state: NormalizationState,
-): void {
-  if (!isRuleKindEnabled(state.include, 'refs')) {
-    return;
+  if (isRuleKindEnabled(state.include, 'refs') && deny.refs !== undefined) {
+    if (Array.isArray(deny.refs)) {
+      normalizeReferenceEntries({
+        entries: deny.refs,
+        refs: references,
+        ruleField,
+        ruleId,
+        ruleKind: 'deny',
+        state,
+      });
+    } else {
+      addInvalidArrayFinding({
+        field: `${ruleField}.deny.refs`,
+        reason: 'deny.refs must be an array.',
+        state,
+        value: deny.refs,
+      });
+    }
   }
-  normalizeReferenceValue({
-    label,
-    ruleKind: 'allow',
-    state,
-    value: allow.refs,
-  });
+  if (isRuleKindEnabled(state.include, 'deps') && deny.deps !== undefined) {
+    if (Array.isArray(deny.deps)) {
+      for (const [index, entry] of deny.deps.entries()) {
+        addNormalizedDependency({
+          config: state.config,
+          deps: dependencies,
+          entry,
+          findings: state.findings,
+          index,
+          ruleField,
+          ruleId,
+        });
+      }
+    } else {
+      addInvalidArrayFinding({
+        field: `${ruleField}.deny.deps`,
+        reason: 'deny.deps must be an array.',
+        state,
+        value: deny.deps,
+      });
+    }
+  }
+  return { deps: dependencies, refs: references };
 }
 
-export function normalizeAllowSection(
-  label: string,
-  allow: Record<string, unknown> | undefined,
-  state: NormalizationState,
-): void {
+export function normalizeAllowSection(options: {
+  allow: Record<string, unknown> | undefined;
+  ruleField: string;
+  ruleId: string;
+  state: NormalizationState;
+}): NormalizedAllowSection {
+  const { allow, ruleField, ruleId, state } = options;
   if (allow === undefined) {
-    return;
+    return { patterns: undefined, refs: undefined };
   }
   addUnknownFields({
     allowedKeys: graphRuleAllowKeys,
-    fieldPrefix: `graph.rules.${label}.allow`,
+    fieldPrefix: `${ruleField}.allow`,
     record: allow,
     reason: 'unknown graph rule allow field.',
     state,
   });
-  normalizeAllowReferences(label, allow, state);
+  if (!isRuleKindEnabled(state.include, 'refs') || allow.refs === undefined) {
+    return { patterns: undefined, refs: undefined };
+  }
+  if (!Array.isArray(allow.refs)) {
+    addInvalidArrayFinding({
+      field: `${ruleField}.allow.refs`,
+      reason: 'allow.refs must be an array.',
+      state,
+      value: allow.refs,
+    });
+    return { patterns: undefined, refs: undefined };
+  }
+  const references = new Map<string, GraphRuleReference>();
+  const patterns: string[] = [];
+  normalizeReferenceEntries({
+    entries: allow.refs,
+    patterns,
+    refs: references,
+    ruleField,
+    ruleId,
+    ruleKind: 'allow',
+    state,
+  });
+  return { patterns, refs: references };
 }

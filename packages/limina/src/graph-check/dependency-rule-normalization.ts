@@ -10,15 +10,16 @@ import type { GraphRuleDependencyDeny } from './rule-types';
 
 export interface AddNormalizedDependencyOptions {
   config: ResolvedLiminaConfig;
-  depsByLabel: Map<string, GraphRuleDependencyDeny[]>;
+  deps: GraphRuleDependencyDeny[];
   entry: unknown;
-  index: number;
-  label: string;
   findings: GraphFinding[];
+  index: number;
+  ruleField: string;
+  ruleId: string;
 }
 
 function getDependencyField(options: AddNormalizedDependencyOptions): string {
-  return `graph.rules.${options.label}.deny.deps[${options.index}]`;
+  return `${options.ruleField}.deny.deps[${options.index}]`;
 }
 
 function addUnsupportedDependencyName(options: {
@@ -44,9 +45,7 @@ function storeNormalizedDependency(
   options: AddNormalizedDependencyOptions,
   normalizedDependency: GraphRuleDependencyDeny,
 ): void {
-  const dependencies = options.depsByLabel.get(options.label) ?? [];
-  dependencies.push(normalizedDependency);
-  options.depsByLabel.set(options.label, dependencies);
+  options.deps.push(normalizedDependency);
 }
 
 interface ParsedDependencyEntry {
@@ -117,6 +116,7 @@ export function addNormalizedDependency(
   const normalizedDependency = createNormalizedDependency(
     parsed.name,
     parsed.reason,
+    options.ruleId,
   );
   if (normalizedDependency === null) {
     addUnsupportedDependencyName({

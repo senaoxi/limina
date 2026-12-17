@@ -47,7 +47,6 @@ async function createHandoffFixture(hasMissingInput = false) {
       liminaOptions: {
         outputs: { rootDir: 'src', outDir: 'dist' },
         ...(hasMissingInput && {
-          graphRules: ['denied'],
           implicitRefs: [{ path: '../x/tsconfig.json', reason: 'fixture' }],
         }),
       },
@@ -70,13 +69,14 @@ async function createHandoffFixture(hasMissingInput = false) {
     regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     ...(hasMissingInput && {
       graph: {
-        rules: {
-          denied: {
+        rules: [
+          {
+            from: 'b/tsconfig.json',
             deny: {
               refs: [{ path: 'x/tsconfig.json', reason: 'refuse provider' }],
             },
           },
-        },
+        ],
       },
     }),
   });

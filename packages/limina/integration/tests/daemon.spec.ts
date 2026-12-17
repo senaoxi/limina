@@ -531,17 +531,51 @@ it.each([
     const sent: string[] = [];
     let preparation: PrepareRequest | undefined;
     const server = createServer(async (socket) => {
-      for await (const message of messages(socket)) {
+      const shouldContinue = (
+        socket: Parameters<typeof send>[0],
+        message: Awaited<
+          ReturnType<ReturnType<typeof messages>['next']>
+        >['value'],
+      ): boolean => {
+        if (!message) return false;
         sent.push(message.kind);
         if (accepted && message.kind === 'hello') {
           send(socket, { kind: 'ready' });
-        } else if (message.kind === 'acquire') {
-          send(socket, { kind: 'admitted', id: message.id });
-        } else {
-          if (message.kind === 'prepare') preparation = message.request;
-          socket.end();
-          return;
+          return true;
         }
+        switch (message.kind) {
+          case 'acquire': {
+            send(socket, { kind: 'admitted', id: message.id });
+            return true;
+          }
+          case 'bind-workspace': {
+            send(socket, {
+              kind: 'workspace-bound',
+              id: message.id,
+              response: {
+                configHash: message.request.configHash,
+                reset: false,
+              },
+            });
+            return true;
+          }
+          case 'request-governance-task': {
+            send(socket, {
+              kind: 'governance-task-skip',
+              id: message.id,
+              dataVersion: 'mock-version',
+            });
+            return true;
+          }
+          default: {
+            if (message.kind === 'prepare') preparation = message.request;
+            socket.end();
+            return false;
+          }
+        }
+      };
+      for await (const message of messages(socket)) {
+        if (!shouldContinue(socket, message)) return;
       }
     });
     try {
@@ -559,7 +593,17 @@ it.each([
         args,
       });
       expect(sent).toEqual(
-        accepted ? ['hello', 'acquire', 'prepare'] : ['hello'],
+        accepted
+          ? args[0] === 'check'
+            ? [
+                'hello',
+                'acquire',
+                'bind-workspace',
+                'request-governance-task',
+                'prepare',
+              ]
+            : ['hello', 'acquire', 'bind-workspace', 'prepare']
+          : ['hello'],
       );
       expect(output.code, output.stderr + output.stdout).toBe(0);
       expect(existsSync(file('.limina', 'manifest.json'))).toBe(true);

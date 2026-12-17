@@ -1,12 +1,15 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
+import { formatUnknownValue, isNonEmptyString } from '#utils/values';
 import type { GraphFinding } from './findings';
-import { getRulesRecord } from './rule-findings';
+import { getRulesList } from './rule-findings';
 import {
   addConfigFinding,
   addUnknownFields,
+  buildSourceConfigUniverse,
   getRuleRecord,
   getRuleSection,
+  matchSourceConfigPattern,
   type NormalizationState,
 } from './rule-normalization-shared';
 import {
@@ -18,137 +21,206 @@ import type {
   NormalizedGraphRules,
 } from './rule-types';
 
-const graphRuleKeys = new Set(['allow', 'deny']);
+const graphRuleKeys = new Set(['allow', 'deny', 'from']);
 
-function addEmptyLabelFinding(state: NormalizationState): void {
-  const reason = 'graph.rules keys must be non-empty labels.';
-  addConfigFinding({
-    details: ['  field: graph.rules', `  reason: ${reason}`],
-    reason,
-    state,
-  });
+function normalizeFromField(options: {
+  rawFrom: unknown;
+  ruleField: string;
+  state: NormalizationState;
+}): {
+  readonly fromPatterns: string[];
+  readonly fromSources: Set<string>;
+  readonly valid: boolean;
+} {
+  const { rawFrom, ruleField, state } = options;
+  const field = `${ruleField}.from`;
+  const report = (reason: string, value: unknown) => {
+    addConfigFinding({
+      details: [
+        `  field: ${field}`,
+        `  value: ${formatUnknownValue(value)}`,
+        `  reason: ${reason}`,
+      ],
+      reason,
+      state,
+    });
+    return { fromPatterns: [], fromSources: new Set<string>(), valid: false };
+  };
+
+  let rawPatterns: unknown[];
+  if (typeof rawFrom === 'string') {
+    rawPatterns = [rawFrom];
+  } else if (Array.isArray(rawFrom)) {
+    if (rawFrom.length === 0) {
+      return report(
+        'graph rule from must be a non-empty string or non-empty array of strings.',
+        rawFrom,
+      );
+    }
+    rawPatterns = rawFrom;
+  } else {
+    return report(
+      'graph rule from must be a non-empty string or non-empty array of strings.',
+      rawFrom,
+    );
+  }
+
+  const fromPatterns: string[] = [];
+  const fromSources = new Set<string>();
+  let isAllValid = true;
+  for (const [index, entry] of rawPatterns.entries()) {
+    const entryField = Array.isArray(rawFrom) ? `${field}[${index}]` : field;
+    if (!isNonEmptyString(entry)) {
+      addConfigFinding({
+        details: [
+          `  field: ${entryField}`,
+          `  value: ${formatUnknownValue(entry)}`,
+          '  reason: from entries must be non-empty strings.',
+        ],
+        reason: 'from entries must be non-empty strings.',
+        state,
+      });
+      isAllValid = false;
+      continue;
+    }
+    const resolution = matchSourceConfigPattern({
+      allowRawProjectPaths: state.allowRawProjectPaths,
+      config: state.config,
+      field: entryField,
+      findings: state.findings,
+      rawPattern: entry,
+      universe: state.universe,
+      warnOnUnmatched: state.warnOnUnmatched,
+    });
+    if (!resolution.valid) {
+      isAllValid = false;
+      continue;
+    }
+    fromPatterns.push(entry.trim());
+    for (const source of resolution.matched) fromSources.add(source);
+  }
+  return { fromPatterns, fromSources, valid: isAllValid };
 }
 
 function normalizeRule(options: {
   denyReferencesOnly?: boolean;
-  rawLabel: string;
+  index: number;
   rawRule: unknown;
   state: NormalizationState;
 }): void {
-  const label = options.rawLabel.trim();
-  if (label.length === 0) {
-    addEmptyLabelFinding(options.state);
-    return;
+  const { index, rawRule, state } = options;
+  const ruleId = `rules[${index}]`;
+  const ruleField = `graph.${ruleId}`;
+  const rule = getRuleRecord({ field: ruleField, rawRule, state });
+  if (rule === null) return;
+
+  if (options.denyReferencesOnly !== true) {
+    addUnknownFields({
+      allowedKeys: graphRuleKeys,
+      fieldPrefix: ruleField,
+      record: rule,
+      reason: 'unknown graph rule field.',
+      state,
+    });
   }
-  const rule = getRuleRecord(options);
-  if (rule === null) {
-    return;
-  }
-  normalizeSelectedRule(options, label, rule);
-}
-function normalizeSelectedRule(
-  options: Parameters<typeof normalizeRule>[0],
-  label: string,
-  rule: Record<string, unknown>,
-): void {
-  if (options.denyReferencesOnly === true) {
-    normalizeDenySection(
-      label,
-      getRuleSection({
-        label,
-        rawRule: rule,
-        section: 'deny',
-        state: options.state,
-      }),
-      options.state,
-    );
-    return;
-  }
-  addUnknownFields({
-    allowedKeys: graphRuleKeys,
-    fieldPrefix: `graph.rules.${label}`,
-    record: rule,
-    reason: 'unknown graph rule field.',
-    state: options.state,
+
+  const from = normalizeFromField({
+    rawFrom: rule.from,
+    ruleField,
+    state,
   });
+  if (
+    state.selectedSourceConfigPaths !== undefined &&
+    from.valid &&
+    [...from.fromSources].every(
+      (source) => !state.selectedSourceConfigPaths!.has(source),
+    )
+  ) {
+    return;
+  }
+
   const deny = getRuleSection({
-    label,
+    ruleField,
     rawRule: rule,
     section: 'deny',
-    state: options.state,
+    state,
   });
-  const allow = getRuleSection({
-    label,
-    rawRule: rule,
-    section: 'allow',
-    state: options.state,
+  const normalizedDeny = normalizeDenySection({
+    deny,
+    ruleField,
+    ruleId,
+    state,
   });
-  normalizeDenySection(label, deny, options.state);
-  normalizeAllowSection(label, allow, options.state);
-}
 
-function createNormalizationState(options: {
-  config: ResolvedLiminaConfig;
-  findings: GraphFinding[];
-  include: GraphRuleKindSelection | undefined;
-  projectPathAliases:
-    | ReadonlyMap<string, string | readonly string[]>
-    | undefined;
-  projectPaths: string[];
-}): NormalizationState {
-  return {
-    allowRefsByLabel: new Map(),
-    config: options.config,
-    depsByLabel: new Map(),
-    findings: options.findings,
-    include: options.include,
-    projectPathAliases: options.projectPathAliases,
-    projectPathSet: new Set(options.projectPaths),
-    refsByLabel: new Map(),
-  };
-}
+  const allow =
+    options.denyReferencesOnly === true
+      ? undefined
+      : getRuleSection({
+          ruleField,
+          rawRule: rule,
+          section: 'allow',
+          state,
+        });
+  const normalizedAllow = normalizeAllowSection({
+    allow,
+    ruleField,
+    ruleId,
+    state,
+  });
 
-function toNormalizedRules(state: NormalizationState): NormalizedGraphRules {
-  return {
-    allowRefsByLabel: state.allowRefsByLabel,
-    depsByLabel: state.depsByLabel,
-    refsByLabel: state.refsByLabel,
-  };
+  state.rules.push({
+    allowPatterns: normalizedAllow.patterns,
+    allowRefs: normalizedAllow.refs,
+    denyDeps: normalizedDeny.deps,
+    denyRefs: normalizedDeny.refs,
+    fromPatterns: from.fromPatterns,
+    fromSources: from.fromSources,
+    id: ruleId,
+    index,
+  });
 }
 
 export function normalizeGraphRules(options: {
-  selectedLabels?: ReadonlySet<string>;
-  denyReferencesOnly?: boolean;
   config: ResolvedLiminaConfig;
+  denyReferencesOnly?: boolean;
+  findings: GraphFinding[];
   include?: GraphRuleKindSelection;
   packages: WorkspacePackage[];
-  findings: GraphFinding[];
   projectPathAliases?: ReadonlyMap<string, string | readonly string[]>;
   projectPaths: string[];
+  selectedSourceConfigPaths?: ReadonlySet<string>;
+  solutionConfigPaths?: ReadonlySet<string>;
+  sourceConfigPaths?: Iterable<string>;
+  warnOnUnmatched?: boolean;
 }): NormalizedGraphRules {
-  const state = createNormalizationState({
+  const { allowRawProjectPaths, universe } = buildSourceConfigUniverse({
+    config: options.config,
+    projectPathAliases: options.projectPathAliases,
+    projectPaths: options.projectPaths,
+    solutionConfigPaths: options.solutionConfigPaths,
+    sourceConfigPaths: options.sourceConfigPaths,
+  });
+  const state: NormalizationState = {
+    allowRawProjectPaths,
     config: options.config,
     findings: options.findings,
     include: options.include,
-    projectPathAliases: options.projectPathAliases,
-    projectPaths: options.projectPaths,
-  });
-  const records = getRulesRecord(options.config, options.findings);
-  for (const [rawLabel, rawRule] of Object.entries(records)) {
-    if (isUnselectedLabel(options.selectedLabels, rawLabel)) continue;
+    rules: [],
+    selectedSourceConfigPaths: options.selectedSourceConfigPaths,
+    universe,
+    warnOnUnmatched: options.warnOnUnmatched !== false,
+  };
+  const list = getRulesList(options.config, options.findings);
+  for (const [index, rawRule] of list.entries()) {
     normalizeRule({
-      rawLabel,
+      denyReferencesOnly: options.denyReferencesOnly,
+      index,
       rawRule,
       state,
-      denyReferencesOnly: options.denyReferencesOnly,
     });
   }
-  return toNormalizedRules(state);
-}
-
-function isUnselectedLabel(
-  selected: ReadonlySet<string> | undefined,
-  label: string,
-): boolean {
-  return selected !== undefined && !selected.has(label.trim());
+  return {
+    dtsToSource: universe.dtsToSource,
+    rules: state.rules,
+  };
 }

@@ -1,159 +1,43 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { isDtsProjectConfig } from '#core/import-graph/context';
 import { normalizeAbsolutePath } from '#utils/path';
 import { isNonEmptyString, isPlainRecord } from '#utils/values';
-import path from 'pathe';
 import type { GraphFinding } from './findings';
+import { addRuleEntryValueConfigFinding } from './rule-findings';
 import {
-  addRuleEntryConfigFinding,
-  addRuleEntryValueConfigFinding,
-} from './rule-findings';
+  matchSourceConfigPattern,
+  type SourceConfigUniverse,
+} from './rule-normalization-shared';
 import type {
   GraphRuleReference,
   GraphRuleReferenceAllow,
   GraphRuleReferenceDeny,
-  LabelSelection,
   NormalizedGraphRules,
 } from './rule-types';
+
 export interface AddNormalizedRuleReferenceOptions {
+  allowRawProjectPaths: boolean;
   config: ResolvedLiminaConfig;
   entry: unknown;
-  index: number;
-  label: string;
   findings: GraphFinding[];
-  projectPathAliases?: ReadonlyMap<string, string | readonly string[]>;
-  projectPathSet: Set<string>;
-  refsByLabel: Map<string, Map<string, GraphRuleReference>>;
+  index: number;
+  patterns?: string[];
+  refs: Map<string, GraphRuleReference>;
+  ruleField: string;
+  ruleId: string;
   ruleKind: 'allow' | 'deny';
+  universe: SourceConfigUniverse;
+  warnOnUnmatched: boolean;
 }
-function getReferenceField(options: AddNormalizedRuleReferenceOptions): string {
-  return `graph.rules.${options.label}.${options.ruleKind}.refs[${options.index}]`;
-}
-function resolveNormalizedReferencePath(
-  options: AddNormalizedRuleReferenceOptions,
-  pathValue: string,
-): readonly string[] {
-  const referencePath = normalizeAbsolutePath(
-    path.resolve(options.config.rootDir, pathValue),
-  );
-  return options.projectPathSet.has(referencePath)
-    ? [referencePath]
-    : referenceAliases(options, referencePath);
-}
-function referenceAliases(
-  options: AddNormalizedRuleReferenceOptions,
-  referencePath: string,
-): readonly string[] {
-  const aliases = options.projectPathAliases?.get(referencePath);
-  return aliases === undefined ? [] : asReferencePaths(aliases);
-}
-function asReferencePaths(
-  aliases: string | readonly string[],
-): readonly string[] {
-  return typeof aliases === 'string' ? [aliases] : aliases;
-}
-function addInvalidPathFinding(options: {
-  field: string;
-  normalizedOptions: AddNormalizedRuleReferenceOptions;
-  pathValue: string;
-  reason: string;
-}): void {
-  addRuleEntryConfigFinding({
-    config: options.normalizedOptions.config,
-    details: [
-      `  field: ${options.field}.path`,
-      `  path: ${options.pathValue}`,
-      `  reason: ${options.reason}`,
-    ],
-    findings: options.normalizedOptions.findings,
-    reason: options.reason,
-  });
-}
-function storeNormalizedReference(options: {
-  normalizedOptions: AddNormalizedRuleReferenceOptions;
-  normalizedRefPath: string;
-  reason: string;
-}): void {
-  const references =
-    options.normalizedOptions.refsByLabel.get(
-      options.normalizedOptions.label,
-    ) ?? new Map<string, GraphRuleReference>();
-  references.set(options.normalizedRefPath, {
-    path: options.normalizedRefPath,
-    reason: options.reason.trim(),
-  });
-  options.normalizedOptions.refsByLabel.set(
-    options.normalizedOptions.label,
-    references,
-  );
-}
-function isReachableReferencePath(
-  normalizedReferencePath: string | undefined,
-  options: AddNormalizedRuleReferenceOptions,
-): normalizedReferencePath is string {
-  return (
-    normalizedReferencePath !== undefined &&
-    options.projectPathSet.has(normalizedReferencePath)
-  );
-}
-function validateResolvedReference(options: {
-  field: string;
-  normalizedOptions: AddNormalizedRuleReferenceOptions;
-  pathValue: string;
-  reasonValue: string;
-}): void {
-  const paths = resolveNormalizedReferencePath(
-    options.normalizedOptions,
-    options.pathValue,
-  );
-  if (!hasReachablePaths(paths, options.normalizedOptions)) {
-    addInvalidPathFinding({
-      ...options,
-      reason: `${options.normalizedOptions.ruleKind}.refs path must point to a source tsconfig or generated declaration project reachable from a checker entry.`,
-    });
-    return;
-  }
-  if (
-    paths.some(
-      (file) =>
-        !isDtsProjectConfig(file, options.normalizedOptions.config.rootDir),
-    )
-  ) {
-    addInvalidPathFinding({
-      ...options,
-      reason: `${options.normalizedOptions.ruleKind}.refs path must point to a tsconfig*.dts.json declaration leaf.`,
-    });
-    return;
-  }
-  storeResolvedReferences(paths, options);
-}
-function storeResolvedReferences(
-  paths: readonly string[],
-  options: {
-    normalizedOptions: AddNormalizedRuleReferenceOptions;
-    reasonValue: string;
-  },
-): void {
-  for (const file of paths)
-    storeNormalizedReference({
-      normalizedOptions: options.normalizedOptions,
-      normalizedRefPath: file,
-      reason: options.reasonValue,
-    });
-}
-function hasReachablePaths(
-  paths: readonly string[],
-  options: AddNormalizedRuleReferenceOptions,
-): boolean {
-  return (
-    paths.length > 0 &&
-    paths.every((file) => isReachableReferencePath(file, options))
-  );
-}
+
 interface ParsedRuleReferenceEntry {
   pathValue: string;
   reasonValue: string;
 }
+
+function getReferenceField(options: AddNormalizedRuleReferenceOptions): string {
+  return `${options.ruleField}.${options.ruleKind}.refs[${options.index}]`;
+}
+
 function parseRuleReferenceRecord(options: {
   field: string;
   normalizedOptions: AddNormalizedRuleReferenceOptions;
@@ -183,6 +67,7 @@ function parseRuleReferenceRecord(options: {
   }
   return { pathValue, reasonValue };
 }
+
 function parseRuleReferenceEntry(
   options: AddNormalizedRuleReferenceOptions,
   field: string,
@@ -203,6 +88,7 @@ function parseRuleReferenceEntry(
     record: options.entry,
   });
 }
+
 export function addNormalizedRuleReference(
   options: AddNormalizedRuleReferenceOptions,
 ): void {
@@ -211,57 +97,97 @@ export function addNormalizedRuleReference(
   if (parsed === null) {
     return;
   }
-  validateResolvedReference({
-    field,
-    normalizedOptions: options,
-    pathValue: parsed.pathValue,
-    reasonValue: parsed.reasonValue,
+  const trimmedPattern = parsed.pathValue.trim();
+  const resolution = matchSourceConfigPattern({
+    allowRawProjectPaths: options.allowRawProjectPaths,
+    config: options.config,
+    field: `${field}.path`,
+    findings: options.findings,
+    rawPattern: parsed.pathValue,
+    universe: options.universe,
+    warnOnUnmatched: options.warnOnUnmatched,
   });
-}
-function getSelectedLabels(labels: LabelSelection): readonly string[] {
-  if (labels === null) {
-    return [];
+  if (!resolution.valid) return;
+  options.patterns?.push(trimmedPattern);
+  const reason = parsed.reasonValue.trim();
+  for (const sourceConfigPath of resolution.matched) {
+    options.refs.set(sourceConfigPath, {
+      path: sourceConfigPath,
+      pattern: trimmedPattern,
+      reason,
+      ruleId: options.ruleId,
+    });
   }
-  return typeof labels === 'string' ? [labels] : labels;
 }
-function getLabelReferenceRule<T extends GraphRuleReference>(
-  referencesByLabel: Map<string, Map<string, T>>,
-  label: string,
-  targetProjectPath: string,
-): T | null {
-  const references = referencesByLabel.get(label);
-  return references === undefined
-    ? null
-    : (references.get(targetProjectPath) ?? null);
+
+function toCanonicalSource(
+  rules: NormalizedGraphRules,
+  configPath: string,
+): string {
+  const normalized = normalizeAbsolutePath(configPath);
+  return rules.dtsToSource.get(normalized) ?? normalized;
 }
-function getReferenceRule<T extends GraphRuleReference>(
-  referencesByLabel: Map<string, Map<string, T>>,
-  labels: LabelSelection,
+
+/**
+Evaluate all graph rules matching `fromConfigPath` against `targetProjectPath`.
+Within a single rule, `deny.refs` takes precedence over `allow.refs`.
+Across multiple rules matching `fromConfigPath`, all rules must pass (AND conjunction).
+*/
+export function getDeniedReferenceRules(
+  rules: NormalizedGraphRules,
+  fromConfigPath: string,
   targetProjectPath: string,
-): T | null {
-  for (const label of getSelectedLabels(labels)) {
-    const rule = getLabelReferenceRule(
-      referencesByLabel,
-      label,
-      targetProjectPath,
-    );
-    if (rule !== null) {
-      return rule;
+): GraphRuleReferenceDeny[] {
+  const fromSource = toCanonicalSource(rules, fromConfigPath);
+  const toSource = toCanonicalSource(rules, targetProjectPath);
+  if (fromSource === toSource) return [];
+  const violations: GraphRuleReferenceDeny[] = [];
+  for (const rule of rules.rules) {
+    if (!rule.fromSources.has(fromSource)) continue;
+    const denied = rule.denyRefs.get(toSource);
+    if (denied !== undefined) {
+      violations.push({ ...denied, kind: 'denied' });
+      continue;
     }
+    if (rule.allowRefs === undefined || rule.allowRefs.has(toSource)) continue;
+    const allowedPatterns = rule.allowPatterns ?? [];
+    const reason =
+      allowedPatterns.length === 0
+        ? 'Reference is not allowed because allow.refs permits no targets.'
+        : `Reference is not allowed by allow.refs (allowed: ${allowedPatterns.join(', ')}).`;
+    violations.push({
+      kind: 'not-allowed',
+      path: toSource,
+      pattern: allowedPatterns.join(', '),
+      reason,
+      ruleId: rule.id,
+    });
   }
-  return null;
+  return violations;
 }
+
 export function getDeniedReferenceRule(
   rules: NormalizedGraphRules,
-  labels: LabelSelection,
+  fromConfigPath: string,
   targetProjectPath: string,
 ): GraphRuleReferenceDeny | null {
-  return getReferenceRule(rules.refsByLabel, labels, targetProjectPath);
+  return (
+    getDeniedReferenceRules(rules, fromConfigPath, targetProjectPath)[0] ?? null
+  );
 }
+
 export function getAllowedReferenceRule(
   rules: NormalizedGraphRules,
-  labels: LabelSelection,
+  fromConfigPath: string,
   targetProjectPath: string,
 ): GraphRuleReferenceAllow | null {
-  return getReferenceRule(rules.allowRefsByLabel, labels, targetProjectPath);
+  const fromSource = toCanonicalSource(rules, fromConfigPath);
+  const toSource = toCanonicalSource(rules, targetProjectPath);
+  for (const rule of rules.rules) {
+    if (!rule.fromSources.has(fromSource)) continue;
+    if (rule.denyRefs.has(toSource)) return null;
+    const allowed = rule.allowRefs?.get(toSource);
+    if (allowed !== undefined) return allowed;
+  }
+  return null;
 }

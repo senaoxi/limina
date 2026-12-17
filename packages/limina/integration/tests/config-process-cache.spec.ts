@@ -538,7 +538,7 @@ it.each(['native', 'tsx'])(
       f.entry,
       `import config from './helper.mjs';
 export default async ({ mode }) => ({ ...config, ...({
-  graph: { graph: { rules: {} } },
+  graph: { graph: { rules: [] } },
   source: { source: { knip: false } },
   proof: { proof: { allowlist: [] } },
 }[mode] ?? {}) });`,

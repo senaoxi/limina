@@ -1,4 +1,8 @@
-import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
+import {
+  isInsideNodeModules,
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+} from '#utils/path';
 import { ResidentAnalysis } from '#utils/resident-analysis';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
@@ -51,6 +55,8 @@ export class WorkspaceSession {
   readonly #onInvalidate?: Invalidate;
   readonly #observed = new Set<string>();
   readonly #sources = new Set<string>();
+  readonly #extendedDependents = new Map<string, Set<string>>();
+  readonly #dependentBases = new Map<string, Set<string>>();
   #sourceDirectories = new Set<string>();
   #closed = false;
   #degraded = false;
@@ -249,6 +255,7 @@ export class WorkspaceSession {
       this.cache.clear();
       this.changes.record(undefined, 'unknown');
     } else {
+      const normalized = normalizeAbsolutePath(file);
       const isRelevant = this.#isRelevant(file, kind);
       this.cache.invalidate(file, isRelevant);
       if (!isRelevant) return;
@@ -257,6 +264,13 @@ export class WorkspaceSession {
         kind,
         this.#observed.has(file) || this.#sources.has(file),
       );
+      const dependents = this.#extendedDependents.get(normalized);
+      if (dependents !== undefined) {
+        for (const dependent of dependents) {
+          this.cache.invalidate(dependent, true);
+          this.changes.record(dependent, 'updated', true);
+        }
+      }
     }
     this.#onInvalidate?.(file);
   }
@@ -268,6 +282,105 @@ export class WorkspaceSession {
       this.#observed.add(file);
       this.#watch(path.dirname(file), true);
     }
+  }
+
+  /**
+  Watch local `tsconfig` `extends` closure entries (including symlinked local
+  workspace config packages) while skipping external packages whose `realpath`
+  lives inside `node_modules` (aligned with `tsc -b`). Maintains a reverse index
+  `baseConfig -> Set<dependentConfig>` for targeted invalidation, and tracks the
+  nearest existing ancestor directory when an `extends` target is missing.
+  */
+  observeExtendedConfigs(
+    dependentConfig: string,
+    extendedFiles: Iterable<string>,
+    unresolvedFiles: Iterable<string> = [],
+  ): void {
+    if (this.#closed) return;
+    const dependent = normalizeAbsolutePath(dependentConfig);
+    const previousBases = this.#dependentBases.get(dependent);
+    if (previousBases !== undefined) {
+      for (const base of previousBases) {
+        const dependents = this.#extendedDependents.get(base);
+        dependents?.delete(dependent);
+        if (dependents !== undefined && dependents.size === 0) {
+          this.#extendedDependents.delete(base);
+        }
+      }
+      this.#dependentBases.delete(dependent);
+    }
+    const nextBases = new Set<string>();
+    const link = (basePath: string) => {
+      if (basePath === dependent) return;
+      nextBases.add(basePath);
+      const dependents =
+        this.#extendedDependents.get(basePath) ?? new Set<string>();
+      dependents.add(dependent);
+      this.#extendedDependents.set(basePath, dependents);
+      this.#sources.delete(basePath);
+      this.#observed.add(basePath);
+      this.#watch(path.dirname(basePath), true);
+    };
+    for (const rawFile of extendedFiles) {
+      const normalized = normalizeAbsolutePath(rawFile);
+      let realPath: string;
+      try {
+        realPath = normalizeAbsolutePath(realpathSync.native(normalized));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          (code === 'ENOENT' || code === 'ENOTDIR') &&
+          !isInsideNodeModules(normalized)
+        ) {
+          link(normalized);
+        }
+        continue;
+      }
+      if (isInsideNodeModules(realPath)) continue;
+      link(realPath);
+      if (realPath !== normalized && !isInsideNodeModules(normalized)) {
+        link(normalized);
+      }
+    }
+    for (const rawMissing of unresolvedFiles) {
+      const missing = normalizeAbsolutePath(rawMissing);
+      if (isInsideNodeModules(missing)) continue;
+      link(missing);
+    }
+    if (nextBases.size > 0) {
+      this.#dependentBases.set(dependent, nextBases);
+    }
+  }
+
+  getExtendedDependents(baseConfig: string): readonly string[] {
+    return [
+      ...(this.#extendedDependents.get(normalizeAbsolutePath(baseConfig)) ??
+        []),
+    ];
+  }
+
+  watchedDirectories(): readonly string[] {
+    return this.#directories.keys().toArray();
+  }
+
+  /**
+  Clear all watchers, observed sets, reverse `extends` indexes, and resident
+  cache entries when the daemon's bound `configHash` changes, without closing
+  the session.
+  */
+  resetForConfigChange(): void {
+    if (this.#closed) return;
+    for (const { watcher } of this.#directories.values()) watcher.close();
+    this.#directories.clear();
+    this.#observed.clear();
+    this.#sources.clear();
+    this.#sourceDirectories.clear();
+    this.#extendedDependents.clear();
+    this.#dependentBases.clear();
+    this.#degraded = false;
+    this.#limited = false;
+    this.cache.clear();
+    this.changes.record(undefined, 'unknown');
   }
 
   observeSources(root: string, files: Iterable<string>): void {
@@ -327,6 +440,8 @@ export class WorkspaceSession {
     this.#observed.clear();
     this.#sources.clear();
     this.#sourceDirectories.clear();
+    this.#extendedDependents.clear();
+    this.#dependentBases.clear();
     this.cache.clear();
   }
   status(): Record<string, unknown> {

@@ -2012,7 +2012,7 @@ describe('limina CLI', () => {
           'package.json': stringifyConfig({ name: 'root', private: true }),
           'limina.config.mjs': moduleConfig({
             regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
-            graph: { rules: {} },
+            graph: { rules: [] },
             source: { knip: true },
             proof: { allowlist: [] },
           }),

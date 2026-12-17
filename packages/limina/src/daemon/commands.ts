@@ -1,4 +1,4 @@
-import { invocationDataVersion } from '#config/invocation-data';
+import { effectiveConfigVersion } from '#config/analysis-version';
 import { assertConfigLoaderStartup } from '#config/loader-identity';
 import { resolveExecutionConfigLocation } from '#config/loader-paths';
 import type { ResolvedLiminaConfig } from '#config/runner';
@@ -34,7 +34,7 @@ function canPrepareBuildPipelineInDaemon(
   config: ResolvedLiminaConfig,
   pipeline: string,
 ): boolean {
-  if (invocationDataVersion(config) === undefined) return false;
+  if (effectiveConfigVersion(config) === undefined) return false;
   const { pipelines } = config;
   if (!pipelines || !Object.hasOwn(pipelines, pipeline)) return false;
   const steps = pipelines[pipeline];

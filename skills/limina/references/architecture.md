@@ -34,7 +34,7 @@ be a solution member, but a named config is not a supported intermediate solutio
 Do not add ordinary source-to-source `references` indiscriminately: source edges
 are inferred; solution membership and extra implicit relations have distinct roles.
 
-`liminaOptions.graphRules` activates labels from `graph.rules`.
+`graph.rules` selects source configs centrally via `from` globs in the Limina config (there is no `liminaOptions.graphRules` field in `tsconfig`).
 `liminaOptions.implicitRefs` adds relations that static evidence cannot establish,
 using `{ path, reason }` relative to the declaring config. Do not duplicate an
 already inferred edge. `liminaOptions.outputs` declares managed artifact options

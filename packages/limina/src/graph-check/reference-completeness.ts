@@ -19,10 +19,6 @@ import type {
   ExpectedReferencesByProjectPath,
   ReferenceExpectation,
 } from './reference-types';
-import {
-  getAllowedRefRule as getAllowedReferenceRule,
-  type NormalizedGraphRules,
-} from './rules';
 
 function isGeneratedCheckerRoot(configPath: string): boolean {
   const checkerName = getGeneratedCheckerNamespace(configPath);
@@ -32,20 +28,6 @@ function isGeneratedCheckerRoot(configPath: string): boolean {
 
   const suffix = `/.limina/tsconfig/checkers/${checkerName}/projects/tsconfig.dts.json`;
   return configPath.endsWith(suffix);
-}
-
-function hasAllowedReference(options: {
-  graphRules: NormalizedGraphRules;
-  project: ProjectInfo;
-  referencePath: string;
-}): boolean {
-  return Boolean(
-    getAllowedReferenceRule(
-      options.graphRules,
-      options.project.labels,
-      options.referencePath,
-    ),
-  );
 }
 
 function isSharesGeneratedCheckerNamespace(options: {
@@ -63,7 +45,6 @@ function isSharesGeneratedCheckerNamespace(options: {
 
 function shouldSkipExtraReference(options: {
   expectedReferences: Map<string, ReferenceExpectation>;
-  graphRules: NormalizedGraphRules;
   project: ProjectInfo;
   projectsByPath: Map<string, ProjectInfo>;
   referencePath: string;
@@ -73,7 +54,6 @@ function shouldSkipExtraReference(options: {
     options.expectedReferences.has(options.referencePath),
     !options.projectsByPath.has(options.referencePath),
     isSharesGeneratedCheckerNamespace(options),
-    hasAllowedReference(options),
   ];
 
   return predicates.includes(true);
@@ -91,7 +71,7 @@ function createExtraReferenceFinding(options: {
     `  extra reference: ${toRelativePath(options.config.rootDir, options.referencePath)}`,
     `  current references: ${formatReferences(options.config.rootDir, options.project.references)}`,
     '  reason: tsconfig*.dts.json references must match declaration leaves reached by static import/export analysis.',
-    '  fix: remove the extra reference, import from the referenced project, or document the exception in graph.rules.<label>.allow.refs.',
+    '  fix: remove the extra reference, import from the referenced project, or declare it in liminaOptions.implicitRefs on the source tsconfig.',
   ];
 
   return {
@@ -112,7 +92,7 @@ function createExtraReferenceFinding(options: {
     ],
     presentation: {
       detailLines,
-      fix: 'Remove the extra reference, import from the referenced project, or document the exception in graph.rules.<label>.allow.refs.',
+      fix: 'Remove the extra reference, import from the referenced project, or declare it in liminaOptions.implicitRefs on the source tsconfig.',
       reason:
         'tsconfig*.dts.json references must match declaration leaves reached by static import/export analysis.',
       title: 'Extra project reference not proven by static imports',
@@ -126,7 +106,6 @@ function addExtraReferencesForProject(options: {
   config: ResolvedLiminaConfig;
   expectedReferences: Map<string, ReferenceExpectation>;
   findings: GraphFinding[];
-  graphRules: NormalizedGraphRules;
   project: ProjectInfo;
   projectCheckerNamesByPath: ReadonlyMap<string, string>;
   projectsByPath: Map<string, ProjectInfo>;
@@ -204,7 +183,6 @@ function addExtraReferenceProblems(options: {
   config: ResolvedLiminaConfig;
   expectedReferencesByProjectPath: ExpectedReferencesByProjectPath;
   findings: GraphFinding[];
-  graphRules: NormalizedGraphRules;
   projectCheckerNamesByPath: ReadonlyMap<string, string>;
   projects: ProjectInfo[];
   projectsByPath: Map<string, ProjectInfo>;
@@ -221,7 +199,6 @@ function addExtraReferenceProblems(options: {
         project.configPath,
       ),
       findings: options.findings,
-      graphRules: options.graphRules,
       project,
       projectCheckerNamesByPath: options.projectCheckerNamesByPath,
       projectsByPath: options.projectsByPath,
@@ -235,7 +212,6 @@ export function addReferenceCompletenessProblems(options: {
   expectedReferencesByProjectPath: ExpectedReferencesByProjectPath;
   findings: GraphFinding[];
   generatedGraph: GeneratedTsconfigGraphResult;
-  graphRules: NormalizedGraphRules;
   projectCheckerNamesByPath: ReadonlyMap<string, string>;
   projects: ProjectInfo[];
   projectsByPath: Map<string, ProjectInfo>;

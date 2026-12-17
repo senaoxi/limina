@@ -16,7 +16,7 @@
 
 ### 复杂选项领域化
 
-相关细节放在所属领域内部，例如 `graph.rules`、`source.knip`、`cache.dependencies`。不要只为缩短路径而把所有叶子选项提到顶层，否则会丢失归属信息并增加命名歧义。
+相关细节放在所属领域内部，例如 `graph.rules`（在已激活源码配置全集上使用显式 POSIX 文件名/通配符 glob 的集中式 `{ from, allow?, deny? }` 数组，不再在用户 `tsconfig.json` 中使用 `liminaOptions.graphRules` 标签）、`source.knip`、`cache.dependencies`。不要只为缩短路径而把所有叶子选项提到顶层，否则会丢失归属信息并增加命名歧义。
 
 作用范围与功能名称同样重要。[包配置](../../../packages/limina/src/config/package-types.ts)把 `attw` 绑定到具体产物条目；将其提升为全局开关，需要新增应用范围与覆盖语义，不只是缩短写法。只有能力本身存在明确启停契约时，才使用简单开关与详细对象并存的形式；不要强制所有配置域都支持 `boolean | object`。
 

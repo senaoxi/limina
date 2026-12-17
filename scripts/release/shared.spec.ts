@@ -29,7 +29,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import repoConfig from '../../limina.config.mjs';
+import repoConfig from '../../limina.config.js';
 
 function releaseConfig(version: string): ResolvedReleasePackageConfig {
   return {

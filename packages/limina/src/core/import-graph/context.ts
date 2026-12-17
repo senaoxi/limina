@@ -2,7 +2,6 @@ import type { ImportRecord as ImportLocationRecord } from '#core/import-analysis
 import { toRelativePath } from '#utils/path';
 
 export { isRelativeSpecifier } from '#utils/module-specifier';
-export * from './project-labels';
 export * from './project-lookup';
 export * from './project-parser';
 export type * from './project-types';

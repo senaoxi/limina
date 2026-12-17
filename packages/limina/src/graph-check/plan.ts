@@ -83,6 +83,8 @@ export async function prepareGraphContext(options: {
     findings,
     projectPathAliases: createGeneratedGraphPathAliases(generatedGraph),
     projectPaths,
+    solutionConfigPaths: new Set(generatedGraph.ownershipPlan.solutions.keys()),
+    sourceConfigPaths: generatedGraph.ownershipPlan.typeConfigs.keys(),
   });
   const packageTargets = referencePackageTargets(
     generatedGraph.dependencyAnalysis?.packageRequests ?? [],

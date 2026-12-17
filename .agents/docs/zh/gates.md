@@ -20,7 +20,7 @@
 
 [根 flat config](../../../eslint.config.mjs)依次组合编译后的共享[通用配置](../../../packages/gates/src/eslint/general.ts)、明确的[根 presets](../../../packages/gates/src/eslint/presets/root.ts)与仓库覆盖。两个产品的 `src/**/*.ts`（包括声明文件）显式关闭 `complexity`、`max-depth`、`max-lines`、`max-lines-per-function` 与 `max-params`。局部类型、自然参数和内聚状态分支不应仅为满足数字预算而引入转发文件或参数包，不再保留逐文件产品预算例外。
 
-仓库测试覆盖位于脚本／工具覆盖之后，即使工具测试同时匹配脚本 glob，也保留共享测试规则和 portable-path 断言守卫。脚本与工具的 warning 预算保留既有范围，并在配置指定时排除空行／纯注释行；它们不成为产品源码限制。当前 [lint pipeline](../../../limina.config.mts)显式传入根配置，未设置 `--max-warnings`；改变调用层 warning 策略时必须重新审查这些范围。既有 fixture 与生成输出忽略保持各自 authority。
+仓库测试覆盖位于脚本／工具覆盖之后，即使工具测试同时匹配脚本 glob，也保留共享测试规则和 portable-path 断言守卫。脚本与工具的 warning 预算保留既有范围，并在配置指定时排除空行／纯注释行；它们不成为产品源码限制。当前 [lint pipeline](../../../limina.config.ts)显式传入根配置，未设置 `--max-warnings`；改变调用层 warning 策略时必须重新审查这些范围。既有 fixture 与生成输出忽略保持各自 authority。
 
 共享配置继续在相应范围内负责未使用代码、类型导入、错误与过期 disable 检查；[portable-path plugin](../../../packages/gates/src/eslint/plugins/portable-path-plugin/rules/portable-path-comparison-rule.ts)负责测试路径比较。此策略不引入新的 type-aware preset。包导入授权仍由[source checking](../../../packages/limina/src/source-check/source-import-validation.ts)负责，运行时相对导入循环及 scheduler／materialization 能力限制由[架构守卫](../../../packages/limina/src/__tests__/architecture-boundaries.spec.ts)负责，workspace-only export 删除由[发布 hook](../../../packages/limina/packagePlugin.ts)负责。规模规则不能替代这些检查。
 

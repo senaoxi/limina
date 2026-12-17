@@ -182,6 +182,7 @@ function createCheckerOptions(context: BuiltinRunContext) {
     config: context.config,
     cwd: context.config.rootDir,
     deferSnapshot: true,
+    enforceReferencePolicy: context.options.enforceReferencePolicy,
     flow: context.options.flow,
     flowDepth: 1,
     generatedGraphProvider: context.options.generatedGraphProvider,

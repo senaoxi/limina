@@ -3,7 +3,7 @@ export default {
     checkers: { tsc: { include: ['tsconfig.json'] } },
     source: { include: ['packages/**/*.ts'] },
   },
-  graph: { rules: {} },
+  graph: { rules: [] },
   source: { knip: false },
   proof: { allowlist: [] },
 };

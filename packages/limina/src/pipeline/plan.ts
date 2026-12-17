@@ -77,15 +77,50 @@ function createUserTasks(options: {
 }): ExecutionTask[] {
   const tasks: ExecutionTask[] = [];
   let generation = 0;
-  for (const [index, step] of options.steps.entries()) {
-    const task = createUserTask({ ...options, generation, index, step });
-    applyOrderedDependency({
-      dependencyMode: options.dependencyMode,
-      previous: tasks.at(-1),
-      task,
-    });
-    tasks.push(task);
-    if (step.type === 'command') generation += 1;
+  let segmentStart = 0;
+  for (let index = 0; index <= options.steps.length; index++) {
+    const step = options.steps[index];
+    if (step !== undefined && step.type !== 'command') continue;
+    const segmentSteps = options.steps.slice(segmentStart, index);
+    const hasGraphCheck = segmentSteps.some(
+      (entry) => entry.type === 'task' && entry.name === 'graph:check',
+    );
+    const segmentOptions: RunPipelineOptions =
+      hasGraphCheck &&
+      options.pipelineOptions.enforceReferencePolicy === undefined
+        ? { ...options.pipelineOptions, enforceReferencePolicy: false }
+        : options.pipelineOptions;
+    for (const [offset, segmentStep] of segmentSteps.entries()) {
+      const task = createUserTask({
+        ...options,
+        generation,
+        index: segmentStart + offset,
+        pipelineOptions: segmentOptions,
+        step: segmentStep!,
+      });
+      applyOrderedDependency({
+        dependencyMode: options.dependencyMode,
+        previous: tasks.at(-1),
+        task,
+      });
+      tasks.push(task);
+    }
+    if (step !== undefined) {
+      const commandTask = createUserTask({
+        ...options,
+        generation,
+        index,
+        step,
+      });
+      applyOrderedDependency({
+        dependencyMode: options.dependencyMode,
+        previous: tasks.at(-1),
+        task: commandTask,
+      });
+      tasks.push(commandTask);
+      generation += 1;
+    }
+    segmentStart = index + 1;
   }
   return tasks;
 }
@@ -214,6 +249,16 @@ function appendDefaultTasks(options: {
   materialization.requiresSuccessOf = [coreAnalysis.id];
   requireTaskSuccess(builds, materialization);
   requireTaskSuccess(checks, materialization);
+  const diagnosticCycleTasks = new Set([
+    'graph:check',
+    'source:check',
+    'proof:check',
+  ]);
+  for (const check of checks) {
+    if (diagnosticCycleTasks.has(check.issueTask)) {
+      check.continueOnCycleDiagnosticGraph = true;
+    }
+  }
   const buildIds = builds.map((task) => task.id);
   if (buildIds.length > 0) {
     for (const check of checks) {

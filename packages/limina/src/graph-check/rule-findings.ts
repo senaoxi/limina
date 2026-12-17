@@ -1,5 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { formatUnknownValue, isPlainRecord } from '#utils/values';
+import { formatUnknownValue } from '#utils/values';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { GraphConfigInvalidFinding, GraphFinding } from './findings';
 
@@ -61,7 +61,7 @@ function addRulesConfigFinding(options: {
   findings: GraphFinding[];
   rules: unknown;
 }): void {
-  const reason = 'graph.rules must be an object keyed by Limina labels.';
+  const reason = 'graph.rules must be an array of graph rule objects.';
   const value = formatUnknownValue(options.rules);
   const detailLines = [
     'Invalid graph rules config:',
@@ -100,17 +100,17 @@ function getConfiguredRules(config: ResolvedLiminaConfig): unknown {
   return config.graph === undefined ? undefined : config.graph.rules;
 }
 
-export function getRulesRecord(
+export function getRulesList(
   config: ResolvedLiminaConfig,
   findings: GraphFinding[],
-): Record<string, unknown> {
+): unknown[] {
   const rules = getConfiguredRules(config);
   if (rules === undefined) {
-    return {};
+    return [];
   }
-  if (isPlainRecord(rules)) {
+  if (Array.isArray(rules)) {
     return rules;
   }
   addRulesConfigFinding({ config, findings, rules });
-  return {};
+  return [];
 }

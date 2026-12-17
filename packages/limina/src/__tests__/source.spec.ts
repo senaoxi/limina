@@ -223,15 +223,9 @@ function typecheckConfig(
 function buildConfig(options: {
   compilerOptions?: Record<string, unknown>;
   include: string[];
-  limina?: unknown;
   tsBuildInfoFile?: string;
 }): string {
   return stringifyConfig({
-    ...(options.limina !== undefined && {
-      liminaOptions: {
-        graphRules: [options.limina],
-      },
-    }),
     compilerOptions: {
       ...buildCompilerOptions,
       rootDir: '.',
@@ -243,7 +237,6 @@ function buildConfig(options: {
 }
 
 function createPackageFixture(options: {
-  graph?: { limina?: string };
   manifest?: Record<string, unknown>;
   source: string;
 }): Record<string, string> {
@@ -262,7 +255,6 @@ function createPackageFixture(options: {
     'app/tsconfig.json': solutionConfig(['./tsconfig.lib.json']),
     'app/tsconfig.lib.dts.json': buildConfig({
       include: ['src/**/*.ts'],
-      limina: options.graph?.limina,
     }),
     'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
     'tsconfig.build.json': solutionConfig(['./app/tsconfig.lib.dts.json']),
@@ -2946,14 +2938,14 @@ describe('runSourceCheck package authority', () => {
       expected: true,
       files: () =>
         createPackageFixture({
-          graph: { limina: 'runtime-client' },
           source:
             "import { readFileSync } from 'node:fs';\nexport const value = readFileSync;\n",
         }),
-      name: 'leaves label-based dependency deny rules to graph check',
+      name: 'leaves glob-based dependency deny rules to graph check',
       options: {
-        rules: {
-          'runtime-client': {
+        rules: [
+          {
+            from: 'app/tsconfig.lib.json',
             deny: {
               deps: [
                 {
@@ -2963,20 +2955,20 @@ describe('runSourceCheck package authority', () => {
               ],
             },
           },
-        },
+        ],
       },
     },
     {
       expected: true,
       files: () =>
         createPackageFixture({
-          graph: { limina: 'runtime-client' },
           source: 'export const value = 1;\n',
         }),
       name: 'does not validate graph-only ref or dependency deny entries',
       options: {
-        rules: {
-          'runtime-client': {
+        rules: [
+          {
+            from: 'app/tsconfig.lib.json',
             deny: {
               refs: [
                 {
@@ -2992,7 +2984,7 @@ describe('runSourceCheck package authority', () => {
               ],
             },
           },
-        },
+        ],
       },
     },
   ])('$name', async ({ deferredReport, expected, files, options }) => {

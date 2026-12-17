@@ -37,7 +37,7 @@ function isRecordRawDeniedRule(input: RuntimePolicyInput): boolean {
     input,
     getDeniedDependencyRuleForSpecifier(
       input.context.graphRules,
-      input.project.labels,
+      input.project.resolverConfigPath,
       input.importRecord.specifier,
     ),
   );

@@ -36,6 +36,7 @@ export interface RunPipelineOptions {
   commandProcess?: CommandProcessDependencies;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
   packageNames?: readonly string[];

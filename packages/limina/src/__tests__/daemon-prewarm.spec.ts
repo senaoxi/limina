@@ -193,25 +193,48 @@ async function createServiceFixture(
 
   // Use a fresh Node loader like the CLI. Vitest's own hooks can hide the
   // module format and source and correctly make a fixture ineligible.
-  const { stdout: configBuffer } = await promisify(execFile)(
-    process.execPath,
-    [
-      '--import',
-      'tsx',
-      '--input-type=module',
-      '--eval',
-      `import { loadConfig } from './src/config/runner.ts';
-       import { transferConfig } from './src/config/transfer.ts';
-       const config = await loadConfig({ command: 'check', cwd: process.argv[1] });
-       process.stdout.write(transferConfig(config));`,
-      root,
-    ],
-    {
-      cwd: fileURLToPath(new URL('../../', import.meta.url)),
-      encoding: 'buffer',
-    },
-  );
-  return { configBuffer, file, root, service, session };
+  const captureTransfer = async () => {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '--eval',
+        `import { loadConfig } from './src/config/runner.ts';
+         import { prepareDaemonConfigTransfer } from './src/preflight/config-observation.ts';
+         const config = await loadConfig({ command: 'check', cwd: process.argv[1] });
+         const transfer = prepareDaemonConfigTransfer(config);
+         process.stdout.write(JSON.stringify({
+           configHash: transfer.configHash,
+           payload: transfer.payload.toString('base64'),
+         }));`,
+        root,
+      ],
+      {
+        cwd: fileURLToPath(new URL('../../', import.meta.url)),
+        encoding: 'utf8',
+      },
+    );
+    const parsed = JSON.parse(stdout) as {
+      configHash: string;
+      payload: string;
+    };
+    return {
+      configBuffer: Buffer.from(parsed.payload, 'base64'),
+      configHash: parsed.configHash,
+    };
+  };
+  const { configBuffer, configHash } = await captureTransfer();
+  return {
+    captureTransfer,
+    configBuffer,
+    configHash,
+    file,
+    root,
+    service,
+    session,
+  };
 }
 
 async function waitForIdle(service: DaemonComputeService): Promise<void> {
@@ -352,46 +375,55 @@ it.each(['disabled', 'force', 'cache:false'])(
   },
 );
 
-it.each(['policy.cjs', 'extra.txt'])(
-  'drops the idle binding when %s changes',
-  async (name) => {
-    const fixture = await createServiceFixture({ dependencies: true });
-    const { file, service, session } = fixture;
-    await prepareGraph(fixture);
-    const input = file('helpers', name);
-    session.recordChange(file('src', 'index.ts'));
-    expect(service.status().prewarm.scheduled).toBe(true);
-    session.recordChange(input);
-    session.recordChange(file('src', 'index.ts'));
-    expect(service.status().prewarm).toMatchObject({
+it('does not watch limina config closure or cache.dependencies and resets prewarm on configHash change', async () => {
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '60000';
+  const fixture = await createServiceFixture({ dependencies: true });
+  const {
+    captureTransfer,
+    configBuffer,
+    configHash,
+    file,
+    root,
+    service,
+    session,
+  } = fixture;
+  await service.bindWorkspace(
+    { config: configBuffer, configHash, rootDir: root },
+    new AbortController().signal,
+  );
+  await prepareGraph(fixture);
+  expect(session.watchedDirectories()).not.toContain(file('helpers'));
+
+  writeFileSync(file('helpers', 'extra.txt'), 'B\n');
+  const next = await captureTransfer();
+  expect(next.configHash).not.toBe(configHash);
+
+  session.recordChange(file('src', 'index.ts'));
+  expect(service.status().prewarm.scheduled).toBe(true);
+
+  const bound = await service.bindWorkspace(
+    { config: next.configBuffer, configHash: next.configHash, rootDir: root },
+    new AbortController().signal,
+  );
+  expect(bound).toEqual({ configHash: next.configHash, reset: true });
+  expect(service.status()).toMatchObject({
+    boundConfigHash: next.configHash,
+    configResets: 1,
+    prewarm: {
       bound: false,
       invalidated: 1,
       scheduled: false,
       attempts: 0,
-    });
-  },
-);
+    },
+  });
 
-it('discards a stale configuration even if the dependency watch missed the change', async () => {
-  const fixture = await createServiceFixture({ dependencies: true });
-  const { file, service, session } = fixture;
-  await prepareGraph(fixture);
-  const dependency = file('helpers', 'extra.txt');
-  const record = session.recordChange.bind(session);
-  vi.spyOn(session, 'recordChange').mockImplementation((changed, kind) => {
-    if (changed !== dependency) record(changed, kind);
-  });
-  writeFileSync(dependency, 'B\n');
-  session.recordChange(file('src', 'index.ts'));
-  await waitForIdle(service);
-  session.recordChange(file('src', 'index.ts'));
-  expect(service.status().prewarm).toMatchObject({
-    attempts: 1,
-    bound: false,
-    completed: 0,
-    invalidated: 1,
-    scheduled: false,
-  });
+  // Re-binding the same configHash does not trigger another reset.
+  const same = await service.bindWorkspace(
+    { config: next.configBuffer, configHash: next.configHash, rootDir: root },
+    new AbortController().signal,
+  );
+  expect(same).toEqual({ configHash: next.configHash, reset: false });
+  expect(service.status().configResets).toBe(1);
 });
 
 it('does not consume an edit arriving during an older speculative pass', async () => {

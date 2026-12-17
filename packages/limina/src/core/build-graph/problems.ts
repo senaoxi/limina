@@ -14,6 +14,39 @@ import {
   findGeneratedGraphProblemLineValue,
   getGeneratedGraphProblemTitle,
 } from './problem-parsing';
+import type { PreparedTsconfigGraph } from './types';
+
+const cycleDiagnosticGraphs = new WeakMap<
+  LiminaStructuredError,
+  PreparedTsconfigGraph
+>();
+
+export function attachCycleDiagnosticGraph(
+  error: LiminaStructuredError,
+  graph: PreparedTsconfigGraph,
+): void {
+  cycleDiagnosticGraphs.set(error, graph);
+}
+
+export function getCycleDiagnosticGraph(
+  error: unknown,
+): PreparedTsconfigGraph | undefined {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (
+    current !== null &&
+    typeof current === 'object' &&
+    !seen.has(current)
+  ) {
+    seen.add(current);
+    if (current instanceof LiminaStructuredError) {
+      const attached = cycleDiagnosticGraphs.get(current);
+      if (attached !== undefined) return attached;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
 
 export function stringifyJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
@@ -60,6 +93,22 @@ const SPECIALIZED_ISSUE_FACTORIES: ReadonlyMap<
   [
     'Source project owns files outside activated workspace package regions',
     sourcePackageScopeIssue,
+  ],
+  [
+    'Circular solution references',
+    ({ config, lines }) =>
+      createTaskFailureIssue({
+        code: LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        title: 'Circular solution references',
+        task: 'graph:check',
+        rootDir: config.rootDir,
+        detailLines: lines,
+        filePath: findGeneratedGraphProblemLineValue(lines, ['config']),
+        reason:
+          'TypeScript solution tsconfig references must be acyclic (including self-references).',
+        fix: 'Remove the cyclic reference from the solution tsconfig.json.',
+        verifyCommands: ['limina graph check'],
+      }),
   ],
   [
     'Generated project reference cycle',

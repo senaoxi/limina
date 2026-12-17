@@ -778,8 +778,9 @@ export default ({ command }) => {
       const governanceConfig = denied
         ? {
             graph: {
-              rules: {
-                app: {
+              rules: [
+                {
+                  from: appConfig('a'),
                   deny: {
                     refs: [
                       {
@@ -789,7 +790,7 @@ export default ({ command }) => {
                     ],
                   },
                 },
-              },
+              ],
             },
           }
         : {};
@@ -802,7 +803,6 @@ export default ({ command }) => {
           compilerOptions,
           files: ['./index.ts'],
           liminaOptions: {
-            graphRules: ['app'],
             implicitRefs: [{ path: '../c', reason: 'user contract' }],
           },
           references: [{ path: '../b' }, { path: '../c' }],

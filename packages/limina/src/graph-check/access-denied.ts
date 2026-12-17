@@ -1,8 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import {
-  formatProjectLabels,
-  type ProjectInfo,
-} from '#core/import-graph/context';
+import type { ProjectInfo } from '#core/import-graph/context';
 import { toRelativePath } from '#utils/path';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
@@ -11,7 +8,7 @@ import { getProjectCheckerName } from './finding-utilities';
 import type { GraphAccessDeniedFinding, GraphFinding } from './findings';
 import {
   getDeniedDepRuleForPackage as getDeniedDependencyRuleForPackage,
-  getDeniedRefRule as getDeniedReferenceRule,
+  getDeniedRefRules as getDeniedReferenceRules,
   type GraphRuleDependencyDeny,
   type GraphRuleReferenceDeny,
   type NormalizedGraphRules,
@@ -25,6 +22,7 @@ interface DeniedReferenceContext {
   projectCheckerNamesByPath: ReadonlyMap<string, string>;
   projectsByPath: Map<string, ProjectInfo>;
   rules: NormalizedGraphRules;
+  skipReferenceRules?: boolean;
   workspaceLookup: WorkspaceLookupIndex;
 }
 
@@ -39,7 +37,7 @@ function getDeniedDependencyRule(
   return packageName
     ? getDeniedDependencyRuleForPackage(
         context.rules,
-        context.project.labels,
+        context.project.resolverConfigPath,
         packageName,
       )
     : null;
@@ -63,7 +61,7 @@ function addDeniedDependencyReference(
   const projectPath = context.project.configPath;
   const detailLines = [
     'Denied graph access:',
-    `  rules: ${formatProjectLabels(context.project.labels)}`,
+    `  rule: ${rule.ruleId}`,
     `  referencing project: ${toRelativePath(context.config.rootDir, projectPath)}`,
     `  referenced project: ${toRelativePath(context.config.rootDir, referencePath)}`,
     `  denied dependency: ${rule.name}`,
@@ -82,7 +80,7 @@ function addDeniedDependencyReference(
     ],
     facts: {
       kind: 'project-reference',
-      labels: [...context.project.labels],
+      labels: [rule.ruleId],
       referencedProjectPath: referencePath,
       referencingProjectPath: projectPath,
       ruleKind: 'dependency',
@@ -105,17 +103,19 @@ export function createDeniedProjectReferenceFinding(
   context: Pick<
     DeniedReferenceContext,
     'config' | 'projectCheckerNamesByPath'
-  > & { project: Pick<ProjectInfo, 'configPath' | 'labels'> },
+  > & { project: Pick<ProjectInfo, 'configPath'> },
   referencePath: string,
   rule: GraphRuleReferenceDeny,
 ): GraphAccessDeniedFinding {
   const projectPath = context.project.configPath;
   const detailLines = [
     'Denied graph access:',
-    `  rules: ${formatProjectLabels(context.project.labels)}`,
+    `  rule: ${rule.ruleId}`,
     `  referencing project: ${toRelativePath(context.config.rootDir, projectPath)}`,
     `  referenced project: ${toRelativePath(context.config.rootDir, referencePath)}`,
-    `  denied ref: ${toRelativePath(context.config.rootDir, rule.path)}`,
+    rule.kind === 'not-allowed'
+      ? `  allowed refs: ${rule.pattern || '(none)'}`
+      : `  denied ref: ${toRelativePath(context.config.rootDir, rule.path)}`,
     `  reason: ${rule.reason}`,
   ];
 
@@ -131,7 +131,7 @@ export function createDeniedProjectReferenceFinding(
     ],
     facts: {
       kind: 'project-reference',
-      labels: [...context.project.labels],
+      labels: [rule.ruleId],
       referencedProjectPath: referencePath,
       referencingProjectPath: projectPath,
       ruleKind: 'reference',
@@ -153,12 +153,12 @@ function addDeniedProjectReferenceIfNeeded(
   context: DeniedReferenceContext,
   referencePath: string,
 ): void {
-  const rule = getDeniedReferenceRule(
+  const violations = getDeniedReferenceRules(
     context.rules,
-    context.project.labels,
+    context.project.resolverConfigPath,
     referencePath,
   );
-  if (rule) {
+  for (const rule of violations) {
     context.findings.push(
       createDeniedProjectReferenceFinding(context, referencePath, rule),
     );
@@ -181,13 +181,15 @@ function checkDeniedReference(
     return;
   }
 
-  addDeniedProjectReferenceIfNeeded(context, referencePath);
+  if (!context.skipReferenceRules) {
+    addDeniedProjectReferenceIfNeeded(context, referencePath);
+  }
 }
 
 export function addDeniedReferenceProblems(
   context: DeniedReferenceContext,
 ): void {
-  if (context.project.labels.length === 0) {
+  if (context.rules.rules.length === 0) {
     return;
   }
 

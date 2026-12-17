@@ -7,8 +7,9 @@ export default {
     },
   },
   graph: {
-    rules: {
-      runtime: {
+    rules: [
+      {
+        from: 'packages/app/tsconfig.runtime.json',
         allow: {
           refs: [
             {
@@ -26,7 +27,7 @@ export default {
           ],
         },
       },
-    },
+    ],
   },
   pipelines: {
     detector: ['graph:check'],

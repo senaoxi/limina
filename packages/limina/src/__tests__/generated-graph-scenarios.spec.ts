@@ -912,9 +912,6 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
         'packages/pkg/src/index.ts': 'export const value = 1;\n',
         'packages/pkg/tsconfig.json': solutionConfig(['./tsconfig.lib.json']),
         'packages/pkg/tsconfig.lib.json': json({
-          liminaOptions: {
-            graphRules: ['runtime'],
-          },
           compilerOptions: STANDARD_COMPILER_OPTIONS,
           include: ['src/**/*.ts'],
         }),
@@ -966,7 +963,6 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
         expect(generatedConfig.liminaOptions).toMatchObject({
           checker: 'tsc',
           generated: true,
-          graphRules: ['runtime'],
         });
         expect(generatedConfig.liminaOptions.sourceConfig).toContain(
           'packages/pkg/tsconfig.lib.json',
@@ -2434,7 +2430,7 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
   });
 
   it('retains denied Native relations between incompatible checker components', async () => {
-    const projectConfig = (labels: string[]) =>
+    const projectConfig = () =>
       json({
         compilerOptions: {
           module: 'ESNext',
@@ -2443,7 +2439,6 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
           types: [],
         },
         include: ['src/**/*.ts'],
-        liminaOptions: { graphRules: labels },
       });
     const imports = Array.from(
       { length: 8 },
@@ -2453,11 +2448,11 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
     await withFixture(
       {
         'packages/app/src/index.ts': imports,
-        'packages/app/tsconfig.json': projectConfig([]),
+        'packages/app/tsconfig.json': projectConfig(),
         'packages/other/src/index.ts': imports,
-        'packages/other/tsconfig.json': projectConfig([]),
+        'packages/other/tsconfig.json': projectConfig(),
         'packages/theme/src/index.ts': 'export interface Value { x: string }',
-        'packages/theme/tsconfig.json': projectConfig([]),
+        'packages/theme/tsconfig.json': projectConfig(),
       },
       async (fixture) => {
         const selectedConfig: ResolvedLiminaConfig = {
@@ -2475,8 +2470,9 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
             },
           },
           graph: {
-            rules: {
-              separate: {
+            rules: [
+              {
+                from: 'packages/app/tsconfig.json',
                 deny: {
                   refs: [
                     {
@@ -2486,7 +2482,7 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
                   ],
                 },
               },
-            },
+            ],
           },
         };
 
@@ -2494,20 +2490,11 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
           resolveGeneratedGraphCheckers(selectedConfig),
         ).rejects.toThrow('Build checker ownership conflict');
 
-        await writeText(
-          fixture.path('packages/app/tsconfig.json'),
-          projectConfig([' separate ', 'separate']),
-        );
         await expect(
-          resolveGeneratedGraphCheckers(selectedConfig),
-        ).rejects.toThrow('Build checker ownership conflict');
-
-        await writeText(
-          fixture.path('packages/app/tsconfig.json'),
-          projectConfig([]),
-        );
-        await expect(
-          resolveGeneratedGraphCheckers(selectedConfig),
+          resolveGeneratedGraphCheckers({
+            ...selectedConfig,
+            graph: { rules: [] },
+          }),
         ).rejects.toThrow('Build checker ownership conflict');
       },
     );
@@ -3117,9 +3104,6 @@ export default Button;
         'packages/app/tsconfig.json': json({
           compilerOptions: STANDARD_COMPILER_OPTIONS,
           include: ['src/**/*.ts'],
-          liminaOptions: {
-            graphRules: ['app'],
-          },
         }),
         ...managedProvider,
       },
@@ -3133,8 +3117,9 @@ export default Button;
             checkers: providerCheckers(),
           },
           graph: {
-            rules: {
-              app: {
+            rules: [
+              {
+                from: 'packages/app/tsconfig.json',
                 deny: {
                   refs: [
                     {
@@ -3144,7 +3129,7 @@ export default Button;
                   ],
                 },
               },
-            },
+            ],
           },
         });
 

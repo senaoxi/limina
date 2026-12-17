@@ -1,6 +1,9 @@
 export interface GraphRuleReference {
+  kind?: 'denied' | 'not-allowed';
   path: string;
+  pattern: string;
   reason: string;
+  ruleId: string;
 }
 
 export type GraphRuleReferenceDeny = GraphRuleReference;
@@ -12,17 +15,26 @@ export interface GraphRuleDependencyDeny {
   name: string;
   normalizedName: string;
   reason: string;
+  ruleId: string;
+}
+
+export interface NormalizedGraphRule {
+  readonly allowPatterns: readonly string[] | undefined;
+  readonly allowRefs: ReadonlyMap<string, GraphRuleReferenceAllow> | undefined;
+  readonly denyDeps: readonly GraphRuleDependencyDeny[];
+  readonly denyRefs: ReadonlyMap<string, GraphRuleReferenceDeny>;
+  readonly fromPatterns: readonly string[];
+  readonly fromSources: ReadonlySet<string>;
+  readonly id: string;
+  readonly index: number;
 }
 
 export interface NormalizedGraphRules {
-  allowRefsByLabel: Map<string, Map<string, GraphRuleReferenceAllow>>;
-  depsByLabel: Map<string, GraphRuleDependencyDeny[]>;
-  refsByLabel: Map<string, Map<string, GraphRuleReferenceDeny>>;
+  readonly dtsToSource: ReadonlyMap<string, string>;
+  readonly rules: readonly NormalizedGraphRule[];
 }
 
 export interface GraphRuleKindSelection {
   deps?: boolean;
   refs?: boolean;
 }
-
-export type LabelSelection = readonly string[] | string | null;

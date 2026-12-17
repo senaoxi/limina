@@ -29,7 +29,7 @@ Start with `defineConfig({})` when [adding Limina to a project](../existing-proj
 ### Apply team conventions on every check
 
 - For cross-package relative paths, shared dependencies or unused files, see [`source`](./source-checks.md).
-- To restrict imports in browser code or prevent references between particular projects, see [`graph.rules`](./graph-rules.md). Apply the rule's label to the `tsconfig` that owns the source.
+- To restrict imports in browser code or prevent references between particular projects, see [`graph.rules`](./graph-rules.md). Each rule selects its owning source `tsconfig` files centrally with `from` globs in the Limina config.
 
 ### Arrange steps and inspect deliverables
 
@@ -38,6 +38,4 @@ Start with `defineConfig({})` when [adding Limina to a project](../existing-proj
 
 ## Why is liminaOptions in my tsconfig?
 
-Some settings belong to a specific TypeScript project. For instance, a script can use Node.js modules while a browser app should avoid them. Define a rule once in `limina.config.mjs`, then select it with `liminaOptions.graphRules` in the browser project's `tsconfig`.
-
-Other project-specific choices include [who checks shared declarations](../concepts.md#choose-a-declaration-configuration-context), [references that generated code needs](../import-resolution-to-declaration-build-graph.md#implicit) and [where to emit library files](../build-and-package.md#outputs). Put those settings in the source config you maintain. Running `pnpm exec limina check` prepares the necessary files in `.limina/` again.
+Some settings belong to a specific TypeScript project rather than a workspace-wide rule. Project-specific choices include [who checks shared declarations](../concepts.md#choose-a-declaration-configuration-context), [references that generated code needs](../import-resolution-to-declaration-build-graph.md#implicit), and [where to emit library files](../build-and-package.md#outputs). Put those settings in the source config you maintain. Running `pnpm exec limina check` prepares the necessary files in `.limina/` again.

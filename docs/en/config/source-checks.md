@@ -139,7 +139,7 @@ Entries must be non-empty positive bare or protocol module specifier strings (or
 
 Configured `runtimeModules` entries apply only when module resolution yields no physical file or resolves to a declaration file from a separate type package (such as `node_modules/@types/vscode/index.d.ts`). They never bypass governance boundaries, workspace packages, or installed runtime packages in `node_modules` (for example an undeclared `zod` package that bundles `.d.ts` files).
 
-Bundler and framework virtual modules (`virtual:*`, `\0*`, `astro:*`, `$app/*`, `$env/*`, `$service-worker`), `URL` / `data` / `file` specifiers, and comment-only specifiers remain excluded from bare package authorization independently of `source.runtimeModules`. `source.runtimeModules` does not affect TypeScript project-reference derivation, [`graph.rules`](./graph-rules.md) dependency denials (such as forbidding `node:*` in browser-labeled projects), [`package.entries[].boundary`](./package-checks.md), or compiler type checking.
+Bundler and framework virtual modules (`virtual:*`, `\0*`, `astro:*`, `$app/*`, `$env/*`, `$service-worker`), `URL` / `data` / `file` specifiers, and comment-only specifiers remain excluded from bare package authorization independently of `source.runtimeModules`. `source.runtimeModules` does not affect TypeScript project-reference derivation, [`graph.rules`](./graph-rules.md) dependency denials (such as forbidding `node:*` in browser projects), [`package.entries[].boundary`](./package-checks.md), or compiler type checking.
 
 ## knip
 

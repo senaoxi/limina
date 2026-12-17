@@ -24,6 +24,7 @@ export interface RunCheckerBuildOptions {
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
@@ -84,6 +85,7 @@ export interface RunBuildOptions {
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
@@ -114,6 +116,7 @@ export interface RunCheckerTypecheckOptions {
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;

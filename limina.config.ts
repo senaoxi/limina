@@ -27,6 +27,11 @@ export default defineConfig({
       },
     },
   },
+
+  graph: {
+    rules: [],
+  },
+
   source: {
     forbidCrossPackageRelativeImports: true,
     knip: {
@@ -47,6 +52,11 @@ export default defineConfig({
       },
     },
   },
+
+  proof: {
+    allowlist: [],
+  },
+
   package: {
     entries: [
       {
@@ -63,7 +73,9 @@ export default defineConfig({
       },
     ],
   },
+
   release: { contentHash: { baselineTag: 'latest', builtinIgnore: true } },
+
   pipelines: {
     // Framework typecheck runs in the default check after Astro sync.
     typecheck: ['checker:build'],

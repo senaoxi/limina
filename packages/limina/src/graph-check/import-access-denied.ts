@@ -1,7 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import {
   formatImportRecordLocation,
-  formatProjectLabels,
   type ImportRecord,
   type ProjectInfo,
 } from '#core/import-graph/context';
@@ -29,7 +28,7 @@ export function addDeniedDependencyImportProblem(
 ): void {
   const detailLines = [
     'Denied graph access:',
-    `  rules: ${formatProjectLabels(options.project.labels)}`,
+    `  rule: ${options.rule.ruleId}`,
     `  importing project: ${toRelativePath(options.config.rootDir, options.project.configPath)}`,
     `  file: ${formatImportRecordLocation(options.config.rootDir, options.importRecord)}`,
     `  imported specifier: ${options.importRecord.specifier}`,
@@ -52,7 +51,7 @@ export function addDeniedDependencyImportProblem(
       import: createGraphImportFact(options.importRecord),
       importingProjectPath: options.project.configPath,
       kind: 'import-dependency',
-      labels: [...options.project.labels],
+      labels: [options.rule.ruleId],
       ruleReason: options.rule.reason,
     },
     filePath: options.importRecord.filePath,
@@ -78,12 +77,14 @@ export function addDeniedReferenceImportProblem(
 ): void {
   const detailLines = [
     'Denied graph access:',
-    `  rules: ${formatProjectLabels(options.project.labels)}`,
+    `  rule: ${options.rule.ruleId}`,
     `  importing project: ${toRelativePath(options.config.rootDir, options.project.configPath)}`,
     `  file: ${formatImportRecordLocation(options.config.rootDir, options.importRecord)}`,
     `  imported specifier: ${options.importRecord.specifier}`,
     `  target project: ${toRelativePath(options.config.rootDir, options.targetProjectPath)}`,
-    `  denied ref: ${toRelativePath(options.config.rootDir, options.rule.path)}`,
+    options.rule.kind === 'not-allowed'
+      ? `  allowed refs: ${options.rule.pattern || '(none)'}`
+      : `  denied ref: ${toRelativePath(options.config.rootDir, options.rule.path)}`,
     `  reason: ${options.rule.reason}`,
   ];
 
@@ -102,7 +103,7 @@ export function addDeniedReferenceImportProblem(
       import: createGraphImportFact(options.importRecord),
       importingProjectPath: options.project.configPath,
       kind: 'import-reference',
-      labels: [...options.project.labels],
+      labels: [options.rule.ruleId],
       ruleReason: options.rule.reason,
       targetProjectPath: options.targetProjectPath,
     },

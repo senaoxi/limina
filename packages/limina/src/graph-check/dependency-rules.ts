@@ -4,11 +4,11 @@ import {
   isRelativeSpecifier,
   isUrlOrDataOrFileSpecifier,
 } from '#utils/module-specifier';
+import { normalizeAbsolutePath } from '#utils/path';
 import { isBuiltin } from 'node:module';
 import path from 'pathe';
 import type {
   GraphRuleDependencyDeny,
-  LabelSelection,
   NormalizedGraphRules,
 } from './rule-types';
 
@@ -60,6 +60,7 @@ function getNodeBuiltinRuleName(
 function createNodeBuiltinDependency(
   name: string,
   reason: string,
+  ruleId: string,
 ): GraphRuleDependencyDeny | null {
   const normalized = getNodeBuiltinRuleName(name);
   if (normalized === null) {
@@ -71,12 +72,14 @@ function createNodeBuiltinDependency(
     name,
     normalizedName: normalized.normalizedName,
     reason,
+    ruleId,
   };
 }
 
 function createPackageImportDependency(
   name: string,
   reason: string,
+  ruleId: string,
 ): GraphRuleDependencyDeny | null {
   if (!isPackageImportSpecifier(name)) {
     return null;
@@ -87,6 +90,7 @@ function createPackageImportDependency(
     name,
     normalizedName: name,
     reason,
+    ruleId,
   };
 }
 
@@ -102,6 +106,7 @@ function isInvalidPackageRuleName(name: string): boolean {
 function createPackageDependency(
   name: string,
   reason: string,
+  ruleId: string,
 ): GraphRuleDependencyDeny | null {
   if (isInvalidPackageRuleName(name)) {
     return null;
@@ -112,17 +117,19 @@ function createPackageDependency(
     name,
     normalizedName: name,
     reason,
+    ruleId,
   };
 }
 
 export function createNormalizedDependency(
   name: string,
   reason: string,
+  ruleId: string,
 ): GraphRuleDependencyDeny | null {
   return (
-    createNodeBuiltinDependency(name, reason) ??
-    createPackageImportDependency(name, reason) ??
-    createPackageDependency(name, reason)
+    createNodeBuiltinDependency(name, reason, ruleId) ??
+    createPackageImportDependency(name, reason, ruleId) ??
+    createPackageDependency(name, reason, ruleId)
   );
 }
 
@@ -130,29 +137,27 @@ export function isNodeBuiltinSpecifier(specifier: string): boolean {
   return isBuiltin(specifier);
 }
 
-function getSelectedLabels(labels: LabelSelection): readonly string[] {
-  if (labels === null) {
-    return [];
-  }
-  return typeof labels === 'string' ? [labels] : labels;
-}
-
 function getRuleDependencies(
   rules: NormalizedGraphRules,
-  labels: LabelSelection,
+  fromConfigPath: string,
 ): GraphRuleDependencyDeny[] {
-  return getSelectedLabels(labels).flatMap(
-    (label) => rules.depsByLabel.get(label) ?? [],
-  );
+  const normalized = normalizeAbsolutePath(fromConfigPath);
+  const fromSource = rules.dtsToSource.get(normalized) ?? normalized;
+  const result: GraphRuleDependencyDeny[] = [];
+  for (const rule of rules.rules) {
+    if (!rule.fromSources.has(fromSource)) continue;
+    result.push(...rule.denyDeps);
+  }
+  return result;
 }
 
 export function getDeniedDependencyRuleForPackage(
   rules: NormalizedGraphRules,
-  labels: LabelSelection,
+  fromConfigPath: string,
   packageName: string,
 ): GraphRuleDependencyDeny | null {
   return (
-    getRuleDependencies(rules, labels).find(
+    getRuleDependencies(rules, fromConfigPath).find(
       (rule) => rule.kind === 'package' && rule.normalizedName === packageName,
     ) ?? null
   );
@@ -216,11 +221,11 @@ function findDirectDependencyRule(
 
 export function getDeniedDependencyRuleForSpecifier(
   rules: NormalizedGraphRules,
-  labels: LabelSelection,
+  fromConfigPath: string,
   specifier: string,
 ): GraphRuleDependencyDeny | null {
   const directRule = findDirectDependencyRule(
-    getRuleDependencies(rules, labels),
+    getRuleDependencies(rules, fromConfigPath),
     specifier,
   );
   if (directRule !== null) {
@@ -230,7 +235,7 @@ export function getDeniedDependencyRuleForSpecifier(
     ? null
     : getDeniedDependencyRuleForPackage(
         rules,
-        labels,
+        fromConfigPath,
         getPackageRootSpecifier(specifier),
       );
 }

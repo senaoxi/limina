@@ -1,11 +1,12 @@
 export default {
   regions: {},
   graph: {
-    rules: {
-      runtime: {
+    rules: [
+      {
+        from: 'tsconfig.json',
         experimental: true,
       },
-    },
+    ],
   },
   pipelines: {
     detector: ['graph:check'],

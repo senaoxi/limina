@@ -132,6 +132,7 @@ An authorization is usable only inside this module's checked callback.
 export class ExecutionAdmission {
   readonly #permitOwner = Object.freeze({});
   readonly #targets = new Map<string, string | Error>();
+  readonly #enforceReferencePolicy: boolean;
   readonly #inputs: ExecutionInputCoordinator;
   readonly #selection: readonly TypecheckTarget[];
   readonly #selectionIds: string;
@@ -140,8 +141,10 @@ export class ExecutionAdmission {
     preflight: LiminaPreflightManager,
     graph: PreparedTsconfigGraph,
     targets: readonly TypecheckTarget[],
+    options?: { readonly enforceReferencePolicy?: boolean },
   ) {
     this.preflight = preflight;
+    this.#enforceReferencePolicy = options?.enforceReferencePolicy !== false;
     this.#selection = targets;
     this.#selectionIds = JSON.stringify(targets);
     this.#inputs = executionInputCoordinator(preflight, graph);
@@ -227,11 +230,18 @@ export class ExecutionAdmission {
   #govern(
     references: ReturnType<typeof collectExecutionReferenceClosure>['governed'],
   ): Refusal | undefined {
+    if (!this.#enforceReferencePolicy) return undefined;
+    const solutionConfigPaths = new Set(
+      this.graph.ownershipPlan.solutions.keys(),
+    );
+    const sourceConfigPaths = this.graph.ownershipPlan.typeConfigs.keys();
     for (const { reference, aliases } of references) {
       const verdict = adjudicateReferences({
         config: this.preflight.config,
         aliases,
         references: [reference],
+        solutionConfigPaths,
+        sourceConfigPaths,
       });
       if (verdict.state !== 'clear')
         return {

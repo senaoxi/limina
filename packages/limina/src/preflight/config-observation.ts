@@ -1,14 +1,19 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'pathe';
+import { effectiveConfigVersion } from '../config/analysis-version';
 import {
   type ConfigModuleEvidence,
   configModuleMetadata,
+  getBoundConfigModuleSnapshot,
   getConfigBindings,
   getConfigModuleEvidence,
+  isDaemonConfigSlice,
 } from '../config/input-observation';
 import { invocationDataVersion } from '../config/invocation-data';
 import { assertConfigRequestBindings } from '../config/load-evidence';
+import { transferConfig } from '../config/transfer';
 import type {
   ConfigModuleFile,
   ConfigModuleSnapshot,
@@ -120,10 +125,28 @@ export class ConfigObservation {
   readonly #inputs: Map<string, string | null>;
   readonly #bindings: Map<string, string>;
   readonly #evidence: ConfigModuleEvidence;
+  readonly #boundSnapshot: ConfigModuleSnapshot | undefined;
+  readonly #isDaemonSlice: boolean;
   #snapshot: ConfigModuleSnapshot | undefined;
   constructor(config: ResolvedLiminaConfig) {
     this.#config = config;
     this.#executionVersion = executionConfigVersion(config);
+    this.#isDaemonSlice = isDaemonConfigSlice(config);
+    this.#boundSnapshot = getBoundConfigModuleSnapshot(config);
+    if (this.#isDaemonSlice) {
+      const rootVersion = analysisHash(config.governanceRoot);
+      this.#inputs = new Map();
+      this.#bindings = new Map();
+      this.#assertGovernanceBinding = () => {
+        if (analysisHash(config.governanceRoot) !== rootVersion) {
+          throw new Error(
+            'Limina governance root binding changed during execution. Run the command again to load the new configuration.',
+          );
+        }
+      };
+      this.#evidence = unobservedEvidence();
+      return;
+    }
     const governance = observeGovernanceBinding(config);
     this.#inputs = governance.inputs;
     this.#assertGovernanceBinding = governance.assertSelection;
@@ -142,9 +165,12 @@ export class ConfigObservation {
     return this.#evidence.metrics;
   }
   snapshot(previous?: ConfigModuleSnapshot): ConfigModuleSnapshot {
-    return this.#snapshot ?? this.capture(previous);
+    return this.#boundSnapshot === undefined
+      ? (this.#snapshot ?? this.capture(previous))
+      : this.#boundSnapshot;
   }
   capture(previous?: ConfigModuleSnapshot): ConfigModuleSnapshot {
+    if (this.#boundSnapshot !== undefined) return this.#boundSnapshot;
     // The current region inventory qualifies governance changes per project. Explicit config inputs retain global authority.
     const governanceFiles = new Set([
       this.#config.governanceRoot.manifestPath,
@@ -161,6 +187,7 @@ export class ConfigObservation {
   assertStable(): void {
     assertExecutionConfigVersion(this.#config, this.#executionVersion);
     this.#assertGovernanceBinding();
+    if (this.#isDaemonSlice) return;
     new PathBindingReplay({ reuseLeafBindings: true }).run(() => {
       for (const [file, text] of this.#inputs)
         assertInputStable(
@@ -170,6 +197,77 @@ export class ConfigObservation {
       assertConfigRequestBindings(this.#evidence);
     });
   }
+}
+
+export interface DaemonConfigHashResult {
+  readonly configHash: string;
+  readonly effectiveVersion: string | undefined;
+  readonly qualified: boolean;
+  readonly snapshot: ConfigModuleSnapshot;
+}
+
+/**
+Compute the single-slot daemon configuration root-gate hash by combining the
+persistent-cache `ConfigModuleSnapshot` (content hashes, symlink bindings,
+resolution edges, and explicit `cache.dependencies`, excluding pure mtime)
+with `effectiveConfigVersion` (which strips `concurrency` and plugin functions).
+Returns a unique unqualified token when the module snapshot is incomplete or
+non-plugin configuration is not pure data.
+*/
+export function computeDaemonConfigHash(
+  config: ResolvedLiminaConfig,
+  observation?: ConfigObservation,
+): DaemonConfigHashResult {
+  const snapshot = (observation ?? new ConfigObservation(config)).snapshot();
+  const effectiveVersion = effectiveConfigVersion(config);
+  if (effectiveVersion === undefined || !snapshot.complete) {
+    return {
+      configHash: `unqualified:${randomUUID()}`,
+      effectiveVersion,
+      qualified: false,
+      snapshot,
+    };
+  }
+  const normalizedSnapshot = {
+    dependencies: snapshot.dependencies,
+    files: snapshot.files.map((file) => ({
+      binding: file.binding,
+      contentHash: file.contentHash,
+      format: file.format,
+      kind: file.metadata.kind,
+      loadedSourceHash: file.loadedSource?.contentHash,
+      logicalBinding: file.logicalBinding,
+      logicalPath: file.logicalPath,
+      path: file.path,
+      role: file.role,
+      sourceKind: file.sourceKind,
+    })),
+    loader: snapshot.loader,
+    resolutions: snapshot.resolutions,
+  };
+  const configHash = analysisHash([
+    'daemon-config-hash-v1',
+    config.configPath,
+    config.rootDir,
+    config.governanceRoot,
+    effectiveVersion,
+    normalizedSnapshot,
+  ]);
+  return { configHash, effectiveVersion, qualified: true, snapshot };
+}
+
+export function prepareDaemonConfigTransfer(
+  config: ResolvedLiminaConfig,
+  observation?: ConfigObservation,
+): (DaemonConfigHashResult & { readonly payload: Buffer }) | undefined {
+  const computed = computeDaemonConfigHash(config, observation);
+  if (computed.effectiveVersion === undefined) return undefined;
+  const payload = transferConfig(config, {
+    configHash: computed.configHash,
+    configModules: computed.snapshot,
+    effectiveVersion: computed.effectiveVersion,
+  });
+  return payload === undefined ? undefined : { ...computed, payload };
 }
 interface ObservedInput {
   file: string;

@@ -1059,7 +1059,6 @@ describe('runMigration', () => {
           }),
           include: ['src/**/*.ts'],
           liminaOptions: {
-            graphRules: ['app'],
             implicitRefs: [{ path: './src/generated.ts', reason: 'generated' }],
             outputs: { target: 'ES2019' },
           },
@@ -1103,7 +1102,6 @@ describe('runMigration', () => {
     const library = await fixture.readJson<{
       compilerOptions?: Record<string, unknown>;
       liminaOptions?: {
-        graphRules?: string[];
         implicitRefs?: unknown[];
         outputs?: Record<string, unknown>;
       };
@@ -1131,7 +1129,6 @@ describe('runMigration', () => {
     expect(solution).not.toHaveProperty('liminaOptions.outputs');
     expect(library.compilerOptions).toEqual(originalLibrary.compilerOptions);
     expect(library.references).toBeUndefined();
-    expect(library.liminaOptions?.graphRules).toEqual(['app']);
     expect(library.liminaOptions?.implicitRefs).toEqual([]);
     expect(library).toHaveProperty('$schema', nestedPackageSchemaPath);
     expect(library.liminaOptions?.outputs).toEqual({ target: 'ES2019' });

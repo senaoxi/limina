@@ -15,11 +15,15 @@ describe('Node builtin specifiers', () => {
     expect(isNodeBuiltinSpecifier('node:fs')).toBe(true);
     expect(isNodeBuiltinSpecifier('fs')).toBe(true);
 
-    expect(createNormalizedDependency('node:test', 'test rule')).toMatchObject({
+    expect(
+      createNormalizedDependency('node:test', 'test rule', 'rule[0]'),
+    ).toMatchObject({
       kind: 'node-builtin',
       normalizedName: 'test',
     });
-    expect(createNormalizedDependency('test', 'test rule')).toMatchObject({
+    expect(
+      createNormalizedDependency('test', 'test rule', 'rule[0]'),
+    ).toMatchObject({
       kind: 'package',
       normalizedName: 'test',
     });

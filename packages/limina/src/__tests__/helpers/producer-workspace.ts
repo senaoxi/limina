@@ -12,7 +12,10 @@ export function observeConfig(configPath: string) {
   // Observe the real config in the CLI loader environment. Vitest installs
   // a custom loader, which correctly disqualifies its own configuration.
   const loader = new URL('../../config/loader.ts', import.meta.url).href;
-  const transfer = new URL('../../config/transfer.ts', import.meta.url).href;
+  const transfer = new URL(
+    '../../preflight/config-observation.ts',
+    import.meta.url,
+  ).href;
   return execFileSync(process.execPath, [
     '--import',
     pathToFileURL(require.resolve('tsx')).href,
@@ -20,8 +23,8 @@ export function observeConfig(configPath: string) {
     '--eval',
     [
       `import { loadConfig } from ${JSON.stringify(loader)};`,
-      `import { transferConfig } from ${JSON.stringify(transfer)};`,
-      `process.stdout.write(transferConfig(await loadConfig({ configPath: ${JSON.stringify(configPath)} })));`,
+      `import { prepareDaemonConfigTransfer } from ${JSON.stringify(transfer)};`,
+      `process.stdout.write(prepareDaemonConfigTransfer(await loadConfig({ configPath: ${JSON.stringify(configPath)} })).payload);`,
     ].join('\n'),
   ]);
 }

@@ -56,9 +56,9 @@ The `native` loader imports the config directly through the current runtime and 
 
 Save the file and run `pnpm exec limina check`. Even `{}` schedules the [five default tasks](../built-in-tasks.md#understand-the-default-check-first). Use `regions` to choose inputs and checkers. Omit `graph`, `source`, and `proof` to keep the base reference, dependency, and coverage checks without additional rules. Setting `source.knip: false` disables only optional Knip analysis. Run package and release checks separately.
 
-The outer config can be empty. Once you add a group of rules, supply its required fields. For example, to clear your graph rules, omit `graph` or write `graph: { rules: {} }`. Writing `graph: {}` fails during loading.
+The outer config can be empty. Once you add a group of rules, supply its required fields. For example, to clear your graph rules, omit `graph` or write `graph: { rules: [] }`. Writing `graph: {}` fails during loading.
 
-- `graph` requires `rules`. Use `rules: {}` when there are no additional rules.
+- `graph` requires `rules`. Use `rules: []` when there are no additional rules.
 - `proof` requires `allowlist`. Use `allowlist: []` when there are no exceptions.
 - `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
 

@@ -23,6 +23,7 @@ import {
   currentDaemonSession,
   DaemonComputeDisconnectedError,
   getHydratedGraphBinding,
+  runGovernanceTaskThroughDaemon,
 } from '../preflight/daemon-bridge';
 import { withPreflight } from '../preflight/resolve';
 import {
@@ -84,7 +85,56 @@ async function isRunGraphCheck(
   state.readView?.assertCurrent();
   try {
     runGraphRoutePhase(state);
-    runProjectReferencePhase(state);
+    const shouldCoordinateB1 =
+      !('reused' in state) &&
+      options.providers === undefined &&
+      options.preflight?.getCycleDiagnosticGraph() === undefined &&
+      currentDaemonSession()?.config.configPath === config.configPath;
+    if (shouldCoordinateB1) {
+      const hasGraphConfigInvalid = state.findings.some(
+        (finding) =>
+          finding.code === LIMINA_CHECK_ISSUE_CODES.graphConfigInvalid,
+      );
+      const outcome = await runGovernanceTaskThroughDaemon<unknown, void>({
+        cache:
+          !hasGraphConfigInvalid &&
+          options.preflight?.isForcedAnalysis !== true,
+        configPath: config.configPath,
+        dataKind: 'derived-reference-graph',
+        run: () => {
+          const beforeFindings = state.findings.length;
+          const beforeChecks = state.checks.value;
+          runProjectReferencePhase(state);
+          const newFindings = state.findings.slice(beforeFindings);
+          const hasDerivedFailure =
+            hasGraphConfigInvalid ||
+            newFindings.some(
+              (finding) =>
+                (finding.code === LIMINA_CHECK_ISSUE_CODES.graphAccessDenied &&
+                  finding.facts.kind === 'project-reference' &&
+                  finding.facts.ruleKind === 'reference') ||
+                finding.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle ||
+                finding.code === LIMINA_CHECK_ISSUE_CODES.graphConfigInvalid,
+            );
+          return {
+            status: hasDerivedFailure ? 'error' : 'ok',
+            summary: {
+              checks: state.checks.value - beforeChecks,
+              projects: state.projectPaths.length,
+            },
+            value: undefined,
+          };
+        },
+        taskId: 'builtin:b1-derived-graph',
+      });
+      if (outcome?.kind === 'skip') {
+        runProjectReferencePhase(state, { skipDerivedReferenceChecks: true });
+      } else if (outcome === undefined) {
+        runProjectReferencePhase(state);
+      }
+    } else {
+      runProjectReferencePhase(state);
+    }
     runReferenceCompletenessPhase(state);
   } catch (error) {
     return state.checkItems.failActive(error);

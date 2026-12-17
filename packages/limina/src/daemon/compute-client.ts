@@ -16,6 +16,7 @@ import type {
   PrepareConsumerResponse,
   PrepareResponse,
   RegisteredExecutionInput,
+  SerializedPreparedGraph,
   ValidateInputsRequest,
   ValidateInputsResponse,
   VerifyExecutionInput,
@@ -24,12 +25,34 @@ import type {
 import { captureExecutionInput, validationBatchKind } from './compute-snapshot';
 import type { FactBinding, FactManifest, FactRequest } from './fact-manifest';
 import { profileRequest, type RequestProfile } from './ipc-profile';
-import type { messages } from './protocol';
-import { type Message, type PrepareRequest, send } from './protocol';
+import type {
+  BindWorkspaceRequest,
+  BindWorkspaceResponse,
+  Message,
+  messages,
+  PrepareRequest,
+  ReportGovernanceTask,
+  RequestGovernanceTask,
+  RequestGovernanceTaskResponse,
+} from './protocol';
+import { send } from './protocol';
 import { publicationReader } from './publication-blocks';
 
 export class DaemonComputeExecutionError extends Error {
   override readonly name = 'DaemonComputeExecutionError';
+}
+
+const serializedCycleDiagnosticGraphs = new WeakMap<
+  LiminaStructuredError,
+  SerializedPreparedGraph
+>();
+
+export function getSerializedCycleDiagnosticGraph(
+  error: unknown,
+): SerializedPreparedGraph | undefined {
+  return error instanceof LiminaStructuredError
+    ? serializedCycleDiagnosticGraphs.get(error)
+    : undefined;
 }
 
 interface PendingReply {
@@ -103,12 +126,17 @@ export class DaemonComputeClient {
             message.structuredIssues !== undefined &&
             message.structuredIssues.length > 0
           ) {
-            pending.reject(
-              new LiminaStructuredError(
-                message.message,
-                message.structuredIssues as readonly LiminaCheckIssue[],
-              ),
+            const structured = new LiminaStructuredError(
+              message.message,
+              message.structuredIssues as readonly LiminaCheckIssue[],
             );
+            if (message.cycleDiagnosticGraph !== undefined) {
+              serializedCycleDiagnosticGraphs.set(
+                structured,
+                message.cycleDiagnosticGraph,
+              );
+            }
+            pending.reject(structured);
           } else {
             pending.reject(new DaemonComputeExecutionError(message.message));
           }
@@ -150,7 +178,7 @@ export class DaemonComputeClient {
 
   #request<T extends Message['kind']>(
     message: Message & { id: string },
-    expectedKind: T,
+    expectedKind: T | readonly T[],
     queuedAt?: number,
   ): Promise<Extract<Message, { kind: T }>> {
     this.#signal.throwIfAborted();
@@ -161,6 +189,9 @@ export class DaemonComputeClient {
           new DaemonComputeDisconnectedError('Daemon client is closed.'),
       );
     }
+    const allowed = Array.isArray(expectedKind)
+      ? expectedKind
+      : ([expectedKind] as readonly T[]);
     const observer = currentProfile();
     const outgoing = observer ? { ...message, trace: true } : message;
     const profile = observer && profileRequest(observer, outgoing, queuedAt);
@@ -169,11 +200,11 @@ export class DaemonComputeClient {
         profile,
         reject,
         resolve: (reply) => {
-          if (reply.kind !== expectedKind) {
+          if (!allowed.includes(reply.kind as T)) {
             profile?.finish('failed');
             reject(
               new DaemonComputeDisconnectedError(
-                `Unexpected daemon reply "${reply.kind}" (expected "${expectedKind}").`,
+                `Unexpected daemon reply "${reply.kind}" (expected "${allowed.join('" | "')}").`,
               ),
             );
             return;
@@ -226,6 +257,50 @@ export class DaemonComputeClient {
 
   async acquire(): Promise<void> {
     await this.#request({ id: randomUUID(), kind: 'acquire' }, 'admitted');
+  }
+
+  async bindWorkspace(
+    request: BindWorkspaceRequest,
+  ): Promise<BindWorkspaceResponse> {
+    return (
+      await this.#request(
+        { id: randomUUID(), kind: 'bind-workspace', request },
+        'workspace-bound',
+      )
+    ).response;
+  }
+
+  async requestGovernanceTask(
+    request: RequestGovernanceTask,
+  ): Promise<RequestGovernanceTaskResponse> {
+    const reply = await this.#request(
+      { id: randomUUID(), kind: 'request-governance-task', request },
+      ['governance-task-skip', 'governance-task-execute'] as const,
+    );
+    if (reply.kind === 'governance-task-skip') {
+      return {
+        dataVersion: reply.dataVersion,
+        kind: 'skip',
+        ...(reply.summary !== undefined && { summary: reply.summary }),
+      };
+    }
+    return {
+      dataVersion: reply.dataVersion,
+      kind: 'execute',
+      ...(reply.reuseClientData !== undefined && {
+        reuseClientData: reply.reuseClientData,
+      }),
+      ...(reply.payload !== undefined && { payload: reply.payload }),
+    };
+  }
+
+  async reportGovernanceTask(request: ReportGovernanceTask): Promise<boolean> {
+    return (
+      await this.#request(
+        { id: randomUUID(), kind: 'report-governance-task', request },
+        'governance-task-reported',
+      )
+    ).accepted;
   }
 
   async prepare(request: PrepareRequest): Promise<PrepareResponse> {

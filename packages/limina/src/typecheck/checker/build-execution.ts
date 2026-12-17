@@ -112,6 +112,7 @@ async function executeBuildTargets(
     options.preflight,
     options.generatedGraph,
     options.targets,
+    { enforceReferencePolicy: options.runnerOptions.enforceReferencePolicy },
   );
   const runner = resolveTypecheckRunner(options.runnerOptions);
   const phases: ExecutionPhaseItemSnapshot[] = [];
