@@ -41,7 +41,6 @@ export function adjudicateReferences(options: {
   const rules = normalizeGraphRules({
     config: options.config,
     findings,
-    include: { deps: false, refs: true },
     packages: [],
     projectPathAliases: options.aliases,
     projectPaths: options.aliases.values().toArray().flat(),

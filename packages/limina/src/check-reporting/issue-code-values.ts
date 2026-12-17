@@ -53,6 +53,7 @@ export const LIMINA_CHECK_ISSUE_CODES = {
   releaseTarballHygiene: 'LIMINA_RELEASE_TARBALL_HYGIENE',
   sourceCheckFailed: 'LIMINA_SOURCE_CHECK_FAILED',
   sourceCrossGovernanceBoundary: 'LIMINA_SOURCE_CROSS_GOVERNANCE_BOUNDARY',
+  sourceDependencyDenied: 'LIMINA_SOURCE_DEPENDENCY_DENIED',
   sourceImportAuthorityInvalid: 'LIMINA_SOURCE_IMPORT_AUTHORITY_INVALID',
   sourceKnipBuildScriptUnsupported:
     'LIMINA_SOURCE_KNIP_BUILD_SCRIPT_UNSUPPORTED',
@@ -63,6 +64,7 @@ export const LIMINA_CHECK_ISSUE_CODES = {
   sourceRelativeImportEscapesScope:
     'LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE',
   sourceResourceModuleNotFound: 'LIMINA_SOURCE_RESOURCE_MODULE_NOT_FOUND',
+  sourceRuleInvalid: 'LIMINA_SOURCE_RULE_INVALID',
   sourceTsconfigGovernance: 'LIMINA_SOURCE_TSCONFIG_GOVERNANCE',
   sourceUnusedModule: 'LIMINA_SOURCE_UNUSED_MODULE',
   sourceUnusedWorkspaceDependency: 'LIMINA_SOURCE_UNUSED_WORKSPACE_DEPENDENCY',

@@ -175,13 +175,3 @@ export function createGraphCheckManagedOutputProjectContexts(options: {
 
   return contextsByKey.values().toArray();
 }
-
-export function createGeneratedGraphPathAliases(
-  generatedGraph: GeneratedTsconfigGraphResult,
-): Map<string, string> {
-  return new Map(
-    generatedGraph.sourceToDts
-      .values()
-      .flatMap((sourceToDts) => [...sourceToDts]),
-  );
-}

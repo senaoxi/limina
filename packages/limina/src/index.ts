@@ -24,7 +24,6 @@ export type {
   GraphRule,
   GraphRuleAllowConfig,
   GraphRuleDenyConfig,
-  GraphRuleDependencyDenyEntry as GraphRuleDepDenyEntry,
   GraphRuleReferenceAllowEntry as GraphRuleRefAllowEntry,
   GraphRuleReferenceDenyEntry as GraphRuleRefDenyEntry,
   GraphRuleReferenceEntry,
@@ -69,4 +68,6 @@ export type {
   SourceKnipIgnoredDependencyConfig,
   SourceKnipIgnoredFileConfig,
   SourceKnipWorkspaceConfig,
+  SourceRule,
+  SourceRuleDependencyDenyEntry,
 } from '#config/runner';

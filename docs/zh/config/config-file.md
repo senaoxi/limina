@@ -60,7 +60,7 @@ pnpm exec limina --config ./limina.config.mjs check
 
 - `graph` 需要 `rules`，没有额外规则时可写 `rules: []`。
 - `proof` 需要 `allowlist`，没有例外时可写 `allowlist: []`。
-- `source` 至少需要 `knip`、`forbidCrossPackageRelativeImports`、`importAuthority` 或 `runtimeModules` 之一。其中 `importAuthority` 需要 `allow`（空集合写成 `allow: {}`），`runtimeModules: []` 表示关闭默认运行时环境模块豁免。对象形式的 `knip` 至少需要 `root` 或 `workspaces`。
+- `source` 至少需要 `knip`、`forbidCrossPackageRelativeImports`、`importAuthority`、`rules` 或 `runtimeModules` 之一。其中 `importAuthority` 需要 `allow`（空集合写成 `allow: {}`），`rules: []` 表示没有额外依赖禁止规则，`runtimeModules: []` 表示关闭默认运行时环境模块豁免。对象形式的 `knip` 至少需要 `root` 或 `workspaces`。
 
 这三个配置域及其内部字段不接受显式 `undefined`；需要使用默认值时，省略对应字段。未知字段、错误的字段类型和空的配置域会在加载时报错；需要结合工作区判断的路径、归属和覆盖问题由相应检查报告。
 
@@ -169,13 +169,12 @@ pnpm exec limina check --force
 例如，在 Limina 配置文件旁创建 `rules.json`：
 
 ```json
-{
-  "browser": {
-    "deny": {
-      "deps": [{ "name": "node:*", "reason": "浏览器代码不能依赖 Node 内置模块" }]
-    }
+[
+  {
+    "from": "apps/web/tsconfig.json",
+    "deny": [{ "dep": "node:*", "reason": "浏览器代码不能依赖 Node 内置模块" }]
   }
-}
+]
 ```
 
 下面的 `limina.config.mjs` 用 `fs.readFileSync()` 读取该文件，并将它声明为缓存依赖：
@@ -188,11 +187,11 @@ const rules = JSON.parse(readFileSync(new URL('./rules.json', import.meta.url), 
 
 export default defineConfig({
   cache: { dependencies: ['./rules.json'] },
-  graph: { rules },
+  source: { rules },
 });
 ```
 
-如果项目已有 Limina 配置，请将这些字段合并进去。`browser` 规则只作用于使用该标签的源码配置，具体设置方式见[图规则](./graph-rules.md)。
+如果项目已有 Limina 配置，请将这些字段合并进去。每条规则作用于命中 `from` 的已激活源码配置，详见[源码检查](./source-checks.md#rules)。
 
 把这份配置放进项目后，有几个细节会影响下一次检查。
 

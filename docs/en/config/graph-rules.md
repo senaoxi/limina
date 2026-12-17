@@ -1,8 +1,8 @@
 # Restrict dependencies between projects
 
-A browser module can accidentally import `readFileSync` from `node:fs` and still pass a type check when Node types are installed. Limina can flag that line before merge and explain why browser code cannot read files on the server.
+A client project can accidentally import from a Node-only helper inside the same repository and still pass a type check when both projects live in the same workspace. Limina can flag that project reference before merge and explain why client code cannot depend on Node source.
 
-Choose a rule based on what you want to restrict. Use `deny.deps` to forbid a package or module in selected code. Use `deny.refs` or `allow.refs` to control which source `tsconfig` declaration targets a project may reference. All rules live centrally in `limina.config.*`—you do not need to annotate individual `tsconfig.json` files.
+Use `graph.rules` (`deny.refs` and `allow.refs`) to control which source `tsconfig` declaration targets a project may reference. All rules live centrally in `limina.config.*`—you do not need to annotate individual `tsconfig.json` files. To forbid importing specific packages, `package.json#imports` specifiers, or Node built-in modules (such as `node:*` in browser code), use [`source.rules`](./source-checks.md#rules) instead.
 
 Start by adding a rule to `graph.rules` in the Limina config:
 
@@ -15,9 +15,14 @@ export default defineConfig({
   graph: {
     rules: [
       {
-        from: 'apps/web/tsconfig.json',
+        from: 'packages/app/src/client/tsconfig.lib.json',
         deny: {
-          deps: [{ name: 'node:*', reason: 'Browser code cannot depend on Node built-in modules' }],
+          refs: [
+            {
+              path: 'packages/app/src/node/tsconfig.lib.json',
+              reason: 'Client code cannot depend on Node source',
+            },
+          ],
         },
       },
     ],
@@ -25,19 +30,9 @@ export default defineConfig({
 });
 ```
 
-This example assumes the Limina config is at the workspace root, `apps/web` has its own `package.json`, and the workspace declaration includes it (for example, `packages` in `pnpm-workspace.yaml` covers `apps/web`).
+This example assumes the Limina config is at the workspace root, `packages/app` has its own `package.json`, and the workspace declaration includes it (for example, `packages` in `pnpm-workspace.yaml` covers `packages/*`).
 
-Here, `apps/web/tsconfig.json` directly includes the browser code under `src` with no extra `liminaOptions` needed:
-
-`apps/web/tsconfig.json`:
-
-```jsonc
-{
-  "include": ["src/**/*.ts"],
-}
-```
-
-Keep any `compilerOptions` your project needs. If a file covered by that config imports `node:fs`, `pnpm exec limina graph check` reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured reason. Remove or adjust the import, then check again.
+If a project covered by `from` generates or declares a reference to `packages/app/src/node/tsconfig.lib.json`, `pnpm exec limina graph check` reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured reason. Remove or adjust the import or reference, then check again.
 
 The default `limina check` also includes graph checking. Omitting `graph` still runs that check without these custom rules. When `graph` is present, `rules` is required: `rules: []` declares no additional rules, while `graph: {}` is invalid.
 
@@ -46,7 +41,7 @@ In pipelines that include `graph:check` (such as the default `limina check`), a 
 ## `rules`
 
 - **Type:** `GraphRule[]`
-- **Entry shape:** `{ from: string | string[]; allow?: { refs?: GraphRuleReferenceEntry[] }; deny?: { deps?: GraphRuleDependencyEntry[]; refs?: GraphRuleReferenceEntry[] } }`
+- **Entry shape:** `{ from: string | string[]; allow?: { refs?: GraphRuleReferenceEntry[] }; deny?: { refs?: GraphRuleReferenceEntry[] } }`
 
 Each rule matches against the set of **activated source configs** (POSIX paths relative to `config.rootDir`, excluding solution `tsconfig.json` aggregators and `.limina/` generated files).
 
@@ -55,29 +50,6 @@ Each rule matches against the set of **activated source configs** (POSIX paths r
 - A wildcard glob that matches zero activated source configs emits a warning instead of an error.
 - **Single rule:** when `allow.refs` is omitted, any activated source config outside `deny.refs` is permitted. When `allow.refs` is present, only targets matching `allow.refs` and not matching `deny.refs` are permitted (`deny` always wins over `allow`).
 - **Multiple matching rules:** when more than one rule's `from` matches the same source config, all matching rules apply together (logical AND), and every violating rule is reported.
-
-Keep the same `node:fs` import and compare these runs:
-
-| Condition                                                         | Command                         | Result for this import                                                                                      |
-| ----------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `from` matches a different source config                          | `pnpm exec limina graph check`  | The rule does not apply to `apps/web/tsconfig.json`                                                         |
-| `from` matches `apps/web/tsconfig.json` (literal or wildcard)     | `pnpm exec limina graph check`  | Reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured `reason`                                            |
-| `from` matches `apps/web/tsconfig.json` with default source rules | `pnpm exec limina source check` | Node built-ins are exempt from package declaration checks by default. This command does not run graph rules |
-
-## `deny.deps`
-
-- **Type:** `Array<{ name: string; reason: string }>`
-
-`deny.deps` forbids source imports of selected packages, `#imports`, or Node built-in modules. `name` can be a package name, a `#subpath` such as `#server/*`, `fs`, `node:fs`, or `node:*` for all Node built-ins.
-
-For example, the rule at the start of this page uses `node:*`. If the matched `apps/web/tsconfig.json` covers this file:
-
-```ts
-// apps/web/src/load.ts
-import { readFileSync } from 'node:fs';
-```
-
-The import matches `node:*` in `graph.rules[0].deny.deps`. You can also add an entry such as `name: '@acme/internal-node'` to prohibit a particular server-side package. Change the import or adjust the rule's `from` selector, then run the check again.
 
 ## `deny.refs`
 
@@ -166,6 +138,14 @@ Neither `packages/app/src/client/tsconfig.lib.json` nor `packages/app/src/node/t
 ```
 
 When `packages/app/src/client/main.ts` imports from `../node/read-file.js`, NodeNext resolves it to `read-file.ts`. The client needs declarations from the Node project, so `deny.refs` flags the relationship and displays your reason.
+
+Compare these runs for the same import:
+
+| Condition                                                  | Command                         | Result for this import                                                  |
+| ---------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------- |
+| `from` matches a different source config                   | `pnpm exec limina graph check`  | The rule does not apply to `packages/app/src/client/tsconfig.lib.json`  |
+| `from` matches `packages/app/src/client/tsconfig.lib.json` | `pnpm exec limina graph check`  | Reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured `reason`        |
+| `from` matches `packages/app/src/client/tsconfig.lib.json` | `pnpm exec limina source check` | `source:check` does not evaluate `graph.rules` project-reference checks |
 
 ## `allow.refs`
 

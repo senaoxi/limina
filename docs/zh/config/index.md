@@ -28,8 +28,8 @@
 
 ### 让团队约定在每次检查中生效
 
-- 控制跨包相对导入、共享依赖或查找未使用的文件，查看 [`source`](./source-checks.md)。
-- 限制浏览器代码能导入哪些包，或规定哪些项目不能相互引用，查看 [`graph.rules`](./graph-rules.md)。每条规则在 Limina 配置中通过 `from` glob 集中匹配对应的源码 `tsconfig`，无需修改各个 `tsconfig`。
+- 控制跨包相对导入、共享依赖、禁止导入特定包或 Node 内置模块（`source.rules`）或查找未使用的文件，查看 [`source`](./source-checks.md)。
+- 规定哪些源码 `tsconfig` 不能相互引用，查看 [`graph.rules`](./graph-rules.md)。每条规则在 Limina 配置中通过 `from` glob 集中匹配对应的源码 `tsconfig`，无需修改各个 `tsconfig`。
 
 ### 安排检查步骤和交付文件
 

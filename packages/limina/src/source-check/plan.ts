@@ -199,7 +199,16 @@ function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
       .map((owner) => getSourceOwnerIdentity({ config, owner }))
       .sort(compareCodeUnits),
     rootDir: config.rootDir,
+    rules: config.source?.rules,
     runtimeModules: config.source?.runtimeModules,
+    solutionConfigPaths: generatedGraph.ownershipPlan.solutions
+      .keys()
+      .toArray()
+      .sort(compareCodeUnits),
+    sourceConfigPaths: generatedGraph.ownershipPlan.typeConfigs
+      .keys()
+      .toArray()
+      .sort(compareCodeUnits),
     workspaceDigest,
   });
   const imports = new Map<string, string>();
@@ -213,7 +222,12 @@ function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
     const { configPath, resolverConfigPath } = project;
     imports.set(
       configPath,
-      hashGovernanceInput({ configPath, checkerNames, policy }),
+      hashGovernanceInput({
+        configPath,
+        resolverConfigPath,
+        checkerNames,
+        policy,
+      }),
     );
     ownership.set(
       configPath,

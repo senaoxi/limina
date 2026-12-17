@@ -1,106 +1,22 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
-import { formatUnknownValue, isNonEmptyString } from '#utils/values';
 import type { GraphFinding } from './findings';
 import { getRulesList } from './rule-findings';
 import {
-  addConfigFinding,
   addUnknownFields,
   buildSourceConfigUniverse,
   getRuleRecord,
   getRuleSection,
-  matchSourceConfigPattern,
   type NormalizationState,
+  normalizeGraphRuleFromField,
 } from './rule-normalization-shared';
 import {
   normalizeAllowSection,
   normalizeDenySection,
 } from './rule-section-normalization';
-import type {
-  GraphRuleKindSelection,
-  NormalizedGraphRules,
-} from './rule-types';
+import type { NormalizedGraphRules } from './rule-types';
 
 const graphRuleKeys = new Set(['allow', 'deny', 'from']);
-
-function normalizeFromField(options: {
-  rawFrom: unknown;
-  ruleField: string;
-  state: NormalizationState;
-}): {
-  readonly fromPatterns: string[];
-  readonly fromSources: Set<string>;
-  readonly valid: boolean;
-} {
-  const { rawFrom, ruleField, state } = options;
-  const field = `${ruleField}.from`;
-  const report = (reason: string, value: unknown) => {
-    addConfigFinding({
-      details: [
-        `  field: ${field}`,
-        `  value: ${formatUnknownValue(value)}`,
-        `  reason: ${reason}`,
-      ],
-      reason,
-      state,
-    });
-    return { fromPatterns: [], fromSources: new Set<string>(), valid: false };
-  };
-
-  let rawPatterns: unknown[];
-  if (typeof rawFrom === 'string') {
-    rawPatterns = [rawFrom];
-  } else if (Array.isArray(rawFrom)) {
-    if (rawFrom.length === 0) {
-      return report(
-        'graph rule from must be a non-empty string or non-empty array of strings.',
-        rawFrom,
-      );
-    }
-    rawPatterns = rawFrom;
-  } else {
-    return report(
-      'graph rule from must be a non-empty string or non-empty array of strings.',
-      rawFrom,
-    );
-  }
-
-  const fromPatterns: string[] = [];
-  const fromSources = new Set<string>();
-  let isAllValid = true;
-  for (const [index, entry] of rawPatterns.entries()) {
-    const entryField = Array.isArray(rawFrom) ? `${field}[${index}]` : field;
-    if (!isNonEmptyString(entry)) {
-      addConfigFinding({
-        details: [
-          `  field: ${entryField}`,
-          `  value: ${formatUnknownValue(entry)}`,
-          '  reason: from entries must be non-empty strings.',
-        ],
-        reason: 'from entries must be non-empty strings.',
-        state,
-      });
-      isAllValid = false;
-      continue;
-    }
-    const resolution = matchSourceConfigPattern({
-      allowRawProjectPaths: state.allowRawProjectPaths,
-      config: state.config,
-      field: entryField,
-      findings: state.findings,
-      rawPattern: entry,
-      universe: state.universe,
-      warnOnUnmatched: state.warnOnUnmatched,
-    });
-    if (!resolution.valid) {
-      isAllValid = false;
-      continue;
-    }
-    fromPatterns.push(entry.trim());
-    for (const source of resolution.matched) fromSources.add(source);
-  }
-  return { fromPatterns, fromSources, valid: isAllValid };
-}
 
 function normalizeRule(options: {
   denyReferencesOnly?: boolean;
@@ -124,7 +40,7 @@ function normalizeRule(options: {
     });
   }
 
-  const from = normalizeFromField({
+  const from = normalizeGraphRuleFromField({
     rawFrom: rule.from,
     ruleField,
     state,
@@ -171,7 +87,6 @@ function normalizeRule(options: {
   state.rules.push({
     allowPatterns: normalizedAllow.patterns,
     allowRefs: normalizedAllow.refs,
-    denyDeps: normalizedDeny.deps,
     denyRefs: normalizedDeny.refs,
     fromPatterns: from.fromPatterns,
     fromSources: from.fromSources,
@@ -184,7 +99,6 @@ export function normalizeGraphRules(options: {
   config: ResolvedLiminaConfig;
   denyReferencesOnly?: boolean;
   findings: GraphFinding[];
-  include?: GraphRuleKindSelection;
   packages: WorkspacePackage[];
   projectPathAliases?: ReadonlyMap<string, string | readonly string[]>;
   projectPaths: string[];
@@ -204,7 +118,6 @@ export function normalizeGraphRules(options: {
     allowRawProjectPaths,
     config: options.config,
     findings: options.findings,
-    include: options.include,
     rules: [],
     selectedSourceConfigPaths: options.selectedSourceConfigPaths,
     universe,

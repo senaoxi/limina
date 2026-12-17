@@ -6,12 +6,13 @@
 
 默认的 `limina check` 已包含源码检查。省略 `source` 或写 `source: { knip: false }` 都会检查导入。想进一步找出没人用的工作区依赖和文件，再安装并启用 [Knip](#knip)。
 
-| 字段                                       | 用途                                     | 未配置时                                 |
-| ------------------------------------------ | ---------------------------------------- | ---------------------------------------- |
-| `source.importAuthority`                   | 为指定源码授予使用治理根依赖声明的权限   | 通常由使用方的包声明依赖                 |
-| `source.runtimeModules`                    | 配置豁免裸包依赖授权检查的运行时环境模块 | Node.js 内置模块与未解析的运行时协议模块 |
-| `source.forbidCrossPackageRelativeImports` | 限制普通相对导入跨包                     | 支持这个开关时为 `false`                 |
-| `source.knip`                              | 检查未使用工作区依赖和未使用源码模块     | 关闭；启用后须安装 `knip`                |
+| 字段                                       | 用途                                                      | 未配置时                                 |
+| ------------------------------------------ | --------------------------------------------------------- | ---------------------------------------- |
+| `source.importAuthority`                   | 为指定源码授予使用治理根依赖声明的权限                    | 通常由使用方的包声明依赖                 |
+| `source.rules`                             | 按源码 `tsconfig` 禁止导入包、`#imports` 或 Node 内置模块 | 不额外启用依赖禁止规则                   |
+| `source.runtimeModules`                    | 配置豁免裸包依赖授权检查的运行时环境模块                  | Node.js 内置模块与未解析的运行时协议模块 |
+| `source.forbidCrossPackageRelativeImports` | 限制普通相对导入跨包                                      | 支持这个开关时为 `false`                 |
+| `source.knip`                              | 检查未使用工作区依赖和未使用源码模块                      | 关闭；启用后须安装 `knip`                |
 
 这些字段不选择全局源码集合。文件范围由 [`regions.source`](./source-boundary.md) 决定。
 
@@ -99,6 +100,52 @@ interface SourceImportAuthorityWorkspaceRootGrant {
 
 用于源码归属方运行时的导入，优先在该归属方自己的清单中声明依赖。
 
+## `rules`
+
+- **类型：** `SourceRule[]`
+- **单条结构：** `{ from: string | string[]; deny: Array<{ dep: string; reason: string }> }`
+
+`source.rules` 在 `source:check` 中禁止命中的源码项目导入指定的包、`package.json#imports` 说明符或 Node.js 内置模块。没有额外规则时可写 `rules: []`。如需限制源码 `tsconfig` 之间的 TypeScript 项目引用关系，请使用 [`graph.rules`](./graph-rules.md)。
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    rules: [
+      {
+        from: 'apps/web/tsconfig.json',
+        deny: [
+          {
+            dep: 'node:*',
+            reason: '浏览器代码不能依赖 Node 内置模块。',
+          },
+          {
+            dep: '@acme/internal-node',
+            reason: '浏览器代码不能导入仅限服务端使用的包。',
+          },
+          {
+            dep: '#server/*',
+            reason: '浏览器代码不能导入服务端专用子路径别名。',
+          },
+        ],
+      },
+    ],
+  },
+});
+```
+
+`from` 与 [`graph.rules`](./graph-rules.md#rules) 共用同一套选择器语义，在**已激活的源码配置**全集上匹配（相对于 `config.rootDir` 的 POSIX 路径，不包含 solution 聚合 `tsconfig.json` 和 `.limina/` 生成文件）。
+
+- 必须显式写出 `tsconfig` 文件名或通配符（例如 `'apps/*/tsconfig.json'` 或 `'packages/**/tsconfig.*.json'`），不会对裸目录做隐式展开。
+- 不含通配符的字面量路径若指向 solution 配置、`.limina/`、目录或缺失/不可达配置，或 `deny` 条目不合法，会报告 `LIMINA_SOURCE_RULE_INVALID`。
+- 含通配符的 glob 若匹配到 0 个已激活源码配置，会输出警告而非错误。
+- 多条规则命中同一源码配置时，按**逻辑与（AND）**同时生效，且每一条违规规则都会报告。
+
+每条 `deny` 中的 `dep` 必须是包根名（同时匹配包根与其子路径，例如 `zod` 会匹配 `zod/v4`）、`package.json#imports` 模式（例如 `#server/*`）、Node 内置模块（例如 `fs` 或 `node:fs`，以当前 Node 运行时的 `module.isBuiltin()` 为准，仅带前缀的内置模块如 `node:test` 必须写 `node:` 前缀），或用于匹配所有 Node 内置模块的 `node:*`。Limina 会同时检查原始导入说明符和解析目标所属的包名，因此通过相对路径或子路径别名绕道引用被禁止的工作区包或 `node_modules` 包也会报告 `LIMINA_SOURCE_DEPENDENCY_DENIED`。
+
+`source.rules` 独立于 `source.runtimeModules` 执行：默认或自定义配置的 `runtimeModules` 豁免不会绕过 `source.rules` 的禁止规则。
+
 ## `runtimeModules`
 
 - **类型：** `string[]`
@@ -127,7 +174,7 @@ export default defineConfig({
 });
 ```
 
-也可以用 `['node:*']` 替换默认集合。这样 `node:fs` 会匹配，裸写的 `fs` 不再享受这条豁免，继续按其他适用规则判断。若要禁止浏览器代码使用 Node 内置模块，请用[图规则](./graph-rules.md)中的 `deny.deps`。
+也可以用 `['node:*']` 替换默认集合。这样 `node:fs` 会匹配，裸写的 `fs` 不再享受这条豁免，继续按其他适用规则判断。若要禁止浏览器代码使用 Node 内置模块，请使用 [`source.rules`](#rules)。
 
 ```js
 import { defineConfig } from 'limina';
@@ -143,7 +190,7 @@ export default defineConfig({
 
 自定义 `runtimeModules` 规则仅在模块未解析到物理文件，或解析到独立类型包提供的声明文件（例如 `node_modules/@types/vscode/index.d.ts`）时生效。它不会绕过治理区域边界、工作区包依赖，或 `node_modules` 中真实安装的运行时三方包（例如未在清单中声明却自带 `.d.ts` 的 `zod`）。
 
-打包器与框架虚拟模块（`virtual:*`、`\0*`、`astro:*`、`$app/*`、`$env/*`、`$service-worker`）、`URL` / `data` / `file` 说明符以及注释中的说明符，独立于 `source.runtimeModules` 保持豁免。`source.runtimeModules` 不影响 TypeScript 项目引用推导、[`graph.rules`](./graph-rules.md) 的依赖禁止规则（例如禁止前端项目引入 `node:*`）、[`package.entries[].boundary`](./package-checks.md)，也不替代类型检查器诊断。
+打包器与框架虚拟模块（`virtual:*`、`\0*`、`astro:*`、`$app/*`、`$env/*`、`$service-worker`）、`URL` / `data` / `file` 说明符以及注释中的说明符，独立于 `source.runtimeModules` 保持豁免。`source.runtimeModules` 不影响 TypeScript 项目引用推导、[`source.rules`](#rules) 的依赖禁止规则（例如禁止前端项目引入 `node:*`）、[`package.entries[].boundary`](./package-checks.md)，也不替代类型检查器诊断。
 
 ## `knip`
 

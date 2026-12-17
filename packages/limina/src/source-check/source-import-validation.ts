@@ -8,6 +8,8 @@ import type { SourceImportInput } from '../governance/source-imports';
 import type { SourceFinding } from './findings';
 import { addImportRecordProblems } from './import-record-validation';
 import { addResourceModuleProblems } from './resource-module-findings';
+import { addDeniedDependencyImportProblems } from './rule-findings';
+import type { NormalizedSourceRules } from './rule-types';
 import type {
   CompiledImportAuthorityAllowRule,
   CompiledRuntimeModuleRules,
@@ -22,11 +24,13 @@ interface SourceImportOptions {
   findings: SourceFinding[];
   rootPackage: WorkspacePackage | null;
   runtimeModuleRules: CompiledRuntimeModuleRules;
+  sourceRules: NormalizedSourceRules;
   workspaceLookup: WorkspaceLookupIndex;
 }
 
 export function addSourceImportProblem(options: {
   base: SourceImportOptions;
+  checkerName?: string;
   collected: SourceImportInput;
   project: ProjectInfo;
 }): void {
@@ -37,6 +41,17 @@ export function addSourceImportProblem(options: {
   if (owner === null) return;
 
   base.checks.add();
+  addDeniedDependencyImportProblems({
+    checkerName: options.checkerName,
+    config: base.config,
+    findings: base.findings,
+    importRecord,
+    owner,
+    project,
+    resolvedFilePath: collected.resolvedFilePath,
+    sourceRules: base.sourceRules,
+    workspaceLookup: base.workspaceLookup,
+  });
   const resources = collected.resources ?? [];
   for (const resource of resources) {
     addResourceModuleProblems({

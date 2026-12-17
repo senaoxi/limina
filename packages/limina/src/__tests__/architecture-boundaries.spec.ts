@@ -736,11 +736,15 @@ describe('production architecture boundaries', () => {
     const { neighbors } = await collectRuntimeImportGraph();
     const clientOnly = new Set([
       'cli/governance.ts',
+      'governance/source-config-rules.ts',
       'governance/verdict-cache.ts',
       'governance/verdict-store.ts',
       'graph-check/plan.ts',
       'graph-check/rules.ts',
+      'source-check/dependency-rules.ts',
       'source-check/plan.ts',
+      'source-check/rule-findings.ts',
+      'source-check/rule-normalization.ts',
       'proof/plan.ts',
       'typecheck/admission/execution-admission.ts',
       'typecheck/checker/build-runner.ts',

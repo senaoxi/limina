@@ -1,10 +1,10 @@
 import { isBuiltin } from 'node:module';
 import { describe, expect, it } from 'vitest';
+import { validatePublishedSpecifier } from '../package-check/published-boundary-specifier';
 import {
   createNormalizedDependency,
   isNodeBuiltinSpecifier,
-} from '../graph-check/dependency-rules';
-import { validatePublishedSpecifier } from '../package-check/published-boundary-specifier';
+} from '../source-check/dependency-rules';
 
 describe('Node builtin specifiers', () => {
   it('recognizes prefix-only builtins without inventing bare aliases', () => {
