@@ -34,8 +34,8 @@ it('checks both compiler scopes through the repository typecheck pipeline', asyn
       'packages:\n  - packages/*\n  - smoke\n',
     );
     await writeFile(
-      fixturePath('limina.config.mts'),
-      await readFile(path.join(rootDirectory, 'limina.config.mts'), 'utf8'),
+      fixturePath('limina.config.ts'),
+      await readFile(path.join(rootDirectory, 'limina.config.ts'), 'utf8'),
     );
     for (const name of [
       'limina',
@@ -105,7 +105,7 @@ it('checks both compiler scopes through the repository typecheck pipeline', asyn
         [
           path.join(rootDirectory, 'packages/limina/bin/limina.js'),
           '--config',
-          fixturePath('limina.config.mts'),
+          fixturePath('limina.config.ts'),
           'check',
           'typecheck',
         ],

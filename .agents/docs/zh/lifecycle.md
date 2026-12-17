@@ -125,7 +125,7 @@ Vue compiler request 回执属于单个语义 context/generation。面向 Progra
 
 ## 工作区 Daemon
 
-[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和[协议版本](../../../packages/limina/src/daemon/endpoint.ts)（`protocol = 9`）定位本机私有端点。[路由策略](../../../packages/limina/src/cli/daemon-policy.ts) 允许第一条符合条件的本地命令自动启动缺失的服务。CI 和 CODEX_CI 默认独立运行。加载器兼容时，显式设置 true 或 false 优先于环境默认值。[CLI 入口](../../../packages/limina/src/cli.ts) 应避免提前加载终端渲染器。CLI 前台进程直接拥有终端渲染：交互式 TTY 在本地加载[终端渲染器](../../../packages/limina/src/flow/terminal-renderer.ts)，管道和结构化调用输出纯文本或结构化结果，不再通过 IPC 传输 Flow 帧。用同一构建和等价磁盘缓存进行[命令配对计时](../../../packages/limina/bench/daemon.ts)，覆盖进程启动、IPC 和客户端退出。复用分析引擎仍需承担所选 Checker 的成本。
+[客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和[协议版本](../../../packages/limina/src/daemon/endpoint.ts)（`protocol = 10`）定位本机私有端点。[路由策略](../../../packages/limina/src/cli/daemon-policy.ts) 允许第一条符合条件的本地命令自动启动缺失的服务。CI 和 CODEX_CI 默认独立运行。加载器兼容时，显式设置 true 或 false 优先于环境默认值。[CLI 入口](../../../packages/limina/src/cli.ts) 应避免提前加载终端渲染器。CLI 前台进程直接拥有终端渲染：交互式 TTY 在本地加载[终端渲染器](../../../packages/limina/src/flow/terminal-renderer.ts)，管道和结构化调用输出纯文本或结构化结果，不再通过 IPC 传输 Flow 帧。用同一构建和等价磁盘缓存进行[命令配对计时](../../../packages/limina/bench/daemon.ts)，覆盖进程启动、IPC 和客户端退出。复用分析引擎仍需承担所选 Checker 的成本。
 
 [运行时身份](../../../packages/limina/src/daemon/endpoint.ts)包含物理根、运行时、入口、工具链、安装状态、锁文件及其余进程环境。握手、出队和空闲计算前均要核对兼容性。调用上下文单独计算摘要，终端类型或调用标识变化无需重启。工具搜索路径按顺序比较，忽略完全重复的条目。只有显式传入绝对配置路径的图导出，才允许在同一工作区内切换目录且解析一致时共用服务。调用方负责配置求值、相对输出路径和渲染。Daemon 不改写自己的进程环境。可执行框架配置或 Vue 插件需要不同的调用环境时，在加载前交回前台，并丢弃相应的空闲绑定。
 
@@ -133,7 +133,7 @@ Vue compiler request 回执属于单个语义 context/generation。面向 Progra
 
 [服务端](../../../packages/limina/src/daemon/server.ts) 先确认握手兼容，再让命令进入工作区队列。前台收到 `admitted` 才开始执行，许可持续到断开连接，覆盖重新规划、Checker 执行和发布。排队客户端断开时不占用执行次数。运行时不兼容时等已有请求结束。最后一个客户端离开后，停止计算并释放端点所有权。等服务端套接字全部关闭后再清理目录监听器，避免清理耗时阻塞停止或更换服务的响应。空闲十分钟后退出。[协议](../../../packages/limina/src/daemon/protocol.ts) 先发四字节长度，再发 V8 负载。分配内存前拒绝空帧和超过 128 MiB 的帧。完整负载直接解码，分片负载的每段只复制一次到目标位置。[协议测试](../../../packages/limina/src/__tests__/daemon-protocol.spec.ts)覆盖分片、截断和取消队列中间的请求。
 
-CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立的工作线程。[配置传输](../../../packages/limina/src/config/transfer.ts)要求纯数据、输入绑定及相同的有效版本。无法无损传输的配置在本地执行。[Preflight 接口](../../../packages/limina/src/preflight/daemon-bridge.ts)接收计算适配器，无须在运行时导入 Daemon。[服务](../../../packages/limina/src/daemon/compute-service.ts)准备虚拟计划、提供当前事实、校验输入并暂存已脱离请求的缓存记录。前台负责工作区写入、外部工具、问题记录和发布。纯计算准备阶段断线可在本地重算。前台产生副作用后禁止重放整次调用。
+CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立的工作线程。[配置传输](../../../packages/limina/src/config/transfer.ts)仅发送瘦身后的纯数据切片（`configPath`、`governanceRoot`、`rootDir`、`regions`、禁用时的 `cache: false`、`package` 以及 `source: { knip: boolean }`），连同预计算的 `ConfigModuleSnapshot`（不包含 `ConfigModuleEvidence`、原始文件字节，以及 `graph`、`proof`、`release`、`pipelines`、`concurrency`、`plugins` 等仅客户端字段）、有效配置版本（忽略 `concurrency` 并剥离 `plugins` 中的函数值），以及由 [prepareDaemonConfigTransfer](../../../packages/limina/src/preflight/config-observation.ts) 计算的单槽 `configHash`（排除纯 `mtimeMs`；快照不完整或缺少有效版本时使用 `unqualified:<uuid>`）。`plugins` 之外无法无损传输的配置仍在本地执行。收到 `admitted` 后，客户端立即发送 `bind-workspace`；若 `configHash` 与 Daemon 当前绑定的单槽不一致，[服务](../../../packages/limina/src/daemon/compute-service.ts)取消预热、释放全部活跃快照句柄，清空治理任务备忘、缓存的治理数据、监听器、反向 `extends` 索引和常驻缓存，再绑定新切片。Daemon 不监听 `limina.config.*`、其 import 闭包或 `cache.dependencies`，由客户端在每次调用时重新计算 `configHash`。[Preflight 接口](../../../packages/limina/src/preflight/daemon-bridge.ts)接收计算适配器，无须在运行时导入 Daemon，并提供 `runGovernanceTaskThroughDaemon` 对接统一的 Bundler 式任务跳过协议（`request-governance-task` 返回 `governance-task-skip` 或带可选 `reuseClientData` 的 `governance-task-execute`，随后通过 `report-governance-task` 回报结果，并结合 `dataVersion`、`changeVersion` 与轻量 `lstat`/`stat` 戳防止并发编辑 ABA 污染）。服务负责准备虚拟计划、提供当前事实、产出 `user-tsconfig-graph` / `derived-reference-graph` / `region-file-owners` 数据、校验输入并暂存已脱离请求的缓存记录。前台负责工作区写入、全部治理规则执行（含 B-2 用户侧 tsconfig 校验与 B-1 推导图规则）、外部工具、问题记录和发布。纯计算准备或治理任务 RPC 在副作用开始前断线可在本地重算。前台产生副作用后禁止重放整次调用。
 
 大型[准备响应](../../../packages/limina/src/daemon/snapshot-wire.ts)只在本帧内为重复的输入路径编制索引。[源码路径采集器](../../../packages/limina/src/core/analysis-cache/execution-inputs.ts)在每次响应内只提取一次工作区拓扑，仍要求每个配置已有观测，再分别加入其锁定上下文和等价输出的输入路径。发送方核对路径和内容均相同后，生成文件才可引用同帧产物。索引表绑定请求、快照、代次、用途和版本。在还原命名空间路径前拒绝无效引用。生产者和消费者的响应均可独立解码，丢失前一条响应不影响后一条解码。
 
@@ -143,11 +143,11 @@ CLI 在每次调用中求值一次配置，MCP 为每次治理调用创建独立
 
 [服务端](../../../packages/limina/src/daemon/server.ts)按需报告 RSS、堆内存和外部内存。请求结束后，临时分配和分配器保留的内存仍可能占用 RSS，单看 RSS 无法判断哪些分析数据已经失效。RSS 不触发淘汰、限流、退出或延迟重启。状态查询不会延长空闲期限。[进程退出记录](../../../packages/limina/src/daemon/exit.ts)只用于诊断，无法解释进程被强制终止的原因。
 
-可选的解析监听达到目录预算后，[会话](../../../packages/limina/src/daemon/session.ts)仍会监听受管源码、项目配置和工作区清单。已监听的源码目录下出现新建空目录或移入的目录树时，在可选额度内监听其真实子目录，跳过受管目录和依赖目录，回收已消失目录的监听。发现目录时不跟随链接。即使缓存条目已被淘汰，已知源码的变更也会推进代次。监听失败或漏报时仍需校验输入。[分析缓存](../../../packages/limina/src/utils/resident-analysis.ts)不设固定的字节预算，大型工作区也可以保留当前全部合格的事实。读取者仍须核对当前输入，比较已失效的内容寻址历史时也不例外。旧请求不能回填失效代次。
+可选的解析监听达到目录预算后，[会话](../../../packages/limina/src/daemon/session.ts)仍会监听受管源码、项目配置、本地 `extends` 闭包和工作区清单。对于 source 与 solution 配置的 `extends` 目标，`observeExtendedConfigs` 通过 `realpathSync.native` 解析后跳过位于 `node_modules` 内的外部第三方包（与 `tsc -b` 一致），对本地基配置和 `node_modules` 外的软链工作区包建立 `baseConfig -> dependentConfigs` 反向失效索引并监听，对缺失/未解析的 `extends` 目标监听最近存在的祖先目录。已监听的源码目录下出现新建空目录或移入的目录树时，在可选额度内监听其真实子目录，跳过受管目录和依赖目录，回收已消失目录的监听。发现目录时不跟随链接。即使缓存条目已被淘汰，已知源码的变更也会推进代次。监听失败或漏报时仍需校验输入。[分析缓存](../../../packages/limina/src/utils/resident-analysis.ts)不设固定的字节预算，大型工作区也可以保留当前全部合格的事实。读取者仍须核对当前输入，比较已失效的内容寻址历史时也不例外。旧请求不能回填失效代次。
 
 [变更日志](../../../packages/limina/src/daemon/change-journal.ts)为每条路径保留最近一次观测，最多保留 4,096 条路径。每个候选从自己的版本开始读取变更。未知事件或历史淘汰可能造成缺口，此时不能靠这段历史缩小工作范围。请求完成时保留其间发生的新变更。
 
-[空闲预计算](../../../packages/limina/src/daemon/prewarm.ts)默认等待 150 毫秒（`LIMINA_DAEMON_PREWARM_DEBOUNCE_MS`）。设置 `LIMINA_DAEMON_PREWARM=false` 可将计算推迟到下一次请求。只有前台准备成功、配置有有效版本、启用缓存且未强制分析时，才能沿用这次配置和订阅。后台重新核对运行时和配置输入，不执行用户配置代码。拿到完整图后，只为已订阅的 Graph、Source 和 Proof 准备输入。Checker、Knip、问题记录和发布均留在前台。
+[空闲预计算](../../../packages/limina/src/daemon/prewarm.ts)默认等待 150 毫秒（`LIMINA_DAEMON_PREWARM_DEBOUNCE_MS`）。设置 `LIMINA_DAEMON_PREWARM=false` 可将计算推迟到下一次请求。只有前台准备成功、配置有有效版本、启用缓存且未强制分析时，才能沿用这次配置和订阅。后台重新核对运行时身份，不监听或执行用户配置代码；配置变更在客户端携带新 `configHash` 调用 `bind-workspace` 时重置预热。拿到完整图后，只为已订阅的 Graph、Source 和 Proof 准备输入。Checker、Knip、问题记录和发布均留在前台。
 
 新的变更或前台请求会中断预计算。取消时同样要释放 Preflight。只有代次与开始时相同，才计为完成。配置绑定失效后，等待下一次前台求值。后台计算失败后等到下次编辑再尝试。[预计算测试](../../../packages/limina/src/__tests__/daemon-prewarm.spec.ts)覆盖调度和代次保护。
 
@@ -441,7 +441,7 @@ Holder 发布的 rename 返回 `EEXIST` 或 `ENOTEMPTY` 时已经证明发生争
 
 ## 受管 Checker 的执行准入
 
-物化与执行各自拥有独立准入。诊断候选可以物化，同时适用的 `deny.refs` 阻止受管 Checker target 执行。[Execution Admission](../../../packages/limina/src/typecheck/admission/execution-admission.ts) 由受管 build 和独立的框架 typecheck pool 共用，在物化 revision lease 与当前输入证明下检查 mutation、launch、output-copy 边界。它不调用完整 `graph:check`，不改变 Core 完成状态，不删除关系，也不保证 Checker 最终成功。
+物化与执行各自拥有独立准入。诊断候选可以物化，在不含 `graph:check` 的独立或纯检查器流水线中，适用的引用规则（`enforceReferencePolicy`，默认启用）会阻止受管 Checker target 执行。当流水线段包含 `graph:check`（如默认 `limina check`）时，[流水线规划](../../../packages/limina/src/pipeline/plan.ts)设置 `enforceReferencePolicy: false`，使 `graph.rules` 违规仅令 `graph:check` 失败而不阻塞 `source:check`、`proof:check`、`checker:build` 或 `checker:typecheck`。[Execution Admission](../../../packages/limina/src/typecheck/admission/execution-admission.ts) 由受管 build 和独立的框架 typecheck pool 共用，在物化 revision lease 与当前输入证明下检查 mutation、launch、output-copy 边界。它不调用完整 `graph:check`，不改变 Core 完成状态，不删除关系，也不保证 Checker 最终成功。
 
 [Core 归属分析](../../../packages/limina/src/core/facts/ownership.ts) 让选定结果保留原始输入观察。[完整图准备](../../../packages/limina/src/core/build-graph/prepare.ts) 将这些观察交给执行准入，以原始图输入为基线重放源码发现。[Svelte 类型检查回归](../../../packages/limina/src/__tests__/typecheck.spec.ts) 覆盖交接成功、拒绝旧代际计划，以及启动前有源码加入当前代际配置的 include 集合时的拒绝。
 
@@ -453,7 +453,7 @@ Holder 发布的 rename 返回 `EEXIST` 或 `ENOTEMPTY` 时已经证明发生争
 
 Native 事实变更可能使治理失效，同时 Checker 仍判定项目为最新。可用 `tsc -b` 或 `tsgo -b` 构建一个 composite 叶项目，引入类型错误，将源文件的修改时间恢复为原值，再给同一命令加上 `--verbose`。如果最新输入早于增量构建记录，Checker 可能跳过该项目。可使用同一 Checker 的 `-b --force` 对照，也可更新改动文件的修改时间后重试。Limina 的分析缓存与 Checker 的构建调度各自判断输入是否仍然有效。
 
-[引用闭包](../../../packages/limina/src/typecheck/admission/reference-closure.ts) 从本次命令的实际配置开始。生成声明／输出配置的 alias 保留源配置与 Checker 身份。实际引用（包括传递 `implicitRefs`）决定可达性，依赖调度边不能替代它。solution 与 wrapper 只提供可达性，不满足声明义务，也不引入容器标签政策。Astro 源码命令继续使用自身 source config 和能力 context。Svelte 命令保留原始源码身份，消费已准入的检查配置及其完整 Project References。仅有 schedule 不选择额外进程。[纯引用治理](../../../packages/limina/src/graph-check/reference-governance.ts) 复用既有规则规范化、标签匹配、alias 与 finding，只裁定该执行范围内适用的 `deny.refs`。规则规范化认识所有合法 Checker 映射，匹配仍针对当前边；无关的合法跨 Checker 规则目标不是 unavailable 映射。
+[引用闭包](../../../packages/limina/src/typecheck/admission/reference-closure.ts) 从本次命令的实际配置开始。生成声明／输出配置的 alias 保留源配置与 Checker 身份。实际引用（包括传递 `implicitRefs`）决定可达性，依赖调度边不能替代它。solution 与 wrapper 只提供可达性，不满足声明义务，也不引入容器标签政策。Astro 源码命令继续使用自身 source config 和能力 context。Svelte 命令保留原始源码身份，消费已准入的检查配置及其完整 Project References。仅有 schedule 不选择额外进程。[纯引用治理](../../../packages/limina/src/graph-check/reference-governance.ts) 复用既有集中式 Glob 规则规范化、alias 与 finding，只裁定该执行范围内适用的引用规则。规则规范化认识所有合法 Checker 映射，匹配仍针对当前边；无关的合法跨 Checker 规则目标不是 unavailable 映射。
 
 拒绝以实际进程 target 为单位。单个命令覆盖多个项目时整体拒绝，独立 target 继续。仅有调度顺序不传播进程失败。[调度器](../../../packages/limina/src/typecheck/build/dependency-plan.ts) 单独接收明确的执行前提，只传播这些前提的失败 target 身份，包括经过 blocked target 的传递。进程集合只包含已选命令。受管入口消费自身 Project Reference 闭包，并承接其覆盖项目的输出复制责任。[前提证明](../../../packages/limina/src/typecheck/admission/execution-prerequisites.ts) 只有在当前缺失输入唯一映射到已选 producer 的已认证输出或复制计划、且 consumer 不能自行提供时，才能建立硬执行依赖。交付完成包括必要复制；schedule 或普通引用不足以构成该证明。已有可消费声明不会仅因选中了 provider 就新增源码同步要求。这不是缺失外部生成器的规划器。[Target outcome](../../../packages/limina/src/typecheck/target-types.ts) 区分 `admission-rejected`、`blocked` 与真实进程结果。准入失败没有伪造退出码；命令失败使用 `execution-admission`，存在真实进程失败时保留 process 分类。输出复制拒绝保留 Checker 的成功结果。Checker 自有的准入 issue code 保留治理详情，不冒称执行了 `graph:check`。deferred 报告即使隐藏进程输出，也保留准入 decision、stage、target 身份与输入诊断。
 

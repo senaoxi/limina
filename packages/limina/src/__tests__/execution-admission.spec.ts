@@ -580,7 +580,6 @@ it.each(['b', 'c'])(
       files[`${name}/tsconfig.json`] = JSON.stringify({
         compilerOptions: { module: 'NodeNext', types: [], noEmit: true },
         files: ['index.ts'],
-        ...(name === 'a' && { liminaOptions: { graphRules: ['consumer'] } }),
       });
       files[`${name}/index.ts`] =
         name === 'a'
@@ -597,15 +596,16 @@ it.each(['b', 'c'])(
         },
       },
       graph: {
-        rules: {
-          consumer: {
+        rules: [
+          {
+            from: 'a/tsconfig.json',
             deny: {
               refs: [
                 { path: `${denied}/tsconfig.json`, reason: 'targeted policy' },
               ],
             },
           },
-        },
+        ],
       },
     });
     const { target, admission } = await prepareBuildTarget(fixture, preflight, {
@@ -636,20 +636,17 @@ async function createAdmissionScopeFixture(
       JSON.stringify({
         compilerOptions: options,
         files: [`${name}.ts`],
-        ...(name === 'a' && {
-          liminaOptions: {
-            graphRules: isLabeled ? ['consumer'] : [],
-            ...(isImplicit && {
+        ...(name === 'a' &&
+          isImplicit && {
+            liminaOptions: {
               implicitRefs: [
                 { path: './tsconfig.b.json', reason: 'dynamic use' },
               ],
-            }),
-          },
-        }),
+            },
+          }),
         ...(name === 'b' &&
           isTransitive && {
             liminaOptions: {
-              graphRules: ['provider'],
               implicitRefs: [
                 { path: './tsconfig.c.json', reason: 'transitive dynamic use' },
               ],
@@ -685,18 +682,32 @@ async function createAdmissionScopeFixture(
     configPath: fixture.path('limina.config.mjs'),
     regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     graph: {
-      rules: {
-        provider: {
-          deny: {
-            refs: [{ path: 'tsconfig.c.json', reason: 'transitive denial' }],
-          },
-        },
-        consumer: {
-          deny: {
-            refs: [{ path: 'tsconfig.b.json', reason: 'private provider' }],
-          },
-        },
-      },
+      rules: [
+        ...(isTransitive
+          ? [
+              {
+                from: 'tsconfig.b.json',
+                deny: {
+                  refs: [
+                    { path: 'tsconfig.c.json', reason: 'transitive denial' },
+                  ],
+                },
+              },
+            ]
+          : []),
+        ...(isLabeled
+          ? [
+              {
+                from: 'tsconfig.a.json',
+                deny: {
+                  refs: [
+                    { path: 'tsconfig.b.json', reason: 'private provider' },
+                  ],
+                },
+              },
+            ]
+          : []),
+      ],
     },
   });
   const preflight = createPreflight(config);
@@ -937,17 +948,16 @@ describe('managed execution admission', () => {
     },
   );
 
-  it.each(['labels', 'implicitRefs', 'extends'])(
+  it.each(['implicitRefs', 'extends'])(
     'invalidates changed %s without rejecting an independent target',
     async (field) => {
       const input = await createAdmissionScopeFixture(false, false);
       const file = input.fixture.path('tsconfig.a.json');
       const config = JSON.parse(await readFile(file, 'utf8'));
-      if (field === 'labels') config.liminaOptions.graphRules = ['consumer'];
-      else if (field === 'implicitRefs')
-        config.liminaOptions.implicitRefs = [
-          { path: './tsconfig.c.json', reason: 'new relation' },
-        ];
+      if (field === 'implicitRefs')
+        config.liminaOptions = {
+          implicitRefs: [{ path: './tsconfig.c.json', reason: 'new relation' }],
+        };
       else config.extends = './tsconfig.c.json';
       await writeFile(file, JSON.stringify(config));
       const result = await executeAdmissionScope(input);
@@ -978,7 +988,10 @@ describe('managed execution admission', () => {
 
   it('rejects changed invocation rules instead of rebasing the configuration', async () => {
     const input = await createAdmissionScopeFixture(false, false);
-    input.config.graph!.rules!.consumer!.deny!.refs = [];
+    input.config.graph!.rules.push({
+      from: 'tsconfig.a.json',
+      deny: { refs: [] },
+    });
     const result = await executeAdmissionScope(input);
     expect(input.started).toEqual([]);
     expect(result.failureKind).toBe('execution-admission');

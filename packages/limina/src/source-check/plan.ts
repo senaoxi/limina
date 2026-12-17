@@ -228,7 +228,6 @@ function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
         configPath,
         fileNames,
         ownedFileNames: project.ownedFileNames,
-        labelDiagnostic: project.labelDiagnostic,
         resolverConfigPath,
         sourceConfig: config.source,
         workspaceDigest,

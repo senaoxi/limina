@@ -1,10 +1,16 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { CoreAnalysisPhase, CoreAnalysisPhaseObserver } from '#core';
+import {
+  collectUserTsconfigGraph,
+  type UserTsconfigGraph,
+} from '#core/tsconfig/actions';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import {
   createTaskFailureIssue,
   type ExecutionPhaseItemSnapshot,
 } from '../check-reporting/snapshot';
+import { resolveOwnershipEntries } from '../core/build-graph/checker-ownership-entries';
+import { getCycleDiagnosticGraph } from '../core/build-graph/problems';
 import { measureGraphMaterialization } from '../execution/graph-materialization-progress';
 import {
   measureTaskProgress,
@@ -18,6 +24,11 @@ import type {
   TaskId,
 } from '../execution/tasks';
 import { taskId } from '../execution/tasks';
+import {
+  type UserTsconfigValidationResult,
+  validateUserTsconfigGraph,
+} from '../graph-check/user-tsconfig-graph';
+import { runGovernanceTaskThroughDaemon } from '../preflight/daemon-bridge';
 import { runBuiltinTask } from './builtin-runner';
 import { runCommandStep } from './command-runner';
 import { getBuiltinTaskResources } from './resources';
@@ -68,7 +79,8 @@ export function createBuiltinExecutionTask(options: {
         : undefined;
       const pinnedProviders = context.preflight.providers;
       const pinnedGraph = shouldPinProviders
-        ? context.preflight.getMaterializedGraph()
+        ? (context.preflight.getMaterializedGraph() ??
+          context.preflight.getCycleDiagnosticGraph())
         : undefined;
       try {
         return toExecutionTaskRunResult(
@@ -261,6 +273,13 @@ export function createMaterializationTask(options: {
       const recordPhase = (phase: ExecutionPhaseItemSnapshot) => {
         phases.push(phase);
       };
+      if (preflight.getCycleDiagnosticGraph() !== undefined) {
+        return {
+          issues: [],
+          stats: createPhaseOnlyTaskStats(phases),
+          status: 'failed',
+        };
+      }
       if (preflight.hasProducerReceipt()) {
         await measureTaskProgress(
           progress,
@@ -284,18 +303,35 @@ export function createMaterializationTask(options: {
       }
       const hasSvelte = await preflight.hasSvelteCheckProjects();
       const purpose = hasSvelte ? 'producer-build' : 'complete';
-      await measureGraphMaterialization({
-        materialize: (onAccess) =>
-          purpose === 'complete'
-            ? preflight.ensureGeneratedArtifactsMaterialized(onAccess)
-            : preflight.ensureExecutionArtifactsMaterialized(
-                'producer-build',
-                onAccess,
-              ),
-        onPhase: recordPhase,
-        progress,
-        purpose,
-      });
+      try {
+        await measureGraphMaterialization({
+          materialize: (onAccess) =>
+            purpose === 'complete'
+              ? preflight.ensureGeneratedArtifactsMaterialized(onAccess)
+              : preflight.ensureExecutionArtifactsMaterialized(
+                  'producer-build',
+                  onAccess,
+                ),
+          onPhase: recordPhase,
+          progress,
+          purpose,
+        });
+      } catch (error) {
+        const diagnosticGraph = getCycleDiagnosticGraph(error);
+        if (
+          diagnosticGraph !== undefined &&
+          error instanceof LiminaStructuredError &&
+          diagnosticGraph.purpose === 'complete'
+        ) {
+          preflight.recordCycleDiagnosticGraph(diagnosticGraph, error.issues);
+          return {
+            issues: [],
+            stats: createPhaseOnlyTaskStats(phases),
+            status: 'failed',
+          };
+        }
+        throw error;
+      }
       return {
         issues: [],
         stats: createPhaseOnlyTaskStats(phases),
@@ -354,7 +390,70 @@ export function createWorkspaceValidationTask(options: {
     },
     run: async ({ preflight }) => {
       try {
-        await preflight.ensureWorkspaceValidated();
+        const daemonOutcome = preflight.isUsingCustomProviders
+          ? undefined
+          : await runGovernanceTaskThroughDaemon<
+              UserTsconfigGraph,
+              UserTsconfigValidationResult
+            >({
+              cache: !preflight.isForcedAnalysis,
+              configPath: options.config.configPath,
+              dataKind: 'user-tsconfig-graph',
+              run: (userGraph) => {
+                const validation = validateUserTsconfigGraph(
+                  options.config,
+                  userGraph,
+                );
+                return {
+                  status: validation.passed ? 'ok' : 'error',
+                  summary: {
+                    checks: validation.nodeCount,
+                    projects: validation.sourceCount,
+                  },
+                  value: validation,
+                };
+              },
+              taskId: 'builtin:b2-user-graph',
+            });
+        if (daemonOutcome?.kind === 'executed' && !daemonOutcome.value.passed) {
+          return { issues: daemonOutcome.value.issues, status: 'failed' };
+        }
+        const workspaceContext = await preflight.ensureWorkspaceValidated();
+        if (daemonOutcome !== undefined) {
+          return { issues: [], status: 'passed' };
+        }
+        const sourceConfigPaths = workspaceContext?.sourceConfigPaths ?? [];
+        if (sourceConfigPaths.length > 0) {
+          const pathIndex = await preflight.ensureWorkspacePathIndex();
+          let entryConfigPaths: readonly string[] | undefined;
+          try {
+            const entries = await resolveOwnershipEntries({
+              config: options.config,
+              packageRootForPath: (configPath) =>
+                pathIndex.findPackageForPath(configPath)?.directory,
+              sourceConfigPaths,
+            });
+            entryConfigPaths = entries.activeEntryPaths;
+          } catch {
+            // Defer invalid checker.include target selection errors to their owning task.
+            entryConfigPaths = undefined;
+          }
+          if (entryConfigPaths !== undefined && entryConfigPaths.length > 0) {
+            const userGraph = collectUserTsconfigGraph({
+              config: options.config,
+              entryConfigPaths,
+              isInActivatedRegion: (configPath) =>
+                pathIndex.isSourceConfigPath(configPath),
+            });
+            const validation = validateUserTsconfigGraph(
+              options.config,
+              userGraph,
+            );
+            if (!validation.passed) {
+              return { issues: validation.issues, status: 'failed' };
+            }
+          }
+        }
         return { issues: [], status: 'passed' };
       } catch (error) {
         return {

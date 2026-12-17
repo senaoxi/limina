@@ -20,6 +20,10 @@ import type {
   SerializedPreparedGraph,
 } from '../daemon/compute-snapshot';
 import type { FactBinding, FactManifest } from '../daemon/fact-manifest';
+import type {
+  GovernanceDataKind,
+  GovernanceTaskSummary,
+} from '../daemon/protocol';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { ArtifactPlan } from '../domain/artifacts/plan';
 import type {
@@ -52,15 +56,23 @@ export class DaemonComputeDisconnectedError extends Error {
 }
 
 export interface DaemonSessionContext {
+  readonly cachedGovernanceData?: Map<
+    GovernanceDataKind,
+    { readonly dataVersion: string; readonly payload: unknown }
+  >;
   readonly capabilitiesForPrepare: (
     command: GovernanceCommand,
   ) => readonly GovernanceCapabilityId[];
   readonly client: DaemonComputeClient;
   readonly command: GovernanceCommand;
   readonly config: ResolvedLiminaConfig;
+  readonly configHash?: string;
   readonly configPayload: Uint8Array;
   readonly connectUs: number;
   readonly force: boolean;
+  readonly getSerializedCycleDiagnosticGraph?: (
+    error: unknown,
+  ) => SerializedPreparedGraph | undefined;
   readonly profile: boolean;
   readonly rehydratePreparedGraph: (options: {
     namespace: LiminaArtifactNamespace;
@@ -102,6 +114,110 @@ export function withDaemonSession<T>(
   operation: () => T,
 ): T {
   return activeSessions.run(session, operation);
+}
+
+export interface GovernanceTaskRunResult<TResult> {
+  readonly status: 'error' | 'ok';
+  readonly summary?: GovernanceTaskSummary;
+  readonly value: TResult;
+}
+
+export type DaemonGovernanceTaskOutcome<TResult> =
+  | {
+      readonly dataVersion: string;
+      readonly kind: 'skip';
+      readonly summary?: GovernanceTaskSummary;
+    }
+  | {
+      readonly dataVersion: string;
+      readonly kind: 'executed';
+      readonly reported: boolean;
+      readonly status: 'error' | 'ok';
+      readonly value: TResult;
+    };
+
+export async function runGovernanceTaskThroughDaemon<
+  TPayload,
+  TResult,
+>(options: {
+  readonly cache: boolean;
+  readonly configPath?: string;
+  readonly dataKind: GovernanceDataKind;
+  readonly run: (
+    payload: TPayload,
+    dataVersion: string,
+  ) =>
+    | GovernanceTaskRunResult<TResult>
+    | Promise<GovernanceTaskRunResult<TResult>>;
+  readonly taskId: string;
+}): Promise<DaemonGovernanceTaskOutcome<TResult> | undefined> {
+  const session = currentDaemonSession();
+  if (
+    session === undefined ||
+    session.client.isClosed ||
+    (options.configPath !== undefined &&
+      session.config.configPath !== options.configPath)
+  ) {
+    return undefined;
+  }
+  const cacheMap = session.cachedGovernanceData;
+  const cached = cacheMap?.get(options.dataKind);
+  const isUseCache = options.cache && !session.force;
+  let reply;
+  try {
+    reply = await session.client.requestGovernanceTask({
+      cache: isUseCache,
+      ...(cached !== undefined && { clientHasVersion: cached.dataVersion }),
+      dataKind: options.dataKind,
+      taskId: options.taskId,
+    });
+  } catch (error) {
+    if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+    error.reportFallback();
+    return undefined;
+  }
+  if (reply.kind === 'skip') {
+    return {
+      dataVersion: reply.dataVersion,
+      kind: 'skip',
+      ...(reply.summary !== undefined && { summary: reply.summary }),
+    };
+  }
+  let payload: TPayload;
+  if (
+    cached !== undefined &&
+    reply.reuseClientData &&
+    cached.dataVersion === reply.dataVersion
+  ) {
+    payload = cached.payload as TPayload;
+  } else {
+    payload = reply.payload as TPayload;
+    cacheMap?.set(options.dataKind, {
+      dataVersion: reply.dataVersion,
+      payload: reply.payload,
+    });
+  }
+  const result = await options.run(payload, reply.dataVersion);
+  let isReported = false;
+  try {
+    isReported = await session.client.reportGovernanceTask({
+      dataKind: options.dataKind,
+      dataVersion: reply.dataVersion,
+      status: result.status,
+      ...(result.summary !== undefined && { summary: result.summary }),
+      taskId: options.taskId,
+    });
+  } catch (error) {
+    if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+    error.reportFallback();
+  }
+  return {
+    dataVersion: reply.dataVersion,
+    kind: 'executed',
+    reported: isReported,
+    status: result.status,
+    value: result.value,
+  };
 }
 
 export function bindHydratedGraph(

@@ -1,3 +1,4 @@
+import type { RegionsConfig } from '#config/runner';
 import type { Socket } from 'node:net';
 import { deserialize, serialize } from 'node:v8';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
@@ -7,6 +8,7 @@ import type {
   PrepareConsumerRequest,
   PrepareConsumerResponse,
   PrepareResponse,
+  SerializedPreparedGraph,
   ValidateInputsRequest,
   ValidateInputsResponse,
   VerifyExecutionRequest,
@@ -27,6 +29,77 @@ export interface PrepareRequest {
   readonly profile: boolean;
   readonly purpose: 'auto' | 'complete' | 'producer-build';
   readonly subscriptionCapabilities: readonly GovernanceCapabilityId[];
+}
+
+export type GovernanceDataKind =
+  | 'user-tsconfig-graph'
+  | 'derived-reference-graph'
+  | 'region-file-owners';
+
+export interface GovernanceTaskSummary {
+  readonly checks?: number;
+  readonly detail?: string;
+  readonly projects?: number;
+}
+
+export interface DerivedReferenceGraphEdge {
+  readonly from: string;
+  readonly kind: 'declaration-provider' | 'framework-declaration' | 'implicit';
+  readonly to: string;
+}
+
+export interface DerivedReferenceGraphData {
+  readonly dataVersion: string;
+  readonly edges: readonly DerivedReferenceGraphEdge[];
+  readonly nodeCheckers: Readonly<Record<string, string>>;
+  readonly nodes: readonly string[];
+  readonly rootDir: string;
+}
+
+export interface RegionFileOwnersData {
+  readonly dataVersion: string;
+  readonly ownersByFile: Readonly<Record<string, readonly string[]>>;
+  readonly rootDir: string;
+}
+
+export interface BindWorkspaceRequest {
+  readonly config: Uint8Array;
+  readonly configHash: string;
+  readonly regions?: RegionsConfig;
+  readonly rootDir: string;
+}
+
+export interface BindWorkspaceResponse {
+  readonly configHash: string;
+  readonly reset: boolean;
+}
+
+export interface RequestGovernanceTask {
+  readonly cache: boolean;
+  readonly clientHasVersion?: string;
+  readonly dataKind: GovernanceDataKind;
+  readonly taskId: string;
+}
+
+export type RequestGovernanceTaskResponse =
+  | {
+      readonly dataVersion: string;
+      readonly kind: 'skip';
+      readonly summary?: GovernanceTaskSummary;
+    }
+  | {
+      readonly dataVersion: string;
+      readonly kind: 'execute';
+      readonly payload?: unknown;
+      readonly reuseClientData?: boolean;
+    };
+
+export interface ReportGovernanceTask {
+  readonly dataKind: GovernanceDataKind;
+  readonly dataVersion: string;
+  readonly status: 'error' | 'ok';
+  readonly summary?: GovernanceTaskSummary;
+  readonly taskId: string;
 }
 
 export type Control = 'status' | 'stop' | 'compute';
@@ -53,6 +126,32 @@ export type Message =
   | { kind: 'acquire'; id: string }
   | { kind: 'foreground-required'; id: string }
   | { kind: 'admitted'; id: string }
+  | { kind: 'bind-workspace'; id: string; request: BindWorkspaceRequest }
+  | { kind: 'workspace-bound'; id: string; response: BindWorkspaceResponse }
+  | {
+      kind: 'request-governance-task';
+      id: string;
+      request: RequestGovernanceTask;
+    }
+  | {
+      kind: 'governance-task-skip';
+      id: string;
+      dataVersion: string;
+      summary?: GovernanceTaskSummary;
+    }
+  | {
+      kind: 'governance-task-execute';
+      id: string;
+      dataVersion: string;
+      reuseClientData?: boolean;
+      payload?: unknown;
+    }
+  | {
+      kind: 'report-governance-task';
+      id: string;
+      request: ReportGovernanceTask;
+    }
+  | { kind: 'governance-task-reported'; id: string; accepted: boolean }
   | { kind: 'prepare'; id: string; request: PrepareRequest }
   | { kind: 'prepared'; id: string; response: PrepareResponse }
   | { kind: 'prepare-consumer'; id: string; request: PrepareConsumerRequest }
@@ -102,6 +201,7 @@ export type Message =
       kind: 'failed';
       id?: string;
       message: string;
+      cycleDiagnosticGraph?: SerializedPreparedGraph;
       driftPath?: string;
       structuredIssues?: readonly unknown[];
     }

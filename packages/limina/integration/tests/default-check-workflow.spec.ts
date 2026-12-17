@@ -81,7 +81,7 @@ const defaultTasks = [
   'checker:typecheck',
 ];
 const full = {
-  graph: { rules: {} },
+  graph: { rules: [] },
   source: { knip: false },
   proof: { allowlist: [] },
 };
@@ -351,7 +351,7 @@ it.each([
 );
 
 it.each([
-  ['graph/config-invalid-rule', 'graph.rules.runtime.experimental'],
+  ['graph/config-invalid-rule', 'graph.rules[0].experimental'],
   [
     'source/knip-config-workspaces-invalid',
     'source.knip.workspaces["@fixture/source-knip-config"]',

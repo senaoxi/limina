@@ -27,6 +27,7 @@ export type {
   GraphRuleDependencyDenyEntry as GraphRuleDepDenyEntry,
   GraphRuleReferenceAllowEntry as GraphRuleRefAllowEntry,
   GraphRuleReferenceDenyEntry as GraphRuleRefDenyEntry,
+  GraphRuleReferenceEntry,
   LiminaCommand,
   LiminaConfig,
   LiminaConfigEnvironment as LiminaConfigEnv,

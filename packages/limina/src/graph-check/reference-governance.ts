@@ -1,15 +1,16 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { createDeniedProjectReferenceFinding } from './access-denied';
 import type { GraphFinding } from './findings';
-import { getDeniedReferenceRule } from './reference-rules';
+import { getDeniedReferenceRules } from './reference-rules';
 import { normalizeGraphRules } from './rule-normalization';
 
 export interface GovernedReference {
   checkerName: string;
   from: string;
+  fromSourceConfigPath: string;
   to: string;
-  labels: string[];
 }
+
 export interface ReferenceGovernanceVerdict {
   state: 'clear' | 'denied' | 'unavailable';
   findings: GraphFinding[];
@@ -19,76 +20,58 @@ export interface ReferenceGovernanceVerdict {
 Policy owner shared with graph:check. The caller supplies its actual reference scope.
 */
 export function adjudicateReferences(options: {
+  aliases: ReadonlyMap<string, string | readonly string[]>;
   config: ResolvedLiminaConfig;
   references: readonly GovernedReference[];
-  aliases: ReadonlyMap<string, string | readonly string[]>;
+  solutionConfigPaths?: ReadonlySet<string>;
+  sourceConfigPaths?: Iterable<string>;
 }): ReferenceGovernanceVerdict {
   const findings: GraphFinding[] = [];
-  const labels = new Set(
-    options.references.flatMap((reference) => reference.labels),
+  if (
+    options.references.length === 0 ||
+    options.config.graph === undefined ||
+    (Array.isArray(options.config.graph.rules) &&
+      options.config.graph.rules.length === 0)
+  ) {
+    return { state: 'clear', findings };
+  }
+  const selectedSourceConfigPaths = new Set(
+    options.references.map((reference) => reference.fromSourceConfigPath),
   );
-  if (labels.size === 0) return { state: 'clear', findings };
   const rules = normalizeGraphRules({
     config: options.config,
-    selectedLabels: labels,
-    denyReferencesOnly: true,
+    findings,
     include: { deps: false, refs: true },
     packages: [],
-    findings,
     projectPathAliases: options.aliases,
     projectPaths: options.aliases.values().toArray().flat(),
+    selectedSourceConfigPaths,
+    solutionConfigPaths: options.solutionConfigPaths,
+    sourceConfigPaths: options.sourceConfigPaths,
+    warnOnUnmatched: false,
   });
   if (findings.length > 0) return { state: 'unavailable', findings };
-  appendReferenceFindings(options.references, {
-    config: options.config,
-    findings,
-    rules,
-  });
-  return { state: verdictState(findings), findings };
-}
-
-function appendReferenceFinding(
-  context: {
-    config: ResolvedLiminaConfig;
-    findings: GraphFinding[];
-    rules: ReturnType<typeof normalizeGraphRules>;
-  },
-  reference: GovernedReference,
-): void {
-  const rule = getDeniedReferenceRule(
-    context.rules,
-    reference.labels,
-    reference.to,
-  );
-  if (rule === null) return;
-  context.findings.push(
-    createDeniedProjectReferenceFinding(
-      {
-        config: context.config,
-        project: {
-          configPath: reference.from,
-          labels: reference.labels,
-        },
-        projectCheckerNamesByPath: new Map([
-          [reference.from, reference.checkerName],
-        ]),
-      },
+  for (const reference of options.references) {
+    const violations = getDeniedReferenceRules(
+      rules,
+      reference.fromSourceConfigPath,
       reference.to,
-      rule,
-    ),
-  );
-}
-
-function verdictState(
-  findings: GraphFinding[],
-): ReferenceGovernanceVerdict['state'] {
-  return findings.length > 0 ? 'denied' : 'clear';
-}
-
-function appendReferenceFindings(
-  references: readonly GovernedReference[],
-  context: Parameters<typeof appendReferenceFinding>[0],
-): void {
-  for (const reference of references)
-    appendReferenceFinding(context, reference);
+    );
+    for (const rule of violations) {
+      findings.push(
+        createDeniedProjectReferenceFinding(
+          {
+            config: options.config,
+            project: { configPath: reference.from },
+            projectCheckerNamesByPath: new Map([
+              [reference.from, reference.checkerName],
+            ]),
+          },
+          reference.to,
+          rule,
+        ),
+      );
+    }
+  }
+  return { state: findings.length > 0 ? 'denied' : 'clear', findings };
 }

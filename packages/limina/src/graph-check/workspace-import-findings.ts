@@ -115,7 +115,7 @@ export function getDeniedDependencyRuleForResolvedPackage(options: {
   return packageName
     ? getDeniedDependencyRuleForPackage(
         options.context.graphRules,
-        options.project.labels,
+        options.project.resolverConfigPath,
         packageName,
       )
     : null;

@@ -16,7 +16,7 @@ The intended benefit is lower discovery cost: the next option should be visible 
 
 ### Nest complexity within its domain
 
-Keep related details together, for example `graph.rules`, `source.knip`, and `cache.dependencies`. Do not flatten every leaf merely to shorten its path: that loses ownership and increases top-level ambiguity.
+Keep related details together, for example `graph.rules` (a centralized array of `{ from, allow?, deny? }` rules using explicit POSIX filename/wildcard globs over activated source configs, without `liminaOptions.graphRules` labels in user `tsconfig.json`), `source.knip`, and `cache.dependencies`. Do not flatten every leaf merely to shorten its path: that loses ownership and increases top-level ambiguity.
 
 Scope matters as much as feature names. [Package options](../../packages/limina/src/config/package-types.ts) attach `attw` to an output entry; moving it to a global switch would require new application and override semantics, not just a shorter spelling. Use simple enablement plus detailed object options only where that capability already has a meaningful on/off contract; do not force every configuration domain into `boolean | object`.
 

@@ -169,6 +169,7 @@ export async function discoverCheckerOwnership(options: {
   const cache = options.cache ?? options.projectDependencyCaches?.analysisCache;
   const directReferences = createDirectSolutionReferences(scopes);
   const plan = createOwnershipPlan({
+    config: options.config,
     directReferences,
     candidates,
   });

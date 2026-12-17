@@ -56,9 +56,9 @@ pnpm exec limina --config ./limina.config.mjs check
 
 保存后运行 `pnpm exec limina check`。即使配置只返回 `{}`，也会安排[五项默认任务](../built-in-tasks.md#先理解默认检查)。`regions` 决定检查哪些输入和使用哪些检查器。顶层 `graph`、`source` 和 `proof` 用来补充规则，省略它们仍会检查项目引用、源码依赖和覆盖。`source.knip: false` 只关闭可选的 Knip 分析。包检查和发布检查需要单独运行。
 
-配置最外层可以留空。开始写某一组规则后，要提供该组要求的字段。例如，想暂时清空图规则，可以省略 `graph` 或写 `graph: { rules: {} }`，写成 `graph: {}` 会在加载时出错。
+配置最外层可以留空。开始写某一组规则后，要提供该组要求的字段。例如，想暂时清空图规则，可以省略 `graph` 或写 `graph: { rules: [] }`，写成 `graph: {}` 会在加载时出错。
 
-- `graph` 需要 `rules`，没有额外规则时可写 `rules: {}`。
+- `graph` 需要 `rules`，没有额外规则时可写 `rules: []`。
 - `proof` 需要 `allowlist`，没有例外时可写 `allowlist: []`。
 - `source` 至少需要 `knip`、`forbidCrossPackageRelativeImports`、`importAuthority` 或 `runtimeModules` 之一。其中 `importAuthority` 需要 `allow`（空集合写成 `allow: {}`），`runtimeModules: []` 表示关闭默认运行时环境模块豁免。对象形式的 `knip` 至少需要 `root` 或 `workspaces`。
 

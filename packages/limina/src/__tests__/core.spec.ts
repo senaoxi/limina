@@ -442,7 +442,6 @@ describe('AnalysisProviderSet', () => {
         stringifyJson({
           compilerOptions: buildCompilerOptions,
           include: [`src/**/*.${family}`],
-          liminaOptions: { graphRules: ['framework'] },
         }),
       );
       await writeText(sourceFilePath, '<h1>Framework source</h1>\n');
@@ -489,7 +488,6 @@ describe('AnalysisProviderSet', () => {
 
         expect(unit?.ownedFileNames).toEqual([sourceFilePath]);
         expect(sourceProject?.ownedFileNames).toEqual([sourceFilePath]);
-        expect(sourceProject?.labels).toEqual(['framework']);
         expect(owner?.resolverConfigPath).toBe(sourceConfigPath);
         expect(
           sourceState.sourceProjectEntries.find(

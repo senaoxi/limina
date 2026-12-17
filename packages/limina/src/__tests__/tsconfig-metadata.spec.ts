@@ -50,7 +50,6 @@ describe('user-maintained Limina tsconfig metadata', () => {
       validateUserMaintainedLiminaTsconfigMetadata({
         configObject: {
           liminaOptions: {
-            graphRules: ['runtime'],
             outputs: {
               outDir: './dist',
             },

@@ -348,7 +348,6 @@ describe('framework checker targets', () => {
               configClosure: [],
               dtsConfigPath: fixture.path('packages/a/dts.json'),
               fileNames: [root],
-              graphRules: [],
               outputConfigPath: fixture.path('packages/a/output.json'),
               outputOptions: null,
               outputReferences: new Set(),

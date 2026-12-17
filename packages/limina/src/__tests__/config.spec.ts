@@ -167,11 +167,12 @@ describe('defineConfig', () => {
         ],
       },
       graph: {
-        rules: {
-          web: {
+        rules: [
+          {
+            from: 'packages/web/tsconfig.json',
             deny: { deps: [{ name: 'node:fs', reason: 'Browser entry.' }] },
           },
-        },
+        ],
       },
       release: {
         contentHash: {
@@ -246,7 +247,7 @@ describe('defineConfig', () => {
       level: 'warning',
       strict: true,
     });
-    expect(config.graph?.rules?.web?.deny?.deps).toEqual([
+    expect(config.graph?.rules?.[0]?.deny?.deps).toEqual([
       { name: 'node:fs', reason: 'Browser entry.' },
     ]);
     expect(config.release?.contentHash?.baselineTag).toBe('next');
@@ -1088,16 +1089,18 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
     await withConfigWorkspace(
       {
         'limina.config.ts':
-          'export default {graph: { rules: { tsConfig: {} } }};\n',
+          'export default {graph: { rules: [{ from: "tsconfig.ts.json" }] }};\n',
         'limina.config.mts':
-          'export default {graph: { rules: { mtsConfig: {} } }};\n',
+          'export default {graph: { rules: [{ from: "tsconfig.mts.json" }] }};\n',
       },
       async (rootDirectory) => {
         const config = await loadConfig({ cwd: rootDirectory });
         expect(toPortablePath(config.configPath)).toBe(
           toPortablePath(path.join(rootDirectory, 'limina.config.mts')),
         );
-        expect(Object.keys(config.graph?.rules ?? {})).toEqual(['mtsConfig']);
+        expect(config.graph?.rules?.map((rule) => rule.from)).toEqual([
+          'tsconfig.mts.json',
+        ]);
       },
     );
   });
@@ -1106,9 +1109,9 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
     await withConfigWorkspace(
       {
         'limina.config.ts':
-          'export default {graph: { rules: { tsConfig: {} } }};\n',
+          'export default {graph: { rules: [{ from: "tsconfig.ts.json" }] }};\n',
         'limina.config.mjs':
-          'export default {graph: { rules: { mjsConfig: {} } }};\n',
+          'export default {graph: { rules: [{ from: "tsconfig.mjs.json" }] }};\n',
       },
       async (rootDirectory) => {
         const config = await loadConfig({ cwd: rootDirectory });
@@ -1118,7 +1121,9 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
         expect(toPortablePath(config.rootDir)).toBe(
           toPortablePath(rootDirectory),
         );
-        expect(Object.keys(config.graph?.rules ?? {})).toEqual(['mjsConfig']);
+        expect(config.graph?.rules?.map((rule) => rule.from)).toEqual([
+          'tsconfig.mjs.json',
+        ]);
       },
     );
   });
@@ -1142,9 +1147,9 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
     await withConfigWorkspace(
       {
         'limina.config.ts':
-          'export default {graph: { rules: { root: {} } }};\n',
+          'export default {graph: { rules: [{ from: "tsconfig.root.json" }] }};\n',
         'packages/core/limina.config.mjs':
-          'export default {graph: { rules: { child: {} } }};\n',
+          'export default {graph: { rules: [{ from: "tsconfig.child.json" }] }};\n',
         'packages/core/src/index.ts': '\n',
       },
       async (rootDirectory) => {
@@ -1156,7 +1161,9 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
             path.join(rootDirectory, 'packages/core/limina.config.mjs'),
           ),
         );
-        expect(Object.keys(config.graph?.rules ?? {})).toEqual(['child']);
+        expect(config.graph?.rules?.map((rule) => rule.from)).toEqual([
+          'tsconfig.child.json',
+        ]);
       },
     );
   });
@@ -1227,9 +1234,9 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
     await withConfigWorkspace(
       {
         'limina.config.ts':
-          'export default {graph: { rules: { defaultConfig: {} } }};\n',
+          'export default {graph: { rules: [{ from: "tsconfig.default.json" }] }};\n',
         'tools/custom.config.mjs':
-          'export default {graph: { rules: { explicitConfig: {} } }};\n',
+          'export default {graph: { rules: [{ from: "tsconfig.explicit.json" }] }};\n',
       },
       async (rootDirectory) => {
         const config = await loadConfig({
@@ -1239,8 +1246,8 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
         expect(toPortablePath(config.configPath)).toBe(
           toPortablePath(path.join(rootDirectory, 'tools/custom.config.mjs')),
         );
-        expect(Object.keys(config.graph?.rules ?? {})).toEqual([
-          'explicitConfig',
+        expect(config.graph?.rules?.map((rule) => rule.from)).toEqual([
+          'tsconfig.explicit.json',
         ]);
       },
     );
@@ -1887,7 +1894,7 @@ describe('configuration structure', () => {
           regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
         }),
         ...(Boolean(mask & 2) && {
-          graph: { rules: {} },
+          graph: { rules: [] },
           source: { knip: true },
           proof: { allowlist: [] },
           package: { entries: [] },
@@ -2016,7 +2023,7 @@ describe('configuration structure', () => {
 describe('configuration-driven default governance', () => {
   it.each([
     {},
-    { graph: { rules: {} } },
+    { graph: { rules: [] } },
     { proof: { allowlist: [] } },
     { source: { knip: false } },
     { source: { knip: true } },
@@ -2036,9 +2043,11 @@ describe('configuration-driven default governance', () => {
       ),
     ),
     { config: { graph: { rules: undefined } }, field: 'graph.rules' },
-    { config: { graph: { rules: [] } }, field: 'graph.rules' },
+    { config: { graph: { rules: {} } }, field: 'graph.rules' },
     {
-      config: { graph: { rules: { app: { experimental: true } } } },
+      config: {
+        graph: { rules: [{ from: 'tsconfig.json', experimental: true }] },
+      },
       field: 'experimental',
     },
     { config: { proof: { allowlist: undefined } }, field: 'proof.allowlist' },
@@ -2119,7 +2128,7 @@ describe('configuration-driven default governance', () => {
   });
 
   it('rejects hidden nested rules and validates hidden top-level domains', () => {
-    const config = Object.defineProperty({}, 'graph', { value: { rules: {} } });
+    const config = Object.defineProperty({}, 'graph', { value: { rules: [] } });
     expect(() => validateLiminaConfig(config)).not.toThrow();
     const invalid = withFixtureGovernanceRoot({
       rootDir: process.cwd(),
@@ -2127,10 +2136,10 @@ describe('configuration-driven default governance', () => {
     });
     Object.defineProperty(invalid, 'graph', { value: {} });
     expect(() => getActiveCheckers(invalid)).toThrow('graph.rules');
-    const rules = Object.defineProperty({}, 'app', {
-      value: { deny: { refs: [] } },
+    const rule = Object.defineProperty({ from: 'tsconfig.json' }, 'deny', {
+      value: { refs: [] },
     });
-    expect(() => validateLiminaConfig({ graph: { rules } })).toThrow(
+    expect(() => validateLiminaConfig({ graph: { rules: [rule] } })).toThrow(
       'enumerable',
     );
   });
@@ -2144,7 +2153,7 @@ describe('configuration-driven default governance', () => {
 import { appendFileSync } from 'node:fs';
 export default async ({ mode }: { mode: string }) => {
   appendFileSync(new URL('./calls.txt', import.meta.url), mode + '\\n');
-  const config = mode === 'minimal' ? {} : { graph: { rules: {} }, proof: { allowlist: [] } };
+  const config = mode === 'minimal' ? {} : { graph: { rules: [] }, proof: { allowlist: [] } };
   return mode === 'minimal' ? config : Object.defineProperty(config, 'source', { value: { knip: false } });
 };
 `,
@@ -2157,7 +2166,7 @@ export default async ({ mode }: { mode: string }) => {
             configLoader,
             mode: 'full',
           });
-          expect(config.graph).toEqual({ rules: {} });
+          expect(config.graph).toEqual({ rules: [] });
           expect(config.proof).toEqual({ allowlist: [] });
           expect(config.source).toEqual({ knip: false });
           expect(

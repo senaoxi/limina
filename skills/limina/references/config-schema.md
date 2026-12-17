@@ -105,11 +105,17 @@ may need one compatible declaration checker; contradictory fixed owners fail.
   owner cut before adding one; a glob cannot activate an otherwise foreign region.
 - Omit `regions.source.exclude` for defaults. An explicit array replaces defaults;
   include `'...'` to extend them. An empty array is invalid.
-- Activate a `graph.rules` label in the relevant tsconfig's
-  `liminaOptions.graphRules`. A rule definition alone does not select projects.
+- `graph.rules` is an array of centralized rule objects
+  `{ from, allow?, deny? }`. `from` accepts a POSIX glob string or string array
+  relative to `config.rootDir` matching activated source `tsconfig*.json` files
+  (always write the filename or wildcard explicitly—no bare-directory shorthand).
+  When multiple rules match a source config, they combine by logical AND.
   `deny.deps` entries use `{ name, reason }`; `deny.refs` and `allow.refs` use
-  `{ path, reason }`. Use package names, `#imports` patterns, or Node builtins for
-  dependency names, not file paths or URLs.
+  `{ path, reason }`. `allow.refs` acts as a whitelist intersected before
+  subtracting `deny.refs` (`deny` wins over `allow`); it does not exempt extra
+  references (use `liminaOptions.implicitRefs` for edges static analysis cannot
+  see). Use package names, `#imports` patterns, or Node builtins for dependency
+  names, not file paths or URLs.
 - `proof.allowlist` uses `{ file, reason }` only for uncovered files inside the
   source boundary. Already-covered or outside-boundary files are errors.
 - `source.importAuthority.allow` grants specific owners access to specified

@@ -437,13 +437,10 @@ describe('R03 evaluation, own data and namespace validity', () => {
 
   it('rebuilds the entire analysis model on policy changes and restores equal configuration without publishing', async () => {
     const workspace = fixture();
-    workspace.updateJson('tsconfig.json', (current) => {
-      current.liminaOptions = { graphRules: ['runtime'] };
-    });
     workspace.writeFiles({
       'src/a.ts': "import fs from 'node:fs'; export const result = fs;",
       'limina.config.mjs': `export default {regions: {checkers:{tsc:{include:['tsconfig.json']}}},
-graph:{rules:{runtime:process.env.LIMINA_CONFIG_DENIED === 'yes' ? {deny:{deps:[{name:'node:*',reason:'runtime policy'}]}} : {}}}};`,
+graph:{rules:process.env.LIMINA_CONFIG_DENIED === 'yes' ? [{from:'tsconfig.json',deny:{deps:[{name:'node:*',reason:'runtime policy'}]}}] : []}};`,
     });
     const [first, changed, uncached, clean] = workspace.execute<
       GraphRunResult[]

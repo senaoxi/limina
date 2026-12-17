@@ -7,7 +7,9 @@ import { createServer, type Socket } from 'node:net';
 import { runWithProfile } from '../application/analysis/observability';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import { getCycleDiagnosticGraph } from '../core/build-graph/problems';
 import { DaemonComputeService } from './compute-service';
+import { serializePreparedGraph } from './compute-snapshot';
 import {
   callerIdentity,
   claimEndpoint,
@@ -174,10 +176,14 @@ async function handlePrepare(options: {
     options.reply({ id, kind: 'prepared', response });
   } catch (error) {
     if (signal.aborted || !socket.writable) return;
+    const diagnosticGraph = getCycleDiagnosticGraph(error);
     options.reply({
       id,
       kind: 'failed',
       message: error instanceof Error ? error.message : String(error),
+      ...(diagnosticGraph !== undefined && {
+        cycleDiagnosticGraph: serializePreparedGraph(diagnosticGraph),
+      }),
       ...(error instanceof AnalysisInputDriftError && {
         driftPath: error.inputPath,
       }),
@@ -217,6 +223,53 @@ async function dispatchComputeMessage(options: {
       throw new Error('Daemon snapshot is not owned by this connection.');
     }
     switch (message.kind) {
+      case 'bind-workspace': {
+        const response = await computeService.bindWorkspace(
+          message.request,
+          controller.signal,
+        );
+        if (response.reset) ownedSnapshots.clear();
+        reply({ id: message.id, kind: 'workspace-bound', response });
+        break;
+      }
+      case 'request-governance-task': {
+        const response = await computeService.requestGovernanceTask(
+          message.request,
+          controller.signal,
+        );
+        if (response.kind === 'skip') {
+          reply({
+            dataVersion: response.dataVersion,
+            id: message.id,
+            kind: 'governance-task-skip',
+            ...(response.summary !== undefined && {
+              summary: response.summary,
+            }),
+          });
+        } else {
+          reply({
+            dataVersion: response.dataVersion,
+            id: message.id,
+            kind: 'governance-task-execute',
+            ...(response.payload !== undefined && {
+              payload: response.payload,
+            }),
+            ...(response.reuseClientData !== undefined && {
+              reuseClientData: response.reuseClientData,
+            }),
+          });
+        }
+        break;
+      }
+      case 'report-governance-task': {
+        const isAccepted = computeService.reportGovernanceTask(message.request);
+        reply({
+          accepted: isAccepted,
+          id: message.id,
+          kind: 'governance-task-reported',
+        });
+        break;
+      }
       case 'prepare-consumer': {
         const response = await computeService.prepareConsumer(
           message.request,

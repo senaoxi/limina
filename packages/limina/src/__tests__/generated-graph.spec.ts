@@ -1469,7 +1469,6 @@ describe('prepareGeneratedTsconfigGraph', () => {
           compilerOptions: STANDARD_COMPILER_OPTIONS,
           include: ['src/**/*.ts'],
           liminaOptions: {
-            graphRules: ['runtime'],
             outputs: {
               outDir: './dist',
             },

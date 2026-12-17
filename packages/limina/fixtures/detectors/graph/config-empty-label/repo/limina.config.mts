@@ -1,9 +1,7 @@
 export default {
   regions: {},
   graph: {
-    rules: {
-      ' ': { deny: { refs: [] } },
-    },
+    rules: [{ from: ' ', deny: { refs: [] } }],
   },
   pipelines: {
     detector: ['graph:check'],

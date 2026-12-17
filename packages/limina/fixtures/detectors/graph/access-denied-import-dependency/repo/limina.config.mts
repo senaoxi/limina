@@ -7,8 +7,9 @@ export default {
     },
   },
   graph: {
-    rules: {
-      runtime: {
+    rules: [
+      {
+        from: 'packages/app/tsconfig.json',
         deny: {
           deps: [
             {
@@ -19,7 +20,7 @@ export default {
           ],
         },
       },
-    },
+    ],
   },
   pipelines: {
     detector: ['graph:check'],

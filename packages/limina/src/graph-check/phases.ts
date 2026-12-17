@@ -5,7 +5,7 @@ import { addDeniedReferenceProblems } from './access-denied';
 import { addDtsOptionProblems } from './dts-declaration-options';
 import { addTypecheckParityProblems } from './dts-typecheck-parity';
 import { getProjectCheckerName } from './finding-utilities';
-import type { GraphConfigInvalidFinding, GraphFinding } from './findings';
+import type { GraphConfigInvalidFinding } from './findings';
 import { addReferenceCompletenessProblems } from './reference-completeness';
 import { addGeneratedReferenceCycleProblems } from './reference-cycles';
 import type { GraphCheckState, GraphRuleState } from './run-state';
@@ -46,59 +46,11 @@ export function runGraphRoutePhase(state: GraphCheckState): void {
   state.checkItems.record('source graph routes', { unit: 'projects' });
 }
 
-function createLabelDiagnosticEvidence(
-  diagnostic: NonNullable<ProjectInfo['labelDiagnostic']>,
-) {
-  const evidence = [{ label: 'field', value: diagnostic.field }];
-
-  if (Object.hasOwn(diagnostic, 'value')) {
-    evidence.push({ label: 'value', value: JSON.stringify(diagnostic.value) });
-  }
-
-  return evidence;
-}
-
-function addProjectLabelDiagnostic(options: {
-  findings: GraphFinding[];
-  project: ProjectInfo;
-  projectCheckerNamesByPath: ReadonlyMap<string, string>;
-}): void {
-  const diagnostic = options.project.labelDiagnostic;
-  if (!diagnostic) {
-    return;
-  }
-
-  options.findings.push({
-    checkerName: getProjectCheckerName(
-      options.projectCheckerNamesByPath,
-      options.project.configPath,
-    ),
-    code: LIMINA_CHECK_ISSUE_CODES.graphConfigInvalid,
-    evidence: createLabelDiagnosticEvidence(diagnostic),
-    facts: {
-      kind: 'project-label',
-      projectPath: diagnostic.projectPath,
-    },
-    filePath: diagnostic.projectPath,
-    locations: [{ filePath: diagnostic.projectPath, label: 'project' }],
-    presentation: {
-      detailLines: diagnostic.detailLines,
-      reason: diagnostic.reason,
-      title: diagnostic.title,
-    },
-    task: 'graph:check',
-  } satisfies GraphConfigInvalidFinding);
-}
-
 function validateProjectReferences(
   state: GraphRuleState,
   project: ProjectInfo,
+  shouldSkipReferenceRules: boolean,
 ): void {
-  addProjectLabelDiagnostic({
-    findings: state.findings,
-    project,
-    projectCheckerNamesByPath: state.projectCheckerNamesByPath,
-  });
   const checkerName = getProjectCheckerName(
     state.projectCheckerNamesByPath,
     project.configPath,
@@ -119,11 +71,16 @@ function validateProjectReferences(
     projectCheckerNamesByPath: state.projectCheckerNamesByPath,
     projectsByPath: state.projectsByPath,
     rules: state.graphRules,
+    skipReferenceRules: shouldSkipReferenceRules,
     workspaceLookup: state.workspaceLookup,
   });
 }
 
-export function runProjectReferencePhase(state: GraphCheckState): void {
+export function runProjectReferencePhase(
+  state: GraphCheckState,
+  options?: { readonly skipDerivedReferenceChecks?: boolean },
+): void {
+  const isSkipDerived = options?.skipDerivedReferenceChecks === true;
   state.checkItems.start('project references');
   if ('reused' in state) {
     state.checks.add(state.reused.references);
@@ -150,7 +107,7 @@ export function runProjectReferencePhase(state: GraphCheckState): void {
       state.projectConfigCache,
       state.incremental?.inputs(project.configPath).companion,
     );
-    validateProjectReferences(state, project);
+    validateProjectReferences(state, project, isSkipDerived);
     if (state.incremental === undefined) continue;
     const { digest, factsDigest } = state.incremental.inputs(
       project.configPath,
@@ -168,6 +125,14 @@ export function runProjectReferencePhase(state: GraphCheckState): void {
 
   if (state.incremental?.cycles) {
     state.checks.add(state.incremental.cycles.checks);
+  } else if (isSkipDerived) {
+    if (state.incremental) {
+      state.incremental.cycles = {
+        checks: 0,
+        digest: state.incremental.cycleDigest,
+        findings: [],
+      };
+    }
   } else {
     const startFinding = state.findings.length;
     const startChecks = state.checks.value;
@@ -230,7 +195,6 @@ export function runReferenceCompletenessPhase(state: GraphCheckState): void {
       expectedReferencesByProjectPath,
       findings: state.findings,
       generatedGraph: state.generatedGraph,
-      graphRules: state.graphRules,
       projectCheckerNamesByPath: state.projectCheckerNamesByPath,
       projects: [project],
       projectsByPath: state.projectsByPath,

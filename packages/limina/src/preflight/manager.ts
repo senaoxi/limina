@@ -28,6 +28,8 @@ import {
   observeAsyncWork,
   observeWork,
 } from '../application/analysis/observability';
+import { LiminaStructuredError } from '../check-reporting/errors';
+import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
   type EpochInputs,
@@ -46,6 +48,10 @@ import {
   observeGraphRequest,
   recordGraphPreparation,
 } from '../core/build-graph/graph-profile';
+import {
+  attachCycleDiagnosticGraph,
+  getCycleDiagnosticGraph,
+} from '../core/build-graph/problems';
 import {
   type ProducerHandoffContext,
   readCapturedLockedHandoffs,
@@ -156,6 +162,8 @@ export class LiminaPreflightManager {
   #daemonNeedsReplan = false;
   #daemonLastWriteFailed = false;
   #daemonPending: Promise<void> | undefined;
+  #cycleDiagnosticGraph: GeneratedTsconfigGraphResult | undefined;
+  #cycleDiagnosticIssues: readonly LiminaCheckIssue[] | undefined;
   #daemonPrepared:
     | {
         graph: PreparedTsconfigGraph;
@@ -264,7 +272,11 @@ export class LiminaPreflightManager {
     requestedPurpose: 'auto' | 'complete' | 'producer-build' = 'auto',
   ): Promise<boolean> {
     const session = this.#daemonSession;
-    if (session === undefined || this.#producerReceipt !== undefined) {
+    if (
+      session === undefined ||
+      this.#producerReceipt !== undefined ||
+      this.#cycleDiagnosticGraph !== undefined
+    ) {
       return false;
     }
     if (
@@ -315,6 +327,16 @@ export class LiminaPreflightManager {
         error.reportFallback();
         this.#fallbackFromDaemon(isInitial);
         return false;
+      }
+      if (error instanceof LiminaStructuredError) {
+        const serialized = session.getSerializedCycleDiagnosticGraph?.(error);
+        if (serialized !== undefined) {
+          const graph = session.rehydratePreparedGraph({
+            namespace: this.artifactNamespace,
+            serialized,
+          });
+          attachCycleDiagnosticGraph(error, graph);
+        }
       }
       throw error;
     } finally {
@@ -519,8 +541,11 @@ export class LiminaPreflightManager {
     this.#assertActive();
     this.#configuration.assertStable();
     this.#assertDefaultProvidersCanAdvance();
-    if (options.advance || options.clearDiagnostics)
+    if (options.advance || options.clearDiagnostics) {
       this.#frameworkInferenceAmbiguities = undefined;
+      this.#cycleDiagnosticGraph = undefined;
+      this.#cycleDiagnosticIssues = undefined;
+    }
     if ('cache' in this.#tasks) this.#disposeProviders();
     if (!options.producerHandoff?.shouldContinueAnalysisCache) {
       this.#evidence.run(() =>
@@ -1020,6 +1045,7 @@ export class LiminaPreflightManager {
 
   async publishAnalysisCache(): Promise<void> {
     this.assertExecutionConfigurationStable();
+    if (this.#cycleDiagnosticGraph !== undefined) return;
     if (
       this.#daemonSession !== undefined &&
       this.#daemonPrepared !== undefined
@@ -1197,6 +1223,8 @@ export class LiminaPreflightManager {
       return;
     }
     this.#disposed = true;
+    this.#cycleDiagnosticGraph = undefined;
+    this.#cycleDiagnosticIssues = undefined;
     this.#releaseDaemonPrepared();
     for (const release of this.#retiredSnapshots.splice(0)) release();
     this.#evidence.dispose();
@@ -1215,6 +1243,9 @@ export class LiminaPreflightManager {
   ensureGeneratedGraph(
     willObserveJoin?: true,
   ): Promise<GeneratedTsconfigGraphResult> {
+    if (this.#cycleDiagnosticGraph !== undefined) {
+      return Promise.resolve(this.#cycleDiagnosticGraph);
+    }
     if (
       this.#daemonSession !== undefined &&
       this.#producerReceipt === undefined
@@ -1315,6 +1346,19 @@ export class LiminaPreflightManager {
       ? this.#tasks.checkers
       : this.getMaterializedGraph()?.checkers;
   }
+  recordCycleDiagnosticGraph(
+    graph: GeneratedTsconfigGraphResult,
+    issues: readonly LiminaCheckIssue[],
+  ): void {
+    this.#cycleDiagnosticGraph = graph;
+    this.#cycleDiagnosticIssues = issues;
+    if ('cache' in this.#tasks) {
+      this.#cache.generatedGraph = Promise.resolve(graph);
+    }
+  }
+  getCycleDiagnosticGraph(): GeneratedTsconfigGraphResult | undefined {
+    return this.#cycleDiagnosticGraph;
+  }
   getMaterializedGraph(): GeneratedTsconfigGraphResult | undefined {
     const graph = this.#cache.materializationSlot.receipt?.graph;
     return graph?.purpose === 'complete' ? graph : undefined;
@@ -1324,6 +1368,7 @@ export class LiminaPreflightManager {
     return graph?.purpose === 'producer-build' ? graph : undefined;
   }
   requiresPostBuildGraphFinalization(): boolean {
+    if (this.#cycleDiagnosticGraph !== undefined) return false;
     const graph = this.getMaterializedGraph();
     return (
       graph === undefined ||
@@ -1512,10 +1557,25 @@ export class LiminaPreflightManager {
         return this.#cache.validatedWorkspaceContext;
       }
       return (async () => {
-        return (await this.#ensureDaemonPrepared('auto')) &&
-          this.#cache.validatedWorkspaceContext !== undefined
-          ? this.#cache.validatedWorkspaceContext
-          : this.ensureWorkspaceValidated();
+        try {
+          return (await this.#ensureDaemonPrepared('auto')) &&
+            this.#cache.validatedWorkspaceContext !== undefined
+            ? this.#cache.validatedWorkspaceContext
+            : this.ensureWorkspaceValidated();
+        } catch (error) {
+          const diagnosticGraph = getCycleDiagnosticGraph(error);
+          if (
+            diagnosticGraph !== undefined &&
+            error instanceof LiminaStructuredError &&
+            diagnosticGraph.purpose === 'complete'
+          ) {
+            this.recordCycleDiagnosticGraph(diagnosticGraph, error.issues);
+            this.#cache.validatedWorkspaceContext ??=
+              this.providers.workspace.getValidatedContext();
+            return this.#cache.validatedWorkspaceContext;
+          }
+          throw error;
+        }
       })();
     }
     this.#cache.validatedWorkspaceContext ??=
@@ -1525,6 +1585,11 @@ export class LiminaPreflightManager {
   async ensureGeneratedArtifactsMaterialized(
     onAccess?: MaterializationAccessObserver,
   ): Promise<MaterializationReceipt<GeneratedTsconfigGraphResult>> {
+    if (this.#cycleDiagnosticIssues !== undefined) {
+      throw new LiminaStructuredError('Generated project reference cycle.', [
+        ...this.#cycleDiagnosticIssues,
+      ]);
+    }
     const slot = this.#cache.materializationSlot;
     const pending = ensurePreflightGraphMaterialized({
       getCurrentSlot: () => this.#cache.materializationSlot,
@@ -1582,6 +1647,13 @@ export class LiminaPreflightManager {
   }): Promise<CheckerSelectionResolution> {
     if (this.#cache.coreAnalysis !== undefined) {
       return this.#cache.coreAnalysis;
+    }
+    if (this.#cycleDiagnosticGraph !== undefined) {
+      return Promise.resolve({
+        frozenProjectsByConfigPath: new Map(),
+        ownershipPlan: this.#cycleDiagnosticGraph.ownershipPlan,
+        selections: [],
+      });
     }
     if (
       this.#daemonSession !== undefined &&

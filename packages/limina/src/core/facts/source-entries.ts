@@ -104,7 +104,11 @@ async function getCompanionFileNames(options: {
   const companion = await options.providers.tsconfig.getProject(
     companionPath,
     options.project,
-    options.hydrated ? options.generatedGraph : undefined,
+    options.hydrated ||
+      options.generatedGraph.dependencyAnalysis?.referenceValidation?.state ===
+        'denied'
+      ? options.generatedGraph
+      : undefined,
   );
   return companion.fileNames;
 }
@@ -122,7 +126,11 @@ async function createSourceProjectEntry(options: {
   const parsed = await options.providers.tsconfig.getProject(
     options.projectPath,
     options.unit?.context ?? options.context,
-    options.hydrated ? options.generatedGraph : undefined,
+    options.hydrated ||
+      options.generatedGraph.dependencyAnalysis?.referenceValidation?.state ===
+        'denied'
+      ? options.generatedGraph
+      : undefined,
   );
   const checkerNames = [...options.checkerNames];
   if (options.unit !== undefined) {

@@ -2,9 +2,9 @@
 
 A browser module can accidentally import `readFileSync` from `node:fs` and still pass a type check when Node types are installed. Limina can flag that line before merge and explain why browser code cannot read files on the server.
 
-Choose a rule based on what you want to restrict. Use `deny.deps` to forbid a package or module in selected code. Use `deny.refs` when two directories in the same package compile separately and the client must never depend on declarations built by the server. Start with the first case.
+Choose a rule based on what you want to restrict. Use `deny.deps` to forbid a package or module in selected code. Use `deny.refs` or `allow.refs` to control which source `tsconfig` declaration targets a project may reference. All rules live centrally in `limina.config.*`—you do not need to annotate individual `tsconfig.json` files.
 
-First, define a rule named `browser` in the Limina config:
+Start by adding a rule to `graph.rules` in the Limina config:
 
 `limina.config.mjs`:
 
@@ -13,74 +13,79 @@ import { defineConfig } from 'limina';
 
 export default defineConfig({
   graph: {
-    rules: {
-      browser: {
+    rules: [
+      {
+        from: 'apps/web/tsconfig.json',
         deny: {
           deps: [{ name: 'node:*', reason: 'Browser code cannot depend on Node built-in modules' }],
         },
       },
-    },
+    ],
   },
 });
 ```
 
-Next, add the label to the `tsconfig` **responsible for the browser source**. This example assumes the Limina config is at the workspace root, `apps/web` has its own `package.json`, and the workspace declaration includes it. In a pnpm workspace, for example, `packages` in `pnpm-workspace.yaml` must cover it. In a single-package project, add the label to that project's source config instead.
+This example assumes the Limina config is at the workspace root, `apps/web` has its own `package.json`, and the workspace declaration includes it (for example, `packages` in `pnpm-workspace.yaml` covers `apps/web`).
 
-Here, `apps/web/tsconfig.json` directly includes the browser code under `src`:
+Here, `apps/web/tsconfig.json` directly includes the browser code under `src` with no extra `liminaOptions` needed:
 
 `apps/web/tsconfig.json`:
 
 ```jsonc
 {
   "include": ["src/**/*.ts"],
-  "liminaOptions": {
-    "graphRules": ["browser"],
-  },
 }
 ```
 
-Keep any `compilerOptions` your project needs. If a file covered by that config imports `node:fs`, `pnpm exec limina graph check` reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured reason. Remove or adjust the import, then check again. A rule applies only when a source config references it; naming a directory `web` does not enable it automatically.
+Keep any `compilerOptions` your project needs. If a file covered by that config imports `node:fs`, `pnpm exec limina graph check` reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured reason. Remove or adjust the import, then check again.
 
-The default `limina check` also includes graph checking. Omitting `graph` still runs that check without these custom rules. When `graph` is present, `rules` is required: `rules: {}` declares no additional rules, while `graph: {}` is invalid. Applicable `deny.refs` rules are checked before compiler execution even in a checker-only named pipeline.
+The default `limina check` also includes graph checking. Omitting `graph` still runs that check without these custom rules. When `graph` is present, `rules` is required: `rules: []` declares no additional rules, while `graph: {}` is invalid.
 
-## rules.\<label\>
+In pipelines that include `graph:check` (such as the default `limina check`), a `graph.rules` denial fails `graph:check` while allowing `source:check`, `proof:check`, `checker:build`, and `checker:typecheck` to finish so you can see all diagnostics in one run. In a checker-only named pipeline without `graph:check`, applicable reference rules are still checked before compiler execution.
 
-- **Type:** `Record<string, GraphRule>`
+## `rules`
 
-Each `rules` key names a label. A source config uses the corresponding rule when it lists the label in `liminaOptions.graphRules`. A config can list multiple labels and use their matching rules. An unused label does not apply to any source config.
+- **Type:** `GraphRule[]`
+- **Entry shape:** `{ from: string | string[]; allow?: { refs?: GraphRuleReferenceEntry[] }; deny?: { deps?: GraphRuleDependencyEntry[]; refs?: GraphRuleReferenceEntry[] } }`
 
-Keep the same `node:fs` import and compare these three runs to see what the label controls.
+Each rule matches against the set of **activated source configs** (POSIX paths relative to `config.rootDir`, excluding solution `tsconfig.json` aggregators and `.limina/` generated files).
 
-| Condition                                                    | Command                         | Result for this import                                                                                      |
-| ------------------------------------------------------------ | ------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Only the Limina config defines `browser`                     | `pnpm exec limina graph check`  | No source config uses the rule yet                                                                          |
-| The config covering the file lists `graphRules: ["browser"]` | `pnpm exec limina graph check`  | Reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured `reason`                                            |
-| Keep the label and use default source settings               | `pnpm exec limina source check` | Node built-ins are exempt from package declaration checks by default. This command does not run graph rules |
+- Always write the `tsconfig` filename or a wildcard explicitly (for example, `'packages/*/tsconfig.json'` or `'apps/**/tsconfig.*.json'`). Bare directory paths such as `'packages/shared'` are not implicitly expanded.
+- A literal path (no wildcard characters) pointing to a solution config, `.limina/`, a directory, or a missing/unreachable file reports `LIMINA_GRAPH_CONFIG_INVALID`.
+- A wildcard glob that matches zero activated source configs emits a warning instead of an error.
+- **Single rule:** when `allow.refs` is omitted, any activated source config outside `deny.refs` is permitted. When `allow.refs` is present, only targets matching `allow.refs` and not matching `deny.refs` are permitted (`deny` always wins over `allow`).
+- **Multiple matching rules:** when more than one rule's `from` matches the same source config, all matching rules apply together (logical AND), and every violating rule is reported.
 
-One fix is to read the file on the server and send the data the browser needs through an API. Remove the client import and run the graph check again.
+Keep the same `node:fs` import and compare these runs:
 
-## deny.deps
+| Condition                                                         | Command                         | Result for this import                                                                                      |
+| ----------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `from` matches a different source config                          | `pnpm exec limina graph check`  | The rule does not apply to `apps/web/tsconfig.json`                                                         |
+| `from` matches `apps/web/tsconfig.json` (literal or wildcard)     | `pnpm exec limina graph check`  | Reports `LIMINA_GRAPH_ACCESS_DENIED` and the configured `reason`                                            |
+| `from` matches `apps/web/tsconfig.json` with default source rules | `pnpm exec limina source check` | Node built-ins are exempt from package declaration checks by default. This command does not run graph rules |
+
+## `deny.deps`
 
 - **Type:** `Array<{ name: string; reason: string }>`
 
 `deny.deps` forbids source imports of selected packages, `#imports`, or Node built-in modules. `name` can be a package name, a `#subpath` such as `#server/*`, `fs`, `node:fs`, or `node:*` for all Node built-ins.
 
-For example, the `browser` rule at the start of this page uses `node:*`. If the labeled `apps/web/tsconfig.json` covers this file:
+For example, the rule at the start of this page uses `node:*`. If the matched `apps/web/tsconfig.json` covers this file:
 
 ```ts
 // apps/web/src/load.ts
 import { readFileSync } from 'node:fs';
 ```
 
-The import matches `node:*` in `graph.rules.browser.deny.deps`. You can also add a rule such as `name: '@acme/internal-node'` to prohibit a particular server-side package. Change the import or reconsider which source configs carry the label, then run the check again.
+The import matches `node:*` in `graph.rules[0].deny.deps`. You can also add an entry such as `name: '@acme/internal-node'` to prohibit a particular server-side package. Change the import or adjust the rule's `from` selector, then run the check again.
 
-## deny.refs
+## `deny.refs`
 
 - **Type:** `Array<{ path: string; reason: string }>`
 
-`deny.refs` forbids a labeled project from referencing the declaration build config for a specific source `tsconfig`. It can express boundaries such as “client runtime must not depend on server runtime” or “public API must not depend on internal tools”.
+`deny.refs` forbids a matched source project from referencing the declaration target of matching source `tsconfig` files. Each `path` is a POSIX path or glob relative to `config.rootDir` (write the filename or wildcard explicitly). It expresses boundaries such as “client runtime must not depend on server runtime” or “public API must not depend on internal tools”.
 
-The example layout is:
+Example layout:
 
 ```text
 packages/app/
@@ -92,9 +97,7 @@ packages/app/
   src/node/read-file.ts
 ```
 
-Assume `packages/app` is included in the workspace, its manifest sets `"type": "module"`, and the Limina config is at the workspace root. `packages/app/tsconfig.json` is an entry that references both source configs:
-
-`packages/app/tsconfig.json`:
+`packages/app/tsconfig.json` is a solution entry that references both source configs:
 
 ```jsonc
 {
@@ -106,19 +109,18 @@ Assume `packages/app` is included in the workspace, its manifest sets `"type": "
 }
 ```
 
-Without an entry referencing these named configs, Limina cannot discover the rule target and reports an invalid graph-rule configuration.
+Without an entry referencing these named configs, Limina cannot discover the target and reports `LIMINA_GRAPH_CONFIG_INVALID` for a literal `path`.
 
-Define the prohibited target in the Limina config. The path is relative to the config root. This is a separate example; if you already configured the `browser` rule above, add `runtime-client` to the same `rules` object:
-
-`limina.config.mjs`:
+Add the rule to `limina.config.mjs`:
 
 ```js
 import { defineConfig } from 'limina';
 
 export default defineConfig({
   graph: {
-    rules: {
-      'runtime-client': {
+    rules: [
+      {
+        from: 'packages/app/src/client/tsconfig.lib.json',
         deny: {
           refs: [
             {
@@ -128,12 +130,12 @@ export default defineConfig({
           ],
         },
       },
-    },
+    ],
   },
 });
 ```
 
-Label the client source config `runtime-client`:
+Neither `packages/app/src/client/tsconfig.lib.json` nor `packages/app/src/node/tsconfig.lib.json` needs any graph-rule metadata:
 
 ```jsonc
 // packages/app/src/client/tsconfig.lib.json
@@ -145,14 +147,9 @@ Label the client source config `runtime-client`:
     "strict": true,
     "types": [],
   },
-  "liminaOptions": {
-    "graphRules": ["runtime-client"],
-  },
   "include": ["main.ts"],
 }
 ```
-
-The Node source config uses the same `compilerOptions` and includes `read-file.ts`. Here `types: []` only keeps the example independent of other environment types; keep the type environment your own project needs.
 
 ```jsonc
 // packages/app/src/node/tsconfig.lib.json
@@ -168,34 +165,14 @@ The Node source config uses the same `compilerOptions` and includes `read-file.t
 }
 ```
 
-Export a function from the Node source and import it from the client:
+When `packages/app/src/client/main.ts` imports from `../node/read-file.js`, NodeNext resolves it to `read-file.ts`. The client needs declarations from the Node project, so `deny.refs` flags the relationship and displays your reason.
 
-`packages/app/src/node/read-file.ts`:
-
-```ts
-export const read = () => 'node data';
-```
-
-`packages/app/src/client/main.ts`:
-
-```ts
-import { read } from '../node/read-file.js';
-
-export const message = read();
-```
-
-Run `pnpm exec limina graph check`. Although the import ends in `.js`, NodeNext can resolve it to `read-file.ts`. The client needs declarations from the Node project, so `deny.refs` flags the relationship and displays your reason. Even a standalone checker run checks for prohibited references before starting the compiler.
-
-If `read` only processes strings, move that logic to a shared project both sides may use. If it needs Node, call it on the server. Change the source and its configuration. Limina refreshes generated files the next time it prepares the graph.
-
-## allow.refs
+## `allow.refs`
 
 - **Type:** `Array<{ path: string; reason: string }>`
 
-`allow.refs` is used when graph checking classifies extra references. It can acknowledge a reference already present in the declaration graph that static import analysis cannot prove. This is a declaration-build reference; it does not require handwritten `references` in a source leaf.
+`allow.refs` acts as a **whitelist** restricting which activated source configs a matched `from` project may reference. When `allow.refs` is present (including `[]`, which forbids all references), any derived reference outside the matched `allow.refs` set is rejected with `LIMINA_GRAPH_ACCESS_DENIED`.
 
-Each `path` is relative to `config.rootDir` and must map to a reachable generated declaration leaf. You may specify the original source leaf path, including `../` for an external activated package. An aggregator or ungoverned config is not a valid target. `allow.refs` does not create a reference or make a denied reference valid. If the same path matches both `allow` and `deny`, `deny.refs` wins.
+Each `path` is a POSIX path or glob relative to `config.rootDir` (with explicit filename or wildcard) targeting activated source configs. A literal path pointing to a solution config, `.limina/`, or an ungoverned/missing config reports `LIMINA_GRAPH_CONFIG_INVALID`. If the same target matches both `allow.refs` and `deny.refs`, `deny.refs` wins.
 
-Generated references can come from source relationships, a [managed declaration's checking context](../concepts.md#choose-a-declaration-configuration-context), or `liminaOptions.implicitRefs` on source configs. Literal dynamic imports are already analyzed. Use `implicitRefs` to add a real declaration-build relationship that computed runtime imports, generated manifests, or other unobserved code cannot expose. It does not add a module resolver or make an unsupported virtual module consumable.
-
-`allow.refs` only explains an existing relationship. To add a relationship static analysis cannot see, use `implicitRefs` without duplicating it in an allow rule. Neither mechanism overrides deny rules or requires edits to generated files in `.limina`. `implicitRefs.path` is relative to the source config declaring it; see the [additional declaration relationship example](../import-resolution-to-declaration-build-graph.md#implicit) for the full shape.
+`allow.refs` does not create a reference and does not exempt an undocumented extra reference. To declare a real declaration-build relationship that static import analysis cannot see (such as computed runtime imports or generated manifests), use `liminaOptions.implicitRefs` in the declaring source config; see the [additional declaration relationship example](../import-resolution-to-declaration-build-graph.md#implicit).

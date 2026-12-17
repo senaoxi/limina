@@ -56,7 +56,11 @@ export async function collectGraphProjects(options: {
       providers.tsconfig.getProject(
         projectPath,
         graphRoute.projectContextsByPath.get(projectPath),
-        options.hydrated ? generatedGraph : undefined,
+        options.hydrated ||
+          generatedGraph.dependencyAnalysis?.referenceValidation?.state ===
+            'denied'
+          ? generatedGraph
+          : undefined,
       ),
     ),
   );

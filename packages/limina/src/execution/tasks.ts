@@ -112,6 +112,7 @@ export interface ExecutionTaskRunContext {
 
 export interface ExecutionTask extends ExecutionTaskIdentity {
   after?: readonly TaskId[];
+  continueOnCycleDiagnosticGraph?: boolean;
   failPolicy: 'continue' | 'stop-pipeline';
   invalidatesPreflight?: boolean;
   order: number;

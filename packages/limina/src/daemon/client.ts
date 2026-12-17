@@ -1,11 +1,11 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { transferConfig } from '#config/transfer';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import path from 'node:path';
 import { currentProfile } from '../application/analysis/observability';
 import { executeGovernance } from '../cli/governance';
 import type { CommandResult, GovernanceCommand } from '../cli/invocation';
+import { prepareDaemonConfigTransfer } from '../preflight/config-observation';
 import {
   type DaemonSessionContext,
   withDaemonSession,
@@ -13,6 +13,7 @@ import {
 import {
   commandCapabilitiesForPrepare,
   DaemonComputeClient,
+  getSerializedCycleDiagnosticGraph,
 } from './compute-client';
 import {
   rehydratePreparedGraph,
@@ -221,8 +222,9 @@ export async function dispatch(options: {
     return executeGovernance(command, config, signal, structured);
   };
   const startAt = performance.now();
-  const data = transferConfig(config);
-  if (!data || data.length > 32 * 1024 * 1024)
+  const transfer = prepareDaemonConfigTransfer(config);
+  const data = transfer?.payload;
+  if (!transfer || !data || data.length > 32 * 1024 * 1024)
     return local(new EndpointFailure('prepare', 'caller-environment'));
   let connection;
   try {
@@ -249,13 +251,16 @@ export async function dispatch(options: {
     signal,
   );
   const session: DaemonSessionContext = {
+    cachedGovernanceData: new Map(),
     capabilitiesForPrepare: commandCapabilitiesForPrepare,
     client,
     command,
     config,
+    configHash: transfer.configHash,
     configPayload: data,
     connectUs,
     force: command.name === 'check' && command.flags.force === true,
+    getSerializedCycleDiagnosticGraph,
     profile: profile !== undefined,
     rehydratePreparedGraph,
     rehydrateValidatedWorkspace,
@@ -265,6 +270,12 @@ export async function dispatch(options: {
     const queuedAt = performance.now();
     try {
       await client.acquire();
+      await client.bindWorkspace({
+        config: data,
+        configHash: transfer.configHash,
+        regions: config.regions,
+        rootDir: config.rootDir,
+      });
     } catch (error) {
       signal.throwIfAborted();
       client.close();

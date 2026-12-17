@@ -65,8 +65,17 @@ function findBlockedDependency(options: {
       blocker !== undefined &&
       (required.includes(id) ||
         conditional?.test(options.context.options.preflight))
-    )
+    ) {
+      if (
+        dependencyTask.issueTask === 'graph:materialize' &&
+        options.task.continueOnCycleDiagnosticGraph === true &&
+        options.context.options.preflight.getCycleDiagnosticGraph() !==
+          undefined
+      ) {
+        continue;
+      }
       return blocker;
+    }
   }
   return missingBlocker;
 }

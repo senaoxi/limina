@@ -51,7 +51,7 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     producers: [
       'packages/limina/src/graph-check/dts-declaration-options.ts#addDtsOptionProblems',
       'packages/limina/src/graph-check/dts-typecheck-parity.ts#addTypecheckParityProblems',
-      'packages/limina/src/graph-check/rule-findings.ts#getRulesRecord',
+      'packages/limina/src/graph-check/rule-findings.ts#getRulesList',
       'packages/limina/src/graph-check/rule-findings.ts#addRuleEntryConfigFinding',
       'packages/limina/src/graph-check/check-context.ts#createGraphCheckManagedOutputProjectContexts',
       'packages/limina/src/graph-check/runner.ts#isRunGraphCheckImpl',

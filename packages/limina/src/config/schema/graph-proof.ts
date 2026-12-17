@@ -9,7 +9,9 @@ const dependencyEntry = z.strictObject({
   name: z.string(),
   reason: z.string(),
 });
+const fromSelector = z.union([z.string(), z.array(z.string())]);
 const graphRule = z.strictObject({
+  from: fromSelector,
   allow: z
     .strictObject({ refs: z.array(referenceEntry).optional() })
     .optional(),
@@ -21,7 +23,7 @@ const graphRule = z.strictObject({
     .optional(),
 });
 
-const graphShape = z.strictObject({ rules: z.record(z.string(), graphRule) });
+const graphShape = z.strictObject({ rules: z.array(graphRule) });
 const proofEntry = z.strictObject({ file: z.string(), reason: z.string() });
 const proofShape = z.strictObject({ allowlist: z.array(proofEntry) });
 

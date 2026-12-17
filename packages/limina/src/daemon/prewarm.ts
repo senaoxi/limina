@@ -1,17 +1,11 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { receiveConfig } from '#config/transfer';
 import {
   CallerEnvironmentRequired,
   missingCallerEnvironment,
 } from '#utils/request-signal';
 import { setImmediate } from 'node:timers/promises';
 import { effectiveConfigVersion } from '../config/analysis-version';
-import {
-  getConfigInputs,
-  getConfigModuleEvidence,
-} from '../config/input-observation';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
-import { ConfigObservation } from '../preflight/config-observation';
 import { callerIdentity, runtimeIdentity } from './endpoint';
 import type { PrepareRequest } from './protocol';
 import type { WorkspaceSession } from './session';
@@ -21,7 +15,6 @@ export interface PrewarmBinding {
   readonly caller: ReturnType<typeof callerIdentity>;
   readonly capabilities: readonly GovernanceCapabilityId[];
   readonly configBuffer: Buffer;
-  readonly inputs: ReadonlySet<string>;
 }
 
 export interface PrewarmStatus {
@@ -56,24 +49,6 @@ function debounceMs(): number {
 
 function isEnabled(): boolean {
   return process.env.LIMINA_DAEMON_PREWARM !== 'false';
-}
-
-function configInputs(config: ResolvedLiminaConfig): Set<string> {
-  const paths = new Set(getConfigInputs(config)?.keys());
-  paths.add(config.configPath);
-  const evidence = getConfigModuleEvidence(config);
-  if (evidence) {
-    for (const input of evidence.files.values()) {
-      paths.add(input.path);
-      if (input.logicalPath) paths.add(input.logicalPath);
-    }
-    for (const path of evidence.requestBindings.keys()) paths.add(path);
-    for (const { path, resolvedPath } of evidence.dependencies.values()) {
-      paths.add(path);
-      paths.add(resolvedPath);
-    }
-  }
-  return paths;
 }
 
 // Only a successful foreground preparation can arm the next idle analysis.
@@ -183,15 +158,6 @@ export class IdlePrewarm {
     } catch {
       if (signal.aborted) return;
       this.#stats.failed++;
-      // A failed analysis may recover on the next edit. A stale config
-      // requires a fresh foreground evaluation, even after a missed event.
-      try {
-        new ConfigObservation(
-          receiveConfig(binding.configBuffer),
-        ).assertStable();
-      } catch {
-        this.#discardBinding();
-      }
     } finally {
       const cpu = process.cpuUsage(usage);
       this.#stats.cpuMs += (cpu.user + cpu.system) / 1000;
@@ -232,10 +198,8 @@ export class IdlePrewarm {
       effectiveConfigVersion(config) === undefined
     )
       return;
-    const inputs = configInputs(config);
-    this.#session.observePaths(inputs);
     const changes = this.#session.changes.since(version);
-    if (changes.overflow || changes.files.some((file) => inputs.has(file))) {
+    if (changes.overflow) {
       this.#discardBinding();
       return;
     }
@@ -244,9 +208,18 @@ export class IdlePrewarm {
       needsCallerEnvironment: missingCallerEnvironment.getStore() !== undefined,
       capabilities,
       configBuffer,
-      inputs,
     };
     this.#schedule();
+  }
+
+  async reset(): Promise<void> {
+    if (this.#binding !== undefined) {
+      this.#discardBinding();
+    }
+    this.#cancel(true);
+    await this.#active?.done;
+    this.#attemptedThrough = this.#session.changes.version;
+    this.#stats.consumedThrough = this.#session.changes.version;
   }
 
   setActiveClients(count: number): void {
@@ -258,7 +231,7 @@ export class IdlePrewarm {
   invalidate(file: string | undefined): void {
     if (!this.#binding) return;
     this.#cancel(false);
-    if (file === undefined || this.#binding.inputs.has(file)) {
+    if (file === undefined) {
       this.#discardBinding();
       return;
     }

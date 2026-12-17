@@ -77,8 +77,8 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
     '--input-type=module',
     '--eval',
     `import { loadConfig } from ${JSON.stringify(new URL('../config/loader.ts', import.meta.url).href)};
-     import { transferConfig } from ${JSON.stringify(new URL('../config/transfer.ts', import.meta.url).href)};
-     process.stdout.write(transferConfig(await loadConfig({configPath:process.argv[1]})));`,
+     import { prepareDaemonConfigTransfer } from ${JSON.stringify(new URL('../preflight/config-observation.ts', import.meta.url).href)};
+     process.stdout.write(prepareDaemonConfigTransfer(await loadConfig({configPath:process.argv[1]})).payload);`,
     fixture.path('limina.config.json'),
   ]);
   // No watcher hints. Every request must qualify its inputs from current evidence.

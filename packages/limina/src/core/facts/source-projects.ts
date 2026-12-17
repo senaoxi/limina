@@ -113,7 +113,14 @@ export async function collectSourceProjectFacts(
     const governingProject =
       unit === undefined || unit.configPath === project.configPath
         ? project
-        : await providers.tsconfig.getProject(unit.configPath, unit.context);
+        : await providers.tsconfig.getProject(
+            unit.configPath,
+            unit.context,
+            options.generatedGraph.dependencyAnalysis?.referenceValidation
+              ?.state === 'denied'
+              ? options.generatedGraph
+              : undefined,
+          );
     const collector =
       sharedResources ?? new ResourceFactCollector(workspaceLookup);
     try {

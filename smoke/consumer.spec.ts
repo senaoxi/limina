@@ -50,7 +50,7 @@ async function assertDefaultCheckWorkflow(
         isFull
           ? {
               regions: { source: { include: ['src/**/*.ts'] } },
-              graph: { rules: {} },
+              graph: { rules: [] },
               source: { knip: false },
               proof: { allowlist: [] },
             }

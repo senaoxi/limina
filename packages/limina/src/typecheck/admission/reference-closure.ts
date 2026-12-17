@@ -6,7 +6,6 @@ import { getRemoteGraphExecutionInputData } from '../../core/analysis-cache/exec
 import { frameworkExecutionInputs } from '../../core/analysis-cache/framework-execution-inputs';
 import { generatedExecutionInputs } from '../../core/analysis-cache/generated-execution-inputs';
 import { vueExecutionInputs } from '../../core/analysis-cache/vue-execution-inputs';
-import { readGraphRules } from '../../core/build-graph/generated/config-readers';
 import { governedSourceConfig } from '../../core/build-graph/governed-sources';
 import { libraryProjectionFiles } from '../../core/build-graph/library-projection';
 import type {
@@ -100,11 +99,10 @@ function frameworkSource(
 function frameworkClosure(
   graph: PreparedTsconfigGraph,
   target: TypecheckTarget,
-  config: ResolvedLiminaConfig,
 ): ExecutionReferenceClosure {
   const source = frameworkSource(graph, target);
   if (source.checkConfigPath !== undefined)
-    return svelteCheckClosure(graph, source, config);
+    return svelteCheckClosure(graph, source);
   const parsed = governedSourceConfig(source);
   const remoteData = getRemoteGraphExecutionInputData(graph);
   const frameworkObservations =
@@ -137,7 +135,6 @@ function frameworkClosure(
 function svelteCheckClosure(
   graph: PreparedTsconfigGraph,
   source: GovernedSourceUnit,
-  config: ResolvedLiminaConfig,
 ): ExecutionReferenceClosure {
   const identities = projectIdentities(graph);
   const aliases = referenceAliases(graph);
@@ -214,8 +211,8 @@ function svelteCheckClosure(
         reference: {
           checkerName: identity.checkerName,
           from: file,
+          fromSourceConfigPath: unit.configPath,
           to,
-          labels: readGraphRules(config, unit.configPath),
         },
       });
       pending.push(to);
@@ -242,7 +239,7 @@ export function collectExecutionReferenceClosure(
 ): ExecutionReferenceClosure {
   return target.checkerFamily === undefined
     ? nativeClosure({ graph, target, config })
-    : frameworkClosure(graph, target, config);
+    : frameworkClosure(graph, target);
 }
 function nativeClosure(options: {
   graph: PreparedTsconfigGraph;
@@ -390,8 +387,8 @@ function recordReference(
     reference: {
       checkerName: from.checkerName,
       from: fromDts,
+      fromSourceConfigPath: from.sourceConfigPath,
       to: toDts,
-      labels: readGraphRules(context.config, from.sourceConfigPath),
     },
   });
 }
