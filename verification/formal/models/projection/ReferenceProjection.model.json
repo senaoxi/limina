@@ -75,9 +75,9 @@
   "counterexamples": "A self-consistent omission is still missing if required by source; scheduling can conceal the loss only in a mutant.",
   "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files. Run external-library-checker-qualification.spec.ts for physical governed targets reached through node_modules or an escaping path and their generated references and cycle diagnostics. Use producer-handoff-reuse.spec.ts to check that removing an import drops the outgoing edge and matches forced generation.",
   "driftReview": {
-    "baseline": "e30b5560eee626c5357c2c17fa244b91e3fbfa8a",
-    "committedSourceHash": "aa4026698d5b76bf5e7b54efddb3fb1387cc05768d6921ca46e7184bacb4ec09",
-    "sourceHash": "aa4026698d5b76bf5e7b54efddb3fb1387cc05768d6921ca46e7184bacb4ec09",
+    "baseline": "57261cbdf7f2e10dbd2a3043a1f2eaa68b5eacdb",
+    "committedSourceHash": "c72ad96d8562bc891a3ca8622f8dec7dc73da39a75c5c2c79aad15059b4d32f1",
+    "sourceHash": "c72ad96d8562bc891a3ca8622f8dec7dc73da39a75c5c2c79aad15059b4d32f1",
     "modelHash": "fb529d0545c965a5ed9c82ae9df4ec8695e076430625fe99fab18e3f5e7c6283"
   }
 }
