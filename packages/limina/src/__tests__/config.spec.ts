@@ -144,6 +144,12 @@ describe('defineConfig', () => {
             },
           },
         },
+        rules: [
+          {
+            from: 'packages/web/tsconfig.json',
+            deny: [{ dep: 'node:fs', reason: 'Browser entry.' }],
+          },
+        ],
       },
       package: {
         entries: [
@@ -170,7 +176,14 @@ describe('defineConfig', () => {
         rules: [
           {
             from: 'packages/web/tsconfig.json',
-            deny: { deps: [{ name: 'node:fs', reason: 'Browser entry.' }] },
+            deny: {
+              refs: [
+                {
+                  path: 'packages/server/tsconfig.json',
+                  reason: 'Browser entry.',
+                },
+              ],
+            },
           },
         ],
       },
@@ -247,8 +260,11 @@ describe('defineConfig', () => {
       level: 'warning',
       strict: true,
     });
-    expect(config.graph?.rules?.[0]?.deny?.deps).toEqual([
-      { name: 'node:fs', reason: 'Browser entry.' },
+    expect(config.source?.rules?.[0]?.deny).toEqual([
+      { dep: 'node:fs', reason: 'Browser entry.' },
+    ]);
+    expect(config.graph?.rules?.[0]?.deny?.refs).toEqual([
+      { path: 'packages/server/tsconfig.json', reason: 'Browser entry.' },
     ]);
     expect(config.release?.contentHash?.baselineTag).toBe('next');
     expect(config.release?.contentHash?.builtinIgnore).toBe(false);
@@ -2031,6 +2047,7 @@ describe('configuration-driven default governance', () => {
     { source: { knip: { workspaces: {} } } },
     { source: { forbidCrossPackageRelativeImports: true } },
     { source: { importAuthority: { allow: {} } } },
+    { source: { rules: [] } },
   ])('accepts explicit empty collections and false: %j', (config) => {
     expect(() => validateLiminaConfig(config)).not.toThrow();
     expect(defineConfig(config)).toBe(config);
@@ -2050,6 +2067,19 @@ describe('configuration-driven default governance', () => {
       },
       field: 'experimental',
     },
+    {
+      config: {
+        graph: {
+          rules: [
+            {
+              from: 'tsconfig.json',
+              deny: { deps: [{ name: 'node:fs', reason: 'moved' }] },
+            },
+          ],
+        },
+      },
+      field: 'source.rules',
+    },
     { config: { proof: { allowlist: undefined } }, field: 'proof.allowlist' },
     { config: { proof: { allowlist: {} } }, field: 'proof.allowlist' },
     ...['metadata', '01', '4294967295', '9007199254740992'].map((field) => ({
@@ -2068,6 +2098,32 @@ describe('configuration-driven default governance', () => {
     },
     { config: { proof: { allowlist: [], coverage: true } }, field: 'coverage' },
     { config: { source: { knip: undefined } }, field: 'source.knip' },
+    { config: { source: { rules: {} } }, field: 'source.rules' },
+    {
+      config: { source: { rules: [{ from: 'tsconfig.json' }] } },
+      field: 'source.rules[0].deny',
+    },
+    {
+      config: {
+        source: {
+          rules: [
+            {
+              from: 'tsconfig.json',
+              deny: [{ name: 'node:fs', reason: 'renamed to dep' }],
+            },
+          ],
+        },
+      },
+      field: 'source.rules[0].deny[0].dep',
+    },
+    {
+      config: {
+        source: {
+          rules: [{ from: 'tsconfig.json', deny: [], experimental: true }],
+        },
+      },
+      field: 'experimental',
+    },
     {
       config: { source: { knip: false, declarations: undefined } },
       field: 'declarations',

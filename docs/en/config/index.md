@@ -28,8 +28,8 @@ Start with `defineConfig({})` when [adding Limina to a project](../existing-proj
 
 ### Apply team conventions on every check
 
-- For cross-package relative paths, shared dependencies or unused files, see [`source`](./source-checks.md).
-- To restrict imports in browser code or prevent references between particular projects, see [`graph.rules`](./graph-rules.md). Each rule selects its owning source `tsconfig` files centrally with `from` globs in the Limina config.
+- For cross-package relative paths, shared dependencies, forbidden dependency rules (`source.rules`), or unused files, see [`source`](./source-checks.md).
+- To restrict project references between particular source `tsconfig` files, see [`graph.rules`](./graph-rules.md). Each rule selects its owning source `tsconfig` files centrally with `from` globs in the Limina config.
 
 ### Arrange steps and inspect deliverables
 

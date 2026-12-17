@@ -72,7 +72,6 @@ function validateProjectReferences(
     projectsByPath: state.projectsByPath,
     rules: state.graphRules,
     skipReferenceRules: shouldSkipReferenceRules,
-    workspaceLookup: state.workspaceLookup,
   });
 }
 

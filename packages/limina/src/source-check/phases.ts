@@ -6,6 +6,7 @@ import {
   measureTaskProgress,
   reportGovernanceWork,
 } from '../execution/progress';
+import { createGeneratedGraphPathAliases } from '../governance/source-config-rules';
 import { sourceImportDigest } from '../governance/source-imports';
 import type { SourceImportVerdictEntry } from '../governance/verdict-cache';
 import { assertGovernanceInputsStable } from '../preflight/daemon-bridge';
@@ -19,6 +20,7 @@ import {
 import { resolveKnipCliPath } from './knip';
 import { sourceConfigPaths } from './plan';
 import { isFinishSourceCheck } from './result-reporting';
+import { normalizeSourceRules } from './rule-normalization';
 import {
   createSourceCheckState,
   persistSourceVerdicts,
@@ -184,6 +186,7 @@ type SourceImportAuthorityPhaseInput = Readonly<
     | 'checks'
     | 'config'
     | 'findings'
+    | 'generatedGraph'
     | 'incremental'
     | 'options'
     | 'packageOwners'
@@ -222,6 +225,19 @@ async function runSourceImportAuthorityPhase(
     findings: state.findings,
     ownerIdentities,
   });
+  const sourceRules = normalizeSourceRules({
+    checks: state.checks,
+    config: state.config,
+    findings: state.findings,
+    projectPathAliases: createGeneratedGraphPathAliases(state.generatedGraph),
+    projectPaths: state.sourceProjectEntries.map(
+      (entry) => entry.project.configPath,
+    ),
+    solutionConfigPaths: new Set(
+      state.generatedGraph.ownershipPlan.solutions.keys(),
+    ),
+    sourceConfigPaths: state.generatedGraph.ownershipPlan.typeConfigs.keys(),
+  });
 
   const { previousCache, nextCache, scope, evidence } = state.incremental;
   if (evidence.mode === 'reuse') {
@@ -246,6 +262,7 @@ async function runSourceImportAuthorityPhase(
     findings: state.findings,
     rootPackage: state.rootPackage,
     runtimeModuleRules,
+    sourceRules,
     workspaceLookup: state.workspaceLookup,
   };
   let hitCount = 0;
@@ -273,9 +290,16 @@ async function runSourceImportAuthorityPhase(
     }
     if (!('imports' in batch))
       throw new Error('Unqualified daemon source verdict.');
+    const checkerName =
+      entry.checkerNames.length === 1 ? entry.checkerNames[0] : undefined;
     if (!digest || !factsDigest) {
       for (const collected of batch.imports)
-        addSourceImportProblem({ base, collected, project: entry.project });
+        addSourceImportProblem({
+          base,
+          checkerName,
+          collected,
+          project: entry.project,
+        });
       dirtyFiles += new Set(
         batch.imports.map((input) => input.importRecord.filePath),
       ).size;
@@ -309,6 +333,7 @@ async function runSourceImportAuthorityPhase(
       const before = state.checks.value;
       addSourceImportProblem({
         base,
+        checkerName,
         collected: input,
         project: entry.project,
       });
@@ -452,6 +477,7 @@ export async function isFinishSourceCheckAnalysis(
       config: state.config,
       collectProjectFacts: state.collectProjectFacts,
       findings: state.findings,
+      generatedGraph: state.generatedGraph,
       incremental: state.incremental,
       options: state.options,
       packageOwners: state.packageOwners,

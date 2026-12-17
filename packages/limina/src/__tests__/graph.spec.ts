@@ -557,22 +557,6 @@ const denyNodeReference: GraphConfig = {
   ],
 };
 
-const denyInternalDependency: GraphConfig = {
-  rules: [
-    {
-      from: 'packages/app/tsconfig.lib.json',
-      deny: {
-        deps: [
-          {
-            name: '@example/internal',
-            reason: 'runtime package must not consume internal directly',
-          },
-        ],
-      },
-    },
-  ],
-};
-
 function createVueWorkspacePackageFiles(options: {
   appReferences?: string[];
   appSource: string;
@@ -2002,9 +1986,9 @@ describe('runGraphCheck checker entry', () => {
                   {
                     from: 'packages/a/tsconfig.lib.json',
                     deny: {
-                      deps: [
+                      refs: [
                         {
-                          name: '@fixture/b',
+                          path: 'packages/b/tsconfig.lib.json',
                           reason: 'application may not depend on b',
                         },
                       ],
@@ -2394,7 +2378,7 @@ describe('runGraphCheck graph rules', () => {
       code: LIMINA_CHECK_ISSUE_CODES.graphWorkspacePackageNameMissing,
     },
     {
-      name: 'denied dependency',
+      name: 'denied reference',
       declared: true,
       targetNamed: true,
       sourceNamed: true,
@@ -2467,9 +2451,9 @@ describe('runGraphCheck graph rules', () => {
                   {
                     from: 'packages/a/tsconfig.lib.json',
                     deny: {
-                      deps: [
+                      refs: [
                         {
-                          name: '@fixture/b',
+                          path: 'packages/b/tsconfig.lib.json',
                           reason: 'runtime must not depend on node internals',
                         },
                       ],
@@ -2554,12 +2538,12 @@ describe('runGraphCheck graph rules', () => {
             },
           },
           {
-            from: 'app/tsconfig.runtime.json',
-            deny: {
-              deps: [
+            from: 'app/tsconfig.*.json',
+            allow: {
+              refs: [
                 {
-                  name: 'node:*',
-                  reason: 'runtime code must not import Node builtins',
+                  path: 'app/tsconfig.*.json',
+                  reason: 'Allow sibling app configs.',
                 },
               ],
             },
@@ -2645,87 +2629,6 @@ describe('runGraphCheck graph rules', () => {
     },
     {
       expected: false,
-      files: () =>
-        createLocalBoundaryFiles({
-          limina: 'runtime',
-          runtimeSource:
-            "import { z } from 'zod/v4';\nexport const runtimeValue = z;\n",
-        }),
-      graph: {
-        rules: [
-          {
-            from: 'app/tsconfig.runtime.json',
-            deny: {
-              deps: [
-                {
-                  name: 'zod',
-                  reason: 'runtime code must not import validation packages',
-                },
-              ],
-            },
-          },
-        ],
-      },
-      name: 'denies raw third-party package subpath imports configured in deps',
-    },
-    {
-      expected: false,
-      files: () => ({
-        ...createLocalBoundaryFiles({
-          limina: 'runtime',
-          runtimeSource:
-            "import { internalValue } from '#internal/value';\nexport const runtimeValue = internalValue;\n",
-        }),
-        'app/package.json': stringifyConfig({
-          imports: { '#internal/*': './internal/*.ts' },
-          name: '@example/app',
-          type: 'module',
-        }),
-      }),
-      graph: {
-        rules: [
-          {
-            from: 'app/tsconfig.runtime.json',
-            deny: {
-              deps: [
-                {
-                  name: '#internal/*',
-                  reason: 'runtime code must not import internal aliases',
-                },
-              ],
-            },
-          },
-        ],
-      },
-      name: 'denies raw package.json imports configured in deps',
-    },
-    {
-      expected: false,
-      files: () =>
-        createLocalBoundaryFiles({
-          limina: 'runtime',
-          runtimeSource:
-            "import { readFileSync } from 'node:fs';\nexport const runtimeValue = readFileSync;\n",
-        }),
-      graph: {
-        rules: [
-          {
-            from: 'app/tsconfig.runtime.json',
-            deny: {
-              deps: [
-                {
-                  name: 'node:*',
-                  reason: 'runtime code must not import Node builtins',
-                },
-              ],
-            },
-          },
-        ],
-      },
-      name: 'denies Node builtin imports configured in deps',
-    },
-    {
-      expected: false,
       files: () => ({
         ...createLocalBoundaryFiles({
           limina: 'runtime',
@@ -2761,27 +2664,6 @@ describe('runGraphCheck graph rules', () => {
         ],
       },
       name: 'reports graph ref rule targets outside the graph',
-    },
-    {
-      expected: false,
-      files: () =>
-        createWorkspacePackageFiles({
-          appSource:
-            "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
-        }),
-      graph: denyInternalDependency,
-      linkInternal: true,
-      name: 'denies imports to configured workspace deps',
-    },
-    {
-      expected: false,
-      files: () =>
-        createWorkspacePackageFiles({
-          appSource:
-            "import { internalValue } from '../../internal/src/index';\nexport const value = internalValue;\n",
-        }),
-      graph: denyInternalDependency,
-      name: 'denies relative imports into configured workspace deps',
     },
     {
       expected: true,
@@ -2874,6 +2756,27 @@ describe('runGraphCheck graph rules', () => {
     name: string;
   }>([
     {
+      error: /graph\.rules\[0\]\.deny\.deps[\s\S]*source\.rules/u,
+      files: () =>
+        createWorkspacePackageFiles({ appSource: 'export const value = 1;\n' }),
+      graph: {
+        rules: [
+          {
+            from: 'packages/app/tsconfig.lib.json',
+            deny: {
+              deps: [
+                {
+                  name: 'node:*',
+                  reason: 'moved to source.rules',
+                },
+              ],
+            },
+          },
+        ],
+      } as unknown as GraphConfig,
+      name: 'rejects moved deny.deps graph rule config with migration guidance',
+    },
+    {
       error: 'graph.rules[0].deny.workspaceDeps',
       files: () =>
         createWorkspacePackageFiles({ appSource: 'export const value = 1;\n' }),
@@ -2949,37 +2852,6 @@ describe('runGraphCheck graph rules', () => {
         await expect(isRunGraphCheck(fixture.config)).rejects.toThrow(error);
       },
       { checkers, graph },
-    );
-  });
-
-  it('denies require.resolve workspace deps configured in deps', async () => {
-    await withFixture(
-      createWorkspacePackageFiles({
-        appSource:
-          "export const internalPath = require.resolve('@example/internal');\n",
-      }),
-      async (fixture) => {
-        await linkInternalPackage(fixture.rootDir);
-
-        const { issues, passed } = await runGraphCheckWithIssues(
-          fixture.config,
-        );
-
-        expect(passed).toBe(false);
-        expect(issues).toContainEqual(
-          expect.objectContaining({
-            code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
-            packageName: '@example/internal',
-            title: 'Denied graph access',
-          }),
-        );
-        expect(issues).not.toContainEqual(
-          expect.objectContaining({
-            code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
-          }),
-        );
-      },
-      { graph: denyInternalDependency },
     );
   });
 

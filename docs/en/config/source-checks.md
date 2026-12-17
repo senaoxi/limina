@@ -9,6 +9,7 @@ The default `limina check` includes source checks. Omitting `source` and setting
 | Field                                      | Purpose                                                                      | When omitted                                              |
 | ------------------------------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `source.importAuthority`                   | Grant selected source access to dependencies declared by the governance root | Normally, the importing package declares the dependency   |
+| `source.rules`                             | Forbid packages, `#imports`, or Node built-ins per source `tsconfig`         | No dependency deny rules are applied                      |
 | `source.runtimeModules`                    | Configure runtime environment modules exempt from bare package authorization | Node.js built-ins and unresolved runtime protocol modules |
 | `source.forbidCrossPackageRelativeImports` | Restrict relative imports to one package scope                               | `false` in releases that support the option               |
 | `source.knip`                              | Check unused workspace dependencies and unused source modules                | Disabled; enabling it requires `knip` to be installed     |
@@ -95,6 +96,52 @@ interface SourceImportAuthorityWorkspaceRootGrant {
 
 For imports used at runtime by the source owner, prefer declaring the dependency in that owner's manifest.
 
+## rules
+
+- **Type:** `SourceRule[]`
+- **Entry shape:** `{ from: string | string[]; deny: Array<{ dep: string; reason: string }> }`
+
+`source.rules` forbids matching source projects from importing selected packages, `package.json#imports` specifiers, or Node.js built-in modules during `source:check`. Use `rules: []` for an empty rule list. To restrict TypeScript project references between source `tsconfig` files, use [`graph.rules`](./graph-rules.md).
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    rules: [
+      {
+        from: 'apps/web/tsconfig.json',
+        deny: [
+          {
+            dep: 'node:*',
+            reason: 'Browser code cannot depend on Node built-in modules.',
+          },
+          {
+            dep: '@acme/internal-node',
+            reason: 'Browser code cannot import the server-only package.',
+          },
+          {
+            dep: '#server/*',
+            reason: 'Browser code cannot import server-only subpath aliases.',
+          },
+        ],
+      },
+    ],
+  },
+});
+```
+
+`from` uses the same selector rules as [`graph.rules`](./graph-rules.md#rules): it matches against **activated source configs** (POSIX paths relative to `config.rootDir`, excluding solution `tsconfig.json` aggregators and `.limina/` generated files).
+
+- Always write the `tsconfig` filename or a wildcard explicitly (for example, `'apps/*/tsconfig.json'` or `'packages/**/tsconfig.*.json'`). Bare directory paths are not expanded.
+- A literal path pointing to a solution config, `.limina/`, a directory, or a missing/unreachable config—or an invalid `deny` entry—reports `LIMINA_SOURCE_RULE_INVALID`.
+- A wildcard glob that matches zero activated source configs emits a warning instead of an error.
+- When multiple rules match the same source config, all matching rules apply together (logical AND), and each violating rule is reported.
+
+Each `deny` entry's `dep` must be a package root (matching both the package root and its subpaths, such as `zod` matching `zod/v4`), a `package.json#imports` pattern such as `#server/*`, a Node built-in such as `fs` or `node:fs` (following the active Node runtime's `module.isBuiltin()` check, so prefix-only built-ins such as `node:test` require the `node:` prefix), or `node:*` for all Node built-ins. Limina checks both the raw import specifier and the resolved target's package name, so relative imports or subpath aliases targeting a denied workspace or `node_modules` package are also flagged with `LIMINA_SOURCE_DEPENDENCY_DENIED`.
+
+`source.rules` runs independently of `source.runtimeModules`: default or configured `runtimeModules` exemptions do not bypass a `source.rules` denial.
+
 ## runtimeModules
 
 - **Type:** `string[]`
@@ -123,7 +170,7 @@ export default defineConfig({
 });
 ```
 
-You can also replace the defaults with `['node:*']`. This exempts `node:fs`. Bare `fs` loses this exemption and follows the other applicable rules. To prohibit Node built-ins in browser code, use `deny.deps` in [Graph Rules](./graph-rules.md).
+You can also replace the defaults with `['node:*']`. This exempts `node:fs`. Bare `fs` loses this exemption and follows the other applicable rules. To prohibit Node built-ins in browser code, use [`source.rules`](#rules).
 
 ```js
 import { defineConfig } from 'limina';
@@ -139,7 +186,7 @@ Entries must be non-empty positive bare or protocol module specifier strings (or
 
 Configured `runtimeModules` entries apply only when module resolution yields no physical file or resolves to a declaration file from a separate type package (such as `node_modules/@types/vscode/index.d.ts`). They never bypass governance boundaries, workspace packages, or installed runtime packages in `node_modules` (for example an undeclared `zod` package that bundles `.d.ts` files).
 
-Bundler and framework virtual modules (`virtual:*`, `\0*`, `astro:*`, `$app/*`, `$env/*`, `$service-worker`), `URL` / `data` / `file` specifiers, and comment-only specifiers remain excluded from bare package authorization independently of `source.runtimeModules`. `source.runtimeModules` does not affect TypeScript project-reference derivation, [`graph.rules`](./graph-rules.md) dependency denials (such as forbidding `node:*` in browser projects), [`package.entries[].boundary`](./package-checks.md), or compiler type checking.
+Bundler and framework virtual modules (`virtual:*`, `\0*`, `astro:*`, `$app/*`, `$env/*`, `$service-worker`), `URL` / `data` / `file` specifiers, and comment-only specifiers remain excluded from bare package authorization independently of `source.runtimeModules`. `source.runtimeModules` does not affect TypeScript project-reference derivation, [`source.rules`](#rules) dependency denials (such as forbidding `node:*` in browser projects), [`package.entries[].boundary`](./package-checks.md), or compiler type checking.
 
 ## knip
 

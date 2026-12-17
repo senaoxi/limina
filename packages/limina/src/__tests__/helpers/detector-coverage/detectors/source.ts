@@ -29,6 +29,19 @@ export const SOURCE_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
       'packages/limina/src/__tests__/source-findings.spec.ts',
     ],
   },
+  [LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied]: {
+    kind: 'fixture',
+    producers: [
+      'packages/limina/src/source-check/rule-findings.ts#addDeniedDependencyImportProblems',
+    ],
+    task: 'source:check',
+    tests: [
+      'packages/limina/fixtures/detectors/source/dependency-denied/case.mts',
+      'packages/limina/integration/tests/detector-fixtures.spec.ts',
+      'packages/limina/src/__tests__/source-findings.spec.ts',
+      'packages/limina/src/__tests__/source.spec.ts',
+    ],
+  },
   [LIMINA_CHECK_ISSUE_CODES.sourceImportAuthorityInvalid]: {
     kind: 'fixture',
     producers: [
@@ -127,6 +140,20 @@ export const SOURCE_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     ],
     task: 'source:check',
     tests: [
+      'packages/limina/src/__tests__/source-findings.spec.ts',
+      'packages/limina/src/__tests__/source.spec.ts',
+    ],
+  },
+  [LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid]: {
+    kind: 'fixture',
+    producers: [
+      'packages/limina/src/source-check/rule-findings.ts#addSourceRuleConfigFinding',
+      'packages/limina/src/source-check/rule-findings.ts#addSourceRuleValueConfigFinding',
+    ],
+    task: 'source:check',
+    tests: [
+      'packages/limina/fixtures/detectors/source/rule-invalid/case.mts',
+      'packages/limina/integration/tests/detector-fixtures.spec.ts',
       'packages/limina/src/__tests__/source-findings.spec.ts',
       'packages/limina/src/__tests__/source.spec.ts',
     ],

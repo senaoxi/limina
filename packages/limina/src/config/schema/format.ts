@@ -193,6 +193,13 @@ const issueFormatters: readonly IssueFormatter[] = [
     field: 'source.importAuthority',
     title: 'Invalid source import authority config:',
   }),
+  {
+    format: (context) =>
+      formatIssueReason(context, 'Invalid source rules config:'),
+    matches: (context) =>
+      isMatchesFieldTree(context, 'source.rules') ||
+      context.field.startsWith('source.rules['),
+  },
   createTreeFormatter({
     field: 'source',
     title: 'Invalid Limina source config:',

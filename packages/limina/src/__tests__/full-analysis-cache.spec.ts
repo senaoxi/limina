@@ -438,9 +438,34 @@ describe('R03 evaluation, own data and namespace validity', () => {
   it('rebuilds the entire analysis model on policy changes and restores equal configuration without publishing', async () => {
     const workspace = fixture();
     workspace.writeFiles({
-      'src/a.ts': "import fs from 'node:fs'; export const result = fs;",
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [
+          { path: './a/tsconfig.json' },
+          { path: './b/tsconfig.json' },
+        ],
+      }),
+      'a/tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          noLib: true,
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+        },
+        include: ['src/**/*.ts'],
+      }),
+      'b/tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          noLib: true,
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+        },
+        include: ['src/**/*.ts'],
+      }),
+      'a/src/index.ts':
+        "import { value } from '../../b/src/index.js'; export const result = value;",
+      'b/src/index.ts': 'export const value = 1;',
       'limina.config.mjs': `export default {regions: {checkers:{tsc:{include:['tsconfig.json']}}},
-graph:{rules:process.env.LIMINA_CONFIG_DENIED === 'yes' ? [{from:'tsconfig.json',deny:{deps:[{name:'node:*',reason:'runtime policy'}]}}] : []}};`,
+graph:{rules:process.env.LIMINA_CONFIG_DENIED === 'yes' ? [{from:'a/tsconfig.json',deny:{refs:[{path:'b/tsconfig.json',reason:'runtime policy'}]}}] : []}};`,
     });
     const [first, changed, uncached, clean] = workspace.execute<
       GraphRunResult[]

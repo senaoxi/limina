@@ -8,8 +8,8 @@ import { normalizeAbsolutePath } from '#utils/path';
 import { isBuiltin } from 'node:module';
 import path from 'pathe';
 import type {
-  GraphRuleDependencyDeny,
-  NormalizedGraphRules,
+  NormalizedSourceRules,
+  SourceRuleDependencyDeny,
 } from './rule-types';
 
 function isMatchesWildcardParts(options: {
@@ -45,7 +45,7 @@ function normalizeNodeBuiltinName(name: string): string {
 function getNodeBuiltinRuleName(
   name: string,
 ): Pick<
-  GraphRuleDependencyDeny,
+  SourceRuleDependencyDeny,
   'matchAllNodeBuiltins' | 'normalizedName'
 > | null {
   if (name === 'node:*') {
@@ -61,15 +61,15 @@ function createNodeBuiltinDependency(
   name: string,
   reason: string,
   ruleId: string,
-): GraphRuleDependencyDeny | null {
+): SourceRuleDependencyDeny | null {
   const normalized = getNodeBuiltinRuleName(name);
   if (normalized === null) {
     return null;
   }
   return {
+    dep: name,
     kind: 'node-builtin',
     matchAllNodeBuiltins: normalized.matchAllNodeBuiltins,
-    name,
     normalizedName: normalized.normalizedName,
     reason,
     ruleId,
@@ -80,14 +80,14 @@ function createPackageImportDependency(
   name: string,
   reason: string,
   ruleId: string,
-): GraphRuleDependencyDeny | null {
+): SourceRuleDependencyDeny | null {
   if (!isPackageImportSpecifier(name)) {
     return null;
   }
   return {
+    dep: name,
     kind: 'package-import',
     matchAllNodeBuiltins: false,
-    name,
     normalizedName: name,
     reason,
     ruleId,
@@ -107,14 +107,14 @@ function createPackageDependency(
   name: string,
   reason: string,
   ruleId: string,
-): GraphRuleDependencyDeny | null {
+): SourceRuleDependencyDeny | null {
   if (isInvalidPackageRuleName(name)) {
     return null;
   }
   return {
+    dep: name,
     kind: 'package',
     matchAllNodeBuiltins: false,
-    name,
     normalizedName: name,
     reason,
     ruleId,
@@ -125,7 +125,7 @@ export function createNormalizedDependency(
   name: string,
   reason: string,
   ruleId: string,
-): GraphRuleDependencyDeny | null {
+): SourceRuleDependencyDeny | null {
   return (
     createNodeBuiltinDependency(name, reason, ruleId) ??
     createPackageImportDependency(name, reason, ruleId) ??
@@ -137,36 +137,21 @@ export function isNodeBuiltinSpecifier(specifier: string): boolean {
   return isBuiltin(specifier);
 }
 
-function getRuleDependencies(
-  rules: NormalizedGraphRules,
-  fromConfigPath: string,
-): GraphRuleDependencyDeny[] {
-  const normalized = normalizeAbsolutePath(fromConfigPath);
-  const fromSource = rules.dtsToSource.get(normalized) ?? normalized;
-  const result: GraphRuleDependencyDeny[] = [];
-  for (const rule of rules.rules) {
-    if (!rule.fromSources.has(fromSource)) continue;
-    result.push(...rule.denyDeps);
-  }
-  return result;
-}
-
-export function getDeniedDependencyRuleForPackage(
-  rules: NormalizedGraphRules,
-  fromConfigPath: string,
+function findPackageRule(
+  dependencies: readonly SourceRuleDependencyDeny[],
   packageName: string,
-): GraphRuleDependencyDeny | null {
+): SourceRuleDependencyDeny | null {
   return (
-    getRuleDependencies(rules, fromConfigPath).find(
+    dependencies.find(
       (rule) => rule.kind === 'package' && rule.normalizedName === packageName,
     ) ?? null
   );
 }
 
 function findPackageImportRule(
-  dependencies: readonly GraphRuleDependencyDeny[],
+  dependencies: readonly SourceRuleDependencyDeny[],
   specifier: string,
-): GraphRuleDependencyDeny | null {
+): SourceRuleDependencyDeny | null {
   return (
     dependencies.find(
       (rule) =>
@@ -177,7 +162,7 @@ function findPackageImportRule(
 }
 
 function isMatchesNodeRule(
-  rule: GraphRuleDependencyDeny,
+  rule: SourceRuleDependencyDeny,
   normalizedSpecifier: string,
 ): boolean {
   return (
@@ -187,9 +172,9 @@ function isMatchesNodeRule(
 }
 
 function findNodeBuiltinRule(
-  dependencies: readonly GraphRuleDependencyDeny[],
+  dependencies: readonly SourceRuleDependencyDeny[],
   specifier: string,
-): GraphRuleDependencyDeny | null {
+): SourceRuleDependencyDeny | null {
   if (!isNodeBuiltinSpecifier(specifier)) {
     return null;
   }
@@ -209,33 +194,43 @@ function isNonPackageDependencySpecifier(specifier: string): boolean {
   ].some(Boolean);
 }
 
-function findDirectDependencyRule(
-  dependencies: readonly GraphRuleDependencyDeny[],
+function findRuleForSpecifier(
+  dependencies: readonly SourceRuleDependencyDeny[],
   specifier: string,
-): GraphRuleDependencyDeny | null {
-  return (
+): SourceRuleDependencyDeny | null {
+  const direct =
     findPackageImportRule(dependencies, specifier) ??
-    findNodeBuiltinRule(dependencies, specifier)
-  );
-}
-
-export function getDeniedDependencyRuleForSpecifier(
-  rules: NormalizedGraphRules,
-  fromConfigPath: string,
-  specifier: string,
-): GraphRuleDependencyDeny | null {
-  const directRule = findDirectDependencyRule(
-    getRuleDependencies(rules, fromConfigPath),
-    specifier,
-  );
-  if (directRule !== null) {
-    return directRule;
+    findNodeBuiltinRule(dependencies, specifier);
+  if (direct !== null) {
+    return direct;
   }
   return isNonPackageDependencySpecifier(specifier)
     ? null
-    : getDeniedDependencyRuleForPackage(
-        rules,
-        fromConfigPath,
-        getPackageRootSpecifier(specifier),
-      );
+    : findPackageRule(dependencies, getPackageRootSpecifier(specifier));
+}
+
+export function getDeniedDependencyRulesForImport(options: {
+  fromConfigPath: string;
+  resolvedPackageName: string | null;
+  rules: NormalizedSourceRules;
+  specifier: string;
+}): SourceRuleDependencyDeny[] {
+  if (options.rules.rules.length === 0) {
+    return [];
+  }
+  const normalized = normalizeAbsolutePath(options.fromConfigPath);
+  const fromSource = options.rules.dtsToSource.get(normalized) ?? normalized;
+  const violations: SourceRuleDependencyDeny[] = [];
+  for (const rule of options.rules.rules) {
+    if (!rule.fromSources.has(fromSource)) continue;
+    const matched =
+      findRuleForSpecifier(rule.deny, options.specifier) ??
+      (options.resolvedPackageName === null
+        ? null
+        : findPackageRule(rule.deny, options.resolvedPackageName));
+    if (matched !== null) {
+      violations.push(matched);
+    }
+  }
+  return violations;
 }

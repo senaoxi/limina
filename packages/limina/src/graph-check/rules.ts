@@ -1,9 +1,4 @@
 export {
-  getDeniedDependencyRuleForPackage as getDeniedDepRuleForPackage,
-  getDeniedDependencyRuleForSpecifier as getDeniedDepRuleForSpecifier,
-  isNodeBuiltinSpecifier,
-} from './dependency-rules';
-export {
   getAllowedReferenceRule as getAllowedRefRule,
   getDeniedReferenceRule as getDeniedRefRule,
   getDeniedReferenceRules as getDeniedRefRules,

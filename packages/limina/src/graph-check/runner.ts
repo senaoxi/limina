@@ -111,8 +111,7 @@ async function isRunGraphCheck(
             newFindings.some(
               (finding) =>
                 (finding.code === LIMINA_CHECK_ISSUE_CODES.graphAccessDenied &&
-                  finding.facts.kind === 'project-reference' &&
-                  finding.facts.ruleKind === 'reference') ||
+                  finding.facts.kind === 'project-reference') ||
                 finding.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle ||
                 finding.code === LIMINA_CHECK_ISSUE_CODES.graphConfigInvalid,
             );

@@ -2,13 +2,13 @@ import type { CheckerProjectConfigCache } from '#checkers';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
+import { createGeneratedGraphPathAliases } from '../governance/source-config-rules';
 import {
   canUseVerdictCache,
   type GraphVerdictCacheData,
   type VerdictCacheScope,
 } from '../governance/verdict-cache';
 import type { LiminaPreflightManager } from '../preflight';
-import { createGeneratedGraphPathAliases } from './check-context';
 import type { GraphFinding } from './findings';
 import { GraphVerdicts } from './incremental';
 import {
@@ -78,7 +78,6 @@ export async function prepareGraphContext(options: {
     });
   const graphRules = normalizeGraphRules({
     config,
-    include: { deps: true, refs: true },
     packages,
     findings,
     projectPathAliases: createGeneratedGraphPathAliases(generatedGraph),

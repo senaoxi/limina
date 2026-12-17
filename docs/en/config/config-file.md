@@ -60,7 +60,7 @@ The outer config can be empty. Once you add a group of rules, supply its require
 
 - `graph` requires `rules`. Use `rules: []` when there are no additional rules.
 - `proof` requires `allowlist`. Use `allowlist: []` when there are no exceptions.
-- `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
+- `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, `rules`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), `rules: []` declares no additional dependency deny rules, and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
 
 The `graph`, `source`, and `proof` domains and their nested fields do not accept an explicit `undefined`. Omit a field when you want its default. Unknown fields, invalid types, and empty domains fail at loading. Checks report paths, ownership, and coverage problems that require examining the workspace.
 
@@ -167,13 +167,12 @@ With caching enabled, a warm run can reuse a validated analysis model; a cold ru
 For example, create a `rules.json` file beside the Limina config:
 
 ```json
-{
-  "browser": {
-    "deny": {
-      "deps": [{ "name": "node:*", "reason": "Browser code cannot depend on Node built-ins" }]
-    }
+[
+  {
+    "from": "apps/web/tsconfig.json",
+    "deny": [{ "dep": "node:*", "reason": "Browser code cannot depend on Node built-ins" }]
   }
-}
+]
 ```
 
 This `limina.config.mjs` reads the file with `fs.readFileSync()` and declares it as a cache dependency:
@@ -186,11 +185,11 @@ const rules = JSON.parse(readFileSync(new URL('./rules.json', import.meta.url), 
 
 export default defineConfig({
   cache: { dependencies: ['./rules.json'] },
-  graph: { rules },
+  source: { rules },
 });
 ```
 
-Merge these fields into any existing config. The `browser` rule only applies to source configs that use that label; see [Graph Rules](./graph-rules.md) for how to apply it.
+Merge these fields into any existing config. Each rule applies to activated source configs matching `from`; see [Source Checks](./source-checks.md#rules) for details.
 
 Once you use this config, a few details matter for the next check.
 

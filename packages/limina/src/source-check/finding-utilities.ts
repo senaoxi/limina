@@ -1,3 +1,4 @@
+import type { LiminaCheckIssueEvidence } from '../check-reporting/snapshot';
 import type {
   SourceFindingFactsByCode,
   SourceFindingForCode,
@@ -22,6 +23,7 @@ export function createSourceDiagnosticFinding<
   checkerName?: string;
   code: Code;
   detailLines?: readonly string[];
+  evidence?: readonly LiminaCheckIssueEvidence[];
   external?: SourceFindingForCode<Code>['external'];
   facts: SourceFindingFactsByCode[Code];
   filePath?: string;
@@ -40,7 +42,9 @@ export function createSourceDiagnosticFinding<
     code: options.code,
     detailLines: options.detailLines,
     detector: 'source',
-    evidence: [{ label: 'diagnostic', lines: [...options.lines] }],
+    evidence: options.evidence ?? [
+      { label: 'diagnostic', lines: [...options.lines] },
+    ],
     external: options.external,
     facts: options.facts,
     filePath: options.filePath,

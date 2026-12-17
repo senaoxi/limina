@@ -6,13 +6,7 @@ export interface GraphRuleReferenceEntry {
 export type GraphRuleReferenceDenyEntry = GraphRuleReferenceEntry;
 export type GraphRuleReferenceAllowEntry = GraphRuleReferenceEntry;
 
-export interface GraphRuleDependencyDenyEntry {
-  name: string;
-  reason: string;
-}
-
 export interface GraphRuleDenyConfig {
-  deps?: GraphRuleDependencyDenyEntry[];
   refs?: GraphRuleReferenceDenyEntry[];
 }
 

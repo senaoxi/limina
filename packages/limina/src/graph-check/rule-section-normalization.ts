@@ -1,21 +1,21 @@
 import { formatUnknownValue } from '#utils/values';
-import { addNormalizedDependency } from './dependency-rule-normalization';
 import { addNormalizedRuleReference } from './reference-rules';
 import {
   addConfigFinding,
   addUnknownFields,
-  isRuleKindEnabled,
   type NormalizationState,
 } from './rule-normalization-shared';
-import type { GraphRuleDependencyDeny, GraphRuleReference } from './rule-types';
+import type { GraphRuleReference } from './rule-types';
 
 const graphRuleAllowKeys = new Set(['refs']);
-const graphRuleDenyKeys = new Set(['deps', 'refs']);
+const graphRuleDenyKeys = new Set(['refs']);
+const graphRuleDenyKnownKeys = new Set(['deps', 'refs']);
+const movedDenyDependenciesReason =
+  'deny.deps has moved to source.rules; configure dependency denials under source.rules[].deny instead.';
 
 type RuleSection = 'allow' | 'deny';
 
 export interface NormalizedDenySection {
-  readonly deps: GraphRuleDependencyDeny[];
   readonly refs: Map<string, GraphRuleReference>;
 }
 
@@ -74,20 +74,33 @@ export function normalizeDenySection(options: {
   ruleId: string;
   state: NormalizationState;
 }): NormalizedDenySection {
-  const dependencies: GraphRuleDependencyDeny[] = [];
   const references = new Map<string, GraphRuleReference>();
   const { deny, ruleField, ruleId, state } = options;
   if (deny === undefined) {
-    return { deps: dependencies, refs: references };
+    return { refs: references };
+  }
+  const hasMovedDependencies = Object.hasOwn(deny, 'deps');
+  if (hasMovedDependencies) {
+    addConfigFinding({
+      details: [
+        `  field: ${ruleField}.deny.deps`,
+        `  value: ${formatUnknownValue(deny.deps)}`,
+        `  reason: ${movedDenyDependenciesReason}`,
+      ],
+      reason: movedDenyDependenciesReason,
+      state,
+    });
   }
   addUnknownFields({
-    allowedKeys: graphRuleDenyKeys,
+    allowedKeys: hasMovedDependencies
+      ? graphRuleDenyKnownKeys
+      : graphRuleDenyKeys,
     fieldPrefix: `${ruleField}.deny`,
     record: deny,
     reason: 'unknown graph rule deny field.',
     state,
   });
-  if (isRuleKindEnabled(state.include, 'refs') && deny.refs !== undefined) {
+  if (deny.refs !== undefined) {
     if (Array.isArray(deny.refs)) {
       normalizeReferenceEntries({
         entries: deny.refs,
@@ -106,29 +119,7 @@ export function normalizeDenySection(options: {
       });
     }
   }
-  if (isRuleKindEnabled(state.include, 'deps') && deny.deps !== undefined) {
-    if (Array.isArray(deny.deps)) {
-      for (const [index, entry] of deny.deps.entries()) {
-        addNormalizedDependency({
-          config: state.config,
-          deps: dependencies,
-          entry,
-          findings: state.findings,
-          index,
-          ruleField,
-          ruleId,
-        });
-      }
-    } else {
-      addInvalidArrayFinding({
-        field: `${ruleField}.deny.deps`,
-        reason: 'deny.deps must be an array.',
-        state,
-        value: deny.deps,
-      });
-    }
-  }
-  return { deps: dependencies, refs: references };
+  return { refs: references };
 }
 
 export function normalizeAllowSection(options: {
@@ -148,7 +139,7 @@ export function normalizeAllowSection(options: {
     reason: 'unknown graph rule allow field.',
     state,
   });
-  if (!isRuleKindEnabled(state.include, 'refs') || allow.refs === undefined) {
+  if (allow.refs === undefined) {
     return { patterns: undefined, refs: undefined };
   }
   if (!Array.isArray(allow.refs)) {
