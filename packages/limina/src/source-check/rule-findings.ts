@@ -76,7 +76,7 @@ function addDeniedDependencyImportFinding(options: {
   findings: SourceFinding[];
   importRecord: ImportRecord;
   owner: PackageOwner;
-  project: ProjectInfo;
+  project: Pick<ProjectInfo, 'resolverConfigPath'>;
   resolvedFilePath: string | null;
   rule: SourceRuleDependencyDeny;
 }): void {
@@ -148,7 +148,7 @@ export function addDeniedDependencyImportProblems(options: {
   findings: SourceFinding[];
   importRecord: ImportRecord;
   owner: PackageOwner;
-  project: ProjectInfo;
+  project: Pick<ProjectInfo, 'resolverConfigPath'>;
   resolvedFilePath: string | null;
   sourceRules: NormalizedSourceRules;
   workspaceLookup: WorkspaceLookupIndex;

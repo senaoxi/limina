@@ -1,4 +1,3 @@
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import {
   isPathInsideDirectory,
   normalizeAbsolutePath,
@@ -15,6 +14,7 @@ import {
   collectSourceCandidatesForManifestTarget,
   normalizeManifestTargetPath,
 } from './manifest-entries';
+import type { KnipGeneratedGraphSlice } from './routing';
 import type { OwnerSourceModuleSet } from './unused/types';
 
 interface ProjectDirectories {
@@ -214,7 +214,10 @@ function collectConfigPatterns(options: {
 }
 
 function findGeneratedKnipConfig(options: {
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: Pick<
+    KnipGeneratedGraphSlice,
+    'generatedFiles' | 'generatedKnipConfigs'
+  >;
   workspaceContext: ValidatedWorkspaceContext;
   ownerIdentity: PackageOwnerIdentity;
 }) {
@@ -228,7 +231,10 @@ function findGeneratedKnipConfig(options: {
 }
 
 export function collectGeneratedArtifactSourceEntryPatterns(options: {
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: Pick<
+    KnipGeneratedGraphSlice,
+    'generatedFiles' | 'generatedKnipConfigs'
+  >;
   workspaceContext: ValidatedWorkspaceContext;
   moduleSet: OwnerSourceModuleSet;
 }): string[] {

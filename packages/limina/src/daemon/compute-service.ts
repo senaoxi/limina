@@ -1,4 +1,4 @@
-import type { ResolvedLiminaConfig } from '#config/runner';
+import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
 import { receiveConfig } from '#config/transfer';
 import { planCapabilitySubscriptions } from '#core';
 import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
@@ -8,17 +8,16 @@ import {
 } from '#core/tsconfig/actions';
 import { isNamedWorkspacePackage } from '#core/workspace/actions';
 import { analysisHash } from '#utils/analysis-hash';
-import { compareCodeUnits } from '#utils/collections';
+import {
+  compareCodeUnits,
+  uniqueCodeUnitSortedStrings as uniqueSortedStrings,
+} from '#utils/collections';
 import { withCheckFileDigests } from '#utils/file-digest';
 import {
   isBarePackageSpecifier,
   isPackageImportSpecifier,
 } from '#utils/module-specifier';
-import {
-  isInsideNodeModules,
-  isPathInsideDirectory,
-  normalizeAbsolutePath,
-} from '#utils/path';
+import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
 import {
   missingCallerEnvironment,
   requireCallerEnvironment,
@@ -27,7 +26,7 @@ import {
 } from '#utils/request-signal';
 import { withRawSourceConfigCache } from '#utils/source-config-text';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'pathe';
@@ -54,17 +53,26 @@ import { FileOwnerLookup } from '../core/build-graph/file-owner-lookup';
 import { readImplicitReferences } from '../core/build-graph/generated/config-readers';
 import { peekGovernedSourceConfig } from '../core/build-graph/governed-sources';
 import {
+  readMaterializationMarker,
+  readMaterializationStateSnapshot,
+} from '../core/build-graph/materialization-state';
+import {
   captureProducerBuildInputs,
   issueProducerBuildReceipt,
   type ProducerBuildInputs,
   type ProducerBuildReceipt,
 } from '../core/build-graph/producer-receipt';
+import { createSvelteDeclarationBindings } from '../core/build-graph/svelte-consumer-view';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import { findPackageImportMatch } from '../core/packages/authority';
 import { expandPackageImportTargets } from '../core/packages/import-targets';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import { collectDependencyGraph } from '../dependency-graph/runner';
+import {
+  type LiminaArtifactNamespace,
+  resolveArtifactNamespaceRelativePath,
+} from '../domain/artifacts/namespace';
 import { LiminaPreflightManager } from '../preflight';
 import type { StagedDetachedPublication } from '../preflight/analysis-cache-store';
 import { materializePreparedGraphArtifacts } from '../preflight/materialization';
@@ -74,6 +82,7 @@ import type { TypecheckTarget } from '../typecheck/target-types';
 import {
   captureDaemonProfileTelemetry,
   captureExecutionInput,
+  type DaemonProfileMetricEntry,
   type DaemonProfileTelemetry,
   type GovernanceFactsResponse,
   type PrepareConsumerRequest,
@@ -90,7 +99,24 @@ import {
   type VerifyExecutionResponse,
 } from './compute-snapshot';
 import { endpoint } from './endpoint';
-import type { FactBinding, FactManifest, FactRequest } from './fact-manifest';
+import type {
+  FactBinding,
+  FactManifest,
+  FactMetrics,
+  FactRequest,
+} from './fact-manifest';
+import {
+  addObservedParentDirectories,
+  areStampsCurrent,
+  buildProofCoverageEntry,
+  buildSourceKnipPlanEntry,
+  buildSourceProjectsEntries,
+  type CachedFileDigest,
+  type CachedSourceProjectFacts,
+  captureStamps,
+  isTransientLiminaPath,
+  type SourceProjectFactsRecord,
+} from './governance-data';
 import { IdlePrewarm, type PrewarmBinding } from './prewarm';
 import type {
   BindWorkspaceRequest,
@@ -100,6 +126,7 @@ import type {
   DerivedReferenceGraphPackage,
   DerivedReferenceGraphRouteDiagnostic,
   GovernanceDataKind,
+  GovernanceProjectTaskResponse,
   GovernanceTaskSummary,
   MaterializeArtifactsRequest,
   MaterializeArtifactsResponse,
@@ -108,13 +135,17 @@ import type {
   ReportGovernanceTask,
   RequestGovernanceTask,
   RequestGovernanceTaskResponse,
+  SourceProjectsManifestData,
 } from './protocol';
 import {
   publicationChunk,
   publicationForTransfer,
   type PublicationRead,
 } from './publication-blocks';
-import { SelectedExecutionInputs } from './selected-execution-inputs';
+import {
+  type ExecutionInputValidationGuard,
+  SelectedExecutionInputs,
+} from './selected-execution-inputs';
 import type { WorkspaceSession } from './session';
 import { type LiveFactSet, SnapshotFacts } from './snapshot-facts';
 
@@ -142,12 +173,18 @@ export interface ComputedSnapshot {
   readonly workspacePackages: NonNullable<PrepareResponse['workspacePackages']>;
 }
 
+interface GraphValidationCheckpoint {
+  readonly changeVersion: number;
+  readonly stamps: Map<string, string>;
+}
+
 interface LiveSnapshotHandle {
   readonly closures: Map<string, RegisteredExecutionInput>;
   readonly scopes: Map<string, SelectedExecutionInputs>;
   readonly factSets: Map<string, LiveFactSet>;
   aborted: boolean;
   readonly generation: number;
+  graphValidation?: GraphValidationCheckpoint;
   readonly snapshot: ComputedSnapshot;
   usedCallerEnvironment: boolean;
   readonly producer?: {
@@ -155,6 +192,219 @@ interface LiveSnapshotHandle {
     readonly request: PrepareRequest;
   };
   stagedPublication?: StagedDetachedPublication;
+}
+
+type CachedPrepareResponseTemplate = Omit<
+  PrepareResponse,
+  'cachePublication' | 'snapshotId' | 'telemetry'
+>;
+
+interface CachedPreparedSnapshot {
+  readonly changeVersion: number;
+  readonly configHash: string;
+  readonly producerBaseline?: ProducerBuildInputs;
+  publishedStoreRevision: string | undefined;
+  readonly responseTemplate: CachedPrepareResponseTemplate;
+  readonly snapshot: ComputedSnapshot;
+  readonly stamps: Map<string, string>;
+  storeRevision: string | undefined;
+}
+
+interface CachedConsumerSnapshot extends CachedPreparedSnapshot {
+  readonly producerDesiredRevision: string;
+  readonly receiptIdentity: string;
+  readonly usedCallerEnvironment: boolean;
+}
+
+function toPrepareResponseTemplate(
+  response: PrepareResponse,
+): CachedPrepareResponseTemplate {
+  return {
+    ...(response.dependencyGraph !== undefined && {
+      dependencyGraph: response.dependencyGraph,
+    }),
+    ...(response.entryRoutes !== undefined && {
+      entryRoutes: response.entryRoutes,
+    }),
+    ...(response.expectedSourceFiles !== undefined && {
+      expectedSourceFiles: response.expectedSourceFiles,
+    }),
+    ...(response.frameworkInferenceAmbiguities !== undefined && {
+      frameworkInferenceAmbiguities: response.frameworkInferenceAmbiguities,
+    }),
+    generation: response.generation,
+    ...(response.graph !== undefined && { graph: response.graph }),
+    ...(response.graphRoute !== undefined && {
+      graphRoute: response.graphRoute,
+    }),
+    ...(response.graphRoutes !== undefined && {
+      graphRoutes: response.graphRoutes,
+    }),
+    ...(response.hasSvelteCheckProjects !== undefined && {
+      hasSvelteCheckProjects: response.hasSvelteCheckProjects,
+    }),
+    ...(response.packageOwners !== undefined && {
+      packageOwners: response.packageOwners,
+    }),
+    ...(response.workspaceContext !== undefined && {
+      workspaceContext: response.workspaceContext,
+    }),
+    ...(response.workspaceDependencyDeclarations !== undefined && {
+      workspaceDependencyDeclarations: response.workspaceDependencyDeclarations,
+    }),
+    ...(response.workspacePackages !== undefined && {
+      workspacePackages: response.workspacePackages,
+    }),
+  };
+}
+
+function resolveInitialPublishedStoreRevision(
+  stagedPublication: StagedDetachedPublication | undefined,
+  storeRevision: string | undefined,
+): string | undefined {
+  return storeRevision !== undefined &&
+    stagedPublication?.payload.kind === 'unchanged' &&
+    stagedPublication.payload.baseline.kind === 'present' &&
+    stagedPublication.payload.baseline.revision === storeRevision
+    ? storeRevision
+    : undefined;
+}
+
+function collectOwnedArtifactPaths(snapshot: ComputedSnapshot): Set<string> {
+  const owned = new Set<string>();
+  const addNamespace = (
+    namespace: LiminaArtifactNamespace,
+    plan: ComputedSnapshot['graph']['artifactPlan'],
+  ) => {
+    owned.add(
+      normalizeAbsolutePath(path.join(namespace.rootDir, 'manifest.json')),
+    );
+    for (const relative of plan.baseOwnedPaths) {
+      owned.add(
+        normalizeAbsolutePath(
+          resolveArtifactNamespaceRelativePath(namespace, relative),
+        ),
+      );
+    }
+    for (const relative of plan.ownedPaths) {
+      owned.add(
+        normalizeAbsolutePath(
+          resolveArtifactNamespaceRelativePath(namespace, relative),
+        ),
+      );
+    }
+    for (const change of plan.changes) {
+      owned.add(
+        normalizeAbsolutePath(
+          change.status === 'delete' ? change.path : change.artifact.path,
+        ),
+      );
+    }
+  };
+  addNamespace(
+    snapshot.preflight.artifactNamespace,
+    snapshot.graph.artifactPlan,
+  );
+  const auxiliaries = snapshot.graph.auxiliaryArtifacts ?? [];
+  for (const auxiliary of auxiliaries) {
+    addNamespace(auxiliary.namespace, auxiliary.plan);
+  }
+  return owned;
+}
+
+async function areMaterializationStatesCurrent(
+  snapshot: ComputedSnapshot,
+): Promise<boolean> {
+  const checks: {
+    readonly baseRevision: string;
+    readonly namespace: LiminaArtifactNamespace;
+  }[] = [
+    {
+      baseRevision: snapshot.graph.artifactPlan.baseRevision,
+      namespace: snapshot.preflight.artifactNamespace,
+    },
+    ...(snapshot.graph.auxiliaryArtifacts ?? []).map((auxiliary) => ({
+      baseRevision: auxiliary.plan.baseRevision,
+      namespace: auxiliary.namespace,
+    })),
+  ];
+  for (const check of checks) {
+    try {
+      const marker = await readMaterializationMarker(check.namespace);
+      if (marker !== null) return false;
+      const current = await readMaterializationStateSnapshot(check.namespace);
+      if (current.revision !== check.baseRevision) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function collectSnapshotStamps(
+  snapshot: ComputedSnapshot,
+  root: string,
+  extraPaths?: Iterable<string>,
+): Map<string, string> {
+  const { config, graph, workspaceContext, workspacePackages } = snapshot;
+  const ownedArtifacts = collectOwnedArtifactPaths(snapshot);
+  const normalizedStorePath =
+    snapshot.storePath === undefined
+      ? undefined
+      : normalizeAbsolutePath(snapshot.storePath);
+  const files = new Set<string>([
+    normalizeAbsolutePath(root),
+    normalizeAbsolutePath(config.rootDir),
+  ]);
+  const addFile = (rawPath: string) => {
+    const normalized = normalizeAbsolutePath(rawPath);
+    if (
+      normalized === normalizedStorePath ||
+      isTransientLiminaPath(normalized) ||
+      ownedArtifacts.has(normalized)
+    ) {
+      return;
+    }
+    files.add(normalized);
+  };
+  if (config.configPath.length > 0) addFile(config.configPath);
+  for (const entry of workspaceContext.descriptorCandidates) {
+    addFile(entry.path);
+  }
+  for (const entry of workspaceContext.sourceConfigPaths) {
+    addFile(entry);
+  }
+  for (const workspacePackage of workspacePackages) {
+    addFile(path.join(workspacePackage.directory, 'package.json'));
+  }
+  for (const solutionPath of graph.ownershipPlan.solutions.keys()) {
+    addFile(solutionPath);
+  }
+  for (const units of graph.governedSources.values()) {
+    for (const unit of units.values()) {
+      addFile(unit.configPath);
+      for (const file of unit.ownedFileNames) addFile(file);
+      for (const file of unit.declarationFileNames) addFile(file);
+      const parsedSource = peekGovernedSourceConfig(unit);
+      if (parsedSource !== undefined) {
+        for (const entry of parsedSource.configClosure) addFile(entry.filePath);
+      }
+    }
+  }
+  const graphInputPaths = getObservedGraphInputPaths(graph);
+  if (graphInputPaths !== undefined) {
+    for (const file of graphInputPaths) addFile(file);
+  }
+  if (snapshot.proofInputs !== undefined) {
+    for (const file of snapshot.proofInputs.paths) addFile(file);
+  }
+  if (snapshot.expectedSourceFiles !== undefined) {
+    for (const file of snapshot.expectedSourceFiles) addFile(file);
+  }
+  if (extraPaths !== undefined) {
+    for (const file of extraPaths) addFile(file);
+  }
+  return captureStamps(addObservedParentDirectories(files, root, true));
 }
 
 function readPhysicalRevision(
@@ -192,13 +442,60 @@ interface GovernanceTaskMemoEntry {
 }
 
 interface CachedGovernanceData {
+  readonly allowlistPaths?: readonly string[];
   readonly changeVersion: number;
   readonly dataVersion: string;
   readonly desiredRevision?: string;
+  readonly factsMetrics?: FactMetrics;
   readonly payload: unknown;
   readonly producerReceiptIdentity?: string;
-  readonly stamps: ReadonlyMap<string, string>;
+  readonly stamps: Map<string, string>;
   readonly usedCallerEnvironment?: boolean;
+}
+
+interface EnsureGovernanceDataResult {
+  readonly entry: CachedGovernanceData;
+  readonly telemetry?: DaemonProfileTelemetry;
+}
+
+function requiredCapabilityForDataKind(
+  dataKind: GovernanceDataKind,
+): GovernanceCapabilityId {
+  switch (dataKind) {
+    case 'proof-coverage': {
+      return 'proof:check';
+    }
+    case 'source-knip-plan':
+    case 'source-project-facts':
+    case 'source-projects-manifest': {
+      return 'source:check';
+    }
+    default: {
+      return 'graph:check';
+    }
+  }
+}
+
+function sourceFactMetricsToTelemetry(
+  metrics: FactMetrics,
+): DaemonProfileMetricEntry[] {
+  return Object.entries(metrics).map(([key, value]) => ({
+    key: `governance.source.facts.${key}`,
+    scope: ['invocation'],
+    unit: key.endsWith('Us') ? 'us' : 'items',
+    value,
+  }));
+}
+
+function mergeProfileTelemetry(
+  base: DaemonProfileTelemetry | undefined,
+  extraMetrics: readonly DaemonProfileMetricEntry[],
+): DaemonProfileTelemetry | undefined {
+  if (base === undefined && extraMetrics.length === 0) return undefined;
+  return {
+    decisions: base?.decisions ?? [],
+    metrics: [...(base?.metrics ?? []), ...extraMetrics],
+  };
 }
 
 interface CachedHardBoundary {
@@ -206,58 +503,11 @@ interface CachedHardBoundary {
   readonly configHash: string;
   readonly configPath: string;
   readonly issues?: readonly LiminaCheckIssue[];
-  readonly stamps: ReadonlyMap<string, string>;
+  readonly stamps: Map<string, string>;
 }
-
-const transientLiminaSegments = new Set([
-  '.state',
-  'cache',
-  'check',
-  'profiles',
-  'source-check',
-  'tsbuildinfo',
-]);
-const ignoredStampDirectories = new Set([
-  '.git',
-  '.limina',
-  '.tsbuild',
-  'node_modules',
-]);
 
 function isQualifiedConfigHash(hash: string | undefined): hash is string {
   return hash !== undefined && !hash.startsWith('unqualified:');
-}
-
-function isTransientLiminaPath(normalized: string): boolean {
-  const segments = normalized.split('/');
-  const index = segments.indexOf('.limina');
-  if (index === -1) return false;
-  const child = segments[index + 1];
-  return child === undefined || transientLiminaSegments.has(child);
-}
-
-function addObservedParentDirectories(
-  files: ReadonlySet<string>,
-  root: string,
-): Set<string> {
-  const normalizedRoot = normalizeAbsolutePath(root);
-  const observed = new Set(files);
-  for (const file of files) {
-    if (file === normalizedRoot || !isPathInsideDirectory(file, normalizedRoot))
-      continue;
-    const directory = path.dirname(file);
-    if (!isPathInsideDirectory(directory, normalizedRoot)) continue;
-    const relative = path.relative(normalizedRoot, directory);
-    if (
-      relative === '' ||
-      relative
-        .split('/')
-        .every((segment) => !ignoredStampDirectories.has(segment))
-    ) {
-      observed.add(directory);
-    }
-  }
-  return observed;
 }
 
 function collectDerivedObservedPaths(
@@ -302,37 +552,6 @@ function collectDerivedObservedPaths(
     for (const file of graphInputPaths) addFile(file);
   }
   return addObservedParentDirectories(files, root);
-}
-
-function statStamp(filePath: string): string {
-  try {
-    const stat = lstatSync(filePath);
-    if (stat.isSymbolicLink()) {
-      const real = statSync(filePath);
-      return `l:${stat.dev}:${stat.ino}:${stat.mtimeMs}:${real.dev}:${real.ino}:${real.size}:${real.mtimeMs}:${real.ctimeMs}`;
-    }
-    return `f:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-  } catch {
-    return 'missing';
-  }
-}
-
-function captureStamps(files: Iterable<string>): Map<string, string> {
-  const stamps = new Map<string, string>();
-  for (const file of files) {
-    const normalized = normalizeAbsolutePath(file);
-    if (!stamps.has(normalized)) {
-      stamps.set(normalized, statStamp(normalized));
-    }
-  }
-  return stamps;
-}
-
-function areStampsCurrent(stamps: ReadonlyMap<string, string>): boolean {
-  for (const [file, expected] of stamps) {
-    if (statStamp(file) !== expected) return false;
-  }
-  return true;
 }
 
 function requiresPackageName(
@@ -587,9 +806,24 @@ export class DaemonComputeService {
   readonly #root: string;
   readonly #session: WorkspaceSession;
   readonly #liveHandles = new Map<string, LiveSnapshotHandle>();
+  readonly #preflightRefs = new WeakMap<LiminaPreflightManager, number>();
+  readonly #preflightControllers = new WeakMap<
+    LiminaPreflightManager,
+    AbortController
+  >();
+  readonly #preparedSnapshotCache = new Map<
+    PreparedTsconfigGraph['purpose'],
+    CachedPreparedSnapshot
+  >();
+  #consumerSnapshotCache: CachedConsumerSnapshot | undefined;
   readonly #prewarm: IdlePrewarm;
   readonly #taskMemo = new Map<string, GovernanceTaskMemoEntry>();
   readonly #latestData = new Map<GovernanceDataKind, CachedGovernanceData>();
+  readonly #fileDigestCache = new Map<string, CachedFileDigest>();
+  readonly #sourceProjectFactsCache = new Map<
+    string,
+    CachedSourceProjectFacts
+  >();
   #hardBoundaryCache: CachedHardBoundary | undefined;
   #boundConfigHash: string | undefined;
   #boundConfig: ResolvedLiminaConfig | undefined;
@@ -682,6 +916,25 @@ export class DaemonComputeService {
                 signal.throwIfAborted();
                 const generation = this.#session.cache.generation;
                 const changeVersion = this.#session.changes.version;
+                const existingController =
+                  options.consumer === undefined
+                    ? undefined
+                    : this.#preflightControllers.get(
+                        options.consumer.preflight,
+                      );
+                // Bind each LiminaPreflightManager to its own AbortController
+                // forwarded only while the request is computing, so a finished
+                // client closing its socket cannot abort a cached snapshot.
+                const preflightController =
+                  existingController ?? new AbortController();
+                const onAbort = () => {
+                  preflightController.abort(signal.reason);
+                };
+                if (signal.aborted) {
+                  preflightController.abort(signal.reason);
+                } else {
+                  signal.addEventListener('abort', onAbort, { once: true });
+                }
                 const preflight =
                   options.consumer?.preflight ??
                   new LiminaPreflightManager({
@@ -690,9 +943,15 @@ export class DaemonComputeService {
                       (options.detached ? 'detached' : 'read-only'),
                     config,
                     forceAnalysisCache: force,
-                    signal,
+                    signal: preflightController.signal,
                     subscriptionPlan,
                   });
+                if (options.consumer === undefined) {
+                  this.#preflightControllers.set(
+                    preflight,
+                    preflightController,
+                  );
+                }
                 try {
                   if (options.consumer !== undefined) {
                     await preflight.prepareConsumerFromMirrors(
@@ -837,6 +1096,8 @@ export class DaemonComputeService {
                 } catch (error) {
                   preflight.dispose();
                   throw error;
+                } finally {
+                  signal.removeEventListener('abort', onAbort);
                 }
               }, owner),
             ),
@@ -900,6 +1161,7 @@ export class DaemonComputeService {
           computed.workspaceDependencyDeclarations,
         workspacePackages: computed.workspacePackages,
       };
+      this.#retainPreflight(computed.preflight);
       this.#liveHandles.set(snapshotId, {
         aborted: false,
         closures: new Map(),
@@ -925,9 +1187,205 @@ export class DaemonComputeService {
       return response;
     } catch (error) {
       stagedPublication?.staged?.close();
-      computed.preflight.dispose();
+      this.#releasePreflight(computed.preflight);
       throw error;
     }
+  }
+
+  #retainPreflight(preflight: LiminaPreflightManager): void {
+    this.#preflightRefs.set(
+      preflight,
+      (this.#preflightRefs.get(preflight) ?? 0) + 1,
+    );
+  }
+
+  #preflightRefCount(preflight: LiminaPreflightManager): number {
+    return this.#preflightRefs.get(preflight) ?? 0;
+  }
+
+  #releasePreflight(preflight: LiminaPreflightManager): void {
+    const next = this.#preflightRefCount(preflight) - 1;
+    if (next <= 0) {
+      this.#preflightRefs.delete(preflight);
+      preflight.dispose();
+    } else {
+      this.#preflightRefs.set(preflight, next);
+    }
+  }
+
+  #setPreparedSnapshotCache(entry: CachedPreparedSnapshot): void {
+    const key = entry.snapshot.graph.purpose;
+    const previous = this.#preparedSnapshotCache.get(key);
+    this.#retainPreflight(entry.snapshot.preflight);
+    this.#preparedSnapshotCache.set(key, entry);
+    if (previous !== undefined) {
+      this.#releasePreflight(previous.snapshot.preflight);
+    }
+  }
+
+  #setConsumerSnapshotCache(entry: CachedConsumerSnapshot): void {
+    const previous = this.#consumerSnapshotCache;
+    this.#retainPreflight(entry.snapshot.preflight);
+    this.#consumerSnapshotCache = entry;
+    if (previous !== undefined) {
+      this.#releasePreflight(previous.snapshot.preflight);
+    }
+  }
+
+  #evictCachedSnapshotsForPreflight(preflight: LiminaPreflightManager): void {
+    for (const [key, entry] of this.#preparedSnapshotCache) {
+      if (entry.snapshot.preflight !== preflight) continue;
+      this.#preparedSnapshotCache.delete(key);
+      this.#releasePreflight(entry.snapshot.preflight);
+    }
+    if (this.#consumerSnapshotCache?.snapshot.preflight !== preflight) return;
+    const previous = this.#consumerSnapshotCache;
+    this.#consumerSnapshotCache = undefined;
+    this.#releasePreflight(previous.snapshot.preflight);
+  }
+
+  #evictCachedPreparedForPreflight(preflight: LiminaPreflightManager): void {
+    for (const [key, entry] of this.#preparedSnapshotCache) {
+      if (entry.snapshot.preflight !== preflight) continue;
+      this.#preparedSnapshotCache.delete(key);
+      this.#releasePreflight(entry.snapshot.preflight);
+    }
+  }
+
+  #clearSnapshotCaches(): void {
+    for (const entry of this.#preparedSnapshotCache.values()) {
+      this.#releasePreflight(entry.snapshot.preflight);
+    }
+    this.#preparedSnapshotCache.clear();
+    if (this.#consumerSnapshotCache === undefined) return;
+    const previous = this.#consumerSnapshotCache;
+    this.#consumerSnapshotCache = undefined;
+    this.#releasePreflight(previous.snapshot.preflight);
+  }
+
+  #canUseStampFastPath(): boolean {
+    return (
+      !this.#session.isDegraded && isQualifiedConfigHash(this.#boundConfigHash)
+    );
+  }
+
+  #isCachedSnapshotConfigEligible(
+    config: ResolvedLiminaConfig,
+    isForce: boolean,
+    configBuffer?: Buffer,
+  ): boolean {
+    return (
+      !isForce &&
+      config.cache !== false &&
+      this.#canUseStampFastPath() &&
+      this.#boundConfigBuffer !== undefined &&
+      (configBuffer === undefined ||
+        this.#boundConfigBuffer.equals(configBuffer))
+    );
+  }
+
+  async #isCachedSnapshotReusable(
+    cached: CachedPreparedSnapshot,
+    options: {
+      readonly canPublish: boolean;
+      readonly capabilities: readonly GovernanceCapabilityId[];
+      readonly configHash: string;
+      readonly usedCallerEnvironment: boolean;
+    },
+  ): Promise<boolean> {
+    if (
+      cached.configHash !== options.configHash ||
+      cached.snapshot.generation !== this.#session.cache.generation ||
+      !isDeepStrictEqual(cached.snapshot.capabilities, options.capabilities)
+    ) {
+      return false;
+    }
+    if (
+      options.usedCallerEnvironment &&
+      missingCallerEnvironment.getStore() !== undefined
+    ) {
+      return false;
+    }
+    const currentStoreRevision = readPhysicalRevision(
+      cached.snapshot.storePath,
+    );
+    return (
+      currentStoreRevision === cached.storeRevision &&
+      (!options.canPublish ||
+        cached.snapshot.graph.purpose !== 'complete' ||
+        cached.snapshot.storePath === undefined ||
+        (cached.publishedStoreRevision !== undefined &&
+          cached.publishedStoreRevision === currentStoreRevision)) &&
+      this.#areChangesCoveredByStamps(cached.changeVersion, cached.stamps) &&
+      areStampsCurrent(cached.stamps) &&
+      (await areMaterializationStatesCurrent(cached.snapshot))
+    );
+  }
+
+  #selectPreparedCacheCandidate(
+    purpose: PrepareRequest['purpose'],
+  ): CachedPreparedSnapshot | undefined {
+    if (purpose !== 'auto') return this.#preparedSnapshotCache.get(purpose);
+    const producer = this.#preparedSnapshotCache.get('producer-build');
+    if (producer?.snapshot.hasSvelteCheckProjects) return producer;
+    const complete = this.#preparedSnapshotCache.get('complete');
+    return complete !== undefined && !complete.snapshot.hasSvelteCheckProjects
+      ? complete
+      : undefined;
+  }
+
+  #registerReusedSnapshot(options: {
+    readonly cached: CachedPreparedSnapshot;
+    readonly producerRequest?: PrepareRequest;
+    readonly usedCallerEnvironment: boolean;
+  }): string {
+    const { cached, producerRequest, usedCallerEnvironment } = options;
+    const snapshotId = randomUUID();
+    this.#retainPreflight(cached.snapshot.preflight);
+    this.#liveHandles.set(snapshotId, {
+      aborted: false,
+      closures: new Map(),
+      factSets: new Map(),
+      generation: cached.snapshot.generation,
+      producer:
+        producerRequest !== undefined &&
+        cached.producerBaseline !== undefined &&
+        cached.snapshot.graph.purpose === 'producer-build'
+          ? {
+              baseline: cached.producerBaseline,
+              request: producerRequest,
+            }
+          : undefined,
+      scopes: new Map(),
+      snapshot: cached.snapshot,
+      usedCallerEnvironment,
+    });
+    return snapshotId;
+  }
+
+  #makeValidationGuard(
+    profile: AnalysisObserver | undefined,
+  ): ExecutionInputValidationGuard | undefined {
+    if (!this.#canUseStampFastPath()) return undefined;
+    return {
+      changeVersion: () => this.#session.changes.version,
+      isCurrent: (checkpoint) =>
+        this.#canUseStampFastPath() &&
+        this.#areChangesCoveredByStamps(
+          checkpoint.changeVersion,
+          checkpoint.stamps,
+        ) &&
+        areStampsCurrent(checkpoint.stamps),
+      onReuse: () => {
+        profile?.metric(
+          'daemon.execution.validate.reused',
+          ['invocation'],
+          'calls',
+          1,
+        );
+      },
+      root: this.#root,
+    };
   }
 
   #liveFacts(request: FactBinding): LiveFactSet {
@@ -992,7 +1450,37 @@ export class DaemonComputeService {
         return { ok: true };
       }
       if (request.mode === 'graph') {
+        const checkpoint = handle.graphValidation;
+        if (
+          checkpoint !== undefined &&
+          handle.factSets.size === 0 &&
+          this.#canUseStampFastPath() &&
+          this.#areChangesCoveredByStamps(
+            checkpoint.changeVersion,
+            checkpoint.stamps,
+          ) &&
+          areStampsCurrent(checkpoint.stamps)
+        ) {
+          return { ok: true };
+        }
+        const beforeVersion = this.#session.changes.version;
+        const graphPaths =
+          handle.factSets.size === 0 && this.#canUseStampFastPath()
+            ? getObservedGraphInputPaths(graph)
+            : undefined;
+        const candidateStamps =
+          graphPaths === undefined
+            ? undefined
+            : captureStamps(
+                addObservedParentDirectories(graphPaths, this.#root),
+              );
         await assertObservedGraphInputsStable(graph, replay);
+        if (candidateStamps !== undefined) {
+          handle.graphValidation = {
+            changeVersion: beforeVersion,
+            stamps: candidateStamps,
+          };
+        }
         return { ok: true };
       }
       const scopeId =
@@ -1002,7 +1490,11 @@ export class DaemonComputeService {
           ? handle.scopes.get(scopeId)
           : new SelectedExecutionInputs(graph, request);
       if (!scope) throw new Error('Unknown execution input scope.');
-      const paths = await scope.validate(request.except, replay);
+      const paths = await scope.validate(
+        request.except,
+        replay,
+        this.#makeValidationGuard(currentProfile()),
+      );
       handle.scopes.set(scopeId, scope);
       return { ok: true, scopeId, paths };
     } catch (error) {
@@ -1171,16 +1663,52 @@ export class DaemonComputeService {
     }
   }
 
+  #isCachedGovernanceDataReusable(
+    dataKind: GovernanceDataKind,
+    existing: CachedGovernanceData | undefined,
+    snapshotId: string | undefined,
+    sortedAllowlistPaths: readonly string[] | undefined,
+  ): existing is CachedGovernanceData {
+    return (
+      existing !== undefined &&
+      !this.#session.isDegraded &&
+      isQualifiedConfigHash(this.#boundConfigHash) &&
+      (dataKind !== 'proof-coverage' ||
+        isDeepStrictEqual(
+          existing.allowlistPaths ?? [],
+          sortedAllowlistPaths ?? [],
+        )) &&
+      this.#areChangesCoveredByStamps(
+        existing.changeVersion,
+        existing.stamps,
+      ) &&
+      (!existing.usedCallerEnvironment ||
+        missingCallerEnvironment.getStore() === undefined) &&
+      !this.#hasDerivedHandleMismatch(existing, snapshotId) &&
+      areStampsCurrent(existing.stamps)
+    );
+  }
+
   async #ensureGovernanceData(
     dataKind: GovernanceDataKind,
     signal: AbortSignal,
-    snapshotId?: string,
-  ): Promise<CachedGovernanceData> {
+    options?: {
+      readonly allowlistPaths?: readonly string[];
+      readonly profile?: boolean;
+      readonly snapshotId?: string;
+    },
+  ): Promise<EnsureGovernanceDataResult> {
     const config = this.#boundConfig;
     const configBuffer = this.#boundConfigBuffer;
     if (config === undefined || configBuffer === undefined) {
       throw new Error('Daemon workspace is not bound.');
     }
+    const snapshotId = options?.snapshotId;
+    const isProfile = options?.profile === true;
+    const sortedAllowlistPaths =
+      dataKind === 'proof-coverage'
+        ? uniqueSortedStrings(options?.allowlistPaths ?? [])
+        : undefined;
     const existing = this.#latestData.get(dataKind);
     if (
       existing?.usedCallerEnvironment &&
@@ -1188,24 +1716,37 @@ export class DaemonComputeService {
     ) {
       requireCallerEnvironment();
     }
-    const canReuseCache =
-      !this.#session.isDegraded && isQualifiedConfigHash(this.#boundConfigHash);
     if (
-      canReuseCache &&
-      existing !== undefined &&
-      this.#areChangesCoveredByStamps(
-        existing.changeVersion,
-        existing.stamps,
-      ) &&
-      (!existing.usedCallerEnvironment ||
-        missingCallerEnvironment.getStore() === undefined) &&
-      (dataKind !== 'derived-reference-graph' ||
-        !this.#hasDerivedHandleMismatch(existing, snapshotId)) &&
-      areStampsCurrent(existing.stamps)
+      this.#isCachedGovernanceDataReusable(
+        dataKind,
+        existing,
+        snapshotId,
+        sortedAllowlistPaths,
+      )
     ) {
-      return existing;
+      let telemetry: DaemonProfileTelemetry | undefined;
+      if (isProfile && dataKind === 'source-projects-manifest') {
+        const manifest = existing.payload as SourceProjectsManifestData;
+        const count = manifest.projects.length;
+        telemetry = mergeProfileTelemetry(
+          undefined,
+          sourceFactMetricsToTelemetry({
+            adopted: 0,
+            collected: 0,
+            collectionUs: 0,
+            reused: count,
+            validationUs: 0,
+            visited: count,
+          }),
+        );
+      }
+      return {
+        entry: existing,
+        ...(telemetry !== undefined && { telemetry }),
+      };
     }
 
+    const requiredCapability = requiredCapabilityForDataKind(dataKind);
     let snapshot: ComputedSnapshot | undefined;
     let hasUsedCallerEnvironment = false;
     if (snapshotId !== undefined) {
@@ -1213,7 +1754,8 @@ export class DaemonComputeService {
       if (
         handle !== undefined &&
         !handle.aborted &&
-        handle.snapshot.graph.purpose === 'complete'
+        handle.snapshot.graph.purpose === 'complete' &&
+        handle.snapshot.capabilities.includes(requiredCapability)
       ) {
         snapshot = handle.snapshot;
         hasUsedCallerEnvironment =
@@ -1225,7 +1767,8 @@ export class DaemonComputeService {
         if (
           !handle.aborted &&
           handle.snapshot.graph.purpose === 'complete' &&
-          handle.generation === this.#session.cache.generation
+          handle.generation === this.#session.cache.generation &&
+          handle.snapshot.capabilities.includes(requiredCapability)
         ) {
           snapshot = handle.snapshot;
           hasUsedCallerEnvironment =
@@ -1236,89 +1779,272 @@ export class DaemonComputeService {
       }
     }
     let ownedPreflight: LiminaPreflightManager | undefined;
+    let ownedTelemetry: DaemonProfileTelemetry | undefined;
     if (snapshot === undefined) {
       try {
         // Materialize a fresh config object per request so WeakMap-keyed caches
         // (such as framework config loads) never alias across CLI invocations.
         snapshot = await this.#computePreparedSnapshot({
-          capabilities: ['graph:check'],
+          capabilities: [requiredCapability],
           config: receiveConfig(configBuffer),
           force: false,
-          profile: false,
+          profile: isProfile,
           purpose: 'complete',
           signal,
         });
         ownedPreflight = snapshot.preflight;
+        ownedTelemetry = isProfile ? snapshot.telemetry : undefined;
         hasUsedCallerEnvironment = snapshot.usedCallerEnvironment;
       } catch (error) {
-        this.#latestData.delete('derived-reference-graph');
-        this.#latestData.delete('region-file-owners');
+        this.#latestData.clear();
         throw error;
       }
     }
     const activeSnapshot = snapshot;
-    try {
-      const graphRoute =
-        activeSnapshot.graphRoute ??
-        (await withRequestSignal(signal, () =>
-          withCheckFileDigests(() =>
-            withRawSourceConfigCache(() =>
-              this.#session.cache.run(() =>
-                activeSnapshot.preflight.ensureSourceGraphProjectExtensions(),
-              ),
-            ),
-          ),
-        ));
-      const workspaceLookup =
-        await activeSnapshot.preflight.ensureWorkspaceLookupIndex();
-      const stamps = captureStamps(
-        collectDerivedObservedPaths(activeSnapshot, this.#root),
-      );
-      const changeVersion = this.#session.changes.version;
-      const derived = await withRawSourceConfigCache(() =>
-        Promise.resolve(
-          buildDerivedReferenceGraphData({
-            config,
-            graph: activeSnapshot.graph,
-            graphRoute,
-            workspaceLookup,
-          }),
+    const desiredRevision = activeSnapshot.graph.artifactPlan.desiredRevision;
+    const producerReceiptIdentity =
+      activeSnapshot.graph.producerBuildReceipt?.identity;
+    const runScoped = <T>(operation: () => Promise<T>): Promise<T> =>
+      withRequestSignal(signal, () =>
+        withCheckFileDigests(() =>
+          withRawSourceConfigCache(() => this.#session.cache.run(operation)),
         ),
       );
-      const desiredRevision = activeSnapshot.graph.artifactPlan.desiredRevision;
-      const producerReceiptIdentity =
-        activeSnapshot.graph.producerBuildReceipt?.identity;
-      const derivedEntry: CachedGovernanceData = {
-        changeVersion,
-        dataVersion: derived.dataVersion,
-        desiredRevision,
-        payload: derived,
-        ...(producerReceiptIdentity !== undefined && {
-          producerReceiptIdentity,
-        }),
-        stamps,
-        usedCallerEnvironment: hasUsedCallerEnvironment,
-      };
-      this.#latestData.set('derived-reference-graph', derivedEntry);
-      const owners = buildRegionFileOwnersData(
-        config.rootDir,
-        activeSnapshot.graph,
+    const makeEntry = (
+      entryData: Omit<
+        CachedGovernanceData,
+        'desiredRevision' | 'producerReceiptIdentity' | 'usedCallerEnvironment'
+      >,
+    ): CachedGovernanceData => ({
+      ...entryData,
+      desiredRevision,
+      ...(producerReceiptIdentity !== undefined && {
+        producerReceiptIdentity,
+      }),
+      usedCallerEnvironment: hasUsedCallerEnvironment,
+    });
+
+    try {
+      const workspaceLookup =
+        await activeSnapshot.preflight.ensureWorkspaceLookupIndex();
+      const baseObservedPaths = collectDerivedObservedPaths(
+        activeSnapshot,
+        this.#root,
       );
-      const ownersEntry: CachedGovernanceData = {
-        changeVersion,
-        dataVersion: owners.dataVersion,
-        desiredRevision,
-        payload: owners,
-        ...(producerReceiptIdentity !== undefined && {
-          producerReceiptIdentity,
-        }),
-        stamps,
-        usedCallerEnvironment: hasUsedCallerEnvironment,
+      const ensureDerivedGraph = async (
+        graphRoute: PrepareResponse['graphRoute'],
+      ): Promise<CachedGovernanceData> => {
+        const cachedDerived = this.#latestData.get('derived-reference-graph');
+        if (
+          this.#isCachedGovernanceDataReusable(
+            'derived-reference-graph',
+            cachedDerived,
+            snapshotId,
+            undefined,
+          ) &&
+          cachedDerived.desiredRevision === desiredRevision &&
+          cachedDerived.producerReceiptIdentity === producerReceiptIdentity
+        ) {
+          return cachedDerived;
+        }
+        const stamps = captureStamps(baseObservedPaths);
+        const changeVersion = this.#session.changes.version;
+        const derived = await withRawSourceConfigCache(() =>
+          Promise.resolve(
+            buildDerivedReferenceGraphData({
+              config,
+              graph: activeSnapshot.graph,
+              graphRoute,
+              workspaceLookup,
+            }),
+          ),
+        );
+        const derivedEntry = makeEntry({
+          changeVersion,
+          dataVersion: derived.dataVersion,
+          payload: derived,
+          stamps,
+        });
+        this.#latestData.set('derived-reference-graph', derivedEntry);
+        return derivedEntry;
       };
-      this.#latestData.set('region-file-owners', ownersEntry);
-      return dataKind === 'derived-reference-graph'
-        ? derivedEntry
-        : ownersEntry;
+
+      if (
+        dataKind === 'derived-reference-graph' ||
+        dataKind === 'region-file-owners'
+      ) {
+        const graphRoute =
+          activeSnapshot.graphRoute ??
+          (await runScoped(() =>
+            activeSnapshot.preflight.ensureSourceGraphProjectExtensions(),
+          ));
+        const derivedEntry = await ensureDerivedGraph(graphRoute);
+        const owners = buildRegionFileOwnersData(
+          config.rootDir,
+          activeSnapshot.graph,
+        );
+        const ownersEntry = makeEntry({
+          changeVersion: derivedEntry.changeVersion,
+          dataVersion: owners.dataVersion,
+          payload: owners,
+          stamps: derivedEntry.stamps,
+        });
+        this.#latestData.set('region-file-owners', ownersEntry);
+        return {
+          entry:
+            dataKind === 'derived-reference-graph' ? derivedEntry : ownersEntry,
+          ...(ownedTelemetry !== undefined && { telemetry: ownedTelemetry }),
+        };
+      }
+
+      if (dataKind === 'proof-coverage') {
+        const changeVersion = this.#session.changes.version;
+        const built = await runScoped(() =>
+          buildProofCoverageEntry({
+            activeSnapshot,
+            allowlistPaths: sortedAllowlistPaths ?? [],
+            baseObservedPaths,
+            root: this.#root,
+            workspaceLookup,
+          }),
+        );
+        const proofEntry = makeEntry({
+          allowlistPaths: built.allowlistPaths,
+          changeVersion,
+          dataVersion: built.payload.dataVersion,
+          payload: built.payload,
+          stamps: built.stamps,
+        });
+        this.#latestData.set('proof-coverage', proofEntry);
+        return {
+          entry: proofEntry,
+          ...(ownedTelemetry !== undefined && { telemetry: ownedTelemetry }),
+        };
+      }
+
+      const graphRoute =
+        activeSnapshot.graphRoute ??
+        (await runScoped(() =>
+          activeSnapshot.preflight.ensureSourceGraphProjectExtensions(),
+        ));
+      const workspacePathIndex =
+        await activeSnapshot.preflight.ensureWorkspacePathIndex();
+
+      if (dataKind === 'source-knip-plan') {
+        const changeVersion = this.#session.changes.version;
+        const built = await runScoped(() =>
+          buildSourceKnipPlanEntry({
+            activeSnapshot,
+            baseObservedPaths,
+            fileDigestCache: this.#fileDigestCache,
+            graphRoute,
+            root: this.#root,
+            workspaceLookup,
+            workspacePathIndex,
+          }),
+        );
+        const knipEntry = makeEntry({
+          changeVersion,
+          dataVersion: built.payload.dataVersion,
+          payload: built.payload,
+          stamps: built.stamps,
+        });
+        this.#latestData.set('source-knip-plan', knipEntry);
+        return {
+          entry: knipEntry,
+          ...(ownedTelemetry !== undefined && { telemetry: ownedTelemetry }),
+        };
+      }
+
+      const derivedEntry = await ensureDerivedGraph(graphRoute);
+      const changeVersion = this.#session.changes.version;
+      const built = await runScoped(() =>
+        buildSourceProjectsEntries({
+          activeSnapshot,
+          baseObservedPaths,
+          derivedGraphVersion: derivedEntry.dataVersion,
+          graphRoute,
+          root: this.#root,
+          signal,
+          snapshotFacts: this.#facts,
+          snapshotId: snapshotId ?? randomUUID(),
+          sourceProjectFactsCache: this.#sourceProjectFactsCache,
+          workspaceLookup,
+          workspacePathIndex,
+        }),
+      );
+      const manifestEntry = makeEntry({
+        changeVersion,
+        dataVersion: built.manifest.dataVersion,
+        factsMetrics: built.factsMetrics,
+        payload: built.manifest,
+        stamps: built.stamps,
+      });
+      const factsEntry = makeEntry({
+        changeVersion,
+        dataVersion: built.manifest.dataVersion,
+        payload: built.factsMap,
+        stamps: built.stamps,
+      });
+      this.#latestData.set('source-projects-manifest', manifestEntry);
+      this.#latestData.set('source-project-facts', factsEntry);
+
+      // Avoid preparing a second snapshot when standalone `limina source check`
+      // immediately requests `source-knip-plan` with Knip enabled.
+      if (
+        ownedPreflight !== undefined &&
+        isSourceKnipEnabled(activeSnapshot.config) &&
+        !this.#isCachedGovernanceDataReusable(
+          'source-knip-plan',
+          this.#latestData.get('source-knip-plan'),
+          snapshotId,
+          undefined,
+        )
+      ) {
+        const knipBuilt = await runScoped(() =>
+          buildSourceKnipPlanEntry({
+            activeSnapshot,
+            baseObservedPaths,
+            fileDigestCache: this.#fileDigestCache,
+            graphRoute,
+            root: this.#root,
+            workspaceLookup,
+            workspacePathIndex,
+          }),
+        );
+        this.#latestData.set(
+          'source-knip-plan',
+          makeEntry({
+            changeVersion,
+            dataVersion: knipBuilt.payload.dataVersion,
+            payload: knipBuilt.payload,
+            stamps: knipBuilt.stamps,
+          }),
+        );
+      }
+
+      const telemetry =
+        isProfile && dataKind === 'source-projects-manifest'
+          ? mergeProfileTelemetry(
+              ownedTelemetry,
+              sourceFactMetricsToTelemetry(built.factsMetrics),
+            )
+          : ownedTelemetry;
+      return {
+        entry:
+          dataKind === 'source-projects-manifest' ? manifestEntry : factsEntry,
+        ...(telemetry !== undefined && { telemetry }),
+      };
+    } catch (error) {
+      this.#latestData.delete(dataKind);
+      if (
+        dataKind === 'source-projects-manifest' ||
+        dataKind === 'source-project-facts'
+      ) {
+        this.#latestData.delete('source-projects-manifest');
+        this.#latestData.delete('source-project-facts');
+      }
+      throw error;
     } finally {
       ownedPreflight?.dispose();
     }
@@ -1336,8 +2062,11 @@ export class DaemonComputeService {
     this.#prewarm.close();
     this.#taskMemo.clear();
     this.#latestData.clear();
+    this.#fileDigestCache.clear();
+    this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
     this.#boundConfigBuffer = undefined;
+    this.#clearSnapshotCaches();
     for (const snapshotId of this.#liveHandles.keys()) {
       this.releaseSnapshot(snapshotId);
     }
@@ -1378,6 +2107,7 @@ export class DaemonComputeService {
       ),
     );
     if (outcome === 'needs-replan') {
+      this.#evictCachedSnapshotsForPreflight(preflight);
       return { kind: 'needs-replan' };
     }
     return {
@@ -1406,7 +2136,10 @@ export class DaemonComputeService {
     }
     this.#taskMemo.clear();
     this.#latestData.clear();
+    this.#fileDigestCache.clear();
+    this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
+    this.#clearSnapshotCaches();
     if (isReset) {
       this.#session.resetForConfigChange();
       this.#configResets++;
@@ -1426,18 +2159,84 @@ export class DaemonComputeService {
     await this.#prewarm.preempt();
     await setImmediate(undefined, { signal });
     signal.throwIfAborted();
-    const snapshot = await this.#ensureGovernanceData(
+    const { entry: snapshot, telemetry } = await this.#ensureGovernanceData(
       request.dataKind,
       signal,
-      request.snapshotId,
+      {
+        ...(request.allowlistPaths !== undefined && {
+          allowlistPaths: request.allowlistPaths,
+        }),
+        profile: request.profile === true,
+        ...(request.snapshotId !== undefined && {
+          snapshotId: request.snapshotId,
+        }),
+      },
     );
-    const memo = this.#taskMemo.get(request.taskId);
     const canSkip =
       request.cache &&
       !this.#session.isDegraded &&
       isQualifiedConfigHash(this.#boundConfigHash) &&
       (!snapshot.usedCallerEnvironment ||
         missingCallerEnvironment.getStore() === undefined);
+    if (
+      request.dataKind === 'source-project-facts' &&
+      request.projectTasks !== undefined
+    ) {
+      const factsMap = snapshot.payload as ReadonlyMap<
+        string,
+        SourceProjectFactsRecord
+      >;
+      const responses: GovernanceProjectTaskResponse[] = [];
+      for (const subtask of request.projectTasks) {
+        const row = factsMap.get(subtask.configPath);
+        if (row === undefined) {
+          throw new Error(
+            `Unknown daemon source project ${subtask.configPath}.`,
+          );
+        }
+        const subMemo = this.#taskMemo.get(subtask.taskId);
+        if (
+          canSkip &&
+          subMemo !== undefined &&
+          subtask.cache &&
+          subMemo.dataKind === 'source-project-facts' &&
+          subMemo.passedVersion === row.digest
+        ) {
+          responses.push({
+            configPath: subtask.configPath,
+            dataVersion: row.digest,
+            kind: 'skip',
+            ...(subMemo.summary !== undefined && { summary: subMemo.summary }),
+          });
+          continue;
+        }
+        if (
+          subtask.clientHasVersion !== undefined &&
+          subtask.clientHasVersion === row.digest
+        ) {
+          responses.push({
+            configPath: subtask.configPath,
+            dataVersion: row.digest,
+            kind: 'execute',
+            reuseClientData: true,
+          });
+          continue;
+        }
+        responses.push({
+          configPath: subtask.configPath,
+          dataVersion: row.digest,
+          imports: row.imports,
+          kind: 'execute',
+        });
+      }
+      return {
+        dataVersion: snapshot.dataVersion,
+        kind: 'execute',
+        payload: responses,
+        ...(telemetry !== undefined && { telemetry }),
+      };
+    }
+    const memo = this.#taskMemo.get(request.taskId);
     if (
       canSkip &&
       memo !== undefined &&
@@ -1448,6 +2247,7 @@ export class DaemonComputeService {
         dataVersion: snapshot.dataVersion,
         kind: 'skip',
         ...(memo.summary !== undefined && { summary: memo.summary }),
+        ...(telemetry !== undefined && { telemetry }),
       };
     }
     const isReuse =
@@ -1457,10 +2257,68 @@ export class DaemonComputeService {
       dataVersion: snapshot.dataVersion,
       kind: 'execute',
       ...(isReuse ? { reuseClientData: true } : { payload: snapshot.payload }),
+      ...(telemetry !== undefined && { telemetry }),
     };
   }
 
   reportGovernanceTask(request: ReportGovernanceTask): boolean {
+    if (
+      request.dataKind === 'source-project-facts' &&
+      request.projectReports !== undefined
+    ) {
+      let hasOkReport = false;
+      for (const report of request.projectReports) {
+        if (report.status === 'error') {
+          if (
+            this.#taskMemo.get(report.taskId)?.passedVersion ===
+            report.dataVersion
+          ) {
+            this.#taskMemo.delete(report.taskId);
+          }
+        } else {
+          hasOkReport = true;
+        }
+      }
+      if (!hasOkReport) return true;
+      if (
+        this.#session.isDegraded ||
+        !isQualifiedConfigHash(this.#boundConfigHash)
+      ) {
+        return false;
+      }
+      const latest = this.#latestData.get('source-project-facts');
+      if (
+        latest === undefined ||
+        latest.dataVersion !== request.dataVersion ||
+        this.#hasDerivedHandleMismatch(latest, request.snapshotId) ||
+        !this.#areChangesCoveredByStamps(latest.changeVersion, latest.stamps) ||
+        !areStampsCurrent(latest.stamps)
+      ) {
+        if (latest !== undefined && !areStampsCurrent(latest.stamps)) {
+          this.#latestData.delete('source-project-facts');
+          this.#latestData.delete('source-projects-manifest');
+        }
+        return false;
+      }
+      const factsMap = latest.payload as ReadonlyMap<
+        string,
+        SourceProjectFactsRecord
+      >;
+      for (const report of request.projectReports) {
+        if (
+          report.status !== 'ok' ||
+          factsMap.get(report.configPath)?.digest !== report.dataVersion
+        ) {
+          continue;
+        }
+        this.#taskMemo.set(report.taskId, {
+          dataKind: 'source-project-facts',
+          passedVersion: report.dataVersion,
+          summary: report.summary,
+        });
+      }
+      return true;
+    }
     if (request.status === 'error') {
       if (
         this.#taskMemo.get(request.taskId)?.passedVersion ===
@@ -1480,11 +2338,19 @@ export class DaemonComputeService {
     if (
       latest === undefined ||
       latest.dataVersion !== request.dataVersion ||
+      this.#hasDerivedHandleMismatch(latest, request.snapshotId) ||
       !this.#areChangesCoveredByStamps(latest.changeVersion, latest.stamps) ||
       !areStampsCurrent(latest.stamps)
     ) {
       if (latest !== undefined && !areStampsCurrent(latest.stamps)) {
         this.#latestData.delete(request.dataKind);
+        if (
+          request.dataKind === 'source-projects-manifest' ||
+          request.dataKind === 'source-project-facts'
+        ) {
+          this.#latestData.delete('source-projects-manifest');
+          this.#latestData.delete('source-project-facts');
+        }
       }
       return false;
     }
@@ -1590,6 +2456,63 @@ export class DaemonComputeService {
       };
     }
 
+    const subscriptionPlan = planCapabilitySubscriptions(capabilities);
+    const isCacheEligible = this.#isCachedSnapshotConfigEligible(
+      config,
+      request.force,
+      configBuffer,
+    );
+    const configHash = this.#boundConfigHash;
+    if (isCacheEligible && configHash !== undefined) {
+      const candidate = this.#selectPreparedCacheCandidate(request.purpose);
+      // Do not share a producer-build snapshot across concurrent live handles,
+      // because a prepareConsumer miss mutates its preflight in place.
+      const isProducerExclusive =
+        candidate?.snapshot.graph.purpose !== 'producer-build' ||
+        this.#preflightRefCount(candidate.snapshot.preflight) <= 1;
+      if (
+        candidate !== undefined &&
+        isProducerExclusive &&
+        (await this.#isCachedSnapshotReusable(candidate, {
+          canPublish: request.canPublish,
+          capabilities: subscriptionPlan.capabilities,
+          configHash,
+          usedCallerEnvironment: candidate.snapshot.usedCallerEnvironment,
+        }))
+      ) {
+        signal.throwIfAborted();
+        const snapshotId = this.#registerReusedSnapshot({
+          cached: candidate,
+          producerRequest: request,
+          usedCallerEnvironment: candidate.snapshot.usedCallerEnvironment,
+        });
+        this.#prewarm.bind(
+          request,
+          config,
+          configBuffer,
+          capabilities,
+          version,
+        );
+        return {
+          ...candidate.responseTemplate,
+          snapshotId,
+          ...(request.profile && {
+            telemetry: {
+              decisions: [],
+              metrics: [
+                {
+                  key: 'daemon.prepare.reused',
+                  scope: ['invocation'],
+                  unit: 'calls',
+                  value: 1,
+                },
+              ],
+            },
+          }),
+        };
+      }
+    }
+
     const computed = await this.#computePreparedSnapshot({
       capabilities,
       config,
@@ -1600,7 +2523,37 @@ export class DaemonComputeService {
       signal,
     });
     this.#prewarm.bind(request, config, configBuffer, capabilities, version);
-    return this.#registerSnapshot(computed, request);
+    const response = this.#registerSnapshot(computed, request);
+    if (
+      isCacheEligible &&
+      configHash !== undefined &&
+      this.#session.changes.version === computed.changeVersion
+    ) {
+      const liveHandle = this.#liveHandles.get(response.snapshotId);
+      const storeRevision = readPhysicalRevision(computed.storePath);
+      const producerBaseline = liveHandle?.producer?.baseline;
+      const stamps = collectSnapshotStamps(
+        computed,
+        this.#root,
+        producerBaseline?.inputs.keys(),
+      );
+      if (this.#session.changes.version === computed.changeVersion) {
+        this.#setPreparedSnapshotCache({
+          changeVersion: computed.changeVersion,
+          configHash,
+          ...(producerBaseline !== undefined && { producerBaseline }),
+          publishedStoreRevision: resolveInitialPublishedStoreRevision(
+            liveHandle?.stagedPublication,
+            storeRevision,
+          ),
+          responseTemplate: toPrepareResponseTemplate(response),
+          snapshot: computed,
+          stamps,
+          storeRevision,
+        });
+      }
+    }
+    return response;
   }
 
   async prepareConsumer(
@@ -1618,16 +2571,63 @@ export class DaemonComputeService {
     )
       throw new Error('Invalid producer snapshot for consumer preparation.');
 
-    // Consume the producer exactly once. The new snapshot owns the same
-    // preflight, but its providers and execution seals belong to the consumer.
+    // Consume the producer exactly once. On a cache hit, release the producer
+    // handle's reference without mutating the cached preflight.
     this.#liveHandles.delete(request.snapshotId);
     const { baseline, request: original } = handle.producer;
     const profile = original.profile ? currentProfile() : undefined;
     const finishPhase =
       profile === undefined ? undefined : consumerPhaseTimer(profile);
+    let isProducerReferenceReleased = false;
+    const releaseProducerReference = () => {
+      if (isProducerReferenceReleased) return;
+      isProducerReferenceReleased = true;
+      this.#releasePreflight(preflight);
+    };
     try {
       preflight.assertExecutionConfigurationStable();
       finishPhase?.('verify-config');
+      const subscriptionPlan = planCapabilitySubscriptions(
+        original.subscriptionCapabilities,
+      );
+      const isCacheEligible = this.#isCachedSnapshotConfigEligible(
+        config,
+        original.force,
+      );
+      const configHash = this.#boundConfigHash;
+      const cachedConsumer = this.#consumerSnapshotCache;
+      if (
+        isCacheEligible &&
+        configHash !== undefined &&
+        cachedConsumer !== undefined &&
+        cachedConsumer.receiptIdentity === request.receiptIdentity &&
+        cachedConsumer.producerDesiredRevision ===
+          graph.artifactPlan.desiredRevision &&
+        (await this.#isCachedSnapshotReusable(cachedConsumer, {
+          canPublish: original.canPublish,
+          capabilities: subscriptionPlan.capabilities,
+          configHash,
+          usedCallerEnvironment:
+            handle.usedCallerEnvironment ||
+            cachedConsumer.usedCallerEnvironment,
+        }))
+      ) {
+        signal.throwIfAborted();
+        const hasUsedCallerEnvironment =
+          handle.usedCallerEnvironment || cachedConsumer.usedCallerEnvironment;
+        const snapshotId = this.#registerReusedSnapshot({
+          cached: cachedConsumer,
+          usedCallerEnvironment: hasUsedCallerEnvironment,
+        });
+        releaseProducerReference();
+        profile?.metric('daemon.consumer.reused', ['invocation'], 'calls', 1);
+        return {
+          ...cachedConsumer.responseTemplate,
+          snapshotId,
+        };
+      }
+
+      const beforeVersion = this.#session.changes.version;
       const receipt = await issueProducerBuildReceipt(
         graph,
         baseline,
@@ -1640,6 +2640,13 @@ export class DaemonComputeService {
       finishPhase?.('compare-receipt');
       if (!isMatches)
         throw new Error('Producer receipt does not match daemon observations.');
+      // Detach from the prepared snapshot cache before prepareConsumerFromMirrors
+      // mutates preflight in place.
+      this.#evictCachedPreparedForPreflight(preflight);
+      if (this.#preflightRefCount(preflight) > 1) {
+        releaseProducerReference();
+        return { unavailable: true };
+      }
       const computed = await this.#computePreparedSnapshot({
         capabilities: original.subscriptionCapabilities,
         config,
@@ -1651,13 +2658,50 @@ export class DaemonComputeService {
       });
       signal.throwIfAborted();
       const response = this.#registerSnapshot(computed, original, finishPhase);
-      if (handle.usedCallerEnvironment) {
-        const nextHandle = this.#liveHandles.get(response.snapshotId);
-        if (nextHandle !== undefined) nextHandle.usedCallerEnvironment = true;
+      releaseProducerReference();
+      const nextHandle = this.#liveHandles.get(response.snapshotId);
+      const hasUsedCallerEnvironment =
+        handle.usedCallerEnvironment || computed.usedCallerEnvironment;
+      if (nextHandle !== undefined && handle.usedCallerEnvironment) {
+        nextHandle.usedCallerEnvironment = true;
+      }
+      if (
+        isCacheEligible &&
+        configHash !== undefined &&
+        this.#session.changes.version === beforeVersion
+      ) {
+        const storeRevision = readPhysicalRevision(computed.storePath);
+        const mirrorPaths = createSvelteDeclarationBindings(
+          receipt,
+          config.rootDir,
+        ).keys();
+        const extraPaths = [
+          ...baseline.inputs.keys(),
+          ...receipt.declarations.map((entry) => entry.outputFile),
+          ...mirrorPaths,
+        ];
+        const stamps = collectSnapshotStamps(computed, this.#root, extraPaths);
+        if (this.#session.changes.version === beforeVersion) {
+          this.#setConsumerSnapshotCache({
+            changeVersion: beforeVersion,
+            configHash,
+            producerDesiredRevision: graph.artifactPlan.desiredRevision,
+            publishedStoreRevision: resolveInitialPublishedStoreRevision(
+              nextHandle?.stagedPublication,
+              storeRevision,
+            ),
+            receiptIdentity: request.receiptIdentity,
+            responseTemplate: toPrepareResponseTemplate(response),
+            snapshot: computed,
+            stamps,
+            storeRevision,
+            usedCallerEnvironment: hasUsedCallerEnvironment,
+          });
+        }
       }
       return response;
     } catch (error) {
-      preflight.dispose();
+      releaseProducerReference();
       throw error;
     }
   }
@@ -1864,6 +2908,15 @@ export class DaemonComputeService {
         staged.staged?.commit();
         isRetained = true;
       }, 'publication');
+      for (const entry of this.#preparedSnapshotCache.values()) {
+        if (entry.snapshot !== handle.snapshot) continue;
+        entry.publishedStoreRevision = publishedRevision;
+        entry.storeRevision = publishedRevision;
+      }
+      if (this.#consumerSnapshotCache?.snapshot === handle.snapshot) {
+        this.#consumerSnapshotCache.publishedStoreRevision = publishedRevision;
+        this.#consumerSnapshotCache.storeRevision = publishedRevision;
+      }
     }
     staged.staged?.close();
     handle.stagedPublication = undefined;
@@ -1879,6 +2932,6 @@ export class DaemonComputeService {
     handle.stagedPublication?.staged?.close();
     handle.stagedPublication = undefined;
     this.#liveHandles.delete(snapshotId);
-    handle.snapshot.preflight.dispose();
+    this.#releasePreflight(handle.snapshot.preflight);
   }
 }

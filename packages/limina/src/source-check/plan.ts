@@ -162,6 +162,52 @@ export function sourceConfigPaths(
   ];
 }
 
+export function computeSourceImportPolicyDigests(options: {
+  readonly config: ResolvedLiminaConfig;
+  readonly entries: readonly {
+    readonly checkerNames: readonly string[];
+    readonly configPath: string;
+    readonly resolverConfigPath: string;
+  }[];
+  readonly packageOwners: readonly PackageOwner[];
+  readonly solutionConfigPaths: Iterable<string>;
+  readonly sourceConfigPaths: Iterable<string>;
+  readonly workspaceDigest: string;
+}): Map<string, string> {
+  const { config, entries, packageOwners, workspaceDigest } = options;
+  // Hash the original patterns. Compiled matcher functions cannot distinguish
+  // two grants with different include patterns after serialization.
+  const policy = hashGovernanceInput({
+    allow: config.source?.importAuthority?.allow,
+    forbidCrossPackageRelativeImports:
+      config.source?.forbidCrossPackageRelativeImports,
+    ownerIdentities: packageOwners
+      .map((owner) => getSourceOwnerIdentity({ config, owner }))
+      .sort(compareCodeUnits),
+    rootDir: config.rootDir,
+    rules: config.source?.rules,
+    runtimeModules: config.source?.runtimeModules,
+    solutionConfigPaths: [...options.solutionConfigPaths].sort(
+      compareCodeUnits,
+    ),
+    sourceConfigPaths: [...options.sourceConfigPaths].sort(compareCodeUnits),
+    workspaceDigest,
+  });
+  const imports = new Map<string, string>();
+  for (const { configPath, resolverConfigPath, checkerNames } of entries) {
+    imports.set(
+      configPath,
+      hashGovernanceInput({
+        configPath,
+        resolverConfigPath,
+        checkerNames,
+        policy,
+      }),
+    );
+  }
+  return imports;
+}
+
 function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
   const { config, entries, generatedGraph } = inputs;
   const workspaceDigest = computeWorkspaceDigest(inputs);
@@ -189,29 +235,18 @@ function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
     sourceConfig: config.source,
     workspaceDigest,
   });
-  // Hash the original patterns. Compiled matcher functions cannot distinguish
-  // two grants with different include patterns after serialization.
-  const policy = hashGovernanceInput({
-    allow: config.source?.importAuthority?.allow,
-    forbidCrossPackageRelativeImports:
-      config.source?.forbidCrossPackageRelativeImports,
-    ownerIdentities: inputs.packageOwners
-      .map((owner) => getSourceOwnerIdentity({ config, owner }))
-      .sort(compareCodeUnits),
-    rootDir: config.rootDir,
-    rules: config.source?.rules,
-    runtimeModules: config.source?.runtimeModules,
-    solutionConfigPaths: generatedGraph.ownershipPlan.solutions
-      .keys()
-      .toArray()
-      .sort(compareCodeUnits),
-    sourceConfigPaths: generatedGraph.ownershipPlan.typeConfigs
-      .keys()
-      .toArray()
-      .sort(compareCodeUnits),
+  const imports = computeSourceImportPolicyDigests({
+    config,
+    entries: entries.map(({ project, checkerNames }) => ({
+      checkerNames,
+      configPath: project.configPath,
+      resolverConfigPath: project.resolverConfigPath,
+    })),
+    packageOwners: inputs.packageOwners,
+    solutionConfigPaths: generatedGraph.ownershipPlan.solutions.keys(),
+    sourceConfigPaths: generatedGraph.ownershipPlan.typeConfigs.keys(),
     workspaceDigest,
   });
-  const imports = new Map<string, string>();
   const ownership = new Map<string, string>();
   for (const {
     project,
@@ -220,15 +255,6 @@ function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
     companionFileNames,
   } of entries) {
     const { configPath, resolverConfigPath } = project;
-    imports.set(
-      configPath,
-      hashGovernanceInput({
-        configPath,
-        resolverConfigPath,
-        checkerNames,
-        policy,
-      }),
-    );
     ownership.set(
       configPath,
       hashGovernanceInput({

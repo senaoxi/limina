@@ -15,7 +15,7 @@ import type {
   CompiledRuntimeModuleRules,
 } from './source-types';
 
-interface SourceImportOptions {
+export interface SourceImportOptions {
   checks: CheckCounter;
   config: ResolvedLiminaConfig;
   importAuthorityAllowRules: CompiledImportAuthorityAllowRule[];
@@ -32,7 +32,7 @@ export function addSourceImportProblem(options: {
   base: SourceImportOptions;
   checkerName?: string;
   collected: SourceImportInput;
-  project: ProjectInfo;
+  project: Pick<ProjectInfo, 'configPath' | 'resolverConfigPath'>;
 }): void {
   const { base, collected, project } = options;
   const { importRecord } = collected;

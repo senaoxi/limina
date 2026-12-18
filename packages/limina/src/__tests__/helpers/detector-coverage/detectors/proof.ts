@@ -22,9 +22,9 @@ export const PROOF_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     producers: [
       'packages/limina/src/proof/run-state.ts#createProofCheckerRouteFinding',
       'packages/limina/src/proof/runner.ts#collectCheckerCoverageTargets',
-      'packages/limina/src/proof/runner.ts#addDtsConfigFindings',
-      'packages/limina/src/proof/runner.ts#addBuildGraphConfigFindings',
-      'packages/limina/src/proof/runner.ts#addSourceReferenceRoleFindings',
+      'packages/limina/src/proof/daemon-proof-check.ts#addDtsConfigFindings',
+      'packages/limina/src/proof/daemon-proof-check.ts#addBuildGraphConfigFindings',
+      'packages/limina/src/proof/daemon-proof-check.ts#addSourceReferenceRoleFindings',
     ],
     task: 'proof:check',
     tests: [
@@ -51,8 +51,8 @@ export const PROOF_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
   [LIMINA_CHECK_ISSUE_CODES.proofDefaultTsconfigInvalid]: {
     kind: 'fixture',
     producers: [
-      'packages/limina/src/proof/runner.ts#addDefaultTsconfigShapeFindings',
-      'packages/limina/src/proof/runner.ts#addDefaultTsconfigEnvironmentFindings',
+      'packages/limina/src/proof/daemon-proof-check.ts#addDefaultTsconfigShapeFindings',
+      'packages/limina/src/proof/daemon-proof-check.ts#addDefaultTsconfigEnvironmentFindings',
     ],
     task: 'proof:check',
     tests: [
@@ -78,7 +78,7 @@ export const PROOF_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
   [LIMINA_CHECK_ISSUE_CODES.proofDuplicateSourceOwner]: {
     kind: 'fixture',
     producers: [
-      'packages/limina/src/proof/runner.ts#addDuplicateTypecheckOwnershipFindings',
+      'packages/limina/src/proof/daemon-proof-check.ts#addDuplicateTypecheckOwnershipFindings',
     ],
     task: 'proof:check',
     tests: [
