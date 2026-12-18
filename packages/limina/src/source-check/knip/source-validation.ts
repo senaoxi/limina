@@ -1,5 +1,4 @@
 import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import type { WorkspaceDependencyDeclaration } from '../../core/packages/authority';
 import type { WorkspaceLookupIndex } from '../../core/workspace/lookup';
@@ -14,6 +13,7 @@ import type { SourceCheckIssue } from '../report';
 import { createKnipAnalysisPlan, type KnipAnalysisPlan } from './analysis-plan';
 import { addGeneratedKnipDiagnostics } from './diagnostics';
 import { type LoadedRootKnipConfig, loadRootKnipConfig } from './root-config';
+import type { KnipGeneratedGraphSlice } from './routing';
 import type { OwnerSourceModuleSet } from './unused';
 import {
   addUnusedDependencyProblems,
@@ -26,7 +26,7 @@ interface KnipValidationOptions {
   afterAnalysis?: () => Promise<void>;
   checks: CheckCounter;
   config: ResolvedLiminaConfig;
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: KnipGeneratedGraphSlice;
   findings: SourceFinding[];
   knipRunner?: KnipCliRunner;
   ownerModuleSets: OwnerSourceModuleSet[];

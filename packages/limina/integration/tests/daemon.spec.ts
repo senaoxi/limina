@@ -217,9 +217,9 @@ it('checks every revision in one server, with fresh config and independent issue
     0,
   );
   expect(profileMetric(profile, 'daemon.connect')).toBeGreaterThan(0);
-  expect(profileMetric(profile, 'daemon.ipc.open-facts.frames')).toBe(2);
+  expect(profileMetric(profile, 'daemon.ipc.open-facts.frames')).toBe(0);
   expect(profileMetric(profile, 'daemon.ipc.governance-task-skip.frames')).toBe(
-    1,
+    3,
   );
   expect(profileMetric(profile, 'governance.graph.hit-projects')).toBe(1);
   expect(profileMetric(profile, 'governance.graph.dirty-projects')).toBe(0);
@@ -263,6 +263,18 @@ it('checks every revision in one server, with fresh config and independent issue
     'check',
     'check',
   ]);
+  // After --force (which bypasses the prepared snapshot cache), the next clean
+  // run populates the cache at the materialized revision and the following run
+  // reuses it directly.
+  const steadyProfiles = mkdtempSync(path.join(tmpdir(), 'limina-steady-'));
+  try {
+    await run('check');
+    await run('check', '--profile-output', steadyProfiles);
+    const steady = await readAnalysisProfile(steadyProfiles);
+    expect(profileMetric(steady, 'daemon.prepare.reused')).toBe(1);
+  } finally {
+    rmSync(steadyProfiles, { recursive: true, force: true });
+  }
 });
 
 it('checks proof coverage again after a new unowned source appears in the same session', async () => {
@@ -872,8 +884,9 @@ it('discards the old analysis after the Checker changes a managed declaration an
     expect(profileMetric(warm, 'governance.graph.dirty-projects')).toBe(0);
     expect(profileMetric(warm, 'governance.graph.ipc-projects')).toBe(0);
     expect(profileMetric(warm, 'governance.graph.facts.collected')).toBe(0);
+    expect(profileMetric(warm, 'daemon.ipc.open-facts.frames')).toBe(0);
     expect(profileMetric(warm, 'daemon.ipc.governance-task-skip.frames')).toBe(
-      1,
+      3,
     );
     expect(profileMetric(warm, 'governance.source.facts.reused')).toBe(2);
     expect(profileMetric(warm, 'governance.source.facts.collected')).toBe(0);

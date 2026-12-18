@@ -379,10 +379,10 @@ export function createWorkspaceValidationTask(options: {
             error.reportFallback();
           }
         }
-        const workspaceContext = await preflight.ensureWorkspaceValidated();
         if (isValidatedByDaemon) {
           return { issues: [], status: 'passed' };
         }
+        const workspaceContext = await preflight.ensureWorkspaceValidated();
         const sourceConfigPaths = workspaceContext?.sourceConfigPaths ?? [];
         if (sourceConfigPaths.length > 0) {
           const pathIndex = await preflight.ensureWorkspacePathIndex();

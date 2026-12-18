@@ -1,9 +1,19 @@
 import type { RegionsConfig } from '#config/runner';
+import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import type { Socket } from 'node:net';
 import { deserialize, serialize } from 'node:v8';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
+import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
+import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
+import type { SourceImportInput } from '../governance/source-imports';
+import type { CoverageSource } from '../proof/coverage';
+import type { ProofFinding } from '../proof/findings';
+import type { SourceFinding } from '../source-check/findings';
+import type { OwnerSourceModuleSet } from '../source-check/knip/unused/types';
 import type {
   DaemonProfileMetricEntry,
+  DaemonProfileTelemetry,
   GovernanceFactsResponse,
   PrepareConsumerRequest,
   PrepareConsumerResponse,
@@ -14,7 +24,12 @@ import type {
   VerifyExecutionResponse,
 } from './compute-snapshot';
 import type { callerIdentity } from './endpoint';
-import type { FactBinding, FactManifest, FactRequest } from './fact-manifest';
+import type {
+  FactBinding,
+  FactManifest,
+  FactMetrics,
+  FactRequest,
+} from './fact-manifest';
 import type { PublicationRead } from './publication-blocks';
 import { projectSnapshot, restoreSnapshot } from './snapshot-wire';
 
@@ -32,10 +47,15 @@ export interface PrepareRequest {
 
 export type GovernanceDataKind =
   | 'derived-reference-graph'
-  | 'region-file-owners';
+  | 'proof-coverage'
+  | 'region-file-owners'
+  | 'source-knip-plan'
+  | 'source-project-facts'
+  | 'source-projects-manifest';
 
 export interface GovernanceTaskSummary {
   readonly checks?: number;
+  readonly counts?: Readonly<Record<string, number>>;
   readonly detail?: string;
   readonly phaseChecks?: Readonly<Record<string, number>>;
   readonly projects?: number;
@@ -94,6 +114,104 @@ export interface RegionFileOwnersData {
   readonly rootDir: string;
 }
 
+export type ProofCoverageStage =
+  | 'checker-targets-failed'
+  | 'complete'
+  | 'project-configs-failed'
+  | 'routes-failed';
+
+export interface ProofCoverageData {
+  readonly allowlistCoverage: readonly (readonly [
+    string,
+    readonly CoverageSource[],
+  ])[];
+  readonly allowlistInExpected: readonly string[];
+  readonly allowlistPaths: readonly string[];
+  readonly boundaryFindings: readonly ProofFinding[];
+  readonly checkerCoverageCount: number;
+  readonly checkerTargetChecks: number;
+  readonly checkerTargetFindings: readonly ProofFinding[];
+  readonly dataVersion: string;
+  readonly dtsConfigCount: number;
+  readonly duplicateFindings: readonly ProofFinding[];
+  readonly entryProjectCount: number;
+  readonly expectedSourceFileCount: number;
+  readonly graphCoverageCount: number;
+  readonly preCoverageFindings: readonly ProofFinding[];
+  readonly projectConfigChecks: number;
+  readonly projectConfigFindings: readonly ProofFinding[];
+  readonly rootDir: string;
+  readonly stage: ProofCoverageStage;
+  readonly uncoveredFindings: readonly ProofFinding[];
+}
+
+export interface SourceProjectManifestEntry {
+  readonly checkerNames: readonly string[];
+  readonly configPath: string;
+  readonly factsDigest: string;
+  readonly ownershipChecks: number;
+  readonly ownershipFindings: readonly SourceFinding[];
+  readonly resolverConfigPath: string;
+}
+
+export interface SourceProjectsManifestData {
+  readonly dataVersion: string;
+  readonly derivedGraphVersion: string;
+  readonly factsMetrics?: FactMetrics;
+  readonly packageOwners: readonly PackageOwner[];
+  readonly pathAliases: readonly (readonly [string, string])[];
+  readonly projects: readonly SourceProjectManifestEntry[];
+  readonly rootDir: string;
+  readonly routeProjectCount: number;
+  readonly sourceConfigPaths: readonly string[];
+  readonly tsconfigGovernance: {
+    readonly checks: number;
+    readonly digest: string;
+    readonly findings: readonly SourceFinding[];
+  };
+  readonly workspaceContext: ValidatedWorkspaceContext;
+  readonly workspaceDependencyDeclarations: readonly WorkspaceDependencyDeclaration[];
+  readonly workspacePackages: readonly WorkspacePackage[];
+}
+
+export interface SourceKnipPlanData {
+  readonly dataVersion: string;
+  readonly enabled: boolean;
+  readonly generatedFiles: ReadonlyMap<string, string>;
+  readonly generatedKnipConfigs: GeneratedTsconfigGraphResult['generatedKnipConfigs'];
+  readonly generatedKnipDiagnostics: GeneratedTsconfigGraphResult['generatedKnipDiagnostics'];
+  readonly ownerModuleSets: readonly OwnerSourceModuleSet[];
+  readonly packageOwners: readonly PackageOwner[];
+  readonly rootDir: string;
+  readonly workspaceContext: ValidatedWorkspaceContext;
+  readonly workspaceDependencyDeclarations: readonly WorkspaceDependencyDeclaration[];
+  readonly workspacePackages: readonly WorkspacePackage[];
+}
+
+export interface GovernanceProjectTaskRequest {
+  readonly cache: boolean;
+  readonly clientHasVersion?: string;
+  readonly configPath: string;
+  readonly taskId: string;
+}
+
+export interface GovernanceProjectTaskResponse {
+  readonly configPath: string;
+  readonly dataVersion: string;
+  readonly imports?: readonly SourceImportInput[];
+  readonly kind: 'execute' | 'skip';
+  readonly reuseClientData?: boolean;
+  readonly summary?: GovernanceTaskSummary;
+}
+
+export interface GovernanceProjectTaskReport {
+  readonly configPath: string;
+  readonly dataVersion: string;
+  readonly status: 'error' | 'ok';
+  readonly summary?: GovernanceTaskSummary;
+  readonly taskId: string;
+}
+
 export interface BindWorkspaceRequest {
   readonly config: Uint8Array;
   readonly configHash: string;
@@ -107,9 +225,12 @@ export interface BindWorkspaceResponse {
 }
 
 export interface RequestGovernanceTask {
+  readonly allowlistPaths?: readonly string[];
   readonly cache: boolean;
   readonly clientHasVersion?: string;
   readonly dataKind: GovernanceDataKind;
+  readonly profile?: boolean;
+  readonly projectTasks?: readonly GovernanceProjectTaskRequest[];
   readonly snapshotId?: string;
   readonly taskId: string;
 }
@@ -119,17 +240,20 @@ export type RequestGovernanceTaskResponse =
       readonly dataVersion: string;
       readonly kind: 'skip';
       readonly summary?: GovernanceTaskSummary;
+      readonly telemetry?: DaemonProfileTelemetry;
     }
   | {
       readonly dataVersion: string;
       readonly kind: 'execute';
       readonly payload?: unknown;
       readonly reuseClientData?: boolean;
+      readonly telemetry?: DaemonProfileTelemetry;
     };
 
 export interface ReportGovernanceTask {
   readonly dataKind: GovernanceDataKind;
   readonly dataVersion: string;
+  readonly projectReports?: readonly GovernanceProjectTaskReport[];
   readonly snapshotId?: string;
   readonly status: 'error' | 'ok';
   readonly summary?: GovernanceTaskSummary;
@@ -174,6 +298,7 @@ export type Message =
       id: string;
       dataVersion: string;
       summary?: GovernanceTaskSummary;
+      telemetry?: DaemonProfileTelemetry;
     }
   | {
       kind: 'governance-task-execute';
@@ -181,6 +306,7 @@ export type Message =
       dataVersion: string;
       reuseClientData?: boolean;
       payload?: unknown;
+      telemetry?: DaemonProfileTelemetry;
     }
   | {
       kind: 'report-governance-task';

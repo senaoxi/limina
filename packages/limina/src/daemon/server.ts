@@ -248,6 +248,9 @@ async function dispatchComputeMessage(options: {
             ...(response.summary !== undefined && {
               summary: response.summary,
             }),
+            ...(response.telemetry !== undefined && {
+              telemetry: response.telemetry,
+            }),
           });
         } else {
           reply({
@@ -259,6 +262,9 @@ async function dispatchComputeMessage(options: {
             }),
             ...(response.reuseClientData !== undefined && {
               reuseClientData: response.reuseClientData,
+            }),
+            ...(response.telemetry !== undefined && {
+              telemetry: response.telemetry,
             }),
           });
         }

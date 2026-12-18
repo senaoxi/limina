@@ -21,7 +21,10 @@ import type {
 } from '../daemon/compute-snapshot';
 import type { FactBinding, FactManifest } from '../daemon/fact-manifest';
 import type {
+  DerivedReferenceGraphData,
   GovernanceDataKind,
+  GovernanceProjectTaskReport,
+  GovernanceProjectTaskRequest,
   GovernanceTaskSummary,
 } from '../daemon/protocol';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
@@ -116,6 +119,7 @@ export function withDaemonSession<T>(
 }
 
 export interface GovernanceTaskRunResult<TResult> {
+  readonly projectReports?: readonly GovernanceProjectTaskReport[];
   readonly shouldReport?: boolean;
   readonly snapshotId?: string;
   readonly status: 'error' | 'ok';
@@ -141,9 +145,11 @@ export async function runGovernanceTaskThroughDaemon<
   TPayload,
   TResult,
 >(options: {
+  readonly allowlistPaths?: readonly string[];
   readonly cache: boolean;
   readonly configPath?: string;
   readonly dataKind: GovernanceDataKind;
+  readonly projectTasks?: readonly GovernanceProjectTaskRequest[];
   readonly run: (
     payload: TPayload,
     dataVersion: string,
@@ -163,14 +169,25 @@ export async function runGovernanceTaskThroughDaemon<
     return undefined;
   }
   const cacheMap = session.cachedGovernanceData;
-  const cached = cacheMap?.get(options.dataKind);
+  const cached =
+    options.projectTasks === undefined
+      ? cacheMap?.get(options.dataKind)
+      : undefined;
   const isUseCache = options.cache && !session.force;
+  const isProfile = session.profile || currentProfile() !== undefined;
   let reply;
   try {
     reply = await session.client.requestGovernanceTask({
+      ...(options.allowlistPaths !== undefined && {
+        allowlistPaths: options.allowlistPaths,
+      }),
       cache: isUseCache,
       ...(cached !== undefined && { clientHasVersion: cached.dataVersion }),
       dataKind: options.dataKind,
+      ...(isProfile && { profile: true }),
+      ...(options.projectTasks !== undefined && {
+        projectTasks: options.projectTasks,
+      }),
       ...(options.snapshotId !== undefined && {
         snapshotId: options.snapshotId,
       }),
@@ -181,6 +198,7 @@ export async function runGovernanceTaskThroughDaemon<
     error.reportFallback();
     return undefined;
   }
+  session.replayProfileTelemetry(currentProfile(), reply.telemetry);
   if (reply.kind === 'skip') {
     return {
       dataVersion: reply.dataVersion,
@@ -197,7 +215,7 @@ export async function runGovernanceTaskThroughDaemon<
     payload = cached.payload as TPayload;
   } else {
     payload = reply.payload as TPayload;
-    if (reply.payload !== undefined) {
+    if (options.projectTasks === undefined && reply.payload !== undefined) {
       cacheMap?.set(options.dataKind, {
         dataVersion: reply.dataVersion,
         payload: reply.payload,
@@ -206,11 +224,17 @@ export async function runGovernanceTaskThroughDaemon<
   }
   const result = await options.run(payload, reply.dataVersion);
   let isReported = false;
-  if (result.shouldReport !== false) {
+  if (
+    result.shouldReport !== false ||
+    (result.projectReports !== undefined && result.projectReports.length > 0)
+  ) {
     try {
       isReported = await session.client.reportGovernanceTask({
         dataKind: options.dataKind,
         dataVersion: reply.dataVersion,
+        ...(result.projectReports !== undefined && {
+          projectReports: result.projectReports,
+        }),
         ...(result.snapshotId !== undefined && {
           snapshotId: result.snapshotId,
         }),
@@ -230,6 +254,54 @@ export async function runGovernanceTaskThroughDaemon<
     status: result.status,
     value: result.value,
   };
+}
+
+export async function ensureCachedDerivedReferenceGraph(options: {
+  readonly configPath: string;
+  readonly expectedVersion: string;
+  readonly snapshotId?: string;
+}): Promise<DerivedReferenceGraphData | undefined> {
+  const session = currentDaemonSession();
+  if (
+    session === undefined ||
+    session.client.isClosed ||
+    session.config.configPath !== options.configPath
+  ) {
+    return undefined;
+  }
+  const cached = session.cachedGovernanceData?.get('derived-reference-graph');
+  if (cached !== undefined && cached.dataVersion === options.expectedVersion) {
+    return cached.payload as DerivedReferenceGraphData;
+  }
+  let reply;
+  try {
+    reply = await session.client.requestGovernanceTask({
+      cache: false,
+      ...(cached !== undefined && { clientHasVersion: cached.dataVersion }),
+      dataKind: 'derived-reference-graph',
+      ...(options.snapshotId !== undefined && {
+        snapshotId: options.snapshotId,
+      }),
+      taskId: 'builtin:derived-reference-graph-read',
+    });
+  } catch (error) {
+    if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+    error.reportFallback();
+    return undefined;
+  }
+  session.replayProfileTelemetry(currentProfile(), reply.telemetry);
+  if (reply.kind === 'skip') {
+    return cached?.payload as DerivedReferenceGraphData | undefined;
+  }
+  if (cached !== undefined && reply.reuseClientData) {
+    return cached.payload as DerivedReferenceGraphData;
+  }
+  if (reply.payload === undefined) return undefined;
+  session.cachedGovernanceData?.set('derived-reference-graph', {
+    dataVersion: reply.dataVersion,
+    payload: reply.payload,
+  });
+  return reply.payload as DerivedReferenceGraphData;
 }
 
 export function bindHydratedGraph(

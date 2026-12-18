@@ -1,27 +1,26 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
-import { isBuildGraphConfigPath } from '#core/tsconfig/actions';
-import path from 'pathe';
+import { uniqueCodeUnitSortedStrings as uniqueSortedStrings } from '#utils/collections';
 import { currentProfile } from '../application/analysis/observability';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
-import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
-import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
+import type { ProofCoverageData } from '../daemon/protocol';
 import {
   measureTaskProgress,
   reportGovernanceWork,
 } from '../execution/progress';
 import {
+  canUseVerdictCache,
   type ProofVerdictCacheData,
   readVerdictCache,
   type VerdictCacheScope,
   writeVerdictCache,
 } from '../governance/verdict-cache';
-import { ProofLogger } from '../logger';
 import {
   assertGovernanceInputsStable,
+  currentDaemonSession,
   getHydratedGraphBinding,
   governancePublication,
   readGovernanceFacts,
+  runGovernanceTaskThroughDaemon,
 } from '../preflight/daemon-bridge';
 import { withPreflight } from '../preflight/resolve';
 import {
@@ -34,20 +33,20 @@ import {
   type AllowlistEntry,
   collectConfiguredAllowlistEntries,
 } from './allowlist';
-import { addBuildGraphConfigFindings } from './build-graph-config-findings';
-import { collectProjectContextsByPath } from './checker-context';
 import { collectCheckerCoverageTargets } from './checker-targets';
 import { cloneCoverageByFile, type CoverageSource } from './coverage';
 import { collectCoverage } from './coverage-collection';
-import { addDtsConfigFindings } from './declaration-config-findings';
-import { addDefaultTsconfigEnvironmentFindings } from './default-tsconfig-environment-findings';
-import { addDefaultTsconfigShapeFindings } from './default-tsconfig-shape-findings';
+import {
+  collectProofProjectConfigFindings,
+  type DaemonProofCheckResult,
+  evaluateDaemonProofCheck,
+  isReportSkippedProofCheck,
+  logProofSuccessCounts,
+  parseProofCheckSummary,
+  persistDaemonProofVerdict,
+  proofUnits,
+} from './daemon-proof-check';
 import type { ProofFinding } from './findings';
-import { collectGovernedSourceEntries } from './framework-governance-common';
-import { addFrameworkCapabilityFindings } from './framework-governance-coverage';
-import { addFrameworkProjectionFindings } from './framework-governance-projections';
-import { addFrameworkSourceCoverageFindings } from './framework-governance-source-coverage';
-import { addFrameworkTargetFindings } from './framework-governance-targets';
 import {
   addDuplicateGraphCoverageFindings,
   collectConfigFileOwners,
@@ -70,30 +69,8 @@ import {
   addSourceBoundaryMismatchFindings,
   addUncoveredSourceFindings,
 } from './source-coverage-findings';
-import { addSourceReferenceRoleFindings } from './source-reference-findings';
-import { addDuplicateTypecheckOwnershipFindings } from './typecheck-ownership';
 
-function logProofSuccessCounts(options: {
-  checkerCount: number;
-  graphCount: number;
-  sourceFileCount: number;
-  state: ProofRunState;
-}): void {
-  if (options.state.options.logSuccess === false) return;
-  ProofLogger.success(
-    [
-      `Checked ${options.state.entryProjectPaths.length} checker entry projects and ${options.state.dtsConfigPaths.length} dts configs.`,
-      `Graph-capable checker entries cover ${options.graphCount} files; checker entries cover ${options.checkerCount} files.`,
-      `Configured source boundary covers ${options.sourceFileCount} files.`,
-    ].join('\n'),
-  );
-  const allowlist = options.state.config.proof?.allowlist ?? [];
-  if (allowlist.length > 0) {
-    ProofLogger.info(
-      `Explicit typecheck proof allowlist: ${allowlist.map((entry) => entry.file).join(', ')}`,
-    );
-  }
-}
+const PROOF_CHECK_TASK_ID = 'builtin:proof-check';
 
 function reportProofSuccess(
   state: ProofRunState,
@@ -102,9 +79,12 @@ function reportProofSuccess(
   state.readView?.assertCurrent();
   logProofSuccessCounts({
     checkerCount: counts.checkerCoverageCount,
+    config: state.config,
+    dtsConfigCount: state.dtsConfigPaths.length,
+    entryProjectCount: state.entryProjectPaths.length,
     graphCount: counts.graphCoverageCount,
+    logSuccess: state.options.logSuccess,
     sourceFileCount: counts.expectedSourceFileCount,
-    state,
   });
   state.options.onStats?.({
     items: state.checkItems.getItems(),
@@ -112,20 +92,6 @@ function reportProofSuccess(
     total: state.checks.value,
   });
   state.readView?.assertCurrent();
-}
-
-function addFrameworkGovernanceFindings(options: {
-  config: ResolvedLiminaConfig;
-  findings: ProofFinding[];
-  generatedGraph: GeneratedTsconfigGraphResult;
-  workspaceLookup: WorkspaceLookupIndex;
-}): number {
-  const entries = collectGovernedSourceEntries(options.generatedGraph);
-  addFrameworkSourceCoverageFindings({ ...options, entries });
-  addFrameworkCapabilityFindings({ ...options, entries });
-  addFrameworkTargetFindings(options);
-  addFrameworkProjectionFindings({ ...options, entries });
-  return entries.length;
 }
 
 export type { RunProofCheckOptions } from './runner-types';
@@ -139,90 +105,17 @@ function proofProjectConfigs(state: ProofRunState) {
   return cache;
 }
 
-function collectSolutionConfigPaths(
-  generatedGraph: ProofRunState['generatedGraph'],
-): ReadonlySet<string> {
-  return new Set(
-    generatedGraph.sourceToBuild
-      .values()
-      .flatMap((sourceToBuild) => [...sourceToBuild])
-      .filter(([, module]) => module.kind === 'solution')
-      .map(([configPath]) => configPath),
-  );
-}
-
 function addProjectConfigFindings(state: ProofRunState): void {
-  const governedSources = createUnitByProjectPath(state.generatedGraph);
-  const projectContexts = collectProjectContextsByPath(
-    state.entryRoutes,
-    state.config.rootDir,
-    state.generatedGraph,
-  );
-  const solutionConfigPaths = collectSolutionConfigPaths(state.generatedGraph);
-  const defaultTsconfigPaths = state.ordinaryConfigPaths.filter(
-    (configPath) => path.basename(configPath) === 'tsconfig.json',
-  );
-
-  addDtsConfigFindings({
-    config: state.config,
-    dtsConfigPaths: state.dtsConfigPaths,
-    findings: state.findings,
-    governedSources,
-    graphProjectPaths: new Set(state.entryProjectPaths),
-    projectContextsByPath: projectContexts,
-    projectConfigCache: proofProjectConfigs(state),
-    typeInputProjections: new Map(
-      state.generatedGraph.typeInputProjections?.map((receipt) => [
-        receipt.generatedConfig,
-        receipt,
-      ]),
-    ),
-    virtualFiles: state.generatedGraph.generatedFiles,
-    workspaceLookup: state.workspaceLookup,
-  });
-  addBuildGraphConfigFindings({
-    buildGraphConfigPaths: state.entryProjectPaths.filter((configPath) =>
-      isBuildGraphConfigPath(configPath, state.config.rootDir),
-    ),
-    config: state.config,
-    findings: state.findings,
-    virtualFiles: state.generatedGraph.generatedFiles,
-    workspaceLookup: state.workspaceLookup,
-  });
-  addDefaultTsconfigShapeFindings({
-    config: state.config,
-    findings: state.findings,
-    solutionConfigPaths,
-    tsconfigPaths: defaultTsconfigPaths,
-    workspaceLookup: state.workspaceLookup,
-  });
-  addSourceReferenceRoleFindings({
-    config: state.config,
-    findings: state.findings,
-    ordinaryConfigPaths: state.ordinaryConfigPaths,
-    solutionConfigPaths,
-    workspaceLookup: state.workspaceLookup,
-  });
-  addDefaultTsconfigEnvironmentFindings({
-    config: state.config,
-    findings: state.findings,
-    ordinaryConfigPaths: state.ordinaryConfigPaths,
-    workspaceLookup: state.workspaceLookup,
-  });
-  addDuplicateTypecheckOwnershipFindings({
-    config: state.config,
-    findings: state.findings,
-    generatedGraph: state.generatedGraph,
-    governedSources,
-    ordinaryConfigPaths: state.ordinaryConfigPaths,
-    projectConfigCache: proofProjectConfigs(state),
-    workspaceLookup: state.workspaceLookup,
-  });
   state.checks.add(
-    addFrameworkGovernanceFindings({
+    collectProofProjectConfigFindings({
       config: state.config,
+      dtsConfigPaths: state.dtsConfigPaths,
+      entryProjectPaths: state.entryProjectPaths,
+      entryRoutes: state.entryRoutes,
       findings: state.findings,
       generatedGraph: state.generatedGraph,
+      getProjectConfigCache: () => proofProjectConfigs(state),
+      ordinaryConfigPaths: state.ordinaryConfigPaths,
       workspaceLookup: state.workspaceLookup,
     }),
   );
@@ -386,13 +279,6 @@ const proofPhases: ProofPhase[] = [
   isRunCoveragePhase,
 ];
 
-const proofUnits = {
-  'project routes and configs': 'configs',
-  'checker coverage targets': 'targets',
-  'proof allowlist': 'rules',
-  'source coverage': 'files',
-} as const;
-
 function proofPhaseChecks(
   state: ProofRunState,
 ): ProofVerdictCacheData['phaseChecks'] | undefined {
@@ -524,6 +410,18 @@ async function isExecuteProofPhases(state: ProofRunState): Promise<boolean> {
   return true;
 }
 
+function isUsingCustomProofProviders(
+  options: RunProofCheckImplOptions,
+): boolean {
+  const preflight = options.preflight;
+  return (
+    preflight === undefined ||
+    preflight.isUsingCustomProviders ||
+    (options.providers !== undefined &&
+      options.providers !== preflight.providers)
+  );
+}
+
 export async function isRunProofCheckImpl(
   config: ResolvedLiminaConfig,
   options: RunProofCheckImplOptions = {},
@@ -531,11 +429,87 @@ export async function isRunProofCheckImpl(
 ): Promise<boolean> {
   return withPreflight(config, options, undefined, (preflight) => {
     const isRunProof = async (borrow?: CaptureTaskReadView) => {
+      const scoped = { ...options, preflight };
+      const session = currentDaemonSession();
+      const isDaemonEligible =
+        session !== undefined &&
+        !session.client.isClosed &&
+        session.config.configPath === config.configPath &&
+        !isUsingCustomProofProviders(scoped);
+      if (isDaemonEligible) {
+        const canCache = canUseVerdictCache({
+          config,
+          force: preflight.isForcedAnalysis || session.force,
+          hasCustomMocks: false,
+        });
+        const allowlistPaths = uniqueSortedStrings(
+          collectConfiguredAllowlistEntries(config).entries.map(
+            (entry) => entry.filePath,
+          ),
+        );
+        const readView = borrow?.(preflight);
+        const scope: VerdictCacheScope = {
+          config,
+          enabled: canCache,
+          namespace: preflight.artifactNamespace,
+          assertCurrent: () => readView?.assertCurrent(),
+        };
+        const outcome = await runGovernanceTaskThroughDaemon<
+          ProofCoverageData,
+          DaemonProofCheckResult
+        >({
+          allowlistPaths,
+          cache: canCache,
+          configPath: config.configPath,
+          dataKind: 'proof-coverage',
+          run: async (data) => {
+            const result = await evaluateDaemonProofCheck({
+              canCache,
+              config,
+              data,
+              preflight,
+              readView,
+              runOptions: scoped,
+              scope,
+            });
+            return {
+              shouldReport: result.shouldReport,
+              ...(preflight.daemonSnapshotId !== undefined && {
+                snapshotId: preflight.daemonSnapshotId,
+              }),
+              status: result.passed ? 'ok' : 'error',
+              summary: result.summary,
+              value: result,
+            };
+          },
+          snapshotId: preflight.daemonSnapshotId,
+          taskId: PROOF_CHECK_TASK_ID,
+        });
+        if (outcome?.kind === 'skip') {
+          const summary = parseProofCheckSummary(outcome.summary);
+          if (summary !== undefined) {
+            return isReportSkippedProofCheck({
+              config,
+              readView,
+              runOptions: scoped,
+              summary,
+            });
+          }
+        } else if (outcome !== undefined) {
+          if (outcome.reported && outcome.value.pendingVerdict !== undefined) {
+            await persistDaemonProofVerdict(
+              scope,
+              outcome.value.pendingVerdict,
+            );
+          }
+          return outcome.value.passed;
+        }
+      }
       let preparePhase: ExecutionPhaseItemSnapshot | undefined;
       const state = await measureTaskProgress(
         options.progress,
         'prepare proof inputs',
-        () => createProofRunState(config, { ...options, preflight }, borrow),
+        () => createProofRunState(config, scoped, borrow),
         (prepared) => !hasBlockingProofFindings(prepared),
         (phase) => {
           preparePhase = phase;

@@ -1,6 +1,7 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { withPreflight } from '../preflight/resolve';
 import { withTaskReadView } from '../preflight/task-read-view';
+import { isRunDaemonSourceCheck } from './daemon-source-check';
 import { runKnipSourcePhase } from './knip/phase';
 import { isFinishSourceCheckAnalysis, prepareSourceCheck } from './phases';
 import type { RunSourceCheckImplOptions } from './runner-types';
@@ -13,11 +14,14 @@ export async function isRunSourceCheckImpl(
 ): Promise<boolean> {
   return withPreflight(config, options, 'source:check', (preflight) =>
     withTaskReadView('source', async (capture) => {
-      const state = await prepareSourceCheck(
+      const scoped = { ...options, preflight };
+      const daemonResult = await isRunDaemonSourceCheck(
         config,
-        { ...options, preflight },
+        scoped,
         capture,
       );
+      if (daemonResult !== undefined) return daemonResult;
+      const state = await prepareSourceCheck(config, scoped, capture);
       await runKnipSourcePhase(state);
       return isFinishSourceCheckAnalysis(state);
     }),

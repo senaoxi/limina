@@ -104,7 +104,7 @@ function inspectRootKnipConfigFile(
   }
 }
 
-function readRootKnipConfigDigest(filePath: string): string {
+export function readRootKnipConfigDigest(filePath: string): string {
   const state = inspectRootKnipConfigFile(filePath);
   if (state.kind === 'error') {
     return `error:${state.code}`;

@@ -21,9 +21,17 @@ interface VirtualKnipConfig {
   references?: readonly { readonly path?: unknown }[];
 }
 
+export type KnipGeneratedGraphSlice = Pick<
+  GeneratedTsconfigGraphResult,
+  'generatedFiles' | 'generatedKnipConfigs' | 'generatedKnipDiagnostics'
+>;
+
 export function createKnipSourceAnalysisGroups(options: {
   config: ResolvedLiminaConfig;
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: Pick<
+    KnipGeneratedGraphSlice,
+    'generatedFiles' | 'generatedKnipConfigs'
+  >;
   requiredOwnerIdentities: Set<PackageOwnerIdentity>;
   workspacePackages: WorkspacePackage[];
   workspaceContext: ValidatedWorkspaceContext;

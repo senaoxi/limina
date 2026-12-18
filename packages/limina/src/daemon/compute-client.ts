@@ -272,6 +272,7 @@ export class DaemonComputeClient {
         dataVersion: reply.dataVersion,
         kind: 'skip',
         ...(reply.summary !== undefined && { summary: reply.summary }),
+        ...(reply.telemetry !== undefined && { telemetry: reply.telemetry }),
       };
     }
     return {
@@ -281,6 +282,7 @@ export class DaemonComputeClient {
         reuseClientData: reply.reuseClientData,
       }),
       ...(reply.payload !== undefined && { payload: reply.payload }),
+      ...(reply.telemetry !== undefined && { telemetry: reply.telemetry }),
     };
   }
 

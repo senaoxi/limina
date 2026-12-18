@@ -7,7 +7,10 @@ import {
   reportGovernanceWork,
 } from '../execution/progress';
 import { createGeneratedGraphPathAliases } from '../governance/source-config-rules';
-import { sourceImportDigest } from '../governance/source-imports';
+import {
+  sourceImportDigest,
+  type SourceImportInput,
+} from '../governance/source-imports';
 import type { SourceImportVerdictEntry } from '../governance/verdict-cache';
 import { assertGovernanceInputsStable } from '../preflight/daemon-bridge';
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
@@ -28,7 +31,10 @@ import {
 } from './run-state';
 import type { RunSourceCheckImplOptions } from './runner-types';
 import { compileRuntimeModuleRules } from './runtime-modules';
-import { addSourceImportProblem } from './source-import-validation';
+import {
+  addSourceImportProblem,
+  type SourceImportOptions,
+} from './source-import-validation';
 import { addSourceProjectOwnerProblems } from './source-projects';
 import { addTsconfigGovernanceProblems } from './tsconfig-governance';
 
@@ -199,6 +205,86 @@ type SourceImportAuthorityPhaseInput = Readonly<
   >
 >;
 
+export interface EvaluatedProjectImportsResult {
+  readonly cacheEntry?: SourceImportVerdictEntry;
+  readonly dirtyFiles: number;
+  readonly hitFiles: number;
+  readonly passed: boolean;
+}
+
+export function evaluateSourceProjectImports(options: {
+  readonly base: SourceImportOptions;
+  readonly cached: SourceImportVerdictEntry | undefined;
+  readonly checkerNames: readonly string[];
+  readonly configPath: string;
+  readonly digest: string | undefined;
+  readonly factsDigest: string | undefined;
+  readonly imports: readonly SourceImportInput[];
+  readonly resolverConfigPath: string;
+}): EvaluatedProjectImportsResult {
+  const { base, cached, checkerNames, digest, factsDigest, imports } = options;
+  const project = {
+    configPath: options.configPath,
+    resolverConfigPath: options.resolverConfigPath,
+  };
+  const checkerName = checkerNames.length === 1 ? checkerNames[0] : undefined;
+  const startFinding = base.findings.length;
+  if (!digest || !factsDigest) {
+    for (const collected of imports) {
+      addSourceImportProblem({ base, checkerName, collected, project });
+    }
+    return {
+      dirtyFiles: new Set(imports.map((input) => input.importRecord.filePath))
+        .size,
+      hitFiles: 0,
+      passed: startFinding === base.findings.length,
+    };
+  }
+  const startChecks = base.checks.value;
+  const files: SourceImportVerdictEntry['files'] = {};
+  // Preserve the original occurrence order across files when reporting errors.
+  const byFile = Map.groupBy(imports, (input) => input.importRecord.filePath);
+  const dirty = new Set<string>();
+  let hitFiles = 0;
+  let dirtyFiles = 0;
+  for (const [file, fileImports] of byFile) {
+    const fileDigest = sourceImportDigest(fileImports);
+    const earlier = cached?.files[file];
+    if (earlier && earlier.digest === fileDigest) {
+      hitFiles++;
+      base.checks.add(earlier.checks);
+      files[file] = earlier;
+    } else {
+      dirtyFiles++;
+      dirty.add(file);
+      files[file] = { digest: fileDigest, checks: 0 };
+    }
+  }
+  for (const input of imports) {
+    const file = input.importRecord.filePath;
+    if (!dirty.has(file)) continue;
+    const before = base.checks.value;
+    addSourceImportProblem({ base, checkerName, collected: input, project });
+    const row = files[file];
+    if (row) row.checks += base.checks.value - before;
+  }
+  const isPassed = startFinding === base.findings.length;
+  return {
+    ...(isPassed && {
+      cacheEntry: {
+        checks: base.checks.value - startChecks,
+        digest,
+        factsDigest,
+        files,
+        findings: [],
+      },
+    }),
+    dirtyFiles,
+    hitFiles,
+    passed: isPassed,
+  };
+}
+
 function collectOwnerIdentities(
   state: SourceImportAuthorityPhaseInput,
 ): Set<string> {
@@ -290,64 +376,21 @@ async function runSourceImportAuthorityPhase(
     }
     if (!('imports' in batch))
       throw new Error('Unqualified daemon source verdict.');
-    const checkerName =
-      entry.checkerNames.length === 1 ? entry.checkerNames[0] : undefined;
-    if (!digest || !factsDigest) {
-      for (const collected of batch.imports)
-        addSourceImportProblem({
-          base,
-          checkerName,
-          collected,
-          project: entry.project,
-        });
-      dirtyFiles += new Set(
-        batch.imports.map((input) => input.importRecord.filePath),
-      ).size;
-      return;
+    const evaluated = evaluateSourceProjectImports({
+      base,
+      cached,
+      checkerNames: entry.checkerNames,
+      configPath,
+      digest,
+      factsDigest,
+      imports: batch.imports,
+      resolverConfigPath: entry.project.resolverConfigPath,
+    });
+    hitFiles += evaluated.hitFiles;
+    dirtyFiles += evaluated.dirtyFiles;
+    if (evaluated.cacheEntry !== undefined) {
+      nextCache.importAuthority[configPath] = evaluated.cacheEntry;
     }
-    const startFinding = state.findings.length;
-    const startChecks = state.checks.value;
-    const files: SourceImportVerdictEntry['files'] = {};
-    // Preserve the original occurrence order across files when reporting errors.
-    const byFile = Map.groupBy(
-      batch.imports,
-      (input) => input.importRecord.filePath,
-    );
-    const dirty = new Set<string>();
-    for (const [file, imports] of byFile) {
-      const fileDigest = sourceImportDigest(imports);
-      const earlier = cached?.files[file];
-      if (earlier && earlier.digest === fileDigest) {
-        hitFiles++;
-        state.checks.add(earlier.checks);
-        files[file] = earlier;
-      } else {
-        dirtyFiles++;
-        dirty.add(file);
-        files[file] = { digest: fileDigest, checks: 0 };
-      }
-    }
-    for (const input of batch.imports) {
-      const file = input.importRecord.filePath;
-      if (!dirty.has(file)) continue;
-      const before = state.checks.value;
-      addSourceImportProblem({
-        base,
-        checkerName,
-        collected: input,
-        project: entry.project,
-      });
-      const row = files[file];
-      if (row) row.checks += state.checks.value - before;
-    }
-    if (startFinding === state.findings.length)
-      nextCache.importAuthority[configPath] = {
-        checks: state.checks.value - startChecks,
-        digest,
-        factsDigest,
-        files,
-        findings: [],
-      };
   });
   recordSourceWork(
     state.options,
@@ -360,7 +403,7 @@ async function runSourceImportAuthorityPhase(
   state.checkItems.record('source import authority', { unit: 'imports' });
 }
 
-function recordSourceWork(
+export function recordSourceWork(
   options: RunSourceCheckImplOptions,
   projects: number,
   hitCount: number,
@@ -413,7 +456,7 @@ function resolveKnipDependency(
   resolver();
 }
 
-function precheckKnipDependency(
+export function precheckKnipDependency(
   config: ResolvedLiminaConfig,
   options: RunSourceCheckImplOptions,
 ): void {

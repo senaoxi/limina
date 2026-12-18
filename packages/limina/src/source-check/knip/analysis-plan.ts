@@ -1,5 +1,4 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import { uniqueCodeUnitSortedStrings as uniqueSortedStrings } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
@@ -20,6 +19,7 @@ import {
   type LoadedRootKnipConfig,
   resolveRootKnipWorkspaceConfig,
 } from './root-config';
+import type { KnipGeneratedGraphSlice } from './routing';
 import {
   createKnipSourceAnalysisGroups,
   type SourceKnipWorkspaceConfigRecord,
@@ -135,7 +135,10 @@ function collectRequiredOwnerIdentities(options: {
 }
 
 function createEntryPatternsByOwnerIdentity(options: {
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: Pick<
+    KnipGeneratedGraphSlice,
+    'generatedFiles' | 'generatedKnipConfigs'
+  >;
   ownerModuleSets: OwnerSourceModuleSet[];
   configuredPatterns: Map<PackageOwnerIdentity, string[]>;
   workspaceContext: ValidatedWorkspaceContext;
@@ -265,7 +268,10 @@ export function createKnipAnalysisPlan(options: {
   config: ResolvedLiminaConfig;
   declarations: WorkspaceDependencyDeclaration[];
   findings: SourceFinding[];
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: Pick<
+    KnipGeneratedGraphSlice,
+    'generatedFiles' | 'generatedKnipConfigs'
+  >;
   knipWorkspaceConfigs: Map<
     PackageOwnerIdentity,
     SourceKnipWorkspaceConfigRecord

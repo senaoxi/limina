@@ -1375,6 +1375,9 @@ export class EpochInputs {
         yield { path, version: observation.version };
     }
   }
+  get revision(): number {
+    return this.#revision;
+  }
   get hasReads(): boolean {
     return (
       (this.#reads instanceof Map ? this.#reads.size : this.#reads.length) > 0
