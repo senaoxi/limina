@@ -1,13 +1,14 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
-import type { UserTsconfigGraph } from '#core/tsconfig/actions';
 import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { collectStronglyConnectedComponents } from '#utils/strongly-connected-components';
-import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
+import { LIMINA_CHECK_ISSUE_CODES } from '../../check-reporting/codes';
+import { LiminaStructuredError } from '../../check-reporting/errors';
 import {
   createTaskFailureIssue,
   type LiminaCheckIssue,
-} from '../check-reporting/snapshot';
+} from '../../check-reporting/snapshot';
+import type { UserTsconfigGraph } from './user-graph';
 
 export type UserTsconfigViolation =
   | {
@@ -218,8 +219,9 @@ function violationToIssue(
 }
 
 /**
-Validate the user-maintained TypeScript reference graph (B-2 hard gate).
-Runs exclusively on the client using data gathered locally or by the daemon.
+Validate the user-maintained TypeScript reference graph (B-2 hard boundary).
+Shared by the daemon and the local non-daemon fallback so both enforce the exact
+same rules before any graph artifact is delivered or built.
 */
 export function validateUserTsconfigGraph(
   config: ResolvedLiminaInputs,
@@ -288,4 +290,18 @@ export function validateUserTsconfigGraph(
     sourceCount,
     violations,
   };
+}
+
+export function assertUserTsconfigGraphValid(
+  config: ResolvedLiminaInputs,
+  graph: UserTsconfigGraph,
+): UserTsconfigValidationResult {
+  const validation = validateUserTsconfigGraph(config, graph);
+  if (!validation.passed) {
+    throw new LiminaStructuredError(
+      'User tsconfig reference graph validation failed.',
+      validation.issues,
+    );
+  }
+  return validation;
 }

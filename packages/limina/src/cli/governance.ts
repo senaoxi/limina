@@ -41,6 +41,14 @@ export function executeGovernance(
           });
           break;
         }
+        case 'checker': {
+          await actions.runCheckerAction(
+            command.action,
+            command.configPath,
+            command.flags,
+          );
+          break;
+        }
         case 'graph': {
           await actions.runGraphAction(command.action, command.flags);
           break;

@@ -14,40 +14,6 @@ import {
   findGeneratedGraphProblemLineValue,
   getGeneratedGraphProblemTitle,
 } from './problem-parsing';
-import type { PreparedTsconfigGraph } from './types';
-
-const cycleDiagnosticGraphs = new WeakMap<
-  LiminaStructuredError,
-  PreparedTsconfigGraph
->();
-
-export function attachCycleDiagnosticGraph(
-  error: LiminaStructuredError,
-  graph: PreparedTsconfigGraph,
-): void {
-  cycleDiagnosticGraphs.set(error, graph);
-}
-
-export function getCycleDiagnosticGraph(
-  error: unknown,
-): PreparedTsconfigGraph | undefined {
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  while (
-    current !== null &&
-    typeof current === 'object' &&
-    !seen.has(current)
-  ) {
-    seen.add(current);
-    if (current instanceof LiminaStructuredError) {
-      const attached = cycleDiagnosticGraphs.get(current);
-      if (attached !== undefined) return attached;
-    }
-    current = (current as { cause?: unknown }).cause;
-  }
-  return undefined;
-}
-
 export function stringifyJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }

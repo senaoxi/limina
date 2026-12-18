@@ -24,6 +24,12 @@ export {
   type UserTsconfigReferenceEdge,
   type UserTsconfigRole,
 } from './user-graph';
+export {
+  assertUserTsconfigGraphValid,
+  validateUserTsconfigGraph,
+  type UserTsconfigValidationResult,
+  type UserTsconfigViolation,
+} from './user-graph-validation';
 
 export function formatReferences(
   rootDirectory: string,

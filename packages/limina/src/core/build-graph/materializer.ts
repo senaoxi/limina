@@ -10,6 +10,7 @@ import {
   type ArtifactChange,
   type ArtifactPlan,
   assertArtifactPlan,
+  isRemoteArtifactPlan,
 } from '../../domain/artifacts/plan';
 import {
   acquireCrossProcessReadLease,
@@ -272,6 +273,11 @@ export async function materializeGeneratedArtifactPlan(
 ): Promise<{ namespace: LiminaArtifactNamespace; plan: ArtifactPlan }> {
   assertLiminaArtifactNamespace(namespace);
   assertArtifactPlan(plan);
+  if (isRemoteArtifactPlan(plan)) {
+    throw new Error(
+      'Remote artifact plan omits file contents and must be materialized by the daemon.',
+    );
+  }
   assertMatchingGeneration(namespace, plan);
   const lease = await acquireCrossProcessWriteLease(
     namespace.canonicalRootDir,

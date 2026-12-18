@@ -8,6 +8,7 @@ import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
+import type { DerivedReferenceGraphData } from '../daemon/protocol';
 import {
   collectDependencyGraph,
   type DependencyGraphDocument,
@@ -29,7 +30,6 @@ import {
   currentDaemonSession,
   DaemonComputeDisconnectedError,
   getHydratedGraphBinding,
-  governancePublication,
   type GovernanceTaskSummary,
   runGovernanceTaskThroughDaemon,
 } from '../preflight/daemon-bridge';
@@ -39,6 +39,10 @@ import {
   type TaskReadView,
   withTaskReadView,
 } from '../preflight/task-read-view';
+import {
+  type DerivedGraphCheckResult,
+  evaluateDerivedReferenceGraph,
+} from './derived-graph-check';
 import {
   runGraphRoutePhase,
   runProjectReferencePhase,
@@ -207,55 +211,7 @@ async function executeGraphCheck(
     runGraphRoutePhase(state);
     routes = state.checks.value - routeBefore;
     const referenceBefore = state.checks.value;
-    const shouldCoordinateB1 =
-      !('reused' in state) &&
-      !isUsingCustomGraphProviders(options) &&
-      options.preflight?.getCycleDiagnosticGraph() === undefined &&
-      currentDaemonSession()?.config.configPath === config.configPath;
-    if (shouldCoordinateB1) {
-      const hasGraphConfigInvalid = state.findings.some(
-        (finding) =>
-          finding.code === LIMINA_CHECK_ISSUE_CODES.graphConfigInvalid,
-      );
-      const outcome = await runGovernanceTaskThroughDaemon<unknown, void>({
-        cache:
-          !hasGraphConfigInvalid &&
-          options.preflight?.isForcedAnalysis !== true,
-        configPath: config.configPath,
-        dataKind: 'derived-reference-graph',
-        run: () => {
-          const beforeFindings = state.findings.length;
-          const beforeChecks = state.checks.value;
-          runProjectReferencePhase(state);
-          const newFindings = state.findings.slice(beforeFindings);
-          const hasDerivedFailure =
-            hasGraphConfigInvalid ||
-            newFindings.some(
-              (finding) =>
-                (finding.code === LIMINA_CHECK_ISSUE_CODES.graphAccessDenied &&
-                  finding.facts.kind === 'project-reference') ||
-                finding.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle ||
-                finding.code === LIMINA_CHECK_ISSUE_CODES.graphConfigInvalid,
-            );
-          return {
-            status: hasDerivedFailure ? 'error' : 'ok',
-            summary: {
-              checks: state.checks.value - beforeChecks,
-              projects: state.projectPaths.length,
-            },
-            value: undefined,
-          };
-        },
-        taskId: 'builtin:b1-derived-graph',
-      });
-      if (outcome?.kind === 'skip') {
-        runProjectReferencePhase(state, { skipDerivedReferenceChecks: true });
-      } else if (outcome === undefined) {
-        runProjectReferencePhase(state);
-      }
-    } else {
-      runProjectReferencePhase(state);
-    }
+    runProjectReferencePhase(state);
     references = state.checks.value - referenceBefore;
     const completenessBefore = state.checks.value;
     runReferenceCompletenessPhase(state);
@@ -280,16 +236,8 @@ async function executeGraphCheck(
     checked: total - reused,
   });
   const isPassed = isFinishGraphCheck(state);
-  const canPublish =
-    binding !== undefined &&
-    governancePublication(state.generatedGraph, 'graph').canPublish?.() !==
-      false;
   return {
-    canReportOk:
-      isPassed &&
-      canPublish &&
-      state.graphRoute.diagnostics.length === 0 &&
-      options.preflight?.getCycleDiagnosticGraph() === undefined,
+    canReportOk: isPassed && state.graphRoute.diagnostics.length === 0,
     passed: isPassed,
     snapshotId: binding?.snapshotId,
     summary: isPassed
@@ -314,63 +262,59 @@ async function isRunGraphCheck(
     session !== undefined &&
     !session.client.isClosed &&
     session.config.configPath === config.configPath &&
-    !isUsingCustomGraphProviders(options) &&
-    preflight.getCycleDiagnosticGraph() === undefined;
-  const canCache =
-    isDaemonEligible &&
-    canUseVerdictCache({
+    !isUsingCustomGraphProviders(options);
+  if (isDaemonEligible) {
+    const canCache = canUseVerdictCache({
       config,
       force: preflight.isForcedAnalysis || session.force,
       hasCustomMocks: false,
     });
-  if (canCache) {
-    const outcome = await runGovernanceTaskThroughDaemon<
-      unknown,
-      GraphCheckExecutionResult
-    >({
-      cache: true,
-      configPath: config.configPath,
-      dataKind: 'graph-check',
-      run: async () => {
-        const result = await executeGraphCheck(config, options, capture);
-        return {
-          shouldReport: !result.passed || result.canReportOk,
-          snapshotId: result.snapshotId,
-          status: result.canReportOk ? 'ok' : 'error',
-          summary: result.summary,
-          value: result,
-        };
-      },
-      snapshotId: preflight.daemonSnapshotId,
-      taskId: GRAPH_CHECK_TASK_ID,
-    });
-    if (outcome?.kind === 'skip') {
-      const summary = parseGraphCheckSummary(outcome.summary);
-      if (summary !== undefined) {
-        return isReportSkippedGraphCheck(
-          options,
-          summary,
-          capture?.(preflight),
-        );
+    try {
+      const outcome = await runGovernanceTaskThroughDaemon<
+        DerivedReferenceGraphData,
+        DerivedGraphCheckResult
+      >({
+        cache: canCache,
+        configPath: config.configPath,
+        dataKind: 'derived-reference-graph',
+        run: (data) => {
+          const result = evaluateDerivedReferenceGraph(
+            config,
+            data,
+            options,
+            capture?.(preflight),
+          );
+          return {
+            shouldReport: !result.passed || canCache,
+            status: result.passed ? 'ok' : 'error',
+            summary: result.summary,
+            value: result,
+          };
+        },
+        snapshotId: preflight.daemonSnapshotId,
+        taskId: GRAPH_CHECK_TASK_ID,
+      });
+      if (outcome?.kind === 'skip') {
+        const summary = parseGraphCheckSummary(outcome.summary);
+        if (summary !== undefined) {
+          return isReportSkippedGraphCheck(
+            options,
+            summary,
+            capture?.(preflight),
+          );
+        }
+      } else if (outcome !== undefined) {
+        return outcome.value.passed;
       }
-    } else if (outcome !== undefined) {
-      return outcome.value.passed;
+    } catch (error) {
+      if (error instanceof LiminaStructuredError) {
+        isReportGraphPreparationFailure(options, error.issues);
+        return false;
+      }
+      throw error;
     }
   }
   const result = await executeGraphCheck(config, options, capture);
-  if (isDaemonEligible && !result.passed && !session.client.isClosed) {
-    try {
-      await session.client.reportGovernanceTask({
-        dataKind: 'graph-check',
-        dataVersion: 'graph-check:error',
-        status: 'error',
-        taskId: GRAPH_CHECK_TASK_ID,
-      });
-    } catch (error) {
-      if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
-      error.reportFallback();
-    }
-  }
   return result.passed;
 }
 

@@ -47,7 +47,13 @@ export async function runDaemonCommand(
   command: GovernanceCommand,
 ): Promise<void> {
   const began = performance.now();
-  const config = await loadCliConfig(command.flags, command.name);
+  const configCommand =
+    command.name === 'checker'
+      ? command.configPath === undefined
+        ? 'check'
+        : 'build'
+      : command.name;
+  const config = await loadCliConfig(command.flags, configCommand);
   if (
     command.name === 'check' &&
     command.pipeline !== undefined &&

@@ -47,6 +47,7 @@ import {
 import {
   type ArtifactChange,
   type ArtifactPlan,
+  createRemoteArtifactPlan,
   createRevisionedArtifactPlan,
 } from '../domain/artifacts/plan';
 import type { MaterializationRevision } from '../domain/shared/identifiers';
@@ -60,6 +61,7 @@ export interface SerializedArtifactPlan {
   readonly changes: readonly ArtifactChange[];
   readonly desiredRevision: MaterializationRevision;
   readonly ownedPaths: readonly string[];
+  readonly remote?: true;
 }
 
 export interface SerializedAuxiliaryArtifact {
@@ -261,7 +263,18 @@ function materializeArtifactContent(
 
 export function serializeArtifactPlan(
   plan: ArtifactPlan,
+  shouldOmitArtifactContent = false,
 ): SerializedArtifactPlan {
+  if (shouldOmitArtifactContent) {
+    return {
+      baseOwnedPaths: [...plan.baseOwnedPaths],
+      baseRevision: plan.baseRevision,
+      changes: [],
+      desiredRevision: plan.desiredRevision,
+      ownedPaths: [...plan.ownedPaths],
+      remote: true,
+    };
+  }
   return {
     baseOwnedPaths: [...plan.baseOwnedPaths],
     baseRevision: plan.baseRevision,
@@ -281,6 +294,14 @@ export function rehydrateArtifactPlan(
 ): ArtifactPlan {
   const resolveRelative = (relativePath: string) =>
     resolveArtifactNamespaceRelativePath(namespace, relativePath, 'strict');
+  if (serialized.remote === true) {
+    return createRemoteArtifactPlan(namespace, {
+      baseOwnedPaths: serialized.baseOwnedPaths.map(resolveRelative),
+      baseRevision: serialized.baseRevision,
+      desiredRevision: serialized.desiredRevision,
+      ownedPaths: serialized.ownedPaths.map(resolveRelative),
+    });
+  }
   const plan = createRevisionedArtifactPlan(namespace, serialized.changes, {
     baseOwnedPaths: serialized.baseOwnedPaths.map(resolveRelative),
     baseRevision: serialized.baseRevision,
@@ -491,9 +512,33 @@ function sanitizeDependencyAnalysis(
   };
 }
 
+function sanitizeManifest(
+  manifest: PreparedTsconfigGraph['manifest'],
+): PreparedTsconfigGraph['manifest'] {
+  // Read only non-lazy fields so V8 serialization never triggers the enumerable
+  // dependencyEdges or declarationBindings getters on streamed manifests.
+  return {
+    checkers: manifest.checkers,
+    dependencyEdges: [],
+    generatedBy: manifest.generatedBy,
+    knip: manifest.knip,
+    ownedArtifacts: [],
+    ownership: manifest.ownership,
+    purpose: manifest.purpose,
+    targets: manifest.targets,
+    version: manifest.version,
+  };
+}
+
 export function serializePreparedGraph(
   graph: PreparedTsconfigGraph,
+  options?: {
+    readonly omitArtifactContent?: boolean;
+    readonly omitKnip?: boolean;
+  },
 ): SerializedPreparedGraph {
+  const shouldOmitArtifactContent = options?.omitArtifactContent === true;
+  const shouldOmitKnip = options?.omitKnip === true;
   const executionInputData = collectExecutionInputData(graph);
   const governedSources = new Map<string, Map<string, GovernedSourceUnit>>();
   for (const [checkerName, units] of graph.governedSources) {
@@ -505,7 +550,7 @@ export function serializePreparedGraph(
   }
   const auxiliaryArtifacts = graph.auxiliaryArtifacts?.map((auxiliary) => ({
     generation: auxiliary.namespace.generation,
-    plan: serializeArtifactPlan(auxiliary.plan),
+    plan: serializeArtifactPlan(auxiliary.plan, shouldOmitArtifactContent),
     retiring: auxiliary.retiring,
     rootDir: auxiliary.namespace.configRootDir,
   }));
@@ -514,6 +559,7 @@ export function serializePreparedGraph(
     'auxiliaryArtifacts',
     'dependencyAnalysis',
     'governedSources',
+    'manifest',
     'ownershipPlan',
     'producerBuildReceipt',
     'sourceConfigCoverage',
@@ -523,11 +569,19 @@ export function serializePreparedGraph(
   );
   return {
     ...rest,
-    artifactPlan: serializeArtifactPlan(graph.artifactPlan),
+    ...(shouldOmitKnip && {
+      generatedKnipConfigs: [],
+      generatedKnipDiagnostics: [],
+    }),
+    artifactPlan: serializeArtifactPlan(
+      graph.artifactPlan,
+      shouldOmitArtifactContent,
+    ),
     ...(auxiliaryArtifacts !== undefined && { auxiliaryArtifacts }),
     ...(dependencyAnalysis !== undefined && { dependencyAnalysis }),
     executionInputData,
     governedSources,
+    manifest: sanitizeManifest(graph.manifest),
     ownershipPlan: sanitizeOwnershipPlan(graph.ownershipPlan),
     ...(graph.purpose === 'producer-build' &&
       graph.sourceConfigCoverage !== undefined && {

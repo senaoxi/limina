@@ -18,6 +18,7 @@ import {
 
 const artifactPlanBrand: unique symbol = Symbol('ArtifactPlan');
 const authenticatedArtifactPlans = new WeakSet<object>();
+const remoteArtifactPlans = new WeakSet<object>();
 
 export type ArtifactKind =
   | 'generated-config'
@@ -202,6 +203,41 @@ export function createRevisionedArtifactPlan(
   });
   authenticatedArtifactPlans.add(plan);
   return plan;
+}
+
+export function createRemoteArtifactPlan(
+  namespace: LiminaArtifactNamespace,
+  options: {
+    readonly baseOwnedPaths: readonly string[];
+    readonly baseRevision: MaterializationRevision;
+    readonly desiredRevision: MaterializationRevision;
+    readonly ownedPaths: readonly string[];
+  },
+): ArtifactPlan {
+  assertLiminaArtifactNamespace(namespace);
+  const relativeOwnedPaths = normalizeOwnedPaths({
+    deletedPaths: new Set(),
+    namespace,
+    ownedPaths: options.ownedPaths,
+  });
+  const plan = Object.freeze({
+    [artifactPlanBrand]: true as const,
+    baseOwnedPaths: Object.freeze(
+      normalizeBaseOwnedPaths(namespace, options.baseOwnedPaths),
+    ),
+    baseRevision: options.baseRevision,
+    changes: Object.freeze([]),
+    generationToken: namespace.generationToken,
+    ownedPaths: Object.freeze(relativeOwnedPaths),
+    desiredRevision: options.desiredRevision,
+  });
+  authenticatedArtifactPlans.add(plan);
+  remoteArtifactPlans.add(plan);
+  return plan;
+}
+
+export function isRemoteArtifactPlan(plan: ArtifactPlan): boolean {
+  return remoteArtifactPlans.has(plan);
 }
 
 export function assertArtifactPlan(plan: ArtifactPlan): void {

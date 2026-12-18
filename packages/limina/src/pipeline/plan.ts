@@ -249,16 +249,6 @@ function appendDefaultTasks(options: {
   materialization.requiresSuccessOf = [coreAnalysis.id];
   requireTaskSuccess(builds, materialization);
   requireTaskSuccess(checks, materialization);
-  const diagnosticCycleTasks = new Set([
-    'graph:check',
-    'source:check',
-    'proof:check',
-  ]);
-  for (const check of checks) {
-    if (diagnosticCycleTasks.has(check.issueTask)) {
-      check.continueOnCycleDiagnosticGraph = true;
-    }
-  }
   const buildIds = builds.map((task) => task.id);
   if (buildIds.length > 0) {
     for (const check of checks) {

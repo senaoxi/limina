@@ -72,9 +72,6 @@ export interface DaemonSessionContext {
   readonly configPayload: Uint8Array;
   readonly connectUs: number;
   readonly force: boolean;
-  readonly getSerializedCycleDiagnosticGraph?: (
-    error: unknown,
-  ) => SerializedPreparedGraph | undefined;
   readonly profile: boolean;
   readonly rehydratePreparedGraph: (options: {
     namespace: LiminaArtifactNamespace;

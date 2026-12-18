@@ -42,13 +42,70 @@ function captureValidation(
   }
 }
 
+interface ReferenceCycleDependencyEdge {
+  readonly file?: string;
+  readonly fromConfigPath: string;
+  readonly importedSpecifier?: string;
+  readonly kind: string;
+  readonly toConfigPath: string;
+}
+
+function formatSampleImport(
+  fromSource: string | undefined,
+  toSource: string | undefined,
+  dependencyEdges: readonly ReferenceCycleDependencyEdge[] | undefined,
+): string | undefined {
+  if (
+    fromSource === undefined ||
+    toSource === undefined ||
+    dependencyEdges === undefined
+  ) {
+    return undefined;
+  }
+  const normalizedFrom = normalizeAbsolutePath(fromSource);
+  const normalizedTo = normalizeAbsolutePath(toSource);
+  let best: { readonly file: string; readonly specifier: string } | undefined;
+  for (const edge of dependencyEdges) {
+    if (
+      edge.kind === 'framework-schedule' ||
+      edge.file === undefined ||
+      edge.importedSpecifier === undefined ||
+      normalizeAbsolutePath(edge.fromConfigPath) !== normalizedFrom ||
+      normalizeAbsolutePath(edge.toConfigPath) !== normalizedTo
+    ) {
+      continue;
+    }
+    if (
+      best === undefined ||
+      compareCodeUnits(edge.file, best.file) < 0 ||
+      (edge.file === best.file &&
+        compareCodeUnits(edge.importedSpecifier, best.specifier) < 0)
+    ) {
+      best = { file: edge.file, specifier: edge.importedSpecifier };
+    }
+  }
+  return best === undefined
+    ? undefined
+    : `  import: ${best.file} -> ${best.specifier}`;
+}
+
 function formatReferenceCycle(
   cycle: ReferenceCycle,
   sources: ReadonlyMap<string, EndpointIdentity>,
+  dependencyEdges?: readonly ReferenceCycleDependencyEdge[],
 ): string {
   const checkers = new Set(
     cycle.members.map((member) => sources.get(member)!.checkerName),
   );
+  const referenceLines = cycle.edges.flatMap((edge) => {
+    const sample = formatSampleImport(
+      sources.get(edge.from)?.sourceConfig,
+      sources.get(edge.to)?.sourceConfig,
+      dependencyEdges,
+    );
+    const line = `  reference: ${edge.from} -> ${edge.to}`;
+    return sample === undefined ? [line] : [line, sample];
+  });
   return [
     'Generated project reference cycle:',
     `  config: ${cycle.members[0]}`,
@@ -58,7 +115,7 @@ function formatReferenceCycle(
         `  project: ${member} (source config: ${sources.get(member)!.sourceConfig})`,
     ),
     '  references in cycle:',
-    ...cycle.edges.map((edge) => `  reference: ${edge.from} -> ${edge.to}`),
+    ...referenceLines,
     '  reason: TypeScript project references must be acyclic.',
   ].join('\n');
 }
@@ -129,7 +186,7 @@ function validateReferences(
       graph.set(file, references);
     }
     const diagnostics = collectReferenceCycles(graph).map((cycle) =>
-      formatReferenceCycle(cycle, sources),
+      formatReferenceCycle(cycle, sources, state.dependencyEdges),
     );
     for (const [from, targets] of graph) {
       for (const to of targets) {
@@ -269,6 +326,7 @@ type StagedReferenceGraph = Pick<
   | 'governedSourcesByChecker'
   | 'sourceToBuildByChecker'
 > & {
+  dependencyEdges?: readonly ReferenceCycleDependencyEdge[];
   projectsByChecker: ReadonlyMap<
     string,
     readonly Pick<SourceProject, 'configPath' | 'dtsConfigPath'>[]

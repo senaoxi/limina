@@ -2,10 +2,18 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { receiveConfig } from '#config/transfer';
 import { planCapabilitySubscriptions } from '#core';
 import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
-import { collectUserTsconfigGraph } from '#core/tsconfig/actions';
+import {
+  collectUserTsconfigGraph,
+  validateUserTsconfigGraph,
+} from '#core/tsconfig/actions';
+import { isNamedWorkspacePackage } from '#core/workspace/actions';
 import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import { withCheckFileDigests } from '#utils/file-digest';
+import {
+  isBarePackageSpecifier,
+  isPackageImportSpecifier,
+} from '#utils/module-specifier';
 import {
   isInsideNodeModules,
   isPathInsideDirectory,
@@ -13,6 +21,7 @@ import {
 } from '#utils/path';
 import {
   missingCallerEnvironment,
+  requireCallerEnvironment,
   withCallerEnvironmentTracker,
   withRequestSignal,
 } from '#utils/request-signal';
@@ -27,6 +36,8 @@ import {
   currentProfile,
   runWithProfile,
 } from '../application/analysis/observability';
+import { LiminaStructuredError } from '../check-reporting/errors';
+import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
@@ -40,8 +51,8 @@ import {
 } from '../core/analysis-cache/execution-inputs';
 import { resolveOwnershipEntries } from '../core/build-graph/checker-ownership-entries';
 import { FileOwnerLookup } from '../core/build-graph/file-owner-lookup';
+import { readImplicitReferences } from '../core/build-graph/generated/config-readers';
 import { peekGovernedSourceConfig } from '../core/build-graph/governed-sources';
-import { getCycleDiagnosticGraph } from '../core/build-graph/problems';
 import {
   captureProducerBuildInputs,
   issueProducerBuildReceipt,
@@ -49,9 +60,14 @@ import {
   type ProducerBuildReceipt,
 } from '../core/build-graph/producer-receipt';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
+import { findPackageImportMatch } from '../core/packages/authority';
+import { expandPackageImportTargets } from '../core/packages/import-targets';
+import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
+import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import { collectDependencyGraph } from '../dependency-graph/runner';
 import { LiminaPreflightManager } from '../preflight';
 import type { StagedDetachedPublication } from '../preflight/analysis-cache-store';
+import { materializePreparedGraphArtifacts } from '../preflight/materialization';
 import { executionCompilationEvidence } from '../typecheck/admission/compilation';
 import type { ExecutionReferenceClosure } from '../typecheck/admission/reference-closure';
 import type { TypecheckTarget } from '../typecheck/target-types';
@@ -81,8 +97,12 @@ import type {
   BindWorkspaceResponse,
   DerivedReferenceGraphData,
   DerivedReferenceGraphEdge,
+  DerivedReferenceGraphPackage,
+  DerivedReferenceGraphRouteDiagnostic,
   GovernanceDataKind,
   GovernanceTaskSummary,
+  MaterializeArtifactsRequest,
+  MaterializeArtifactsResponse,
   PrepareRequest,
   RegionFileOwnersData,
   ReportGovernanceTask,
@@ -174,17 +194,21 @@ interface GovernanceTaskMemoEntry {
 interface CachedGovernanceData {
   readonly changeVersion: number;
   readonly dataVersion: string;
+  readonly desiredRevision?: string;
   readonly payload: unknown;
+  readonly producerReceiptIdentity?: string;
+  readonly stamps: ReadonlyMap<string, string>;
+  readonly usedCallerEnvironment?: boolean;
+}
+
+interface CachedHardBoundary {
+  readonly changeVersion: number;
+  readonly configHash: string;
+  readonly configPath: string;
+  readonly issues?: readonly LiminaCheckIssue[];
   readonly stamps: ReadonlyMap<string, string>;
 }
 
-interface CachedGraphCheckMeta {
-  readonly desiredRevision: string;
-  readonly producerReceiptIdentity: string | undefined;
-  readonly usedCallerEnvironment: boolean;
-}
-
-const graphCheckMissVersion = 'graph-check:miss';
 const transientLiminaSegments = new Set([
   '.state',
   'cache',
@@ -212,44 +236,10 @@ function isTransientLiminaPath(normalized: string): boolean {
   return child === undefined || transientLiminaSegments.has(child);
 }
 
-function collectGraphCheckObservedPaths(
-  handle: LiveSnapshotHandle,
-  live: LiveFactSet,
+function addObservedParentDirectories(
+  files: ReadonlySet<string>,
   root: string,
 ): Set<string> {
-  const { graph, workspaceContext } = handle.snapshot;
-  const files = new Set<string>();
-  const addFile = (rawPath: string) => {
-    const normalized = normalizeAbsolutePath(rawPath);
-    if (!isTransientLiminaPath(normalized) && !isInsideNodeModules(normalized))
-      files.add(normalized);
-  };
-  if (handle.snapshot.config.configPath.length > 0) {
-    addFile(handle.snapshot.config.configPath);
-  }
-  for (const entry of workspaceContext.descriptorCandidates) {
-    addFile(entry.path);
-  }
-  for (const entry of workspaceContext.sourceConfigPaths) {
-    addFile(entry);
-  }
-  for (const units of graph.governedSources.values()) {
-    for (const unit of units.values()) {
-      addFile(unit.configPath);
-      for (const file of unit.ownedFileNames) addFile(file);
-      for (const file of unit.declarationFileNames) addFile(file);
-      const parsedSource = peekGovernedSourceConfig(unit);
-      if (parsedSource !== undefined) {
-        for (const entry of parsedSource.configClosure) addFile(entry.filePath);
-      }
-    }
-  }
-  const graphInputPaths = getObservedGraphInputPaths(graph);
-  if (graphInputPaths !== undefined) {
-    for (const file of graphInputPaths) addFile(file);
-  }
-  for (const file of live.observedPaths()) addFile(file);
-
   const normalizedRoot = normalizeAbsolutePath(root);
   const observed = new Set(files);
   for (const file of files) {
@@ -268,6 +258,50 @@ function collectGraphCheckObservedPaths(
     }
   }
   return observed;
+}
+
+function collectDerivedObservedPaths(
+  snapshot: ComputedSnapshot,
+  root: string,
+): Set<string> {
+  const { config, graph, workspaceContext, workspacePackages } = snapshot;
+  const files = new Set<string>();
+  const addFile = (rawPath: string) => {
+    const normalized = normalizeAbsolutePath(rawPath);
+    if (!isTransientLiminaPath(normalized) && !isInsideNodeModules(normalized))
+      files.add(normalized);
+  };
+  if (config.configPath.length > 0) {
+    addFile(config.configPath);
+  }
+  for (const entry of workspaceContext.descriptorCandidates) {
+    addFile(entry.path);
+  }
+  for (const entry of workspaceContext.sourceConfigPaths) {
+    addFile(entry);
+  }
+  for (const workspacePackage of workspacePackages) {
+    addFile(path.join(workspacePackage.directory, 'package.json'));
+  }
+  for (const solutionPath of graph.ownershipPlan.solutions.keys()) {
+    addFile(solutionPath);
+  }
+  for (const units of graph.governedSources.values()) {
+    for (const unit of units.values()) {
+      addFile(unit.configPath);
+      for (const file of unit.ownedFileNames) addFile(file);
+      for (const file of unit.declarationFileNames) addFile(file);
+      const parsedSource = peekGovernedSourceConfig(unit);
+      if (parsedSource !== undefined) {
+        for (const entry of parsedSource.configClosure) addFile(entry.filePath);
+      }
+    }
+  }
+  const graphInputPaths = getObservedGraphInputPaths(graph);
+  if (graphInputPaths !== undefined) {
+    for (const file of graphInputPaths) addFile(file);
+  }
+  return addObservedParentDirectories(files, root);
 }
 
 function statStamp(filePath: string): string {
@@ -301,22 +335,63 @@ function areStampsCurrent(stamps: ReadonlyMap<string, string>): boolean {
   return true;
 }
 
-function buildDerivedReferenceGraphData(
-  rootDirectory: string,
-  graph: PreparedTsconfigGraph,
-): DerivedReferenceGraphData {
+function requiresPackageName(
+  workspaceLookup: WorkspaceLookupIndex,
+  file: string,
+  specifier: string,
+): boolean {
+  if (isBarePackageSpecifier(specifier)) return true;
+  if (!isPackageImportSpecifier(specifier)) return false;
+  const manifest = workspaceLookup.findGovernedPackageScopeInfo(file)?.manifest;
+  const match = findPackageImportMatch(manifest?.imports, specifier);
+  return match
+    ? expandPackageImportTargets(match.value, match.key, specifier).some(
+        (target) =>
+          typeof target === 'string' && isBarePackageSpecifier(target),
+      )
+    : false;
+}
+
+function buildDerivedReferenceGraphData(options: {
+  readonly config: ResolvedLiminaConfig;
+  readonly graph: PreparedTsconfigGraph;
+  readonly graphRoute: PrepareResponse['graphRoute'];
+  readonly workspaceLookup: WorkspaceLookupIndex;
+}): DerivedReferenceGraphData {
+  const { config, graph, graphRoute, workspaceLookup } = options;
+  const rootDirectory = config.rootDir;
   const dtsToSource = new Map<string, string>();
+  const dtsSourceNodes = new Set<string>();
   const nodeCheckers = new Map<string, string>();
   for (const [checkerName, units] of graph.governedSources) {
     for (const unit of units.values()) {
       const sourcePath = normalizeAbsolutePath(unit.configPath);
       nodeCheckers.set(sourcePath, checkerName);
-      if ('dtsConfigPath' in unit.buildProjection) {
-        dtsToSource.set(
-          normalizeAbsolutePath(unit.buildProjection.dtsConfigPath),
-          sourcePath,
-        );
-      }
+      if (!('dtsConfigPath' in unit.buildProjection)) continue;
+      dtsSourceNodes.add(sourcePath);
+      dtsToSource.set(
+        normalizeAbsolutePath(unit.buildProjection.dtsConfigPath),
+        sourcePath,
+      );
+    }
+  }
+  const packageTargets = new Set<string>();
+  const packageRequests = graph.dependencyAnalysis?.packageRequests ?? [];
+  for (const request of packageRequests) {
+    if (!requiresPackageName(workspaceLookup, request.file, request.specifier))
+      continue;
+    const rawFrom = normalizeAbsolutePath(request.consumerProject);
+    const rawTo = normalizeAbsolutePath(request.providerProject);
+    const from = dtsToSource.get(rawFrom) ?? rawFrom;
+    const to = dtsToSource.get(rawTo) ?? rawTo;
+    packageTargets.add(`${from}\0${to}`);
+  }
+  for (const sourcePath of dtsSourceNodes) {
+    for (const reference of readImplicitReferences(config, sourcePath)
+      .implicitRefs) {
+      packageTargets.add(
+        `${sourcePath}\0${normalizeAbsolutePath(reference.targetConfigPath)}`,
+      );
     }
   }
   const edgeKinds = new Map<string, DerivedReferenceGraphEdge>();
@@ -325,6 +400,12 @@ function buildDerivedReferenceGraphData(
     const from = normalizeAbsolutePath(edge.fromConfigPath);
     const to = normalizeAbsolutePath(edge.toConfigPath);
     const key = `${from}\0${to}`;
+    if (
+      dtsSourceNodes.has(from) &&
+      requiresPackageName(workspaceLookup, edge.file, edge.importedSpecifier)
+    ) {
+      packageTargets.add(key);
+    }
     if (!edgeKinds.has(key)) {
       edgeKinds.set(key, { from, kind: edge.kind, to });
     }
@@ -347,8 +428,19 @@ function buildDerivedReferenceGraphData(
   for (const node of nodes) {
     checkersRecord[node] = nodeCheckers.get(node)!;
   }
+  const solutionNodes = graph.ownershipPlan.solutions
+    .keys()
+    .map(normalizeAbsolutePath)
+    .toArray()
+    .sort(compareCodeUnits);
   const edges = edgeKinds
     .values()
+    .map((edge) => {
+      const key = `${edge.from}\0${edge.to}`;
+      return dtsSourceNodes.has(edge.from) && packageTargets.has(key)
+        ? { ...edge, requiresPackageDeclaration: true }
+        : edge;
+    })
     .toArray()
     .sort(
       (left, right) =>
@@ -356,19 +448,106 @@ function buildDerivedReferenceGraphData(
         compareCodeUnits(left.to, right.to) ||
         compareCodeUnits(left.kind, right.kind),
     );
+  const nodePackageMap = new Map<string, string>();
+  const packageMap = new Map<string, DerivedReferenceGraphPackage>();
+  for (const edge of edges) {
+    if (
+      edge.requiresPackageDeclaration !== true ||
+      !nodeCheckers.has(edge.from) ||
+      !nodeCheckers.has(edge.to)
+    ) {
+      continue;
+    }
+    const sourcePackage = workspaceLookup.findGovernedPackageScopeInfo(
+      edge.from,
+    );
+    const targetPackage = workspaceLookup.findGovernedPackageScopeInfo(edge.to);
+    if (
+      sourcePackage === null ||
+      targetPackage === null ||
+      sourcePackage.directory === targetPackage.directory
+    ) {
+      continue;
+    }
+    const sourceDirectory = normalizeAbsolutePath(sourcePackage.directory);
+    const targetDirectory = normalizeAbsolutePath(targetPackage.directory);
+    nodePackageMap.set(edge.from, sourceDirectory);
+    nodePackageMap.set(edge.to, targetDirectory);
+    if (!packageMap.has(sourceDirectory)) {
+      const importer = workspaceLookup.findImporterForFile(edge.from);
+      packageMap.set(sourceDirectory, {
+        declaredDependencies: [
+          ...(importer?.declaredWorkspaceDependencies ?? []),
+        ].sort(compareCodeUnits),
+        manifestPath: normalizeAbsolutePath(
+          path.join(sourceDirectory, 'package.json'),
+        ),
+        ...(isNamedWorkspacePackage(sourcePackage) && {
+          name: sourcePackage.name,
+        }),
+      });
+    }
+    if (packageMap.has(targetDirectory)) continue;
+    const importer = workspaceLookup.findImporterForFile(edge.to);
+    packageMap.set(targetDirectory, {
+      declaredDependencies: [
+        ...(importer?.declaredWorkspaceDependencies ?? []),
+      ].sort(compareCodeUnits),
+      manifestPath: normalizeAbsolutePath(
+        path.join(targetDirectory, 'package.json'),
+      ),
+      ...(isNamedWorkspacePackage(targetPackage) && {
+        name: targetPackage.name,
+      }),
+    });
+  }
+  const nodePackages: Record<string, string> = {};
+  for (const node of nodePackageMap.keys().toArray().sort(compareCodeUnits)) {
+    nodePackages[node] = nodePackageMap.get(node)!;
+  }
+  const packages: Record<string, DerivedReferenceGraphPackage> = {};
+  for (const directory of packageMap.keys().toArray().sort(compareCodeUnits)) {
+    packages[directory] = packageMap.get(directory)!;
+  }
+  const routeDiagnostics: DerivedReferenceGraphRouteDiagnostic[] = (
+    graphRoute?.diagnostics ?? []
+  )
+    .map((diagnostic) => ({
+      checkerName: diagnostic.checkerName,
+      detailLines: [...diagnostic.detailLines],
+      ...(diagnostic.filePath !== undefined && {
+        filePath: diagnostic.filePath,
+      }),
+      reason: diagnostic.reason,
+      title: diagnostic.title,
+    }))
+    .sort(
+      (left, right) =>
+        compareCodeUnits(left.checkerName, right.checkerName) ||
+        compareCodeUnits(left.filePath ?? '', right.filePath ?? '') ||
+        compareCodeUnits(left.title, right.title),
+    );
   const dataVersion = analysisHash([
-    'derived-reference-graph-v1',
+    'derived-reference-graph-v2',
     rootDirectory,
     nodes,
     checkersRecord,
+    solutionNodes,
     edges,
+    nodePackages,
+    packages,
+    routeDiagnostics,
   ]);
   return {
     dataVersion,
     edges,
     nodeCheckers: checkersRecord,
+    ...(nodePackageMap.size > 0 && { nodePackages }),
     nodes,
+    ...(packageMap.size > 0 && { packages }),
     rootDir: rootDirectory,
+    ...(routeDiagnostics.length > 0 && { routeDiagnostics }),
+    ...(solutionNodes.length > 0 && { solutionNodes }),
   };
 }
 
@@ -411,8 +590,10 @@ export class DaemonComputeService {
   readonly #prewarm: IdlePrewarm;
   readonly #taskMemo = new Map<string, GovernanceTaskMemoEntry>();
   readonly #latestData = new Map<GovernanceDataKind, CachedGovernanceData>();
+  #hardBoundaryCache: CachedHardBoundary | undefined;
   #boundConfigHash: string | undefined;
   #boundConfig: ResolvedLiminaConfig | undefined;
+  #boundConfigBuffer: Buffer | undefined;
   #configResets = 0;
 
   constructor(options: {
@@ -532,6 +713,10 @@ export class DaemonComputeService {
                     ),
                     ...workspaceContext.sourceConfigPaths,
                   ]);
+                  await this.#ensureHardBoundaryAdmitted(config, signal, {
+                    pathIndex: await preflight.ensureWorkspacePathIndex(),
+                    workspaceContext,
+                  });
                   finishPhase?.('workspace');
                   const hasSvelteCheckProjects =
                     await preflight.hasSvelteCheckProjects();
@@ -697,7 +882,10 @@ export class DaemonComputeService {
         frameworkInferenceAmbiguities:
           computed.preflight.getFrameworkInferenceAmbiguities(),
         generation: computed.generation,
-        graph: serializePreparedGraph(computed.graph),
+        graph: serializePreparedGraph(computed.graph, {
+          omitArtifactContent: true,
+          omitKnip: !computed.capabilities.includes('source:check'),
+        }),
         graphRoute:
           computed.graphRoute === undefined
             ? undefined
@@ -841,322 +1029,291 @@ export class DaemonComputeService {
     );
   }
 
-  #graphCheckHandleMismatch(
-    meta: CachedGraphCheckMeta,
+  #hasDerivedHandleMismatch(
+    cached: CachedGovernanceData,
     snapshotId: string | undefined,
-  ): string | undefined {
-    const mismatchFor = (handle: LiveSnapshotHandle): string | undefined => {
-      if (handle.snapshot.graph.purpose !== 'complete') return 'handle-purpose';
-      if (
-        handle.snapshot.graph.artifactPlan.desiredRevision !==
-        meta.desiredRevision
-      ) {
-        return 'handle-revision';
-      }
-      return handle.snapshot.graph.producerBuildReceipt?.identity ===
-        meta.producerReceiptIdentity
-        ? undefined
-        : 'handle-receipt';
-    };
+  ): boolean {
+    const isMismatch = (handle: LiveSnapshotHandle): boolean =>
+      handle.snapshot.graph.purpose !== 'complete' ||
+      handle.snapshot.graph.artifactPlan.desiredRevision !==
+        cached.desiredRevision ||
+      handle.snapshot.graph.producerBuildReceipt?.identity !==
+        cached.producerReceiptIdentity;
     if (snapshotId !== undefined) {
       const handle = this.#liveHandles.get(snapshotId);
-      return handle === undefined || handle.aborted
-        ? 'handle-missing'
-        : mismatchFor(handle);
+      return handle === undefined || handle.aborted || isMismatch(handle);
     }
     for (const handle of this.#liveHandles.values()) {
-      if (handle.aborted) continue;
-      const mismatch = mismatchFor(handle);
-      if (mismatch !== undefined) return mismatch;
+      if (!handle.aborted && isMismatch(handle)) return true;
     }
-    return undefined;
+    return false;
   }
 
-  #trySkipGraphCheck(
-    request: RequestGovernanceTask,
-  ): RequestGovernanceTaskResponse {
-    const recordMiss = (reason: string): RequestGovernanceTaskResponse => {
-      currentProfile()?.metric(
-        `daemon.execution.graph-check.miss.${reason}`,
-        ['invocation'],
-        'calls',
-        1,
-      );
-      return {
-        dataVersion: graphCheckMissVersion,
-        kind: 'execute',
-      };
-    };
-    if (
-      !request.cache ||
-      this.#boundConfig?.cache === false ||
-      this.#session.isDegraded ||
-      !isQualifiedConfigHash(this.#boundConfigHash)
-    ) {
-      return recordMiss('ineligible');
-    }
-    const memo = this.#taskMemo.get(request.taskId);
-    const cached = this.#latestData.get('graph-check');
-    if (
-      memo === undefined ||
-      cached === undefined ||
-      memo.dataKind !== 'graph-check' ||
-      memo.passedVersion !== cached.dataVersion
-    ) {
-      return recordMiss('empty');
-    }
-    if (!this.#areChangesCoveredByStamps(cached.changeVersion, cached.stamps)) {
-      return recordMiss('change-version');
-    }
-    const meta = cached.payload as CachedGraphCheckMeta;
-    if (
-      meta.usedCallerEnvironment &&
-      missingCallerEnvironment.getStore() !== undefined
-    ) {
-      return recordMiss('caller-environment');
-    }
-    const handleMismatch = this.#graphCheckHandleMismatch(
-      meta,
-      request.snapshotId,
-    );
-    if (handleMismatch !== undefined) {
-      return recordMiss(handleMismatch);
-    }
-    if (!areStampsCurrent(cached.stamps)) {
-      this.#latestData.delete('graph-check');
-      this.#taskMemo.delete(request.taskId);
-      return recordMiss('stamps');
-    }
-    return {
-      dataVersion: cached.dataVersion,
-      kind: 'skip',
-      ...(memo.summary !== undefined && { summary: memo.summary }),
-    };
-  }
-
-  #recordGraphCheckPass(request: ReportGovernanceTask): boolean {
-    if (
-      request.snapshotId === undefined ||
-      this.#boundConfig?.cache === false ||
-      this.#session.isDegraded ||
-      !isQualifiedConfigHash(this.#boundConfigHash)
-    ) {
-      return false;
-    }
+  async #ensureHardBoundaryAdmitted(
+    config: ResolvedLiminaConfig,
+    signal: AbortSignal,
+    existing?: {
+      readonly pathIndex: WorkspaceRegionPathIndex;
+      readonly workspaceContext: NonNullable<
+        PrepareResponse['workspaceContext']
+      >;
+    },
+  ): Promise<void> {
+    signal.throwIfAborted();
     const configHash = this.#boundConfigHash;
-    const handle = this.#liveHandles.get(request.snapshotId);
+    const canCache =
+      !this.#session.isDegraded &&
+      isQualifiedConfigHash(configHash) &&
+      this.#boundConfig?.configPath === config.configPath;
+    const cached = this.#hardBoundaryCache;
     if (
-      handle === undefined ||
-      handle.aborted ||
-      handle.snapshot.graph.purpose !== 'complete' ||
-      handle.snapshot.config.cache === false
+      canCache &&
+      cached !== undefined &&
+      cached.configHash === configHash &&
+      cached.configPath === config.configPath &&
+      this.#areChangesCoveredByStamps(cached.changeVersion, cached.stamps) &&
+      areStampsCurrent(cached.stamps)
     ) {
-      return false;
+      if (cached.issues !== undefined) {
+        throw new LiminaStructuredError(
+          'User tsconfig reference graph validation failed.',
+          [...cached.issues],
+        );
+      }
+      return;
     }
-    const live = handle.factSets.get('graph');
-    const verifiedVersion =
-      live === undefined
-        ? -1
-        : Math.max(live.manifest.changeVersion, live.validatedChangeVersion);
-    const hasGenerationAdvanced =
-      handle.generation !== this.#session.cache.generation;
-    if (
-      live === undefined ||
-      verifiedVersion !== this.#session.changes.version ||
-      (hasGenerationAdvanced &&
-        live.validatedChangeVersion !== verifiedVersion) ||
-      live.manifest.configVersion !==
-        effectiveConfigVersion(handle.snapshot.config)
-    ) {
-      return false;
+
+    let ownedPreflight: LiminaPreflightManager | undefined;
+    try {
+      let workspaceContext = existing?.workspaceContext;
+      let pathIndex = existing?.pathIndex;
+      if (workspaceContext === undefined || pathIndex === undefined) {
+        ownedPreflight = new LiminaPreflightManager({
+          analysisCache: false,
+          config,
+          signal,
+        });
+        workspaceContext = await ownedPreflight.ensureWorkspaceValidated();
+        pathIndex = await ownedPreflight.ensureWorkspacePathIndex();
+      }
+      const rawObserved: string[] = [
+        ...workspaceContext.descriptorCandidates.map((entry) => entry.path),
+        ...workspaceContext.sourceConfigPaths,
+      ];
+      if (config.configPath.length > 0) rawObserved.push(config.configPath);
+      this.#session.observePaths([
+        ...workspaceContext.descriptorCandidates.map((entry) => entry.path),
+        ...workspaceContext.sourceConfigPaths,
+      ]);
+      let entryConfigPaths: readonly string[] = [];
+      if (workspaceContext.sourceConfigPaths.length > 0) {
+        try {
+          const entries = await resolveOwnershipEntries({
+            config,
+            packageRootForPath: (configPath) =>
+              pathIndex.findPackageForPath(configPath)?.directory,
+            sourceConfigPaths: workspaceContext.sourceConfigPaths,
+          });
+          entryConfigPaths = entries.activeEntryPaths;
+        } catch {
+          // Defer invalid checker.include target selection errors to their owning task.
+          entryConfigPaths = [];
+        }
+      }
+      const userGraph = collectUserTsconfigGraph({
+        config,
+        entryConfigPaths,
+        isInActivatedRegion: (configPath) =>
+          pathIndex.isSourceConfigPath(configPath),
+      });
+      for (const node of userGraph.nodes) {
+        this.#session.observeExtendedConfigs(
+          node.configPath,
+          node.extendedSourceFiles,
+          node.unresolvedExtends,
+        );
+        rawObserved.push(node.configPath);
+        for (const file of node.extendedSourceFiles) rawObserved.push(file);
+        for (const file of node.unresolvedExtends) rawObserved.push(file);
+        for (const edge of node.references) rawObserved.push(edge.resolvedPath);
+      }
+      const filtered = new Set<string>();
+      for (const rawPath of rawObserved) {
+        const normalized = normalizeAbsolutePath(rawPath);
+        if (
+          !isTransientLiminaPath(normalized) &&
+          !isInsideNodeModules(normalized)
+        ) {
+          filtered.add(normalized);
+        }
+      }
+      const stamps = captureStamps(
+        addObservedParentDirectories(filtered, this.#root),
+      );
+      const validation = validateUserTsconfigGraph(config, userGraph);
+      if (canCache) {
+        this.#hardBoundaryCache = {
+          changeVersion: this.#session.changes.version,
+          configHash,
+          configPath: config.configPath,
+          ...(!validation.passed && { issues: validation.issues }),
+          stamps,
+        };
+      }
+      if (!validation.passed) {
+        throw new LiminaStructuredError(
+          'User tsconfig reference graph validation failed.',
+          validation.issues,
+        );
+      }
+    } finally {
+      ownedPreflight?.dispose();
     }
-    const stamps = captureStamps(
-      collectGraphCheckObservedPaths(handle, live, this.#root),
-    );
-    if (
-      hasGenerationAdvanced &&
-      !this.#areChangesCoveredByStamps(handle.snapshot.changeVersion, stamps)
-    ) {
-      return false;
-    }
-    currentProfile()?.metric(
-      'daemon.execution.graph-check.stamps',
-      ['invocation'],
-      'items',
-      stamps.size,
-    );
-    const desiredRevision = handle.snapshot.graph.artifactPlan.desiredRevision;
-    const producerReceiptIdentity =
-      handle.snapshot.graph.producerBuildReceipt?.identity;
-    const dataVersion = analysisHash([
-      'graph-check-v1',
-      configHash,
-      desiredRevision,
-      producerReceiptIdentity ?? '',
-      live.digest,
-    ]);
-    const meta: CachedGraphCheckMeta = {
-      desiredRevision,
-      producerReceiptIdentity,
-      usedCallerEnvironment: handle.usedCallerEnvironment,
-    };
-    this.#latestData.set('graph-check', {
-      changeVersion: verifiedVersion,
-      dataVersion,
-      payload: meta,
-      stamps,
-    });
-    this.#taskMemo.set(request.taskId, {
-      dataKind: 'graph-check',
-      passedVersion: dataVersion,
-      summary: request.summary,
-    });
-    return true;
   }
 
   async #ensureGovernanceData(
-    dataKind: Exclude<GovernanceDataKind, 'graph-check'>,
+    dataKind: GovernanceDataKind,
     signal: AbortSignal,
+    snapshotId?: string,
   ): Promise<CachedGovernanceData> {
     const config = this.#boundConfig;
-    if (config === undefined) {
+    const configBuffer = this.#boundConfigBuffer;
+    if (config === undefined || configBuffer === undefined) {
       throw new Error('Daemon workspace is not bound.');
     }
     const existing = this.#latestData.get(dataKind);
-    const currentChangeVersion = this.#session.changes.version;
     if (
+      existing?.usedCallerEnvironment &&
+      missingCallerEnvironment.getStore() !== undefined
+    ) {
+      requireCallerEnvironment();
+    }
+    const canReuseCache =
+      !this.#session.isDegraded && isQualifiedConfigHash(this.#boundConfigHash);
+    if (
+      canReuseCache &&
       existing !== undefined &&
-      existing.changeVersion === currentChangeVersion &&
+      this.#areChangesCoveredByStamps(
+        existing.changeVersion,
+        existing.stamps,
+      ) &&
+      (!existing.usedCallerEnvironment ||
+        missingCallerEnvironment.getStore() === undefined) &&
+      (dataKind !== 'derived-reference-graph' ||
+        !this.#hasDerivedHandleMismatch(existing, snapshotId)) &&
       areStampsCurrent(existing.stamps)
     ) {
       return existing;
     }
 
-    if (dataKind === 'user-tsconfig-graph') {
-      const preflight = new LiminaPreflightManager({
-        analysisCache: false,
-        config,
-        signal,
-      });
-      try {
-        const workspaceContext = await preflight.ensureWorkspaceValidated();
-        const pathIndex = await preflight.ensureWorkspacePathIndex();
-        const observed: string[] = [
-          ...workspaceContext.descriptorCandidates.map((entry) => entry.path),
-          ...workspaceContext.sourceConfigPaths,
-        ];
-        this.#session.observePaths(observed);
-        let entryConfigPaths: readonly string[] = [];
-        if (workspaceContext.sourceConfigPaths.length > 0) {
-          try {
-            const entries = await resolveOwnershipEntries({
-              config,
-              packageRootForPath: (configPath) =>
-                pathIndex.findPackageForPath(configPath)?.directory,
-              sourceConfigPaths: workspaceContext.sourceConfigPaths,
-            });
-            entryConfigPaths = entries.activeEntryPaths;
-          } catch {
-            entryConfigPaths = [];
-          }
-        }
-        const userGraph = collectUserTsconfigGraph({
-          config,
-          entryConfigPaths,
-          isInActivatedRegion: (configPath) =>
-            pathIndex.isSourceConfigPath(configPath),
-        });
-        for (const node of userGraph.nodes) {
-          this.#session.observeExtendedConfigs(
-            node.configPath,
-            node.extendedSourceFiles,
-            node.unresolvedExtends,
-          );
-          for (const file of node.extendedSourceFiles) observed.push(file);
-          for (const file of node.unresolvedExtends) observed.push(file);
-          for (const edge of node.references) observed.push(edge.resolvedPath);
-        }
-        const entry: CachedGovernanceData = {
-          changeVersion: this.#session.changes.version,
-          dataVersion: userGraph.dataVersion,
-          payload: userGraph,
-          stamps: captureStamps(observed),
-        };
-        this.#latestData.set(dataKind, entry);
-        return entry;
-      } finally {
-        preflight.dispose();
+    let snapshot: ComputedSnapshot | undefined;
+    let hasUsedCallerEnvironment = false;
+    if (snapshotId !== undefined) {
+      const handle = this.#liveHandles.get(snapshotId);
+      if (
+        handle !== undefined &&
+        !handle.aborted &&
+        handle.snapshot.graph.purpose === 'complete'
+      ) {
+        snapshot = handle.snapshot;
+        hasUsedCallerEnvironment =
+          handle.usedCallerEnvironment || handle.snapshot.usedCallerEnvironment;
       }
     }
-
-    let graph: PreparedTsconfigGraph | undefined;
-    const observed: string[] = [];
-    for (const handle of this.#liveHandles.values()) {
-      if (
-        !handle.aborted &&
-        handle.snapshot.graph.purpose === 'complete' &&
-        handle.generation === this.#session.cache.generation
-      ) {
-        graph = handle.snapshot.graph;
-        for (const entry of handle.snapshot.workspaceContext
-          .sourceConfigPaths) {
-          observed.push(entry);
+    if (snapshot === undefined) {
+      for (const handle of this.#liveHandles.values()) {
+        if (
+          !handle.aborted &&
+          handle.snapshot.graph.purpose === 'complete' &&
+          handle.generation === this.#session.cache.generation
+        ) {
+          snapshot = handle.snapshot;
+          hasUsedCallerEnvironment =
+            handle.usedCallerEnvironment ||
+            handle.snapshot.usedCallerEnvironment;
+          break;
         }
-        break;
       }
     }
     let ownedPreflight: LiminaPreflightManager | undefined;
-    if (graph === undefined) {
+    if (snapshot === undefined) {
       try {
-        const snapshot = await this.#computePreparedSnapshot({
+        // Materialize a fresh config object per request so WeakMap-keyed caches
+        // (such as framework config loads) never alias across CLI invocations.
+        snapshot = await this.#computePreparedSnapshot({
           capabilities: ['graph:check'],
-          config,
+          config: receiveConfig(configBuffer),
           force: false,
           profile: false,
           purpose: 'complete',
           signal,
         });
         ownedPreflight = snapshot.preflight;
-        graph = snapshot.graph;
-        for (const entry of snapshot.workspaceContext.sourceConfigPaths) {
-          observed.push(entry);
-        }
+        hasUsedCallerEnvironment = snapshot.usedCallerEnvironment;
       } catch (error) {
-        const diagnostic = getCycleDiagnosticGraph(error);
-        if (diagnostic === undefined) throw error;
-        graph = diagnostic;
+        this.#latestData.delete('derived-reference-graph');
+        this.#latestData.delete('region-file-owners');
+        throw error;
       }
     }
+    const activeSnapshot = snapshot;
     try {
-      for (const units of graph.governedSources.values()) {
-        for (const unit of units.values()) {
-          observed.push(unit.configPath);
-          for (const file of unit.ownedFileNames) observed.push(file);
-          for (const file of unit.declarationFileNames) observed.push(file);
-          const parsedSource = peekGovernedSourceConfig(unit);
-          if (parsedSource !== undefined) {
-            for (const entry of parsedSource.configClosure) {
-              observed.push(entry.filePath);
-            }
-          }
-        }
-      }
-      const stamps = captureStamps(observed);
+      const graphRoute =
+        activeSnapshot.graphRoute ??
+        (await withRequestSignal(signal, () =>
+          withCheckFileDigests(() =>
+            withRawSourceConfigCache(() =>
+              this.#session.cache.run(() =>
+                activeSnapshot.preflight.ensureSourceGraphProjectExtensions(),
+              ),
+            ),
+          ),
+        ));
+      const workspaceLookup =
+        await activeSnapshot.preflight.ensureWorkspaceLookupIndex();
+      const stamps = captureStamps(
+        collectDerivedObservedPaths(activeSnapshot, this.#root),
+      );
       const changeVersion = this.#session.changes.version;
-      const derived = buildDerivedReferenceGraphData(config.rootDir, graph);
+      const derived = await withRawSourceConfigCache(() =>
+        Promise.resolve(
+          buildDerivedReferenceGraphData({
+            config,
+            graph: activeSnapshot.graph,
+            graphRoute,
+            workspaceLookup,
+          }),
+        ),
+      );
+      const desiredRevision = activeSnapshot.graph.artifactPlan.desiredRevision;
+      const producerReceiptIdentity =
+        activeSnapshot.graph.producerBuildReceipt?.identity;
       const derivedEntry: CachedGovernanceData = {
         changeVersion,
         dataVersion: derived.dataVersion,
+        desiredRevision,
         payload: derived,
+        ...(producerReceiptIdentity !== undefined && {
+          producerReceiptIdentity,
+        }),
         stamps,
+        usedCallerEnvironment: hasUsedCallerEnvironment,
       };
       this.#latestData.set('derived-reference-graph', derivedEntry);
-      const owners = buildRegionFileOwnersData(config.rootDir, graph);
+      const owners = buildRegionFileOwnersData(
+        config.rootDir,
+        activeSnapshot.graph,
+      );
       const ownersEntry: CachedGovernanceData = {
         changeVersion,
         dataVersion: owners.dataVersion,
+        desiredRevision,
         payload: owners,
+        ...(producerReceiptIdentity !== undefined && {
+          producerReceiptIdentity,
+        }),
         stamps,
+        usedCallerEnvironment: hasUsedCallerEnvironment,
       };
       this.#latestData.set('region-file-owners', ownersEntry);
       return dataKind === 'derived-reference-graph'
@@ -1179,9 +1336,55 @@ export class DaemonComputeService {
     this.#prewarm.close();
     this.#taskMemo.clear();
     this.#latestData.clear();
+    this.#hardBoundaryCache = undefined;
+    this.#boundConfigBuffer = undefined;
     for (const snapshotId of this.#liveHandles.keys()) {
       this.releaseSnapshot(snapshotId);
     }
+  }
+
+  async validateWorkspace(signal: AbortSignal): Promise<void> {
+    await this.#prewarm.preempt();
+    await setImmediate(undefined, { signal });
+    signal.throwIfAborted();
+    const config = this.#boundConfig;
+    if (config === undefined) {
+      throw new Error('Daemon workspace is not bound.');
+    }
+    await withRequestSignal(signal, () =>
+      withCheckFileDigests(() =>
+        withRawSourceConfigCache(() =>
+          this.#ensureHardBoundaryAdmitted(config, signal),
+        ),
+      ),
+    );
+  }
+
+  async materializeArtifacts(
+    request: MaterializeArtifactsRequest,
+    signal: AbortSignal,
+  ): Promise<MaterializeArtifactsResponse> {
+    signal.throwIfAborted();
+    const handle = this.#liveHandles.get(request.snapshotId);
+    if (handle === undefined || handle.aborted) {
+      throw new Error('Daemon snapshot is no longer active.');
+    }
+    const { graph, preflight } = handle.snapshot;
+    const outcome = await withRequestSignal(signal, () =>
+      materializePreparedGraphArtifacts(
+        preflight.artifactNamespace,
+        graph,
+        preflight.run.metrics,
+      ),
+    );
+    if (outcome === 'needs-replan') {
+      return { kind: 'needs-replan' };
+    }
+    return {
+      changed: graph.changed,
+      desiredRevision: graph.artifactPlan.desiredRevision,
+      kind: 'materialized',
+    };
   }
 
   async bindWorkspace(
@@ -1203,13 +1406,16 @@ export class DaemonComputeService {
     }
     this.#taskMemo.clear();
     this.#latestData.clear();
+    this.#hardBoundaryCache = undefined;
     if (isReset) {
       this.#session.resetForConfigChange();
       this.#configResets++;
     }
-    const config = receiveConfig(Buffer.from(request.config));
+    const configBuffer = Buffer.from(request.config);
+    const config = receiveConfig(configBuffer);
     this.#boundConfigHash = request.configHash;
     this.#boundConfig = config;
+    this.#boundConfigBuffer = configBuffer;
     return { configHash: request.configHash, reset: isReset };
   }
 
@@ -1220,14 +1426,21 @@ export class DaemonComputeService {
     await this.#prewarm.preempt();
     await setImmediate(undefined, { signal });
     signal.throwIfAborted();
-    if (request.dataKind === 'graph-check') {
-      return this.#trySkipGraphCheck(request);
-    }
-    const snapshot = await this.#ensureGovernanceData(request.dataKind, signal);
+    const snapshot = await this.#ensureGovernanceData(
+      request.dataKind,
+      signal,
+      request.snapshotId,
+    );
     const memo = this.#taskMemo.get(request.taskId);
-    if (
-      memo !== undefined &&
+    const canSkip =
       request.cache &&
+      !this.#session.isDegraded &&
+      isQualifiedConfigHash(this.#boundConfigHash) &&
+      (!snapshot.usedCallerEnvironment ||
+        missingCallerEnvironment.getStore() === undefined);
+    if (
+      canSkip &&
+      memo !== undefined &&
       memo.dataKind === request.dataKind &&
       memo.passedVersion === snapshot.dataVersion
     ) {
@@ -1249,11 +1462,6 @@ export class DaemonComputeService {
 
   reportGovernanceTask(request: ReportGovernanceTask): boolean {
     if (request.status === 'error') {
-      if (request.dataKind === 'graph-check') {
-        this.#taskMemo.delete(request.taskId);
-        this.#latestData.delete('graph-check');
-        return true;
-      }
       if (
         this.#taskMemo.get(request.taskId)?.passedVersion ===
         request.dataVersion
@@ -1262,14 +1470,17 @@ export class DaemonComputeService {
       }
       return true;
     }
-    if (request.dataKind === 'graph-check') {
-      return this.#recordGraphCheckPass(request);
+    if (
+      this.#session.isDegraded ||
+      !isQualifiedConfigHash(this.#boundConfigHash)
+    ) {
+      return false;
     }
     const latest = this.#latestData.get(request.dataKind);
     if (
       latest === undefined ||
       latest.dataVersion !== request.dataVersion ||
-      latest.changeVersion !== this.#session.changes.version ||
+      !this.#areChangesCoveredByStamps(latest.changeVersion, latest.stamps) ||
       !areStampsCurrent(latest.stamps)
     ) {
       if (latest !== undefined && !areStampsCurrent(latest.stamps)) {
